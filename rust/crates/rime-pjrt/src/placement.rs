@@ -129,26 +129,18 @@ impl Recording<'_> {
         id
     }
 
-    fn stream_token(&mut self, is_network: bool) -> usize {
-        let existing = if is_network { self.network } else { self.compute };
-        if let Some(id) = existing {
-            return id;
-        }
-        let id = self.place(0, 0);
-        if is_network {
-            self.network = Some(id);
-        } else {
-            self.compute = Some(id);
-        }
-        id
-    }
-
     fn network(&mut self) -> usize {
-        self.stream_token(true)
+        match self.network {
+            Some(id) => id,
+            None => *self.network.insert(self.place(0, 0)),
+        }
     }
 
     fn compute(&mut self) -> usize {
-        self.stream_token(false)
+        match self.compute {
+            Some(id) => id,
+            None => *self.compute.insert(self.place(0, 0)),
+        }
     }
 
     fn push_compute(&mut self, frame: &mut Frame, mut accesses: Vec<Access>) {

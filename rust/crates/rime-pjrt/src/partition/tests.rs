@@ -3094,8 +3094,8 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         let big0 = m.op(0, Op::Concatenate { dim: 0 }, &[x1, x2], (Element::S32, &[512, 512]));
         let big1 = m.op(0, Op::Concatenate { dim: 0 }, &[x3, x4], (Element::S32, &[512, 512]));
         // Two 4-byte scalar reductions over sharded inputs -> two small AllReduce(Max) coalesced early.
-        let sc0 = m.reduce(0, s0_in, &[0], Binary::Max, i32::MIN as i128);
-        let sc1 = m.reduce(0, s1_in, &[0], Binary::Max, i32::MIN as i128);
+        let sc0 = m.reduce(0, s0_in, &[0], Binary::Maximum, i64::from(i32::MIN));
+        let sc1 = m.reduce(0, s1_in, &[0], Binary::Maximum, i64::from(i32::MIN));
         let sc0_r = m.op(0, Op::Constrain(rep.clone()), &[sc0], (Element::S32, &[]));
         let sc1_r = m.op(0, Op::Constrain(rep.clone()), &[sc1], (Element::S32, &[]));
         // Epoch 1 consumes `big0` and collapses it to a 4-byte scalar, then fences via `Op::Barrier`.
@@ -3130,7 +3130,7 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         );
 
         let words = |v: Vec<i32>| -> Vec<u8> { v.into_iter().flat_map(i32::to_le_bytes).collect() };
-        let x_bytes = words((0..256 * 512).map(|i| (i % 7) as i32).collect());
+        let x_bytes = words((0i32..256 * 512).map(|i| i % 7).collect());
         let inputs = vec![
             vec![x_bytes.clone(), words(vec![3]), words(vec![5])],
             vec![x_bytes, words(vec![9]), words(vec![1])],

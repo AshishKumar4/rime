@@ -9093,4 +9093,228 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             dev.program.bodies.len()
         );
     }
+
+    // 9. Lazy freshening on shared `rime.*` fallbacks inlined as `Found::Loops`: an outer 2-turn
+    //    `While` over `xs=[2, 64, 64]` BF16 (`X0=I`, `X1=2I`), `W=I`, calling plain `rime.gemm`
+    //    (only `b_layout="nk"`, no `output_dtype`, so `folded()` returns `Found::Loops`) unrolls
+    //    sharing one fallback function; both inlined results must bind distinct internal Value IDs
+    //    so returning `(prev, cur)` yields `(I, 2I)` matching Host.
+    {
+        let mut m = Maker::new(207332);
+        let xs = m.param(Element::Bf16, &[2, 64, 64]);
+        let w = m.param(Element::Bf16, &[64, 64]);
+
+        let fx = m.value(Element::Bf16, &[64, 64]);
+        let fw = m.value(Element::Bf16, &[64, 64]);
+        let fbody = m.body(&[fx, fw]);
+        let [bx, bw] = m.program.bodies[fbody].args[..] else { unreachable!() };
+        let fdot = Dot { batch: Vec::new(), contract: vec![(1, 1)], ..Dot::default() };
+        let fout = m.op(fbody, Op::Dot(fdot), &[bx, bw], (Element::Bf16, &[64, 64]));
+        m.program.bodies[fbody].results = vec![fout];
+        let gemm_fn = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.gemm".into(),
+            body: fbody,
+            params: vec![Param::default(), Param::default()],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let init0 = m.splat(0, Element::Bf16, &[64, 64], 0);
+        let cond = m.body(&[z0, init0, init0]);
+        let [ci, _, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 2);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[z0, init0, init0]);
+        let [ti, _, tcur] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let zero = m.splat(turn, Element::S32, &[], 0);
+        let sl = m.op(turn, Op::DynamicSlice, &[xs, ti, zero, zero], (Element::Bf16, &[1, 64, 64]));
+        let x2 = m.op(turn, Op::Reshape, &[sl], (Element::Bf16, &[64, 64]));
+        let prod = m.op(
+            turn,
+            Op::Composite(crate::program::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("b_layout".into(), crate::program::Setting::Text("nk".into()))],
+                function: gemm_fn,
+            }),
+            &[x2, w],
+            (Element::Bf16, &[64, 64]),
+        );
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![ni, tcur, prod];
+
+        let wi = m.value(Element::S32, &[]);
+        let wprev = m.value(Element::Bf16, &[64, 64]);
+        let wcur = m.value(Element::Bf16, &[64, 64]);
+        m.node(0, Op::While { condition: cond, body: turn }, &[z0, init0, init0], vec![wi, wprev, wcur]);
+
+        let prog = m.returns(&[wprev, wcur]);
+        let dev = compile(prog.clone(), &Options::default(), &b300_1)
+            .expect("folded shared rime.gemm fallback compiles cleanly");
+        let host = compile(prog, &Options::default(), &Target::default())
+            .expect("host reference compiles");
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm")),
+            0,
+            "plain 64x64 rime.gemm must fold to loops via Found::Loops inline path"
+        );
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(s.action, Action::Loop { .. })),
+            0,
+            "outer While(2) must unroll so both rime.gemm calls share one fallback function"
+        );
+
+        let bf16 = |val: f64| -> [u8; 2] {
+            let mut b = [0u8; 2];
+            Number::Float(val).write(Element::Bf16, &mut b);
+            b
+        };
+        let eye = |scale: f64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(64 * 64 * 2);
+            for r in 0..64 {
+                for c in 0..64 {
+                    out.extend_from_slice(&bf16(if r == c { scale } else { 0.0 }));
+                }
+            }
+            out
+        };
+        let mut xs_bytes = eye(1.0);
+        xs_bytes.extend_from_slice(&eye(2.0));
+        let w_bytes = eye(1.0);
+        let inputs = vec![vec![xs_bytes, w_bytes]];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_eq!(found, want, "inlined shared rime.gemm fallbacks must match Host");
+        assert_ne!(
+            found[0][0], found[0][1],
+            "unrolled turn 0 (I) and turn 1 (2I) must bind distinct internal Value IDs"
+        );
+    }
+
+    // 10. Unrolled `rime.row_norm_fwd` + `rime.gemm` sharing one `row_norm_fwd` fallback function:
+    //     `fusion::Read::of` must freshen internal `Value` IDs for each expanded `row_norm_fwd`
+    //     so both turns split into 4-operand `rime.gemm` with distinct per-turn definitions matching
+    //     Host bit-for-bit.
+    {
+        use crate::program::{Composite, Setting};
+
+        let (rows, cols, out_cols) = (128u64, 128u64, 128u64);
+        let mut m = Maker::new(207333);
+        let xs = m.param(Element::Bf16, &[2, rows, cols]);
+        let sc = m.param(Element::F32, &[cols]);
+        let ws = m.param(Element::Bf16, &[2, cols, out_cols]);
+        let (wide, row) = ((Element::F32, &[rows, cols][..]), (Element::F32, &[rows][..]));
+
+        let float_in = |maker: &mut Maker, body: usize, val: f64, dims: &[u64]| -> Value {
+            let mut bytes = vec![0; Element::F32.bytes()];
+            Number::Float(val).write(Element::F32, &mut bytes);
+            maker.op(body, Op::Constant(Literal { bytes, splat: true }), &[], (Element::F32, dims))
+        };
+
+        let fx_proto = m.value(Element::Bf16, &[rows, cols]);
+        let fw_proto = m.value(Element::Bf16, &[cols, out_cols]);
+        let fwd_body = m.body(&[fx_proto, sc]);
+        let [fx, fsc] = m.program.bodies[fwd_body].args[..] else { unreachable!() };
+        let fx32 = m.op(fwd_body, Op::Convert, &[fx], wide);
+        let fsq = m.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, fx32], wide);
+        let fsum = m.reduce(fwd_body, fsq, &[1], Binary::Add, 0);
+        let fcols = float_in(&mut m, fwd_body, cols as f64, &[rows]);
+        let fmean = m.op(fwd_body, Op::Binary(Binary::Divide), &[fsum, fcols], row);
+        let feps = float_in(&mut m, fwd_body, 1e-6, &[rows]);
+        let fmsq = m.op(fwd_body, Op::Binary(Binary::Add), &[fmean, feps], row);
+        let finv = m.op(fwd_body, Op::Unary(Unary::Rsqrt), &[fmsq], row);
+        let finv_b = m.op(fwd_body, Op::Broadcast { dims: vec![0] }, &[finv], wide);
+        let fnorm = m.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, finv_b], wide);
+        let frounded = m.op(fwd_body, Op::Convert, &[fnorm], (Element::Bf16, &[rows, cols]));
+        let fnorm32 = m.op(fwd_body, Op::Convert, &[frounded], wide);
+        let fsc_b = m.op(fwd_body, Op::Broadcast { dims: vec![1] }, &[fsc], wide);
+        let fy32 = m.op(fwd_body, Op::Binary(Binary::Multiply), &[fnorm32, fsc_b], wide);
+        let fy = m.op(fwd_body, Op::Convert, &[fy32], (Element::Bf16, &[rows, cols]));
+        m.program.bodies[fwd_body].results = vec![fy, fmsq];
+        let fwd_fn = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "rime.row_norm_fwd".into(),
+            body: fwd_body,
+            params: vec![Param::default(); 2],
+            results: vec![None; 2],
+            spaces: vec![Space::Device; 2],
+        });
+        let gemm_comp = projection(&mut m, fx_proto, fw_proto, rows, out_cols);
+
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let init_out = m.splat(0, Element::Bf16, &[rows, out_cols], 0);
+        let init_msq = m.splat(0, Element::F32, &[rows], 0);
+        let inits = [z0, init_out, init_out, init_msq, init_msq];
+        let cond = m.body(&inits);
+        let [ci, ..] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 2);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&inits);
+        let [ti, _, tcur, _, tcur_msq] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let zero = m.splat(turn, Element::S32, &[], 0);
+        let sl = m.op(turn, Op::DynamicSlice, &[xs, ti, zero, zero], (Element::Bf16, &[1, rows, cols]));
+        let x2 = m.op(turn, Op::Reshape, &[sl], (Element::Bf16, &[rows, cols]));
+        let wsl = m.op(turn, Op::DynamicSlice, &[ws, ti, zero, zero], (Element::Bf16, &[1, cols, out_cols]));
+        let w2 = m.op(turn, Op::Reshape, &[wsl], (Element::Bf16, &[cols, out_cols]));
+        let ny = m.value(Element::Bf16, &[rows, cols]);
+        let nmsq = m.value(Element::F32, &[rows]);
+        m.node(
+            turn,
+            Op::Composite(Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), Setting::Text("rmsnorm".into())),
+                    ("after_cast".into(), Setting::Bool(true)),
+                    ("eps".into(), Setting::Float(1e-6)),
+                ],
+                function: fwd_fn,
+            }),
+            &[x2, sc],
+            vec![ny, nmsq],
+        );
+        let g_out = m.op(turn, Op::Composite(gemm_comp), &[ny, w2], (Element::Bf16, &[rows, out_cols]));
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![ni, tcur, g_out, tcur_msq, nmsq];
+
+        let wi = m.value(Element::S32, &[]);
+        let wprev = m.value(Element::Bf16, &[rows, out_cols]);
+        let wcur = m.value(Element::Bf16, &[rows, out_cols]);
+        let wprev_m = m.value(Element::F32, &[rows]);
+        let wcur_m = m.value(Element::F32, &[rows]);
+        m.node(0, Op::While { condition: cond, body: turn }, &inits, vec![wi, wprev, wcur, wprev_m, wcur_m]);
+
+        let orig = m.returns(&[wprev, wcur, wprev_m, wcur_m]);
+        let dev = compile(orig.clone(), &Options::default(), &b300_1)
+            .expect("unrolled shared row_norm_fwd + gemm compiles");
+        dev.program.clone().checked().expect("recognized program must stay well-typed");
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(s.action, Action::Loop { .. })),
+            0,
+            "outer While(2) must unroll so both row_norm_fwd calls share one fallback function"
+        );
+        let split_gemms = dev
+            .program
+            .body_of(dev.program.main)
+            .nodes
+            .iter()
+            .filter(|n| n.operands.len() == 4 && matches!(&n.op, Op::Composite(c) if c.name == "rime.gemm"))
+            .count();
+        assert_eq!(split_gemms, 2, "both unrolled row_norm_fwd + gemm pairs must split cleanly");
+        let before = compile(orig, &Options::default(), &Target::default()).unwrap();
+        let after = compile(dev.program, &Options::default(), &Target::default()).unwrap();
+        let inputs = vec![before.inputs.iter().map(|&i| m.random.tensor(&before.tensors[i].shape)).collect()];
+        let after_out = run(&after, &inputs);
+        assert_eq!(after_out, run(&before, &inputs), "spliced unrolled row_norm_fwd definitions must match Host");
+        assert_ne!(after_out[0][0], after_out[0][1], "turn 0 and turn 1 outputs must stay distinct");
+        assert_ne!(after_out[0][2], after_out[0][3], "turn 0 and turn 1 saved msq must stay distinct");
+    }
 }

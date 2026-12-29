@@ -109,39 +109,72 @@ struct Splice {
 }
 
 impl Read {
-    fn of(program: &Program, body: usize) -> Self {
+    fn of(program: &mut Program, body: usize) -> Self {
         let mut read = Self {
             body, graph: Graph::default(), values: Vec::new(), nodes: Vec::new(),
             made: HashMap::new(), expanded: HashMap::new(),
         };
         let mut ids: HashMap<Value, ValueId> = HashMap::new();
         let mut constants: HashMap<Value, ScalarConst> = HashMap::new();
-        let Body { args, nodes, results } = &program.bodies[body];
+        let args = program.bodies[body].args.clone();
+        let results = program.bodies[body].results.clone();
+        let node_count = program.bodies[body].nodes.len();
         for value in args {
-            read.parameter(program, &mut ids, *value);
+            read.parameter(program, &mut ids, value);
         }
-        for (nth, node) in nodes.iter().enumerate() {
-            for value in node.operands.iter().chain(&node.captures) {
-                read.parameter(program, &mut ids, *value);
+        for nth in 0..node_count {
+            let (operands_and_captures, row_norm_fn, node_operands, node_results) = {
+                let node = &program.bodies[body].nodes[nth];
+                let row_norm_fn = match &node.op {
+                    Op::Composite(c) if c.name == COMPOSITE_ROW_NORM_FWD => Some(c.function),
+                    _ => None,
+                };
+                (
+                    node.operands.iter().chain(&node.captures).copied().collect::<Vec<_>>(),
+                    row_norm_fn,
+                    node.operands.clone(),
+                    node.results.clone(),
+                )
+            };
+            for value in operands_and_captures {
+                read.parameter(program, &mut ids, value);
             }
             // A split producer no longer takes the affine weight, and
             // its consumer binds the saved statistic instead of y. Slice
-            // the actual portable function at those new boundaries.
-            if let Op::Composite(c) = &node.op && c.name == COMPOSITE_ROW_NORM_FWD {
-                let def = program.body_of(c.function);
-                let mut names: HashMap<_, _> = def.args.iter().copied().zip(node.operands.iter().copied()).collect();
+            // the actual portable function at those new boundaries, minting
+            // fresh internal Value IDs so unrolled calls sharing one fallback
+            // function never collide in `read.made` or `splice`.
+            if let Some(function) = row_norm_fn {
+                let (def_args, def_results, mut definition) = {
+                    let def = program.body_of(function);
+                    (def.args.clone(), def.results.clone(), def.nodes.clone())
+                };
+                let mut names: HashMap<_, _> = def_args.into_iter().zip(node_operands.iter().copied()).collect();
                 let mut aliases = Vec::new();
-                for (&inside, &outside) in def.results.iter().zip(&node.results) {
+                for (inside, &outside) in def_results.into_iter().zip(&node_results) {
                     if let Some(&prior) = names.get(&inside) {
                         aliases.push(Node { op: Op::Reshape, operands: vec![prior], results: vec![outside], ..Node::default() });
                     } else {
                         names.insert(inside, outside);
                     }
                 }
-                let mut definition = def.nodes.clone();
                 for op in &mut definition {
-                    for id in op.operands.iter_mut().chain(&mut op.results).chain(&mut op.captures) {
+                    for id in op.operands.iter_mut().chain(&mut op.captures) {
                         if let Some(&v) = names.get(id) { *id = v; }
+                    }
+                    for id in &mut op.results {
+                        if let Some(&v) = names.get(id) {
+                            *id = v;
+                        } else {
+                            let old = *id;
+                            let shape = program.values[old].clone();
+                            let renamed = fresh(program, shape);
+                            if let Some(origin) = program.origins.get(&old).cloned() {
+                                program.origins.insert(renamed, origin);
+                            }
+                            names.insert(old, renamed);
+                            *id = renamed;
+                        }
                     }
                 }
                 definition.extend(aliases);
@@ -150,8 +183,9 @@ impl Read {
                 }
                 read.expanded.insert(nth, definition);
             } else {
-                read.made.extend(node.results.iter().map(|&v| (v, (nth, 0))));
+                read.made.extend(node_results.iter().map(|&v| (v, (nth, 0))));
             }
+            let node = &program.bodies[body].nodes[nth];
             let op = fused(program, node, &constants);
             if let (Fused::Constant(scalar), [value]) = (&op, &node.results[..]) {
                 constants.insert(*value, *scalar);
@@ -172,8 +206,8 @@ impl Read {
             read.nodes.push(Some(nth));
         }
         // A result may be a value from around the body that nothing in it reads, as a branch that returns its input is.
-        for value in results {
-            read.parameter(program, &mut ids, *value);
+        for &value in &results {
+            read.parameter(program, &mut ids, value);
         }
         read.graph.outputs = results.iter().map(|value| ids[value]).collect();
         read

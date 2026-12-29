@@ -38,8 +38,9 @@ pub(crate) struct Copied {
 }
 
 /// Copies nodes within one `Program` without cloning the whole program or re-scanning
-/// `order_dependent_values` on every unrolled turn. Used only on device paths (`next::ahead`,
-/// `apart::write_out`), where `frames()` never inlines `rime.*` composite fallback bodies.
+/// `order_dependent_values` on every unrolled turn. Unrolled `rime.*` composites keep their
+/// shared fallback function; any call site that expands or inlines that fallback (`fusion::Read`,
+/// `frames::Writer`) freshens internal values lazily.
 pub(crate) struct Copier {
     order_dependent: HashSet<Value>,
 }
@@ -71,6 +72,33 @@ impl Copier {
         let mut copied = Vec::with_capacity(nodes.len());
         writer.write(nodes, &mut copied);
         Copied { nodes: copied, names: writer.names, bodies: writer.bodies }
+    }
+
+    /// Freshens a composite's definition body in-place for a single call site whose `node.operands`
+    /// already refer to outer values, returning the freshly numbered nodes, `(outer_result, inner_result)`
+    /// bindings, and any `(old_body, new_body)` nested bodies created.
+    pub(crate) fn inline_body(
+        &mut self,
+        program: &mut Program,
+        node: &Node,
+        function: usize,
+    ) -> (Vec<Node>, Vec<(Value, Value)>, Vec<(usize, usize)>) {
+        let (src_args, src_nodes, src_results) = {
+            let body = program.body_of(function);
+            (body.args.clone(), body.nodes.clone(), body.results.clone())
+        };
+        let names: HashMap<Value, Value> = src_args.into_iter().zip(node.operands.iter().copied()).collect();
+        let mut copied = self.copy(program, &src_nodes, names);
+        if !copied.bodies.is_empty() {
+            crate::program::populate_captures(program, &mut copied.nodes, &copied.bodies);
+        }
+        let results = node
+            .results
+            .iter()
+            .copied()
+            .zip(src_results.iter().map(|v| copied.names.get(v).copied().unwrap_or(*v)))
+            .collect();
+        (copied.nodes, results, copied.bodies)
     }
 }
 
@@ -207,7 +235,7 @@ impl Writer<'_> {
             };
             let results = node.results.iter().map(|value| self.define(*value)).collect();
             let pushed = Node { op, operands, results, captures: Vec::new() };
-            crate::simplify::mark_order_dependent(&pushed, &mut self.order_dependent);
+            crate::simplify::mark_order_dependent(&pushed, self.order_dependent);
             nodes.push(pushed);
         }
     }
@@ -240,7 +268,7 @@ impl Writer<'_> {
             }
         }
         let pushed = Node { op: Op::While { condition, body }, operands: state, results: ends, captures: Vec::new() };
-        crate::simplify::mark_order_dependent(&pushed, &mut self.order_dependent);
+        crate::simplify::mark_order_dependent(&pushed, self.order_dependent);
         nodes.push(pushed);
     }
 }
@@ -271,17 +299,26 @@ pub(crate) fn definition(node: &Node, body: &Body) -> (Vec<Node>, HashMap<Value,
     (body.nodes.clone(), body.args.iter().copied().zip(node.operands.iter().copied()).chain(results).collect())
 }
 
+/// Records every splat integer constant in `nodes` into `fixed`.
+pub(crate) fn record_constants(program: &Program, nodes: &[Node], fixed: &mut HashMap<Value, i128>) {
+    for node in nodes {
+        if let (Op::Constant(literal), [value]) = (&node.op, &node.results[..])
+            && literal.splat
+            && program.values[*value].element.is_integer()
+        {
+            let element = program.values[*value].element;
+            fixed.insert(*value, Number::read(element, &literal.bytes).integer(element));
+        }
+    }
+}
+
 /// The integers of `program`, which is flat, that are the same in every run.
 pub(crate) fn constants(program: &Program) -> HashMap<Value, i128> {
-    let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
-    let constant = nodes.filter_map(|node| match (&node.op, &node.results[..]) {
-        (Op::Constant(literal), [value]) if literal.splat && program.values[*value].element.is_integer() => {
-            let element = program.values[*value].element;
-            Some((*value, Number::read(element, &literal.bytes).integer(element)))
-        }
-        _ => None,
-    });
-    constant.collect()
+    let mut fixed = HashMap::new();
+    for body in &program.bodies {
+        record_constants(program, &body.nodes, &mut fixed);
+    }
+    fixed
 }
 
 /// The values that `turn` computes of nothing but its count, its argument `counter`, and what is around it.

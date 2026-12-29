@@ -601,14 +601,14 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
     let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, SPLIT_K[2] as u32));
-    let gemm = load(&gpu, &gemm(TARGET, SPLIT_K));
+    let matmul = load(&gpu, &gemm(TARGET, SPLIT_K));
     let x = gpu
         .zeros(&mut stream, BufferDType::Bf16, &[128, SPLIT_K[2]])
         .unwrap();
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &[128, 128])
         .unwrap();
-    let build = |mut step: Step, x: &Tensor, y: &Tensor, normalize: &Kernel, gemm: &Kernel, with_transfer: bool| {
+    let build = |mut step: Step, x: &Tensor, y: &Tensor, normalize: &Kernel, matmul: &Kernel, with_transfer: bool| {
         let [from, to] = [x, y].map(|tensor| step.tensor(tensor));
         let mut normed = || {
             let rows = step.workspace(BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
@@ -617,13 +617,13 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
             rows
         };
         let (left, right) = (normed(), normed());
-        step.launch(gemm, &[left, right], &[to], &[]).unwrap();
+        step.launch(matmul, &[left, right], &[to], &[]).unwrap();
         if with_transfer {
             step.transfer(1, Some(from), true).unwrap();
         }
         step
     };
-    let step = build(Step::new(), &x, &y, &normalize, &gemm, false);
+    let step = build(Step::new(), &x, &y, &normalize, &matmul, false);
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     let handle = driver.last("create-graph ");
     let bytes = graph.plan().plan.bytes;
@@ -644,7 +644,7 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
         (2 * rows + 2 * 512, 2 * rows + 2 * 512)
     );
 
-    drop((normalize, gemm, x));
+    drop((normalize, matmul, x));
     for _ in 0..2 {
         stream.replay(&mut graph).unwrap();
     }
@@ -673,16 +673,25 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
 
     // With `serial_compute()`, independent compute launches share a zero-byte compute token so
     // the second norm reuses the first norm's scale buffer, while an independent host transfer
-    // remains completely concurrent with compute (`waits == []`).
+    // carries no compute-token wait in the graph dependency plan (`waits == []`) and still
+    // delivers its payload to the host on replay.
     let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, SPLIT_K[2] as u32));
-    let gemm = load(&gpu, &gemm(TARGET, SPLIT_K));
-    let x = gpu.zeros(&mut stream, BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
-    let serial = build(Step::new().serial_compute(), &x, &y, &normalize, &gemm, true);
-    let serial_graph = gpu.compile(&mut stream, serial).unwrap();
+    let matmul = load(&gpu, &gemm(TARGET, SPLIT_K));
+    let x_vals: Vec<u16> = (0..128 * SPLIT_K[2]).map(|i| (i & 0x3fff) as u16).collect();
+    let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let x = gpu.from_host(&mut stream, BufferDType::Bf16, &[128, SPLIT_K[2]], &x_vals).unwrap();
+    let serial = build(Step::new().serial_compute(), &x, &y, &normalize, &matmul, true);
+    let mut serial_graph = gpu.compile(&mut stream, serial).unwrap();
     let serial_plan = &serial_graph.plan().plan;
     assert_eq!(serial_plan.waits, [vec![], vec![0], vec![1], vec![2], vec![]]);
     assert_eq!((serial_plan.bytes, serial_plan.bound.bytes), (2 * rows + 512, 2 * rows + 512));
-    drop((serial_graph, normalize, gemm, x, y, stream));
+    driver.seen.clear();
+    let host = Recorder { sent: Mutex::new(Vec::new()), gives: Vec::new() };
+    stream.replay_with(&mut serial_graph, &[], Some(&host)).unwrap();
+    assert_eq!(driver.launches().len(), 3);
+    let sent = std::mem::take(&mut *host.sent.lock().unwrap_or_else(PoisonError::into_inner));
+    assert_eq!(sent, [(1, x_bytes)]);
+    drop((serial_graph, normalize, matmul, x, y, stream));
     driver.assert_no_misuse();
 }
 
