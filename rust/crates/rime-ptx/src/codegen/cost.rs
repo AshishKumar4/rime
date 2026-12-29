@@ -36,7 +36,7 @@ use crate::codegen::gemm::hooked::{Hooked, Hooks, Read, Role, Stored};
 use crate::codegen::gemm::plan::{
     BatchedSmallContractionPlan, GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode, RawOperand,
-    derive_batched_small_contraction_plan, gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
+    derive_batched_small_contraction_plan, gemm_stage_trailer_bytes,
     stages_rows, gemv_registers, gemv_resident, weight_only_codes, weight_only_warps,
     weight_only_cta_occupancy,
 };

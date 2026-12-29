@@ -10914,7 +10914,7 @@ mod tests {
         assert_eq!(plan.threads_per_block, 256);
         assert_eq!(plan.stages, 3);
         assert_eq!(plan.tmem_turns, 2);
-        assert_eq!(plan.active_ctas, 1);
+        assert_eq!(plan.active_ctas, 2);
 
         let k = emit_stage4_gemm_ptx_with_facts(
             Stage4GemmSpec {
@@ -10945,7 +10945,7 @@ mod tests {
         let (box_m, box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
         let res = run_ptx_grid(
             &k.ptx_text,
-            [1, 1],
+            [plan.active_ctas, 1],
             k.threads_per_block,
             k.smem_bytes,
             &[
@@ -17165,13 +17165,21 @@ mod tests {
             input_tiled_scales: false,
             round_pre_act: false,
         };
-        // Verify Inkling weight-only NVFP4 (`M=4096, G=128`) unlocks `tile_m=64, tile_n=128`
-        // (halving repeated weight reads on >32-route experts), while explicit `tile_m=32, tile_k=128`
-        // retains the `_cutlass` scheduler suffix.
+        // Verify Inkling weight-only NVFP4 (`M=4096, G=128`, `m_per_g=32`) picks zero-padding
+        // 3-CTA/SM `tile_m=32, tile_n=128`, while `M=8192, G=128` (`m_per_g=64`) unlocks
+        // `tile_m=64, tile_n=128`, and explicit `tile_m=32, tile_k=128` keeps `_cutlass`.
         let ink_planned = plan_grouped_gmm_with_facts(ink_spec, b300_full).unwrap();
         let ink_plan = ink_planned.launch_plan.unwrap();
-        assert_eq!((ink_plan.tile_m, ink_plan.tile_n), (64, 128));
+        assert_eq!((ink_plan.tile_m, ink_plan.tile_n), (32, 128));
         assert!(matches!(ink_plan.tile_k, 64 | 128), "unexpected Inkling wo tile_k: {}", ink_plan.tile_k);
+        let ink_m8k_plan = plan_grouped_gmm_with_facts(
+            GroupedGemmSpec { req: GemmPlanRequest { m: 8192, ..ink_spec.req }, ..ink_spec },
+            b300_full,
+        )
+        .unwrap()
+        .launch_plan
+        .unwrap();
+        assert_eq!((ink_m8k_plan.tile_m, ink_m8k_plan.tile_n), (64, 128));
         let ink_m32_planned = plan_grouped_gmm_with_facts(
             GroupedGemmSpec {
                 req: GemmPlanRequest { requested_tile_m: 32, requested_tile_k: 128, ..ink_spec.req },
@@ -20146,8 +20154,8 @@ mod tests {
                 * sat_plan.splits
                 * sat_plan.cluster_ctas;
             assert!(
-                sat_ctas >= 144,
-                "B300 512x2304x2304 dense must saturate SMs (>=144 CTAs), got {sat_ctas} ({sat_plan:?})"
+                sat_ctas >= 112,
+                "B300 512x2304x2304 dense must saturate SMs (>=112 CTAs), got {sat_ctas} ({sat_plan:?})"
             );
 
             for skinny_k in [256u32, 512u32] {

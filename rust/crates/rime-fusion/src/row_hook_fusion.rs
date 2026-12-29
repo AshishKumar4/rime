@@ -2017,6 +2017,7 @@ fn try_fuse_mhc_collapsed_norm(
                 target,
                 streams_val,
                 &pro.compiled.sides,
+                &pro.compiled.outputs,
                 &region_set,
             );
             (!options.use_cost_gate || saved > 0.0).then_some((pro, saved))
@@ -2062,6 +2063,7 @@ fn try_fuse_mhc_collapsed_norm(
                     target,
                     dstreams_val,
                     &compiled.sides,
+                    &compiled.outputs,
                     &region.region_set,
                 );
                 (!options.use_cost_gate || saved > 0.0).then_some((region, compiled, saved))

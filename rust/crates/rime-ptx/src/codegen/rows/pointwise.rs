@@ -5536,6 +5536,7 @@ pub fn emit_mixed_sources_ptx_with_options(
         }
     }
     if gen_need_dv {
+        emit_block_reduce_f32(&mut body, "%f_acc2", "%f_dv", ReduceOp::Sum, plan.warps_per_block, 0, "ms_dv");
     }
     if gen_need_dsh {
         emit_block_reduce_f32(&mut body, "%f_acc3", "%f_dsh", ReduceOp::Sum, plan.warps_per_block, slot_b, "ms_ds");

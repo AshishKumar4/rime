@@ -1177,14 +1177,14 @@ ptxas: &Path, version: Version) -> Report {
         check_clean_cubin(ptag, &pgen, sm, &pspec.symbol, ptxas, &scratch, &mut report);
     }
 
-    // Blackwell `_cutlass` paged 64x64 D=128 cache decode with `Bias::Band` + `Carried` + `KeySpans`
+    // Blackwell paged 64x64 D=128 cache decode with `Bias::Band` + `Carried` + `KeySpans`
     // (verifying 0 spills under 2-CTA/SM `setmaxnreg(40, 208)` and vectorized 4-column BandBias).
     for sm in [TargetSm::Sm100a, TargetSm::Sm103a] {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
         let dspec = AttentionCodegenSpec {
-            symbol: format!("rime_attn_fwd_decode_band_carried_{sm:?}_cutlass"),
+            symbol: format!("rime_attn_fwd_decode_band_carried_{sm:?}"),
             target_sm: sm,
             direction: AttentionDirection::Forward,
             dtype: MmaDType::Bf16,

@@ -4524,6 +4524,21 @@ pub fn emit_gather_row_ptx_with_facts(
         body.push("@!%p_vec bra L_gc_init;".into());
         body.push("mul.wide.u32 %rd_coff, %r_tid, 16;".into());
         body.push("L_gc_vec: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_exit;".into());
+        let raw_copy_k1 = unrolled_sum
+            && routes == 1
+            && !spec.has_weights
+            && !spec.has_initial
+            && spec.io_dtype == spec.out_dtype;
+        if raw_copy_k1 {
+            body.push("mov.b32 %b_vp0, 0; mov.b32 %b_vp1, 0; mov.b32 %b_vp2, 0; mov.b32 %b_vp3, 0;".into());
+            body.push("@%p_inv0 bra L_gcv_rc1;".into());
+            body.push("add.u64 %rd_ptr, %rd_src0, %rd_coff;".into());
+            body.push("ld.global.v4.b32 {%b_vp0, %b_vp1, %b_vp2, %b_vp3}, [%rd_ptr];".into());
+            body.push("L_gcv_rc1:".into());
+            body.push("add.u64 %rd_ptr, %rd_out_row, %rd_coff;".into());
+            body.push("st.global.v4.b32 [%rd_ptr], {%b_vp0, %b_vp1, %b_vp2, %b_vp3};".into());
+            body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_gc_vec;"));
+        } else {
         for &ar in &acc_vec[..vlen] {
             body.push(format!("mov.f32 {ar}, 0f00000000;"));
         }
@@ -4588,6 +4603,7 @@ pub fn emit_gather_row_ptx_with_facts(
             spec.out_dtype,
         );
         body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_gc_vec;"));
+        }
 
         // Scalar fallback for unaligned pointers or non-multiple-of-16B row strides (`u64` byte
         // offsets avoid `u32` wrap near `u32::MAX` widths).

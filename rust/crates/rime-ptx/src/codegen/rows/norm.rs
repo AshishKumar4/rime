@@ -373,7 +373,8 @@ pub const fn derive_row_norm_bwd_plan(
         if plan.single_reg_at_cols(spec, spec.row_width_hint)
             && !(opts.has_cotangent_hook && opts.cotangent_vec_outs != 1 && plan.launch.threads_per_block >= 512)
         {
-            let max_by_regs = facts.block_registers / (plan.launch.threads_per_block * 64);
+            let reg_budget = if opts.has_cotangent_hook { 96 } else { 64 };
+            let max_by_regs = facts.block_registers / (plan.launch.threads_per_block * reg_budget);
             let max_by_threads = (facts.resident_threads / 2) / plan.launch.threads_per_block;
             let mut target = if max_by_regs < max_by_threads { max_by_regs } else { max_by_threads };
             if max_by_smem < target {

@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    SplitPriceKind, batched_gemm_seconds, batched_gemm_unfused_simt_seconds, gemm_product_seconds,
+    SplitPriceKind, batched_gemm_seconds, batched_gemm_unfused_simt_seconds,
     gemm_product_seconds_for_split, syrk_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
