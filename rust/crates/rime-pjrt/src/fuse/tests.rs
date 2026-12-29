@@ -2312,13 +2312,10 @@ fn a_rows_norm_and_what_is_divided_by_it_are_one_launch() {
     near(&found, &want, &compiled);
 }
 
-/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
-/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
-#[test]
-fn a_softmax_is_two_launches() {
-    let mut maker = Maker::new(5);
-    let x = maker.param(Element::F32, &[16, 300]);
-    let of = (Element::F32, &[16, 300][..]);
+fn softmax_program(rows: u64, cols: u64, seed: u64) -> (Program, u64) {
+    let mut maker = Maker::new(seed);
+    let x = maker.param(Element::F32, &[rows, cols]);
+    let of = (Element::F32, &[rows, cols][..]);
     let largest = maker.reduce(0, x, &[1], Binary::Maximum, -1_000_000);
     let largest = maker.op(0, Op::Broadcast { dims: vec![0] }, &[largest], of);
     let less = maker.op(0, Op::Binary(Binary::Subtract), &[x, largest], of);
@@ -2326,8 +2323,15 @@ fn a_softmax_is_two_launches() {
     let sums = maker.reduce(0, exps, &[1], Binary::Add, 0);
     let sums = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], of);
     let y = maker.op(0, Op::Binary(Binary::Divide), &[exps, sums], of);
-    let program = maker.returns(&[y]);
-    let (compiled, found, want) = both(&program, &mut maker.random);
+    (maker.returns(&[y]), maker.random)
+}
+
+/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
+/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
+#[test]
+fn a_softmax_is_two_launches() {
+    let (program, mut random) = softmax_program(16, 300, 5);
+    let (compiled, found, want) = both(&program, &mut random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
     assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
     near(&found, &want, &compiled);
@@ -11373,4 +11377,117 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
         run(&nhost, &vec![ninputs]),
         "5-way split and 3-way unaligned root must match Host bit-for-bit"
     );
+}
+
+#[test]
+fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300_target = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
+    let opts = Options::default();
+    let launch_ptxs = |compiled: &Compiled| -> Vec<String> {
+        compiled
+            .steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                Action::Launch(k) => Some(k.launches.iter().map(|l| l.code.ptx.clone()).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+
+    // 1. Strided QKV head norm exceeding `resident / WARP`: on 1-SM B200 (`resident = 2048`,
+    //    `resident / 32 = 64` rows), `[16, 48, 128]` sliced into Q (`512` rows > 64) + K (`128`
+    //    rows > 64) must stay warp-shared (`shfl.sync`) and fuse both norms into ONE single launch.
+    let build_head_norm = |batch: u64, seed: u64| {
+        let mut maker = Maker::new(seed);
+        let qkv = maker.param(Element::F32, &[batch, 48, 128]);
+        let norm_heads = |maker: &mut Maker, first: u64, heads: u64| {
+            let x = maker.op(
+                0,
+                Op::Slice { start: vec![0, first, 0], stride: vec![1, 1, 1] },
+                &[qkv],
+                (Element::F32, &[batch, heads, 128]),
+            );
+            let sq = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], (Element::F32, &[batch, heads, 128]));
+            let sum = maker.reduce(0, sq, &[2], Binary::Add, 0);
+            let eps = maker.splat(0, Element::F32, &[batch, heads], 1);
+            let denom = maker.op(0, Op::Binary(Binary::Add), &[sum, eps], (Element::F32, &[batch, heads]));
+            let inv = maker.op(0, Op::Unary(Unary::Rsqrt), &[denom], (Element::F32, &[batch, heads]));
+            let bcast = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[inv], (Element::F32, &[batch, heads, 128]));
+            maker.op(0, Op::Binary(Binary::Multiply), &[x, bcast], (Element::F32, &[batch, heads, 128]))
+        };
+        let q = norm_heads(&mut maker, 0, 32);
+        let k = norm_heads(&mut maker, 32, 8);
+        (maker.returns(&[q, k]), maker.random)
+    };
+    let (hn_small, mut rng_hn) = build_head_norm(16, 31);
+    let (c_hn, f_hn, w_hn) = both_on(&hn_small, &mut rng_hn, one_sm);
+    let ptx_hn = launch_ptxs(&c_hn);
+    assert_eq!(ptx_hn.len(), 1, "strided Q+K head norm above resident/32 must fuse into 1 launch");
+    assert!(ptx_hn[0].contains("shfl.sync"), "coalesced large-grid head norm must use warp-shared fold");
+    near(&f_hn, &w_hn, &c_hn);
+
+    // Real 148-SM B300 prefill shape: `[4160, 48, 128]` -> `133,120` Q rows + `33,280` K rows
+    // (`>> 303,104 / 32 = 9,472`) must compile to 1 single warp-shared launch.
+    let (hn_b300, _) = build_head_norm(4160, 32);
+    let c_hn_b300 = compile(hn_b300, &opts, &b300_target).expect("compile B300 prefill head norm");
+    let ptx_hn_b300 = launch_ptxs(&c_hn_b300);
+    assert_eq!(ptx_hn_b300.len(), 1, "B300 4160-token Q+K head norm must fuse into 1 launch");
+    assert!(ptx_hn_b300[0].contains("shfl.sync"), "B300 4160-token head norm must be warp-shared");
+
+    // 2. Coalesced 2D trailing fold `[128, 4, 32]` reduced over `[1, 2]` + broadcast shift on
+    //    1-SM B200 (`128 > 64`) must coalesce `[4, 32] -> 128`, stay warp-shared, and fuse to 1 launch.
+    let mut m2d = Maker::new(33);
+    let x2d = m2d.param(Element::S32, &[128, 4, 32]);
+    let s2d = m2d.reduce(0, x2d, &[1, 2], Binary::Add, 0);
+    let b2d = m2d.op(0, Op::Broadcast { dims: vec![0] }, &[s2d], (Element::S32, &[128, 4, 32]));
+    let y2d = m2d.op(0, Op::Binary(Binary::Subtract), &[x2d, b2d], (Element::S32, &[128, 4, 32]));
+    let p2d = m2d.returns(&[y2d]);
+    let (c2d, f2d, w2d) = both_on(&p2d, &mut m2d.random, one_sm);
+    let ptx2d = launch_ptxs(&c2d);
+    assert_eq!(ptx2d.len(), 1, "coalesced 2D trailing fold above resident/32 must fuse into 1 launch");
+    assert!(ptx2d[0].contains("shfl.sync"), "coalesced 2D trailing fold must be warp-shared");
+    assert_eq!(f2d, w2d);
+
+    // 3. Large-row Softmax above `resident / 32` stays 2 warp-shared launches (not 4 uncoalesced):
+    //    verified with Host parity on 1-SM B200 (`[128, 256]`) and offline on 148-SM B300 (`[16384, 256]`).
+    let (sm_1sm, mut rng_sm) = softmax_program(128, 256, 34);
+    let (c_sm, f_sm, w_sm) = both_on(&sm_1sm, &mut rng_sm, one_sm);
+    let ptx_sm = launch_ptxs(&c_sm);
+    assert_eq!(ptx_sm.len(), 2, "1-SM [128, 256] softmax must stay 2 launches (not 4)");
+    assert!(ptx_sm.iter().all(|p| p.contains("shfl.sync")), "both softmax launches must be warp-shared");
+    near(&f_sm, &w_sm, &c_sm);
+
+    let (sm_b300, _) = softmax_program(16_384, 256, 35);
+    let c_sm_b300 = compile(sm_b300, &opts, &b300_target).expect("compile B300 16k softmax");
+    let ptx_sm_b300 = launch_ptxs(&c_sm_b300);
+    assert_eq!(ptx_sm_b300.len(), 2, "B300 [16384, 256] softmax must stay 2 launches (not 4)");
+    assert!(ptx_sm_b300.iter().all(|p| p.contains("shfl.sync")));
+
+    // 4. Negative controls on 1-SM B200 (`steps = 128 > 64`):
+    //    - Column reduction (`[128, 128]` reduced over dim 0, `across == true`) keeps 1 thread/col.
+    //    - Non-contiguous 2D fold (`[33, 128, 32]` reduced over `[0, 2]` so outer fold dim `33`
+    //      has stride `4096` and beats inner `32` in `shared_fold_axis`) stays unshared.
+    let mut m_col = Maker::new(36);
+    let x_col = m_col.param(Element::S32, &[128, 128]);
+    let r_col = m_col.reduce(0, x_col, &[0], Binary::Add, 0);
+    let p_col = m_col.returns(&[r_col]);
+    let (c_col, f_col, w_col) = both_on(&p_col, &mut m_col.random, one_sm);
+    assert!(
+        launch_ptxs(&c_col).iter().all(|p| !p.contains("shfl.sync")),
+        "coalesced column reduction must stay 1 thread/col without warp shuffle"
+    );
+    assert_eq!(f_col, w_col);
+
+    let mut m_str = Maker::new(37);
+    let x_str = m_str.param(Element::S32, &[33, 128, 32]);
+    let r_str = m_str.reduce(0, x_str, &[0, 2], Binary::Add, 0);
+    let p_str = m_str.returns(&[r_str]);
+    let (c_str, f_str, w_str) = both_on(&p_str, &mut m_str.random, one_sm);
+    assert!(
+        launch_ptxs(&c_str).iter().all(|p| !p.contains("shfl.sync")),
+        "non-coalesced outer fold dim > inner dim must stay unshared above resident/32"
+    );
+    assert_eq!(f_str, w_str);
 }

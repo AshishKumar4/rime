@@ -242,20 +242,27 @@ impl Index {
         Some(own.map_or(0, |(_, by)| *by))
     }
 
+    /// Width of the unit-stride run along the trailing dimensions of `dims` (whose counter indices
+    /// start at `offset`) that all `accesses` coalesce together, together with the first dimension
+    /// index in `dims` absorbed into that run.
+    pub fn row_width_from(&self, offset: usize, dims: &[u64], accesses: &[Self]) -> Option<(u64, usize)> {
+        let mut varying = (0..dims.len()).rev().filter(|&dim| dims[dim] > 1);
+        let mut inner = varying.next()?;
+        if self.factor(offset + inner) != Some(1) { return None; }
+        let mut width = dims[inner];
+        for outer in varying {
+            if !accesses.iter().all(|at| at.is_one(offset + outer, offset + inner, dims[inner])) { break; }
+            width = width.checked_mul(dims[outer])?;
+            inner = outer;
+        }
+        Some((width, inner))
+    }
+
     /// Width of the unit-stride output run after the neighbouring
     /// dimensions of `dims` that all accesses count together coalesce.
     /// A batch dimension separated by the reduction is not part of a row.
     pub fn row_width(&self, dims: &[u64], accesses: &[Self]) -> Option<u64> {
-        let mut varying = (0..dims.len()).rev().filter(|&dim| dims[dim] > 1);
-        let mut inner = varying.next()?;
-        if self.factor(inner) != Some(1) { return None; }
-        let mut width = dims[inner];
-        for outer in varying {
-            if !accesses.iter().all(|at| at.is_one(outer, inner, dims[inner])) { break; }
-            width *= dims[outer];
-            inner = outer;
-        }
-        Some(width)
+        self.row_width_from(0, dims, accesses).map(|(width, _)| width)
     }
 
     /// Whether any atom in it is one that `is`.

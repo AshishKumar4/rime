@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use rime_ptx::codegen::abi::CUDA_MAX_GRID_X;
 use rime_ptx::codegen::loops::Parallelism;
 use rime_xla::loops::{
     self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary,
@@ -3349,7 +3350,7 @@ impl Pass<'_, '_> {
         }
         let steps: u64 = dims.iter().product();
         let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
-        let plan = self.fold_plan(inputs, &place(&own, &turn), dims, count, steps);
+        let plan = self.fold_plan(inputs, &place(&own, &turn), (dims, over), (count, steps));
         let shared = plan.shared;
         let Some(SplitFold { across, runs }) = plan.split else {
             let to = Index::ravel(&own, dims);
@@ -3363,7 +3364,7 @@ impl Pass<'_, '_> {
         // contiguous. For a short sum, adjacent threads read the partials of adjacent columns.
         let spans = runs.into_iter().filter(|&(repeated, len)| repeated != 0 && len != 0);
         let pieces = spans.clone().map(|(repeated, _)| repeated).sum();
-        let by_column = across && !self.shared((pieces, steps), false);
+        let by_column = across && !self.shared((pieces, steps), false, false);
         let partials = move |indices: &[Index], piece: &[Index]| {
             if by_column { [piece, indices].concat() } else { [indices, piece].concat() }
         };
@@ -3447,14 +3448,27 @@ impl Pass<'_, '_> {
     /// Select a cold matrix's issue grid before asking whether the
     /// fold fits inside a consuming launch. Its depth alone says
     /// nothing about the number of bytes it must stream.
-    fn fold_plan(&self, inputs: &[Value], places: &[Vec<Index>], own: &[u64], count: u64, steps: u64) -> FoldPlan {
+    fn fold_plan(
+        &self,
+        inputs: &[Value],
+        places: &[Vec<Index>],
+        (own, over): (&[u64], &[u64]),
+        (count, steps): (u64, u64),
+    ) -> FoldPlan {
         let addresses: Vec<_> = inputs.iter().zip(places)
             .map(|(&value, at)| Index::ravel(at, &self.shape(value).dims)).collect();
-        let row = inputs.iter().zip(&addresses).max_by_key(|(input, _)| self.shape(**input).bytes())
-            .and_then(|(&value, at)| Some((self.shape(value), at.row_width(own, &addresses)?)));
+        let largest = inputs.iter().zip(&addresses).max_by_key(|(input, _)| self.shape(**input).bytes());
+        let row = largest.and_then(|(&value, at)| Some((self.shape(value), at.row_width(own, &addresses)?)));
         let across = row.is_some();
+        // A row-major fold whose largest input coalesces along the warp-shared fold axis stays
+        // warp-shared even when `steps * WARP > resident`, avoiding 32x uncoalesced 1-thread/row
+        // loads and preserving single-launch `folded_within` fusion on large prefill/training grids.
+        let fold_coalesced = !across
+            && largest
+                .and_then(|(_, at)| at.row_width_from(own.len(), over, &addresses))
+                .is_some_and(|(width, first)| width >= WARP && over[..first].iter().all(|&d| d <= width));
         let parallel = self.fuser.parallel;
-        let shared = self.shared((count, steps), across);
+        let shared = self.shared((count, steps), across, fold_coalesced);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
         let limit = alone.max(if shared { WARP_FOLD } else { FOLD }) * lanes;
@@ -3472,11 +3486,17 @@ impl Pass<'_, '_> {
     }
 
     /// Whether the threads of a warp share each fold of `count` turns for each of `steps`, each taking a 32nd of its
-    /// turns: where there are few to fold for, and its largest input lies side by side along the fold. Where that lies
-    /// side by side `across` the part's steps instead, threads side by side take steps side by side, each folding by
-    /// itself, reading side by side where a warp that shared a fold would read apart.
-    fn shared(&self, (count, steps): (u64, u64), across: bool) -> bool {
-        !across && count >= WARP && steps.saturating_mul(WARP) <= self.fuser.parallel.resident
+    /// turns: where its largest input coalesces along the warp-shared fold axis or there are few steps to fill the
+    /// device. Where memory lies side by side `across` the part's steps instead, one thread per step is already
+    /// coalesced and avoids warp-shuffle overhead.
+    fn shared(&self, (count, steps): (u64, u64), across: bool, coalesced: bool) -> bool {
+        let fits_grid = steps
+            .checked_mul(WARP)
+            .is_some_and(|threads| threads.div_ceil(BLOCK) <= u64::from(CUDA_MAX_GRID_X));
+        !across
+            && count >= WARP
+            && fits_grid
+            && (coalesced || steps.saturating_mul(WARP) <= self.fuser.parallel.resident)
     }
 
     /// Folds `node`, a reduction or a product whose result steps of parts ask for, in each of those parts' own steps,
@@ -3548,7 +3568,8 @@ impl Pass<'_, '_> {
             let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
             let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
-            let FoldPlan { shared, limit, split } = self.fold_plan(&inputs, &place(&at, &turn), &own, count, steps);
+            let FoldPlan { shared, limit, split } =
+                self.fold_plan(&inputs, &place(&at, &turn), (&own, &over), (count, steps));
             let Group { asks, results, updates, .. } = &self.groups[group];
             let more = inputs.iter().chain(&inits).filter(|value| !asks.contains(value)).count();
             let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
