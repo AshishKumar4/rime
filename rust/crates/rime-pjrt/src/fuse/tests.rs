@@ -10455,6 +10455,128 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         assert_eq!(dag_main.results[0], dag_main.results[1], "identical 20-level diamond DAGs must CSE");
         assert_ne!(dag_main.results[0], dag_main.results[2], "distinct leaf in 20-level DAG must not CSE");
     }
+
+    // 17. Indexed `copack_alias_siblings`, `defer_alias_writers`, and `beside` across a large
+    //     donated-alias Adam batch + cyclic 3-way alias + deferred `rime.gemm` reader + pure-zero
+    //     DUS hoisting: preserves every donated alias with zero copies and exact Host parity.
+    {
+        let mut m = Maker::new(207470);
+        let n_pairs = 24usize;
+        let lr = m.param(Element::F32, &[32]);
+        let mut ps = Vec::with_capacity(n_pairs);
+        let mut ms = Vec::with_capacity(n_pairs);
+        let mut gs = Vec::with_capacity(n_pairs);
+        for _ in 0..n_pairs {
+            ps.push(m.param(Element::F32, &[32]));
+            ms.push(m.param(Element::F32, &[32]));
+            gs.push(m.param(Element::F32, &[32]));
+        }
+        let cyc_a = m.param(Element::F32, &[32]);
+        let cyc_b = m.param(Element::F32, &[32]);
+        let cyc_c = m.param(Element::F32, &[32]);
+        let q = m.param(Element::Bf16, &[64, 64]);
+        let qw = m.param(Element::Bf16, &[64, 64]);
+        let new_a = m.op(0, Op::Binary(Binary::Subtract), &[cyc_a, cyc_b], (Element::F32, &[32]));
+        let new_b = m.op(0, Op::Binary(Binary::Subtract), &[cyc_b, cyc_c], (Element::F32, &[32]));
+        let new_c = m.op(0, Op::Binary(Binary::Subtract), &[cyc_c, cyc_a], (Element::F32, &[32]));
+
+        let mut outs = Vec::with_capacity(2 * n_pairs + 6);
+        let mut new_ms = Vec::with_capacity(n_pairs);
+        for k in 0..n_pairs {
+            let scaled = m.op(0, Op::Binary(Binary::Multiply), &[gs[k], lr], (Element::F32, &[32]));
+            let m_next = m.op(0, Op::Binary(Binary::Add), &[ms[k], scaled], (Element::F32, &[32]));
+            new_ms.push(m_next);
+        }
+        for k in 0..n_pairs {
+            // Reads old `ms[k]` independently of `new_ms[k]` so forward copack merges both.
+            let m_scaled = m.op(0, Op::Binary(Binary::Multiply), &[ms[k], lr], (Element::F32, &[32]));
+            let step = m.op(0, Op::Binary(Binary::Add), &[m_scaled, gs[k]], (Element::F32, &[32]));
+            let p_next = m.op(0, Op::Binary(Binary::Subtract), &[ps[k], step], (Element::F32, &[32]));
+            outs.push(p_next);
+            outs.push(new_ms[k]);
+        }
+        outs.extend([new_a, new_b, new_c]);
+        // Donated `q` negated BEFORE `Dot(q, qw)` (`rime.gemm`), requiring `defer_alias_writers`.
+        let q_next = m.op(0, Op::Unary(Unary::Negate), &[q], (Element::Bf16, &[64, 64]));
+        let q_dot = m.op(
+            0,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[q, qw],
+            (Element::F32, &[64, 64]),
+        );
+        outs.extend([q_next, q_dot]);
+        // Two independent pure-zero 2-slice DUS banks (bank1's zero sits between bank0's DUS and
+        // bank1's DUS, so `beside` must hoist bank1's zero before bank0's DUS to pack both into
+        // one launch, and `Assembly::elide` must then eliminate both `Action::Zero` seeds).
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let c1 = m.splat(0, Element::S32, &[], 1);
+        let bank0 = m.splat(0, Element::F32, &[2, 32], 0);
+        let bank1 = m.splat(0, Element::F32, &[2, 32], 0);
+        let r0 = m.op(0, Op::Reshape, &[new_a], (Element::F32, &[1, 32]));
+        let r1 = m.op(0, Op::Reshape, &[new_b], (Element::F32, &[1, 32]));
+        let r2 = m.op(0, Op::Reshape, &[new_c], (Element::F32, &[1, 32]));
+        let d1 = m.op(0, Op::DynamicUpdateSlice, &[bank0, r0, z0, z0], (Element::F32, &[2, 32]));
+        let d2 = m.op(0, Op::DynamicUpdateSlice, &[d1, r1, c1, z0], (Element::F32, &[2, 32]));
+        let e1 = m.op(0, Op::DynamicUpdateSlice, &[bank1, r1, z0, z0], (Element::F32, &[2, 32]));
+        let e2 = m.op(0, Op::DynamicUpdateSlice, &[e1, r2, c1, z0], (Element::F32, &[2, 32]));
+        let bank0_out_idx = outs.len();
+        outs.push(d2);
+        let bank1_out_idx = outs.len();
+        outs.push(e2);
+
+        let mut prog = m.returns(&outs);
+        let main_idx = prog.main;
+        for k in 0..n_pairs {
+            prog.functions[main_idx].params[1 + 3 * k].alias = Some(2 * k);
+            prog.functions[main_idx].params[1 + 3 * k + 1].alias = Some(2 * k + 1);
+        }
+        let cyc_base = 1 + 3 * n_pairs;
+        for j in 0..3 {
+            prog.functions[main_idx].params[cyc_base + j].alias = Some(2 * n_pairs + j);
+        }
+        prog.functions[main_idx].params[cyc_base + 3].alias = Some(2 * n_pairs + 3);
+        let (compiled, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &compiled);
+        let aliased = compiled.aliases.iter().filter(|a| a.is_some()).count();
+        assert_eq!(aliased, 2 * n_pairs + 4, "every donated Adam + cyclic + deferred-gemm alias must stay in place");
+        assert_eq!(
+            count(&compiled.steps, &|s| matches!(s.action, Action::Copy)),
+            0,
+            "indexed copack/defer/beside must preserve all donated aliases with zero copies"
+        );
+        assert_eq!(
+            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "both hoisted-zero DUS banks must elide Action::Zero completely"
+        );
+        let loop_steps: Vec<&Step> = compiled
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+            .collect();
+        assert!(
+            !loop_steps.is_empty() && loop_steps.len() < n_pairs,
+            "beside must pack 24 independent pairs into 1..{n_pairs} loops (got {})",
+            loop_steps.len()
+        );
+        assert!(
+            loop_steps.iter().any(|s| {
+                compiled.outputs[..2 * n_pairs]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .filter(|&[p, m]| s.writes.contains(p) && s.writes.contains(m))
+                    .count()
+                    >= 2
+            }),
+            "at least one packed loops launch must write multiple complete donated Adam pairs"
+        );
+        let (t_bank0, t_bank1) = (compiled.outputs[bank0_out_idx], compiled.outputs[bank1_out_idx]);
+        assert!(
+            loop_steps.iter().any(|s| s.writes.contains(&t_bank0) && s.writes.contains(&t_bank1)),
+            "beside pure-zero hoisting must pack both independent zero-seeded DUS banks into one launch"
+        );
+    }
 }
 
 /// Column-factorized epilogue (`[64, 128] -> [1, 64, 4, 32]` with `[1, 64, 4]` `col: Block(32)`
