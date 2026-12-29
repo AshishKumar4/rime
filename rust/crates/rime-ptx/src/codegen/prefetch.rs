@@ -423,34 +423,8 @@ fn emit_ring_walk(
     body.push(format!("bra L_K_LOOP{tag};"));
 }
 
-/// What a walk of an [`emit_shared_ring_walks`] does: its step, as in [`emit_shared_ring`], and what it does once its
-/// steps are through.
-pub(crate) type Walk<'e> = (&'e Emit<'e>, &'e Emit<'e>);
-
 /// What emits a part of a kernel's body.
 pub(crate) type Emit<'e> = dyn Fn(&mut Vec<String>) + 'e;
-
-/// Emits step loops that all threads run one after another over one ring, of `each` steps apiece (a register): walk `w`
-/// (`walks[w]`) takes steps `w·each..(w+1)·each` of the ring's `steps`, which loads the next walk's first steps while the
-/// last of a walk still multiply, so that no stage idles between walks. Each step behaves as [`emit_shared_ring`]'s; past
-/// the last walk the threads go on.
-pub(crate) fn emit_shared_ring_walks(
-    body: &mut Vec<String>,
-    ring: StepRing<'_>,
-    copies: Copies<'_>,
-    each: &str,
-    load: EmitLoad<'_>,
-    walks: &[Walk<'_>],
-) {
-    ring.emit_prefill(body, copies, load);
-    for (w, (step, done)) in walks.iter().enumerate() {
-        body.push(format!("mul.lo.u32 %r_walk_end, {each}, {};", w + 1));
-        let exit = format!("L_WALKED_{w}");
-        emit_ring_walk(body, ring, copies, (&format!("_W{w}"), "%r_walk_end", &exit), load, (*step, &|_: &mut Vec<String>| {}));
-        body.push(format!("{exit}:"));
-        done(body);
-    }
-}
 
 /// `plan` for a kernel that runs one tile and exits, which never needs a second turn of tensor memory.
 pub(crate) fn one_tile(

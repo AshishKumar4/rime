@@ -4460,6 +4460,7 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
     score_tape=false,
     key_tape=false,
     query_tape=false,
+    wide=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
@@ -4488,6 +4489,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     score_tape: bool,
     key_tape: bool,
     query_tape: bool,
+    wide: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let is_wy_key = match stage {
@@ -4502,6 +4504,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         score_tape,
         key_tape,
         query_tape,
+        wide,
         ..ChunkRecurrenceBwdSpec::plain(
             parse_target_sm(target_sm)?,
             io,

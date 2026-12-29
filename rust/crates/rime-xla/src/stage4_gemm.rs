@@ -8,15 +8,16 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::{AliasRule, FormalKernelAbi, FormalParamRole};
 use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::gemm::plan::GemmPlanError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedCall, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
     SplitKGemvSpec, SplitPair, Stage4GemmSpec, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_pair,
     emit_grouped_tgmm_ptx_called, emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
-    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_hooked, emit_stage4_gemm_pair,
+    emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_hooked, emit_stage4_gemm_pair_for,
     emit_stage4_gemm_ptx_hooked, plan_grouped_gmm_called, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
     plan_linear_ce_fwd_with_facts, plan_linear_ce_merge_with_facts, plan_splitk_gemv_hooked,
-    plan_splitk_gemv_merge_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair, validate_gemm_round_pre_act,
+    plan_splitk_gemv_merge_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair_for, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::gemm::hooked::{
     infer_output_dtype as infer_gemm_output_dtype, multiplied_as,
@@ -203,6 +204,40 @@ pub struct Stage4GemmPlan {
     /// Whether a grouped GEMM's rows lie where its last operand `scatter` says (`GroupedCall::scatter`), its
     /// composite's `scatter` attribute.
     pub scatter: bool,
+    /// Whether a dense GEMM requires bit-exact deterministic accumulation (forbids unordered atomic
+    /// split-K; routes split-K through ordered `[S, M, N]` partial-plane `SplitPair`).
+    pub deterministic: bool,
+}
+
+impl Stage4GemmPlan {
+    fn plain_defaults(
+        target_sm: TargetSm,
+        req: GemmPlanRequest,
+        max_smem_bytes: u32,
+        sm_count: u32,
+    ) -> Self {
+        Self {
+            target_sm,
+            req,
+            out_tensor_scale_bits: None,
+            max_smem_bytes,
+            sm_count,
+            io_dtype: ReductionIoDType::F32,
+            round_pre_act: false,
+            round_logits: false,
+            emit_best: false,
+            keep_oob_logsumexp: false,
+            store_logits: false,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            hooks: PlanHooks::default(),
+            first: false,
+            scatter: false,
+            deterministic: false,
+        }
+    }
 }
 
 /// The element programs a dense or grouped GEMM runs (`rime_ptx::codegen::gemm::Hooks`), each its composite's
@@ -347,8 +382,14 @@ impl Stage4GemmPlan {
         if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("rows are scattered by rime.grouped_gmm alone".into());
         }
+        if !matches!(self.b_parts, 1 | 2) {
+            return Err(format!("Stage4GemmPlan b_parts={} must be 1 or 2", self.b_parts));
+        }
         if self.b_parts != 1 && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
             return Err("B lies in parts for rime.gemm and rime.grouped_gmm alone".into());
+        }
+        if self.deterministic && !matches!(self.req.kind, GemmKernelKind::Dense) {
+            return Err("Stage4GemmPlan deterministic flag is only valid for dense GEMM".into());
         }
         let gemv_read = matches!(self.req.kind, GemmKernelKind::SplitKGemv)
             && self.hooks.epilogue.is_none()
@@ -691,7 +732,15 @@ impl Stage4GemmPlan {
     pub(crate) fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
-            Stage4GemmKernelSpec::Dense(s, hooks) => plan_stage4_gemm_hooked(s, facts, hooks),
+            Stage4GemmKernelSpec::Dense(mut s, hooks) => {
+                if self.deterministic {
+                    if s.req.requested_splits > 1 {
+                        return Err(emit_reason(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily)));
+                    }
+                    s.req.requested_splits = 1;
+                }
+                plan_stage4_gemm_hooked(s, facts, hooks)
+            }
             Stage4GemmKernelSpec::GroupedGmm(s, call) => plan_grouped_gmm_called(s, facts, call),
             Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => plan_grouped_tgmm_called(s, facts, hooks),
             Stage4GemmKernelSpec::SplitKGemv(s, hooks) => {
@@ -712,7 +761,9 @@ impl Stage4GemmPlan {
     /// or a product planned whole.
     pub(crate) fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
         match self.to_spec_and_facts()? {
-            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => plan_stage4_gemm_pair(s, facts, hooks).map_err(emit_reason),
+            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
+                plan_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
+            }
             (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
                 plan_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
             }
@@ -723,7 +774,9 @@ impl Stage4GemmPlan {
     /// The split pair `plan_pair` plans, emitted.
     fn emit_pair(&self) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<String>> {
         match self.to_spec_and_facts()? {
-            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => emit_stage4_gemm_pair(s, facts, hooks).map_err(emit_reason),
+            (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
+                emit_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
+            }
             (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
                 emit_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
             }
@@ -734,7 +787,15 @@ impl Stage4GemmPlan {
     fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
-            Stage4GemmKernelSpec::Dense(s, hooks) => emit_stage4_gemm_ptx_hooked(s, facts, hooks),
+            Stage4GemmKernelSpec::Dense(mut s, hooks) => {
+                if self.deterministic {
+                    if s.req.requested_splits > 1 {
+                        return Err(emit_reason(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily)));
+                    }
+                    s.req.requested_splits = 1;
+                }
+                emit_stage4_gemm_ptx_hooked(s, facts, hooks)
+            }
             Stage4GemmKernelSpec::GroupedGmm(s, call) => emit_grouped_gmm_ptx_called(s, facts, call),
             Stage4GemmKernelSpec::GroupedTgmm(s, hooks) => emit_grouped_tgmm_ptx_called(s, facts, hooks),
             Stage4GemmKernelSpec::SplitKGemv(s, hooks) => emit_splitk_gemv_ptx_hooked(s, facts, hooks),
@@ -803,7 +864,8 @@ impl Stage4GemmPlan {
             || !self.hooks.is_empty()
             || self.first
             || self.scatter
-            || self.b_parts != 1;
+            || self.b_parts != 1
+            || self.deterministic;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             write_wire(&mut out, &self.b_kn)?;
             out.push(self.epilogue_scales.to_mask());
@@ -830,9 +892,11 @@ impl Stage4GemmPlan {
                     write_wire(&mut out, stored)?;
                     write_wire(&mut out, program)?;
                 }
-                // B's parts, past the programs, where it lies in more than one.
-                if self.b_parts != 1 {
-                    out.push(self.b_parts);
+                // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`),
+                // omitted when both are default (`0`).
+                let tail_flags = u8::from(self.deterministic) | if self.b_parts == 2 { 0x02 } else { 0 };
+                if tail_flags != 0 {
+                    out.push(tail_flags);
                 }
             }
         }
@@ -889,6 +953,7 @@ impl Stage4GemmPlan {
         let mut first = false;
         let mut scatter = false;
         let mut b_parts = 1;
+        let mut deterministic = false;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -949,10 +1014,15 @@ impl Stage4GemmPlan {
                     }
                 }
                 if cur.remaining() > 0 {
-                    b_parts = cur.read_u8()?;
-                    // Absent where one; two, a gated pair's halves, the parts a kernel takes.
-                    if b_parts != 2 {
-                        return Err(XlaError::Wire(format!("non-canonical Stage4GemmPlan b_parts {b_parts}")));
+                    let tail_flags = cur.read_u8()?;
+                    if tail_flags == 0 || (tail_flags & !0x03) != 0 {
+                        return Err(XlaError::Wire(format!(
+                            "non-canonical Stage4GemmPlan tail flags {tail_flags:#x}"
+                        )));
+                    }
+                    deterministic = (tail_flags & 0x01) != 0;
+                    if (tail_flags & 0x02) != 0 {
+                        b_parts = 2;
                     }
                 }
                 (flags & 0x01) != 0
@@ -1005,6 +1075,7 @@ impl Stage4GemmPlan {
             store_logits,
             b_kn,
             b_parts,
+            deterministic,
             epilogue_scales,
             input_tiled_scales,
             hooks,
@@ -1239,15 +1310,8 @@ fn build_gemm_plan(
                 },
                 None => GemmGatherMode::None,
             };
-            let inplace = attrs.take_bool("inplace", false)?;
-            let want_inplace = req.has_inplace_accumulator || inplace;
-            let accumulate = attrs.take_bool("accumulate", want_inplace)?;
-            if want_inplace && !accumulate {
-                return Err(XlaError::InvalidContract {
-                    composite: req.composite_name.clone(),
-                    detail: "in-place accumulator aliasing requires accumulate=true".into(),
-                });
-            }
+            let (accumulate, want_inplace) =
+                attrs.take_accumulate_and_inplace(req.has_inplace_accumulator)?;
             inplace_side = attrs.take_opt_u32("inplace_side")?;
             if let Some(side) = inplace_side {
                 if want_inplace {
@@ -1275,6 +1339,11 @@ fn build_gemm_plan(
             let tiled_scales = attrs.take_bool("tiled_scales", false)?;
             let persistent = attrs.take_bool("persistent", true)?;
             let uses_clc = attrs.take_bool("uses_clc", false)?;
+            let deterministic = if matches!(kind, GemmKernelKind::Dense) {
+                attrs.take_bool("deterministic", false)?
+            } else {
+                false
+            };
             let requested_tile_m = attrs.take_u32("requested_tile_m", 0)?;
             let requested_tile_n = attrs.take_u32("requested_tile_n", 0)?;
             let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
@@ -1611,6 +1680,7 @@ fn build_gemm_plan(
                 hooks,
                 first,
                 scatter,
+                deterministic,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -1830,6 +1900,7 @@ fn build_gemm_plan(
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
                 first: false,
                 scatter: false,
+                deterministic: false,
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -1940,46 +2011,36 @@ fn build_gemm_plan(
             }
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
             Stage4GemmPlan {
-                target_sm,
-                req: GemmPlanRequest {
-                    kind,
-                    dtype: io_dtype.to_mma_dtype(),
-                    output_dtype,
-                    epilogue,
-                    scale_mode: GemmScaleMode::None,
-                    gather_mode,
-                    m,
-                    n,
-                    k: 128,
-                    groups,
-                    accumulate,
-                    tiled_scales: false,
-                    persistent: false,
-                    uses_pdl,
-                    uses_clc: false,
-                    accurate,
-                    requested_tile_m: 0,
-                    requested_tile_n: 0,
-                    requested_tile_k: 0,
-                    requested_stages: 0,
-                    requested_splits: inferred_splits,
-                },
-                out_tensor_scale_bits: None,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
                 io_dtype,
                 round_pre_act,
-                round_logits: false,
-                emit_best: false,
-                keep_oob_logsumexp: false,
-                store_logits: false,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                hooks: PlanHooks::default(),
-                first: false,
-                scatter: false,
+                ..Stage4GemmPlan::plain_defaults(
+                    target_sm,
+                    GemmPlanRequest {
+                        kind,
+                        dtype: io_dtype.to_mma_dtype(),
+                        output_dtype,
+                        epilogue,
+                        scale_mode: GemmScaleMode::None,
+                        gather_mode,
+                        m,
+                        n,
+                        k: 128,
+                        groups,
+                        accumulate,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl,
+                        uses_clc: false,
+                        accurate,
+                        requested_tile_m: 0,
+                        requested_tile_n: 0,
+                        requested_tile_k: 0,
+                        requested_stages: 0,
+                        requested_splits: inferred_splits,
+                    },
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                )
             }
         }
         GemmKernelKind::LinearCe => {
@@ -2022,50 +2083,41 @@ fn build_gemm_plan(
                 return Ok(Err("rime.linear_ce dimensions exceed u32 or are zero".into()));
             };
             Stage4GemmPlan {
-                target_sm,
-                req: GemmPlanRequest {
-                    kind,
-                    dtype,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: if has_bias {
-                        GemmEpilogue::Bias
-                    } else {
-                        GemmEpilogue::Plain
-                    },
-                    scale_mode: GemmScaleMode::None,
-                    gather_mode: GemmGatherMode::None,
-                    m,
-                    n: v,
-                    k,
-                    groups: 1,
-                    accumulate: false,
-                    tiled_scales: false,
-                    persistent: false,
-                    uses_pdl,
-                    uses_clc: false,
-                    accurate,
-                    requested_tile_m,
-                    requested_tile_n,
-                    requested_tile_k,
-                    requested_stages,
-                    requested_splits: 0,
-                },
-                out_tensor_scale_bits: None,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                io_dtype: ReductionIoDType::F32,
-                round_pre_act: false,
                 round_logits,
                 emit_best,
-                keep_oob_logsumexp: false,
                 store_logits,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                hooks: PlanHooks::default(),
-                first: false,
-                scatter: false,
+                ..Stage4GemmPlan::plain_defaults(
+                    target_sm,
+                    GemmPlanRequest {
+                        kind,
+                        dtype,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: if has_bias {
+                            GemmEpilogue::Bias
+                        } else {
+                            GemmEpilogue::Plain
+                        },
+                        scale_mode: GemmScaleMode::None,
+                        gather_mode: GemmGatherMode::None,
+                        m,
+                        n: v,
+                        k,
+                        groups: 1,
+                        accumulate: false,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl,
+                        uses_clc: false,
+                        accurate,
+                        requested_tile_m,
+                        requested_tile_n,
+                        requested_tile_k,
+                        requested_stages,
+                        requested_splits: 0,
+                    },
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                )
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -2094,46 +2146,36 @@ fn build_gemm_plan(
                 return Ok(Err("rime.linear_ce_merge M exceeds u32 or is zero".into()));
             };
             Stage4GemmPlan {
-                target_sm,
-                req: GemmPlanRequest {
-                    kind,
-                    dtype: MmaDType::Bf16,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: GemmScaleMode::None,
-                    gather_mode: GemmGatherMode::None,
-                    m,
-                    n: vocab_size,
-                    k: 128,
-                    groups: 1,
-                    accumulate: false,
-                    tiled_scales: false,
-                    persistent: false,
-                    uses_pdl,
-                    uses_clc: false,
-                    accurate,
-                    requested_tile_m: 0,
-                    requested_tile_n: 0,
-                    requested_tile_k: 0,
-                    requested_stages: 0,
-                    requested_splits: 0,
-                },
-                out_tensor_scale_bits: None,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                io_dtype: ReductionIoDType::F32,
-                round_pre_act: false,
-                round_logits: false,
                 emit_best,
                 keep_oob_logsumexp,
-                store_logits: false,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                hooks: PlanHooks::default(),
-                first: false,
-                scatter: false,
+                ..Stage4GemmPlan::plain_defaults(
+                    target_sm,
+                    GemmPlanRequest {
+                        kind,
+                        dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::None,
+                        gather_mode: GemmGatherMode::None,
+                        m,
+                        n: vocab_size,
+                        k: 128,
+                        groups: 1,
+                        accumulate: false,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl,
+                        uses_clc: false,
+                        accurate,
+                        requested_tile_m: 0,
+                        requested_tile_n: 0,
+                        requested_tile_k: 0,
+                        requested_stages: 0,
+                        requested_splits: 0,
+                    },
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                )
             }
         }
     };
@@ -2241,7 +2283,7 @@ fn plan_gemm_launches(
             plan.composite_name(),
             results_optional,
         )?;
-        return Ok(finalized.with_product(&pair.sums, plan, true));
+        return Ok(finalized.with_product(&pair.sums, plan, pair.pair_mode()));
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
@@ -2272,14 +2314,19 @@ fn plan_gemm_launches(
         plan.composite_name(),
         results_optional,
     )?;
-    Ok(finalized.with_product(&planned, plan, false))
+    Ok(finalized.with_product(&planned, plan, rime_ptx::codegen::cost::PairMode::Whole))
 }
 
 impl PlanResult {
-    fn with_product(mut self, kernel: &PlannedGemmKernel, plan: Stage4GemmPlan, pair: bool) -> Self {
+    fn with_product(
+        mut self,
+        kernel: &PlannedGemmKernel,
+        plan: Stage4GemmPlan,
+        mode: rime_ptx::codegen::cost::PairMode,
+    ) -> Self {
         self = self.with_launch(kernel.launch_plan);
         if matches!(self.outcome, PlanOutcome::Accepted(_)) {
-            self.gemm_price = Some(Box::new((plan, pair)));
+            self.gemm_price = Some(Box::new((plan, mode)));
         }
         self
     }
@@ -2290,10 +2337,10 @@ impl PlanResult {
         let (Some(launch), Some(price)) = (&self.gemm_launch, &self.gemm_price) else {
             return Ok(None);
         };
-        let (plan, pair) = &**price;
+        let (plan, mode) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_seconds_for(
-            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales.has_b_column_scales, *pair,
+        rime_ptx::codegen::cost::gemm_product_seconds_mode(
+            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales.has_b_column_scales, *mode,
         ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
 }
@@ -2390,10 +2437,14 @@ struct PairLaunch {
 /// of the `results`.
 fn pair_launches<K>(pair: &SplitPair<K>, results: usize, plan: &Stage4GemmPlan) -> (Vec<ScratchBufferSpec>, [PairLaunch; 2]) {
     let sums = ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 };
-    let zeroed = ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: pair.scratch_bytes };
+    let zeroed = if pair.zero_scratch {
+        vec![ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: pair.scratch_bytes }]
+    } else {
+        Vec::new()
+    };
     let launches = [
         PairLaunch {
-            operands: pair.sums_operands.clone(), results: Vec::new(), zeroed: vec![zeroed],
+            operands: pair.sums_operands.clone(), results: Vec::new(), zeroed,
             scale: None, pdl: plan.req.uses_pdl,
         },
         PairLaunch {
@@ -2626,6 +2677,20 @@ mod tests {
         (plan, compiled)
     }
 
+    fn plan_and_compile_launches_standalone(
+        composite: &str,
+        tgt: DeviceTarget,
+        operands: Vec<TensorDesc>,
+        results: Vec<TensorDesc>,
+        attrs: Vec<(String, AttrValue)>,
+        has_inplace_accumulator: bool,
+    ) -> (RegionPlanResponse, Vec<crate::wire::KernelLaunchSpec>) {
+        let (plan, compiled) = plan_and_compile_emitted_mode(
+            composite, tgt, operands, results, attrs, has_inplace_accumulator, true,
+        );
+        (plan, compiled.response.launches)
+    }
+
     fn plan_and_compile_launches(
         composite: &str,
         tgt: DeviceTarget,
@@ -2845,10 +2910,10 @@ mod tests {
         }
     }
 
-    /// A bf16 product of 64 rows by 2048 columns over a depth of 4096, accumulating into its output in place, is 16 tiles
-    /// on a B300's 148 processors: it is planned as two launches, its depth's parts adding their FP32 sums into a scratch
-    /// buffer the first zeroes, then their finish reading them and the output it accumulates into, writing the output.
-    /// A product of 16384 rows fills the device in one launch.
+    /// A bf16 product of 64 rows by 2048 columns over a depth of 32768, accumulating into its output in place, is 16 tiles
+    /// on a B300's 148 processors: it is planned as two launches (ordered partial-plane sums writing disjoint `[S, M, N]`
+    /// FP32 planes with zero memset and zero atomics, then their finish reducing the planes and accumulating into the
+    /// output in place). A product of 16384 rows fills the device in one launch.
     #[test]
     fn a_narrow_rime_gemm_splits_its_depth_through_sums_its_finish_takes() {
         let b300 = target(10, 3, true, 232_448, 148, 8);
@@ -2867,12 +2932,15 @@ mod tests {
             )
         };
         let (plan, launches) = accumulating(64);
-        let sums_bytes = 64 * 2048 * 4;
-        assert_eq!(plan.scratch_buffers, vec![ScratchBufferSpec { size_bytes: sums_bytes, align_bytes: 16 }]);
+        let plane_bytes = 64 * 2048 * 4;
+        assert_eq!(plan.scratch_buffers.len(), 1);
+        let splits = plan.scratch_buffers[0].size_bytes / plane_bytes;
+        assert!(splits > 1 && plan.scratch_buffers[0].size_bytes == splits * plane_bytes);
+        assert_eq!(plan.scratch_buffers[0].align_bytes, 16);
         assert_eq!(plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
         let [sums, finish] = &launches[..] else { panic!("two launches: {launches:?}") };
         let scratch = KernelArgBinding::Scratch { index: 0, byte_offset: 0 };
-        assert_eq!(sums.zeroed_scratch_regions, vec![ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: sums_bytes }]);
+        assert!(sums.zeroed_scratch_regions.is_empty(), "ordered partial planes require no scratch memset");
         assert!(sums.arg_bindings.contains(&scratch), "{:?}", sums.arg_bindings);
         assert!(!sums.arg_bindings.iter().any(|binding| matches!(binding, KernelArgBinding::Result(_) | KernelArgBinding::Operand(2))));
         assert!(finish.zeroed_scratch_regions.is_empty() && finish.arg_bindings.contains(&scratch));
@@ -4191,9 +4259,24 @@ mod tests {
         bad_dense_oob.keep_oob_logsumexp = true;
         assert!(bad_dense_oob.encode().is_err());
 
-        // Dense Split-K F32 (`128x128x16384` on B300) populates `zeroed_output_indices == [0]`
-        // directly from `FormalKernelAbi::zeroed_ret_indices`.
-        let (_, splitk_comp) = plan_and_compile_standalone(
+        // Dense Split-K F32 (`128x128x16384` on B300): explicit `requested_splits=4` (non-deterministic)
+        // runs the single-launch atomic path populating `zeroed_output_indices == [0]` directly from
+        // `FormalKernelAbi::zeroed_ret_indices`, while automatic selection uses zero-memset ordered
+        // `SplitPair` (`2` launches) whenever it beats atomic + memset.
+        let (_, splitk_atomic) = plan_and_compile_standalone(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[128, 16384], false),
+                tensor(Dtype::Bf16, &[128, 16384], false),
+            ],
+            vec![tensor(Dtype::F32, &[128, 128], false)],
+            vec![("requested_splits".into(), AttrValue::I64(4))],
+            false,
+        );
+        assert_eq!(splitk_atomic.zeroed_output_indices, vec![0]);
+
+        let (_, splitk_auto) = plan_and_compile_launches_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -4204,28 +4287,45 @@ mod tests {
             Vec::new(),
             false,
         );
-        assert_eq!(splitk_comp.zeroed_output_indices, vec![0]);
+        assert_eq!(splitk_auto.len(), 2);
+        assert!(splitk_auto[0].zeroed_scratch_regions.is_empty());
 
-        // TMA cannot load an N-minor B of 17 columns. It is staged beside A, which TMA loads, with a queue of tiles and
-        // without, where the product is split along K.
-        for (uses_clc, zeroed) in [(true, vec![]), (false, vec![0])] {
-            let (_, kn17) = plan_and_compile_standalone(
-                COMPOSITE_STAGE4_GEMM,
-                b300,
-                vec![
-                    tensor(Dtype::Bf16, &[128, 16384], false),
-                    tensor(Dtype::Bf16, &[16384, 17], false),
-                ],
-                vec![tensor(Dtype::F32, &[128, 17], false)],
-                vec![
-                    ("b_layout".into(), AttrValue::Str("kn".into())),
-                    ("uses_clc".into(), AttrValue::Bool(uses_clc)),
-                ],
-                false,
-            );
-            assert_eq!(kn17.tma_descriptors.len(), 1);
-            assert_eq!(kn17.zeroed_output_indices, zeroed);
-        }
+        // TMA cannot load an N-minor B of 17 columns. It is staged beside A, which TMA loads, with a queue of tiles
+        // (`uses_clc=true`, 1 launch) and without (`uses_clc=false`, ordered partial-plane SplitPair beating scalar
+        // atomics with zero memset).
+        let kn17_ops = vec![
+            tensor(Dtype::Bf16, &[128, 16384], false),
+            tensor(Dtype::Bf16, &[16384, 17], false),
+        ];
+        let kn17_out = vec![tensor(Dtype::F32, &[128, 17], false)];
+        let kn17_attrs = |clc: bool| {
+            vec![
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+                ("uses_clc".into(), AttrValue::Bool(clc)),
+            ]
+        };
+        let (_, kn17_clc) = plan_and_compile_standalone(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            kn17_ops.clone(),
+            kn17_out.clone(),
+            kn17_attrs(true),
+            false,
+        );
+        assert_eq!(kn17_clc.tma_descriptors.len(), 1);
+        assert!(kn17_clc.zeroed_output_indices.is_empty());
+
+        let (_, kn17_split) = plan_and_compile_launches_standalone(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            kn17_ops,
+            kn17_out,
+            kn17_attrs(false),
+            false,
+        );
+        assert_eq!(kn17_split.len(), 2);
+        assert_eq!(kn17_split[0].tma_descriptors.len(), 1);
+        assert!(kn17_split[0].zeroed_scratch_regions.is_empty());
 
         // Packed FP4 KN (`input_dtype="nvfp4", scale_mode="none", b_layout="kn"`) is declined.
         let bad_fp4_kn = RegionPlanRequest {
@@ -4749,6 +4849,12 @@ mod tests {
         };
         let pro_b_dec = Stage4GemmPlan::decode(&pro_b_plan.backend_config).unwrap();
         assert_eq!(pro_b_dec.encode().unwrap(), pro_b_plan.backend_config);
+        let mut bad_det = pro_b_dec.clone();
+        bad_det.deterministic = true;
+        assert!(bad_det.encode().is_err(), "non-dense deterministic=true must fail encode validation");
+        let mut bad_bparts = pro_b_dec.clone();
+        bad_bparts.b_parts = 3;
+        assert!(bad_bparts.encode().is_err(), "b_parts=3 must fail encode validation even with extensions");
         let pro_b_comp = compile_kernel(&CompileKernelRequest {
             backend_config: pro_b_plan.backend_config,
             target: b300,

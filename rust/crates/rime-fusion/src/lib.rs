@@ -115,8 +115,9 @@ impl Default for RewriteOptions {
 ///    `rime.grouped_tgmm` hooks, priced with CM02.
 /// 6. Standalone SwiGLU recognition claims any remaining unfused raw SwiGLU regions into
 ///    `rime.swiglu`.
-/// 7. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
-///    `rime.mhc_collapsed_norm` outputs into their `hook=` programs.
+/// 7. Row-hook fusion absorbs fusible elementwise consumers, prologues, and native residuals on
+///    `rime.row_norm_{fwd,bwd}`, `rime.mhc_collapsed_norm`, `rime.gated_read`,
+///    `rime.mhc_stream_mix`, `rime.gather_row`, and `rime.chunked_prefix_scan`.
 /// 8. Post-product boundary fusion absorbs remaining GEMM weight transposes, `rime.swiglu` ->
 ///    `rime.block_quantize`, and `rime.block_quantize` elementwise prologues (with side buffers).
 pub fn rewrite_graph(
@@ -871,7 +872,7 @@ impl ContractedDag {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{AttrVal, BinaryOp, DotDims, Dtype, Op, ReduceKind, ScalarConst, Shape, UnaryOp};
+    use crate::ir::{AttrVal, BinaryOp, CompareOp, DotDims, Dtype, Op, ReduceKind, ScalarConst, Shape, UnaryOp};
     use rime_facts::TargetSm;
     use rime_ptx::codegen::hooks::Program;
 
@@ -959,13 +960,19 @@ mod tests {
         assert_eq!(rep.results.len(), 1);
         assert_eq!(rep.results[0].value, Some(out[0]));
 
-        // Where runs are to agree to the bit, the product sums its depth in one part; else as its planner chooses.
-        let splits = |options: &RewriteOptions| {
+        // Where runs are to agree to the bit, dense `rime.gemm` sets `deterministic=true` (routing
+        // split-K through bit-exact ordered partial planes without clamping `requested_splits=1`).
+        let det_attr = |options: &RewriteOptions| {
             let plan = rewrite_graph(&g, sm103_facts(), options);
-            plan.replacements[0].attrs.iter().find(|(k, _)| k == "requested_splits").map(|(_, v)| v.clone())
+            let det = plan.replacements[0].attrs.iter().find(|(k, _)| k == "deterministic").map(|(_, v)| v.clone());
+            let sp = plan.replacements[0].attrs.iter().find(|(k, _)| k == "requested_splits").map(|(_, v)| v.clone());
+            (det, sp)
         };
-        assert_eq!(splits(&RewriteOptions::default()), None);
-        assert_eq!(splits(&RewriteOptions { deterministic: true, ..RewriteOptions::default() }), Some(AttrVal::I64(1)));
+        assert_eq!(det_attr(&RewriteOptions::default()), (None, None));
+        assert_eq!(
+            det_attr(&RewriteOptions { deterministic: true, ..RewriteOptions::default() }),
+            (Some(AttrVal::Bool(true)), None),
+        );
     }
 
     #[test]
@@ -2068,6 +2075,19 @@ mod tests {
         //         multiple private full-tile terms — both F32 and BF16 widened via `Convert(F32)`
         //         peeled by `resolve_side_index` — must NOT fuse the `Add` chain into a hooked
         //         `rime.gemm` that forces XLA to materialize all terms simultaneously in DRAM.
+        let assert_ungated_hooks_gemm = |g: &Graph, label: &str| {
+            let ungated = rewrite_graph(
+                g,
+                sm103_facts(),
+                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+            );
+            assert!(
+                ungated.replacements.iter().any(|r| {
+                    r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "hook")
+                }),
+                "ungated rewrite must reach epilogue hooking ({label}): {ungated:?}"
+            );
+        };
         for widen_bf16_terms in [false, true] {
             let mut g = Graph::default();
             let (_, low) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 32])]);
@@ -2097,17 +2117,7 @@ mod tests {
             let (_, out) = g.push_node(Op::Convert, vec![acc], vec![Shape::new(Dtype::Bf16, [128, 256])]);
             g.outputs = vec![out[0]];
             // With cost gate off, the 8-term epilogue actually reaches hooking (non-vacuous witness).
-            let ungated = rewrite_graph(
-                &g,
-                sm103_facts(),
-                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
-            );
-            assert!(
-                ungated.replacements.iter().any(|r| {
-                    r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "hook")
-                }),
-                "ungated rewrite must reach epilogue hooking on the 8-term chain (widen={widen_bf16_terms}): {ungated:?}"
-            );
+            assert_ungated_hooks_gemm(&g, &format!("8-term chain widen={widen_bf16_terms}"));
             // With cost gate on, CM02 declines the severed-side hook and retains the bare GEMM.
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(
@@ -2119,6 +2129,127 @@ mod tests {
             assert!(
                 !plan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"),
                 "CM02 must decline hooking an epilogue that severs 8 private full-tile terms into DRAM (widen={widen_bf16_terms}): {plan:?}"
+            );
+        }
+        //     (h) Severed private loop-fusable producers (`gather`, `dynamic-slice`, `pad`,
+        //         `reverse`, non-identity `Slice`, multi-input `Concatenate`, `Iota`) must count
+        //         as severed sides instead of crediting an eliminated kernel launch, while
+        //         direct parameters and zero-copy views (identity `Slice`, 1-nonempty-input
+        //         `Concatenate`) still fuse under the cost gate.
+        for (kind, expect_hooked) in [
+            ("gather", false),
+            ("dynamic-slice", false),
+            ("pad", false),
+            ("reverse", false),
+            ("slice", false),
+            ("concat", false),
+            ("iota", false),
+            ("identity_slice_over_gather", false),
+            ("identity_slice", true),
+            ("singleton_concat", true),
+            ("param", true),
+        ] {
+            let mut g = Graph::default();
+            let (_, low) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 32])]);
+            let (_, b_m) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [32, 256])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![low[0], b_m[0]],
+                vec![Shape::new(Dtype::F32, [128, 256])],
+            );
+            let mut next_param = 2u32;
+            let mut make_side = |g: &mut Graph| -> ValueId {
+                let mut param = |dims: &[u64], dt: Dtype| {
+                    let id = next_param;
+                    next_param += 1;
+                    g.push_node(Op::Parameter(id), vec![], vec![Shape::new(dt, dims)]).1[0]
+                };
+                match kind {
+                    "gather" => {
+                        let tbl = param(&[4, 256], Dtype::F32);
+                        let idx = param(&[128], Dtype::S32);
+                        let raw = g.push_node(
+                            Op::Opaque { opcode: "gather".into() },
+                            vec![tbl, idx],
+                            vec![Shape::new(Dtype::F32, [128, 1, 256])],
+                        ).1[0];
+                        g.push_node(Op::Reshape, vec![raw], vec![Shape::new(Dtype::F32, [128, 256])]).1[0]
+                    }
+                    "dynamic-slice" | "pad" | "reverse" => {
+                        let src = param(&[128, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Opaque { opcode: kind.into() },
+                            vec![src],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "slice" => {
+                        let src = param(&[256, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0], limits: vec![128, 256], strides: vec![1, 1] },
+                            vec![src],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "concat" => {
+                        let p0 = param(&[64, 256], Dtype::F32);
+                        let p1 = param(&[64, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Concatenate { dim: 0 },
+                            vec![p0, p1],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "iota" => g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(Dtype::F32, [128, 256])]).1[0],
+                    "identity_slice_over_gather" => {
+                        let tbl = param(&[4, 256], Dtype::F32);
+                        let idx = param(&[128], Dtype::S32);
+                        let raw = g.push_node(
+                            Op::Opaque { opcode: "gather".into() },
+                            vec![tbl, idx],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0];
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0], limits: vec![128, 256], strides: vec![1, 1] },
+                            vec![raw],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "identity_slice" => {
+                        let src = param(&[128, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0], limits: vec![128, 256], strides: vec![1, 1] },
+                            vec![src],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "singleton_concat" => {
+                        let empty = param(&[0, 256], Dtype::F32);
+                        let src = param(&[128, 256], Dtype::F32);
+                        g.push_node(
+                            Op::Concatenate { dim: 0 },
+                            vec![empty, src],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
+                    "param" => param(&[128, 256], Dtype::F32),
+                    _ => unreachable!(),
+                }
+            };
+            let s0 = make_side(&mut g);
+            let s1 = make_side(&mut g);
+            let (_, add0) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], s0], vec![Shape::new(Dtype::F32, [128, 256])]);
+            let (_, add1) = g.push_node(Op::Binary(BinaryOp::Add), vec![add0[0], s1], vec![Shape::new(Dtype::F32, [128, 256])]);
+            let (_, out) = g.push_node(Op::Convert, vec![add1[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            g.outputs = vec![out[0]];
+            // Non-vacuous check: ungated rewrite always attaches the epilogue hook.
+            assert_ungated_hooks_gemm(&g, &format!("kind={kind}"));
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1, "kind={kind}: {plan:?}");
+            let has_hook = plan.replacements[0].attrs.iter().any(|(k, _)| k == "hook");
+            assert_eq!(
+                has_hook, expect_hooked,
+                "cost-gated epilogue hooking mismatch for kind={kind}: {plan:?}"
             );
         }
     }
@@ -2199,29 +2330,40 @@ mod tests {
             assert_eq!(rep.results[0].value, Some(out[0]));
         }
 
+        let push_mhc_fwd = |g: &mut Graph,
+                            ops: Vec<ValueId>,
+                            dt: Dtype,
+                            rows: u64,
+                            cols: u64,
+                            extra_attrs: &[(&str, AttrVal)]|
+         -> Vec<ValueId> {
+            let mut attrs = vec![
+                ("streams".into(), AttrVal::I64(4)),
+                ("backward".into(), AttrVal::Bool(false)),
+                ("has_weight".into(), AttrVal::Bool(true)),
+            ];
+            for (k, v) in extra_attrs {
+                attrs.push(((*k).into(), v.clone()));
+            }
+            g.push_node(
+                Op::Composite { name: "rime.mhc_collapsed_norm".into(), version: 1, attrs },
+                ops,
+                vec![
+                    Shape::new(dt, [rows, cols]),
+                    Shape::new(dt, [rows, cols]),
+                    Shape::new(Dtype::F32, [rows]),
+                ],
+            )
+            .1
+        };
+
         {
             let mut g = Graph::default();
             let (_, st) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
             let (_, pre) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
             let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [512])]);
             let (_, side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [64, 512])]);
-            let (_, mhc) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_collapsed_norm".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(false)),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![st[0], pre[0], w[0]],
-                vec![
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::F32, [64]),
-                ],
-            );
+            let mhc = push_mhc_fwd(&mut g, vec![st[0], pre[0], w[0]], Dtype::Bf16, 64, 512, &[]);
             let (_, y_f32) = g.push_node(Op::Convert, vec![mhc[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
             let (_, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![y_f32[0], side[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
             g.outputs = vec![out[0], mhc[1], mhc[2]];
@@ -2231,6 +2373,190 @@ mod tests {
             assert_eq!(rep.composite_name, "rime.mhc_collapsed_norm");
             assert!(rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
             assert_eq!(rep.results[0].value, Some(out[0]));
+        }
+
+        // 2b. `rime.mhc_collapsed_norm` `formed=` fusion: parted elementwise (with explicit
+        //     `io_dtype` preservation for mixed F32 weight), JAX-style `jnp.stack`/`Concatenate`
+        //     composed with forward `epilogue_hook=`, weightless `has_weight=false`, backward
+        //     `formed=` + parted `hook=`/`hook_outs=`, and negative controls (escaping streams,
+        //     pure-reshape-only, `after_cast` dtype-changing epilogue fallback, duplicate attrs).
+        {
+            // Forward parted elementwise `formed=` + mixed F32 weight -> pins `io_dtype="bf16"`.
+            let mut g = Graph::default();
+            let (_, prev) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let (_, delta) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let (_, scale) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
+            let (_, pre) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
+            let (_, w) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [512])]);
+            let (_, p4) = g.push_node(Op::Reshape, vec![prev[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
+            let (_, d4) = g.push_node(Op::Reshape, vec![delta[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
+            let (_, p_f) = g.push_node(Op::Convert, vec![p4[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, d_f) = g.push_node(Op::Convert, vec![d4[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, sc_bc) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![scale[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![d_f[0], sc_bc[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, sum_f) = g.push_node(Op::Binary(BinaryOp::Add), vec![p_f[0], scaled[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
+            let (_, sum_bf) = g.push_node(Op::Convert, vec![sum_f[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
+            let (_, st_flat) = g.push_node(Op::Reshape, vec![sum_bf[0]], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let mhc = push_mhc_fwd(&mut g, vec![st_flat[0], pre[0], w[0]], Dtype::Bf16, 64, 512, &[]);
+            g.outputs = vec![mhc[0], mhc[1], mhc[2]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 formed mhc_collapsed_norm") };
+            assert!(rep.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "io_dtype" && *v == AttrVal::Str("bf16".into())));
+            assert_eq!(rep.operands[0].value, Some(pre[0]));
+            assert_eq!(rep.operands[1].value, Some(w[0]));
+            assert_eq!(rep.replaced_nodes.len(), 10);
+        }
+        {
+            // Value-level broadcast classification witness (`R = S = 4`):
+            // `scale[4, 1] -> Reshape([1, 4]) -> Broadcast(dims=[0, 1]) -> [4, 4, 8]` must index
+            // `scale[s]` (`row: Broadcast, col: Slot { at: s, count: 4 }`), NOT `scale[r]` (`ROW`).
+            use rime_ptx::codegen::hooks::{Axis, Binary, Node as HookNode, Program as HookProgram};
+            let (rows, streams, cols) = (4usize, 4usize, 8usize);
+            let mut g = Graph::default();
+            let prev = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let scale = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [4, 1])]).1[0];
+            let pre = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 4])]).1[0];
+            let w = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [8])]).1[0];
+            let sc_14 = g.push_node(Op::Reshape, vec![scale], vec![Shape::new(Dtype::F32, [1, 4])]).1[0];
+            let sc_bc = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![sc_14], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let mul = g.push_node(Op::Binary(BinaryOp::Mul), vec![prev, sc_bc], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let flat = g.push_node(Op::Reshape, vec![mul], vec![Shape::new(Dtype::F32, [4, 32])]).1[0];
+            let mhc = push_mhc_fwd(&mut g, vec![flat, pre, w], Dtype::F32, 4, 8, &[]);
+            g.outputs = vec![mhc[0], mhc[1], mhc[2]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 formed replacement") };
+            let formed_str = rep
+                .attrs
+                .iter()
+                .find_map(|(k, v)| match (k.as_str(), v) {
+                    ("formed", AttrVal::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .expect("formed attr");
+            let prog = HookProgram::parse(formed_str).expect("valid formed program");
+            let formed_ops = &rep.operands[2..];
+            assert_eq!(formed_ops.len(), prog.sides().len());
+
+            // Evaluate the emitted `formed` program over concrete `prev` and `scale = [1, 2, 3, 4]`.
+            let prev_vals: Vec<f32> = (0..rows * streams * cols).map(|i| (i + 1) as f32).collect();
+            let scale_vals: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let mut vals: Vec<f32> = Vec::with_capacity(prog.nodes().len());
+                    for node in prog.nodes() {
+                        let v = match *node {
+                            HookNode::Side(si) => {
+                                let side = prog.sides()[usize::from(si)];
+                                let val_id = formed_ops[usize::from(si)].value.unwrap();
+                                match (val_id, side.index.row, side.index.col) {
+                                    (id, Axis::Block(1), Axis::Part { at, count }) if id == prev && count == 4 => {
+                                        prev_vals[(r * streams + usize::from(at)) * cols + c]
+                                    }
+                                    (id, Axis::Broadcast, Axis::Slot { at, count }) if id == scale && count == 4 => {
+                                        scale_vals[usize::from(at)]
+                                    }
+                                    other => panic!("unexpected side indexing (row/stream swap?): {other:?}"),
+                                }
+                            }
+                            HookNode::Binary(Binary::Mul, a, b) => vals[a.index()] * vals[b.index()],
+                            other => panic!("unexpected formed node {other:?}"),
+                        };
+                        vals.push(v);
+                    }
+                    for s in 0..streams {
+                        let got = vals[prog.outputs()[s].value.index()];
+                        let want = prev_vals[(r * streams + s) * cols + c] * scale_vals[s];
+                        assert_eq!(got, want, "value mismatch at (r={r}, s={s}, c={c})");
+                    }
+                }
+            }
+        }
+        {
+            // Forward `jnp.stack` (`Concatenate`) `formed=` composed with downstream `epilogue_hook=`.
+            let mut g = Graph::default();
+            let s0 = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let s1 = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let s2 = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let s3 = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let pre = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [64, 4])]).1[0];
+            let w = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::Bf16, [512])]).1[0];
+            let ep_s = g.push_node(Op::Parameter(6), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
+            let rs: Vec<_> = [s0, s1, s2, s3]
+                .into_iter()
+                .map(|s| g.push_node(Op::Reshape, vec![s], vec![Shape::new(Dtype::Bf16, [64, 1, 512])]).1[0])
+                .collect();
+            let (_, cat) = g.push_node(Op::Concatenate { dim: 1 }, rs, vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
+            let (_, flat) = g.push_node(Op::Reshape, vec![cat[0]], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let mhc = push_mhc_fwd(&mut g, vec![flat[0], pre, w], Dtype::Bf16, 64, 512, &[]);
+            let (_, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![mhc[0], ep_s], vec![Shape::new(Dtype::Bf16, [64, 512])]);
+            g.outputs = vec![out[0], mhc[1], mhc[2]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 concat formed + epilogue replacement") };
+            assert!(rep.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+            assert_eq!(
+                rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                vec![Some(pre), Some(w), Some(s0), Some(s1), Some(s2), Some(s3), Some(ep_s)]
+            );
+            assert_eq!(rep.replaced_nodes.len(), 8);
+
+            // Outer `admit` rejecting combined `formed + epilogue_hook` must fall back to
+            // single-arm `formed` without calling `admit` more than once per unique candidate.
+            let seen_calls = std::cell::RefCell::new(Vec::<(bool, bool)>::new());
+            let fallback_plan = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
+                let f = cand.attrs.iter().any(|(k, _)| k == "formed");
+                let e = cand.attrs.iter().any(|(k, _)| k == "epilogue_hook");
+                seen_calls.borrow_mut().push((f, e));
+                !(f && e)
+            });
+            let [fb_rep] = &fallback_plan.replacements[..] else {
+                panic!("expected single-arm formed fallback when outer admit rejects combined");
+            };
+            assert!(fb_rep.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(!fb_rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+            assert_eq!(seen_calls.into_inner(), vec![(true, true), (true, false)]);
+        }
+        {
+            // Negative controls: escaping streams, pure-reshape-only streams, duplicate attrs,
+            // and `after_cast=true` with F32-widening epilogue (drops epilogue, keeps `formed=`).
+            for case in ["escaping", "pure_reshape", "dup_attr", "after_cast_fallback"] {
+                let mut g = Graph::default();
+                let p0 = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]).1[0];
+                let p1 = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]).1[0];
+                let pre = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [64, 4])]).1[0];
+                let w = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [512])]).1[0];
+                let st_src = if case == "pure_reshape" {
+                    p0
+                } else {
+                    g.push_node(Op::Binary(BinaryOp::Add), vec![p0, p1], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]).1[0]
+                };
+                let st = g.push_node(Op::Reshape, vec![st_src], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]).1[0];
+                let extra: Vec<(&str, AttrVal)> = match case {
+                    "dup_attr" => vec![("streams", AttrVal::I64(4))],
+                    "after_cast_fallback" => vec![("after_cast", AttrVal::Bool(true))],
+                    _ => Vec::new(),
+                };
+                let mhc = push_mhc_fwd(&mut g, vec![st, pre, w], Dtype::Bf16, 64, 512, &extra);
+                if case == "after_cast_fallback" {
+                    let side = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [64, 512])]).1[0];
+                    let y32 = g.push_node(Op::Convert, vec![mhc[0]], vec![Shape::new(Dtype::F32, [64, 512])]).1[0];
+                    let out = g.push_node(Op::Binary(BinaryOp::Add), vec![y32, side], vec![Shape::new(Dtype::F32, [64, 512])]).1[0];
+                    g.outputs = vec![out, mhc[1], mhc[2]];
+                } else if case == "escaping" {
+                    g.outputs = vec![mhc[0], mhc[1], mhc[2], st];
+                } else {
+                    g.outputs = vec![mhc[0], mhc[1], mhc[2]];
+                }
+                let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+                if case == "after_cast_fallback" {
+                    let [rep] = &plan.replacements[..] else { panic!("after_cast_fallback should still fuse formed") };
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "formed"));
+                    assert!(!rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+                } else {
+                    assert!(plan.replacements.is_empty(), "{case}: unexpected {:?}", plan.replacements);
+                }
+            }
         }
 
         // 3. Hyper-connection write (`rime.mhc_stream_mix`) + next-site `stream_mixes` sum-of-squares,
@@ -2455,11 +2781,267 @@ mod tests {
             }
         }
 
+        // 2d. Batched `Bias` (including bitcast/reshape stripping & unit-batch `[N]`),
+        //     `BiasResidualAdd` (F32 & single-rounding BF16), and negative `(dot + res) + bias`
+        //     ordering control that must NOT misassociate into `BiasResidualAdd`.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 96, 128])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [1, 64, 96])],
+            );
+            let (_, bbc) = g.push_node(Op::Broadcast { dims: vec![2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [1, 64, 96])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bbc[0]], vec![Shape::new(Dtype::F32, [1, 64, 96])]);
+            g.outputs = vec![sum[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 unit-batch bias replacement") };
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("bias".into())));
+            assert_eq!(rep.operands[2].value, Some(bias[0]));
+            assert_eq!(rep.operands[2].composite_dims, vec![1, 96]);
+            assert_eq!(rep.replaced_nodes.len(), 3);
+        }
+        {
+            // `(dot + res) + broadcast(bias)` must stay `residual` + outside bias add (FP add non-associative).
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+            let (_, res) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (_, bias) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [4, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 96])],
+            );
+            let (_, add_res) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], res[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (_, bbc) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (bias_add_id, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![add_res[0], bbc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement") };
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("residual".into())));
+            assert!(!rep.replaced_nodes.contains(&bias_add_id));
+            assert_eq!(rep.results[0].value, Some(add_res[0]));
+        }
+        {
+            // Shared broadcast used as BOTH bias and residual must NOT delete the broadcast node.
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 96])],
+            );
+            let (bbc_id, bbc) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (_, add1) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bbc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (_, add2) = g.push_node(Op::Binary(BinaryOp::Add), vec![add1[0], bbc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            g.outputs = vec![add2[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 BiasResidualAdd replacement") };
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("bias_residual".into())));
+            assert!(!rep.replaced_nodes.contains(&bbc_id), "broadcast feeding residual operand must stay live");
+            assert_eq!(rep.operands[2].value, Some(bias[0]));
+            assert_eq!(rep.operands[3].value, Some(bbc[0]));
+        }
+        {
+            // Two-batch-axis `Dot` with a malformed flattened result shape must decline cleanly
+            // without panicking when `match_batched_bias` checks `[batch..., M, N]`.
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 96, 128])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [6, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![3] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [6, 64, 96])],
+            );
+            let (_, bbc) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [6, 64, 96])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bbc[0]], vec![Shape::new(Dtype::F32, [6, 64, 96])]);
+            g.outputs = vec![sum[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert!(plan.replacements.is_empty(), "flattened multi-batch Dot result must decline cleanly");
+        }
+
+        // 2e. Activations (`UnaryOp::Silu`, `GeluTanh`, `ReluSq` = `Max(x, 0)^2`) + `accumulate=true`
+        //     with dead vs reshaped-parameter/non-materialized/aliased-input `inplace` guards, plus
+        //     negative control ensuring expanded `x * sigmoid(x)` is NOT rewritten to `epilogue="silu"`.
+        for (kind, expect_ep) in [
+            ("silu", "silu"),
+            ("gelu", "gelu"),
+            ("relu_sq", "relu_sq"),
+        ] {
+            for acc_kind in [
+                "dead_inter",
+                "reshaped_param",
+                "singleton_tr_param",
+                "same_dt_convert_param",
+                "one_input_concat_param",
+                "zero_pad_concat_param",
+                "broadcast",
+                "slice",
+                "opaque",
+            ] {
+                let mut g = Graph::default();
+                let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+                let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+                let (_, p_acc) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [2, 2, 64, 96])]);
+                let acc = match acc_kind {
+                    "dead_inter" => {
+                        let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![p_acc[0]], vec![Shape::new(Dtype::F32, [2, 2, 64, 96])]);
+                        g.push_node(Op::Reshape, vec![neg[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "reshaped_param" => {
+                        g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "singleton_tr_param" => {
+                        let (_, p1) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, 4, 64, 96])]);
+                        let (_, tr) = g.push_node(Op::Transpose { perm: vec![1, 0, 2, 3] }, vec![p1[0]], vec![Shape::new(Dtype::F32, [4, 1, 64, 96])]);
+                        g.push_node(Op::Reshape, vec![tr[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "same_dt_convert_param" => {
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Convert, vec![r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "one_input_concat_param" => {
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Concatenate { dim: 0 }, vec![r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "zero_pad_concat_param" => {
+                        let (_, empty) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [0, 64, 96])]);
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Concatenate { dim: 0 }, vec![empty[0], r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "broadcast" => {
+                        let (_, s) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [96])]);
+                        g.push_node(Op::Broadcast { dims: vec![2] }, vec![s[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "slice" => {
+                        let (_, big) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [8, 64, 96])]);
+                        let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![big[0]], vec![Shape::new(Dtype::F32, [8, 64, 96])]);
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0, 0], limits: vec![4, 64, 96], strides: vec![1, 1, 1] },
+                            vec![neg[0]],
+                            vec![Shape::new(Dtype::F32, [4, 64, 96])],
+                        )
+                        .1[0]
+                    }
+                    "opaque" => {
+                        g.push_node(
+                            Op::Opaque { opcode: "custom".into() },
+                            vec![p_acc[0]],
+                            vec![Shape::new(Dtype::F32, [4, 64, 96])],
+                        )
+                        .1[0]
+                    }
+                    _ => unreachable!(),
+                };
+                let (_, dot) = g.push_node(
+                    Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                    vec![a[0], b[0]],
+                    vec![Shape::new(Dtype::F32, [4, 64, 96])],
+                );
+                let act = match kind {
+                    "silu" => g.push_node(Op::Unary(UnaryOp::Silu), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0],
+                    "gelu" => g.push_node(Op::Unary(UnaryOp::GeluTanh), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0],
+                    "relu_sq" => {
+                        let (_, c0) = g.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
+                        let (_, c1) = g.push_node(Op::Reshape, vec![c0[0]], vec![Shape::new(Dtype::F32, [1])]);
+                        let (_, z) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![c1[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        let (_, r) = g.push_node(Op::Binary(BinaryOp::Max), vec![dot[0], z[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Binary(BinaryOp::Mul), vec![r[0], r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    _ => unreachable!(),
+                };
+                let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![act, acc], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                g.outputs = vec![sum[0]];
+                let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+                let [rep] = &plan.replacements[..] else { panic!("{kind}/{acc_kind}: expected 1 replacement") };
+                assert_eq!(rep.composite_name, "rime.batched_gemm");
+                assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str(expect_ep.into())));
+                assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+                assert_eq!(
+                    rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)),
+                    acc_kind == "dead_inter",
+                    "{kind}/{acc_kind}: inplace must be true only for proven freshly-allocated dead intermediate"
+                );
+            }
+        }
+        {
+            // Expanded `x * sigmoid(x)` must NOT rewrite to `epilogue="silu"` (`-inf * 0 = NaN` vs `+0`).
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 96])],
+            );
+            let (sig_id, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (mul_id, mul) = g.push_node(Op::Binary(BinaryOp::Mul), vec![dot[0], sig[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            g.outputs = vec![mul[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 plain batched_gemm replacement") };
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("plain".into())));
+            assert!(!rep.replaced_nodes.contains(&sig_id) && !rep.replaced_nodes.contains(&mul_id));
+        }
+
+        // 2f. `rime.syrk` `accumulate=true` (out-of-place for parameter, aliased `X`, or identity
+        //     transpose of `X`; in-place for proven dead intermediate).
+        for (case, expect_inplace) in [
+            ("param_acc", false),
+            ("dead_acc", true),
+            ("aliased_x", false),
+            ("aliased_x_identity_tr", false),
+        ] {
+            let mut g = Graph::default();
+            let (_, x_p) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+            let (_, x) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x_p[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![x[0], x[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 64])],
+            );
+            let acc_bf = match case {
+                "param_acc" => g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]).1[0],
+                "dead_acc" => {
+                    let (_, p1) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+                    g.push_node(Op::Unary(UnaryOp::Neg), vec![p1[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]).1[0]
+                }
+                "aliased_x" => x[0],
+                "aliased_x_identity_tr" => {
+                    g.push_node(Op::Transpose { perm: vec![0, 1, 2] }, vec![x[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]).1[0]
+                }
+                _ => unreachable!(),
+            };
+            let (_, acc_f32) = g.push_node(Op::Convert, vec![acc_bf], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], acc_f32[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+            let (_, out) = g.push_node(Op::Convert, vec![sum[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("syrk {case}: expected 1 replacement") };
+            assert_eq!(rep.composite_name, "rime.syrk");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+            assert_eq!(
+                rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)),
+                expect_inplace,
+                "syrk {case}: unexpected inplace flag {:?}",
+                rep.attrs
+            );
+            assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(x[0]), Some(acc_bf)]);
+        }
+
         // A private A prologue can save the input pass or cost more
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.
         let mut decisions = HashSet::new();
-        for n in [128, 256, 512, 1024, 2048] {
+        for n in [128, 256, 512, 1024, 2048, 4096, 8192] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
@@ -2539,14 +3121,16 @@ mod tests {
 
         // 4. Kept-frontier prologue suffix: `h = neg(x)` escapes to graph outputs while
         //    `y = silu(h)` is private to `dot(y, W)`. Capture stops at `h`, fusing `silu` into
-        //    `prologue_a` while keeping `neg` outside (single N-tile `n = 128`, no A replay).
+        //    `prologue_a` while keeping `neg` outside (single N-tile `n = 128`, no A replay,
+        //    `m = 8192` so settle warps fill SMs instead of starving SFU on 8–16 CTAs).
         {
+            let m = 8192;
             let n = 128;
             let mut g = Graph::default();
-            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [m, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
-            let (neg_id, h) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
-            let (silu_id, y) = g.push_node(Op::Unary(UnaryOp::Silu), vec![h[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (neg_id, h) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [m, 1024])]);
+            let (silu_id, y) = g.push_node(Op::Unary(UnaryOp::Silu), vec![h[0]], vec![Shape::new(Dtype::Bf16, [m, 1024])]);
             let (_, dot) = g.push_node(
                 Op::Dot(DotDims {
                     lhs_batch: vec![],
@@ -2555,7 +3139,7 @@ mod tests {
                     rhs_contract: vec![1],
                 }),
                 vec![y[0], w[0]],
-                vec![Shape::new(Dtype::Bf16, [1024, n])],
+                vec![Shape::new(Dtype::Bf16, [m, n])],
             );
             g.outputs = vec![dot[0], h[0]];
             let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
@@ -2799,6 +3383,322 @@ mod tests {
                 assert_eq!(pr.attrs, sr.attrs);
                 assert_eq!(pr.replaced_nodes, sr.replaced_nodes);
             }
+        }
+    }
+
+    #[test]
+    fn row_hook_fusion_covers_gated_read_gather_row_and_channel_scan() {
+        let facts = sm103_facts();
+        let cm02 = RewriteOptions::default();
+        let no_cost = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+
+        // 1. Contiguous (`run_cols=0`) `rime.gated_read(backward=true)` + same-dtype `d_streams + d_res`
+        //    takes the native vectorized `has_other=true` fast path (no scalarizing `hook=`), while a
+        //    multi-op chain `(d_streams + d_res) * scale` yields to `hook=` + `hook_outs="parted"`.
+        for (extra_mul, expect_has_other) in [(false, true), (true, false)] {
+            let mut g = Graph::default();
+            let (_, up) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 4 * 256])]);
+            let (_, streams) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 4 * 256])]);
+            let (_, d_read) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, d_res) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [128, 4, 256])]);
+            let (_, gr) = g.push_node(
+                Op::Composite {
+                    name: "rime.gated_read".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("ways".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![up[0], streams[0], d_read[0]],
+                vec![
+                    Shape::new(Dtype::Bf16, [128, 4 * 256]),
+                    Shape::new(Dtype::Bf16, [128, 4 * 256]),
+                ],
+            );
+            let (_, ds_3d) = g.push_node(Op::Reshape, vec![gr[1]], vec![Shape::new(Dtype::Bf16, [128, 4, 256])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![ds_3d[0], d_res[0]], vec![Shape::new(Dtype::Bf16, [128, 4, 256])]);
+            let final_ds = if extra_mul {
+                let (_, c) = g.push_node(Op::Constant(ScalarConst::from_f32(0.5)), vec![], vec![Shape::new(Dtype::Bf16, [])]);
+                let (_, bc) = g.push_node(Op::Broadcast { dims: vec![] }, vec![c[0]], vec![Shape::new(Dtype::Bf16, [128, 4, 256])]);
+                g.push_node(Op::Binary(BinaryOp::Mul), vec![sum[0], bc[0]], vec![Shape::new(Dtype::Bf16, [128, 4, 256])]).1[0]
+            } else {
+                sum[0]
+            };
+            g.outputs = vec![gr[0], final_ds];
+            let plan = rewrite_graph(&g, facts, &cm02);
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.gated_read");
+            assert_eq!(
+                rep.attrs.iter().any(|(k, v)| k == "has_other" && *v == AttrVal::Bool(true)),
+                expect_has_other
+            );
+            assert_eq!(rep.attrs.iter().any(|(k, _)| k == "hook"), !expect_has_other);
+            let expected_ops = if expect_has_other {
+                vec![Some(up[0]), Some(streams[0]), Some(d_read[0]), Some(d_res[0])]
+            } else {
+                // Parted `hook=` emits one `Axis::Part` side per way (`ways = 4`).
+                vec![
+                    Some(up[0]), Some(streams[0]), Some(d_read[0]),
+                    Some(d_res[0]), Some(d_res[0]), Some(d_res[0]), Some(d_res[0]),
+                ]
+            };
+            assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), expected_ops);
+            assert_eq!(rep.results[1].value, Some(final_ds));
+        }
+
+        // 1b. Backward `rime.gated_read` carrying an existing `streams_prologue` side buffer must
+        //     splice new cotangent sides BEFORE the `streams_prologue` side (`[up, streams, d_read,
+        //     cot_side, pro_side]`) and propagate `options.accurate = true`.
+        {
+            use rime_ptx::codegen::hooks::{Binary as HB, Builder as HBuild, Dtype as HDt, Index as HIdx};
+            let mut pb = HBuild::new(1);
+            let l0 = pb.lane(0).unwrap();
+            let s0 = pb.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let prod = pb.binary(HB::Mul, l0, s0).unwrap();
+            pb.output(prod, HDt::Bf16).unwrap();
+            let pro_prog = pb.finish().unwrap().canonical();
+
+            let mut g = Graph::default();
+            let (_, up) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 256])]);
+            let (_, streams) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 256])]);
+            let (_, d_read) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+            let (_, pro_side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 256])]);
+            let (_, cot_side) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            let (_, gr) = g.push_node(
+                Op::Composite {
+                    name: "rime.gated_read".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("ways".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(true)),
+                        ("streams_prologue".into(), AttrVal::Str(pro_prog)),
+                    ],
+                },
+                vec![up[0], streams[0], d_read[0], pro_side[0]],
+                vec![
+                    Shape::new(Dtype::Bf16, [64, 4 * 256]),
+                    Shape::new(Dtype::Bf16, [64, 4 * 256]),
+                ],
+            );
+            let (_, ds_3d) = g.push_node(Op::Reshape, vec![gr[1]], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![ds_3d[0], cot_side[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            g.outputs = vec![gr[0], sum[0]];
+            let acc_opts = RewriteOptions { accurate: true, ..RewriteOptions::default() };
+            let plan = rewrite_graph(&g, facts, &acc_opts);
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)));
+            assert_eq!(
+                rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                vec![
+                    Some(up[0]), Some(streams[0]), Some(d_read[0]),
+                    Some(cot_side[0]), Some(cot_side[0]), Some(cot_side[0]), Some(cot_side[0]),
+                    Some(pro_side[0]),
+                ]
+            );
+        }
+
+        // 2. Forward `rime.gated_read` absorbs upstream `Convert(F32 -> Bf16)` into `streams_prologue=`
+        //    under CM02, and declines malformed duplicate `ways` attrs even ungated.
+        for dup_ways in [false, true] {
+            let mut g = Graph::default();
+            let (_, up) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [512, 4 * 256])]);
+            let (_, st_f32) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [512, 4 * 256])]);
+            let (_, st_bf) = g.push_node(Op::Convert, vec![st_f32[0]], vec![Shape::new(Dtype::Bf16, [512, 4 * 256])]);
+            let mut attrs = vec![
+                ("ways".into(), AttrVal::I64(4)),
+                ("backward".into(), AttrVal::Bool(false)),
+            ];
+            if dup_ways {
+                attrs.push(("ways".into(), AttrVal::I64(4)));
+            }
+            let (_, out) = g.push_node(
+                Op::Composite { name: "rime.gated_read".into(), version: 1, attrs },
+                vec![up[0], st_bf[0]],
+                vec![Shape::new(Dtype::Bf16, [512, 256])],
+            );
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, facts, if dup_ways { &no_cost } else { &cm02 });
+            if dup_ways {
+                assert!(plan.replacements.is_empty());
+            } else {
+                assert_eq!(plan.replacements.len(), 1);
+                let rep = &plan.replacements[0];
+                assert!(rep.attrs.iter().any(|(k, _)| k == "streams_prologue"));
+                assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(up[0]), Some(st_f32[0])]);
+            }
+        }
+
+        // 3. `rime.gather_row(kind="gather_sum")`: trailing narrowing cast, F32 residual add,
+        //    widened-init + narrow-out single-rounding residual, plus BF16-intermediate rounding guard
+        //    and malformed table-dtype ABI rejection.
+        {
+            let build_gather_base = |g: &mut Graph, table_dt: Dtype, out_dt: Dtype| {
+                let (_, rows) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [256, 512])]);
+                let (_, tbl) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(table_dt, [128, 4])]);
+                let (_, wgt) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [128, 4])]);
+                let (_, out) = g.push_node(
+                    Op::Composite {
+                        name: "rime.gather_row".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("kind".into(), AttrVal::Str("gather_sum".into())),
+                            ("routes".into(), AttrVal::I64(4)),
+                            ("output_dtype".into(), AttrVal::Str(out_dt.wire_tag().into())),
+                        ],
+                    },
+                    vec![rows[0], tbl[0], wgt[0]],
+                    vec![Shape::new(out_dt, [128, 512])],
+                );
+                (rows[0], tbl[0], wgt[0], out[0])
+            };
+
+            // 3a. Narrowing `F32 -> Bf16` cast.
+            let mut g_cast = Graph::default();
+            let (r0, t0, w0, out0) = build_gather_base(&mut g_cast, Dtype::S32, Dtype::F32);
+            let (_, bf0) = g_cast.push_node(Op::Convert, vec![out0], vec![Shape::new(Dtype::Bf16, [128, 512])]);
+            g_cast.outputs = vec![bf0[0]];
+            let p_cast = rewrite_graph(&g_cast, facts, &cm02);
+            assert_eq!(p_cast.replacements.len(), 1);
+            let rc = &p_cast.replacements[0];
+            assert!(rc.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+            assert!(!rc.attrs.iter().any(|(k, v)| k == "has_initial" && *v == AttrVal::Bool(true)));
+            assert_eq!(rc.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(r0), Some(t0), Some(w0)]);
+            assert_eq!(rc.results[0].value, Some(bf0[0]));
+
+            // 3b. `Convert(Bf16, Add(out_f32, Convert(F32, init_bf16)))` -> single-rounding `has_initial=true, output_dtype="bf16"`.
+            let mut g_res = Graph::default();
+            let (r1, t1, w1, out1) = build_gather_base(&mut g_res, Dtype::S32, Dtype::F32);
+            let (_, init_bf) = g_res.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [128, 512])]);
+            let (_, init_f32) = g_res.push_node(Op::Convert, vec![init_bf[0]], vec![Shape::new(Dtype::F32, [128, 512])]);
+            let (_, sum_f32) = g_res.push_node(Op::Binary(BinaryOp::Add), vec![out1, init_f32[0]], vec![Shape::new(Dtype::F32, [128, 512])]);
+            let (_, sum_bf) = g_res.push_node(Op::Convert, vec![sum_f32[0]], vec![Shape::new(Dtype::Bf16, [128, 512])]);
+            g_res.outputs = vec![sum_bf[0]];
+            let p_res = rewrite_graph(&g_res, facts, &cm02);
+            assert_eq!(p_res.replacements.len(), 1);
+            let rr = &p_res.replacements[0];
+            assert!(rr.attrs.iter().any(|(k, v)| k == "has_initial" && *v == AttrVal::Bool(true)));
+            assert!(rr.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+            assert_eq!(rr.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(r1), Some(t1), Some(w1), Some(init_bf[0])]);
+            assert_eq!(rr.results[0].value, Some(sum_bf[0]));
+
+            // 3c. Negative controls: BF16 intermediate add (must preserve rounding) & non-S32 table ABI violation.
+            let mut g_bf_add = Graph::default();
+            let (_, _, _, out_bf) = build_gather_base(&mut g_bf_add, Dtype::S32, Dtype::Bf16);
+            let (_, init_b) = g_bf_add.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [128, 512])]);
+            let (_, sum_b) = g_bf_add.push_node(Op::Binary(BinaryOp::Add), vec![out_bf, init_b[0]], vec![Shape::new(Dtype::Bf16, [128, 512])]);
+            g_bf_add.outputs = vec![sum_b[0]];
+            assert!(rewrite_graph(&g_bf_add, facts, &no_cost).replacements.is_empty());
+
+            let mut g_bad_tbl = Graph::default();
+            let (_, _, _, out_bad) = build_gather_base(&mut g_bad_tbl, Dtype::F32, Dtype::F32);
+            let (_, bf_bad) = g_bad_tbl.push_node(Op::Convert, vec![out_bad], vec![Shape::new(Dtype::Bf16, [128, 512])]);
+            g_bad_tbl.outputs = vec![bf_bad[0]];
+            assert!(rewrite_graph(&g_bad_tbl, facts, &no_cost).replacements.is_empty());
+        }
+
+        // 4. 3D channel `rime.chunked_prefix_scan`:
+        let build_scaled_add = |g: &mut Graph, scale: f32| {
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, mask) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [8, 64])]);
+            let (_, add) = g.push_node(Op::Binary(BinaryOp::Add), vec![a[0], b[0]], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, sc) = g.push_node(Op::Constant(ScalarConst::from_f32(scale)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, sc_bc) = g.push_node(Op::Broadcast { dims: vec![] }, vec![sc[0]], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![add[0], sc_bc[0]], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            (a[0], b[0], mask[0], scaled[0])
+        };
+
+        // 4a. Forward chained `Select(Compare(Ne, Broadcast(mask), 0.0), 0.0, (a + b) * 0.5)`.
+        {
+            let mut g = Graph::default();
+            let (a, b, mask, scaled) = build_scaled_add(&mut g, 0.5);
+            let (_, mask_bc) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![mask], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, zero) = g.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, zero_bc) = g.push_node(Op::Broadcast { dims: vec![] }, vec![zero[0]], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, nz) = g.push_node(Op::Compare(CompareOp::Ne), vec![mask_bc[0], zero_bc[0]], vec![Shape::new(Dtype::Pred, [8, 64, 128])]);
+            let (_, masked) = g.push_node(Op::Select, vec![nz[0], zero_bc[0], scaled], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, scanned) = g.push_node(
+                Op::Composite {
+                    name: "rime.chunked_prefix_scan".into(),
+                    version: 1,
+                    attrs: vec![("op".into(), AttrVal::Str("add".into()))],
+                },
+                vec![masked[0]],
+                vec![Shape::new(Dtype::F32, [8, 64, 128])],
+            );
+            g.outputs = vec![scanned[0]];
+            let plan = rewrite_graph(&g, facts, &cm02);
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.chunked_prefix_scan");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "has_addend" && *v == AttrVal::Bool(true)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "has_zero_mask" && *v == AttrVal::Bool(true)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "input_scale" && matches!(v, AttrVal::F64(x) if (*x as f32).to_bits() == 0.5f32.to_bits())));
+            assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(a), Some(b), Some(mask)]);
+            assert_eq!(rep.results[0].value, Some(scanned[0]));
+        }
+
+        // 4b. Reverse scan absorbing upstream `(a + b) * 0.25` AND downstream Form-B
+        //     `Select(Broadcast(Compare(Eq, mask, 0.0)), out_b, 0.0)`.
+        {
+            let mut g = Graph::default();
+            let (a, b, mask, scaled) = build_scaled_add(&mut g, 0.25);
+            let (_, scanned) = g.push_node(
+                Op::Composite {
+                    name: "rime.chunked_prefix_scan".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("op".into(), AttrVal::Str("add".into())),
+                        ("reverse".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![scaled],
+                vec![Shape::new(Dtype::F32, [8, 64, 128])],
+            );
+            let (_, z0) = g.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, z2d) = g.push_node(Op::Broadcast { dims: vec![] }, vec![z0[0]], vec![Shape::new(Dtype::F32, [8, 64])]);
+            let (_, eq0) = g.push_node(Op::Compare(CompareOp::Eq), vec![mask, z2d[0]], vec![Shape::new(Dtype::Pred, [8, 64])]);
+            let (_, eq_bc) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![eq0[0]], vec![Shape::new(Dtype::Pred, [8, 64, 128])]);
+            let (_, z3d) = g.push_node(Op::Broadcast { dims: vec![] }, vec![z0[0]], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, masked_out) = g.push_node(Op::Select, vec![eq_bc[0], scanned[0], z3d[0]], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            g.outputs = vec![masked_out[0]];
+            let plan = rewrite_graph(&g, facts, &cm02);
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert!(rep.attrs.iter().any(|(k, v)| k == "has_addend" && *v == AttrVal::Bool(true)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "has_zero_mask" && *v == AttrVal::Bool(true)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "input_scale" && matches!(v, AttrVal::F64(x) if (*x as f32).to_bits() == 0.25f32.to_bits())));
+            assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(a), Some(b), Some(mask)]);
+            assert_eq!(rep.results[0].value, Some(masked_out[0]));
+        }
+
+        // 4c. Ordering-safety negative: existing `has_addend=true` scan MUST NOT absorb upstream `Mul`,
+        //     because `input_scale` would also scale the existing addend.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, addend) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, half) = g.push_node(Op::Constant(ScalarConst::from_f32(0.5)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, half_bc) = g.push_node(Op::Broadcast { dims: vec![] }, vec![half[0]], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![a[0], half_bc[0]], vec![Shape::new(Dtype::F32, [8, 64, 128])]);
+            let (_, scanned) = g.push_node(
+                Op::Composite {
+                    name: "rime.chunked_prefix_scan".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("op".into(), AttrVal::Str("add".into())),
+                        ("has_addend".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![scaled[0], addend[0]],
+                vec![Shape::new(Dtype::F32, [8, 64, 128])],
+            );
+            g.outputs = vec![scanned[0]];
+            assert!(rewrite_graph(&g, facts, &no_cost).replacements.is_empty());
         }
     }
 }

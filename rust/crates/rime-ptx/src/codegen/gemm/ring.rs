@@ -252,7 +252,7 @@ pub(crate) struct WsRing<'a> {
     pub empty: &'a str,
     pub wait: &'a str,
     pub arrive: &'a str,
-    pub cluster_peer: Option<&'a str>,
+    pub cluster_peer: Option<(&'a str, bool)>,
     pub turns: Option<Turns<'a>>,
 }
 
@@ -339,14 +339,18 @@ impl<'a> WsRing<'a> {
         }
     }
 
-    /// A 2-CTA Hopper cluster ring whose sides acquire across the cluster and whose consumers free both their own
-    /// CTA's empty barrier and their peer CTA's (`peer` register, `%r_rank ^ 1`) via `mapa.shared::cluster`.
+    /// A 2-CTA Hopper cluster ring whose sides acquire across the cluster and whose consumers free
+    /// their own CTA's empty barrier plus the peer CTA's (`peer` register, `%r_rank ^ 1`) via
+    /// `mapa.shared::cluster` — symmetrically for peer-sliced multicast (`leader_only_empty = false`)
+    /// or from rank 1 (`%p_peer`) to leader rank 0 alone (`leader_only_empty = true`) when only rank 0
+    /// issues multicast B loads (PTX §9.7.15.16.5.1).
     pub(crate) const fn acquiring_cluster(
         stages: u32,
         stride: u32,
         full: &'a str,
         empty: &'a str,
         peer: &'a str,
+        leader_only_empty: bool,
     ) -> Self {
         Self {
             stages,
@@ -355,7 +359,7 @@ impl<'a> WsRing<'a> {
             empty,
             wait: "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
-            cluster_peer: Some(peer),
+            cluster_peer: Some((peer, leader_only_empty)),
             turns: None,
         }
     }
@@ -446,15 +450,21 @@ impl WsRing<'_> {
 
     /// Once-per-warpgroup arrival freeing the WGMMA slot at `at`, guarded by `pred` (`%p_rel` or `%p_held`, which
     /// holds only on thread `%r_twg == 0` of each consumer warpgroup), plus the cluster peer CTA's empty barrier
-    /// symmetrically when running in a 2-CTA peer-sliced multicast cluster.
+    /// symmetrically when peer-sliced or from rank 1 (`%p_peer`) to leader rank 0 when leader-only multicast.
     fn free_wgmma_slot(&self, body: &mut Vec<String>, at: &str, pred: &str) {
         body.push(format!("@{pred} add.u32 %r_fbar, {}, {at};", self.empty));
         body.push(format!("@{pred} {} [%r_fbar];", self.arrive));
-        if let Some(peer) = self.cluster_peer {
-            body.push(format!("@{pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
-            body.push(format!("@{pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+        if let Some((peer, leader_only)) = self.cluster_peer {
+            let remote_pred = if leader_only {
+                body.push(format!("and.pred %p_wrap, {pred}, %p_peer;"));
+                "%p_wrap"
+            } else {
+                pred
+            };
+            body.push(format!("@{remote_pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
+            body.push(format!("@{remote_pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
             body.push(format!(
-                "@{pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
+                "@{remote_pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
             ));
         }
     }
@@ -688,7 +698,7 @@ impl WsRing<'_> {
             empty: self.empty.into(),
             wait: self.wait.into(),
             arrive: self.arrive.into(),
-            cluster_peer: self.cluster_peer.map(Into::into),
+            cluster_peer: self.cluster_peer.map(|(p, leader_only)| (p.into(), leader_only)),
             turns: self
                 .turns
                 .map(|turns| Box::new(OwnedTurns {
@@ -2018,6 +2028,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     local_m: u32,
     local_n: u32,
     dense_split_k: bool,
+    out_ptr: &str,
     from_step_acc: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     smem_ep: Option<BlackwellWarpSmem>,
@@ -2073,7 +2084,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 req.output_dtype,
                 dense_split_k,
                 vec_red,
-                "%rd_out",
+                out_ptr,
                 acc_ptr,
                 element.stored,
                 "%r_arow",
@@ -2968,6 +2979,7 @@ struct WsTcgen05Config {
     b_kn_swz: Option<SwizzleMode>,
     is_gmm: bool,
     dense_split_k: bool,
+    ordered_planes: bool,
     legacy_params: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     /// Residual NVFP4 planes per stage (`1` standard, `2` fused `A0@B0 + A0@B1 + A1@B0`).
@@ -3662,7 +3674,9 @@ fn build_ws_tcgen05_kernel(
                 body.push("add.u32 %r_kend, %r_kend, %r_kper;".into());
                 body.push("add.u32 %r_kend, %r_kend, %r_kstart;".into());
                 body.push("setp.ge.u32 %p_kempty, %r_kstart, %r_kend;".into());
-                body.push(format!("@%p_kempty bra L_{role}_NEXT;"));
+                if !(cfg.ordered_planes && role == "EP") {
+                    body.push(format!("@%p_kempty bra L_{role}_NEXT;"));
+                }
             } else {
                 body.push("mov.u32 %r_kstart, 0;".into());
                 body.push("mov.u32 %r_kend, %r_kt;".into());
@@ -4368,6 +4382,75 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("{done_lbl}:"));
     };
 
+    let ep_out_ptr = if cfg.ordered_planes {
+        body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_ldo;".into());
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_sp;".into());
+        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push("add.u64 %rd_plane_out, %rd_out, %rd_ep_off;".into());
+        "%rd_plane_out"
+    } else {
+        "%rd_out"
+    };
+    let ep_reduce = cfg.dense_split_k && !cfg.ordered_planes;
+    if cfg.ordered_planes {
+        // Empty split on ordered partial planes (`S > k_tiles` or dynamic `K`): directly store
+        // exact `0.0` into plane `%r_sp` without waiting on TMEM, so scratch requires no memset.
+        body.push("@!%p_kempty bra L_EP_NONEMPTY;".into());
+        body.push("@!%p_row_ok bra L_EP_NEXT;".into());
+        let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
+        let z_chunk = derive_drain_chunk_cols_capped(ep_tile_n, 16);
+        let z_regs: Vec<String> = (0..z_chunk).map(|c| format!("%f{c}")).collect();
+        for r in &z_regs {
+            body.push(format!("mov.f32 {r}, 0f00000000;"));
+        }
+        let z_chunks = ep_tile_n / z_chunk;
+        for ch in 0..z_chunks {
+            body.push(format!("add.u32 %r_gcol, %r_dcol, {};", ch * z_chunk));
+            emit_coalesced_row_stores(
+                &mut body,
+                &z_regs,
+                req.output_dtype,
+                false,
+                false,
+                ep_out_ptr,
+                element.stored,
+                "%r_gcol",
+                "%r_ldo",
+                &format!("OZ_{ch}"),
+            );
+        }
+        body.push("bra L_EP_NEXT;".into());
+        body.push("L_EP_NONEMPTY:".into());
+    }
+
+    let emit_ep = |body: &mut Vec<String>, from_step_acc: bool| {
+        emit_ws_tcgen05_epilogue(
+            body,
+            cfg.target_sm,
+            req,
+            cfg.epilogue_scales,
+            cfg.round_pre_act,
+            plan,
+            cta_group,
+            local_m,
+            local_n,
+            ep_reduce,
+            ep_out_ptr,
+            from_step_acc,
+            if from_step_acc { None } else { cfg.tma_ep },
+            smem_ep,
+            a_lim_reg,
+            call.scatter,
+            hooked.as_ref(),
+            element,
+            |b| {
+                if !from_step_acc {
+                    emit_ep_tmem_release(b, "L_EP_REL_DONE");
+                }
+            },
+        );
+    };
     if has_step_scales {
         for c in 0..plan.tile_n {
             body.push(format!("mov.f32 %f_acc{c}, 0f00000000;"));
@@ -4504,26 +4587,7 @@ fn build_ws_tcgen05_kernel(
         body.push("bra L_EP_SS_K;".into());
         body.push("L_EP_SS_DONE:".into());
 
-        emit_ws_tcgen05_epilogue(
-            &mut body,
-            cfg.target_sm,
-            req,
-            cfg.epilogue_scales,
-            cfg.round_pre_act,
-            plan,
-            cta_group,
-            local_m,
-            local_n,
-            cfg.dense_split_k,
-            true,
-            None,
-            smem_ep,
-            a_lim_reg,
-            call.scatter,
-            hooked.as_ref(),
-            element,
-            |_| {},
-        );
+        emit_ep(&mut body, true);
     } else {
         body.push("shl.b32 %r_boff, %r_turn, 3;".into());
         body.push("add.u32 %r_bar, %r_tfull_bars, %r_boff;".into());
@@ -4544,26 +4608,7 @@ fn build_ws_tcgen05_kernel(
         body.push("shl.b32 %r_wbase, %r_warp, 21;".into());
         body.push("add.u32 %r_wbase, %r_tmem_cur, %r_wbase;".into());
 
-        emit_ws_tcgen05_epilogue(
-            &mut body,
-            cfg.target_sm,
-            req,
-            cfg.epilogue_scales,
-            cfg.round_pre_act,
-            plan,
-            cta_group,
-            local_m,
-            local_n,
-            cfg.dense_split_k,
-            false,
-            cfg.tma_ep,
-            smem_ep,
-            a_lim_reg,
-            call.scatter,
-            hooked.as_ref(),
-            element,
-            |body| emit_ep_tmem_release(body, "L_EP_REL_DONE"),
-        );
+        emit_ep(&mut body, false);
 
         emit_next_turn(&mut body, turns);
     }
@@ -4667,7 +4712,7 @@ fn build_ws_tcgen05_kernel(
                 "%rd_tmap_b1", "%rd_tmap_w1", "%rd_b1", "%rd_w1", "%rd_wg1",
                 "%rd_w_stride", "%rd_off", "%rd_gath", "%rd_sfa", "%rd_sfb", "%rd_sfb_all",
                 "%rd_bias", "%rd_bias_all", "%rd_res", "%rd_acc_in", "%rd_b_col_s",
-                "%rd_b_col_all", "%rd_out", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
+                "%rd_b_col_all", "%rd_out", "%rd_plane_out", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
                 "%rd_ep_ptr", "%rd_ep_ptr0", "%rd_ep_ptr1", "%rd_ep_ptr2", "%rd_ep_ptr3",
                 "%rd_acc_ptr0", "%rd_acc_ptr1", "%rd_acc_ptr2", "%rd_acc_ptr3", "%rd_red_ptr", "%rd_st_tmp",
             ],
@@ -4753,6 +4798,7 @@ fn dense_ws_config(
     spec: Stage4GemmSpec,
     b_kn_swz: Option<SwizzleMode>,
     dense_split_k: bool,
+    ordered_planes: bool,
     legacy_params: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     residual_slices: u8,
@@ -4768,6 +4814,7 @@ fn dense_ws_config(
         b_kn_swz,
         is_gmm: false,
         dense_split_k,
+        ordered_planes,
         legacy_params,
         tma_ep,
         residual_slices,
@@ -4781,6 +4828,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
     dense_split_k: bool,
+    ordered_planes: bool,
     legacy_params: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     kernel_name: String,
@@ -4788,7 +4836,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
-        dense_ws_config(spec, b_kn_swz, dense_split_k, legacy_params, tma_ep, 1),
+        dense_ws_config(spec, b_kn_swz, dense_split_k, ordered_planes, legacy_params, tma_ep, 1),
         plan,
         kernel_name,
         params,
@@ -4807,7 +4855,7 @@ pub(crate) fn build_ws_tcgen05_dense_residual2_kernel(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     build_ws_tcgen05_kernel(
-        dense_ws_config(spec, None, false, false, tma_ep, 2),
+        dense_ws_config(spec, None, false, false, false, tma_ep, 2),
         plan,
         kernel_name,
         params,
@@ -4925,6 +4973,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
             b_kn_swz,
             is_gmm: true,
             dense_split_k: false,
+            ordered_planes: false,
             legacy_params: false,
             tma_ep: None,
             residual_slices: 1,
@@ -4934,6 +4983,36 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
         params,
         call,
     )
+}
+
+/// Whether a Blackwell `tcgen05` 2-CTA `GroupedTgmm` launch uses direct paired TMA
+/// (`TmaLoadCluster::Paired2Cta`) into the leader's `full_bars` with zero peer `pfull_bars`
+/// cluster relay. Shared between `build_ws_tcgen05_tgmm_kernel` and CM02 `cost.rs`.
+pub(crate) fn blackwell_tgmm_direct_2cta_tma(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    loads: TgmmLoads,
+) -> bool {
+    if !plan.uses_cta_group_2 || !loads.tma() {
+        return false;
+    }
+    let is_block_scaled_in = matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    if is_block_scaled_in {
+        return false;
+    }
+    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    match loads {
+        TgmmLoads::MnMajor { a, b } => {
+            a.tma
+                && b.tma
+                && (has_step_scales || (a.gather4 && b.gather4))
+        }
+        TgmmLoads::KMajor => true,
+        TgmmLoads::Transposed => false,
+    }
 }
 
 /// Mode A (`WarpSpecializedTcgen05`) 256-thread 3-role Blackwell `tcgen05` `RingPipeline` for
@@ -5067,7 +5146,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // `tmad_bars[stage]` -> aux tail zeroing -> `full_bars[stage]`.
     let mn_direct_interior = mn_major.is_some() && uses_tmad && !is_block_scaled_in;
     let has_aux_stager = !(tma_direct_full && copied.is_empty());
-    let direct_2cta_tma = cta_group == 2 && tma_direct_full && copied.is_empty();
+    let direct_2cta_tma = blackwell_tgmm_direct_2cta_tma(req, plan, loads);
     let g4_batch_cap: u32 = ((stage_stride * stages + gemm_stage_trailer_bytes(stages))
         .saturating_sub(gather_buf_off)
         / 4)

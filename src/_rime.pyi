@@ -3431,6 +3431,7 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     score_tape: bool = False,
     key_tape: bool = False,
     query_tape: bool = False,
+    wide: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,

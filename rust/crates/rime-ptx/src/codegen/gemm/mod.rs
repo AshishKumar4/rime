@@ -56,9 +56,10 @@ pub use linear_ce::{
 };
 pub use hooked::{Hooks, Packing, Plane, Read, Stored};
 pub use persistent::{
-    SplitPair, Stage4GemmSpec, emit_stage4_gemm_pair, emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_hooked,
-    emit_stage4_gemm_ptx_overwrite, emit_stage4_gemm_ptx_with_facts,
-    emit_stage4_gemm_residual2_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
+    SplitPair, Stage4GemmSpec, emit_stage4_gemm_pair, emit_stage4_gemm_pair_for,
+    emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_ptx_overwrite,
+    emit_stage4_gemm_ptx_with_facts, emit_stage4_gemm_residual2_with_facts,
+    plan_stage4_gemm_hooked, plan_stage4_gemm_pair, plan_stage4_gemm_pair_for,
     plan_stage4_gemm_residual2, plan_stage4_gemm_with_facts,
 };
 pub use plan::{
@@ -2099,7 +2100,11 @@ mod tests {
                 "H100 {m}x{k}x{n}: ctas={ctas} sms={} plan={direct:?}",
                 facts.multiprocessors
             );
-            assert!(plan_stage4_gemm_pair(spec, facts, hooks).unwrap().is_none());
+            let auto_pair = plan_stage4_gemm_pair(spec, facts, hooks).unwrap();
+            assert!(
+                auto_pair.as_ref().is_none_or(|p| !p.zero_scratch),
+                "H100 {m}x{k}x{n}: wave-filling direct grid must never emit atomic+memset split pair",
+            );
             let pinned = Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 2, ..spec.req }, ..spec };
             let pair = plan_stage4_gemm_pair(pinned, facts, hooks).unwrap().unwrap();
             assert_eq!(pair.sums.launch_plan.unwrap().splits, 2);
@@ -2145,19 +2150,26 @@ mod tests {
         for (req, hooks) in [(narrow, Hooks::default()), (GemmPlanRequest { epilogue: GemmEpilogue::Plain, ..narrow }, hooked)] {
             let planned = plan_stage4_gemm_pair(spec(req), b300, hooks).unwrap().expect("a split pair");
             let emitted = emit_stage4_gemm_pair(spec(req), b300, hooks).unwrap().expect("a split pair");
-            assert!(planned.sums.launch_plan.is_some_and(|plan| plan.splits > 1), "{:?}", planned.sums.launch_plan);
+            let splits = planned.sums.launch_plan.unwrap().splits;
+            assert!(splits > 1, "{:?}", planned.sums.launch_plan);
             assert_planned_gemm_matches_emitted("sums", &planned.sums, &emitted.sums);
             assert_planned_gemm_matches_emitted("finish", &planned.finish, &emitted.finish);
-            assert_eq!(emitted.scratch_bytes, 64 * 2048 * 4);
+            let planes = if emitted.zero_scratch { 1 } else { u64::from(splits) };
+            assert_eq!(emitted.scratch_bytes, planes * 64 * 2048 * 4);
         }
-        let whole = [
+        for req in [
             GemmPlanRequest { m: 16384, n: 4096, ..narrow },
             GemmPlanRequest { requested_splits: 1, ..narrow },
-            GemmPlanRequest { output_dtype: GemmOutputDType::F32, epilogue: GemmEpilogue::Plain, ..narrow },
-        ];
-        for req in whole {
+        ] {
             assert!(plan_stage4_gemm_pair(spec(req), b300, Hooks::default()).unwrap().is_none(), "{req:?}");
         }
+        let plain_f32 = GemmPlanRequest { output_dtype: GemmOutputDType::F32, epilogue: GemmEpilogue::Plain, ..narrow };
+        assert!(
+            plan_stage4_gemm_pair(spec(plain_f32), b300, Hooks::default())
+                .unwrap()
+                .is_none_or(|p| p.pair_mode() == crate::codegen::cost::PairMode::Ordered),
+            "plain F32 must never emit an atomic split pair"
+        );
     }
 
     /// A split pair's two launches run (row: two-launch split-K): a bf16 product of 128 rows by 128 columns over a depth of
@@ -2454,6 +2466,380 @@ mod tests {
             .unwrap()
             .expect("wide quantized split pair");
             assert_eq!(wide_pair.finish.formal_abi.grid_rules[1], crate::codegen::abi::GridDimRule::Fixed(2));
+        }
+    }
+
+    #[test]
+    fn ordered_split_pair_reduces_planes_deterministically_without_memset_behavioral_ptx_eval() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
+        };
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let make = |sm, m, n, k, out_dt, ep, splits| Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                m,
+                n,
+                k,
+                output_dtype: out_dt,
+                epilogue: ep,
+                persistent: true,
+                uses_pdl: false,
+                requested_splits: splits,
+                ..base_stage4_req()
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+
+        // 1. Underfilled H100 shapes admit ordered partial-plane SplitPair under deterministic=true
+        //    (explicit `K=256/tile64=4` lifting the `k_tiles >= 8` cliff, plus automatic selection on
+        //    deeper BF16 and plain F32), with zero memset and zero atomics; explicit
+        //    `requested_splits=1` stays unsplit.
+        let p256 = emit_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 256, 384, 256, GemmOutputDType::Bf16, GemmEpilogue::Plain, 4),
+            h100,
+            Hooks::default(),
+            true,
+        )
+        .unwrap()
+        .expect("256x384x256 H100 deterministic requested_splits=4 must emit ordered SplitPair");
+        let assert_no_atomics = |k: &GeneratedKernel| {
+            let stmts = k.module.kernels[0].body.stmts().expect("typed sums PTX");
+            assert!(
+                !stmts.iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::RedGlobal { .. }
+                            | crate::codegen::inst::PtxInst::TmaReduceAdd { .. },
+                        ..
+                    }
+                )),
+                "ordered sums must emit zero atomics or TMA reductions"
+            );
+        };
+        assert!(
+            !p256.zero_scratch
+                && !p256.sums.formal_abi.scratch_specs[0].needs_initialized
+                && p256.sums.formal_abi.scratch_specs[0].unique_writes
+        );
+        assert_no_atomics(&p256.sums);
+        assert_eq!(p256.scratch_bytes, 4 * 256 * 384 * 4);
+
+        // Distinct split counts (`sp3` vs `sp4`) and pinned Hopper stage counts (`stages=2` vs
+        // `stages=3` when each CTA runs >= 3 single-step work items) must emit distinct symbols
+        // and honor valid pinned `requested_stages=3` instead of capping Hopper at 2.
+        let mut h100_4sm = h100;
+        h100_4sm.multiprocessors = 4;
+        let sym_spec = |splits, stages| {
+            let base = make(TargetSm::Sm90a, 256, 384, 256, GemmOutputDType::Bf16, GemmEpilogue::Plain, splits);
+            Stage4GemmSpec {
+                req: GemmPlanRequest {
+                    requested_tile_m: 64,
+                    requested_tile_n: 64,
+                    requested_tile_k: 64,
+                    requested_stages: stages,
+                    ..base.req
+                },
+                ..base
+            }
+        };
+        let p_sp3 = plan_stage4_gemm_pair_for(sym_spec(3, 2), h100_4sm, Hooks::default(), true)
+            .unwrap()
+            .expect("sp3 ordered pair");
+        let p_sp4_st2 = plan_stage4_gemm_pair_for(sym_spec(4, 2), h100_4sm, Hooks::default(), true)
+            .unwrap()
+            .expect("sp4 st2 ordered pair");
+        let p_sp4_st3_plan = plan_stage4_gemm_pair_for(sym_spec(4, 3), h100_4sm, Hooks::default(), true)
+            .unwrap()
+            .expect("Hopper max_steps=1 with max_cta_steps>=3 must honor pinned requested_stages=3");
+        assert_eq!(p_sp4_st3_plan.sums.launch_plan.unwrap().stages, 3);
+        assert_ne!(p_sp3.sums.kernel_name, p_sp4_st2.sums.kernel_name);
+        assert_ne!(p_sp4_st2.sums.kernel_name, p_sp4_st3_plan.sums.kernel_name);
+        let p_sp4_st3_emit = emit_stage4_gemm_pair_for(sym_spec(4, 3), h100_4sm, Hooks::default(), true)
+            .unwrap()
+            .expect("Hopper max_steps=1 stages=3 must pass protocol audit");
+        assert_eq!(p_sp4_st3_emit.sums.module.kernels[0].name, p_sp4_st3_plan.sums.kernel_name);
+
+        let p8192 = plan_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 128, 128, 8192, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
+            h100,
+            Hooks::default(),
+            true,
+        )
+        .unwrap()
+        .expect("128x128x8192 H100 deterministic must auto-select ordered SplitPair");
+        assert!(!p8192.zero_scratch);
+
+        let p64 = emit_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 64, 128, 8192, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
+            h100,
+            Hooks::default(),
+            true,
+        )
+        .unwrap()
+        .expect("64x128x8192 H100 deterministic must select ordered SplitPair");
+        assert!(!p64.zero_scratch);
+        let p64_splits = p64.scratch_bytes / (64 * 128 * 4);
+        assert!(p64_splits > 1 && p64.scratch_bytes == p64_splits * 64 * 128 * 4);
+
+        let pf32 = plan_stage4_gemm_pair_for(
+            make(TargetSm::Sm90a, 64, 128, 8192, GemmOutputDType::F32, GemmEpilogue::Plain, 0),
+            h100,
+            Hooks::default(),
+            true,
+        )
+        .unwrap()
+        .expect("plain F32 under deterministic=true must also admit ordered SplitPair");
+        assert!(!pf32.zero_scratch);
+        assert!(
+            plan_stage4_gemm_pair_for(
+                make(TargetSm::Sm90a, 64, 128, 8192, GemmOutputDType::Bf16, GemmEpilogue::Plain, 1),
+                h100,
+                Hooks::default(),
+                true,
+            )
+            .unwrap()
+            .is_none(),
+            "explicit requested_splits=1 must remain unsplit under deterministic=true",
+        );
+
+        // 2. End-to-end PTX evaluation on BOTH Hopper (Sm90a) and Blackwell (Sm100a) with DIRTY
+        //    non-zero scratch (proving zero-memset soundness across normal splits AND oversplit
+        //    empty splits `S=4 > k_tiles=2`), covering plain F32, plain BF16 (vec4), and SwiGLU.
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
+            let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            facts.multiprocessors = 4;
+            let run_ordered = |kernel: &GeneratedKernel, m: usize, n: usize, k: usize, out_idx: usize, acc_idx: Option<usize>, bufs: Vec<Vec<u8>>| {
+                let grid = [
+                    match kernel.formal_abi.grid_rules[0] {
+                        crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                        _ => m as u32,
+                    },
+                    match kernel.formal_abi.grid_rules[1] {
+                        crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                        _ => 1,
+                    },
+                    match kernel.formal_abi.grid_rules[2] {
+                        crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                        _ => 1,
+                    },
+                ];
+                let params: Vec<(&str, ParamVal)> = kernel
+                    .module
+                    .kernels[0]
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(index, p)| {
+                        let val = match p.name.as_str() {
+                            "tmap_a" => tma_in_bound(kernel, index, 0, m as u32, k as u32, 2),
+                            "tmap_b" => tma_in_bound(kernel, index, 1, n as u32, k as u32, 2),
+                            "p_sums" => ParamVal::Buf(2),
+                            "p_acc_in" => ParamVal::Buf(acc_idx.expect("acc_idx")),
+                            "p_out" => ParamVal::Buf(out_idx),
+                            "p_m" => ParamVal::U32(m as u32),
+                            "p_n" => ParamVal::U32(n as u32),
+                            "p_k" => ParamVal::U32(k as u32),
+                            other => panic!("unexpected param {other}"),
+                        };
+                        (p.name.as_str(), val)
+                    })
+                    .collect();
+                run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, bufs)
+            };
+
+            let assert_has_v4_store = |k: &GeneratedKernel| {
+                let stmts = k.module.kernels[0].body.stmts().expect("typed sums PTX");
+                assert!(
+                    stmts.iter().any(|s| matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Store {
+                                space: crate::codegen::inst::Space::Global,
+                                src,
+                                ..
+                            },
+                            ..
+                        } if src.len() == 4
+                    )),
+                    "Hopper ordered sums must coalesce into 16B st.global.v4.b32"
+                );
+            };
+            let cancel_inputs = |m: usize, n: usize, k: usize| {
+                let mut a = vec![0.0f32; m * k];
+                let mut b = vec![0.0f32; n * k];
+                for r in 0..m {
+                    a[r * k] = 4096.0;
+                    a[r * k + 64] = 1.0;
+                    a[r * k + 128] = -4096.0;
+                    a[r * k + 192] = 1.0;
+                }
+                for c in 0..n {
+                    b[c * k] = 4096.0;
+                    b[c * k + 64] = 1.0;
+                    b[c * k + 128] = 4096.0;
+                    b[c * k + 192] = 1.0;
+                }
+                (bf16_bytes(&a), bf16_bytes(&b))
+            };
+
+            // 0. Pinned Hopper 2×1 cluster B-multicast ordered split pair (`M=512, N=64, K=256`,
+            //    `tile=256×64×64`, `S=4`, `stages=3` -> 8 work items across 2 clusters = 4 steps/cluster):
+            //    must admit `stages=3` (cluster stride = `active_ctas / cluster_ctas = 2`, not 4),
+            //    emit 16B `st.global.v4.b32` with zero atomics, and produce bit-exact `[2^24, 1, -2^24, 1] -> 1.0`.
+            if sm == TargetSm::Sm90a {
+                let (m, n, k, splits) = (512usize, 64usize, 256usize, 4u32);
+                let base_spec = make(sm, m as u32, n as u32, k as u32, GemmOutputDType::F32, GemmEpilogue::Plain, splits);
+                let mcast_spec = Stage4GemmSpec {
+                    req: GemmPlanRequest {
+                        requested_tile_m: 256,
+                        requested_tile_n: 64,
+                        requested_tile_k: 64,
+                        requested_stages: 3,
+                        ..base_spec.req
+                    },
+                    ..base_spec
+                };
+                let planned = plan_stage4_gemm_pair_for(mcast_spec, facts, Hooks::default(), true)
+                    .unwrap()
+                    .expect("Hopper 2x1 cluster ordered pair with stages=3 must plan");
+                let lp = planned.sums.launch_plan.unwrap();
+                assert_eq!((lp.tile_m, lp.cluster_ctas, lp.stages, lp.active_ctas), (256, 2, 3, 4));
+                let pair = emit_stage4_gemm_pair_for(mcast_spec, facts, Hooks::default(), true)
+                    .unwrap()
+                    .expect("Hopper 2x1 cluster ordered pair must emit");
+                assert_no_atomics(&pair.sums);
+                assert_has_v4_store(&pair.sums);
+                let (a_bytes, b_bytes) = cancel_inputs(m, n, k);
+                let dirty_sums = vec![0x7fu8; pair.scratch_bytes as usize];
+                let sums_res = run_ordered(&pair.sums, m, n, k, 2, None, vec![a_bytes.clone(), b_bytes.clone(), dirty_sums]);
+                let fin_res = run_ordered(
+                    &pair.finish, m, n, k, 3, None,
+                    vec![a_bytes, b_bytes, sums_res.buffers[2].clone(), vec![0u8; m * n * 4]],
+                );
+                let got = read_f32s(&fin_res.buffers[3]);
+                for (idx, &val) in got.iter().enumerate() {
+                    assert_eq!(val.to_bits(), 1.0f32.to_bits(), "Hopper 2x1 ordered idx={idx}: got={val}");
+                }
+            }
+
+            // 1. Order-sensitive cancellation witness across 4 splits (`K=256`, `tile_k=64`):
+            //    planes hold `[2^24, 1.0, -2^24, 1.0]`. Exact ascending FP32 reduction evaluates
+            //    `(((2^24 + 1) + -2^24) + 1) = 1.0`, whereas pairwise/descending orders yield
+            //    `2.0` or `0.0`. Also exercises `accumulate=true` aliased (`p_acc_in == p_out`)
+            //    and disjoint (`p_acc_in != p_out`) finish buffers with exact bit equality.
+            for (accumulate, aliased) in [(false, false), (true, true), (true, false)] {
+                let (m, n, k, splits) = (64usize, 64usize, 256usize, 4u32);
+                let base_spec = make(sm, m as u32, n as u32, k as u32, GemmOutputDType::F32, GemmEpilogue::Plain, splits);
+                let spec = Stage4GemmSpec {
+                    req: GemmPlanRequest {
+                        accumulate,
+                        requested_tile_m: 64,
+                        requested_tile_n: 64,
+                        requested_tile_k: 64,
+                        requested_stages: 0,
+                        ..base_spec.req
+                    },
+                    ..base_spec
+                };
+                let pair = emit_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
+                    .unwrap()
+                    .expect("ordered split pair");
+                assert!(!pair.zero_scratch);
+                assert_eq!(pair.pair_mode(), crate::codegen::cost::PairMode::Ordered);
+                assert_no_atomics(&pair.sums);
+                if sm == TargetSm::Sm90a {
+                    assert_has_v4_store(&pair.sums);
+                }
+                assert_eq!(pair.scratch_bytes, (splits as u64) * (m as u64) * (n as u64) * 4);
+                let (a_bytes, b_bytes) = cancel_inputs(m, n, k);
+                let init: Vec<f32> = (0..m * n).map(|i| if accumulate { ((i % 7) as f32) * 0.5 } else { 0.0 }).collect();
+                let dirty_sums = vec![0x7fu8; pair.scratch_bytes as usize];
+                let sums_res = run_ordered(
+                    &pair.sums, m, n, k, 2, None,
+                    vec![a_bytes.clone(), b_bytes.clone(), dirty_sums],
+                );
+                let (fin_out_idx, acc_idx, fin_bufs) = if !accumulate {
+                    (3, None, vec![a_bytes, b_bytes, sums_res.buffers[2].clone(), vec![0u8; m * n * 4]])
+                } else if aliased {
+                    (3, Some(3), vec![a_bytes, b_bytes, sums_res.buffers[2].clone(), f32_bytes(&init)])
+                } else {
+                    (4, Some(3), vec![a_bytes, b_bytes, sums_res.buffers[2].clone(), f32_bytes(&init), vec![0u8; m * n * 4]])
+                };
+                let fin_res = run_ordered(&pair.finish, m, n, k, fin_out_idx, acc_idx, fin_bufs);
+                let got = read_f32s(&fin_res.buffers[fin_out_idx]);
+                for idx in 0..m * n {
+                    // Ascending order: (((2^24 + 1) + -2^24) + 1) = 1.0 (+ init if accumulate).
+                    let want = 1.0f32 + init[idx];
+                    assert_eq!(
+                        got[idx].to_bits(), want.to_bits(),
+                        "{sm:?} acc={accumulate} aliased={aliased} idx={idx}: got={} want={want}",
+                        got[idx],
+                    );
+                }
+            }
+
+            // 2. Empty-split (`K=128`, `tile_k=64`, `splits=4` -> 2 empty planes) + BF16 & SwiGLU
+            //    finish over dirty unzeroed scratch, verifying all elements (no stride sampling).
+            for (m, n, k, out_dt, ep, splits) in [
+                (64usize, 64usize, 128usize, GemmOutputDType::Bf16, GemmEpilogue::Plain, 4u32),
+                (64, 128, 128, GemmOutputDType::Bf16, GemmEpilogue::SwigluPacked, 4),
+            ] {
+                let base_spec = make(sm, m as u32, n as u32, k as u32, out_dt, ep, splits);
+                let spec = Stage4GemmSpec {
+                    req: GemmPlanRequest {
+                        requested_tile_m: 64,
+                        requested_tile_n: if ep.is_gated_packed() { 128 } else { 64 },
+                        requested_tile_k: 64,
+                        requested_stages: 0,
+                        ..base_spec.req
+                    },
+                    ..base_spec
+                };
+                let pair = emit_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
+                    .unwrap()
+                    .expect("ordered split pair");
+                let a: Vec<f32> = (0..m * k)
+                    .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.125)))
+                    .collect();
+                let b: Vec<f32> = (0..n * k)
+                    .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.125)))
+                    .collect();
+                let out_cols = if ep.is_gated_packed() { n / 2 } else { n };
+                let out_eb = out_dt.element_bytes() as usize;
+                let dirty_sums = vec![0x7fu8; pair.scratch_bytes as usize];
+                let sums_res = run_ordered(&pair.sums, m, n, k, 2, None, vec![bf16_bytes(&a), bf16_bytes(&b), dirty_sums]);
+                let fin_res = run_ordered(&pair.finish, m, n, k, 3, None, vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), vec![0u8; m * out_cols * out_eb]]);
+                let got = read_bf16s(&fin_res.buffers[3]);
+                for r in 0..m {
+                    for c in 0..out_cols {
+                        let dot = |col: usize| -> f32 {
+                            (0..k).map(|kk| a[r * k + kk] * b[col * k + kk]).sum()
+                        };
+                        if ep.is_gated_packed() {
+                            let g = f64::from(dot(c));
+                            let u = f64::from(dot(c + out_cols));
+                            let want = (g / (1.0 + (-g).exp())) * u;
+                            let gval = f64::from(got[r * out_cols + c]);
+                            assert!(
+                                (gval - want).abs() <= 2e-2 * want.abs().max(1.0),
+                                "{sm:?} SwiGLU ({r},{c}): got={gval} want={want}",
+                            );
+                        } else {
+                            let want = bf16_to_f32(f32_to_bf16(dot(c)));
+                            assert_eq!(
+                                got[r * out_cols + c].to_bits(), want.to_bits(),
+                                "{sm:?} BF16 empty-split ({r},{c}): got={} want={want}",
+                                got[r * out_cols + c],
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -12397,12 +12783,35 @@ mod tests {
             }),
             ..Hooks::default()
         };
+        let tma_param = |kern: &GeneratedKernel,
+                         name: &str,
+                         buf: usize,
+                         rows: usize,
+                         cols: usize,
+                         elem_bytes: u32,
+                         writable: bool| {
+            let idx = kern.module.kernels[0].params.iter().position(|p| p.name == name).unwrap();
+            let exp = kern
+                .formal_abi
+                .tma_expectations
+                .iter()
+                .find(|e| usize::from(e.param_index) == idx)
+                .unwrap();
+            let swz = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    box_rows: exp.box_dim[1],
+                    box_cols: exp.box_dim[0],
+                    elem_bytes,
+                }),
+                exp.swizzle,
+            );
+            if writable { ParamVal::Writable(Box::new(swz)) } else { swz }
+        };
         let hkern = emit_stage4_gemm_ptx_hooked(hspec, facts, hooks).unwrap();
         assert_eq!(hkern.formal_abi.required_cluster, [2, 1, 1]);
-        let b_idx = hkern.module.kernels[0].params.iter().position(|p| p.name == "tmap_b").unwrap();
-        let b_exp = hkern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == b_idx).unwrap();
-        let o_idx = hkern.module.kernels[0].params.iter().position(|p| p.name == "tmap_out").unwrap();
-        let o_exp = hkern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == o_idx).unwrap();
         let side_names: Vec<String> = hkern.module.kernels[0]
             .params
             .iter()
@@ -12417,34 +12826,8 @@ mod tests {
             hkern.smem_bytes,
             &[
                 ("p_a", ParamVal::Buf(0)),
-                (
-                    "tmap_b",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 1,
-                            rows: hn as u32,
-                            cols: hk_dim as u32,
-                            box_rows: b_exp.box_dim[1],
-                            box_cols: b_exp.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        b_exp.swizzle,
-                    ),
-                ),
-                (
-                    "tmap_out",
-                    ParamVal::Writable(Box::new(ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 2,
-                            rows: hm as u32,
-                            cols: hn as u32,
-                            box_rows: o_exp.box_dim[1],
-                            box_cols: o_exp.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        o_exp.swizzle,
-                    ))),
-                ),
+                ("tmap_b", tma_param(&hkern, "tmap_b", 1, hn, hk_dim, 2, false)),
+                ("tmap_out", tma_param(&hkern, "tmap_out", 2, hm, hn, 2, true)),
                 ("p_m", ParamVal::U32(hm as u32)),
                 ("p_n", ParamVal::U32(hn as u32)),
                 ("p_k", ParamVal::U32(hk_dim as u32)),
@@ -12477,12 +12860,15 @@ mod tests {
             }
         }
 
-        // 3. Verify H100 CM02 keeps independent `cl = 1` tiles with `stages >= 3` on C256 decode
-        //    and large-M prefill (explicit `requested_tile_m = 256` above still exercises 2×1 mcast).
+        // 3. Verify H100 CM02 keeps pipelined `stages >= 3` across C128..large-M shapes, keeping
+        //    `cl = 1` when `M < 256` and admitting first-pass `2×1` cluster multicast only at `M >= 256`,
+        //    and certify leader-only non-peer-sliced `2×1` multicast (`b_kn=true, N=64, K=776, st=3`)
+        //    under full protocol + PTX emulator verification (no mbarrier phase-lap race).
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let _ = BufferDType::Bf16;
         for (m, n, k) in [
-            (256u32, 4096u32, 4096u32),
+            (128u32, 4096u32, 4096u32),
+            (256, 4096, 4096),
             (256, 6144, 4096),
             (256, 24576, 4096),
             (8448, 24576, 4096),
@@ -12508,9 +12894,65 @@ mod tests {
             )
             .unwrap();
             assert!(
-                plan.cluster_ctas == 1 && plan.stages >= 3,
-                "H100 CM02 must keep independent cl=1 stages>=3 on {m}x{n}x{k}: got {plan:?}"
+                plan.stages >= 3 && (plan.cluster_ctas == 1 || (m >= 256 && plan.cluster_ctas == 2 && plan.tile_m == 256)),
+                "H100 CM02 must keep stages>=3 and cl=1 for M<256 (2x1 mcast only for M>=256) on {m}x{n}x{k}: got {plan:?}"
             );
+        }
+        {
+            let mut f2 = h100;
+            f2.multiprocessors = 2;
+            let (lm, lk, ln) = (256usize, 776usize, 64usize);
+            let lspec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    m: lm as u32,
+                    n: ln as u32,
+                    k: lk as u32,
+                    output_dtype: GemmOutputDType::F32,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: 256,
+                    requested_tile_n: 64,
+                    requested_tile_k: 192,
+                    requested_stages: 3,
+                    ..base_stage4_req()
+                },
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let lkern = emit_stage4_gemm_ptx_with_facts(lspec, f2)
+                .expect("leader-only non-peer-sliced Hopper 2x1 b_kn N=64 multicast must certify");
+            assert_eq!(lkern.formal_abi.required_cluster, [2, 1, 1]);
+            let la: Vec<f32> = (0..lm * lk).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.125).collect();
+            let lb: Vec<f32> = (0..lk * ln).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.125).collect();
+            let lres = run_ptx_grid(
+                &lkern.ptx_text,
+                [2, 1],
+                lkern.threads_per_block,
+                lkern.smem_bytes,
+                &[
+                    ("tmap_a", tma_param(&lkern, "tmap_a", 0, lm, lk, 2, false)),
+                    ("tmap_b", tma_param(&lkern, "tmap_b", 1, lk, ln, 2, false)),
+                    ("tmap_out", tma_param(&lkern, "tmap_out", 2, lm, ln, 4, true)),
+                    ("p_m", ParamVal::U32(lm as u32)),
+                    ("p_n", ParamVal::U32(ln as u32)),
+                    ("p_k", ParamVal::U32(lk as u32)),
+                ],
+                vec![bf16_bytes(&la), bf16_bytes(&lb), vec![0u8; lm * ln * 4]],
+            );
+            let lgot: Vec<f32> = lres.buffers[2]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            for r in [0usize, 63, 127, 128, 191, 255] {
+                for c in [0usize, 15, 32, 63] {
+                    let want: f32 = (0..lk).map(|p| bf16_to_f32(f32_to_bf16(la[r * lk + p])) * bf16_to_f32(f32_to_bf16(lb[p * ln + c]))).sum();
+                    assert!((lgot[r * ln + c] - want).abs() <= 1e-2 * want.abs().max(1.0), "leader-only 2x1 b_kn mismatch ({r},{c}): got {} want {want}", lgot[r * ln + c]);
+                }
+            }
         }
         // 4. Legacy non-persistent `emit_gemm_ptx` on Hopper with `cluster_ctas = 2` keeps independent
         //    128-row A boxes (`check_transactions` passes with 32,768 B TMA tx).
@@ -17837,7 +18279,7 @@ mod tests {
         // Trace actual MMA descriptor operands to their defining base `or.b64` + literal `add.u64`
         // deltas, and transitively taint registers from `%tid.*` to verify `tcgen05` `%p_acc`
         // predicates are non-empty and lane-uniform.
-        let assert_u64_step_and_uniform_acc = |label: &str, kern: &GeneratedKernel, expect_delta_16b: &[(u64, u64)]| {
+        let assert_u64_step_and_uniform_acc = |label: &str, kern: &GeneratedKernel, expect_delta_16b: &[(u64, u64)], expect_a_uniform: bool| {
             let stmts = kern.module.kernels[0]
                 .body
                 .stmts()
@@ -17846,6 +18288,8 @@ mod tests {
             let mut desc_def: HashMap<Reg, (Reg, u64)> = HashMap::new();
             let mut base_builds = 0usize;
             let mut observed_deltas: Vec<(u64, u64)> = Vec::new();
+            let mut mma_a_regs: HashSet<Reg> = HashSet::new();
+            let mut mma_b_regs: HashSet<Reg> = HashSet::new();
             let mut acc_pred_defs: HashMap<Reg, Vec<bool>> = HashMap::new();
             let mut mma_acc_preds: Vec<Reg> = Vec::new();
 
@@ -17886,6 +18330,8 @@ mod tests {
                         let (_, db) = desc_def
                             .get(b_reg)
                             .unwrap_or_else(|| panic!("{label}: tcgen05 B desc {b_reg} lacks base+add.u64 def"));
+                        mma_a_regs.insert(a_reg.clone());
+                        mma_b_regs.insert(b_reg.clone());
                         observed_deltas.push((*da, *db));
                         let Operand::Reg(pred) = accumulate else {
                             panic!("{label}: tcgen05 accumulate must be a predicate register");
@@ -17899,6 +18345,18 @@ mod tests {
                         let (_, db) = desc_def
                             .get(b_reg)
                             .unwrap_or_else(|| panic!("{label}: wgmma B desc {b_reg} lacks base+add.u64 def"));
+                        assert!(
+                            !tid_dep.contains(b_reg),
+                            "{label}: wgmma B desc {b_reg} transitively depends on %tid.*"
+                        );
+                        if expect_a_uniform {
+                            assert!(
+                                !tid_dep.contains(a_reg),
+                                "{label}: single-WG wgmma A desc {a_reg} transitively depends on %tid.*"
+                            );
+                        }
+                        mma_a_regs.insert(a_reg.clone());
+                        mma_b_regs.insert(b_reg.clone());
                         observed_deltas.push((*da, *db));
                     }
                     _ => {}
@@ -17913,6 +18371,20 @@ mod tests {
                 base_builds == 2,
                 "{label}: expected 2 stage-base descriptor builds (A and B), got {base_builds}"
             );
+            if expect_delta_16b.windows(2).all(|w| w[1].0 >= w[0].0) {
+                assert_eq!(
+                    mma_a_regs.len(),
+                    1,
+                    "{label}: monotonic A descriptor must step in place (no live base reg): {mma_a_regs:?}"
+                );
+            }
+            if expect_delta_16b.windows(2).all(|w| w[1].1 >= w[0].1) {
+                assert_eq!(
+                    mma_b_regs.len(),
+                    1,
+                    "{label}: monotonic B descriptor must step in place (no live base reg): {mma_b_regs:?}"
+                );
+            }
             if !mma_acc_preds.is_empty() {
                 for pred in &mma_acc_preds {
                     let defs = acc_pred_defs
@@ -17944,7 +18416,7 @@ mod tests {
             };
             let dplan = plan_stage4_gemm_with_facts(dspec, facts).unwrap().launch_plan.unwrap();
             let dkern = emit_stage4_gemm_ptx_with_facts(dspec, facts).unwrap();
-            assert_u64_step_and_uniform_acc(&format!("{tag}_dense"), &dkern, &bf16_k64_deltas);
+            assert_u64_step_and_uniform_acc(&format!("{tag}_dense"), &dkern, &bf16_k64_deltas, true);
 
             // Real multi-stage (`K=192 > 2*64`) execution with distinct weights per 16-elem K-subtile
             // and stage so any miscomputed descriptor delta or stage wrap fails exact output equality.
@@ -17998,6 +18470,7 @@ mod tests {
                     facts,
                 ).unwrap(),
                 &bf16_k64_deltas,
+                false,
             );
             let tgmm_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm, output_dtype: GemmOutputDType::F32, ..gmm_req
@@ -18016,6 +18489,7 @@ mod tests {
                     facts,
                 ).unwrap(),
                 &tgmm_mn_deltas,
+                false,
             );
             assert_u64_step_and_uniform_acc(
                 &format!("{tag}_linear_ce"),
@@ -18032,6 +18506,7 @@ mod tests {
                     facts,
                 ).unwrap(),
                 &bf16_k64_deltas,
+                false,
             );
             let bspec = super::specialized::BatchedGemmSpec {
                 target_sm: target, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
@@ -18049,7 +18524,7 @@ mod tests {
                     (u64::from(da), u64::from(db))
                 })
                 .collect();
-            assert_u64_step_and_uniform_acc(&format!("{tag}_batched"), &bkern, &batched_deltas);
+            assert_u64_step_and_uniform_acc(&format!("{tag}_batched"), &bkern, &batched_deltas, bplan.warpgroups <= 1);
             let (bm, bn, bk, batch) = (128usize, 64usize, 192usize, 2usize);
             let ba: Vec<f32> = (0..batch * bm * bk)
                 .map(|i| if i % 7 == 0 { (((i / 16) % 5) as f32 - 2.0) * 0.25 } else { 0.0 })
@@ -18110,7 +18585,184 @@ mod tests {
                 (atom * wo_a_atom + sub, atom * wo_b_atom + sub)
             })
             .collect();
-        assert_u64_step_and_uniform_acc("sm103_weight_only_nvfp4", &wo_kern, &wo_deltas);
+        assert_u64_step_and_uniform_acc("sm103_weight_only_nvfp4", &wo_kern, &wo_deltas, false);
+    }
+
+    #[test]
+    fn hopper_dense_sums_coalesced_v4_pingpong_pairing_and_scaled_pair_acc_behavioral() {
+        use crate::codegen::inst::{PtxInst, PtxStmt, RedOp};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
+            run_ptx_grid, run_ptx_grid_3d,
+        };
+        use crate::codegen::tma::BufferDType;
+
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let mut h100_4 = h100;
+        h100_4.multiprocessors = 4;
+
+        // 1. Hopper dense `Launch::Sums` SMEM-coalesced 16B `red.global.add.v4.f32` (both 16B-aligned
+        //    vector path and 4B-offset scalar fallback via `ParamVal::BufFrom(2, 4)`), verifying exact
+        //    sums + BF16 finish output over `b_kn = true` with `splits = 4`.
+        {
+            let (m, n, k, splits) = (64usize, 128usize, 256usize, 4u32);
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    m: m as u32, n: n as u32, k: k as u32, persistent: true,
+                    requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 64,
+                    requested_stages: 2, requested_splits: splits,
+                    ..base_stage4_req()
+                },
+                b_kn: true, b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let planned = plan_stage4_gemm_pair(spec, h100_4, Hooks::default()).unwrap().expect("Hopper split pair");
+            let slp = planned.sums.launch_plan.unwrap();
+            let base_smem = slp.stages * slp.stage_stride_bytes
+                + crate::codegen::gemm::plan::gemm_stage_trailer_bytes(slp.stages);
+            assert!(slp.smem_bytes > base_smem, "Hopper dense Launch::Sums must allocate SMEM coalescing box");
+            let pair = emit_stage4_gemm_pair(spec, h100_4, Hooks::default()).unwrap().expect("emitted pair");
+            let sums_stmts = pair.sums.module.kernels[0].body.stmts().expect("typed sums PTX");
+            assert!(
+                sums_stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::RedGlobal { op: RedOp::AddF32, src, .. }, .. } if src.len() == 4
+                )),
+                "Hopper dense Launch::Sums must emit 16B vectorized red.global.add.v4.f32"
+            );
+            let a: Vec<f32> = (0..m * k).map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 3) % 9) as f32 - 4.0) * 0.25))).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.25))).collect();
+            let ops = [buf2(BufferDType::Bf16, m as u64, k as u64), buf2(BufferDType::Bf16, k as u64, n as u64)];
+            let sgrid = pair.sums.formal_abi.eval_launch(TargetSm::Sm90a, &ops, &[], &[], None).unwrap().grid();
+            let fgrid = pair.finish.formal_abi
+                .eval_launch(TargetSm::Sm90a, &ops, &[buf2(BufferDType::Bf16, m as u64, n as u64)], &[], None)
+                .unwrap()
+                .grid();
+            for byte_off in [0usize, 4usize] {
+                let s_out = if byte_off == 0 { ParamVal::Buf(2) } else { ParamVal::BufFrom(2, byte_off) };
+                let sres = run_ptx_grid_3d(
+                    &pair.sums.ptx_text, sgrid, pair.sums.threads_per_block, pair.sums.smem_bytes,
+                    &[
+                        ("tmap_a", tma_in_bound(&pair.sums, 0, 0, m as u32, k as u32, 2)),
+                        ("tmap_b", tma_in_bound(&pair.sums, 1, 1, k as u32, n as u32, 2)),
+                        ("p_out", s_out),
+                        ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+                    ],
+                    vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; byte_off + m * n * 4]],
+                );
+                let sums_f32 = read_f32s(&sres.buffers[2][byte_off..]);
+                let fres = run_ptx_grid_3d(
+                    &pair.finish.ptx_text, fgrid, pair.finish.threads_per_block, pair.finish.smem_bytes,
+                    &[
+                        ("p_sums", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)),
+                        ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)),
+                    ],
+                    vec![f32_bytes(&sums_f32), vec![0u8; m * n * 2]],
+                );
+                let got = read_bf16s(&fres.buffers[1]);
+                for r in 0..m {
+                    for c in 0..n {
+                        let dot: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
+                        let want = bf16_to_f32(f32_to_bf16(dot));
+                        assert_eq!(got[r * n + c].to_bits(), want.to_bits(), "Hopper Sums off={byte_off} ({r},{c})");
+                    }
+                }
+            }
+        }
+
+        // 2. Hopper dense `plain_acc_pair` with scalar A/B tensor scales (`has_a_tensor_scale` +
+        //    `has_b_tensor_scale`, odd `N = 35` covering both paired and scalar tail columns).
+        {
+            let (m, n, k) = (64usize, 35usize, 32usize);
+            let scales = GemmEpilogueScales {
+                has_a_tensor_scale: true, has_b_tensor_scale: true,
+                has_b_column_scales: false, has_out_tensor_scale_buf: false,
+            };
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    m: m as u32, n: n as u32, k: k as u32, accumulate: true, persistent: true,
+                    requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 32,
+                    requested_stages: 2, requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: scales,
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let lp = plan_stage4_gemm_with_facts(spec, h100_4).unwrap().launch_plan.unwrap();
+            let kern = emit_stage4_gemm_ptx_with_facts(spec, h100_4).unwrap();
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let b: Vec<f32> = (0..n * k).map(|i| (((i * 5 + 2) % 9) as f32 - 4.0) * 0.25).collect();
+            let init: Vec<f32> = (0..m * n).map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 1) % 13) as f32 - 6.0) * 0.25))).collect();
+            let res = run_ptx_grid(
+                &kern.ptx_text, [lp.active_ctas, 1], kern.threads_per_block, kern.smem_bytes,
+                &[
+                    ("tmap_a", tma_in_bound(&kern, 0, 0, m as u32, k as u32, 2)),
+                    ("tmap_b", tma_in_bound(&kern, 1, 1, n as u32, k as u32, 2)),
+                    ("p_a_tscale", ParamVal::Buf(2)), ("p_b_tscale", ParamVal::Buf(3)),
+                    ("p_acc_in", ParamVal::Buf(4)), ("p_out", ParamVal::Buf(4)),
+                    ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b), f32_bytes(&[1.5]), f32_bytes(&[0.5]), bf16_bytes(&init)],
+            );
+            let got = read_bf16s(&res.buffers[4]);
+            for r in 0..m {
+                for c in 0..n {
+                    let dot: f32 = (0..k).map(|kk| a[r * k + kk] * b[c * k + kk]).sum();
+                    let want = bf16_to_f32(f32_to_bf16(dot * 0.75 + init[r * n + c]));
+                    assert_eq!(got[r * n + c].to_bits(), want.to_bits(), "Hopper scaled pair acc ({r},{c})");
+                }
+            }
+        }
+
+        // 3. Hopper ping-pong L2-coherent tile pairing across all 4 wave regimes on one open-ABI
+        //    2-CTA ping-pong kernel (`active_ctas = 2`, `tile_m = 64`):
+        //    `T = 1 < A` (partial single), `T = 2 == A` (full single), `T = 3` (partial pair/tail),
+        //    and `T = 5 > 2*A` (full pair wave + single tail).
+        {
+            let mut h100_2 = h100;
+            h100_2.multiprocessors = 2;
+            let pp_spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    m: 258, n: 256, k: 128, persistent: true,
+                    ..base_stage4_req()
+                },
+                b_kn: false, b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let lp = plan_stage4_gemm_with_facts(pp_spec, h100_2).unwrap().launch_plan.unwrap();
+            assert!(lp.pingpong && lp.tile_m == 64 && lp.active_ctas == 2, "expected 2-CTA pingpong: {lp:?}");
+            let kern = emit_stage4_gemm_ptx_with_facts(pp_spec, h100_2).unwrap();
+            let tn = lp.tile_n as usize;
+            let k = 128usize;
+            for m_tiles in [1usize, 2, 3, 5] {
+                let (m, n) = (m_tiles * 64, tn);
+                let a: Vec<f32> = (0..m * k).map(|i| if i % 5 == 0 { (((i / 16) % 7) as f32 - 3.0) * 0.25 } else { 0.0 }).collect();
+                let b: Vec<f32> = (0..n * k).map(|i| if i % 7 == 0 { (((i / 16) % 5) as f32 - 2.0) * 0.25 } else { 0.0 }).collect();
+                let res = run_ptx_grid(
+                    &kern.ptx_text, [lp.active_ctas, 1], kern.threads_per_block, kern.smem_bytes,
+                    &[
+                        ("tmap_a", tma_in_bound(&kern, 0, 0, m as u32, k as u32, 2)),
+                        ("tmap_b", tma_in_bound(&kern, 1, 1, n as u32, k as u32, 2)),
+                        out_bound(&kern, 2, m as u32, n as u32, 2),
+                        ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+                    ],
+                    vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
+                );
+                let got = read_bf16s(&res.buffers[2]);
+                for r in 0..m {
+                    for c in 0..n {
+                        let dot: f32 = (0..k).map(|kk| a[r * k + kk] * b[c * k + kk]).sum();
+                        let want = bf16_to_f32(f32_to_bf16(dot));
+                        assert_eq!(got[r * n + c].to_bits(), want.to_bits(), "Hopper pingpong T={m_tiles} ({r},{c})");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

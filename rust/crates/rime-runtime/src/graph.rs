@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr::null_mut;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
@@ -8,7 +9,7 @@ use cuda_core::{Context, DeviceAllocation, DriverError, Event, IntoResult, RawDe
 use rime_graph::placement::Placement;
 use rime_graph::{Access, Memory, Plan, PlanError, Program, Schedule, Violation};
 use rime_ptx::codegen::abi::CertifiedLaunch;
-use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+use rime_ptx::codegen::tma::{BufferContract, BufferDType, KernelParamBinding, TmaTiledSpec};
 
 use crate::capture::{Capture, Captured, Uncaptured};
 use crate::communicator::{Network, Window};
@@ -575,10 +576,10 @@ impl Rendezvous {
     fn enqueue(&self, rank: usize, run: &Run, nth: usize) -> Result<(), DriverError> {
         let exec = &run.executables[nth];
         exec.context.bind_to_thread()?;
-        let queue = self.queues[rank].lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self.queues[rank].lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: each caller retains its run, leases and graph lock until
         // this component has submitted its work.
-        unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw().cu_stream()) }.result()
+        unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw_for_enqueue().cu_stream()) }.result()
     }
 
     fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, members: &Participants) -> Result<(), RuntimeError> {
@@ -625,7 +626,11 @@ impl Rendezvous {
 
 impl Hosted<'_> {
     fn lock(&self) -> Option<std::sync::MutexGuard<'_, Stream>> {
-        self.queue.map(|queue| queue.lock().unwrap_or_else(PoisonError::into_inner))
+        self.queue.map(|queue| {
+            let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.invalidate_tail_mark();
+            guard
+        })
     }
 }
 
@@ -837,7 +842,7 @@ impl Graph {
                 if !dirty.is_empty() {
                     dirty.sort_unstable();
                     dirty.dedup();
-                    rebind(&self.gpu, &self.layout, executable, dirty.iter().map(|&nth| &uses[nth]))?;
+                    rebind(&self.gpu, &self.layout, executable, uses, dirty)?;
                     dirty.clear();
                 }
             }
@@ -1141,9 +1146,26 @@ impl Graph {
     }
 }
 
+/// One argument-rooted parameter or alignment check on a cached launch [`Work`].
+struct ParamUpdate {
+    /// Index in `Work.params`, or `None` for an unbound operand whose alignment must still hold.
+    param_index: Option<usize>,
+    slot: usize,
+    offset: u64,
+    dtype: BufferDType,
+    abi_start: u32,
+    tma: Option<TmaTiledSpec>,
+    last_addr: u64,
+}
+
 /// A flag uses the conditional handle made for its own graph, including each copy of a written turn.
 enum Patch {
-    Plain(Box<Action>),
+    Launch {
+        work: Work,
+        kernel: Kernel,
+        updates: Vec<ParamUpdate>,
+    },
+    Memory(Box<Action>),
     Send { work: Work, slots: Vec<usize> },
     Test { function: Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, flag: usize },
 }
@@ -1152,48 +1174,106 @@ fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, 
     one_thread(function.clone(), vec![Param::U64(handle), Param::U64(word), Param::U64(stop)])
 }
 
-/// Gives the nodes of `uses` in the graphs of `run` the addresses of `layout`.
-fn rebind<'a>(
+/// Updates every dirty node in `uses` in place with the addresses of `layout`, validating all moved
+/// alignments and encoding only moved TMA descriptors before mutating any CUDA graph node.
+fn rebind(
     gpu: &Gpu,
     layout: &Layout,
     run: &Run,
-    uses: impl Iterator<Item = &'a (usize, sys::CUgraphNode, Patch)> + Clone,
+    uses: &mut [(usize, sys::CUgraphNode, Patch)],
+    dirty: &[usize],
 ) -> Result<(), RuntimeError> {
-    // All that can be wrong with the arguments is found before any node changes.
-    let mut works = Vec::new();
-    for (_, _, patch) in uses.clone() {
-        let work = match patch {
+    // Phase 1: validate every moved argument's alignment and encode only moved TMA descriptors
+    // before mutating any node so a rejected replay leaves the executable intact.
+    let mut prepared_tmas: Vec<(usize, usize, Param)> = Vec::new();
+    for (dirty_pos, &use_idx) in dirty.iter().enumerate() {
+        match &uses[use_idx].2 {
+            Patch::Launch { kernel, updates, .. } => {
+                for (u_idx, u) in updates.iter().enumerate() {
+                    let addr = layout.addresses[u.slot] + u.offset;
+                    if addr == u.last_addr {
+                        continue;
+                    }
+                    crate::tensor::aligned(addr, u.dtype)?;
+                    if !addr.is_multiple_of(u64::from(u.abi_start)) {
+                        return Err(RuntimeError::Buffers(format!(
+                            "buffer at {addr:#x} has to start at a multiple of {} bytes",
+                            u.abi_start
+                        )));
+                    }
+                    if let Some(spec) = &u.tma {
+                        prepared_tmas.push((dirty_pos, u_idx, kernel.tensor_map(spec, addr)?));
+                    }
+                }
+            }
+            Patch::Test { flag, .. } => {
+                layout.flag(*flag)?;
+            }
+            Patch::Memory(_) | Patch::Send { .. } => {}
+        }
+    }
+    // Phase 2: patch cached `Work` parameter tables in place and call `cuGraphExecNodeSetParams`,
+    // reusing a single pointer scratch vector across all dirty nodes.
+    let context = gpu.context();
+    context.bind_to_thread()?;
+    let mut ptrs: Vec<*mut c_void> = Vec::new();
+    let mut tmas = prepared_tmas.into_iter();
+    let cancel_addr = run.cancel.as_ref().map_or(0, Cancellation::address);
+    for (dirty_pos, &use_idx) in dirty.iter().enumerate() {
+        let (nth, node, patch) = &mut uses[use_idx];
+        let launchable = run.executables[*nth].launchable();
+        match patch {
+            Patch::Launch { work, updates, .. } => {
+                let mut changed = false;
+                for (u_idx, u) in updates.iter_mut().enumerate() {
+                    let addr = layout.addresses[u.slot] + u.offset;
+                    if addr == u.last_addr {
+                        continue;
+                    }
+                    if let Some(p_idx) = u.param_index {
+                        changed = true;
+                        work.params[p_idx] = if u.tma.is_some() {
+                            let (dp, ui, map) = tmas.next().expect("TMA prepared in phase 1");
+                            debug_assert_eq!((dp, ui), (dirty_pos, u_idx));
+                            map
+                        } else {
+                            Param::U64(addr)
+                        };
+                    }
+                }
+                if changed {
+                    // SAFETY: the node belongs to this graph or a loop in it. The context is current,
+                    // only addresses change, and the submission holds what is there.
+                    if let Err(err) = unsafe { work.set_with_scratch(launchable, *node, &mut ptrs) } {
+                        // Force every parameter on this node to refresh on retry so `work.params`
+                        // can never lag behind a subsequent relocation back to an old address.
+                        for u in updates.iter_mut() {
+                            u.last_addr = u64::MAX;
+                        }
+                        return Err(err.into());
+                    }
+                }
+                for u in updates.iter_mut() {
+                    u.last_addr = layout.addresses[u.slot] + u.offset;
+                }
+            }
+            Patch::Memory(action) => {
+                let mut params = layout.memory_node(context, action).expect("memory node");
+                // SAFETY: as above.
+                unsafe { set_node(launchable, *node, &mut params) }?;
+            }
             Patch::Send { work, slots } => {
-                let mut work = work.clone();
                 for (&slot, param) in slots.iter().zip(&mut work.params) {
                     *param = Param::U64(layout.addresses[slot]);
                 }
-                work
+                // SAFETY: as above, with the same function as the original node.
+                unsafe { work.set_with_scratch(launchable, *node, &mut ptrs) }?;
             }
-            Patch::Test { function, handle, flag } =>
-                test_flag(function, *handle, layout.flag(*flag)?, run.cancel.as_ref().map_or(0, Cancellation::address)),
-            Patch::Plain(action) => match action.as_ref() {
-                Action::Launch { kernel, certified, args, rets, scratch } => layout.bind(kernel, certified, args, rets, scratch)?,
-                _ => continue,
-            },
-        };
-        works.push(work);
-    }
-    let mut works = works.into_iter();
-    let context = gpu.context();
-    context.bind_to_thread()?;
-    for &(nth, node, ref patch) in uses {
-        let launchable = run.executables[nth].launchable();
-        if let Patch::Plain(action) = patch
-            && let Some(mut params) = layout.memory_node(context, action)
-        {
-            // SAFETY: the node belongs to this graph or a loop in it. The context is current,
-            // only addresses change, and the submission holds what is there.
-            unsafe { set_node(launchable, node, &mut params) }?;
-        } else {
-            let work = works.next().expect("every launch was bound");
-            // SAFETY: as above, with the same function as the original node.
-            unsafe { work.set(launchable, node) }?;
+            Patch::Test { function, handle, flag } => {
+                let mut work = test_flag(function, *handle, layout.addresses[*flag], cancel_addr);
+                // SAFETY: as above, with the same function as the original node.
+                unsafe { work.set_with_scratch(launchable, *node, &mut ptrs) }?;
+            }
         }
     }
     Ok(())
@@ -1692,10 +1772,30 @@ impl Builder<'_> {
                 Action::Collective { .. } => self.collective(graph, &waits)?,
                 // The host's, between the graphs of a run (`pieces`).
                 Action::Transfer { .. } | Action::Barrier => self.empty(graph, &waits)?,
-                Action::Launch { .. } | Action::Fill { .. } | Action::Copy { .. } => {
-                    let added = self.plain(graph, &waits, &node.action)?;
+                Action::Launch { ref kernel, ref certified, ref args, ref rets, ref scratch } => {
+                    let work = self.works[self.at.work].clone().expect("every launch was bound");
+                    self.at.work += 1;
+                    let added = self.launch(graph, &waits, work.clone())?;
                     if given {
-                        self.remember(node, added, Patch::Plain(Box::new(node.action.clone())));
+                        let patch = Self::launch_patch(
+                            self.layout,
+                            work,
+                            kernel.clone(),
+                            certified,
+                            args,
+                            rets,
+                            scratch,
+                        );
+                        self.remember(node, added, patch);
+                    }
+                    added
+                }
+                Action::Fill { .. } | Action::Copy { .. } => {
+                    let mut params = self.layout.memory_node(self.gpu.context(), &node.action).expect("memory node");
+                    // SAFETY: as in `launch`; the slots are as long as the node says, those of a copy being of one shape.
+                    let added = unsafe { add_node(graph, &waits, &mut params) }?;
+                    if given {
+                        self.remember(node, added, Patch::Memory(Box::new(node.action.clone())));
                     }
                     added
                 }
@@ -1899,21 +1999,96 @@ impl Builder<'_> {
         unsafe { work.add_to(graph, waits) }
     }
 
-    /// Adds a launch, a fill or a copy.
-    fn plain(
-        &mut self,
-        graph: sys::CUgraph,
-        waits: &[sys::CUgraphNode],
-        action: &Action,
-    ) -> Result<sys::CUgraphNode, DriverError> {
-        let context = self.gpu.context();
-        let Some(mut node) = self.layout.memory_node(context, action) else {
-            let work = self.works[self.at.work].clone().expect("every launch was bound");
-            self.at.work += 1;
-            return self.launch(graph, waits, work);
+    /// Builds a cached in-place launch patch recording only argument-rooted parameter slots so
+    /// relocations skip static weights/workspace validation and TMA re-encoding.
+    fn launch_patch(
+        layout: &Layout,
+        work: Work,
+        kernel: Kernel,
+        certified: &CertifiedLaunch,
+        args: &[Operand],
+        rets: &[Operand],
+        scratch: &[ScratchView],
+    ) -> Patch {
+        let abi = kernel.abi();
+        let mut arg_bound = vec![false; args.len()];
+        let mut ret_bound = vec![false; rets.len()];
+        let mut updates = Vec::new();
+        let make_operand = |param_index: Option<usize>,
+                            op: &Operand,
+                            abi_start: u8,
+                            tma: Option<TmaTiledSpec>,
+                            bound: Option<&mut bool>|
+         -> Option<ParamUpdate> {
+            Slot::argument_root(&layout.slots, op.slot)?;
+            if let Some(flag) = bound {
+                *flag = true;
+            }
+            Some(ParamUpdate {
+                param_index,
+                slot: op.slot,
+                offset: 0,
+                dtype: op.contract.dtype,
+                abi_start: u32::from(abi_start),
+                tma,
+                last_addr: layout.addresses[op.slot],
+            })
         };
-        // SAFETY: as in `launch`; the slots are as long as the node says, those of a copy being of one shape.
-        unsafe { add_node(graph, waits, &mut node) }
+        for (param_idx, binding) in certified.bindings().iter().enumerate() {
+            let entry = match *binding {
+                KernelParamBinding::DeviceArg(i) => {
+                    let idx = usize::from(i);
+                    make_operand(Some(param_idx), &args[idx], abi.starts.args[idx], None, Some(&mut arg_bound[idx]))
+                }
+                KernelParamBinding::DeviceRet(i) => {
+                    let idx = usize::from(i);
+                    make_operand(Some(param_idx), &rets[idx], abi.starts.rets[idx], None, Some(&mut ret_bound[idx]))
+                }
+                KernelParamBinding::TmaInput { arg_index, spec } => {
+                    let idx = usize::from(arg_index);
+                    make_operand(Some(param_idx), &args[idx], abi.starts.args[idx], Some(spec), Some(&mut arg_bound[idx]))
+                }
+                KernelParamBinding::TmaOutput { ret_index, spec } => {
+                    let idx = usize::from(ret_index);
+                    make_operand(Some(param_idx), &rets[idx], abi.starts.rets[idx], Some(spec), Some(&mut ret_bound[idx]))
+                }
+                KernelParamBinding::Scratch(i) => {
+                    let idx = usize::from(i);
+                    let view = &scratch[idx];
+                    Slot::argument_root(&layout.slots, view.slot).map(|_| ParamUpdate {
+                        param_index: Some(param_idx),
+                        slot: view.slot,
+                        offset: view.first,
+                        dtype: BufferDType::U8,
+                        abi_start: abi.scratch_specs[idx].min_align,
+                        tma: None,
+                        last_addr: layout.addresses[view.slot] + view.first,
+                    })
+                }
+                KernelParamBinding::ScalarU32(_)
+                | KernelParamBinding::ScalarU64(_)
+                | KernelParamBinding::ScalarF32Bits(_)
+                | KernelParamBinding::ScalarF64Bits(_) => None,
+            };
+            if let Some(update) = entry {
+                updates.push(update);
+            }
+        }
+        for (idx, (op, &bound)) in args.iter().zip(&arg_bound).enumerate() {
+            if !bound
+                && let Some(update) = make_operand(None, op, abi.starts.args[idx], None, None)
+            {
+                updates.push(update);
+            }
+        }
+        for (idx, (op, &bound)) in rets.iter().zip(&ret_bound).enumerate() {
+            if !bound
+                && let Some(update) = make_operand(None, op, abi.starts.rets[idx], None, None)
+            {
+                updates.push(update);
+            }
+        }
+        Patch::Launch { work, kernel, updates }
     }
 
     /// A handle for the condition of a loop in `graph`, undefined until a kernel sets it.

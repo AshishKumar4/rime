@@ -411,7 +411,8 @@ pub fn derive_planar_snake_band(
 }
 
 /// How many steps' loads as many bytes as a tile's output are, in FP32.
-const fn output_steps(dtype: MmaDType, tile_m: u32, tile_n: u32, tile_k: u32) -> u32 {
+/// Output-store steps per tile relative to one K-step (`output_bytes / stage_bytes`, rounded up).
+pub(crate) const fn output_steps(dtype: MmaDType, tile_m: u32, tile_n: u32, tile_k: u32) -> u32 {
     let loaded_bits = (tile_m as u128 + tile_n as u128) * tile_k as u128 * dtype.element_bits() as u128;
     let written_bits = tile_m as u128 * tile_n as u128 * 32;
     if loaded_bits == 0 || written_bits == 0 {
@@ -1303,7 +1304,9 @@ fn is_dense_2cta_256n(
     if !is_dense && !is_block_scaled_dense_pairable(req) {
         return false;
     }
-    if !facts.supports_cta_group_2 {
+    if !facts.supports_cta_group_2
+        || blackwell_max_active_clusters(facts.multiprocessors, 2) == 0
+    {
         return false;
     }
     let is_step = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
@@ -1361,7 +1364,9 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: NvidiaTargetFacts, tile_n: u3
     ) {
         return false;
     }
-    if !facts.supports_cta_group_2 {
+    if !facts.supports_cta_group_2
+        || blackwell_max_active_clusters(facts.multiprocessors, 2) == 0
+    {
         return false;
     }
     let clc_blocked = req.uses_clc && !matches!(req.kind, GemmKernelKind::Dense);
@@ -1619,6 +1624,11 @@ fn derive_blackwell_dc_tile_cluster(
     } else {
         (raw_cg, raw_cg)
     };
+    if cluster_ctas > 1
+        && blackwell_max_active_clusters(facts.multiprocessors, cluster_ctas) == 0
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     let local_m = tm / cg;
     let valid_lm = local_m == 128 || (local_m == 64 && !needs_m128);
     let n_align = if cg == 2 { 16 } else { 8 };

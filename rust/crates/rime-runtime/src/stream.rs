@@ -2,12 +2,11 @@ use std::collections::VecDeque;
 use std::mem::take;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
+use cuda_core::{Context, DriverError, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
-use crate::gpu::Transfers;
+use crate::gpu::{EventPool, PooledEvent, Transfers};
 use crate::graph::{Host, Hosted, Rendezvous};
-use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::{Graph, Launch, RuntimeError, Tensor};
 
@@ -23,36 +22,54 @@ pub struct Stream {
     raw: Arc<RawStream>,
     running: VecDeque<Submission>,
     uploads: Arc<Transfers>,
+    events: Arc<EventPool>,
+    /// Whether `running.back().finished` marks the exact tail of `raw` with nothing enqueued since.
+    tail_marked: bool,
 }
 
 pub(crate) struct Submission {
-    pub(crate) finished: Option<Event>,
+    pub(crate) finished: Option<Marker>,
     /// Leases on its buffers, and whatever else its work reads.
     _held: Box<dyn Send>,
 }
 
 struct Reserved {
-    finished: Event,
+    finished: Marker,
     resources: Box<dyn Send>,
 }
 
 impl Stream {
-    pub(crate) fn new(raw: Arc<cuda_core::Stream>, retirement: &Retirement, uploads: &Arc<Transfers>) -> Self {
+    pub(crate) fn new(
+        raw: Arc<cuda_core::Stream>,
+        retirement: &Retirement,
+        uploads: &Arc<Transfers>,
+        events: &Arc<EventPool>,
+    ) -> Self {
         Self {
             raw: RawStream::new(raw, retirement.clone()),
             running: VecDeque::new(),
             uploads: uploads.clone(),
+            events: events.clone(),
+            tail_marked: false,
         }
     }
 
     pub(crate) fn upload(&mut self, tensor: &Tensor, data: &[u8]) -> Result<(), RuntimeError> {
-        let mut staging = self.uploads.take(self.raw.context(), data.len())?;
-        // SAFETY: a buffer returns to the pool only when the last submission
-        // using it has retired. This call owns its exclusive lease.
-        unsafe { staging.upload(self, tensor, data) }
+        self.uploads.upload_slice(self.raw.context(), data.len())?.upload(self, tensor, data)
     }
 
     pub(crate) fn raw(&self) -> &Arc<RawStream> {
+        &self.raw
+    }
+
+    /// Clears tail-mark reuse before work is enqueued directly on the underlying stream.
+    pub(crate) fn invalidate_tail_mark(&mut self) {
+        self.tail_marked = false;
+    }
+
+    /// Returns the underlying stream for a direct enqueue outside `submit`, clearing tail-mark reuse.
+    pub(crate) fn raw_for_enqueue(&mut self) -> &Arc<RawStream> {
+        self.invalidate_tail_mark();
         &self.raw
     }
 
@@ -149,6 +166,7 @@ impl Stream {
         let buffers = graph.buffers(arguments, &executable);
         let kept = (executable.clone(), turn, graph.peers.clone(), ws_lease);
         let held = work.reserve(graph.context(), buffers, kept)?;
+        work.tail_marked = false;
         drop(work);
         let hosted = Hosted { queue: Some(queue), ranks, context: graph.context(), host, addresses: graph.addresses() };
         let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -159,6 +177,7 @@ impl Stream {
             unsafe { executable.launch(stream, hosted) }
         }));
         let mut work = lock();
+        work.tail_marked = false;
         work.running.push_back(Submission { finished: None, _held: held.resources });
         let recorded = graph.context().bind_to_thread().and_then(|()| work.record(held.finished));
         match launched {
@@ -166,26 +185,31 @@ impl Stream {
             Err(panic) => std::panic::resume_unwind(panic),
         }
         recorded?;
+        work.tail_marked = true;
         Ok(work)
     }
 
     /// A mark behind everything put on the stream so far, for another thread to wait at while this stream takes
-    /// more work.
+    /// more work. Reuses the tail submission's completion event when nothing else has been enqueued since.
     pub fn mark(&mut self) -> Result<Marker, RuntimeError> {
+        if self.tail_marked
+            && let Some(marker) = self.running.back().and_then(|submission| submission.finished.as_ref())
+        {
+            return Ok(marker.clone());
+        }
         let context = self.raw.context();
         // Whoever waits may wait long, so it sleeps.
-        let flags = sys::CUevent_flags_enum_CU_EVENT_BLOCKING_SYNC
-            | sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING;
-        let event = Owned::new(context.clone(), context.new_event_with_flags(Some(flags))?);
-        // SAFETY: the event and the stream are live, and making the event made their context current.
+        let event = self.events.take(context, true)?;
+        // SAFETY: the event and the stream are live, and taking the event made their context current.
         unsafe { sys::cuEventRecord(event.cu_event(), self.raw.cu_stream()) }.result()?;
-        Ok(Marker(event))
+        Ok(Marker(Arc::new(event)))
     }
 
     /// Order subsequent work after a marker, including one recorded in a
     /// peer context. CUDA takes the marker's current recording by value.
     pub fn after(&mut self, marker: &Marker) -> Result<(), RuntimeError> {
         self.raw.context().bind_to_thread()?;
+        self.tail_marked = false;
         marker.enqueue(&self.raw)?;
         Ok(())
     }
@@ -197,8 +221,8 @@ impl Stream {
         let joined = sent.and_then(|()| {
             let copy = peer.running.back().expect("a submitted transfer has its completion event");
             self.raw.context().bind_to_thread()?;
-            // SAFETY: both the event and stream live through this call.
-            unsafe { sys::cuStreamWaitEvent(self.raw.cu_stream(), copy.finished.as_ref().expect("a successful copy has an event").cu_event(), 0) }.result()?;
+            self.tail_marked = false;
+            copy.finished.as_ref().expect("a successful copy has an event").enqueue(&self.raw)?;
             Ok(())
         });
         if joined.is_err() {
@@ -214,9 +238,10 @@ impl Stream {
     ///
     /// `other` is a live stream of this stream's context, or one of CUDA's own (the legacy or per-thread default).
     pub unsafe fn wait_for(&mut self, other: sys::CUstream) -> Result<(), RuntimeError> {
+        self.tail_marked = false;
         let context = self.raw.context();
-        let event = Owned::new(context.clone(), context.new_event_with_flags(Some(sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING))?);
-        // SAFETY: the event and this stream are live, `other` is as the caller says, and making the event made their
+        let event = self.events.take(context, false)?;
+        // SAFETY: the event and this stream are live, `other` is as the caller says, and taking the event made their
         // context current. The wait holds what the event was when it was asked for, so the event may go after.
         unsafe {
             sys::cuEventRecord(event.cu_event(), other).result()?;
@@ -227,11 +252,14 @@ impl Stream {
 
     /// Lets go of the buffers of what is finished, for other streams to use, without waiting for the rest.
     pub fn release_finished(&mut self) -> Result<(), RuntimeError> {
-        while let Some((at, event)) = self.running.iter().enumerate()
+        while let Some((at, marker)) = self.running.iter().enumerate()
             .find_map(|(at, submission)| Some((at, submission.finished.as_ref()?)))
         {
-            if !event.query()? { break; }
+            if !marker.0.query()? { break; }
             for _ in 0..=at { self.running.pop_front(); }
+        }
+        if self.running.is_empty() {
+            self.tail_marked = false;
         }
         Ok(())
     }
@@ -246,7 +274,13 @@ impl Stream {
         &mut self,
         wait: impl FnOnce(&cuda_core::Stream) -> Result<T, DriverError>,
     ) -> Result<T, RuntimeError> {
+        self.tail_marked = false;
         let waited = wait(&self.raw)?;
+        for submission in &self.running {
+            if let Some(marker) = &submission.finished {
+                marker.0.mark_completed();
+            }
+        }
         self.running.clear();
         Ok(waited)
     }
@@ -265,13 +299,16 @@ impl Stream {
         RuntimeError: From<E>,
     {
         let held = self.reserve(context, buffers, kept)?;
+        self.tail_marked = false;
         // Keep ownership even if the driver cannot record the end. A
         // later event, a drain, or stream retirement can still release it.
         self.running.push_back(Submission { finished: None, _held: held.resources });
         let enqueued = enqueue(&self.raw);
         let recorded = self.record(held.finished);
         enqueued?;
-        Ok(recorded?)
+        recorded?;
+        self.tail_marked = true;
+        Ok(())
     }
 
     fn reserve<'a>(
@@ -284,7 +321,7 @@ impl Stream {
             return Err(INVALID_CONTEXT.into());
         }
         self.release_finished()?;
-        let finished = context.new_event_with_flags(None)?;
+        let finished = Marker(Arc::new(self.events.take(context, true)?));
         let buffers = buffers.into_iter();
         let mut leases = Vec::with_capacity(buffers.size_hint().0);
         for (storage, written) in buffers {
@@ -293,18 +330,23 @@ impl Stream {
         Ok(Reserved { finished, resources: Box::new((leases, kept)) })
     }
 
-    fn record(&mut self, finished: Event) -> Result<(), DriverError> {
+    fn record(&mut self, finished: Marker) -> Result<(), DriverError> {
         // SAFETY: the event and the stream are live in the current context.
-        unsafe { sys::cuEventRecord(finished.cu_event(), self.raw.cu_stream()) }.result()?;
+        unsafe { sys::cuEventRecord(finished.0.cu_event(), self.raw.cu_stream()) }.result()?;
         self.running.back_mut().expect("just submitted").finished = Some(finished);
         Ok(())
     }
 }
 
 /// A place in a [`Stream`]'s work: see [`Stream::mark`].
-pub struct Marker(Owned<Event>);
+#[derive(Clone)]
+pub struct Marker(Arc<PooledEvent>);
 
 impl Marker {
+    pub(crate) fn cu_event(&self) -> sys::CUevent {
+        self.0.cu_event()
+    }
+
     pub(crate) fn enqueue(&self, stream: &cuda_core::Stream) -> Result<(), DriverError> {
         // SAFETY: the stream is live and the caller made its context current.
         unsafe { self.enqueue_raw(stream.cu_stream()) }
@@ -332,11 +374,7 @@ impl Marker {
     ///
     /// The mark's CUDA context is the calling thread's current one after this.
     pub fn wait(&self) -> Result<(), RuntimeError> {
-        // Not through cuda-core, which would take an error the context has yet to report for this call's own.
-        // SAFETY: the context is live. Only this thread's current context changes.
-        unsafe { sys::cuCtxSetCurrent(self.0.context().cu_ctx()) }.result()?;
-        // SAFETY: the event is live.
-        Ok(unsafe { sys::cuEventSynchronize(self.0.cu_event()) }.result()?)
+        self.0.wait()
     }
 }
 

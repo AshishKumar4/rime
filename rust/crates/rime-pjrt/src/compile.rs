@@ -652,7 +652,17 @@ pub(crate) fn finish(
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let mut stacks = stacks::analyze(&local.program);
-    let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
+    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
+        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
+    let mut main = frames(
+        &mut local,
+        &hosted,
+        loops.as_ref().map(LoopTarget::parallelism),
+        (target, deterministic),
+        &mut without,
+        &mut declined,
+        &mut refused,
+    )?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
     let unknown = crate::frames::unknown(&local.program, &main);
     if !unknown.is_empty() {
@@ -668,8 +678,6 @@ pub(crate) fn finish(
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
     }
     let mut views = Views::default();
-    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
-        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
     if let Some(device) = &loops {
         let refused = BTreeSet::new();
         let hosted = &hosted;
@@ -1440,10 +1448,10 @@ impl Placer<'_> {
     /// bank's settled storage, eliminating both the temporary slice buffer and the copy launch.
     /// Returns `(min_work, max_work, require_seed)` for each root tensor whose surviving writers
     /// form a complete straight-line assembly eligible for `Assembly::elide`.
-    fn direct_parts(&mut self, frame: &mut Frame) -> HashMap<usize, (usize, usize, bool)> {
+    fn direct_parts(&mut self, frame: &mut Frame) -> BTreeMap<usize, (usize, usize, bool)> {
         type AssemblyCandidate = (usize, Value, Option<usize>, Vec<(usize, u64)>);
         if self.device.is_none() {
-            return HashMap::new();
+            return BTreeMap::new();
         }
         let mut candidates_by_work: Vec<(usize, Vec<AssemblyCandidate>)> = Vec::new();
         for nth in (0..frame.work.len()).rev() {
@@ -1464,7 +1472,7 @@ impl Placer<'_> {
             }
         }
         if candidates_by_work.is_empty() {
-            return HashMap::new();
+            return BTreeMap::new();
         }
         let (mut index, loop_writes, last_val_writer) = DirectIndex::build(self, frame);
         let mut fresh_roots: HashMap<usize, usize> = HashMap::new();
@@ -1739,7 +1747,7 @@ impl Placer<'_> {
             }
         }
         if placed.is_empty() {
-            return HashMap::new();
+            return BTreeMap::new();
         }
         let mut tagged: Vec<(usize, Work)> = frame.work.drain(..).enumerate().collect();
         tagged.retain_mut(|(_, work)| crate::fuse::omit_assembled(work, &placed));
@@ -1787,7 +1795,7 @@ impl Placer<'_> {
                 tagged = rebuilt;
             }
         }
-        let mut out = HashMap::new();
+        let mut out = BTreeMap::new();
         if !redirected_roots.is_empty() {
             for (wi, &(orig_wi, ref w)) in tagged.iter().enumerate() {
                 let pure_zero_root = (matches!(w.doing, Doing::Zero)

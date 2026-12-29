@@ -2812,15 +2812,24 @@ mod tests {
             Some(crate::plan::plan_region_with_output_dims(&request).unwrap())
         };
         let auto = planned(&graph, false).unwrap();
-        assert!(auto.splits.unwrap() > 1);
+        let auto_splits = auto.splits.unwrap();
+        assert!(auto_splits > 1);
         let PlanOutcome::Accepted(plan) = auto.outcome else { panic!("unadmitted product") };
         assert_eq!(plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
-        assert_eq!(plan.scratch_buffers[0].size_bytes, 64 * 2048 * 4);
-        assert_eq!(planned(&graph, true).unwrap().splits, Some(1));
+        assert_eq!(plan.scratch_buffers[0].size_bytes, u64::from(auto_splits) * 64 * 2048 * 4);
+        let det = planned(&graph, true).unwrap();
+        let det_splits = det.splits.unwrap();
+        assert!(det_splits > 1, "deterministic dense product splits via ordered partial planes");
+        let PlanOutcome::Accepted(det_plan) = det.outcome else { panic!("unadmitted deterministic product") };
+        assert_eq!(det_plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
+        assert_eq!(det_plan.scratch_buffers[0].size_bytes, u64::from(det_splits) * 64 * 2048 * 4);
         let Op::Composite { attrs, .. } = &mut graph.nodes.last_mut().unwrap().op else { unreachable!() };
         attrs.push(("requested_splits".into(), AttrVal::I64(3)));
         assert_eq!(planned(&graph, false).unwrap().splits, Some(3));
-        assert!(planned(&graph, true).is_none());
+        let det3 = planned(&graph, true).unwrap();
+        assert_eq!(det3.splits, Some(3));
+        let PlanOutcome::Accepted(det3_plan) = det3.outcome else { panic!("unadmitted deterministic requested_splits=3") };
+        assert_eq!(det3_plan.scratch_buffers[0].size_bytes, 3 * 64 * 2048 * 4);
     }
 
     /// Low-rank `K=16, N=2048, b_layout="kn"` BF16 products (`rime.gemm` and `rime.grouped_gmm`)
@@ -3556,29 +3565,29 @@ mod tests {
         }
 
         // Explicit `requested_splits > 1` must never be serialized to 1 launch by epilogue fusion:
-        // F32 emits a parallel split-K hooked pair preserving `requested_splits=2`, while BF16
-        // (which does not support multi-split bare TGMM) is cleanly declined.
-        {
-            let g_f32 = build_tgmm_graph(FusionDtype::F32, Some(2));
+        // both F32 and BF16 (generalized TGMM split-K pairs) emit a 2-launch hooked pair preserving
+        // `requested_splits=2`, while `deterministic=true` cleanly declines `requested_splits > 1`.
+        for out_dt in [FusionDtype::F32, FusionDtype::Bf16] {
+            let g_split = build_tgmm_graph(out_dt, Some(2));
             let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
-            let plan = rewrite_graph_admitted(&g_f32, sm80, &opts).expect("rewrite explicit f32 splits=2");
-            assert_eq!(plan.replacements.len(), 1, "explicit F32 requested_splits=2 should emit split pair: {plan:?}");
+            let plan = rewrite_graph_admitted(&g_split, sm80, &opts).expect("rewrite explicit splits=2");
+            assert_eq!(plan.replacements.len(), 1, "explicit {out_dt:?} requested_splits=2 should emit split pair: {plan:?}");
             let rep = &plan.replacements[0];
             assert!(
                 rep.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)),
-                "explicit requested_splits=2 must be preserved, got {:?}",
+                "explicit {out_dt:?} requested_splits=2 must be preserved, got {:?}",
                 rep.attrs
             );
             let (stage4, compiled) = plan_and_compile_tgmm(rep);
-            assert!(!stage4.scratch_buffers.is_empty(), "split-K hooked pair needs FP32 sums scratch");
-            assert_eq!(compiled.launches.len(), 2, "split-K hooked TGMM must emit 2-launch pair");
+            assert!(!stage4.scratch_buffers.is_empty(), "{out_dt:?} split-K hooked pair needs FP32 sums scratch");
+            assert_eq!(compiled.launches.len(), 2, "{out_dt:?} split-K hooked TGMM must emit 2-launch pair");
 
-            let g_bf16 = build_tgmm_graph(FusionDtype::Bf16, Some(2));
-            let plan_bf16 = rewrite_graph_admitted(&g_bf16, sm80, &opts).expect("rewrite explicit bf16 splits=2");
+            let det_opts = RewriteOptions { deterministic: true, use_cost_gate: false, ..RewriteOptions::default() };
+            let plan_det = rewrite_graph_admitted(&g_split, sm80, &det_opts).expect("rewrite deterministic splits=2");
             assert!(
-                plan_bf16.replacements.is_empty(),
-                "BF16 explicit requested_splits=2 must be declined, got {:?}",
-                plan_bf16.replacements
+                plan_det.replacements.is_empty(),
+                "{out_dt:?} explicit requested_splits=2 under deterministic=true must be declined, got {:?}",
+                plan_det.replacements
             );
         }
     }

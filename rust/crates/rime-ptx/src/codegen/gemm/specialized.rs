@@ -691,18 +691,13 @@ fn build_spec_hopper(
         body.push(format!("mul.lo.u32 %r_kcoord, {step}, {tile_k};"));
         emit_spec_tma_load(body, cfg, a_bytes, b_bytes, sbase, bar);
     }));
-    body.push("L_PROD_EXIT:".into());
-    body.push("ret;".into());
-
-    body.push("L_CONSUMER:".into());
-    body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc};"));
-    body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
-    body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride};"));
-    body.push("shr.u32 %r_w4, %r_twg, 5;".into());
-    body.push("and.b32 %r_ln, %r_twg, 31;".into());
-    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    let a_cwg_reg = crate::codegen::ir::emit_hopper_consumer_entry(
+        &mut body,
+        cons_inc,
+        consumer_wgs,
+        cwg_a_stride,
+        true,
+    );
     for fi in 0..total_acc {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
@@ -722,7 +717,7 @@ fn build_spec_hopper(
             k_sub_stride_bytes, (a_mn_atom_bytes, b_mn_atom_bytes),
         );
         crate::codegen::ir::emit_smem_desc_steps(
-            body, "%r_sbase", Some("%r_cwg_a"), (desc_a, desc_b), &offsets, |body, idx, da, db| {
+            body, "%r_sbase", a_cwg_reg, (desc_a, desc_b), &offsets, |body, idx, da, db| {
                 let p = (idx as usize) % p_cnt;
                 body.push(format_hopper_wgmma_ss_inst_major(
                     cfg.dtype,
@@ -3797,72 +3792,84 @@ mod tests {
             if accumulate {
                 for b in 0..b_cnt {
                     for r in 0..m {
-                        for c in r..m {
-                            let v = (((b * 7 + r * 3 + c * 5) % 11) as f32 - 5.0) * 0.25;
-                            acc_f32[(b * m + r) * m + c] = v;
-                            acc_f32[(b * m + c) * m + r] = v;
+                        for c in 0..m {
+                            // Deliberately asymmetric (`acc[r, c] != acc[c, r]`) so upper & lower
+                            // triangle accumulator reads are both verified independently.
+                            acc_f32[(b * m + r) * m + c] =
+                                (((b * 7 + r * 13 + c * 5) % 19) as f32 - 9.0) * 0.25;
                         }
                     }
                 }
             }
             let acc_bytes: Vec<u8> = acc_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let mut buffers = vec![a_bytes];
-            let mut params: Vec<(&str, ParamVal)> = if gk.uses_tma {
-                let tma = &gk.formal_abi.tma_expectations[0];
-                let (rows, cols) = if a_km { (k, m) } else { (m, k) };
-                let p = if let Some(b) = batch {
-                    ParamVal::Tma3d {
-                        buf: 0,
-                        batches: b as u32,
-                        rows: rows as u32,
-                        cols: cols as u32,
-                        box_rows: tma.box_dim[1],
-                        box_cols: tma.box_dim[0],
-                        elem_bytes: 2,
-                    }
-                } else {
-                    ParamVal::Tma2d {
-                        buf: 0,
-                        rows: rows as u32,
-                        cols: cols as u32,
-                        box_rows: tma.box_dim[1],
-                        box_cols: tma.box_dim[0],
-                        elem_bytes: 2,
-                    }
-                };
-                vec![("tmap_a", p)]
-            } else {
-                vec![("p_a", ParamVal::Buf(0))]
-            };
-            if accumulate {
-                params.push(("p_acc_in", ParamVal::Buf(buffers.len())));
-                buffers.push(acc_bytes);
-            }
-            let out_idx = buffers.len();
-            buffers.push(vec![0u8; b_cnt * m * m * 4]);
-            params.push(("p_out", ParamVal::Buf(out_idx)));
-            if let Some(b) = batch {
-                params.push(("p_batch", ParamVal::U32(b as u32)));
-            }
-            params.push(("p_m", ParamVal::U32(m as u32)));
-            params.push(("p_k", ParamVal::U32(k as u32)));
-
-            let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, buffers);
-            let got = read_f32s(&res.buffers[out_idx]);
-            for b in 0..b_cnt {
-                for r in 0..m {
-                    for c in 0..m {
-                        let mut exp = if accumulate { acc_f32[(b * m + r) * m + c] as f64 } else { 0.0 };
-                        for kk in 0..k {
-                            let av = if a_km { a_f32[(b * k + kk) * m + r] } else { a_f32[(b * m + r) * k + kk] } as f64;
-                            let bv = if a_km { a_f32[(b * k + kk) * m + c] } else { a_f32[(b * m + c) * k + kk] } as f64;
-                            exp += av * bv;
+            for &inplace in if accumulate { [false, true].as_slice() } else { [false].as_slice() } {
+                let mut buffers = vec![a_bytes.clone()];
+                let mut params: Vec<(&str, ParamVal)> = if gk.uses_tma {
+                    let tma = &gk.formal_abi.tma_expectations[0];
+                    let (rows, cols) = if a_km { (k, m) } else { (m, k) };
+                    let p = if let Some(b) = batch {
+                        ParamVal::Tma3d {
+                            buf: 0,
+                            batches: b as u32,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: tma.box_dim[1],
+                            box_cols: tma.box_dim[0],
+                            elem_bytes: 2,
                         }
-                        let actual = got[(b * m + r) * m + c] as f64;
-                        assert!(
-                            (actual - exp).abs() < 1e-3,
-                            "{target_sm} batch={batch:?} ({m},{k}) a_km={a_km} acc={accumulate} mismatch at ({b},{r},{c}): {actual} vs {exp}"
-                        );
+                    } else {
+                        ParamVal::Tma2d {
+                            buf: 0,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: tma.box_dim[1],
+                            box_cols: tma.box_dim[0],
+                            elem_bytes: 2,
+                        }
+                    };
+                    vec![("tmap_a", p)]
+                } else {
+                    vec![("p_a", ParamVal::Buf(0))]
+                };
+                let out_idx = if accumulate && inplace {
+                    let idx = buffers.len();
+                    buffers.push(acc_bytes.clone());
+                    params.push(("p_acc_in", ParamVal::Buf(idx)));
+                    params.push(("p_out", ParamVal::Buf(idx)));
+                    idx
+                } else {
+                    if accumulate {
+                        params.push(("p_acc_in", ParamVal::Buf(buffers.len())));
+                        buffers.push(acc_bytes.clone());
+                    }
+                    let idx = buffers.len();
+                    buffers.push(vec![0u8; b_cnt * m * m * 4]);
+                    params.push(("p_out", ParamVal::Buf(idx)));
+                    idx
+                };
+                if let Some(b) = batch {
+                    params.push(("p_batch", ParamVal::U32(b as u32)));
+                }
+                params.push(("p_m", ParamVal::U32(m as u32)));
+                params.push(("p_k", ParamVal::U32(k as u32)));
+
+                let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, buffers);
+                let got = read_f32s(&res.buffers[out_idx]);
+                for b in 0..b_cnt {
+                    for r in 0..m {
+                        for c in 0..m {
+                            let mut exp = if accumulate { acc_f32[(b * m + r) * m + c] as f64 } else { 0.0 };
+                            for kk in 0..k {
+                                let av = if a_km { a_f32[(b * k + kk) * m + r] } else { a_f32[(b * m + r) * k + kk] } as f64;
+                                let bv = if a_km { a_f32[(b * k + kk) * m + c] } else { a_f32[(b * m + c) * k + kk] } as f64;
+                                exp += av * bv;
+                            }
+                            let actual = got[(b * m + r) * m + c] as f64;
+                            assert!(
+                                (actual - exp).abs() < 1e-3,
+                                "{target_sm} batch={batch:?} ({m},{k}) a_km={a_km} acc={accumulate} inplace={inplace} mismatch at ({b},{r},{c}): {actual} vs {exp}"
+                            );
+                        }
                     }
                 }
             }

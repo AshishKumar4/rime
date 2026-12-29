@@ -720,6 +720,24 @@ impl<'a> AttrMap<'a> {
         }
     }
 
+    /// Consumes optional `"inplace"` and `"accumulate"` flags, returning `(accumulate, want_inplace)`
+    /// and enforcing that in-place accumulator aliasing requires `accumulate = true`.
+    pub(crate) fn take_accumulate_and_inplace(
+        &mut self,
+        has_inplace_accumulator: bool,
+    ) -> Result<(bool, bool), XlaError> {
+        let inplace = self.take_bool("inplace", false)?;
+        let want_inplace = has_inplace_accumulator || inplace;
+        let accumulate = self.take_bool("accumulate", want_inplace)?;
+        if want_inplace && !accumulate {
+            return Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: "in-place accumulator aliasing requires accumulate=true".into(),
+            });
+        }
+        Ok((accumulate, want_inplace))
+    }
+
     pub(crate) fn take_opt_bool(&mut self, key: &str) -> Result<Option<bool>, XlaError> {
         self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
@@ -3177,17 +3195,12 @@ mod tests {
                 ],
                 ..dyn_buf_spec
             }],
-            scratch_specs: vec![FormalScratchSpec {
-                min_align: 16,
-                size_factors: [
-                    ScratchFactor::GridDim(0),
-                    ScratchFactor::Fixed(512),
-                    ScratchFactor::One,
-                    ScratchFactor::One,
-                ],
-                needs_initialized: false,
-                writes_output: true,
-            }],
+            scratch_specs: vec![FormalScratchSpec::new(
+                16,
+                [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
+                false,
+                true,
+            )],
             allowed_aliases: Vec::new(),
             zeroed_ret_indices: Vec::new(),
             required_block: [128, 1, 1],

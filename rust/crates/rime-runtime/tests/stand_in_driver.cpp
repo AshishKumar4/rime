@@ -413,12 +413,21 @@ CUresult become(Node* node, CUgraphNodeParams* params) {
         }
         case CU_GRAPH_NODE_TYPE_MEMSET: {
             CUDA_MEMSET_NODE_PARAMS_v2 set = params->memset;
-            if (set.elementSize != 1 || set.height != 1 || set.ctx != current) return CUDA_ERROR_INVALID_VALUE;
+            bool valid_size = set.elementSize == 1 || set.elementSize == 2 || set.elementSize == 4;
+            if (!valid_size || (set.dst % set.elementSize) != 0 || set.height != 1 || set.ctx != current)
+                return CUDA_ERROR_INVALID_VALUE;
+            size_t total_bytes = set.width * set.elementSize;
             name("memset", set.dst);
             node->run = [=] {
                 touch("memset", set.dst);
-                std::memset(reinterpret_cast<void*>(set.dst), int(set.value), set.width);
-                note("memset ", set.dst, " ", set.value, " ", set.width, " 0");
+                if (set.elementSize == 1) {
+                    std::memset(reinterpret_cast<void*>(set.dst), int(set.value & 0xFFu), set.width);
+                } else if (set.elementSize == 2) {
+                    std::fill_n(reinterpret_cast<uint16_t*>(set.dst), set.width, static_cast<uint16_t>(set.value & 0xFFFFu));
+                } else {
+                    std::fill_n(reinterpret_cast<uint32_t*>(set.dst), set.width, static_cast<uint32_t>(set.value));
+                }
+                note("memset ", set.dst, " ", set.value, " ", total_bytes, " 0");
             };
             break;
         }
@@ -745,6 +754,7 @@ CUresult CUDAAPI cuMemcpyHtoDAsync(CUdeviceptr to, const void* from, size_t byte
     return submit(stream, [=] {
         touch("upload", to);
         std::memcpy(reinterpret_cast<void*>(to), from, bytes);
+        note("upload ", to, " ", bytes, " ", id(stream));
     });
 }
 CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUstream stream) {
