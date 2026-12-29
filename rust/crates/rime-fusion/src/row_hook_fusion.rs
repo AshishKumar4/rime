@@ -22,6 +22,274 @@ use crate::ir::{
     ValueId,
 };
 
+#[derive(Clone, Copy)]
+struct RowHookCtx<'a> {
+    graph: &'a Graph,
+    index: &'a GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &'a RewriteOptions,
+    claimed: &'a HashSet<NodeId>,
+}
+
+/// Strictly parses an optional typed attribute, returning `None` if `key` is present with a
+/// mismatched value type or duplicated (preserving invalid attributes for Stage 4 contract validation).
+fn opt_attr<'a, T>(
+    attrs: &'a [(String, AttrVal)],
+    key: &str,
+    default: T,
+    parse: impl Fn(&'a AttrVal) -> Option<T>,
+) -> Option<T> {
+    let mut out = default;
+    let mut seen = false;
+    for (k, v) in attrs {
+        if k == key {
+            if seen {
+                return None;
+            }
+            out = parse(v)?;
+            seen = true;
+        }
+    }
+    Some(out)
+}
+
+fn opt_attr_bool(attrs: &[(String, AttrVal)], key: &str, default: bool) -> Option<bool> {
+    opt_attr(attrs, key, default, |v| match v { AttrVal::Bool(b) => Some(*b), _ => None })
+}
+
+fn opt_attr_str<'a>(attrs: &'a [(String, AttrVal)], key: &str, default: &'a str) -> Option<&'a str> {
+    opt_attr(attrs, key, default, |v| match v { AttrVal::Str(s) => Some(s.as_str()), _ => None })
+}
+
+/// Matched pre-norm residual add `sum = x + branch` (either direct IO-dtype `Add` or narrowed
+/// `Convert(io_dtype, Add(widen(x), widen(branch)))`) feeding `rime.row_norm_fwd(residual="none")`
+/// through zero or more dtype-preserving `Reshape`/`Bitcast` views.
+pub(crate) struct UpstreamResidualAdd {
+    pub(crate) x_val: ValueId,
+    pub(crate) branch_val: ValueId,
+    pub(crate) sum_val: ValueId,
+    pub(crate) sum_escapes: bool,
+    pub(crate) replaced_nodes: Vec<NodeId>,
+    pub(crate) sum_bytes: u64,
+    pub(crate) severed_bytes: u64,
+    pub(crate) severed_cnt: usize,
+}
+
+/// Matches an upstream residual `Add` feeding `norm_id`'s operand 0 (`norm_x`, logical `[rows, cols]`)
+/// whose arithmetic is bit-identical to `rows/norm.rs`'s `ResidualMode::Add`
+/// (`round_to_io(f32(x) + f32(branch))`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn match_upstream_residual_add(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    norm_id: NodeId,
+    norm_x: ValueId,
+    rows: u64,
+    cols: u64,
+    other_norm_operands: &[ValueId],
+    extra_region_nodes: &[NodeId],
+) -> Option<UpstreamResidualAdd> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let total_elems = rows.checked_mul(cols)?;
+    let norm_x_sh = graph.value_shape(norm_x);
+    let io_dt = norm_x_sh.dtype;
+    io_dt.to_row_io_dtype()?;
+    if norm_x_sh.num_elements() != Some(total_elems) {
+        return None;
+    }
+
+    // Walk backward across zero or more dtype-preserving `Reshape`/`Bitcast` bridges from `norm_x`
+    // to the candidate `Add` (or narrowed F32 `Add`) output `sum_val`.
+    let mut bridge_nodes: Vec<NodeId> = Vec::new();
+    let mut seen_vals: HashSet<ValueId> = HashSet::from([norm_x]);
+    let mut cur = norm_x;
+    loop {
+        let (pid, _) = index.producer_of(cur)?;
+        if claimed.contains(&pid) || pid == norm_id {
+            return None;
+        }
+        let pnode = graph.node(pid);
+        match &pnode.op {
+            Op::Reshape | Op::Bitcast if pnode.operands.len() == 1 && pnode.results.len() == 1 => {
+                let src = pnode.operands[0];
+                let src_sh = graph.value_shape(src);
+                if src_sh.dtype != io_dt
+                    || src_sh.num_elements() != Some(total_elems)
+                    || !seen_vals.insert(src)
+                {
+                    return None;
+                }
+                bridge_nodes.push(pid);
+                cur = src;
+            }
+            _ => break,
+        }
+    }
+
+    let sum_val = cur;
+    let sum_sh = graph.value_shape(sum_val);
+    let (sum_id, _) = index.producer_of(sum_val)?;
+    if claimed.contains(&sum_id) || sum_id == norm_id {
+        return None;
+    }
+    let sum_node = graph.node(sum_id);
+
+    let (x_val, branch_val, mut core_nodes, widen_candidates): (
+        ValueId,
+        ValueId,
+        Vec<NodeId>,
+        [Option<NodeId>; 2],
+    ) = match &sum_node.op {
+        Op::Binary(BinaryOp::Add) if sum_node.operands.len() == 2 && sum_node.results.len() == 1 => {
+            let lhs = sum_node.operands[0];
+            let rhs = sum_node.operands[1];
+            let lhs_sh = graph.value_shape(lhs);
+            let rhs_sh = graph.value_shape(rhs);
+            if lhs_sh.dtype != io_dt
+                || rhs_sh.dtype != io_dt
+                || lhs_sh.dims != sum_sh.dims
+                || rhs_sh.dims != sum_sh.dims
+            {
+                return None;
+            }
+            (lhs, rhs, vec![sum_id], [None, None])
+        }
+        Op::Convert
+            if sum_node.operands.len() == 1
+                && sum_node.results.len() == 1
+                && matches!(io_dt, Dtype::Bf16 | Dtype::F16) =>
+        {
+            let f32_add_val = sum_node.operands[0];
+            if graph.value_shape(f32_add_val).dtype != Dtype::F32 {
+                return None;
+            }
+            let (add_id, _) = index.producer_of(f32_add_val)?;
+            if claimed.contains(&add_id) || add_id == norm_id || add_id == sum_id {
+                return None;
+            }
+            let add_node = graph.node(add_id);
+            if !matches!(add_node.op, Op::Binary(BinaryOp::Add))
+                || add_node.operands.len() != 2
+                || add_node.results.len() != 1
+            {
+                return None;
+            }
+            let add_only: HashSet<NodeId> = [add_id, sum_id].into_iter().collect();
+            if index.escapes(f32_add_val, &add_only) {
+                return None;
+            }
+            let unwrap_widen = |op_v: ValueId| -> (ValueId, Option<NodeId>) {
+                if let Some((wid, _)) = index.producer_of(op_v)
+                    && !claimed.contains(&wid)
+                    && wid != norm_id
+                    && wid != sum_id
+                    && wid != add_id
+                    && matches!(graph.node(wid).op, Op::Convert)
+                    && graph.node(wid).operands.len() == 1
+                {
+                    let src = graph.node(wid).operands[0];
+                    if matches!(graph.value_shape(src).dtype, Dtype::Bf16 | Dtype::F16) {
+                        return (src, Some(wid));
+                    }
+                }
+                (op_v, None)
+            };
+            let (raw0, wid0) = unwrap_widen(add_node.operands[0]);
+            let (raw1, wid1) = unwrap_widen(add_node.operands[1]);
+            let sh0 = graph.value_shape(raw0);
+            let sh1 = graph.value_shape(raw1);
+            sh0.dtype.to_row_io_dtype()?;
+            sh1.dtype.to_row_io_dtype()?;
+            if sh0.dims != sum_sh.dims || sh1.dims != sum_sh.dims {
+                return None;
+            }
+            let (xv, bv) = if sh0.dtype == io_dt {
+                (raw0, raw1)
+            } else if sh1.dtype == io_dt {
+                (raw1, raw0)
+            } else {
+                return None;
+            };
+            (xv, bv, vec![add_id, sum_id], [wid0, wid1])
+        }
+        _ => return None,
+    };
+
+    // Absorb private widening converts whose results feed only the replaced region.
+    let mut region_set: HashSet<NodeId> = HashSet::with_capacity(core_nodes.len() + bridge_nodes.len() + 4);
+    region_set.insert(norm_id);
+    region_set.extend(extra_region_nodes.iter().copied());
+    region_set.extend(core_nodes.iter().copied());
+    for wid in widen_candidates.into_iter().flatten() {
+        if region_set.contains(&wid) {
+            continue;
+        }
+        let wres = graph.node(wid).results[0];
+        if !index.escapes(wres, &region_set) {
+            region_set.insert(wid);
+            core_nodes.push(wid);
+        }
+    }
+
+    // Absorb private Reshape/Bitcast bridges walking from `norm_id` back toward `sum_val`.
+    let mut replaced_nodes = core_nodes;
+    for &bid in &bridge_nodes {
+        let bres = graph.node(bid).results[0];
+        if !index.escapes(bres, &region_set) {
+            region_set.insert(bid);
+            replaced_nodes.push(bid);
+        }
+    }
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    replaced_nodes.dedup();
+
+    // Verify no operand of the fused norm (including `x_val`, `branch_val`, weight, bias, gate, or
+    // epilogue sides) transitively depends on any replaced add/bridge node.
+    let mut operand_producers: HashSet<NodeId> = HashSet::new();
+    for &op_v in [x_val, branch_val].iter().chain(other_norm_operands.iter()) {
+        if let Some((pid, _)) = index.producer_of(op_v) {
+            if region_set.contains(&pid) {
+                return None;
+            }
+            operand_producers.insert(pid);
+        }
+    }
+    if !operand_producers.is_empty() && index.reaches_any(graph, &replaced_nodes, &operand_producers) {
+        return None;
+    }
+
+    let sum_escapes = index.escapes(sum_val, &region_set);
+    let sum_bytes = sum_sh.byte_size().unwrap_or(0);
+    let side_slots = [
+        SlotShape::bound(x_val, graph.value_shape(x_val).dtype, vec![rows, cols]),
+        SlotShape::bound(branch_val, graph.value_shape(branch_val).dtype, vec![rows, cols]),
+    ];
+    let mut seen_severed = HashSet::new();
+    let mut only_region_memo = std::collections::HashMap::new();
+    let (severed_bytes, severed_cnt) = severed_side_materialization_cost(
+        graph,
+        index,
+        &side_slots,
+        &region_set,
+        &mut seen_severed,
+        &mut only_region_memo,
+    );
+
+    Some(UpstreamResidualAdd {
+        x_val,
+        branch_val,
+        sum_val,
+        sum_escapes,
+        replaced_nodes,
+        sum_bytes,
+        severed_bytes,
+        severed_cnt,
+    })
+}
+
 /// Absorbs fusible elementwise consumers and next-site sum-of-squares reductions into Stage 4
 /// `rows` composites.
 pub fn fuse_row_hooks(
@@ -43,9 +311,7 @@ pub fn fuse_row_hooks(
         let Some(&primary_val) = node.results.first() else {
             continue;
         };
-        let Some(grid) = TileGrid::from_shape(graph.value_shape(primary_val)) else {
-            continue;
-        };
+        let ctx = RowHookCtx { graph, index, target, options, claimed };
         let rep = match name.as_str() {
             "rime.row_norm_bwd" => {
                 if attrs.iter().any(|(k, v)| {
@@ -53,102 +319,47 @@ pub fn fuse_row_hooks(
                 }) {
                     None
                 } else {
-                    try_hook_row_norm_bwd(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                        primary_val,
-                        &grid,
-                    )
-                }
-            }
-            "rime.row_norm_fwd" => {
-                if attrs.iter().any(|(k, _)| k == "hook") {
-                    None
-                } else {
-                    try_hook_row_norm_fwd(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                        primary_val,
-                        &grid,
-                    )
-                }
-            }
-            "rime.mhc_collapsed_norm" => {
-                let is_bwd = attrs
-                    .iter()
-                    .find_map(|(k, v)| match (k.as_str(), v) {
-                        ("backward", AttrVal::Bool(b)) => Some(*b),
-                        _ => None,
+                    TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
+                        try_hook_row_norm_bwd(ctx, node.id, attrs, primary_val, &grid)
                     })
-                    .unwrap_or(false);
-                if is_bwd {
-                    if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
-                        None
-                    } else {
-                        try_hook_mhc_collapsed_bwd(
-                            graph,
-                            index,
-                            target,
-                            options,
-                            claimed,
-                            node.id,
-                            attrs,
-                            primary_val,
-                            &grid,
-                        )
+                }
+            }
+            "rime.row_norm_fwd" => try_fuse_row_norm_fwd(ctx, node.id, attrs),
+            "rime.mhc_collapsed_norm" => {
+                match opt_attr_bool(attrs, "backward", false) {
+                    Some(true) => {
+                        if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
+                            None
+                        } else {
+                            TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
+                                try_hook_mhc_collapsed_bwd(ctx, node.id, attrs, primary_val, &grid)
+                            })
+                        }
                     }
-                } else if attrs.iter().any(|(k, _)| k == "epilogue_hook") {
-                    None
-                } else {
-                    try_hook_mhc_collapsed_fwd(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                        primary_val,
-                        &grid,
-                    )
+                    Some(false) => {
+                        if attrs.iter().any(|(k, _)| k == "epilogue_hook") {
+                            None
+                        } else {
+                            TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
+                                try_hook_mhc_collapsed_fwd(ctx, node.id, attrs, primary_val, &grid)
+                            })
+                        }
+                    }
+                    None => None,
                 }
             }
             "rime.gated_read" => {
                 if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
                     None
                 } else {
-                    try_hook_gated_read_bwd(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                    )
+                    try_hook_gated_read_bwd(ctx, node.id, attrs)
                 }
             }
-            "rime.mhc_stream_mix" => try_fuse_mhc_stream_mix_squares(
-                graph,
-                index,
-                target,
-                options,
-                claimed,
-                node.id,
-                attrs,
-                primary_val,
-                &grid,
-            ),
+            "rime.mhc_stream_mix" => {
+                TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
+                    try_fuse_mhc_stream_mix_squares(ctx, node.id, attrs, primary_val, &grid)
+                })
+            }
             _ => None,
         };
         let Some(rep) = rep else {
@@ -165,24 +376,13 @@ pub fn fuse_row_hooks(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_hook_gated_read_bwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
-    let is_backward = orig_attrs
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            ("backward", AttrVal::Bool(b)) => Some(*b),
-            _ => None,
-        })
-        .unwrap_or(false);
-    if !is_backward {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    if !opt_attr_bool(orig_attrs, "backward", false)? {
         return None;
     }
     let ways = orig_attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
@@ -211,14 +411,7 @@ fn try_hook_gated_read_bwd(
         ways,
     )?;
 
-    let mut operands: Vec<SlotShape> = anchor_node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = graph.bound_slots(&anchor_node.operands);
     operands.extend(compiled.sides.iter().cloned());
 
     // Hooked `rime.gated_read` backward ABI: `[d_up, hook_outs...]`.
@@ -246,81 +439,202 @@ fn try_hook_gated_read_bwd(
         return None;
     }
 
-    Some(Replacement {
-        anchor: anchor_id,
+    Some(Replacement::new(
+        anchor_id,
         replaced_nodes,
-        composite_name: "rime.gated_read".to_owned(),
+        "rime.gated_read",
         attrs,
         operands,
         results,
         estimated_saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_hook_row_norm_fwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+/// Compiles a single-output post-norm forward epilogue hook on `y_val`, preserving `y_val`'s
+/// source rounding site and enforcing the row-hook validation and cost gates.
+fn compile_forward_norm_epilogue(
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
-    orig_attrs: &[(String, AttrVal)],
     y_val: ValueId,
     grid: &TileGrid,
-) -> Option<Replacement> {
-    let ep = orig_attrs
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            ("epilogue", AttrVal::Str(s)) => Some(s.as_str()),
-            _ => None,
-        })
-        .unwrap_or("plain");
-    if ep != "plain" {
+) -> Option<(crate::hook_build::ForwardElementwiseRegion, crate::hook_build::CompiledHook, f64)> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    let region = collect_row_hook_region(graph, index, claimed, anchor_id, y_val, grid)?;
+    // Single-output forward epilogue replaces `results[0]`, so `y_val` must be private to the
+    // consumer chain and produce exactly one escaping elementwise output.
+    if index.escapes(y_val, &region.region_set) || region.outputs.len() != 1 {
         return None;
     }
-    try_hook_forward_norm_epilogue(
+    let compiled = compile_hook_subgraph(
+        graph,
+        index,
+        grid,
+        &[y_val],
+        &region.compile_nodes,
+        &region.outputs,
+        true,
+    )?;
+    if compiled.program.outputs().len() != 1
+        || validate_row_program(&compiled.program, 1, target).is_err()
+    {
+        return None;
+    }
+    let saved_s = row_hook_saved_seconds(
         graph,
         index,
         target,
-        options,
-        claimed,
-        anchor_id,
-        orig_attrs,
         y_val,
-        grid,
-        "rime.row_norm_fwd",
-        "hook",
-    )
+        &compiled.sides,
+        &region.region_set,
+    );
+    if options.use_cost_gate && saved_s <= 0.0 {
+        return None;
+    }
+    Some((region, compiled, saved_s))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Absorbs an upstream pre-norm residual `Add` (`residual="none" -> "add"`) and/or a downstream
+/// post-norm elementwise epilogue hook (`hook=`) into `rime.row_norm_fwd`.
+fn try_fuse_row_norm_fwd(
+    ctx: RowHookCtx<'_>,
+    anchor_id: NodeId,
+    orig_attrs: &[(String, AttrVal)],
+) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    let anchor_node = graph.node(anchor_id);
+    let x_val = *anchor_node.operands.first()?;
+    let x_grid = TileGrid::from_shape(graph.value_shape(x_val))?;
+    let ep = opt_attr_str(orig_attrs, "epilogue", "plain")?;
+    let residual = opt_attr_str(orig_attrs, "residual", "none")?;
+    let has_total = opt_attr_bool(orig_attrs, "has_total", false)?;
+    let has_weight = opt_attr_bool(orig_attrs, "has_weight", true)?;
+    let has_bias = opt_attr_bool(orig_attrs, "has_bias", false)?;
+    let has_hook = orig_attrs.iter().any(|(k, _)| k == "hook");
+
+    // 1. Check optional downstream post-norm epilogue hook on `y` (`epilogue="plain"`, no hook yet).
+    let y_val = *anchor_node.results.first()?;
+    let downstream = if ep == "plain" && !has_hook {
+        TileGrid::from_shape(graph.value_shape(y_val))
+            .and_then(|y_grid| compile_forward_norm_epilogue(ctx, anchor_id, y_val, &y_grid))
+    } else {
+        None
+    };
+
+    // 2. Check optional upstream pre-norm residual `Add` (`residual="none"`, `!has_total`).
+    let branch_insert_idx = 1 + usize::from(has_weight) + usize::from(has_bias);
+    let upstream_add = if residual == "none" && !has_total && anchor_node.operands.len() >= branch_insert_idx {
+        let mut other_ops: Vec<ValueId> = anchor_node.operands[1..].to_vec();
+        let mut extra_nodes: Vec<NodeId> = Vec::new();
+        if let Some((ref region, ref compiled, _)) = downstream {
+            other_ops.extend(compiled.sides.iter().filter_map(|s| s.value));
+            extra_nodes.extend(region.nodes.iter().copied());
+        }
+        match_upstream_residual_add(
+            graph,
+            index,
+            claimed,
+            anchor_id,
+            x_val,
+            x_grid.rows,
+            x_grid.cols,
+            &other_ops,
+            &extra_nodes,
+        )
+        .and_then(|add| {
+            let bw = crate::dram_bytes_per_sec(target);
+            let launch_s = if add.severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
+            let add_saved_s = launch_s + (add.sum_bytes as f64 - add.severed_bytes as f64) / bw;
+            if options.use_cost_gate && add_saved_s <= 0.0 {
+                None
+            } else {
+                Some((add, add_saved_s))
+            }
+        })
+    } else {
+        None
+    };
+
+    if downstream.is_none() && upstream_add.is_none() {
+        return None;
+    }
+
+    let mut operands = graph.bound_slots(&anchor_node.operands);
+    let mut results = graph.bound_slots(&anchor_node.results);
+    let mut attrs: Vec<(String, AttrVal)> = orig_attrs.to_vec();
+    let mut replaced_nodes = vec![anchor_id];
+    let mut estimated_saved_seconds = 0.0;
+
+    if let Some((region, compiled, hook_saved_s)) = downstream {
+        operands.extend(compiled.sides.iter().cloned());
+        results[0] = compiled.outputs[0].clone();
+        attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
+        replaced_nodes.extend(&region.nodes);
+        estimated_saved_seconds += hook_saved_s;
+    }
+    if let Some((add, add_saved_s)) = upstream_add {
+        let x_dt = graph.value_shape(add.x_val).dtype;
+        let br_dt = graph.value_shape(add.branch_val).dtype;
+        let sum_dt = graph.value_shape(add.sum_val).dtype;
+        operands[0] = SlotShape::bound(add.x_val, x_dt, vec![x_grid.rows, x_grid.cols]);
+        operands.insert(
+            branch_insert_idx,
+            SlotShape::bound(add.branch_val, br_dt, vec![x_grid.rows, x_grid.cols]),
+        );
+        let stream_slot = if add.sum_escapes {
+            SlotShape::bound(add.sum_val, sum_dt, vec![x_grid.rows, x_grid.cols])
+        } else {
+            SlotShape::auxiliary(sum_dt, vec![x_grid.rows, x_grid.cols])
+        };
+        let stream_idx = usize::from(ep != "stats_only");
+        results.insert(stream_idx, stream_slot);
+        attrs.retain(|(k, _)| k != "residual");
+        attrs.push(("residual".to_owned(), AttrVal::Str("add".to_owned())));
+        replaced_nodes.extend(&add.replaced_nodes);
+        estimated_saved_seconds += add_saved_s;
+    }
+
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    replaced_nodes.dedup();
+    if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
+        return None;
+    }
+
+    Some(Replacement::new(
+        anchor_id,
+        replaced_nodes,
+        "rime.row_norm_fwd",
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds,
+    ))
+}
+
 fn try_hook_mhc_collapsed_fwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
     y_val: ValueId,
     grid: &TileGrid,
 ) -> Option<Replacement> {
-    try_hook_forward_norm_epilogue(
-        graph,
-        index,
-        target,
-        options,
-        claimed,
-        anchor_id,
-        orig_attrs,
-        y_val,
-        grid,
-        "rime.mhc_collapsed_norm",
-        "epilogue_hook",
-    )
+    let (region, compiled, estimated_saved_seconds) =
+        compile_forward_norm_epilogue(ctx, anchor_id, y_val, grid)?;
+    let anchor_node = ctx.graph.node(anchor_id);
+    let mut operands = ctx.graph.bound_slots(&anchor_node.operands);
+    operands.extend(compiled.sides.iter().cloned());
+
+    let mut results = vec![compiled.outputs[0].clone()];
+    results.extend(ctx.graph.bound_slots(&anchor_node.results[1..]));
+
+    let mut attrs = orig_attrs.to_vec();
+    attrs.push(("epilogue_hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
+
+    let mut replaced_nodes = vec![anchor_id];
+    replaced_nodes.extend(&region.nodes);
+    Some(Replacement::new(
+        anchor_id, replaced_nodes, "rime.mhc_collapsed_norm", attrs, operands, results,
+        estimated_saved_seconds,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,122 +702,20 @@ fn collect_row_hook_region(
         .then_some(region)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_hook_forward_norm_epilogue(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
-    anchor_id: NodeId,
-    orig_attrs: &[(String, AttrVal)],
-    y_val: ValueId,
-    grid: &TileGrid,
-    composite_name: &str,
-    hook_attr_name: &str,
-) -> Option<Replacement> {
-    let region = collect_row_hook_region(graph, index, claimed, anchor_id, y_val, grid)?;
-    // Single-output forward epilogue replaces `results[0]`, so `y_val` must be private to the
-    // consumer chain and produce exactly one escaping elementwise output.
-    if index.escapes(y_val, &region.region_set) || region.outputs.len() != 1 {
-        return None;
-    }
-
-    // Preserve the source rounding site of `y_val` (`round_seed_lanes = true`) before feeding
-    // downstream epilogue arithmetic.
-    let compiled = compile_hook_subgraph(
-        graph,
-        index,
-        grid,
-        &[y_val],
-        &region.compile_nodes,
-        &region.outputs,
-        true,
-    )?;
-    if compiled.program.outputs().len() != 1
-        || validate_row_program(&compiled.program, 1, target).is_err()
-    {
-        return None;
-    }
-
-    let anchor_node = graph.node(anchor_id);
-    let mut operands: Vec<SlotShape> = anchor_node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    operands.extend(compiled.sides.iter().cloned());
-
-    let mut results = vec![compiled.outputs[0].clone()];
-    for &orig_r in anchor_node.results.iter().skip(1) {
-        let sh = graph.value_shape(orig_r);
-        results.push(SlotShape::bound(orig_r, sh.dtype, sh.dims.clone()));
-    }
-
-    let mut attrs = orig_attrs.to_vec();
-    attrs.push((hook_attr_name.to_owned(), AttrVal::Str(compiled.program.canonical())));
-
-    let mut replaced_nodes = vec![anchor_id];
-    replaced_nodes.extend(&region.nodes);
-
-    let estimated_saved_seconds = row_hook_saved_seconds(
-        graph,
-        index,
-        target,
-        y_val,
-        &compiled.sides,
-        &region.region_set,
-    );
-    if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
-        return None;
-    }
-
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes,
-        composite_name: composite_name.to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
-}
-
 /// Fuses `rime.mhc_stream_mix(backward=false)` with a downstream per-row FP32 sum of squares
 /// (`reduce_sum(mul(wide, wide), axis=trailing)` through optional reshapes and F32 cast, e.g.,
 /// the next hyper-connection site's `stream_mixes` RMS statistics). Keeps shared `reshape`/`convert`
 /// nodes alive when read by another consumer such as `dot(flat, fn.T)`.
-#[allow(clippy::too_many_arguments)]
 fn try_fuse_mhc_stream_mix_squares(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
     out_val: ValueId,
     grid: &TileGrid,
 ) -> Option<Replacement> {
-    let is_backward = orig_attrs
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            ("backward", AttrVal::Bool(b)) => Some(*b),
-            _ => None,
-        })
-        .unwrap_or(false);
-    let already_squares = orig_attrs
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            ("emit_squares", AttrVal::Bool(b)) => Some(*b),
-            _ => None,
-        })
-        .unwrap_or(false);
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    let is_backward = opt_attr_bool(orig_attrs, "backward", false)?;
+    let already_squares = opt_attr_bool(orig_attrs, "emit_squares", false)?;
     let anchor_node = graph.node(anchor_id);
     if is_backward || already_squares || anchor_node.results.len() != 1 {
         return None;
@@ -630,14 +842,7 @@ fn try_fuse_mhc_stream_mix_squares(
         return None;
     }
 
-    let operands: Vec<SlotShape> = anchor_node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let operands = graph.bound_slots(&anchor_node.operands);
     let out_sh = graph.value_shape(out_val);
     let results = vec![
         SlotShape::bound(out_val, out_sh.dtype, vec![rows, grid.cols]),
@@ -651,39 +856,26 @@ fn try_fuse_mhc_stream_mix_squares(
         .collect();
     attrs.push(("emit_squares".to_owned(), AttrVal::Bool(true)));
 
-    Some(Replacement {
-        anchor: anchor_id,
+    Some(Replacement::new(
+        anchor_id,
         replaced_nodes,
-        composite_name: "rime.mhc_stream_mix".to_owned(),
+        "rime.mhc_stream_mix",
         attrs,
         operands,
         results,
         estimated_saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_hook_mhc_collapsed_bwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
     dstreams_val: ValueId,
     parted_grid: &TileGrid,
 ) -> Option<Replacement> {
-    let is_backward = orig_attrs
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            ("backward", AttrVal::Bool(b)) => Some(*b),
-            _ => None,
-        })
-        .unwrap_or(false);
-    if !is_backward {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    if !opt_attr_bool(orig_attrs, "backward", false)? {
         return None;
     }
     let streams = orig_attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
@@ -706,27 +898,12 @@ fn try_hook_mhc_collapsed_bwd(
     )?;
 
     let anchor_node = graph.node(anchor_id);
-    let mut operands: Vec<SlotShape> = anchor_node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = graph.bound_slots(&anchor_node.operands);
     operands.extend(compiled.sides.iter().cloned());
 
     // Hooked `rime.mhc_collapsed_norm` backward ABI (`rows/pointwise.rs:730-757`):
     // omits unhooked `p_dstreams` (slot 0) and emits `[dpre, (dw_partials), hook_outs...]`.
-    let mut results: Vec<SlotShape> = anchor_node
-        .results
-        .iter()
-        .skip(1)
-        .map(|&orig_r| {
-            let sh = graph.value_shape(orig_r);
-            SlotShape::bound(orig_r, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut results = graph.bound_slots(&anchor_node.results[1..]);
     results.extend(compiled.outputs.iter().cloned());
 
     let hook_outs = vec!["parted"; compiled.outputs.len()].join(",");
@@ -748,32 +925,20 @@ fn try_hook_mhc_collapsed_bwd(
     if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
         return None;
     }
-
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes,
-        composite_name: "rime.mhc_collapsed_norm".to_owned(),
-        attrs,
-        operands,
-        results,
+    Some(Replacement::new(
+        anchor_id, replaced_nodes, "rime.mhc_collapsed_norm", attrs, operands, results,
         estimated_saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_hook_row_norm_bwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
     dx_val: ValueId,
     grid: &TileGrid,
 ) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
     let region = collect_row_hook_region(graph, index, claimed, anchor_id, dx_val, grid)?;
 
     // `rows/norm.rs` already rounds `dx` to `io_dtype` before feeding hook lane 0.
@@ -792,14 +957,7 @@ fn try_hook_row_norm_bwd(
     }
 
     let anchor_node = graph.node(anchor_id);
-    let mut operands: Vec<SlotShape> = anchor_node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = graph.bound_slots(&anchor_node.operands);
     operands.extend(compiled.sides.iter().cloned());
 
     // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs`):
@@ -814,10 +972,7 @@ fn try_hook_row_norm_bwd(
     if dx_escapes {
         results.push(SlotShape::bound(dx_val, dx_shape.dtype, vec![grid.rows, grid.cols]));
     }
-    for &orig_r in anchor_node.results.iter().skip(1) {
-        let sh = graph.value_shape(orig_r);
-        results.push(SlotShape::bound(orig_r, sh.dtype, sh.dims.clone()));
-    }
+    results.extend(graph.bound_slots(&anchor_node.results[1..]));
     results.extend(compiled.outputs.iter().cloned());
 
     let mut attrs: Vec<(String, AttrVal)> = orig_attrs
@@ -845,17 +1000,15 @@ fn try_hook_row_norm_bwd(
         return None;
     }
 
-    Some(Replacement {
-        anchor: anchor_id,
+    Some(Replacement::new(
+        anchor_id,
         replaced_nodes,
-        composite_name: "rime.row_norm_bwd".to_owned(),
+        "rime.row_norm_bwd",
         attrs,
         operands,
         results,
         estimated_saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    ))
 }
 
 fn row_hook_saved_seconds(

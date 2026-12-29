@@ -10367,3 +10367,134 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         near(&found, &want, &dev_loop);
     }
 }
+
+/// Column-factorized epilogue (`[64, 128] -> [1, 64, 4, 32]` with `[1, 64, 4]` `col: Block(32)`
+/// and `[32]` `col: Periodic(32)` sides), multi-consumer shared weight transpose unwrapping, and
+/// pre-norm residual `Add` folded into split `rime.row_norm_fwd(residual="add")` all splice cleanly
+/// through `rime-pjrt`, eliminate standalone epilogue/transpose/add launches, and match host truth.
+#[test]
+fn stage5_col_factorized_shared_transpose_and_prenorm_add_splice_and_match_host() {
+    let h100_1sm = Target::cuda_offline("h100:1", &[("sm_count".into(), crate::Value::Integer(1))])
+        .expect("1-SM h100 target");
+    let dev = h100_1sm.device.unwrap();
+
+    let decode_bf16 = |bytes: &[u8]| -> Vec<f32> {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16))
+            .collect()
+    };
+
+    // 1. Column-factorized epilogue on `dot([64, 128], [128, 128])` reshaped to `[1, 64, 4, 32]`
+    //    with `Block(32)` (`[1, 64, 4]`) and `Periodic(32)` (`[32]`) broadcast sides.
+    {
+        let mlir = r#"
+"builtin.module"() <{sym_name = "col_fact_epi"}> ({
+  "func.func"() <{function_type = (tensor<64x128xbf16>, tensor<128x128xbf16>, tensor<1x64x4xf32>, tensor<32xbf16>) -> tensor<1x64x4x32xbf16>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%a: tensor<64x128xbf16>, %b: tensor<128x128xbf16>, %ps: tensor<1x64x4xf32>, %pc: tensor<32xbf16>):
+    %d = "stablehlo.dot_general"(%a, %b) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}> : (tensor<64x128xbf16>, tensor<128x128xbf16>) -> tensor<64x128xbf16>
+    %r = "stablehlo.reshape"(%d) : (tensor<64x128xbf16>) -> tensor<1x64x4x32xbf16>
+    %rf = "stablehlo.convert"(%r) : (tensor<1x64x4x32xbf16>) -> tensor<1x64x4x32xf32>
+    %psb = "stablehlo.broadcast_in_dim"(%ps) <{broadcast_dimensions = array<i64: 0, 1, 2>}> : (tensor<1x64x4xf32>) -> tensor<1x64x4x32xf32>
+    %pcf = "stablehlo.convert"(%pc) : (tensor<32xbf16>) -> tensor<32xf32>
+    %pcb = "stablehlo.broadcast_in_dim"(%pcf) <{broadcast_dimensions = array<i64: 3>}> : (tensor<32xf32>) -> tensor<1x64x4x32xf32>
+    %sum = "stablehlo.add"(%rf, %psb) : (tensor<1x64x4x32xf32>, tensor<1x64x4x32xf32>) -> tensor<1x64x4x32xf32>
+    %mul = "stablehlo.multiply"(%sum, %pcb) : (tensor<1x64x4x32xf32>, tensor<1x64x4x32xf32>) -> tensor<1x64x4x32xf32>
+    %out = "stablehlo.convert"(%mul) : (tensor<1x64x4x32xf32>) -> tensor<1x64x4x32xbf16>
+    "func.return"(%out) : (tensor<1x64x4x32xbf16>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+        let program = Program::read(mlir.as_bytes()).expect("parse col_fact_epi");
+        let mut random = Maker::new(41001).random;
+        let (compiled, found, want) = both_on(&program, &mut random, dev);
+        compiled.program.clone().checked().expect("col_fact_epi checked");
+        assert_eq!(
+            compiled.steps.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm")).count(),
+            1,
+            "column-factorized epilogue must fuse into 1 rime.gemm"
+        );
+        assert_eq!(
+            compiled.steps.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")).count(),
+            0,
+            "no standalone epilogue loop should survive"
+        );
+        let got = decode_bf16(&found[0][0]);
+        let exp = decode_bf16(&want[0][0]);
+        for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {
+            assert!((g - e).abs() <= 0.1 * e.abs().max(1.0), "col_fact_epi[{i}]: got {g} want {e}");
+        }
+    }
+
+    // 2. Shared `transpose([1, 0])` feeding two `rime.gemm` composites (one with fused residual add
+    //    epilogue, one plain): both flip `b_layout` and DCE removes the transpose (0 loops).
+    {
+        let (rows, cols, out_cols) = (64u64, 128u64, 128u64);
+        let mut m = Maker::new(41002);
+        let a1 = m.param(Element::Bf16, &[rows, cols]);
+        let a2 = m.param(Element::Bf16, &[rows, cols]);
+        let w = m.param(Element::Bf16, &[out_cols, cols]);
+        let res = m.param(Element::Bf16, &[rows, out_cols]);
+        let wt = m.op(0, Op::Transpose { dims: vec![1, 0] }, &[w], (Element::Bf16, &[cols, out_cols]));
+        let c1 = projection(&mut m, a1, wt, rows, out_cols);
+        let c2 = projection(&mut m, a2, wt, rows, out_cols);
+        let g1 = m.op(0, Op::Composite(c1), &[a1, wt], (Element::Bf16, &[rows, out_cols]));
+        let y1 = m.op(0, Op::Binary(Binary::Add), &[g1, res], (Element::Bf16, &[rows, out_cols]));
+        let y2 = m.op(0, Op::Composite(c2), &[a2, wt], (Element::Bf16, &[rows, out_cols]));
+        let program = m.returns(&[y1, y2]);
+
+        let (compiled, found, want) = both_on(&program, &mut m.random, dev);
+        compiled.program.clone().checked().expect("shared_tr_gemm checked");
+        assert_eq!(
+            compiled.steps.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm")).count(),
+            2
+        );
+        assert_eq!(
+            compiled.steps.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")).count(),
+            0,
+            "shared transpose must be eliminated by multi-consumer unwrap + DCE"
+        );
+        for out_idx in 0..2 {
+            let got = decode_bf16(&found[0][out_idx]);
+            let exp = decode_bf16(&want[0][out_idx]);
+            for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {
+                assert!((g - e).abs() <= 0.1 * e.abs().max(1.0), "shared_tr[{out_idx}][{i}]: got {g} want {e}");
+            }
+        }
+    }
+
+    // 3. Pre-norm residual `Add(x, branch)` -> `rime.row_norm_fwd(residual="none")` -> `rime.gemm`:
+    //    `rms_split_fusion` absorbs `Add` into `residual="add", epilogue="stats_only"` with 0
+    //    standalone `loops` and exact host fallback parity.
+    {
+        let (rows, cols, out_cols) = (128u64, 128u64, 128u64);
+        let mut m = Maker::new(41003);
+        let x = m.param(Element::Bf16, &[rows, cols]);
+        let br = m.param(Element::Bf16, &[rows, cols]);
+        let sc = m.param(Element::F32, &[cols]);
+        let w = m.param(Element::Bf16, &[cols, out_cols]);
+        let sum = m.op(0, Op::Binary(Binary::Add), &[x, br], (Element::Bf16, &[rows, cols]));
+        let fwd_comp = row_norm_fwd_composite(&mut m, (rows, cols), sum, sc, false);
+        let ny = m.value(Element::Bf16, &[rows, cols]);
+        let nmsq = m.value(Element::F32, &[rows]);
+        m.node(0, Op::Composite(fwd_comp), &[sum, sc], vec![ny, nmsq]);
+        let gemm_comp = projection(&mut m, ny, w, rows, out_cols);
+        let out = m.op(0, Op::Composite(gemm_comp), &[ny, w], (Element::Bf16, &[rows, out_cols]));
+        let orig = m.returns(&[out, sum, nmsq]);
+
+        let compiled = compile(orig.clone(), &Options::default(), &h100_1sm)
+            .expect("split norm + pre-norm add compiles");
+        compiled.program.clone().checked().expect("split norm + add checked");
+        assert_eq!(
+            compiled.steps.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")).count(),
+            0,
+            "pre-norm residual Add must fuse into split row_norm_fwd(residual=\"add\")"
+        );
+        let before = compile(orig, &Options::default(), &Target::default()).unwrap();
+        let after = compile(compiled.program, &Options::default(), &Target::default()).unwrap();
+        let inputs = vec![before.inputs.iter().map(|&i| m.random.tensor(&before.tensors[i].shape)).collect()];
+        assert_eq!(run(&after, &inputs), run(&before, &inputs));
+    }
+}

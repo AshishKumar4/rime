@@ -534,11 +534,52 @@ fn try_split_row_norm(
 
     // 2. Keep `val_msq`'s exact original `msq = mean(x^2) + eps` semantics via
     //    `row_norm_fwd(epilogue="stats_only", emit_msq=true)` (`results = [stream?, inv(aux), msq]`).
-    //    This preserves tuple arity (`>= 2`) and leaves all `msq` consumers (`row_norm_bwd`,
-    //    escaped training residuals) untouched and bit-exact even if a backend skips any single
-    //    replacement independently. Consumers rematerialize `inv = rsqrt(msq)` under
-    //    `options.accurate || norm.accurate || consumer.accurate`.
-    let source_val = norm.val_stream.unwrap_or(norm.x_val);
+    //    When `norm.residual == "none"` and `norm.x_val` is fed by a pre-norm residual `Add`,
+    //    absorb that `Add` into the `stats_only` producer (`residual="add"`) so consumers read the
+    //    fused stream output directly while eliminating the standalone `Add` launch and DRAM pass.
+    let mut upstream_add = if norm.residual == "none" {
+        crate::row_hook_fusion::match_upstream_residual_add(
+            graph,
+            index,
+            claimed,
+            norm.node_id,
+            norm.x_val,
+            norm.norm_rows,
+            norm.norm_cols,
+            &[],
+            &[],
+        )
+        .filter(|add| {
+            (!options.use_cost_gate || add.severed_cnt == 0)
+                && !add.replaced_nodes.iter().any(|nid| {
+                    view_set.contains(nid) || consumers.iter().any(|c| c.node_id == *nid)
+                })
+                && norm
+                    .weight_val
+                    .and_then(|wv| index.producer_of(wv))
+                    .is_none_or(|(pid, _)| !add.replaced_nodes.contains(&pid))
+        })
+    } else {
+        None
+    };
+
+    // 3. Price the full split group ONCE:
+    //    `net_saved_s = norm_saved_s - sum_i(consumer_delta_s_i)`.
+    let bw = crate::dram_bytes_per_sec(target);
+    let (norm_saved_s, stats_threads_per_block) = match upstream_add.as_ref().and_then(|add| {
+        estimate_row_norm_split_saved_seconds(graph, norm, Some(add), target, options)
+    }) {
+        Some(res) => res,
+        None => {
+            upstream_add = None;
+            estimate_row_norm_split_saved_seconds(graph, norm, None, target, options)?
+        }
+    };
+    let source_val = upstream_add
+        .as_ref()
+        .map(|add| add.sum_val)
+        .or(norm.val_stream)
+        .unwrap_or(norm.x_val);
     let source_dtype = graph.value_shape(source_val).dtype;
     let out_dtype = graph.value_shape(norm.val_y).dtype;
     let out_hdt = out_dtype.to_hook_dtype()?;
@@ -548,19 +589,17 @@ fn try_split_row_norm(
         None => None,
     };
 
-    // 3. Price the full split group ONCE:
-    //    `net_saved_s = norm_saved_s - sum_i(consumer_delta_s_i)`.
-    let bw = crate::dram_bytes_per_sec(target);
-    let (norm_saved_s, stats_threads_per_block) =
-        estimate_row_norm_split_saved_seconds(graph, norm, target, options)?;
     let mut dependents: Vec<Replacement> = Vec::with_capacity(consumers.len());
     let mut total_consumer_delta_s = 0.0f64;
 
-    // Mark the norm + views + all other consumers as unavailable to `capture_prologue`/`capture_epilogue`
-    // inside each consumer's `try_fuse_matmul_with_synthetic_a`.
+    // Mark the norm + views + any absorbed upstream add + all other consumers as unavailable to
+    // `capture_prologue`/`capture_epilogue` inside each consumer's `try_fuse_matmul_with_synthetic_a`.
     let mut local_claimed = claimed.clone();
     local_claimed.insert(norm.node_id);
     local_claimed.extend(&view_nodes);
+    if let Some(ref add) = upstream_add {
+        local_claimed.extend(&add.replaced_nodes);
+    }
     for c in &consumers {
         local_claimed.insert(c.node_id);
     }
@@ -710,6 +749,7 @@ fn try_split_row_norm(
                     if let Some(tid) = ub_tid {
                         let check_set: HashSet<NodeId> = [consumer.node_id, tid].into_iter().collect();
                         let aliased = b_val == source_val
+                            || (prod.accumulate && node.operands.contains(&ub_val))
                             || node.operands.iter().enumerate().any(|(i, &v)| i != 1 && v == b_val)
                             || hook.sides.iter().any(|s| s.value == Some(b_val));
                         if !aliased && !index.escapes(b_val, &check_set) {
@@ -727,6 +767,7 @@ fn try_split_row_norm(
                     b_kn: prod.b_kn,
                     b_parts: prod.b_parts,
                     epilogue_scales: prod.epilogue_scales,
+                    input_tiled_scales: false,
                     round_pre_act: prod.round_pre_act,
                     first: prod.first,
                     scatter: prod.scatter,
@@ -1096,35 +1137,58 @@ fn try_split_row_norm(
     }
 
     // 4. Build the `stats_only` + `emit_msq = true` `rime.row_norm_fwd` replacement (`[stream?,
-    //    inv(aux), msq(bound)]`, always >= 2 results), replacing `norm.node_id` plus intermediate
-    //    dtype-preserving view nodes of `val_y`.
-    let mut norm_operands = vec![SlotShape::bound(
-        norm.x_val,
-        graph.value_shape(norm.x_val).dtype,
-        vec![norm.norm_rows, norm.norm_cols],
-    )];
-    if let Some(br) = norm.branch_val {
-        let bsh = graph.value_shape(br);
-        norm_operands.push(SlotShape::bound(br, bsh.dtype, bsh.dims.clone()));
-    }
-    if let Some(inj) = norm.inject_val {
-        let ish = graph.value_shape(inj);
-        norm_operands.push(SlotShape::bound(inj, ish.dtype, ish.dims.clone()));
-    }
-    let mut norm_results = Vec::new();
-    if let Some(st) = norm.val_stream {
-        norm_results.push(SlotShape::bound(
-            st,
-            graph.value_shape(st).dtype,
+    //    inv(aux), msq(bound)]`, always >= 2 results), replacing `norm.node_id` (plus any absorbed
+    //    pre-norm residual `Add`) while retiring intermediate view nodes of `val_y` via `admit_group`.
+    let (norm_operands, norm_results, eff_residual, norm_replaced_nodes) = if let Some(add) = upstream_add {
+        let x_dt = graph.value_shape(add.x_val).dtype;
+        let br_dt = graph.value_shape(add.branch_val).dtype;
+        let sum_dt = graph.value_shape(add.sum_val).dtype;
+        let ops = vec![
+            SlotShape::bound(add.x_val, x_dt, vec![norm.norm_rows, norm.norm_cols]),
+            SlotShape::bound(add.branch_val, br_dt, vec![norm.norm_rows, norm.norm_cols]),
+        ];
+        // Bind `p_stream` to `add.sum_val` so both split consumers (`source_val = add.sum_val`)
+        // and any surviving residual consumers read the fused stream directly.
+        let res = vec![
+            SlotShape::bound(add.sum_val, sum_dt, vec![norm.norm_rows, norm.norm_cols]),
+            SlotShape::auxiliary(Dtype::F32, vec![norm.norm_rows]),
+            SlotShape::bound(norm.val_msq, Dtype::F32, vec![norm.norm_rows]),
+        ];
+        let mut rep_nodes = add.replaced_nodes;
+        rep_nodes.push(norm.node_id);
+        rep_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        rep_nodes.dedup();
+        (ops, res, "add", rep_nodes)
+    } else {
+        let mut ops = vec![SlotShape::bound(
+            norm.x_val,
+            graph.value_shape(norm.x_val).dtype,
             vec![norm.norm_rows, norm.norm_cols],
-        ));
-    }
-    norm_results.push(SlotShape::auxiliary(Dtype::F32, vec![norm.norm_rows]));
-    norm_results.push(SlotShape::bound(norm.val_msq, Dtype::F32, vec![norm.norm_rows]));
+        )];
+        if let Some(br) = norm.branch_val {
+            let bsh = graph.value_shape(br);
+            ops.push(SlotShape::bound(br, bsh.dtype, bsh.dims.clone()));
+        }
+        if let Some(inj) = norm.inject_val {
+            let ish = graph.value_shape(inj);
+            ops.push(SlotShape::bound(inj, ish.dtype, ish.dims.clone()));
+        }
+        let mut res = Vec::new();
+        if let Some(st) = norm.val_stream {
+            res.push(SlotShape::bound(
+                st,
+                graph.value_shape(st).dtype,
+                vec![norm.norm_rows, norm.norm_cols],
+            ));
+        }
+        res.push(SlotShape::auxiliary(Dtype::F32, vec![norm.norm_rows]));
+        res.push(SlotShape::bound(norm.val_msq, Dtype::F32, vec![norm.norm_rows]));
+        (ops, res, norm.residual.as_str(), vec![norm.node_id])
+    };
 
     let mut norm_attrs = vec![
         ("kind".to_owned(), AttrVal::Str("rmsnorm".to_owned())),
-        ("residual".to_owned(), AttrVal::Str(norm.residual.clone())),
+        ("residual".to_owned(), AttrVal::Str(eff_residual.to_owned())),
         ("epilogue".to_owned(), AttrVal::Str("stats_only".to_owned())),
         ("has_weight".to_owned(), AttrVal::Bool(false)),
         ("emit_msq".to_owned(), AttrVal::Bool(true)),
@@ -1153,13 +1217,13 @@ fn try_split_row_norm(
         ));
     }
 
-    // Keep `norm_rep.replaced_nodes` to `[norm.node_id]` alone: intermediate views (including
-    // identity `reduce-precision` / `Convert` ops carrying `checkpoint_name` frontend attributes)
+    // Keep `norm_rep.replaced_nodes` free of intermediate `val_y` views (including identity
+    // `reduce-precision` / `Convert` ops carrying `checkpoint_name` frontend attributes): those
     // become dead once `dependents` rewrite every consumer, and are retired via `admit_group`
     // without tripping per-region frontend-attribute matching in XLA's rewriter.
     let norm_rep = Replacement {
         anchor: norm.node_id,
-        replaced_nodes: vec![norm.node_id],
+        replaced_nodes: norm_replaced_nodes,
         composite_name: "rime.row_norm_fwd".to_owned(),
         attrs: norm_attrs,
         operands: norm_operands,
@@ -1258,6 +1322,9 @@ fn match_existing_product(
         u32::try_from(*x).ok()
     };
     for (k, v) in attrs {
+        if crate::product_fusion::parse_epilogue_scale_attr(&mut epilogue_scales, k.as_str(), v)? {
+            continue;
+        }
         match k.as_str() {
             "prologue_a_packing" | "input_dtype" => return None,
             "prologue_a" => {
@@ -1317,18 +1384,6 @@ fn match_existing_product(
                     2 if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) => 2,
                     _ => return None,
                 };
-            }
-            "has_a_tensor_scale" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_a_tensor_scale = *b;
-            }
-            "has_b_tensor_scale" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_b_tensor_scale = *b;
-            }
-            "has_b_column_scales" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_b_column_scales = *b;
             }
             "has_out_tensor_scale_buf" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -1903,12 +1958,14 @@ fn build_norm_prologue_hook(
     })
 }
 
-/// Quotes the unclamped CM02 time delta of replacing `rime.row_norm_fwd(Plain)` with
-/// `StatsOnly` + `emit_msq = true` and returns the `threads_per_block` to emit on the
-/// `StatsOnly` producer so its CTA-per-row reduction tree stays bit-identical to `Plain`.
+/// Quotes the unclamped CM02 time delta of replacing `rime.row_norm_fwd(Plain)` (plus any absorbed
+/// upstream residual `Add`) with `StatsOnly` + `emit_msq = true` and returns the
+/// `threads_per_block` to emit on the `StatsOnly` producer so its CTA-per-row reduction tree stays
+/// bit-identical to `Plain`.
 fn estimate_row_norm_split_saved_seconds(
     graph: &Graph,
     norm: &SplittableRowNorm,
+    upstream_add: Option<&crate::row_hook_fusion::UpstreamResidualAdd>,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
 ) -> Option<(f64, u32)> {
@@ -1953,6 +2010,10 @@ fn estimate_row_norm_split_saved_seconds(
         .branch_val
         .and_then(|v| graph.value_shape(v).dtype.to_row_io_dtype())
         .filter(|&d| d != io_dtype);
+    let stats_br_dt = upstream_add
+        .and_then(|add| graph.value_shape(add.branch_val).dtype.to_row_io_dtype())
+        .filter(|&d| d != io_dtype)
+        .or(br_dt);
     let plain_opts = RowNormPriceOpts {
         out_dtype: out_dt,
         weight_dtype: w_dt,
@@ -1960,7 +2021,7 @@ fn estimate_row_norm_split_saved_seconds(
         ..Default::default()
     };
     let stats_opts = RowNormPriceOpts {
-        branch_dtype: br_dt,
+        branch_dtype: stats_br_dt,
         emit_msq: true,
         ..Default::default()
     };
@@ -1983,6 +2044,7 @@ fn estimate_row_norm_split_saved_seconds(
         plain_chosen.requested_threads()
     };
     let stats_spec = RowNormSpec {
+        residual: if upstream_add.is_some() { ResidualMode::Add } else { plain_spec.residual },
         epilogue: RowNormEpilogue::StatsOnly,
         has_weight: false,
         weight_offset: false,
@@ -2000,5 +2062,13 @@ fn estimate_row_norm_split_saved_seconds(
         opts: stats_opts,
     };
     let (_, stats_s) = resolve_row_plan_seconds(stats_price, rows, cols, &target).ok()?;
-    Some((plain_s - stats_s, stats_threads_per_block))
+    let standalone_add_s = upstream_add.map_or(0.0, |add| {
+        let x_b = graph.value_shape(add.x_val).byte_size().unwrap_or(0);
+        let br_b = graph.value_shape(add.branch_val).byte_size().unwrap_or(0);
+        let add_bytes = x_b.saturating_add(br_b).saturating_add(add.sum_bytes);
+        let bw = crate::dram_bytes_per_sec(target);
+        let launch_s = if add.severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
+        launch_s + (add_bytes as f64 - add.severed_bytes as f64) / bw
+    });
+    Some(((plain_s + standalone_add_s) - stats_s, stats_threads_per_block))
 }
