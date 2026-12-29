@@ -1582,6 +1582,24 @@ struct WasAEpilogueCfg {
     parted: bool,
 }
 
+/// Whether `emit_tcgen05_was_a_epilogue_and_tail` emits its 16-byte vectorized store path
+/// (subject to runtime output-stride alignment and full `out_tile_n` bounds).
+pub(crate) fn was_a_epilogue_supports_vec16(
+    req: GemmPlanRequest,
+    has_b_column_scales: bool,
+    inline_stores: bool,
+) -> bool {
+    let is_gated = req.epilogue.is_gated_packed();
+    !inline_stores
+        && !has_b_column_scales
+        && !req.accumulate
+        && (matches!(req.epilogue, GemmEpilogue::Plain) || is_gated)
+        && matches!(
+            req.output_dtype,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+        )
+}
+
 /// Shared Role 4 (`L_ROLE_EP`) + Rejoin/Dealloc/Unrouted-Tail emitter for BOTH Blackwell `tcgen05`
 /// transposed `W`-as-`A` grouped GEMMs (`build_tcgen05_weight_only` and `build_tcgen05_block_scaled_was_a`).
 fn emit_tcgen05_was_a_epilogue_and_tail(
@@ -1665,16 +1683,14 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
     let ep_passes = tile_m / ep_rows;
     let ep_ptrs = (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr);
     let sums_rows = hooked.as_ref().is_some_and(|h| h.program.sums_rows());
-    let can_vec16 = hooked
+    let inline_stores = hooked
         .as_ref()
-        .is_none_or(|h| h.program.outputs().len() == 1 && !h.program.sums_rows())
-        && !spec.epilogue_scales.has_b_column_scales
-        && !req.accumulate
-        && (matches!(req.epilogue, GemmEpilogue::Plain) || is_gated)
-        && matches!(
-            req.output_dtype,
-            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
-        );
+        .is_some_and(|h| h.program.outputs().len() > 1 || h.program.sums_rows());
+    let can_vec16 = was_a_epilogue_supports_vec16(
+        req,
+        spec.epilogue_scales.has_b_column_scales,
+        inline_stores,
+    );
     for ep_pass in 0..ep_passes {
         let m_base = ep_pass * ep_rows;
         let ptag = format!("P{ep_pass}");
