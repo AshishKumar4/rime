@@ -748,12 +748,13 @@ pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwd
 
 /// The rows of a 64-row product's first `n` columns in `%f_c` scaled by `emit_write_scales`, ready for a product to
 /// accumulate onto (a warpgroup's after a fence: its accumulators changed outside it).
-pub(super) fn emit_scale_rows(body: &mut Vec<String>, family: NvidiaIsaFamily, n: u32) {
+pub(super) fn emit_scale_rows(body: &mut Vec<String>, family: NvidiaIsaFamily, dtype: MmaDType, n: u32) {
+    let acc = slice_acc_prefix(family, dtype, n);
     for g in 0..n / 8 {
         for (r, scale) in ["%f_rs0", "%f_rs1"].into_iter().enumerate() {
             let f = g * 4 + 2 * r as u32;
             for value in [f, f + 1] {
-                body.push(format!("mul.f32 %f_c{value}, %f_c{value}, {scale};"));
+                body.push(format!("mul.f32 {acc}{value}, {acc}{value}, {scale};"));
             }
         }
     }
@@ -1280,6 +1281,43 @@ pub(super) fn product_columns(family: NvidiaIsaFamily, dtype: MmaDType, width: u
     }
 }
 
+/// Virtual fp32 accumulator prefix for a `SLICE` contraction of `n` columns.
+///
+/// On Hopper 16-bit `wgmma`, `ptxas` emits `C7511` and serializes every `HGMMA` 1:1 with
+/// `WARPGROUP.DEPBAR` when contractions of different widths alias the same virtual register
+/// names (e.g. `m64n64k16` into `%f_c0..31` and `m64n128k16` into `%f_c0..63`). Giving each
+/// non-`CHUNK` Hopper width its own disjoint virtual bank lets `ptxas` group and coalesce
+/// physical registers cleanly without increasing register pressure.
+pub(super) fn slice_acc_prefix(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    n: u32,
+) -> std::borrow::Cow<'static, str> {
+    if family == NvidiaIsaFamily::HopperWgmmaTma && dtype != MmaDType::Tf32 && n != CHUNK {
+        std::borrow::Cow::Owned(format!("%f_cw{n}_"))
+    } else {
+        std::borrow::Cow::Borrowed("%f_c")
+    }
+}
+
+/// Register bank declarations for every distinct non-`CHUNK` Hopper `SLICE` width emitted by a
+/// kernel (sorted and deduplicated for deterministic PTX output).
+pub(super) fn slice_acc_bank_decls(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    widths: impl IntoIterator<Item = u32>,
+) -> Vec<PtxRegDecl> {
+    if family != NvidiaIsaFamily::HopperWgmmaTma || dtype == MmaDType::Tf32 {
+        return Vec::new();
+    }
+    let extra: std::collections::BTreeSet<u32> =
+        widths.into_iter().filter(|&n| n != CHUNK && n > 0).collect();
+    extra
+        .into_iter()
+        .map(|n| PtxRegDecl::bank(PtxType::F32, format!("%f_cw{n}_"), n / 2))
+        .collect()
+}
+
 /// Unified SS-mode tensor-core contraction `C[64, n] = (+=) A[64, k_dim] × B[n, k_dim]^T`
 /// with `n % 8 == 0`, `k_dim % 16 == 0`:
 /// - Hopper (`sm_90a`): `wgmma.mma_async.sync.aligned.m64n{n}k16`
@@ -1312,7 +1350,15 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
     let k_steps = k_dim / 16;
     let first = if let Accumulators::Carry(offset) = into { offset } else { 0 };
     let accumulate = follows || matches!(into, Accumulators::Carry(_));
-    let register = |index| format!("{}{}", into.registers(), first + index);
+    let slice_prefix;
+    let prefix: &str = match into {
+        Accumulators::Slice => {
+            slice_prefix = slice_acc_prefix(family, dtype, n);
+            &slice_prefix
+        }
+        other => other.registers(),
+    };
+    let register = |index| format!("{prefix}{}", first + index);
     // Swizzled TMA/WGMMA descriptors (B128/B64/B32). Step increments stay strictly positive
     // and 16-byte aligned within the CTA's shared memory, so advancing `desc` by `delta >> 4`
     // never carries into bits 14+ of the descriptor.
@@ -1733,16 +1779,16 @@ impl Carry {
                     right, tile, CHUNK, self.values * eb, true,
                     false, false,
                 );
-                self.drain(body, n, (row, col), mode);
+                self.drain(body, spec.req.dtype, n, (row, col), mode);
                 body.push("bar.sync 0;".into());
             }
         }
     }
 
     /// A slice's product, accumulated apart (`direct` none: a carry in shared memory), into the carry.
-    fn drain(&self, body: &mut Vec<String>, n: u32, at: (u32, u32), mode: SmemAccumMode) {
+    fn drain(&self, body: &mut Vec<String>, dtype: MmaDType, n: u32, at: (u32, u32), mode: SmemAccumMode) {
         let (row, col) = at;
-        emit_drain_tc_to_smem_f32(body, n, "%r_carry_addr", row, col, self.values, Some(mode), false);
+        emit_drain_tc_to_smem_f32(body, self.family, dtype, n, "%r_carry_addr", row, col, self.values, Some(mode), false);
     }
 }
 
@@ -1964,6 +2010,8 @@ pub(super) enum SmemAccumMode {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_drain_tc_to_smem_f32(
     body: &mut Vec<String>,
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
     n: u32,
     smem_dst_base: &str,
     row_off: u32,
@@ -1972,8 +2020,9 @@ pub(super) fn emit_drain_tc_to_smem_f32(
     mode: Option<SmemAccumMode>,
     swizzle: bool,
 ) {
+    let acc = slice_acc_prefix(family, dtype, n);
     let write = |body: &mut Vec<String>, start: u32, count: u32, offset: u32| {
-        let regs = (start..start + count).map(|i| format!("%f_c{i}")).collect::<Vec<_>>().join(", ");
+        let regs = (start..start + count).map(|i| format!("{acc}{i}")).collect::<Vec<_>>().join(", ");
         let address = format!("[%r_saddr + {offset}]");
         if let Some(sign) = mode {
             let op = match sign { SmemAccumMode::Add => "add", SmemAccumMode::Sub => "sub" };
@@ -1981,7 +2030,7 @@ pub(super) fn emit_drain_tc_to_smem_f32(
             body.push(format!("ld.shared.v{count}.f32 {{{old}}}, {address};"));
             for i in 0..count {
                 let reg = start + i;
-                body.push(format!("{op}.f32 %f_c{reg}, %f_sg{i}, %f_c{reg};"));
+                body.push(format!("{op}.f32 {acc}{reg}, %f_sg{i}, {acc}{reg};"));
             }
         }
         body.push(format!("st.shared.v{count}.f32 {address}, {{{regs}}};"));
@@ -2835,6 +2884,7 @@ pub fn emit_scaled_query_adjoint(
             emit_scale_query_tile(body, spec, core_matrix, ex2, width, pitch, "%f_qv", "%f_kv");
         };
         let store_dvn_slice = |body: &mut Vec<String>, nt: u32, bv_off: u32| {
+            let acc = slice_acc_prefix(family, req.dtype, nt);
             let coalesced_dvn = eb == 2 && bv.is_multiple_of(8);
             if req.delta_rule || coalesced_dvn {
                 // Every warp has read this slice of `dO_c` before it is replaced.
@@ -2848,18 +2898,18 @@ pub fn emit_scaled_query_adjoint(
                     if eb == 4 {
                         emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 4, "%r_dc", 4);
                         body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
-                        body.push(format!("@%p_rowok st.global.v2.f32 [%rd_ptr], {{%f_c{f}, %f_c{}}};", f + 1));
+                        body.push(format!("@%p_rowok st.global.v2.f32 [%rd_ptr], {{{acc}{f}, {acc}{}}};", f + 1));
                         if req.delta_rule {
                             body.push("shl.b32 %r_lcb, %r_dc, 2;".into());
                             emit_tile_addr(body, core_matrix, "%r_do_addr", row_r, "%r_lcb", c, bv * 4);
                             if carry.direct() {
-                                body.push(format!("neg.f32 %f_c{f}, %f_c{f};"));
-                                body.push(format!("neg.f32 %f_c{}, %f_c{};", f + 1, f + 1));
+                                body.push(format!("neg.f32 {acc}{f}, {acc}{f};"));
+                                body.push(format!("neg.f32 {acc}{}, {acc}{};", f + 1, f + 1));
                             }
-                            body.push(format!("st.shared.v2.f32 [%r_saddr], {{%f_c{f}, %f_c{}}};", f + 1));
+                            body.push(format!("st.shared.v2.f32 [%r_saddr], {{{acc}{f}, {acc}{}}};", f + 1));
                         }
                     } else {
-                        body.push(format!("{pack_op} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                        body.push(format!("{pack_op} %r_pk0, {acc}{}, {acc}{f};", f + 1));
                         if !coalesced_dvn {
                             emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, "%r_dc", 2);
                             body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
@@ -2936,8 +2986,9 @@ pub fn emit_scaled_query_adjoint(
                 body.push("bar.sync 0;".into());
             }
             if !carry.direct() {
+                let acc = slice_acc_prefix(family, req.dtype, bv);
                 for i in 0..(bv / 2) {
-                    body.push(format!("mov.f32 %f_c{i}, %f_kdh{i};"));
+                    body.push(format!("mov.f32 {acc}{i}, %f_kdh{i};"));
                 }
             }
             if spec.score_tape {
@@ -2947,7 +2998,7 @@ pub fn emit_scaled_query_adjoint(
                 store_gram_tile(body);
             }
             if scaled {
-                emit_scale_rows(body, family, bv);
+                emit_scale_rows(body, family, req.dtype, bv);
             }
             emit_rec_bwd_tc_mma_ss(
                 body, family, SLICE, req.dtype, bv, c,
@@ -3122,7 +3173,7 @@ pub fn emit_scaled_query_adjoint(
                         "%r_dh16_addr", dh_sl, dk_pad, bv * eb, true,
                         false, false,
                     );
-                    emit_scale_rows(body, family, nt);
+                    emit_scale_rows(body, family, req.dtype, nt);
                     emit_rec_bwd_tc_mma_ss(
                         body, family, SLICE, req.dtype, nt, c,
                         gram, 0, c, c * eb, true,
@@ -3377,6 +3428,11 @@ pub fn emit_scaled_query_adjoint(
     if split_query && split_tiles.is_none() {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%r_qlo", 16));
     }
+    reg_decls.extend(slice_acc_bank_decls(
+        family,
+        req.dtype,
+        (0..bv).step_by(64).map(|off| (bv - off).min(64)),
+    ));
 
     finalize_planned_recurrence_kernel(
         Emitter::ChunkBackwardDqDh,
@@ -4214,12 +4270,14 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // `a`'s rows by `b`'s into `dst`; an adjoint product's dH held in registers is staged a chunk at a
     // time into `spill`, a retired tile of a chunk's rows. The other products use both operands in place at
     // their full widths.
-    let product = |body: &mut Vec<String>, dst: &str, sign: SmemAccumMode, adjoint: bool, columns: u32,
+    let mut slice_widths = Vec::new();
+    let mut product = |body: &mut Vec<String>, dst: &str, sign: SmemAccumMode, adjoint: bool, columns: u32,
                    (a, b, spill): (&str, &str, &str)| {
         let resident = if adjoint && pairs.shared() < columns { c.min(columns) } else { columns };
         let span = product_columns(family, req.dtype, resident);
         for offset in (0..columns).step_by(span as usize) {
             let n = (columns - offset).min(span);
+            slice_widths.push(n);
             let (a, b, start, b_rows) = if !adjoint {
                 let slice = slice_byte_offset(offset, columns, vq * eb, false, core_matrix, eb);
                 (a, b, slice, columns)
@@ -4244,11 +4302,11 @@ pub(super) fn build_chunk_bwd_wy_key_body(
                 use super::chunk_fwd::{ProductOutput, emit_store_product};
                 let tag = format!("DW_V4_{offset}");
                 let scratch = (eb == 2 && n == dk).then_some((a, tag.as_str()));
-                emit_store_product(body, req.dtype, n, offset, dk, token_stride(hv, width), ProductOutput::Negated, scratch);
+                emit_store_product(body, family, req.dtype, n, offset, dk, token_stride(hv, width), ProductOutput::Negated, scratch);
                 body.push("bar.sync 0;".into());
             } else {
                 emit_drain_tc_to_smem_f32(
-                    body, n, dst, 0, offset, columns, (!single).then_some(sign), swizzled_f32,
+                    body, family, req.dtype, n, dst, 0, offset, columns, (!single).then_some(sign), swizzled_f32,
                 );
                 body.push("bar.sync 0;".into());
             }
@@ -4434,12 +4492,13 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         let mut d_o = 0u32;
         while d_o < dk {
             let nt = product_columns(family, req.dtype, dk - d_o);
+            slice_widths.push(nt);
             let kq_sl = slice_byte_offset(d_o, c, dk * eb, true, core_matrix, eb);
             emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c, c * eb, false, "%r_sb_addr", kq_sl, c, dk * eb, true, false, false);
-            emit_drain_tc_to_smem_f32(&mut body, nt, "%r_dq_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
+            emit_drain_tc_to_smem_f32(&mut body, family, req.dtype, nt, "%r_dq_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
             body.push("bar.sync 0;".into());
             emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c, c * eb, true, "%r_sa_addr", kq_sl, c, dk * eb, true, false, false);
-            emit_drain_tc_to_smem_f32(&mut body, nt, "%r_dk_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
+            emit_drain_tc_to_smem_f32(&mut body, family, req.dtype, nt, "%r_dk_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
             body.push("bar.sync 0;".into());
             d_o += nt;
         }
@@ -4478,7 +4537,6 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     }
     body.push("ret;".into());
 
-    let accumulators = product_columns(family, req.dtype, c.max(dk)) / 2;
     let mut f32_names = vec![
         "%f_tmp".into(),
         "%f_old".into(),
@@ -4491,7 +4549,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         "%f_dg".into(),
         "%f_head_sum".into(),
     ];
-    f32_names.extend((0..accumulators).map(|i| format!("%f_c{i}")));
+    f32_names.extend((0..CHUNK / 2).map(|i| format!("%f_c{i}")));
 
     let mut reg_decls = vec![
         PtxRegDecl::bank(PtxType::F32, "%f_state", pairs.groups()),
@@ -4565,6 +4623,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan"]));
         }
     }
+    reg_decls.extend(slice_acc_bank_decls(family, req.dtype, slice_widths));
 
     Ok((planned, reg_decls, body))
 }

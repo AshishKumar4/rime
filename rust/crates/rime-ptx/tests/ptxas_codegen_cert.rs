@@ -85,6 +85,9 @@ type Version = (u32, u32, u32);
 #[derive(Default)]
 struct Report {
     failures: Vec<String>,
+    /// Temporary opt-out for Hopper attention backward kernels whose multi-width `wgmma`
+    /// accumulator banks are being separated separately; every other family enforces zero `C7511`.
+    allow_c7511: bool,
 }
 
 impl Report {
@@ -231,11 +234,14 @@ fn check_clean_cubin(
     let bad_notes: Vec<_> = assembled
         .notes
         .iter()
-        .filter(|n| n.code == "C7507")
+        .filter(|n| {
+            matches!(n.code.as_str(), "C7507" | "C7508")
+                || (!report.allow_c7511 && n.code == "C7511")
+        })
         .collect();
     if !bad_notes.is_empty() {
         report.failures.push(format!(
-            "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
+            "{label} ({sm}): ptxas emitted disallowed advisory note(s): {bad_notes:?}"
         ));
         return None;
     }
@@ -1103,8 +1109,9 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
     ];
+    report.allow_c7511 = true;
     report.each(&bwd_cases, |&(label, sm, bq, bkv, hd, swz)| {
-        let mut report = Report::default();
+        let mut report = Report { allow_c7511: true, ..Report::default() };
         if !ptxas_supports_target(version, sm) {
             return report;
         }
@@ -4985,10 +4992,17 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             spec.reads = true;
             spec
         };
+        // Narrow value width (`dv = 32`) exercises mixed `n = 32/64/128` Hopper accumulator banks.
+        let narrow_v = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.req.value_dim = 32;
+            spec
+        };
         let wy_kernels = [
             ("rec_s4_chunk_wu_bwd_table", tabled(ChunkIntra, false)),
             ("rec_s4_chunk_wu_bwd_table_pkd", by_key(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_wu_bwd_dense_pkd", ChunkRecurrenceBwdSpec { requested_chunks: 0, ..by_key(tabled(ChunkIntra, false)) }),
             ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_wu_bwd_dv32", narrow_v(tabled(ChunkIntra, false))),
         ]
         .into_iter()
         .filter(|(_, spec)| {
@@ -4996,7 +5010,11 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 .is_ok_and(|layout| layout.total_bytes <= wy_facts.max_smem_bytes)
         })
         .map(|(label, spec)| (label, emit_recurrence_chunk_wu_bwd_ptx(spec)))
-        .chain([("rec_s4_chunk_fwd_wu_table_reads", emit_recurrence_chunk_fwd_wu_ptx(reading(tabled(ChunkIntra, false))))]);
+        .chain([
+            ("rec_s4_chunk_fwd_wu_table_reads", emit_recurrence_chunk_fwd_wu_ptx(reading(tabled(ChunkIntra, false)))),
+            ("rec_s4_chunk_fwd_h_dv32", emit_recurrence_chunk_fwd_h_ptx(narrow_v(tabled(ChunkState, true)))),
+            ("rec_s4_chunk_bwd_dq_dh_dv32", emit_recurrence_chunk_bwd_dq_dh_ptx(narrow_v(tabled(ChunkBwdDqDh, false)))),
+        ]);
         for (label, kernel) in table_kernels.into_iter().chain(wy_kernels) {
             let kernel = kernel.unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
             check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
