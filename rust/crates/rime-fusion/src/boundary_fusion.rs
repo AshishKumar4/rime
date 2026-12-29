@@ -36,9 +36,9 @@ use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp, ValueId,
 };
 use crate::product_fusion::{
-    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, gather_mode_wire_name,
-    match_dense_matmul, match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str,
-    plan_gemm_launch, wire_to_gemm_out_dtype,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
+    match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str, plan_gemm_launch,
+    wire_to_gemm_out_dtype,
 };
 use crate::{RewriteOptions, deterministic_splits, saved_kernel_dram_seconds};
 
@@ -1258,18 +1258,7 @@ fn finalize_gemm_swiglu_and_quant(
     if b_parts.len() == 2 {
         attrs.push(("b_parts".to_owned(), AttrVal::I64(2)));
     }
-    if extras.scale_mode != GemmScaleMode::None {
-        attrs.push(("scale_mode".to_owned(), AttrVal::Str(extras.scale_mode.tag().to_owned())));
-    }
-    if extras.gather_mode != GemmGatherMode::None {
-        attrs.push((
-            "gather_mode".to_owned(),
-            AttrVal::Str(gather_mode_wire_name(extras.gather_mode).to_owned()),
-        ));
-    }
-    if extras.first_val.is_some() {
-        attrs.push(("first".to_owned(), AttrVal::Bool(true)));
-    }
+    extras.push_attrs(&mut attrs);
     mm_fused.controls.push_attrs(&mut attrs, mm_fused.grouped.is_some());
     let mut round_pre_act = false;
     if swiglu_fused {

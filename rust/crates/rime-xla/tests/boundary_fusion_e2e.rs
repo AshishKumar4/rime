@@ -59,7 +59,10 @@ fn wire_dt(dt: FusionDtype) -> WireDtype {
     }
 }
 
-fn compile_admitted_replacement(target: DeviceTarget, rep: &rime_fusion::ir::Replacement) {
+fn compile_admitted_replacement(
+    target: DeviceTarget,
+    rep: &rime_fusion::ir::Replacement,
+) -> Vec<rime_xla::wire::KernelLaunchSpec> {
     let plan = plan_replacement(target, rep)
         .unwrap_or_else(|e| panic!("plan_replacement failed for {} {:?}: {e}", rep.composite_name, rep.attrs))
         .unwrap_or_else(|| panic!("expected plan_region to admit {} {:?}", rep.composite_name, rep.attrs));
@@ -94,6 +97,7 @@ fn compile_admitted_replacement(target: DeviceTarget, rep: &rime_fusion::ir::Rep
     })
     .unwrap_or_else(|e| panic!("compile_kernel failed for {}: {e}", rep.composite_name));
     assert!(!compiled.launches.is_empty(), "{} emitted zero launches", rep.composite_name);
+    compiled.launches
 }
 
 #[test]
@@ -1815,15 +1819,25 @@ fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
             assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "gather_mode" && *v == AttrVal::Str("gathered_rows".into())));
             assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "first" && *v == AttrVal::Bool(true)));
             assert!(gmm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
-            assert_eq!(gmm_rep.operands[0].value, Some(x));
+            assert_eq!(
+                gmm_rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+                vec![Some(x), Some(wg), Some(wu), Some(off), Some(gath), Some(msq), Some(rw), Some(first)]
+            );
             assert_eq!(gmm_rep.operands[0].composite_dims, vec![b * s, 2048]);
-            assert_eq!(gmm_rep.operands.last().and_then(|s| s.value), Some(first));
             compile_admitted_replacement(target, norm_rep);
             compile_admitted_replacement(target, gmm_rep);
         } else {
             assert!(!plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"));
             assert_eq!(plan.replacements.len(), 1);
-            assert!(plan.replacements[0].attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+            let rep = &plan.replacements[0];
+            assert!(rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+            let launches = compile_admitted_replacement(target, rep);
+            let a_tma = launches[0]
+                .tma_descriptors
+                .iter()
+                .find(|d| !d.is_result && d.buffer_index == 0)
+                .expect("expected Blackwell a_gather4 TMA descriptor on operand 0");
+            assert_eq!(a_tma.box_dims[1], 1, "expected 1-row a_gather4 TMA box on operand 0: {a_tma:?}");
         }
     }
 
@@ -1859,8 +1873,11 @@ fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
         assert!(gmm_rep.attrs.iter().any(|(k, _)| k == "hook"));
         assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "gather_mode" && *v == AttrVal::Str("gathered_rows".into())));
         assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "first" && *v == AttrVal::Bool(true)));
+        assert_eq!(
+            gmm_rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![Some(x), Some(w), Some(off), Some(gath), Some(res), Some(msq), Some(rw), Some(first)]
+        );
         assert_eq!(gmm_rep.operands[0].composite_dims, vec![4096, 2048]);
-        assert_eq!(gmm_rep.operands.last().and_then(|s| s.value), Some(first));
         compile_admitted_replacement(target, norm_rep);
         compile_admitted_replacement(target, gmm_rep);
     }
