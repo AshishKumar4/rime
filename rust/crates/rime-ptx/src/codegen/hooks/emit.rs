@@ -967,6 +967,7 @@ mod tests {
             ptx_version: (8, 0),
             target_sm: TargetSm::Sm90a,
             kernels: vec![kernel],
+            mma_throughput: false,
         }
         .emit_text()
         .unwrap();

@@ -2432,13 +2432,13 @@ private theorem derive_gemm_tile_k_spec
          ok (md, gsm2, family, i)
        else do
          let b1 ← match gkk with
-           | .Dense => ok false | .GroupedGmm => ok true | .GroupedTgmm => ok true
+           | .Dense => ok true | .GroupedGmm => ok true | .GroupedTgmm => ok true
            | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
            | .LinearCe => ok false | .LinearCeMerge => ok false
          let (md2, nif, i) ←
            if b1 = true then do
              let b2 ← match family with
-               | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok false
+               | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
                | .BlackwellTcgen05Tmem => ok true | .BlackwellConsumerMmaTma => ok false
              if b2 = true then do
                let b3 ← match md with
@@ -2522,15 +2522,15 @@ private theorem derive_gemm_tile_k_spec
           cases is_fp8
           · simp only [Bool.false_eq_true, ↓reduceIte]
             cases gkk with
-            | GroupedGmm =>
+            | Dense | GroupedGmm =>
               simp only [bind_ok, ↓reduceIte]
               apply hwrap4
               cases family with
-              | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
+              | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 apply hwrap; apply hpair
                 by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
-              | BlackwellTcgen05Tmem =>
+              | HopperWgmmaTma | BlackwellTcgen05Tmem =>
                 simp only [bind_ok, ↓reduceIte]
                 cases md with
                 | Bf16 | F16 =>
@@ -2551,11 +2551,7 @@ private theorem derive_gemm_tile_k_spec
               | AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                 exact (WP.spec_ok _).mpr trivial
-              | HopperWgmmaTma =>
-                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-                apply hwrap; apply hpair
-                by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
-              | BlackwellTcgen05Tmem =>
+              | HopperWgmmaTma | BlackwellTcgen05Tmem =>
                 simp only [bind_ok, ↓reduceIte]
                 cases md with
                 | Bf16 | F16 =>
@@ -2569,7 +2565,7 @@ private theorem derive_gemm_tile_k_spec
                   simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                   apply hwrap; apply hpair
                   by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
-            | Dense | SplitKGemv | SplitKGemvMerge | LinearCe | LinearCeMerge =>
+            | SplitKGemv | SplitKGemvMerge | LinearCe | LinearCeMerge =>
               simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
               apply hwrap4; apply hwrap; apply hpair
               by_cases h64 : red_k ≥ 64#u32 <;> simp only [h64, ↓reduceIte, WP.spec_ok]
@@ -2797,14 +2793,15 @@ private theorem is_dense_odd_half_n_spec
   · simp only [↓reduceIte, WP.spec_ok]
 
 @[step]
-private theorem is_grouped_unscaled_plain_spec
+private theorem is_unscaled_plain_spec
     (req : codegen.gemm.plan.GemmPlanRequest) (min_1cta_tn : Std.U32) :
-    codegen.gemm.plan.is_grouped_unscaled_plain req min_1cta_tn ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.is_grouped_unscaled_plain
+    codegen.gemm.plan.is_unscaled_plain req min_1cta_tn ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.is_unscaled_plain
   cases req.kind <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   all_goals
     cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     step as ⟨b2, _⟩; cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    step as ⟨b3, _⟩; cases b3 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
 
 @[step]
 private theorem is_dense_2cta_256n_spec
@@ -3066,7 +3063,7 @@ private theorem blackwell_can_pair_spec
     · simp only [hg0, ↓reduceIte, WP.spec_ok]; intro h; cases h
   have hpost_tile : ∀ (gkk : codegen.gemm.plan.GemmKernelKind),
       KindAllows2Cta req.kind →
-      ((if tile_n < 16#u32 then ok false
+      ((if tile_n < 32#u32 then ok false
         else do
           let b7 ← core.num.U32.is_multiple_of tile_n 16#u32
           if b7 = true then do
@@ -3107,9 +3104,9 @@ private theorem blackwell_can_pair_spec
           else ok false) : Result Bool) ⦃ b =>
         b = true → KindAllows2Cta req.kind ⦄ := by
     intro gkk hall
-    by_cases hlt16 : tile_n < 16#u32
-    · simp only [hlt16, ↓reduceIte, WP.spec_ok]; intro h; cases h
-    · simp only [hlt16, ↓reduceIte]
+    by_cases hlt32 : tile_n < 32#u32
+    · simp only [hlt32, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [hlt32, ↓reduceIte]
       step as ⟨b7, _⟩
       cases b7
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
@@ -3607,7 +3604,10 @@ private theorem blackwell_select_raw_tile_spec
     · simp only [↓reduceIte]
       step as ⟨b5⟩
       cases b5
-      · simp only [Bool.false_eq_true, ↓reduceIte]; exact h1cta
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        by_cases hlt128 : eff_m < 128#u32
+        · simp only [hlt128, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+        · simp only [hlt128, ↓reduceIte]; exact h1cta
       · simp only [↓reduceIte, WP.spec_ok]
         exact ⟨Or.inl rfl, fun _ => rfl⟩
     simp only [Bool.false_eq_true, ↓reduceIte]
@@ -3942,10 +3942,6 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
         simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
       intro valid_lm hvalid_lm
-      apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
-      · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
-      intro n_align hn_align
-      subst hn_align
       cases valid_lm
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
@@ -3976,10 +3972,6 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
         simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
       intro valid_lm hvalid_lm
-      apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
-      · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
-      intro n_align hn_align
-      subst hn_align
       cases valid_lm
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
@@ -4007,10 +3999,6 @@ private theorem derive_blackwell_dc_tile_cluster_spec
           · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
           simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
         intro valid_lm hvalid_lm
-        apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
-        · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
-        intro n_align hn_align
-        subst hn_align
         cases valid_lm
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte]
@@ -4078,12 +4066,13 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
         · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
   intro tgmm_wide_n _
+  step as ⟨hopper_plain_unscaled⟩
   by_cases hrn : req.requested_tile_n > 0#u32
   · simp only [hrn, ↓reduceIte, WP.spec_ok]
   · simp only [hrn, ↓reduceIte]
     cases tgmm_wide_n
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      by_cases hn128 : eff_n ≥ 128#u32 <;> simp only [hn128, ↓reduceIte, WP.spec_ok]
+      split_ifs <;> simp only [WP.spec_ok]
     · simp only [↓reduceIte, WP.spec_ok]
 
 @[step]
@@ -6895,6 +6884,7 @@ private theorem blackwell_epilogue_smem_box_spec
                         | .F32 => ok true | .Bf16 => ok false | .F16 => ok false
                         | .F8E4M3 => ok false | .MxFp8 => ok false | .NvFp4 => ok false
                       if b7 = true then ok (i4, i5, i6)
+                      else if req.accumulate = true then ok (i4, i5, i6)
                       else if want_double = true then
                         if i5 = 2#u32 then ok (i4, i5, i6)
                         else if seg_bytes = 128#u64 then ok (i4, i5, i6)
@@ -7015,15 +7005,18 @@ private theorem blackwell_epilogue_smem_box_spec
           intro b7 _
           cases b7
           · simp only [Bool.false_eq_true, ↓reduceIte]
-            cases want_double
-            · simp only [Bool.false_eq_true, ↓reduceIte]; exact h64_32
-            · simp only [↓reduceIte]
-              by_cases hi5 : i5 = 2#u32
-              · simp only [hi5, ↓reduceIte, WP.spec_ok]; exact h128
-              · simp only [hi5, ↓reduceIte]
-                by_cases hsb : seg_bytes = 128#u64
-                · simp only [hsb, ↓reduceIte, WP.spec_ok]; exact h128
-                · simp only [hsb, ↓reduceIte]; exact h64_32
+            cases req.accumulate
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              cases want_double
+              · simp only [Bool.false_eq_true, ↓reduceIte]; exact h64_32
+              · simp only [↓reduceIte]
+                by_cases hi5 : i5 = 2#u32
+                · simp only [hi5, ↓reduceIte, WP.spec_ok]; exact h128
+                · simp only [hi5, ↓reduceIte]
+                  by_cases hsb : seg_bytes = 128#u64
+                  · simp only [hsb, ↓reduceIte, WP.spec_ok]; exact h128
+                  · simp only [hsb, ↓reduceIte]; exact h64_32
+            · simp only [↓reduceIte, WP.spec_ok]; exact h128
           · simp only [↓reduceIte, WP.spec_ok]; exact h128
         · simp only [hgt, ↓reduceIte]; exact h64_32
       · simp only [↓reduceIte]; exact h64_32
@@ -7090,6 +7083,7 @@ private theorem blackwell_epilogue_smem_box_spec
                              | .F32 => ok true | .Bf16 => ok false | .F16 => ok false
                              | .F8E4M3 => ok false | .MxFp8 => ok false | .NvFp4 => ok false
                            if b7 = true then ok (i4, i5, i6)
+                           else if req.accumulate = true then ok (i4, i5, i6)
                            else if want_double = true then
                              if i5 = 2#u32 then ok (i4, i5, i6)
                              else if seg_bytes = 128#u64 then ok (i4, i5, i6)
@@ -7188,6 +7182,7 @@ private theorem blackwell_epilogue_smem_box_spec
                            | .F32 => ok true | .Bf16 => ok false | .F16 => ok false
                            | .F8E4M3 => ok false | .MxFp8 => ok false | .NvFp4 => ok false
                          if b7 = true then ok (i4, i5, i6)
+                         else if req.accumulate = true then ok (i4, i5, i6)
                          else if want_double = true then
                            if i5 = 2#u32 then ok (i4, i5, i6)
                            else if seg_bytes = 128#u64 then ok (i4, i5, i6)

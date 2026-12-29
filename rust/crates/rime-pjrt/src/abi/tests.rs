@@ -1659,4 +1659,15 @@ fn compile_memory_refusal_carries_memory_allocation_failure_payload() {
     check_ord(&make_target(1), &crate::options::Options::default(), -1);
     check_ord(&make_target(0), &crate::options::Options { devices: vec![1], ..crate::options::Options::default() }, -1);
     check_ord(&make_target(1), &crate::options::Options { devices: vec![1], ..crate::options::Options::default() }, 0);
+
+    // Per-device memory limits survive topology serialization round trip and select per-device memory_of.
+    let mut asym = Target::cuda_offline("h100:2", &[("memory_bytes".into(), Value::Integer(1024))]).unwrap();
+    asym.device_memory.insert(0, 1024);
+    asym.device_memory.insert(1, 8192);
+    let bytes = crate::serial::write_topology("rime_cuda", "test", &asym).expect("serialize asym topology");
+    let (_, _, back) = crate::serial::read_topology(&bytes).expect("deserialize asym topology");
+    assert_eq!(back.memory_of(0), Some(1024));
+    assert_eq!(back.memory_of(1), Some(8192));
+    assert_eq!(back.memory_for(&[1]), (Some(8192), 1));
+    assert_eq!(back.memory_for(&[0, 1]), (Some(1024), 0));
 }

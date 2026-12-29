@@ -1061,7 +1061,7 @@ impl Fuser<'_> {
             .collect();
         let work = copack_alias_siblings(work, &alias_of, &self.views, self.program);
         let work = defer_alias_writers(work, &alias_of, &self.views, self.program);
-        let work = beside(work, &alias_of, &self.views, self.program);
+        let work = beside(work, &results, &alias_of, &self.views, self.program);
         Frame { work: self.after(work, (&args, &results), device), args, results }
     }
 
@@ -1497,28 +1497,93 @@ fn defer_alias_writers(
     work
 }
 
+/// Earliest fence index (`0..=total_fences`) reachable from each work's consumers.
+/// Keeping horizontal `beside()` merges within one consumer-fence epoch prevents a tiny scalar
+/// feeding an early collective/barrier from pinning multi-GiB future-layer loops into the same
+/// kernel (and conversely prevents large future-layer loops from stalling early collectives).
+fn consumer_fence_epoch(
+    work: &[Work],
+    results: &[Value],
+    views: &Views,
+    program: &Program,
+) -> Vec<usize> {
+    let n = work.len();
+    let mut fence_before = Vec::with_capacity(n + 1);
+    let mut fences = 0usize;
+    for w in work {
+        fence_before.push(fences);
+        if is_fence(w) {
+            fences += 1;
+        }
+    }
+    let total_fences = fences;
+    let mut readers_of: HashMap<Value, Vec<usize>> = HashMap::new();
+    for (idx, w) in work.iter().enumerate() {
+        for &r in &w.reads {
+            let root = views.viewed(r).0;
+            let list = readers_of.entry(root).or_default();
+            if list.last() != Some(&idx) {
+                list.push(idx);
+            }
+        }
+    }
+    let result_roots: HashSet<Value> = results.iter().map(|&r| views.viewed(r).0).collect();
+    let mut epoch = vec![total_fences; n];
+    for idx in (0..n).rev() {
+        if is_fence(&work[idx]) {
+            epoch[idx] = fence_before[idx];
+            continue;
+        }
+        let mut earliest = usize::MAX;
+        let written_vals = work[idx]
+            .writes
+            .iter()
+            .copied()
+            .chain(work[idx].updates().into_iter().map(|(_, input)| work[idx].reads[input]));
+        for v in written_vals {
+            let root = views.viewed(v).0;
+            if result_roots.contains(&root) {
+                earliest = earliest.min(total_fences);
+            }
+            if let Some(readers) = readers_of.get(&root) {
+                let first = readers.partition_point(|&r| r <= idx);
+                for &r in &readers[first..] {
+                    if work[r].reads.iter().any(|&in_v| views.overlaps(program, v, in_v)) {
+                        earliest = earliest.min(epoch[r]);
+                    }
+                }
+            }
+        }
+        epoch[idx] = if earliest == usize::MAX { fence_before[idx] } else { earliest };
+    }
+    epoch
+}
+
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins the latest loops before it
 /// that neither they nor anything after them makes what it reads or reads what it makes, where one kernel has buffers for
-/// both, and no exchange is between them, which what comes after it hides. Loops that update a tensor where it is, or
-/// produce an alias-bound result, try a verified in-place join with an adjacent reader before treating it as a barrier.
+/// both, both belong to the same consumer-fence epoch, and no exchange is between them, which what comes after it hides.
+/// Loops that update a tensor where it is, or produce an alias-bound result, try a verified in-place join with an adjacent
+/// reader before treating it as a barrier.
 fn beside(
     work: Vec<Work>,
+    results: &[Value],
     alias_of: &HashMap<Value, Value>,
     views: &Views,
     program: &Program,
 ) -> Vec<Work> {
+    let epochs = consumer_fence_epoch(&work, results, views, program);
     let reads_alias_of = |reader: &Work, writer: &Work| {
         alias_targets(writer, alias_of, views)
             .any(|old| reader.reads.iter().any(|&input| views.overlaps(program, old, input)))
     };
-    let mut joined: Vec<Work> = Vec::with_capacity(work.len());
-    'next: for next in work {
+    let mut joined: Vec<(Work, usize)> = Vec::with_capacity(work.len());
+    'next: for (next, next_epoch) in work.into_iter().zip(epochs) {
         if matches!(&next.doing, Doing::Loops(_)) {
             let mut hoist_zeros: Vec<usize> = Vec::new();
             for at in (0..joined.len()).rev() {
-                let before = &joined[at];
+                let (before, before_epoch) = (&joined[at].0, joined[at].1);
                 if is_fence(before)
-                    || hoist_zeros.iter().any(|&z| data_waits(before, &joined[z], views, program))
+                    || hoist_zeros.iter().any(|&z| data_waits(before, &joined[z].0, views, program))
                 {
                     break;
                 }
@@ -1535,8 +1600,14 @@ fn beside(
                     break;
                 }
                 let alias_hazard = reads_alias_of(before, &next) || reads_alias_of(&next, before);
-                if matches!(&before.doing, Doing::Loops(_)) && fit_beside(before, &next) {
-                    let place = |joined: &mut Vec<Work>, at: usize, merged: Work, hoist_zeros: &mut Vec<usize>| {
+                if before_epoch == next_epoch
+                    && matches!(&before.doing, Doing::Loops(_))
+                    && fit_beside(before, &next)
+                {
+                    let place = |joined: &mut Vec<(Work, usize)>,
+                                 at: usize,
+                                 merged: (Work, usize),
+                                 hoist_zeros: &mut Vec<usize>| {
                         joined.insert(at, merged);
                         hoist_zeros.sort_unstable();
                         let mut moved = Vec::with_capacity(hoist_zeros.len());
@@ -1547,14 +1618,14 @@ fn beside(
                         joined.splice(at..at, moved);
                     };
                     if !alias_hazard {
-                        let before = joined.remove(at);
-                        place(&mut joined, at, join(before, next), &mut hoist_zeros);
+                        let (before, epoch) = joined.remove(at);
+                        place(&mut joined, at, (join(before, next), epoch), &mut hoist_zeros);
                         continue 'next;
                     }
                     let candidate = join(before.clone(), next.clone());
                     if can_alias_all(&candidate, alias_of, views, program) {
-                        joined.remove(at);
-                        place(&mut joined, at, candidate, &mut hoist_zeros);
+                        let (_, epoch) = joined.remove(at);
+                        place(&mut joined, at, (candidate, epoch), &mut hoist_zeros);
                         continue 'next;
                     }
                 }
@@ -1563,9 +1634,9 @@ fn beside(
                 }
             }
         }
-        joined.push(next);
+        joined.push((next, next_epoch));
     }
-    joined
+    joined.into_iter().map(|(w, _)| w).collect()
 }
 
 /// The phases of `before`, its loops or phases, then the loops of `next` as one more: each input of those that `before`

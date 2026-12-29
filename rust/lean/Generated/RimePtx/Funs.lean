@@ -7996,7 +7996,15 @@ def codegen.attention.plan.backward_kv_ok
     else if block_kv = 128#u32
          then ok (¬ wide)
          else ok false
-  else ok (block_kv = local_q)
+  else
+    if block_kv = local_q
+    then ok true
+    else
+      if wide
+      then ok false
+      else if local_q = 64#u32
+           then ok (block_kv = 128#u32)
+           else ok false
 
 /-- [rime_ptx::codegen::attention::plan::warp_mma_takes]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -8027,9 +8035,12 @@ def codegen.attention.plan.warpgroups_hold
          ok (¬ wide1)
   else
     if rows = 128#u32
-    then if is_hopper
-         then ok (¬ is_bwd)
-         else ok false
+    then
+      if is_bwd
+      then if is_hopper
+           then ok false
+           else ok (¬ wide)
+      else ok true
     else
       if rows = 32#u32
       then if is_bwd
@@ -10715,13 +10726,33 @@ def codegen.attention.plan.derive_prefill_resources
                                               pv_k := val
                                             })
                                         else
-                                          ok (core.result.Result.Ok
-                                            {
-                                              smem_bytes := val2,
-                                              tmem_columns := val3,
-                                              threads_per_block := 128#u32,
-                                              pv_k := val
-                                            })
+                                          if local_q = 128#u32
+                                          then
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 256#u32,
+                                                pv_k := val
+                                              })
+                                          else
+                                            if cfg.block_kv = 128#u32
+                                            then
+                                              ok (core.result.Result.Ok
+                                                {
+                                                  smem_bytes := val2,
+                                                  tmem_columns := val3,
+                                                  threads_per_block := 256#u32,
+                                                  pv_k := val
+                                                })
+                                            else
+                                              ok (core.result.Result.Ok
+                                                {
+                                                  smem_bytes := val2,
+                                                  tmem_columns := val3,
+                                                  threads_per_block := 128#u32,
+                                                  pv_k := val
+                                                })
                                   else
                                     if is_hopper
                                     then
@@ -10778,13 +10809,33 @@ def codegen.attention.plan.derive_prefill_resources
                                               pv_k := val
                                             })
                                       else
-                                        ok (core.result.Result.Ok
-                                          {
-                                            smem_bytes := val2,
-                                            tmem_columns := val3,
-                                            threads_per_block := 128#u32,
-                                            pv_k := val
-                                          })
+                                        if local_q = 128#u32
+                                        then
+                                          if cfg.stages > 1#u32
+                                          then
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 256#u32,
+                                                pv_k := val
+                                              })
+                                          else
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 128#u32,
+                                                pv_k := val
+                                              })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 128#u32,
+                                              pv_k := val
+                                            })
                                 | core.ops.control_flow.ControlFlow.Break
                                   residual =>
                                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -10962,13 +11013,33 @@ def codegen.attention.plan.derive_prefill_resources
                                             pv_k := val
                                           })
                                       else
-                                        ok (core.result.Result.Ok
-                                          {
-                                            smem_bytes := val2,
-                                            tmem_columns := val3,
-                                            threads_per_block := 128#u32,
-                                            pv_k := val
-                                          })
+                                        if local_q = 128#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          if cfg.block_kv = 128#u32
+                                          then
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 256#u32,
+                                                pv_k := val
+                                              })
+                                          else
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 128#u32,
+                                                pv_k := val
+                                              })
                                 else
                                   if is_hopper
                                   then
@@ -11025,13 +11096,33 @@ def codegen.attention.plan.derive_prefill_resources
                                             pv_k := val
                                           })
                                     else
-                                      ok (core.result.Result.Ok
-                                        {
-                                          smem_bytes := val2,
-                                          tmem_columns := val3,
-                                          threads_per_block := 128#u32,
-                                          pv_k := val
-                                        })
+                                      if local_q = 128#u32
+                                      then
+                                        if cfg.stages > 1#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 128#u32,
+                                              pv_k := val
+                                            })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 128#u32,
+                                            pv_k := val
+                                          })
                               | core.ops.control_flow.ControlFlow.Break
                                 residual =>
                                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -11267,13 +11358,33 @@ def codegen.attention.plan.derive_prefill_resources
                                             pv_k := val
                                           })
                                       else
-                                        ok (core.result.Result.Ok
-                                          {
-                                            smem_bytes := val2,
-                                            tmem_columns := val3,
-                                            threads_per_block := 128#u32,
-                                            pv_k := val
-                                          })
+                                        if local_q = 128#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          if cfg.block_kv = 128#u32
+                                          then
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 256#u32,
+                                                pv_k := val
+                                              })
+                                          else
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 128#u32,
+                                                pv_k := val
+                                              })
                                 else
                                   if is_hopper
                                   then
@@ -11330,13 +11441,33 @@ def codegen.attention.plan.derive_prefill_resources
                                             pv_k := val
                                           })
                                     else
-                                      ok (core.result.Result.Ok
-                                        {
-                                          smem_bytes := val2,
-                                          tmem_columns := val3,
-                                          threads_per_block := 128#u32,
-                                          pv_k := val
-                                        })
+                                      if local_q = 128#u32
+                                      then
+                                        if cfg.stages > 1#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 128#u32,
+                                              pv_k := val
+                                            })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 128#u32,
+                                            pv_k := val
+                                          })
                               | core.ops.control_flow.ControlFlow.Break
                                 residual =>
                                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -11502,13 +11633,33 @@ def codegen.attention.plan.derive_prefill_resources
                                           pv_k := val
                                         })
                                     else
-                                      ok (core.result.Result.Ok
-                                        {
-                                          smem_bytes := val2,
-                                          tmem_columns := val3,
-                                          threads_per_block := 128#u32,
-                                          pv_k := val
-                                        })
+                                      if local_q = 128#u32
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 256#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        if cfg.block_kv = 128#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 128#u32,
+                                              pv_k := val
+                                            })
                               else
                                 if is_hopper
                                 then
@@ -11565,13 +11716,33 @@ def codegen.attention.plan.derive_prefill_resources
                                           pv_k := val
                                         })
                                   else
-                                    ok (core.result.Result.Ok
-                                      {
-                                        smem_bytes := val2,
-                                        tmem_columns := val3,
-                                        threads_per_block := 128#u32,
-                                        pv_k := val
-                                      })
+                                    if local_q = 128#u32
+                                    then
+                                      if cfg.stages > 1#u32
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 256#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 128#u32,
+                                            pv_k := val
+                                          })
+                                    else
+                                      ok (core.result.Result.Ok
+                                        {
+                                          smem_bytes := val2,
+                                          tmem_columns := val3,
+                                          threads_per_block := 128#u32,
+                                          pv_k := val
+                                        })
                             | core.ops.control_flow.ControlFlow.Break residual
                               =>
                               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -17232,7 +17403,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
             do
             let b1 ←
               match gkk with
-              | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok true
               | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
               | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
               | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
@@ -17247,7 +17418,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
                   match family with
                   | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
                     ok false
-                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
                   | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
                     ok true
                   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
@@ -17766,15 +17937,15 @@ def codegen.gemm.plan.is_dense_odd_half_n
     else ok false
   else ok false
 
-/-- [rime_ptx::codegen::gemm::plan::is_grouped_unscaled_plain]:
+/-- [rime_ptx::codegen::gemm::plan::is_unscaled_plain]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
-def codegen.gemm.plan.is_grouped_unscaled_plain
+def codegen.gemm.plan.is_unscaled_plain
   (req : codegen.gemm.plan.GemmPlanRequest) (min_1cta_tn : Std.U32) :
   Result Bool
   := do
   let b ←
     match req.kind with
-    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+    | codegen.gemm.plan.GemmKernelKind.Dense => ok true
     | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
     | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
     | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
@@ -17796,7 +17967,12 @@ def codegen.gemm.plan.is_grouped_unscaled_plain
       let b2 ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
       if b2
       then ok false
-      else ok (min_1cta_tn = 0#u32)
+      else
+        let b3 ←
+          codegen.gemm.plan.GemmOutputDType.is_block_quant req.output_dtype
+        if b3
+        then ok false
+        else ok (min_1cta_tn = 0#u32)
     else ok false
   else ok false
 
@@ -18101,7 +18277,7 @@ def codegen.gemm.plan.blackwell_can_pair
             { req with kind := gkk1 } tile_n
         if b1
         then
-          if tile_n < 16#u32
+          if tile_n < 32#u32
           then ok false
           else
             let b2 ← core.num.U32.is_multiple_of tile_n 16#u32
@@ -18410,8 +18586,8 @@ def codegen.gemm.plan.blackwell_select_raw_tile
     let eff_n ← if b1
                   then ok req.k
                   else ok req.n
-    let grp_plain ←
-      codegen.gemm.plan.is_grouped_unscaled_plain
+    let plain_unscaled ←
+      codegen.gemm.plan.is_unscaled_plain
         { req with kind := gkk, scale_mode := gsm } min_1cta_tn
     let b2 ←
       match gsm with
@@ -18466,7 +18642,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
     let (facts2, grp_wide_n) ←
       if b3
       then
-        if grp_plain
+        if plain_unscaled
         then
           if eff_m >= 128#u32
           then
@@ -18514,12 +18690,12 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                   if eff_n >= 128#u32
                   then ok 128#u32
                   else
-                    if grp_plain
+                    if plain_unscaled
                     then
                       if eff_n <= 16#u32
                       then ok 16#u32
                       else
-                        if grp_plain
+                        if plain_unscaled
                         then
                           if eff_n <= 32#u32
                           then ok 32#u32
@@ -18532,7 +18708,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                           then ok min_1cta_tn
                           else ok 64#u32
                     else
-                      if grp_plain
+                      if plain_unscaled
                       then
                         if eff_n <= 32#u32
                         then ok 32#u32
@@ -18565,12 +18741,12 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                 if eff_n >= 128#u32
                 then ok 128#u32
                 else
-                  if grp_plain
+                  if plain_unscaled
                   then
                     if eff_n <= 16#u32
                     then ok 16#u32
                     else
-                      if grp_plain
+                      if plain_unscaled
                       then
                         if eff_n <= 32#u32
                         then ok 32#u32
@@ -18583,7 +18759,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                         then ok min_1cta_tn
                         else ok 64#u32
                   else
-                    if grp_plain
+                    if plain_unscaled
                     then
                       if eff_n <= 32#u32
                       then ok 32#u32
@@ -18610,7 +18786,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
     let (facts3, sparse_gmm_n128) ←
       if b4
       then
-        if grp_plain
+        if plain_unscaled
         then
           if req.groups > 1#u32
           then
@@ -18635,39 +18811,42 @@ def codegen.gemm.plan.blackwell_select_raw_tile
       if b5
       then ok (64#u32, eff_tn1, 1#u32)
       else
-        if eff_m >= 128#u32
-        then ok (128#u32, eff_tn1, 1#u32)
+        if eff_m < 128#u32
+        then ok (64#u32, eff_tn1, 1#u32)
         else
-          if needs_m128
+          if eff_m >= 128#u32
           then ok (128#u32, eff_tn1, 1#u32)
           else
-            if grp_plain
-            then
-              if eff_tn1 < 64#u32
-              then ok (128#u32, eff_tn1, 1#u32)
-              else
-                if req.k < 64#u32
+            if needs_m128
+            then ok (128#u32, eff_tn1, 1#u32)
+            else
+              if plain_unscaled
+              then
+                if eff_tn1 < 64#u32
                 then ok (128#u32, eff_tn1, 1#u32)
                 else
-                  if req.requested_tile_n > 0#u32
-                  then ok (64#u32, eff_tn1, 1#u32)
+                  if req.k < 64#u32
+                  then ok (128#u32, eff_tn1, 1#u32)
                   else
-                    if min_1cta_tn > 64#u32
-                    then ok (64#u32, min_1cta_tn, 1#u32)
+                    if req.requested_tile_n > 0#u32
+                    then ok (64#u32, eff_tn1, 1#u32)
                     else
-                      if sparse_gmm_n128
-                      then ok (64#u32, 128#u32, 1#u32)
-                      else ok (64#u32, 64#u32, 1#u32)
-            else
-              if req.requested_tile_n > 0#u32
-              then ok (64#u32, eff_tn1, 1#u32)
+                      if min_1cta_tn > 64#u32
+                      then ok (64#u32, min_1cta_tn, 1#u32)
+                      else
+                        if sparse_gmm_n128
+                        then ok (64#u32, 128#u32, 1#u32)
+                        else ok (64#u32, 64#u32, 1#u32)
               else
-                if min_1cta_tn > 64#u32
-                then ok (64#u32, min_1cta_tn, 1#u32)
+                if req.requested_tile_n > 0#u32
+                then ok (64#u32, eff_tn1, 1#u32)
                 else
-                  if sparse_gmm_n128
-                  then ok (64#u32, 128#u32, 1#u32)
-                  else ok (64#u32, 64#u32, 1#u32)
+                  if min_1cta_tn > 64#u32
+                  then ok (64#u32, min_1cta_tn, 1#u32)
+                  else
+                    if sparse_gmm_n128
+                    then ok (64#u32, 128#u32, 1#u32)
+                    else ok (64#u32, 64#u32, 1#u32)
     else
       let b5 ←
         codegen.gemm.plan.blackwell_can_pair
@@ -18687,7 +18866,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
             if needs_m128
             then ok (128#u32, eff_tn1, 1#u32)
             else
-              if grp_plain
+              if plain_unscaled
               then
                 if eff_tn1 < 64#u32
                 then ok (128#u32, eff_tn1, 1#u32)
@@ -19194,14 +19373,33 @@ def codegen.gemm.plan.hopper_select_raw_tile
             else ok false
           else ok false
     else ok false
+  let hopper_plain_unscaled ←
+    codegen.gemm.plan.is_unscaled_plain { req with kind := gkk } 0#u32
   if req.requested_tile_n > 0#u32
   then ok (tm, req.requested_tile_n)
   else
     if tgmm_wide_n
     then ok (tm, 256#u32)
-    else if eff_n >= 128#u32
-         then ok (tm, 128#u32)
-         else ok (tm, 64#u32)
+    else
+      if eff_n >= 128#u32
+      then ok (tm, 128#u32)
+      else
+        if hopper_plain_unscaled
+        then
+          if eff_n <= 16#u32
+          then ok (tm, 16#u32)
+          else
+            if hopper_plain_unscaled
+            then if eff_n <= 32#u32
+                 then ok (tm, 32#u32)
+                 else ok (tm, 64#u32)
+            else ok (tm, 64#u32)
+        else
+          if hopper_plain_unscaled
+          then if eff_n <= 32#u32
+               then ok (tm, 32#u32)
+               else ok (tm, 64#u32)
+          else ok (tm, 64#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_uses_pingpong]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
@@ -21847,7 +22045,10 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
                                 if b7
                                 then ok (i4, i5, i6)
                                 else
-                                  if want_double
+                                  if req.accumulate
+                                  then ok (i4, i5, i6)
+                                  else
+                                    if want_double
                                   then
                                     if i5 = 2#u32
                                     then ok (i4, i5, i6)
@@ -22140,7 +22341,10 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
                               if b7
                               then ok (i4, i5, i6)
                               else
-                                if want_double
+                                if req.accumulate
+                                then ok (i4, i5, i6)
+                                else
+                                  if want_double
                                 then
                                   if i5 = 2#u32
                                   then ok (i4, i5, i6)
@@ -22434,7 +22638,10 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
                               if b6
                               then ok (i4, i5, i6)
                               else
-                                if want_double
+                                if req.accumulate
+                                then ok (i4, i5, i6)
+                                else
+                                  if want_double
                                 then
                                   if i5 = 2#u32
                                   then ok (i4, i5, i6)
@@ -22711,7 +22918,10 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
                             if b6
                             then ok (i4, i5, i6)
                             else
-                              if want_double
+                              if req.accumulate
+                              then ok (i4, i5, i6)
+                              else
+                                if want_double
                               then
                                 if i5 = 2#u32
                                 then ok (i4, i5, i6)

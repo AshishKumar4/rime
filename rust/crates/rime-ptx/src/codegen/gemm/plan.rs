@@ -1292,22 +1292,6 @@ fn is_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
     min_1cta_tn == 0
 }
 
-fn is_grouped_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
-    if !matches!(
-        req.kind,
-        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
-    ) {
-        return false;
-    }
-    if !matches!(req.scale_mode, GemmScaleMode::None) {
-        return false;
-    }
-    if req.epilogue.is_gated_packed() {
-        return false;
-    }
-    min_1cta_tn == 0
-}
-
 fn is_dense_2cta_256n(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -1455,7 +1439,6 @@ fn blackwell_select_raw_tile(
     } else {
         req.n
     };
-    let grp_plain = is_grouped_unscaled_plain(req, min_1cta_tn);
     let plain_unscaled = is_unscaled_plain(req, min_1cta_tn);
     // A kernel gradient whose unscaled rows lie MN-major in its stages (`tgmm_mn_rows`, of a type the tensor cores read
     // so), by TMA or copied, whatever table gathers them, multiplies one CTA's tiles of 128 by up to 256 columns, which
@@ -1480,7 +1463,7 @@ fn blackwell_select_raw_tile(
         64
     };
     let grp_wide_n = matches!(req.kind, GemmKernelKind::GroupedGmm)
-        && grp_plain
+        && plain_unscaled
         && eff_m >= 128
         && eff_n >= 256
         && ((eff_m.div_ceil(128) as u64).saturating_mul(eff_n.div_ceil(256) as u64)
@@ -1506,7 +1489,7 @@ fn blackwell_select_raw_tile(
     };
     let active_g = if req.m < req.groups { req.m } else { req.groups };
     let sparse_gmm_n128 = matches!(req.kind, GemmKernelKind::GroupedGmm)
-        && grp_plain
+        && plain_unscaled
         && req.groups > 1
         && eff_n >= 128
         && ((active_g as u64).saturating_mul((eff_n / 128) as u64) >= (facts.multiprocessors as u64));
