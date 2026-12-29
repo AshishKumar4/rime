@@ -2312,7 +2312,7 @@ fn a_rows_norm_and_what_is_divided_by_it_are_one_launch() {
     near(&found, &want, &compiled);
 }
 
-fn softmax_program(rows: u64, cols: u64, seed: u64) -> (Program, u64) {
+fn softmax_program(rows: u64, cols: u64, seed: u64) -> (Program, Random) {
     let mut maker = Maker::new(seed);
     let x = maker.param(Element::F32, &[rows, cols]);
     let of = (Element::F32, &[rows, cols][..]);
@@ -11490,4 +11490,99 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
         "non-coalesced outer fold dim > inner dim must stay unshared above resident/32"
     );
     assert_eq!(f_str, w_str);
+
+    // Coalesced outer fold group (`[8, 8]` -> `64 > 32`) in `[8, 8, 128, 32]` reduced on
+    // `[0, 1, 3]` would be picked by `shared_fold_axis` with stride `128 * 32`; must stay unshared.
+    let mut m_grp = Maker::new(38);
+    let x_grp = m_grp.param(Element::S32, &[8, 8, 128, 32]);
+    let r_grp = m_grp.reduce(0, x_grp, &[0, 1, 3], Binary::Add, 0);
+    let p_grp = m_grp.returns(&[r_grp]);
+    let (c_grp, f_grp, w_grp) = both_on(&p_grp, &mut m_grp.random, one_sm);
+    assert!(
+        launch_ptxs(&c_grp).iter().all(|p| !p.contains("shfl.sync")),
+        "coalesced outer fold group [8,8]->64 > inner 32 must stay unshared above resident/32"
+    );
+    assert_eq!(f_grp, w_grp);
+
+    // 5. Non-neutral initializers across warp-shared standalone, fused-then, dynamic-init,
+    //    split-stage, and multi-output tuple reductions must apply the initializer exactly once.
+    // 5a. Standalone warp-shared S32 Add(init=3) on [128, 32] (above resident/32 = 64).
+    let mut m_add = Maker::new(39);
+    let x_add = m_add.param(Element::S32, &[128, 32]);
+    let r_add = m_add.reduce(0, x_add, &[1], Binary::Add, 3);
+    let p_add = m_add.returns(&[r_add]);
+    let (c_add, f_add, w_add) = both_on(&p_add, &mut m_add.random, one_sm);
+    let ptx_add = launch_ptxs(&c_add);
+    assert_eq!(ptx_add.len(), 1);
+    assert!(ptx_add[0].contains("shfl.sync"), "[128, 32] S32 Add(init=3) must be warp-shared");
+    assert_eq!(f_add, w_add, "warp-shared Add(init=3) must match Host once-initialized sum");
+
+    // 5b. Fused-then warp-shared S32 Add(init=3), Multiply(init=2 on odd inputs), and Xor(init=7).
+    let mut m_then = Maker::new(40);
+    let x_t = m_then.param(Element::S32, &[128, 32]);
+    let r_t = m_then.reduce(0, x_t, &[1], Binary::Add, 3);
+    let b_t = m_then.op(0, Op::Broadcast { dims: vec![0] }, &[r_t], (Element::S32, &[128, 32]));
+    let y_t = m_then.op(0, Op::Binary(Binary::Add), &[x_t, b_t], (Element::S32, &[128, 32]));
+    let one_s32 = m_then.splat(0, Element::S32, &[128, 32], 1);
+    let x_odd = m_then.op(0, Op::Binary(Binary::Or), &[x_t, one_s32], (Element::S32, &[128, 32]));
+    let r_mul = m_then.reduce(0, x_odd, &[1], Binary::Multiply, 2);
+    let r_xor = m_then.reduce(0, x_t, &[1], Binary::Xor, 7);
+    let p_then = m_then.returns(&[y_t, r_mul, r_xor]);
+    let (c_then, f_then, w_then) = both_on(&p_then, &mut m_then.random, one_sm);
+    let ptx_then = launch_ptxs(&c_then);
+    assert_eq!(ptx_then.len(), 1, "fused-then Add(3) + Multiply(2) + Xor(7) must pack into 1 launch");
+    assert!(ptx_then[0].contains("shfl.sync"));
+    assert_eq!(f_then, w_then, "fused-then Add(3), Multiply(2), and Xor(7) must match Host");
+
+    // 5c. Runtime dynamic scalar initializer fused into a warp-shared F32 row fold + then epilogue.
+    let mut m_dyn = Maker::new(41);
+    let x_dyn = m_dyn.param(Element::F32, &[128, 64]);
+    let init_dyn = m_dyn.param(Element::F32, &[]);
+    let add_f32 = m_dyn.combine(Element::F32, Binary::Add);
+    let r_dyn = m_dyn.op(0, Op::Reduce { dims: vec![1], body: add_f32 }, &[x_dyn, init_dyn], (Element::F32, &[128]));
+    let b_dyn = m_dyn.op(0, Op::Broadcast { dims: vec![0] }, &[r_dyn], (Element::F32, &[128, 64]));
+    let y_dyn = m_dyn.op(0, Op::Binary(Binary::Subtract), &[x_dyn, b_dyn], (Element::F32, &[128, 64]));
+    let p_dyn = m_dyn.returns(&[y_dyn]);
+    let (c_dyn, f_dyn, w_dyn) = both_on(&p_dyn, &mut m_dyn.random, one_sm);
+    let ptx_dyn = launch_ptxs(&c_dyn);
+    assert_eq!(ptx_dyn.len(), 1, "dynamic-init row fold + then must fuse into 1 launch");
+    assert!(ptx_dyn[0].contains("shfl.sync"));
+    near(&f_dyn, &w_dyn, &c_dyn);
+
+    // 5d. Multi-stage split reduction (`count = 16384 > limit = 4096` -> 64 pieces of 256 on 1-SM
+    //     B200 so both Stage 1 and Stage 2 are warp-shared) with non-neutral Add(3) standalone and
+    //     Add(5) fused into a consumer, plus multi-output tuple (Add(3), Max(-100)).
+    let mut m_split = Maker::new(42);
+    let x_sp = m_split.param(Element::S32, &[1, 16_384]);
+    let r_sp = m_split.reduce(0, x_sp, &[1], Binary::Add, 3);
+    let x_sp2 = m_split.param(Element::S32, &[1, 16_384]);
+    let bias = m_split.param(Element::S32, &[1]);
+    let r_sp2 = m_split.reduce(0, x_sp2, &[1], Binary::Add, 5);
+    let y_sp2 = m_split.op(0, Op::Binary(Binary::Add), &[r_sp2, bias], (Element::S32, &[1]));
+    let p_split = m_split.returns(&[r_sp, y_sp2]);
+    let (c_split, f_split, w_split) = both_on(&p_split, &mut m_split.random, one_sm);
+    let ptx_split = launch_ptxs(&c_split);
+    assert!(ptx_split.len() >= 2, "[1, 16384] on 1-SM B200 must execute multi-stage split");
+    assert!(ptx_split.iter().all(|p| p.contains("shfl.sync")), "both split stages must be warp-shared");
+    assert_eq!(f_split, w_split, "split-stage Add(3) standalone & Add(5) fused must apply init once");
+
+    let mut m_tup = Maker::new(43);
+    let xt0 = m_tup.param(Element::S32, &[128, 32]);
+    let xt1 = m_tup.param(Element::S32, &[128, 32]);
+    let init_s = m_tup.splat(0, Element::S32, &[], 3);
+    let init_m = m_tup.splat(0, Element::S32, &[], -100);
+    let tbody = m_tup.body(&[init_s, init_m, init_s, init_m]);
+    let [h0, h1, e0, e1] = m_tup.program.bodies[tbody].args[..] else { unreachable!() };
+    let n0 = m_tup.op(tbody, Op::Binary(Binary::Add), &[h0, e0], (Element::S32, &[]));
+    let n1 = m_tup.op(tbody, Op::Binary(Binary::Maximum), &[h1, e1], (Element::S32, &[]));
+    m_tup.program.bodies[tbody].results = vec![n0, n1];
+    let r_sum = m_tup.value(Element::S32, &[128]);
+    let r_max = m_tup.value(Element::S32, &[128]);
+    m_tup.node(0, Op::Reduce { dims: vec![1], body: tbody }, &[xt0, xt1, init_s, init_m], vec![r_sum, r_max]);
+    let p_tup = m_tup.returns(&[r_sum, r_max]);
+    let (c_tup, f_tup, w_tup) = both_on(&p_tup, &mut m_tup.random, one_sm);
+    let ptx_tup = launch_ptxs(&c_tup);
+    assert_eq!(ptx_tup.len(), 1);
+    assert!(ptx_tup[0].contains("shfl.sync"));
+    assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
 }
