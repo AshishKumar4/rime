@@ -10099,4 +10099,173 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "Barrier-aliased DUS after Gather must keep Gather materialized so DUS updates x in place"
         );
     }
+
+    // 15. Linearized `apart::write_out` (lazy `same` resolution across nested counted loops) and
+    //     `Placer::direct_parts` / `Assembly::elide` (multi-bank hoisted seeds + dependent banks).
+    for mode in 0u8..3 {
+        // (a) Outer 1-turn counted loop containing an inner 2-turn DUS stack-builder whose result
+        //     becomes the outer loop's returned stack (`same` maps outer result -> inner result).
+        //     mode 0: exclusively unpacked by static slices -> `resolve_same` unrolls inner loop.
+        //     mode 1: outer result escapes in main results -> `parent_results` blocks unroll.
+        //     mode 2: non-slice `Add` consumes outer result -> `remaining` blocks unroll.
+        let mut m = Maker::new(207450 + u64::from(mode));
+        let x0 = m.param(Element::F32, &[16, 16]);
+        let bias = m.param(Element::F32, &[2, 16, 16]);
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let init_stk = m.splat(0, Element::F32, &[2, 16, 16], 0);
+        let outer_cond = m.body(&[z0, x0, init_stk]);
+        let oc_i = m.program.bodies[outer_cond].args[0];
+        let oc_lim = m.splat(outer_cond, Element::S32, &[], 1);
+        let oc_p = m.op(outer_cond, Op::Compare(Compare::Lt), &[oc_i, oc_lim], (Element::Pred, &[]));
+        m.program.bodies[outer_cond].results = vec![oc_p];
+
+        let outer_body = m.body(&[z0, x0, init_stk]);
+        let [ob_i, ob_x, _ob_stk] = m.program.bodies[outer_body].args[..] else { unreachable!() };
+        let ob_z = m.splat(outer_body, Element::S32, &[], 0);
+        let ob_one = m.splat(outer_body, Element::S32, &[], 1);
+        let ob_x_next = m.op(outer_body, Op::Unary(Unary::Negate), &[ob_x], (Element::F32, &[16, 16]));
+        let ob_init = m.splat(outer_body, Element::F32, &[2, 16, 16], 0);
+        let inner_cond = m.body(&[ob_z, ob_init]);
+        let ic_j = m.program.bodies[inner_cond].args[0];
+        let ic_lim = m.splat(inner_cond, Element::S32, &[], 2);
+        let ic_p = m.op(inner_cond, Op::Compare(Compare::Lt), &[ic_j, ic_lim], (Element::Pred, &[]));
+        m.program.bodies[inner_cond].results = vec![ic_p];
+
+        let inner_body = m.body(&[ob_z, ob_init]);
+        let [ib_j, ib_stk] = m.program.bodies[inner_body].args[..] else { unreachable!() };
+        let ib_z = m.splat(inner_body, Element::S32, &[], 0);
+        let ib_one = m.splat(inner_body, Element::S32, &[], 1);
+        let j_f = m.op(inner_body, Op::Convert, &[ib_j], (Element::F32, &[]));
+        let j_b = m.op(inner_body, Op::Broadcast { dims: vec![] }, &[j_f], (Element::F32, &[16, 16]));
+        let row2d = m.op(inner_body, Op::Binary(Binary::Add), &[ob_x_next, j_b], (Element::F32, &[16, 16]));
+        let row3d = m.op(inner_body, Op::Reshape, &[row2d], (Element::F32, &[1, 16, 16]));
+        let stk_next = m.op(
+            inner_body,
+            Op::DynamicUpdateSlice,
+            &[ib_stk, row3d, ib_j, ib_z, ib_z],
+            (Element::F32, &[2, 16, 16]),
+        );
+        let j_next = m.op(inner_body, Op::Binary(Binary::Add), &[ib_j, ib_one], (Element::S32, &[]));
+        m.program.bodies[inner_body].results = vec![j_next, stk_next];
+
+        let ib_res_j = m.value(Element::S32, &[]);
+        let ib_res_stk = m.value(Element::F32, &[2, 16, 16]);
+        m.node(
+            outer_body,
+            Op::While { condition: inner_cond, body: inner_body },
+            &[ob_z, ob_init],
+            vec![ib_res_j, ib_res_stk],
+        );
+        let i_next = m.op(outer_body, Op::Binary(Binary::Add), &[ob_i, ob_one], (Element::S32, &[]));
+        m.program.bodies[outer_body].results = vec![i_next, ob_x_next, ib_res_stk];
+
+        let r_i = m.value(Element::S32, &[]);
+        let r_x = m.value(Element::F32, &[16, 16]);
+        let r_stk = m.value(Element::F32, &[2, 16, 16]);
+        m.node(
+            0,
+            Op::While { condition: outer_cond, body: outer_body },
+            &[z0, x0, init_stk],
+            vec![r_i, r_x, r_stk],
+        );
+        let s0 = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[r_stk],
+            (Element::F32, &[1, 16, 16]),
+        );
+        let s1 = m.op(
+            0,
+            Op::Slice { start: vec![1, 0, 0], stride: vec![1, 1, 1] },
+            &[r_stk],
+            (Element::F32, &[1, 16, 16]),
+        );
+        let sum = m.op(0, Op::Binary(Binary::Add), &[s0, s1], (Element::F32, &[1, 16, 16]));
+        let prog = match mode {
+            0 => m.returns(&[r_x, sum]),
+            1 => m.returns(&[r_x, sum, r_stk]),
+            _ => {
+                let shifted = m.op(0, Op::Binary(Binary::Add), &[r_stk, bias], (Element::F32, &[2, 16, 16]));
+                m.returns(&[r_x, sum, shifted])
+            }
+        };
+        let (dev, found, want) = both(&prog, &mut m.random);
+        dev.program.clone().checked().expect("nested unrolled program must stay well-typed");
+        near(&found, &want, &dev);
+        let has_loop = dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. }));
+        assert_eq!(
+            has_loop,
+            mode != 0,
+            "inner stack loop must unroll iff outer result is unpacked only by static slices (mode={mode})"
+        );
+    }
+    {
+        // (b) Multiple DUS banks whose `rime.gemm` slice writers precede their pure zero seeds
+        //     (`hoisted_roots`) plus a downstream `Concatenate` bank consuming slices of the
+        //     earlier banks: verifies incremental `DirectIndex`, single-pass seed hoisting,
+        //     `Assembly::elide`, and Host parity.
+        let mut m = Maker::new(207455);
+        let a = m.param(Element::Bf16, &[64, 64]);
+        let b = m.param(Element::Bf16, &[64, 64]);
+        let c = m.param(Element::Bf16, &[64, 64]);
+        let d = m.param(Element::Bf16, &[64, 64]);
+        let ps = [a, b, c, d];
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let c1 = m.splat(0, Element::S32, &[], 1);
+        let c2 = m.splat(0, Element::S32, &[], 2);
+        let idxs = [z0, c1, c2];
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+        let mut banks = Vec::new();
+        for bank_i in 0..3 {
+            let mut slices = Vec::new();
+            for s_i in 0..3 {
+                let lhs = ps[bank_i];
+                let rhs = ps[(bank_i + 1 + s_i) % 4];
+                let prod = m.op(0, Op::Dot(dot.clone()), &[lhs, rhs], (Element::F32, &[64, 64]));
+                slices.push(m.op(0, Op::Reshape, &[prod], (Element::F32, &[1, 64, 64])));
+            }
+            // Place the zero seed AFTER all slice writers so hoisted_roots triggers on all 3 banks.
+            let mut acc = m.splat(0, Element::F32, &[3, 64, 64], 0);
+            for (sl, &idx) in slices.into_iter().zip(&idxs) {
+                acc = m.op(0, Op::DynamicUpdateSlice, &[acc, sl, idx, z0, z0], (Element::F32, &[3, 64, 64]));
+            }
+            banks.push(acc);
+        }
+        // Dependent 4th bank assembled via Concatenate from GEMMs reading slice 1 of each bank.
+        let mut dep_pieces = Vec::new();
+        for &bk in &banks {
+            let sl = m.op(
+                0,
+                Op::Slice { start: vec![1, 0, 0], stride: vec![1, 1, 1] },
+                &[bk],
+                (Element::F32, &[1, 64, 64]),
+            );
+            let sl2d = m.op(0, Op::Reshape, &[sl], (Element::F32, &[64, 64]));
+            let sl_bf16 = m.op(0, Op::Convert, &[sl2d], (Element::Bf16, &[64, 64]));
+            let p = m.op(0, Op::Dot(dot.clone()), &[sl_bf16, a], (Element::F32, &[64, 64]));
+            dep_pieces.push(m.op(0, Op::Reshape, &[p], (Element::F32, &[1, 64, 64])));
+        }
+        let dep_bank = m.op(0, Op::Concatenate { dim: 0 }, &dep_pieces, (Element::F32, &[3, 64, 64]));
+        let prog = m.returns(&[banks[0], banks[1], banks[2], dep_bank]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "all 3 hoisted-seed DUS banks must elide Action::Zero via single-pass hoist + Assembly::elide"
+        );
+        let direct_gemms = dev
+            .steps
+            .iter()
+            .filter(|s| {
+                matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm")
+                    && s.writes.iter().any(|&w| dev.tensors[w].within.is_some())
+            })
+            .count();
+        assert_eq!(
+            direct_gemms,
+            3 * 3 + 3,
+            "all 9 DUS slices and 3 Concatenate pieces must write directly into bank within views"
+        );
+    }
 }

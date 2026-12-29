@@ -22,12 +22,13 @@ pub(crate) fn ahead(local: &mut Local) -> Result<bool, Error> {
     let mut tried = BTreeSet::new();
     let mut changed = false;
     let mut copier = Copier::new(&local.program);
+    let mut fixed = constants(&local.program);
     while let Some((at, nth)) = local.program.untried_loop(&tried) {
         let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
             return Err(Error::internal("an untried loop is no loop"));
         };
         tried.insert(body);
-        if pipeline(local, at, nth, &mut tried, &mut copier) {
+        if pipeline(local, at, nth, &mut tried, &mut copier, &mut fixed) {
             // What the bodies of copies use from around them, for the loops among them that are still to come.
             local.program.check_in_place()?;
             changed = true;
@@ -47,14 +48,21 @@ fn advance(program: &mut Program, count: Value, step: i128, nodes: &mut Vec<Node
 
 /// Has the loop at place `nth` of body `at` gather ahead, with what comes before and after it, if it gathers at all and
 /// turns at least twice; and says whether it does. Its new turn joins `tried`.
-fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize>, copier: &mut Copier) -> bool {
+fn pipeline(
+    local: &mut Local,
+    at: usize,
+    nth: usize,
+    tried: &mut BTreeSet<usize>,
+    copier: &mut Copier,
+    fixed: &mut HashMap<Value, i128>,
+) -> bool {
     let program = &local.program;
     let node = program.bodies[at].nodes[nth].clone();
     let Op::While { condition, body } = node.op else {
         return false;
     };
     let Some(Counted { nth: slot, first, step, turns }) =
-        counted(program, (condition, body), &node.operands, &constants(program)).filter(|counted| counted.turns >= 2)
+        counted(program, (condition, body), &node.operands, fixed).filter(|counted| counted.turns >= 2)
     else {
         return false;
     };
@@ -124,6 +132,7 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
         results.iter().map(|of| names.get(of).copied().unwrap_or(*of)).collect()
     };
     let program = &mut local.program;
+    let prev_bodies = program.bodies.len();
     let mut before = Vec::new();
     let first_held = gather(program, node.operands[slot], &mut before);
     // Each pair of turns but the last one or two.
@@ -180,8 +189,13 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
         work(program, &left, &other, &mut before)
     };
     let same: HashMap<Value, Value> = node.results.iter().copied().zip(left).collect();
+    let added = before.len();
     program.bodies[at].nodes.splice(nth..=nth, before).for_each(drop);
     rename(program, &[at], &same);
+    crate::flat::record_constants(program, &program.bodies[at].nodes[nth..nth + added], fixed);
+    for b in prev_bodies..program.bodies.len() {
+        crate::flat::record_constants(program, &program.bodies[b].nodes, fixed);
+    }
     local.shared.extend(shared.into_inner());
     true
 }

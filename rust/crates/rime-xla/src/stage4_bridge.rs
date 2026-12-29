@@ -104,21 +104,7 @@ where
             .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
             .collect()
     };
-    if let Some(err) = results.iter_mut().find_map(|slot| match slot {
-        Some(Err(_)) => slot.take().and_then(Result::err),
-        _ => None,
-    }) {
-        return Err(err);
-    }
-    let mut out = Vec::with_capacity(items.len());
-    for slot in results {
-        match slot {
-            Some(Ok(v)) => out.push(v),
-            Some(Err(e)) => return Err(e),
-            None => unreachable!("every item completes when no worker returned Err"),
-        }
-    }
-    Ok(out)
+    results.into_iter().flatten().collect()
 }
 
 pub(crate) struct PlanCursor<'a> {
