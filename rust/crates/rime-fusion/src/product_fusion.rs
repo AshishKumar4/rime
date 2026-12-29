@@ -823,6 +823,26 @@ fn validate_explicit_output_dtype(
     Some(bare)
 }
 
+/// Validates a grouped composite's `offsets` (`S32[groups + 1]` with `groups >= 1`) and, when
+/// `bank_opt = Some((bank, first))`, enforces `bank >= groups` (`first=true`) or `bank == groups`.
+fn validated_group_count(
+    graph: &Graph,
+    offsets_val: ValueId,
+    bank_opt: Option<(u64, bool)>,
+) -> Option<u64> {
+    let off_sh = graph.value_shape(offsets_val);
+    if off_sh.rank() != 1 || off_sh.dtype != Dtype::S32 || off_sh.dims[0] < 2 {
+        return None;
+    }
+    let groups = off_sh.dims[0] - 1;
+    if let Some((bank, first)) = bank_opt
+        && (if first { bank < groups } else { bank != groups })
+    {
+        return None;
+    }
+    Some(groups)
+}
+
 /// Parses common unhooked composite controls shared across `rime.gemm`, `rime.grouped_gmm`, and
 /// `rime.grouped_tgmm`. When `allow_grouped_extras` is true (for `rime.grouped_gmm` SwiGLU fusion),
 /// also admits weight-only scale modes, `gather_mode="gathered_rows"`, `first`, and `b_parts=1`.
@@ -975,28 +995,11 @@ fn match_gemm_composite_inner(
     let mma_dtype = a_shape.dtype.to_mma_dtype()?;
     if grouped {
         let offsets_val = node.operands[2];
-        let offsets_shape = graph.value_shape(offsets_val);
-        if a_shape.rank() != 2
-            || b_shape.rank() != 3
-            || offsets_shape.rank() != 1
-            || offsets_shape.dtype != Dtype::S32
-        {
+        if a_shape.rank() != 2 || b_shape.rank() != 3 {
             return None;
         }
-        let num_offsets = offsets_shape.dims[0];
-        if num_offsets < 2 {
-            return None;
-        }
-        let groups_u64 = num_offsets - 1;
+        let groups_u64 = validated_group_count(graph, offsets_val, Some((b_shape.dims[0], first)))?;
         let groups = u32::try_from(groups_u64).ok()?;
-        let bank_ok = if first {
-            b_shape.dims[0] >= groups_u64
-        } else {
-            b_shape.dims[0] == groups_u64
-        };
-        if !bank_ok {
-            return None;
-        }
         let k = a_shape.dims[1];
         let (n, sfb_val, mut idx) = if scale_mode.is_weight_only() {
             // `plan.rs:812-822` requires BF16/F16 A and K % 32 == 0 for both weight-only modes;
@@ -1010,24 +1013,23 @@ fn match_gemm_composite_inner(
             let (code_bits, scale_block) = weight_only_codes(scale_mode);
             let packed_k_div = u64::from(8 / code_bits);
             let scale_blk = u64::from(scale_block);
+            let sv = *node.operands.get(3)?;
+            let s_sh = graph.value_shape(sv);
             let (w_dt_ok, sfb_dt_ok) = match scale_mode {
                 GemmScaleMode::WeightOnlyMxFp8 => (
                     matches!(b_shape.dtype, Dtype::F8E4M3Fn | Dtype::U8),
-                    |dt: Dtype| matches!(dt, Dtype::F8E8M0Fnu | Dtype::U8),
+                    matches!(s_sh.dtype, Dtype::F8E8M0Fnu | Dtype::U8),
                 ),
                 GemmScaleMode::WeightOnlyNvFp4 => (
                     b_shape.dtype == Dtype::U8,
-                    |dt: Dtype| matches!(dt, Dtype::F8E4M3Fn | Dtype::U8),
+                    matches!(s_sh.dtype, Dtype::F8E4M3Fn | Dtype::U8),
                 ),
                 _ => return None,
             };
-            if !w_dt_ok || b_shape.dims[2].checked_mul(packed_k_div) != Some(k) {
-                return None;
-            }
             let n = b_shape.dims[1];
-            let sv = *node.operands.get(3)?;
-            let s_sh = graph.value_shape(sv);
-            if !sfb_dt_ok(s_sh.dtype)
+            if !w_dt_ok
+                || !sfb_dt_ok
+                || b_shape.dims[2].checked_mul(packed_k_div) != Some(k)
                 || s_sh.dims.as_slice() != [b_shape.dims[0], n, k / scale_blk]
             {
                 return None;
@@ -2300,14 +2302,7 @@ fn try_fuse_existing_product_epilogue(
         if a_sh.rank() != 2 || b_sh.rank() != 3 {
             return None;
         }
-        let off_sh = graph.value_shape(node.operands[2]);
-        if off_sh.rank() != 1 || off_sh.dtype != Dtype::S32 || off_sh.dims[0] < 2 {
-            return None;
-        }
-        let g_off = off_sh.dims[0] - 1;
-        if if first { b_sh.dims[0] < g_off } else { b_sh.dims[0] != g_off } {
-            return None;
-        }
+        let g_val = validated_group_count(graph, node.operands[2], Some((b_sh.dims[0], first)))?;
         let gather_op_idx = if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
             5usize
         } else if scale_mode.is_weight_only() {
@@ -2324,7 +2319,6 @@ fn try_fuse_existing_product_epilogue(
         } else {
             a_sh.dims[0]
         };
-        let g_val = if first { off_sh.dims[0] - 1 } else { b_sh.dims[0] };
         let w_n = b_sh.dims[1 + usize::from(b_kn)];
         (m_val, w_n, raw_k, g_val)
     } else {
@@ -2569,25 +2563,21 @@ fn try_fuse_grouped_tgmm(
 
     let (a_val, b_val, offsets_val) = (node.operands[0], node.operands[1], node.operands[2]);
     let out_val = node.results[0];
-    let (a_shape, b_shape, offsets_shape, out_shape) = (
+    let (a_shape, b_shape, out_shape) = (
         graph.value_shape(a_val),
         graph.value_shape(b_val),
-        graph.value_shape(offsets_val),
         graph.value_shape(out_val),
     );
     if a_shape.dtype != b_shape.dtype
         || a_shape.rank() != 2
         || b_shape.rank() != 2
-        || offsets_shape.rank() != 1
-        || offsets_shape.dtype != Dtype::S32
         || out_shape.rank() != 3
-        || offsets_shape.dims[0] < 2
     {
         return None;
     }
+    let groups_u64 = validated_group_count(graph, offsets_val, None)?;
     validate_explicit_output_dtype(explicit_output_dtype, out_shape.dtype)?;
     let mma_dtype = a_shape.dtype.to_mma_dtype()?;
-    let groups_u64 = offsets_shape.dims[0] - 1;
     let groups = u32::try_from(groups_u64).ok()?;
     let (n, k) = (a_shape.dims[1], b_shape.dims[1]);
     let m = match gather_mode {

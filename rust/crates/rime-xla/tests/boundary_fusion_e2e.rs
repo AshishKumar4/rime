@@ -1278,7 +1278,7 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         ("mismatched explicit output_dtype=f32", Some(("output_dtype", AttrVal::Str("f32".into()))), FusionDtype::S32, 8, 512),
         ("unknown explicit output_dtype=bogus", Some(("output_dtype", AttrVal::Str("bogus".into()))), FusionDtype::S32, 8, 512),
         ("duplicate scale_mode attr", Some(("scale_mode", AttrVal::Str("nvfp4_w".into()))), FusionDtype::S32, 8, 512),
-        ("duplicate first attr", Some(("first", AttrVal::Bool(false))), FusionDtype::S32, 8, 512),
+        ("duplicate first attr", Some(("first", AttrVal::Bool(true))), FusionDtype::S32, 8, 512),
         ("non-S32 offsets", None, FusionDtype::S64, 8, 512),
         ("first=true bank < groups", None, FusionDtype::S32, 2, 512),
         ("weight-only K=16 not multiple of 32", None, FusionDtype::S32, 8, 16),
