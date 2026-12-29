@@ -1756,6 +1756,15 @@ pub(crate) fn emit_stage_rows(
     let total_bytes = tile_rows * row_bytes;
     let vec_stride = threads * 16;
     let n_vecs = total_bytes.div_ceil(vec_stride).max(1);
+    let warps = threads / 32;
+    let total_vecs = total_bytes / 16;
+    let stripe_warps = matches!(row_src, TileRowSource::GatheredCached { .. })
+        && total_bytes < vec_stride
+        && total_bytes.is_multiple_of(16)
+        && threads.is_multiple_of(32)
+        && warps > 1
+        && total_vecs > 0
+        && total_vecs.is_multiple_of(warps);
 
     let paths: &[bool] = match copies {
         Copies::Either => &[true, false],
@@ -1782,16 +1791,28 @@ pub(crate) fn emit_stage_rows(
         }
         for v in 0..n_vecs {
             let off_bytes = v * vec_stride;
-            if off_bytes == 0 {
-                body.push("mov.u32 %r_off, %r_t16;".into());
-            } else {
-                body.push(format!("add.u32 %r_off, %r_t16, {off_bytes};"));
-            }
-            // Every thread's pieces within the tile where it is whole rounds of them: no branch between the pieces'
-            // copies, whose loads then issue together.
-            if !total_bytes.is_multiple_of(vec_stride) {
-                body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
+            if stripe_warps {
+                // Distribute contiguous 16B vectors evenly across all warps so every warp
+                // participates in copying and consumes fresh cached gather addresses.
+                let per_warp = total_vecs / warps;
+                body.push("and.b32 %r_lc, %r_tid, 31;".into());
+                body.push(format!("setp.lt.u32 %p_v, %r_lc, {per_warp};"));
                 body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+                body.push("shr.u32 %r_off, %r_tid, 5;".into());
+                body.push(format!("mad.lo.u32 %r_off, %r_off, {per_warp}, %r_lc;"));
+                body.push("shl.b32 %r_off, %r_off, 4;".into());
+            } else {
+                if off_bytes == 0 {
+                    body.push("mov.u32 %r_off, %r_t16;".into());
+                } else {
+                    body.push(format!("add.u32 %r_off, %r_t16, {off_bytes};"));
+                }
+                // Every thread's pieces within the tile where it is whole rounds of them: no branch between the pieces'
+                // copies, whose loads then issue together.
+                if !total_bytes.is_multiple_of(vec_stride) {
+                    body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
+                    body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+                }
             }
             if row_bytes.is_power_of_two() {
                 body.push(format!("shr.u32 %r_lr, %r_off, {};", row_bytes.trailing_zeros()));

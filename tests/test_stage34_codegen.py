@@ -630,6 +630,8 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
         {"kind": "rmsnorm", "backward": False, "stat_is_inv": True},
         {"kind": "layernorm", "backward": True, "stat_is_inv": True},
         {"kind": "rmsnorm", "backward": True, "epilogue": "stats_only", "has_weight": False, "stat_is_inv": True},
+        {"kind": "rmsnorm", "backward": False, "omit_dx": True},
+        {"kind": "rmsnorm", "backward": True, "omit_dx": True},
     ):
         with pytest.raises(ValueError):
             rime.codegen_emit_row_norm_ptx("sm_100a", **bad_kw)

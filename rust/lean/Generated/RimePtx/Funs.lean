@@ -46165,10 +46165,9 @@ def codegen.semantics.prmt_byte
   let i2 ← all / i1
   let byte ← i2 % 256#u64
   if sel >= 8#u64
-  then
-    if byte >= 128#u64
-    then ok 255#u64
-    else ok 0#u64
+  then if byte >= 128#u64
+       then ok 255#u64
+       else ok 0#u64
   else ok byte
 
 /-- [rime_ptx::codegen::semantics::prmt]:
