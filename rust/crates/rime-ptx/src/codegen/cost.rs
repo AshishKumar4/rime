@@ -284,9 +284,10 @@ fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
 /// Epilogue drain mode carried across tile ranking, cache keys, and quotes so Blackwell TMA vs
 /// LSU drain pricing matches `persistent::blackwell_smem_epilogue` exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-struct DrainMode {
-    elem_ops: bool,
-    scratch: bool,
+pub(crate) struct DrainMode {
+    pub(crate) elem_ops: bool,
+    pub(crate) scratch: bool,
+    pub(crate) inline_stores: bool,
 }
 
 /// Whether a Hopper `wgmma` schedule emits `WsRing::consume_wgmma_read` (`wgmma.wait_group 0` per
@@ -334,6 +335,7 @@ fn blackwell_drain_kind(
         family,
         drain.elem_ops,
         drain.scratch,
+        drain.inline_stores,
     ) {
         return Some(BlackwellDrainKind::TmaStore(ep));
     }
@@ -2470,13 +2472,18 @@ pub fn gemm_product_seconds_for(
     has_b_column_scales: bool,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
+    let drain = DrainMode {
+        elem_ops: !pair && (has_b_column_scales || hooks.epilogue.is_some()),
+        scratch: pair,
+        inline_stores: !pair && hooks.epilogue_has_inline_stores(),
+    };
     product_price(
         req,
         plan,
         facts,
         b_kn,
         (hooks.reads(), hooks),
-        (has_b_column_scales, pair),
+        drain,
         rime_facts::quote::quote_tiled,
     )
 }
@@ -2487,14 +2494,11 @@ fn product_price<E>(
     facts: &NvidiaTargetFacts,
     b_kn: bool,
     (reads, hooks): (GemmReads, Hooks<'_>),
-    (ep_elem_ops, pair): (bool, bool),
+    drain: DrainMode,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
+    let pair = drain.scratch;
     let product = if pair { req.fp32_sums() } else { *req };
-    let drain = DrainMode {
-        elem_ops: !pair && (ep_elem_ops || hooks.epilogue.is_some()),
-        scratch: pair || hooks.epilogue_has_inline_stores(),
-    };
     let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(
         &product,
         plan,
@@ -2702,7 +2706,7 @@ pub fn gemm_plan_rank_key_hooked(
     // the selected launch's quote, keeping full tiled L2 bytes in `rank_key` so wider tiles that
     // reuse operands in L2 outrank narrow tiles (`tile_n = 32`).
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    product_price(req, plan, facts, b_kn, (reads, hooks), (false, false), rank_key)
+    product_price(req, plan, facts, b_kn, (reads, hooks), DrainMode::default(), rank_key)
 }
 
 /// Within-group candidate rank key (lower is better) for a dense launch of `plan`, its operands read as `reads` says.
@@ -2722,7 +2726,7 @@ type DenseGemmCacheKey = (
     (bool, u8),
     GemmReads,
     (Option<[u8; 8]>, Option<[u8; 8]>),
-    bool,
+    DrainMode,
 );
 type TileTriple = (u32, u32, u32);
 type TileChoice = (u32, u32, u32, u32);
@@ -2885,14 +2889,15 @@ fn staged_operand_bits_bound(raw: Option<RawOperand>, mma_dtype: MmaDType) -> (u
 }
 
 /// Match a dense tile to the storage that its actual destination
-/// uses before testing residency or ranking it. A scratch pointer
-/// cannot use a TMA epilogue, and a synchronous MMA needs no trailer.
+/// uses before testing residency or ranking it. A scratch pointer or
+/// multi-chunk inline-store epilogue cannot use a double-buffered TMA
+/// epilogue, and a synchronous MMA needs no trailer.
 fn gemm_tile(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     b_layout: (bool, u8),
     reads: GemmReads,
-    scratch: bool,
+    drain: DrainMode,
     requested_cluster: u32,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     let (mut plan, swizzle) =
@@ -2900,10 +2905,40 @@ fn gemm_tile(
     if req.kind.is_dense() {
         let family = plan.exec_family();
         match family {
-            NvidiaIsaFamily::HopperWgmmaTma if scratch ||
+            NvidiaIsaFamily::HopperWgmmaTma if drain.scratch ||
                 crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family).is_none() =>
             {
                 plan.smem_bytes = plan.stages * plan.stage_stride_bytes + gemm_stage_trailer_bytes(plan.stages);
+            }
+            NvidiaIsaFamily::BlackwellTcgen05Tmem
+                if (drain.scratch || drain.inline_stores)
+                    && crate::codegen::gemm::persistent::blackwell_smem_epilogue(
+                        req,
+                        plan,
+                        family,
+                        drain.elem_ops,
+                        drain.scratch,
+                        drain.inline_stores,
+                    )
+                    .is_none() =>
+            {
+                let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+                let base_smem = plan
+                    .stage_stride_bytes
+                    .saturating_mul(plan.stages)
+                    .saturating_add(gemm_stage_trailer_bytes(plan.stages));
+                let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
+                let (_, _, single_ep) = crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
+                    req,
+                    family,
+                    plan.tile_m,
+                    plan.tile_n,
+                    cta_group,
+                    plan.splits,
+                    ep_slack,
+                    false,
+                );
+                plan.smem_bytes = base_smem.saturating_add(single_ep);
             }
             NvidiaIsaFamily::AmpereAdaMmaSync if !plan.uses_tma => {
                 plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
@@ -2934,7 +2969,7 @@ fn rank_dense_gemm_tiles_pass(
     facts: &NvidiaTargetFacts,
     b_layout: (bool, u8),
     (reads, read_hooks): (GemmReads, OperandReadHooks<'_>),
-    ep_elem_ops: bool,
+    drain: DrainMode,
     finish: Option<GemmPlanRequest>,
     part_rows_only: bool,
 ) -> Result<RankedPass, GemmPlanError> {
@@ -3074,10 +3109,10 @@ fn rank_dense_gemm_tiles_pass(
         facts,
         b_layout.0,
         (reads, hooks),
-        (ep_elem_ops, finish.is_some()),
+        drain,
         rank_key,
     );
-    let derive = |asked, cl| gemm_tile(asked, *facts, b_layout, reads, finish.is_some(), cl);
+    let derive = |asked, cl| gemm_tile(asked, *facts, b_layout, reads, drain, cl);
     let mut derived: Vec<(GemmLaunchPlan, Option<TileChoice>)> = Vec::new();
     let mut has_part_rows = false;
     let mut own_priced_key: Option<f64> = None;
@@ -3429,11 +3464,11 @@ fn rank_dense_gemm_tiles(
     facts: &NvidiaTargetFacts,
     b_layout: (bool, u8),
     reads_hooks: (GemmReads, OperandReadHooks<'_>),
-    ep_elem_ops: bool,
+    drain: DrainMode,
     finish: Option<GemmPlanRequest>,
 ) -> Result<RankedGemmTiles, GemmPlanError> {
     let (own_err, tiles, has_part_rows) =
-        rank_dense_gemm_tiles_pass(req, facts, b_layout, reads_hooks, ep_elem_ops, finish, false)?;
+        rank_dense_gemm_tiles_pass(req, facts, b_layout, reads_hooks, drain, finish, false)?;
     Ok(RankedGemmTiles {
         own_err,
         tiles,
@@ -3455,7 +3490,7 @@ pub fn cheapest_gemm_request_for_layout_hooked(
     read_hooks: OperandReadHooks<'_>,
     admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    cheapest_gemm_launch(req, facts, b_layout, reads, read_hooks, false, None, admit)
+    cheapest_gemm_launch(req, facts, b_layout, reads, read_hooks, DrainMode::default(), None, admit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3465,24 +3500,25 @@ pub(crate) fn cheapest_gemm_launch(
     b_layout: (bool, u8),
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
-    ep_elem_ops: bool,
+    drain: DrainMode,
     finish: Option<GemmPlanRequest>,
     admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    let drain = DrainMode { scratch: drain.scratch || finish.is_some(), ..drain };
     if !matches!(
         req.kind,
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
     ) || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
     {
-        let (plan, swz) = gemm_tile(req, *facts, b_layout, reads, finish.is_some(), 0)?;
+        let (plan, swz) = gemm_tile(req, *facts, b_layout, reads, drain, 0)?;
         admit(&plan, swz)?;
         return Ok((req, plan, swz));
     }
 
     let cache_key: DenseGemmCacheKey =
-        (req, finish, *facts, b_layout, reads, read_hooks.cache_key(), ep_elem_ops);
+        (req, finish, *facts, b_layout, reads, read_hooks.cache_key(), drain);
     let ranked = dense_gemm_rank_cache().get_or_try_insert_with(cache_key, || {
-        rank_dense_gemm_tiles(req, facts, b_layout, (reads, read_hooks), ep_elem_ops, finish)
+        rank_dense_gemm_tiles(req, facts, b_layout, (reads, read_hooks), drain, finish)
     })?;
 
     let mut own_admit_err: Option<GemmPlanError> = None;
@@ -3500,7 +3536,7 @@ pub(crate) fn cheapest_gemm_launch(
                     cl,
                 ),
             };
-            let Ok((plan, swz)) = gemm_tile(asked, *facts, b_layout, reads, finish.is_some(), cl) else {
+            let Ok((plan, swz)) = gemm_tile(asked, *facts, b_layout, reads, drain, cl) else {
                 continue;
             };
             match admit(&plan, swz) {
@@ -3523,7 +3559,7 @@ pub(crate) fn cheapest_gemm_launch(
                     facts,
                     b_layout,
                     (reads, read_hooks),
-                    ep_elem_ops,
+                    drain,
                     finish,
                     true,
                 )
@@ -9560,7 +9596,7 @@ mod tests {
             ..request(512, 260, 8192)
         };
         let rem260_plan = crate::codegen::gemm::plan::derive_gemm_plan(rem260_req.fp32_sums(), b300).unwrap();
-        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true }), Some(BlackwellDrainKind::SmemCoalesced(128))));
+        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true, inline_stores: false }), Some(BlackwellDrainKind::SmemCoalesced(128))));
         let rem260_w = priced_work(&rem260_req, &rem260_plan, &b300, true);
         let rem260_u = 512.0 * 260.0 * 4.0 * 4.0;
         assert!((rem260_w.global_reductions - (rem260_u * (4.0 / 260.0)) / 128.0).abs() < 1e-6);

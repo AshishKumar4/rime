@@ -140,20 +140,22 @@ fn hopper_tma_epilogue(
 
 /// Shared Blackwell `tcgen05` 2D TMA epilogue geometry for pricing (`cost.rs`) and emission.
 /// `has_elem_ops` reflects per-element epilogue work (`has_b_column_scales || hooks.epilogue.is_some()`),
-/// and `no_tma_store` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`) and
-/// epilogue hooks with inline global stores (whose `st.global` inside chunk loops cannot precede
-/// TMA's CTA-wide `bar.sync 1, 128` before the final TMEM release).
+/// `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`), and
+/// `inline_stores` disables multi-chunk TMA stores (whose non-final `st.global` cannot precede
+/// TMA's CTA-wide `bar.sync 1, 128` before TMEM release) while preserving single-chunk TMA stores
+/// where TMEM releases immediately before any hook store.
 pub(crate) fn blackwell_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     has_elem_ops: bool,
-    no_tma_store: bool,
+    scratch: bool,
+    inline_stores: bool,
 ) -> Option<BlackwellTmaEpilogue> {
-    if no_tma_store {
+    if scratch {
         return None;
     }
-    blackwell_tma_epilogue_inner(req, has_elem_ops, plan, exec_family)
+    blackwell_tma_epilogue_inner(req, has_elem_ops, inline_stores, plan, exec_family)
 }
 
 /// Derives Blackwell `tcgen05` double-buffered 2D `TmaStore` / `TmaReduceAdd` epilogue geometry
@@ -171,13 +173,15 @@ fn blackwell_tma_epilogue(
         plan,
         exec_family,
         spec.epilogue_scales.has_b_column_scales || hooks.epilogue().is_some(),
-        launch != Launch::Whole || hooks.epilogue_has_inline_stores(),
+        launch != Launch::Whole,
+        hooks.epilogue_has_inline_stores(),
     )
 }
 
 fn blackwell_tma_epilogue_inner(
     req: GemmPlanRequest,
     has_elem_ops: bool,
+    inline_stores: bool,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
 ) -> Option<BlackwellTmaEpilogue> {
@@ -229,6 +233,15 @@ fn blackwell_tma_epilogue_inner(
     } else {
         plan.tile_n
     };
+    let total_chunks = if req.epilogue.is_gated_packed() {
+        let pairs = if layout_b { 1u32 } else { cta_group };
+        pairs.saturating_mul(seg_n / chunk.max(1))
+    } else {
+        seg_n / chunk.max(1)
+    };
+    if inline_stores && total_chunks > 1 {
+        return None;
+    }
     let sub_bytes = ep_rows.checked_mul(atom_bytes)?;
     if sub_bytes > slack {
         return None;
@@ -3753,42 +3766,23 @@ fn plan_dense(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
-    let ep_elem_ops =
-        finish.is_none() && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some());
-    let (_, mut plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
+    let ep_drain = crate::codegen::cost::DrainMode {
+        elem_ops: finish.is_none()
+            && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
+        scratch: finish.is_some(),
+        inline_stores: finish.is_none() && hooks.epilogue_has_inline_stores(),
+    };
+    let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        ep_elem_ops,
+        ep_drain,
         finish.map(|(req, _)| req),
         admit_plan,
     )?;
     let exec_family = plan.exec_family();
-    if hooks.epilogue_has_inline_stores()
-        && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-    {
-        // Inline-store epilogues bypass double-buffered 2D TMA store for single-buffered warp-local
-        // SMEM coalescing; trim any second TMA epilogue buffer so `plan.smem_bytes` matches live SMEM.
-        let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-        let base_smem = plan
-            .stage_stride_bytes
-            .saturating_mul(plan.stages)
-            .saturating_add(gemm_stage_trailer_bytes(plan.stages));
-        let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
-        let (_, _, single_ep) = blackwell_epilogue_smem_box(
-            spec.req,
-            exec_family,
-            plan.tile_m,
-            plan.tile_n,
-            cta_group,
-            plan.splits,
-            ep_slack,
-            false,
-        );
-        plan.smem_bytes = base_smem.saturating_add(single_ep);
-    }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())

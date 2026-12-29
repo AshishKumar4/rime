@@ -4137,7 +4137,11 @@ pub fn plan_grouped_gmm_called(
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+        crate::codegen::cost::DrainMode {
+            elem_ops: spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+            scratch: false,
+            inline_stores: hooks.epilogue_has_inline_stores(),
+        },
         None,
         admit_plan,
     )?;
@@ -6457,7 +6461,11 @@ fn plan_grouped_tgmm_internal(
         (false, 1),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
+        crate::codegen::cost::DrainMode {
+            elem_ops: !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
+            scratch: is_sums,
+            inline_stores: !is_sums && hooks.epilogue_has_inline_stores(),
+        },
         None,
         admit_plan,
     )?;

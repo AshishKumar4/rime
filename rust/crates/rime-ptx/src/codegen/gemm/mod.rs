@@ -830,30 +830,40 @@ mod tests {
     ) -> (&'static str, crate::codegen::machine::launch::ParamVal) {
         use crate::codegen::machine::launch::ParamVal;
         match kernel.module.kernels[0].params.iter().position(|param| param.name == "tmap_out") {
-            Some(index) => {
-                let map = kernel
-                    .formal_abi
-                    .tma_expectations
-                    .iter()
-                    .find(|map| usize::from(map.param_index) == index)
-                    .unwrap();
-                (
-                    "tmap_out",
-                    ParamVal::Writable(Box::new(ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf,
-                            rows,
-                            cols,
-                            box_rows: map.box_dim[1],
-                            box_cols: map.box_dim[0],
-                            elem_bytes,
-                        }),
-                        map.swizzle,
-                    ))),
-                )
-            }
+            Some(index) => (
+                "tmap_out",
+                ParamVal::Writable(Box::new(tma_in_bound(kernel, index, buf, rows, cols, elem_bytes))),
+            ),
             None => ("p_out", ParamVal::Buf(buf)),
         }
+    }
+
+    fn tma_in_bound(
+        kernel: &GeneratedKernel,
+        idx: usize,
+        buf: usize,
+        rows: u32,
+        cols: u32,
+        elem_bytes: u32,
+    ) -> crate::codegen::machine::launch::ParamVal {
+        use crate::codegen::machine::launch::ParamVal;
+        let exp = kernel
+            .formal_abi
+            .tma_expectations
+            .iter()
+            .find(|t| usize::from(t.param_index) == idx)
+            .unwrap();
+        ParamVal::Swizzled(
+            Box::new(ParamVal::Tma2d {
+                buf,
+                rows,
+                cols,
+                box_rows: exp.box_dim[1],
+                box_cols: exp.box_dim[0],
+                elem_bytes,
+            }),
+            exp.swizzle,
+        )
     }
 
     fn buf2(
@@ -8733,15 +8743,86 @@ mod tests {
                 near(squares[run * m + r], columns.iter().map(|v| v * v).sum(), &format!("dense squares ({run}, {r})"));
             }
         }
-        // Auto-staged Blackwell dense inline-store epilogue (`bufs = 2` slack trimmed to `bufs = 1`
-        // warp-local SMEM): must certify (`ReleaseBeforeStore` + `LiveBuffers`) with `p_out`.
-        let auto_req = GemmPlanRequest { requested_stages: 0, n: 128, ..req };
-        let auto_spec = Stage4GemmSpec { req: auto_req, ..dense_spec(TargetSm::Sm100a) };
-        let auto_kern = emit_stage4_gemm_ptx_hooked(auto_spec, facts_1sm, dense_hooks).unwrap();
-        assert!(
-            auto_kern.module.kernels[0].params.iter().any(|p| p.name == "p_out")
-                && !auto_kern.module.kernels[0].params.iter().any(|p| p.name == "tmap_out")
+        // Unpinned auto-staged Blackwell dense inline-store epilogue exercises ranking + cache
+        // separation (`DrainMode.inline_stores`), trims double-buffered TMA SMEM to a single-buffered
+        // warp-local box before admission, binds `FormalParamRole::DeviceRet(0)`, and certifies cleanly.
+        let unpinned_req = GemmPlanRequest {
+            n: 128,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            ..req
+        };
+        let unpinned_spec = Stage4GemmSpec { req: unpinned_req, ..dense_spec(TargetSm::Sm100a) };
+        let unpinned_planned = plan_stage4_gemm_hooked(unpinned_spec, facts_1sm, dense_hooks).unwrap();
+        let unpinned_lp = unpinned_planned.launch_plan.unwrap();
+        assert!(unpinned_lp.tile_n >= 64, "unpinned N=128 should select a multi-chunk tile");
+        let unpinned_base = unpinned_lp.stage_stride_bytes * unpinned_lp.stages
+            + plan::gemm_stage_trailer_bytes(unpinned_lp.stages);
+        let (_, _, single_ep) = plan::blackwell_epilogue_smem_box(
+            unpinned_req,
+            unpinned_lp.exec_family(),
+            unpinned_lp.tile_m,
+            unpinned_lp.tile_n,
+            if unpinned_lp.uses_cta_group_2 { 2 } else { 1 },
+            unpinned_lp.splits,
+            unpinned_lp.smem_bytes.saturating_sub(unpinned_base),
+            false,
         );
+        assert_eq!(unpinned_lp.smem_bytes, unpinned_base + single_ep);
+        let unpinned_kern = emit_stage4_gemm_ptx_hooked(unpinned_spec, facts_1sm, dense_hooks).unwrap();
+        assert!(
+            unpinned_kern.formal_abi.param_roles.contains(&crate::codegen::abi::FormalParamRole::DeviceRet(0))
+                && !unpinned_kern.formal_abi.param_roles.contains(&crate::codegen::abi::FormalParamRole::TmaOutput(0))
+        );
+
+        // Legal single-chunk Blackwell inline-store epilogue (`128x32x128 st2`, F32, `sum span=32`):
+        // TMEM releases before any hook store (`n_chunks == 1`), so 2D `TmaOutput(0)` stays enabled.
+        let one_req = GemmPlanRequest {
+            m: 128,
+            n: 32,
+            k: 256,
+            requested_tile_m: 128,
+            requested_tile_n: 32,
+            requested_tile_k: 128,
+            requested_stages: 2,
+            ..req
+        };
+        let one_spec = Stage4GemmSpec { req: one_req, ..dense_spec(TargetSm::Sm100a) };
+        let one_kern = emit_stage4_gemm_ptx_hooked(one_spec, facts_1sm, dense_hooks).unwrap();
+        assert!(
+            one_kern.formal_abi.param_roles.contains(&crate::codegen::abi::FormalParamRole::TmaOutput(0))
+                && !one_kern.formal_abi.param_roles.contains(&crate::codegen::abi::FormalParamRole::DeviceRet(0))
+        );
+        let oa: Vec<f32> = (0..128 * 256).map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.0625))).collect();
+        let ob: Vec<f32> = (0..32 * 256).map(|i| bf16_to_f32(f32_to_bf16((((i * 11 + 5) % 15) as f32 - 7.0) * 0.0625))).collect();
+        let ores = run_ptx_grid(
+            &one_kern.ptx_text,
+            [1, 1],
+            one_kern.threads_per_block,
+            one_kern.smem_bytes,
+            &[
+                ("tmap_a", tma_in_bound(&one_kern, 0, 0, 128, 256, 2)),
+                ("tmap_b", tma_in_bound(&one_kern, 1, 1, 32, 256, 2)),
+                out_bound(&one_kern, 2, 128, 32, 4),
+                ("p_m", ParamVal::U32(128)),
+                ("p_n", ParamVal::U32(32)),
+                ("p_k", ParamVal::U32(256)),
+                ("p_hook_o1", ParamVal::Buf(3)),
+            ],
+            vec![bf16_bytes(&oa), bf16_bytes(&ob), vec![0u8; 128 * 32 * 4], f32_bytes(&vec![999.0; 128])],
+        );
+        let (o_out, o_sq) = (read_f32s(&ores.buffers[2]), read_f32s(&ores.buffers[3]));
+        for r in 0..128 {
+            let row: Vec<f64> = (0..32)
+                .map(|c| (0..256).map(|p| f64::from(oa[r * 256 + p]) * f64::from(ob[c * 256 + p])).sum())
+                .collect();
+            for (c, value) in row.iter().enumerate() {
+                near(o_out[r * 32 + c], *value, &format!("dense 1-chunk tma ({r}, {c})"));
+            }
+            near(o_sq[r], row.iter().map(|v| v * v).sum(), &format!("dense 1-chunk tma sq ({r})"));
+        }
 
         // Forced Blackwell Layout B (`tile_m=128, tile_n=128, cta_group::2`) splits columns across
         // warp halves (64 cols/thread plain, 32 cols/thread gated). `sums_on` must refuse spans
@@ -16442,18 +16523,7 @@ mod tests {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()
         };
         let tma_param = |kern: &GeneratedKernel, idx: usize, buf: usize, rows: u32, cols: u32, elem_bytes: u32| {
-            let exp = kern.formal_abi.tma_expectations.iter().find(|t| usize::from(t.param_index) == idx).unwrap();
-            ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d {
-                    buf,
-                    rows,
-                    cols,
-                    box_rows: exp.box_dim[1],
-                    box_cols: exp.box_dim[0],
-                    elem_bytes,
-                }),
-                exp.swizzle,
-            )
+            tma_in_bound(kern, idx, buf, rows, cols, elem_bytes)
         };
 
         // 1. Blackwell M=128 cta_group::2 Layout B plain BF16 with 2D TmaStore (128x128x64):
