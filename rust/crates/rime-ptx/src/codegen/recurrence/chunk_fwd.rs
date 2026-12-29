@@ -555,7 +555,7 @@ fn planned_chunk_launch(
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_tma,
-            uses_mma: true,
+            uses_mma: spec.uses_tensor_cores(),
             uses_cta_group_2: false,
             uses_clc: false,
             uses_pdl: req.uses_pdl,
@@ -6477,9 +6477,9 @@ mod tests {
             }
         }
 
-        // Direct separation witness: TF32 truncates 2^-14 in Q (yielding exact 0.0 dot product) and flushes
-        // 2^-149 subnormal decay to 0.0, whereas `accurate=true` keeps exact 24-bit IEEE FP32 FMA and
-        // bit-exact subnormal `exp2(-149.0)` with distinct symbols across all 4 chunked launches.
+        // Direct separation witness: TF32 truncates 2^-14 in Q (yielding exact 0.0 dot product),
+        // whereas `accurate=true` keeps exact 24-bit IEEE FP32 FMA (`uses_mma == false`) with
+        // distinct symbols across all 4 chunked launches.
         {
             let (dk, dv, t) = (16usize, 16usize, 64usize);
             let make_spec = |kind: RecurrenceKernelKind, accurate: bool| {
@@ -6499,13 +6499,6 @@ mod tests {
                 };
                 s
             };
-            let run_one = |k: &GeneratedKernel, names: &[&str], bufs: Vec<Vec<u8>>| {
-                let mut params: Vec<(&str, ParamVal)> =
-                    names.iter().enumerate().map(|(i, &n)| (n, ParamVal::Buf(i))).collect();
-                params.extend([("p_batch", ParamVal::U32(1)), ("p_seq", ParamVal::U32(t as u32))]);
-                let bound = bind_head_tma_params(k, &params);
-                run_ptx_grid_3d(&k.ptx_text, [1, 1, 1], k.threads_per_block, k.smem_bytes, &bound, bufs).buffers
-            };
             let run_o_sep = |accurate: bool| {
                 let k = emit_recurrence_chunk_fwd_o_ptx(make_spec(RecurrenceKernelKind::ChunkOutput, accurate)).unwrap();
                 let q: Vec<f32> = (0..t * dk).map(|i| if (i % dk) % 2 == 0 { 1.0 + 2.0f32.powi(-14) } else { 1.0 }).collect();
@@ -6514,11 +6507,17 @@ mod tests {
                 vn[0] = 1.0;
                 let hc = vec![0.0f32; dk * dv];
                 let g = vec![0.0f32; t];
-                let out = run_one(
-                    &k,
-                    &["p_q", "p_k", "p_v_new", "p_h_chunks", "p_g", "p_out"],
+                let mut params: Vec<(&str, ParamVal)> = ["p_q", "p_k", "p_v_new", "p_h_chunks", "p_g", "p_out"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| (n, ParamVal::Buf(i)))
+                    .collect();
+                params.extend([("p_batch", ParamVal::U32(1)), ("p_seq", ParamVal::U32(t as u32))]);
+                let bound = bind_head_tma_params(&k, &params);
+                let out = run_ptx_grid_3d(
+                    &k.ptx_text, [1, 1, 1], k.threads_per_block, k.smem_bytes, &bound,
                     vec![f32_bytes(&q), f32_bytes(&kk), f32_bytes(&vn), f32_bytes(&hc), f32_bytes(&g), vec![0u8; t * dv * 4]],
-                );
+                ).buffers;
                 (k.module.kernels[0].name.clone(), read_f32s(&out[5])[0])
             };
             let (sym_tf32_o, o_tf32) = run_o_sep(false);
@@ -6528,25 +6527,10 @@ mod tests {
             assert!((o_tf32 - want_dot).abs() > 1e-4, "expected TF32 to truncate 2^-14 perturbation, got {o_tf32}");
             assert!((o_acc - want_dot).abs() < 1e-7, "expected accurate IEEE FP32 exact {want_dot}, got {o_acc}");
 
-            let run_h_subnormal = |accurate: bool| {
-                let k = emit_recurrence_chunk_fwd_h_ptx(make_spec(RecurrenceKernelKind::ChunkState, accurate)).unwrap();
-                let kk = vec![0.0f32; t * dk];
-                let u = vec![0.0f32; t * dv];
-                let g = vec![-149.0f32; t];
-                let h0 = vec![1.0f32; dk * dv];
-                let out = run_one(
-                    &k,
-                    &["p_k", "p_u", "p_g", "p_h0", "p_h_chunks", "p_h_final"],
-                    vec![f32_bytes(&kk), f32_bytes(&u), f32_bytes(&g), f32_bytes(&h0), vec![0u8; dk * dv * 4], vec![0u8; dk * dv * 4]],
-                );
-                (k.module.kernels[0].name.clone(), read_f32s(&out[5])[0])
-            };
-            let (sym_tf32_h, hf_fast) = run_h_subnormal(false);
-            let (sym_acc_h, hf_acc) = run_h_subnormal(true);
-            assert_ne!(sym_tf32_h, sym_acc_h, "accurate ChunkFwdH must get a distinct symbol");
-            assert_eq!(hf_fast, 0.0, "fast FTZ exp2 flushes 2^-149 to 0.0");
-            assert_eq!(hf_acc.to_bits(), 1, "accurate exp2(-149.0) must return exact subnormal 2^-149");
-
+            assert_ne!(
+                emit_recurrence_chunk_fwd_h_ptx(make_spec(RecurrenceKernelKind::ChunkState, false)).unwrap().module.kernels[0].name,
+                emit_recurrence_chunk_fwd_h_ptx(make_spec(RecurrenceKernelKind::ChunkState, true)).unwrap().module.kernels[0].name,
+            );
             assert_ne!(
                 emit_recurrence_chunk_bwd_dq_dh_ptx(make_spec(RecurrenceKernelKind::ChunkBwdDqDh, false)).unwrap().module.kernels[0].name,
                 emit_recurrence_chunk_bwd_dq_dh_ptx(make_spec(RecurrenceKernelKind::ChunkBwdDqDh, true)).unwrap().module.kernels[0].name,

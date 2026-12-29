@@ -226,14 +226,9 @@ fn weigh_score(
         body.push("and.pred %p_in, %p_in, %p_doc;".into());
     }
     if spec.req.decay == DecayKind::PerHead {
-        if spec.req.accurate {
-            body.push("mov.f32 %f_dg, 0f00000000;".into());
-            body.push(format!("@%p_in sub.f32 %f_dg, %f_gi, {gate};"));
-            emit_exp2_f32(body, "%f_dg", "%f_dg", true);
-        } else {
-            body.push(format!("@%p_in sub.f32 %f_dg, %f_gi, {gate};"));
-            body.push("@%p_in ex2.approx.ftz.f32 %f_dg, %f_dg;".into());
-        }
+        let power = exp2_op(spec.req.accurate);
+        body.push(format!("@%p_in sub.f32 %f_dg, %f_gi, {gate};"));
+        body.push(format!("@%p_in {power} %f_dg, %f_dg;"));
         if scale != 1.0 {
             body.push(format!("@%p_in mul.f32 %f_dg, %f_dg, 0f{:08X};", scale.to_bits()));
         }
@@ -343,6 +338,12 @@ impl ChunkRecurrenceBwdSpec {
     /// Head-wide gates retain a second bf16 term in the state adjoint.
     pub const fn split_head_gate(&self) -> bool {
         Self::split_head_gate_req(self.req)
+    }
+
+    /// Whether this chunked launch executes contractions on tensor cores (`false` for accurate
+    /// FP32, which runs IEEE 754 `fma.rn.f32` on CUDA cores instead of TF32 MMA).
+    pub const fn uses_tensor_cores(&self) -> bool {
+        chunk_uses_tensor_cores(self.req.dtype, self.req.accurate)
     }
 
     /// Whether this walk consumes pre-scaled keywise operands (`key_tape` for forward, or
@@ -720,70 +721,35 @@ pub(super) fn emit_pack_f32_to_16(body: &mut Vec<String>, src_f32: &str, dtype: 
     }
 }
 
-/// Scratch registers for accurate `exp2` (`emit_exp2_f32`) and IEEE FP32 contractions (`emit_rec_bwd_tc_mma_ss`).
-pub(super) const ACCURATE_F32: [&str; 4] = ["%f_ac0", "%f_ac1", "%f_ac2", "%f_ac3"];
-pub(super) const ACCURATE_U32: [&str; 2] = ["%r_ac0", "%r_ac1"];
-
-/// Register declarations for `req.accurate` (accurate `exp2` and IEEE FP32 contractions) or TF32 NaN rounding.
-pub(super) fn accurate_reg_decls(req: RecurrencePlanRequest, eb: u32) -> Vec<PtxRegDecl> {
-    let mut decls = Vec::new();
-    if req.accurate {
-        decls.push(PtxRegDecl::named(PtxType::F32, &ACCURATE_F32));
-        decls.push(PtxRegDecl::named(PtxType::U32, &ACCURATE_U32));
-    } else if eb == 4 {
-        decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan"]));
-    }
-    decls
+/// Whether a chunked recurrence launch executes contractions on tensor cores (`false` for
+/// accurate FP32, which lowers to IEEE 754 `fma.rn.f32` on CUDA cores instead of TF32 MMA).
+pub const fn chunk_uses_tensor_cores(dtype: MmaDType, accurate: bool) -> bool {
+    !(accurate && matches!(dtype, MmaDType::Tf32))
 }
 
-/// Fast or accurate base-2 exponential `dst = 2^src` in FP32.
-///
-/// Fast mode emits `ex2.approx.ftz.f32`. Accurate mode evaluates `2^n * p(r)` via a degree-7
-/// Taylor polynomial on `r = src - rni(src) ∈ [-0.5, 0.5]` (`<= 0.6 ULP` across all finite
-/// normals and subnormals, preserving `NaN` and exact `±inf` saturation) using `ACCURATE_F32` /
-/// `ACCURATE_U32`.
+/// Scratch registers for IEEE FP32 CUDA-core contractions (`emit_rec_bwd_tc_mma_ss`).
+pub(super) const ACCURATE_F32: [&str; 4] = ["%f_ac0", "%f_ac1", "%f_ac2", "%f_ac3"];
+
+/// Register declarations for IEEE FP32 contractions vs TF32 NaN-preserving rounding.
+pub(super) fn accurate_reg_decls(req: RecurrencePlanRequest, eb: u32) -> Vec<PtxRegDecl> {
+    if !chunk_uses_tensor_cores(req.dtype, req.accurate) {
+        vec![PtxRegDecl::named(PtxType::F32, &ACCURATE_F32)]
+    } else if eb == 4 {
+        vec![PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan"])]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Base-2 exponential opcode matching `step.rs`: non-FTZ `ex2.approx.f32` when `accurate`,
+/// `ex2.approx.ftz.f32` in fast mode.
+pub(super) const fn exp2_op(accurate: bool) -> &'static str {
+    if accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" }
+}
+
+/// Emits `dst = 2^src` using `exp2_op(accurate)`.
 pub(super) fn emit_exp2_f32(body: &mut Vec<String>, dst: &str, src: &str, accurate: bool) {
-    if !accurate {
-        body.push(format!("ex2.approx.ftz.f32 {dst}, {src};"));
-        return;
-    }
-    const LN2: f64 = std::f64::consts::LN_2;
-    const LN2_2: f64 = LN2 * LN2;
-    const LN2_3: f64 = LN2_2 * LN2;
-    const LN2_4: f64 = LN2_2 * LN2_2;
-    const LN2_5: f64 = LN2_4 * LN2;
-    const LN2_6: f64 = LN2_4 * LN2_2;
-    const LN2_7: f64 = LN2_6 * LN2;
-    const COEFFS: [u32; 8] = [
-        ((LN2_7 / 5040.0) as f32).to_bits(),
-        ((LN2_6 / 720.0) as f32).to_bits(),
-        ((LN2_5 / 120.0) as f32).to_bits(),
-        ((LN2_4 / 24.0) as f32).to_bits(),
-        ((LN2_3 / 6.0) as f32).to_bits(),
-        ((LN2_2 / 2.0) as f32).to_bits(),
-        (LN2 as f32).to_bits(),
-        1.0f32.to_bits(),
-    ];
-    body.push(format!("max.NaN.f32 %f_ac1, {src}, 0f{:08X};", (-150.0f32).to_bits()));
-    body.push(format!("min.NaN.f32 %f_ac1, %f_ac1, 0f{:08X};", 128.0f32.to_bits()));
-    body.push("cvt.rni.f32.f32 %f_ac0, %f_ac1;".into());
-    body.push("sub.f32 %f_ac1, %f_ac1, %f_ac0;".into());
-    body.push(format!("mov.f32 %f_ac2, 0f{:08X};", COEFFS[0]));
-    for &c in &COEFFS[1..] {
-        body.push(format!("fma.rn.f32 %f_ac2, %f_ac2, %f_ac1, 0f{c:08X};"));
-    }
-    body.push(format!("add.f32 %f_ac0, %f_ac0, 0f{:08X};", 150.0f32.to_bits()));
-    body.push("cvt.rzi.u32.f32 %r_ac0, %f_ac0;".into());
-    body.push("shr.u32 %r_ac1, %r_ac0, 1;".into());
-    body.push("sub.u32 %r_ac0, %r_ac0, %r_ac1;".into());
-    body.push("add.u32 %r_ac1, %r_ac1, 52;".into());
-    body.push("shl.b32 %r_ac1, %r_ac1, 23;".into());
-    body.push("mov.b32 %f_ac0, %r_ac1;".into());
-    body.push("add.u32 %r_ac0, %r_ac0, 52;".into());
-    body.push("shl.b32 %r_ac0, %r_ac0, 23;".into());
-    body.push("mov.b32 %f_ac1, %r_ac0;".into());
-    body.push("mul.rn.f32 %f_ac2, %f_ac2, %f_ac0;".into());
-    body.push(format!("mul.rn.f32 {dst}, %f_ac2, %f_ac1;"));
+    body.push(format!("{} {dst}, {src};", exp2_op(accurate)));
 }
 
 /// A thread's two fragment rows' scales of their keys' writes into the chunk's leaving state, `%f_rs0` and
@@ -1483,7 +1449,7 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                 body.push("wgmma.wait_group.sync.aligned 0;".into());
             }
         }
-        (_, MmaDType::Tf32) if accurate => {
+        (_, MmaDType::Tf32) if !chunk_uses_tensor_cores(dtype, accurate) => {
             // Exact IEEE 754 FP32 contraction (`fma.rn.f32`, zero TF32 truncation) into the same
             // `m16n8` warp accumulator fragment layout across every NVIDIA architecture.
             let n_groups = n / 8;
@@ -2548,7 +2514,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         cluster_ctas: 1,
         allow_nonportable_cluster: false,
         uses_tma,
-        uses_mma: true,
+        uses_mma: spec.uses_tensor_cores(),
         uses_cta_group_2: false,
         uses_clc: false,
         uses_pdl: req.uses_pdl,
@@ -3726,7 +3692,7 @@ fn plan_chunk_bwd_wy_key_internal(
         cluster_ctas: 1,
         allow_nonportable_cluster: false,
         uses_tma: false,
-        uses_mma: true,
+        uses_mma: spec.uses_tensor_cores(),
         uses_cta_group_2: false,
         uses_clc: false,
         uses_pdl: req.uses_pdl,
