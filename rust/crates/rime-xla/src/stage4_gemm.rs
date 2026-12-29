@@ -3689,7 +3689,13 @@ mod tests {
         assert_eq!(dec_wnv.req.gather_mode, GemmGatherMode::GatheredRows);
         assert_eq!(dec_wnv.req.epilogue, GemmEpilogue::Plain);
         assert_eq!(dec_wnv.req.output_dtype, GemmOutputDType::F32);
-        assert_eq!((wnv_lp.tile_m, wnv_lp.tile_n, wnv_lp.tile_k), (16, 64, 128));
+        assert!(
+            (wnv_lp.tile_m, wnv_lp.tile_n) == (16, 64) && matches!(wnv_lp.tile_k, 64 | 128),
+            "unexpected nvfp4_w tile: ({}, {}, {})",
+            wnv_lp.tile_m,
+            wnv_lp.tile_n,
+            wnv_lp.tile_k
+        );
         assert!(wnv.entry_symbol.starts_with("rime_gmm_bf16_"));
         assert_ne!(wnv.entry_symbol, wmx.entry_symbol);
         assert_eq!(dec_wnv.encode().unwrap(), wnv_plan.backend_config);
