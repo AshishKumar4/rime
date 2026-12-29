@@ -2016,7 +2016,7 @@ impl Builder<'_> {
         let mut updates = Vec::new();
         let make_operand = |param_index: Option<usize>,
                             op: &Operand,
-                            abi_start: u32,
+                            abi_start: u8,
                             tma: Option<TmaTiledSpec>,
                             bound: Option<&mut bool>|
          -> Option<ParamUpdate> {
@@ -2029,7 +2029,7 @@ impl Builder<'_> {
                 slot: op.slot,
                 offset: 0,
                 dtype: op.contract.dtype,
-                abi_start,
+                abi_start: u32::from(abi_start),
                 tma,
                 last_addr: layout.addresses[op.slot],
             })

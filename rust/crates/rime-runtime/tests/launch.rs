@@ -2425,7 +2425,19 @@ fn event_pool_recycles_completed_events_skips_inflight_and_pinned_from_host_skip
     driver.refuse_events(false);
     assert_eq!(buf.to_host::<u8>(&mut stream).unwrap(), [11u8; 16]);
 
-    // 2. Dropping a standalone uncompleted marker while its stream is held must NOT recycle the
+    // 2. `Gpu::pinned_from_host` allocates once and copies directly on CPU (no staging pin or DMA).
+    let before = driver.journal().len();
+    let want: Vec<u32> = (0..16).map(|i| i * 3 + 7).collect();
+    let pinned = gpu.pinned_from_host(BufferDType::U32, &[16], &want).unwrap();
+    let delta = &driver.journal()[before..];
+    assert_eq!(
+        delta,
+        ["pin 64"],
+        "pinned_from_host must do only one cuMemHostAlloc with zero staging alloc or DMA copy"
+    );
+    assert_eq!(pinned.to_host::<u32>(&mut stream).unwrap(), want);
+
+    // 3. Dropping a standalone uncompleted marker while its stream is held must NOT recycle the
     //    event back into `EventPool` (preventing any in-flight handle hijack), while synchronizing
     //    later returns the completed submission's event to the pool.
     let fresh_gpu = Gpu::open(0).unwrap();
@@ -2451,18 +2463,6 @@ fn event_pool_recycles_completed_events_skips_inflight_and_pinned_from_host_skip
     fresh_other.mark().expect("completed submission event must recycle into EventPool");
     driver.refuse_events(false);
     assert_eq!(fbuf.to_host::<u8>(&mut fs).unwrap(), [42u8; 16]);
-    drop((_invalidate, fbuf, fresh_other, fs, fresh_gpu));
-
-    // 3. `Gpu::pinned_from_host` allocates once and copies directly on CPU (no staging pin or DMA).
-    driver.seen.clear();
-    let want: Vec<u32> = (0..16).map(|i| i * 3 + 7).collect();
-    let pinned = gpu.pinned_from_host(BufferDType::U32, &[16], &want).unwrap();
-    assert_eq!(
-        driver.journal(),
-        vec!["pin 64".to_string()],
-        "pinned_from_host must do only one cuMemHostAlloc with zero staging alloc or DMA copy"
-    );
-    assert_eq!(pinned.to_host::<u32>(&mut stream).unwrap(), want);
-    drop((pinned, buf, stream));
+    drop((_invalidate, fbuf, fresh_other, fs, fresh_gpu, pinned, buf, stream));
     driver.assert_no_misuse();
 }
