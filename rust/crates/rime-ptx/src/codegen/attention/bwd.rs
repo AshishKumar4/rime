@@ -10747,6 +10747,9 @@ fn emit_mma_sync_gemm_on(
         }
         emit_b_x4(body, 0, 0, 0);
         for ks in 0..k_steps {
+            if ks > 0 && !double_a {
+                body.push("bar.warp.sync 0xffffffff;".into());
+            }
             let cur_a = if double_a { (ks as usize) & 1 } else { 0 };
             if !double_a {
                 emit_a_x4(body, ks, 0);
@@ -10817,7 +10820,7 @@ fn emit_mma_sync_gemm_on(
             for p in 0..n_pairs {
                 emit_b_x4(body, ks, p, 0);
                 emit_mma_x2(body, "{%r_a0, %r_a1, %r_a2, %r_a3}", p, 0);
-                if p == 3 && n_pairs >= 8 {
+                if (p & 1) == 1 && p + 1 < n_pairs {
                     body.push("bar.warp.sync 0xffffffff;".into());
                 }
             }
@@ -12173,7 +12176,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         let heavy_surface = spec.surface.dropout.is_some() || spec.surface.bias.is_some() || spec.surface.bias_grads;
         let tight_surface = heavy_surface && (s_regs >= 64 || spec.softcap);
         let s_double_b = (dk_regs + dv_regs + s_regs) < 160 && !tight_surface;
-        let dkv_double_b = (dk_regs + dv_regs) < 128 && !tight_surface;
+        let dkv_double_b = (dk_regs + dv_regs) <= 128 && !tight_surface;
         let dq_double_b = (dk_regs + dv_regs + dq_regs) < 160 && !tight_surface;
         let emit_s_gemm = |body: &mut Vec<String>, first: u32, len: u32| {
             emit_mma_sync_gemm(

@@ -7634,7 +7634,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
         "L_SM_EMPTY:".into(),
     ]);
-    if !double_buf_o && persistent {
+    if !double_buf_o && persistent && !skip_dead_warps {
         body.push("@!%p_first_kv bra L_SM_HAVE_O;".into());
         body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
         body.push("L_SM_HAVE_O:".into());
