@@ -193,8 +193,19 @@ impl Default for GemmControls {
     }
 }
 
+/// Optional grouped-GEMM call operands beyond `(A, B, offsets)`: weight-only block scales (`sfb`),
+/// gathered-row index table (`gather`), and matrix-bank start offset (`first`).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct GroupedMatmulExtras {
+    pub(crate) scale_mode: GemmScaleMode,
+    pub(crate) sfb_val: Option<ValueId>,
+    pub(crate) gather_mode: GemmGatherMode,
+    pub(crate) gather_val: Option<ValueId>,
+    pub(crate) first_val: Option<ValueId>,
+}
+
 /// Parsed 2D dense or ragged grouped matrix multiplication geometry extracted from `Op::Dot`,
-/// plain `rime.gemm`, or plain `rime.grouped_gmm`.
+/// plain `rime.gemm`, or plain / weight-only / gathered `rime.grouped_gmm`.
 #[derive(Clone)]
 pub(crate) struct DenseMatmul {
     pub(crate) a_val: ValueId,
@@ -202,6 +213,7 @@ pub(crate) struct DenseMatmul {
     pub(crate) out_val: ValueId,
     /// `(offsets_val, groups)` for `rime.grouped_gmm`, `None` for dense `Op::Dot` / `rime.gemm`.
     pub(crate) grouped: Option<(ValueId, u32)>,
+    pub(crate) grouped_extras: GroupedMatmulExtras,
     pub(crate) m: u64,
     pub(crate) n: u64,
     pub(crate) k: u64,
@@ -226,8 +238,8 @@ impl DenseMatmul {
             dtype: self.mma_dtype,
             output_dtype,
             epilogue,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
+            scale_mode: self.grouped_extras.scale_mode,
+            gather_mode: self.grouped_extras.gather_mode,
             m: u32::try_from(self.m).ok()?,
             n: u32::try_from(self.n.checked_mul(u64::from(b_parts))?).ok()?,
             k: u32::try_from(self.k).ok()?,
@@ -754,16 +766,20 @@ pub(crate) fn parse_b_layout_str(s: &str) -> Option<bool> {
     }
 }
 
-/// Parses common unhooked, unscaled composite controls shared across `rime.gemm`,
-/// `rime.grouped_gmm`, and `rime.grouped_tgmm`.
+/// Parses common unhooked composite controls shared across `rime.gemm`, `rime.grouped_gmm`, and
+/// `rime.grouped_tgmm`. When `allow_grouped_extras` is true (for `rime.grouped_gmm` SwiGLU fusion),
+/// also admits weight-only scale modes, `gather_mode="gathered_rows"`, `first`, and `b_parts=1`.
 fn parse_plain_product_attrs(
     attrs: &[(String, AttrVal)],
     allow_splits: bool,
     allow_b_kn: bool,
     allow_tgmm_gather: bool,
-) -> Option<(bool, GemmGatherMode, GemmControls)> {
+    allow_grouped_extras: bool,
+) -> Option<(bool, GemmGatherMode, GemmScaleMode, bool, GemmControls)> {
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
     let mut gather_mode = GemmGatherMode::None;
+    let mut scale_mode = GemmScaleMode::None;
+    let mut first = false;
     let mut controls = GemmControls::default();
     for (k, v) in attrs {
         if controls.parse_attr(k.as_str(), v, allow_splits, allow_splits && allow_b_kn)? {
@@ -786,14 +802,30 @@ fn parse_plain_product_attrs(
                 }
             }
             "scale_mode" => {
-                if !matches!(v, AttrVal::Str(s) if s == "none") {
+                let AttrVal::Str(s) = v else { return None };
+                scale_mode = GemmScaleMode::from_str_name(s).ok()?;
+                if scale_mode != GemmScaleMode::None
+                    && !(allow_grouped_extras && scale_mode.is_weight_only())
+                {
                     return None;
                 }
             }
             "gather_mode" => {
                 let AttrVal::Str(s) = v else { return None };
                 gather_mode = GemmGatherMode::from_str_name(s).ok()?;
-                if gather_mode != GemmGatherMode::None && !allow_tgmm_gather {
+                let gather_ok = gather_mode == GemmGatherMode::None
+                    || allow_tgmm_gather
+                    || (allow_grouped_extras && gather_mode == GemmGatherMode::GatheredRows);
+                if !gather_ok {
+                    return None;
+                }
+            }
+            "first" if allow_grouped_extras => {
+                let AttrVal::Bool(b) = v else { return None };
+                first = *b;
+            }
+            "b_parts" if allow_grouped_extras => {
+                if *v != AttrVal::I64(1) {
                     return None;
                 }
             }
@@ -808,10 +840,13 @@ fn parse_plain_product_attrs(
             _ => return None,
         }
     }
-    Some((b_kn, gather_mode, controls))
+    if scale_mode.is_weight_only() && b_kn {
+        return None;
+    }
+    Some((b_kn, gather_mode, scale_mode, first, controls))
 }
 
-const fn gather_mode_wire_name(mode: GemmGatherMode) -> &'static str {
+pub(crate) const fn gather_mode_wire_name(mode: GemmGatherMode) -> &'static str {
     match mode {
         GemmGatherMode::None => "none",
         GemmGatherMode::GatheredRows => "gathered_rows",
@@ -828,21 +863,39 @@ pub(crate) fn match_plain_gemm_composite(
     attrs: &[(String, AttrVal)],
     grouped: bool,
 ) -> Option<DenseMatmul> {
+    match_gemm_composite_inner(graph, node_id, attrs, grouped, false)
+}
+
+/// Extracts `rime.grouped_gmm` geometry eligible for packed or split (`b_parts=2`) SwiGLU fusion,
+/// including weight-only MXFP8/NVFP4 scales (`sfb`), `gather_mode="gathered_rows"`, and `first`.
+pub(crate) fn match_swiglu_grouped_gmm(
+    graph: &Graph,
+    node_id: NodeId,
+    attrs: &[(String, AttrVal)],
+) -> Option<DenseMatmul> {
+    match_gemm_composite_inner(graph, node_id, attrs, true, true)
+}
+
+fn match_gemm_composite_inner(
+    graph: &Graph,
+    node_id: NodeId,
+    attrs: &[(String, AttrVal)],
+    grouped: bool,
+    allow_grouped_extras: bool,
+) -> Option<DenseMatmul> {
     let node = graph.node(node_id);
-    let expected_ops = if grouped { 3 } else { 2 };
-    if node.operands.len() != expected_ops || node.results.len() != 1 {
+    let min_ops = if grouped { 3 } else { 2 };
+    if node.operands.len() < min_ops || node.results.len() != 1 {
         return None;
     }
-    let (b_kn, _, controls) = parse_plain_product_attrs(attrs, !grouped, true, false)?;
+    let (b_kn, gather_mode, scale_mode, first, controls) =
+        parse_plain_product_attrs(attrs, !grouped, true, false, allow_grouped_extras)?;
     let a_val = node.operands[0];
     let b_val = node.operands[1];
     let out_val = node.results[0];
     let a_shape = graph.value_shape(a_val);
     let b_shape = graph.value_shape(b_val);
     let out_shape = graph.value_shape(out_val);
-    if a_shape.dtype != b_shape.dtype {
-        return None;
-    }
     let mma_dtype = a_shape.dtype.to_mma_dtype()?;
     if grouped {
         let offsets_val = node.operands[2];
@@ -856,20 +909,85 @@ pub(crate) fn match_plain_gemm_composite(
         }
         let groups_u64 = num_offsets - 1;
         let groups = u32::try_from(groups_u64).ok()?;
-        if b_shape.dims[0] != groups_u64 {
+        if !first && b_shape.dims[0] != groups_u64 {
             return None;
         }
-        let m = a_shape.dims[0];
         let k = a_shape.dims[1];
-        let (bk, n) = if b_kn {
-            (b_shape.dims[1], b_shape.dims[2])
+        let n = if scale_mode.is_weight_only() {
+            if !matches!(mma_dtype, MmaDType::Bf16 | MmaDType::F16) {
+                return None;
+            }
+            let (blk, w_ok) = match scale_mode {
+                GemmScaleMode::WeightOnlyMxFp8 => {
+                    (32u64, matches!(b_shape.dtype, Dtype::F8E4M3Fn | Dtype::U8) && b_shape.dims[2] == k)
+                }
+                GemmScaleMode::WeightOnlyNvFp4 => {
+                    (16u64, b_shape.dtype == Dtype::U8 && b_shape.dims[2].checked_mul(2) == Some(k))
+                }
+                _ => return None,
+            };
+            if !w_ok || k == 0 || !k.is_multiple_of(blk) {
+                return None;
+            }
+            b_shape.dims[1]
         } else {
-            (b_shape.dims[2], b_shape.dims[1])
+            if a_shape.dtype != b_shape.dtype {
+                return None;
+            }
+            let (bk, n) = if b_kn {
+                (b_shape.dims[1], b_shape.dims[2])
+            } else {
+                (b_shape.dims[2], b_shape.dims[1])
+            };
+            if bk != k {
+                return None;
+            }
+            n
         };
-        if bk != k || m == 0 || k == 0 || n == 0 {
-            return None;
-        }
-        if out_shape.dims.as_slice() != [m, n] {
+        let mut idx = 3usize;
+        let sfb_val = if scale_mode.is_weight_only() {
+            let sv = *node.operands.get(idx)?;
+            idx += 1;
+            let s_sh = graph.value_shape(sv);
+            let (blk, dt_ok) = match scale_mode {
+                GemmScaleMode::WeightOnlyMxFp8 => {
+                    (32u64, matches!(s_sh.dtype, Dtype::F8E8M0Fnu | Dtype::U8))
+                }
+                GemmScaleMode::WeightOnlyNvFp4 => {
+                    (16u64, matches!(s_sh.dtype, Dtype::F8E4M3Fn | Dtype::U8))
+                }
+                _ => return None,
+            };
+            if !dt_ok || s_sh.dims.as_slice() != [b_shape.dims[0], n, k / blk] {
+                return None;
+            }
+            Some(sv)
+        } else {
+            None
+        };
+        let (gather_val, m) = if gather_mode == GemmGatherMode::GatheredRows {
+            let gv = *node.operands.get(idx)?;
+            idx += 1;
+            let g_sh = graph.value_shape(gv);
+            if g_sh.rank() != 1 || g_sh.dtype != Dtype::S32 {
+                return None;
+            }
+            (Some(gv), g_sh.dims[0])
+        } else {
+            (None, a_shape.dims[0])
+        };
+        let first_val = if first {
+            let fv = *node.operands.get(idx)?;
+            idx += 1;
+            let f_sh = graph.value_shape(fv);
+            if f_sh.rank() != 1 || f_sh.dtype != Dtype::S32 {
+                return None;
+            }
+            Some(fv)
+        } else {
+            None
+        };
+        if idx != node.operands.len() || m == 0 || k == 0 || n == 0 || out_shape.dims.as_slice() != [m, n] {
             return None;
         }
         return Some(DenseMatmul {
@@ -877,6 +995,13 @@ pub(crate) fn match_plain_gemm_composite(
             b_val,
             out_val,
             grouped: Some((offsets_val, groups)),
+            grouped_extras: GroupedMatmulExtras {
+                scale_mode,
+                sfb_val,
+                gather_mode,
+                gather_val,
+                first_val,
+            },
             m,
             n,
             k,
@@ -886,7 +1011,7 @@ pub(crate) fn match_plain_gemm_composite(
             controls,
         });
     }
-    if a_shape.rank() < 2 || b_shape.rank() != 2 {
+    if node.operands.len() != 2 || a_shape.dtype != b_shape.dtype || a_shape.rank() < 2 || b_shape.rank() != 2 {
         return None;
     }
     let k = a_shape.dims[a_shape.rank() - 1];
@@ -899,7 +1024,20 @@ pub(crate) fn match_plain_gemm_composite(
     if m == 0 || out_shape.num_elements() != m.checked_mul(n) {
         return None;
     }
-    Some(DenseMatmul { a_val, b_val, out_val, grouped: None, m, n, k, row_dims, b_kn, mma_dtype, controls })
+    Some(DenseMatmul {
+        a_val,
+        b_val,
+        out_val,
+        grouped: None,
+        grouped_extras: GroupedMatmulExtras::default(),
+        m,
+        n,
+        k,
+        row_dims,
+        b_kn,
+        mma_dtype,
+        controls,
+    })
 }
 
 pub(crate) fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<DenseMatmul> {
@@ -952,6 +1090,7 @@ pub(crate) fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) 
         b_val,
         out_val,
         grouped: None,
+        grouped_extras: GroupedMatmulExtras::default(),
         m,
         n,
         k,
@@ -2345,7 +2484,7 @@ fn try_fuse_grouped_tgmm(
     if node.results.len() != 1 {
         return None;
     }
-    let (_, gather_mode, mut controls) = parse_plain_product_attrs(attrs, true, false, true)?;
+    let (_, gather_mode, _, _, mut controls) = parse_plain_product_attrs(attrs, true, false, true, false)?;
     let expected_ops = match gather_mode {
         GemmGatherMode::None => 3,
         GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredRows => 4,

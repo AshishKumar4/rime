@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 
 use rime_ptx::codegen::cost::{gemm_product_seconds, gemm_product_seconds_for};
-use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType};
+use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmGatherMode, GemmOutputDType, GemmScaleMode};
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -36,8 +36,9 @@ use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp, ValueId,
 };
 use crate::product_fusion::{
-    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
-    match_plain_gemm_composite, parse_b_layout_str, plan_gemm_launch, wire_to_gemm_out_dtype,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, gather_mode_wire_name,
+    match_dense_matmul, match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str,
+    plan_gemm_launch, wire_to_gemm_out_dtype,
 };
 use crate::{RewriteOptions, deterministic_splits, saved_kernel_dram_seconds};
 
@@ -881,7 +882,7 @@ fn match_plain_product(graph: &Graph, node_id: NodeId) -> Option<DenseMatmul> {
             match_plain_gemm_composite(graph, node_id, attrs, false)
         }
         Op::Composite { name, version: 1, attrs } if name == "rime.grouped_gmm" => {
-            match_plain_gemm_composite(graph, node_id, attrs, true)
+            match_swiglu_grouped_gmm(graph, node_id, attrs)
         }
         _ => None,
     }
@@ -1023,7 +1024,7 @@ impl SwigluQuantFusion {
             },
             input_tiled_scales: false,
             round_pre_act: self.round_pre_act,
-            first: false,
+            first: self.mm.grouped_extras.first_val.is_some(),
             scatter: false,
         };
         let (planned, is_split) = plan_gemm_launch(target, req, launch_opts, hooks)?;
@@ -1044,8 +1045,9 @@ impl SwigluQuantFusion {
         let bare_out_dtype = wire_to_gemm_out_dtype(graph.value_shape(self.mm.out_val).dtype)?;
         let bare_acc = options.accurate || self.mm.controls.accurate;
         let bare_req = self.mm.plan_request(bare_out_dtype, GemmEpilogue::Plain, 1, false, bare_acc)?;
+        let first = self.mm.grouped_extras.first_val.is_some();
         let quote_one = |b_kn: bool| -> Option<f64> {
-            let opts = GemmLaunchOptions::plain(b_kn);
+            let opts = GemmLaunchOptions { first, ..GemmLaunchOptions::plain(b_kn) };
             let (planned, is_split) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
             gemm_product_seconds(&bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), is_split)
                 .ok()?
@@ -1124,6 +1126,7 @@ fn finalize_gemm_swiglu_and_quant(
     mm_adj: &DenseMatmul,
     matmul_nodes: Vec<NodeId>,
     b_parts: &[ValueId],
+    sfb_parts: &[ValueId],
     bare_b_kns: [bool; 2],
     b_kn: bool,
     swiglu_fused: bool,
@@ -1139,14 +1142,22 @@ fn finalize_gemm_swiglu_and_quant(
     b_transposes: &[Option<(NodeId, u64)>],
     prologue_a: Option<NormPrologueA<'_>>,
 ) -> Option<SwigluQuantFusion> {
+    let extras = mm_adj.grouped_extras;
+    if prologue_a.is_some() && extras.scale_mode != GemmScaleMode::None {
+        return None;
+    }
     let mut mm_fused = mm_adj.clone();
     let a_val = prologue_a.as_ref().map_or(mm_fused.a_val, |p| p.capture.root_val);
+    let a_rows = if extras.gather_mode == GemmGatherMode::GatheredRows {
+        *graph.value_shape(a_val).dims.first()?
+    } else {
+        mm_fused.m
+    };
     let mut operands = vec![
-        SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![mm_fused.m, mm_fused.k]),
+        SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![a_rows, mm_fused.k]),
     ];
-    let b_dims = gemm_b_dims(mm_fused.grouped.map(|(_, g)| g), b_kn, mm_fused.k, mm_fused.n);
     for &bv in b_parts {
-        operands.push(SlotShape::bound(bv, graph.value_shape(bv).dtype, b_dims.clone()));
+        operands.push(bound_slot(graph, bv));
     }
     if let Some((offsets_val, g)) = mm_fused.grouped {
         operands.push(SlotShape::bound(
@@ -1154,6 +1165,12 @@ fn finalize_gemm_swiglu_and_quant(
             graph.value_shape(offsets_val).dtype,
             vec![u64::from(g) + 1],
         ));
+    }
+    for &sfb in sfb_parts {
+        operands.push(bound_slot(graph, sfb));
+    }
+    if let Some(gv) = extras.gather_val {
+        operands.push(bound_slot(graph, gv));
     }
 
     let post_bytes = graph.value_shape(post_val).byte_size().unwrap_or(0);
@@ -1221,6 +1238,9 @@ fn finalize_gemm_swiglu_and_quant(
     if let Some(pro_a) = &prologue_a {
         operands.extend(pro_a.capture.hook.sides.iter().cloned());
     }
+    if let Some(fv) = extras.first_val {
+        operands.push(bound_slot(graph, fv));
+    }
 
     // Include each unwrapped B transpose only when it has no surviving external user.
     for &(tid, tbytes) in b_transposes.iter().flatten() {
@@ -1250,6 +1270,18 @@ fn finalize_gemm_swiglu_and_quant(
     ];
     if b_parts.len() == 2 {
         attrs.push(("b_parts".to_owned(), AttrVal::I64(2)));
+    }
+    if extras.scale_mode != GemmScaleMode::None {
+        attrs.push(("scale_mode".to_owned(), AttrVal::Str(extras.scale_mode.tag().to_owned())));
+    }
+    if extras.gather_mode != GemmGatherMode::None {
+        attrs.push((
+            "gather_mode".to_owned(),
+            AttrVal::Str(gather_mode_wire_name(extras.gather_mode).to_owned()),
+        ));
+    }
+    if extras.first_val.is_some() {
+        attrs.push(("first".to_owned(), AttrVal::Bool(true)));
     }
     mm_fused.controls.push_attrs(&mut attrs, mm_fused.grouped.is_some());
     let mut round_pre_act = false;
@@ -1393,12 +1425,17 @@ fn try_fuse_gemm_swiglu_and_quant(
         return None;
     }
 
-    // Also absorb a private/shared weight transpose on B (`[K, N] <-> [N, K]` or `[G, K, N] <-> [G, N, K]`).
+    // Also absorb a private/shared weight transpose on unscaled B (`[K, N] <-> [N, K]` or `[G, K, N] <-> [G, N, K]`).
     let (b_val, b_kn, b_transpose_node, b_transpose_bytes) =
-        unwrap_gemm_b_transpose(graph, index, claimed, mm_adj.b_val, mm_adj.b_kn, mm_adj.grouped.is_some());
+        if mm_adj.grouped_extras.scale_mode == GemmScaleMode::None {
+            unwrap_gemm_b_transpose(graph, index, claimed, mm_adj.b_val, mm_adj.b_kn, mm_adj.grouped.is_some())
+        } else {
+            (mm_adj.b_val, mm_adj.b_kn, None, 0)
+        };
+    let sfb_parts: Vec<ValueId> = mm_adj.grouped_extras.sfb_val.into_iter().collect();
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, anchor_id, &mm_adj, vec![anchor_id],
-        &[b_val], [mm_adj.b_kn, mm_adj.b_kn], b_kn, swiglu_id.is_some(), swiglu_accurate, swiglu_uses_pdl, None,
+        &[b_val], &sfb_parts, [mm_adj.b_kn, mm_adj.b_kn], b_kn, swiglu_id.is_some(), swiglu_accurate, swiglu_uses_pdl, None,
         post_val, post_cols, replaced_nodes, saved_bytes, saved_launches,
         quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
@@ -1739,17 +1776,23 @@ fn try_fuse_packed_raw_swiglu_gemm(
         None
     };
     let inter_bytes = graph.value_shape(mm_adj.out_val).byte_size().unwrap_or(0);
-    let (b_val, b_kn, b_transpose_node, b_transpose_bytes) = unwrap_gemm_b_transpose(
-        graph,
-        index,
-        claimed,
-        mm_adj.b_val,
-        mm_adj.b_kn,
-        mm_adj.grouped.is_some(),
-    );
+    let (b_val, b_kn, b_transpose_node, b_transpose_bytes) =
+        if mm_adj.grouped_extras.scale_mode == GemmScaleMode::None {
+            unwrap_gemm_b_transpose(
+                graph,
+                index,
+                claimed,
+                mm_adj.b_val,
+                mm_adj.b_kn,
+                mm_adj.grouped.is_some(),
+            )
+        } else {
+            (mm_adj.b_val, mm_adj.b_kn, None, 0)
+        };
+    let sfb_parts: Vec<ValueId> = mm_adj.grouped_extras.sfb_val.into_iter().collect();
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, raw.anchor, &mm_adj, vec![dot_id],
-        &[b_val], [mm_adj.b_kn, mm_adj.b_kn], b_kn, true, options.accurate, false, Some(hook_prog),
+        &[b_val], &sfb_parts, [mm_adj.b_kn, mm_adj.b_kn], b_kn, true, options.accurate, false, Some(hook_prog),
         raw.out_val, post_cols, replaced_nodes, inter_bytes.saturating_mul(2), 1,
         quant_match, &[b_transpose_node.map(|tid| (tid, b_transpose_bytes))], prologue_a,
     )
@@ -1792,6 +1835,10 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     };
     if !same_a
         || mm_gate.grouped != mm_up.grouped
+        || mm_gate.grouped_extras.scale_mode != mm_up.grouped_extras.scale_mode
+        || mm_gate.grouped_extras.gather_mode != mm_up.grouped_extras.gather_mode
+        || mm_gate.grouped_extras.gather_val != mm_up.grouped_extras.gather_val
+        || mm_gate.grouped_extras.first_val != mm_up.grouped_extras.first_val
         || mm_gate.m != mm_up.m
         || mm_gate.n != mm_up.n
         || mm_gate.k != mm_up.k
@@ -1840,20 +1887,35 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     };
 
     let grouped = mm_gate.grouped.is_some();
-    let (bg_u, bg_kn_u, bg_tr, bg_bytes) =
-        unwrap_gemm_b_transpose(graph, index, claimed, mm_gate.b_val, mm_gate.b_kn, grouped);
-    let (bu_u, bu_kn_u, bu_tr, bu_bytes) =
-        unwrap_gemm_b_transpose(graph, index, claimed, mm_up.b_val, mm_up.b_kn, grouped);
-    let (b_gate, b_up, b_kn, tr_g, tr_u) = if bg_kn_u == bu_kn_u {
-        (bg_u, bu_u, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), bu_tr.map(|t| (t, bu_bytes)))
-    } else if mm_gate.b_kn == bu_kn_u {
-        (mm_gate.b_val, bu_u, bu_kn_u, None, bu_tr.map(|t| (t, bu_bytes)))
-    } else if bg_kn_u == mm_up.b_kn {
-        (bg_u, mm_up.b_val, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), None)
-    } else if mm_gate.b_kn == mm_up.b_kn {
-        (mm_gate.b_val, mm_up.b_val, mm_gate.b_kn, None, None)
+    let is_weight_only = mm_gate.grouped_extras.scale_mode.is_weight_only();
+    let sfb_parts: Vec<ValueId> = if is_weight_only {
+        let sg = mm_gate.grouped_extras.sfb_val?;
+        let su = mm_up.grouped_extras.sfb_val?;
+        if graph.value_shape(sg) != graph.value_shape(su) {
+            return None;
+        }
+        vec![sg, su]
     } else {
-        return None;
+        Vec::new()
+    };
+    let (b_gate, b_up, b_kn, tr_g, tr_u) = if is_weight_only {
+        (mm_gate.b_val, mm_up.b_val, false, None, None)
+    } else {
+        let (bg_u, bg_kn_u, bg_tr, bg_bytes) =
+            unwrap_gemm_b_transpose(graph, index, claimed, mm_gate.b_val, mm_gate.b_kn, grouped);
+        let (bu_u, bu_kn_u, bu_tr, bu_bytes) =
+            unwrap_gemm_b_transpose(graph, index, claimed, mm_up.b_val, mm_up.b_kn, grouped);
+        if bg_kn_u == bu_kn_u {
+            (bg_u, bu_u, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), bu_tr.map(|t| (t, bu_bytes)))
+        } else if mm_gate.b_kn == bu_kn_u {
+            (mm_gate.b_val, bu_u, bu_kn_u, None, bu_tr.map(|t| (t, bu_bytes)))
+        } else if bg_kn_u == mm_up.b_kn {
+            (bg_u, mm_up.b_val, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), None)
+        } else if mm_gate.b_kn == mm_up.b_kn {
+            (mm_gate.b_val, mm_up.b_val, mm_gate.b_kn, None, None)
+        } else {
+            return None;
+        }
     };
     let bg_sh = graph.value_shape(b_gate);
     let bu_sh = graph.value_shape(b_up);
@@ -1869,23 +1931,18 @@ fn try_fuse_apart_gemm_swiglu_candidate(
 
     // Merging 2 matmuls + SwiGLU eliminates reading A a second time, writing+reading both pre-act
     // matrices, and 2 kernel launches.
-    let a_bytes = graph.value_shape(mm_gate.a_val).byte_size().unwrap_or(0);
+    let a_bytes = mm_gate
+        .m
+        .saturating_mul(mm_gate.k)
+        .saturating_mul(u64::from(graph.value_shape(mm_gate.a_val).dtype.byte_width()));
     let pre_bytes = graph.value_shape(mm_gate.out_val).byte_size().unwrap_or(0);
     let saved_bytes = a_bytes.saturating_add(pre_bytes.saturating_mul(4));
     finalize_gemm_swiglu_and_quant(
         graph, index, target, options, cand.anchor, &mm_gate, vec![dot_gate, dot_up],
-        &[b_gate, b_up], [mm_gate.b_kn, mm_up.b_kn], b_kn, true, cand.accurate, cand.uses_pdl, hook_program,
+        &[b_gate, b_up], &sfb_parts, [mm_gate.b_kn, mm_up.b_kn], b_kn, true, cand.accurate, cand.uses_pdl, hook_program,
         sw_res, mm_gate.n, replaced_nodes, saved_bytes, 2,
         quant_match, &[tr_g, tr_u], prologue_a,
     )
-}
-
-fn gemm_b_dims(grouped: Option<u32>, b_kn: bool, k: u64, n: u64) -> Vec<u64> {
-    let (d0, d1) = if b_kn { (k, n) } else { (n, k) };
-    match grouped {
-        Some(g) => vec![u64::from(g), d0, d1],
-        None => vec![d0, d1],
-    }
 }
 
 /// Checks if `b_val` is produced by a pure 2D `[1, 0]` or grouped 3D `[0, 2, 1]` `Op::Transpose`,
