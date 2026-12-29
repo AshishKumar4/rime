@@ -1700,7 +1700,6 @@ fn build_gmm_hopper(
                     ("%r_M_out", "%r_ldo"),
                     req.accurate,
                 );
-                );
             } else if needs_elem_ep {
                 for g in g_start..g_start + ep_groups {
                     let br = g * 4;
