@@ -14,8 +14,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    batched_gemm_seconds, batched_gemm_unfused_simt_seconds, gemm_product_seconds,
-    gemm_product_seconds_for, syrk_seconds,
+    SplitPriceKind, batched_gemm_seconds, batched_gemm_unfused_simt_seconds, gemm_product_seconds,
+    gemm_product_seconds_for_split, syrk_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
@@ -1756,7 +1756,7 @@ fn try_fuse_matmul_inner(
             req,
             hooks,
             planned: fused_planned,
-            is_split: fused_is_split,
+            split_kind: fused_split_kind,
             use_inplace_acc,
         }) = plan_hooked_or_acc_gemm(
             target,
@@ -1865,12 +1865,30 @@ fn try_fuse_matmul_inner(
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
             let bare_req = GemmPlanRequest { output_dtype, ..base_req };
             let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, split)| {
-                let fused_s = gemm_product_seconds(
-                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks, fused_is_split,
-                ).ok()??;
-                let bare_s = gemm_product_seconds(
-                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(), split,
-                ).ok()??;
+                let fused_s = gemm_product_seconds_for_split(
+                    &req,
+                    fused_planned.launch_plan.as_ref()?,
+                    &target,
+                    eff_b_kn,
+                    hooks,
+                    Default::default(),
+                    false,
+                    fused_split_kind.is_some(),
+                    fused_split_kind.unwrap_or(SplitPriceKind::Atomic),
+                )
+                .ok()??;
+                let bare_s = gemm_product_seconds_for_split(
+                    &bare_req,
+                    bare.launch_plan.as_ref()?,
+                    &target,
+                    mm.b_kn,
+                    Hooks::default(),
+                    Default::default(),
+                    false,
+                    split.is_some(),
+                    split.unwrap_or(SplitPriceKind::Atomic),
+                )
+                .ok()??;
                 Some((fused_s - bare_s) - unfused_extra_s)
             });
             match quoted {
@@ -1908,7 +1926,7 @@ fn try_fuse_matmul_inner(
         mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
         push_product_hook_attrs(
             &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,
-            &[mm.m, mm.n], req.output_dtype, &fused_planned, fused_is_split, &operands, &replaced_set,
+            &[mm.m, mm.n], req.output_dtype, &fused_planned, fused_split_kind.is_some(), &operands, &replaced_set,
         );
 
         let n_rep = replaced_nodes.len();
@@ -2397,7 +2415,7 @@ struct PlannedHookedGemm<'a> {
     req: GemmPlanRequest,
     hooks: Hooks<'a>,
     planned: PlannedGemmKernel,
-    is_split: bool,
+    split_kind: Option<SplitPriceKind>,
     use_inplace_acc: bool,
 }
 
@@ -2413,19 +2431,19 @@ fn plan_hooked_or_acc_gemm<'a>(
     if try_inplace_acc {
         let acc_req = GemmPlanRequest { accumulate: true, ..base_req };
         let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
-        if let Some((planned, is_split)) = plan_gemm_launch(target, acc_req, launch_opts, acc_hooks) {
+        if let Some((planned, split_kind)) = plan_gemm_launch(target, acc_req, launch_opts, acc_hooks) {
             return Some(PlannedHookedGemm {
                 req: acc_req,
                 hooks: acc_hooks,
                 planned,
-                is_split,
+                split_kind,
                 use_inplace_acc: true,
             });
         }
     }
     let hooks = Hooks { epilogue: ce.map(|e| &e.hook.program), a: read_a, b: read_b };
-    let (planned, is_split) = plan_gemm_launch(target, base_req, launch_opts, hooks)?;
-    Some(PlannedHookedGemm { req: base_req, hooks, planned, is_split, use_inplace_acc: false })
+    let (planned, split_kind) = plan_gemm_launch(target, base_req, launch_opts, hooks)?;
+    Some(PlannedHookedGemm { req: base_req, hooks, planned, split_kind, use_inplace_acc: false })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3048,7 +3066,7 @@ fn try_fuse_existing_product(
             req: fused_req,
             hooks: fused_hooks,
             planned: fused_planned,
-            is_split: fused_is_split,
+            split_kind: fused_split_kind,
             use_inplace_acc,
         }) = plan_hooked_or_acc_gemm(
             target,
@@ -3080,7 +3098,7 @@ fn try_fuse_existing_product(
         };
         let mut saved_seconds = 0.0;
         if options.use_cost_gate {
-            let Some((bare_planned, bare_is_split)) =
+            let Some((bare_planned, bare_split_kind)) =
                 plan_gemm_launch(target, bare_req, launch_opts, bare_hooks)
             else {
                 continue;
@@ -3088,9 +3106,9 @@ fn try_fuse_existing_product(
             let quote = |q_req: &GemmPlanRequest,
                          q_planned: &PlannedGemmKernel,
                          q_hooks: Hooks<'_>,
-                         q_split: bool| {
+                         q_split: Option<SplitPriceKind>| {
                 q_planned.launch_plan.as_ref().and_then(|lp| {
-                    gemm_product_seconds_for(
+                    gemm_product_seconds_for_split(
                         q_req,
                         lp,
                         &target,
@@ -3098,16 +3116,17 @@ fn try_fuse_existing_product(
                         q_hooks,
                         launch_opts.epilogue_scales,
                         launch_opts.scatter,
-                        q_split,
+                        q_split.is_some(),
+                        q_split.unwrap_or(SplitPriceKind::Atomic),
                     )
                     .ok()
                     .flatten()
                 })
             };
-            let Some(fused_s) = quote(&fused_req, &fused_planned, fused_hooks, fused_is_split) else {
+            let Some(fused_s) = quote(&fused_req, &fused_planned, fused_hooks, fused_split_kind) else {
                 continue;
             };
-            let Some(bare_s) = quote(&bare_req, &bare_planned, bare_hooks, bare_is_split) else {
+            let Some(bare_s) = quote(&bare_req, &bare_planned, bare_hooks, bare_split_kind) else {
                 continue;
             };
             saved_seconds = unfused_extra_s - (fused_s - bare_s);
@@ -3144,7 +3163,7 @@ fn try_fuse_existing_product(
         }
         push_product_hook_attrs(
             &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,
-            &[m_raw, n_raw], primary_out_dtype, &fused_planned, fused_is_split, &operands, &replaced_set,
+            &[m_raw, n_raw], primary_out_dtype, &fused_planned, fused_split_kind.is_some(), &operands, &replaced_set,
         );
 
         let n_rep = replaced_nodes.len();
@@ -3518,13 +3537,13 @@ impl GemmLaunchOptions {
 
 /// Plans a `Dense` (`rime.gemm`), `GroupedGmm` (`rime.grouped_gmm`), or `GroupedTgmm`
 /// (`rime.grouped_tgmm`) launch (including split-K pairs) against `target`, returning
-/// `(planned_kernel, is_split_pair)` when admitted.
+/// `(planned_kernel, split_kind)` where `None` is a single launch and `Some(kind)` is a split pair.
 pub(crate) fn plan_gemm_launch(
     target: NvidiaTargetFacts,
     req: GemmPlanRequest,
     opts: GemmLaunchOptions,
     hooks: Hooks<'_>,
-) -> Option<(PlannedGemmKernel, bool)> {
+) -> Option<(PlannedGemmKernel, Option<SplitPriceKind>)> {
     if hooks.lies(opts.b_kn).is_err() {
         return None;
     }
@@ -3539,7 +3558,7 @@ pub(crate) fn plan_gemm_launch(
                 gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
             )
             .ok()
-            .map(|p| (p, false))
+            .map(|p| (p, None))
         }
         GemmKernelKind::GroupedTgmm => {
             let gspec = GroupedGemmSpec {
@@ -3548,8 +3567,8 @@ pub(crate) fn plan_gemm_launch(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_grouped_tgmm_pair(gspec, target, hooks) {
-                Ok(Some(pair)) => Some((pair.sums, true)),
-                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(|p| (p, false)),
+                Ok(Some(pair)) => Some((pair.sums, Some(SplitPriceKind::from_partial_splits(pair.partial_splits)))),
+                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(|p| (p, None)),
                 Err(_) => None,
             }
         }
@@ -3560,8 +3579,8 @@ pub(crate) fn plan_gemm_launch(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_stage4_gemm_pair(dense_spec, target, hooks) {
-                Ok(Some(pair)) => Some((pair.sums, true)),
-                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(|p| (p, false)),
+                Ok(Some(pair)) => Some((pair.sums, Some(SplitPriceKind::from_partial_splits(pair.partial_splits)))),
+                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(|p| (p, None)),
                 Err(_) => None,
             }
         }

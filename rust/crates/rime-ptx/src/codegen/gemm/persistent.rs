@@ -443,7 +443,7 @@ impl Launch {
 /// Whether a Blackwell `tcgen05` split-K sums launch can overwrite independent `[splits, M, N]`
 /// unzeroed FP32 partial planes (zero memset, zero global atomics), with every byte provably
 /// covered by an exact 2D affine tile grid `[tiles_n, tiles_m, splits]`.
-fn split_partials_eligible(
+pub(crate) fn split_partials_eligible(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
@@ -1116,16 +1116,34 @@ fn build_stage4_gemm_abi_and_params(
         arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(req.n.into());
     }
     if launch.is_partial_sums() {
-        // Guarantee every split `0..splits` executes >= 1 K-tile so all `[splits, M, N]` bytes are written.
-        let mul = match arg_specs[0].dims[1] {
-            DimConstraint::MultipleOf(m) | DimConstraint::LogicalMultipleOf(m) => m.max(1),
-            DimConstraint::AtLeastMultipleOf { mul, .. } => mul.max(1),
-            _ => 1,
-        };
+        // Guarantee every split `0..splits` executes >= 1 K-tile so all `[splits, M, N]` bytes are
+        // written, while preserving `Fixed(K)` (e.g., packed B reads whose row stride depends on K).
         let min_k = (plan.splits.saturating_sub(1))
             .saturating_mul(plan.tile_k)
             .saturating_add(1);
-        arg_specs[0].dims[1] = DimConstraint::AtLeastMultipleOf { min: min_k, mul };
+        arg_specs[0].dims[1] = match arg_specs[0].dims[1] {
+            DimConstraint::Fixed(fixed_k) => {
+                if fixed_k < u64::from(min_k) {
+                    return Err(GemmPlanError::InvalidDimensions.into());
+                }
+                DimConstraint::Fixed(fixed_k)
+            }
+            DimConstraint::LogicalFixed(fixed_k) => {
+                if fixed_k < u64::from(min_k) {
+                    return Err(GemmPlanError::InvalidDimensions.into());
+                }
+                DimConstraint::LogicalFixed(fixed_k)
+            }
+            DimConstraint::MultipleOf(m) | DimConstraint::LogicalMultipleOf(m) => {
+                DimConstraint::AtLeastMultipleOf { min: min_k, mul: m.max(1) }
+            }
+            DimConstraint::AtLeastMultipleOf { min, mul } => {
+                DimConstraint::AtLeastMultipleOf { min: min.max(min_k), mul: mul.max(1) }
+            }
+            DimConstraint::AtLeast(min) => DimConstraint::AtLeast(min.max(min_k)),
+            DimConstraint::AnyPos => DimConstraint::AtLeast(min_k),
+            other => other,
+        };
     }
     if tma_box_m < tile_box_m {
         // A's box holds its rows, and no more of them.

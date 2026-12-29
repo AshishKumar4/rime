@@ -8513,6 +8513,14 @@ mod tests {
             s_dec < a_dec,
             "single-CTA zero-memset router ({s_dec:.3e}s) must beat atomic+memset ({a_dec:.3e}s) at M=64 E=128"
         );
+        // Accurate 136-shuffle/lane + serial-round pricing flips back to parallel multi-CTA once
+        // serial warp rounds exceed memset + L2 atomic overhead (`M=256` and `M=4096`).
+        let s_256 = row_plan_seconds(RowPriceSpec::Router(base_spec, single_opts), 256, 128, &b300).unwrap();
+        let a_256 = row_plan_seconds(RowPriceSpec::Router(base_spec, atomic_opts), 256, 128, &b300).unwrap();
+        assert!(
+            a_256 < s_256,
+            "multi-CTA router ({a_256:.3e}s) must beat single-CTA ({s_256:.3e}s) at M=256 E=128"
+        );
         let s_pre = row_plan_seconds(RowPriceSpec::Router(base_spec, single_opts), 4096, 128, &b300).unwrap();
         let a_pre = row_plan_seconds(RowPriceSpec::Router(base_spec, atomic_opts), 4096, 128, &b300).unwrap();
         assert!(

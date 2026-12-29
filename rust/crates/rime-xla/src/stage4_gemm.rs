@@ -2253,7 +2253,8 @@ fn plan_gemm_launches(
             plan.composite_name(),
             results_optional,
         )?;
-        return Ok(finalized.with_product(&pair.sums, plan, true));
+        let split_kind = rime_ptx::codegen::cost::SplitPriceKind::from_partial_splits(pair.partial_splits);
+        return Ok(finalized.with_product(&pair.sums, plan, Some(split_kind)));
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
@@ -2284,14 +2285,19 @@ fn plan_gemm_launches(
         plan.composite_name(),
         results_optional,
     )?;
-    Ok(finalized.with_product(&planned, plan, false))
+    Ok(finalized.with_product(&planned, plan, None))
 }
 
 impl PlanResult {
-    fn with_product(mut self, kernel: &PlannedGemmKernel, plan: Stage4GemmPlan, pair: bool) -> Self {
+    fn with_product(
+        mut self,
+        kernel: &PlannedGemmKernel,
+        plan: Stage4GemmPlan,
+        split_kind: Option<rime_ptx::codegen::cost::SplitPriceKind>,
+    ) -> Self {
         self = self.with_launch(kernel.launch_plan);
         if matches!(self.outcome, PlanOutcome::Accepted(_)) {
-            self.gemm_price = Some(Box::new((plan, pair)));
+            self.gemm_price = Some(Box::new((plan, split_kind)));
         }
         self
     }
@@ -2302,11 +2308,20 @@ impl PlanResult {
         let (Some(launch), Some(price)) = (&self.gemm_launch, &self.gemm_price) else {
             return Ok(None);
         };
-        let (plan, pair) = &**price;
+        let (plan, split_kind) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_seconds_for(
-            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales, plan.scatter, *pair,
-        ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
+        rime_ptx::codegen::cost::gemm_product_seconds_for_split(
+            &plan.req,
+            launch,
+            &facts,
+            plan.b_kn,
+            plan.hooks.hooks(),
+            plan.epilogue_scales,
+            plan.scatter,
+            split_kind.is_some(),
+            split_kind.unwrap_or(rime_ptx::codegen::cost::SplitPriceKind::Atomic),
+        )
+        .map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
 }
 

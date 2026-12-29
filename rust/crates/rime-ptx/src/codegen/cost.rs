@@ -3163,13 +3163,36 @@ pub fn gemm_product_seconds(
 }
 
 /// How a dense Split-K `SplitPair` accumulates partials across K splits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SplitPriceKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SplitPriceKind {
     /// Legacy single `[M, N]` pre-zeroed FP32 scratch updated via global atomic `red.global.add`.
     Atomic,
     /// Zero-memset, zero-atomic `[splits, M, N]` FP32 partial planes overwritten independently by
-    /// each split and reduced deterministically in `build_dense_finish`.
+    /// each split on a non-persistent 3D grid and reduced deterministically in `build_dense_finish`.
     Partials,
+}
+
+impl SplitPriceKind {
+    /// Derives the split accumulation kind from `SplitPair::partial_splits` (`> 1` => `Partials`).
+    pub const fn from_partial_splits(partial_splits: u32) -> Self {
+        if partial_splits > 1 { Self::Partials } else { Self::Atomic }
+    }
+
+    /// Infers the split accumulation kind of an already-planned `SplitPair` sums tile:
+    /// non-persistent eligible Blackwell `tcgen05` split tiles emit `Partials` (`plan_pair`).
+    pub fn for_planned_sums(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Self {
+        if !plan.persistent
+            && crate::codegen::gemm::persistent::split_partials_eligible(
+                req,
+                plan,
+                plan.exec_family(),
+            )
+        {
+            Self::Partials
+        } else {
+            Self::Atomic
+        }
+    }
 }
 
 /// [`gemm_product_seconds`] carrying full `epilogue_scales` and `is_scattered` so scaled or
@@ -3185,6 +3208,11 @@ pub fn gemm_product_seconds_for(
     is_scattered: bool,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
+    let split_kind = if pair {
+        SplitPriceKind::for_planned_sums(*req, *plan)
+    } else {
+        SplitPriceKind::Atomic
+    };
     gemm_product_seconds_for_split(
         req,
         plan,
@@ -3194,14 +3222,15 @@ pub fn gemm_product_seconds_for(
         epilogue_scales,
         is_scattered,
         pair,
-        SplitPriceKind::Atomic,
+        split_kind,
     )
 }
 
-/// [`gemm_product_seconds_for`] parameterized by [`SplitPriceKind`] so `plan_pair` prices both
-/// zero-memset independent `[splits, M, N]` partials and atomic+memset split pairs on equal terms.
+/// [`gemm_product_seconds_for`] parameterized by [`SplitPriceKind`] so `plan_pair`, XLA, and
+/// fusion quotes price both zero-memset independent `[splits, M, N]` partials and atomic+memset
+/// split pairs on equal terms.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_product_seconds_for_split(
+pub fn gemm_product_seconds_for_split(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
@@ -3811,18 +3840,23 @@ pub fn batched_gemm_simt_seconds(
         b * f64::from(spec.m) * f64::from(spec.n) * 0.5
     };
     // Non-contiguous `!b_kn` (`B[B, N, K]`) loads `vec_n` scalar elements per K-step instead of
-    // one coalesced vector load; price the extra address/issue instructions cleanly.
+    // one coalesced vector load; TF32 also executes 4-op RNA rounding per loaded element.
     let scalar_b_int = if spec.b_kn {
         0.0
     } else {
         b * f64::from(spec.k) * f64::from(spec.n) * 4.0
+    };
+    let tf32_round_int = if matches!(spec.dtype, MmaDType::Tf32) {
+        b * f64::from(spec.k) * f64::from(spec.n) * 4.0
+    } else {
+        0.0
     };
     let work = Work {
         device_bytes: a_bytes + b_bytes + out_bytes + extra,
         l2_bytes: (simt.grid[0] as f64) * a_bytes + b_bytes + out_bytes + extra,
         operations: 2.0 * useful_fmas + ep_ops,
         conversions: in_convs + out_convs,
-        integer_operations: scalar_b_int,
+        integer_operations: scalar_b_int + tf32_round_int,
         kernels: 1.0,
         ..Work::default()
     };
@@ -4427,15 +4461,45 @@ fn rank_dense_gemm_tiles_pass(
         (ring_starved, std::cmp::Reverse(in_flight_k), k_steps)
     };
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    let price = |tile: &GemmLaunchPlan| product_price(
-        finish.as_ref().unwrap_or(&req),
-        tile,
-        facts,
-        b_layout.0,
-        (reads, hooks),
-        (ep_info, finish.is_some()),
-        rank_key,
-    );
+    let price = |tile: &GemmLaunchPlan| -> Result<Option<f64>, GemmPlanError> {
+        let priced_req = finish.as_ref().unwrap_or(&req);
+        let is_pair = finish.is_some();
+        let atomic_key = product_price_with_split(
+            priced_req,
+            tile,
+            facts,
+            b_layout.0,
+            (reads, hooks),
+            (ep_info, is_pair, SplitPriceKind::Atomic),
+            rank_key,
+        )?;
+        if is_pair
+            && priced_req.kind.is_dense()
+            && crate::codegen::gemm::persistent::split_partials_eligible(
+                *priced_req,
+                *tile,
+                tile.exec_family(),
+            )
+        {
+            let non_persist = GemmLaunchPlan { persistent: false, ..*tile };
+            let partials_key = product_price_with_split(
+                priced_req,
+                &non_persist,
+                facts,
+                b_layout.0,
+                (reads, hooks),
+                (ep_info, true, SplitPriceKind::Partials),
+                rank_key,
+            )?;
+            return Ok(match (atomic_key, partials_key) {
+                (Some(a), Some(p)) => Some(a.min(p)),
+                (Some(a), None) => Some(a),
+                (None, Some(p)) => Some(p),
+                (None, None) => None,
+            });
+        }
+        Ok(atomic_key)
+    };
     let derive = |asked, cl| gemm_tile(asked, *facts, b_layout, reads, ep_info, finish.is_some(), cl);
     let mut derived: Vec<(GemmLaunchPlan, Option<TileChoice>)> = Vec::new();
     let mut has_part_rows = false;
@@ -7992,21 +8056,58 @@ fn row_launch_work(
                 elems * 4.0 * (2.0 + k) + if spec.renormalize { r * k * 4.0 } else { 0.0 }
             };
             let is_softmax = matches!(opts.score_function, RouterScore::Softmax);
+            let wmin = f32::from_bits(opts.weight_sum_min_bits);
+            let renormalize_from_logits =
+                spec.renormalize && is_softmax && !opts.bias_in_weights && wmin == 0.0;
             let score_passes = if is_softmax { 2.0 } else { 0.0 };
             let group_passes = if has_groups && !warp_grp { f64::from(opts.expert_groups) } else { 0.0 };
             let passes = k + score_passes + group_passes;
-            let shuffles = if warp_grp {
-                // Top2 performs two 3-word (key, idx, val) warp reductions per group vs Max's one scalar reduction.
-                let g_shfl_words = match opts.group_score {
-                    RouterGroupScore::Top2 => 6.0,
-                    RouterGroupScore::Max => 1.0,
-                };
-                let g_shfl = f64::from(opts.expert_groups) * g_shfl_words * 5.0 * 32.0 * r;
-                warp_reduce_shuffles(r, if single_cta { 32 } else { plan.threads_per_block }, k + score_passes) + g_shfl
-            } else if single_cta {
-                warp_reduce_shuffles(r, 32, passes)
+            let k_steps = f64::from(
+                spec.top_k
+                    .checked_next_power_of_two()
+                    .unwrap_or(32)
+                    .min(32)
+                    .trailing_zeros(),
+            );
+            let renorm_shfl = if renormalize_from_logits {
+                2.0 * k_steps
+            } else if spec.renormalize {
+                k_steps
             } else {
-                warp_reduce_shuffles(r, plan.threads_per_block, passes)
+                0.0
+            };
+            let renorm_passes = if renormalize_from_logits {
+                2.0
+            } else if spec.renormalize {
+                1.0
+            } else {
+                0.0
+            };
+            // Exact per-lane warp shuffles per token emitted by `rows/quantize.rs`:
+            // - Softmax Passes 1-2: `2 * 5 = 10` shuffles/lane
+            // - Grouped scoring (`warp_grp`): `Max` = `5 * G`, `Top2` = `2 * 3 * 5 * G = 30 * G`
+            // - Top-K selection (`emit_warp_argmax_key_idx_val`): 3 words `(key, idx, val) * 5 * k = 15 * k`
+            // - Pass 5 renorm: `2 * log2(top_k)` (softmax) or `log2(top_k)` (linear).
+            let (g_shfl_per_lane, g_dep_steps, g_red_words) = if warp_grp {
+                let g = f64::from(opts.expert_groups);
+                match opts.group_score {
+                    RouterGroupScore::Top2 => (g * 30.0, g * 10.0, g * 6.0),
+                    RouterGroupScore::Max => (g * 5.0, g * 5.0, g * 1.0),
+                }
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let warp_shfl_per_lane = 5.0 * score_passes + g_shfl_per_lane + 15.0 * k + renorm_shfl;
+            let warp_dep_steps = 5.0 * score_passes + g_dep_steps + 5.0 * k + renorm_shfl;
+            let warp_red_words = score_passes + g_red_words + 3.0 * k + renorm_passes;
+            let shuffles = if single_cta || warp_grp {
+                r * 32.0 * warp_shfl_per_lane
+            } else {
+                // Multi-warp cooperative row router: every warp runs 3-word argmax + score/group
+                // reductions (`5 * score_passes + 15 * k + 5 * group_passes`) and warp 0 runs renorm.
+                r * f64::from(plan.threads_per_block)
+                    * (5.0 * score_passes + 15.0 * k + 5.0 * group_passes)
+                    + r * 32.0 * renorm_shfl
             };
             let shared_bytes = if single_cta {
                 // SMEM zeroing + per-route `atom.shared.add.u32` (read+write) + final flush read.
@@ -8025,28 +8126,68 @@ fn row_launch_work(
                 operations: elems * (k + 4.0),
                 exponentials: elems + if spec.renormalize && is_softmax { r * k } else { 0.0 },
                 shuffles,
-                whole_reductions: r * (k + score_passes),
+                whole_reductions: r * if single_cta || warp_grp { warp_red_words } else { k * 3.0 + score_passes + renorm_passes },
                 kernels: 1.0,
                 ..Work::default()
             };
-            // Multi-CTA `red.global.add.u32` onto `p_counts[0..E]` serializes concurrent SMs
-            // hitting the same L2 sectors (`sync_red_release_gpu` from pinned SKU facts).
-            if spec.emit_counts
-                && opts.atomic_counts
-                && !single_cta
-                && rows > 1
-                && let Ok(t) = priced_target(facts)
+            // Charge exact `SHFL` pipe throughput and serial butterfly dependency chain across
+            // serial token rounds (`ceil(rows / warps)` for single-CTA, `1` for multi-CTA) from
+            // pinned SKU `SHFL` pipe facts (`interval`, `latency`, `smsps`).
+            if let Ok(t) = priced_target(facts)
                 && let Some(pf) =
                     sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
-                && let Some(red_cyc) = pf.sync_red_release_gpu
                 && let Some(clock_hz) = t.spec().loaded_clock_hz().filter(|&c| c > 0.0)
             {
-                let concurrent_ctas = f64::from(rows.min(facts.multiprocessors.max(1)));
-                let hits_per_expert = (concurrent_ctas * k / c.max(1.0)).max(1.0);
-                work.chains.push(Chain {
-                    exposed: hits_per_expert * (f64::from(red_cyc) / clock_hz),
-                    ..Chain::default()
-                });
+                if let Some(shfl_pipe) = pf.pipes.get("SHFL") {
+                    let smsps = pf
+                        .smsps
+                        .and_then(|s| u32::try_from(s).ok())
+                        .filter(|&s| s > 0)
+                        .unwrap_or(4);
+                    let cta_warps = plan.warps_per_block.max(1);
+                    let (rounds, active_warps, shfl_lane, dep_lane) = if single_cta {
+                        (
+                            rows.div_ceil(cta_warps),
+                            rows.min(cta_warps).max(1),
+                            warp_shfl_per_lane,
+                            warp_dep_steps,
+                        )
+                    } else if warp_grp {
+                        (1u32, 1u32, warp_shfl_per_lane, warp_dep_steps)
+                    } else {
+                        (
+                            1u32,
+                            cta_warps,
+                            5.0 * score_passes + 15.0 * k + 5.0 * group_passes + renorm_shfl,
+                            5.0 * score_passes + 5.0 * k + 5.0 * group_passes + renorm_shfl,
+                        )
+                    };
+                    let warps_per_smsp = active_warps.div_ceil(smsps);
+                    let pipe_cyc = f64::from(rounds)
+                        * f64::from(warps_per_smsp)
+                        * shfl_lane
+                        * f64::from(shfl_pipe.interval);
+                    let dep_cyc = f64::from(rounds) * dep_lane * f64::from(shfl_pipe.latency);
+                    work.chains.push(Chain {
+                        exposed: pipe_cyc.max(dep_cyc) / clock_hz,
+                        ..Chain::default()
+                    });
+                }
+                // Multi-CTA `red.global.add.u32` onto `p_counts[0..E]` serializes concurrent SMs
+                // hitting the same L2 sectors (`sync_red_release_gpu` from pinned SKU facts).
+                if spec.emit_counts
+                    && opts.atomic_counts
+                    && !single_cta
+                    && rows > 1
+                    && let Some(red_cyc) = pf.sync_red_release_gpu
+                {
+                    let concurrent_ctas = f64::from(rows.min(facts.multiprocessors.max(1)));
+                    let hits_per_expert = (concurrent_ctas * k / c.max(1.0)).max(1.0);
+                    work.chains.push(Chain {
+                        exposed: hits_per_expert * (f64::from(red_cyc) / clock_hz),
+                        ..Chain::default()
+                    });
+                }
             }
             let live_regs = if warp_grp {
                 opts.expert_groups * 2 + 40

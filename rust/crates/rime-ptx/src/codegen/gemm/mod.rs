@@ -19601,6 +19601,72 @@ mod tests {
                 }
             }
         }
+
+        // 3. TF32 SIMT input rounding witness: `0x3f80_1800 * 1.0` must round RNA to `0x3f80_2000`
+        //    (matching hardware TF32 Tensor Cores), while preserving NaN and +Inf.
+        let (bt, mt, nt, kt) = (2usize, 3usize, 32usize, 2usize);
+        let tf32_spec = BatchedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            dtype: MmaDType::Tf32,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            batch: bt as u32,
+            m: mt as u32,
+            n: nt as u32,
+            k: kt as u32,
+            a_km: false,
+            b_kn: true,
+            accumulate: false,
+            uses_pdl: false,
+            accurate: false,
+        };
+        let tf32_k = emit_batched_gemm_ptx_with_facts(tf32_spec, b300).unwrap();
+        assert!(tf32_k.ptx_text.contains("0xFFFFE000"));
+        let near_up = f32::from_bits(0x3f80_1800);
+        let expected_rna = f32::from_bits(0x3f80_2000);
+        let mut a_tf = vec![0.0f32; bt * mt * kt];
+        // Batch 0: row 0 = near_up, row 1 = NaN, row 2 = +Inf (k=0), 0.0 (k=1).
+        a_tf[0] = near_up;
+        a_tf[kt] = f32::from_bits(0x7fff_ffff);
+        a_tf[2 * kt] = f32::INFINITY;
+        // Batch 1: row 0 = 1.0, checking B's own TF32 RNA rounding (`1.0 * near_up == expected_rna`).
+        a_tf[mt * kt] = 1.0;
+        let mut b_tf = vec![0.0f32; bt * kt * nt];
+        for c in 0..nt {
+            b_tf[c] = 1.0;
+            b_tf[kt * nt + c] = near_up;
+        }
+        let tf_ops = [
+            buf3(BufferDType::F32, bt as u64, mt as u64, kt as u64),
+            buf3(BufferDType::F32, bt as u64, kt as u64, nt as u64),
+        ];
+        let tf_rets = [buf3(BufferDType::F32, bt as u64, mt as u64, nt as u64)];
+        let tf_grid = tf32_k
+            .formal_abi
+            .eval_launch(TargetSm::Sm103a, &tf_ops, &tf_rets, &[], None)
+            .unwrap()
+            .grid();
+        let tf_res = run_ptx_grid_3d(
+            &tf32_k.ptx_text,
+            tf_grid,
+            tf32_k.threads_per_block,
+            tf32_k.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_b", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_batch", ParamVal::U32(bt as u32)),
+                ("p_m", ParamVal::U32(mt as u32)),
+                ("p_n", ParamVal::U32(nt as u32)),
+                ("p_k", ParamVal::U32(kt as u32)),
+            ],
+            vec![f32_bytes(&a_tf), f32_bytes(&b_tf), vec![0u8; bt * mt * nt * 4]],
+        );
+        let tf_got = read_f32s(&tf_res.buffers[2]);
+        assert_eq!(tf_got[0].to_bits(), expected_rna.to_bits(), "A TF32 RNA mismatch");
+        assert!(tf_got[nt].is_nan(), "TF32 RNA must preserve NaN");
+        assert!(tf_got[2 * nt].is_infinite() && tf_got[2 * nt].is_sign_positive(), "TF32 RNA must preserve +Inf");
+        assert_eq!(tf_got[mt * nt].to_bits(), expected_rna.to_bits(), "B TF32 RNA mismatch");
     }
 
     /// Behavioral witness for B300 dense split-K recalibration + zero-memset independent `[splits, M, N]`
@@ -19793,6 +19859,97 @@ mod tests {
                 let want = bf16_to_f32(f32_to_bf16(acc as f32));
                 assert_eq!(got[r * n + c], want, "zero-memset partials mismatch at ({r},{c})");
             }
+        }
+
+        // 3. External quote parity (`gemm_product_seconds_for` infers `Partials` for non-persistent
+        //    eligible split sums, beating `Atomic`) and packed-B `Fixed(K)` preservation on partial sums.
+        {
+            use crate::codegen::abi::DimConstraint;
+            use crate::codegen::cost::{
+                SplitPriceKind, gemm_product_seconds_for, gemm_product_seconds_for_split,
+            };
+            use crate::codegen::gemm::hooked::{Packing, Plane, Read, Stored};
+            use crate::codegen::hooks::{Bits, Builder, Convert, Dtype, Kind};
+
+            let planned_pair = plan_stage4_gemm_pair(pair_spec, b300, Hooks::default())
+                .unwrap()
+                .expect("planned partial pair");
+            let sums_lp = planned_pair.sums.launch_plan.unwrap();
+            let q_auto = gemm_product_seconds_for(
+                &pair_spec.req,
+                &sums_lp,
+                &b300,
+                false,
+                Hooks::default(),
+                Default::default(),
+                false,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            let q_part = gemm_product_seconds_for_split(
+                &pair_spec.req,
+                &sums_lp,
+                &b300,
+                false,
+                Hooks::default(),
+                Default::default(),
+                false,
+                true,
+                SplitPriceKind::Partials,
+            )
+            .unwrap()
+            .unwrap();
+            let q_atom = gemm_product_seconds_for_split(
+                &pair_spec.req,
+                &sums_lp,
+                &b300,
+                false,
+                Hooks::default(),
+                Default::default(),
+                false,
+                true,
+                SplitPriceKind::Atomic,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(q_auto, q_part, "external SplitPair quote must match Partials price");
+            assert!(q_part < q_atom, "Partials ({q_part:.3e}s) must beat Atomic ({q_atom:.3e}s)");
+
+            let ternary = {
+                let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+                let code = b.lane(0).unwrap();
+                let one = b.integer(1).unwrap();
+                let high = b.bits(Bits::Shr, code, one).unwrap();
+                let mixed = b.bits(Bits::Xor, code, high).unwrap();
+                let nz = b.bits(Bits::And, mixed, one).unwrap();
+                let neg = b.bits(Bits::And, high, nz).unwrap();
+                let thirty_one = b.integer(31).unwrap();
+                let sign = b.bits(Bits::Shl, neg, thirty_one).unwrap();
+                let unit = b.integer(0x3F80_0000).unwrap();
+                let magnitude = b.bits(Bits::Mul, nz, unit).unwrap();
+                let bits = b.bits(Bits::Or, sign, magnitude).unwrap();
+                let value = b.convert(Convert::FromBits, bits).unwrap();
+                b.output(value, Dtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let packing = Packing {
+                group: 256,
+                words: 16,
+                planes: [Some(Plane { bits: 2, words: 16, offset: 0 }), None],
+            };
+            let packed_hooks = Hooks {
+                b: Some(Read { stored: Stored::Packed(packing), program: &ternary }),
+                ..Hooks::default()
+            };
+            let packed_pair = plan_stage4_gemm_pair(pair_spec, b300, packed_hooks)
+                .unwrap()
+                .expect("packed-B partial pair");
+            assert_eq!(
+                packed_pair.sums.formal_abi.arg_specs[0].dims[1],
+                DimConstraint::Fixed(256),
+                "packed-B partial sums must preserve Fixed(K) so replay cannot shift packed row stride"
+            );
         }
     }
 }

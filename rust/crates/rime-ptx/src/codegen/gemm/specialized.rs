@@ -2802,6 +2802,16 @@ fn build_batched_small_simt(
 
     let b_regs: Vec<String> = (0..simt.vec_n).map(|v| format!("%f_b{v}")).collect();
     let b_reg_refs: Vec<&str> = b_regs.iter().map(String::as_str).collect();
+    let round_tf32 = matches!(spec.dtype, MmaDType::Tf32);
+    // Bit-exact FP32 -> TF32 round-to-nearest-away (NaN/Inf-preserving), matching `staging.rs`
+    // and hardware TF32 Tensor Core input conversion.
+    let emit_round_tf32_f32 = |body: &mut Vec<String>, reg_f32: &str| {
+        body.push(format!("setp.nan.f32 %p_oob, {reg_f32}, {reg_f32};"));
+        body.push(format!("mov.b32 %r_tmp, {reg_f32};"));
+        body.push("@!%p_oob add.u32 %r_tmp, %r_tmp, 4096;".into());
+        body.push("@!%p_oob and.b32 %r_tmp, %r_tmp, 0xFFFFE000;".into());
+        body.push(format!("mov.b32 {reg_f32}, %r_tmp;"));
+    };
 
     // Unrolled FP32 contraction over `kk in 0..spec.k`: each K-step loads `vec_n` columns of B
     // once and contracts against all `M` rows of `A[b]` (warp-uniform L1 broadcast).
@@ -2853,6 +2863,11 @@ fn build_batched_small_simt(
                 emit_scalar_load_to_f32(&mut body, &b_regs[v as usize], "%rd_ptr", in_io);
             }
         }
+        if round_tf32 {
+            for bv in &b_regs {
+                emit_round_tf32_f32(&mut body, bv);
+            }
+        }
 
         for r in 0..spec.m {
             let a_idx = if spec.a_km { kk * spec.m + r } else { r * spec.k + kk };
@@ -2863,6 +2878,9 @@ fn build_batched_small_simt(
                 body.push(format!("add.u64 %rd_ptr, %rd_a, {a_byte_off};"));
             }
             emit_scalar_load_to_f32(&mut body, "%f_av", "%rd_ptr", in_io);
+            if round_tf32 {
+                emit_round_tf32_f32(&mut body, "%f_av");
+            }
             for v in 0..simt.vec_n {
                 let acc = format!("%f_a_{r}_{v}");
                 let bv = &b_regs[v as usize];

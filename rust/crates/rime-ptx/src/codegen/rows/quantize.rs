@@ -3672,7 +3672,9 @@ fn emit_router_single_cta_warp_ptx(
     body.push("mul.wide.u32 %rd_off, %r_lane, 4; add.u64 %rd_ptr, %rd_idx_row, %rd_off;".into());
     body.push("@%p_inw st.global.u32 [%rd_ptr], %r_my_idx;".into());
     body.push("setp.lt.u32 %p_lti, %r_my_idx, %r_E; and.pred %p_eq, %p_inw, %p_lti;".into());
-    body.push("shl.b32 %r_soff, %r_my_idx, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+    // Clamp to `0..experts` so the formal verifier proves bounded 4-byte-aligned SMEM histogram access.
+    body.push(format!("min.u32 %r_oi, %r_my_idx, {};", experts - 1));
+    body.push("shl.b32 %r_soff, %r_oi, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
     body.push("@%p_eq atom.shared.add.u32 %r_oi, [%r_saddr], 1;".into());
 
     let k_pow2 = top_k.checked_next_power_of_two().unwrap_or(32).min(32);

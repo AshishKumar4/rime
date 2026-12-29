@@ -92,9 +92,10 @@ pub struct PlanResult {
     pub splits: Option<u32>,
     /// The admitted product tile, or its sums' tile for a split pair.
     pub gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
-    /// The admitted GEMM plan and whether it launches as a split-K sums+finish pair,
-    /// retained directly at planning time so `gemm_seconds` never re-decodes `backend_config`.
-    pub(crate) gemm_price: Option<Box<(crate::stage4_gemm::Stage4GemmPlan, bool)>>,
+    /// The admitted GEMM plan and optional split-K accumulation kind (`None` = single launch,
+    /// `Some(Atomic | Partials)` = split-K sums+finish pair), retained directly at planning time
+    /// so `gemm_seconds` never re-decodes `backend_config`.
+    pub(crate) gemm_price: Option<Box<(crate::stage4_gemm::Stage4GemmPlan, Option<rime_ptx::codegen::cost::SplitPriceKind>)>>,
     /// Hardware cost-model runtime quote in canonical `f64::to_bits` form for admitted non-GEMM plans.
     pub(crate) seconds_bits: Option<u64>,
 }
