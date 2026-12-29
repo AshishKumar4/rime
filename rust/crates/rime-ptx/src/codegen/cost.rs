@@ -1594,7 +1594,7 @@ fn gemm_work_slices(
             let tn = tiles(req.k, plan.tile_n);
             let d = tiles(m_per_g, plan.tile_k) * i64::from(plan.tile_k);
             let ops = if bs_in {
-                f64::from(req.n + req.k) * weight_bytes(req.scale_mode, req.m)
+                (f64::from(req.n) + f64::from(req.k)) * weight_bytes(req.scale_mode, req.m)
             } else {
                 f64::from(req.m) * (row(reads.a, req.n)? + b_row(req.k)?)
             };
