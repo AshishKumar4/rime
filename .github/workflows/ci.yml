@@ -474,7 +474,7 @@ jobs:
           print(wheels[0])
           PY
           )
-          uv pip install --python "$smoke_py" --extra-index-url https://pypi.dewml.dev/simple "$whl" -r tools/jax_pin.txt pytest pytest-xdist z3-solver numpy
+          uv pip install --python "$smoke_py" --extra-index-url https://pypi.dewml.dev/simple "$whl" -r tools/jax_pin.txt pytest pytest-xdist z3-solver numpy protobuf
           "$smoke_py" -I - <<'PY'
           import os
           import pickle
@@ -551,6 +551,26 @@ jobs:
           ).compile()
           mp = rime.memory_plan(compiled)
           assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
+
+          # Offline OOM refusal must carry XLA's MemoryAllocationFailure payload through JaxRuntimeError.payloads.
+          import jaxlib._jax as jx
+          from google.protobuf import descriptor_pool, message_factory
+          tiny_topo = topologies.get_topology_desc("h100:1", platform="rime_cuda", memory_bytes=64)
+          tiny_d = tiny_topo.devices[0]
+          try:
+              jax.jit(lambda x: x + 1.0).lower(
+                  jax.ShapeDtypeStruct((256,), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(tiny_d))
+              ).compile()
+              raise AssertionError("expected RESOURCE_EXHAUSTED on 64 B offline topology")
+          except jax.errors.JaxRuntimeError as exc:
+              assert exc.error_code_string == "RESOURCE_EXHAUSTED", exc.error_code_string
+              key = "tf-allocator-allocation-error"
+              assert key in jx.error_payload_messages and key in exc.payloads, exc.payloads
+              pool = descriptor_pool.DescriptorPool()
+              pool.AddSerializedFile(jx.error_payloads_descriptor())
+              cls = message_factory.GetMessageClass(pool.FindMessageTypeByName(jx.error_payload_messages[key]))
+              msg = cls.FromString(exc.payloads[key])
+              assert msg.host is False and msg.device_ordinal == 0 and msg.requested_bytes >= 2048 and msg.allocator == "rime", msg
           print("PJRT_UNSET_SMOKE_OK", d.device_kind)
           PY
           # 2. JAX_PLATFORMS=cpu: offline topology + compile succeed without loading librime_pjrt_cuda.so first.

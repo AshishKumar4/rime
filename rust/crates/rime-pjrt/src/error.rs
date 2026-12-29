@@ -2,11 +2,12 @@
 
 use std::fmt;
 
-/// A failure, with the code PJRT gives its kind.
+/// A failure, with the code PJRT gives its kind and any structured status payloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub code: Code,
     pub message: String,
+    pub payloads: Vec<(String, Vec<u8>)>,
 }
 
 /// The codes of the PJRT C API, by their numbers there.
@@ -53,8 +54,36 @@ impl Code {
 }
 
 impl Error {
+    pub(crate) fn with_code(code: Code, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), payloads: Vec::new() }
+    }
+
     fn new(code: Code, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self::with_code(code, message)
+    }
+
+    /// Attaches a keyed binary status payload exposed through `PJRT_Error_ForEachPayload`.
+    pub fn with_payload(mut self, key: impl Into<String>, value: Vec<u8>) -> Self {
+        self.payloads.push((key.into(), value));
+        self
+    }
+
+    /// Memory refusal carrying XLA's `stream_executor.MemoryAllocationFailure` payload
+    /// (`tf-allocator-allocation-error`).
+    pub fn exhausted_memory(
+        message: impl Into<String>,
+        device_ordinal: i64,
+        requested_bytes: u64,
+        host: bool,
+        allocator: &str,
+    ) -> Self {
+        let payload = crate::options::write_memory_allocation_failure(
+            device_ordinal,
+            requested_bytes,
+            host,
+            allocator,
+        );
+        Self::exhausted(message).with_payload(crate::options::MEMORY_ALLOCATION_FAILURE_KEY, payload)
     }
 
     /// The caller asked for something that means nothing.
@@ -66,8 +95,7 @@ impl Error {
         Self::new(Code::NotFound, message)
     }
 
-    /// Memory is too little for what was asked: of the device's, for a device's program. Nothing else is said so, so
-    /// that a caller may take less of it on this code alone, which carries nothing more.
+    /// Memory is too little for what was asked: of the device's, for a device's program.
     pub fn exhausted(message: impl Into<String>) -> Self {
         Self::new(Code::ResourceExhausted, message)
     }
