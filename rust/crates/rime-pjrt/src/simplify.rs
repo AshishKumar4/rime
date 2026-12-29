@@ -3025,7 +3025,7 @@ mod tests {
         //      dim 1: low-pad at `0..=1`, `src` at `2, 4, 6, 8`, interior-pad at `3, 5, 7`, high-pad at `9`.
         let padded = m.op(
             0,
-            Op::Pad { low: vec![-1, 2], high: vec![2, 1], interior: vec![0, 1] },
+            Op::Pad { low: vec![-1, 2], interior: vec![0, 1] },
             &[mat, pad_v],
             (Element::F32, &[3, 10]),
         );
