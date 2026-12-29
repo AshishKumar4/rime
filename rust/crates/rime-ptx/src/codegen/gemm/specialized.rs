@@ -329,26 +329,59 @@ fn planned_spec_kernel(
     }
 }
 
-/// Completes the shared U32/U64/F32 register banks for Blackwell and Hopper specialized harnesses.
-fn finish_spec_scalar_regs(
+/// Builds the `PtxKernel` and shared register banks for Blackwell and Hopper specialized harnesses.
+#[allow(clippy::too_many_arguments)]
+fn finish_spec_kernel(
     cfg: &SpecContract,
+    kernel_name: String,
+    params: Vec<PtxParam>,
+    preds: Vec<String>,
+    b32s: Vec<String>,
     base_u32s: &[&str],
-    extra_u32s: Vec<String>,
-    extra_u64s: Vec<String>,
-    extra_f32s: Vec<String>,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
+    extra: SpecExtraRegs,
+    f_acc_count: u32,
+    staging: &Staging<'_>,
+    with_ring: bool,
+    body: crate::codegen::ir::PtxBody,
+) -> PtxKernel {
     let mut u32s: Vec<String> = base_u32s.iter().map(|&s| s.to_owned()).collect();
     if cfg.plan.uses_tma && (cfg.a_km_swz.is_some() || cfg.b_kn_swz.is_some()) {
         push_unique(&mut u32s, ["%r_bcol_u".into(), "%r_bbase".into()]);
     }
-    push_unique(&mut u32s, extra_u32s);
+    push_unique(&mut u32s, extra.u32s);
     let mut u64s: Vec<String> = [cfg.a_tmap, "%rd_smem", "%rd_ep_off", "%rd_ep_ptr"]
         .into_iter().map(String::from).collect();
     push_unique(&mut u64s, cfg.b_tmaps.iter().cloned());
-    push_unique(&mut u64s, extra_u64s);
+    push_unique(&mut u64s, extra.u64s);
     let mut f32s: Vec<String> = vec!["%f_ep_tmp".into()];
-    push_unique(&mut f32s, extra_f32s);
-    (u32s, u64s, f32s)
+    push_unique(&mut f32s, extra.f32s);
+    let mut decls = vec![
+        PtxRegDecl::Named { ty: PtxType::Pred, names: preds },
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+        PtxRegDecl::Named { ty: PtxType::B32, names: b32s },
+        PtxRegDecl::Named { ty: PtxType::U32, names: u32s },
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
+        PtxRegDecl::Named { ty: PtxType::U64, names: u64s },
+        PtxRegDecl::bank(PtxType::F32, "%f", f_acc_count),
+        PtxRegDecl::Named { ty: PtxType::F32, names: f32s },
+    ];
+    if with_ring {
+        decls = with_ring_registers(decls);
+    }
+    PtxKernel {
+        name: kernel_name,
+        params,
+        directives: KernelDirectives {
+            reqntid: Some([cfg.plan.threads_per_block, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(1),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: Some("smem_pool".into()),
+        reg_decls: staging.with_registers(decls),
+        body,
+    }
 }
 
 /// Shared Blackwell `tcgen05` 1-CTA tile-contraction harness for SYRK, Chained, and Batched GEMMs.
@@ -541,8 +574,13 @@ fn build_spec_blackwell(
         push_unique(&mut b32s, ["%r_tmem_p".into()]);
     }
     push_unique(&mut b32s, extra.b32s);
-    let (u32s, u64s, f32s) = finish_spec_scalar_regs(
+    let extra_tail = SpecExtraRegs { preds: Vec::new(), b32s: Vec::new(), ..extra };
+    finish_spec_kernel(
         cfg,
+        kernel_name,
+        params,
+        preds,
+        b32s,
         &[
             "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_tid", "%r_warp", "%r_smem",
             "%r_tma_bars", "%r_mma_bars", "%r_taddr", "%r_arow", "%r_bcol",
@@ -550,34 +588,12 @@ fn build_spec_blackwell(
             "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_lrow",
             "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
         ],
-        extra.u32s,
-        extra.u64s,
-        extra.f32s,
-    );
-
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls: staging.with_registers(with_ring_registers(vec![
-            PtxRegDecl::Named { ty: PtxType::Pred, names: preds },
-            PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-            PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-            PtxRegDecl::Named { ty: PtxType::B32, names: b32s },
-            PtxRegDecl::Named { ty: PtxType::U32, names: u32s },
-            PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
-            PtxRegDecl::Named { ty: PtxType::U64, names: u64s },
-            PtxRegDecl::bank(PtxType::F32, "%f", 16),
-            PtxRegDecl::Named { ty: PtxType::F32, names: f32s },
-        ])),
-        body: body.into(),
-    }
+        extra_tail,
+        16,
+        &staging,
+        true,
+        body.into(),
+    )
 }
 
 /// Shared Hopper warp-specialized WGMMA tile-contraction harness for SYRK, Chained, and Batched GEMMs.
@@ -771,8 +787,13 @@ fn build_spec_hopper(
     push_unique(&mut preds, extra.preds);
     let mut b32s: Vec<String> = vec!["%b_qf16x2".into()];
     push_unique(&mut b32s, extra.b32s);
-    let (u32s, u64s, f32s) = finish_spec_scalar_regs(
+    let extra_tail = SpecExtraRegs { preds: Vec::new(), b32s: Vec::new(), ..extra };
+    finish_spec_kernel(
         cfg,
+        kernel_name,
+        params,
+        preds,
+        b32s,
         &[
             "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_arow", "%r_bcol", "%r_tid",
             "%r_wg", "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_stage", "%r_epar",
@@ -781,34 +802,12 @@ fn build_spec_hopper(
             "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_gr0", "%r_gr1",
             "%r_gc0", "%r_gcol", "%r_cvt",
         ],
-        extra.u32s,
-        extra.u64s,
-        extra.f32s,
-    );
-
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([plan.threads_per_block, 1, 1]),
-            maxntid: None,
-            minnctapersm: Some(1),
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: Some("smem_pool".into()),
-        reg_decls: staging.with_registers(vec![
-            PtxRegDecl::Named { ty: PtxType::Pred, names: preds },
-            PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-            PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-            PtxRegDecl::Named { ty: PtxType::B32, names: b32s },
-            PtxRegDecl::Named { ty: PtxType::U32, names: u32s },
-            PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
-            PtxRegDecl::Named { ty: PtxType::U64, names: u64s },
-            PtxRegDecl::bank(PtxType::F32, "%f", total_acc),
-            PtxRegDecl::Named { ty: PtxType::F32, names: f32s },
-        ]),
-        body: crate::codegen::sync_check::checked(body, &rings),
-    }
+        extra_tail,
+        total_acc,
+        &staging,
+        false,
+        crate::codegen::sync_check::checked(body, &rings),
+    )
 }
 
 /// Shared Ampere/Ada/SM120 2x2 warp-grid `mma.sync` tile-contraction harness for SYRK, Chained, and Batched GEMMs.
