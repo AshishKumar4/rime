@@ -8459,7 +8459,7 @@ mod tests {
         let w_ln386_acc = fwd_work(ln_386_acc, d_opts, 386);
         let w_ln386_fast = fwd_work(RowNormSpec { accurate: false, ..ln_386_acc }, d_opts, 386);
         assert_eq!(w_ln386_acc.shared_bytes - w_ln386_fast.shared_bytes, 16.0 * 386.0 * 2.0);
-        // Hooked backward (`cotangent_vec_eligible = true`, `omit_dx = true`) stays register-resident
+        // Hooked backward (`cotangent_vec_outs = 1`, `omit_dx = true`) stays register-resident
         // with zero Pass-2 `x`/`dy`/`w` L2 reread and zero partial SMEM RMW (keeping only the
         // 8-warp reduction scratch shared with unhooked single-reg at the same thread geometry).
         let bwd_sr_spec = RowNormSpec {
@@ -8470,7 +8470,7 @@ mod tests {
         let bwd_hk_opts = RowNormPriceOpts {
             has_cotangent_hook: true,
             omit_dx: true,
-            cotangent_vec_eligible: true,
+            cotangent_vec_outs: 1,
             cotangent_out_bytes_per_elem: 2,
             cotangent_side_bytes: 64 * 2048 * 2,
             cotangent_narrow_convs_per_elem: 2,
@@ -8495,7 +8495,7 @@ mod tests {
                 spec: bwd_sr_spec,
                 backward: true,
                 fixed_ctas: Some(64),
-                opts: RowNormPriceOpts { cotangent_vec_eligible: false, ..bwd_hk_opts },
+                opts: RowNormPriceOpts { cotangent_vec_outs: 0, ..bwd_hk_opts },
             },
             64,
             2048,

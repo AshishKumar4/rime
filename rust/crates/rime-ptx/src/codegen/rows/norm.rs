@@ -48,9 +48,9 @@ pub struct RowNormPriceOpts {
     pub has_epilogue_hook: bool,
     pub has_cotangent_hook: bool,
     pub omit_dx: bool,
-    /// True when `cotangent_hook` has `1..=2` standard IO-dtype outputs (`F32`/`Bf16`/`F16`),
-    /// enabling vectorized WPR and single-register backward paths.
-    pub cotangent_vec_eligible: bool,
+    /// Number of vectorized standard IO-dtype outputs (`1` or `2`) when `cotangent_hook` is eligible
+    /// for WPR and single-register backward paths; `0` otherwise.
+    pub cotangent_vec_outs: u8,
     pub cotangent_out_bytes_per_elem: u32,
     pub cotangent_side_bytes: u64,
     pub cotangent_narrow_convs_per_elem: u32,
@@ -242,7 +242,7 @@ pub const fn derive_row_norm_bwd_plan(
         Err(e) => return Err(e),
     };
     let partial_rows = (spec.has_weight as u32) + (spec.has_bias as u32);
-    let cot_vec_ok = !opts.has_cotangent_hook || opts.cotangent_vec_eligible;
+    let cot_vec_ok = !opts.has_cotangent_hook || opts.cotangent_vec_outs > 0;
     let elems_opt = if !matches!(spec.epilogue, RowNormEpilogue::StatsOnly)
         && !opts.has_epilogue_hook
         && cot_vec_ok
@@ -261,7 +261,7 @@ pub const fn derive_row_norm_bwd_plan(
     } else {
         partial_rows
     };
-    let launch = match crate::codegen::rows::plan::derive_row_launch_plan(
+    let mut launch = match crate::codegen::rows::plan::derive_row_launch_plan(
         crate::codegen::reduction::ReductionIoDType::F32,
         spec.row_width_hint,
         staged_rows,
@@ -286,6 +286,12 @@ pub const fn derive_row_norm_bwd_plan(
     let single_reg_eligible = !matches!(spec.epilogue, RowNormEpilogue::StatsOnly)
         && !opts.has_epilogue_hook
         && cot_vec_ok;
+    // Multi-output cotangent hooks hold an extra vector output bank (`%f_hko`) alongside the
+    // single-register/vectorized backward accumulators, exceeding the 64-reg/thread ceiling forced
+    // by `minnctapersm = 2` at 512+ threads/CTA.
+    if opts.has_cotangent_hook && opts.cotangent_vec_outs != 1 && launch.threads_per_block >= 512 {
+        launch.min_cta_per_sm = 1;
+    }
     let single_reg_col_align = norm_single_reg_col_align(spec);
     Ok(RowNormBwdPlan {
         launch,
@@ -373,8 +379,9 @@ fn cotangent_io_dtypes(prog: Option<&Program>) -> Option<Vec<ReductionIoDType>> 
 
 impl RowNormOperands<'_> {
     pub fn price_opts(self) -> RowNormPriceOpts {
-        let cotangent_vec_eligible = cotangent_io_dtypes(self.cotangent_hook)
-            .is_some_and(|dts| !dts.is_empty() && dts.len() <= 2);
+        let cotangent_vec_outs = cotangent_io_dtypes(self.cotangent_hook)
+            .and_then(|dts| (!dts.is_empty() && dts.len() <= 2).then_some(dts.len() as u8))
+            .unwrap_or(0);
         RowNormPriceOpts {
             out_dtype: self.out_dtype,
             weight_dtype: self.weight_dtype,
@@ -385,7 +392,7 @@ impl RowNormOperands<'_> {
             has_epilogue_hook: self.epilogue_hook.is_some(),
             has_cotangent_hook: self.cotangent_hook.is_some(),
             omit_dx: self.omit_dx,
-            cotangent_vec_eligible,
+            cotangent_vec_outs,
             cotangent_out_bytes_per_elem: 0,
             cotangent_side_bytes: 0,
             cotangent_narrow_convs_per_elem: 0,

@@ -7393,9 +7393,9 @@ mod tests {
                     let inv = 1.0 / m.sqrt();
                     let sum0: f64 = (0..cols).map(|j| (dy[r * cols + j] as f64) * (w[j] as f64) * (x[r * cols + j] as f64) * inv).sum();
                     let corr = -sum0 / (m * (cols as f64));
-                    for j in 0..cols {
+                    for (j, &wj) in w.iter().enumerate() {
                         let idx = r * cols + j;
-                        let exp = (dy[idx] as f64) * (w[j] as f64) * inv + (x[idx] as f64) * corr + (dres_q[idx] as f64);
+                        let exp = (dy[idx] as f64) * (wj as f64) * inv + (x[idx] as f64) * corr + (dres_q[idx] as f64);
                         assert!(((got_o0[idx] as f64) - exp).abs() < 2e-2 * exp.abs().max(1.0), "mix cols={cols} off={hko_off} [{r},{j}]");
                     }
                 }
