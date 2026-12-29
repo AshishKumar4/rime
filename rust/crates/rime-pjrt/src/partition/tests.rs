@@ -3519,25 +3519,42 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         let red_sum = m.op(0, Op::Binary(Binary::Add), &[red_zero, red_three], (Element::F32, &[4]));
         let red_rep = m.op(0, Op::Constrain(rep4_1d.clone()), &[red_sum], (Element::F32, &[4]));
 
-        // Twice-called `Op::Composite` whose body executes a whole-mesh `AllReduce` (exercises
-        // memoized `over_devices` without making results rank-local).
-        let c_arg = m.value(Element::F32, &[4, 4]);
-        let c_body = m.body(&[c_arg]);
-        let [cb_x] = m.program.bodies[c_body].args[..] else { unreachable!() };
+        // Nested `Op::Composite` (`outer` -> `inner` -> `AllReduce`) so `over_devices` visits the
+        // inner body through both `outer` and `live(program)` and hits its memoization cache even
+        // after `flat()` freshens each composite call site.
+        let inner_arg = m.value(Element::F32, &[4, 4]);
+        let inner_body = m.body(&[inner_arg]);
+        let [ib_x] = m.program.bodies[inner_body].args[..] else { unreachable!() };
         let c_ex = Exchange { kind: Kind::AllReduce(Binary::Add), groups: vec![vec![0, 1, 2, 3]] };
-        let cb_out = m.op(c_body, Op::Exchange(c_ex), &[cb_x], (Element::F32, &[4, 4]));
-        m.program.bodies[c_body].results = vec![cb_out];
-        let c_fn = m.program.functions.len();
+        let ib_out = m.op(inner_body, Op::Exchange(c_ex), &[ib_x], (Element::F32, &[4, 4]));
+        m.program.bodies[inner_body].results = vec![ib_out];
+        let inner_fn = m.program.functions.len();
         m.program.functions.push(Function {
-            name: "user.all_reduce_twice".into(),
-            body: c_body,
+            name: "user.inner_all_reduce".into(),
+            body: inner_body,
             params: vec![Param::default()],
             results: vec![None],
             spaces: vec![Space::Device],
         });
-        let comp = Composite { name: "user.all_reduce_twice".into(), version: 1, attrs: Vec::new(), function: c_fn };
-        let c1 = m.op(0, Op::Composite(comp.clone()), &[grid_f], (Element::F32, &[4, 4]));
-        let c2 = m.op(0, Op::Composite(comp), &[grid_f], (Element::F32, &[4, 4]));
+        let inner_comp =
+            Composite { name: "user.inner_all_reduce".into(), version: 1, attrs: Vec::new(), function: inner_fn };
+        let outer_arg = m.value(Element::F32, &[4, 4]);
+        let outer_body = m.body(&[outer_arg]);
+        let [ob_x] = m.program.bodies[outer_body].args[..] else { unreachable!() };
+        let ob_out = m.op(outer_body, Op::Composite(inner_comp), &[ob_x], (Element::F32, &[4, 4]));
+        m.program.bodies[outer_body].results = vec![ob_out];
+        let outer_fn = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "user.outer_all_reduce".into(),
+            body: outer_body,
+            params: vec![Param::default()],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let outer_comp =
+            Composite { name: "user.outer_all_reduce".into(), version: 1, attrs: Vec::new(), function: outer_fn };
+        let c1 = m.op(0, Op::Composite(outer_comp.clone()), &[grid_f], (Element::F32, &[4, 4]));
+        let c2 = m.op(0, Op::Composite(outer_comp), &[grid_f], (Element::F32, &[4, 4]));
         // Repeated identical `[dp, tp] -> [tp, dp] -> replicated` reshardings hitting `reshards` cache.
         let g2 = m.op(0, Op::Binary(Binary::Add), &[grid_f, grid_f], (Element::F32, &[4, 4]));
         let a1 = m.op(0, Op::Constrain(sh_tpdp.clone()), &[grid_f], (Element::F32, &[4, 4]));
@@ -3557,6 +3574,22 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         prog4.functions[0].results[1] = Some(rep4_2d.clone());
         prog4.functions[0].results[2] = Some(rep4_1d);
         prog4.functions[0].results[3] = Some(rep4_2d);
+
+        // Directly verify single-pass `Floats::of` sharing eligibility differs between the
+        // 16-hop `Add`-terminated `p1_w_a` (keeps shares) and `Exp`-terminated `p1_w_b` (`apart`).
+        let floats = super::rules::Floats::of(&prog4);
+        let main_nodes = &prog4.body_of(prog4.main).nodes;
+        let node_a = main_nodes.iter().find(|n| n.results == [p1_w_a]).expect("p1_w_a convert");
+        let node_b = main_nodes.iter().find(|n| n.results == [p1_w_b]).expect("p1_w_b convert");
+        assert_eq!(
+            super::rules::shares(&prog4, node_a, &[Binary::Add], &floats),
+            vec![vec![0]],
+            "p1_w_a feeding Add through 16-hop chain must remain share-eligible"
+        );
+        assert!(
+            super::rules::shares(&prog4, node_b, &[Binary::Add], &floats).is_empty(),
+            "p1_w_b feeding Exp through 16-hop chain must be marked apart"
+        );
 
         let opts4 = Options { partitions: 4, ..Options::default() };
         let dev = compile(prog4.clone(), &opts4, &dev4).expect("compile 4-device partition speed witness");
@@ -3578,17 +3611,65 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
                 ]
             })
             .collect();
+        // Independent exact ground truth over the unsharded global 4x4 matrices (never going
+        // through `partition`/`lower`).
+        let gx: [[f32; 4]; 4] = [
+            [1.0, -0.5, 1.25, -0.5],
+            [0.5, 1.0, 0.5, 1.0],
+            [1.5, -0.5, 1.75, -0.5],
+            [0.5, 1.0, 0.5, 1.0],
+        ];
+        let gw1: [[f32; 4]; 4] = [
+            [0.5, 1.0, -0.25, 0.75],
+            [0.25, -0.5, 1.0, 0.5],
+            [0.5, 1.0, -0.25, 0.75],
+            [0.25, -0.5, 1.0, 0.5],
+        ];
+        let gw2: [[f32; 4]; 4] = [
+            [-0.5, 0.25, 0.5, -0.25],
+            [1.0, 0.5, -0.5, 0.25],
+            [-0.5, 0.25, 0.5, -0.25],
+            [1.0, 0.5, -0.5, 0.25],
+        ];
+        let gg: [[f32; 4]; 4] = [
+            [1.0, 2.0, 2.0, 3.0],
+            [-0.5, 0.25, -0.5, 0.25],
+            [3.0, 4.0, 4.0, 5.0],
+            [-0.5, 0.25, -0.5, 0.25],
+        ];
+        let matmul = |a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]| -> Vec<f32> {
+            (0..4)
+                .flat_map(|i| (0..4).map(move |j| (0..4).map(|k| a[i][k] * b[k][j]).sum::<f32>()))
+                .collect()
+        };
+        let gp1 = matmul(&gx, &gw1);
+        let gp2 = matmul(&gx, &gw2);
+        let scale8 = 0.5f32.powi(8);
+        let expected: [Vec<f32>; 4] = [
+            gp1.iter().zip(&gp2).map(|(a, b)| a * scale8 + b).collect(),
+            gp1.iter().map(|a| (a * scale8).exp()).collect(),
+            vec![19.0, 2.0, 35.0, 2.0],
+            gg.iter().flatten().map(|&v| 11.0 * v).collect(),
+        ];
         let got4 = run(&dev, &inputs4);
         let want4 = run(&host, &inputs4);
         for (rank, (g_rank, w_rank)) in got4.iter().zip(&want4).enumerate() {
-            for (slot, (g_bytes, w_bytes)) in g_rank.iter().zip(w_rank).enumerate() {
+            for (slot, ((g_bytes, w_bytes), exp)) in g_rank.iter().zip(w_rank).zip(&expected).enumerate() {
                 assert_eq!(g_bytes.len(), w_bytes.len());
-                for (i, (gb, wb)) in g_bytes.as_chunks::<4>().0.iter().zip(w_bytes.as_chunks::<4>().0).enumerate() {
+                assert_eq!(g_bytes.len(), exp.len() * 4);
+                for (i, ((gb, wb), &e)) in g_bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(w_bytes.as_chunks::<4>().0)
+                    .zip(exp)
+                    .enumerate()
+                {
                     let g = f32::from_le_bytes(*gb);
                     let w = f32::from_le_bytes(*wb);
                     assert!(
-                        (g - w).abs() <= 1e-2 * w.abs().max(1.0),
-                        "9a rank={rank} out={slot}[{i}]: got {g} want {w}"
+                        (g - e).abs() <= 1e-2 * e.abs().max(1.0) && (g - w).abs() <= 1e-2 * w.abs().max(1.0),
+                        "9a rank={rank} out={slot}[{i}]: got {g} host {w} expected {e}"
                     );
                 }
             }

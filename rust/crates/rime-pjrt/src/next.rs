@@ -147,15 +147,12 @@ fn pipeline(
     let (args, results) = (turn.args.clone(), turn.results.clone());
 
     // Loops and branches in copies whose conditions are the same on all devices, as those they are copies of.
-    let (was_shared, shared, copier, new_bodies) = (
-        local.shared.clone(),
-        std::cell::RefCell::new(BTreeSet::new()),
+    let (copier, new_bodies) = (
         std::cell::RefCell::new(copier),
         std::cell::RefCell::new(Vec::<(usize, usize)>::new()),
     );
     let copied = |program: &mut Program, nodes: &[Node], names: HashMap<Value, Value>| {
         let Copied { nodes, names, bodies } = copier.borrow_mut().copy(program, nodes, names);
-        shared.borrow_mut().extend(bodies.iter().filter(|(of, _)| was_shared.contains(of)).map(|(_, new)| *new));
         new_bodies.borrow_mut().extend(bodies);
         (nodes, names)
     };
@@ -179,6 +176,7 @@ fn pipeline(
     // Each pair of turns but the last one or two.
     let pairs = if turns % 2 == 1 { (turns - 1) / 2 } else { turns / 2 - 1 };
     let mut ends: Vec<Value> = node.operands.iter().copied().chain(first_held).collect();
+    let mut turn_body_id = None;
     if pairs > 0 {
         let shapes: Vec<Shape> = ends.iter().map(|of| program.values[*of].clone()).collect();
         let turn_args: Vec<Value> = shapes.iter().map(|shape| value(program, shape.clone())).collect();
@@ -196,6 +194,7 @@ fn pipeline(
         left.extend(mine_next);
         program.bodies.push(Body { args: turn_args, nodes, results: left });
         let turn_body = program.bodies.len() - 1;
+        turn_body_id = Some(turn_body);
         // As many pairs as are to be taken, which `counted` reads back.
         let condition_args: Vec<Value> = shapes.iter().map(|shape| value(program, shape.clone())).collect();
         let (limit, made_limit) = constant(program, condition_args[slot], first + i128::from(pairs) * 2 * step);
@@ -206,10 +205,6 @@ fn pipeline(
         let condition_body = program.bodies.len() - 1;
         new_bodies.borrow_mut().push((body, turn_body));
         new_bodies.borrow_mut().push((condition, condition_body));
-        if local.shared.contains(&condition) {
-            local.shared.insert(condition_body);
-        }
-        let program = &mut local.program;
         let loop_ends: Vec<Value> = shapes.into_iter().map(|shape| value(program, shape)).collect();
         before.push(Node {
             op: Op::While { condition: condition_body, body: turn_body },
@@ -220,7 +215,6 @@ fn pipeline(
         ends = loop_ends;
         tried.insert(turn_body);
     }
-    let program = &mut local.program;
     let (state, mine) = ends.split_at(args.len());
     let left = if turns % 2 == 1 {
         work(program, state, mine, &mut before)
@@ -238,6 +232,11 @@ fn pipeline(
     for b in prev_bodies..program.bodies.len() {
         crate::flat::record_constants(program, &program.bodies[b].nodes, fixed);
     }
-    local.shared.extend(shared.into_inner());
+    let added_shared: Vec<usize> = new_bodies
+        .iter()
+        .filter(|&&(old, new)| Some(new) != turn_body_id && local.shared.contains(&old))
+        .map(|&(_, new)| new)
+        .collect();
+    local.shared.extend(added_shared);
     Some((before, same))
 }

@@ -898,12 +898,11 @@ impl Frame {
     /// place so coalescing never hoists future-layer activations or barriers across earlier consumers.
     fn join(&mut self, program: &Program, most: u64) {
         let bytes = |values: &[Value]| values.iter().map(|value| program.values[*value].bytes() as u64).sum::<u64>();
-        let sent = |work: &Work| bytes(&work.reads).max(bytes(&work.writes));
         let is_renamed = |work: &Work| {
             matches!(&work.doing, Doing::Node(node) if crate::apart::renamed(node, &program.values).is_some())
         };
         let mut done: Vec<Work> = Vec::with_capacity(self.work.len());
-        let mut last_exchange: HashMap<Exchange, usize> = HashMap::new();
+        let mut last_exchange: HashMap<Exchange, (usize, u64, u64)> = HashMap::new();
         for work in std::mem::take(&mut self.work) {
             // A ragged all-to-all's rows land where each device says, of one output.
             let Doing::Exchange(what) = &work.doing else {
@@ -914,9 +913,14 @@ impl Frame {
                 done.push(work);
                 continue;
             }
-            let Some(&first) = last_exchange.get(what).filter(|&&first| sent(&done[first]) + sent(&work) <= most) else {
+            let (work_r, work_w) = (bytes(&work.reads), bytes(&work.writes));
+            let work_sent = work_r.max(work_w);
+            let Some(&(first, first_r, first_w)) = last_exchange
+                .get(what)
+                .filter(|&&(_, fr, fw)| fr.max(fw).saturating_add(work_sent) <= most)
+            else {
                 let idx = done.len();
-                last_exchange.insert(what.clone(), idx);
+                last_exchange.insert(what.clone(), (idx, work_r, work_w));
                 done.push(work);
                 continue;
             };
@@ -949,7 +953,7 @@ impl Frame {
             }
             if !can_hoist || done[first].writes.iter().any(|value| need.contains(value)) {
                 let idx = done.len();
-                last_exchange.insert(what.clone(), idx);
+                last_exchange.insert(what.clone(), (idx, work_r, work_w));
                 done.push(work);
                 continue;
             }
@@ -964,15 +968,21 @@ impl Frame {
                 }
             }
             let merged_at = done.len();
+            let merged_key = what.clone();
             both.reads.extend(work.reads);
             both.writes.extend(work.writes);
             done.push(both);
             done.append(&mut late);
-            for (idx, item) in done.iter().enumerate().skip(merged_at) {
+            last_exchange.insert(
+                merged_key,
+                (merged_at, first_r.saturating_add(work_r), first_w.saturating_add(work_w)),
+            );
+            for (idx, item) in done.iter().enumerate().skip(merged_at + 1) {
                 if let Doing::Exchange(ex) = &item.doing
                     && ex.kind != Kind::RaggedAllToAll
+                    && let Some(entry) = last_exchange.get_mut(ex)
                 {
-                    last_exchange.insert(ex.clone(), idx);
+                    entry.0 = idx;
                 }
             }
         }
