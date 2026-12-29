@@ -45,8 +45,8 @@ use crate::codegen::prefetch::{
     Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    TmaCopy, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset,
-    target_reduces_vectors, tma_atom_bytes,
+    TmaCopy, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_expect_tx, emit_tma_tile_atoms,
+    emit_tma_tile_atoms_copy, emit_tma_tile_atoms_offset, target_reduces_vectors, tma_atom_bytes,
     tma_atom_subtile_offset,
 };
 
@@ -4683,22 +4683,28 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     let half_do_bytes = do_bytes / 2;
     let half_kdq_bytes = k_dq_bytes / 2;
 
-    // Header barriers & slots inside `[0 .. 1024)`.
+    // Header barriers & slots inside `[0 .. 1024)`. Direct `.cta_group::2.shared::cluster` TMA completes
+    // CTA 0's `kv_bar` and `q_row_bar` directly with zero peer relay barriers.
     let kv_bar_off = 0u32;
-    let kv_all_bar_off = 8u32;
-    let s_bar_off = 16u32;
-    let dp_bar_off = 24u32;
-    let dq_bar_off = 32u32;
-    let dv_bar_off = 40u32;
-    let dk_bar_off = 48u32;
+    let s_bar_off = 8u32;
+    let dp_bar_off = 16u32;
+    let dq_bar_off = 24u32;
+    let dv_bar_off = 32u32;
+    let dk_bar_off = 40u32;
     let stages = spec.stages;
     let q_stage_stride = if stages == 2 { 2 * (q_bytes + do_bytes) } else { q_bytes + do_bytes };
-    let q_row_bar_off = 56u32;
-    let q_row_all_bar_off = q_row_bar_off + 8 * stages;
-    let do_col_bar_off = q_row_all_bar_off + 8 * stages;
+    let q_row_bar_off = 48u32;
+    let do_col_bar_off = q_row_bar_off + 8 * stages;
     let q_col_bar_off = do_col_bar_off + 8;
     let tmem_slot_off = 128u32;
     let slots_off = 136u32;
+    let walk_order = if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
+        TileWalkOrder::CyclicFull
+    } else if spec.walk_mask() == AttentionMask::Causal {
+        TileWalkOrder::ReverseCausal
+    } else {
+        TileWalkOrder::Forward
+    };
 
     // Derive exact SMEM offsets via `rime_cute::SmemStorage` (matching `plan::bwd_pair_smem_bytes`).
     let mut smem = SmemStorage::new(1024).expect("1024-byte alignment");
@@ -4723,14 +4729,6 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             format!("L_P2_W_{tag}:"),
             format!("mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_done, [%r_smem32 + {bar_off}], {parity};"),
             format!("@!%p_done bra L_P2_W_{tag};"),
-        ]);
-    };
-    let emit_arrive_leader = |body: &mut Vec<String>, all_bar_off: u32| {
-        body.extend([
-            format!("add.u32 %r_bar_a, %r_smem32, {all_bar_off};"),
-            "cvt.u64.u32 %rd_peer_bar, %r_bar_a;".into(),
-            "mapa.shared::cluster.u64 %rd_peer_bar, %rd_peer_bar, 0;".into(),
-            "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_peer_bar];".into(),
         ]);
     };
     let emit_cluster_sync = |body: &mut Vec<String>, proxy_cluster: bool| {
@@ -4761,7 +4759,6 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         "xor.b32 %r_peer, %r_rank, 1;".into(),
         "setp.eq.u32 %p_leader, %r_rank, 0;".into(),
         "setp.eq.u32 %p_w0, %r_tid, 0;".into(),
-        "setp.eq.u32 %p_q_ack, %r_tid, 64;".into(),
         "setp.eq.u32 %p_alloc, %r_warp, 0;".into(),
         "setp.eq.u32 %p_mma, %r_tid, 32;".into(),
         "and.pred %p_mma, %p_mma, %p_leader;".into(),
@@ -4787,7 +4784,6 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     ]);
     for &(off, count) in &[
         (kv_bar_off, 1u32),
-        (kv_all_bar_off, 2),
         (s_bar_off, 1),
         (dp_bar_off, 1),
         (dq_bar_off, 1),
@@ -4803,7 +4799,6 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     let q_row_init_count = if stages == 1 { 2u32 } else { 1u32 };
     for st in 0..stages {
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {q_row_init_count};", q_row_bar_off + 8 * st));
-        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 2;", q_row_all_bar_off + 8 * st));
     }
     body.extend([
         "@!%p_alloc bra L_P2_AFTER_ALLOC;".into(),
@@ -4836,35 +4831,38 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     ]);
     emit_bwd_common_setup(&mut body, spec);
 
-    // Load stationary K_s (64 x D), K_dq (128 x D/2 as two 64-row blocks), and V (64 x Dv) on each CTA.
+    // Load stationary K_s (64 x D), K_dq (128 x D/2 as two 64-row blocks), and V (64 x Dv) on each CTA via
+    // paired `.cta_group::2.shared::cluster` TMA completing directly on CTA 0's `kv_bar_off`.
     let kv_tx_bytes = 64 * head_cols * 2 + 128 * half_d * 2 + 64 * value_cols * 2;
-    let kv_bar_str = format!("%r_smem32 + {kv_bar_off}");
     emit_elected_tma_issue(&mut body, "%p_done", "L_P2_KV_ISSUED", false, |body| {
-        body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{kv_bar_str}], {kv_tx_bytes};"));
-        emit_tma_tile_atoms(
+        body.push(format!("add.u32 %r_load_bar, %r_smem32, {kv_bar_off};"));
+        emit_tma_expect_tx(body, "%r_load_bar", kv_tx_bytes, true);
+        emit_tma_tile_atoms_copy(
             body, MmaDType::Bf16, SwizzleMode::B128, head_cols, 64,
-            "%r_k_addr", "%rd_tmap_k", surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"), &kv_bar_str,
+            "%r_k_addr", "%rd_tmap_k", surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
+            TmaCopy::PairedLoad("%r_load_bar"),
         );
-        emit_tma_tile_atoms(
+        emit_tma_tile_atoms_copy(
             body, MmaDType::Bf16, SwizzleMode::B128, value_cols, 64,
-            "%r_v_addr", "%rd_tmap_v", surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"), &kv_bar_str,
+            "%r_v_addr", "%rd_tmap_v", surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
+            TmaCopy::PairedLoad("%r_load_bar"),
         );
         emit_tma_tile_atoms_offset(
             body, MmaDType::Bf16, SwizzleMode::B128, half_d, (64, 64, 64),
             "%r_kdq_addr", "%rd_tmap_k", Some("%r_k_col_base"), "%r_tma_col",
             surface::tile_rows(spec, "%r_kv_base", "%r_bid_kv", "%r_kv_head"),
-            TmaCopy::Load(&kv_bar_str),
+            TmaCopy::PairedLoad("%r_load_bar"),
         );
         emit_tma_tile_atoms_offset(
             body, MmaDType::Bf16, SwizzleMode::B128, half_d, (64, 64, 64),
             "%r_kdq_hi_addr", "%rd_tmap_k", Some("%r_k_col_base"), "%r_tma_col",
             surface::tile_rows(spec, "%r_kv_hi_base", "%r_bid_kv", "%r_kv_head"),
-            TmaCopy::Load(&kv_bar_str),
+            TmaCopy::PairedLoad("%r_load_bar"),
         );
     });
     emit_tile_count(&mut body, spec, threads_per_block, slots_off);
     let emit_stage_tma_addrs = |body: &mut Vec<String>, tile_reg: &str, stage_reg: &str| {
-        emit_tile_origin(body, spec, tile_reg, ("%r_load_q0", "%r_load_bh", "%r_load_head"), None);
+        emit_tile_origin_order(body, spec, tile_reg, ("%r_load_q0", "%r_load_bh", "%r_load_head"), None, walk_order);
         body.extend([
             "mad.lo.u32 %r_load_q, %r_rank, 64, %r_load_q0;".into(),
             format!("mad.lo.u32 %r_load_slot, {stage_reg}, {q_stage_stride}, %r_q_slots;"),
@@ -4876,20 +4874,22 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     let emit_load_do_row = |body: &mut Vec<String>, tile_reg: &str, stage_reg: &str, tag: &str| {
         emit_stage_tma_addrs(body, tile_reg, stage_reg);
         emit_elected_tma_issue(body, "%p_done", tag, false, |body| {
-            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_load_bar], {do_bytes};"));
-            emit_tma_tile_atoms(
+            emit_tma_expect_tx(body, "%r_load_bar", do_bytes, true);
+            emit_tma_tile_atoms_copy(
                 body, MmaDType::Bf16, SwizzleMode::B128, value_cols, 64,
-                "%r_load_do", "%rd_tmap_do", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"), "%r_load_bar",
+                "%r_load_do", "%rd_tmap_do", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
+                TmaCopy::PairedLoad("%r_load_bar"),
             );
         });
     };
     let emit_load_q_row = |body: &mut Vec<String>, tile_reg: &str, stage_reg: &str, tag: &str| {
         emit_stage_tma_addrs(body, tile_reg, stage_reg);
         emit_elected_tma_issue(body, "%p_done", tag, false, |body| {
-            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_load_bar], {q_bytes};"));
-            emit_tma_tile_atoms(
+            emit_tma_expect_tx(body, "%r_load_bar", q_bytes, true);
+            emit_tma_tile_atoms_copy(
                 body, MmaDType::Bf16, SwizzleMode::B128, head_cols, 64,
-                "%r_load_slot", "%rd_tmap_q", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"), "%r_load_bar",
+                "%r_load_slot", "%rd_tmap_q", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
+                TmaCopy::PairedLoad("%r_load_bar"),
             );
         });
     };
@@ -4909,40 +4909,64 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             format!("add.u32 %r_load_docol_hi, %r_load_docol, {half_do_bytes};"),
         ]);
         emit_elected_tma_issue(body, "%p_done", tag, false, |body| {
-            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_load_bar], {q_row_tx_bytes};"));
-            emit_tma_tile_atoms(
+            emit_tma_expect_tx(body, "%r_load_bar", q_row_tx_bytes, true);
+            emit_tma_tile_atoms_copy(
                 body, MmaDType::Bf16, SwizzleMode::B128, head_cols, 64,
-                "%r_load_slot", "%rd_tmap_q", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"), "%r_load_bar",
+                "%r_load_slot", "%rd_tmap_q", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
+                TmaCopy::PairedLoad("%r_load_bar"),
             );
-            emit_tma_tile_atoms(
+            emit_tma_tile_atoms_copy(
                 body, MmaDType::Bf16, SwizzleMode::B128, value_cols, 64,
-                "%r_load_do", "%rd_tmap_do", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"), "%r_load_bar",
+                "%r_load_do", "%rd_tmap_do", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
+                TmaCopy::PairedLoad("%r_load_bar"),
             );
             emit_tma_tile_atoms_offset(
                 body, MmaDType::Bf16, SwizzleMode::B128, half_d, (64, 64, 64),
                 "%r_load_qcol", "%rd_tmap_q", Some("%r_k_col_base"), "%r_tma_col",
                 surface::tile_rows(spec, "%r_load_q0", "%r_load_bh", "%r_load_head"),
-                TmaCopy::Load("%r_load_bar"),
+                TmaCopy::PairedLoad("%r_load_bar"),
             );
             emit_tma_tile_atoms_offset(
                 body, MmaDType::Bf16, SwizzleMode::B128, half_d, (64, 64, 64),
                 "%r_load_qcol_hi", "%rd_tmap_q", Some("%r_k_col_base"), "%r_tma_col",
                 surface::tile_rows(spec, "%r_load_q64", "%r_load_bh", "%r_load_head"),
-                TmaCopy::Load("%r_load_bar"),
+                TmaCopy::PairedLoad("%r_load_bar"),
             );
             emit_tma_tile_atoms_offset(
                 body, MmaDType::Bf16, SwizzleMode::B128, half_dv, (64, 64, 64),
                 "%r_load_docol", "%rd_tmap_do", Some("%r_v_col_base"), "%r_tma_col",
                 surface::tile_rows(spec, "%r_load_q0", "%r_load_bh", "%r_load_head"),
-                TmaCopy::Load("%r_load_bar"),
+                TmaCopy::PairedLoad("%r_load_bar"),
             );
             emit_tma_tile_atoms_offset(
                 body, MmaDType::Bf16, SwizzleMode::B128, half_dv, (64, 64, 64),
                 "%r_load_docol_hi", "%rd_tmap_do", Some("%r_v_col_base"), "%r_tma_col",
                 surface::tile_rows(spec, "%r_load_q64", "%r_load_bh", "%r_load_head"),
-                TmaCopy::Load("%r_load_bar"),
+                TmaCopy::PairedLoad("%r_load_bar"),
             );
         });
+    };
+    // Prefetch next tile's independent `LSE`, `D`, and optional `lse_tail` (slot `"1"`) into registers;
+    // defer `emit_normalize_lse` until first use at `L_P2_SDP_DONE` so loads stay in flight without stalling.
+    let emit_pair_prefetch_stats = |body: &mut Vec<String>, tile_reg: &str, tag: &str| {
+        emit_tile_origin_order(body, spec, tile_reg, ("%r_pf_q", "%r_pf_bh", "%r_pf_head"), None, walk_order);
+        body.extend([
+            "mad.lo.u32 %r_pf_tok, %r_rank, 64, %r_pf_q;".into(),
+            "add.u32 %r_pf_tok, %r_pf_tok, %r_local_row;".into(),
+            "setp.lt.u32 %p_pf_in_q, %r_pf_tok, %r_seq_q;".into(),
+            "mov.f32 %f_lse_next, 0f00000000;".into(),
+            "mov.f32 %f_drow_next, 0f00000000;".into(),
+        ]);
+        surface::emit_lse_tail_zero(body, spec, "1");
+        body.push(format!("@!%p_pf_in_q bra L_P2_SKIP_PF_{tag};"));
+        surface::emit_stats_row_offset(body, ("%r_pf_bh", "%r_pf_tok"), "%rd_tmp");
+        body.extend([
+            "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
+            "ld.global.f32 %f_lse_next, [%rd_ptr];".into(),
+        ]);
+        emit_d_row_load(body, spec, "%f_drow_next");
+        surface::emit_lse_tail_load(body, spec, "1");
+        body.push(format!("L_P2_SKIP_PF_{tag}:"));
     };
     // Prefill up to `stages` query tiles immediately behind K/V TMA so all initial tensors fly concurrently.
     body.extend([
@@ -4961,20 +4985,24 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         emit_load_q_do_stage(&mut body, "%r_pre_idx", "%r_pre_st", &format!("L_P2_QPRE_{pre}"));
         body.push(format!("L_P2_QPRE_{pre}_SKIP:"));
     }
-    body.push("setp.ge.u32 %p_q_end, %r_kidx, %r_tiles;".into());
-    // Both CTAs confirm stationary K/V arrival to CTA 0's `kv_all_bar` (always drained even when `%r_tiles == 0`).
-    body.push("@!%p_q_ack bra L_P2_KV_ARR_DONE;".into());
-    emit_wait(&mut body, kv_bar_off, "0", false, "KV_LOC");
-    emit_arrive_leader(&mut body, kv_all_bar_off);
-    body.extend(["L_P2_KV_ARR_DONE:".into(), "@!%p_mma bra L_P2_KV_ALL_DONE;".into()]);
-    emit_wait(&mut body, kv_all_bar_off, "0", true, "KV_ALL");
+    body.extend([
+        "setp.ge.u32 %p_q_end, %r_kidx, %r_tiles;".into(),
+        "@%p_q_end bra L_P2_PF0_SKIP;".into(),
+    ]);
+    emit_pair_prefetch_stats(&mut body, "%r_kidx", "0");
+    body.extend([
+        "L_P2_PF0_SKIP:".into(),
+        // CTA 0 waits directly on `kv_bar_off` (completed by both CTAs' paired K/V TMA, even when `%r_tiles == 0`).
+        "@!%p_mma bra L_P2_KV_ALL_DONE;".into(),
+    ]);
+    emit_wait(&mut body, kv_bar_off, "0", true, "KV_ALL");
     body.extend([
         "L_P2_KV_ALL_DONE:".into(),
         "@%p_q_end bra L_P2_NO_TILE;".into(),
     ]);
 
     body.push("L_P2_LOOP:".into());
-    emit_tile_origin(&mut body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None);
+    emit_tile_origin_order(&mut body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None, walk_order);
     body.extend([
         "mad.lo.u32 %r_q_local_base, %r_rank, 64, %r_q;".into(),
         format!("mad.lo.u32 %r_q_addr, %r_q_stage, {q_stage_stride}, %r_q_slots;"),
@@ -4994,21 +5022,9 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         ]);
     }
     body.extend([
-        "@!%p_q_ack bra L_P2_QR_ARR_DONE;".into(),
-        "mad.lo.u32 %r_bar_a, %r_q_stage, 8, %r_smem32;".into(),
-        format!("add.u32 %r_bar_a, %r_bar_a, {q_row_bar_off};"),
-        "L_P2_W_QROW_LOC:".into(),
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_bar_a], %r_q_par;".into(),
-        "@!%p_done bra L_P2_W_QROW_LOC;".into(),
-        "mad.lo.u32 %r_bar_a, %r_q_stage, 8, %r_smem32;".into(),
-        format!("add.u32 %r_bar_a, %r_bar_a, {q_row_all_bar_off};"),
-        "cvt.u64.u32 %rd_peer_bar, %r_bar_a;".into(),
-        "mapa.shared::cluster.u64 %rd_peer_bar, %rd_peer_bar, 0;".into(),
-        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_peer_bar];".into(),
-        "L_P2_QR_ARR_DONE:".into(),
         "@!%p_mma bra L_P2_SDP_DONE;".into(),
         "mad.lo.u32 %r_bar_a, %r_q_stage, 8, %r_smem32;".into(),
-        format!("add.u32 %r_bar_a, %r_bar_a, {q_row_all_bar_off};"),
+        format!("add.u32 %r_bar_a, %r_bar_a, {q_row_bar_off};"),
         "L_P2_W_QROW_ALL:".into(),
         "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p_done, [%r_bar_a], %r_q_par;".into(),
         "@!%p_done bra L_P2_W_QROW_ALL;".into(),
@@ -5024,20 +5040,13 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         "bar.warp.sync 0xffffffff;".into(),
         "add.u32 %r_q_tok, %r_q_local_base, %r_local_row;".into(),
         "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
-        "mov.f32 %f_lse, 0f00000000;".into(),
-        "mov.f32 %f_drow, 0f00000000;".into(),
+        "mov.f32 %f_lse, %f_lse_next;".into(),
+        "mov.f32 %f_drow, %f_drow_next;".into(),
     ]);
-    surface::emit_lse_tail_zero(&mut body, spec, "0");
-    body.push("@!%p_in_q bra L_P2_SKIP_LSE;".into());
-    surface::emit_stats_row_offset(&mut body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
-    body.extend([
-        "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
-        "ld.global.f32 %f_lse, [%rd_ptr];".into(),
-    ]);
+    if spec.keeps_tail() {
+        body.push("mov.f32 %f_lse_tail0, %f_lse_tail1;".into());
+    }
     emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
-    emit_d_row_load(&mut body, spec, "%f_drow");
-    surface::emit_lse_tail_load(&mut body, spec, "0");
-    body.push("L_P2_SKIP_LSE:".into());
     emit_gradient_row(&mut body, spec, "0", "%r_q_tok", "P2");
 
     // Build 64-bit visibility bitmask `(%r_vm0, %r_vm1)` for `%r_kv_half_base .. %r_kv_half_base + 64`.
@@ -5286,13 +5295,16 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             &mut body, head_cols, 128, false, true, "%r_ds_q_addr", "%r_kdq_addr", "%r_tmem_dq", "%p_acc_zero", dq_bar_off,
         );
     }
-    body.push("setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into());
+    body.extend([
+        "setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into(),
+        "add.u32 %r_pre_idx, %r_kidx, 1;".into(),
+        "setp.lt.u32 %p_q_end, %r_pre_idx, %r_tiles;".into(),
+        "@!%p_q_end bra L_P2_PFN_SKIP;".into(),
+    ]);
+    emit_pair_prefetch_stats(&mut body, "%r_pre_idx", "NEXT");
+    body.push("L_P2_PFN_SKIP:".into());
 
     if stages == 1 {
-        body.extend([
-            "add.u32 %r_pre_idx, %r_kidx, 1;".into(),
-            "setp.lt.u32 %p_q_end, %r_pre_idx, %r_tiles;".into(),
-        ]);
         emit_wait(&mut body, dv_bar_off, "%r_par", true, "DV");
         body.extend([
             "fence.proxy.async.shared::cluster;".into(),
@@ -5406,13 +5418,12 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         },
         extern_shared_sym: Some("smem_buf".into()),
         reg_decls: [
-            surface::surface_registers(spec, &["0"]),
+            surface::surface_registers(spec, &["0", "1"]),
             vec![
                 PtxRegDecl::named(
                     PtxType::Pred,
                     &[
                         "%p_w0",
-                        "%p_q_ack",
                         "%p_alloc",
                         "%p_leader",
                         "%p_mma",
@@ -5424,6 +5435,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                         "%p_acc_kv",
                         "%p_q_end",
                         "%p_in_q",
+                        "%p_pf_in_q",
                         "%p_prev_in_q",
                         "%p_in_kv",
                         "%p_mask",
@@ -5516,6 +5528,10 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                         "%r_q_local_base",
                         "%r_q_peer_base",
                         "%r_q_tok",
+                        "%r_pf_q",
+                        "%r_pf_bh",
+                        "%r_pf_head",
+                        "%r_pf_tok",
                         "%r_bar_a",
                         "%r_step_a",
                         "%r_step_b",
@@ -5529,11 +5545,12 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                     ],
                 ),
                 bwd_tma_u64_regs(&[
-                    "%rd_dk_ptr", "%rd_dv_ptr", "%rd_peer_bar", "%rd_p_peer", "%rd_desc_a", "%rd_desc_b", "%rd_vm",
+                    "%rd_dk_ptr", "%rd_dv_ptr", "%rd_p_peer", "%rd_desc_a", "%rd_desc_b", "%rd_vm",
                 ]),
                 PtxRegDecl::bank(PtxType::F32, "%f_s", 32),
                 PtxRegDecl::bank(PtxType::F32, "%f_p", 16),
                 PtxRegDecl::bank(PtxType::F32, "%f_dp", 16),
+                PtxRegDecl::named(PtxType::F32, &["%f_lse_next", "%f_drow_next"]),
                 bwd_blackwell_f32_regs(),
             ],
         ]

@@ -1378,17 +1378,51 @@ pub(super) fn emit_persistent_cache_setup(body: &mut Vec<String>, spec: &Attenti
     }
 }
 
-/// Emits per-batch-item cache length (`%r_seq_kv`, `%r_q_shift`) and, for the loader role (`needs_key_tables`),
-/// `%rd_pages` (paged) or `%r_kv_batch` (sourced) for the current `%r_batch` inside a persistent decode loop.
-pub(super) fn emit_persistent_batch_item(body: &mut Vec<String>, spec: &AttentionCodegenSpec, needs_key_tables: bool) {
+/// Emits predicated global loads of `kv_lens[batch]` (and optional `sources[batch]`) under `%p_pf_batch`.
+fn emit_persistent_batch_load_prefetched(body: &mut Vec<String>, batch_reg: &str, sources: bool) {
     body.extend([
-        "mul.wide.u32 %rd_sf, %r_batch, 4;".into(),
+        format!("mul.wide.u32 %rd_sf, {batch_reg}, 4;"),
         "add.u64 %rd_sf_ptr, %rd_kv_lens_base, %rd_sf;".into(),
-        "ld.global.u32 %r_q_shift, [%rd_sf_ptr];".into(),
-        "max.s32 %r_q_shift, %r_q_shift, 0;".into(),
+        "@%p_pf_batch ld.global.u32 %r_pf_len, [%rd_sf_ptr];".into(),
+    ]);
+    if sources {
+        body.extend([
+            "add.u64 %rd_sf_ptr, %rd_sources_base, %rd_sf;".into(),
+            "@%p_pf_batch ld.global.u32 %r_pf_src, [%rd_sf_ptr];".into(),
+        ]);
+    }
+}
+
+/// Prefetches the initial batch item's `kv_lens` (and optional `sources` for key-table loaders) into
+/// `(%r_pf_len, %r_pf_src)` before entering a persistent decode role's batch loop.
+pub(super) fn emit_persistent_batch_prefetch_init(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    needs_key_tables: bool,
+) {
+    let sources = needs_key_tables && spec.surface.cache.is_some_and(|cache| cache.sources);
+    body.push("mov.u32 %r_pf_len, 0;".into());
+    if sources {
+        body.push("mov.u32 %r_pf_src, 0;".into());
+    }
+    body.push("setp.lt.u32 %p_pf_batch, %r_batch, %r_batch_total;".into());
+    emit_persistent_batch_load_prefetched(body, "%r_batch", sources);
+}
+
+/// Consumes the prefetched `(%r_pf_len, %r_pf_src)` for the current `%r_batch` (`%r_batch < %r_batch_total`)
+/// into `%r_seq_kv`, `%r_q_shift` (plus `%rd_pages` / `%r_kv_batch` when `needs_key_tables`), and immediately
+/// prefetches `%r_batch + %r_batch_stride` so next-item global loads hide behind the current item's tile loop.
+pub(super) fn emit_persistent_batch_consume_and_prefetch(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    needs_key_tables: bool,
+) {
+    body.extend([
+        "max.s32 %r_q_shift, %r_pf_len, 0;".into(),
         "min.u32 %r_seq_kv, %r_kv_reach, %r_q_shift;".into(),
         "sub.u32 %r_q_shift, %r_seq_kv, %r_seq_q;".into(),
     ]);
+    let sources = needs_key_tables && spec.surface.cache.is_some_and(|cache| cache.sources);
     if needs_key_tables && let Some(cache) = spec.surface.cache {
         if cache.pages.is_some() {
             body.extend([
@@ -1398,14 +1432,17 @@ pub(super) fn emit_persistent_batch_item(body: &mut Vec<String>, spec: &Attentio
             ]);
         }
         if cache.sources {
-            body.extend([
-                "mul.wide.u32 %rd_sf, %r_batch, 4;".into(),
-                "add.u64 %rd_sf_ptr, %rd_sources_base, %rd_sf;".into(),
-                "ld.global.u32 %r_kv_batch, [%rd_sf_ptr];".into(),
-                "min.u32 %r_kv_batch, %r_kv_batch, %r_pool_rows;".into(),
-            ]);
+            body.push("min.u32 %r_kv_batch, %r_pf_src, %r_pool_rows;".into());
         }
     }
+    // Overflow-free guard: `%r_batch < %r_batch_total`, so `(%r_batch_total - %r_batch) > %r_batch_stride`
+    // iff `%r_batch + %r_batch_stride < %r_batch_total`.
+    body.extend([
+        "sub.u32 %r_pf_rem, %r_batch_total, %r_batch;".into(),
+        "setp.gt.u32 %p_pf_batch, %r_pf_rem, %r_batch_stride;".into(),
+        "add.u32 %r_batch_next, %r_batch, %r_batch_stride;".into(),
+    ]);
+    emit_persistent_batch_load_prefetched(body, "%r_batch_next", sources);
 }
 
 pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
@@ -1426,20 +1463,31 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
     }
 }
 
-/// The coordinates of the rows of a tile of keys from key `row` on, in a forward's tensor map of keys or values
-/// (`emit_key_place` puts a cache's page in place first).
-pub(super) fn key_tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str) -> TileRows<'a> {
+/// The coordinates of the rows of a tile of keys from key `row` on, in a forward's tensor map of keys or values,
+/// reading a paged cache's physical page from `page` and within-page row from `within`.
+pub(super) fn key_tile_rows_placed<'a>(
+    spec: &AttentionCodegenSpec,
+    row: &'a str,
+    page: &'a str,
+    within: &'a str,
+) -> TileRows<'a> {
     match spec.surface.cache {
         Some(KeyCache { pages: Some(Pages { head_major: true, .. }), .. }) => {
-            TileRows::Pages { row: "%r_kv_in", page: "%r_kv_page", head: "%r_kv_head" }
+            TileRows::Pages { row: within, page, head: "%r_kv_head" }
         }
-        Some(KeyCache { pages: Some(_), .. }) => TileRows::Tokens { head: "%r_kv_head", row: "%r_kv_in", batch: "%r_kv_page" },
+        Some(KeyCache { pages: Some(_), .. }) => TileRows::Tokens { head: "%r_kv_head", row: within, batch: page },
         Some(KeyCache { sources: true, .. }) => match spec.surface.layout {
             AttentionLayout::Bshd => TileRows::Tokens { head: "%r_kv_head", row, batch: "%r_kv_batch" },
             AttentionLayout::Bhsd => TileRows::Heads { row, bh: "%r_kv_batch" },
         },
         _ => tile_rows(spec, row, "%r_bid_kv", "%r_kv_head"),
     }
+}
+
+/// The coordinates of the rows of a tile of keys from key `row` on, in a forward's tensor map of keys or values
+/// (`emit_key_place` puts a cache's page in place first).
+pub(super) fn key_tile_rows<'a>(spec: &AttentionCodegenSpec, row: &'a str) -> TileRows<'a> {
+    key_tile_rows_placed(spec, row, "%r_kv_page", "%r_kv_in")
 }
 
 /// Keys a forward's tensor map loads at once: a page's where a tile of keys takes several, else the tile.
@@ -1450,27 +1498,101 @@ pub(super) fn keys_a_load(spec: &AttentionCodegenSpec, tile: u32) -> u32 {
     }
 }
 
-/// Emits where the keys from key `kv` on lie in a pool of pages, for `key_tile_rows` and `emit_key_row_address`: the
-/// page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`).
-pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+/// Splits key index `kv` into logical page index `page_dst` and within-page offset `%r_kv_in` (when `emit_within`).
+fn emit_page_divmod(body: &mut Vec<String>, size: u32, kv: &str, page_dst: &str, emit_within: bool) {
+    if size.is_power_of_two() {
+        body.push(format!("shr.u32 {page_dst}, {kv}, {};", size.trailing_zeros()));
+        if emit_within {
+            body.push(format!("and.b32 %r_kv_in, {kv}, {};", size - 1));
+        }
+    } else {
+        body.push(format!("div.u32 {page_dst}, {kv}, {size};"));
+        if emit_within {
+            body.push(format!("rem.u32 %r_kv_in, {kv}, {size};"));
+        }
+    }
+}
+
+/// Emits where the keys from key `kv` on lie in a pool of pages into `dst_page` (and `%r_kv_in` when `emit_within`).
+pub(super) fn emit_key_place_into(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    kv: &str,
+    dst_page: &str,
+    emit_within: bool,
+) {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return;
     };
-    let size = pages.size;
-    let (page_of, within) = if size.is_power_of_two() {
-        (format!("shr.u32 %r_kv_page, {kv}, {};", size.trailing_zeros()), format!("and.b32 %r_kv_in, {kv}, {};", size - 1))
-    } else {
-        (format!("div.u32 %r_kv_page, {kv}, {size};"), format!("rem.u32 %r_kv_in, {kv}, {size};"))
-    };
+    emit_page_divmod(body, pages.size, kv, dst_page, emit_within);
     // A tile past the row's keys may reach past its table, whose last entry stands in (its keys stay hidden).
     body.extend([
-        page_of,
-        within,
-        "min.u32 %r_kv_page, %r_kv_page, %r_table_last;".into(),
-        "mul.wide.u32 %rd_sf, %r_kv_page, 4;".into(),
+        format!("min.u32 {dst_page}, {dst_page}, %r_table_last;"),
+        format!("mul.wide.u32 %rd_sf, {dst_page}, 4;"),
         "add.u64 %rd_sf, %rd_pages, %rd_sf;".into(),
-        "ld.global.u32 %r_kv_page, [%rd_sf];".into(),
+        format!("ld.global.u32 {dst_page}, [%rd_sf];"),
     ]);
+}
+
+/// Emits where the keys from key `kv` on lie in a pool of pages, for `key_tile_rows` and `emit_key_row_address`: the
+/// page's place in the pool (`%r_kv_page`) from the table, and the key's within it (`%r_kv_in`).
+pub(super) fn emit_key_place(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+    emit_key_place_into(body, spec, kv, "%r_kv_page", true);
+}
+
+/// Initializes the same-page cache (`%r_kv_pidx_cur` sentinel and `%r_kv_page`) before a paged tile loop.
+pub(super) fn emit_key_place_cached_init(body: &mut Vec<String>) {
+    body.extend([
+        "mov.u32 %r_kv_pidx_cur, 0xFFFFFFFF;".into(),
+        "mov.u32 %r_kv_page, 0;".into(),
+    ]);
+}
+
+/// Places key `kv` in a multi-tile-per-page pool (`pages.size > block_kv`), carrying `%r_kv_page` across
+/// consecutive tiles inside the same clamped page so only page crossings hit global memory.
+pub(super) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv: &str) {
+    let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
+        return;
+    };
+    emit_page_divmod(body, pages.size, kv, "%r_kv_pidx", true);
+    body.extend([
+        "min.u32 %r_kv_pidx, %r_kv_pidx, %r_table_last;".into(),
+        "setp.ne.u32 %p_pg_miss, %r_kv_pidx, %r_kv_pidx_cur;".into(),
+        "mul.wide.u32 %rd_sf, %r_kv_pidx, 4;".into(),
+        "add.u64 %rd_sf, %rd_pages, %rd_sf;".into(),
+        "@%p_pg_miss ld.global.u32 %r_kv_page, [%rd_sf];".into(),
+        "mov.u32 %r_kv_pidx_cur, %r_kv_pidx;".into(),
+    ]);
+}
+
+/// Batch-prefetches `n_pages` (`>= 2`) consecutive clamped page-table entries starting at key `kv` into
+/// `%r_kv_pg0..n_pages`, computing `%r_kv_in` once (`(kv + p * page_size) % page_size == kv % page_size`).
+pub(super) fn emit_key_place_pages_batch(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    kv: &str,
+    n_pages: u32,
+) {
+    let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
+        return;
+    };
+    emit_page_divmod(body, pages.size, kv, "%r_kv_pidx", true);
+    for page in 0..n_pages {
+        let dst = format!("%r_kv_pg{page}");
+        if page == 0 {
+            body.push(format!("min.u32 {dst}, %r_kv_pidx, %r_table_last;"));
+        } else {
+            body.extend([
+                format!("add.u32 {dst}, %r_kv_pidx, {page};"),
+                format!("min.u32 {dst}, {dst}, %r_table_last;"),
+            ]);
+        }
+        body.extend([
+            format!("mul.wide.u32 %rd_sf, {dst}, 4;"),
+            "add.u64 %rd_sf, %rd_pages, %rd_sf;".into(),
+            format!("ld.global.u32 {dst}, [%rd_sf];"),
+        ]);
+    }
 }
 
 /// Emits `dst = base + (row of key `kv`) * row_bytes` for the keys or values a forward reads, which a cache lays out

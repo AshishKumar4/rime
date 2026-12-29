@@ -1131,13 +1131,36 @@ pub(crate) enum TileRows<'a> {
     Pages { row: &'a str, page: &'a str, head: &'a str },
 }
 
-/// What the elected TMA lane's boxes of a tile do: load into shared memory, completing the barrier at the address
-/// given, or add the boxes that lie in shared memory into the tensor (`cp.reduce.async.bulk.tensor`, in the thread's
-/// open bulk group).
+/// What the elected TMA lane's boxes of a tile do: load into shared memory (local `shared::cta` or paired
+/// `cta_group::2.shared::cluster`), completing the barrier at the address given, or add the boxes that lie in shared
+/// memory into the tensor (`cp.reduce.async.bulk.tensor`, in the thread's open bulk group).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TmaCopy<'a> {
     Load(&'a str),
+    PairedLoad(&'a str),
     ReduceAdd,
+}
+
+/// Prepares `bar_reg` for a TMA load batch: when `paired`, CTA 0 arrives with `2 * tx_bytes` on its local mbarrier
+/// while CTA 1 remaps `bar_reg` to CTA 0 via `mapa.shared::cluster.u32` so both CTAs' `.cta_group::2.shared::cluster`
+/// TMA loads complete CTA 0's mbarrier directly.
+pub(crate) fn emit_tma_expect_tx(
+    body: &mut Vec<String>,
+    bar_reg: &str,
+    tx_bytes: u32,
+    paired: bool,
+) {
+    if paired {
+        body.push(format!(
+            "@%p_leader mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {};",
+            tx_bytes * 2
+        ));
+        body.push(format!("@!%p_leader mapa.shared::cluster.u32 {bar_reg}, {bar_reg}, 0;"));
+    } else {
+        body.push(format!(
+            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar_reg}], {tx_bytes};"
+        ));
+    }
 }
 
 /// Wraps a single-lane TMA issue batch (`mbarrier.arrive.expect_tx` + its copies, or bulk reductions + commit/wait)
@@ -1227,12 +1250,44 @@ pub(crate) fn emit_tma_tile_atoms_offset(
                 TmaCopy::Load(bar) => format!(
                     "cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{coords}}}], [{bar}];"
                 ),
+                TmaCopy::PairedLoad(bar) => format!(
+                    "cp.async.bulk.tensor.{rank}d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{coords}}}], [{bar}];"
+                ),
                 TmaCopy::ReduceAdd => format!(
                     "cp.reduce.async.bulk.tensor.{rank}d.global.shared::cta.add.tile.bulk_group [{tmap_reg}, {{{coords}}}], {dst};"
                 ),
             });
         }
     }
+}
+
+/// Emits contiguous swizzle-atom `cp.async.bulk.tensor` copies covering `inner_elems` elements across `rows` rows.
+#[cfg(not(rime_auditor))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_tma_tile_atoms_copy(
+    body: &mut Vec<String>,
+    dtype: crate::codegen::ir::MmaDType,
+    swizzle: crate::codegen::ir::SwizzleMode,
+    inner_elems: u32,
+    rows: u32,
+    dst_reg: &str,
+    tmap_reg: &str,
+    at: TileRows<'_>,
+    copy: TmaCopy<'_>,
+) {
+    emit_tma_tile_atoms_offset(
+        body,
+        dtype,
+        swizzle,
+        inner_elems,
+        (rows, rows, crate::codegen::recurrence::plan::tma_outer_box_dim(rows)),
+        dst_reg,
+        tmap_reg,
+        None,
+        "",
+        at,
+        copy,
+    );
 }
 
 /// Emits contiguous swizzle-atom `cp.async.bulk.tensor` loads covering `inner_elems` elements
@@ -1250,19 +1305,7 @@ pub(crate) fn emit_tma_tile_atoms(
     at: TileRows<'_>,
     bar_expr: &str,
 ) {
-    emit_tma_tile_atoms_offset(
-        body,
-        dtype,
-        swizzle,
-        inner_elems,
-        (rows, rows, crate::codegen::recurrence::plan::tma_outer_box_dim(rows)),
-        dst_reg,
-        tmap_reg,
-        None,
-        "",
-        at,
-        TmaCopy::Load(bar_expr),
-    );
+    emit_tma_tile_atoms_copy(body, dtype, swizzle, inner_elems, rows, dst_reg, tmap_reg, at, TmaCopy::Load(bar_expr));
 }
 
 /// Canonical `.param` binding plan for 2D TMA GEMM (`tmap_a, tmap_b, out_ptr, k_tiles, ld_out`).

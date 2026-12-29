@@ -3367,89 +3367,160 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         }
     }
 
-    // Persistent Blackwell `tcgen05` decode (`persistent_batch_ctas = 2`, `B = 7` -> 3..4 items/CTA) with
-    // mixed empty and multi-tile `kv_lens = [0, 37, 0, 195, 64, 260, 13]` and NaN-prefilled `O`/`LSE`.
+    // Persistent Blackwell `tcgen05` decode (`persistent_batch_ctas = 2`, `B = 7` -> 3..4 items/CTA) across:
+    // - `pg = 64` (1 page/tile pre-wait prefetch),
+    // - `pg = 128` (2 sub-tiles/page same-page carry across sub-tiles, page crossings, and batch boundaries),
+    // - `pg = 16` (4-page batched pre-wait prefetch + past-end clamp),
+    // plus non-persistent `pg = 128` (`CarrySinglePage` shared across K+V) and persistent sourced decode (`%r_pf_src`).
     if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
         use rime_ptx::codegen::attention::{KeyCache, Pages};
-        let (b, sq, hq, hkv, d, pg, max_pg, pool) = (7usize, 1usize, 8usize, 2usize, 128usize, 64usize, 5usize, 16usize);
+        let (b, sq, hq, hkv, d) = (7usize, 1usize, 8usize, 2usize, 128usize);
         let q_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 19 + 7) % 17) as f32 - 8.0) * 0.06).collect();
-        let k_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 23 + 11) % 15) as f32 - 7.0) * 0.05).collect();
-        let v_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 29 + 5) % 13) as f32 - 6.0) * 0.05).collect();
-        let lens_h = [0i32, 37, 0, 195, 64, 260, 13];
-        let pt_h: Vec<i32> = (0..b * max_pg).map(|i| ((i * 5 + 3) % pool) as i32).collect();
-        let spec = make_fwd(
-            "rime_test_bw_persistent_decode_num",
-            [64, 64, d as u32, 3, (hq / hkv) as u32, (hq / hkv) as u32],
-            AttentionMask::Full,
-            SwizzleMode::B128,
-            AttentionSurface {
-                layout: AttentionLayout::Bshd,
-                heads: hq as u32,
-                cache: Some(KeyCache {
-                    pages: Some(Pages { size: pg as u32, head_major: true }),
-                    sources: false,
-                    partials: false,
-                    codes: None,
-                }),
-                persistent_batch_ctas: 2,
-                ..AttentionSurface::default()
-            },
-        );
-        let emitted = emit_attention_ptx(&spec).expect("persistent decode emit");
-        let kernel = load(&gpu, &emitted);
         let q = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_h);
-        let k = upload(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_h);
-        let v = upload(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_h);
-        let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &lens_h).unwrap();
-        let pt = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, max_pg]), &pt_h).unwrap();
-        let nan_o: Vec<f32> = vec![f32::NAN; b * sq * hq * d];
-        let nan_lse: Vec<f32> = vec![f32::NAN; b * hq * sq];
-        let out = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &nan_o);
-        let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq]), &nan_lse).unwrap();
         let scale_nat = scale_of(d);
         let scale = Scalar::F32((scale_nat * std::f64::consts::LOG2_E) as f32);
-        stream.run(kernel.launch(&[&q, &k, &v, &lens, &pt], &[&out, &lse], &[scale]).unwrap()).unwrap();
-        let got_o = values(&mut stream, &out);
-        let got_lse = values(&mut stream, &lse);
-        let mut want_o = vec![0.0f64; b * sq * hq * d];
-        for (bi, &klen) in lens_h.iter().enumerate() {
-            for h in 0..hq {
-                let kh = h / (hq / hkv);
-                if klen == 0 {
-                    assert!(got_lse[bi * hq + h].is_infinite() && got_lse[bi * hq + h].is_sign_negative(), "empty item {bi} h={h} must have -inf LSE");
-                    continue;
-                }
-                let mut m = f64::NEG_INFINITY;
-                let mut logits = Vec::with_capacity(klen as usize);
-                for ki in 0..klen as usize {
-                    let phys = pt_h[bi * max_pg + ki / pg] as usize;
-                    let poff = ki % pg;
-                    let mut dot = 0.0f64;
-                    for c in 0..d {
-                        dot += bf16(f64::from(q_h[(bi * hq + h) * d + c]))
-                            * bf16(f64::from(k_h[((kh * pool + phys) * pg + poff) * d + c]));
+        let nan_o: Vec<f32> = vec![f32::NAN; b * sq * hq * d];
+        let nan_lse: Vec<f32> = vec![f32::NAN; b * hq * sq];
+        let check_decode_ref = |tag: &str,
+                                lens_h: &[i32],
+                                got_o: &[f32],
+                                got_lse: &[f32],
+                                k_at: &dyn Fn(usize, usize, usize, usize) -> f32,
+                                v_at: &dyn Fn(usize, usize, usize, usize) -> f32| {
+            let mut want_o = vec![0.0f64; b * sq * hq * d];
+            for (bi, &klen) in lens_h.iter().enumerate() {
+                for h in 0..hq {
+                    let kh = h / (hq / hkv);
+                    if klen == 0 {
+                        assert!(
+                            got_lse[bi * hq + h].is_infinite() && got_lse[bi * hq + h].is_sign_negative(),
+                            "{tag} empty item {bi} h={h} must have -inf LSE"
+                        );
+                        continue;
                     }
-                    let sc = dot * scale_nat;
-                    m = m.max(sc);
-                    logits.push((phys, poff, sc));
-                }
-                let mut denom = 0.0f64;
-                let mut acc = vec![0.0f64; d];
-                for &(phys, poff, sc) in &logits {
-                    let w = (sc - m).exp();
-                    denom += w;
-                    for c in 0..d {
-                        acc[c] += w * bf16(f64::from(v_h[((kh * pool + phys) * pg + poff) * d + c]));
+                    let mut m = f64::NEG_INFINITY;
+                    let mut logits = Vec::with_capacity(klen as usize);
+                    for ki in 0..klen as usize {
+                        let mut dot = 0.0f64;
+                        for c in 0..d {
+                            dot += bf16(f64::from(q_h[(bi * hq + h) * d + c])) * bf16(f64::from(k_at(bi, kh, ki, c)));
+                        }
+                        let sc = dot * scale_nat;
+                        m = m.max(sc);
+                        logits.push((ki, sc));
                     }
-                }
-                let want_l = (m + denom.ln()) * std::f64::consts::LOG2_E;
-                assert!((f64::from(got_lse[bi * hq + h]) - want_l).abs() < 2e-2, "persistent decode bi={bi} h={h} lse mismatch");
-                for c in 0..d {
-                    want_o[(bi * hq + h) * d + c] = acc[c] / denom;
+                    let mut denom = 0.0f64;
+                    let mut acc = vec![0.0f64; d];
+                    for &(ki, sc) in &logits {
+                        let w = (sc - m).exp();
+                        denom += w;
+                        for c in 0..d {
+                            acc[c] += w * bf16(f64::from(v_at(bi, kh, ki, c)));
+                        }
+                    }
+                    let want_l = (m + denom.ln()) * std::f64::consts::LOG2_E;
+                    assert!((f64::from(got_lse[bi * hq + h]) - want_l).abs() < 2e-2, "{tag} bi={bi} h={h} lse mismatch");
+                    for c in 0..d {
+                        want_o[(bi * hq + h) * d + c] = acc[c] / denom;
+                    }
                 }
             }
+            assert_near(&format!("Blackwell decode {tag} out"), got_o, &want_o, 2e-2);
+        };
+        for &(tag, pg, max_pg, pool, persistent_ctas, lens_h) in &[
+            ("pg64", 64usize, 5usize, 16usize, 2u32, [0i32, 37, 0, 195, 64, 260, 13]),
+            ("pg128_carry", 128, 3, 12, 2, [0, 195, 64, 260, 0, 128, 300]),
+            ("pg16_batch", 16, 17, 24, 2, [0, 37, 0, 195, 64, 260, 13]),
+            ("pg128_nonpersist", 128, 3, 12, 0, [0, 195, 64, 260, 0, 128, 300]),
+        ] {
+            let k_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 23 + 11) % 15) as f32 - 7.0) * 0.05).collect();
+            let v_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 29 + 5) % 13) as f32 - 6.0) * 0.05).collect();
+            let pt_h: Vec<i32> = (0..b * max_pg).map(|i| ((i * 5 + 3) % pool) as i32).collect();
+            let spec = make_fwd(
+                &format!("rime_test_bw_paged_decode_{tag}"),
+                [64, 64, d as u32, 3, (hq / hkv) as u32, (hq / hkv) as u32],
+                AttentionMask::Full,
+                SwizzleMode::B128,
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: hq as u32,
+                    cache: Some(KeyCache {
+                        pages: Some(Pages { size: pg as u32, head_major: true }),
+                        sources: false,
+                        partials: false,
+                        codes: None,
+                    }),
+                    persistent_batch_ctas: persistent_ctas,
+                    ..AttentionSurface::default()
+                },
+            );
+            let emitted = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("paged decode {tag} emit: {e}"));
+            let kernel = load(&gpu, &emitted);
+            let k = upload(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_h);
+            let v = upload(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_h);
+            let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &lens_h).unwrap();
+            let pt = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, max_pg]), &pt_h).unwrap();
+            let out = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &nan_o);
+            let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq]), &nan_lse).unwrap();
+            stream.run(kernel.launch(&[&q, &k, &v, &lens, &pt], &[&out, &lse], &[scale]).unwrap()).unwrap();
+            let got_o = values(&mut stream, &out);
+            let got_lse = values(&mut stream, &lse);
+            check_decode_ref(
+                tag,
+                &lens_h,
+                &got_o,
+                &got_lse,
+                &|bi, kh, ki, c| {
+                    let phys = pt_h[bi * max_pg + ki / pg] as usize;
+                    k_h[((kh * pool + phys) * pg + ki % pg) * d + c]
+                },
+                &|bi, kh, ki, c| {
+                    let phys = pt_h[bi * max_pg + ki / pg] as usize;
+                    v_h[((kh * pool + phys) * pg + ki % pg) * d + c]
+                },
+            );
         }
-        assert_near("persistent Blackwell decode mixed empty+multi-tile out", &got_o, &want_o, 2e-2);
+
+        // Persistent sourced decode (`sources = true`, `pool_rows = 4`, out-of-range source index `9` clamped to `3`,
+        // mixed empty + aliased multi-tile items) verifies next-batch `%r_pf_src` + `%r_pf_len` prefetch end-to-end.
+        {
+            let (pool_rows, skv) = (4usize, 192usize);
+            let ks_h: Vec<f32> = (0..pool_rows * skv * hkv * d).map(|i| (((i * 17 + 3) % 15) as f32 - 7.0) * 0.05).collect();
+            let vs_h: Vec<f32> = (0..pool_rows * skv * hkv * d).map(|i| (((i * 31 + 7) % 13) as f32 - 6.0) * 0.05).collect();
+            let lens_s = [0i32, 37, 130, 0, 192, 65, 19];
+            let srcs_h = [2i32, 0, 3, 2, 1, 9, 0];
+            let sspec = make_fwd(
+                "rime_test_bw_persistent_sourced_num",
+                [64, 64, d as u32, 3, (hq / hkv) as u32, (hq / hkv) as u32],
+                AttentionMask::Full,
+                SwizzleMode::B128,
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: hq as u32,
+                    cache: Some(KeyCache { pages: None, sources: true, partials: false, codes: None }),
+                    persistent_batch_ctas: 2,
+                    ..AttentionSurface::default()
+                },
+            );
+            let sem = emit_attention_ptx(&sspec).expect("persistent sourced decode emit");
+            let ks = upload(&gpu, &mut stream, &sizes(&[pool_rows, skv, hkv, d]), &ks_h);
+            let vs = upload(&gpu, &mut stream, &sizes(&[pool_rows, skv, hkv, d]), &vs_h);
+            let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &lens_s).unwrap();
+            let srcs = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &srcs_h).unwrap();
+            let out = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &nan_o);
+            let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq]), &nan_lse).unwrap();
+            stream.run(load(&gpu, &sem).launch(&[&q, &ks, &vs, &lens, &srcs], &[&out, &lse], &[scale]).unwrap()).unwrap();
+            let got_o = values(&mut stream, &out);
+            let got_lse = values(&mut stream, &lse);
+            check_decode_ref(
+                "persistent_sourced",
+                &lens_s,
+                &got_o,
+                &got_lse,
+                &|bi, kh, ki, c| ks_h[(((srcs_h[bi] as usize).min(pool_rows - 1) * skv + ki) * hkv + kh) * d + c],
+                &|bi, kh, ki, c| vs_h[(((srcs_h[bi] as usize).min(pool_rows - 1) * skv + ki) * hkv + kh) * d + c],
+            );
+        }
 
         // Mixed empty + nonempty `window_size = 1`, `Hq=64, Hkv=1, packed=64` persistent decode (`most_tiles = 1`,
         // ring stages preserved across batch items): `kv_lens = [0, 17, 0, 5, 64, 1]` over `persistent_batch_ctas = 2`.
@@ -4324,6 +4395,7 @@ fn blackwell_pair_128x128_single_pass_backward_matches_fp64() {
     }
     for (tag, hd, dv, layout, hq, hkv, sq, skv, mask, cap_opt) in [
         ("d256_causal_bhsd", 256usize, 256usize, AttentionLayout::Bhsd, 2usize, 2usize, 193usize, 193usize, AttentionMask::Causal, None),
+        ("d128_full_bhsd", 128, 128, AttentionLayout::Bhsd, 2, 2, 260, 260, AttentionMask::Full, None),
         ("d128_gqa4_sw96_cap_bshd", 128, 128, AttentionLayout::Bshd, 4, 1, 193, 193, AttentionMask::SlidingWindow { window_size: 96 }, Some(15.0f64)),
     ] {
         let b = 1usize;
