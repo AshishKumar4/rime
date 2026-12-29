@@ -8730,7 +8730,8 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
           exact hnt (htake.mp ht)
         · exact hnonbw_tmem (fun h => hbw (by rcases hf with h1 | h1; exact h1.symm.trans h; rw [h1.1] at h; cases h))
       · exact hnonbw_tmem (by rw [hf_amp]; intro h; cases h)
-    simp only [WP.spec_ok, GemmPlanOk]
+    apply (WP.spec_ok _).mpr
+    simp only [GemmPlanOk]
     refine ⟨⟨trivial, by omega, fun _ => htm, fun h => absurd h.2 hnot_wo, htn, htk, hst1, fun _ => hst6, hst8',
       fun _ => ⟨hsb, hsbmod, by omega, hexact', fun h hn => (hsummary h (hsync hn)).trans (by omega), by omega⟩, ?_,
       hcl1, hcl4, fun h => hcg1 (hcg_kind h), hsteps, ?_,
