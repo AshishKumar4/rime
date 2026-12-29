@@ -9406,11 +9406,13 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         m.node(0, Op::Barrier, &[aux_b2], vec![aux_b3]);
         let s1 = m.op(0, Op::DynamicSlice, &[flat, i1, z0, z0], (Element::F32, &[1, 32, 16]));
         let s2 = m.op(0, Op::DynamicSlice, &[flat, i2, z0, z0], (Element::F32, &[1, 32, 16]));
-        let sum01 = m.op(0, Op::Binary(Binary::Add), &[s0, s1], (Element::F32, &[1, 32, 16]));
-        let sum = m.op(0, Op::Binary(Binary::Add), &[sum01, s2], (Element::F32, &[1, 32, 16]));
-        let prog = m.returns(&[sum, aux_b3]);
+        // Return the ordered layers directly (not a commutative sum) so any wrong reversal or
+        // permutation immediately fails parity against Host.
+        let prog = m.returns(&[s0, s1, s2, aux_b3]);
         let (dev, found, want) = both(&prog, &mut m.random);
         assert_eq!(found, want, "DUS -> Reverse -> prefix-Reshape -> DynamicSlice must match Host");
+        assert_ne!(found[0][0], found[0][1], "ordered slice 0 (a2) and slice 1 (a1) must differ");
+        assert_ne!(found[0][1], found[0][2], "ordered slice 1 (a1) and slice 2 (a0) must differ");
         assert!(
             !dev.tensors.iter().any(|t| t.shape.dims.first() == Some(&3)),
             "monolithic 3-layer DUS/Reverse/Reshape bank must be completely eliminated"
@@ -9449,25 +9451,48 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let s0 = m.op(0, Op::DynamicSlice, &[rev, z0, z0, z0], (Element::F32, &[1, 16, 16]));
         let s1 = m.op(0, Op::DynamicSlice, &[rev, c1, z0, z0], (Element::F32, &[1, 16, 16]));
         let s2 = m.op(0, Op::DynamicSlice, &[rev, c2, z0, z0], (Element::F32, &[1, 16, 16]));
-        let s01 = m.op(0, Op::Binary(Binary::Add), &[s0, s1], (Element::F32, &[1, 16, 16]));
-        let sum = m.op(0, Op::Binary(Binary::Add), &[s01, s2], (Element::F32, &[1, 16, 16]));
-        let prog = m.returns(&[sum, ez_bar]);
+        // Return the ordered post-barrier slices directly to verify exact reversed order.
+        let prog = m.returns(&[s0, s1, s2, ez_bar]);
         let (dev, found, want) = both(&prog, &mut m.random);
         assert_eq!(found, want, "decomposed Op::Barrier full-coverage DUS bank must match Host");
+        assert_ne!(found[0][0], found[0][1], "decomposed reversed slice 0 and slice 1 must differ");
+        assert_ne!(found[0][1], found[0][2], "decomposed reversed slice 1 and slice 2 must differ");
         assert!(
             !dev.tensors.iter().any(|t| t.shape.dims.first() == Some(&3)),
             "fenced full-coverage 3-layer bank must decompose across Op::Barrier"
         );
-        assert!(
-            dev.steps.iter().any(|s| matches!(s.action, Action::Barrier)),
-            "Op::Barrier fence must stay intact after bank decomposition"
+        let live_nodes = &dev.program.body_of(dev.program.main).nodes;
+        let bar_node = live_nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Barrier))
+            .expect("live main must retain Op::Barrier after bank decomposition");
+        assert_eq!(
+            (bar_node.operands.len(), bar_node.results.len()),
+            (4, 4),
+            "decomposed Op::Barrier must fence all 3 slices plus ez (4 operands/results)"
         );
+        let slice_results: Vec<Value> = bar_node
+            .results
+            .iter()
+            .copied()
+            .filter(|&v| dev.program.values[v].dims == [1, 16, 16])
+            .collect();
+        assert_eq!(slice_results.len(), 3, "live Op::Barrier must expose all 3 decomposed slice outputs");
+        for &v in &slice_results {
+            assert!(
+                dev.program
+                    .origins
+                    .get(&v)
+                    .is_some_and(|o| o.names.iter().any(|n| n == "scan_stack")),
+                "live decomposed barrier slice {v} must carry transferred checkpoint label"
+            );
+        }
+        // Each decomposed slice operand must still originate from a live pre-barrier producer.
+        let bar_pos = live_nodes.iter().position(|n| matches!(n.op, Op::Barrier)).unwrap();
+        let pre_defs: HashSet<Value> = live_nodes[..bar_pos].iter().flat_map(|n| &n.results).copied().collect();
         assert!(
-            dev.program
-                .origins
-                .values()
-                .any(|o| o.names.iter().any(|n| n == "scan_stack")),
-            "checkpoint label on fenced bank must transfer to decomposed fenced slices"
+            bar_node.operands.iter().all(|op| pre_defs.contains(op)),
+            "every decomposed Op::Barrier operand must be defined strictly before the barrier"
         );
 
         // Negative controls: partial multi-slice read (`[2, 16, 16]`), zero-sized slice (`[0, 16, 16]`),
@@ -9550,12 +9575,10 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let bank0 = m.splat(0, Element::Bf16, &[2, 128, 128], 0);
         let b1 = m.op(0, Op::DynamicUpdateSlice, &[bank0, r0, z0, z0, z0], (Element::Bf16, &[2, 128, 128]));
         let b2 = m.op(0, Op::DynamicUpdateSlice, &[b1, r1, c1, z0, z0], (Element::Bf16, &[2, 128, 128]));
-        let dev = compile(
-            m.returns(&[b2]),
-            &Options { deterministic: true, ..Options::default() },
-            &b300_1,
-        )
-        .expect("multi-launch split-K rime.gemm direct bank compiles");
+        let prog = m.returns(&[b2]);
+        let dev = compile(prog.clone(), &Options::default(), &b300_1)
+            .expect("multi-launch split-K rime.gemm direct bank compiles");
+        let host = compile(prog, &Options::default(), &Target::default()).expect("host compiles");
         let gemms: Vec<&Step> = dev
             .steps
             .iter()
@@ -9567,9 +9590,21 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "split-K bf16 rime.gemm must exercise the 2-launch (split + merge) kernel path"
         );
         let out_tensor = dev.outputs[0];
-        assert!(
-            gemms.iter().all(|s| dev.tensors[s.writes[0]].within.is_some_and(|(r, _)| r == out_tensor)),
-            "both 2-launch split-K rime.gemm steps must write directly into within views of output bank"
+        let mut slice_offsets: Vec<u64> = gemms
+            .iter()
+            .map(|s| {
+                let (root, off) = dev.tensors[s.writes[0]]
+                    .within
+                    .expect("split-K rime.gemm must write directly into a within view of output bank");
+                assert_eq!(root, out_tensor);
+                off
+            })
+            .collect();
+        slice_offsets.sort_unstable();
+        assert_eq!(
+            slice_offsets,
+            vec![0, 128 * 128 * 2],
+            "split-K rime.gemm direct bank views must land at distinct slice offsets [0, 32768]"
         );
         assert_eq!(
             count(&dev.steps, &|s| matches!(s.action, Action::Zero)),
@@ -9580,6 +9615,25 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")),
             0,
             "direct 2-launch split-K bank assembly must emit zero DUS copy loops"
+        );
+        // Verify numerical data at both slices (distinct non-zero rows in a0 vs a1) against Host.
+        let bf16_fill = |val: f64, elems: usize| -> Vec<u8> {
+            let mut b = [0u8; 2];
+            Number::Float(val).write(Element::Bf16, &mut b);
+            b.repeat(elems)
+        };
+        let inputs = vec![vec![
+            bf16_fill(0.25, 128 * 512),
+            bf16_fill(0.5, 128 * 512),
+            bf16_fill(0.125, 128 * 512),
+        ]];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_eq!(found, want, "direct 2-launch split-K bank assembly must match Host");
+        let half = 128 * 128 * 2;
+        assert_ne!(
+            found[0][0][..half], found[0][0][half..],
+            "bank slice 0 and slice 1 must contain distinct GEMM results"
         );
     }
 }

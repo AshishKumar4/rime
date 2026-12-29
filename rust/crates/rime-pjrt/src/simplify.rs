@@ -386,25 +386,25 @@ enum SliceConsumer {
 /// Lifts a static slice `(out_dims, start, stride)` backward through `Op::Reverse { dims: rev_dims }`
 /// when every reversed dimension has unit slice extent (`out_dims[d] == 1`).
 fn lift_slice_through_reverse(
-    (out_dims, start, stride): &SliceSpec,
+    (out_dims, start, stride): (&[u64], &[u64], &[u64]),
     src_dims: &[u64],
     rev_dims: &[usize],
 ) -> Option<SliceSpec> {
     if rev_dims.iter().any(|&d| out_dims[d] != 1) {
         return None;
     }
-    let mut next_start = start.clone();
+    let mut next_start = start.to_vec();
     for &d in rev_dims {
         next_start[d] = src_dims[d].checked_sub(1)?.checked_sub(next_start[d])?;
     }
-    Some((out_dims.clone(), next_start, stride.clone()))
+    Some((out_dims.to_vec(), next_start, stride.to_vec()))
 }
 
 /// Lifts a static slice `(out_dims, start, stride)` backward through an element-preserving
 /// `Op::Reshape` whose first `k` dimensions match `src_dims`, when all trailing dimensions `k..`
 /// are sliced in full with unit stride.
 fn lift_slice_through_prefix_reshape(
-    (out_dims, start, stride): &SliceSpec,
+    (out_dims, start, stride): (&[u64], &[u64], &[u64]),
     dst_dims: &[u64],
     src_dims: &[u64],
     k: usize,
@@ -455,8 +455,8 @@ fn all_leaf_slices(
                 if !all_leaf_slices(program, *dst, consumers_of, total_uses, live_non_slice, &mut child) {
                     return false;
                 }
-                for spec in &child {
-                    let Some(lifted) = lift_slice_through_reverse(spec, src_dims, dims) else {
+                for (od, st, sr) in &child {
+                    let Some(lifted) = lift_slice_through_reverse((od, st, sr), src_dims, dims) else {
                         return false;
                     };
                     leaves.push(lifted);
@@ -468,8 +468,9 @@ fn all_leaf_slices(
                 if !all_leaf_slices(program, *dst, consumers_of, total_uses, live_non_slice, &mut child) {
                     return false;
                 }
-                for spec in &child {
-                    let Some(lifted) = lift_slice_through_prefix_reshape(spec, dst_dims, src_dims, *prefix) else {
+                for (od, st, sr) in &child {
+                    let Some(lifted) = lift_slice_through_prefix_reshape((od, st, sr), dst_dims, src_dims, *prefix)
+                    else {
                         return false;
                     };
                     leaves.push(lifted);
@@ -494,7 +495,8 @@ fn collect_full_coverage_dus(
     }
     let mut cur = root;
     let mut pieces: Vec<(u64, u64, Value, Vec<u64>)> = Vec::new();
-    while let Some(&(old, upd, ref u_start)) = duses.get(&cur) {
+    while let Some((old, upd, u_start)) = duses.get(&cur) {
+        let (old, upd) = (*old, *upd);
         let upd_dims = &program.values[upd].dims;
         if upd_dims.contains(&0)
             || upd_dims.len() != bank_dims.len()
@@ -539,8 +541,10 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         // scan turns) are recognized as static slice consumers before `live_non_slice` runs.
         let mut pre_known: HashMap<Value, Literal> = known
             .iter()
-            .filter(|(&v, _)| program.values[v].dims.is_empty() && program.values[v].element.is_integer())
-            .map(|(&v, lit)| (v, lit.clone()))
+            .filter_map(|(&v, lit)| {
+                (program.values[v].dims.is_empty() && program.values[v].element.is_integer())
+                    .then(|| (v, lit.clone()))
+            })
             .collect();
         for node in &nodes {
             if let (Op::Constant(lit), [dst]) = (&node.op, &node.results[..])
@@ -987,7 +991,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         }
                         if let Some((src, rev_dims)) = reverses.get(&cur)
                             && let Some((next_dims, next_start, next_stride)) = lift_slice_through_reverse(
-                                &(cur_dims.clone(), cur_start.clone(), cur_stride.clone()),
+                                (&cur_dims, &cur_start, &cur_stride),
                                 &program.values[*src].dims,
                                 rev_dims,
                             )
@@ -1001,7 +1005,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         }
                         if let Some(&(src, k)) = prefix_reshapes.get(&cur)
                             && let Some((next_dims, next_start, next_stride)) = lift_slice_through_prefix_reshape(
-                                &(cur_dims.clone(), cur_start.clone(), cur_stride.clone()),
+                                (&cur_dims, &cur_start, &cur_stride),
                                 &program.values[cur].dims,
                                 &program.values[src].dims,
                                 k,
