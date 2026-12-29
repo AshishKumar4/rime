@@ -1011,8 +1011,10 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut same_bytes: HashMap<Value, Value> = HashMap::new();
         let mut concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
         let mut slices: HashMap<Value, (Value, Vec<u64>, Vec<u64>)> = HashMap::new();
+        let mut pads: HashMap<Value, (Value, Value, Vec<i64>, Vec<u64>)> = HashMap::new();
         let mut duses: HashMap<Value, (Value, Value, Vec<u64>)> = HashMap::new();
         let mut reverses: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
+        let mut rev_defs: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut prefix_reshapes: HashMap<Value, (Value, usize)> = HashMap::new();
         let mut fenced_banks: HashMap<Value, Vec<(Value, Vec<u64>)>> = HashMap::new();
         let mut gather_defs: HashMap<Value, Node> = HashMap::new();
@@ -1031,6 +1033,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 converts.clear();
                 same_bytes.clear();
                 slices.clear();
+                pads.clear();
+                rev_defs.clear();
                 gather_defs.clear();
                 gather_memo.clear();
                 // Decompose any pure disjoint full-coverage dim-0 DUS or `Concatenate` bank fenced
@@ -1147,6 +1151,82 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 node.op = Op::transpose(composed, &program.values[orig].dims);
                 node.operands[0] = orig;
             }
+            // Fold `Transpose(Broadcast(orig, bdims), perm)` into one monotone `Broadcast` when
+            // the permuted broadcast dimensions remain strictly increasing (or cancel to `orig`).
+            if let (Op::Transpose { dims: outer }, &[mid], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && let Some((orig, bdims)) = broadcasts.get(&mid).cloned()
+                && hosted.contains(&dst) == hosted.contains(&orig)
+            {
+                let mut inv = vec![0usize; outer.len()];
+                for (i, &d) in outer.iter().enumerate() {
+                    inv[d] = i;
+                }
+                let new_bdims: Vec<usize> = bdims.iter().map(|&d| inv[d]).collect();
+                if new_bdims.windows(2).all(|w| w[0] < w[1]) {
+                    if program.values[orig].dims == program.values[dst].dims
+                        && new_bdims.iter().copied().eq(0..program.values[orig].dims.len())
+                    {
+                        record_same(dst, orig, &mut same, &mut order_dependent);
+                        continue;
+                    }
+                    node.op = Op::Broadcast { dims: new_bdims };
+                    node.operands = vec![orig];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                }
+            }
+            // Simplify `Reverse`: drop size-0/1 axes, cancel/compose `Reverse(Reverse)` via axis
+            // symmetric difference, and drop axes invariant under `Op::Broadcast`.
+            if let (Op::Reverse { dims }, &[src], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+            {
+                let mut cur = src;
+                let mut cur_dims: Vec<usize> = dims
+                    .iter()
+                    .copied()
+                    .filter(|&d| program.values[dst].dims[d] > 1)
+                    .collect();
+                let mut changed = cur_dims.len() != dims.len();
+                if let Some((orig, inner)) = rev_defs.get(&cur).cloned()
+                    && hosted.contains(&dst) == hosted.contains(&orig)
+                {
+                    let mut merged: Vec<usize> = Vec::with_capacity(cur_dims.len() + inner.len());
+                    for d in inner.into_iter().chain(cur_dims) {
+                        if let Some(pos) = merged.iter().position(|&x| x == d) {
+                            merged.swap_remove(pos);
+                        } else if program.values[dst].dims[d] > 1 {
+                            merged.push(d);
+                        }
+                    }
+                    merged.sort_unstable();
+                    cur = orig;
+                    cur_dims = merged;
+                    changed = true;
+                }
+                if let Some((orig, bdims)) = broadcasts.get(&cur)
+                    && hosted.contains(&dst) == hosted.contains(orig)
+                {
+                    let before = cur_dims.len();
+                    cur_dims.retain(|&d| {
+                        bdims
+                            .iter()
+                            .enumerate()
+                            .any(|(k, &bd)| bd == d && program.values[*orig].dims[k] > 1)
+                    });
+                    changed |= cur_dims.len() != before;
+                }
+                if cur_dims.is_empty() {
+                    record_same(dst, cur, &mut same, &mut order_dependent);
+                    continue;
+                }
+                if changed {
+                    node.op = Op::Reverse { dims: cur_dims };
+                    node.operands = vec![cur];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                }
+            }
             // Fold explicit operand `Op::Transpose` directly into tensor-core `Op::Dot` when the
             // resulting contraction preserves output free-dimension order and lands natively in a
             // tensor-core kernel (`rime.gemm`, `rime.batched_gemm`, `rime.syrk`, or 1-group
@@ -1200,6 +1280,15 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         }
                     }
                 }
+            }
+            // Canonicalize `Select(Not(p), yes, no)` -> `Select(p, no, yes)` before constant/
+            // identical-arm elimination and CSE so negated predicates do not split CSE or leak `Not`.
+            if let (Op::Select, [predicate, yes, no]) = (&node.op, &node.operands[..])
+                && let Some(&orig_p) = nots.get(predicate)
+            {
+                node.operands = vec![orig_p, *no, *yes];
+                mark_order_dependent(&node, &mut order_dependent);
+                record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
             }
             // An optimizer may select a whole parameter bank against its old value. A
             // uniform predicate or identical alternatives need no data from the other arm.
@@ -1336,6 +1425,24 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
                 }
             }
+            // Collapse `Reshape(Broadcast(scalar, []))` directly into `Broadcast(scalar, [])`
+            // (or `scalar` when 0-D) so downstream broadcast rules still see the scalar source.
+            if let (Op::Reshape, &[mid], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && let Some((orig, bdims)) = broadcasts.get(&mid)
+                && bdims.is_empty()
+                && program.values[*orig].dims.is_empty()
+                && hosted.contains(&dst) == hosted.contains(orig)
+            {
+                let orig = *orig;
+                if program.values[dst].dims.is_empty() {
+                    record_same(dst, orig, &mut same, &mut order_dependent);
+                    continue;
+                }
+                node.op = Op::Broadcast { dims: Vec::new() };
+                node.operands = vec![orig];
+                mark_order_dependent(&node, &mut order_dependent);
+                record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+            }
             // Compose back-to-back `Op::Broadcast` into one direct broadcast.
             if let (Op::Broadcast { dims: outer }, &[mid], &[dst]) =
                 (&node.op, &node.operands[..], &node.results[..])
@@ -1391,6 +1498,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 let mut cur_stride = stride.clone();
                 let mut reshaped = false;
                 let mut bank_hit = false;
+                let mut pad_fill: Option<(Value, Value)> = None;
                 let mut discarded = Vec::new();
                 if !cur_dims.contains(&0) {
                     loop {
@@ -1412,6 +1520,66 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                             cur_stride = next_stride;
                             bank_hit = true;
                             continue;
+                        }
+                        if !hosted.contains(&dst)
+                            && let Some((p_src, p_val, low, interior)) = pads.get(&cur).cloned()
+                        {
+                            let src_dims = &program.values[p_src].dims;
+                            let mut all_pad = false;
+                            let mut all_in = true;
+                            let mut next_start = Vec::with_capacity(cur_dims.len());
+                            let mut next_stride = Vec::with_capacity(cur_dims.len());
+                            for d in 0..cur_dims.len() {
+                                let Some(span) = (cur_dims[d] - 1).checked_mul(cur_stride[d]) else {
+                                    all_in = false;
+                                    break;
+                                };
+                                let s_lo = i128::from(cur_start[d]);
+                                let s_hi = s_lo + i128::from(span);
+                                let step = i128::from(interior[d]) + 1;
+                                let in_lo = i128::from(low[d]);
+                                if src_dims[d] == 0 {
+                                    all_pad = true;
+                                    break;
+                                }
+                                let in_hi = in_lo + i128::from(src_dims[d] - 1) * step;
+                                let stride_aligned = cur_dims[d] == 1 || i128::from(cur_stride[d]) % step == 0;
+                                if s_hi < in_lo
+                                    || s_lo > in_hi
+                                    || (step > 1 && stride_aligned && (s_lo - in_lo).rem_euclid(step) != 0)
+                                {
+                                    all_pad = true;
+                                    break;
+                                }
+                                if s_lo >= in_lo
+                                    && s_hi <= in_hi
+                                    && stride_aligned
+                                    && (s_lo - in_lo) % step == 0
+                                    && let Ok(ns) = u64::try_from((s_lo - in_lo) / step)
+                                    && let Ok(nst) = u64::try_from(if cur_dims[d] == 1 {
+                                        1
+                                    } else {
+                                        i128::from(cur_stride[d]) / step
+                                    })
+                                {
+                                    next_start.push(ns);
+                                    next_stride.push(nst);
+                                } else {
+                                    all_in = false;
+                                }
+                            }
+                            if all_pad {
+                                pad_fill = Some((p_val, p_src));
+                                break;
+                            }
+                            if all_in {
+                                discarded.push(p_val);
+                                cur = p_src;
+                                cur_start = next_start;
+                                cur_stride = next_stride;
+                                bank_hit = true;
+                                continue;
+                            }
                         }
                         if let Some((old, upd, dus_start)) = duses.get(&cur).cloned() {
                             match slice_vs_update(
@@ -1512,7 +1680,28 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         break;
                     }
                 }
-                if bank_hit {
+                if let Some((p_val, p_src)) = pad_fill {
+                    discarded.push(p_src);
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        p_val,
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    if orig_out_dims.is_empty() {
+                        record_same(dst, fenced, &mut same, &mut order_dependent);
+                        continue;
+                    }
+                    node.op = Op::Broadcast { dims: Vec::new() };
+                    node.operands = vec![fenced];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                } else if bank_hit {
                     if !discarded.is_empty() {
                         cur = fence_discarded_order(
                             program,
@@ -1768,6 +1957,14 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let (Op::Slice { start, stride }, &[src]) = (&node.op, &node.operands[..]) {
                     slices.insert(node.results[0], (src, start.clone(), stride.clone()));
                 }
+                if let (Op::Pad { low, interior, .. }, &[src, pad_val], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(&dst)
+                    && !hosted.contains(&src)
+                    && !hosted.contains(&pad_val)
+                {
+                    pads.insert(dst, (src, pad_val, low.clone(), interior.clone()));
+                }
                 if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [dst]) =
                     (&node.op, &node.operands[..], &node.results[..])
                     && !hosted.contains(dst)
@@ -1778,10 +1975,11 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
                 if let (Op::Reverse { dims }, &[src], &[dst]) =
                     (&node.op, &node.operands[..], &node.results[..])
-                    && !hosted.contains(&dst)
-                    && !live_non_slice.contains(&dst)
                 {
-                    reverses.insert(dst, (src, dims.clone()));
+                    rev_defs.insert(dst, (src, dims.clone()));
+                    if !hosted.contains(&dst) && !live_non_slice.contains(&dst) {
+                        reverses.insert(dst, (src, dims.clone()));
+                    }
                 }
                 if let (Op::Reshape, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
                     && !hosted.contains(&dst)
@@ -2597,12 +2795,7 @@ mod tests {
 
     #[test]
     fn singleton_and_constant_gather_slice_broadcast_and_algebraic_identities_match_host() {
-        use std::rc::Rc;
-
-        use crate::compile::{Target, compile};
-        use crate::eval::{Alone, node as eval_node};
-        use crate::fuse::tests::{Maker, run};
-        use crate::options::Options;
+        use crate::fuse::tests::Maker;
 
         let mut m = Maker::new(187790);
         let one_row = m.param(Element::F32, &[1, 4]);
@@ -2745,8 +2938,6 @@ mod tests {
             "float Add(fv, +0.0) must NOT be simplified away (preserves -0.0 + +0.0 = +0.0)"
         );
 
-        let opts = Options::default();
-        let after = compile(simp, &opts, &Target::default()).expect("compile simplified");
         let f32s = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let inputs = vec![vec![
@@ -2757,6 +2948,19 @@ mod tests {
             vec![0u8, 1, 0, 1],
             f32s(&[-0.0, -2.5, f32::NEG_INFINITY, f32::INFINITY]),
         ]];
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            inputs,
+            "simplified program must match raw unsimplified evaluator bit-for-bit",
+        );
+    }
+
+    fn assert_simplified_matches_raw(orig: &Program, simp: Program, inputs: Vec<Vec<Vec<u8>>>, msg: &str) {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::run;
+        use crate::options::Options;
+
         let main_body = orig.body_of(orig.main);
         let call = Node {
             op: Op::Call { function: orig.main },
@@ -2765,12 +2969,148 @@ mod tests {
             captures: Vec::new(),
         };
         let raw_ins: Vec<Rc<Vec<u8>>> = inputs[0].iter().cloned().map(Rc::new).collect();
-        let want: Vec<Vec<u8>> = eval_node(&orig, &call, raw_ins, &Alone(0), None)
+        let want: Vec<Vec<u8>> = eval::node(orig, &call, raw_ins, &Alone(0), None)
             .expect("eval unsimplified")
             .into_iter()
             .map(|b| (*b).clone())
             .collect();
+        let after = compile(simp, &Options::default(), &Target::default()).expect("compile simplified");
         let got = run(&after, &inputs);
-        assert_eq!(got[0], want, "simplified program must match raw unsimplified evaluator bit-for-bit");
+        assert_eq!(got[0], want, "{msg}");
+    }
+
+    #[test]
+    fn whole_graph_layout_and_pad_simplifications_match_unsimplified_eval() {
+        use crate::fuse::tests::Maker;
+
+        let mut m = Maker::new(71);
+        let vec4 = m.param(Element::F32, &[4]);
+        let mat = m.param(Element::F32, &[2, 4]);
+        let pad_v = m.param(Element::F32, &[]);
+        let pred = m.param(Element::Pred, &[4]);
+        let alt_a = m.param(Element::F32, &[4]);
+        let alt_b = m.param(Element::F32, &[4]);
+
+        // 1. `Transpose(Broadcast(vec4, [1]), [0, 2, 1])` -> monotone `Broadcast(vec4, [2])`,
+        //    plus negative control `Transpose(Broadcast(mat, [0, 2]), [2, 1, 0])` (`new_bdims = [2, 0]`,
+        //    non-monotone) stays `Transpose`.
+        let b_vec = m.op(0, Op::Broadcast { dims: vec![1] }, &[vec4], (Element::F32, &[2, 4, 3]));
+        let out_tb = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[b_vec], (Element::F32, &[2, 3, 4]));
+        let b_mat = m.op(0, Op::Broadcast { dims: vec![0, 2] }, &[mat], (Element::F32, &[2, 3, 4]));
+        let out_tb_swap = m.op(0, Op::Transpose { dims: vec![2, 1, 0] }, &[b_mat], (Element::F32, &[4, 3, 2]));
+
+        // 2. `Select(Not(pred), alt_a, alt_b)` -> `Select(pred, alt_b, alt_a)` (CSEs with direct
+        //    `Select(pred, alt_b, alt_a)` and eliminates `Not`).
+        let not_p = m.op(0, Op::Unary(Unary::Not), &[pred], (Element::Pred, &[4]));
+        let out_sel_not = m.op(0, Op::Select, &[not_p, alt_a, alt_b], (Element::F32, &[4]));
+        let out_sel_dir = m.op(0, Op::Select, &[pred, alt_b, alt_a], (Element::F32, &[4]));
+
+        // 3. `Reshape(Broadcast(scalar, []))` -> `Broadcast(scalar, [])` directly on `pad_v`.
+        let b_sc = m.op(0, Op::Broadcast { dims: vec![] }, &[pad_v], (Element::F32, &[2, 3]));
+        let out_rb = m.op(0, Op::Reshape, &[b_sc], (Element::F32, &[6]));
+
+        // 4. `Reverse`: double-reverse cancels (`[0, 1]` then `[1, 0]` -> `mat`), and reversing
+        //    along a broadcast-added axis (`dim 0` of `Broadcast(vec4, [1])`) cancels to broadcast.
+        let rev1 = m.op(0, Op::Reverse { dims: vec![0, 1] }, &[mat], (Element::F32, &[2, 4]));
+        let out_rev_cancel = m.op(0, Op::Reverse { dims: vec![1, 0] }, &[rev1], (Element::F32, &[2, 4]));
+        let b_rev = m.op(0, Op::Broadcast { dims: vec![1] }, &[vec4], (Element::F32, &[3, 4]));
+        let out_rev_bcast = m.op(0, Op::Reverse { dims: vec![0] }, &[b_rev], (Element::F32, &[3, 4]));
+
+        // 5. `Slice(Pad)` with negative `low` and `interior > 0`:
+        //    - interior-aligned data slice pulls straight onto `mat` (drops `Pad`),
+        //    - strictly-in-pad border slice and interior-gap slice fold to `Broadcast(pad_v)`,
+        //    - partial slice overlapping both data and pad keeps `Pad`.
+        //    `mat [2, 4]` padded with `low=[-1, 2], high=[2, 1], interior=[0, 1]` -> `[3, 10]`:
+        //      dim 0: `src[1]` at `0`, high-pad at `1..=2`;
+        //      dim 1: low-pad at `0..=1`, `src` at `2, 4, 6, 8`, interior-pad at `3, 5, 7`, high-pad at `9`.
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![-1, 2], interior: vec![0, 1] },
+            &[mat, pad_v],
+            (Element::F32, &[3, 10]),
+        );
+        let out_pad_data = m.op(
+            0,
+            Op::Slice { start: vec![0, 2], stride: vec![1, 2] },
+            &[padded],
+            (Element::F32, &[1, 4]),
+        );
+        let out_pad_border = m.op(
+            0,
+            Op::Slice { start: vec![1, 0], stride: vec![1, 1] },
+            &[padded],
+            (Element::F32, &[2, 4]),
+        );
+        let out_pad_gap = m.op(
+            0,
+            Op::Slice { start: vec![0, 3], stride: vec![1, 2] },
+            &[padded],
+            (Element::F32, &[1, 3]),
+        );
+        let out_pad_mixed = m.op(
+            0,
+            Op::Slice { start: vec![0, 1], stride: vec![1, 1] },
+            &[padded],
+            (Element::F32, &[2, 4]),
+        );
+
+        let orig = m.returns(&[
+            out_tb,
+            out_tb_swap,
+            out_sel_not,
+            out_sel_dir,
+            out_rb,
+            out_rev_cancel,
+            out_rev_bcast,
+            out_pad_data,
+            out_pad_border,
+            out_pad_gap,
+            out_pad_mixed,
+        ]);
+        let mut simp = orig.clone();
+        simplify(&mut simp).expect("simplify");
+
+        let body = simp.body_of(simp.main);
+        let ops: Vec<&Op> = body.nodes.iter().map(|n| &n.op).collect();
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Transpose { .. })).count(),
+            1,
+            "monotone Transpose(Broadcast) must fold while non-monotone Transpose stays: {ops:?}"
+        );
+        assert!(!ops.iter().any(|op| matches!(op, Op::Unary(Unary::Not))), "Select(Not) must eliminate Not: {ops:?}");
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Select)).count(),
+            1,
+            "Select(Not(p), a, b) must canonicalize and CSE with Select(p, b, a): {ops:?}"
+        );
+        assert!(!ops.iter().any(|op| matches!(op, Op::Reshape)), "Reshape(Broadcast(scalar)) must fold: {ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, Op::Reverse { .. })), "both Reverses must cancel: {ops:?}");
+        assert_eq!(body.results[5], mat, "double reverse must forward directly to mat");
+        let pad_data_node = body.nodes.iter().find(|n| n.results == [out_pad_data]).expect("pad data slice");
+        assert_eq!(pad_data_node.operands, [mat], "interior-aligned Slice(Pad) must slice mat directly");
+        for (name, res) in [("border", out_pad_border), ("gap", out_pad_gap)] {
+            let n = body.nodes.iter().find(|n| n.results == [res]).expect(name);
+            assert!(
+                matches!(n.op, Op::Broadcast { ref dims } if dims.is_empty()) && n.operands == [pad_v],
+                "{name} Slice(Pad) must fold to Broadcast(pad_v), got {n:?}"
+            );
+        }
+        assert!(ops.iter().any(|op| matches!(op, Op::Pad { .. })), "partial mixed Slice(Pad) must retain Pad");
+
+        let f32s = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs = vec![vec![
+            f32s(&[1.25, -2.5, 3.75, -0.0]),
+            f32s(&[10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0]),
+            f32s(&[-7.5]),
+            vec![1u8, 0, 1, 0],
+            f32s(&[1.0, 2.0, 3.0, 4.0]),
+            f32s(&[5.0, 6.0, 7.0, 8.0]),
+        ]];
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            inputs,
+            "layout/pad simplifications must match raw evaluator bit-for-bit",
+        );
     }
 }
