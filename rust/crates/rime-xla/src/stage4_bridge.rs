@@ -2107,12 +2107,14 @@ pub(crate) fn finalize_stage4_compile_launches(
 
     let ptx_ceiling = if launch_inputs.iter().any(|i| i.emitted.prefers_mma_throughput) {
         match &req.ptxas_path {
-            Some(path) => match rime_ptx::ptxas::probe_ptxas_version(std::path::Path::new(path)) {
-                Ok((ver, _)) if rime_ptx::ptxas::ptxas_supports_mma_throughput(ver) => {
+            Some(path) => {
+                let (ver, _) = rime_ptx::ptxas::probe_ptxas_version(std::path::Path::new(path))?;
+                if rime_ptx::ptxas::ptxas_supports_mma_throughput(ver) {
                     rime_ptx::codegen::ir::PTX_MMA_THROUGHPUT_MIN_VERSION
+                } else {
+                    (0, 0)
                 }
-                _ => (0, 0),
-            },
+            }
             None => (
                 u32::from(req.target.driver_ptx_major),
                 u32::from(req.target.driver_ptx_minor),
@@ -3217,15 +3219,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let tmp = rime_fs::PrivateTempDir::new_in(&std::env::temp_dir(), "rime-mma-ptxas")
                 .expect("create temp dir");
-            for (tag, version_str, driver_ptx, expect_promoted) in [
-                ("old_ptxas_new_driver", "V12.9.86", (9u16, 4u16), false),
-                ("new_ptxas_old_driver", "V13.4.92", (8u16, 8u16), true),
-                ("new_ptxas_unspec_driver", "V13.4.92", (0u16, 0u16), true),
-            ] {
+            let run_mock_ptxas = |tag: &str, ver_out: &str, driver_ptx: (u16, u16)| {
                 let capture = tmp.path().join(format!("{tag}.captured.ptx"));
                 let fake_ptxas = tmp.path().join(format!("fake_ptxas_{tag}.sh"));
                 let script = format!(
-                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'Cuda compilation tools, release 0.0, {version_str}\\nBuild test_{tag}\\n'\n  exit 0\nfi\nfor arg in \"$@\"; do\n  case \"$arg\" in *.ptx) cp \"$arg\" '{}' ;; esac\ndone\nexit 1\n",
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '{ver_out}'\n  exit 0\nfi\nfor arg in \"$@\"; do\n  case \"$arg\" in *.ptx) cp \"$arg\" '{}' ;; esac\ndone\nexit 1\n",
                     capture.display()
                 );
                 std::fs::write(&fake_ptxas, script).unwrap();
@@ -3244,38 +3242,44 @@ mod tests {
                     ptxas_path: Some(fake_ptxas.display().to_string()),
                     scratch_dir: Some(tmp.path().display().to_string()),
                 };
-                // Mock `ptxas` exits 1 after capturing the exact PTX handed to `assemble_ptx`.
-                assert!(
-                    finalize_stage4_compile_launches(
-                        &req,
-                        TargetSm::Sm103a,
-                        scratch.clone(),
-                        vec![Stage4LaunchInput {
-                            emitted: preferred.clone(),
-                            operand_indices: vec![0],
-                            result_indices: vec![0],
-                            scratch_bindings: vec![(0, 0)],
-                            free_scalars: Vec::new(),
-                            zeroed_scratch_regions: Vec::new(),
-                            use_pdl: false,
-                        }],
-                        "rime.test_mma_tput_mixed_ceiling",
-                    )
-                    .is_err(),
-                    "{tag}"
+                let res = finalize_stage4_compile_launches(
+                    &req,
+                    TargetSm::Sm103a,
+                    scratch.clone(),
+                    vec![Stage4LaunchInput {
+                        emitted: preferred.clone(),
+                        operand_indices: vec![0],
+                        result_indices: vec![0],
+                        scratch_bindings: vec![(0, 0)],
+                        free_scalars: Vec::new(),
+                        zeroed_scratch_regions: Vec::new(),
+                        use_pdl: false,
+                    }],
+                    "rime.test_mma_tput_mixed_ceiling",
                 );
+                (res, capture)
+            };
+            for (tag, ver_out, driver_ptx, expect_promoted) in [
+                ("old_ptxas_new_driver", "Cuda compilation tools, release 12.9, V12.9.86\\nBuild test_old\\n", (9u16, 4u16), false),
+                ("new_ptxas_old_driver", "Cuda compilation tools, release 13.4, V13.4.92\\nBuild test_new\\n", (8u16, 8u16), true),
+                ("new_ptxas_unspec_driver", "Cuda compilation tools, release 13.4, V13.4.92\\nBuild test_unspec\\n", (0u16, 0u16), true),
+            ] {
+                let (res, capture) = run_mock_ptxas(tag, ver_out, driver_ptx);
+                assert!(res.is_err(), "{tag}");
                 let captured = std::fs::read_to_string(&capture).expect("captured PTX");
-                assert_eq!(
-                    captured.starts_with(".version 9.3\n"),
-                    expect_promoted,
-                    "{tag}: {captured}"
-                );
-                assert_eq!(
-                    captured.contains("    .pragma \"mma_throughput\";\n"),
-                    expect_promoted,
-                    "{tag}: {captured}"
-                );
+                assert_eq!(captured.starts_with(".version 9.3\n"), expect_promoted, "{tag}: {captured}");
+                assert_eq!(captured.contains("    .pragma \"mma_throughput\";\n"), expect_promoted, "{tag}: {captured}");
             }
+            // Failed version probe (missing required `Build ...` line) must propagate the error
+            // without falling back to plain PTX assembly.
+            let (bad_res, bad_capture) = run_mock_ptxas(
+                "bad_probe",
+                "Cuda compilation tools, release 13.4, V13.4.92\\n",
+                (9, 4),
+            );
+            let err = bad_res.expect_err("unparseable ptxas --version must fail");
+            assert!(matches!(err, XlaError::Ptx(_)), "expected XlaError::Ptx, got {err:?}");
+            assert!(!bad_capture.exists(), "must abort before invoking assemble_ptx");
         }
     }
 }
