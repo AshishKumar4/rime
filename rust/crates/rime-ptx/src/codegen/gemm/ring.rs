@@ -1364,13 +1364,15 @@ const fn blackwell_mixed_res_batch(n_subs: u32, passes: u32, side_is_f32: bool, 
 
 /// Exact number of blocking global residual-load batches per tile executed by a Blackwell
 /// `tcgen05` epilogue warp across both Phase-B coalesced (`coalesced_row_bytes >= 64`) and
-/// noncoalesced fallback (`coalesced_row_bytes == 0`) paths. Shared by emission and `cost.rs`.
+/// noncoalesced fallback (`coalesced_row_bytes == 0`, distinguishing 16 B hooked vector loads
+/// vs scalar enum `ResidualAdd` loads) paths. Shared by emission and `cost.rs`.
 pub(crate) fn blackwell_residual_load_batches(
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     out_dtype: GemmOutputDType,
     side_dtype: GemmOutputDType,
     coalesced_row_bytes: u32,
+    is_hooked: bool,
 ) -> u32 {
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
     let local_m = plan.tile_m / cta_group;
@@ -1434,8 +1436,12 @@ pub(crate) fn blackwell_residual_load_batches(
                 .saturating_mul(passes.div_ceil(batch));
         }
     }
-    // Noncoalesced fallback (`hooked.load_col_vector_sides` / `emit_accumulated`):
-    // `chunk = derive_drain_chunk_cols_capped(ep_tile_n, 16)`, `vlen = 8 / 4 / 1`.
+    // Noncoalesced fallback: hooked epilogues (`hooked::load_col_vector_sides`) issue 16 B vector
+    // loads (`4` elems for F32, `8` for BF16/F16) capped by `vlen`; enum `ResidualAdd` issues
+    // scalar per-element loads (`epilogue::emit_epilogue_load_f32`).
+    if !is_hooked {
+        return ep_tile_n.max(1);
+    }
     let chunk = derive_drain_chunk_cols_capped(ep_tile_n, 16);
     let vlen = if chunk.is_multiple_of(8) {
         8
@@ -1444,8 +1450,10 @@ pub(crate) fn blackwell_residual_load_batches(
     } else {
         1
     };
+    let hw_vec = (16 / side_dtype.element_bytes().max(1)).max(1);
+    let load_elems = vlen.min(hw_vec);
     let n_chunks = (ep_tile_n / chunk.max(1)).max(1);
-    n_chunks.saturating_mul(chunk.div_ceil(vlen))
+    n_chunks.saturating_mul(chunk.div_ceil(load_elems))
 }
 
 /// Derives the warp-local SMEM row width (`128` or `64` B/row of F32) for `CoalescedAdd::Residual`
