@@ -622,6 +622,27 @@ pub const fn funnel(low: u64, high: u64, by: u64) -> u64 {
     all / (1 << if by > 32 { 32 } else { by }) % (1 << 32)
 }
 
+const fn prmt_byte(all: u64, sel: u64) -> u64 {
+    let idx = sel % 8;
+    let byte = (all / (1u64 << (8 * idx))) % 256;
+    if sel >= 8 {
+        if byte >= 128 { 255 } else { 0 }
+    } else {
+        byte
+    }
+}
+
+/// Generic byte permute (`prmt.b32 d, a, b, c`): each output byte selects one of the eight bytes
+/// of `[a, b]` (or its sign-bit fill when selector bit 3 is set).
+pub const fn prmt(a: u64, b: u64, c: u64) -> u64 {
+    let all = joined(32, b, a);
+    let b0 = prmt_byte(all, c % 16);
+    let b1 = prmt_byte(all, (c / 16) % 16);
+    let b2 = prmt_byte(all, (c / 256) % 16);
+    let b3 = prmt_byte(all, (c / 4096) % 16);
+    b0 + b1 * 256 + b2 * 65536 + b3 * 16_777_216
+}
+
 pub const fn clz(width: u32, a: u64) -> u64 {
     (width - length(low(width, a) as u128)) as u64
 }

@@ -42,8 +42,8 @@ use crate::codegen::gemm::ring::{
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
-    Coords, FETCH_LANES, Fragment, ReadTile, Staging, emit_issue_read_tile, emit_read_fragment, stage_atom_bytes,
-    stage_lbo_sbo, staged_reads, with_tile_read_registers,
+    Coords, FETCH_LANES, Fragment, HOPPER_SETTLE_THREADS, ReadTile, Staging, emit_issue_read_tile,
+    emit_read_fragment, stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
@@ -1504,7 +1504,8 @@ fn build_stage4_hopper_wgmma(
         stages,
         tx_bytes > 0,
         a_bytes + b_bytes + scale_bytes,
-    );
+    )
+    .with_settle_threads(HOPPER_SETTLE_THREADS);
     // Operands read through programs (`hooked::Read`): A's rows span M, B's its N.
     let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None, spec.req.accurate);
     if !a_uses_tma {
@@ -1674,8 +1675,8 @@ fn build_stage4_hopper_wgmma(
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
 
-    // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, and all its lanes fetch the rows TMA cannot load,
-    // which warps 2..3 put in their place. Lanes with nothing to do leave.
+    // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, all lanes of warp 0 fetch rows TMA
+    // cannot load, and warps 1..3 (96 threads) settle them into place.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
     if staging.is_empty() {
         body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
@@ -1683,10 +1684,8 @@ fn build_stage4_hopper_wgmma(
         body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
         body.push("@!%p_wrap bra L_PROD_EXIT;".into());
     } else {
-        body.push("setp.ge.u32 %p_wrap, %r_tid, 64;".into());
-        body.push("@%p_wrap bra L_PROD_SETTLE;".into());
         body.push(format!("setp.ge.u32 %p_wrap, %r_tid, {FETCH_LANES};"));
-        body.push("@%p_wrap bra L_PROD_EXIT;".into());
+        body.push("@%p_wrap bra L_PROD_SETTLE;".into());
     }
     let out_tile_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
     // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`), a staged
@@ -1835,7 +1834,7 @@ fn build_stage4_hopper_wgmma(
                 }));
         });
         body.push("L_PROD_SETTLE:".into());
-        body.push("sub.u32 %r_tid, %r_tid, 64;".into());
+        body.push(format!("sub.u32 %r_tid, %r_tid, {FETCH_LANES};"));
         walk(&mut body, "SETTLE", &WsRing::start, &mut |body: &mut Vec<String>| {
             rings.push(producer_ring.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_SETTLE_NEXT_TILE"), raw,
                 |body: &mut Vec<String>, kidx: &str, sbase: &str| {

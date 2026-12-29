@@ -21092,20 +21092,11 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
   let i3 ← lift (UScalar.cast .U64 req.groups)
   let outputs ← core.num.U64.saturating_mul i2 i3
   let may_split ← codegen.gemm.plan.gemm_splits_k req exec_family
-  let pays ←
-    if may_split
-    then
-      do
-      let b ← codegen.gemm.plan.GemmKernelKind.is_tgmm req.kind
-      if b
-      then ok true
-      else ok (k_tiles >= 8#u32)
-    else ok false
   let (facts1, splits) ←
     if req.requested_splits > 0#u32
     then ok (facts, req.requested_splits)
     else
-      if pays
+      if may_split
       then
         do
         let steps ←
@@ -46163,6 +46154,46 @@ def codegen.semantics.funnel
   let i1 ← 1#u64 <<< by2
   let i2 ← all / i1
   i2 % i
+
+/-- [rime_ptx::codegen::semantics::prmt_byte]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs' -/
+def codegen.semantics.prmt_byte
+  (all : Std.U64) (sel : Std.U64) : Result Std.U64 := do
+  let idx ← sel % 8#u64
+  let i ← 8#u64 * idx
+  let i1 ← 1#u64 <<< i
+  let i2 ← all / i1
+  let byte ← i2 % 256#u64
+  if sel >= 8#u64
+  then
+    if byte >= 128#u64
+    then ok 255#u64
+    else ok 0#u64
+  else ok byte
+
+/-- [rime_ptx::codegen::semantics::prmt]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.prmt
+  (a : Std.U64) (b : Std.U64) (c : Std.U64) : Result Std.U64 := do
+  let all ← codegen.semantics.joined 32#u32 b a
+  let i ← c % 16#u64
+  let b0 ← codegen.semantics.prmt_byte all i
+  let i1 ← c / 16#u64
+  let i2 ← i1 % 16#u64
+  let b1 ← codegen.semantics.prmt_byte all i2
+  let i3 ← c / 256#u64
+  let i4 ← i3 % 16#u64
+  let b2 ← codegen.semantics.prmt_byte all i4
+  let i5 ← c / 4096#u64
+  let i6 ← i5 % 16#u64
+  let b3 ← codegen.semantics.prmt_byte all i6
+  let i7 ← b1 * 256#u64
+  let i8 ← b0 + i7
+  let i9 ← b2 * 65536#u64
+  let i10 ← i8 + i9
+  let i11 ← b3 * 16777216#u64
+  i10 + i11
 
 /-- [rime_ptx::codegen::semantics::clz]:
     Source: 'crates/rime-ptx/src/codegen/semantics.rs'

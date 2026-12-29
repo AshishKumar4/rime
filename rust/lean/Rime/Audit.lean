@@ -1069,6 +1069,8 @@ def guarantees : List Guarantee := [
     trusts := [`core.num.I128.rem_euclid] },
   { entry := `rime_ptx.codegen.semantics.funnel, proof := `Rime.Ptx.Semantics.funnel_refines
     domain := "every pair of 32-bit words and 32-bit amount: NV.PTX.Sem.Int.shf .r .clamp" },
+  { entry := `rime_ptx.codegen.semantics.prmt, proof := `Rime.Ptx.Semantics.prmt_refines
+    domain := "every triple of 64-bit words: NV.PTX.Sem.Int.prmt none" },
   { entry := `rime_ptx.codegen.semantics.popc, proof := `Rime.Ptx.Semantics.popc_refines
     domain := "every integer width of 8, 16, 32 or 64 bits and word: NV.PTX.Sem.Int.popc of the width's bits" },
   { entry := `rime_ptx.codegen.semantics.clz, proof := `Rime.Ptx.Semantics.clz_refines
