@@ -11992,7 +11992,6 @@ pub(crate) mod tests {
         };
         for (hd, dv) in [(128u32, 64u32), (256u32, 256u32)] {
             for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
-                let block_kv = if hd == 256 && sm == TargetSm::Sm80 { 32 } else { 64 };
                 let surface = AttentionSurface {
                     layout: AttentionLayout::Bhsd,
                     heads: 1,
@@ -12008,7 +12007,7 @@ pub(crate) mod tests {
                     format!("rime_test_block32_{hd}_{dv}_{sm:?}"),
                     sm,
                     AttentionDirection::Forward,
-                    (64, block_kv, hd, dv, 2),
+                    (64, 64, hd, dv, 2),
                     (1, 1, 1),
                     SwizzleMode::B128,
                     surface,
