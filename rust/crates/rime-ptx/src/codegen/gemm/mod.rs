@@ -11514,7 +11514,7 @@ mod tests {
         assert!(k.ptx_text.contains("cvt.rn.f16x2.e2m1x2"));
         assert!(!k.ptx_text.contains("mma.sync"));
         // Explicit `requested_tile_k = 128` also stays admitted and matches numerics.
-        let (_, plan_k128, _) = run_wo_gmm(
+        let (_, plan_k128, bufs_k128) = run_wo_gmm(
             TargetSm::Sm103a,
             facts,
             GemmPlanRequest { requested_tile_k: 128, ..req },
@@ -11523,7 +11523,8 @@ mod tests {
             Some(&gather),
         );
         assert_eq!((plan_k128.tile_m, plan_k128.tile_n, plan_k128.tile_k), (16, 64, 128));
-        let got = read_f32s(&bufs[5]);
+        let got_auto = read_f32s(&bufs[5]);
+        let got_k128 = read_f32s(&bufs_k128[5]);
         for row in [0usize, 1, 2, 6, 7, 15, 16, 21, 22, 25] {
             let grp = (0..g).find(|&eg| (row as i32) >= offsets[eg] && (row as i32) < offsets[eg + 1]);
             for col in [0usize, 15, 31, 47, 63] {
@@ -11543,11 +11544,13 @@ mod tests {
                     }
                 };
                 let tol = 1e-2f32.max(want.abs() * 1e-3);
-                assert!(
-                    (got[row * n_plain + col] - want).abs() <= tol,
-                    "tcgen05 nvfp4_w k128 mismatch at ({row},{col}): got {} want {want}",
-                    got[row * n_plain + col]
-                );
+                for (label, got) in [("auto", &got_auto), ("k128", &got_k128)] {
+                    assert!(
+                        (got[row * n_plain + col] - want).abs() <= tol,
+                        "tcgen05 nvfp4_w {label} mismatch at ({row},{col}): got {} want {want}",
+                        got[row * n_plain + col]
+                    );
+                }
             }
         }
 

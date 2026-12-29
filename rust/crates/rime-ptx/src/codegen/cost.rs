@@ -415,6 +415,29 @@ fn blackwell_drain_kind(
     {
         return None;
     }
+    if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan)
+        || crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan)
+    {
+        // Shared `weight_only::emit_tcgen05_was_a_epilogue_and_tail` always drains TMEM through
+        // an FP32 SMEM transpose buffer into coalesced 16B vectorized or scalar global stores.
+        let elem_bytes = req.output_dtype.element_bytes();
+        let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+        let can_vec16 = !drain.scratch
+            && !drain.inline_stores
+            && !req.accumulate
+            && (matches!(req.epilogue, GemmEpilogue::Plain) || req.epilogue.is_gated_packed())
+            && matches!(
+                req.output_dtype,
+                GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+            )
+            && (u64::from(out_n) * u64::from(elem_bytes)).is_multiple_of(16);
+        let vec_bytes = if can_vec16 { 16 } else { elem_bytes.max(1) };
+        return Some(BlackwellDrainKind::SmemCoalesced {
+            sub_bytes: 0,
+            stage_elem_bytes: 4,
+            vec_bytes,
+        });
+    }
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     if let Some(ep) = crate::codegen::gemm::persistent::blackwell_smem_epilogue(
         *req,
@@ -1472,6 +1495,11 @@ fn output_row_bytes(dtype: GemmOutputDType, cols: u32) -> f64 {
 
 fn stage_payload(req: &GemmPlanRequest, plan: &GemmLaunchPlan, a_rows: u32) -> f64 {
     let row = f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
+    if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan) {
+        let sf_b = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
+            * 1024.0;
+        return f64::from(plan.tile_m + plan.tile_n) * row + sf_b;
+    }
     let weight = if req.scale_mode.is_weight_only() && !crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan) {
         weight_bytes(req.scale_mode, plan.tile_k)
     } else {
@@ -1621,7 +1649,21 @@ fn gemm_work(
     let row = |raw: Option<RawOperand>, depth: u32| {
         raw.unwrap_or(RawOperand::Elements(req.dtype)).row_bytes(depth).map(f64::from)
     };
-    let b_row = |depth| if weights { Some(weight_bytes(req.scale_mode, depth)) } else { row(reads.b, depth) };
+    let sf_row = |depth: u32| -> f64 {
+        if !req.scale_mode.is_block_scaled() {
+            return 0.0;
+        }
+        let blk = if matches!(req.dtype, MmaDType::NvFp4) { 16u32 } else { 32u32 };
+        f64::from(depth.div_ceil(blk))
+    };
+    let a_row = |depth: u32| row(reads.a, depth).map(|r| r + sf_row(depth));
+    let b_row = |depth| {
+        if weights {
+            Some(weight_bytes(req.scale_mode, depth))
+        } else {
+            row(reads.b, depth).map(|r| r + sf_row(depth))
+        }
+    };
     let bw_a_peers = i64::from(plan.blackwell_a_mcast_peers());
     let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
@@ -1634,7 +1676,7 @@ fn gemm_work(
                     .saturating_mul(plan.blackwell_a_mcast_peers()),
             );
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = f64::from(req.m) * row(reads.a, req.k)?
+            let ops = f64::from(req.m) * a_row(req.k)?
                 + f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
             let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
             let res = f64::from(req.m) * output_row_bytes(req.output_dtype, out_n);
@@ -1646,7 +1688,8 @@ fn gemm_work(
             let tm = g.checked_mul(tiles(req.n, plan.tile_m))?;
             let tn = tiles(req.k, plan.tile_n);
             let d = tiles(m_per_g, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = f64::from(req.m) * (row(reads.a, req.n)? + b_row(req.k)?);
+            let tgmm_sf = sf_row(req.m) * f64::from(req.n + req.k);
+            let ops = f64::from(req.m) * (row(reads.a, req.n)? + row(reads.b, req.k)?) + tgmm_sf;
             let res = f64::from(req.groups.max(1))
                 * f64::from(req.n)
                 * f64::from(req.k)
@@ -1689,7 +1732,7 @@ fn gemm_work(
     // clip only at global `M`.
     let (a_lying, b_lying) = match req.kind {
         GemmKernelKind::Dense => (
-            (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * row(reads.a, req.k)?,
+            (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * a_row(req.k)?,
             tiles_m as f64 * f64::from(req.n) * b_row(req.k)?,
         ),
         GemmKernelKind::GroupedGmm => {
@@ -1715,12 +1758,12 @@ fn gemm_work(
                 f64::from(req.m)
             };
             (
-                tiles_n as f64 * a_rows_l2 * row(reads.a, req.k)?,
+                tiles_n as f64 * a_rows_l2 * a_row(req.k)?,
                 tiles_m as f64 * f64::from(req.n) * b_row(req.k)?,
             )
         }
         _ => (
-            steps * f64::from(a_rows) * row(reads.a, plan.tile_k)?,
+            steps * f64::from(a_rows) * a_row(plan.tile_k)?,
             steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?,
         ),
     };
@@ -1812,19 +1855,14 @@ fn gemm_work(
     } else if tcgen05_wasa {
         // `weight_only::build_tcgen05_block_scaled_was_a`: 64-thread W+sfa + 32-thread X+sfb
         // direct global -> swizzled SMEM loaders with zero decode ALU and native FP4/FP8 MMA.
+        // Scale-plane global/L2 traffic is already folded into `a_lying` and `b_lying` via `a_row`/`b_row`,
+        // and the FP32 SMEM transpose epilogue is accounted once by `blackwell_drain_kind`.
         let sf_b = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
             * 1024.0;
         let row_b = f64::from(plan.tile_k) * element;
-        let sf_blk = if matches!(req.dtype, MmaDType::NvFp4) { 16.0 } else { 32.0 };
-        let k_blks = f64::from(req.k) / sf_blk;
-        // Actual global/L2 scale-plane traffic (1 B per block per active row/col, not padded 512 B SMEM panels).
-        let sf_l2 = (tiles_n as f64 * f64::from(req.m) + tiles_m as f64 * f64::from(req.n)) * k_blks;
-        // Coalesced FP32 SMEM transpose epilogue: 4 B write + 4 B read per tile element.
-        let ep_transpose_smem = 2.0 * area as f64 * 4.0;
         copier_threads = 64;
-        producer_work.shared_bytes =
-            steps * (f64::from(plan.tile_m + plan.tile_n) * row_b + sf_b) + ep_transpose_smem;
-        producer_work.l2_bytes = a_lying + b_lying + sf_l2;
+        producer_work.shared_bytes = steps * (f64::from(plan.tile_m + plan.tile_n) * row_b + sf_b);
+        producer_work.l2_bytes = a_lying + b_lying;
     } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
         let codes = steps * f64::from(plan.tile_n * plan.tile_k * warps_m);
@@ -2247,7 +2285,14 @@ fn gemm_work(
                 extra_l1_bytes += ep_bytes;
             }
             BlackwellDrainKind::SmemCoalesced { stage_elem_bytes, vec_bytes, .. } => {
-                let staged_bytes = ep_elems * f64::from(stage_elem_bytes);
+                // W-as-A gated kernels transpose both gate and up accumulators (`tile_n`) through
+                // FP32 SMEM before writing `out_tile_n = tile_n / 2` global outputs.
+                let staged_elems = if tcgen05_wasa || tcgen05_weights {
+                    area as f64
+                } else {
+                    ep_elems
+                };
+                let staged_bytes = staged_elems * f64::from(stage_elem_bytes);
                 extra_l1_bytes += 2.0 * staged_bytes;
                 let vecs = ep_bytes / f64::from(vec_bytes);
                 tensor.integer_operations += 6.0 * vecs;
