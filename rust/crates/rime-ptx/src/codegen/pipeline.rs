@@ -642,8 +642,8 @@ impl Pairs {
 /// What the scalar stores of one launch show.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LaunchStores {
-    /// Pairs of each run that filled 16 bytes, aligned or not, and the statement that started it.
-    filling: BTreeSet<(u32, usize)>,
+    /// Pairs of each run that filled 16 bytes, aligned or not, and the first and last statements.
+    filling: BTreeSet<(u32, usize, usize)>,
     /// Per statement that started a run: where it first did, whether it did anywhere else, and whether always
     /// on 16 bytes.
     starts: BTreeMap<usize, (u64, bool, bool)>,
@@ -652,7 +652,12 @@ pub(crate) struct LaunchStores {
 impl LaunchStores {
     /// Adds what other clusters of the launch showed, whose sets `sets` gives the numbers of here.
     pub(crate) fn add(&mut self, other: Self, sets: &[u32]) {
-        self.filling.extend(other.filling.into_iter().map(|(set, first)| (sets[set as usize], first)));
+        self.filling.extend(
+            other
+                .filling
+                .into_iter()
+                .map(|(set, first, last)| (sets[set as usize], first, last)),
+        );
         for (pc, (at, elsewhere, all_aligned)) in other.starts {
             let known = self.starts.entry(pc).or_insert((at, elsewhere, all_aligned));
             known.1 |= elsewhere || known.0 != at;
@@ -670,8 +675,8 @@ pub(crate) struct StoreRuns {
     /// Statements that stored one after the other in one step of their loop, but not side by side.
     apart: BTreeSet<Pair>,
     /// Pairs of each run that filled 16 bytes in a launch whose runs from that statement all start aligned,
-    /// and the statement.
-    filled: BTreeSet<(BTreeSet<Pair>, usize)>,
+    /// and its first and last statements at that crossing.
+    filled: BTreeSet<(BTreeSet<Pair>, usize, usize)>,
 }
 
 impl StoreRuns {
@@ -706,7 +711,7 @@ impl StoreRuns {
             }
             for (_, run) in then.iter_mut().filter(|(lanes, _)| lanes & mask != 0) {
                 if !run.filled && run.bytes >= VECTOR_BYTES {
-                    launch.filling.insert((std::mem::take(&mut run.pairs), run.first));
+                    launch.filling.insert((std::mem::take(&mut run.pairs), run.first, next.pc));
                     run.filled = true;
                 }
             }
@@ -733,17 +738,17 @@ impl StoreRuns {
 
     /// Takes over what a launch that ended showed.
     pub(crate) fn end_launch(&mut self, launch: LaunchStores) {
-        for (pairs, first) in launch.filling {
+        for (pairs, first, last) in launch.filling {
             if matches!(launch.starts.get(&first), Some((_, true, true))) {
-                self.filled.insert((self.pairs.sets[pairs as usize].clone(), first));
+                self.filled.insert((self.pairs.sets[pairs as usize].clone(), first, last));
             }
         }
     }
 
     /// The first and last statement of a run that a vector store could replace.
     fn vector(&self) -> Option<(usize, usize)> {
-        let (pairs, first) = self.filled.iter().find(|(pairs, _)| pairs.is_disjoint(&self.apart))?;
-        Some((*first, pairs.last().map_or(*first, |(_, last)| *last)))
+        let (_, first, last) = self.filled.iter().find(|(pairs, _, _)| pairs.is_disjoint(&self.apart))?;
+        Some((*first, *last))
     }
 }
 
@@ -848,8 +853,8 @@ mod tests {
     /// A store's statement, address, bytes and synchronizations before it.
     type Store = (usize, u64, u32, u32);
 
-    /// Whether a vector store could replace scalar ones of `launches`, given per launch and lane.
-    fn coalesces(launches: &[&[&[Store]]]) -> bool {
+    /// The first and last statements of a run a vector store could replace across `launches`.
+    fn coalesced_span(launches: &[&[&[Store]]]) -> Option<(usize, usize)> {
         let mut runs = StoreRuns::default();
         for launch in launches {
             let mut shown = LaunchStores::default();
@@ -862,7 +867,12 @@ mod tests {
             }
             runs.end_launch(shown);
         }
-        runs.vector().is_some()
+        runs.vector()
+    }
+
+    /// Whether a vector store could replace scalar ones of `launches`, given per launch and lane.
+    fn coalesces(launches: &[&[&[Store]]]) -> bool {
+        coalesced_span(launches).is_some()
     }
 
     /// Three clusters that each break the same rules in places of their own, in every order and on one to three
@@ -1062,10 +1072,13 @@ mod tests {
             (0..4).map(|i| (1 + (first - 1 + i) % 2, start + 4 * i as u64, 4, 0)).collect()
         };
         let (skewed, low, high) = (alternating(1, 4), alternating(2, 32), alternating(2, 64));
-        assert!(coalesces(&[&[&skewed, &low, &high]]));
-        assert!(coalesces(&[&[&low, &skewed, &high]]));
-        assert!(coalesces(&[&[&low, &high, &skewed]]));
+        assert_eq!(coalesced_span(&[&[&skewed, &low, &high]]), Some((2, 1)));
+        assert_eq!(coalesced_span(&[&[&low, &skewed, &high]]), Some((2, 1)));
+        assert_eq!(coalesced_span(&[&[&low, &high, &skewed]]), Some((2, 1)));
         assert!(!coalesces(&[&[&skewed, &low]]));
+        // Alternating `A, B, A, B` (`1, 2, 1, 2`) at two aligned bases must report `(1, 2)` rather
+        // than `(1, 1)` from the BTreeSet maximum pair `(2, 1)`.
+        assert_eq!(coalesced_span(&[&[&alternating(1, 0), &alternating(1, 32)]]), Some((1, 2)));
     }
 
     #[test]

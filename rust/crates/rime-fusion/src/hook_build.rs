@@ -1187,10 +1187,46 @@ const fn map_compare(c: CompareOp) -> Compare {
     }
 }
 
+/// If `node` is a single-result zero-copy view over one source value (`Reshape`, `Bitcast`,
+/// `Transpose`, non-expanding `Broadcast`, identity `Slice`, or single-nonempty-operand
+/// `Concatenate`), returns that source `ValueId`.
+fn zero_copy_view_input(graph: &Graph, node: &crate::ir::Node) -> Option<ValueId> {
+    if node.results.len() != 1 {
+        return None;
+    }
+    match &node.op {
+        Op::Reshape | Op::Bitcast | Op::Transpose { .. } => Some(node.operands[0]),
+        Op::Broadcast { .. } => {
+            let src = node.operands[0];
+            (graph.value_shape(node.results[0]).num_elements()
+                <= graph.value_shape(src).num_elements())
+            .then_some(src)
+        }
+        Op::Slice { starts, limits, strides } => {
+            let src = node.operands[0];
+            let is_identity = starts.iter().all(|&s| s == 0)
+                && strides.iter().all(|&s| s == 1)
+                && limits == &graph.value_shape(src).dims;
+            is_identity.then_some(src)
+        }
+        Op::Concatenate { .. } => {
+            let mut nonempty = node
+                .operands
+                .iter()
+                .copied()
+                .filter(|&op| graph.value_shape(op).num_elements() != Some(0));
+            let first = nonempty.next()?;
+            nonempty.next().is_none().then_some(first)
+        }
+        _ => None,
+    }
+}
+
 /// Returns whether `v` has NO escaping live consumer outside `replaced_set` — walking forward
 /// through any peeled view/convert chain (`Reshape`, `Bitcast`, `Broadcast`, `Transpose`,
-/// `Convert`) so values stripped by `resolve_side_index` (such as `f32(term_bf16)`) or private
-/// view chains (`Reshape(Mul(...))`) are accurately recognized as feeding ONLY `replaced_set`.
+/// `Convert`, identity `Slice`, single-nonempty `Concatenate`) so values stripped by
+/// `resolve_side_index` (such as `f32(term_bf16)`) or private view chains (`Reshape(Mul(...))`)
+/// are accurately recognized as feeding ONLY `replaced_set`.
 fn value_feeds_only_region(
     graph: &Graph,
     index: &GraphIndex,
@@ -1212,10 +1248,8 @@ fn value_feeds_only_region(
             continue;
         }
         let unode = graph.node(u);
-        let is_peeled_wrapper = matches!(
-            unode.op,
-            Op::Convert | Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Transpose { .. }
-        );
+        let is_peeled_wrapper = matches!(unode.op, Op::Convert | Op::Broadcast { .. })
+            || zero_copy_view_input(graph, unode) == Some(v);
         if !is_peeled_wrapper
             || unode.results.len() != 1
             || !value_feeds_only_region(graph, index, unode.results[0], replaced_set, memo)
@@ -1229,7 +1263,8 @@ fn value_feeds_only_region(
 
 /// Returns whether `sv` is a private external side operand whose unabsorbed producer would stay
 /// register-fused inside XLA's elementwise fusion rather than being materialized in DRAM (an
-/// elementwise compute op, or an expanding broadcast, reachable through private view ops whose
+/// elementwise compute op, expanding broadcast, non-identity slice, multi-input concatenate, iota,
+/// or loop-fusable gather/dynamic-slice/pad/reverse reachable through private view ops whose
 /// values feed ONLY `replaced_set`).
 fn is_private_fusable_side(
     graph: &Graph,
@@ -1251,25 +1286,27 @@ fn is_private_fusable_side(
             return false;
         }
         let node = graph.node(pid);
-        // Classify pure view/layout ops (`Bitcast`, `Reshape`, `Transpose`, `Broadcast`) BEFORE
-        // `is_elementwise()` (since `Bitcast` is marked elementwise in `ir.rs`).
-        match &node.op {
-            Op::Broadcast { .. } => {
-                let src = node.operands[0];
-                if graph.value_shape(cur).num_elements() > graph.value_shape(src).num_elements() {
-                    return true;
-                }
-                if !value_feeds_only_region(graph, index, src, replaced_set, only_region_memo) {
-                    return false;
-                }
-                cur = src;
+        // Classify pure view/layout ops BEFORE `is_elementwise()` (since `Bitcast` is marked
+        // elementwise in `ir.rs`).
+        if let Some(src) = zero_copy_view_input(graph, node) {
+            if !value_feeds_only_region(graph, index, src, replaced_set, only_region_memo) {
+                return false;
             }
-            Op::Reshape | Op::Bitcast | Op::Transpose { .. } => {
-                let src = node.operands[0];
-                if !value_feeds_only_region(graph, index, src, replaced_set, only_region_memo) {
-                    return false;
-                }
-                cur = src;
+            cur = src;
+            continue;
+        }
+        if graph.value_shape(cur).num_elements() == Some(0) {
+            return false;
+        }
+        match &node.op {
+            Op::Broadcast { .. }
+            | Op::Slice { .. }
+            | Op::Concatenate { .. }
+            | Op::Iota { .. } => return true,
+            Op::Opaque { opcode }
+                if matches!(opcode.as_str(), "gather" | "dynamic-slice" | "pad" | "reverse") =>
+            {
+                return true;
             }
             Op::Constant(_) => return false,
             op if op.is_elementwise() => return true,
