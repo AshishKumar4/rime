@@ -3364,15 +3364,26 @@ pub(super) enum QueryTile {
 /// `tile` laid out `layout`.
 fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile, layout): (&str, QueryTile), (local, col): (&str, &str), dst: &str) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-    body.push(format!("mul.lo.u32 %r_pl_bytes, {col}, {elem};"));
+    if elem.is_power_of_two() {
+        body.push(format!("shl.b32 %r_pl_bytes, {col}, {};", elem.trailing_zeros()));
+    } else {
+        body.push(format!("mul.lo.u32 %r_pl_bytes, {col}, {elem};"));
+    }
     match layout {
         QueryTile::Atoms { pitch, swizzle } => {
             let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_cols());
-            body.extend([
-                format!("div.u32 %r_pl_atom, %r_pl_bytes, {atom};"),
-                format!("rem.u32 %r_pl_bytes, %r_pl_bytes, {atom};"),
-                format!("mad.lo.u32 {dst}, {local}, {atom}, %r_pl_bytes;"),
-            ]);
+            if atom.is_power_of_two() {
+                body.extend([
+                    format!("shr.u32 %r_pl_atom, %r_pl_bytes, {};", atom.trailing_zeros()),
+                    format!("and.b32 %r_pl_bytes, %r_pl_bytes, {};", atom - 1),
+                ]);
+            } else {
+                body.extend([
+                    format!("div.u32 %r_pl_atom, %r_pl_bytes, {atom};"),
+                    format!("rem.u32 %r_pl_bytes, %r_pl_bytes, {atom};"),
+                ]);
+            }
+            body.push(format!("mad.lo.u32 {dst}, {local}, {atom}, %r_pl_bytes;"));
             crate::codegen::tma::emit_tma_swizzle(body, dst, "%r_pl_bytes", swizzle);
             body.push(format!("mad.lo.u32 {dst}, %r_pl_atom, {}, {dst};", pitch * atom));
         }
@@ -3400,10 +3411,35 @@ fn emit_load_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
     }
 }
 
+/// Emits `f32` `(dst_a, dst_b)` of two adjacent 16-bit elements in one 4-byte aligned shared word at `at`.
+fn emit_load_query_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, (dst_a, dst_b): (&str, &str)) {
+    body.push(format!("ld.shared.b32 %b_pl_in, [{at}];"));
+    if spec.dtype == crate::codegen::ir::MmaDType::F16 {
+        body.extend([
+            "mov.b32 {%h_pl, %h_pl1}, %b_pl_in;".into(),
+            format!("cvt.f32.f16 {dst_a}, %h_pl;"),
+            format!("cvt.f32.f16 {dst_b}, %h_pl1;"),
+        ]);
+    } else {
+        body.extend([
+            "shl.b32 %r_pl_bytes, %b_pl_in, 16;".into(),
+            format!("mov.b32 {dst_a}, %r_pl_bytes;"),
+            "and.b32 %r_pl_bytes, %b_pl_in, 0xFFFF0000;".into(),
+            format!("mov.b32 {dst_b}, %r_pl_bytes;"),
+        ]);
+    }
+}
+
 /// Emits the store of `f32` `src`, rounded once to the queries' type, at shared address `at`.
 fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, src: &str) {
     let cvt = if spec.dtype == crate::codegen::ir::MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
     body.extend([format!("{cvt} %h_pl, {src};"), format!("st.shared.b16 [{at}], %h_pl;")]);
+}
+
+/// Emits the packed 32-bit store of two adjacent 16-bit elements `(src_a, src_b)` at 4-byte aligned `at`.
+fn emit_store_query_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: &str, (src_a, src_b): (&str, &str)) {
+    let cvt = if spec.dtype == crate::codegen::ir::MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+    body.extend([format!("{cvt} %b_pl_out, {src_b}, {src_a};"), format!("st.shared.b32 [{at}], %b_pl_out;")]);
 }
 
 /// Computes the 64-bit byte offset `((batch * seq + tok) * (rotary_dim / 2)) * 4` into `dst_u64`
@@ -3515,25 +3551,64 @@ pub(super) fn emit_query_prologue(
             "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_sin_base;".into(),
         ]);
     }
+    let interleaved_vec = prologue.rope.is_some_and(|rope| rope.interleaved) && elem == 2 && first.is_multiple_of(2);
     let pair = |body: &mut Vec<String>| {
         let Some(rope) = prologue.rope else { return };
+        if interleaved_vec {
+            body.extend([format!("mad.lo.u32 %r_pl_ca, %r_pl_p, 2, {first};"), "add.u32 %r_pl_cb, %r_pl_ca, 1;".into()]);
+            element(body, "%r_pl_ca", "%r_pl_a");
+            emit_load_query_pair(body, spec, "%r_pl_a", ("%f_pl_xa", "%f_pl_xb"));
+            return;
+        }
         if rope.interleaved {
             body.extend([format!("mad.lo.u32 %r_pl_ca, %r_pl_p, 2, {first};"), "add.u32 %r_pl_cb, %r_pl_ca, 1;".into()]);
+            element(body, "%r_pl_ca", "%r_pl_a");
+            element(body, "%r_pl_cb", "%r_pl_bb");
         } else {
-            body.extend([format!("add.u32 %r_pl_ca, %r_pl_p, {first};"), format!("add.u32 %r_pl_cb, %r_pl_ca, {};", rope.rotary_dim / 2)]);
+            body.extend([format!("add.u32 %r_pl_ca, %r_pl_p, {first};"), format!("add.u32 %r_pl_cb, %r_pl_ca, {pairs};")]);
+            element(body, "%r_pl_ca", "%r_pl_a");
+            let half_bytes = elem * pairs;
+            match layout {
+                QueryTile::Atoms { pitch, swizzle } => {
+                    let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_cols());
+                    if half_bytes.is_multiple_of(atom) {
+                        body.push(format!("add.u32 %r_pl_bb, %r_pl_a, {};", (half_bytes / atom) * pitch * atom));
+                    } else if half_bytes < atom
+                        && half_bytes.is_power_of_two()
+                        && atom.is_multiple_of(2 * half_bytes)
+                        && (first * elem).is_multiple_of(2 * half_bytes)
+                        && 1024u32.is_multiple_of(2 * half_bytes)
+                    {
+                        body.push(format!("xor.b32 %r_pl_bb, %r_pl_a, {half_bytes};"));
+                    } else {
+                        element(body, "%r_pl_cb", "%r_pl_bb");
+                    }
+                }
+                QueryTile::Rows => {
+                    let row_bytes = elem * spec.head_cols();
+                    let swz = crate::codegen::tma::row_bank_swizzle(row_bytes);
+                    let safe_xor = half_bytes.is_power_of_two()
+                        && (first * elem).is_multiple_of(2 * half_bytes)
+                        && row_bytes.is_multiple_of(2 * half_bytes)
+                        && 1024u32.is_multiple_of(2 * half_bytes)
+                        && (swz.bits() == 0 || half_bytes < (1u32 << (swz.base() + swz.shift())));
+                    if safe_xor {
+                        body.push(format!("xor.b32 %r_pl_bb, %r_pl_a, {half_bytes};"));
+                    } else {
+                        element(body, "%r_pl_cb", "%r_pl_bb");
+                    }
+                }
+            }
         }
-        element(body, "%r_pl_ca", "%r_pl_a");
-        element(body, "%r_pl_cb", "%r_pl_bb");
         emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
         emit_load_query_element(body, spec, "%r_pl_bb", "%f_pl_xb");
     };
     let turn = |body: &mut Vec<String>| {
         body.extend([
-            "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
-            "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_cos;".into(),
+            "mul.wide.u32 %rd_pl_row, %r_pl_p, 4;".into(),
+            "add.u64 %rd_pl_ptr, %rd_pl_row, %rd_pl_cos;".into(),
             "ld.global.f32 %f_pl_c, [%rd_pl_ptr];".into(),
-            "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
-            "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_cs;".into(),
+            "add.u64 %rd_pl_ptr, %rd_pl_row, %rd_pl_cs;".into(),
             "ld.global.f32 %f_pl_s, [%rd_pl_ptr];".into(),
             "mul.f32 %f_pl_ya, %f_pl_xb, %f_pl_s;".into(),
             "neg.f32 %f_pl_ya, %f_pl_ya;".into(),
@@ -3543,9 +3618,16 @@ pub(super) fn emit_query_prologue(
         ]);
     };
     // Columns `0..d` striped across the 32 lanes of the warp, skipping `[skip_from, skip_to)`.
-    let columns = |body: &mut Vec<String>, (skip_from, skip_to): (u32, u32), label: &str, each: &dyn Fn(&mut Vec<String>)| {
+    // Vectorizes adjacent 16-bit elements (`ld.shared.b32`) whenever bounds are even.
+    let columns = |body: &mut Vec<String>,
+                   (skip_from, skip_to): (u32, u32),
+                   label: &str,
+                   each_one: &dyn Fn(&mut Vec<String>),
+                   each_two: &dyn Fn(&mut Vec<String>)| {
+        let vec2 = elem == 2 && d.is_multiple_of(2) && skip_from.is_multiple_of(2) && skip_to.is_multiple_of(2);
+        let step = if vec2 { 64 } else { 32 };
         body.extend([
-            "mov.u32 %r_pl_c, %r_pl_l;".into(),
+            if vec2 { "shl.b32 %r_pl_c, %r_pl_l, 1;".into() } else { "mov.u32 %r_pl_c, %r_pl_l;".into() },
             format!("L_PL_{label}_{tag}:"),
             format!("setp.ge.u32 %p_pl_loop, %r_pl_c, {d};"),
             format!("@%p_pl_loop bra L_PL_{label}_END_{tag};"),
@@ -3559,11 +3641,16 @@ pub(super) fn emit_query_prologue(
             ]);
         }
         element(body, "%r_pl_c", "%r_pl_a");
-        emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
-        each(body);
+        if vec2 {
+            emit_load_query_pair(body, spec, "%r_pl_a", ("%f_pl_xa", "%f_pl_xb"));
+            each_two(body);
+        } else {
+            emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+            each_one(body);
+        }
         body.extend([
             format!("L_PL_{label}_NEXT_{tag}:"),
-            "add.u32 %r_pl_c, %r_pl_c, 32;".into(),
+            format!("add.u32 %r_pl_c, %r_pl_c, {step};"),
             format!("bra L_PL_{label}_{tag};"),
             format!("L_PL_{label}_END_{tag}:"),
         ]);
@@ -3597,7 +3684,18 @@ pub(super) fn emit_query_prologue(
         }
         let skip = if rope_first { (first, last) } else { (0, 0) };
         if skip.1 - skip.0 < d {
-            columns(body, skip, "SUM", &|body: &mut Vec<String>| body.push("fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into()));
+            columns(
+                body,
+                skip,
+                "SUM",
+                &|body: &mut Vec<String>| body.push("fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into()),
+                &|body: &mut Vec<String>| {
+                    body.extend([
+                        "fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into(),
+                        "fma.rn.f32 %f_pl_ss, %f_pl_xb, %f_pl_xb, %f_pl_ss;".into(),
+                    ]);
+                },
+            );
         }
         for delta in [16u32, 8, 4, 2, 1] {
             body.extend([
@@ -3626,26 +3724,61 @@ pub(super) fn emit_query_prologue(
             ]);
         }
     };
+    let normed_adj = |body: &mut Vec<String>, (xa, xb): (&str, &str), col: &str| {
+        if prologue.norm_eps.is_some() {
+            body.extend([
+                format!("mul.wide.u32 %rd_pl_ptr, {col}, 4;"),
+                "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_w;".into(),
+                "ld.global.f32 %f_pl_w, [%rd_pl_ptr];".into(),
+                "ld.global.f32 %f_pl_c, [%rd_pl_ptr + 4];".into(),
+                format!("mul.f32 {xa}, {xa}, %f_pl_r;"),
+                format!("mul.f32 {xb}, {xb}, %f_pl_r;"),
+                format!("mul.f32 {xa}, {xa}, %f_pl_w;"),
+                format!("mul.f32 {xb}, {xb}, %f_pl_c;"),
+            ]);
+        }
+    };
     if prologue.rope.is_some() {
         each_pair(body, "PAIR", &|body: &mut Vec<String>| {
             if !rope_first {
-                normed(body, "%f_pl_xa", "%r_pl_ca");
-                normed(body, "%f_pl_xb", "%r_pl_cb");
+                if interleaved_vec {
+                    normed_adj(body, ("%f_pl_xa", "%f_pl_xb"), "%r_pl_ca");
+                } else {
+                    normed(body, "%f_pl_xa", "%r_pl_ca");
+                    normed(body, "%f_pl_xb", "%r_pl_cb");
+                }
             }
             turn(body);
             if rope_first {
-                normed(body, "%f_pl_ya", "%r_pl_ca");
-                normed(body, "%f_pl_yb", "%r_pl_cb");
+                if interleaved_vec {
+                    normed_adj(body, ("%f_pl_ya", "%f_pl_yb"), "%r_pl_ca");
+                } else {
+                    normed(body, "%f_pl_ya", "%r_pl_ca");
+                    normed(body, "%f_pl_yb", "%r_pl_cb");
+                }
             }
-            emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_ya");
-            emit_store_query_element(body, spec, "%r_pl_bb", "%f_pl_yb");
+            if interleaved_vec {
+                emit_store_query_pair(body, spec, "%r_pl_a", ("%f_pl_ya", "%f_pl_yb"));
+            } else {
+                emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_ya");
+                emit_store_query_element(body, spec, "%r_pl_bb", "%f_pl_yb");
+            }
         });
     }
     if prologue.norm_eps.is_some() && last - first < d {
-        columns(body, (first, last), "REST", &|body: &mut Vec<String>| {
-            normed(body, "%f_pl_xa", "%r_pl_c");
-            emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
-        });
+        columns(
+            body,
+            (first, last),
+            "REST",
+            &|body: &mut Vec<String>| {
+                normed(body, "%f_pl_xa", "%r_pl_c");
+                emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+            },
+            &|body: &mut Vec<String>| {
+                normed_adj(body, ("%f_pl_xa", "%f_pl_xb"), "%r_pl_c");
+                emit_store_query_pair(body, spec, "%r_pl_a", ("%f_pl_xa", "%f_pl_xb"));
+            },
+        );
     }
     if prologue.keeps {
         // Synchronize the warp's element stores to row `%r_pl_r` before coalesced 16-byte row stores.
@@ -3703,7 +3836,7 @@ pub(super) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl>
         PtxRegDecl::named(PtxType::U32, &names),
         PtxRegDecl::named(PtxType::B32, &["%b_pl_in", "%b_pl_out"]),
         PtxRegDecl::named(PtxType::F32, &["%f_pl_ss", "%f_pl_r", "%f_pl_w", "%f_pl_xa", "%f_pl_xb", "%f_pl_ya", "%f_pl_yb", "%f_pl_c", "%f_pl_s"]),
-        PtxRegDecl::named(PtxType::B16, &["%h_pl"]),
+        PtxRegDecl::named(PtxType::B16, &["%h_pl", "%h_pl1"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_pl_row", "%rd_pl_ptr", "%rd_pl_w", "%rd_pl_cs", "%rd_pl_cos", "%rd_pl_qout", "%rd_pl_cos_base", "%rd_pl_sin_base"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_pl_in", "%p_pl_loop", "%p_pl_skip"]),
     ]

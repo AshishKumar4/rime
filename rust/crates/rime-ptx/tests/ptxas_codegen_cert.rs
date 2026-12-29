@@ -53,15 +53,15 @@ use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
-    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp,
-    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec,
-    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
-    emit_block_quantize_ptx, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
-    emit_gated_read_ptx_with_facts, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
-    emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_stream_mix_ptx,
-    emit_mixed_sources_ptx_with_options, emit_router_ptx, emit_row_chain_ptx,
-    emit_row_norm_bwd_ptx,
+    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixOptions, MhcStreamMixSpec,
+    MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode,
+    RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
+    RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
+    TopKMaskSpec, emit_block_quantize_ptx, emit_block_quantize_ptx_with_options,
+    emit_chunked_prefix_scan_ptx, emit_gated_read_ptx_with_facts, emit_gather_row_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
+    emit_mhc_stream_mix_ptx_with_options, emit_mixed_sources_ptx_with_options, emit_router_ptx,
+    emit_row_chain_ptx, emit_row_norm_bwd_ptx,
     emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
@@ -2535,23 +2535,28 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        for (tag, branch_dtype, backward) in [
-            ("rows_memblend_fwd", ReductionIoDType::Bf16, false),
-            ("rows_memblend_bwd", ReductionIoDType::Bf16, true),
-            ("rows_memblend_f32br_fwd", ReductionIoDType::F32, false),
-            ("rows_memblend_f32br_bwd", ReductionIoDType::F32, true),
+        for (tag, kind, branch_dtype, backward, emit_squares) in [
+            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false),
+            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false),
+            ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, false),
+            ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, true, false),
+            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, false, true),
         ] {
-            let g = emit_mhc_stream_mix_ptx(MhcStreamMixSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                branch_dtype,
-                kind: StreamMixKind::MemoryBlend,
-                streams: 4,
-                backward,
-                uses_pdl: pdl,
-                threads_per_block: 0,
-                row_width_hint: 2560,
-            })
+            let g = emit_mhc_stream_mix_ptx_with_options(
+                MhcStreamMixSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    branch_dtype,
+                    kind,
+                    streams: 4,
+                    backward,
+                    uses_pdl: pdl,
+                    threads_per_block: 0,
+                    row_width_hint: 2560,
+                },
+                MhcStreamMixOptions { emit_squares },
+                row_facts,
+            )
             .unwrap();
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
@@ -2824,6 +2829,26 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+            for (tag, threads) in [
+                ("rows_mxfp8_transposed_tiled_128t", 128u32),
+                ("rows_mxfp8_transposed_tiled_256t", 256u32),
+            ] {
+                let mx_tr = emit_block_quantize_ptx(BlockQuantizeSpec {
+                    transpose: true,
+                    threads_per_block: threads,
+                    ..bq_base
+                })
+                .unwrap();
+                check_clean_cubin(
+                    tag,
+                    &mx_tr,
+                    sm,
+                    &mx_tr.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
             for (tag, io_dt, tiled_r, tiled_c, has_live) in [
                 ("rows_mxfp8_dual_bf16_tiled", ReductionIoDType::Bf16, true, true, false),
                 ("rows_mxfp8_dual_f32_linear", ReductionIoDType::F32, false, false, false),
@@ -5493,27 +5518,33 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-        let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            top_k: 100,
-            emit_indices: true,
-            emit_values: true,
-            has_keep: false,
-            mask_output: false,
-            uses_pdl: pdl,
-            threads_per_block: 0,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "rows_s4_top_k_mask_k100",
-            &tkm_k,
-            sm,
-            &tkm_k.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
+        for (tag, top_k, emit_iv, has_keep, mask_output) in [
+            ("rows_s4_top_k_mask_k100", 100u32, true, false, false),
+            ("rows_s4_topk_radix_masked_bf16", 128u32, false, true, false),
+            ("rows_s4_topk_radix_mask_u8", 128u32, false, true, true),
+        ] {
+            let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                top_k,
+                emit_indices: emit_iv,
+                emit_values: emit_iv,
+                has_keep,
+                mask_output,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+            })
+            .unwrap();
+            check_clean_cubin(
+                tag,
+                &tkm_k,
+                sm,
+                &tkm_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         for (tag, op, excl, rev, chunked) in [
             ("rows_s4_prefix_scan_add_rev", PrefixScanOp::Add, true, true, true),
