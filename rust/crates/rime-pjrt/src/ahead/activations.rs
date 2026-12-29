@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use rime_algebra::remat::{LiveSpan, RematProblem, RematUnit, evaluate_peak};
 use rime_graph::{ALIGN, Memory};
 
-use super::{Insertions, Uses, rename, replay, seconds, splice_with_removed};
+use super::{Insertions, Uses, remap_tensor, rename, replay, seconds, splice_with_removed};
 use crate::compile::{Action, Step, Tensor, Until};
 use crate::partition::Speeds;
 use crate::Error;
@@ -231,8 +231,7 @@ impl Releases {
         // runs strictly before its anchor consumer.
         for (resume, mut group) in by_resume {
             group.sort_by_key(|cut| Reverse(cut.producer));
-            let resume_rebind = rebind_for.get(&resume).cloned().unwrap_or_default();
-            let before = &mut more.entry(resume).or_default().0;
+            let (before, resume_rebind) = more.entry(resume).or_default();
             for cut in group {
                 let mut emitted = if cut.defer {
                     steps[cut.producer].clone()
@@ -242,7 +241,8 @@ impl Releases {
                 if let Some(mut prod_rebind) = rebind_for.get(&cut.producer).cloned() {
                     rename(&mut emitted, &mut prod_rebind, tensors, memory);
                 }
-                let anchor = resume_rebind.get(&cut.anchor).copied().unwrap_or(cut.anchor);
+                let mut anchor = cut.anchor;
+                remap_tensor(&mut anchor, resume_rebind, tensors, memory);
                 let mut joined = emitted.reads.clone();
                 joined.push(anchor);
                 before.push(Step {
@@ -301,8 +301,8 @@ fn order_cover_units(changes: BTreeMap<usize, Affected>, touches: &HashMap<u32, 
         while let Some(idx) = queue.pop_front() {
             order.push(idx);
             for &(id, _) in &shared_units[idx].1 {
-                if let Some(peers) = by_slot.get(&id) {
-                    for &peer in peers {
+                if let Some(peers) = by_slot.remove(&id) {
+                    for peer in peers {
                         if !visited[peer] {
                             visited[peer] = true;
                             queue.push_back(peer);
@@ -469,23 +469,37 @@ mod tests {
         }
     }
 
+    fn assert_no_use_before_def(steps: &[Step], tensors: &[Tensor], external: &[usize]) {
+        let mut written: HashSet<usize> = external.iter().copied().collect();
+        for s in steps {
+            for &r in &s.reads {
+                let root = Tensor::root(tensors, r);
+                assert!(written.contains(&root), "use before def of tensor {r} (root {root}) in {:?}", s.action);
+            }
+            if !matches!(s.action, Action::Barrier) {
+                for &w in &s.writes {
+                    written.insert(Tensor::root(tensors, w));
+                }
+            }
+        }
+    }
+
     #[test]
     fn single_consumer_and_chained_anchor_deferral_and_exact_cover_dp() {
         let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
-        // 1. Single-consumer long-lived activation + zero-read launch + chained same-resume
-        //    anchor deferral:
+        // 1. Single-consumer long-lived activation + zero-read launch deferral cutting peak memory:
         //    - t0: external input (4 KiB)
         //    - step 0: produces t1 (1 MiB) from t0, read ONCE at step 4 (deferred, cost 0.0)
         //    - step 1: zero-read mask launch producing t2 (1 MiB), read ONCE at step 4 (deferred, cost 0.0)
-        //    - step 2: produces t3 (2 MiB) from t0, read at step 3 (peak) and step 4 (anchor for t1 & t2)
-        //    - step 3: produces t4 (2 MiB) from t3 (creates 4 MiB peak with t1, t2, t3 live)
-        //    - step 4: consumes t1, t2, t3, t4 -> external output t5 (4 KiB)
+        //    - step 2: produces t3 (4 MiB) from t0, read ONLY at step 3 (dies at peak_t4)
+        //    - step 3: produces t4 (64 KiB) from t3 (peak: t1+t2+t3+t4 = 6 MiB + 64 KiB; anchor for t1 & t2)
+        //    - step 4: consumes t1, t2, t4 -> external output t5 (4 KiB; live = 2 MiB + 64 KiB)
         let specs = [
             (4096, false),
             (1 << 20, true),
             (1 << 20, true),
-            (2 << 20, true),
-            (2 << 20, true),
+            (4 << 20, true),
+            (64 << 10, true),
             (4096, false),
         ];
         let (mut tensors, mut memory): (Vec<_>, Vec<_>) = specs.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
@@ -494,9 +508,11 @@ mod tests {
             launch_step("zero_read_t2", vec![], vec![2]),
             launch_step("prod_t3", vec![0], vec![3]),
             launch_step("peak_t4", vec![3], vec![4]),
-            launch_step("consume", vec![1, 2, 3, 4], vec![5]),
+            launch_step("consume", vec![1, 2, 4], vec![5]),
         ];
         let mut releases = Releases::new(&steps, &tensors, &memory, &speeds).expect("build releases");
+        let before_peak = evaluate_peak(&releases.problem, &vec![false; releases.cuts.len()]).expect("before peak");
+        assert_eq!(before_peak.peak_bytes, (6 << 20) + (64 << 10));
         // Both t1 (step 0) and zero-read t2 (step 1) must be zero-cost deferred cuts.
         let deferred: Vec<usize> = releases.cuts.iter().filter(|c| c.defer).map(|c| c.producer).collect();
         assert_eq!(deferred, vec![0, 1], "both single-consumer t1 and zero-read t2 must be deferred");
@@ -505,8 +521,7 @@ mod tests {
                 assert_eq!(releases.problem.units[idx].recompute_cost, 0.0);
             }
         }
-        // Baseline live peak at step 3 is t1(1M) + t2(1M) + t3(2M) + t4(2M) = 6 MiB.
-        // Cutting 2 MiB must pick both 0-cost deferrals without replaying t3.
+        // Cutting 2 MiB picks both 0-cost deferrals and reduces the realized live peak by 2 MiB.
         assert!(releases.advance(2 << 20, 0).expect("advance releases"));
         let orig_tensors = tensors.len();
         releases.install(&mut steps, &mut tensors, &mut memory, 0);
@@ -529,16 +544,14 @@ mod tests {
             pos("peak_t4") < pos("zero_read_t2") && pos("peak_t4") < pos("prod_t1") && pos("prod_t1") < pos("consume"),
             "deferred steps must run after peak_t4 and before consume"
         );
-        // Verify every tensor is written before its first read in the transformed schedule.
-        let mut written = HashSet::from([0usize]);
-        for s in &steps {
-            if !matches!(s.action, Action::Barrier) {
-                for &r in &s.reads {
-                    assert!(written.contains(&r), "use before def of tensor {r} in {:?}", s.action);
-                }
-            }
-            written.extend(&s.writes);
-        }
+        assert_no_use_before_def(&steps, &tensors, &[0]);
+        let after_rel = Releases::new(&steps, &tensors, &memory, &speeds).expect("after releases");
+        let after_peak = evaluate_peak(&after_rel.problem, &vec![false; after_rel.cuts.len()]).expect("after peak");
+        assert_eq!(
+            after_peak.peak_bytes,
+            (4 << 20) + (64 << 10),
+            "deferral must strictly reduce realized live peak from 6 MiB + 64 KiB to 4 MiB + 64 KiB"
+        );
 
         // 2. Non-deferred replay feeding a deferred consumer (`rebind_for` updates moved step's read):
         //    - step 0: t1 = f(t0) [1 MiB], read at step 1 and step 3 -> non-deferred replay at step 3
@@ -575,18 +588,59 @@ mod tests {
             .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "p3_defer"))
             .expect("p3_defer moved");
         assert_ne!(p3_moved.reads[0], 1, "deferred p3 must rebind read of replayed t1 to fresh replay slot");
-        let mut written2 = HashSet::from([0usize]);
-        for s in &s2 {
-            if !matches!(s.action, Action::Barrier) {
-                for &r in &s.reads {
-                    assert!(written2.contains(&r), "use before def of tensor {r} in {:?}", s.action);
-                }
-            }
-            written2.extend(&s.writes);
-        }
+        assert_no_use_before_def(&s2, &t2, &[0]);
 
-        // 3. Exact brute-force oracle verification of `cover()` across shared inputs, independent
-        //    units, and over-budget clamping (including duplicate `required_when_dropped` entries).
+        // 2b. View anchor of a replayed root: when `p1`'s output `t2` is replayed at step 4 (for
+        //     consumers 4 and 5) and deferred `p0` at step 5 uses a `within` view `t2_view` of
+        //     `t2` as its anchor, `install()` must mint one rebound view on the replayed root and
+        //     share it between the inserted `Barrier` and `p5` so old `t2` dies at step 2.
+        let specs_v = [
+            (4096, false),
+            (1 << 20, true),
+            (1 << 20, true),
+            (2 << 20, true),
+            (64 << 10, true),
+            (4096, false),
+            (4096, false),
+        ];
+        let (mut tv, mut mv): (Vec<_>, Vec<_>) = specs_v.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
+        let (mut t2_view, t2_view_mem) = make_tensor(512 << 10, false);
+        t2_view.within = Some((2, 0));
+        tv.push(t2_view); // tensor 7 = view of root 2
+        mv.push(t2_view_mem);
+        let mut sv = vec![
+            launch_step("p0", vec![0], vec![1]),
+            launch_step("p1", vec![0], vec![2]),
+            launch_step("p2", vec![2], vec![3]),
+            launch_step("p3", vec![3], vec![4]),
+            launch_step("p4", vec![2, 4], vec![5]),
+            launch_step("p5", vec![1, 7], vec![6]),
+        ];
+        let mut relv = Releases::new(&sv, &tv, &mv, &speeds).expect("build releases view anchor");
+        assert_eq!(relv.cuts.len(), 2, "expected deferred p0 and replayed p1");
+        assert_eq!(relv.cuts[0].anchor, 7, "p0 must select within-view tensor 7 as its anchor");
+        for cut in &mut relv.cuts {
+            cut.proposal = Some(0);
+        }
+        relv.install(&mut sv, &mut tv, &mut mv, 0);
+        assert_no_use_before_def(&sv, &tv, &[0]);
+        let p2_pos = sv.iter().position(|s| matches!(&s.action, Action::Launch(k) if k.name == "p2")).unwrap();
+        let p0_pos = sv.iter().position(|s| matches!(&s.action, Action::Launch(k) if k.name == "p0")).unwrap();
+        let p5_pos = sv.iter().position(|s| matches!(&s.action, Action::Launch(k) if k.name == "p5")).unwrap();
+        let bar_anchor = sv[p0_pos - 1].reads[1];
+        let p5_view = sv[p5_pos].reads[1];
+        assert_eq!(bar_anchor, p5_view, "Barrier and p5 must share one rebound view ID");
+        assert_ne!(bar_anchor, 7, "view anchor must be rebound off old view 7");
+        let (replayed_root, off) = tv[bar_anchor].within.expect("rebound anchor stays a view");
+        assert_ne!(replayed_root, 2, "rebound view must point to the replayed root, not old root 2");
+        assert_eq!(off, 0);
+        assert!(
+            sv[p2_pos + 1..].iter().all(|s| !s.reads.contains(&2) && !s.reads.contains(&7)),
+            "old root 2 and old view 7 must have zero post-p2 uses so old storage dies before peak"
+        );
+
+        // 3. Exact brute-force oracle verification of `cover()` at `at = 10` across shared inputs,
+        //    independent units, and over-budget clamping (including duplicate `required_when_dropped`).
         let problem = RematProblem {
             spans: vec![
                 // Shared non-live inputs (0, 1) extended when units drop.
@@ -615,39 +669,68 @@ mod tests {
             dependencies: Vec::new(),
             memory_budget_bytes: 0,
         };
-        let base_eval = evaluate_peak(&problem, &[false; 6]).expect("base eval");
+        let live_at_10 = |dropped: &[bool]| -> (u64, f64) {
+            let mut active: HashMap<u32, u64> = HashMap::new();
+            for span in &problem.spans {
+                if span.start <= 10 && 10 < span.end {
+                    let omitted = span.remat_unit.is_some_and(|u| {
+                        dropped[u as usize] && span.forward_end <= 10 && 10 < span.recompute_start
+                    });
+                    if !omitted {
+                        active
+                            .entry(span.storage_group)
+                            .and_modify(|b| *b = (*b).max(span.bytes))
+                            .or_insert(span.bytes);
+                    }
+                }
+            }
+            let mut cost = 0.0;
+            for (unit, &drop_it) in problem.units.iter().zip(dropped) {
+                if drop_it {
+                    cost += unit.recompute_cost;
+                    for &(g, s, e, b) in &unit.required_when_dropped {
+                        if s <= 10 && 10 < e {
+                            active.entry(g).and_modify(|cur| *cur = (*cur).max(b)).or_insert(b);
+                        }
+                    }
+                }
+            }
+            (active.values().sum(), cost)
+        };
+        let (base_at_10, _) = live_at_10(&[false; 6]);
+        assert_eq!(base_at_10, 102_400);
         for short in [4096u64, 16384, 32768, 49152, 65536, 90112] {
             let picked = cover(&problem, &[false; 6], 10, short);
             let mut chosen = [false; 6];
             for &u in &picked { chosen[u] = true; }
-            let got_eval = evaluate_peak(&problem, &chosen).expect("chosen eval");
-            let got_saved = base_eval.peak_bytes.saturating_sub(got_eval.peak_bytes);
-            // Exhaustive 2^6 oracle over exact `evaluate_peak`.
+            let (got_live, got_cost) = live_at_10(&chosen);
+            let got_saved = base_at_10.saturating_sub(got_live);
+            assert!(got_saved > 0, "short={short}: must achieve positive savings at at=10");
+            // Independent exhaustive 2^6 slot-liveness oracle at `at = 10`.
             let mut best_fit: Option<(f64, u64)> = None;
             let mut best_max: Option<(u64, f64)> = None;
             for mask in 0usize..(1 << 6) {
                 let mut d = [false; 6];
                 for (u, slot) in d.iter_mut().enumerate() { *slot = (mask >> u) & 1 != 0; }
-                let ev = evaluate_peak(&problem, &d).expect("oracle eval");
-                let saved = base_eval.peak_bytes.saturating_sub(ev.peak_bytes);
-                if saved >= short && best_fit.is_none_or(|(c, _)| ev.recompute_cost < c) {
-                    best_fit = Some((ev.recompute_cost, saved));
+                let (live, cost) = live_at_10(&d);
+                let saved = base_at_10.saturating_sub(live);
+                if saved >= short && best_fit.is_none_or(|(c, _)| cost < c) {
+                    best_fit = Some((cost, saved));
                 }
-                if best_max.is_none_or(|(s, c)| saved > s || (saved == s && ev.recompute_cost < c)) {
-                    best_max = Some((saved, ev.recompute_cost));
+                if best_max.is_none_or(|(s, c)| saved > s || (saved == s && cost < c)) {
+                    best_max = Some((saved, cost));
                 }
             }
             if let Some((opt_cost, _)) = best_fit {
                 assert!(got_saved >= short, "short={short}: saved {got_saved} < {short}");
                 assert!(
-                    (got_eval.recompute_cost - opt_cost).abs() <= 1e-12,
-                    "short={short}: got cost {} want optimal {opt_cost}",
-                    got_eval.recompute_cost
+                    (got_cost - opt_cost).abs() <= 1e-12,
+                    "short={short}: got cost {got_cost} want optimal {opt_cost}"
                 );
             } else {
                 let (max_saved, opt_cost) = best_max.unwrap();
                 assert_eq!(got_saved, max_saved, "short={short}: infeasible must hit max saving");
-                assert!((got_eval.recompute_cost - opt_cost).abs() <= 1e-12);
+                assert!((got_cost - opt_cost).abs() <= 1e-12);
             }
         }
     }

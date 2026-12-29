@@ -2247,7 +2247,7 @@ fn stand_in_allocation_ooms_preserve_host_device_and_vmm_rollback() {
 
 #[test]
 fn graph_fill_nodes_support_4_2_and_1_byte_aligned_spans() {
-    let driver = Driver::take();
+    let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
 

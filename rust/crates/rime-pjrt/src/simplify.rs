@@ -171,11 +171,12 @@ fn constant_gather_slice(
         return None;
     }
     if !lit.splat
-        && gather
-            .starts
-            .iter()
-            .zip(&starts_shape.dims)
-            .any(|(mapped, &ext)| mapped.is_some() && ext != 1)
+        && (gather.starts.iter().filter(|mapped| mapped.is_none()).count() > 1
+            || gather
+                .starts
+                .iter()
+                .zip(&starts_shape.dims)
+                .any(|(mapped, &ext)| mapped.is_some() && ext != 1))
     {
         return None;
     }
@@ -203,6 +204,19 @@ fn constant_gather_slice(
     }
     let el = starts_shape.element;
     let w = el.bytes();
+    let next = if lit.splat {
+        0
+    } else {
+        let mut stride = w;
+        let mut found = 0;
+        for (mapped, &ext) in gather.starts.iter().zip(&starts_shape.dims).rev() {
+            if mapped.is_none() {
+                found = stride;
+            }
+            stride = stride.checked_mul(usize::try_from(ext).ok()?)?;
+        }
+        found
+    };
     let mut slice_start = Vec::with_capacity(src_shape.dims.len());
     for (part, &extent) in gather.from.iter().zip(&src_shape.dims) {
         let start = match part.start {
@@ -211,7 +225,7 @@ fn constant_gather_slice(
                 let bytes = if lit.splat {
                     &lit.bytes[..]
                 } else {
-                    let lo = nth.checked_mul(w)?;
+                    let lo = nth.checked_mul(next)?;
                     lit.bytes.get(lo..lo.checked_add(w)?)?
                 };
                 let raw = Number::read(el, bytes).integer(el);
@@ -260,9 +274,10 @@ fn algebraic_identity(
         (lit.splat && program.values[v].element == Element::Pred).then(|| lit.bytes[0] != 0)
     };
     let float_is_one = |v: Value| {
-        let lit = known.get(&v)?;
-        let el = program.values[v].element;
-        lit.splat && el.class() == Class::Float && Number::read(el, &lit.bytes).float() == 1.0
+        known.get(&v).is_some_and(|lit| {
+            let el = program.values[v].element;
+            lit.splat && el.class() == Class::Float && Number::read(el, &lit.bytes).float() == 1.0
+        })
     };
     match (&node.op, &node.operands[..]) {
         (Op::Unary(Unary::Not), &[x]) if dst_el == Element::Pred => {
@@ -1559,6 +1574,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 (&node.op, &node.operands[..], &node.results[..])
                 && let Some((base, bdims)) = broadcasts.get(&cur).cloned()
                 && !hosted.contains(&dst)
+                && !hosted.contains(&cur)
                 && !hosted.contains(&base)
                 && !program.values[dst].dims.contains(&0)
             {
@@ -2584,7 +2600,10 @@ mod tests {
 
     #[test]
     fn singleton_and_constant_gather_slice_broadcast_and_algebraic_identities_match_host() {
+        use std::rc::Rc;
+
         use crate::compile::{Target, compile};
+        use crate::eval::{Alone, node as eval_node};
         use crate::fuse::tests::{Maker, run};
         use crate::options::Options;
 
@@ -2597,7 +2616,7 @@ mod tests {
         let fv = m.param(Element::F32, &[4]);
 
         // 1. Singleton-group `Gather([1, 4], dyn_idx: [3]) -> [3, 4]` (expanding: dst > src!)
-        //    must lower directly to `Broadcast`, eliminating `Op::Gather`.
+        //    must lower directly to `Broadcast`, eliminating `Op::Gather` inside `simplify()`.
         let g_single = Gather {
             from: vec![
                 Along { start: Some(0), at: None, size: 1 },
@@ -2605,11 +2624,18 @@ mod tests {
             ],
             starts: vec![Some(0)],
         };
-        let out_single = m.op(0, Op::Gather(g_single.clone()), &[one_row, dyn_idx], (Element::F32, &[3, 4]));
+        let out_single = m.op(0, Op::Gather(g_single), &[one_row, dyn_idx], (Element::F32, &[3, 4]));
 
         // 2. Constant single-tuple & splat `Gather` with negative / OOB clamping -> static `Slice`.
+        let g_splat_6 = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 6 },
+            ],
+            starts: vec![Some(0)],
+        };
         let idx_oob = m.splat(0, Element::S32, &[3], 99);
-        let out_splat_g = m.op(0, Op::Gather(g_single), &[table, idx_oob], (Element::F32, &[3, 6]));
+        let out_splat_g = m.op(0, Op::Gather(g_splat_6), &[table, idx_oob], (Element::F32, &[3, 6]));
         let idx_neg = m.splat(0, Element::S32, &[], -7);
         let g_scalar = Gather {
             from: vec![
@@ -2642,8 +2668,8 @@ mod tests {
             (Element::F32, &[2, 2]),
         );
 
-        // 4. Integer & `Pred` algebraic identities + float `* 1.0` / `/ 1.0`, while keeping
-        //    float `Add(-0.0, +0.0)` and `bit_observed` float bits exact.
+        // 4. Integer & `Pred` algebraic identities + `!bit_observed` float `* 1.0` / `/ 1.0`
+        //    (into `Compare`), while preserving `bit_observed` float `* 1.0` and `Add(-0.0, +0.0)`.
         let izero = m.splat(0, Element::S32, &[4], 0);
         let ione = m.splat(0, Element::S32, &[4], 1);
         let i1 = m.op(0, Op::Binary(Binary::Add), &[iv, izero], (Element::S32, &[4]));
@@ -2675,31 +2701,54 @@ mod tests {
             (Element::F32, &[4]),
         );
         let fm1 = m.op(0, Op::Binary(Binary::Multiply), &[fv, fone], (Element::F32, &[4]));
-        let out_fm1 = m.op(0, Op::Binary(Binary::Divide), &[fm1, fone], (Element::F32, &[4]));
+        let fm1_div = m.op(0, Op::Binary(Binary::Divide), &[fm1, fone], (Element::F32, &[4]));
+        let out_fm1_cmp = m.op(0, Op::Compare(Compare::Lt), &[fm1_div, fzero], (Element::Pred, &[4]));
+        // Returned directly -> `bit_observed`: MUST NOT fold away `Multiply(fv, 1.0)`.
+        let out_fm1_obs = m.op(0, Op::Binary(Binary::Multiply), &[fv, fone], (Element::F32, &[4]));
         // `Add(-0.0, +0.0)` MUST produce `+0.0` (must NOT be simplified away to `fv`).
         let out_fadd0 = m.op(0, Op::Binary(Binary::Add), &[fv, fzero], (Element::F32, &[4]));
 
-        let orig = m.returns(&[out_single, out_splat_g, out_scalar_g, sb, out_ss, out_int, out_pred, out_fm1, out_fadd0]);
-        let mut simp = crate::flat::flat(&orig).expect("flat");
+        let orig = m.returns(&[
+            out_single, out_splat_g, out_scalar_g, sb, out_ss, out_int, out_pred, out_fm1_cmp, out_fm1_obs, out_fadd0,
+        ]);
+        // Pass the already-flat graph directly to `simplify` (without `flat::flat`) so the
+        // singleton-group `Op::Gather` exercises `simplify`'s own top-level projection path.
+        let mut simp = orig.clone();
         simplify(&mut simp).expect("simplify");
 
-        let ops: Vec<&Op> = simp.body_of(simp.main).nodes.iter().map(|n| &n.op).collect();
+        let nodes = &simp.body_of(simp.main).nodes;
+        let ops: Vec<&Op> = nodes.iter().map(|n| &n.op).collect();
         assert!(!ops.iter().any(|op| matches!(op, Op::Gather(_))), "all 3 Gathers must simplify away: {ops:?}");
         assert!(
-            !ops.iter().any(|op| matches!(op, Op::Unary(Unary::Not) | Op::Compare(_) | Op::Select)),
-            "Pred/Compare/Select identities must simplify away: {ops:?}"
+            !ops.iter().any(|op| matches!(op, Op::Unary(Unary::Not) | Op::Select | Op::Compare(Compare::Eq))),
+            "Pred/Compare(Eq)/Select identities must simplify away: {ops:?}"
         );
         assert!(
-            !ops.iter().any(|op| matches!(op, Op::Binary(Binary::Multiply | Binary::Divide | Binary::Xor | Binary::And))),
-            "integer/float mul/div/xor/and identities must simplify away: {ops:?}"
+            !ops.iter().any(|op| matches!(op, Op::Binary(Binary::Divide | Binary::Xor | Binary::And))),
+            "integer/float div/xor/and identities must simplify away: {ops:?}"
         );
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Binary(Binary::Multiply))).count(),
+            1,
+            "non-bit-observed float/int multiplies must fold while bit-observed float * 1.0 stays: {ops:?}"
+        );
+        let cmp_node = nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Compare(Compare::Lt)))
+            .expect("payload-blind Compare(Lt) preserved");
+        assert_eq!(cmp_node.operands[0], fv, "Compare(Lt) must read fv directly after *1 /1 elision");
+        let ss_node = nodes.iter().find(|n| n.results == [out_ss]).expect("composed Slice(Slice) present");
+        assert_eq!(ss_node.operands, [table], "Slice(Slice) must compose directly onto table");
+        let sb_node = nodes.iter().find(|n| n.results == [sb]).expect("pulled Slice(Broadcast) present");
+        assert!(matches!(sb_node.op, Op::Broadcast { .. }), "Slice(Broadcast) must pull slice below broadcast");
+        let sb_slice = nodes.iter().find(|n| n.results == sb_node.operands).expect("base slice present");
+        assert_eq!(sb_slice.operands, [one_row], "pulled slice must read one_row directly");
         assert!(
             ops.iter().any(|op| matches!(op, Op::Binary(Binary::Add))),
             "float Add(fv, +0.0) must NOT be simplified away (preserves -0.0 + +0.0 = +0.0)"
         );
 
         let opts = Options::default();
-        let before = compile(orig, &opts, &Target::default()).expect("compile unsimplified");
         let after = compile(simp, &opts, &Target::default()).expect("compile simplified");
         let f32s = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
@@ -2709,10 +2758,22 @@ mod tests {
             i32s(&[0, 5, -3]),
             i32s(&[-7, 0, 42, i32::MIN]),
             vec![0u8, 1, 0, 1],
-            f32s(&[-0.0, 2.5, f32::NEG_INFINITY, f32::INFINITY]),
+            f32s(&[-0.0, -2.5, f32::NEG_INFINITY, f32::INFINITY]),
         ]];
+        let main_body = orig.body_of(orig.main);
+        let call = Node {
+            op: Op::Call { function: orig.main },
+            operands: main_body.args.clone(),
+            results: main_body.results.clone(),
+            captures: Vec::new(),
+        };
+        let raw_ins: Vec<Rc<Vec<u8>>> = inputs[0].iter().cloned().map(Rc::new).collect();
+        let want: Vec<Vec<u8>> = eval_node(&orig, &call, raw_ins, &Alone(0), None)
+            .expect("eval unsimplified")
+            .into_iter()
+            .map(|b| (*b).clone())
+            .collect();
         let got = run(&after, &inputs);
-        let want = run(&before, &inputs);
-        assert_eq!(got, want, "simplified program must match unsimplified bit-for-bit (including -0.0 + +0.0)");
+        assert_eq!(got[0], want, "simplified program must match raw unsimplified evaluator bit-for-bit");
     }
 }
