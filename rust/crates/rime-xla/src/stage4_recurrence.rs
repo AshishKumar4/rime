@@ -3327,9 +3327,10 @@ mod tests {
         // launches (`ChunkFwdH`, `ChunkFwdO`, `ChunkBwdDqDh`, `ChunkBwdWyKey`): planned, RXR4 round-tripped,
         // distinct symbols from TF32 (`accurate=false`), while bf16 accurate forward launches stay declined.
         {
+            type AccCase<'a> = (&'a str, Vec<TensorDesc>, Vec<TensorDesc>, Vec<(&'a str, AttrValue)>);
             let f32_k = || tensor(Dtype::F32, &[b, t, hk, d]);
             let f32_v = || tensor(Dtype::F32, &[b, t, hv, d]);
-            let acc_cases: [(&str, Vec<TensorDesc>, Vec<TensorDesc>, Vec<(&str, AttrValue)>); 4] = [
+            let acc_cases: [AccCase<'_>; 4] = [
                 (
                     COMPOSITE_RECURRENCE_CHUNK_H,
                     vec![f32_k(), f32_v(), gates(), gates(), state()],

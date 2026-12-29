@@ -2271,9 +2271,10 @@ pub(super) fn derive_dq_dh_layout(
             staged_w = req.delta_rule;
             staged_s = score_tape;
         }
-    } else if score_tape && !staged_s && (uses_tma || terminal_g) {
-        // Head/no-decay TMA walks and pre-scaled keywise walks with `score_tape`: stage `S`
-        // (`8 KiB`) inside each ring stage so `p_scores` overlaps asynchronously.
+    } else if score_tape && !staged_s && !striped {
+        // Stage `p_scores` (`8 KiB` for 16-bit, `16 KiB` for fp32) inside each async ring stage
+        // whenever it fits so both TMA and `cp.async` walks overlap scores asynchronously instead
+        // of writing synchronously into a 2-stage ring's `%r_q_addr`.
         let s_bytes = align_up(c * c * eb, 1024);
         let dh_bytes = layout.total_bytes - layout.dh_f32_off;
         let new_s_off = layout.s_off;
@@ -2289,6 +2290,11 @@ pub(super) fn derive_dq_dh_layout(
             layout.total_bytes = new_total;
             plan.smem_bytes = new_smem;
             staged_s = true;
+        } else if plan.stages > 1 {
+            // Two ring stages plus staged `S` do not fit; drop to 1 stage so synchronous
+            // `delayed("SCORES")` into `%r_q_addr` never allocates an unused second buffer.
+            plan.stages = 1;
+            plan.smem_bytes = layout.total_bytes;
         }
     }
     // Head-wide BF16 split query (`split_head_gate`): allocate dedicated `do_hi`/`do_lo` tiles once
@@ -2512,36 +2518,55 @@ fn plan_chunk_bwd_dq_dh_internal(
     tma_expectations,
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: req.dtype,
-        tile_m: 64,
-        tile_n: bv.min(64),
-        tile_k: req.dtype.mma_sync_k(),
-        stages: plan.stages,
-        smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma,
-        uses_mma: spec.uses_tensor_cores(),
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
-    let planned = PlannedRecurrenceKernel {
+    let planned = finalize_chunk_bwd_plan(
+        spec,
+        plan,
+        facts,
+        (bv.min(64), plan.stages, smem_bytes, uses_tma),
+        (kernel_name, params, formal_abi),
+    )?;
+    Ok((planned, layout, DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped }))
+}
+
+fn finalize_chunk_bwd_plan(
+    spec: ChunkRecurrenceBwdSpec,
+    plan: RecurrenceLaunchPlan,
+    facts: NvidiaTargetFacts,
+    (tile_n, stages, smem_bytes, uses_tma): (u32, u32, u32, bool),
+    (kernel_name, params, formal_abi): (String, Vec<PtxParam>, crate::codegen::abi::FormalKernelAbi),
+) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
+    let req = spec.req;
+    let isa_plan = legalize_recurrence_request(
+        IsaRequest {
+            target_sm: spec.target_sm,
+            mma_dtype: req.dtype,
+            tile_m: 64,
+            tile_n,
+            tile_k: req.dtype.mma_sync_k(),
+            stages,
+            smem_bytes,
+            tmem_columns: plan.tmem_columns,
+            threads_per_block: plan.threads_per_block,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_tma,
+            uses_mma: spec.uses_tensor_cores(),
+            uses_cta_group_2: false,
+            uses_clc: false,
+            uses_pdl: req.uses_pdl,
+        },
+        facts,
+    )?;
+    Ok(PlannedRecurrenceKernel {
         target_sm: spec.target_sm,
         isa_plan,
         launch_plan: Some(plan),
         tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
+        threads_per_block: plan.threads_per_block,
         formal_abi,
         kernel_name,
         params,
-    };
-    Ok((planned, layout, DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped }))
+    })
 }
 
 /// Plans `ChunkBwdDqDh` under explicit [`NvidiaTargetFacts`] without emitting PTX or running
@@ -3690,35 +3715,13 @@ fn plan_chunk_bwd_wy_key_internal(
     tma_expectations: Vec::new(),
     starts: Default::default(), ptx_blake3: [0u8; 32], };
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: req.dtype,
-        tile_m: 64,
-        tile_n: product_columns(plan.family, req.dtype, c.max(stripe)),
-        tile_k: req.dtype.mma_sync_k(),
-        stages: 1,
-        smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: spec.uses_tensor_cores(),
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
-    let isa_plan = legalize_recurrence_request(legalize_req, facts)?;
-    let planned = PlannedRecurrenceKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        formal_abi,
-        kernel_name,
-        params,
-    };
+    let planned = finalize_chunk_bwd_plan(
+        spec,
+        plan,
+        facts,
+        (product_columns(plan.family, req.dtype, c.max(stripe)), 1, smem_bytes, false),
+        (kernel_name, params, formal_abi),
+    )?;
     Ok((planned, layout))
 }
 

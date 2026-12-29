@@ -2683,6 +2683,26 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     want_dweights: true,
                 },
             ),
+            (
+                "rows_mixed_sources_table_bwd_512t",
+                MixedSourcesSpec {
+                    kind: MixedSourcesKind::Mixture,
+                    sources: 2,
+                    shifted: false,
+                    has_known: false,
+                    has_valid: false,
+                    threads_per_block: 512,
+                    row_width_hint: 2048,
+                    ..ms_base
+                },
+                MixedSourcesOptions {
+                    backward: true,
+                    last_partial: false,
+                    emit_stream: false,
+                    table_rows: 4,
+                    want_dweights: false,
+                },
+            ),
         ] {
             let ms = emit_mixed_sources_ptx_with_options(spec, opts, row_facts).unwrap();
             check_clean_cubin(

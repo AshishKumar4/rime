@@ -7522,6 +7522,20 @@ mod tests {
             out.extend_from_slice(raw);
             out
         };
+        let mk_gr = |io_dtype, up_dtype, out_dtype, ways, threads_per_block, row_width_hint| GatedReadSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype,
+            up_dtype,
+            out_dtype,
+            ways,
+            run_cols: 0,
+            backward: false,
+            has_other: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block,
+            row_width_hint,
+        };
 
         // 32 threads * vec_elems + vec_elems forces 2 full `L_vcol` iterations (264 for BF16/F16, 132 for F32).
         // ways=3 exercises unrolled pipelining; ways=9 exercises paired loop + odd tail; ways=10 paired loop even.
@@ -7542,20 +7556,7 @@ mod tests {
                 let st_b = encode(dt, &streams);
 
                 // Forward: aligned `v4.b32` pipelined path vs unaligned `BufFrom(idx, elem_bytes)` scalar fallback.
-                let fwd_spec = GatedReadSpec {
-                    target_sm: TargetSm::Sm103a,
-                    io_dtype: dt,
-                    up_dtype: dt,
-                    out_dtype: dt,
-                    ways: ways as u32,
-                    run_cols: 0,
-                    backward: false,
-                    has_other: false,
-                    accurate: false,
-                    uses_pdl: false,
-                    threads_per_block: 32,
-                    row_width_hint: cols as u32,
-                };
+                let fwd_spec = mk_gr(dt, dt, dt, ways as u32, 32, cols as u32);
                 let fwd = emit_gated_read_ptx_with_facts(fwd_spec, GatedReadHooks::default(), facts).unwrap();
                 let out_len = rows * cols * elem_bytes;
                 let vec_fwd = run_ptx_grid(
@@ -7703,145 +7704,60 @@ mod tests {
                 up_dt.element_bytes() as usize,
                 out_dt.element_bytes() as usize,
             );
-            let fwd_spec = GatedReadSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: io_dt,
-                up_dtype: up_dt,
-                out_dtype: out_dt,
-                ways: ways as u32,
-                run_cols: 0,
-                backward: false,
-                has_other: false,
-                accurate: false,
-                uses_pdl: false,
-                threads_per_block: 32,
-                row_width_hint: cols as u32,
-            };
+            let fwd_spec = mk_gr(io_dt, up_dt, out_dt, ways as u32, 32, cols as u32);
             let fwd = emit_gated_read_ptx_with_facts(fwd_spec, GatedReadHooks::default(), facts).unwrap();
-            let out_len = rows * cols * out_eb;
-            let vf = run_ptx_grid(
-                &fwd.ptx_text,
-                [rows as u32, 1],
-                fwd.threads_per_block,
-                fwd.smem_bytes,
-                &[
-                    ("p_up", ParamVal::Buf(0)),
-                    ("p_streams", ParamVal::Buf(1)),
-                    ("p_out", ParamVal::Buf(2)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                ],
-                vec![up_b.clone(), st_b.clone(), vec![0u8; out_len]],
-            );
-            let sf = run_ptx_grid(
-                &fwd.ptx_text,
-                [rows as u32, 1],
-                fwd.threads_per_block,
-                fwd.smem_bytes,
-                &[
-                    ("p_up", ParamVal::BufFrom(0, up_eb)),
-                    ("p_streams", ParamVal::BufFrom(1, io_eb)),
-                    ("p_out", ParamVal::BufFrom(2, out_eb)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                ],
-                vec![
-                    prepend(up_eb, &up_b),
-                    prepend(io_eb, &st_b),
-                    vec![0u8; out_eb + out_len],
-                ],
-            );
-            assert_eq!(vf.buffers[2], sf.buffers[2][out_eb..], "mixed fwd ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
+            let run_fwd = |shifts: [usize; 3]| {
+                let bufs = vec![prepend(shifts[0], &up_b), prepend(shifts[1], &st_b), vec![0u8; shifts[2] + rows * cols * out_eb]];
+                let p = |i: usize| if shifts[i] > 0 { ParamVal::BufFrom(i, shifts[i]) } else { ParamVal::Buf(i) };
+                let params = [("p_up", p(0)), ("p_streams", p(1)), ("p_out", p(2)), ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32))];
+                run_ptx_grid(&fwd.ptx_text, [rows as u32, 1], fwd.threads_per_block, fwd.smem_bytes, &params, bufs).buffers[2][shifts[2]..].to_vec()
+            };
+            assert_eq!(run_fwd([0, 0, 0]), run_fwd([up_eb, io_eb, out_eb]), "mixed fwd ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
 
-            let bwd_spec = GatedReadSpec { backward: true, has_other: true, ..fwd_spec };
-            let bwd = emit_gated_read_ptx_with_facts(bwd_spec, GatedReadHooks::default(), facts).unwrap();
-            let vb = run_ptx_grid(
-                &bwd.ptx_text,
-                [rows as u32, 1],
-                bwd.threads_per_block,
-                bwd.smem_bytes,
-                &[
-                    ("p_up", ParamVal::Buf(0)),
-                    ("p_streams", ParamVal::Buf(1)),
-                    ("p_dread", ParamVal::Buf(2)),
-                    ("p_other", ParamVal::Buf(3)),
-                    ("p_dup", ParamVal::Buf(4)),
-                    ("p_dstreams", ParamVal::Buf(5)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                ],
-                vec![up_b.clone(), st_b.clone(), dr_b.clone(), oth_b.clone(), vec![0u8; up_b.len()], vec![0u8; st_b.len()]],
-            );
+            let bwd = emit_gated_read_ptx_with_facts(
+                GatedReadSpec { backward: true, has_other: true, ..fwd_spec },
+                GatedReadHooks::default(),
+                facts,
+            )
+            .unwrap();
+            let run_bwd = |shifts: [usize; 6]| {
+                let bufs = vec![
+                    prepend(shifts[0], &up_b),
+                    prepend(shifts[1], &st_b),
+                    prepend(shifts[2], &dr_b),
+                    prepend(shifts[3], &oth_b),
+                    vec![0u8; shifts[4] + up_b.len()],
+                    vec![0u8; shifts[5] + st_b.len()],
+                ];
+                let p = |i: usize| if shifts[i] > 0 { ParamVal::BufFrom(i, shifts[i]) } else { ParamVal::Buf(i) };
+                let params = [
+                    ("p_up", p(0)), ("p_streams", p(1)), ("p_dread", p(2)), ("p_other", p(3)),
+                    ("p_dup", p(4)), ("p_dstreams", p(5)), ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                ];
+                let res = run_ptx_grid(&bwd.ptx_text, [rows as u32, 1], bwd.threads_per_block, bwd.smem_bytes, &params, bufs);
+                (res.buffers[4][shifts[4]..].to_vec(), res.buffers[5][shifts[5]..].to_vec())
+            };
             // For `ways == 9`, shift ONLY `p_dup` to verify single-pointer misalignment guards
             // the `ways > 8` paired-loop + odd-tail vectorized path cleanly.
-            let dup_only = ways == 9;
-            let sb = run_ptx_grid(
-                &bwd.ptx_text,
-                [rows as u32, 1],
-                bwd.threads_per_block,
-                bwd.smem_bytes,
-                &[
-                    ("p_up", if dup_only { ParamVal::Buf(0) } else { ParamVal::BufFrom(0, up_eb) }),
-                    ("p_streams", if dup_only { ParamVal::Buf(1) } else { ParamVal::BufFrom(1, io_eb) }),
-                    ("p_dread", if dup_only { ParamVal::Buf(2) } else { ParamVal::BufFrom(2, out_eb) }),
-                    ("p_other", if dup_only { ParamVal::Buf(3) } else { ParamVal::BufFrom(3, io_eb) }),
-                    ("p_dup", ParamVal::BufFrom(4, up_eb)),
-                    ("p_dstreams", if dup_only { ParamVal::Buf(5) } else { ParamVal::BufFrom(5, io_eb) }),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                ],
-                vec![
-                    if dup_only { up_b.clone() } else { prepend(up_eb, &up_b) },
-                    if dup_only { st_b.clone() } else { prepend(io_eb, &st_b) },
-                    if dup_only { dr_b.clone() } else { prepend(out_eb, &dr_b) },
-                    if dup_only { oth_b.clone() } else { prepend(io_eb, &oth_b) },
-                    vec![0u8; up_eb + up_b.len()],
-                    vec![0u8; if dup_only { 0 } else { io_eb } + st_b.len()],
-                ],
-            );
-            assert_eq!(vb.buffers[4], sb.buffers[4][up_eb..], "mixed bwd d_up ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
-            let dst_off = if dup_only { 0 } else { io_eb };
-            assert_eq!(vb.buffers[5], sb.buffers[5][dst_off..], "mixed bwd d_streams ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
+            let bwd_shifts = if ways == 9 { [0, 0, 0, 0, up_eb, 0] } else { [up_eb, io_eb, out_eb, io_eb, up_eb, io_eb] };
+            let (vb_up, vb_st) = run_bwd([0; 6]);
+            let (sb_up, sb_st) = run_bwd(bwd_shifts);
+            assert_eq!(vb_up, sb_up, "mixed bwd d_up ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
+            assert_eq!(vb_st, sb_st, "mixed bwd d_streams ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
         }
-        let gr32 = emit_gated_read_ptx_with_facts(
-            GatedReadSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: ReductionIoDType::Bf16,
-                up_dtype: ReductionIoDType::F32,
-                out_dtype: ReductionIoDType::F32,
-                ways: 4,
-                run_cols: 0,
-                backward: false,
-                has_other: false,
-                accurate: false,
-                uses_pdl: false,
-                threads_per_block: 32,
-                row_width_hint: 256,
-            },
-            GatedReadHooks::default(),
-            facts,
-        )
-        .unwrap();
-        let gr64 = emit_gated_read_ptx_with_facts(
-            GatedReadSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: ReductionIoDType::Bf16,
-                up_dtype: ReductionIoDType::F32,
-                out_dtype: ReductionIoDType::F32,
-                ways: 4,
-                run_cols: 0,
-                backward: false,
-                has_other: false,
-                accurate: false,
-                uses_pdl: false,
-                threads_per_block: 64,
-                row_width_hint: 256,
-            },
-            GatedReadHooks::default(),
-            facts,
-        )
-        .unwrap();
-        assert_ne!(gr32.module.kernels[0].name, gr64.module.kernels[0].name, "threads_per_block must disambiguate gated_read symbol");
+        let gr_sym = |threads_per_block| {
+            emit_gated_read_ptx_with_facts(
+                mk_gr(ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32, 4, threads_per_block, 256),
+                GatedReadHooks::default(),
+                facts,
+            )
+            .unwrap()
+            .module
+            .kernels[0]
+            .name
+            .clone()
+        };
+        assert_ne!(gr_sym(32), gr_sym(64), "threads_per_block must disambiguate gated_read symbol");
     }
 
     #[test]
@@ -8906,8 +8822,10 @@ mod tests {
             ReductionIoDType::F32 => read_f32s(bytes),
             ReductionIoDType::Bf16 => read_bf16s(bytes),
             ReductionIoDType::F16 => bytes
-                .chunks_exact(2)
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
                 .collect(),
         };
 
@@ -8915,17 +8833,18 @@ mod tests {
         //    includes F32->BF16 at cols=132 (264 B stride = 8 mod 16 -> vectorized v2.b32), BF16->F32 (2x v4.f32)
         //    LayerNorm with TeeAuxOut(0) before PreSubRed verified against an independent f64 oracle,
         //    F16->F16 staged Softmax, and pure pointwise with non-multiple tail.
-        let cases: &[(
-            &str,
+        type RowChainCase<'a> = (
+            &'a str,
             ReductionIoDType,
             ReductionIoDType,
             RowChainReduce,
             usize,
             usize,
             u32,
-            &[RowChainOp],
-            &[RowChainOp],
-        )] = &[
+            &'a [RowChainOp],
+            &'a [RowChainOp],
+        );
+        let cases: &[RowChainCase<'_>] = &[
             (
                 "f32_to_bf16_rmsnorm_132",
                 ReductionIoDType::F32,
@@ -9125,49 +9044,6 @@ mod tests {
         //    sequential lane order gives `(((64 + 2^-20) - 64) + 1) == 1.0` (since 2^-20 < ULP(64)/2),
         //    whereas the old 1-lane-per-thread butterfly paired `(64 + -64) + (2^-20 + 1) == 1 + 2^-20`.
         //    Both aligned (vectorized v4) and misaligned (`BufFrom(0, 4)`, chunked scalar) must yield 1.0.
-        let cancel_x = vec![64.0f32, 2.0f32.powi(-20), -64.0, 1.0];
-        let sum_k = emit_row_chain_ptx(
-            RowChainSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: ReductionIoDType::F32,
-                out_dtype: ReductionIoDType::F32,
-                reduce: RowChainReduce::Sum,
-                num_sides: 0,
-                num_aux_outs: 0,
-                eps_bits: 1e-6f32.to_bits(),
-                accurate: true,
-                uses_pdl: false,
-                threads_per_block: 64,
-                row_width_hint: 4,
-            },
-            &[],
-            &[],
-        )
-        .unwrap();
-        let run_cancel = |misalign: bool| {
-            let mut xb = if misalign { vec![0u8; 4] } else { Vec::new() };
-            xb.extend_from_slice(&f32_bytes(&cancel_x));
-            let res = run_ptx_grid(
-                &sum_k.ptx_text,
-                [1, 1],
-                sum_k.threads_per_block,
-                sum_k.smem_bytes,
-                &[
-                    ("p_x", if misalign { ParamVal::BufFrom(0, 4) } else { ParamVal::Buf(0) }),
-                    ("p_out", ParamVal::Buf(1)),
-                    ("p_rows", ParamVal::U32(1)),
-                    ("p_cols", ParamVal::U32(4)),
-                ],
-                vec![xb, vec![0u8; 16]],
-            );
-            read_f32s(&res.buffers[1])
-        };
-        let c_al = run_cancel(false);
-        let c_mis = run_cancel(true);
-        assert_eq!(c_al, vec![1.0f32; 4], "aligned cancellation must follow sequential chunk order");
-        assert_eq!(c_al, c_mis, "aligned vs misaligned cancellation drift");
-
-        // 3. Distinct CUPTI symbols across threads, stage_cap (staged vs streaming), and eps_bits.
         let base = RowChainSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
@@ -9181,6 +9057,29 @@ mod tests {
             threads_per_block: 64,
             row_width_hint: 128,
         };
+        let sum_spec = RowChainSpec {
+            io_dtype: ReductionIoDType::F32,
+            out_dtype: ReductionIoDType::F32,
+            reduce: RowChainReduce::Sum,
+            accurate: true,
+            row_width_hint: 4,
+            ..base
+        };
+        let run_f32_row4 = |k: &crate::codegen::ir::GeneratedKernel, vals: &[f32], shift: usize| {
+            let mut xb = vec![0u8; shift];
+            xb.extend_from_slice(&f32_bytes(vals));
+            let px = if shift > 0 { ParamVal::BufFrom(0, shift) } else { ParamVal::Buf(0) };
+            let params = [("p_x", px), ("p_out", ParamVal::Buf(1)), ("p_rows", ParamVal::U32(1)), ("p_cols", ParamVal::U32(4))];
+            read_f32s(&run_ptx_grid(&k.ptx_text, [1, 1], k.threads_per_block, k.smem_bytes, &params, vec![xb, vec![0u8; 16]]).buffers[1])
+        };
+        let cancel_x = [64.0f32, 2.0f32.powi(-20), -64.0, 1.0];
+        let sum_k = emit_row_chain_ptx(sum_spec, &[], &[]).unwrap();
+        let c_al = run_f32_row4(&sum_k, &cancel_x, 0);
+        let c_mis = run_f32_row4(&sum_k, &cancel_x, 4);
+        assert_eq!(c_al, vec![1.0f32; 4], "aligned cancellation must follow sequential chunk order");
+        assert_eq!(c_al, c_mis, "aligned vs misaligned cancellation drift");
+
+        // 3. Distinct CUPTI symbols across threads, stage_cap (staged vs streaming), and eps_bits.
         let s0 = emit_row_chain_ptx(base, &[], &[]).unwrap().module.kernels[0].name.clone();
         let s_t = emit_row_chain_ptx(RowChainSpec { threads_per_block: 128, ..base }, &[], &[])
             .unwrap()
@@ -9256,12 +9155,6 @@ mod tests {
         assert_eq!(ln_w.formal_abi.arg_specs.len(), 2);
         assert_eq!(ln_0.formal_abi.arg_specs.len(), 1);
 
-        let sum_spec = RowChainSpec {
-            io_dtype: ReductionIoDType::F32,
-            out_dtype: ReductionIoDType::F32,
-            reduce: RowChainReduce::Sum,
-            ..base
-        };
         let split_a = emit_row_chain_ptx(sum_spec, &[RowChainOp::Neg, RowChainOp::Abs], &[RowChainOp::Silu]).unwrap();
         let split_b = emit_row_chain_ptx(sum_spec, &[RowChainOp::Neg], &[RowChainOp::Abs, RowChainOp::Silu]).unwrap();
         assert_ne!(
@@ -9271,27 +9164,9 @@ mod tests {
         // Verify distinct execution outputs on `[1.0, -2.0, 0.5, -0.5]`:
         // split_a sums `| -x | = [1, 2, 0.5, 0.5] -> 4.0 -> silu(4.0) > 3.9`;
         // split_b sums `-x = [-1, 2, -0.5, 0.5] -> 1.0 -> silu(|1.0|) < 0.8`.
-        let split_x = f32_bytes(&[1.0f32, -2.0, 0.5, -0.5]);
-        let run_split = |k: &crate::codegen::ir::GeneratedKernel| {
-            read_f32s(
-                &run_ptx_grid(
-                    &k.ptx_text,
-                    [1, 1],
-                    k.threads_per_block,
-                    k.smem_bytes,
-                    &[
-                        ("p_x", ParamVal::Buf(0)),
-                        ("p_out", ParamVal::Buf(1)),
-                        ("p_rows", ParamVal::U32(1)),
-                        ("p_cols", ParamVal::U32(4)),
-                    ],
-                    vec![split_x.clone(), vec![0u8; 16]],
-                )
-                .buffers[1],
-            )[0]
-        };
-        let va = run_split(&split_a);
-        let vb = run_split(&split_b);
+        let split_x = [1.0f32, -2.0, 0.5, -0.5];
+        let va = run_f32_row4(&split_a, &split_x, 0)[0];
+        let vb = run_f32_row4(&split_b, &split_x, 0)[0];
         assert!(va > 3.5 && vb < 1.0, "expected distinct pre/post split results, got {va} vs {vb}");
     }
 }

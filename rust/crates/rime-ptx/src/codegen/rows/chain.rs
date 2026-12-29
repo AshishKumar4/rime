@@ -438,15 +438,17 @@ fn emit_chain_op_f32(
     }
 }
 
-/// Walks `[0, cols)` in `vec_elems`-wide chunks (`base = tid * vec_elems`, step `threads * vec_elems`),
-/// running `emit_body(body, vec_elems)` for aligned 128-bit chunks (`%rd_c < %rd_vlim`) and
-/// `emit_body(body, 1)` over remaining chunks/tails in the exact same column order (64-bit offsets).
+/// Walks `[0, cols)` in `vec_elems`-wide 128-bit chunks (`%rd_c < %rd_vlim`), then finishes
+/// `[%rd_vlim, cols)` in scalar mode: `chunked_scalar = true` keeps exact per-thread chunked
+/// reduction order across alignment (reduction passes `P1`/`P1B`), while `chunked_scalar = false`
+/// uses warp-coalesced `stride = threads` steps (output passes `PW`/`P2`, `coalesced-stores` clean).
 fn emit_chain_chunks(
     body: &mut Vec<String>,
     tag: &str,
     threads: u32,
     vec_elems: u32,
     in_eb: u32,
+    chunked_scalar: bool,
     mut emit_body: impl FnMut(&mut Vec<String>, usize),
 ) {
     let chunk_step = u64::from(threads) * u64::from(vec_elems);
@@ -459,54 +461,57 @@ fn emit_chain_chunks(
     body.push(format!("add.u64 %rd_c, %rd_c, {chunk_step};"));
     body.push(format!("bra L_{tag}_V;"));
     body.push(format!("L_{tag}_S:"));
-    body.push("setp.ge.u64 %p_done, %rd_c, %rd_cols;".into());
-    body.push(format!("@%p_done bra L_{tag}_END;"));
-    body.push("mov.u32 %r_k, 0;".into());
-    body.push(format!("L_{tag}_SK:"));
-    body.push(format!("setp.ge.u32 %p_done, %r_k, {vec_elems};"));
-    body.push(format!("@%p_done bra L_{tag}_SNEXT;"));
-    body.push("cvt.u64.u32 %rd_k, %r_k;".into());
-    body.push("add.u64 %rd_col, %rd_c, %rd_k;".into());
-    body.push("setp.ge.u64 %p_done, %rd_col, %rd_cols;".into());
-    body.push(format!("@%p_done bra L_{tag}_SNEXT;"));
-    body.push(format!("mul.lo.u64 %rd_el_off, %rd_col, {in_eb};"));
-    emit_body(body, 1);
-    body.push("add.u32 %r_k, %r_k, 1;".into());
-    body.push(format!("bra L_{tag}_SK;"));
-    body.push(format!("L_{tag}_SNEXT:"));
-    body.push(format!("add.u64 %rd_c, %rd_c, {chunk_step};"));
-    body.push(format!("bra L_{tag}_S;"));
+    if chunked_scalar {
+        body.push("setp.ge.u64 %p_done, %rd_c, %rd_cols;".into());
+        body.push(format!("@%p_done bra L_{tag}_END;"));
+        body.push("mov.u32 %r_k, 0;".into());
+        body.push(format!("L_{tag}_SK:"));
+        body.push(format!("setp.ge.u32 %p_done, %r_k, {vec_elems};"));
+        body.push(format!("@%p_done bra L_{tag}_SNEXT;"));
+        body.push("cvt.u64.u32 %rd_k, %r_k;".into());
+        body.push("add.u64 %rd_col, %rd_c, %rd_k;".into());
+        body.push("setp.ge.u64 %p_done, %rd_col, %rd_cols;".into());
+        body.push(format!("@%p_done bra L_{tag}_SNEXT;"));
+        body.push(format!("mul.lo.u64 %rd_el_off, %rd_col, {in_eb};"));
+        emit_body(body, 1);
+        body.push("add.u32 %r_k, %r_k, 1;".into());
+        body.push(format!("bra L_{tag}_SK;"));
+        body.push(format!("L_{tag}_SNEXT:"));
+        body.push(format!("add.u64 %rd_c, %rd_c, {chunk_step};"));
+        body.push(format!("bra L_{tag}_S;"));
+    } else {
+        body.push("cvt.u64.u32 %rd_k, %r_tid;".into());
+        body.push("add.u64 %rd_col, %rd_vlim, %rd_k;".into());
+        body.push(format!("L_{tag}_SK:"));
+        body.push("setp.ge.u64 %p_done, %rd_col, %rd_cols;".into());
+        body.push(format!("@%p_done bra L_{tag}_END;"));
+        body.push(format!("mul.lo.u64 %rd_el_off, %rd_col, {in_eb};"));
+        emit_body(body, 1);
+        body.push(format!("add.u64 %rd_col, %rd_col, {threads};"));
+        body.push(format!("bra L_{tag}_SK;"));
+    }
     body.push(format!("L_{tag}_END:"));
 }
 
-fn emit_smem_stage_store(body: &mut Vec<String>, lanes: usize) {
+fn emit_smem_stage_io(body: &mut Vec<String>, lanes: usize, store: bool) {
     let col_reg = if lanes == 1 { "%rd_col" } else { "%rd_c" };
     body.push(format!("cvt.u32.u64 %r_soff, {col_reg};"));
     body.push("shl.b32 %r_soff, %r_soff, 2;".into());
     body.push("add.u32 %r_saddr, %r_st_base, %r_soff;".into());
-    if lanes == 1 {
-        body.push("st.shared.f32 [%r_saddr], %f_v0;".into());
-    } else {
-        body.push("st.shared.v4.f32 [%r_saddr], {%f_v0, %f_v1, %f_v2, %f_v3};".into());
-        if lanes == 8 {
-            body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
-            body.push("st.shared.v4.f32 [%r_saddr], {%f_v4, %f_v5, %f_v6, %f_v7};".into());
+    let emit_transfer = |body: &mut Vec<String>, ty: &str, regs: &str| {
+        if store {
+            body.push(format!("st.shared.{ty} [%r_saddr], {regs};"));
+        } else {
+            body.push(format!("ld.shared.{ty} {regs}, [%r_saddr];"));
         }
-    }
-}
-
-fn emit_smem_stage_load(body: &mut Vec<String>, lanes: usize) {
-    let col_reg = if lanes == 1 { "%rd_col" } else { "%rd_c" };
-    body.push(format!("cvt.u32.u64 %r_soff, {col_reg};"));
-    body.push("shl.b32 %r_soff, %r_soff, 2;".into());
-    body.push("add.u32 %r_saddr, %r_st_base, %r_soff;".into());
+    };
     if lanes == 1 {
-        body.push("ld.shared.f32 %f_v0, [%r_saddr];".into());
+        emit_transfer(body, "f32", "%f_v0");
     } else {
-        body.push("ld.shared.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%r_saddr];".into());
+        emit_transfer(body, "v4.f32", "{%f_v0, %f_v1, %f_v2, %f_v3}");
         if lanes == 8 {
             body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
-            body.push("ld.shared.v4.f32 {%f_v4, %f_v5, %f_v6, %f_v7}, [%r_saddr];".into());
+            emit_transfer(body, "v4.f32", "{%f_v4, %f_v5, %f_v6, %f_v7}");
         }
     }
 }
@@ -801,7 +806,7 @@ pub fn emit_row_chain_ptx_with_facts(
 
     if matches!(spec.reduce, RowChainReduce::None) {
         // Pure single-pass pointwise chain over `[R, D]` (pre_ops then post_ops).
-        emit_chain_chunks(&mut body, "PW", threads, vec_elems, in_eb, |body, lanes| {
+        emit_chain_chunks(&mut body, "PW", threads, vec_elems, in_eb, false, |body, lanes| {
             load_x_and_pre(body, lanes, true);
             for &op in post_ops {
                 emit_chain_op_f32(body, op, lanes, spec.io_dtype, spec.accurate, true);
@@ -821,12 +826,12 @@ pub fn emit_row_chain_ptx_with_facts(
             _ => "0f00000000",
         };
         body.push(format!("mov.f32 %f_acc, {init_acc};"));
-        emit_chain_chunks(&mut body, "P1", threads, vec_elems, in_eb, |body, lanes| {
+        emit_chain_chunks(&mut body, "P1", threads, vec_elems, in_eb, true, |body, lanes| {
             let ltag = if lanes == 1 { "S" } else { "V" };
             load_x_and_pre(body, lanes, true);
             if stage_cap_elems > 0 {
                 body.push(format!("@!%p_staged bra L_P1_NOST_{ltag};"));
-                emit_smem_stage_store(body, lanes);
+                emit_smem_stage_io(body, lanes, true);
                 body.push(format!("L_P1_NOST_{ltag}:"));
             }
             for &vk in &V_REGS[..lanes] {
@@ -866,7 +871,7 @@ pub fn emit_row_chain_ptx_with_facts(
             }
             let ltag = if lanes == 1 { "S" } else { "V" };
             body.push(format!("@!%p_staged bra L_{pass_tag}_RELOAD_{ltag};"));
-            emit_smem_stage_load(body, lanes);
+            emit_smem_stage_io(body, lanes, false);
             body.push(format!("bra L_{pass_tag}_USE_{ltag};"));
             body.push(format!("L_{pass_tag}_RELOAD_{ltag}:"));
             load_x_and_pre(body, lanes, false);
@@ -890,7 +895,7 @@ pub fn emit_row_chain_ptx_with_facts(
             RowChainReduce::LayerNorm { .. } => {
                 body.push("mul.f32 %f_mean, %f_red0, %f_inv_cols;".into());
                 body.push("mov.f32 %f_acc, 0f00000000;".into());
-                emit_chain_chunks(&mut body, "P1B", threads, vec_elems, in_eb, |body, lanes| {
+                emit_chain_chunks(&mut body, "P1B", threads, vec_elems, in_eb, true, |body, lanes| {
                     load_staged_or_reload(body, "P1B", lanes);
                     for &vk in &V_REGS[..lanes] {
                         body.push(format!("sub.f32 %f_t0, {vk}, %f_mean;"));
@@ -909,7 +914,7 @@ pub fn emit_row_chain_ptx_with_facts(
             }
             RowChainReduce::Softmax => {
                 body.push("mov.f32 %f_acc, 0f00000000;".into());
-                emit_chain_chunks(&mut body, "P1B", threads, vec_elems, in_eb, |body, lanes| {
+                emit_chain_chunks(&mut body, "P1B", threads, vec_elems, in_eb, true, |body, lanes| {
                     load_staged_or_reload(body, "P1B", lanes);
                     for &vk in &V_REGS[..lanes] {
                         body.push(format!("sub.f32 %f_t0, {vk}, %f_red0;"));
@@ -929,7 +934,15 @@ pub fn emit_row_chain_ptx_with_facts(
         }
 
         // Pass 2: apply normalization / reduction transform + `post_ops` + store `p_out`.
-        emit_chain_chunks(&mut body, "P2", threads, vec_elems, in_eb, |body, lanes| {
+        let load_param_vec = |body: &mut Vec<String>, base_reg: &str, lanes: usize| {
+            body.push(format!("add.u64 %rd_ptr, {base_reg}, %rd_el_off;"));
+            if lanes == 1 {
+                emit_scalar_load_to_f32(body, "%f_s0", "%rd_ptr", spec.io_dtype);
+            } else {
+                emit_v4_global_load_to_f32(body, &S_REGS[..lanes], "%rd_ptr", spec.io_dtype);
+            }
+        };
+        emit_chain_chunks(&mut body, "P2", threads, vec_elems, in_eb, false, |body, lanes| {
             load_staged_or_reload(body, "P2", lanes);
             if uses_pre {
                 for k in 0..lanes {
@@ -947,12 +960,7 @@ pub fn emit_row_chain_ptx_with_facts(
                         body.push(format!("mul.f32 {vk}, {vk}, %f_inv_std;"));
                     }
                     if has_weight {
-                        body.push("add.u64 %rd_ptr, %rd_w, %rd_el_off;".into());
-                        if lanes == 1 {
-                            emit_scalar_load_to_f32(body, "%f_s0", "%rd_ptr", spec.io_dtype);
-                        } else {
-                            emit_v4_global_load_to_f32(body, &S_REGS[..lanes], "%rd_ptr", spec.io_dtype);
-                        }
+                        load_param_vec(body, "%rd_w", lanes);
                         for k in 0..lanes {
                             if weight_offset {
                                 body.push(format!("add.f32 {}, {}, 0f3f800000;", S_REGS[k], S_REGS[k]));
@@ -967,23 +975,13 @@ pub fn emit_row_chain_ptx_with_facts(
                         body.push(format!("mul.f32 {vk}, {vk}, %f_inv_std;"));
                     }
                     if has_weight {
-                        body.push("add.u64 %rd_ptr, %rd_w, %rd_el_off;".into());
-                        if lanes == 1 {
-                            emit_scalar_load_to_f32(body, "%f_s0", "%rd_ptr", spec.io_dtype);
-                        } else {
-                            emit_v4_global_load_to_f32(body, &S_REGS[..lanes], "%rd_ptr", spec.io_dtype);
-                        }
+                        load_param_vec(body, "%rd_w", lanes);
                         for k in 0..lanes {
                             body.push(format!("mul.f32 {}, {}, {};", V_REGS[k], V_REGS[k], S_REGS[k]));
                         }
                     }
                     if has_bias {
-                        body.push("add.u64 %rd_ptr, %rd_b, %rd_el_off;".into());
-                        if lanes == 1 {
-                            emit_scalar_load_to_f32(body, "%f_s0", "%rd_ptr", spec.io_dtype);
-                        } else {
-                            emit_v4_global_load_to_f32(body, &S_REGS[..lanes], "%rd_ptr", spec.io_dtype);
-                        }
+                        load_param_vec(body, "%rd_b", lanes);
                         for k in 0..lanes {
                             body.push(format!("add.f32 {}, {}, {};", V_REGS[k], V_REGS[k], S_REGS[k]));
                         }

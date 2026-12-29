@@ -24,12 +24,13 @@ use crate::codegen::rows::plan::{
     validate_mixed_sources_spec, validate_sinkhorn_spec, validate_swiglu_spec,
 };
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32,
-    emit_or_aligned_ptr, emit_results_store, emit_round_to_io_f32, emit_scalar_load_to_f32,
-    emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32,
-    emit_v2_global_load_to_f32, emit_v2_global_store_from_f32, emit_v4_global_load_to_f32,
-    emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32,
-    emit_vec_global_load_matching, emit_vec_global_store_matching, finalize_planned_row_kernel,
+    PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_b32_global_store_from_f32,
+    emit_block_reduce_f32, emit_gate_act_f32, emit_or_aligned_ptr, emit_results_store,
+    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v2_global_load_to_f32,
+    emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
+    emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32, emit_vec_global_load_matching,
+    emit_vec_global_store_matching, finalize_planned_row_kernel,
     finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
     results_per_store, row_legalize_dtype,
 };
@@ -3512,10 +3513,9 @@ fn validate_mixed_sources_layout(
         return Err(RowSpecError::InvalidChainConfig);
     }
     let mut plan = validate_mixed_sources_spec(spec, facts)?;
+    // Use `est_regs` strictly for multi-CTA occupancy (`fits_two`) and cost-model ranking, never
+    // to reject legal explicit `threads_per_block` launches that fit within hardware register limits.
     let est_regs = mixed_sources_est_regs(opts);
-    if facts.block_registers / plan.threads_per_block < est_regs {
-        return Err(RowSpecError::InvalidThreadsPerBlock);
-    }
     let mut head = rime_cute::SmemStorage::new(1).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     head.tile(1, plan.reduce_scratch_bytes, 1)
         .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
@@ -4174,6 +4174,10 @@ pub fn emit_mixed_sources_ptx_with_options(
             }
         }
     };
+    let emit_store_2 = |body: &mut Vec<String>, ptr: &str, srcs: &[&str; 2], dt: ReductionIoDType| match dt {
+        ReductionIoDType::F32 => emit_v2_global_store_from_f32(body, ptr, srcs, dt),
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => emit_b32_global_store_from_f32(body, ptr, srcs, dt),
+    };
     let emit_store_4_mode = |body: &mut Vec<String>,
                              ptr: &str,
                              srcs: &[&str; 4],
@@ -4183,24 +4187,44 @@ pub fn emit_mixed_sources_ptx_with_options(
         if vec_mode {
             emit_store_4(body, ptr, srcs, dt);
         } else {
-            // Coalesce any aligned full 4-lane store (16B v4.f32 / 8B v2.b32) even when another
-            // operand or row width triggered the fallback, guaranteeing `coalesced-stores`.
+            // Coalesce any aligned live 4-lane (`v4.f32`/`v2.b32`) or 2-lane (`v2.f32`/`b32`)
+            // stores before falling back to scalar stores for odd/unaligned lanes (`coalesced-stores`).
             let eb = dt.element_bytes();
-            let align_mask = eb * 4 - 1;
-            body.push(format!("cvt.u32.u64 %r_off, {ptr}; and.b32 %r_off, %r_off, {align_mask};"));
-            body.push("setp.eq.u32 %p_nz, %r_off, 0; and.pred %p_nz, %p_nz, %p_l3;".into());
-            body.push(format!("@!%p_nz bra L_{tag}_sc;"));
+            body.push(format!("cvt.u32.u64 %r_off, {ptr};"));
+            body.push(format!("and.b32 %r_align, %r_off, {};", eb * 4 - 1));
+            body.push("setp.eq.u32 %p_nz, %r_align, 0; and.pred %p_nz, %p_nz, %p_l3;".into());
+            body.push(format!("@!%p_nz bra L_{tag}_h0;"));
             emit_store_4(body, ptr, srcs, dt);
-            body.push(format!("bra L_{tag}_sd; L_{tag}_sc:"));
-            for (e, &src) in srcs.iter().enumerate() {
-                body.push(format!("@!%p_l{e} bra L_{tag}_s{e};"));
-                if e == 0 {
-                    emit_scalar_store_from_f32(body, ptr, src, dt);
-                } else {
-                    body.push(format!("add.u64 %rd_ptr2, {ptr}, {};", (e as u32) * eb));
-                    emit_scalar_store_from_f32(body, "%rd_ptr2", src, dt);
+            body.push(format!("bra L_{tag}_sd;"));
+            for half in 0..2usize {
+                let lane0 = half * 2;
+                let lane1 = lane0 + 1;
+                body.push(format!("L_{tag}_h{half}:"));
+                if half == 1 {
+                    body.push(format!("@!%p_l2 bra L_{tag}_sd;"));
                 }
-                body.push(format!("L_{tag}_s{e}:"));
+                body.push(format!("and.b32 %r_align, %r_off, {};", eb * 2 - 1));
+                body.push(format!("setp.eq.u32 %p_nz, %r_align, 0; and.pred %p_nz, %p_nz, %p_l{lane1};"));
+                body.push(format!("@!%p_nz bra L_{tag}_sc{half};"));
+                let hptr = if half == 0 {
+                    ptr
+                } else {
+                    body.push(format!("add.u64 %rd_ptr2, {ptr}, {};", (lane0 as u32) * eb));
+                    "%rd_ptr2"
+                };
+                emit_store_2(body, hptr, &[srcs[lane0], srcs[lane1]], dt);
+                body.push(format!("bra L_{tag}_d{half}; L_{tag}_sc{half}:"));
+                for e in [lane0, lane1] {
+                    body.push(format!("@!%p_l{e} bra L_{tag}_s{e};"));
+                    if e == 0 {
+                        emit_scalar_store_from_f32(body, ptr, srcs[e], dt);
+                    } else {
+                        body.push(format!("add.u64 %rd_ptr2, {ptr}, {};", (e as u32) * eb));
+                        emit_scalar_store_from_f32(body, "%rd_ptr2", srcs[e], dt);
+                    }
+                    body.push(format!("L_{tag}_s{e}:"));
+                }
+                body.push(format!("L_{tag}_d{half}:"));
             }
             body.push(format!("L_{tag}_sd:"));
         }
