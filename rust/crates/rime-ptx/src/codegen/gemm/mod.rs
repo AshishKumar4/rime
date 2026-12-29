@@ -2485,7 +2485,7 @@ mod tests {
     #[test]
     fn ordered_split_pair_reduces_planes_deterministically_without_memset_behavioral_ptx_eval() {
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
         };
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let make = |sm, m, n, k, out_dt, ep, splits| Stage4GemmSpec {
@@ -2520,9 +2520,62 @@ mod tests {
         )
         .unwrap()
         .expect("256x384x256 H100 deterministic requested_splits=4 must emit ordered SplitPair");
-        assert!(!p256.zero_scratch && !p256.sums.formal_abi.scratch_specs[0].needs_initialized);
-        assert!(!p256.sums.ptx_text.contains("red.global"), "ordered sums must emit zero atomics");
+        let assert_no_atomics = |k: &GeneratedKernel| {
+            let stmts = k.module.kernels[0].body.stmts().expect("typed sums PTX");
+            assert!(
+                !stmts.iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::RedGlobal { .. }
+                            | crate::codegen::inst::PtxInst::TmaReduceAdd { .. },
+                        ..
+                    }
+                )),
+                "ordered sums must emit zero atomics or TMA reductions"
+            );
+        };
+        assert!(
+            !p256.zero_scratch
+                && !p256.sums.formal_abi.scratch_specs[0].needs_initialized
+                && p256.sums.formal_abi.scratch_specs[0].unique_writes
+        );
+        assert_no_atomics(&p256.sums);
         assert_eq!(p256.scratch_bytes, 4 * 256 * 384 * 4);
+
+        // Distinct split counts (`sp3` vs `sp4`) and pinned Hopper stage counts (`stages=2` vs
+        // `stages=3` when each CTA runs >= 3 single-step work items) must emit distinct symbols
+        // and honor valid pinned `requested_stages=3` instead of capping Hopper at 2.
+        let mut h100_4sm = h100;
+        h100_4sm.multiprocessors = 4;
+        let sym_spec = |splits, stages| {
+            let base = make(TargetSm::Sm90a, 256, 384, 256, GemmOutputDType::Bf16, GemmEpilogue::Plain, splits);
+            Stage4GemmSpec {
+                req: GemmPlanRequest {
+                    requested_tile_m: 64,
+                    requested_tile_n: 64,
+                    requested_tile_k: 64,
+                    requested_stages: stages,
+                    ..base.req
+                },
+                ..base
+            }
+        };
+        let p_sp3 = plan_stage4_gemm_pair_for(sym_spec(3, 2), h100_4sm, Hooks::default(), true)
+            .unwrap()
+            .expect("sp3 ordered pair");
+        let p_sp4_st2 = plan_stage4_gemm_pair_for(sym_spec(4, 2), h100_4sm, Hooks::default(), true)
+            .unwrap()
+            .expect("sp4 st2 ordered pair");
+        let p_sp4_st3_plan = plan_stage4_gemm_pair_for(sym_spec(4, 3), h100_4sm, Hooks::default(), true)
+            .unwrap()
+            .expect("Hopper max_steps=1 with max_cta_steps>=3 must honor pinned requested_stages=3");
+        assert_eq!(p_sp4_st3_plan.sums.launch_plan.unwrap().stages, 3);
+        assert_ne!(p_sp3.sums.kernel_name, p_sp4_st2.sums.kernel_name);
+        assert_ne!(p_sp4_st2.sums.kernel_name, p_sp4_st3_plan.sums.kernel_name);
+        let p_sp4_st3_emit = emit_stage4_gemm_pair_for(sym_spec(4, 3), h100_4sm, Hooks::default(), true)
+            .unwrap()
+            .expect("Hopper max_steps=1 stages=3 must pass protocol audit");
+        assert_eq!(p_sp4_st3_emit.sums.module.kernels[0].name, p_sp4_st3_plan.sums.kernel_name);
 
         let p8192 = plan_stage4_gemm_pair_for(
             make(TargetSm::Sm90a, 128, 128, 8192, GemmOutputDType::Bf16, GemmEpilogue::Plain, 0),
@@ -2573,28 +2626,147 @@ mod tests {
         for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
             let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             facts.multiprocessors = 4;
+            let run_ordered = |kernel: &GeneratedKernel, m: usize, n: usize, k: usize, out_idx: usize, acc_idx: Option<usize>, bufs: Vec<Vec<u8>>| {
+                let grid = [
+                    match kernel.formal_abi.grid_rules[0] {
+                        crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                        _ => m as u32,
+                    },
+                    match kernel.formal_abi.grid_rules[1] {
+                        crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                        _ => 1,
+                    },
+                    match kernel.formal_abi.grid_rules[2] {
+                        crate::codegen::abi::GridDimRule::Fixed(v) => v,
+                        _ => 1,
+                    },
+                ];
+                let params: Vec<(&str, ParamVal)> = kernel
+                    .module
+                    .kernels[0]
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(index, p)| {
+                        let tma = |buf_idx: usize, rows: usize| {
+                            let exp = kernel
+                                .formal_abi
+                                .tma_expectations
+                                .iter()
+                                .find(|t| usize::from(t.param_index) == index)
+                                .expect("tma expectation");
+                            ParamVal::Tma2d {
+                                buf: buf_idx,
+                                rows: rows as u32,
+                                cols: k as u32,
+                                box_rows: exp.box_dim[1],
+                                box_cols: exp.box_dim[0],
+                                elem_bytes: 2,
+                            }
+                        };
+                        let val = match p.name.as_str() {
+                            "tmap_a" => tma(0, m),
+                            "tmap_b" => tma(1, n),
+                            "p_sums" => ParamVal::Buf(2),
+                            "p_acc_in" => ParamVal::Buf(acc_idx.expect("acc_idx")),
+                            "p_out" => ParamVal::Buf(out_idx),
+                            "p_m" => ParamVal::U32(m as u32),
+                            "p_n" => ParamVal::U32(n as u32),
+                            "p_k" => ParamVal::U32(k as u32),
+                            other => panic!("unexpected param {other}"),
+                        };
+                        (p.name.as_str(), val)
+                    })
+                    .collect();
+                run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, bufs)
+            };
+
+            // 1. Order-sensitive cancellation witness across 4 splits (`K=256`, `tile_k=64`):
+            //    planes hold `[2^24, 1.0, -2^24, 1.0]`. Exact ascending FP32 reduction evaluates
+            //    `(((2^24 + 1) + -2^24) + 1) = 1.0`, whereas pairwise/descending orders yield
+            //    `2.0` or `0.0`. Also exercises `accumulate=true` aliased (`p_acc_in == p_out`)
+            //    and disjoint (`p_acc_in != p_out`) finish buffers with exact bit equality.
+            for (accumulate, aliased) in [(false, false), (true, true), (true, false)] {
+                let (m, n, k, splits) = (64usize, 64usize, 256usize, 4u32);
+                let base_spec = make(sm, m as u32, n as u32, k as u32, GemmOutputDType::F32, GemmEpilogue::Plain, splits);
+                let spec = Stage4GemmSpec {
+                    req: GemmPlanRequest {
+                        accumulate,
+                        requested_tile_m: 64,
+                        requested_tile_n: 64,
+                        requested_tile_k: 64,
+                        requested_stages: 0,
+                        ..base_spec.req
+                    },
+                    ..base_spec
+                };
+                let pair = emit_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
+                    .unwrap()
+                    .expect("ordered split pair");
+                assert!(!pair.zero_scratch);
+                assert_eq!(pair.pair_mode(), crate::codegen::cost::PairMode::Ordered);
+                assert_no_atomics(&pair.sums);
+                assert_eq!(pair.scratch_bytes, (splits as u64) * (m as u64) * (n as u64) * 4);
+                let mut a = vec![0.0f32; m * k];
+                let mut b = vec![0.0f32; n * k];
+                for r in 0..m {
+                    a[r * k] = 4096.0;
+                    a[r * k + 64] = 1.0;
+                    a[r * k + 128] = -4096.0;
+                    a[r * k + 192] = 1.0;
+                }
+                for c in 0..n {
+                    b[c * k] = 4096.0;
+                    b[c * k + 64] = 1.0;
+                    b[c * k + 128] = 4096.0;
+                    b[c * k + 192] = 1.0;
+                }
+                let init: Vec<f32> = (0..m * n).map(|i| if accumulate { ((i % 7) as f32) * 0.5 } else { 0.0 }).collect();
+                let dirty_sums = vec![0x7fu8; pair.scratch_bytes as usize];
+                let sums_res = run_ordered(
+                    &pair.sums, m, n, k, 2, None,
+                    vec![bf16_bytes(&a), bf16_bytes(&b), dirty_sums],
+                );
+                let (fin_out_idx, acc_idx, fin_bufs) = if !accumulate {
+                    (3, None, vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), vec![0u8; m * n * 4]])
+                } else if aliased {
+                    (3, Some(3), vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), f32_bytes(&init)])
+                } else {
+                    (4, Some(3), vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), f32_bytes(&init), vec![0u8; m * n * 4]])
+                };
+                let fin_res = run_ordered(&pair.finish, m, n, k, fin_out_idx, acc_idx, fin_bufs);
+                let got = read_f32s(&fin_res.buffers[fin_out_idx]);
+                for idx in 0..m * n {
+                    // Ascending order: (((2^24 + 1) + -2^24) + 1) = 1.0 (+ init if accumulate).
+                    let want = 1.0f32 + init[idx];
+                    assert_eq!(
+                        got[idx].to_bits(), want.to_bits(),
+                        "{sm:?} acc={accumulate} aliased={aliased} idx={idx}: got={} want={want}",
+                        got[idx],
+                    );
+                }
+            }
+
+            // 2. Empty-split (`K=128`, `tile_k=64`, `splits=4` -> 2 empty planes) + BF16 & SwiGLU
+            //    finish over dirty unzeroed scratch, verifying all elements (no stride sampling).
             for (m, n, k, out_dt, ep, splits) in [
-                (64usize, 64usize, 128usize, GemmOutputDType::F32, GemmEpilogue::Plain, 4u32),
-                (64, 64, 256, GemmOutputDType::Bf16, GemmEpilogue::Plain, 4),
+                (64usize, 64usize, 128usize, GemmOutputDType::Bf16, GemmEpilogue::Plain, 4u32),
                 (64, 128, 128, GemmOutputDType::Bf16, GemmEpilogue::SwigluPacked, 4),
             ] {
+                let base_spec = make(sm, m as u32, n as u32, k as u32, out_dt, ep, splits);
                 let spec = Stage4GemmSpec {
                     req: GemmPlanRequest {
                         requested_tile_m: 64,
                         requested_tile_n: if ep.is_gated_packed() { 128 } else { 64 },
                         requested_tile_k: 64,
                         requested_stages: 0,
-                        ..make(sm, m as u32, n as u32, k as u32, out_dt, ep, splits).req
+                        ..base_spec.req
                     },
-                    ..make(sm, m as u32, n as u32, k as u32, out_dt, ep, splits)
+                    ..base_spec
                 };
                 let pair = emit_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
                     .unwrap()
                     .expect("ordered split pair");
-                assert!(!pair.zero_scratch);
-                assert!(!pair.sums.ptx_text.contains("red.global"));
-                assert_eq!(pair.scratch_bytes, (splits as u64) * (m as u64) * (n as u64) * 4);
-
                 let a: Vec<f32> = (0..m * k)
                     .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.125)))
                     .collect();
@@ -2604,80 +2776,31 @@ mod tests {
                 let out_cols = if ep.is_gated_packed() { n / 2 } else { n };
                 let out_eb = out_dt.element_bytes() as usize;
                 let dirty_sums = vec![0x7fu8; pair.scratch_bytes as usize];
-                let run = |kernel: &GeneratedKernel, out_idx: usize, bufs: Vec<Vec<u8>>| {
-                    let grid = [
-                        match kernel.formal_abi.grid_rules[0] {
-                            crate::codegen::abi::GridDimRule::Fixed(v) => v,
-                            _ => m as u32,
-                        },
-                        match kernel.formal_abi.grid_rules[1] {
-                            crate::codegen::abi::GridDimRule::Fixed(v) => v,
-                            _ => 1,
-                        },
-                        match kernel.formal_abi.grid_rules[2] {
-                            crate::codegen::abi::GridDimRule::Fixed(v) => v,
-                            _ => 1,
-                        },
-                    ];
-                    let params: Vec<(&str, ParamVal)> = kernel
-                        .module
-                        .kernels[0]
-                        .params
-                        .iter()
-                        .enumerate()
-                        .map(|(index, p)| {
-                            let tma = |buf_idx: usize, rows: usize| {
-                                let exp = kernel
-                                    .formal_abi
-                                    .tma_expectations
-                                    .iter()
-                                    .find(|t| usize::from(t.param_index) == index)
-                                    .expect("tma expectation");
-                                ParamVal::Tma2d {
-                                    buf: buf_idx,
-                                    rows: rows as u32,
-                                    cols: k as u32,
-                                    box_rows: exp.box_dim[1],
-                                    box_cols: exp.box_dim[0],
-                                    elem_bytes: 2,
-                                }
-                            };
-                            let val = match p.name.as_str() {
-                                "tmap_a" => tma(0, m),
-                                "tmap_b" => tma(1, n),
-                                "p_sums" => ParamVal::Buf(2),
-                                "p_out" => ParamVal::Buf(out_idx),
-                                "p_m" => ParamVal::U32(m as u32),
-                                "p_n" => ParamVal::U32(n as u32),
-                                "p_k" => ParamVal::U32(k as u32),
-                                other => panic!("unexpected param {other}"),
-                            };
-                            (p.name.as_str(), val)
-                        })
-                        .collect();
-                    run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, bufs)
-                };
-                let sums_res = run(&pair.sums, 2, vec![bf16_bytes(&a), bf16_bytes(&b), dirty_sums, vec![0u8; m * out_cols * out_eb]]);
-                let fin_res = run(&pair.finish, 3, vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), vec![0u8; m * out_cols * out_eb]]);
-                let got: Vec<f32> = if out_eb == 4 { read_f32s(&fin_res.buffers[3]) } else { read_bf16s(&fin_res.buffers[3]) };
-                for r in (0..m).step_by(5) {
-                    for c in (0..out_cols).step_by(3) {
-                        let dot = |col: usize| -> f64 {
-                            (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b[col * k + kk])).sum()
+                let sums_res = run_ordered(&pair.sums, m, n, k, 2, None, vec![bf16_bytes(&a), bf16_bytes(&b), dirty_sums]);
+                let fin_res = run_ordered(&pair.finish, m, n, k, 3, None, vec![bf16_bytes(&a), bf16_bytes(&b), sums_res.buffers[2].clone(), vec![0u8; m * out_cols * out_eb]]);
+                let got = read_bf16s(&fin_res.buffers[3]);
+                for r in 0..m {
+                    for c in 0..out_cols {
+                        let dot = |col: usize| -> f32 {
+                            (0..k).map(|kk| a[r * k + kk] * b[col * k + kk]).sum()
                         };
-                        let want = if ep.is_gated_packed() {
-                            let g = dot(c);
-                            let u = dot(c + out_cols);
-                            (g / (1.0 + (-g).exp())) * u
+                        if ep.is_gated_packed() {
+                            let g = f64::from(dot(c));
+                            let u = f64::from(dot(c + out_cols));
+                            let want = (g / (1.0 + (-g).exp())) * u;
+                            let gval = f64::from(got[r * out_cols + c]);
+                            assert!(
+                                (gval - want).abs() <= 2e-2 * want.abs().max(1.0),
+                                "{sm:?} SwiGLU ({r},{c}): got={gval} want={want}",
+                            );
                         } else {
-                            dot(c)
-                        };
-                        let gval = f64::from(got[r * out_cols + c]);
-                        let tol = if out_eb == 4 { 1e-4 } else { 2e-2 };
-                        assert!(
-                            (gval - want).abs() <= tol * want.abs().max(1.0),
-                            "{sm:?} {m}x{n}x{k} {out_dt:?} {ep:?} sp={splits} ({r},{c}): got={gval} want={want}",
-                        );
+                            let want = bf16_to_f32(f32_to_bf16(dot(c)));
+                            assert_eq!(
+                                got[r * out_cols + c].to_bits(), want.to_bits(),
+                                "{sm:?} BF16 empty-split ({r},{c}): got={} want={want}",
+                                got[r * out_cols + c],
+                            );
+                        }
                     }
                 }
             }

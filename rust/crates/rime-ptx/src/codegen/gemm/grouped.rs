@@ -6815,6 +6815,7 @@ fn plan_grouped_tgmm_internal(
             ],
             needs_initialized: true,
             writes_output: true,
+            unique_writes: false,
         });
         Vec::new()
     } else {
@@ -7225,6 +7226,7 @@ fn plan_tgmm_pair<'a>(
         ],
         needs_initialized: true,
         writes_output: false,
+        unique_writes: false,
     }];
     let formal_abi = FormalKernelAbi {
         param_roles,

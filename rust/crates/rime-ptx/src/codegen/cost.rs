@@ -287,7 +287,7 @@ fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
 /// single-plane scratch `[M, N]` + finish, or ordered partial-plane scratch `[S, M, N]` +
 /// fixed-order FP32 finish (bit-exact deterministic, zero atomics, zero memset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub(crate) enum PairMode {
+pub enum PairMode {
     #[default]
     Whole,
     Atomic,
@@ -295,7 +295,7 @@ pub(crate) enum PairMode {
 }
 
 impl PairMode {
-    pub(crate) const fn is_pair(self) -> bool {
+    pub const fn is_pair(self) -> bool {
         !matches!(self, Self::Whole)
     }
 }
@@ -2502,7 +2502,8 @@ pub fn gemm_product_seconds_for(
     gemm_product_seconds_mode(req, plan, facts, b_kn, hooks, has_b_column_scales, mode)
 }
 
-pub(crate) fn gemm_product_seconds_mode(
+/// [`gemm_product_seconds_for`] with an explicit split-K [`PairMode`] (`Whole`, `Atomic`, or `Ordered`).
+pub fn gemm_product_seconds_mode(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
@@ -3038,13 +3039,12 @@ pub(crate) fn ordered_split_count(
 
 /// Exact stage ceiling for a closed-ABI ordered partial-plane `Sums` launch: never allocate more
 /// SMEM stages than the maximum K-steps any single CTA executes across its assigned `(tile, split)`
-/// work items (`LiveBuffers`), and cap Hopper to `<= 2` stages when every split runs only 1 K-step
-/// (so `consume_wgmma_pipelined` never emits an unreachable `%p_held` arrival).
+/// work items (`LiveBuffers`).
 fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     let k_tiles = req.k.div_ceil(plan.tile_k);
     let splits = plan.splits.max(1);
     let max_steps = k_tiles.div_ceil(splits).max(1);
-    let max_cta_steps = if plan.persistent
+    if plan.persistent
         && matches!(
             plan.exec_family(),
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
@@ -3075,11 +3075,6 @@ fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
         best.max(1)
     } else {
         max_steps
-    };
-    if matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma) && max_steps == 1 {
-        max_cta_steps.min(2)
-    } else {
-        max_cta_steps
     }
 }
 

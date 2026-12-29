@@ -350,8 +350,14 @@ impl Stage4GemmPlan {
         if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("rows are scattered by rime.grouped_gmm alone".into());
         }
+        if !matches!(self.b_parts, 1 | 2) {
+            return Err(format!("Stage4GemmPlan b_parts={} must be 1 or 2", self.b_parts));
+        }
         if self.b_parts != 1 && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
             return Err("B lies in parts for rime.gemm and rime.grouped_gmm alone".into());
+        }
+        if self.deterministic && !matches!(self.req.kind, GemmKernelKind::Dense) {
+            return Err("Stage4GemmPlan deterministic flag is only valid for dense GEMM".into());
         }
         let gemv_read = matches!(self.req.kind, GemmKernelKind::SplitKGemv)
             && self.hooks.epilogue.is_none()
@@ -696,6 +702,9 @@ impl Stage4GemmPlan {
         let res = match spec {
             Stage4GemmKernelSpec::Dense(mut s, hooks) => {
                 if self.deterministic {
+                    if s.req.requested_splits > 1 {
+                        return Err(emit_reason(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily)));
+                    }
                     s.req.requested_splits = 1;
                 }
                 plan_stage4_gemm_hooked(s, facts, hooks)
@@ -748,6 +757,9 @@ impl Stage4GemmPlan {
         let res = match spec {
             Stage4GemmKernelSpec::Dense(mut s, hooks) => {
                 if self.deterministic {
+                    if s.req.requested_splits > 1 {
+                        return Err(emit_reason(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily)));
+                    }
                     s.req.requested_splits = 1;
                 }
                 emit_stage4_gemm_ptx_hooked(s, facts, hooks)
@@ -977,11 +989,6 @@ impl Stage4GemmPlan {
                         )));
                     }
                     deterministic = (tail_flags & 0x01) != 0;
-                    if deterministic && !matches!(kind, GemmKernelKind::Dense) {
-                        return Err(XlaError::Wire(
-                            "Stage4GemmPlan deterministic flag is only valid for dense GEMM".into(),
-                        ));
-                    }
                     if (tail_flags & 0x02) != 0 {
                         b_parts = 2;
                     }
@@ -2283,7 +2290,7 @@ fn plan_gemm_launches(
             plan.composite_name(),
             results_optional,
         )?;
-        return Ok(finalized.with_product(&pair.sums, plan, true));
+        return Ok(finalized.with_product(&pair.sums, plan, pair.pair_mode()));
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
@@ -2314,14 +2321,19 @@ fn plan_gemm_launches(
         plan.composite_name(),
         results_optional,
     )?;
-    Ok(finalized.with_product(&planned, plan, false))
+    Ok(finalized.with_product(&planned, plan, rime_ptx::codegen::cost::PairMode::Whole))
 }
 
 impl PlanResult {
-    fn with_product(mut self, kernel: &PlannedGemmKernel, plan: Stage4GemmPlan, pair: bool) -> Self {
+    fn with_product(
+        mut self,
+        kernel: &PlannedGemmKernel,
+        plan: Stage4GemmPlan,
+        mode: rime_ptx::codegen::cost::PairMode,
+    ) -> Self {
         self = self.with_launch(kernel.launch_plan);
         if matches!(self.outcome, PlanOutcome::Accepted(_)) {
-            self.gemm_price = Some(Box::new((plan, pair)));
+            self.gemm_price = Some(Box::new((plan, mode)));
         }
         self
     }
@@ -2332,10 +2344,10 @@ impl PlanResult {
         let (Some(launch), Some(price)) = (&self.gemm_launch, &self.gemm_price) else {
             return Ok(None);
         };
-        let (plan, pair) = &**price;
+        let (plan, mode) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_seconds_for(
-            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales.has_b_column_scales, *pair,
+        rime_ptx::codegen::cost::gemm_product_seconds_mode(
+            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales.has_b_column_scales, *mode,
         ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
 }
@@ -4831,6 +4843,12 @@ mod tests {
         };
         let pro_b_dec = Stage4GemmPlan::decode(&pro_b_plan.backend_config).unwrap();
         assert_eq!(pro_b_dec.encode().unwrap(), pro_b_plan.backend_config);
+        let mut bad_det = pro_b_dec.clone();
+        bad_det.deterministic = true;
+        assert!(bad_det.encode().is_err(), "non-dense deterministic=true must fail encode validation");
+        let mut bad_bparts = pro_b_dec.clone();
+        bad_bparts.b_parts = 3;
+        assert!(bad_bparts.encode().is_err(), "b_parts=3 must fail encode validation even with extensions");
         let pro_b_comp = compile_kernel(&CompileKernelRequest {
             backend_config: pro_b_plan.backend_config,
             target: b300,

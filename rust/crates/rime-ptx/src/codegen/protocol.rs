@@ -37,7 +37,7 @@ use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineError, AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue,
-    Pattern, Program, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words,
+    Pattern, Program, Rounds, Run, ScratchRace, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words,
     effective_dim_rule, only_reads_from, only_reduces_into, verify_affine_scratch_coverage,
     verify_affine_scratch_coverage_classified, verify_reduction_bounds_sound,
 };
@@ -670,6 +670,7 @@ fn build_launch(
             writable: !is_arg || (0..rets.len()).any(|ret| storage_slot(abi, ret) == i),
             initialized: is_arg || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
             is_scratch: false,
+            unique_writes: false,
             async_rows,
         });
     }
@@ -683,6 +684,7 @@ fn build_launch(
             writable: spec.writes_output,
             initialized: spec.needs_initialized,
             is_scratch: true,
+            unique_writes: spec.unique_writes,
             async_rows: true,
         });
     }
@@ -1162,6 +1164,17 @@ pub fn emitted_work(
     Ok(tally.work())
 }
 
+fn format_scratch_race(buf: usize, race: ScratchRace) -> String {
+    match race {
+        ScratchRace::CrossCluster(byte) => {
+            format!("cross-cluster data race on byte {byte} of scratch buffer {buf}")
+        }
+        ScratchRace::DuplicateWrite(byte) => {
+            format!("duplicate write race on byte {byte} of scratch buffer {buf}")
+        }
+    }
+}
+
 /// Whether `abi` is a closed, static-grid launch (fixed grid on all axes, fixed scalars, no free
 /// operand/result dims) producing a non-commuting scratch buffer. Such launches admit one shape and
 /// are verified exhaustively across all clusters (with `Followers` replay, `strict_unwritten`, and
@@ -1290,8 +1303,8 @@ pub fn verify_launch_scratch_coverage(
             return Err(why);
         }
         coverage.end(0);
-        if let Some((buf, byte)) = coverage.scratch_race(0) {
-            return Err(format!("cross-cluster data race on byte {byte} of scratch buffer {buf}"));
+        if let Some((buf, race)) = coverage.scratch_race(0) {
+            return Err(format_scratch_race(buf, race));
         }
         for target in &other {
             if target.must_cover
@@ -1946,10 +1959,8 @@ impl Audit<'_> {
                 return Err(describe(why.clone()));
             }
             coverage.end(index);
-            if let Some((buf, byte)) = coverage.scratch_race(index) {
-                return Err(describe(format!(
-                    "cross-cluster data race on byte {byte} of scratch buffer {buf}"
-                )));
+            if let Some((buf, race)) = coverage.scratch_race(index) {
+                return Err(describe(format_scratch_race(buf, race)));
             }
             for (target, buffer) in &plan.owes {
                 let missing = match target {
@@ -2468,8 +2479,11 @@ impl Audit<'_> {
             }
         }
         let proved = |s: usize| affine_scratches.iter().any(|target: &ScratchTarget| target.scratch == s);
-        launch.track_scratch_races =
-            abi.scratch_specs.iter().enumerate().any(|(s, spec)| spec.writes_output && !proved(s));
+        launch.track_scratch_races = abi
+            .scratch_specs
+            .iter()
+            .enumerate()
+            .any(|(s, spec)| spec.writes_output && (!proved(s) || spec.unique_writes));
         let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
             buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
         };
@@ -3907,6 +3921,7 @@ mod tests {
             size_factors: [ScratchFactor::ArgDim { arg: 0, dim: 0 }, ScratchFactor::Fixed(4), ScratchFactor::One, ScratchFactor::One],
             needs_initialized: true,
             writes_output: true,
+            unique_writes: false,
         }];
         abi.param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
         abi.scalar_rules = vec![ScalarParamRule::Any; 3];
@@ -3961,6 +3976,7 @@ mod tests {
                 ],
                 needs_initialized: true,
                 writes_output: true,
+                unique_writes: false,
             }];
             abi.param_roles = vec![
                 FormalParamRole::DeviceArg(0),
@@ -4038,6 +4054,7 @@ mod tests {
             ],
             needs_initialized: true,
             writes_output: true,
+            unique_writes: false,
         }];
         abi_selp.param_roles = vec![
             FormalParamRole::DeviceArg(0),
@@ -4328,6 +4345,7 @@ mod tests {
                 ],
                 needs_initialized: true,
                 writes_output: true,
+                unique_writes: false,
             }];
             abi_poly.param_roles.push(FormalParamRole::ScalarU32);
             abi_poly.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
@@ -4458,6 +4476,7 @@ mod tests {
             size_factors: [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
             needs_initialized: false,
             writes_output: true,
+            unique_writes: false,
         }];
         abi.param_roles =
             vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
@@ -4509,6 +4528,7 @@ mod tests {
             ],
             needs_initialized: false,
             writes_output: true,
+            unique_writes: false,
         }];
         abi.param_roles =
             vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
@@ -4582,8 +4602,9 @@ mod tests {
         let uninit_err = audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, read_then_write_body.into())
             .expect_err("read-before-write on uninitialized scratch must fail even with full write coverage");
         assert!(uninit_err.contains("reads uninitialized"), "{uninit_err}");
-        // Intra-cluster duplicate write to an uninitialized write-once scratch must fail race
-        // detection even when every byte is covered and no two clusters overlap.
+        // Sequential overwrite by the same lane is legal on a generic uninitialized scratch
+        // (`unique_writes: false`), but refused when the producer contracts write-once planes
+        // (`unique_writes: true`), and a cross-lane intra-cluster overlap reports its exact byte.
         let dup_write_body = "
             ld.param.u64 %rd0, [in];
             ld.param.u64 %rd1, [scratch];
@@ -4603,9 +4624,50 @@ mod tests {
             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
             L_DONE: ret;";
-        let dup_err = audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, dup_write_body.into())
-            .expect_err("intra-cluster duplicate write on write-once scratch must fail");
-        assert!(dup_err.contains("race"), "{dup_err}");
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, dup_write_body.into()).is_ok(),
+            "sequential same-lane overwrite on generic !needs_initialized scratch must succeed"
+        );
+        let mut unique_abi = abi.clone();
+        unique_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, false, true).unique_writes();
+        let unique_wire = encode_formal_abi(&unique_abi).unwrap();
+        assert_eq!(decode_formal_abi(&unique_wire).unwrap(), unique_abi);
+        let dup_err = audit_of(TargetSm::Sm90a, &params, &unique_abi, dup_write_body.into())
+            .expect_err("duplicate write on unique_writes scratch must fail");
+        assert!(dup_err.contains("duplicate write race"), "{dup_err}");
+        let cross_lane_overlap_body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_W1;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            bra L_DONE;
+            L_W1:
+            setp.ne.u32 %p1, %r0, 32;
+            @%p1 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, 16;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        let xlane_err = audit_of(TargetSm::Sm90a, &params, &unique_abi, cross_lane_overlap_body.into())
+            .expect_err("cross-lane intra-cluster overlap on unique_writes scratch must fail");
+        assert!(xlane_err.contains("duplicate write race on byte 256"), "{xlane_err}");
         let mut init_rw_abi = abi.clone();
         init_rw_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, true);
         assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, read_then_write_body.into()).is_ok());
@@ -4823,6 +4885,7 @@ mod tests {
             ],
             needs_initialized: false,
             writes_output: true,
+            unique_writes: false,
         };
         // 64-bit dynamic-grid addressing (`mul.wide.u32`) is wrap-free for all legal u32 grids,
         // even alongside an unrelated data-predicated epilogue store on `out`.
@@ -5253,6 +5316,7 @@ mod tests {
             ],
             needs_initialized: true,
             writes_output: true,
+            unique_writes: false,
         };
         assert!(
             audit_of(TargetSm::Sm90a, &params, &ceil256_clamped256_abi, write_body_u64.into())
@@ -5283,6 +5347,7 @@ mod tests {
             ],
             needs_initialized: false,
             writes_output: true,
+            unique_writes: false,
         };
         assert!(
             audit_of(TargetSm::Sm90a, &params, &tiled_ceil128_abi, write_body_u64.into()).is_ok(),

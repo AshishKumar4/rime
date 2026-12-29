@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::gemm_product_seconds;
+use rime_ptx::codegen::cost::{PairMode, gemm_product_seconds, gemm_product_seconds_mode};
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called, plan_grouped_tgmm_called,
@@ -1017,7 +1017,7 @@ fn try_fuse_matmul_inner(
             let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
             try_plan(acc_req, eff_b_kn, acc_hooks).map(|planned| (acc_req, acc_hooks, planned, true))
         });
-        let Some((req, hooks, (fused_planned, fused_is_split), use_inplace_acc)) =
+        let Some((req, hooks, (fused_planned, fused_mode), use_inplace_acc)) =
             acc_attempt.or_else(|| {
                 let hook_hooks = Hooks {
                     epilogue: ce.map(|e| &e.hook.program),
@@ -1260,12 +1260,12 @@ fn try_fuse_matmul_inner(
 
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
             let bare_req = GemmPlanRequest { output_dtype, ..base_req };
-            let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, split)| {
-                let fused_s = gemm_product_seconds(
-                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks, fused_is_split,
+            let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, bare_mode)| {
+                let fused_s = gemm_product_seconds_mode(
+                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks, false, fused_mode,
                 ).ok()??;
-                let bare_s = gemm_product_seconds(
-                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(), split,
+                let bare_s = gemm_product_seconds_mode(
+                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(), false, bare_mode,
                 ).ok()??;
                 Some((fused_s - bare_s) - unfused_extra_s)
             });
@@ -1308,7 +1308,7 @@ fn try_fuse_matmul_inner(
             accumulate_in_place(&mut attrs);
         } else if let Some(e) = ce {
             attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
-            let allows_raw_alias = fused_is_split
+            let allows_raw_alias = fused_mode.is_pair()
                 || fused_planned
                     .formal_abi
                     .param_roles
@@ -2129,7 +2129,7 @@ pub(crate) fn plan_gemm_launch(
     req: GemmPlanRequest,
     opts: GemmLaunchOptions,
     hooks: Hooks<'_>,
-) -> Option<(PlannedGemmKernel, bool)> {
+) -> Option<(PlannedGemmKernel, PairMode)> {
     if hooks.lies(opts.b_kn).is_err() {
         return None;
     }
@@ -2144,7 +2144,7 @@ pub(crate) fn plan_gemm_launch(
                 gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
             )
             .ok()
-            .map(|p| (p, false))
+            .map(|p| (p, PairMode::Whole))
         }
         GemmKernelKind::GroupedTgmm => {
             let gspec = GroupedGemmSpec {
@@ -2153,8 +2153,8 @@ pub(crate) fn plan_gemm_launch(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_grouped_tgmm_pair(gspec, target, hooks) {
-                Ok(Some(pair)) => Some((pair.sums, true)),
-                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(|p| (p, false)),
+                Ok(Some(pair)) => Some((pair.sums, PairMode::Atomic)),
+                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(|p| (p, PairMode::Whole)),
                 Err(_) => None,
             }
         }
@@ -2165,12 +2165,20 @@ pub(crate) fn plan_gemm_launch(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_stage4_gemm_pair_for(dense_spec, target, hooks, opts.deterministic) {
-                Ok(Some(pair)) => Some((pair.sums, true)),
+                Ok(Some(pair)) => {
+                    let mode = pair.pair_mode();
+                    Some((pair.sums, mode))
+                }
                 Ok(None) => {
                     if opts.deterministic {
+                        if dense_spec.req.requested_splits > 1 {
+                            return None;
+                        }
                         dense_spec.req.requested_splits = 1;
                     }
-                    plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(|p| (p, false))
+                    plan_stage4_gemm_hooked(dense_spec, target, hooks)
+                        .ok()
+                        .map(|p| (p, PairMode::Whole))
                 }
                 Err(_) => None,
             }

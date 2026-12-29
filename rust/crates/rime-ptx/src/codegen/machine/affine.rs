@@ -5541,6 +5541,7 @@ mod tests {
                     writable: false,
                     initialized: true,
                     is_scratch: false,
+                    unique_writes: false,
                     async_rows: true,
                 },
                 Buffer {
@@ -5551,6 +5552,7 @@ mod tests {
                     writable: true,
                     initialized,
                     is_scratch: true,
+                    unique_writes: false,
                     async_rows: true,
                 },
             ],

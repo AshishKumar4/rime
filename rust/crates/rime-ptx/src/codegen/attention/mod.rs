@@ -2177,7 +2177,7 @@ pub fn gathered_bias_grads(spec: &AttentionCodegenSpec, bias_at: u8) -> crate::c
         }
     }
     // Its start aligns 16 bytes, by which a row's adds of four terms at once find their phase (`surface::emit_bias_grad_points`).
-    FormalScratchSpec { min_align: 16, size_factors, needs_initialized: true, writes_output: true }
+    FormalScratchSpec { min_align: 16, size_factors, needs_initialized: true, writes_output: true, unique_writes: false }
 }
 
 fn scalar_helper_isa_request(target_sm: TargetSm, threads_per_block: u32) -> IsaRequest {
@@ -2213,6 +2213,7 @@ pub fn row_support_scratch(
         ],
         needs_initialized: true,
         writes_output: !consumer,
+        unique_writes: false,
     }
 }
 

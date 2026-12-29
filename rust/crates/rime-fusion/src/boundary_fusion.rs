@@ -22,7 +22,7 @@
 
 use std::collections::HashSet;
 
-use rime_ptx::codegen::cost::{gemm_product_seconds, gemm_product_seconds_for};
+use rime_ptx::codegen::cost::gemm_product_seconds_mode;
 use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType};
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::Program as HookProgram;
@@ -1013,10 +1013,10 @@ impl SwigluQuantFusion {
             scatter: false,
             deterministic: self.deterministic,
         };
-        let (planned, is_split) = plan_gemm_launch(target, req, launch_opts, hooks)?;
-        gemm_product_seconds_for(
+        let (planned, mode) = plan_gemm_launch(target, req, launch_opts, hooks)?;
+        gemm_product_seconds_mode(
             &req, planned.launch_plan.as_ref()?, &target, self.fused_b_kn, hooks,
-            launch_opts.epilogue_scales.has_b_column_scales, is_split,
+            launch_opts.epilogue_scales.has_b_column_scales, mode,
         )
         .ok()
     }
@@ -1041,9 +1041,11 @@ impl SwigluQuantFusion {
                 scatter: false,
                 deterministic: options.deterministic,
             };
-            let (planned, is_split) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
-            gemm_product_seconds(&bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), is_split)
-                .ok()?
+            let (planned, mode) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
+            gemm_product_seconds_mode(
+                &bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), false, mode,
+            )
+            .ok()?
         };
         if self.b_parts == 2 {
             let first = quote_one(self.bare_b_kns[0])?;
@@ -1686,10 +1688,7 @@ fn try_fuse_packed_raw_swiglu_gemm(
     if claimed.contains(&dot_id) {
         return None;
     }
-    let mut mm_adj = match_plain_product(graph, dot_id)?;
-    if options.deterministic && mm_adj.grouped.is_none() {
-        mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
-    }
+    let mm_adj = match_plain_product(graph, dot_id)?;
     if !mm_adj.n.is_multiple_of(2) || graph.value_shape(packed_val).dims.last() != Some(&mm_adj.n) {
         return None;
     }

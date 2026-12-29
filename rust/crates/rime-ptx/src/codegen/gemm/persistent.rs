@@ -1243,6 +1243,7 @@ fn build_stage4_gemm_abi_and_params(
         ],
         needs_initialized: ordered_splits <= 1 || launch.finishes(),
         writes_output: launch.is_sums(),
+        unique_writes: ordered_splits > 1 && !launch.finishes(),
     };
     let mut scratch_specs = Vec::new();
     if launch.finishes() {
@@ -2099,9 +2100,13 @@ fn build_stage4_hopper_wgmma(
     // Ping-pong: each warpgroup takes every other tile, its turn `%r_citer`. Step scales read each step's products as
     // they land; plain sums leave them in flight.
     let consumer = side("%r_citer");
-    let steps = (!dense_split_k)
-        .then(|| hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k)))
-        .flatten();
+    let steps = if ordered_planes {
+        Some(req.k.div_ceil(plan.tile_k).div_ceil(plan.splits.max(1)))
+    } else if !dense_split_k {
+        hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k))
+    } else {
+        None
+    };
     rings.push(if has_step_scales {
         consumer.consume_wgmma_read(&mut body, false, multiply, promote)
     } else {
@@ -3847,12 +3852,31 @@ fn plan_dense(
     let hook_tag = hooks.tag();
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let sums_tag = match launch {
-        Launch::Sums { ordered: true } => "sums_ord_",
-        Launch::Sums { ordered: false } => "sums_",
-        Launch::Whole | Launch::Finish { .. } => "",
+        Launch::Sums { ordered: true } => format!("sums_ord_s{}_", plan.splits),
+        Launch::Sums { ordered: false } => format!("sums_s{}_", plan.splits),
+        Launch::Whole | Launch::Finish { .. } => {
+            if plan.splits > 1 {
+                format!("s{}_", plan.splits)
+            } else {
+                String::new()
+            }
+        }
     };
+    let geom_tag = format!(
+        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}",
+        plan.tile_m,
+        plan.tile_n,
+        plan.tile_k,
+        plan.stages,
+        plan.active_ctas,
+        plan.grid_block_n,
+        if plan.uses_cta_group_2 { 2 } else { 1 },
+        plan.tmem_turns,
+        if plan.uses_tma { "_ta" } else { "" },
+        if plan.b_uses_tma { "_tb" } else { "" },
+    );
     let spec_key = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -3870,6 +3894,7 @@ fn plan_dense(
             "grid"
         },
         cl_tag,
+        geom_tag,
         if spec.b_kn { "_kn" } else { "" },
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.input_tiled_scales { "_its" } else { "" },
@@ -4106,6 +4131,18 @@ pub struct SplitPair<K> {
     pub zero_scratch: bool,
 }
 
+impl<K> SplitPair<K> {
+    /// Split-K pairing mode carried by this pair (`Ordered` for disjoint partial planes,
+    /// `Atomic` for zeroed single-plane atomic reduction).
+    pub const fn pair_mode(&self) -> crate::codegen::cost::PairMode {
+        if self.zero_scratch {
+            crate::codegen::cost::PairMode::Atomic
+        } else {
+            crate::codegen::cost::PairMode::Ordered
+        }
+    }
+}
+
 fn split_sums<'a>(spec: Stage4GemmSpec, hooks: Hooks<'a>, ordered: bool) -> Option<(Stage4GemmSpec, Hooks<'a>)> {
     let req = spec.req;
     let splits_itself = !ordered
@@ -4132,28 +4169,12 @@ fn plan_pair_mode<'a>(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'a>,
     ordered: bool,
-) -> Result<Option<(SplitPair<PlannedGemmKernel>, Stage4GemmSpec, Hooks<'a>, u32)>, EmitError<GemmPlanError>> {
-    admit_dense(spec, facts, hooks)?;
+    direct: Option<Option<f64>>,
+) -> Result<Option<(SplitPair<PlannedGemmKernel>, Stage4GemmSpec, Hooks<'a>, u32, Option<f64>)>, EmitError<GemmPlanError>> {
     let Some((sums_spec, sums_hooks)) = split_sums(spec, hooks, ordered) else {
         return Ok(None);
     };
     let automatic = spec.req.requested_splits == 0;
-    let direct_spec = if ordered {
-        Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec }
-    } else {
-        spec
-    };
-    let direct = if automatic {
-        // A pinned tile can fit only FP32 accumulation, for instance
-        // when its width is smaller than a quantization block.
-        match plan_dense(hooked_spec(direct_spec, hooks)?, facts, hooks, None) {
-            Ok(kernel) => kernel.launch_plan,
-            Err(EmitError::Plan(_)) => None,
-            Err(defect) => return Err(defect),
-        }
-    } else {
-        None
-    };
     let sums = match plan_dense(sums_spec, facts, sums_hooks, Some((spec.req, direct.is_some(), ordered))) {
         Err(EmitError::Plan(_)) if automatic => return Ok(None),
         other => other?,
@@ -4166,18 +4187,20 @@ fn plan_pair_mode<'a>(
     } else {
         crate::codegen::cost::PairMode::Atomic
     };
-    if let Some(whole) = direct {
+    let split_seconds = crate::codegen::cost::gemm_product_seconds_mode(
+        &spec.req,
+        &plan,
+        &facts,
+        spec.b_kn,
+        hooks,
+        spec.epilogue_scales.has_b_column_scales,
+        pair_mode,
+    )?;
+    if let Some(whole_seconds) = direct {
         // The sums and the direct result can use different tile shapes.
         // Compare their actual launches plus materialization, instead of
         // a per-tile count that assumes both use the sums' tile.
-        let seconds = |tile, mode| crate::codegen::cost::gemm_product_seconds_mode(
-            &spec.req, tile, &facts, spec.b_kn, hooks, spec.epilogue_scales.has_b_column_scales, mode,
-        );
-        let times = (
-            seconds(&whole, crate::codegen::cost::PairMode::Whole)?,
-            seconds(&plan, pair_mode)?,
-        );
-        let reject = match times {
+        let reject = match (whole_seconds, split_seconds) {
             (Some(single), Some(split)) => split >= single,
             _ => !ordered && !finished_splits(sums_spec.req, plan, facts),
         };
@@ -4284,7 +4307,7 @@ fn plan_pair_mode<'a>(
         scratch_bytes,
         zero_scratch: ordered_splits <= 1,
     };
-    Ok(Some((pair, sums_spec, sums_hooks, ordered_splits)))
+    Ok(Some((pair, sums_spec, sums_hooks, ordered_splits, split_seconds)))
 }
 
 #[allow(clippy::type_complexity)]
@@ -4294,61 +4317,58 @@ fn plan_pair<'a>(
     hooks: Hooks<'a>,
     deterministic: bool,
 ) -> Result<Option<(SplitPair<PlannedGemmKernel>, Stage4GemmSpec, Hooks<'a>, u32)>, EmitError<GemmPlanError>> {
-    if deterministic {
-        return plan_pair_mode(spec, facts, hooks, true);
-    }
-    let atomic = plan_pair_mode(spec, facts, hooks, false)?;
-    if spec.req.requested_splits != 0 {
-        return Ok(atomic);
-    }
-    let ordered = plan_pair_mode(spec, facts, hooks, true)?;
-    let price = |item: &(SplitPair<PlannedGemmKernel>, Stage4GemmSpec, Hooks<'a>, u32), mode| {
-        item.0.sums.launch_plan.as_ref().and_then(|plan| {
-            crate::codegen::cost::gemm_product_seconds_mode(
-                &spec.req, plan, &facts, spec.b_kn, hooks,
-                spec.epilogue_scales.has_b_column_scales, mode,
-            ).ok().flatten()
-        })
+    admit_dense(spec, facts, hooks)?;
+    let automatic = spec.req.requested_splits == 0;
+    let direct = if automatic {
+        // Plan the single-launch baseline once: under `deterministic`, force `requested_splits = 1`
+        // so ordered split pairs compete against the repeatable unsplit launch rather than an
+        // atomic whole-kernel split; in auto mode, compete against the best unsplit/atomic whole launch.
+        let direct_spec = if deterministic {
+            Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec }
+        } else {
+            spec
+        };
+        match plan_dense(hooked_spec(direct_spec, hooks)?, facts, hooks, None) {
+            Ok(kernel) => match kernel.launch_plan {
+                Some(lp) => {
+                    let s = crate::codegen::cost::gemm_product_seconds_mode(
+                        &spec.req,
+                        &lp,
+                        &facts,
+                        spec.b_kn,
+                        hooks,
+                        spec.epilogue_scales.has_b_column_scales,
+                        crate::codegen::cost::PairMode::Whole,
+                    )?;
+                    Some(s)
+                }
+                None => None,
+            },
+            Err(EmitError::Plan(_)) => None,
+            Err(defect) => return Err(defect),
+        }
+    } else {
+        None
     };
+    let strip = |(p, s, h, o, _)| (p, s, h, o);
+    if deterministic {
+        return Ok(plan_pair_mode(spec, facts, hooks, true, direct)?.map(strip));
+    }
+    let atomic = plan_pair_mode(spec, facts, hooks, false, direct)?;
+    if !automatic {
+        return Ok(atomic.map(strip));
+    }
+    let ordered = plan_pair_mode(spec, facts, hooks, true, direct)?;
     match (atomic, ordered) {
         (Some(a), Some(o)) => {
-            let a_s = price(&a, crate::codegen::cost::PairMode::Atomic);
-            let o_s = price(&o, crate::codegen::cost::PairMode::Ordered);
-            if matches!((a_s, o_s), (Some(as_), Some(os_)) if os_ < as_) {
-                Ok(Some(o))
+            if matches!((a.4, o.4), (Some(as_), Some(os_)) if os_ < as_) {
+                Ok(Some(strip(o)))
             } else {
-                Ok(Some(a))
+                Ok(Some(strip(a)))
             }
         }
-        (Some(a), None) => Ok(Some(a)),
-        (None, Some(o)) => {
-            // When `atomic` is `None` (e.g., plain F32 `splits_itself` runs single-launch
-            // reduction without a finish kernel), compare ordered `SplitPair` against the actual
-            // single-launch whole/atomic plan rather than unconditionally taking 2 launches.
-            let whole_plan = hooked_spec(spec, hooks)
-                .ok()
-                .and_then(|hs| plan_dense(hs, facts, hooks, None).ok())
-                .and_then(|k| k.launch_plan);
-            let w_s = whole_plan.as_ref().and_then(|plan| {
-                crate::codegen::cost::gemm_product_seconds_mode(
-                    &spec.req,
-                    plan,
-                    &facts,
-                    spec.b_kn,
-                    hooks,
-                    spec.epilogue_scales.has_b_column_scales,
-                    crate::codegen::cost::PairMode::Whole,
-                )
-                .ok()
-                .flatten()
-            });
-            let o_s = price(&o, crate::codegen::cost::PairMode::Ordered);
-            if w_s.is_none() || matches!((w_s, o_s), (Some(ws), Some(os)) if os < ws) {
-                Ok(Some(o))
-            } else {
-                Ok(None)
-            }
-        }
+        (Some(a), None) => Ok(Some(strip(a))),
+        (None, Some(o)) => Ok(Some(strip(o))),
         (None, None) => Ok(None),
     }
 }
