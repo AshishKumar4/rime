@@ -3367,13 +3367,12 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         }
     }
 
-    // Persistent Blackwell `tcgen05` decode (`persistent_batch_ctas = 2`, `B = 7` -> 3..4 items/CTA) across:
-    // - `pg = 64` (1 page/tile pre-wait prefetch),
-    // - `pg = 128` (2 sub-tiles/page same-page carry across sub-tiles, page crossings, and batch boundaries),
-    // - `pg = 16` (4-page batched pre-wait prefetch + past-end clamp),
-    // plus non-persistent `pg = 128` (`CarrySinglePage` shared across K+V) and persistent sourced decode (`%r_pf_src`).
-    if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+    // Paged / persistent decode across Hopper (`sm_90a`, 32-page partitioned + rolled tail) and Blackwell
+    // (`sm_100a`/`sm_103a`, `persistent_batch_ctas = 2`, `B = 7` -> 3..4 items/CTA across `pg = 64`,
+    // `pg = 128` carry, `pg = 16` batch, `pg = 8` 16-page & 32-page partitioned + rolled tail, and sourced).
+    if matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
         use rime_ptx::codegen::attention::{KeyCache, Pages};
+        let is_bw = matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
         let (b, sq, hq, hkv, d) = (7usize, 1usize, 8usize, 2usize, 128usize);
         let q_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 19 + 7) % 17) as f32 - 8.0) * 0.06).collect();
         let q = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_h);
@@ -3428,8 +3427,9 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                     }
                 }
             }
-            assert_near(&format!("Blackwell decode {tag} out"), got_o, &want_o, 2e-2);
+            assert_near(&format!("paged decode {tag} out"), got_o, &want_o, 2e-2);
         };
+        if is_bw {
         for &(tag, bkv, pg, max_pg, pool, persistent_ctas, lens_h) in &[
             ("pg64", 64u32, 64usize, 5usize, 16usize, 2u32, [0i32, 37, 0, 195, 64, 260, 13]),
             ("pg128_carry", 64, 128, 3, 12, 2, [0, 195, 64, 260, 0, 128, 300]),
@@ -3487,11 +3487,12 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                 },
             );
         }
+        }
 
-        // Persistent Blackwell `bkv = 256, page_size = 8, D = 64` (32 pages/tile partitioned into 13 pre-wait
-        // prefetched + 19 streamed pages): distinct K/V across all 48 physical pages with `max_pg = 35` (`280`
-        // tokens), so tile 0 crosses the prefetched/streamed boundary (`0..13` vs `13..32`) and tile 1 clamps
-        // logical pages `35..63` to `table_last = 34` across both prefetched and streamed tail entries.
+        // Partitioned 32-page decode (`bkv = 256, page_size = 8, D = 64`: 20 hoisted + 12 rolled on Hopper
+        // `sm_90a`, 13 hoisted + 19 rolled on persistent Blackwell `sm_100a`/`sm_103a`) with distinct K/V
+        // across 48 physical pages and `max_pg = 35` (`280` tokens) crossing the hoisted/rolled boundary
+        // on tile 0 and clamping logical pages `35..63` to `table_last = 34` on tile 1.
         {
             let (d32, bkv32, pg32, max_pg32, pool32) = (64usize, 256u32, 8usize, 35usize, 48usize);
             let q32_h: Vec<f32> = (0..b * sq * hq * d32).map(|i| (((i * 19 + 7) % 17) as f32 - 8.0) * 0.06).collect();
@@ -3500,8 +3501,8 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             let lens32 = [0i32, 37, 131, 200, 260, 275, 19];
             let pt32_h: Vec<i32> = (0..b * max_pg32).map(|i| ((i * 7 + 3) % pool32) as i32).collect();
             let spec32 = make_fwd(
-                "rime_test_bw_persistent_pg8_bkv256_32pg_num",
-                [64, bkv32, d32 as u32, 3, (hq / hkv) as u32, (hq / hkv) as u32],
+                "rime_test_paged_pg8_bkv256_32pg_num",
+                [64, bkv32, d32 as u32, if is_bw { 3 } else { 2 }, (hq / hkv) as u32, (hq / hkv) as u32],
                 AttentionMask::Full,
                 SwizzleMode::B128,
                 AttentionSurface {
@@ -3513,11 +3514,11 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                         partials: false,
                         codes: None,
                     }),
-                    persistent_batch_ctas: 2,
+                    persistent_batch_ctas: if is_bw { 2 } else { 0 },
                     ..AttentionSurface::default()
                 },
             );
-            let em32 = emit_attention_ptx(&spec32).expect("32-page partitioned persistent decode emit");
+            let em32 = emit_attention_ptx(&spec32).expect("32-page partitioned decode emit");
             let q32 = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d32]), &q32_h);
             let k32 = upload(&gpu, &mut stream, &sizes(&[hkv, pool32, pg32, d32]), &k32_h);
             let v32 = upload(&gpu, &mut stream, &sizes(&[hkv, pool32, pg32, d32]), &v32_h);
@@ -3549,6 +3550,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             );
         }
 
+        if is_bw {
         // Persistent sourced decode (`sources = true`, `pool_rows = 4`, out-of-range source index `9` clamped to `3`,
         // mixed empty + aliased multi-tile items) verifies next-batch `%r_pf_src` + `%r_pf_len` prefetch end-to-end.
         {
@@ -3639,6 +3641,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                     }
                 }
             }
+        }
         }
     }
 }

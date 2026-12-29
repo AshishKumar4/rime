@@ -7981,6 +7981,35 @@ pub(super) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool, sync: Option
     body.push("ret;".into());
 }
 
+/// Base live scalar registers across the Hopper WGMMA consumer loop (16 F32 softmax/row stats +
+/// 26 U32/U64 ring, barrier, coordinate, and matrix-descriptor state).
+const HOPPER_FWD_CONSUMER_LIVE_SCALARS: u32 = 42;
+
+/// Single source of truth for whether a Hopper WGMMA forward kernel overlaps `QK_t` with `PV_{t-1}`
+/// (shared between `build_hopper_wgmma_attn_kernel` and `cost.rs`): requires stage headroom (`stages >= 3`
+/// or `values_ring && stages >= 2`) and consumer register headroom so `S`, `P`, and `O` fit live together
+/// inside `cons_inc_regs.min(255)` alongside `HOPPER_FWD_CONSUMER_LIVE_SCALARS`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hopper_fwd_overlapped(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    block_kv: u32,
+    value_cols: u32,
+    stages: u32,
+    values_ring: bool,
+    consumer_wgs: u32,
+) -> bool {
+    if family != NvidiaIsaFamily::HopperWgmmaTma || !(stages >= 3 || (values_ring && stages >= 2)) {
+        return false;
+    }
+    let part = value_part(false, value_cols);
+    let s_regs = (block_kv / 8).max(2) * 4;
+    let o_regs = (part / 2).max(4);
+    let p_regs = hopper_probability_words(dtype, block_kv);
+    let cons_cap = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1).1.min(255);
+    s_regs + o_regs + p_regs + HOPPER_FWD_CONSUMER_LIVE_SCALARS <= cons_cap
+}
+
 /// Hopper (`sm_90a`): warp-specialized `setmaxnreg` + TMA Q/K/V ring + `wgmma.mma_async` QK
 /// (SS K-major) -> full-tile 2-row online softmax -> register-resident RS-mode `PV` WGMMA
 /// (MN-major `V` with `imm-trans-b = 1`, zero SMEM `P` staging). Every 64 rows of queries have a warpgroup, and all of
@@ -8024,16 +8053,15 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let o_regs = (o_n / 2).max(4);
     let o_groups = o_regs / 4;
     let p_regs = hopper_probability_words(spec.dtype, spec.block_kv);
-    // A tile's scores multiply while the tile before multiplies its values, and its softmax runs while those values
-    // multiply (FlashAttention 3's overlap within a warpgroup): a stage's values are free once multiplied, a tile later.
-    // On a ring of their own its keys are free once scored, so two stages keep the next keys on their way; a stage of
-    // keys and values together takes a third. Overlap keeps S, P, and O accumulators live simultaneously beside ~68
-    // consumer scalar/softmax registers (measured from sm_90a ptxas on bkv=256 where 224 accum regs spilled 144 B at
-    // 255 regs); when that live set exceeds `cons_inc_regs.min(255)`, serialize score -> softmax -> PV so S dies
-    // before PV and legal `bkv = 256` tiles remain spill-free.
-    const HOPPER_FWD_CONSUMER_OVERHEAD: u32 = 68;
-    let overlap_fits_regs = s_regs + o_regs + p_regs + HOPPER_FWD_CONSUMER_OVERHEAD <= cons_inc_regs.min(255);
-    let overlapped = (spec.stages >= 3 || values_ring && spec.stages >= 2) && overlap_fits_regs;
+    let overlapped = hopper_fwd_overlapped(
+        NvidiaIsaFamily::HopperWgmmaTma,
+        spec.dtype,
+        spec.block_kv,
+        spec.value_cols(),
+        spec.stages,
+        values_ring,
+        consumer_wgs,
+    );
     let rounds = spec.surface.rounds.is_some();
     // A cache's rows that no box of a tensor map places come one at a time, by the producer's first warp.
     let gathers = spec.gathers_keys();
@@ -8626,8 +8654,10 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let skip_dead_warps = value_wgs.is_none() && !rounds && !spec.surface.fill;
     if skip_dead_warps {
         emit_warp_active_pred(&mut body, spec, &[("0", "%r_q_tok"), ("1", "%r_q_tok1")], None);
-        for i in 0..p_regs {
-            body.push(format!("mov.b32 %r_p{i}, 0;"));
+        if overlapped {
+            for i in 0..p_regs {
+                body.push(format!("mov.b32 %r_p{i}, 0;"));
+            }
         }
     }
     body.extend([
@@ -8810,10 +8840,16 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.push("wgmma.wait_group.sync.aligned 0;".into());
         emit_softmax_with_skip(&mut body);
         if skip_dead_warps {
-            body.push("@!%p_warp_active bra L_H_SKIP_PACK;".into());
+            // Zero `%r_p` on the skipped branch so every path into `PV` defines `%r_p` locally and
+            // `%r_p` is never loop-carried live across `QK` on serialized schedules.
+            body.push("@!%p_warp_active bra L_H_ZERO_P;".into());
         }
         emit_two_row_rescale_and_pack_p(&mut body, spec, o_groups, pv_steps);
         if skip_dead_warps {
+            body.extend(["bra L_H_SKIP_PACK;".into(), "L_H_ZERO_P:".into()]);
+            for i in 0..p_regs {
+                body.push(format!("mov.b32 %r_p{i}, 0;"));
+            }
             body.push("L_H_SKIP_PACK:".into());
         }
         if value_wgs.is_some() {
@@ -11204,66 +11240,116 @@ pub(crate) mod tests {
             assert_eq!(streamed_tmas, 0, "{context}: full-hoist tile must not emit streamed tail TMA loads");
             return;
         }
-        // Verify typed rolled tail loop(s) cover `[hoisted_pages .. n_pages)` with `.pragma "nounroll"`,
-        // streamed TMA loads inside the loop body, exact upper bound `n_pages`, and conditional backedge.
-        let mut verified_tail_tmas = 0u32;
+        // Derive each rolled tail loop directly from guarded backward branches whose body performs
+        // paged `%r_kv_in` TMA loads without an mbarrier wait; verify counter init (`hoisted_pages`),
+        // `+1` step, `< n_pages` bound, nonzero SMEM destination increment, `.pragma "nounroll"`,
+        // and coverage of both distinct K and V tensor maps.
+        let mut labels = std::collections::HashMap::<&str, usize>::new();
         for (idx, stmt) in stmts.iter().enumerate() {
-            let PtxStmt::Label(lbl) = stmt else { continue };
-            if !lbl.starts_with("L_PG_TAIL_") {
+            if let PtxStmt::Label(lbl) = stmt {
+                labels.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut verified_tail_tmas = 0u32;
+        let mut tail_maps = std::collections::BTreeSet::<String>::new();
+        for (end, stmt) in stmts.iter().enumerate() {
+            let PtxStmt::Op {
+                guard: Some(Guard { pred, negated: false }),
+                inst: PtxInst::Bra { target },
+            } = stmt
+            else {
+                continue;
+            };
+            let Some(&start) = labels.get(target.as_str()) else { continue };
+            if start >= end {
                 continue;
             }
-            let has_init = idx >= 2
-                && matches!(
-                    &stmts[idx - 2],
-                    PtxStmt::Op {
-                        guard: None,
-                        inst: PtxInst::Scalar { op: ScalarOp::MovU32, dst, srcs },
-                    } if dst.as_str() == "%r_kv_at"
-                        && matches!(srcs.as_slice(), [Operand::Imm(Imm::Dec(v))] if *v == u64::from(hoisted_pages))
-                );
-            assert!(has_init, "{context} ({lbl}): tail loop must initialize %r_kv_at = {hoisted_pages}");
+            let body = &stmts[start + 1..end];
+            let has_wait = body.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MbarTryWait { .. }, .. }));
+            let loop_tmas: Vec<_> = body
+                .iter()
+                .filter_map(|s| match s {
+                    PtxStmt::Op { inst: PtxInst::TmaLoad { dst, map, coords, .. }, .. }
+                        if coords.len() == 4
+                            && matches!(&coords[1], Operand::Reg(r) if r.as_str() == "%r_kv_in")
+                            && matches!(&coords[2], Operand::Reg(r) if r.as_str() == "%r_kv_page") =>
+                    {
+                        Some((dst, map))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if has_wait || loop_tmas.is_empty() {
+                continue;
+            }
             assert!(
-                matches!(stmts.get(idx + 1), Some(PtxStmt::Op { guard: None, inst: PtxInst::NoUnroll })),
-                "{context} ({lbl}): tail loop must carry .pragma \"nounroll\""
+                body.iter().any(|s| matches!(s, PtxStmt::Op { guard: None, inst: PtxInst::NoUnroll })),
+                "{context} ({target}): rolled tail loop must carry .pragma \"nounroll\""
             );
-            let backedge = stmts[idx + 1..].iter().position(|s| {
-                matches!(
-                    s,
-                    PtxStmt::Op {
-                        guard: Some(Guard { pred, negated: false }),
-                        inst: PtxInst::Bra { target },
-                    } if pred.as_str() == "%p_pg_tail" && target == lbl
-                )
-            });
-            let end = idx + 1 + backedge.unwrap_or_else(|| panic!("{context} ({lbl}): missing @%p_pg_tail backedge"));
-            let body = &stmts[idx + 1..end];
-            let has_bound = body.iter().any(|s| {
-                matches!(
-                    s,
+            let (counter, bound) = body
+                .iter()
+                .find_map(|s| match s {
                     PtxStmt::Op {
                         guard: None,
                         inst: PtxInst::Scalar { op: ScalarOp::SetpLtU32, dst, srcs },
-                    } if dst.as_str() == "%p_pg_tail"
-                        && matches!(
-                            srcs.as_slice(),
-                            [Operand::Reg(r), Operand::Imm(Imm::Dec(lim))]
-                                if r.as_str() == "%r_kv_at" && *lim == u64::from(n_pages)
-                        )
-                )
-            });
-            assert!(has_bound, "{context} ({lbl}): tail loop must compare %r_kv_at < {n_pages}");
-            let loop_tmas = body.iter().filter(|s| {
+                    } if dst == pred => match srcs.as_slice() {
+                        [Operand::Reg(c), Operand::Imm(Imm::Dec(lim))] => Some((c.as_str(), *lim)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{context} ({target}): backedge guard {pred} missing counter < bound"));
+            assert_eq!(bound, u64::from(n_pages), "{context} ({target}): tail loop upper bound must equal {n_pages}");
+            let has_counter_step = body.iter().any(|s| {
                 matches!(
                     s,
-                    PtxStmt::Op { inst: PtxInst::TmaLoad { coords, .. }, .. }
-                        if coords.len() == 4
-                            && matches!(&coords[1], Operand::Reg(r) if r.as_str() == "%r_kv_in")
-                            && matches!(&coords[2], Operand::Reg(r) if r.as_str() == "%r_kv_page")
+                    PtxStmt::Op {
+                        guard: None,
+                        inst: PtxInst::Scalar { op: ScalarOp::AddU32, dst, srcs },
+                    } if dst.as_str() == counter
+                        && matches!(srcs.as_slice(), [Operand::Reg(r), Operand::Imm(Imm::Dec(1))] if r.as_str() == counter)
                 )
-            }).count() as u32;
-            assert!(loop_tmas > 0, "{context} ({lbl}): tail loop must contain streamed %r_kv_page TMA loads");
-            verified_tail_tmas += loop_tmas;
+            });
+            assert!(has_counter_step, "{context} ({target}): tail loop counter {counter} must increment by 1");
+            let init_val = stmts[..start]
+                .iter()
+                .rev()
+                .take_while(|s| !matches!(s, PtxStmt::Label(_)))
+                .find_map(|s| match s {
+                    PtxStmt::Op {
+                        guard: None,
+                        inst: PtxInst::Scalar { op: ScalarOp::MovU32, dst, srcs },
+                    } if dst.as_str() == counter => match srcs.as_slice() {
+                        [Operand::Imm(Imm::Dec(v))] => Some(*v),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            assert_eq!(
+                init_val,
+                Some(u64::from(hoisted_pages)),
+                "{context} ({target}): tail loop counter {counter} must initialize to {hoisted_pages}"
+            );
+            for (dst, map) in &loop_tmas {
+                let Operand::Reg(dst_reg) = &dst.base else {
+                    panic!("{context} ({target}): streamed TMA destination must use register base");
+                };
+                let has_dst_step = body.iter().any(|s| {
+                    matches!(
+                        s,
+                        PtxStmt::Op {
+                            guard: None,
+                            inst: PtxInst::Scalar { op: ScalarOp::AddU32, dst, srcs },
+                        } if dst == dst_reg
+                            && matches!(srcs.as_slice(), [Operand::Reg(r), Operand::Imm(Imm::Dec(step))] if r == dst_reg && *step > 0)
+                    )
+                });
+                assert!(has_dst_step, "{context} ({target}): streamed TMA destination {dst_reg} must advance each page");
+                tail_maps.insert(map.as_str().to_string());
+            }
+            verified_tail_tmas += loop_tmas.len() as u32;
         }
+        assert_eq!(tail_maps.len(), 2, "{context}: rolled tail loops must cover distinct K and V tensor maps");
         assert_eq!(
             verified_tail_tmas, atoms_per_page,
             "{context}: verified rolled tail loops must cover all K and V atoms"
