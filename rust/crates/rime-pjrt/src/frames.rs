@@ -14,7 +14,7 @@ use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
 use crate::compile::Target;
 use crate::kernel::{Found, Kernel, KernelCost, Kernels};
-use crate::flat::{constants, definition, turns};
+use crate::flat::{Copier, constants, definition, record_constants, turns};
 use crate::number::{Element, Number};
 use crate::partition::Local;
 use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Origin, Program, Shape, Value};
@@ -94,6 +94,20 @@ impl Work {
         }
     }
 
+    /// Whether this work acts as an ordering fence across which independent work must not be
+    /// reordered or hoisted (collectives, control flow, host transfers, explicit barriers/tokens).
+    pub(crate) fn is_fence(&self) -> bool {
+        matches!(
+            self.doing,
+            Doing::Exchange(_)
+                | Doing::Agreed { .. }
+                | Doing::Loop { .. }
+                | Doing::Choose { .. }
+                | Doing::Transfer { .. }
+                | Doing::Node(Node { op: Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. }, .. })
+        ) || (matches!(self.doing, Doing::Zero) && !self.reads.is_empty())
+    }
+
     /// An operation that has no bodies.
     fn of(node: Node) -> Self {
         Self::new(node.operands.clone(), node.results.clone(), Doing::Node(node))
@@ -102,7 +116,12 @@ impl Work {
     /// Each of what it writes that takes the memory of something it reads.
     pub(crate) fn updates(&self) -> Vec<(usize, usize)> {
         match &self.doing {
-            Doing::Kernel(kernel) => kernel.updates.clone(),
+            Doing::Kernel(kernel) => kernel
+                .updates
+                .iter()
+                .chain(&kernel.optional_updates)
+                .copied()
+                .collect(),
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Phases(phases) => phases.in_place(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
@@ -114,6 +133,14 @@ impl Work {
             | Doing::Choose { .. }
             | Doing::Transfer { .. }
             | Doing::Zero => Vec::new(),
+        }
+    }
+
+    /// Updates that MUST alias in place (requiring a pre-copy if placement could not share storage).
+    pub(crate) fn required_updates(&self) -> Vec<(usize, usize)> {
+        match &self.doing {
+            Doing::Kernel(kernel) => kernel.updates.clone(),
+            _ => self.updates(),
         }
     }
 
@@ -165,6 +192,8 @@ pub(crate) fn frames(
         fixed,
         shared,
         narrowed_casts,
+        inlined: HashSet::new(),
+        copier: None,
     };
     let frame = writer.frame(main)?;
     crate::alike::check(program, &frame, inputs, local_inputs, refused);
@@ -413,9 +442,12 @@ struct Writer<'p> {
     /// Integers that are the same in every run.
     fixed: HashMap<Value, i128>,
     /// Loops and branches whose condition the program says is the same on all devices.
-    shared: &'p BTreeSet<usize>,
+    shared: &'p mut BTreeSet<usize>,
     /// Single-use `f32` composite/product outputs eligible for direct epilogue narrowing into their sole `Convert`.
     narrowed_casts: HashMap<Value, NarrowTarget>,
+    /// Composite functions already inlined once; any further inline freshens internal IDs lazily.
+    inlined: HashSet<usize>,
+    copier: Option<Copier>,
 }
 
 impl Writer<'_> {
@@ -538,9 +570,23 @@ impl Writer<'_> {
             }
             match node.op {
                 Op::Composite(Composite { function, .. }) => {
-                    let (nodes, same) = definition(&node, self.program.body_of(function));
-                    self.same.extend(same);
-                    left.extend(nodes.into_iter().rev());
+                    if self.inlined.insert(function) {
+                        let (nodes, same) = definition(&node, self.program.body_of(function));
+                        self.same.extend(same);
+                        left.extend(nodes.into_iter().rev());
+                    } else {
+                        let copier = self.copier.get_or_insert_with(|| Copier::new(self.program));
+                        let inlined = copier.inline_body(self.program, &node, function);
+                        record_constants(self.program, &inlined.nodes, &mut self.fixed);
+                        for (old, new) in inlined.bodies {
+                            if self.shared.contains(&old) {
+                                self.shared.insert(new);
+                            }
+                            record_constants(self.program, &self.program.bodies[new].nodes, &mut self.fixed);
+                        }
+                        self.same.extend(inlined.results);
+                        left.extend(inlined.nodes.into_iter().rev());
+                    }
                 }
                 Op::Exchange(what) if self.device.is_some() => {
                     self.exchange(&what, &node.operands, node.results, &mut work);
@@ -844,10 +890,15 @@ impl Frame {
     }
 
     /// Has exchanges of one kind among the same devices be one, where neither needs what the other makes and both send no
-    /// more than `most` bytes: what it takes longer to start than to send. What needs the first then comes after both.
+    /// more than `most` bytes: what it takes longer to start than to send. Only the fence-free ancestors of the second
+    /// exchange (within the same `most`-byte write budget) move ahead of the joined exchange; unrelated work stays in
+    /// place so coalescing never hoists future-layer activations or barriers across earlier consumers.
     fn join(&mut self, program: &Program, most: u64) {
         let bytes = |values: &[Value]| values.iter().map(|value| program.values[*value].bytes() as u64).sum::<u64>();
         let sent = |work: &Work| bytes(&work.reads).max(bytes(&work.writes));
+        let is_renamed = |work: &Work| {
+            matches!(&work.doing, Doing::Node(node) if crate::apart::renamed(node, &program.values).is_some())
+        };
         let mut done: Vec<Work> = Vec::with_capacity(self.work.len());
         for work in std::mem::take(&mut self.work) {
             // A ragged all-to-all's rows land where each device says, of one output.
@@ -860,32 +911,54 @@ impl Frame {
                 continue;
             }
             let alike = |other: &Work| matches!(&other.doing, Doing::Exchange(other) if other == what);
-            let first = done.iter().rposition(alike).filter(|first| sent(&done[*first]) + sent(&work) <= most);
-            let mut made: HashSet<Value> = HashSet::new();
-            let after = first.map(|first| {
-                let mut needs = |other: &Work| {
-                    let needs = other.reads.iter().any(|value| made.contains(value));
-                    if needs || made.is_empty() {
-                        made.extend(&other.writes);
-                    }
-                    needs
-                };
-                done[first..].iter().map(&mut needs).collect::<Vec<bool>>()
-            });
-            let (Some(first), Some(after), false) = (first, after, work.reads.iter().any(|value| made.contains(value))) else {
+            let Some(first) = done.iter().rposition(alike).filter(|first| sent(&done[*first]) + sent(&work) <= most) else {
                 done.push(work);
                 continue;
             };
-            let mut rest = done.split_off(first).into_iter().zip(after);
-            let mut late = Vec::new();
-            if let Some((mut both, _)) = rest.next() {
-                for (other, needs) in rest {
-                    if needs { late.push(other) } else { done.push(other) }
+            // Single backward closure of `work`'s operands within `done[first + 1..]`: hoist only
+            // these exact ancestors, refusing if `work` depends on `done[first]`, if any ancestor
+            // is a fence, or if non-alias hoisted writes exceed `most`.
+            let tail = &done[first + 1..];
+            let mut need: HashSet<Value> = work.reads.iter().copied().collect();
+            let mut before = vec![false; tail.len()];
+            let mut hoisted_bytes = 0u64;
+            let mut can_hoist = true;
+            for idx in (0..tail.len()).rev() {
+                let other = &tail[idx];
+                if !other.writes.iter().any(|value| need.contains(value)) {
+                    continue;
                 }
-                both.reads.extend(work.reads);
-                both.writes.extend(work.writes);
-                done.push(both);
+                if other.is_fence() {
+                    can_hoist = false;
+                    break;
+                }
+                if !is_renamed(other) {
+                    hoisted_bytes = hoisted_bytes.saturating_add(bytes(&other.writes));
+                    if hoisted_bytes > most {
+                        can_hoist = false;
+                        break;
+                    }
+                }
+                before[idx] = true;
+                need.extend(&other.reads);
             }
+            if !can_hoist || done[first].writes.iter().any(|value| need.contains(value)) {
+                done.push(work);
+                continue;
+            }
+            let mut rest = done.split_off(first).into_iter();
+            let mut both = rest.next().expect("first index within done");
+            let mut late = Vec::new();
+            for (other, move_before) in rest.zip(before) {
+                if move_before {
+                    done.push(other);
+                } else {
+                    late.push(other);
+                }
+            }
+            both.reads.extend(work.reads);
+            both.writes.extend(work.writes);
+            done.push(both);
             done.append(&mut late);
         }
         self.work = done;

@@ -80,7 +80,7 @@ pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], rank
         let mut recording = Recording {
             tensors, rank: rank as u32, memory: memory.to_vec(),
             owners: vec![0; tensors.len()], exchanged: HashSet::new(),
-            network: None, plans: Vec::new(), frames: 0,
+            network: None, compute: None, plans: Vec::new(), frames: 0,
         };
         let mut frame = Frame::default();
         recording.add(&mut frame, steps)?;
@@ -97,6 +97,9 @@ struct Recording<'a> {
     owners: Vec<usize>,
     exchanged: HashSet<usize>,
     network: Option<usize>,
+    /// Zero-byte compute-stream ordering token so independent compute launches share workspace
+    /// linearly while collectives, host transfers, and barriers remain concurrent.
+    compute: Option<usize>,
     plans: Vec<(Placement, u64)>,
     frames: usize,
 }
@@ -127,10 +130,26 @@ impl Recording<'_> {
     }
 
     fn network(&mut self) -> usize {
-        if let Some(id) = self.network { return id; }
+        if let Some(id) = self.network {
+            return id;
+        }
         let id = self.place(0, 0);
         self.network = Some(id);
         id
+    }
+
+    fn compute(&mut self) -> usize {
+        if let Some(id) = self.compute {
+            return id;
+        }
+        let id = self.place(0, 0);
+        self.compute = Some(id);
+        id
+    }
+
+    fn push_compute(&mut self, frame: &mut Frame, mut accesses: Vec<Access>) {
+        accesses.push(write(self.compute()));
+        self.push(frame, accesses);
     }
 
     fn push(&self, frame: &mut Frame, mut accesses: Vec<Access>) {
@@ -160,7 +179,7 @@ impl Recording<'_> {
         Ok(nth)
     }
 
-    fn launch(&self, frame: &mut Frame, step: &Step, kernel: &Kernel) -> Result<(), Error> {
+    fn launch(&mut self, frame: &mut Frame, step: &Step, kernel: &Kernel) -> Result<(), Error> {
         let (results, scratch) = step.writes.split_at(step.writes.len() - kernel.scratch.len());
         for launch in &kernel.launches {
             let code = &launch.code;
@@ -170,11 +189,11 @@ impl Recording<'_> {
             for zero in &launch.zeroed_scratch {
                 let tensor = scratch[zero.scratch_index as usize];
                 let all = zero.offset_bytes == 0 && zero.size_bytes == self.bytes(tensor);
-                self.push(frame, vec![Access { tensor, kind: AccessKind::Write { reads: false, all } }]);
+                self.push_compute(frame, vec![Access { tensor, kind: AccessKind::Write { reads: false, all } }]);
             }
             let zeroed: Vec<_> = launch.cleared_results().map(|i| results[i]).collect();
             for &id in &zeroed {
-                self.push(frame, vec![write(id)]);
+                self.push_compute(frame, vec![write(id)]);
             }
             let mut views = Vec::new();
             if !launch.scratch.is_empty() {
@@ -187,14 +206,15 @@ impl Recording<'_> {
                     views.push((ScratchView { slot, first, span, writes: spec.writes_output }, spec.needs_initialized));
                 }
             }
-            self.push(frame, placement::launch(&args, &rets, &zeroed, &views, |id| self.bytes(id)));
+            let accesses = placement::launch(&args, &rets, &zeroed, &views, |id| self.bytes(id));
+            self.push_compute(frame, accesses);
         }
         Ok(())
     }
 
-    fn copy(&self, frame: &mut Frame, from: usize, to: usize) {
+    fn copy(&mut self, frame: &mut Frame, from: usize, to: usize) {
         if from != to && self.bytes(to) > 0 {
-            self.push(frame, vec![read(from), write(to)]);
+            self.push_compute(frame, vec![read(from), write(to)]);
         }
     }
 
@@ -204,8 +224,12 @@ impl Recording<'_> {
         self.copy(frame, output, result);
         if self.bytes(result) > 0 && self.bytes(rows) > 0 {
             let mut accesses = vec![read(rows), read(start), read(size), read(land), update(result)];
-            if joined { accesses.push(write(self.network())); }
-            self.push(frame, accesses);
+            if joined {
+                accesses.push(write(self.network()));
+                self.push(frame, accesses);
+            } else {
+                self.push_compute(frame, accesses);
+            }
         }
     }
 
@@ -259,7 +283,7 @@ impl Recording<'_> {
             self.push(frame, accesses);
         }
         for id in zero {
-            self.push(frame, vec![write(id)]);
+            self.push_compute(frame, vec![write(id)]);
         }
     }
 
@@ -271,7 +295,7 @@ impl Recording<'_> {
         let decision = match until {
             Until::Count(_) => {
                 let counter = self.place(parent.id, 4);
-                self.push(parent, vec![write(counter)]);
+                self.push_compute(parent, vec![write(counter)]);
                 vec![write(condition), update(counter)]
             }
             Until::Zero(flag) => vec![read(flag), write(condition)],
@@ -307,7 +331,7 @@ impl Recording<'_> {
                 }
                 Action::Zero => {
                     for &id in &step.writes {
-                        if self.bytes(id) > 0 { self.push(frame, vec![write(id)]); }
+                        if self.bytes(id) > 0 { self.push_compute(frame, vec![write(id)]); }
                     }
                 }
                 Action::Barrier => {

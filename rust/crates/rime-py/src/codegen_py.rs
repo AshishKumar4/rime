@@ -1265,6 +1265,7 @@ fn codegen_plan_row_launch<'py>(
     epilogue_hook=None,
     hook=None,
     emit_msq=false,
+    omit_dx=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_row_norm_ptx<'py>(
@@ -1300,6 +1301,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     epilogue_hook: Option<&str>,
     hook: Option<&str>,
     emit_msq: bool,
+    omit_dx: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rk = match kind {
         "rmsnorm" => RowNormKind::RmsNorm,
@@ -1375,6 +1377,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         has_dy_add,
         epilogue_hook: if backward { ep_prog.as_ref() } else { ep_prog.as_ref().or(cot_prog.as_ref()) },
         cotangent_hook: if backward { cot_prog.as_ref() } else { None },
+        omit_dx,
     };
     let generated = if backward {
         emit_row_norm_bwd_ptx_with_operands(spec, ops, facts)
@@ -5321,7 +5324,7 @@ fn codegen_plan_xla_composite<'py>(
     )?;
     let out = PyDict::new(py);
     let res = plan_region_standalone_with_output_dims(&req).map_err(map_xla_plan_error)?;
-    out.set_item("seconds", res.gemm_seconds().map_err(map_xla_plan_error)?)?;
+    out.set_item("seconds", res.plan_seconds().map_err(map_xla_plan_error)?)?;
     match res.outcome {
         PlanOutcome::Accepted(resp) => {
             out.set_item("admitted", true)?;

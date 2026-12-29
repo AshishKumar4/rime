@@ -1480,16 +1480,14 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
 ) -> u32 {
     let layout_b = super::plan::blackwell_is_layout_b(plan.exec_family(), plan.tile_m, cta_group);
     let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
-    let allow_tma = !has_elem_ops
-        && super::plan::blackwell_dense_tma_epilogue_allowed(
-            req,
-            plan.exec_family(),
-            plan.uses_tma,
-            plan.b_uses_tma,
-            plan.splits,
-        );
-    let max_row_bytes = if !has_elem_ops
-        && let Some(slack) = plan
+    let allow_tma = super::plan::blackwell_dense_tma_epilogue_allowed(
+        req,
+        plan.exec_family(),
+        plan.uses_tma,
+        plan.b_uses_tma,
+        plan.splits,
+    );
+    let max_row_bytes = if let Some(slack) = plan
             .stage_stride_bytes
             .checked_mul(plan.stages)
             .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
@@ -1509,51 +1507,43 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
     } else {
         0
     };
-    let base_chunk = if req.epilogue.is_gated_packed() {
-        let local_n = plan.tile_n / cta_group;
-        let seg = local_n / 2;
+    let out_elem = req.output_dtype.element_bytes();
+    if req.epilogue.is_gated_packed() {
+        let seg = (plan.tile_n / cta_group) / 2;
         let max_pair_chunk = (derive_drain_chunk_cols(plan.tile_n) / 2).min(seg);
-        if seg.is_multiple_of(max_pair_chunk) {
+        let pair_chunk = if seg.is_multiple_of(max_pair_chunk) {
             max_pair_chunk
         } else if seg >= 8 {
             8
         } else {
             4
-        }
-    } else {
-        let needs_elem_ops = has_elem_ops
-            || !matches!(req.epilogue, GemmEpilogue::Plain)
-            || req.accumulate;
-        let max_cols = if !needs_elem_ops
-            && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
-            && max_row_bytes >= 128
-        {
-            64
-        } else if needs_elem_ops {
-            16
-        } else {
-            32
         };
-        derive_drain_chunk_cols_capped(ep_tile_n, max_cols)
-    };
-    // Cap the drain chunk to the planned TMA epilogue atom width when a 2/3-stage tile's slack
-    // fits a 32 B or 64 B TMA atom (`128×160×128` F32 with 10 KiB slack -> 64 B atom, 16-col chunk).
-    // Hooked/element-op epilogues never use `TmaStore` and must keep their full unsplit drain chunk
-    // so multi-output / row-sum stores never fire before TMEM release.
-    let out_elem = req.output_dtype.element_bytes();
-    if allow_tma && max_row_bytes > 0 && base_chunk.saturating_mul(out_elem) > max_row_bytes {
-        let cap_cols = max_row_bytes / out_elem;
-        let seg = if req.epilogue.is_gated_packed() {
-            (plan.tile_n / cta_group) / 2
-        } else {
-            ep_tile_n
-        };
-        let capped = derive_drain_chunk_cols_capped(seg, cap_cols);
-        if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
-            return capped;
+        if allow_tma && max_row_bytes > 0 && pair_chunk.saturating_mul(out_elem) > max_row_bytes {
+            let capped = derive_drain_chunk_cols_capped(seg, max_row_bytes / out_elem);
+            if matches!(capped.saturating_mul(out_elem), 32 | 64 | 128) {
+                return capped;
+            }
         }
+        return pair_chunk;
     }
-    base_chunk
+    let needs_elem_ops = has_elem_ops
+        || !matches!(req.epilogue, GemmEpilogue::Plain)
+        || req.accumulate;
+    let max_cols = if !needs_elem_ops
+        && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
+        && max_row_bytes >= 128
+    {
+        64
+    } else if max_row_bytes > 0 {
+        // Match the actual planned SMEM epilogue box (`64 B` F32 -> 16 cols so narrow-slack
+        // TMA stores stay enabled; `128 B` F32 / `64 B` BF16 -> 32 cols with zero dead slack).
+        (max_row_bytes / out_elem).min(32)
+    } else if needs_elem_ops {
+        16
+    } else {
+        32
+    };
+    derive_drain_chunk_cols_capped(ep_tile_n, max_cols)
 }
 
 /// Single owner for the Blackwell `tcgen05` non-TMA epilogue drain chunk width and coalesced
@@ -1575,7 +1565,8 @@ pub(crate) fn blackwell_tcgen05_lsu_drain_chunk(
             && matches!(req.output_dtype, GemmOutputDType::F32)
             && !has_elem_ops;
         let needs_elem = has_elem_ops || (req.accumulate && !dense_split_k && !coalesced_acc);
-        return (derive_drain_chunk_cols_capped(plan.tile_n, if needs_elem { 16 } else { 32 }), coalesced_acc);
+        let max_cols = if has_smem_ep || !needs_elem { 32 } else { 16 };
+        return (derive_drain_chunk_cols_capped(plan.tile_n, max_cols), coalesced_acc);
     }
     if req.epilogue.is_gated_packed() {
         let chunk = if req.scale_mode.is_per_step() {
@@ -4712,57 +4703,29 @@ fn build_ws_tcgen05_kernel(
     }
 
     let sub_sf_cols = 4 + 4 * sfb_chunks;
-    let constant_idesc = !is_block_scaled_tc || is_const_fp4;
-    if constant_idesc {
-        body.push(format!("mov.u32 %r_idesc, {idesc};"));
-    }
-    let mut prev_a_off: Option<u32> = None;
-    let mut prev_b_off: Option<u32> = None;
-    for ks in 0..k_subtiles {
-        if !constant_idesc {
-            let sf_id = ((ks % subtiles_per_slot) * scale_vec) & 0x3;
-            let ks_idesc = idesc | (sf_id << 29) | (sf_id << 4);
-            body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
-        }
-        let a_off = if a_copied {
-            ks * (k_sub_stride_bytes / 16) * 128
-        } else {
-            tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
-        };
-        let b_off = a_bytes
-            + if let Some(b_ab) = b_kn_atom_bytes {
-                ks * k_unit * b_ab
+    emit_tcgen05_k_subtiles(
+        &mut body,
+        Tcgen05KSubtiles {
+            k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+            subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, cta_mod, tc_kind,
+            k_loop_cmp: ("%r_kidx", "%r_kstart"),
+            desc_a_template, desc_b_template,
+        },
+        |ks| {
+            let a_off = if a_copied {
+                ks * (k_sub_stride_bytes / 16) * 128
             } else {
-                tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
+                tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
             };
-        emit_tcgen05_smem_desc_step(&mut body, "%r_da", "%rd_da", a_off, prev_a_off, desc_a_template);
-        emit_tcgen05_smem_desc_step(&mut body, "%r_db", "%rd_db", b_off, prev_b_off, desc_b_template);
-        prev_a_off = Some(a_off);
-        prev_b_off = Some(b_off);
-        if ks == 0 {
-            if has_step_scales {
-                body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
-            } else {
-                body.push("setp.ne.u32 %p_acc, %r_kidx, %r_kstart;".into());
-            }
-        } else if ks == 1 {
-            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
-        }
-        if is_block_scaled_tc {
-            let slot = if is_const_fp4 { 0 } else { ks / subtiles_per_slot };
-            let sfa_off = sf_tmem_off + slot * sub_sf_cols;
-            let sfb_off = sfa_off + 4;
-            body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {sfa_off};"));
-            body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {sfb_off};"));
-            body.push(format!(
-                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
-            ));
-        } else {
-            body.push(format!(
-                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, %p_acc;"
-            ));
-        }
-    }
+            let b_off = a_bytes
+                + if let Some(b_ab) = b_kn_atom_bytes {
+                    ks * k_unit * b_ab
+                } else {
+                    tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
+                };
+            (a_off, b_off)
+        },
+    );
 
     emit_tcgen05_commit_mask(
         &mut body,
@@ -5278,6 +5241,77 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
         params,
         GroupedCall { hooks, ..GroupedCall::default() },
     )
+}
+
+/// Parameters for the K-subtile `tcgen05.mma` issue sequence shared by Dense/GroupedGmm and GroupedTgmm.
+struct Tcgen05KSubtiles<'a> {
+    k_subtiles: u32,
+    idesc: u32,
+    is_block_scaled_tc: bool,
+    is_const_fp4: bool,
+    has_step_scales: bool,
+    subtiles_per_slot: u32,
+    scale_vec: u32,
+    sf_tmem_off: u32,
+    sub_sf_cols: u32,
+    cta_mod: &'a str,
+    tc_kind: &'a str,
+    k_loop_cmp: (&'a str, &'a str),
+    desc_a_template: u64,
+    desc_b_template: u64,
+}
+
+fn emit_tcgen05_k_subtiles(
+    body: &mut Vec<String>,
+    cfg: Tcgen05KSubtiles<'_>,
+    mut ab_offsets: impl FnMut(u32) -> (u32, u32),
+) {
+    let Tcgen05KSubtiles {
+        k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+        subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, cta_mod, tc_kind,
+        k_loop_cmp, desc_a_template, desc_b_template,
+    } = cfg;
+    let constant_idesc = !is_block_scaled_tc || is_const_fp4;
+    if constant_idesc {
+        body.push(format!("mov.u32 %r_idesc, {idesc};"));
+    }
+    let mut prev_a_off: Option<u32> = None;
+    let mut prev_b_off: Option<u32> = None;
+    for ks in 0..k_subtiles {
+        if !constant_idesc {
+            let sf_id = ((ks % subtiles_per_slot) * scale_vec) & 0x3;
+            let ks_idesc = idesc | (sf_id << 29) | (sf_id << 4);
+            body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
+        }
+        let (a_off, b_off) = ab_offsets(ks);
+        emit_tcgen05_smem_desc_step(body, "%r_da", "%rd_da", a_off, prev_a_off, desc_a_template);
+        emit_tcgen05_smem_desc_step(body, "%r_db", "%rd_db", b_off, prev_b_off, desc_b_template);
+        prev_a_off = Some(a_off);
+        prev_b_off = Some(b_off);
+        if ks == 0 {
+            if has_step_scales {
+                body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
+            } else {
+                body.push(format!("setp.ne.u32 %p_acc, {}, {};", k_loop_cmp.0, k_loop_cmp.1));
+            }
+        } else if ks == 1 {
+            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
+        }
+        if is_block_scaled_tc {
+            let slot = if is_const_fp4 { 0 } else { ks / subtiles_per_slot };
+            let sfa_off = sf_tmem_off + slot * sub_sf_cols;
+            let sfb_off = sfa_off + 4;
+            body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {sfa_off};"));
+            body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {sfb_off};"));
+            body.push(format!(
+                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
+            ));
+        } else {
+            body.push(format!(
+                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, %p_acc;"
+            ));
+        }
+    }
 }
 
 /// Mode A (`WarpSpecializedTcgen05`) entry for MoE ragged Stage 4 Blackwell `tcgen05` `grouped_gmm`.
@@ -6111,56 +6145,29 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         );
     }
 
-    let constant_idesc = !is_block_scaled_tc || is_const_fp4;
-    if constant_idesc {
-        body.push(format!("mov.u32 %r_idesc, {idesc};"));
-    }
-    let mut prev_a_off: Option<u32> = None;
-    let mut prev_b_off: Option<u32> = None;
-    for ks in 0..k_subtiles {
-        if !constant_idesc {
-            let sf_id = ((ks % subtiles_per_slot) * scale_vec) & 0x3;
-            let ks_idesc = idesc | (sf_id << 29) | (sf_id << 4);
-            body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
-        }
-        // A K step `k_unit` rows on in an MN-major operand's atoms.
-        let (a_off, b_off) = if let Some((atom_a, atom_b)) = mn_atoms {
-            (ks * k_unit * atom_a, a_bytes + ks * k_unit * atom_b)
-        } else if uses_tma {
-            (
-                tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks),
-                a_bytes + tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks),
-            )
-        } else {
-            let sub = ks * (k_sub_stride_bytes / 16) * 128;
-            (sub, a_bytes + sub)
-        };
-        emit_tcgen05_smem_desc_step(&mut body, "%r_da", "%rd_da", a_off, prev_a_off, desc_a);
-        emit_tcgen05_smem_desc_step(&mut body, "%r_db", "%rd_db", b_off, prev_b_off, desc_b);
-        prev_a_off = Some(a_off);
-        prev_b_off = Some(b_off);
-        if ks == 0 && has_step_scales {
-            body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
-        } else if ks == 0 {
-            body.push("setp.ne.u32 %p_acc, %r_t, %r_sstart;".into());
-        } else if ks == 1 {
-            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
-        }
-        if is_block_scaled_tc {
-            let slot = if is_const_fp4 { 0 } else { ks / subtiles_per_slot };
-            let sfa_off = sf_tmem_off + slot * sub_sf_cols;
-            let sfb_off = sfa_off + 4;
-            body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {sfa_off};"));
-            body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {sfb_off};"));
-            body.push(format!(
-                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
-            ));
-        } else {
-            body.push(format!(
-                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, %p_acc;"
-            ));
-        }
-    }
+    emit_tcgen05_k_subtiles(
+        &mut body,
+        Tcgen05KSubtiles {
+            k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+            subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, cta_mod, tc_kind,
+            k_loop_cmp: ("%r_t", "%r_sstart"),
+            desc_a_template: desc_a, desc_b_template: desc_b,
+        },
+        |ks| {
+            // A K step `k_unit` rows on in an MN-major operand's atoms.
+            if let Some((atom_a, atom_b)) = mn_atoms {
+                (ks * k_unit * atom_a, a_bytes + ks * k_unit * atom_b)
+            } else if uses_tma {
+                (
+                    tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks),
+                    a_bytes + tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks),
+                )
+            } else {
+                let sub = ks * (k_sub_stride_bytes / 16) * 128;
+                (sub, a_bytes + sub)
+            }
+        },
+    );
 
     emit_tcgen05_commit(&mut body, cta_group, "%r_empty_bars", "%r_boff");
 

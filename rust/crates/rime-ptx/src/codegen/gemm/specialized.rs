@@ -3327,20 +3327,56 @@ mod tests {
             uses_pdl: true,
             uses_clc: false,
             accurate: false,
-            requested_tile_m: 0,
+            requested_tile_m: 256,
             requested_tile_n: 0,
             requested_tile_k: 0,
             requested_stages: 0,
             requested_splits: 0,
         };
+        let assert_typed_2cta = |label: &str, kern: &GeneratedKernel, expect_direct_2cta_tma: bool| {
+            use crate::codegen::inst::{PtxInst, PtxStmt};
+            assert_eq!(kern.formal_abi.required_cluster, [2, 1, 1], "{label} cluster ABI");
+            assert_eq!(
+                kern.module.kernels[0].directives.reqnctapercluster,
+                Some([2, 1, 1]),
+                "{label} cluster directive"
+            );
+            let stmts = kern.module.kernels[0]
+                .body
+                .stmts()
+                .unwrap_or_else(|e| panic!("{label} PTX parse failed: {e}"));
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::Tcgen05Mma { group: 2, .. }, .. }
+                )),
+                "{label} must emit typed cta_group::2 MMA"
+            );
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::Tcgen05Commit { group: 2, peers: Some(_), .. }, .. }
+                )),
+                "{label} must emit typed cta_group::2 multicast commit"
+            );
+            if expect_direct_2cta_tma {
+                assert!(
+                    stmts.iter().any(|s| matches!(
+                        s,
+                        PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: true, .. }, .. }
+                    )),
+                    "{label} must emit typed cta_group::2 TMA load"
+                );
+            }
+        };
+        // Explicit `requested_tile_m = 256` exercises 2-CTA emission directly (unforced CM02
+        // pricing may legally choose 1-CTA on small 4-expert shapes).
         let gmm_plan = derive_gemm_plan(gmm_req, b300).unwrap();
         assert!(gmm_plan.uses_cta_group_2);
         assert_eq!((gmm_plan.tile_m, gmm_plan.cluster_ctas), (256, 2));
-        // Pin `requested_tile_m = 256` to exercise 2-CTA emission directly (unpinned CM02 search
-        // may choose 1-CTA when peer-relay barriers outweigh 2-CTA reuse on small 4-expert shapes).
         let gmm_k = emit_grouped_gmm_ptx(GroupedGemmSpec {
             target_sm: TargetSm::Sm103a,
-            req: GemmPlanRequest { requested_tile_m: 256, ..gmm_req },
+            req: gmm_req,
             b_kn: false,
             b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
@@ -3348,10 +3384,7 @@ mod tests {
             round_pre_act: false,
         })
         .unwrap();
-        assert_eq!(gmm_k.formal_abi.required_cluster, [2, 1, 1]);
-        assert!(gmm_k.ptx_text.contains("tcgen05.mma.cta_group::2"));
-        assert!(gmm_k.ptx_text.contains("multicast::cluster"));
-        assert!(gmm_k.ptx_text.contains(".reqnctapercluster 2, 1, 1"));
+        assert_typed_2cta("sm103 grouped_gmm swiglu 2-CTA", &gmm_k, true);
 
         // A pair asked for: rows that lie take one CTA's tiles unasked.
         let tgmm_req = GemmPlanRequest {
@@ -3368,15 +3401,17 @@ mod tests {
         let tgmm_plan = derive_gemm_plan(tgmm_req, b300).unwrap();
         assert!(tgmm_plan.uses_cta_group_2);
         assert_eq!((tgmm_plan.tile_m, tgmm_plan.cluster_ctas), (256, 2));
-        let tgmm_k = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
-        req: tgmm_req,
-        b_kn: false,
-        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        let tgmm_k = emit_grouped_tgmm_ptx(GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: tgmm_req,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
         .unwrap();
-        assert_eq!(tgmm_k.formal_abi.required_cluster, [2, 1, 1]);
-        assert!(tgmm_k.ptx_text.contains("tcgen05.mma.cta_group::2"));
-        assert!(tgmm_k.ptx_text.contains("multicast::cluster"));
-        assert!(tgmm_k.ptx_text.contains(".reqnctapercluster 2, 1, 1"));
+        assert_typed_2cta("sm103 grouped_tgmm 2-CTA", &tgmm_k, false);
     }
 
     /// A B300 kernel gradient whose rows lie MN-major in its stages, gathered or not, multiplies one CTA's 128 x 256

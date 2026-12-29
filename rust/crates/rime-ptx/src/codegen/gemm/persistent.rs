@@ -140,8 +140,11 @@ fn hopper_tma_epilogue(
 
 /// Shared Blackwell `tcgen05` 2D TMA epilogue geometry for pricing (`cost.rs`) and emission.
 /// `has_elem_ops` reflects per-element epilogue work (`has_b_column_scales || hooks.epilogue.is_some()`),
-/// `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`), and `coalesced_res`
-/// disables TMA when warp-local SMEM executes a pure Phase-B coalesced residual add.
+/// `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`), `coalesced_res`
+/// disables TMA when warp-local SMEM executes a pure Phase-B coalesced residual add, and
+/// `inline_stores` disables multi-chunk TMA stores (whose non-final `st.global` cannot precede
+/// TMA's CTA-wide `bar.sync 1, 128` before TMEM release) while preserving single-chunk TMA stores
+/// where TMEM releases immediately before any hook store.
 pub(crate) fn blackwell_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
@@ -149,11 +152,12 @@ pub(crate) fn blackwell_smem_epilogue(
     has_elem_ops: bool,
     scratch: bool,
     coalesced_res: bool,
+    inline_stores: bool,
 ) -> Option<BlackwellTmaEpilogue> {
     if scratch || coalesced_res {
         return None;
     }
-    blackwell_tma_epilogue_inner(req, has_elem_ops, plan, exec_family)
+    blackwell_tma_epilogue_inner(req, has_elem_ops, inline_stores, plan, exec_family)
 }
 
 /// Derives Blackwell `tcgen05` double-buffered 2D `TmaStore` / `TmaReduceAdd` epilogue geometry
@@ -183,12 +187,14 @@ fn blackwell_tma_epilogue(
         spec.epilogue_scales.has_b_column_scales || hooks.epilogue().is_some(),
         launch != Launch::Whole,
         coalesced_res,
+        hooks.epilogue_has_inline_stores(),
     )
 }
 
 fn blackwell_tma_epilogue_inner(
     req: GemmPlanRequest,
     has_elem_ops: bool,
+    inline_stores: bool,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
 ) -> Option<BlackwellTmaEpilogue> {
@@ -240,6 +246,15 @@ fn blackwell_tma_epilogue_inner(
     } else {
         plan.tile_n
     };
+    let total_chunks = if req.epilogue.is_gated_packed() {
+        let pairs = if layout_b { 1u32 } else { cta_group };
+        pairs.saturating_mul(seg_n / chunk.max(1))
+    } else {
+        seg_n / chunk.max(1)
+    };
+    if inline_stores && total_chunks > 1 {
+        return None;
+    }
     let sub_bytes = ep_rows.checked_mul(atom_bytes)?;
     if sub_bytes > slack {
         return None;
@@ -1314,7 +1329,12 @@ fn build_stage4_gemm_abi_and_params(
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M, N_out]`.
         let cols = Extent { arg: 1, dim: b_n_dim, div: halved };
-        hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups })?;
+        hooked.declare_epilogue(
+            &mut declared,
+            Extents { rows: Extent::of(0, 0), cols, groups },
+            &mut allowed_aliases,
+            false,
+        )?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`), K A's,
     // however B lies (packed words, or as [K, N]). The last arguments, which a finish does not take.
@@ -2493,8 +2513,10 @@ fn build_stage4_hopper_wgmma(
 /// Emits Stage 4 `2×2` warp-grid `mma.sync` persistent GEMM for Ampere (`sm_80`/`sm_86`),
 /// Ada (`sm_89`), and Blackwell Consumer (`sm_120a`) with arbitrary `(M, N, K)` boundary masking,
 /// planar-snake L2 swizzle, `StepScales1x128`, and full fused epilogues.
+#[allow(clippy::too_many_arguments)]
 fn build_stage4_mma_sync(
     spec: Stage4GemmSpec,
+    facts: Option<NvidiaTargetFacts>,
     plan: GemmLaunchPlan,
     legacy_params: bool,
     kernel_name: String,
@@ -2741,6 +2763,18 @@ fn build_stage4_mma_sync(
     let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
         // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
         // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
+        let emit_load_b_smem = |body: &mut Vec<String>, ni: u32, sub_off: u32, b_blk_off: u32, fb: [&str; 2]| {
+            let b_in_atom = ni * 8 * atom_bytes + sub_off;
+            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+            if b_in_atom > 0 {
+                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+            }
+            emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz", uses_tma, swizzle, b_row_swz);
+            let b_base_off = a_region + b_blk_off;
+            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
+            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+            body.push(format!("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{},{}}}, [%r_baddr];", fb[0], fb[1]));
+        };
         if a_read.is_some() || b_read.is_some() {
             body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
         }
@@ -2805,16 +2839,7 @@ fn build_stage4_mma_sync(
                             }
                             body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
                             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
-                            let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                            if b_in_atom > 0 {
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                            }
-                            emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz", uses_tma, swizzle, b_row_swz);
-                            let b_base_off = a_region + b_blk_off;
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                            emit_load_b_smem(body, ni, sub_off, b_blk_off, ["%r_fb0", "%r_fb1"]);
                             body.push(req.dtype.mma_sync_instruction(
                                 "{%f_p0,%f_p1,%f_p2,%f_p3}",
                                 "{%r_fa0,%r_fa1,%r_fa2,%r_fa3}",
@@ -2923,19 +2948,7 @@ fn build_stage4_mma_sync(
                     if let Some(n_minor) = n_minor {
                         n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), fb);
                     } else {
-                        let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                        body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                        if b_in_atom > 0 {
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                        }
-                        emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz", uses_tma, swizzle, b_row_swz);
-                        let b_base_off = a_region + b_blk_off;
-                        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                        body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                        body.push(format!(
-                            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{},{}}}, [%r_baddr];",
-                            fb[0], fb[1]
-                        ));
+                        emit_load_b_smem(body, ni, sub_off, b_blk_off, fb);
                     }
                     if req.dtype == MmaDType::Tf32 {
                         crate::codegen::attention::emit_tf32_nearest(body, &fb);
@@ -3093,16 +3106,7 @@ fn build_stage4_mma_sync(
                                         ("%r_K", "%r_kcoord"), b_row_src, &cur_fb,
                                     );
                                 } else {
-                                    let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                                    body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                                    if b_in_atom > 0 {
-                                        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
-                                    }
-                                    emit_mma_sync_row_swizzle(body, "%r_baddr", "%r_swz", uses_tma, swizzle, b_row_swz);
-                                    let b_base_off = a_region + b_blk_off;
-                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                                    body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                                    emit_load_b_smem(body, ni, sub_off, b_blk_off, cur_fb);
                                 }
                                 if req.dtype == MmaDType::Tf32 {
                                     crate::codegen::attention::emit_tf32_nearest(body, &cur_fb);
@@ -3640,7 +3644,7 @@ fn build_stage4_mma_sync(
 
     let min_ctas_per_sm = if a_read.is_none()
         && b_read.is_none()
-        && NvidiaTargetFacts::for_sm(spec.target_sm).is_ok_and(|f| {
+        && facts.is_some_and(|f| {
             super::plan::ampere_2cta_per_sm(
                 req,
                 plan.exec_family(),
@@ -3767,7 +3771,7 @@ fn plan_dense(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         let ef = plan.exec_family();
-        hooks.sums_on(ef, super::plan::blackwell_epilogue_tile_n(ef, *plan), spec.req)?;
+        hooks.sums_on(ef, plan, spec.req)?;
         if matches!(
             ef,
             NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
@@ -3845,19 +3849,10 @@ fn plan_dense(
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, launch)?;
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family,
-        b_kn_swz,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, launch)?;
+    Ok(PlannedGemmKernel::for_plan(
+        spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, kernel_name, abi,
+    ))
 }
 
 /// Emits a Stage 4 dense/persistent GEMM kernel under explicit target [`NvidiaTargetFacts`]
@@ -3895,20 +3890,11 @@ pub(crate) fn emit_stage4_gemm_with_cluster_for_test(
     )?;
     let exec_family = plan.exec_family();
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let (params, formal_abi) =
-        build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, Launch::Whole)?;
-    let planned = PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family,
-        b_kn_swz,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        formal_abi,
-        kernel_name: format!("rime_gemm_test_cl{requested_cluster}"),
-        params,
-    };
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, Launch::Whole)?;
+    let planned = PlannedGemmKernel::for_plan(
+        spec.target_sm, isa_plan, plan, exec_family, b_kn_swz,
+        format!("rime_gemm_test_cl{requested_cluster}"), abi,
+    );
     let kernel = emit_dense(spec, facts, hooks, planned)?;
     Ok((plan, kernel))
 }
@@ -3932,7 +3918,7 @@ fn emit_dense(
             build_stage4_hopper_wgmma(spec, plan, b_kn_swz, false, kernel_name, params, hooks)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_stage4_mma_sync(spec, plan, false, kernel_name, params, hooks)
+            build_stage4_mma_sync(spec, Some(facts), plan, false, kernel_name, params, hooks)
         }
     };
     if plan.pingpong {
@@ -4057,7 +4043,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
         ),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             build_stage4_mma_sync(
-                stage4, launch_plan, true, spec.symbol.clone(), params, Hooks::default(),
+                stage4, None, launch_plan, true, spec.symbol.clone(), params, Hooks::default(),
             )
         }
     }

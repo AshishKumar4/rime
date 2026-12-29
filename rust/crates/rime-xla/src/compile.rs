@@ -1244,7 +1244,7 @@ mod tests {
         let facts = crate::device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
         let row_norm_s = |backend_config: &[u8]| {
             let plan = Stage4RowsPlan::decode(backend_config).unwrap().0;
-            let (spec, backward, opts) = plan.row_norm_price_opts().expect("expected RowNorm plan");
+            let (spec, backward, opts) = plan.row_norm_price_opts(rows, cols).expect("expected RowNorm plan");
             row_plan_seconds(
                 RowPriceSpec::RowNorm { spec, backward, fixed_ctas: None, opts },
                 rows,

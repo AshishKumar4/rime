@@ -38,7 +38,8 @@ use crate::codegen::recurrence::chunk_bwd::{
     emit_query_exponent, emit_stage_tile, emit_tma_4d_load,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
     MatrixResult, decay_columns, emit_rec_bwd_tc_mma_ss, emit_tile_addr, emit_unpack_16_to_f32,
-    product_columns, push_head_tma, slice_byte_offset, tmap_param, uses_chunk_tma,
+    product_columns, push_head_tma, slice_acc_bank_decls, slice_acc_prefix, slice_byte_offset,
+    tmap_param, uses_chunk_tma,
 };
 use crate::codegen::recurrence::heads::{
     CHUNK, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
@@ -800,11 +801,20 @@ impl Carry {
 }
 
 /// A chunk launch's registers: its predicates, `u32`s, `u64`s and `f32` scalars, beside every launch's 16-bit
-/// halves, packed `b32` operands, descriptors and the products' fp32 accumulators (`%f_c`).
-fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str], columns: u32) -> Vec<PtxRegDecl> {
+/// halves, packed `b32` operands, descriptors and the products' fp32 accumulators (`%f_c` plus any disjoint
+/// per-width Hopper `wgmma` banks).
+fn chunk_registers(
+    preds: &[&str],
+    u32s: &[&str],
+    u64s: &[&str],
+    f32s: &[&str],
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    slice_widths: impl IntoIterator<Item = u32>,
+) -> Vec<PtxRegDecl> {
     let mut f32_names: Vec<String> = f32s.iter().map(|name| (*name).to_string()).collect();
-    f32_names.extend((0..columns.max(CHUNK) / 2).map(|i| format!("%f_c{i}")));
-    vec![
+    f32_names.extend((0..CHUNK / 2).map(|i| format!("%f_c{i}")));
+    let mut decls = vec![
         PtxRegDecl::named(PtxType::Pred, preds),
         PtxRegDecl::named(PtxType::Pred, &COPY_PRED),
         PtxRegDecl::named(PtxType::U32, &COPY_U32),
@@ -831,7 +841,9 @@ fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str], 
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(PtxType::U64, u64s),
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
-    ]
+    ];
+    decls.extend(slice_acc_bank_decls(family, dtype, slice_widths));
+    decls
 }
 
 /// The projection or its negated pullback, rounded only as it leaves
@@ -872,6 +884,7 @@ fn chunk_min_cta_per_sm(
 #[allow(clippy::too_many_arguments)]
 fn emit_store_product_staged_strip(
     body: &mut Vec<String>,
+    family: NvidiaIsaFamily,
     dtype: MmaDType,
     n: u32,
     strip_cols: u32,
@@ -881,6 +894,7 @@ fn emit_store_product_staged_strip(
     output: ProductOutput,
     scratch: Option<(&str, u32, &str)>,
 ) {
+    let acc = slice_acc_prefix(family, dtype, n);
     let strip = strip_cols.min(n);
     if let Some((scratch_reg, threads, tag)) = scratch
         && output != ProductOutput::Wide
@@ -904,7 +918,7 @@ fn emit_store_product_staged_strip(
                 let g = g0 + lg;
                 for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
                     let f = g * 4 + ri * 2;
-                    body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                    body.push(format!("{pack} %r_pk0, {acc}{}, {acc}{f};", f + 1));
                     if output == ProductOutput::Negated {
                         body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
                     }
@@ -932,7 +946,7 @@ fn emit_store_product_staged_strip(
         }
         return;
     }
-    emit_store_product(body, dtype, n, col_off, width, stride, output, None);
+    emit_store_product(body, family, dtype, n, col_off, width, stride, output, None);
 }
 
 /// Stores a finished `64 x n` product (`%f_c`'s) to the rows of `width`
@@ -941,6 +955,7 @@ fn emit_store_product_staged_strip(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_store_product(
     body: &mut Vec<String>,
+    family: NvidiaIsaFamily,
     dtype: MmaDType,
     n: u32,
     col_off: u32,
@@ -949,10 +964,11 @@ pub(super) fn emit_store_product(
     output: ProductOutput,
     scratch: Option<(&str, &str)>,
 ) {
+    let acc = slice_acc_prefix(family, dtype, n);
     let wide = output == ProductOutput::Wide || dtype == MmaDType::Tf32;
     let pair = |body: &mut Vec<String>, word: u32, first: u32| {
         let pack = gram::pack_instruction(dtype);
-        body.push(format!("{pack} %r_pk{word}, %f_c{}, %f_c{first};", first + 1));
+        body.push(format!("{pack} %r_pk{word}, {acc}{}, {acc}{first};", first + 1));
         if output == ProductOutput::Negated {
             body.push(format!("xor.b32 %r_pk{word}, %r_pk{word}, 0x80008000;"));
         }
@@ -1010,10 +1026,10 @@ pub(super) fn emit_store_product(
             body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
             if wide {
                 if output == ProductOutput::Negated {
-                    body.push(format!("neg.f32 %f_c{f}, %f_c{f};"));
-                    body.push(format!("neg.f32 %f_c{}, %f_c{};", f + 1, f + 1));
+                    body.push(format!("neg.f32 {acc}{f}, {acc}{f};"));
+                    body.push(format!("neg.f32 {acc}{}, {acc}{};", f + 1, f + 1));
                 }
-                body.push(format!("@%p_rowok st.global.v2.f32 [%rd_ptr], {{%f_c{f}, %f_c{}}};", f + 1));
+                body.push(format!("@%p_rowok st.global.v2.f32 [%rd_ptr], {{{acc}{f}, {acc}{}}};", f + 1));
             } else {
                 body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
             }
@@ -1350,6 +1366,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     publish_tiles(&mut body, core_matrix);
 
     // 5. `W = T (beta K 2^g)` and `U = T (beta V)` stored as each product finishes.
+    let mut slice_widths = Vec::new();
     for (dst, src, base, width, padded, name) in [
         ("%rd_w", "%rd_wc", rows_addr, dk, dk_pad, "W"),
         ("%rd_u", "%rd_uc", "%r_v_addr", dv, dv, "U"),
@@ -1359,6 +1376,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         let mut off = 0;
         while off < padded {
             let n = product_columns(family, dtype, padded - off);
+            slice_widths.push(n);
             let slice = slice_byte_offset(off, c, padded * 2, true, core_matrix, 2);
             emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, "%r_t_addr", 0, c, c * 2, false, base, slice, c, padded * 2, true, false, false);
             let tag = format!("{name}_V4_{off}");
@@ -1369,7 +1387,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
             } else {
                 None
             };
-            emit_store_product(&mut body, dtype, n, off, width, token_stride(hv, width), ProductOutput::Narrow, scratch);
+            emit_store_product(&mut body, family, dtype, n, off, width, token_stride(hv, width), ProductOutput::Narrow, scratch);
             body.push("bar.sync 0;".into());
             off += n;
         }
@@ -1397,7 +1415,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         "%rd_off", "%rd_ptr", "%rd_src", "%rd_dst", "%rd_wc", "%rd_uc", "%rd_tmap",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg"];
-    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, product_columns(family, dtype, dk_pad.max(dv)));
+    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, family, dtype, slice_widths);
     if by_key {
         reg_decls.extend(gram::registers());
     }
@@ -2074,6 +2092,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             let mut off = 0;
             while off < bv {
                 let n = (bv - off).min(64);
+                let acc = slice_acc_prefix(family, dtype, n);
                 let slice = slice_byte_offset(off, dk_pad, bv * eb, true, core_matrix, eb);
                 emit_rec_bwd_tc_mma_ss(body, family, SLICE, dtype, n, dk_pad, "%r_w_addr", 0, c, dk_pad * eb, false, "%r_h16_addr", slice, dk_pad, bv * eb, true, false, false);
                 for g in 0..(n / 8) {
@@ -2084,35 +2103,35 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                         emit_tile_addr(body, core_matrix, "%r_u_addr", row, "%r_lcb", c, bv * eb);
                         if eb == 4 {
                             body.push("ld.shared.v2.f32 {%f_tmp, %f_old}, [%r_saddr];".into());
-                            body.push(format!("sub.f32 %f_c{f}, %f_tmp, %f_c{f};"));
-                            body.push(format!("sub.f32 %f_c{}, %f_old, %f_c{};", f + 1, f + 1));
+                            body.push(format!("sub.f32 {acc}{f}, %f_tmp, {acc}{f};"));
+                            body.push(format!("sub.f32 {acc}{}, %f_old, {acc}{};", f + 1, f + 1));
                             emit_row_address(body, "%rd_dst", row, value_rows, "%r_dc", 4);
                             body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
-                            body.push(format!("@%p_rowok st.global.v2.f32 [%rd_ptr], {{%f_c{f}, %f_c{}}};", f + 1));
+                            body.push(format!("@%p_rowok st.global.v2.f32 [%rd_ptr], {{{acc}{f}, {acc}{}}};", f + 1));
                             if on_values {
                                 for value in [f, f + 1] {
-                                    body.push(format!("mul.f32 %f_c{value}, %f_c{value}, %f_rs{ri};"));
+                                    body.push(format!("mul.f32 {acc}{value}, {acc}{value}, %f_rs{ri};"));
                                 }
                             }
-                            body.push(format!("st.shared.v2.f32 [%r_saddr], {{%f_c{f}, %f_c{}}};", f + 1));
+                            body.push(format!("st.shared.v2.f32 [%r_saddr], {{{acc}{f}, {acc}{}}};", f + 1));
                         } else {
                             body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
                             body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
                             emit_unpack_16_to_f32(body, "%f_tmp", dtype);
-                            body.push(format!("sub.f32 %f_c{f}, %f_tmp, %f_c{f};"));
+                            body.push(format!("sub.f32 {acc}{f}, %f_tmp, {acc}{f};"));
                             body.push("mov.b16 %h0, %h1;".into());
                             emit_unpack_16_to_f32(body, "%f_tmp", dtype);
-                            body.push(format!("sub.f32 %f_c{}, %f_tmp, %f_c{};", f + 1, f + 1));
-                            body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                            body.push(format!("sub.f32 {acc}{}, %f_tmp, {acc}{};", f + 1, f + 1));
+                            body.push(format!("{pack} %r_pk0, {acc}{}, {acc}{f};", f + 1));
                             if !coalesced_vn {
                                 emit_row_address(body, "%rd_dst", row, value_rows, "%r_dc", 2);
                                 body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
                                 body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
                                 if on_values {
                                     for value in [f, f + 1] {
-                                        body.push(format!("mul.f32 %f_c{value}, %f_c{value}, %f_rs{ri};"));
+                                        body.push(format!("mul.f32 {acc}{value}, {acc}{value}, %f_rs{ri};"));
                                     }
-                                    body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                                    body.push(format!("{pack} %r_pk0, {acc}{}, {acc}{f};", f + 1));
                                 }
                             }
                             body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
@@ -2122,7 +2141,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 body.push("bar.sync 0;".into());
                 if coalesced_vn {
                     // Coalesced 16B `st.global.v4.b32` writeback of unscaled `V_new` from `%r_u_addr`,
-                    // followed (when `on_values`) by scaling the still-live FP32 residual `%f_c*`
+                    // followed (when `on_values`) by scaling the still-live FP32 residual `{acc}*`
                     // directly so `V_new * exp2(g_last - g_i)` rounds only once.
                     let off_q = off / 8;
                     let tag = format!("VN_V4_{off}");
@@ -2146,9 +2165,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                                 body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
                                 emit_tile_addr(body, core_matrix, "%r_u_addr", row, "%r_lcb", c, bv * 2);
                                 for value in [f, f + 1] {
-                                    body.push(format!("mul.f32 %f_c{value}, %f_c{value}, %f_rs{ri};"));
+                                    body.push(format!("mul.f32 {acc}{value}, {acc}{value}, %f_rs{ri};"));
                                 }
-                                body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                                body.push(format!("{pack} %r_pk0, {acc}{}, {acc}{f};", f + 1));
                                 body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                             }
                         }
@@ -2333,7 +2352,15 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "%rd_dst", "%rd_hc_c", "%rd_tmap",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_gi", "%f_gend", "%f_dg", "%f_rs0", "%f_rs1"];
-    let mut reg_decls = with_ring_registers(chunk_registers(&preds, &u32s, &u64s, &f32s, SLICE_COLUMNS));
+    let mut reg_decls = with_ring_registers(chunk_registers(
+        &preds,
+        &u32s,
+        &u64s,
+        &f32s,
+        family,
+        dtype,
+        (0..bv).step_by(64).map(|off| (bv - off).min(64)),
+    ));
     if carry.registers {
         reg_decls.push(PtxRegDecl::Named { ty: PtxType::F32, names: carry.names().collect() });
     }
@@ -2839,7 +2866,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, dk_tile, "%r_q_addr", 0, c, dk_tile * eb, false, "%r_h16_addr", h_values, dk_tile, bv * eb, true, true, false);
                 body.push("bar.sync 0;".into());
             }
-            emit_store_product(&mut body, dtype, n, off, dv, token_stride(hv, dv), if spec.wide || eb == 4 { ProductOutput::Wide } else { ProductOutput::Narrow }, None);
+            emit_store_product(&mut body, family, dtype, n, off, dv, token_stride(hv, dv), if spec.wide || eb == 4 { ProductOutput::Wide } else { ProductOutput::Narrow }, None);
             body.push("bar.sync 0;".into());
             off += n;
         }
@@ -2903,7 +2930,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, "%r_s_addr", 0, c, c * eb, false, "%r_vn_addr", vn_values, c, bv * eb, true, true, false);
             let tag = format!("O_V4_{off}");
             if !spec.wide && eb == 2 && off == 0 && n == bv {
-                emit_store_product(&mut body, dtype, n, off, dv, token_stride(hv, dv), ProductOutput::Narrow, Some(("%r_vn_addr", tag.as_str())));
+                emit_store_product(&mut body, family, dtype, n, off, dv, token_stride(hv, dv), ProductOutput::Narrow, Some(("%r_vn_addr", tag.as_str())));
             } else if eb == 2 {
                 let is_last_slice = off + n >= bv;
                 let (scratch_reg, strip_cols) = if !spec.wide && is_last_slice && n <= CHUNK {
@@ -2918,12 +2945,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                     (None, 0)
                 };
                 emit_store_product_staged_strip(
-                    &mut body, dtype, n, strip_cols, off, dv, token_stride(hv, dv),
+                    &mut body, family, dtype, n, strip_cols, off, dv, token_stride(hv, dv),
                     if spec.wide { ProductOutput::Wide } else { ProductOutput::Narrow },
                     scratch_reg.map(|reg| (reg, THREADS, tag.as_str())),
                 );
             } else {
-                emit_store_product(&mut body, dtype, n, off, dv, token_stride(hv, dv), ProductOutput::Wide, None);
+                emit_store_product(&mut body, family, dtype, n, off, dv, token_stride(hv, dv), ProductOutput::Wide, None);
             }
             body.push("bar.sync 0;".into());
             off += n;
@@ -2951,7 +2978,14 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         "%rd_ptr", "%rd_src", "%rd_dst", "%rd_vn_v", "%rd_out_v", "%rd_own", "%rd_scores", "%rd_qg", "%rd_tmap",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_gi", "%f_dg"];
-    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, product_columns(family, dtype, bv));
+    let mut o_slice_widths = Vec::new();
+    let mut o_off = 0;
+    while o_off < bv {
+        let n = product_columns(family, dtype, bv - o_off);
+        o_slice_widths.push(n);
+        o_off += n;
+    }
+    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, family, dtype, o_slice_widths);
     if by_key {
         reg_decls.extend(gram::registers());
     } else {
@@ -3517,7 +3551,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         }
     };
     if by_head {
-        emit_drain_tc_to_smem_f32(&mut body, c, "%r_f1_addr", 0, 0, c, None, false);
+        emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f1_addr", 0, 0, c, None, false);
         stage_inverse(&mut body);
         fold(&mut body, Columns::Key);
         body.push("bar.sync 0;".into());
@@ -3526,7 +3560,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // 3. F1 = dW (K 2^g)^T + dU V^T. Fold T .* F1 into the write
     // gates' gradient and leave dT in the next product's input layout.
     emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, c, dv, "%r_du_addr", 0, c, dv * 2, false, "%r_v_addr", 0, c, dv * 2, false, !by_head, false);
-    emit_drain_tc_to_smem_f32(&mut body, c, "%r_f1_addr", 0, 0, c, by_head.then_some(SmemAccumMode::Add), false);
+    emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f1_addr", 0, 0, c, by_head.then_some(SmemAccumMode::Add), false);
     if by_head {
         body.push("bar.sync 0;".into());
     } else {
@@ -3564,12 +3598,14 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     };
     // The value adjoint uses the same scaled inverse as the key adjoint unless a head
     // decay enters the latter. With keywise decay, finish dV before storing exponents again.
-    let value_gradient = |body: &mut Vec<String>, tile: &str| {
+    let mut slice_widths = Vec::new();
+    let mut value_gradient = |body: &mut Vec<String>, tile: &str| {
         body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", token_stride(hv, dv) * 2));
         body.push("add.u64 %rd_dst, %rd_dst, %rd_dv;".into());
         let mut off = 0;
         while off < dv {
             let n = product_columns(family, dtype, dv - off);
+            slice_widths.push(n);
             let values = slice_byte_offset(off, c, dv * 2, true, core_matrix, 2);
             emit_rec_bwd_tc_mma_ss(body, family, SLICE, dtype, n, c, tile, 0, c, c * 2, true, "%r_du_addr", values, c, dv * 2, true, false, false);
             let tag = format!("DV_V4_{off}");
@@ -3580,7 +3616,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             } else {
                 None
             };
-            emit_store_product(body, dtype, n, off, dv, token_stride(hv, dv), ProductOutput::Narrow, scratch);
+            emit_store_product(body, family, dtype, n, off, dv, token_stride(hv, dv), ProductOutput::Narrow, scratch);
             body.push("bar.sync 0;".into());
             off += n;
         }
@@ -3595,7 +3631,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     //    dimension's decay each pair's own inside the keys' sum, `F2[i, j] = sum_d K[i, d] K[j, d] 2^(g[i, d] -
     //    g[j, d])` below the diagonal (`j < i`, the exponent's difference at most zero), on the threads.
     emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, c, c, "%r_t_addr", 0, c, c * 2, true, "%r_f2_addr", 0, c, c * 2, true, false, false);
-    emit_drain_tc_to_smem_f32(&mut body, c, "%r_f1_addr", 0, 0, c, None, false);
+    emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f1_addr", 0, 0, c, None, false);
     body.push("bar.sync 0;".into());
 
     // T has retired. Scale it in place for both gradients unless the
@@ -3621,7 +3657,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         gram::emit(&mut body, spec, dk_pad, core_matrix, false, THREADS, gram::Product::Pullback { beta: b_vec });
     } else {
         emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, c, dk_pad, rows_addr, 0, c, dk_pad * 2, false, "%r_k_addr", 0, c, dk_pad * 2, false, false, false);
-        emit_drain_tc_to_smem_f32(&mut body, c, "%r_f2_addr", 0, 0, c, None, false);
+        emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f2_addr", 0, 0, c, None, false);
     }
     body.push("bar.sync 0;".into());
 
@@ -3709,11 +3745,12 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     let mut off = 0;
     while off < dk_pad {
         let n = if by_key { (dk_pad - off).min(c) } else { product_columns(family, dtype, dk_pad - off) };
+        slice_widths.push(n);
         let keys = slice_byte_offset(off, c, dk_pad * 2, true, core_matrix, 2);
         if by_key {
             // `F1 = (T diag(beta))^T dW` over the slice's keys, `[C, n]`, from zero.
             emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, "%r_ts_addr", 0, c, c * 2, true, "%r_dw_addr", keys, c, dk_pad * 2, true, false, false);
-            emit_drain_tc_to_smem_f32(&mut body, n, "%r_f1_addr", 0, 0, n, None, false);
+            emit_drain_tc_to_smem_f32(&mut body, family, dtype, n, "%r_f1_addr", 0, 0, n, None, false);
             body.push("bar.sync 0;".into());
             let keys = gram::Gradient::Solve { offset: off, stripe: n, pitch: dk_pad };
             gram::pull(&mut body, spec, core_matrix, THREADS, keys);
@@ -3736,7 +3773,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             } else {
                 None
             };
-            emit_store_product(body, dtype, n, off, dk, token_stride(hv, dk), ProductOutput::Narrow, scratch);
+            emit_store_product(body, family, dtype, n, off, dk, token_stride(hv, dk), ProductOutput::Narrow, scratch);
             body.push("bar.sync 0;".into());
         };
         for &(a, a_mn, b, accumulate, continues, part) in products {
@@ -3792,8 +3829,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         "%rd_rdst", "%rd_kdst", "%rd_tmap",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg", "%f_s"];
-    let columns = product_columns(family, dtype, wy_gradient_columns(req));
-    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, columns);
+    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, family, dtype, slice_widths);
     if by_key {
         reg_decls.extend(gram::registers());
     } else {

@@ -52,7 +52,23 @@ pub(super) fn with_waits(program: &Program, waits: Vec<Vec<usize>>) -> Result<Pl
     place_users(program, users(program)?, waits)
 }
 
-fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
+struct WorkspaceTensor {
+    tensor: usize,
+    bytes: u64,
+    least: u64,
+}
+
+/// Packs workspace offsets with precomputed `waits` without solving Dinic's lower bound, for
+/// candidate comparison where only `(offsets, bytes)` are used.
+pub(super) fn pack_with_waits(program: &Program, waits: &[Vec<usize>]) -> Result<(Vec<u64>, u64), PlanError> {
+    let users = users(program)?;
+    let tensors = workspace_tensors(program, &users)?;
+    let sizes: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.bytes)).collect();
+    let after = lifetimes(waits, &users, &sizes);
+    pack(program.tensors.len(), sizes, &after)
+}
+
+fn workspace_tensors(program: &Program, users: &[Vec<usize>]) -> Result<Vec<WorkspaceTensor>, PlanError> {
     let mut tensors = Vec::new();
     for (tensor, memory) in program.tensors.iter().enumerate() {
         let Memory::Workspace { bytes, least } = *memory else {
@@ -62,16 +78,21 @@ fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>
             return Err(PlanError::Least { tensor });
         }
         if bytes > 0 && !users[tensor].is_empty() {
-            let sizes = aligned(bytes)
+            let (bytes, least) = aligned(bytes)
                 .zip(aligned(least))
                 .ok_or(PlanError::TooLarge)?;
-            tensors.push((tensor, sizes));
+            tensors.push(WorkspaceTensor { tensor, bytes, least });
         }
     }
     // As they come into use.
-    tensors.sort_by_key(|&(tensor, _)| users[tensor][0]);
-    let least: Vec<(usize, u64)> = tensors.iter().map(|&(t, (_, least))| (t, least)).collect();
-    let sizes: Vec<(usize, u64)> = tensors.iter().map(|&(t, (bytes, _))| (t, bytes)).collect();
+    tensors.sort_by_key(|t| users[t.tensor][0]);
+    Ok(tensors)
+}
+
+fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
+    let tensors = workspace_tensors(program, &users)?;
+    let least: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.least)).collect();
+    let sizes: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.bytes)).collect();
     let after = lifetimes(&waits, &users, &sizes);
     let (offsets, bytes) = pack(program.tensors.len(), sizes, &after)?;
     let mut held = heaviest_together(&least, &after);
@@ -200,26 +221,33 @@ fn lifetimes(waits: &[Vec<usize>], users: &[Vec<usize>], tensors: &[(usize, u64)
             first -= 1;
         }
         let (earlier, rest) = later.split_at_mut(op);
+        let start_word = end / 64;
         for &prior in predecessors {
             let row = &mut earlier[prior];
             for nth in first..end {
                 row[nth / 64] |= 1 << (nth % 64);
             }
-            for (into, &from) in row.iter_mut().zip(&rest[0]) {
+            for (into, &from) in row[start_word..].iter_mut().zip(&rest[0][start_word..]) {
                 *into |= from;
             }
         }
     }
-    tensors.iter().map(|&(tensor, _)| {
-        let at = &users[tensor];
-        let mut all = later[at[0]].clone();
-        for &op in &at[1..] {
-            for (into, &from) in all.iter_mut().zip(&later[op]) {
-                *into &= from;
+    tensors
+        .iter()
+        .enumerate()
+        .map(|(idx, &(tensor, _))| {
+            let at = &users[tensor];
+            let start_word = idx / 64;
+            let mut all = vec![0u64; words];
+            all[start_word..].copy_from_slice(&later[at[0]][start_word..]);
+            for &op in &at[1..] {
+                for (into, &from) in all[start_word..].iter_mut().zip(&later[op][start_word..]) {
+                    *into &= from;
+                }
             }
-        }
-        all
-    }).collect()
+            all
+        })
+        .collect()
 }
 
 /// Next set bit in a row of the lifetime relation or its complement.
@@ -345,4 +373,58 @@ pub(super) fn lend(local: &Program, network: &Program, fixed: &mut Plan) -> Resu
         }
     }
     Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::placement::{read, write};
+    use crate::{ALIGN, Memory, Program, check, plan};
+
+    #[test]
+    fn multi_word_shared_births_and_star_sink_match_exact_bound() {
+        let ws = |units: u64| Memory::Workspace { bytes: units * ALIGN, least: units * ALIGN };
+        // 193 workspace tensors (>3 64-bit words) + 1 zero-byte ordering token (193).
+        // Shared births: 0..64 + 192 at op 0, 64..128 at op 2, 128..192 at op 4.
+        // Live peaks: op 0..1 = 106, op 2..3 = 202 (32..128 + 192 across words 0..=3), op 4..5 = 170.
+        let mut tensors = Vec::with_capacity(194);
+        tensors.extend((0..32).map(|_| ws(1)));
+        tensors.extend((32..64).map(|_| ws(2)));
+        tensors.extend((64..96).map(|_| ws(3)));
+        tensors.extend((96..128).map(|_| ws(1)));
+        tensors.extend((128..192).map(|_| ws(2)));
+        tensors.push(ws(10)); // 192: spans all 3 waves
+        let tok = 193usize;
+        tensors.push(Memory::Elsewhere);
+        let ops = vec![
+            (0..64).chain([192, tok]).map(write).collect(),
+            (0..32).map(read).chain([write(tok)]).collect(),
+            (64..128).chain([tok]).map(write).collect(),
+            (32..96).map(read).chain([write(tok)]).collect(),
+            (128..192).chain([tok]).map(write).collect(),
+            (96..193).map(read).chain([write(tok)]).collect(),
+        ];
+        let prog = Program { tensors, ops };
+        let built = plan(&prog).expect("multi-word plan succeeds");
+        check(&prog, &built).expect("multi-word plan passes verified checker");
+        assert_eq!(built.bound.bytes, 202 * ALIGN);
+        assert!(built.bytes >= built.bound.bytes);
+        assert!(built.bound.tensors.contains(&32) && built.bound.tensors.contains(&96) && built.bound.tensors.contains(&192));
+
+        // 160 unit tensors preceding a single 160-unit sink (high fan-in reverse edges across 3 words).
+        let mut star_tensors: Vec<Memory> = (0..160).map(|_| ws(1)).collect();
+        star_tensors.push(ws(160));
+        let star_tok = 161usize;
+        star_tensors.push(Memory::Elsewhere);
+        let star_ops = vec![
+            (0..160).chain([star_tok]).map(write).collect(),
+            (0..160).map(read).chain([write(star_tok)]).collect(),
+            vec![write(160), write(star_tok)],
+            vec![read(160), write(star_tok)],
+        ];
+        let star_prog = Program { tensors: star_tensors, ops: star_ops };
+        let star_plan = plan(&star_prog).expect("star plan succeeds");
+        check(&star_prog, &star_plan).expect("star plan passes verified checker");
+        assert_eq!(star_plan.bound.bytes, 160 * ALIGN);
+        assert_eq!(star_plan.bytes, 160 * ALIGN);
+    }
 }

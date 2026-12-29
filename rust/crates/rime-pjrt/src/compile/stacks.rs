@@ -90,6 +90,35 @@ fn consumers(body: &Body) -> HashMap<Value, Use<'_>> {
     uses
 }
 
+/// Shared single-write check for direct `within` slice assembly of a `Kernel` output slot
+/// (allows multi-launch kernels such as split-K/merge or attention/merge when exactly one launch
+/// writes `out_pos` and no launch clears it).
+pub(super) fn kernel_single_write_slot(kernel: &crate::kernel::Kernel, out_pos: usize) -> bool {
+    let out_writers = kernel
+        .launches
+        .iter()
+        .filter(|launch| launch.results.contains(&(out_pos as u32)))
+        .count();
+    out_writers == 1
+        && !kernel
+            .launches
+            .iter()
+            .any(|launch| launch.cleared_results().any(|cleared| cleared == out_pos))
+}
+
+/// If `next` is an `Op::Barrier` carrying `value` in a unique operand slot, returns its paired
+/// fenced output value so DUS-chain analysis can step cleanly across scheduling fences.
+fn barrier_forward(next: &Node, value: Value) -> Option<Value> {
+    if !matches!(next.op, Op::Barrier) {
+        return None;
+    }
+    let pos = next.operands.iter().position(|&v| v == value)?;
+    if next.operands[pos + 1..].contains(&value) {
+        return None;
+    }
+    next.results.get(pos).copied()
+}
+
 /// One contiguous interval of full rows at every turn. Other starts
 /// clamp to zero since their slices span the entire dimension.
 fn store(program: &Program, node: &Node, into: Value, known: &Lines) -> Option<(Line, i128, Value)> {
@@ -172,17 +201,24 @@ pub(super) fn analyze(program: &Program) -> Stacks {
             let made: HashMap<_, _> = turn.nodes.iter().flat_map(|op| op.results.iter().map(move |&v| (v, op))).collect();
             for (slot, &arg) in turn.args.iter().enumerate() {
                 let mut current = arg;
+                let mut last_store = None;
                 let mut writes = Vec::new();
                 while let Some(Use::One(next)) = inside.get(&current) {
+                    if let Some(fenced) = barrier_forward(next, current) {
+                        current = fenced;
+                        continue;
+                    }
                     let Some((at, rows, out)) = store(program, next, current, &known) else { break };
                     writes.push((at, rows));
+                    last_store = Some(out);
                     current = out;
                 }
-                if writes.is_empty() || current != turn.results[slot] { continue; }
+                let Some(last_store) = last_store else { continue };
+                if current != turn.results[slot] { continue; }
                 let result = node.results[slot];
                 // Name a stack by the saved activation, through the
                 // broadcast or host placement used to store its row.
-                let mut source = made[&current].operands[1];
+                let mut source = made[&last_store].operands[1];
                 while let Some(op) = made.get(&source) {
                     if program.origins.get(&source).is_some_and(|o| !o.names.is_empty())
                         || !matches!(op.op, Op::Reshape | Op::Broadcast { .. } | Op::Place(_) | Op::Convert)
@@ -191,7 +227,7 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                     }
                     source = op.operands[0];
                 }
-                let origin = [source, current, result].into_iter().find(|v| program.origins.contains_key(v));
+                let origin = [source, last_store, current, result].into_iter().find(|v| program.origins.contains_key(v));
                 stacks.results.insert(result, origin.unwrap_or(result));
                 if !matches!(inside.get(&current), Some(Use::Returned(i)) if *i == slot) {
                     continue;
@@ -208,6 +244,10 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                 let mut spans = vec![(lo + shift.min(0), hi + shift.max(0))];
                 let mut tail = result;
                 while let Some(Use::One(next)) = outside.get(&tail) {
+                    if let Some(fenced) = barrier_forward(next, tail) {
+                        tail = fenced;
+                        continue;
+                    }
                     let Some((at, rows, out)) = store(program, next, tail, &known) else { break };
                     let Some(start) = at.fixed() else { break };
                     spans.push((start, start + rows));
@@ -234,11 +274,8 @@ pub(super) fn analyze(program: &Program) -> Stacks {
             let mut tail = *first_out;
             chained.insert(tail);
             while let Some(Use::One(next)) = outside.get(&tail) {
-                if matches!(next.op, Op::Barrier) {
-                    let Some(pos) = next.operands.iter().position(|&v| v == tail) else { break };
-                    if next.operands[pos + 1..].contains(&tail) { break; }
-                    let Some(&out) = next.results.get(pos) else { break };
-                    tail = out;
+                if let Some(fenced) = barrier_forward(next, tail) {
+                    tail = fenced;
                     chained.insert(tail);
                     continue;
                 }
@@ -300,23 +337,42 @@ impl Assembly {
     pub(super) fn elide(self, steps: &mut Vec<Step>, tensors: &[Tensor]) {
         if self.complete.is_empty() && self.direct.is_empty() { return; }
         let direct_roots: HashSet<usize> = self.direct.iter().map(|&(_, tensor, _, _)| tensor).collect();
-        let mut remove = HashSet::new();
-        for (start, tensor, last) in self.complete {
-            if direct_roots.contains(&tensor) { continue; }
-            let touches = |s: &Step| {
-                s.reads.iter().chain(&s.writes).any(|&id| Tensor::root(tensors, id) == tensor)
-            };
-            // Only elide a pure `Action::Zero` fill (`reads.is_empty()`): deleting an `Action::Copy`
-            // from an external/barriered seed would drop the barrier ordering edge on its source.
-            let seed = steps[..start].iter().rposition(touches).filter(|&i| {
+        let mut wanted: HashSet<usize> = direct_roots.clone();
+        wanted.extend(self.complete.iter().map(|&(_, tensor, _)| tensor));
+        let mut root_steps: HashMap<usize, Vec<usize>> = HashMap::with_capacity(wanted.len());
+        for (si, step) in steps.iter().enumerate() {
+            for &id in step.reads.iter().chain(&step.writes) {
+                let root = Tensor::root(tensors, id);
+                if wanted.contains(&root) {
+                    let list = root_steps.entry(root).or_default();
+                    if list.last() != Some(&si) {
+                        list.push(si);
+                    }
+                }
+            }
+        }
+        let pure_zero_before = |steps: &[Step], touched: &[usize], before: usize, tensor: usize| {
+            before.checked_sub(1).map(|k| touched[k]).filter(|&i| {
                 matches!(steps[i].action, Action::Zero)
                     && steps[i].reads.is_empty()
                     && steps[i].writes == [tensor]
-            });
+            })
+        };
+        let mut remove = HashSet::new();
+        for (start, tensor, last) in self.complete {
+            if direct_roots.contains(&tensor) { continue; }
+            let touched = root_steps.get(&tensor).map(Vec::as_slice).unwrap_or(&[]);
+            let before = touched.partition_point(|&i| i < start);
+            // Only elide a pure `Action::Zero` fill (`reads.is_empty()`): deleting an `Action::Copy`
+            // from an external/barriered seed would drop the barrier ordering edge on its source.
+            let seed = pure_zero_before(steps, touched, before, tensor);
             match &steps[start].action {
                 Action::Loop { .. } => {
+                    let lo = touched.partition_point(|&i| i <= start);
+                    let hi = touched[lo..].partition_point(|&i| i <= last) + lo;
                     let mut suffix = 0;
-                    let in_place = steps[start + 1..=last].iter().filter(|s| touches(s)).all(|s| {
+                    let in_place = touched[lo..hi].iter().all(|&si| {
+                        let s = &steps[si];
                         if matches!(s.action, Action::Barrier) { return true; }
                         suffix += 1;
                         matches!(&s.action, Action::Launch(k) if k.launches.len() == 1)
@@ -336,9 +392,10 @@ impl Assembly {
                 }
                 Action::Launch(_) => {
                     let Some(seed) = seed else { continue };
+                    let hi = touched[before..].partition_point(|&i| i <= last) + before;
                     let mut writes = 0usize;
-                    let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
-                        is_assembly_write(s, tensor, tensors, false, &mut writes)
+                    let in_place = touched[before..hi].iter().all(|&si| {
+                        is_assembly_write(&steps[si], tensor, tensors, false, &mut writes)
                     });
                     if !in_place || writes == 0 { continue; }
                     steps[start].assembling.push((tensor, writes - 1));
@@ -348,27 +405,23 @@ impl Assembly {
             }
         }
         for (start, tensor, last, require_seed) in self.direct {
-            let touches = |s: &Step| {
-                s.reads.iter().chain(&s.writes).any(|&id| Tensor::root(tensors, id) == tensor)
-            };
+            let touched = root_steps.get(&tensor).map(Vec::as_slice).unwrap_or(&[]);
+            let before = touched.partition_point(|&i| i < start);
             let seed = if require_seed {
-                let Some(seed) = steps[..start].iter().rposition(touches).filter(|&i| {
-                    matches!(steps[i].action, Action::Zero)
-                        && steps[i].reads.is_empty()
-                        && steps[i].writes == [tensor]
-                }) else {
+                let Some(seed) = pure_zero_before(steps, touched, before, tensor) else {
                     continue;
                 };
                 Some(seed)
             } else {
-                if steps[..start].iter().any(touches) {
+                if before > 0 {
                     continue;
                 }
                 None
             };
+            let hi = touched[before..].partition_point(|&i| i <= last) + before;
             let mut writes = 0usize;
-            let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
-                is_assembly_write(s, tensor, tensors, true, &mut writes)
+            let in_place = touched[before..hi].iter().all(|&si| {
+                is_assembly_write(&steps[si], tensor, tensors, true, &mut writes)
             });
             if !in_place || writes == 0 { continue; }
             steps[start].assembling.push((tensor, writes - 1));
@@ -402,18 +455,23 @@ fn is_assembly_write(
             true
         }
         Action::Launch(k) => {
-            if k.launches.len() != 1 { return false; }
             let mut out_hits = s.writes.iter().enumerate().filter(|&(_, &w)| Tensor::root(tensors, w) == tensor);
             let Some((out_pos, &out_id)) = out_hits.next() else { return false };
             if out_hits.next().is_some() { return false; }
-            if k.launches[0].cleared_results().any(|c| c == out_pos) { return false; }
             let mut in_hits = s.reads.iter().enumerate().filter(|&(_, &r)| Tensor::root(tensors, r) == tensor);
             if allow_views && out_id != tensor {
-                if in_hits.next().is_some() { return false; }
+                if !kernel_single_write_slot(k, out_pos) || in_hits.next().is_some() {
+                    return false;
+                }
                 *writes += 1;
                 true
             } else {
-                if out_id != tensor { return false; }
+                if k.launches.len() != 1
+                    || k.launches[0].cleared_results().any(|c| c == out_pos)
+                    || out_id != tensor
+                {
+                    return false;
+                }
                 let Some((in_pos, &in_id)) = in_hits.next() else { return false };
                 if in_id != tensor || in_hits.next().is_some() { return false; }
                 if !k.updates.contains(&(out_pos, in_pos)) || !k.fill_inputs.contains(&in_pos) {

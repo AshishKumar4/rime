@@ -6,7 +6,8 @@
 //! their addresses loaded once.
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit, mma_dtype_mask,
+    AliasRule, DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
+    mma_dtype_mask,
 };
 use crate::codegen::gemm::epilogue::{emit_accumulated, emit_epilogue_elem_f32, emit_gated_pair_f32};
 use crate::codegen::gemm::plan::{
@@ -17,7 +18,7 @@ use crate::codegen::hooks::emit::{
     KEPT, Run, SUM, Site, col_vector_sides, defect, emit_load_col_side_vec, emit_store,
     emit_stored_address, emit_where, emit_where_preloaded, held_over, register,
 };
-use crate::codegen::hooks::{Binary, Dtype, Extent, Index, Kind, Node, Program, Value};
+use crate::codegen::hooks::{Axis, Binary, Dtype, Extent, Index, Kind, Node, Program, Value};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::BufferDType;
@@ -335,6 +336,12 @@ impl<'a> Hooks<'a> {
             .map(|program| Hooked::of(program, Role::Epilogue))
     }
 
+    /// Whether the epilogue program writes any further output directly to global memory inside
+    /// the per-element column loop (row-summed runs or non-row-stored types like masks/E5M2).
+    pub fn epilogue_has_inline_stores(&self) -> bool {
+        self.epilogue().is_some_and(|h| h.has_inline_stores())
+    }
+
     /// Its programs' identity in a kernel's name: their canonical texts' digest (`Program::canonical`).
     pub fn tag(&self) -> String {
         let texts = [
@@ -444,18 +451,28 @@ impl<'a> Hooks<'a> {
     /// Whether the kernel `plan` lays out stores the epilogue's outputs summed over runs of a row's columns
     /// (`hooks::Output::summed`): a kernel walking each row's columns in order, a thread a row (Blackwell's
     /// tcgen05 epilogue, `Kept`; Hopper's and the mma.sync kernels' fragments hold a row's columns across a
-    /// quad's threads, whose runs none of them sums yet), whose output tile (a gated pair's half of `tile_n`)
-    /// holds whole runs, so no run's columns lie in two CTAs.
-    pub fn sums_on(&self, family: NvidiaIsaFamily, tile_n: u32, req: GemmPlanRequest) -> Result<(), GemmPlanError> {
+    /// quad's threads, whose runs none of them sums yet), whose per-thread output column width (halved by
+    /// gated pairs and halved again under Blackwell Layout B where warps 0..1 and 2..3 split columns)
+    /// holds whole runs, so no run's columns lie in two CTAs or two warps.
+    pub fn sums_on(
+        &self,
+        family: NvidiaIsaFamily,
+        plan: &super::plan::GemmLaunchPlan,
+        req: GemmPlanRequest,
+    ) -> Result<(), GemmPlanError> {
         let Some(program) = self.epilogue.filter(|program| program.sums_rows()) else {
             return Ok(());
         };
-        let tile = if req.epilogue.is_gated_packed() { tile_n / 2 } else { tile_n };
-        let whole_runs = program
-            .outputs()
-            .iter()
-            .filter_map(|output| output.summed)
-            .all(|span| tile.is_multiple_of(u32::from(span)));
+        let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let layout_b = super::plan::blackwell_is_layout_b(family, plan.tile_m, cta_group);
+        let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+        let tile = if layout_b { out_tile_n / 2 } else { out_tile_n };
+        let whole_runs = tile > 0
+            && program
+                .outputs()
+                .iter()
+                .filter_map(|output| output.summed)
+                .all(|span| tile.is_multiple_of(u32::from(span)));
         if family != NvidiaIsaFamily::BlackwellTcgen05Tmem || !whole_runs {
             return Err(GemmPlanError::ProgramUnfit);
         }
@@ -620,6 +637,78 @@ impl<'a> Hooked<'a> {
             declared.scalar_rules.push(ScalarParamRule::Any);
         }
         Ok(())
+    }
+
+    /// Declares an epilogue hook's sides and further outputs and records optional 1:1 element
+    /// in-place alias rules whenever `ret[0]` is a raw `DeviceRet(0)` pointer and `!scatter`.
+    pub fn declare_epilogue(
+        &self,
+        declared: &mut Declared<'_>,
+        extents: Extents,
+        allowed_aliases: &mut Vec<AliasRule>,
+        scatter: bool,
+    ) -> Result<(), GemmPlanError> {
+        let side_arg_start = declared.arg_specs.len() as u8;
+        self.declare(declared, extents)?;
+        allowed_aliases.extend(self.element_aliases(
+            side_arg_start,
+            declared.param_roles,
+            declared.arg_specs,
+            declared.ret_specs,
+            scatter,
+        ));
+        Ok(())
+    }
+
+    /// Optional in-place alias rules (`ret[0]` onto epilogue `side[s]`) for sides whose elements
+    /// map 1:1 to `ret[0]` with identical rank, dimensions, and dtype.
+    ///
+    /// Safe whenever each element is stored at its own coordinates (`!scatter`) and `ret[0]` is a
+    /// direct raw `DeviceRet(0)` store of output 0 (excluding `TmaOutput(0)`, which XLA's single-slot
+    /// `KernelArguments` cannot bind simultaneously as a descriptor and a raw `DeviceArg` pointer).
+    pub fn element_aliases(
+        &self,
+        side_arg_start: u8,
+        param_roles: &[FormalParamRole],
+        arg_specs: &[FormalBufferSpec],
+        ret_specs: &[FormalBufferSpec],
+        scatter: bool,
+    ) -> Vec<AliasRule> {
+        if self.role != Role::Epilogue
+            || scatter
+            || !param_roles.contains(&FormalParamRole::DeviceRet(0))
+        {
+            return Vec::new();
+        }
+        let Some(ret0) = ret_specs.first() else {
+            return Vec::new();
+        };
+        let Some(out0) = self.program.outputs().first() else {
+            return Vec::new();
+        };
+        if out0.summed.is_some() || ret0.dtype_mask != dtype_bit(out0.dtype.buffer()) {
+            return Vec::new();
+        }
+        let expected_index = match ret0.rank {
+            Some(2) => Index::ELEMENT,
+            Some(3) => Index { group: true, row: Axis::EACH, col: Axis::EACH },
+            _ => return Vec::new(),
+        };
+        self.program
+            .sides()
+            .iter()
+            .enumerate()
+            .filter_map(|(s, side)| {
+                let arg_index = side_arg_start.checked_add(u8::try_from(s).ok()?)?;
+                let spec = arg_specs.get(usize::from(arg_index))?;
+                (side.index == expected_index
+                    && side.dtype == out0.dtype
+                    && spec.rank == ret0.rank
+                    && spec.dims == ret0.dims
+                    && spec.dtype_mask == ret0.dtype_mask)
+                    .then_some(AliasRule { arg_index, ret_index: 0, required: false })
+            })
+            .collect()
     }
 
     /// Whether the program fits the product `req` names, as the kernel hands it its lanes and stores its first
@@ -961,18 +1050,23 @@ impl<'a> Hooked<'a> {
         Self::is_pure_residual_add_program(self.program, out_dtype)
     }
 
+    /// Whether any further output of this epilogue stores directly to global memory inside the
+    /// per-element column loop (row-summed runs or non-row-stored types like masks/E5M2) rather
+    /// than being buffered in kept registers and written after the main store.
+    pub fn has_inline_stores(&self) -> bool {
+        self.program
+            .outputs()
+            .iter()
+            .skip(1)
+            .any(|o| o.summed.is_some() || row_stored(o.dtype).is_none())
+    }
+
     /// Whether this epilogue program performs pure register ALU (zero side memory loads) and
     /// routes all extra outputs into kept registers (no inline global stores or row sums).
     /// Such hooks need no per-element bounds branch because `store_kept` and the main store
     /// guard all global memory writes.
     pub fn is_pure_kept(&self) -> bool {
-        self.program.sides().is_empty()
-            && self
-                .program
-                .outputs()
-                .iter()
-                .skip(1)
-                .all(|o| o.summed.is_none() && row_stored(o.dtype).is_some())
+        self.program.sides().is_empty() && !self.has_inline_stores()
     }
 
     /// Each further output kept over a row of `width` columns (`element_kept`), stored by `stores`, the

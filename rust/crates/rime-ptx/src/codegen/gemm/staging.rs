@@ -288,6 +288,26 @@ impl StagedRows<'_> {
         body.push("selp.u32 %r_sg_src, %r_sg_src, 0, %p_sg_in;".into());
     }
 
+    /// Computes aligned global pointer `%rd_sg_at`, lead offset `%r_sg_start`, valid byte count
+    /// `%r_sg_left`, and raw stage slot address `%r_sg_slot` for `%r_sg_src` / `%r_sg_row`.
+    fn emit_aligned_row_window(&self, body: &mut Vec<String>, stride: &str, stage: &str, raw_stride: u32) {
+        body.push(format!("setp.lt.u32 %p_sg_ok, {}, {stride};", self.from.first));
+        body.push("and.pred %p_sg_in, %p_sg_in, %p_sg_ok;".into());
+        body.push(format!("sub.u32 %r_sg_left, {stride}, {};", self.from.first));
+        body.push(format!("min.u32 %r_sg_left, %r_sg_left, {};", self.row_bytes));
+        body.push(format!("mul.wide.u32 %rd_sg_off, %r_sg_src, {stride};"));
+        body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.row_base()));
+        body.push(format!("cvt.u64.u32 %rd_sg_off, {};", self.from.first));
+        body.push("add.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
+        body.push("cvt.u32.u64 %r_sg_start, %rd_sg_at;".into());
+        body.push("and.b32 %r_sg_start, %r_sg_start, 15;".into());
+        body.push("cvt.u64.u32 %rd_sg_off, %r_sg_start;".into());
+        body.push("sub.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
+        body.push("add.u32 %r_sg_left, %r_sg_left, %r_sg_start;".into());
+        body.push("selp.u32 %r_sg_left, %r_sg_left, 0, %p_sg_in;".into());
+        body.push(format!("mad.lo.u32 %r_sg_slot, %r_sg_row, {raw_stride}, {stage};"));
+    }
+
     /// Starts copying the rows to the raw slot of the stage at `stage`, `lane` of the fetching warp each its share.
     pub(crate) fn emit_fetch(&self, body: &mut Vec<String>, stage: &str, lane: &str) {
         let (tag, stride) = (self.tag, self.from.stride);
@@ -317,21 +337,7 @@ impl StagedRows<'_> {
                 body.push(format!("add.u32 %r_sg_src, {base_row}, %r_sg_row;"));
                 body.push(format!("setp.lt.u32 %p_sg_in, %r_sg_src, {row_lim};"));
                 body.push("selp.u32 %r_sg_src, %r_sg_src, 0, %p_sg_in;".into());
-                body.push(format!("setp.lt.u32 %p_sg_ok, {}, {stride};", self.from.first));
-                body.push("and.pred %p_sg_in, %p_sg_in, %p_sg_ok;".into());
-                body.push(format!("sub.u32 %r_sg_left, {stride}, {};", self.from.first));
-                body.push(format!("min.u32 %r_sg_left, %r_sg_left, {};", self.row_bytes));
-                body.push(format!("mul.wide.u32 %rd_sg_off, %r_sg_src, {stride};"));
-                body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.row_base()));
-                body.push(format!("cvt.u64.u32 %rd_sg_off, {};", self.from.first));
-                body.push("add.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
-                body.push("cvt.u32.u64 %r_sg_start, %rd_sg_at;".into());
-                body.push("and.b32 %r_sg_start, %r_sg_start, 15;".into());
-                body.push("cvt.u64.u32 %rd_sg_off, %r_sg_start;".into());
-                body.push("sub.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
-                body.push("add.u32 %r_sg_left, %r_sg_left, %r_sg_start;".into());
-                body.push("selp.u32 %r_sg_left, %r_sg_left, 0, %p_sg_in;".into());
-                body.push(format!("mad.lo.u32 %r_sg_slot, %r_sg_row, {raw_stride}, {stage};"));
+                self.emit_aligned_row_window(body, stride, stage, raw_stride);
                 for c_step in 0..c_steps {
                     let c_base = c_step * lanes_per_row;
                     let may_oob = c_base + lanes_per_row > total_chunks;
@@ -402,25 +408,7 @@ impl StagedRows<'_> {
                 body.push(format!("@%p_sg_end bra L_FETCHED_{tag};"));
             }
             self.emit_which_row(body, i);
-            // Bytes of the row from where the tile starts: none past its end, or of a row there is not.
-            body.push(format!("setp.lt.u32 %p_sg_ok, {}, {stride};", self.from.first));
-            body.push("and.pred %p_sg_in, %p_sg_in, %p_sg_ok;".into());
-            body.push(format!("sub.u32 %r_sg_left, {stride}, {};", self.from.first));
-            body.push(format!("min.u32 %r_sg_left, %r_sg_left, {};", self.row_bytes));
-            body.push(format!("mul.wide.u32 %rd_sg_off, %r_sg_src, {stride};"));
-            body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.row_base()));
-            body.push(format!("cvt.u64.u32 %rd_sg_off, {};", self.from.first));
-            body.push("add.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
-            body.push("cvt.u32.u64 %r_sg_start, %rd_sg_at;".into());
-            body.push("and.b32 %r_sg_start, %r_sg_start, 15;".into());
-            body.push("cvt.u64.u32 %rd_sg_off, %r_sg_start;".into());
-            body.push("sub.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
-            body.push("add.u32 %r_sg_left, %r_sg_left, %r_sg_start;".into());
-            body.push("selp.u32 %r_sg_left, %r_sg_left, 0, %p_sg_in;".into());
-            body.push(format!(
-                "mad.lo.u32 %r_sg_slot, %r_sg_row, {}, {stage};",
-                raw_row_bytes(self.row_bytes)
-            ));
+            self.emit_aligned_row_window(body, stride, stage, raw_row_bytes(self.row_bytes));
             for piece in (0..raw_row_bytes(self.row_bytes)).step_by(16) {
                 if piece == 0 {
                     body.push("min.u32 %r_sg_n, %r_sg_left, 16;".into());
@@ -2431,7 +2419,7 @@ mod tests {
         };
         // The registers an operand's program writes (`hooks::emit::declared`).
         let kernel = crate::codegen::hooks::emit::declared(kernel).unwrap();
-        let module = PtxModule { ptx_version: (8, 6), target_sm: TargetSm::Sm90a, kernels: vec![kernel] };
+        let module = PtxModule { ptx_version: (8, 6), target_sm: TargetSm::Sm90a, kernels: vec![kernel], mma_throughput: false };
         let gathered: Vec<u8> = rows.iter().flat_map(|row| row.to_le_bytes()).collect();
         let result = run_ptx_grid(
             &module.emit_text().unwrap(),

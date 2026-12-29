@@ -339,7 +339,7 @@ pub enum Op {
 /// Each group takes a consecutive range of rows. A forward product reads
 /// weights in KN order, an input gradient in NK order. A weight gradient
 /// reduces matching token rows of its two operands into one matrix per group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Grouped {
     Forward,
     Input,
@@ -369,7 +369,7 @@ pub struct Gather {
 
 /// Slices put into a tensor, which start where another tensor has it. One that is not inside as a whole is left out as a
 /// whole, as XLA has it and JAX promises; by the text of StableHLO, only its elements outside would be.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Scatter {
     /// StableHLO's guarantee that no two updates write the same result element.
     pub unique: bool,
@@ -393,7 +393,7 @@ pub struct Along {
     pub size: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unary {
     Abs,
     Cbrt,
@@ -446,7 +446,7 @@ pub enum Binary {
     Xor,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Compare {
     Eq,
     Ne,
@@ -457,7 +457,7 @@ pub enum Compare {
 }
 
 /// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Dot {
     pub batch: Vec<(usize, usize)>,
     pub contract: Vec<(usize, usize)>,
@@ -501,9 +501,14 @@ impl Program {
     }
 
     /// Itself, once calls and bodies are known to fit, and what each operation's bodies use from around it.
+    pub(crate) fn check_in_place(&mut self) -> Result<(), Error> {
+        let order = check_calls(self)?;
+        find_captures(self, &order)
+    }
+
+    /// Itself, once calls and bodies are known to fit, and what each operation's bodies use from around it.
     pub(crate) fn checked(mut self) -> Result<Self, Error> {
-        let order = check_calls(&self)?;
-        find_captures(&mut self, &order)?;
+        self.check_in_place()?;
         Ok(self)
     }
 
@@ -545,7 +550,9 @@ impl Program {
                     return Some((body, nth));
                 }
                 open.extend(node.op.bodies());
-                if let Op::Composite(composite) = &node.op {
+                if let Op::Composite(composite) = &node.op
+                    && !composite.name.starts_with("rime.")
+                {
                     open.push(self.functions[composite.function].body);
                 }
             }
@@ -2596,6 +2603,30 @@ impl Dot {
         (a, b)
     }
 
+    /// Remaps operand `a` (`is_rhs == false`) or `b` (`is_rhs == true`) through an input
+    /// `Transpose { dims: perm }` when the operand's free dimensions stay in ascending order,
+    /// returning the rewritten contraction whose output layout is unchanged.
+    pub(crate) fn absorb_transpose(&self, rank_a: usize, rank_b: usize, is_rhs: bool, perm: &[usize]) -> Option<Self> {
+        let (a_free, b_free) = self.free(rank_a, rank_b);
+        let free = if is_rhs { &b_free } else { &a_free };
+        if !free.windows(2).all(|w| perm[w[0]] < perm[w[1]]) {
+            return None;
+        }
+        Some(Self {
+            batch: self
+                .batch
+                .iter()
+                .map(|&(i, j)| if is_rhs { (i, perm[j]) } else { (perm[i], j) })
+                .collect(),
+            contract: self
+                .contract
+                .iter()
+                .map(|&(i, j)| if is_rhs { (i, perm[j]) } else { (perm[i], j) })
+                .collect(),
+            ..self.clone()
+        })
+    }
+
     /// Total multiply-add count of this dot product given LHS shape `a` and result shape `to`.
     pub(crate) fn products(&self, a: &Shape, to: &Shape) -> f64 {
         let over = self.contract.iter().map(|(dim, _)| a.dims[*dim] as f64);
@@ -2804,29 +2835,59 @@ fn own_constants(program: &mut Program) {
     }
 }
 
+/// Computes `node.captures` for `nodes` given each nested body's free values, returning all values
+/// read by `nodes` (operands plus captures).
+fn body_node_captures<'a>(
+    nodes: &mut [Node],
+    free_of: impl Fn(usize) -> &'a HashSet<Value>,
+) -> HashSet<Value> {
+    let mut around = HashSet::with_capacity(nodes.len());
+    for node in nodes {
+        let mut captures: Vec<Value> = match &node.op {
+            Op::While { condition, body } => free_of(*condition).iter().chain(free_of(*body)).copied().collect(),
+            Op::Case { bodies } => bodies.iter().flat_map(|body| free_of(*body)).copied().collect(),
+            Op::Manual { body, .. } if !free_of(*body).is_empty() => {
+                node.op = Op::Unknown("sdy.manual_computation that uses values from around it".into());
+                Vec::new()
+            }
+            Op::Reduce { body, .. } | Op::Sort { body, .. } if !free_of(*body).is_empty() => {
+                let name = if matches!(node.op, Op::Sort { .. }) { "sort" } else { "reduce" };
+                node.op = Op::Unknown(format!("stablehlo.{name} that uses values from around it"));
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        if captures.len() > 1 {
+            captures.sort_unstable();
+            captures.dedup();
+        }
+        around.extend(node.operands.iter().chain(&captures));
+        node.captures = captures;
+    }
+    around
+}
+
+/// Populates `node.captures` for freshly copied `nodes` and their bottom-up nested `bodies`.
+pub(crate) fn populate_captures(program: &mut Program, nodes: &mut [Node], bodies: &[(usize, usize)]) {
+    let mut free: HashMap<usize, HashSet<Value>> = HashMap::with_capacity(bodies.len());
+    let empty = HashSet::new();
+    for &(_, body) in bodies {
+        let mut around = body_node_captures(&mut program.bodies[body].nodes, |b| free.get(&b).unwrap_or(&empty));
+        let of = &program.bodies[body];
+        around.extend(&of.results);
+        of.args.iter().chain(of.nodes.iter().flat_map(|node| &node.results)).for_each(|own| {
+            around.remove(own);
+        });
+        free.insert(body, around);
+    }
+    body_node_captures(nodes, |b| free.get(&b).unwrap_or(&empty));
+}
+
 /// Finds what the bodies of each operation use of the values around it. `order` has every body before those inside.
 fn find_captures(program: &mut Program, order: &[usize]) -> Result<(), Error> {
-    let mut free: Vec<BTreeSet<Value>> = vec![BTreeSet::new(); program.bodies.len()];
+    let mut free: Vec<HashSet<Value>> = vec![HashSet::new(); program.bodies.len()];
     for body in order.iter().rev() {
-        let mut around = BTreeSet::new();
-        for node in &mut program.bodies[*body].nodes {
-            let captures: BTreeSet<Value> = match &node.op {
-                Op::While { condition, body } => free[*condition].union(&free[*body]).copied().collect(),
-                Op::Case { bodies } => bodies.iter().flat_map(|body| &free[*body]).copied().collect(),
-                Op::Manual { body, .. } if !free[*body].is_empty() => {
-                    node.op = Op::Unknown("sdy.manual_computation that uses values from around it".into());
-                    BTreeSet::new()
-                }
-                Op::Reduce { body, .. } | Op::Sort { body, .. } if !free[*body].is_empty() => {
-                    let name = if matches!(node.op, Op::Sort { .. }) { "sort" } else { "reduce" };
-                    node.op = Op::Unknown(format!("stablehlo.{name} that uses values from around it"));
-                    BTreeSet::new()
-                }
-                _ => BTreeSet::new(),
-            };
-            around.extend(node.operands.iter().chain(&captures));
-            node.captures = captures.into_iter().collect();
-        }
+        let mut around = body_node_captures(&mut program.bodies[*body].nodes, |b| &free[b]);
         let of = &program.bodies[*body];
         around.extend(&of.results);
         of.args.iter().chain(of.nodes.iter().flat_map(|node| &node.results)).for_each(|own| {

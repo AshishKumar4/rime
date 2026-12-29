@@ -900,12 +900,14 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
     Ok((start, end))
 }
 
+type TemplateMatchSpan = (usize, usize, Option<(usize, usize)>);
+
 /// Like [`matched`], also returning the inclusive `(issue_start, issue_end)` slice of the template's
 /// TMA `Item::Issue { loads: true, .. }` stage when present.
 fn matched_with_issue(
     stmts: &[PtxStmt],
     template: &Template,
-) -> Result<(usize, usize, Option<(usize, usize)>), String> {
+) -> Result<TemplateMatchSpan, String> {
     let name = &template.name;
     // Anchored at its first label, which is the kernel's only one of that name.
     let label_of = |item: &Item| match item {
@@ -1782,7 +1784,7 @@ mod tests {
         ]);
         let mut with_maps = map_setup.clone();
         with_maps.extend(good.clone());
-        let boxes = |param: &str, _dim: usize| Ok(if param == "tmap_a" { 4096 } else { 4096 });
+        let boxes = |_param: &str, _dim: usize| Ok(4096);
         expected_bytes(&with_maps, &rings, &boxes).expect("reachable unicast + multicast bytes match 8192");
         let mut dead_with_maps = map_setup;
         dead_with_maps.extend(dead_mcast);

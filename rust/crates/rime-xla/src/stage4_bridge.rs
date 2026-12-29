@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
@@ -35,6 +37,75 @@ use crate::wire::{
     ScratchZeroRegion, TensorDesc, TmaDescriptorBinding,
 };
 use crate::{RIME_XLA_ABI_VERSION, RIME_XLA_CUSTOM_CALL_TARGET, XlaError};
+
+/// Applies `work` to each item of `items` using up to `max_workers` scoped threads, scheduling
+/// heavier items first (descending `weight`, preserving original order on ties) via an atomic
+/// work-stealing cursor, skipping only pending items above the lowest failed index, and returning
+/// results (or the lowest-index error identically in serial and parallel) in original `items` order.
+pub fn try_map_lpt<T, V, E>(
+    items: &[T],
+    max_workers: usize,
+    weight: impl Fn(&T) -> usize,
+    work: impl Fn(&T) -> Result<V, E> + Sync,
+) -> Result<Vec<V>, E>
+where
+    T: Sync,
+    V: Send,
+    E: Send,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = max_workers.max(1).min(items.len());
+    let weights: Vec<usize> = items.iter().map(weight).collect();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]));
+    let results: Vec<Option<Result<V, E>>> = if workers <= 1 {
+        let mut results: Vec<Option<Result<V, E>>> = (0..items.len()).map(|_| None).collect();
+        let mut first_err = usize::MAX;
+        for idx in order {
+            if idx >= first_err {
+                continue;
+            }
+            let res = work(&items[idx]);
+            if res.is_err() {
+                first_err = first_err.min(idx);
+            }
+            results[idx] = Some(res);
+        }
+        results
+    } else {
+        let cursor = AtomicUsize::new(0);
+        let first_err = AtomicUsize::new(usize::MAX);
+        let slots: Vec<Mutex<Option<Result<V, E>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (order, cursor, first_err, slots, work) = (&order, &cursor, &first_err, &slots, &work);
+                scope.spawn(move || {
+                    loop {
+                        let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(&idx) = order.get(pos) else {
+                            break;
+                        };
+                        if idx >= first_err.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let res = work(&items[idx]);
+                        if res.is_err() {
+                            first_err.fetch_min(idx, Ordering::AcqRel);
+                        }
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    };
+    results.into_iter().flatten().collect()
+}
 
 pub(crate) struct PlanCursor<'a> {
     bytes: &'a [u8],
@@ -673,11 +744,10 @@ impl<'a> AttrMap<'a> {
         }
     }
 
-    pub(crate) fn take_u32(&mut self, key: &str, default: u32) -> Result<u32, XlaError> {
-        self.debug_assert_declared(key, Some(AttrDefault::I64(i64::from(default))));
+    fn parse_opt_u32(&mut self, key: &str) -> Result<Option<u32>, XlaError> {
         match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::I64(v)) => u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
+            None => Ok(None),
+            Some(AttrValue::I64(v)) => u32::try_from(*v).map(Some).map_err(|_| XlaError::InvalidContract {
                 composite: self.composite.into(),
                 detail: format!("attribute {key:?} value {v} out of u32 range"),
             }),
@@ -686,6 +756,16 @@ impl<'a> AttrMap<'a> {
                 detail: format!("attribute {key:?} must be integer"),
             }),
         }
+    }
+
+    pub(crate) fn take_opt_u32(&mut self, key: &str) -> Result<Option<u32>, XlaError> {
+        self.debug_assert_declared(key, None);
+        self.parse_opt_u32(key)
+    }
+
+    pub(crate) fn take_u32(&mut self, key: &str, default: u32) -> Result<u32, XlaError> {
+        self.debug_assert_declared(key, Some(AttrDefault::I64(i64::from(default))));
+        Ok(self.parse_opt_u32(key)?.unwrap_or(default))
     }
 
     pub(crate) fn take_f32(&mut self, key: &str, default: f32) -> Result<f32, XlaError> {
@@ -1890,6 +1970,71 @@ pub(crate) fn finalize_stage4_plan_abi(
     )
 }
 
+fn evaluated_launches_seconds(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    launch_plans: &[Stage4LaunchPlan<'_>],
+    evaluated: &[XlaLaunch],
+    overrides: &[Option<f64>],
+) -> Option<u64> {
+    let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok()?;
+    let priced = rime_ptx::codegen::cost::priced_target(&facts).ok()?;
+    let mut total = 0.0f64;
+    for (idx, (stage, ev)) in launch_plans.iter().zip(evaluated).enumerate() {
+        for zr in stage.zeroed_scratch_regions {
+            total += rime_ptx::codegen::cost::zero_fill_seconds(zr.size_bytes, &facts, &priced);
+        }
+        if let Some(secs) = overrides.get(idx).copied().flatten().filter(|s| s.is_finite() && *s >= 0.0) {
+            total += secs;
+            continue;
+        }
+        for &ret_idx in &stage.formal_abi.zeroed_ret_indices {
+            let clear_bytes = ev.rets.get(usize::from(ret_idx))?.checked_byte_len()?;
+            total += rime_ptx::codegen::cost::zero_fill_seconds(clear_bytes, &facts, &priced);
+        }
+        let mut io_bytes = 0u64;
+        for buf in ev.args.iter().chain(&ev.rets) {
+            io_bytes = io_bytes.saturating_add(buf.checked_byte_len()?);
+        }
+        for span in &ev.scratch_spans {
+            let touches = u64::from(span.needs_initialized) + u64::from(span.writes_output);
+            io_bytes = io_bytes.saturating_add(span.size_bytes.saturating_mul(touches.max(1)));
+        }
+        let threads = stage
+            .formal_abi
+            .required_block
+            .iter()
+            .copied()
+            .fold(1u32, u32::saturating_mul)
+            .clamp(32, facts.max_threads_per_block);
+        let smem = stage.formal_abi.smem_bytes;
+        let programs = ev
+            .grid_dims
+            .iter()
+            .fold(1i64, |acc, &d| acc.saturating_mul(i64::from(d.max(1))));
+        let resident = rime_ptx::codegen::cost::attention_cta_resident(threads, smem, 0, &facts)
+            .min(facts.resident_blocks)
+            .max(1);
+        let bytes_f = io_bytes as f64;
+        let work = rime_facts::work::Work {
+            device_bytes: bytes_f,
+            l2_bytes: bytes_f,
+            shared_bytes: (programs as f64) * f64::from(smem),
+            kernels: 1.0,
+            ..rime_facts::work::Work::default()
+        };
+        total += rime_facts::work::launch_seconds(
+            &work,
+            programs,
+            &priced,
+            i64::from(resident),
+            f64::from(threads) / 32.0,
+            None,
+        );
+    }
+    crate::plan::canonical_seconds_bits(total)
+}
+
 /// General plan finalizer supporting declared scratch buffers and ordered multi-launch sequences,
 /// sharing the exact same per-launch ABI, scratch-span, alignment, and handoff validator as compile.
 #[allow(clippy::too_many_arguments)]
@@ -1899,6 +2044,36 @@ pub(crate) fn finalize_stage4_plan_launches(
     output_aliases: Vec<OutputAlias>,
     scratch_buffers: Vec<ScratchBufferSpec>,
     launch_plans: &[Stage4LaunchPlan<'_>],
+    backend_config: Vec<u8>,
+    digest_domain: &[u8],
+    composite_name: &str,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
+    finalize_stage4_plan_launches_with_prices(
+        req,
+        target_sm,
+        output_aliases,
+        scratch_buffers,
+        launch_plans,
+        &[],
+        backend_config,
+        digest_domain,
+        composite_name,
+        results_optional,
+    )
+}
+
+/// [`finalize_stage4_plan_launches`] with optional per-launch cost-model overrides: launches with
+/// `Some(seconds)` contribute their specialized quote (plus any `zeroed_scratch_regions` clear),
+/// while `None` launches price directly from `validate_stage4_launch_sequence`'s certified [`XlaLaunch`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_stage4_plan_launches_with_prices(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    output_aliases: Vec<OutputAlias>,
+    scratch_buffers: Vec<ScratchBufferSpec>,
+    launch_plans: &[Stage4LaunchPlan<'_>],
+    launch_price_overrides: &[Option<f64>],
     backend_config: Vec<u8>,
     digest_domain: &[u8],
     composite_name: &str,
@@ -1923,6 +2098,28 @@ pub(crate) fn finalize_stage4_plan_launches(
             .map_or(0, |m| m as usize + 1);
         let output_dims =
             derive_output_dims_from_launches(launch_plans, num_results, &req.operands);
+        // When results are omitted, never invent unknown output extents: price only if every launch
+        // supplies its own operand-determined quote (plus any declared scratch clear).
+        let seconds_bits = if launch_price_overrides.len() == launch_plans.len()
+            && launch_price_overrides.iter().all(|p| p.is_some_and(|s| s.is_finite() && s >= 0.0))
+        {
+            let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok();
+            let priced = facts.as_ref().and_then(|f| rime_ptx::codegen::cost::priced_target(f).ok());
+            let mut total = 0.0f64;
+            let mut ok = true;
+            for (stage, secs) in launch_plans.iter().zip(launch_price_overrides) {
+                for zr in stage.zeroed_scratch_regions {
+                    match (&facts, &priced) {
+                        (Some(f), Some(p)) => total += rime_ptx::codegen::cost::zero_fill_seconds(zr.size_bytes, f, p),
+                        _ => ok = false,
+                    }
+                }
+                total += secs.unwrap_or(0.0);
+            }
+            ok.then(|| crate::plan::canonical_seconds_bits(total)).flatten()
+        } else {
+            None
+        };
         let output_dims_json = Some(crate::plan::output_dims_to_json(&output_dims));
         return Ok(PlanResult {
             outcome: PlanOutcome::Accepted(RegionPlanResponse {
@@ -1939,10 +2136,11 @@ pub(crate) fn finalize_stage4_plan_launches(
             output_dims: Some(output_dims),
             gemm_launch: None,
             gemm_price: None,
+            seconds_bits,
         });
     }
 
-    if let Err(err) = validate_stage4_launch_sequence(
+    let evaluated = match validate_stage4_launch_sequence(
         target_sm,
         req.target.smem_per_block_optin,
         Some((req.target.driver_ptx_major, req.target.driver_ptx_minor)),
@@ -1954,13 +2152,17 @@ pub(crate) fn finalize_stage4_plan_launches(
         false,
         composite_name,
     ) {
-        return Ok(PlanResult::declined(format!(
-            "Stage 4 {composite_name} plan check declined: {err}"
-        )));
-    }
+        Ok(evaluated) => evaluated,
+        Err(err) => {
+            return Ok(PlanResult::declined(format!(
+                "Stage 4 {composite_name} plan check declined: {err}"
+            )));
+        }
+    };
 
     let output_dims =
         derive_output_dims_from_launches(launch_plans, req.results.len(), &req.operands);
+    let seconds_bits = evaluated_launches_seconds(req, target_sm, launch_plans, &evaluated, launch_price_overrides);
 
     let backend_config = if scratch_buffers.is_empty() {
         backend_config
@@ -2023,6 +2225,7 @@ pub(crate) fn finalize_stage4_plan_launches(
         splits: None,
         gemm_launch: None,
         gemm_price: None,
+        seconds_bits,
     })
 }
 
@@ -2105,6 +2308,35 @@ pub(crate) fn finalize_stage4_compile_launches(
         _ => {}
     }
 
+    let ptx_ceiling = if launch_inputs.iter().any(|i| i.emitted.prefers_mma_throughput) {
+        match &req.ptxas_path {
+            Some(path) => {
+                let (ver, _) = rime_ptx::ptxas::probe_ptxas_version(std::path::Path::new(path))?;
+                if rime_ptx::ptxas::ptxas_supports_mma_throughput(ver) {
+                    rime_ptx::codegen::ir::PTX_MMA_THROUGHPUT_MIN_VERSION
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (
+                u32::from(req.target.driver_ptx_major),
+                u32::from(req.target.driver_ptx_minor),
+            ),
+        }
+    } else {
+        (0, 0)
+    };
+    let launch_inputs: Vec<Stage4LaunchInput> = launch_inputs
+        .into_iter()
+        .map(|mut input| {
+            input.emitted = input
+                .emitted
+                .apply_mma_throughput_if_supported(ptx_ceiling)
+                .map_err(XlaError::Verification)?;
+            Ok(input)
+        })
+        .collect::<Result<_, XlaError>>()?;
+
     let check_driver_ptx = if req.ptxas_path.is_none() {
         Some((req.target.driver_ptx_major, req.target.driver_ptx_minor))
     } else {
@@ -2135,10 +2367,8 @@ pub(crate) fn finalize_stage4_compile_launches(
         composite_name,
     )?;
 
-    let mut launches = Vec::with_capacity(launch_inputs.len());
-    let mut emitted_list = Vec::with_capacity(launch_inputs.len());
-    for (li, (input, evaluated)) in launch_inputs.into_iter().zip(evaluated_all).enumerate() {
-        let emitted = input.emitted;
+    for (li, (input, evaluated)) in launch_inputs.iter().zip(&evaluated_all).enumerate() {
+        let emitted = &input.emitted;
         if !emitted.formal_abi.scratch_specs.is_empty() {
             let kernel = emitted.module.kernels.first().ok_or_else(|| {
                 XlaError::Verification(format!(
@@ -2159,8 +2389,37 @@ pub(crate) fn finalize_stage4_compile_launches(
                 ))
             })?;
         }
-        let (payload, metrics) =
-            assemble_or_wrap_ptx(emitted.ptx_text.clone(), target_sm, &emitted.symbol, req)?;
+    }
+    let assemble_workers = if req.ptxas_path.is_some() && launch_inputs.len() > 1 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(launch_inputs.len())
+    } else {
+        1
+    };
+    let assembled = try_map_lpt(
+        &launch_inputs,
+        assemble_workers,
+        |input| input.emitted.ptx_text.len(),
+        |input| {
+            assemble_or_wrap_ptx(
+                input.emitted.ptx_text.clone(),
+                target_sm,
+                &input.emitted.symbol,
+                req,
+            )
+        },
+    )?;
+
+    let mut launches = Vec::with_capacity(launch_inputs.len());
+    let mut emitted_list = Vec::with_capacity(launch_inputs.len());
+    for ((input, evaluated), (payload, metrics)) in launch_inputs
+        .into_iter()
+        .zip(evaluated_all)
+        .zip(assembled)
+    {
+        let emitted = input.emitted;
         let block_dims = emitted.formal_abi.required_block;
         let raw_cluster = emitted.formal_abi.required_cluster;
         let cluster_dims = if raw_cluster == [1, 1, 1] {
@@ -3117,5 +3376,181 @@ mod tests {
                 Some(vec![None, Some(vec![(0, 2)])]), // local arg 1 -> comp op 0
             ]
         );
+    }
+
+    #[test]
+    fn finalize_stage4_compile_gates_mma_throughput_by_driver_ptx_ceiling() {
+        let mut preferred = make_scratch_producer_kernel("rime_test_mma_tput", 16);
+        preferred.prefers_mma_throughput = true;
+        let orig_ver = preferred.module.ptx_version;
+        let orig_hash = preferred.formal_abi.ptx_blake3;
+        let scratch = vec![ScratchBufferSpec { size_bytes: 512, align_bytes: 16 }];
+        let env = encode_scratch_envelope(&scratch, b"MMA_TPUT_GATE").unwrap();
+
+        let compile_one = |driver_ptx: (u16, u16), ptxas_path: Option<String>, scratch_dir: Option<String>| {
+            let req = CompileKernelRequest {
+                backend_config: env.clone(),
+                target: DeviceTarget {
+                    driver_ptx_major: driver_ptx.0,
+                    driver_ptx_minor: driver_ptx.1,
+                    ..b300_target()
+                },
+                operands: vec![row_of_floats(true)],
+                results: vec![row_of_floats(true)],
+                output_aliases: Vec::new(),
+                ptxas_path,
+                scratch_dir,
+            };
+            finalize_stage4_compile_launches(
+                &req,
+                TargetSm::Sm103a,
+                scratch.clone(),
+                vec![Stage4LaunchInput {
+                    emitted: preferred.clone(),
+                    operand_indices: vec![0],
+                    result_indices: vec![0],
+                    scratch_bindings: vec![(0, 0)],
+                    free_scalars: Vec::new(),
+                    zeroed_scratch_regions: Vec::new(),
+                    use_pdl: false,
+                }],
+                "rime.test_mma_tput_gate",
+            )
+        };
+
+        for (driver_ptx, expect_enabled) in [
+            ((0u16, 0u16), false),
+            ((8, 8), false),
+            ((9, 2), false),
+            ((9, 3), true),
+            ((9, 4), true),
+        ] {
+            let compiled = compile_one(driver_ptx, None, None)
+                .expect("compile succeeds at driver PTX ceiling");
+            let crate::wire::CompiledKernelPayload::Ptx(ref ptx) = compiled.response.launches[0].payload else {
+                panic!("expected PTX payload");
+            };
+            let ek = &compiled.emitted[0].kernel;
+            if expect_enabled {
+                assert!(ptx.starts_with(".version 9.3\n"), "driver {driver_ptx:?}: {ptx}");
+                assert!(ptx.contains("    .pragma \"mma_throughput\";\n"), "driver {driver_ptx:?}");
+                assert_eq!(ek.module.ptx_version, (9, 3));
+                assert_eq!(ek.plan.ptx_version, (9, 3));
+                assert_ne!(ek.formal_abi.ptx_blake3, orig_hash);
+            } else {
+                assert!(!ptx.contains("mma_throughput"), "driver {driver_ptx:?}: {ptx}");
+                assert_eq!(ek.module.ptx_version, orig_ver);
+                assert_eq!(ek.formal_abi.ptx_blake3, orig_hash);
+            }
+        }
+
+        // Mixed driver/assembler ceilings: when `ptxas_path` is provided, the selected assembler's
+        // actual version governs PTX 9.3 promotion (so a CUDA 13.4 driver paired with a CUDA 12.9
+        // `ptxas` keeps `.version 8.8` without `.pragma "mma_throughput";`, while a CUDA 13.4
+        // `ptxas` upgrades even when driver PTX is 8.8 or unspecified).
+        #[cfg(all(unix, not(miri)))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = rime_fs::PrivateTempDir::new_in(&std::env::temp_dir(), "rime-mma-ptxas")
+                .expect("create temp dir");
+            let run_mock_ptxas = |tag: &str, ver_out: &str, driver_ptx: (u16, u16)| {
+                let capture = tmp.path().join(format!("{tag}.captured.ptx"));
+                let fake_ptxas = tmp.path().join(format!("fake_ptxas_{tag}.sh"));
+                let script = format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf '{ver_out}'\n  exit 0\nfi\nfor arg in \"$@\"; do\n  case \"$arg\" in *.ptx) cp \"$arg\" '{}' ;; esac\ndone\nexit 1\n",
+                    capture.display()
+                );
+                std::fs::write(&fake_ptxas, script).unwrap();
+                std::fs::set_permissions(&fake_ptxas, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let res = compile_one(
+                    driver_ptx,
+                    Some(fake_ptxas.display().to_string()),
+                    Some(tmp.path().display().to_string()),
+                );
+                (res, capture)
+            };
+            for (tag, ver_out, driver_ptx, expect_promoted) in [
+                ("old_ptxas_new_driver", "Cuda compilation tools, release 12.9, V12.9.86\\nBuild test_old\\n", (9u16, 4u16), false),
+                ("new_ptxas_old_driver", "Cuda compilation tools, release 13.4, V13.4.92\\nBuild test_new\\n", (8u16, 8u16), true),
+                ("new_ptxas_unspec_driver", "Cuda compilation tools, release 13.4, V13.4.92\\nBuild test_unspec\\n", (0u16, 0u16), true),
+            ] {
+                let (res, capture) = run_mock_ptxas(tag, ver_out, driver_ptx);
+                assert!(res.is_err(), "{tag}");
+                let captured = std::fs::read_to_string(&capture).expect("captured PTX");
+                assert_eq!(captured.starts_with(".version 9.3\n"), expect_promoted, "{tag}: {captured}");
+                assert_eq!(captured.contains("    .pragma \"mma_throughput\";\n"), expect_promoted, "{tag}: {captured}");
+            }
+            // Failed version probe (missing required `Build ...` line) must propagate the error
+            // without falling back to plain PTX assembly.
+            let (bad_res, bad_capture) = run_mock_ptxas(
+                "bad_probe",
+                "Cuda compilation tools, release 13.4, V13.4.92\\n",
+                (9, 4),
+            );
+            let err = bad_res.expect_err("unparseable ptxas --version must fail");
+            assert!(matches!(err, XlaError::Ptx(_)), "expected XlaError::Ptx, got {err:?}");
+            assert!(!bad_capture.exists(), "must abort before invoking assemble_ptx");
+        }
+    }
+
+    #[test]
+    fn try_map_lpt_orders_heaviest_first_and_stops_cleanly_on_error() {
+        let empty: Vec<u32> = Vec::new();
+        assert_eq!(try_map_lpt(&empty, 4, |&x| x as usize, |&x| Ok::<u32, ()>(x)).unwrap(), empty);
+
+        // Single worker runs exact descending-weight order (stable on ties) while returning outputs
+        // in original item order.
+        let items = [(0usize, 10usize), (1, 50), (2, 50), (3, 5), (4, 30)];
+        let seen = Mutex::new(Vec::new());
+        let serial = try_map_lpt(
+            &items,
+            1,
+            |&(_, w)| w,
+            |&(id, w)| {
+                seen.lock().unwrap().push(id);
+                Ok::<usize, &str>(id * 100 + w)
+            },
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2, 4, 0, 3]);
+        assert_eq!(serial, vec![10, 150, 250, 305, 430]);
+
+        // Multi-worker preserves original index order and returns the lowest-index error without
+        // panicking when early-stop leaves lighter lower-index slots unevaluated.
+        let parallel = try_map_lpt(&items, 4, |&(_, w)| w, |&(id, w)| Ok::<usize, &str>(id * 100 + w))
+            .unwrap();
+        assert_eq!(parallel, serial);
+
+        let err_items = [(0usize, 1usize), (1, 100), (2, 50), (3, 2)];
+        for workers in [1usize, 4] {
+            let err = try_map_lpt(
+                &err_items,
+                workers,
+                |&(_, w)| w,
+                |&(id, _)| match id {
+                    0 => Err("err_0"),
+                    1 => Err("err_1"),
+                    _ => Ok(id),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, "err_0", "workers={workers}: must return lowest-index error even when heavier item fails first");
+        }
+        // When the lowest index is heaviest and fails first, higher indices are skipped cleanly.
+        let skipped_seen = Mutex::new(Vec::new());
+        let skip_items = [(0usize, 100usize), (1, 10), (2, 5)];
+        let skip_err = try_map_lpt(
+            &skip_items,
+            1,
+            |&(_, w)| w,
+            |&(id, _)| {
+                skipped_seen.lock().unwrap().push(id);
+                if id == 0 { Err("err_0") } else { Ok(id) }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(skip_err, "err_0");
+        assert_eq!(*skipped_seen.lock().unwrap(), vec![0]);
     }
 }

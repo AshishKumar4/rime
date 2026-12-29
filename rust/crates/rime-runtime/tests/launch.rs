@@ -601,24 +601,29 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
     let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, SPLIT_K[2] as u32));
-    let gemm = load(&gpu, &gemm(TARGET, SPLIT_K));
+    let matmul = load(&gpu, &gemm(TARGET, SPLIT_K));
     let x = gpu
         .zeros(&mut stream, BufferDType::Bf16, &[128, SPLIT_K[2]])
         .unwrap();
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &[128, 128])
         .unwrap();
-    let mut step = Step::new();
-    let [from, to] = [&x, &y].map(|tensor| step.tensor(tensor));
-    let mut normed = || {
-        let rows = step.workspace(BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
-        let scale = step.workspace(BufferDType::F32, &[128]).unwrap();
-        step.launch(&normalize, &[from], &[rows, scale], &[EPS])
-            .unwrap();
-        rows
+    let build = |mut step: Step, x: &Tensor, y: &Tensor, normalize: &Kernel, matmul: &Kernel, with_transfer: bool| {
+        let [from, to] = [x, y].map(|tensor| step.tensor(tensor));
+        let mut normed = || {
+            let rows = step.workspace(BufferDType::Bf16, &[128, SPLIT_K[2]]).unwrap();
+            let scale = step.workspace(BufferDType::F32, &[128]).unwrap();
+            step.launch(normalize, &[from], &[rows, scale], &[EPS]).unwrap();
+            rows
+        };
+        let (left, right) = (normed(), normed());
+        step.launch(matmul, &[left, right], &[to], &[]).unwrap();
+        if with_transfer {
+            step.transfer(1, Some(from), true).unwrap();
+        }
+        step
     };
-    let (left, right) = (normed(), normed());
-    step.launch(&gemm, &[left, right], &[to], &[]).unwrap();
+    let step = build(Step::new(), &x, &y, &normalize, &matmul, false);
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     let handle = driver.last("create-graph ");
     let bytes = graph.plan().plan.bytes;
@@ -639,7 +644,7 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
         (2 * rows + 2 * 512, 2 * rows + 2 * 512)
     );
 
-    drop((normalize, gemm, x));
+    drop((normalize, matmul, x));
     for _ in 0..2 {
         stream.replay(&mut graph).unwrap();
     }
@@ -665,6 +670,28 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     driver.wait_for(&format!("destroy-graph {handle}"));
     let mut stream = gpu.stream().unwrap();
     had_again(&gpu, &mut stream, bytes as usize, workspace.parse().unwrap());
+
+    // With `serial_compute()`, independent compute launches share a zero-byte compute token so
+    // the second norm reuses the first norm's scale buffer, while an independent host transfer
+    // carries no compute-token wait in the graph dependency plan (`waits == []`) and still
+    // delivers its payload to the host on replay.
+    let normalize = load(&gpu, &rmsnorm(TARGET, ReductionIoDType::Bf16, SPLIT_K[2] as u32));
+    let matmul = load(&gpu, &gemm(TARGET, SPLIT_K));
+    let x_vals: Vec<u16> = (0..128 * SPLIT_K[2]).map(|i| (i & 0x3fff) as u16).collect();
+    let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let x = gpu.from_host(&mut stream, BufferDType::Bf16, &[128, SPLIT_K[2]], &x_vals).unwrap();
+    let serial = build(Step::new().serial_compute(), &x, &y, &normalize, &matmul, true);
+    let mut serial_graph = gpu.compile(&mut stream, serial).unwrap();
+    let serial_plan = &serial_graph.plan().plan;
+    assert_eq!(serial_plan.waits, [vec![], vec![0], vec![1], vec![2], vec![]]);
+    assert_eq!((serial_plan.bytes, serial_plan.bound.bytes), (2 * rows + 512, 2 * rows + 512));
+    driver.seen.clear();
+    let host = Recorder { sent: Mutex::new(Vec::new()), gives: Vec::new() };
+    stream.replay_with(&mut serial_graph, &[], Some(&host)).unwrap();
+    assert_eq!(driver.launches().len(), 3);
+    let sent = std::mem::take(&mut *host.sent.lock().unwrap_or_else(PoisonError::into_inner));
+    assert_eq!(sent, [(1, x_bytes)]);
+    drop((serial_graph, normalize, matmul, x, y, stream));
     driver.assert_no_misuse();
 }
 
@@ -1455,6 +1482,103 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     assert_eq!(graph.plan().plan.waits, [vec![], vec![0]]);
     stream.replay(&mut graph).unwrap();
     assert_eq!(words.to_host::<u32>(&mut stream).unwrap(), [0x0707_0707; 2]);
+    driver.assert_no_misuse();
+}
+
+/// Local `land_rows` (and single-rank `ragged_all_to_all`) writes straight into caller-supplied
+/// `argument` destinations with zero workspace staging, rebinds the destination parameter on every
+/// relocation, and rejects overlapping operand/destination bindings.
+#[test]
+fn local_ragged_sends_write_directly_into_relocating_arguments() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let row_bytes = 16u64;
+    let index = rime_runtime::Index { bytes: 4, signed: true };
+
+    let mut step = Step::new();
+    let rows = step.argument(BufferDType::U8, &[8 * row_bytes]).unwrap();
+    let starts = step.argument(BufferDType::S32, &[4]).unwrap();
+    let sizes = step.argument(BufferDType::S32, &[4]).unwrap();
+    let lands = step.argument(BufferDType::S32, &[4]).unwrap();
+    let dst = step.argument(BufferDType::U8, &[4 * row_bytes]).unwrap();
+    let ragged = rime_runtime::Ragged {
+        operand: rows,
+        output: dst,
+        offsets: [starts, sizes, lands],
+        indices: [index; 3],
+        result: dst,
+        row_bytes,
+    };
+    step.land_rows(2, ragged).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert_eq!(graph.plan().plan.bytes, 0, "local land_rows must allocate zero workspace staging");
+
+    let rows_buf = gpu.zeros(&mut stream, BufferDType::U8, &[8 * row_bytes]).unwrap();
+    let starts_buf = gpu.zeros(&mut stream, BufferDType::S32, &[4]).unwrap();
+    let sizes_buf = gpu.zeros(&mut stream, BufferDType::S32, &[4]).unwrap();
+    let lands_buf = gpu.zeros(&mut stream, BufferDType::S32, &[4]).unwrap();
+    let dst_a = gpu.zeros(&mut stream, BufferDType::U8, &[4 * row_bytes]).unwrap();
+    let dst_b = gpu.zeros(&mut stream, BufferDType::U8, &[4 * row_bytes]).unwrap();
+    let dst_overlap = rows_buf.storage().slice_bytes(0, (4 * row_bytes) as usize).unwrap();
+    // SAFETY: disjoint sub-test view strictly owned by this test for overlap rejection check.
+    let dst_overlap = unsafe { Tensor::from_storage(BufferDType::U8, &[4 * row_bytes], dst_overlap) }.unwrap();
+
+    for expected_dst in [&dst_a, &dst_b] {
+        driver.seen.clear();
+        stream
+            .replay_with(&mut graph, &[&rows_buf, &starts_buf, &sizes_buf, &lands_buf, expected_dst], None)
+            .unwrap();
+        let launches = driver.launches();
+        assert_eq!(launches.len(), 1);
+        let ptrs = pointers(&launches[0]);
+        assert_eq!(ptrs[4], address(expected_dst), "params[4] must carry relocated destination directly");
+        assert_eq!(ptrs[5], 0, "local land_rows must pass skip == 0");
+        assert!(
+            driver.journal().iter().all(|line| !line.starts_with("copy ")),
+            "in-place local land_rows must issue zero staging copies"
+        );
+    }
+
+    assert!(matches!(
+        stream.replay_with(&mut graph, &[&rows_buf, &starts_buf, &sizes_buf, &lands_buf, &dst_overlap], None),
+        Err(RuntimeError::Buffers(_))
+    ));
+
+    // Separate `output` seed and `result` destination: zero workspace staging, 1 seed copy,
+    // direct launch into `dst_b`, zero post-copy.
+    let mut seeded = Step::new();
+    let s_rows = seeded.argument(BufferDType::U8, &[8 * row_bytes]).unwrap();
+    let s_seed = seeded.argument(BufferDType::U8, &[4 * row_bytes]).unwrap();
+    let s_starts = seeded.argument(BufferDType::S32, &[4]).unwrap();
+    let s_sizes = seeded.argument(BufferDType::S32, &[4]).unwrap();
+    let s_lands = seeded.argument(BufferDType::S32, &[4]).unwrap();
+    let s_dst = seeded.argument(BufferDType::U8, &[4 * row_bytes]).unwrap();
+    seeded
+        .land_rows(
+            2,
+            rime_runtime::Ragged {
+                operand: s_rows,
+                output: s_seed,
+                offsets: [s_starts, s_sizes, s_lands],
+                indices: [index; 3],
+                result: s_dst,
+                row_bytes,
+            },
+        )
+        .unwrap();
+    let mut seeded_graph = gpu.compile(&mut stream, seeded).unwrap();
+    assert_eq!(seeded_graph.plan().plan.bytes, 0, "seeded local land_rows must allocate zero workspace");
+    driver.seen.clear();
+    stream
+        .replay_with(&mut seeded_graph, &[&rows_buf, &dst_a, &starts_buf, &sizes_buf, &lands_buf, &dst_b], None)
+        .unwrap();
+    let launches = driver.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(pointers(&launches[0])[4], address(&dst_b));
+    let copies = driver.journal().iter().filter(|line| line.starts_with("copy ")).count();
+    assert_eq!(copies, 1, "expected only the seed copy output -> result with zero post-copy");
+    drop((seeded_graph, graph, dst_overlap, dst_a, dst_b, rows_buf, starts_buf, sizes_buf, lands_buf, stream));
     driver.assert_no_misuse();
 }
 
