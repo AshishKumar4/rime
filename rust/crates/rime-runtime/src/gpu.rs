@@ -525,15 +525,15 @@ impl Gpu {
         dims: &[u64],
     ) -> Result<Tensor, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
-        let stream = stream.raw();
-        if stream.context() != &self.context {
+        if stream.raw().context() != &self.context {
             return Err(INVALID_CONTEXT.into());
         }
         let address = match self.kept.take(bytes) {
             Some(address) => address,
             None => {
-                // SAFETY: `stream` and the pool are live and belong to the same context.
-                let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool.raw, stream) };
+                let raw = stream.raw_for_enqueue();
+                // SAFETY: `raw` and the pool are live and belong to the same context.
+                let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool.raw, raw) };
                 let reclaim = || -> Result<bool, DriverError> {
                     let pool = self.kept.free()?;
                     let ws = self.shared_workspace().map_or(Ok(false), |workspace| workspace.trim())?;

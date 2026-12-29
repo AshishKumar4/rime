@@ -1689,13 +1689,12 @@ functions! {
         if !(*args).execute_device.is_null() && loaded.devices != [(*args).execute_device] {
             return Err(Error::invalid("a program is run on another device than it was compiled for"));
         }
-        let mut given: Vec<&BufferHandle> = Vec::with_capacity(count * (*args).num_args);
+        let mut buffers: Vec<&Buffer> = Vec::with_capacity(count * (*args).num_args);
         for list in elements((*args).argument_lists, count)? {
             for arg in elements(*list, (*args).num_args)? {
-                given.push(behind(*arg)?);
+                buffers.push(&behind::<_, BufferHandle>(*arg)?.buffer);
             }
         }
-        let buffers: Vec<&Buffer> = given.iter().map(|arg| &arg.buffer).collect();
         let keep = option!(non_donatable_input_indices).zip(option!(num_non_donatable_input_indices));
         let keep = keep.map_or(Ok(&[][..]), |(first, count)| elements(first, count))?;
         // Before the program takes any argument over.
