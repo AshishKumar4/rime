@@ -87,7 +87,7 @@ fn plan_replacement_for(
     };
     match outcome {
         PlanOutcome::Accepted(plan) => Ok(Some(plan)),
-        PlanOutcome::Declined(_) => Ok(None),
+        PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(None),
     }
 }
 

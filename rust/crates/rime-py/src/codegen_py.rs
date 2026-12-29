@@ -5295,7 +5295,7 @@ fn codegen_plan_xla_composite<'py>(
             }
             out.set_item("splits", res.splits)?;
         }
-        PlanOutcome::Declined(reason) => {
+        PlanOutcome::Declined(reason) | PlanOutcome::Reference(reason) => {
             out.set_item("admitted", false)?;
             out.set_item("reason", reason)?;
             out.set_item("plan_digest", py.None())?;

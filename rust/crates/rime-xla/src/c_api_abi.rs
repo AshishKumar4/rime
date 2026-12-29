@@ -40,12 +40,13 @@ pub enum RimeXlaStatus {
     InvalidInput = 2,
     CompileFailed = 3,
     InternalPanic = 4,
+    Reference = 5,
 }
 
 /// Non-Ok, non-Declined, non-Panic error status codes produced by handlers.
 ///
 /// Separating error statuses from [`RimeXlaStatus`] statically prevents an error branch from
-/// returning `Ok`, `Declined`, or `InternalPanic` alongside an error diagnostic buffer.
+/// returning `Ok`, `Declined`, `Reference`, or `InternalPanic` alongside an error diagnostic buffer.
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RimeXlaErrorStatus {
@@ -95,6 +96,7 @@ impl RimeXlaBuf {
 pub enum DispatchOutcome {
     Ok(Vec<u8>),
     Declined(String),
+    Reference(String),
     Error(RimeXlaErrorStatus, String),
 }
 
@@ -130,6 +132,7 @@ vstd::prelude::verus! {
             RimeXlaStatus::InvalidInput => 2i32,
             RimeXlaStatus::CompileFailed => 3i32,
             RimeXlaStatus::InternalPanic => 4i32,
+            RimeXlaStatus::Reference => 5i32,
         }
     }
 
@@ -137,6 +140,7 @@ vstd::prelude::verus! {
         match caught {
             Ok(DispatchOutcome::Ok(_)) => RimeXlaStatus::Ok,
             Ok(DispatchOutcome::Declined(_)) => RimeXlaStatus::Declined,
+            Ok(DispatchOutcome::Reference(_)) => RimeXlaStatus::Reference,
             Ok(DispatchOutcome::Error(err_status, _)) => error_status_spec(err_status),
             Err(_) => RimeXlaStatus::InternalPanic,
         }
@@ -518,6 +522,7 @@ const fn status_as_i32(s: RimeXlaStatus) -> i32 {
         RimeXlaStatus::InvalidInput => 2,
         RimeXlaStatus::CompileFailed => 3,
         RimeXlaStatus::InternalPanic => 4,
+        RimeXlaStatus::Reference => 5,
     }
 }
 
@@ -528,6 +533,7 @@ const _: () = {
     assert!(status_as_i32(RimeXlaStatus::InvalidInput) == RimeXlaStatus::InvalidInput as i32);
     assert!(status_as_i32(RimeXlaStatus::CompileFailed) == RimeXlaStatus::CompileFailed as i32);
     assert!(status_as_i32(RimeXlaStatus::InternalPanic) == RimeXlaStatus::InternalPanic as i32);
+    assert!(status_as_i32(RimeXlaStatus::Reference) == RimeXlaStatus::Reference as i32);
 };
 
 // ============================================================================
@@ -703,7 +709,7 @@ unsafe fn write_err_msg(out_err: *mut RimeXlaBuf, msg: &str) {
         final(perms).same_shape(old(perms)),
         final(owned).matches_slots(final(perms)),
         ret == status_code_spec(outcome_status_spec(caught)),
-        0 <= ret && ret <= 4,
+        0 <= ret && ret <= 5,
         !(final(owned).res_owned.allocated() && final(owned).err_owned.allocated()),
         match caught {
             Ok(DispatchOutcome::Ok(encoded)) =>
@@ -712,7 +718,7 @@ unsafe fn write_err_msg(out_err: *mut RimeXlaBuf, msg: &str) {
                     && !final(owned).err_owned.allocated()
                     && (out_err.addr() != 0 ==>
                         final(perms).err_val() == Some(MemContents::Init(buf_empty_spec()))),
-            Ok(DispatchOutcome::Declined(reason)) =>
+            Ok(DispatchOutcome::Declined(reason)) | Ok(DispatchOutcome::Reference(reason)) =>
                 !final(owned).res_owned.allocated()
                     && final(perms).res_val() == Some(MemContents::Init(buf_empty_spec()))
                     && (out_err.addr() != 0 ==>
@@ -758,6 +764,14 @@ pub unsafe fn finalize_dispatch_outcome(
                 write_err_msg(out_err, reason.as_str());
             }
             status_as_i32(RimeXlaStatus::Declined)
+        }
+        Ok(DispatchOutcome::Reference(reason)) => {
+            // SAFETY: `out_err` is disjoint from `out_res` and null-checked inside `write_err_msg`.
+            unsafe {
+                proof_with!(Tracked(perms), Ghost(out_res), Tracked(&mut owned.err_owned));
+                write_err_msg(out_err, reason.as_str());
+            }
+            status_as_i32(RimeXlaStatus::Reference)
         }
         Ok(DispatchOutcome::Error(err_status, msg)) => {
             // SAFETY: `out_err` is disjoint from `out_res` and null-checked inside `write_err_msg`.
@@ -807,7 +821,7 @@ pub unsafe fn finalize_dispatch_outcome(
         final(perms).wf(out_res, out_err),
         final(perms).same_shape(old(perms)),
         final(owned).matches_slots(final(perms)),
-        0 <= ret && ret <= 4,
+        0 <= ret && ret <= 5,
         !(final(owned).res_owned.allocated() && final(owned).err_owned.allocated()),
         out_res.addr() == 0 ==> ret == status_code_spec(RimeXlaStatus::InvalidInput),
         (out_res.addr() != 0 && out_res.addr() == out_err.addr()) ==>

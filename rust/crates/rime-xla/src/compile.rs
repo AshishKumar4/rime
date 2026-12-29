@@ -841,7 +841,7 @@ mod tests {
         let plan_for = |req: RegionPlanRequest| -> Vec<u8> {
             match crate::plan::plan_region_standalone(&req).unwrap() {
                 PlanOutcome::Accepted(plan) => plan.backend_config,
-                PlanOutcome::Declined(why) => {
+                PlanOutcome::Declined(why) | PlanOutcome::Reference(why) => {
                     panic!("expected accepted plan for {}, declined: {why}", req.composite_name)
                 }
             }

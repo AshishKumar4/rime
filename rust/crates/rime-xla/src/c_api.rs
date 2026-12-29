@@ -10,7 +10,7 @@ use crate::c_api_abi::{DispatchOutcome, RimeXlaErrorStatus, dispatch_c_api, free
 use crate::compile::compile_kernel;
 use crate::cubin_cache::{self, CubinCacheError};
 use crate::fusion_wire::{GraphRewriteRequest, rewrite_computation};
-use crate::plan::{PlanOutcome, plan_region, plan_region_standalone};
+use crate::plan::{PlanOutcome, plan_region};
 use crate::wire::{CompileKernelRequest, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -38,33 +38,31 @@ pub unsafe extern "C" fn rime_xla_plan_region(
     out_err: *mut RimeXlaBuf,
 ) -> i32 {
     // SAFETY: Caller meets the C ABI safety contract documented above.
-    unsafe { dispatch_plan_call(plan_region, req_ptr, req_len, out_plan, out_err) }
+    unsafe { dispatch_plan(DispatchOutcome::Declined, req_ptr, req_len, out_plan, out_err) }
 }
 
-/// Plans one region as a host with no kernels but Rime's does ([`plan_region_standalone`]): a region
-/// [`rime_xla_plan_region`] declines and this accepts is one Rime launches and leaves to XLA's own kernel, not one it
-/// cannot launch.
+/// [`rime_xla_plan_region`], but a region Rime launches and leaves to XLA's own kernel returns
+/// [`RimeXlaStatus::Reference`], apart from one it cannot launch ([`PlanOutcome::Reference`]).
 ///
 /// # Safety
 /// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rime_xla_plan_region_standalone(
+pub unsafe extern "C" fn rime_xla_plan_region_or_reference(
     req_ptr: *const u8,
     req_len: usize,
     out_plan: *mut RimeXlaBuf,
     out_err: *mut RimeXlaBuf,
 ) -> i32 {
     // SAFETY: Caller meets the C ABI safety contract documented above.
-    unsafe { dispatch_plan_call(plan_region_standalone, req_ptr, req_len, out_plan, out_err) }
+    unsafe { dispatch_plan(DispatchOutcome::Reference, req_ptr, req_len, out_plan, out_err) }
 }
 
-/// Plans one encoded [`RegionPlanRequest`] by `plan`, its [`RegionPlanResponse`](crate::wire::RegionPlanResponse)
-/// encoded into `out_plan`.
+/// Plans one encoded [`RegionPlanRequest`], a region left to XLA's own kernel answered as `reference` says.
 ///
 /// # Safety
 /// Same buffer-validity and non-aliasing contract as [`rime_xla_plan_region`].
-unsafe fn dispatch_plan_call(
-    plan: fn(&RegionPlanRequest) -> Result<PlanOutcome, XlaError>,
+unsafe fn dispatch_plan(
+    reference: fn(String) -> DispatchOutcome,
     req_ptr: *const u8,
     req_len: usize,
     out_plan: *mut RimeXlaBuf,
@@ -79,7 +77,7 @@ unsafe fn dispatch_plan_call(
             out_plan,
             out_err,
             "out_plan is null",
-            "internal panic planning a region",
+            "internal panic inside rime_xla_plan_region",
             |req_bytes| {
                 let req = match RegionPlanRequest::decode(req_bytes) {
                     Ok(r) => r,
@@ -90,7 +88,7 @@ unsafe fn dispatch_plan_call(
                         );
                     }
                 };
-                match plan(&req) {
+                match plan_region(&req) {
                     Ok(PlanOutcome::Accepted(resp)) => match resp.encode() {
                         Ok(encoded) => DispatchOutcome::Ok(encoded),
                         Err(err) => DispatchOutcome::Error(
@@ -99,6 +97,7 @@ unsafe fn dispatch_plan_call(
                         ),
                     },
                     Ok(PlanOutcome::Declined(reason)) => DispatchOutcome::Declined(reason),
+                    Ok(PlanOutcome::Reference(reason)) => reference(reason),
                     Err(err) => DispatchOutcome::Error(status_for_error(&err), err.to_string()),
                 }
             },
@@ -281,7 +280,7 @@ pub unsafe extern "C" fn rime_xla_rewrite_computation(
     }
 }
 
-/// Releases an owned buffer returned by [`rime_xla_plan_region`], [`rime_xla_plan_region_standalone`],
+/// Releases an owned buffer returned by [`rime_xla_plan_region`], [`rime_xla_plan_region_or_reference`],
 /// [`rime_xla_compile_kernel`], [`rime_xla_cubin_cache_get`], [`rime_xla_cubin_cache_put`], or
 /// [`rime_xla_rewrite_computation`].
 ///
@@ -359,8 +358,7 @@ mod tests {
         RegionPlanResponse::decode(&take_buf_bytes(out_plan)).unwrap()
     }
 
-    /// `plan`'s status for one plain bf16 product on `target`, whose plan is written as it is accepted alone and whose
-    /// reason as it is declined.
+    /// `plan`'s status for one plain bf16 product on `target`, which it launches nothing for and says why.
     fn plain_product_status(
         plan: unsafe extern "C" fn(*const u8, usize, *mut RimeXlaBuf, *mut RimeXlaBuf) -> i32,
         target: DeviceTarget,
@@ -379,19 +377,20 @@ mod tests {
         let (mut out_plan, mut out_err) = (RimeXlaBuf::empty(), RimeXlaBuf::empty());
         // SAFETY: Valid input slice and writable output buffers.
         let status = unsafe { plan(request.as_ptr(), request.len(), &mut out_plan, &mut out_err) };
-        let accepted = status == RimeXlaStatus::Ok as i32;
-        assert_eq!(!take_buf_bytes(out_plan).is_empty(), accepted);
-        assert_eq!(take_buf_bytes(out_err).is_empty(), accepted);
+        assert!(take_buf_bytes(out_plan).is_empty() && !take_buf_bytes(out_err).is_empty());
         status
     }
 
     #[test]
-    fn a_product_left_to_xla_is_told_from_one_rime_cannot_launch() {
+    fn a_product_left_to_xla_has_a_status_apart_from_one_rime_cannot_launch() {
         let old_driver = DeviceTarget { driver_ptx_major: 8, driver_ptx_minor: 5, ..b300_target() };
-        let (ok, declined) = (RimeXlaStatus::Ok as i32, RimeXlaStatus::Declined as i32);
-        for (target, standalone) in [(b300_target(), ok), (old_driver, declined)] {
-            assert_eq!(plain_product_status(rime_xla_plan_region, target), declined);
-            assert_eq!(plain_product_status(rime_xla_plan_region_standalone, target), standalone);
+        for (target, status) in [
+            (b300_target(), RimeXlaStatus::Reference),
+            (old_driver, RimeXlaStatus::Declined),
+        ] {
+            assert_eq!(plain_product_status(rime_xla_plan_region_or_reference, target), status as i32);
+            // The entry without the status declines both.
+            assert_eq!(plain_product_status(rime_xla_plan_region, target), RimeXlaStatus::Declined as i32);
         }
     }
 

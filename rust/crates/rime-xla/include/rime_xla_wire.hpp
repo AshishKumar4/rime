@@ -221,6 +221,8 @@ inline bool ValidateLayout(const std::vector<uint32_t>& layout,
 // it.
 struct RimeXlaApi {
   uint32_t (*abi_version)(void) = nullptr;
+  // `rime_xla_plan_region_or_reference`, whose REFERENCE a caller tells from
+  // DECLINED, or `rime_xla_plan_region`, which returns DECLINED for both.
   int32_t (*plan_region)(const uint8_t*, size_t, RimeXlaBuf*,
                          RimeXlaBuf*) = nullptr;
   int32_t (*compile_kernel)(const uint8_t*, size_t, RimeXlaBuf*,
@@ -229,13 +231,10 @@ struct RimeXlaApi {
   // Optional Stage 5 computation-rewrite hook (`rime_xla_rewrite_computation`).
   int32_t (*rewrite_computation)(const uint8_t*, size_t, RimeXlaBuf*,
                                  RimeXlaBuf*) = nullptr;
-  int32_t (*plan_region_standalone)(const uint8_t*, size_t, RimeXlaBuf*,
-                                    RimeXlaBuf*) = nullptr;
 
   bool valid() const {
     return abi_version != nullptr && plan_region != nullptr &&
-           compile_kernel != nullptr && free_buf != nullptr &&
-           plan_region_standalone != nullptr;
+           compile_kernel != nullptr && free_buf != nullptr;
   }
 };
 
@@ -1009,10 +1008,9 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
   return r.Finish(err);
 }
 
-template <bool kStandalone>
-inline RimeXlaStatus PlanRegionImpl(const RimeXlaApi& api,
-                                    const RegionPlanRequest& req,
-                                    RegionPlanResponse& out, std::string& err) {
+inline RimeXlaStatus PlanRegion(const RimeXlaApi& api,
+                                const RegionPlanRequest& req,
+                                RegionPlanResponse& out, std::string& err) {
   if (!api.valid()) {
     err = "RimeXlaApi table is not initialized";
     return RIME_XLA_STATUS_INVALID_INPUT;
@@ -1023,9 +1021,8 @@ inline RimeXlaStatus PlanRegionImpl(const RimeXlaApi& api,
   }
   OwnedBuf plan_buf(api.free_buf);
   OwnedBuf err_buf(api.free_buf);
-  int32_t rc = (kStandalone ? api.plan_region_standalone : api.plan_region)(
-      encoded.data(), encoded.size(), plan_buf.mutable_raw(),
-      err_buf.mutable_raw());
+  int32_t rc = api.plan_region(encoded.data(), encoded.size(),
+                               plan_buf.mutable_raw(), err_buf.mutable_raw());
   auto status = static_cast<RimeXlaStatus>(rc);
   if (status != RIME_XLA_STATUS_OK) {
     err = err_buf.ToString();
@@ -1035,22 +1032,6 @@ inline RimeXlaStatus PlanRegionImpl(const RimeXlaApi& api,
     return RIME_XLA_STATUS_COMPILE_FAILED;
   }
   return RIME_XLA_STATUS_OK;
-}
-
-inline RimeXlaStatus PlanRegion(const RimeXlaApi& api,
-                                const RegionPlanRequest& req,
-                                RegionPlanResponse& out, std::string& err) {
-  return PlanRegionImpl<false>(api, req, out, err);
-}
-
-// As a host with no kernels but Rime's plans `req`: OK for one PlanRegion
-// declined is one Rime launches and leaves to XLA's own kernel, DECLINED one
-// it cannot launch.
-inline RimeXlaStatus PlanRegionStandalone(const RimeXlaApi& api,
-                                          const RegionPlanRequest& req,
-                                          RegionPlanResponse& out,
-                                          std::string& err) {
-  return PlanRegionImpl<true>(api, req, out, err);
 }
 
 inline RimeXlaStatus CompileKernel(const RimeXlaApi& api,

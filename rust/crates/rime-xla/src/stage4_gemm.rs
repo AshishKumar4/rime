@@ -2152,7 +2152,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
     if defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference() {
-        return Ok(PlanResult::declined(format!(
+        return Ok(PlanResult::reference(format!(
             "plain dense BF16 product deferred to XLA reference on {}",
             target_sm.ptx_arch_name().unwrap_or("unknown")
         )));

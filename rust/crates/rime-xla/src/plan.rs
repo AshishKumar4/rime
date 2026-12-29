@@ -75,6 +75,9 @@ pub enum PlanOutcome {
     /// Not handled by Rime on this target/family/dtype; XLA leaves the `kCall` intact so
     /// `CallInliner` inlines its portable decomposition.
     Declined(String),
+    /// Rime launches it, and leaves it to XLA's own kernel, the faster there: inlined as a declined one is, and no
+    /// launch lost. Never a standalone plan's, whose host has no other kernel.
+    Reference(String),
 }
 
 /// Planning outcome paired with `OUTPUT_DIMS` provenance derived from the planned
@@ -96,8 +99,16 @@ pub struct PlanResult {
 
 impl PlanResult {
     pub(crate) fn declined(reason: String) -> Self {
+        Self::unlaunched(PlanOutcome::Declined(reason))
+    }
+
+    pub(crate) fn reference(reason: String) -> Self {
+        Self::unlaunched(PlanOutcome::Reference(reason))
+    }
+
+    fn unlaunched(outcome: PlanOutcome) -> Self {
         Self {
-            outcome: PlanOutcome::Declined(reason),
+            outcome,
             output_dims: None,
             splits: None,
             gemm_launch: None,
@@ -171,7 +182,7 @@ fn dispatch_plan_uncached(
     }
 }
 
-/// Plans lowering of one `stablehlo.composite` request for XLA:GPU (declining plain dense BF16
+/// Plans lowering of one `stablehlo.composite` request for XLA:GPU ([`PlanOutcome::Reference`] for plain dense BF16
 /// products on architectures where XLA's native reference currently outruns Rime).
 pub fn plan_region(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     Ok(plan_region_with_output_dims(req)?.outcome)
@@ -278,7 +289,7 @@ mod tests {
         ));
         assert!(matches!(
             plan_region(&base_req((0, 0), 128, Vec::new())).unwrap(),
-            PlanOutcome::Declined(_)
+            PlanOutcome::Reference(_)
         ));
         assert!(matches!(
             plan_region_standalone(&base_req((0, 0), 128, Vec::new())).unwrap(),

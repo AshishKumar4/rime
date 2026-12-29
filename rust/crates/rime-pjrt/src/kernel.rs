@@ -866,7 +866,7 @@ impl Kernel {
         let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(why) => return because(&why),
+            PlanOutcome::Declined(why) | PlanOutcome::Reference(why) => return because(&why),
         };
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
