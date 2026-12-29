@@ -1582,21 +1582,23 @@ fn attention_takes_its_whole_surface() {
     let (gpu, mut stream, target_sm) = device();
     let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 160, keys: 160, width: 64, value_width: 32 };
     let band = Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false };
-    // Each call with its bias, fill, cap, dropout (its rate, and whether it reads places of the queries and keys) and,
-    // quantized, the bound of its codes.
-    let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)), None);
+    // Each call with its bias, fill, cap, dropout (its rate, and whether it reads places of the queries and keys),
+    // whether it carries query/key scales (`quantized`, exercising rolled `!in_regs` on Blackwell), and optional rounding.
+    let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)), false, None);
     // Query and key heads 192 wide over values of 128, as DeepSeek's latent heads train.
-    let latent = (Call { width: 192, value_width: 128, ..call }, Bias::Separable, None, None, None, None);
+    let latent = (Call { width: 192, value_width: 128, ..call }, Bias::Separable, None, None, None, false, None);
     // Heads 72 wide, as DiT-XL's 1152 over 16 heads: tiles of 80 columns, the 8 past each head zeros.
-    let dit = (Call { width: 72, value_width: 72, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), None, None);
+    let dit = (Call { width: 72, value_width: 72, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), None, false, None);
+    // Scaled BSHD documents (`spans.ids`) + dropout without rounds exercises rolled `!in_regs` key-id + dropout paths.
+    let scaled_docs = (call, Bias::Separable, None, None, Some((0.25, true)), true, None);
     let bhsd = Call { layout: AttentionLayout::Bhsd, ..call };
     let cases = [
-        (call, band, Some(-0.7 * f32::MAX), None, Some((0.25, true)), None),
-        (call, Bias::Separable, None, Some(30.0), Some((0.1, false)), None),
-        (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, None),
-        (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
+        (call, band, Some(-0.7 * f32::MAX), None, Some((0.25, true)), false, None),
+        (call, Bias::Separable, None, Some(30.0), Some((0.1, false)), false, None),
+        (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, false, None),
+        (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, true, Some(127.5)),
     ];
-    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain([qwen, latent, dit]) {
+    for (call, bias, fill, cap, dropout, quantized, rounds) in cases.into_iter().chain([qwen, latent, dit, scaled_docs]) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);
@@ -1615,7 +1617,6 @@ fn attention_takes_its_whole_surface() {
         };
         let values_in_key = !bshd;
         // A quantized call's operands are codes, with scales of each batch row, head and query or key.
-        let quantized = rounds.is_some();
         let coded = |values: Vec<f32>| -> Vec<f32> { values.into_iter().map(|x| if quantized { x * 64.0 } else { x }).collect() };
         let q_host = coded(filled(b * h * sq * call.width, 1));
         let k_host = coded(filled(b * call.kv_heads * call.keys * call.width, 2));
@@ -3052,22 +3053,24 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         kv_splits: 1,
         packed_heads,
     };
-    let (b, sq, hq, hkv, pg, pool, max_pg) = (2usize, 1usize, 4usize, 2usize, 16usize, 4usize, 2usize);
+    let (b, sq, hkv, pg, pool, max_pg) = (2usize, 1usize, 2usize, 16usize, 4usize, 2usize);
     let page_table_host: [i32; 4] = [2, 0, 0, 3];
     let kv_lens_host: [i32; 2] = [21, 32];
     let span_start_host: [i32; 2] = [5, 17];
     // Row 0 ends before kv_len (18 < 21); row 1 ends past kv_len (40 > 32), exercising both sides of min(kv_len, end).
     let span_end_host: [i32; 2] = [18, 40];
-    let sinks_host: [f32; 4] = [-0.75, 0.25, -0.125, 0.5];
-    for (io_dtype, mma_dtype, buf_dtype, d, has_spans, cap_opt, has_sinks, out_tol, lse_tol) in [
-        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 256usize, true, Some(0.5f32), true, 0.006, 1e-3),
-        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 256usize, false, Some(0.5f32), false, 0.006, 1e-3),
-        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 64usize, true, None, true, 0.006, 1e-3),
-        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 64usize, false, None, false, 0.006, 1e-3),
+    for (io_dtype, mma_dtype, buf_dtype, hq, d, has_spans, cap_opt, has_sinks, out_tol, lse_tol) in [
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 4usize, 256usize, true, Some(0.5f32), true, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 4usize, 256usize, false, Some(0.5f32), false, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 4usize, 64usize, true, None, true, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 4usize, 64usize, false, None, false, 0.006, 1e-3),
+        // GQA=8 D=128 BF16 (`g_blk * vec_elems == 64`): exercises vectorized SMEM Q (`!q_in_regs`) + same-page carry (`subwarps=8, page_size=16`).
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 16usize, 128usize, true, Some(0.5f32), true, 0.006, 1e-3),
         // FP32 softcap (both small-|z| polynomial cap=30.0 and large-|z| exp branch cap=0.5) must hold FP32 accuracy.
-        (ReductionIoDType::F32, MmaDType::Tf32, BufferDType::F32, 128usize, false, Some(30.0f32), false, 1e-6, 1e-5),
-        (ReductionIoDType::F32, MmaDType::Tf32, BufferDType::F32, 128usize, true, Some(0.5f32), true, 1e-6, 1e-5),
+        (ReductionIoDType::F32, MmaDType::Tf32, BufferDType::F32, 4usize, 128usize, false, Some(30.0f32), false, 1e-6, 1e-5),
+        (ReductionIoDType::F32, MmaDType::Tf32, BufferDType::F32, 4usize, 128usize, true, Some(0.5f32), true, 1e-6, 1e-5),
     ] {
+        let sinks_host: Vec<f32> = (0..hq).map(|i| [-0.75, 0.25, -0.125, 0.5][i % 4] + 0.05 * (i / 4) as f32).collect();
         let q_host = filled(b * sq * hq * d, 19);
         let k_host = filled(hkv * pool * pg * d, 29);
         let v_host = filled(hkv * pool * pg * d, 43);

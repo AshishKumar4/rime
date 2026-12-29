@@ -3421,19 +3421,26 @@ fn emit_two_row_softmax_cached(
             }
         }
     }
-    for (row_sum, l_reg, alpha_reg) in [
-        ("%f_row_sum0", "%f_l0", "%f_alpha0"),
-        ("%f_row_sum1", "%f_l1", "%f_alpha1"),
-    ] {
+    // Keep lane-local row sums inside the KV loop (`alpha` is uniform across each 4-lane row);
+    // `emit_quad_sum_reduce` finalizes the 4-lane butterfly reduction once in the epilogue.
+    body.extend([
+        "fma.rn.f32 %f_l0, %f_l0, %f_alpha0, %f_row_sum0;".into(),
+        "fma.rn.f32 %f_l1, %f_l1, %f_alpha1, %f_row_sum1;".into(),
+    ]);
+}
+
+/// Finalizes lane-local 4-lane row sums once in the epilogue via `shfl.sync.bfly.b32`
+/// (valid because each row's online-softmax rescale `alpha` is uniform across its 4 lanes).
+fn emit_quad_sum_reduce(body: &mut Vec<String>, regs: &[&str]) {
+    for reg in regs {
         for delta in [2u32, 1u32] {
-            body.push(format!("mov.b32 %b_shfl_in, {row_sum};"));
-            body.push(format!(
-                "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-            ));
-            body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
-            body.push(format!("add.f32 {row_sum}, {row_sum}, %f_shfl;"));
+            body.extend([
+                format!("mov.b32 %b_shfl_in, {reg};"),
+                format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"),
+                "mov.b32 %f_shfl, %b_shfl_out;".into(),
+                format!("add.f32 {reg}, {reg}, %f_shfl;"),
+            ]);
         }
-        body.push(format!("fma.rn.f32 {l_reg}, {l_reg}, {alpha_reg}, {row_sum};"));
     }
 }
 
@@ -3810,6 +3817,15 @@ fn emit_two_row_initial(body: &mut Vec<String>, spec: &AttentionCodegenSpec, o_g
     let rows = [surface::query_row(spec, "0"), surface::query_row(spec, "1")];
     surface::emit_initial_row(body, spec, &rows[0], ("%f_m0", "%f_l0", "%f_sf_al0"), &format!("{lbl_prefix}_0"));
     surface::emit_initial_row(body, spec, &rows[1], ("%f_m1", "%f_l1", "%f_sf_al1"), &format!("{lbl_prefix}_1"));
+    // Place any non-zero initial total (sinks or carried state) on `%r_col_lane == 0` alone so the
+    // epilogue's 4-lane `emit_quad_sum_reduce` recovers the exact initial total once per row.
+    if spec.surface.starts_with_state() {
+        body.extend([
+            "setp.eq.u32 %p_mask, %r_col_lane, 0;".into(),
+            "selp.f32 %f_l0, %f_l0, 0f00000000, %p_mask;".into(),
+            "selp.f32 %f_l1, %f_l1, 0f00000000, %p_mask;".into(),
+        ]);
+    }
     if spec.surface.rounds.is_some() {
         body.extend(["mov.f32 %f_peak0, 0fFF800000;".into(), "mov.f32 %f_peak1, 0fFF800000;".into()]);
     }
@@ -8959,6 +8975,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         ]);
     }
     body.push("L_H_EXIT:".into());
+    emit_quad_sum_reduce(&mut body, &["%f_l0", "%f_l1"]);
     if value_wgs.is_some() {
         hand_over(&mut body, &[("st.shared.v2.f32", "[%r_p_rows], {%f_l0, %f_l1}")], "END");
     }
@@ -10152,6 +10169,7 @@ fn build_mma_sync_attn_kernel(
             body.push("L_PL_WALKED:".into());
         }
     }
+    emit_quad_sum_reduce(&mut body, &["%f_l0", "%f_l1"]);
     emit_two_row_o_epilogue(&mut body, spec, o_n_tiles, "L_MMA");
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
@@ -11000,16 +11018,7 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         "add.u32 %r_q_tok3, %r_q_tok, 24;".into(),
     ]);
     // Finalize deferred 4-lane quad row-sum reduction once before normalization & LSE store.
-    for l_reg in ["%f_l0", "%f_l1", "%f_l2", "%f_l3"] {
-        for delta in [2u32, 1u32] {
-            body.extend([
-                format!("mov.b32 %b_shfl_in, {l_reg};"),
-                format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"),
-                "mov.b32 %f_shfl, %b_shfl_out;".into(),
-                format!("add.f32 {l_reg}, {l_reg}, %f_shfl;"),
-            ]);
-        }
-    }
+    emit_quad_sum_reduce(&mut body, &["%f_l0", "%f_l1", "%f_l2", "%f_l3"]);
     // Coalesced 16-byte `st.global.v4.b32` SMEM-staged `O` epilogue for narrow 16-bit outputs: reuses `%r_q_addr`
     // (already dead after the KV loop, `128 x D` bytes) with bank-conflict-free row XOR swizzle so all 128 threads
     // emit full 128B-sector coalesced global writes instead of half-sector 4-byte `st.global.b32`.
