@@ -252,7 +252,7 @@ pub(crate) struct WsRing<'a> {
     pub empty: &'a str,
     pub wait: &'a str,
     pub arrive: &'a str,
-    pub cluster_peer: Option<&'a str>,
+    pub cluster_peer: Option<(&'a str, bool)>,
     pub turns: Option<Turns<'a>>,
 }
 
@@ -339,14 +339,18 @@ impl<'a> WsRing<'a> {
         }
     }
 
-    /// A 2-CTA Hopper cluster ring whose sides acquire across the cluster and whose consumers free both their own
-    /// CTA's empty barrier and their peer CTA's (`peer` register, `%r_rank ^ 1`) via `mapa.shared::cluster`.
+    /// A 2-CTA Hopper cluster ring whose sides acquire across the cluster and whose consumers free
+    /// their own CTA's empty barrier plus the peer CTA's (`peer` register, `%r_rank ^ 1`) via
+    /// `mapa.shared::cluster` — symmetrically for peer-sliced multicast (`leader_only_empty = false`)
+    /// or from rank 1 (`%p_peer`) to leader rank 0 alone (`leader_only_empty = true`) when only rank 0
+    /// issues multicast B loads (PTX §9.7.15.16.5.1).
     pub(crate) const fn acquiring_cluster(
         stages: u32,
         stride: u32,
         full: &'a str,
         empty: &'a str,
         peer: &'a str,
+        leader_only_empty: bool,
     ) -> Self {
         Self {
             stages,
@@ -355,7 +359,7 @@ impl<'a> WsRing<'a> {
             empty,
             wait: "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
-            cluster_peer: Some(peer),
+            cluster_peer: Some((peer, leader_only_empty)),
             turns: None,
         }
     }
@@ -446,15 +450,21 @@ impl WsRing<'_> {
 
     /// Once-per-warpgroup arrival freeing the WGMMA slot at `at`, guarded by `pred` (`%p_rel` or `%p_held`, which
     /// holds only on thread `%r_twg == 0` of each consumer warpgroup), plus the cluster peer CTA's empty barrier
-    /// symmetrically when running in a 2-CTA peer-sliced multicast cluster.
+    /// symmetrically when peer-sliced or from rank 1 (`%p_peer`) to leader rank 0 when leader-only multicast.
     fn free_wgmma_slot(&self, body: &mut Vec<String>, at: &str, pred: &str) {
         body.push(format!("@{pred} add.u32 %r_fbar, {}, {at};", self.empty));
         body.push(format!("@{pred} {} [%r_fbar];", self.arrive));
-        if let Some(peer) = self.cluster_peer {
-            body.push(format!("@{pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
-            body.push(format!("@{pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+        if let Some((peer, leader_only)) = self.cluster_peer {
+            let remote_pred = if leader_only {
+                body.push(format!("and.pred %p_wrap, {pred}, %p_peer;"));
+                "%p_wrap"
+            } else {
+                pred
+            };
+            body.push(format!("@{remote_pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
+            body.push(format!("@{remote_pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
             body.push(format!(
-                "@{pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
+                "@{remote_pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
             ));
         }
     }
@@ -688,7 +698,7 @@ impl WsRing<'_> {
             empty: self.empty.into(),
             wait: self.wait.into(),
             arrive: self.arrive.into(),
-            cluster_peer: self.cluster_peer.map(Into::into),
+            cluster_peer: self.cluster_peer.map(|(p, leader_only)| (p.into(), leader_only)),
             turns: self
                 .turns
                 .map(|turns| Box::new(OwnedTurns {

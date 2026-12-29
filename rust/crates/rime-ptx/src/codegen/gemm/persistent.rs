@@ -1695,9 +1695,17 @@ fn build_stage4_hopper_wgmma(
         body.push("shr.u32 %r_clx, %r_cx, 1;".into());
         body.push("mov.u32 %r_rank, %cluster_ctarank;".into());
         body.push("setp.eq.u32 %p_leader, %r_rank, 0;".into());
+        body.push("setp.ne.u32 %p_peer, %r_rank, 0;".into());
         body.push("xor.b32 %r_peer, %r_rank, 1;".into());
         body.push("mov.u16 %rh_mcast, 3;".into());
     }
+    let mcast_peer_sliced = mcast
+        && hopper_mcast_b_peer_sliced(
+            req.dtype,
+            b_kn_swz,
+            plan.tile_n,
+            if is_swiglu { 2 } else { 0 },
+        );
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
     body.push(format!("add.u32 %r_full_bars, %r_smem, {bars_base};"));
@@ -1708,11 +1716,22 @@ fn build_stage4_hopper_wgmma(
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
-    let empty_count = if mcast { leader_empty_count } else { local_empty_count };
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {empty_count};"));
+        if mcast && !mcast_peer_sliced {
+            // Only rank 0 (`%p_leader`) multicasts B to both CTAs; rank 1 loads only local A, so
+            // rank 0's empty barrier awaits both CTAs while rank 1's awaits only its own consumers.
+            body.push(format!(
+                "@%p_leader mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {leader_empty_count};"
+            ));
+            body.push(format!(
+                "@%p_peer mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {local_empty_count};"
+            ));
+        } else {
+            let empty_count = if mcast { leader_empty_count } else { local_empty_count };
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {empty_count};"));
+        }
         if plan.pingpong {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars1 + {off}], {full_arrivals};"));
         }
@@ -1751,7 +1770,7 @@ fn build_stage4_hopper_wgmma(
     // `piter % 2`'s, each tile's slots filling on its warpgroup's full barriers (`%r_fb_sel`).
     let full = if plan.pingpong { "%r_fb_sel" } else { "%r_full_bars" };
     let ring = if mcast {
-        WsRing::acquiring_cluster(stages, stage_stride, full, "%r_empty_bars", "%r_peer")
+        WsRing::acquiring_cluster(stages, stage_stride, full, "%r_empty_bars", "%r_peer", !mcast_peer_sliced)
     } else {
         WsRing::acquiring(stages, stage_stride, full, "%r_empty_bars")
     };
@@ -1899,12 +1918,7 @@ fn build_stage4_hopper_wgmma(
             b_kn_swz,
             if !mcast {
                 TmaLoadCluster::Local
-            } else if hopper_mcast_b_peer_sliced(
-                req.dtype,
-                b_kn_swz,
-                plan.tile_n,
-                if is_swiglu { 2 } else { 0 },
-            ) {
+            } else if mcast_peer_sliced {
                 TmaLoadCluster::PeerSlicedMulticast { mask: "%rh_mcast", rank: "%r_rank" }
             } else {
                 TmaLoadCluster::Multicast("%rh_mcast")
@@ -2621,7 +2635,7 @@ fn build_stage4_hopper_wgmma(
         ),
     ];
     if mcast {
-        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_leader"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_leader", "%p_peer"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]));
         reg_decls.push(PtxRegDecl::named(
             PtxType::U32,

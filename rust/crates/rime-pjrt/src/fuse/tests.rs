@@ -4285,13 +4285,31 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
             })
             .flatten()
             .collect();
-        assert_eq!(gemm_launches.len(), 1, "{sku}: expected one rime.gemm launch");
+        assert!(
+            matches!(gemm_launches.len(), 1 | 2),
+            "{sku}: expected 1 direct or 2 ordered split-K rime.gemm launches, got {}",
+            gemm_launches.len()
+        );
+        assert!(
+            !compiled
+                .steps
+                .iter()
+                .any(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")),
+            "{sku}: lossless cast round-trips must cancel without loop kernels"
+        );
         assert!(
             gemm_launches[0].code.abi.tma_expectations.len() >= 2,
             "{sku}: both A and B must keep hardware TMA descriptors (no software-staged no-op prologue), got {}",
             gemm_launches[0].code.abi.tma_expectations.len()
         );
-        assert_eq!(compiled.workspace, 0, "{sku}: no workspace expected for bare TMA GEMM");
+        if gemm_launches.len() == 1 {
+            assert_eq!(compiled.workspace, 0, "{sku}: no workspace expected for single-launch bare TMA GEMM");
+        } else {
+            assert!(
+                gemm_launches[0].zeroed_scratch_regions.is_empty(),
+                "{sku}: ordered split-K pair must not zero scratch"
+            );
+        }
     }
 
     // Lossy round-trips (`f32 -> bf16 -> f32`, `bf16 -> f16 -> bf16`, `s8 -> u16 -> s8`) must NOT cancel.

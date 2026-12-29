@@ -3101,20 +3101,33 @@ fn gemm_tile(
                     && matches!(req.output_dtype, GemmOutputDType::F32)
                     && matches!(req.epilogue, GemmEpilogue::Plain)
                     && !req.accumulate;
-                if let Some(ep) =
-                    crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family)
-                {
-                    if drain.is_pair() {
-                        // Scratch reductions and ordered partial planes coalesce through SMEM one
-                        // subtile at a time (no TMA double buffering), so retain one 64-row box
-                        // per consumer warpgroup.
-                        plan.smem_bytes = if eligible_sums {
-                            base_smem.saturating_add(plan.warpgroups.saturating_mul(ep.sub_bytes))
+                if drain.is_pair() {
+                    // Scratch reductions and ordered partial planes coalesce through SMEM one
+                    // subtile at a time (no TMA double buffering), so budget one 64-row box per
+                    // consumer warpgroup directly against `max_smem_bytes` (Hopper WGMMA
+                    // `setmaxnreg` always limits residency to 1 CTA/SM).
+                    if eligible_sums {
+                        let avail = facts.max_smem_bytes.saturating_sub(base_smem);
+                        let (atom, _, _) = crate::codegen::gemm::plan::hopper_epilogue_tma_box(
+                            req,
+                            family,
+                            plan.warpgroups,
+                            plan.tile_n,
+                            avail,
+                            plan.uses_tma || plan.b_uses_tma,
+                            plan.persistent,
+                        );
+                        plan.smem_bytes = if atom > 0 {
+                            base_smem.saturating_add(plan.warpgroups.saturating_mul(64 * atom))
                         } else {
                             base_smem
                         };
+                    } else {
+                        plan.smem_bytes = base_smem;
                     }
-                } else {
+                } else if crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family)
+                    .is_none()
+                {
                     plan.smem_bytes = base_smem;
                 }
             }

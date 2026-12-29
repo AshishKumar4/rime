@@ -2093,7 +2093,11 @@ mod tests {
                 "H100 {m}x{k}x{n}: ctas={ctas} sms={} plan={direct:?}",
                 facts.multiprocessors
             );
-            assert!(plan_stage4_gemm_pair(spec, facts, hooks).unwrap().is_none());
+            let auto_pair = plan_stage4_gemm_pair(spec, facts, hooks).unwrap();
+            assert!(
+                auto_pair.as_ref().is_none_or(|p| !p.zero_scratch),
+                "H100 {m}x{k}x{n}: wave-filling direct grid must never emit atomic+memset split pair",
+            );
             let pinned = Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 2, ..spec.req }, ..spec };
             let pair = plan_stage4_gemm_pair(pinned, facts, hooks).unwrap().unwrap();
             assert_eq!(pair.sums.launch_plan.unwrap().splits, 2);
@@ -12852,12 +12856,15 @@ mod tests {
             }
         }
 
-        // 3. Verify H100 CM02 keeps independent `cl = 1` tiles with `stages >= 3` on C256 decode
-        //    and large-M prefill (explicit `requested_tile_m = 256` above still exercises 2×1 mcast).
+        // 3. Verify H100 CM02 keeps pipelined `stages >= 3` across C128..large-M shapes, keeping
+        //    `cl = 1` when `M < 256` and admitting first-pass `2×1` cluster multicast only at `M >= 256`,
+        //    and certify leader-only non-peer-sliced `2×1` multicast (`b_kn=true, N=64, K=776, st=3`)
+        //    under full protocol + PTX emulator verification (no mbarrier phase-lap race).
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let _ = BufferDType::Bf16;
         for (m, n, k) in [
-            (256u32, 4096u32, 4096u32),
+            (128u32, 4096u32, 4096u32),
+            (256, 4096, 4096),
             (256, 6144, 4096),
             (256, 24576, 4096),
             (8448, 24576, 4096),
@@ -12883,9 +12890,65 @@ mod tests {
             )
             .unwrap();
             assert!(
-                plan.cluster_ctas == 1 && plan.stages >= 3,
-                "H100 CM02 must keep independent cl=1 stages>=3 on {m}x{n}x{k}: got {plan:?}"
+                plan.stages >= 3 && (plan.cluster_ctas == 1 || (m >= 256 && plan.cluster_ctas == 2 && plan.tile_m == 256)),
+                "H100 CM02 must keep stages>=3 and cl=1 for M<256 (2x1 mcast only for M>=256) on {m}x{n}x{k}: got {plan:?}"
             );
+        }
+        {
+            let mut f2 = h100;
+            f2.multiprocessors = 2;
+            let (lm, lk, ln) = (256usize, 776usize, 64usize);
+            let lspec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    m: lm as u32,
+                    n: ln as u32,
+                    k: lk as u32,
+                    output_dtype: GemmOutputDType::F32,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: 256,
+                    requested_tile_n: 64,
+                    requested_tile_k: 192,
+                    requested_stages: 3,
+                    ..base_stage4_req()
+                },
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let lkern = emit_stage4_gemm_ptx_with_facts(lspec, f2)
+                .expect("leader-only non-peer-sliced Hopper 2x1 b_kn N=64 multicast must certify");
+            assert_eq!(lkern.formal_abi.required_cluster, [2, 1, 1]);
+            let la: Vec<f32> = (0..lm * lk).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.125).collect();
+            let lb: Vec<f32> = (0..lk * ln).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.125).collect();
+            let a_exp = &lkern.formal_abi.tma_expectations[0];
+            let b_exp = &lkern.formal_abi.tma_expectations[1];
+            let o_exp = &lkern.formal_abi.tma_expectations[2];
+            let lres = run_ptx_grid_3d(
+                &lkern.ptx_text,
+                [2, 1, 1],
+                lkern.threads_per_block,
+                lkern.smem_bytes,
+                &[
+                    ("tmap_a", ParamVal::TensorMap(TmaDesc::tiled(0, [lk as u64, lm as u64], [lk as u64 * 2], [a_exp.box_dim[0] as u64, a_exp.box_dim[1] as u64], 2, a_exp.swizzle))),
+                    ("tmap_b", ParamVal::TensorMap(TmaDesc::tiled(1, [ln as u64, lk as u64], [ln as u64 * 2], [b_exp.box_dim[0] as u64, b_exp.box_dim[1] as u64], 2, b_exp.swizzle))),
+                    ("tmap_out", ParamVal::TensorMap(TmaDesc::tiled(2, [ln as u64, lm as u64], [ln as u64 * 4], [o_exp.box_dim[0] as u64, o_exp.box_dim[1] as u64], 4, o_exp.swizzle))),
+                    ("p_m", ParamVal::U32(lm as u32)),
+                    ("p_n", ParamVal::U32(ln as u32)),
+                    ("p_k", ParamVal::U32(lk as u32)),
+                ],
+                vec![bf16_bytes(&la), bf16_bytes(&lb), vec![0u8; lm * ln * 4]],
+            );
+            let lgot: Vec<f32> = lres.buffers[2].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            for r in [0usize, 63, 127, 128, 191, 255] {
+                for c in [0usize, 15, 32, 63] {
+                    let want: f32 = (0..lk).map(|p| bf16_to_f32(f32_to_bf16(la[r * lk + p])) * bf16_to_f32(f32_to_bf16(lb[p * ln + c]))).sum();
+                    assert!((lgot[r * ln + c] - want).abs() <= 1e-2 * want.abs().max(1.0), "leader-only 2x1 b_kn mismatch ({r},{c}): got {} want {want}", lgot[r * ln + c]);
+                }
+            }
         }
         // 4. Legacy non-persistent `emit_gemm_ptx` on Hopper with `cluster_ctas = 2` keeps independent
         //    128-row A boxes (`check_transactions` passes with 32,768 B TMA tx).

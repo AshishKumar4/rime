@@ -2684,6 +2684,20 @@ mod tests {
         (plan, compiled)
     }
 
+    fn plan_and_compile_launches_standalone(
+        composite: &str,
+        tgt: DeviceTarget,
+        operands: Vec<TensorDesc>,
+        results: Vec<TensorDesc>,
+        attrs: Vec<(String, AttrValue)>,
+        has_inplace_accumulator: bool,
+    ) -> (RegionPlanResponse, Vec<crate::wire::KernelLaunchSpec>) {
+        let (plan, compiled) = plan_and_compile_emitted_mode(
+            composite, tgt, operands, results, attrs, has_inplace_accumulator, true,
+        );
+        (plan, compiled.response.launches)
+    }
+
     fn plan_and_compile_launches(
         composite: &str,
         tgt: DeviceTarget,
@@ -4269,7 +4283,7 @@ mod tests {
         );
         assert_eq!(splitk_atomic.zeroed_output_indices, vec![0]);
 
-        let (_, splitk_auto) = plan_and_compile_launches(
+        let (_, splitk_auto) = plan_and_compile_launches_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -4308,7 +4322,7 @@ mod tests {
         assert_eq!(kn17_clc.tma_descriptors.len(), 1);
         assert!(kn17_clc.zeroed_output_indices.is_empty());
 
-        let (_, kn17_split) = plan_and_compile_launches(
+        let (_, kn17_split) = plan_and_compile_launches_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
             kn17_ops,
