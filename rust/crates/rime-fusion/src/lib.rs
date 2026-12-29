@@ -2557,6 +2557,7 @@ mod tests {
                 "singleton_tr_param",
                 "same_dt_convert_param",
                 "one_input_concat_param",
+                "zero_pad_concat_param",
                 "broadcast",
                 "slice",
                 "opaque",
@@ -2585,6 +2586,11 @@ mod tests {
                     "one_input_concat_param" => {
                         let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
                         g.push_node(Op::Concatenate { dim: 0 }, vec![r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "zero_pad_concat_param" => {
+                        let (_, empty) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [0, 64, 96])]);
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Concatenate { dim: 0 }, vec![empty[0], r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
                     }
                     "broadcast" => {
                         let (_, s) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [96])]);

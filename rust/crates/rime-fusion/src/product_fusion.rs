@@ -1098,17 +1098,29 @@ const fn produces_fresh_writable_buffer(op: &Op) -> bool {
     )
 }
 
-/// If `node` can lower as a zero-copy buffer alias of its sole operand (`Reshape`, `Bitcast`,
-/// same-dtype `Convert`, 1-input `Concatenate`, or a `Transpose` keeping all non-unit axes in
-/// ascending order), returns that operand.
+/// If `node` can lower as a zero-copy buffer alias of one operand (`Reshape`, `Bitcast`,
+/// same-dtype `Convert`, `Concatenate` with a single non-empty operand, or a `Transpose` keeping
+/// all non-unit axes in ascending order), returns that operand.
 fn zero_copy_view_source(graph: &Graph, node: &crate::ir::Node) -> Option<ValueId> {
-    if node.operands.len() != 1 || node.results.len() != 1 {
+    if node.results.len() != 1 {
+        return None;
+    }
+    if matches!(node.op, Op::Concatenate { .. }) {
+        let mut non_empty = node
+            .operands
+            .iter()
+            .copied()
+            .filter(|&op| graph.value_shape(op).num_elements() != Some(0));
+        let first = non_empty.next()?;
+        return non_empty.next().is_none().then_some(first);
+    }
+    if node.operands.len() != 1 {
         return None;
     }
     let src = node.operands[0];
     let res = node.results[0];
     let is_view = match &node.op {
-        Op::Reshape | Op::Bitcast | Op::Concatenate { .. } => true,
+        Op::Reshape | Op::Bitcast => true,
         Op::Convert => graph.value_shape(src).dtype == graph.value_shape(res).dtype,
         Op::Transpose { perm } => {
             let src_dims = &graph.value_shape(src).dims;
