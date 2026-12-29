@@ -4560,10 +4560,10 @@ fn rank_dense_gemm_tiles_pass(
                 vec![16]
             } else if m_per_g <= 16 {
                 vec![16, 32]
-            } else if m_per_g <= 32 {
-                vec![16, 32, 64]
+            } else if m_per_g <= 64 {
+                vec![32, 64]
             } else {
-                vec![16, 32, 64, 128]
+                vec![32, 64, 128]
             };
             (ms, n_step, n_cap, 128 * 128, 8)
         } else {
