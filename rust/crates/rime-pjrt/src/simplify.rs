@@ -481,24 +481,49 @@ fn all_leaf_slices(
     true
 }
 
-/// If `root` is a pure disjoint full-coverage dim-0 `DynamicUpdateSlice` chain over an
-/// order-independent seed, returns its constituent `(update, start)` pieces ordered by `start[0]`.
-fn collect_full_coverage_dus(
+/// If `root` is a pure disjoint full-coverage dim-0 bank (`DynamicUpdateSlice` chain over an
+/// order-independent seed, or dim-0 `Concatenate` of device slices with no order-dependent empty
+/// operands), returns its constituent `(piece, start)` entries ordered by `start[0]`.
+fn collect_full_coverage_bank(
     program: &Program,
     root: Value,
     duses: &HashMap<Value, (Value, Value, Vec<u64>)>,
+    concats: &HashMap<Value, (usize, Vec<Value>)>,
+    hosted: &HashSet<Value>,
     order_dependent: &HashSet<Value>,
 ) -> Option<Vec<(Value, Vec<u64>)>> {
     let bank_dims = &program.values[root].dims;
     if bank_dims.is_empty() || bank_dims.contains(&0) {
         return None;
     }
+    if let Some((0, operands)) = concats.get(&root) {
+        let mut pieces = Vec::with_capacity(operands.len());
+        let mut offset = 0u64;
+        for &op in operands {
+            let op_dims = &program.values[op].dims;
+            if op_dims.contains(&0) {
+                if order_dependent.contains(&op) {
+                    return None;
+                }
+                continue;
+            }
+            if hosted.contains(&op) || op_dims.len() != bank_dims.len() || op_dims[1..] != bank_dims[1..] {
+                return None;
+            }
+            let mut start = vec![0u64; bank_dims.len()];
+            start[0] = offset;
+            offset = offset.checked_add(op_dims[0])?;
+            pieces.push((op, start));
+        }
+        return (!pieces.is_empty() && offset == bank_dims[0]).then_some(pieces);
+    }
     let mut cur = root;
     let mut pieces: Vec<(u64, u64, Value, Vec<u64>)> = Vec::new();
     while let Some((old, upd, u_start)) = duses.get(&cur) {
         let (old, upd) = (*old, *upd);
         let upd_dims = &program.values[upd].dims;
-        if upd_dims.contains(&0)
+        if hosted.contains(&upd)
+            || upd_dims.contains(&0)
             || upd_dims.len() != bank_dims.len()
             || upd_dims[1..] != bank_dims[1..]
             || u_start[1..].iter().any(|&s| s != 0)
@@ -677,14 +702,13 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 transposes.clear();
                 converts.clear();
                 same_bytes.clear();
-                concats.clear();
                 slices.clear();
                 gather_defs.clear();
                 gather_memo.clear();
-                // Decompose any pure disjoint full-coverage DUS bank fenced by this `Op::Barrier`
-                // into its individual slices inside the exact same barrier when every post-barrier
-                // consumer is provably a contained static slice, preserving full barrier ordering
-                // while eliminating the monolithic bank and letting slices free individually.
+                // Decompose any pure disjoint full-coverage dim-0 DUS or `Concatenate` bank fenced
+                // by this `Op::Barrier` into its individual slices inside the exact same barrier
+                // when every post-barrier consumer is provably a contained static slice, preserving
+                // full barrier ordering while eliminating the monolithic bank.
                 let mut op_counts: HashMap<Value, usize> = HashMap::new();
                 for &op in &node.operands {
                     *op_counts.entry(op).or_insert(0) += 1;
@@ -698,7 +722,14 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         && !hosted.contains(&op)
                         && !hosted.contains(&res)
                         && !live_non_slice.contains(&op)
-                        && let Some(pieces) = collect_full_coverage_dus(program, op, &duses, &order_dependent)
+                        && let Some(pieces) = collect_full_coverage_bank(
+                            program,
+                            op,
+                            &duses,
+                            &concats,
+                            &hosted,
+                            &order_dependent,
+                        )
                         && all_leaf_slices(program, res, &consumers_of, &total_uses, &live_non_slice, &mut leaves)
                         && !leaves.is_empty()
                         && leaves.iter().all(|(od, st, sr)| {
@@ -708,11 +739,16 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                             })
                         })
                     {
-                        let res_labels: Vec<String> = program
-                            .origins
-                            .get(&res)
-                            .map(|o| o.names.clone())
-                            .unwrap_or_default();
+                        let mut bank_labels: Vec<String> = Vec::new();
+                        for src_val in [op, res] {
+                            if let Some(o) = program.origins.get(&src_val) {
+                                for label in &o.names {
+                                    if !bank_labels.contains(label) {
+                                        bank_labels.push(label.clone());
+                                    }
+                                }
+                            }
+                        }
                         let mut dedup: HashMap<Value, Value> = HashMap::new();
                         let mut pieces_bar = Vec::with_capacity(pieces.len());
                         for (upd, u_start) in pieces {
@@ -720,16 +756,13 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                                 let shape = program.values[upd].clone();
                                 program.values.push(shape);
                                 let v = program.values.len() - 1;
-                                if let Some(mut origin) = program.origins.get(&upd).cloned() {
-                                    for label in &res_labels {
-                                        if !origin.names.contains(label) {
-                                            origin.names.push(label.clone());
-                                        }
+                                let mut origin = program.origins.get(&upd).cloned().unwrap_or_default();
+                                for label in &bank_labels {
+                                    if !origin.names.contains(label) {
+                                        origin.names.push(label.clone());
                                     }
-                                    program.origins.insert(v, origin);
-                                } else if !res_labels.is_empty() {
-                                    let mut origin = crate::program::Origin::default();
-                                    origin.names.clone_from(&res_labels);
+                                }
+                                if !origin.names.is_empty() || origin.name.is_some() || origin.source.is_some() {
                                     program.origins.insert(v, origin);
                                 }
                                 new_operands.push(upd);
@@ -1197,7 +1230,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     let orig = same_bytes.get(&src).copied().unwrap_or(src);
                     same_bytes.insert(dst, orig);
                 }
-                if let Op::Concatenate { dim } = node.op {
+                if let Op::Concatenate { dim } = node.op
+                    && !hosted.contains(&node.results[0])
+                {
                     concats.insert(node.results[0], (dim, node.operands.clone()));
                 }
                 if let (Op::Slice { start, stride }, &[src]) = (&node.op, &node.operands[..]) {
@@ -1245,9 +1280,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
 }
 
 /// Transfers `checkpoint_name` origin labels from every `same`-eliminated value to its canonical
-/// root before `rename`, covering identity converts, full slices, CSE, shape round trips, and
-/// constant full-tensor `DynamicUpdateSlice` folding uniformly.
-fn propagate_same_origins(program: &mut Program, same: &HashMap<Value, Value>) {
+/// root before `rename` or placement, covering identity converts, full slices, CSE, shape round
+/// trips, constant full-tensor `DynamicUpdateSlice` folding, and `fuse`'s `views.same` aliases.
+pub(crate) fn propagate_same_origins(program: &mut Program, same: &HashMap<Value, Value>) {
     let mut pairs: Vec<(Value, Value)> = same.iter().map(|(&from, &to)| (from, to)).collect();
     pairs.sort_unstable_by_key(|&(from, _)| from);
     for (from, mut root) in pairs {
