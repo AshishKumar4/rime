@@ -1199,8 +1199,9 @@ fn build_vec_gqa_decode_kernel(
 
         // 2d. Parallel warp-butterfly `(m, l)` combine + in-warp subwarp `O` butterfly + parallel `v4.f32`
         // cross-warp reduction directly into vectorized global stores (replaces `g_blk * subwarps` serialized barriers).
-        let workspace_bytes = g_blk * (dqk + dv) * 4;
-        let batch_ml = g_blk * subwarps * 8 <= workspace_bytes;
+        // Stage batched `(m, l)` in `%r_o_base` (disjoint from `%r_q_base`, which `L_KV_LOOP` still reads until
+        // the first `bar.sync 0` below), falling back to the disjoint 128B header at `%r_smem_base` for `dv < 2*subwarps`.
+        let batch_ml = subwarps * 2 <= dv;
         let emit_ml_and_inwarp_o = |body: &mut Vec<String>, g: u32, ml_base_reg: &str, ml_off: u32| {
             body.extend([
                 "mov.f32 %f_tmp, 0fff800000;".into(),
@@ -1256,21 +1257,22 @@ fn build_vec_gqa_decode_kernel(
                 body.extend([
                     format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
                     "and.pred %p_tmp, %p_sl0, %p_gok;".into(),
-                    format!("add.u32 %r_saddr, %r_q_base, {ml_off};"),
+                    format!("add.u32 %r_saddr, %r_o_base, {ml_off};"),
                     "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
                     format!("@%p_tmp st.shared.v2.f32 [%r_saddr], {{%f_m{g}, %f_l{g}}};"),
                 ]);
             }
+            // Orders all warps' `(m, l)` stores into `%r_o_base` AND confirms all `L_KV_LOOP` reads of `%r_q_base` finished.
             body.push("bar.sync 0;".into());
             for g in 0..g_blk {
                 body.extend([
                     format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
                     format!("@!%p_gok bra L_ML_SKIP_{g};"),
                 ]);
-                emit_ml_and_inwarp_o(&mut body, g, "%r_q_base", g * subwarps * 8);
+                emit_ml_and_inwarp_o(&mut body, g, "%r_o_base", g * subwarps * 8);
                 body.push(format!("L_ML_SKIP_{g}:"));
             }
-            // Protect all warps' `(m, l)` reads before reusing `%r_q_base` for cross-warp `O` staging.
+            // Protect all warps' `(m, l)` reads before reusing `[%r_q_base .. +g_blk*(dqk+dv)*4)` for cross-warp `O` staging.
             body.push("bar.sync 0;".into());
         } else {
             for g in 0..g_blk {
