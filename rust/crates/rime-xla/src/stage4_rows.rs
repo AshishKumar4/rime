@@ -4541,18 +4541,28 @@ mod tests {
             scratch_dir: None,
         }).is_err());
 
-        // Legacy RXS4 v6 tag-11 channel scan bytes (0-byte unit scale and 4-byte non-unit scale,
-        // no lane trailer) decode to general scalar `vec_lanes = 1`, compile cleanly on odd 511
-        // channels, and reject non-canonical `vec_lanes = 1` / invalid `vec_lanes = 3` trailers.
-        let mut legacy_unit = v4_plan.backend_config;
-        assert_eq!(legacy_unit.pop(), Some(4));
+        // Frozen RXS4 v6 tag-11 channel scan bytes (header: magic "RXS4", abi 6, sm_103a=1031,
+        // smem=232448, sm_count=148; body: tag=11, op=Add(0), flags=0x20, threads=128) with
+        // 0-byte unit scale and 4-byte 0.5f32 scale decode to general scalar `vec_lanes = 1`,
+        // round-trip bit-identically, compile cleanly on odd 511 channels, and reject bad trailers.
+        let legacy_unit: Vec<u8> = vec![
+            b'R', b'X', b'S', b'4',
+            6, 0, 0, 0,
+            0x07, 0x04,
+            0x00, 0x8C, 0x03, 0x00,
+            0x94, 0x00, 0x00, 0x00,
+            11, 0, 0x20,
+            128, 0, 0, 0,
+        ];
         let mut legacy_scaled = legacy_unit.clone();
-        legacy_scaled.extend_from_slice(&0.5f32.to_bits().to_le_bytes());
+        legacy_scaled.extend_from_slice(&[0x00, 0x00, 0x00, 0x3F]); // 0.5f32 LE
         for (kind, cfg, want_scale) in [
             ("0-byte unit", &legacy_unit, 1.0f32),
             ("4-byte scaled", &legacy_scaled, 0.5f32),
         ] {
-            let (dec, _, _) = Stage4RowsPlan::decode(cfg).expect("decode legacy RXS4 v6 channel scan");
+            let (dec, max_smem, sms) =
+                Stage4RowsPlan::decode(cfg).expect("decode frozen RXS4 v6 tag-11 channel scan");
+            assert_eq!(dec.encode(max_smem, sms).unwrap(), *cfg, "{kind} round-trip");
             assert!(
                 matches!(
                     dec,
