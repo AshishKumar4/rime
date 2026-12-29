@@ -2,12 +2,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::abi::{FormalKernelAbi, KernelParamBinding};
+use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::hooks::Dtype as HookDtype;
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+use rime_ptx::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
 /// Index of a value in [`Graph::values`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

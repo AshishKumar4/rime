@@ -11,7 +11,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rime_ptx::codegen::abi::KernelParamBinding;
 use rime_ptx::codegen::cost::{RowPriceSpec, gated_read_price_opts, resolve_row_plan_seconds};
 use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -23,6 +22,7 @@ use rime_ptx::codegen::rows::{
     GatedReadHooks, GatedReadSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, PrefixScanOp,
     plan_gather_row_with_facts, plan_gated_read_with_facts, plan_mhc_collapsed_norm_with_options,
 };
+use rime_ptx::codegen::tma::KernelParamBinding;
 
 use crate::RewriteOptions;
 use crate::hook_build::{
@@ -1747,6 +1747,7 @@ fn hook_dtype_to_row_io(dt: rime_ptx::codegen::hooks::Dtype) -> Option<Reduction
     }
 }
 
+#[derive(Default)]
 struct ParsedMhcCollapsedAttrs {
     streams: u32,
     backward: bool,
@@ -1770,28 +1771,19 @@ fn parse_mhc_collapsed_attrs(attrs: &[(String, AttrVal)]) -> Option<ParsedMhcCol
     if has_duplicate_attrs(attrs) {
         return None;
     }
-    let mut streams = 0u32;
+    let mut parsed = ParsedMhcCollapsedAttrs {
+        has_weight: true,
+        eps_bits: 1e-6f32.to_bits(),
+        ..Default::default()
+    };
     let mut backward: Option<bool> = None;
-    let mut has_weight = true;
-    let mut weight_offset = false;
-    let mut after_cast = false;
-    let mut weight_first = false;
-    let mut inverse_rounded = false;
-    let mut has_read_cotangent = false;
-    let mut formed: Option<HookProgram> = None;
-    let mut epilogue: Option<HookProgram> = None;
     let mut hook_text: Option<&str> = None;
     let mut hook_outs_text: Option<&str> = None;
-    let mut explicit_io: Option<ReductionIoDType> = None;
-    let mut explicit_out: Option<ReductionIoDType> = None;
-    let mut explicit_weight: Option<ReductionIoDType> = None;
-    let mut eps_bits = 1e-6f32.to_bits();
-    let mut launch = RowLaunchAttrs::default();
     for (k, v) in attrs {
         match k.as_str() {
             "streams" => {
                 let AttrVal::I64(x) = v else { return None };
-                streams = u32::try_from(*x).ok()?;
+                parsed.streams = u32::try_from(*x).ok()?;
             }
             "backward" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -1799,35 +1791,35 @@ fn parse_mhc_collapsed_attrs(attrs: &[(String, AttrVal)]) -> Option<ParsedMhcCol
             }
             "has_weight" => {
                 let AttrVal::Bool(b) = v else { return None };
-                has_weight = *b;
+                parsed.has_weight = *b;
             }
             "weight_offset" => {
                 let AttrVal::Bool(b) = v else { return None };
-                weight_offset = *b;
+                parsed.weight_offset = *b;
             }
             "after_cast" => {
                 let AttrVal::Bool(b) = v else { return None };
-                after_cast = *b;
+                parsed.after_cast = *b;
             }
             "weight_first" => {
                 let AttrVal::Bool(b) = v else { return None };
-                weight_first = *b;
+                parsed.weight_first = *b;
             }
             "inverse_rounded" => {
                 let AttrVal::Bool(b) = v else { return None };
-                inverse_rounded = *b;
+                parsed.inverse_rounded = *b;
             }
             "has_read_cotangent" => {
                 let AttrVal::Bool(b) = v else { return None };
-                has_read_cotangent = *b;
+                parsed.has_read_cotangent = *b;
             }
             "formed" => {
                 let AttrVal::Str(s) = v else { return None };
-                formed = Some(HookProgram::parse(s).ok()?);
+                parsed.formed = Some(HookProgram::parse(s).ok()?);
             }
             "epilogue_hook" => {
                 let AttrVal::Str(s) = v else { return None };
-                epilogue = Some(HookProgram::parse(s).ok()?);
+                parsed.epilogue = Some(HookProgram::parse(s).ok()?);
             }
             "hook" => {
                 let AttrVal::Str(s) = v else { return None };
@@ -1839,15 +1831,15 @@ fn parse_mhc_collapsed_attrs(attrs: &[(String, AttrVal)]) -> Option<ParsedMhcCol
             }
             "io_dtype" => {
                 let AttrVal::Str(s) = v else { return None };
-                explicit_io = Some(parse_io_dtype_str(s)?);
+                parsed.explicit_io = Some(parse_io_dtype_str(s)?);
             }
             "out_dtype" => {
                 let AttrVal::Str(s) = v else { return None };
-                explicit_out = Some(parse_io_dtype_str(s)?);
+                parsed.explicit_out = Some(parse_io_dtype_str(s)?);
             }
             "weight_dtype" => {
                 let AttrVal::Str(s) = v else { return None };
-                explicit_weight = Some(parse_io_dtype_str(s)?);
+                parsed.explicit_weight = Some(parse_io_dtype_str(s)?);
             }
             "eps" => {
                 let AttrVal::F64(f) = v else { return None };
@@ -1855,46 +1847,29 @@ fn parse_mhc_collapsed_attrs(attrs: &[(String, AttrVal)]) -> Option<ParsedMhcCol
                 if !eps.is_finite() {
                     return None;
                 }
-                eps_bits = eps.to_bits();
+                parsed.eps_bits = eps.to_bits();
             }
             other => {
-                if !launch.parse_attr(other, v, true, true)? {
+                if !parsed.launch.parse_attr(other, v, true, true)? {
                     return None;
                 }
             }
         }
     }
-    let backward = backward?;
-    if streams == 0 {
+    parsed.backward = backward?;
+    if parsed.streams == 0 {
         return None;
     }
-    let cotangent = match (hook_text, hook_outs_text) {
+    parsed.cotangent = match (hook_text, hook_outs_text) {
         (None, None) => None,
-        (Some(text), Some(outs_str)) if backward => {
+        (Some(text), Some(outs_str)) if parsed.backward => {
             let prog = HookProgram::parse(text).ok()?;
-            let outs = CollapsedHookOut::parse_list(outs_str, &prog, streams).ok()?;
+            let outs = CollapsedHookOut::parse_list(outs_str, &prog, parsed.streams).ok()?;
             Some((prog, outs))
         }
         _ => return None,
     };
-    Some(ParsedMhcCollapsedAttrs {
-        streams,
-        backward,
-        has_weight,
-        weight_offset,
-        after_cast,
-        weight_first,
-        inverse_rounded,
-        has_read_cotangent,
-        formed,
-        epilogue,
-        cotangent,
-        explicit_io,
-        explicit_out,
-        explicit_weight,
-        eps_bits,
-        launch,
-    })
+    Some(parsed)
 }
 
 /// Fuses upstream `formed=` stream prologues (private parted elementwise ops / casts / stream-stack
