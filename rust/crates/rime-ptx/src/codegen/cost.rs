@@ -3362,7 +3362,9 @@ fn product_price<E>(
             (busiest_full * u64::from(plan.tile_n) + busiest_rem * rem_n) as f64;
         let extra_cols = (busiest_cols - (busiest_total as f64) * mean_cols).max(0.0);
         if extra_cols > 0.0 {
-            let split_k = product.k.div_ceil(splits as u32);
+            let split_k = gemm_cta_k_steps(&product, plan)
+                .saturating_mul(plan.tile_k)
+                .min(product.k);
             let b_row_b = if product.scale_mode.is_weight_only() {
                 weight_bytes(product.scale_mode, split_k)
             } else {
