@@ -9397,9 +9397,14 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let b3 = m.op(0, Op::DynamicUpdateSlice, &[b2, r2, c2, z0, z0, z0], (Element::F32, &[3, 2, 16, 16]));
         let rev = m.op(0, Op::Reverse { dims: vec![0] }, &[b3], (Element::F32, &[3, 2, 16, 16]));
         let flat = m.op(0, Op::Reshape, &[rev], (Element::F32, &[3, 32, 16]));
-        // Computed constant indices (2 - 2 = 0, 2 - 1 = 1, 2 - 0 = 2) with unrelated barrier in between.
+        // Computed constant indices including `select(i < 0, i + 3, i)` negative-index
+        // normalization (exercising Pred pre-folding in `simplify`) across an unrelated barrier.
+        let c3 = m.splat(0, Element::S32, &[], 3);
+        let neg2 = m.splat(0, Element::S32, &[], -2);
+        let is_neg = m.op(0, Op::Compare(Compare::Lt), &[neg2, z0], (Element::Pred, &[]));
+        let wrapped = m.op(0, Op::Binary(Binary::Add), &[neg2, c3], (Element::S32, &[]));
         let i0 = m.op(0, Op::Binary(Binary::Subtract), &[c2, c2], (Element::S32, &[]));
-        let i1 = m.op(0, Op::Binary(Binary::Subtract), &[c2, c1], (Element::S32, &[]));
+        let i1 = m.op(0, Op::Select, &[is_neg, wrapped, neg2], (Element::S32, &[]));
         let i2 = m.op(0, Op::Binary(Binary::Subtract), &[c2, z0], (Element::S32, &[]));
         let s0 = m.op(0, Op::DynamicSlice, &[flat, i0, z0, z0], (Element::F32, &[1, 32, 16]));
         let aux_b3 = m.value(Element::F32, &[16]);

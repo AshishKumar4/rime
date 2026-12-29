@@ -533,23 +533,19 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
     let mut known: HashMap<Value, Literal> = HashMap::new();
+    let mut pre_known: HashMap<Value, Literal> = HashMap::new();
     let mut pure_operands: HashMap<Value, Vec<Value>> = HashMap::new();
     let mut barrier_peers: HashMap<Value, Vec<Value>> = HashMap::new();
+    let is_scalar_index_or_pred = |shape: &Shape| {
+        shape.dims.is_empty() && (shape.element.is_integer() || shape.element == Element::Pred)
+    };
     for body in 0..program.bodies.len() {
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
-        // Pre-fold scalar integer expressions so constant-start `DynamicSlice`s (such as unrolled
-        // scan turns) are recognized as static slice consumers before `live_non_slice` runs.
-        let mut pre_known: HashMap<Value, Literal> = known
-            .iter()
-            .filter_map(|(&v, lit)| {
-                (program.values[v].dims.is_empty() && program.values[v].element.is_integer())
-                    .then(|| (v, lit.clone()))
-            })
-            .collect();
+        // Pre-fold scalar integer and predicate expressions (e.g. `select(i < 0, i + n, i)`) so
+        // constant-start `DynamicSlice`s are recognized as static slices before `live_non_slice`.
         for node in &nodes {
             if let (Op::Constant(lit), [dst]) = (&node.op, &node.results[..])
-                && program.values[*dst].dims.is_empty()
-                && program.values[*dst].element.is_integer()
+                && is_scalar_index_or_pred(&program.values[*dst])
             {
                 pre_known.insert(*dst, lit.clone());
             } else if let [dst] = &node.results[..]
@@ -557,10 +553,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     node.op,
                     Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Convert | Op::Reshape
                 )
-                && program.values[*dst].dims.is_empty()
-                && program.values[*dst].element.is_integer()
+                && is_scalar_index_or_pred(&program.values[*dst])
                 && node.operands.iter().all(|o| pre_known.contains_key(o))
-                && let Ok(Some(mut lits)) = folded(program, node, &pre_known)
+                && let Some(mut lits) = folded(program, node, &pre_known)?
                 && lits.len() == 1
             {
                 pre_known.insert(*dst, lits.remove(0));
@@ -1173,7 +1168,11 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             };
             for node in made {
                 if let Op::Constant(literal) = &node.op {
-                    known.insert(node.results[0], literal.clone());
+                    let v = node.results[0];
+                    if is_scalar_index_or_pred(&program.values[v]) {
+                        pre_known.insert(v, literal.clone());
+                    }
+                    known.insert(v, literal.clone());
                 }
                 if let Some(key) = key(program, &node) {
                     if let Some(first) = seen.get(&key) {

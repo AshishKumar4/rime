@@ -214,7 +214,7 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                     current = out;
                 }
                 let Some(last_store) = last_store else { continue };
-                if writes.is_empty() || current != turn.results[slot] { continue; }
+                if current != turn.results[slot] { continue; }
                 let result = node.results[slot];
                 // Name a stack by the saved activation, through the
                 // broadcast or host placement used to store its row.
