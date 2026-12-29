@@ -661,7 +661,7 @@ fn gemm_chains(
             || crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
         let mut fenced = 0.0;
         let mut settles = false;
-        for (is_a, tma, raw, rows, gathered) in [
+        for (_is_a, tma, raw, rows, gathered) in [
             (true, plan.uses_tma, reads.a, a_rows_cta, gather),
             (false, plan.b_uses_tma, reads.b, b_rows_cta, false),
         ] {

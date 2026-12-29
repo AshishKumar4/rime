@@ -467,8 +467,7 @@ pub(crate) fn build_tcgen05_weight_only(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (hooks, first) = (call.hooks, call.first);
-    let hooked = hooks.epilogue();
+    let first = call.first;
     let req = spec.req;
     let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let scale_kind = if is_nvfp4 { BlockScaleKind::NvFp4 } else { BlockScaleKind::MxFp8 };

@@ -5843,7 +5843,7 @@ mod tests {
                     let mut b = Builder::new(2);
                     let g = b.lane(0).unwrap();
                     let u = b.lane(1).unwrap();
-                    let gs = b.declare(HookDtype::F32, HookIdx::ROW).unwrap();
+                    let gs = b.declare(HookDtype::F32, crate::codegen::hooks::Index::ROW).unwrap();
                     let gv = b.read(gs).unwrap();
                     let gu = b.binary(Binary::Mul, g, u).unwrap();
                     let y = b.binary(Binary::Mul, gu, gv).unwrap();

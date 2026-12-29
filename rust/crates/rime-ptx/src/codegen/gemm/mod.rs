@@ -16992,6 +16992,7 @@ mod tests {
         // (`K=128` SW64 & `K=256` SW128) and MXFP8 (`K=128` SW128).
         {
             use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index as HookIdx};
+            use crate::codegen::machine::launch::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
             let ink_bs_bare = GroupedGemmSpec {
                 target_sm: TargetSm::Sm103a,
                 req: GemmPlanRequest {
