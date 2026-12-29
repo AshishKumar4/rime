@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use rime_algebra::sharding::{CollectiveOp, ShardingSpec, plan_reshard};
+use rime_algebra::sharding::{CollectiveOp, DeviceMesh, ShardingSpec, plan_reshard};
 
 use super::choose::{Held, Layout, Site, Spec, own_axes, spec};
 use super::composite::scaled_composite_attrs;
@@ -27,8 +27,28 @@ use crate::sharding::{Grid, name};
 pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid, per_rank: bool) -> Result<(Program, BTreeSet<usize>), Error> {
     let main = program.main();
     let to = program.empty_like();
-    let mut writer =
-        Writer { from: program, layout, grid, to, scopes: Vec::new(), numbers: HashMap::new(), per_rank, shared: BTreeSet::new() };
+    let constants: HashMap<Value, &Literal> = program
+        .bodies
+        .iter()
+        .flat_map(|body| &body.nodes)
+        .filter_map(|node| match (&node.op, &node.results[..]) {
+            (Op::Constant(lit), &[v]) => Some((v, lit)),
+            _ => None,
+        })
+        .collect();
+    let mut writer = Writer {
+        from: program,
+        layout,
+        grid,
+        to,
+        scopes: Vec::new(),
+        numbers: HashMap::new(),
+        per_rank,
+        shared: BTreeSet::new(),
+        constants,
+        mesh: None,
+        reshards: HashMap::new(),
+    };
     let results = vec![None; main.results.len()];
     let (params, spaces) = (main.params.clone(), main.spaces.clone());
     writer.to.functions.push(Function { name: main.name.clone(), body: 0, params, results, spaces });
@@ -45,6 +65,17 @@ pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid, per_rank: b
     Ok((writer.to.checked()?, shared))
 }
 
+type ReshardKey = (Vec<u64>, u64, Held, Held);
+
+#[derive(Clone)]
+enum ReshardStep {
+    LocalSlice { axes: Vec<usize>, slice_dim: usize },
+    AllReduce { axes: Vec<usize> },
+    ReduceScatter { axes: Vec<usize>, scatter_dim: usize },
+    AllGather { axes: Vec<usize>, gather_dim: usize },
+    AllToAll { axes: Vec<usize>, concat_dim: usize, split_dim: usize },
+}
+
 struct Writer<'p> {
     from: &'p Program,
     layout: &'p Layout,
@@ -58,6 +89,12 @@ struct Writer<'p> {
     /// exchanging ranks takes the same branch and number of turns.
     per_rank: bool,
     shared: BTreeSet<usize>,
+    /// Preindexed constant definitions in `from` for O(1) `is_worth_nothing` checks.
+    constants: HashMap<Value, &'p Literal>,
+    /// Lazily constructed `DeviceMesh` shared across `plan_reshard` calls.
+    mesh: Option<DeviceMesh>,
+    /// Memoized lowered `plan_reshard` plans keyed by `(dims, elem_bytes, from, to)`.
+    reshards: HashMap<ReshardKey, Vec<ReshardStep>>,
 }
 
 /// A body so far.
@@ -65,7 +102,25 @@ struct Writer<'p> {
 struct Scope {
     nodes: Vec<Node>,
     /// The values of the program that are known here, by what a device has of them, and what they are called.
-    known: HashMap<(Value, Held), Value>,
+    known: HashMap<Value, Vec<(Held, Value)>>,
+}
+
+impl Scope {
+    fn get(&self, value: Value, held: &Held) -> Option<Value> {
+        self.known
+            .get(&value)?
+            .iter()
+            .find_map(|(k, v)| (k == held).then_some(*v))
+    }
+
+    fn insert(&mut self, value: Value, held: Held, own: Value) {
+        let entries = self.known.entry(value).or_default();
+        if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == held) {
+            *existing = own;
+        } else {
+            entries.push((held, own));
+        }
+    }
 }
 
 impl Writer<'_> {
@@ -153,23 +208,23 @@ impl Writer<'_> {
     /// is what was made before.
     fn know(&mut self, value: Value, held: Held, own: Value) {
         let innermost = self.innermost();
-        self.scopes[innermost].known.insert((value, held), own);
+        self.scopes[innermost].insert(value, held, own);
         self.copy_origin(value, own);
     }
 
     /// What `held` says that the device has of `value`.
     fn get(&mut self, value: Value, held: &Held) -> Result<Value, Error> {
-        let key = (value, held.clone());
-        if let Some(own) = self.scopes.iter().rev().find_map(|scope| scope.known.get(&key)) {
-            return Ok(*own);
+        if let Some(own) = self.scopes.iter().rev().find_map(|scope| scope.get(value, held)) {
+            return Ok(own);
         }
-        let has = (value, self.held(value).clone());
-        let found = self.scopes.iter().rposition(|scope| scope.known.contains_key(&has));
-        let scope = found.ok_or_else(|| Error::internal("a program uses a value that is not known"))?;
-        let own = self.scopes[scope].known[&has];
+        let has = self.held(value).clone();
+        let found = self.scopes.iter().rev().enumerate().find_map(|(rev_idx, scope)| {
+            scope.get(value, &has).map(|own| (self.scopes.len() - 1 - rev_idx, own))
+        });
+        let (scope, own) = found.ok_or_else(|| Error::internal("a program uses a value that is not known"))?;
         let shape = self.from.values[value].clone();
-        let own = self.exchanged(scope, own, &shape, &has.1, held)?;
-        self.scopes[scope].known.insert(key, own);
+        let own = self.exchanged(scope, own, &shape, &has, held)?;
+        self.scopes[scope].insert(value, held.clone(), own);
         Ok(own)
     }
 
@@ -201,35 +256,67 @@ impl Writer<'_> {
     /// The same as [`Self::exchanged`], where `to` has no shares that `from` has not.
     fn combined(&mut self, scope: usize, mut value: Value, shape: &Shape, from: &Held, to: &Held) -> Result<Value, Error> {
         let by = from.shares.values().next().copied().unwrap_or(Binary::Add);
-        let spec = |held: &Held| ShardingSpec {
-            dims: held.dims.iter().map(|axes| axes.iter().map(|axis| name(*axis)).collect()).collect(),
-            unreduced: held.shares.keys().map(|axis| name(*axis)).collect(),
-            reduced: BTreeSet::new(),
-        };
-        let plan = plan_reshard(&self.grid.mesh()?, &shape.dims, shape.element.bytes() as u64, &spec(from), &spec(to));
-        let plan = plan.map_err(|why| Error::internal(format!("no exchange of {:?}: {why}", shape.dims)))?;
-        for op in plan.ops {
-            let Shape { element, mut dims } = self.to.values[value].clone();
+        let key: ReshardKey = (shape.dims.clone(), shape.element.bytes() as u64, from.clone(), to.clone());
+        let steps = if let Some(cached) = self.reshards.get(&key) {
+            cached.clone()
+        } else {
+            let spec = |held: &Held| ShardingSpec {
+                dims: held.dims.iter().map(|axes| axes.iter().map(|axis| name(*axis)).collect()).collect(),
+                unreduced: held.shares.keys().map(|axis| name(*axis)).collect(),
+                reduced: BTreeSet::new(),
+            };
+            if self.mesh.is_none() {
+                self.mesh = Some(self.grid.mesh()?);
+            }
+            let mesh = self.mesh.as_ref().expect("mesh initialized");
+            let plan = plan_reshard(mesh, &shape.dims, shape.element.bytes() as u64, &spec(from), &spec(to))
+                .map_err(|why| Error::internal(format!("no exchange of {:?}: {why}", shape.dims)))?;
             let numbers = |axes: &[String]| -> Vec<usize> { axes.iter().filter_map(|axis| axis.parse().ok()).collect() };
-            let (kind, axes) = match &op {
-                CollectiveOp::MarkReduced { .. } => continue,
-                CollectiveOp::LocalSlice { axes, slice_dim } => {
-                    value = self.slice(scope, value, *slice_dim, &numbers(axes));
+            let steps: Vec<ReshardStep> = plan
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    CollectiveOp::MarkReduced { .. } => None,
+                    CollectiveOp::LocalSlice { axes, slice_dim } => {
+                        Some(ReshardStep::LocalSlice { axes: numbers(axes), slice_dim: *slice_dim })
+                    }
+                    CollectiveOp::AllReduce { axes, .. } => Some(ReshardStep::AllReduce { axes: numbers(axes) }),
+                    CollectiveOp::ReduceScatter { axes, scatter_dim, .. } => {
+                        Some(ReshardStep::ReduceScatter { axes: numbers(axes), scatter_dim: *scatter_dim })
+                    }
+                    CollectiveOp::AllGather { axes, gather_dim, .. } => {
+                        Some(ReshardStep::AllGather { axes: numbers(axes), gather_dim: *gather_dim })
+                    }
+                    CollectiveOp::AllToAll { axes, concat_dim, split_dim, .. } => Some(ReshardStep::AllToAll {
+                        axes: numbers(axes),
+                        concat_dim: *concat_dim,
+                        split_dim: *split_dim,
+                    }),
+                })
+                .collect();
+            self.reshards.insert(key, steps.clone());
+            steps
+        };
+        for step in steps {
+            let Shape { element, mut dims } = self.to.values[value].clone();
+            let (kind, axes) = match step {
+                ReshardStep::LocalSlice { axes, slice_dim } => {
+                    value = self.slice(scope, value, slice_dim, &axes);
                     continue;
                 }
-                CollectiveOp::AllReduce { axes, .. } => (Kind::AllReduce(by), numbers(axes)),
-                CollectiveOp::ReduceScatter { axes, scatter_dim, .. } => {
-                    dims[*scatter_dim] /= self.grid.count(&numbers(axes));
-                    (Kind::ReduceScatter { by, dim: *scatter_dim }, numbers(axes))
+                ReshardStep::AllReduce { axes } => (Kind::AllReduce(by), axes),
+                ReshardStep::ReduceScatter { axes, scatter_dim } => {
+                    dims[scatter_dim] /= self.grid.count(&axes);
+                    (Kind::ReduceScatter { by, dim: scatter_dim }, axes)
                 }
-                CollectiveOp::AllGather { axes, gather_dim, .. } => {
-                    dims[*gather_dim] *= self.grid.count(&numbers(axes));
-                    (Kind::AllGather { dim: *gather_dim }, numbers(axes))
+                ReshardStep::AllGather { axes, gather_dim } => {
+                    dims[gather_dim] *= self.grid.count(&axes);
+                    (Kind::AllGather { dim: gather_dim }, axes)
                 }
-                CollectiveOp::AllToAll { axes, concat_dim, split_dim, .. } => {
-                    dims[*concat_dim] *= self.grid.count(&numbers(axes));
-                    dims[*split_dim] /= self.grid.count(&numbers(axes));
-                    (Kind::AllToAll { split: *split_dim, concat: *concat_dim }, numbers(axes))
+                ReshardStep::AllToAll { axes, concat_dim, split_dim } => {
+                    dims[concat_dim] *= self.grid.count(&axes);
+                    dims[split_dim] /= self.grid.count(&axes);
+                    (Kind::AllToAll { split: split_dim, concat: concat_dim }, axes)
                 }
             };
             let what = Exchange { kind, groups: self.grid.groups(&axes) };
@@ -594,10 +681,9 @@ impl Writer<'_> {
 
     /// Whether a fold by `by` may start from the scalar `value` any number of times instead of once.
     fn is_worth_nothing(&self, value: Value, by: Binary) -> bool {
-        let mut nodes = self.from.bodies.iter().flat_map(|body| &body.nodes);
-        let made = nodes.find(|node| node.results.contains(&value));
-        let element = self.from.values[value].element;
-        matches!(made, Some(Node { op: Op::Constant(literal), .. }) if is_worth_nothing(element, by, &literal.bytes))
+        self.constants
+            .get(&value)
+            .is_some_and(|literal| is_worth_nothing(self.from.values[value].element, by, &literal.bytes))
     }
 
     /// Body `of`, which uses nothing from around it, as it is but for the extents of its values, whose dimensions are the

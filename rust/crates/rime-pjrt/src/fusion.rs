@@ -71,19 +71,39 @@ pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, determinis
 /// themselves; not a composite's definition, nor the bodies an operation applies (a reduction's, a sort's).
 fn running(program: &Program) -> Vec<usize> {
     let mut found = vec![program.main().body];
+    let mut seen = HashSet::from([program.main().body]);
     let mut next = 0;
     while next < found.len() {
-        let mut more = Vec::new();
         for node in &program.bodies[found[next]].nodes {
             match &node.op {
-                Op::While { condition, body } => more.extend([*condition, *body]),
-                Op::Manual { body, .. } => more.push(*body),
-                Op::Case { bodies } => more.extend(bodies),
-                Op::Call { function } => more.push(program.functions[*function].body),
+                Op::While { condition, body } => {
+                    for b in [*condition, *body] {
+                        if seen.insert(b) {
+                            found.push(b);
+                        }
+                    }
+                }
+                Op::Manual { body, .. } => {
+                    if seen.insert(*body) {
+                        found.push(*body);
+                    }
+                }
+                Op::Case { bodies } => {
+                    for &b in bodies {
+                        if seen.insert(b) {
+                            found.push(b);
+                        }
+                    }
+                }
+                Op::Call { function } => {
+                    let b = program.functions[*function].body;
+                    if seen.insert(b) {
+                        found.push(b);
+                    }
+                }
                 _ => {}
             }
         }
-        found.extend(more.into_iter().filter(|body| !found.contains(body)).collect::<Vec<_>>());
         next += 1;
     }
     found
@@ -110,16 +130,20 @@ struct Splice {
 
 impl Read {
     fn of(program: &mut Program, body: usize) -> Self {
+        let node_count = program.bodies[body].nodes.len();
         let mut read = Self {
-            body, graph: Graph::default(), values: Vec::new(), nodes: Vec::new(),
-            made: HashMap::new(), expanded: HashMap::new(),
+            body,
+            graph: Graph::default(),
+            values: Vec::with_capacity(node_count + program.bodies[body].args.len()),
+            nodes: Vec::with_capacity(node_count + program.bodies[body].args.len()),
+            made: HashMap::with_capacity(node_count),
+            expanded: HashMap::new(),
         };
-        let mut ids: HashMap<Value, ValueId> = HashMap::new();
+        let mut ids: HashMap<Value, ValueId> = HashMap::with_capacity(node_count + program.bodies[body].args.len());
         let mut constants: HashMap<Value, ScalarConst> = HashMap::new();
         for &value in &program.bodies[body].args {
             read.parameter(program, &mut ids, value);
         }
-        let node_count = program.bodies[body].nodes.len();
         for nth in 0..node_count {
             let row_norm = {
                 let node = &program.bodies[body].nodes[nth];
@@ -485,7 +509,8 @@ fn node(op: Op, operands: Vec<Value>, results: Vec<Value>) -> Node {
 
 /// `nodes` in an order in which each comes after what it reads, as near the one they had as that lets them be.
 fn in_order(args: &[Value], nodes: Vec<Node>) -> Result<Vec<Node>, Error> {
-    let mut maker: HashMap<Value, usize> = HashMap::new();
+    let arg_set: HashSet<Value> = args.iter().copied().collect();
+    let mut maker: HashMap<Value, usize> = HashMap::with_capacity(nodes.len());
     for (nth, node) in nodes.iter().enumerate() {
         maker.extend(node.results.iter().map(|value| (*value, nth)));
     }
@@ -494,7 +519,7 @@ fn in_order(args: &[Value], nodes: Vec<Node>) -> Result<Vec<Node>, Error> {
     let mut waiting: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     for (nth, node) in nodes.iter().enumerate() {
         let mut makers: Vec<usize> = node.operands.iter().chain(&node.captures)
-            .filter(|value| !args.contains(value)).filter_map(|value| maker.get(value).copied()).collect();
+            .filter(|value| !arg_set.contains(value)).filter_map(|value| maker.get(value).copied()).collect();
         makers.sort_unstable();
         makers.dedup();
         waits[nth] = makers.len();
