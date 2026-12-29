@@ -3379,6 +3379,7 @@ fn rank_dense_gemm_tiles_pass(
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && tile_m == 128
             && matches!(req.kind, GemmKernelKind::GroupedGmm)
+            && (req.requested_tile_m == 128 || tile_rows < 256)
             && reads.a.is_none()
             && reads.b.is_none()
         {
@@ -10226,7 +10227,7 @@ mod tests {
         let (uf_hook_plan, _) = derive_gemm_plan_for_layout(uf_dense_req, b300, (false, 1), uf_hook_reads).unwrap();
         let uf_gath_plan = crate::codegen::gemm::plan::derive_gemm_plan(uf_gath_req, b300).unwrap();
         assert!(!uf_hook_plan.uses_tma && uf_hook_plan.b_uses_tma);
-        assert!(crate::codegen::gemm::plan::blackwell_gmm_a_gather4(uf_gath_req, uf_gath_plan));
+        assert!(!crate::codegen::gemm::plan::blackwell_gmm_a_gather4(uf_gath_req, uf_gath_plan));
         let uf_res = gemm_resident_ctas(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE);
         assert_eq!(uf_res, 1);
         let svc_32_dense = tma_ring_service(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE, false, 32, uf_res).unwrap();
@@ -10234,8 +10235,8 @@ mod tests {
         let svc_32_gath = tma_ring_service(&uf_gath_req, &uf_gath_plan, &b300, GemmReads::NONE, false, 32, uf_res).unwrap();
         assert!(
             svc_32_dense.load_busy_s > svc_32_hook.load_busy_s + 25e-9
-                && svc_32_gath.load_busy_s >= svc_32_dense.load_busy_s,
-            "underfilled wave must exclude non-TMA A from TMA cap and charge gather4 on gathered GMM: dense={svc_32_dense:?}, hook={svc_32_hook:?}, gath={svc_32_gath:?}",
+                && (svc_32_gath.load_busy_s - svc_32_hook.load_busy_s).abs() < 1e-12,
+            "underfilled wave must exclude non-TMA A from TMA cap for both hooked and cp.async-gathered GMM: dense={svc_32_dense:?}, hook={svc_32_hook:?}, gath={svc_32_gath:?}",
         );
 
         // Non-subchunk-aligned N=260 SplitPair splits 256 coalesced columns vs 4 direct remainder columns.

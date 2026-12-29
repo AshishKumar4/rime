@@ -8342,11 +8342,10 @@ mod tests {
                     Hooks { a: read.then_some(reads), ..Hooks::default() },
                 )
                 .unwrap();
-                // Each operand uses TMA independently on Hopper and Blackwell when unhooked: on Hopper when
-                // ungathered, and on Blackwell also when gathered via hardware `tile::gather4`.
-                let bw_g4 = matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
+                // Each operand uses TMA independently on Hopper and Blackwell when unhooked and
+                // ungathered (gathered operands use 64-thread parallel `cp.async` staging).
                 let tma_loads = usize::from(target_sm != TargetSm::Sm89)
-                    * (usize::from((!gather_a || bw_g4) && !read) + usize::from(!gather_b || bw_g4));
+                    * (usize::from(!gather_a && !read) + usize::from(!gather_b));
                 assert_eq!(kernel.formal_abi.tma_expectations.len(), tma_loads, "{target_sm:?} {gather_mode:?}");
                 let GridDimRule::Fixed(grid_x) = kernel.formal_abi.grid_rules[0] else { panic!("a fixed grid") };
                 let mut params = tgmm_operands(&kernel, [a_rows, x_rows], [n, k], 2);
@@ -13350,11 +13349,9 @@ mod tests {
             }
         }
 
-        // 5. Blackwell `TMA gather4` (`tile::gather4` + `.cta_group::2`, Row 20390 R12):
-        //    (a) 2-CTA `GroupedGmm` `GatheredRows` eliminates aux stager & `pfull_bars` relay and matches FP32 truth
-        //        including negative, `>= M_src`, and past-group-end OOB rows.
-        //    (b) 2-CTA `GroupedTgmm` `GatheredBoth` eliminates aux stager & `pfull_bars` relay and matches FP32 truth
-        //        including negative, `>= M_src`, and past-part OOB rows.
+        // 5. Blackwell 2-CTA gathered GMM and TGMM use 64-thread parallel `cp.async` staging
+        //    (avoiding slow single-lane `tile::gather4`) and match FP32 truth including negative,
+        //    `>= M_src`, and past-group-end OOB rows.
         let (gm_src, gm_out, gn, gk, gg) = (100usize, 260usize, 128usize, 128usize, 2usize);
         let g4_gmm_k = emit_grouped_gmm_ptx_with_facts(
             test_grouped_spec(
@@ -13372,16 +13369,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            g4_gmm_k.ptx_text.contains(
-                "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
-            ),
-            "2-CTA gathered GMM must emit .tile::gather4.cta_group::2"
+            !g4_gmm_k.ptx_text.contains("tile::gather4"),
+            "2-CTA gathered GMM must use parallel cp.async staging rather than tile::gather4"
         );
-        assert!(!g4_gmm_k.ptx_text.contains("L_ROLE_AUX:"), "unscaled gathered GMM must eliminate aux stager");
-        assert!(!g4_gmm_k.ptx_text.contains("L_MMA_PEER:"), "2-CTA gathered GMM must eliminate pfull_bars relay");
-        let g4_a_exp = &g4_gmm_k.formal_abi.tma_expectations[0];
-        let g4_w_exp = &g4_gmm_k.formal_abi.tma_expectations[1];
-        assert_eq!(g4_a_exp.box_dim[1], 1, "gather4 tensor map must set box_dim[1] == 1");
+        assert!(g4_gmm_k.ptx_text.contains("L_ROLE_AUX:"), "gathered GMM must emit parallel cp.async aux stager");
+        let g4_w_exp = &g4_gmm_k.formal_abi.tma_expectations[0];
         let mut ga = vec![0.0f32; gm_src * gk];
         for r in 0..gm_src {
             for k in 0..gk {
@@ -13406,7 +13398,7 @@ mod tests {
             g4_gmm_k.threads_per_block,
             g4_gmm_k.smem_bytes,
             &[
-                ("tmap_a", tma2d(0, gm_src, gk, g4_a_exp)),
+                ("p_a", ParamVal::Buf(0)),
                 (
                     "tmap_w",
                     ParamVal::Swizzled(
@@ -13458,7 +13450,7 @@ mod tests {
                 let got = g4_out[r * gn + c] as f64;
                 assert!(
                     (got - want).abs() <= 1e-3 * want.abs().max(1.0),
-                    "2-CTA gather4 GMM ({r},{c},idx={idx}): got={got} want={want}"
+                    "2-CTA gathered GMM ({r},{c},idx={idx}): got={got} want={want}"
                 );
             }
         }
@@ -13480,8 +13472,7 @@ mod tests {
             sm100_2cta,
         )
         .unwrap();
-        // Batched TGMM gather4 admits `tile_k = 160` (`stages = 2`) without trailer overflow,
-        // and admits global width `120` (240 B, 16 B aligned) with a local `128`-col `B128` tile.
+        // Gathered TGMM admits `tile_k = 160` (`stages = 2`) and global width `120` via parallel cp.async.
         let g4_k160_spec = test_grouped_spec(
             TargetSm::Sm100a,
             GemmPlanRequest {
@@ -13496,7 +13487,7 @@ mod tests {
             },
         );
         let g4_k160_k = emit_grouped_tgmm_ptx_with_facts(g4_k160_spec, sm100_2cta).unwrap();
-        assert!(g4_k160_k.ptx_text.contains("tile::gather4"));
+        assert!(!g4_k160_k.ptx_text.contains("tile::gather4"));
         let g4_w120_spec = test_grouped_spec(
             TargetSm::Sm100a,
             GemmPlanRequest {
@@ -13510,7 +13501,7 @@ mod tests {
             },
         );
         let g4_w120_k = emit_grouped_tgmm_ptx_with_facts(g4_w120_spec, sm100_2cta).unwrap();
-        assert!(g4_w120_k.ptx_text.contains("tile::gather4"));
+        assert!(!g4_w120_k.ptx_text.contains("tile::gather4"));
         // Sm86 weight-only NVFP4 `16x128x32` pinned 8 stages agrees across planner (`active_ctas`)
         // and emitter (`minnctapersm == 2`, reservation-aware 100 / (33+1) = 2, not 99 / 33 = 3).
         let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
@@ -13531,15 +13522,10 @@ mod tests {
         assert_eq!(sm86_wo_kern.module.kernels[0].directives.minnctapersm, Some(2));
         assert_eq!(sm86_wo_plan.active_ctas, sm86.multiprocessors * 2);
         assert!(
-            g4_tgmm_k.ptx_text.contains(
-                "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
-            ),
-            "2-CTA GatheredBoth TGMM must emit .tile::gather4.cta_group::2"
+            !g4_tgmm_k.ptx_text.contains("tile::gather4"),
+            "2-CTA GatheredBoth TGMM must use parallel cp.async rather than tile::gather4"
         );
-        assert!(!g4_tgmm_k.ptx_text.contains("L_ROLE_AUX:"), "GatheredBoth TGMM must eliminate aux stager");
-        assert!(!g4_tgmm_k.ptx_text.contains("L_MMA_PEER:"), "2-CTA GatheredBoth TGMM must eliminate pfull_bars relay");
-        assert_eq!(g4_tgmm_k.formal_abi.tma_expectations[0].box_dim[1], 1);
-        assert_eq!(g4_tgmm_k.formal_abi.tma_expectations[1].box_dim[1], 1);
+        assert_eq!(g4_tgmm_k.formal_abi.tma_expectations.len(), 0);
         let mut tdy = vec![0.0f32; tm_a * tn];
         for r in 0..tm_a {
             for c in 0..tn {
@@ -13559,42 +13545,14 @@ mod tests {
         let t_gath_b: Vec<i32> = (0..tm_tok)
             .map(|r| if r == 4 { -1 } else if r == 129 { tm_b as i32 + 2 } else { ((r * 7 + 3) % tm_b) as i32 })
             .collect();
-        let tg_a_exp = &g4_tgmm_k.formal_abi.tma_expectations[0];
-        let tg_b_exp = &g4_tgmm_k.formal_abi.tma_expectations[1];
         let g4_tgmm_res = run_ptx_grid(
             &g4_tgmm_k.ptx_text,
             [2, 1],
             g4_tgmm_k.threads_per_block,
             g4_tgmm_k.smem_bytes,
             &[
-                (
-                    "tmap_a",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 0,
-                            rows: tm_a as u32,
-                            cols: tn as u32,
-                            box_rows: tg_a_exp.box_dim[1],
-                            box_cols: tg_a_exp.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        tg_a_exp.swizzle,
-                    ),
-                ),
-                (
-                    "tmap_b",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf: 1,
-                            rows: tm_b as u32,
-                            cols: tk as u32,
-                            box_rows: tg_b_exp.box_dim[1],
-                            box_cols: tg_b_exp.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        tg_b_exp.swizzle,
-                    ),
-                ),
+                ("p_dy", ParamVal::Buf(0)),
+                ("p_x", ParamVal::Buf(1)),
                 ("p_offsets", ParamVal::Buf(2)),
                 ("p_gather_a", ParamVal::Buf(3)),
                 ("p_gather", ParamVal::Buf(4)),
@@ -16665,6 +16623,73 @@ mod tests {
                 .map(|r| r.side_dtype),
             Some(Dtype::Bf16),
         );
+
+        // Verify production shallow-K `_add_base` (`131072×2048×64`, `b_kn=true`, F32 base -> BF16)
+        // on full 148-SM B300 selects 2-CTA/SM (`active_ctas = 296`), 128 B/row SMEM coalescing,
+        // and 4-pass batched global loads (`%rd_acc_ptr3`) for maximum HBM MLP.
+        let b300_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let mut add_base_spec = mcast_stage4_spec(
+            TargetSm::Sm103a,
+            (131_072, 2048, 64),
+            (0, 0, 1),
+            (GemmOutputDType::Bf16, GemmEpilogue::Plain, false),
+        );
+        add_base_spec.req.requested_tile_k = 0;
+        add_base_spec.b_kn = true;
+        let add_base_hooks = Hooks { epilogue: Some(&hook_f32_base_to_bf16), ..Hooks::default() };
+        let add_base_k = emit_stage4_gemm_ptx_hooked(add_base_spec, b300_full, add_base_hooks).unwrap();
+        let add_base_plan = plan_stage4_gemm_hooked(add_base_spec, b300_full, add_base_hooks)
+            .unwrap()
+            .launch_plan
+            .unwrap();
+        assert_eq!(
+            (add_base_plan.tile_m, add_base_plan.tile_n, add_base_plan.tile_k, add_base_plan.cluster_ctas),
+            (128, 128, 64, 1),
+            "shallow-K _add_base must pick 2-CTA/SM 128x128x64 cl=1, got {add_base_plan:?}"
+        );
+        assert_eq!(add_base_plan.active_ctas, b300_full.multiprocessors * 2);
+        assert!(
+            add_base_k.ptx_text.contains("[%rd_acc_ptr3 + 16]"),
+            "shallow-K _add_base must emit 4-pass batched F32 residual loads"
+        );
+
+        // Verify Inkling decode NVFP4 (`M=4096, G=128`) stays on `tile_m=32, tile_k=128` (`_cutlass`).
+        let ink_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: 4096,
+                n: 2048,
+                k: 2048,
+                groups: 128,
+                persistent: true,
+                uses_clc: false,
+                uses_pdl: false,
+                accumulate: false,
+                accurate: false,
+                tiled_scales: false,
+                allow_split_k: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let ink_planned = plan_grouped_gmm_with_facts(ink_spec, b300_full).unwrap();
+        let ink_plan = ink_planned.launch_plan.unwrap();
+        assert_eq!((ink_plan.tile_m, ink_plan.tile_n, ink_plan.tile_k), (32, 128, 128));
+        assert!(ink_planned.kernel_name.ends_with("_cutlass"));
 
         for (label, m, n, k, side_dt, out_dt, ep, hook_opt, scale, expect_coalesced) in [
             ("res_enum_bf16_128x128", 128usize, 128usize, 64usize, GemmOutputDType::Bf16, GemmOutputDType::Bf16, GemmEpilogue::ResidualAdd, None, 1.0f32, true),

@@ -1883,10 +1883,19 @@ fn emit_blackwell_smem_coalesced_stores(
             } else {
                 "cvt.rn.f16x2.f32"
             };
+            // Issue up to 4 passes of global residual loads back-to-back into dead `%f0..%f31`
+            // (F32 side) or `%r_pk0..%r_pk15` (BF16/F16 side) before consuming from SMEM via
+            // `scratch8`, maximizing HBM memory-level parallelism with zero extra registers.
             let batch: u32 = if n_subs == 1
+                && passes >= 4
+                && passes.is_multiple_of(4)
+                && (!side_is_f32 || n >= 32)
+            {
+                4
+            } else if n_subs == 1
                 && passes >= 2
                 && passes.is_multiple_of(2)
-                && if side_is_f32 { n >= 32 } else { n >= 16 }
+                && (!side_is_f32 || n >= 16)
             {
                 2
             } else {
@@ -1928,12 +1937,6 @@ fn emit_blackwell_smem_coalesced_stores(
                     }
                     body.push("add.u32 %r_c1, %r_ep_rb, %r_lr;".into());
                     body.push(format!("setp.lt.u32 %p_ep_ok{k}, %r_c1, {row_lim_reg};"));
-                    emit_smem_pair(
-                        body,
-                        "%r_lr",
-                        &format!("%r_ep_s{}", k * 2),
-                        &format!("%r_ep_s{}", k * 2 + 1),
-                    );
                     // Element index `row * ldo + dst + lane_vec * 8`, shifted per buffer dtype.
                     body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {ldo_reg};"));
                     body.push("add.u32 %r_tmp, %r_dst, %r_ep_gv;".into());
@@ -1950,11 +1953,7 @@ fn emit_blackwell_smem_coalesced_stores(
                 }
                 for k in 0..batch as usize {
                     if side_is_f32 {
-                        let res: [String; 8] = if batch == 2 {
-                            std::array::from_fn(|i| format!("%f{}", 16 + k * 8 + i))
-                        } else {
-                            std::array::from_fn(|i| scratch8[i].to_string())
-                        };
+                        let res: [String; 8] = std::array::from_fn(|i| format!("%f{}", k * 8 + i));
                         body.push(format!(
                             "@%p_ep_ok{k} ld.global.v4.f32 {{{},{},{},{}}}, [%rd_acc_ptr{k}];",
                             res[0], res[1], res[2], res[3]
@@ -1971,33 +1970,37 @@ fn emit_blackwell_smem_coalesced_stores(
                         ));
                     }
                 }
-                for k in 0..batch as usize {
-                    let acc: [String; 8] = std::array::from_fn(|i| format!("%f{}", k * 8 + i));
+                for k in 0..batch {
+                    let g = grp + k;
+                    let r_add = g * rows_per_pass;
+                    if r_add == 0 {
+                        body.push("mov.u32 %r_lr, %r_ep_r;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_lr, %r_ep_r, {r_add};"));
+                    }
+                    emit_smem_pair(body, "%r_lr", "%r_ep_s0", "%r_ep_s1");
                     body.push(format!(
-                        "@%p_ep_ok{k} ld.shared.v4.f32 {{{},{},{},{}}}, [%r_ep_s{}];",
-                        acc[0], acc[1], acc[2], acc[3], k * 2
+                        "@%p_ep_ok{k} ld.shared.v4.f32 {{{},{},{},{}}}, [%r_ep_s0];",
+                        scratch8[0], scratch8[1], scratch8[2], scratch8[3]
                     ));
                     body.push(format!(
-                        "@%p_ep_ok{k} ld.shared.v4.f32 {{{},{},{},{}}}, [%r_ep_s{}];",
-                        acc[4], acc[5], acc[6], acc[7], k * 2 + 1
+                        "@%p_ep_ok{k} ld.shared.v4.f32 {{{},{},{},{}}}, [%r_ep_s1];",
+                        scratch8[4], scratch8[5], scratch8[6], scratch8[7]
                     ));
-                }
-                for k in 0..batch as usize {
-                    let acc: [String; 8] = std::array::from_fn(|i| format!("%f{}", k * 8 + i));
+                    let ku = k as usize;
                     if side_is_f32 {
-                        let res: [String; 8] = if batch == 2 {
-                            std::array::from_fn(|i| format!("%f{}", 16 + k * 8 + i))
-                        } else {
-                            std::array::from_fn(|i| scratch8[i].to_string())
-                        };
+                        let res: [String; 8] = std::array::from_fn(|i| format!("%f{}", ku * 8 + i));
                         for i in 0..8usize {
-                            body.push(format!("@%p_ep_ok{k} add.f32 {}, {}, {};", acc[i], acc[i], res[i]));
+                            body.push(format!(
+                                "@%p_ep_ok{k} add.f32 {}, {}, {};",
+                                scratch8[i], scratch8[i], res[i]
+                            ));
                         }
                     } else {
-                        let p0 = k * 4;
+                        let p0 = ku * 4;
                         for p in 0..4usize {
                             let w = format!("%r_pk{}", p0 + p);
-                            let (lo, hi) = (&acc[2 * p], &acc[2 * p + 1]);
+                            let (lo, hi) = (scratch8[2 * p], scratch8[2 * p + 1]);
                             if side_is_bf16 {
                                 body.push(format!("@%p_ep_ok{k} shl.b32 %r_tmp, {w}, 16;"));
                                 body.push(format!("@%p_ep_ok{k} mov.b32 %f_ep_tmp, %r_tmp;"));
@@ -2012,32 +2015,25 @@ fn emit_blackwell_smem_coalesced_stores(
                             body.push(format!("@%p_ep_ok{k} add.f32 {hi}, {hi}, %f_ep_tmp2;"));
                         }
                     }
-                    if !out_is_f32 {
-                        let p0 = k * 4;
-                        for p in 0..4usize {
-                            body.push(format!(
-                                "@%p_ep_ok{k} {cvt_pack} %r_pk{}, {}, {};",
-                                p0 + p, acc[2 * p + 1], acc[2 * p]
-                            ));
-                        }
-                    }
-                }
-                for k in 0..batch as usize {
                     if out_is_f32 {
-                        let acc: [String; 8] = std::array::from_fn(|i| format!("%f{}", k * 8 + i));
                         body.push(format!(
                             "@%p_ep_ok{k} st.global.v4.f32 [%rd_ep_ptr{k}], {{{},{},{},{}}};",
-                            acc[0], acc[1], acc[2], acc[3]
+                            scratch8[0], scratch8[1], scratch8[2], scratch8[3]
                         ));
                         body.push(format!(
                             "@%p_ep_ok{k} st.global.v4.f32 [%rd_ep_ptr{k} + 16], {{{},{},{},{}}};",
-                            acc[4], acc[5], acc[6], acc[7]
+                            scratch8[4], scratch8[5], scratch8[6], scratch8[7]
                         ));
                     } else {
-                        let p0 = k * 4;
+                        for p in 0..4usize {
+                            body.push(format!(
+                                "@%p_ep_ok{k} {cvt_pack} %r_pk{p}, {}, {};",
+                                scratch8[2 * p + 1],
+                                scratch8[2 * p]
+                            ));
+                        }
                         body.push(format!(
-                            "@%p_ep_ok{k} st.global.v4.b32 [%rd_ep_ptr{k}], {{%r_pk{p0},%r_pk{},%r_pk{},%r_pk{}}};",
-                            p0 + 1, p0 + 2, p0 + 3
+                            "@%p_ep_ok{k} st.global.v4.b32 [%rd_ep_ptr{k}], {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"
                         ));
                     }
                 }

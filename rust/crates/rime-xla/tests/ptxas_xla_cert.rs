@@ -583,6 +583,34 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             ],
         },
         CertCase {
+            label: "gemm_s4_add_base_f32_to_bf16_b300",
+            composite: COMPOSITE_STAGE4_GEMM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[131_072, 64]),
+                tensor(Dtype::Bf16, &[64, 2048]),
+                tensor(Dtype::F32, &[131_072, 2048]),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[131_072, 2048])],
+            attrs: vec![
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+                ("hook".into(), AttrValue::Str("h1 l1;s f32 * *;lane 0;side 0;add 0 1;o 2 bf16".into())),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 2,
+            expect_pdl: false,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Res(0),
+                ScalarU32(131_072),
+                ScalarU32(2048),
+                ScalarU32(64),
+                Operand(2),
+            ],
+        },
+        CertCase {
             label: "gemm_s4_swiglu_h100_tma",
             composite: COMPOSITE_STAGE4_GEMM,
             target: h100,
@@ -682,8 +710,8 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             results: vec![tensor(Dtype::F32, &[4, 128, 128])],
             attrs: vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             has_inplace_accumulator: false,
-            // `dY`'s rows load as a 2D MN-major TMA tile; gathered `X` loads via 2D `tile::gather4` TMA.
-            expect_tma: 2,
+            // `dY`'s rows load as a 2D MN-major TMA tile; gathered `X` uses parallel `cp.async` staging.
+            expect_tma: 1,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
