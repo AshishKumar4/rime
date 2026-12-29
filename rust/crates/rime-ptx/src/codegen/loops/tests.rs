@@ -2105,8 +2105,8 @@ fn radix_sort_keys_descending_and_stability() {
                 let tag = (line as u64) * 10_000 + i as u64;
                 row.push((key, tag));
                 h_tensors[0].extend_from_slice(&key.to_le_bytes());
-                for p in 1..of_heavy.len() {
-                    h_tensors[p].extend_from_slice(&(tag + p as u64).to_le_bytes());
+                for (p, buf) in h_tensors.iter_mut().enumerate().skip(1) {
+                    buf.extend_from_slice(&(tag + p as u64).to_le_bytes());
                 }
             }
             row.sort_by_key(|&(k, _)| k);

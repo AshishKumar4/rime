@@ -136,6 +136,9 @@ pub fn passes_for(
     before: &Loops,
     facts: &NvidiaTargetFacts,
 ) -> Result<Vec<Pass>, LoopsError> {
+    if 2 * of.len() > super::MOST_BUFFERS {
+        return Err(LoopsError::TooLarge);
+    }
     let bytes = of.iter().map(|ty| ty.bytes()).sum();
     let radix_key = bitonic::match_radix_key(of, before).is_some();
     plan_passes(length, wanted, bytes, radix_key, facts)

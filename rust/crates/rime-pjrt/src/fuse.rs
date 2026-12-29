@@ -244,13 +244,121 @@ const fn ty(element: Element) -> Option<Ty> {
 }
 
 /// What elements that are only moved are held as: a type of their size.
-const fn stored(element: Element) -> Option<Ty> {
+pub(crate) const fn stored(element: Element) -> Option<Ty> {
     match (ty(element), element.bytes()) {
         (Some(ty), _) => Some(ty),
         (None, 1) => Some(Ty::U8),
         (None, 8) => Some(Ty::U64),
         _ => None,
     }
+}
+
+/// Whether a loop can compute `node` over `values` and `bodies`.
+fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> bool {
+    let of = |nth: usize| node.operands.get(nth).and_then(|value| ty(values[*value].element));
+    let moves = matches!(
+        node.op,
+        Op::Select
+            | Op::Pad { .. }
+            | Op::Concatenate { .. }
+            | Op::DynamicUpdateSlice
+            | Op::Gather(_)
+            | Op::Scatter(Scatter { by: None, .. })
+            | Op::Merge { .. }
+            | Op::Barrier
+    )
+        || is_free(&node.op) && !matches!(node.op, Op::Convert | Op::Iota { .. });
+    let known = if moves { stored } else { ty };
+    let mut vals = node.operands.iter().chain(&node.results);
+    vals.all(|value| known(values[*value].element).is_some())
+        && match &node.op {
+            Op::Unary(op) => unary(*op).zip(of(0)).is_some_and(|(op, ty)| has_unary(op, ty)),
+            Op::Binary(op) => binary(*op).zip(of(0)).is_some_and(|(op, ty)| has_binary(op, ty)),
+            Op::Reduce { body, .. } | Op::Merge { body, .. } => {
+                bodies[*body].nodes.iter().all(|node| node_fits(values, bodies, node))
+            }
+            // Starts are not only moved.
+            Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
+            Op::DynamicUpdateSlice => (2..node.operands.len()).all(|nth| of(nth).is_some()),
+            Op::Scatter(Scatter { by, unique, .. }) => {
+                let has = |by: Binary| binary(by).zip(of(0)).is_some_and(|(by, ty)| Store::can_combine(by, ty, *unique));
+                of(1).is_some() && by.is_none_or(has)
+            }
+            Op::While { .. }
+            | Op::Case { .. }
+            | Op::Constrain(_)
+            | Op::Exchange(_)
+            | Op::Manual { .. }
+            | Op::PartitionId
+            | Op::After
+            | Op::Send { .. }
+            | Op::Recv { .. }
+            // Others stand for these here (`composed::for_kernels`).
+            | Op::Order(_)
+            | Op::Sort { .. }
+            | Op::Unknown(_) => false,
+            _ => true,
+        }
+}
+
+fn scalars_into(values: &[Shape], part: &mut Open, nodes: &[Node]) {
+    for node in nodes {
+        if matches!(node.op, Op::Barrier) {
+            for (&operand, &result) in node.operands.iter().zip(&node.results) {
+                part.known.insert((result, Vec::new()), Made::Same((operand, Vec::new())));
+            }
+            continue;
+        }
+        let operands: Vec<Shape> = node.operands.iter().map(|&v| values[v].clone()).collect();
+        part.compute(node, Vec::new(), &operands, &values[node.results[0]]);
+    }
+}
+
+/// Lowers a scalar comparator body (such as `Op::Sort`/`Op::Merge`'s `less` body) into its 1-part
+/// `loops::Loops` form, shared between `composed::sort` pass planning and `Fuser::sort` emission.
+pub(crate) fn sort_comparator(
+    values: &[Shape],
+    bodies: &[crate::program::Body],
+    constants: &HashMap<Value, i128>,
+    args: &[Value],
+    nodes: &[Node],
+    results: &[Value],
+) -> Option<Loops> {
+    let is_scalar = |n: &Node| {
+        n.captures.is_empty()
+            && n.operands.iter().chain(&n.results).all(|&v| values[v].dims.is_empty())
+            && !matches!(
+                n.op,
+                Op::Iota { .. }
+                    | Op::Reduce { .. }
+                    | Op::Merge { .. }
+                    | Op::Dot(_)
+                    | Op::Grouped(_)
+                    | Op::Scatter(_)
+                    | Op::DynamicUpdateSlice
+                    | Op::DynamicSlice
+                    | Op::Gather(_)
+                    | Op::Pad { .. }
+                    | Op::Concatenate { .. }
+                    | Op::Composite(_)
+            )
+            && node_fits(values, bodies, n)
+    };
+    if results.len() != 1
+        || !args.iter().chain(results).all(|&v| values[v].dims.is_empty())
+        || !nodes.iter().all(is_scalar)
+    {
+        return None;
+    }
+    let to_buf = |&v: &Value| stored(values[v].element).map(|ty| Buffer { ty, count: values[v].count() as u64 });
+    let inputs: Vec<Buffer> = args.iter().map(to_buf).collect::<Option<_>>()?;
+    let outputs: Vec<Buffer> = results.iter().map(to_buf).collect::<Option<_>>()?;
+    let mut part = Open::over(&[]);
+    scalars_into(values, &mut part, nodes);
+    part.put(0, Index::default(), (results[0], Vec::new()));
+    let mut writer = Writer { values, constants, inputs: args.to_vec() };
+    let parts = vec![writer.part(part)];
+    Some(Loops { inputs, outputs, parts, in_place: Vec::new(), scalars: Vec::new() })
 }
 
 const fn unary(op: Unary) -> Option<loops::Unary> {
@@ -806,50 +914,7 @@ impl Fuser<'_> {
 
     /// Whether a loop can compute `node`.
     fn fits(&self, node: &Node) -> bool {
-        let of = |nth: usize| node.operands.get(nth).and_then(|value| ty(self.shape(*value).element));
-        let moves = matches!(
-            node.op,
-            Op::Select
-                | Op::Pad { .. }
-                | Op::Concatenate { .. }
-                | Op::DynamicUpdateSlice
-                | Op::Gather(_)
-                | Op::Scatter(Scatter { by: None, .. })
-                | Op::Merge { .. }
-                | Op::Barrier
-        )
-            || is_free(&node.op) && !matches!(node.op, Op::Convert | Op::Iota { .. });
-        let known = if moves { stored } else { ty };
-        let mut values = node.operands.iter().chain(&node.results);
-        values.all(|value| known(self.shape(*value).element).is_some())
-            && match &node.op {
-                Op::Unary(op) => unary(*op).zip(of(0)).is_some_and(|(op, ty)| has_unary(op, ty)),
-                Op::Binary(op) => binary(*op).zip(of(0)).is_some_and(|(op, ty)| has_binary(op, ty)),
-                Op::Reduce { body, .. } | Op::Merge { body, .. } => {
-                    self.program.bodies[*body].nodes.iter().all(|node| self.fits(node))
-                }
-                // Starts are not only moved.
-                Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
-                Op::DynamicUpdateSlice => (2..node.operands.len()).all(|nth| of(nth).is_some()),
-                Op::Scatter(Scatter { by, unique, .. }) => {
-                    let has = |by: Binary| binary(by).zip(of(0)).is_some_and(|(by, ty)| Store::can_combine(by, ty, *unique));
-                    of(1).is_some() && by.is_none_or(has)
-                }
-                Op::While { .. }
-                | Op::Case { .. }
-                | Op::Constrain(_)
-                | Op::Exchange(_)
-                | Op::Manual { .. }
-                | Op::PartitionId
-                | Op::After
-                | Op::Send { .. }
-                | Op::Recv { .. }
-                // Others stand for these here (`composed::for_kernels`).
-                | Op::Order(_)
-                | Op::Sort { .. }
-                | Op::Unknown(_) => false,
-                _ => true,
-            }
+        node_fits(&self.program.values, &self.program.bodies, node)
     }
 
     /// Shared initial zeros cannot occupy several mutable destinations.
@@ -1188,29 +1253,22 @@ impl Fuser<'_> {
 
     /// Has `part` compute `nodes`, all of them on scalars.
     fn scalars(&self, part: &mut Open, nodes: &[Node]) {
-        for node in nodes {
-            if matches!(node.op, Op::Barrier) {
-                for (&operand, &result) in node.operands.iter().zip(&node.results) {
-                    part.known.insert((result, Vec::new()), Made::Same((operand, Vec::new())));
-                }
-                continue;
-            }
-            let (operands, result) = (self.shapes(&node.operands), self.shape(node.results[0]));
-            part.compute(node, Vec::new(), &operands, result);
-        }
+        scalars_into(&self.program.values, part, nodes);
     }
 
     /// The pass that `node` is, which merges runs of its operands as `body` has it.
     fn sort(&self, node: &Node, body: usize, pass: loops::Pass) -> Sort {
         let body = &self.program.bodies[body];
-        let mut part = Open::over(&[]);
-        self.scalars(&mut part, &body.nodes);
-        part.put(0, Index::default(), (body.results[0], Vec::new()));
         // It has two elements of each tensor, whether it looks at them or not.
-        let mut writer = Writer { program: self.program, constants: &self.constants, inputs: body.args.clone() };
-        let parts = vec![writer.part(part)];
-        let (inputs, outputs) = (self.buffers(&body.args), self.buffers(&body.results));
-        let before = Loops { inputs, outputs, parts, in_place: Vec::new(), scalars: Vec::new() };
+        let before = sort_comparator(
+            &self.program.values,
+            &self.program.bodies,
+            &self.constants,
+            &body.args,
+            &body.nodes,
+            &body.results,
+        )
+        .expect("sort comparator validated by Fuser::fits");
         let shape = self.shape(node.operands[0]);
         let length = shape.dims.last().copied().unwrap_or(1);
         let of = self.buffers(&node.operands).into_iter().map(|buffer| buffer.ty).collect();
@@ -1230,7 +1288,7 @@ impl Fuser<'_> {
         if let Some(into) = group.updates {
             self.updated.insert(group.results[0], into);
         }
-        let mut writer = Writer { program: self.program, constants: &self.constants, inputs: group.updates.into_iter().collect() };
+        let mut writer = Writer { values: &self.program.values, constants: &self.constants, inputs: group.updates.into_iter().collect() };
         let parts = group.parts.into_iter().map(|part| writer.part(part)).collect();
         let mut reads = writer.inputs;
         let in_place = if group.updates.is_some() { vec![(0, 0)] } else { Vec::new() };
@@ -3902,7 +3960,7 @@ impl Pass<'_, '_> {
 /// Writes down the loops of one kernel.
 struct Writer<'p> {
     constants: &'p HashMap<Value, i128>,
-    program: &'p Program,
+    values: &'p [Shape],
     inputs: Vec<Value>,
 }
 
@@ -4068,7 +4126,7 @@ impl Writer<'_> {
     }
 
     fn make(&mut self, nodes: &mut Nodes, known: &Known, at: &At, made: Option<&Made>) -> usize {
-        let shape = &self.program.values[at.0];
+        let shape = &self.values[at.0];
         // Every type here has one: an operation of another is refused before.
         let ty = stored(shape.element).unwrap_or(Ty::U8);
         match made {
@@ -4102,7 +4160,7 @@ impl Writer<'_> {
             }
             Some(Made::Op(op, from)) => {
                 let of = |nth: usize| nodes.of[&from[nth]];
-                let own = |nth: usize| self.program.values[from[nth].0].element;
+                let own = |nth: usize| self.values[from[nth].0].element;
                 let node = match op {
                     Op::Constant(literal) => {
                         let bytes = literal.bytes.iter().rev();

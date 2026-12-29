@@ -11587,3 +11587,74 @@ fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
     assert!(ptx_tup[0].contains("shfl.sync"));
     assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
 }
+
+/// Production `composed::sort` shares `rime-ptx`'s radix-key recognition via `sort_passes_for`:
+/// on SM86 (`99 KiB` SMEM), a `3 x 256` `U32` key + `12 x U64` payload (`100 B/elem`) top-8 sort
+/// takes the direct single-launch `0 B`-SMEM warp-bitonic path (zero separate gathers), while a
+/// non-radix `U64` key of the same width stays conservative and lowers cleanly via index gathers.
+#[test]
+fn sm86_wide_payload_radix_sort_uses_direct_zero_smem_warp_bitonic() {
+    let sm86 = Target::cuda_offline("sm86:1", &[])
+        .expect("sm86 offline target")
+        .device
+        .expect("sm86 device");
+    let build_sort_top8 = |key_el: Element, seed: u64| -> (Program, Random) {
+        let mut m = Maker::new(seed);
+        let mut operands = Vec::with_capacity(13);
+        let mut arg_shapes = Vec::with_capacity(26);
+        let key_in = m.param(key_el, &[3, 256]);
+        operands.push(key_in);
+        let k_sc = m.value(key_el, &[]);
+        arg_shapes.extend([k_sc, k_sc]);
+        let u64_sc = m.value(Element::U64, &[]);
+        for _ in 0..12 {
+            operands.push(m.param(Element::U64, &[3, 256]));
+            arg_shapes.extend([u64_sc, u64_sc]);
+        }
+        let less = m.body(&arg_shapes);
+        let (a0, a1) = (m.program.bodies[less].args[0], m.program.bodies[less].args[1]);
+        let cmp = m.op(less, Op::Compare(Compare::Lt), &[a0, a1], (Element::Pred, &[]));
+        m.program.bodies[less].results = vec![cmp];
+        let mut sorted_vals = Vec::with_capacity(13);
+        for &op in &operands {
+            let el = m.program.values[op].element;
+            sorted_vals.push(m.value(el, &[3, 256]));
+        }
+        m.node(0, Op::Sort { dim: 1, body: less }, &operands, sorted_vals.clone());
+        let mut top8 = Vec::with_capacity(13);
+        for v in sorted_vals {
+            let el = m.program.values[v].element;
+            top8.push(m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[v], (el, &[3, 8])));
+        }
+        (m.returns(&top8), m.random)
+    };
+
+    // 1. Direct zero-SMEM warp bitonic on SM86 (`U32` key + `12 x U64` = 100 B/elem): 1 launch,
+    //    0 B SMEM, 0 barriers, 0 separate gather loops, exact Host parity.
+    let (prog_u32, mut rng_u32) = build_sort_top8(Element::U32, 861);
+    let (c_u32, f_u32, w_u32) = both_on(&prog_u32, &mut rng_u32, sm86);
+    assert_eq!(launch_names(&c_u32), vec!["sort"], "SM86 100B radix sort must pick direct single-launch warp bitonic");
+    let sort_launch = c_u32
+        .steps
+        .iter()
+        .find_map(|s| match &s.action {
+            Action::Launch(k) if k.name == "sort" => k.launches.first(),
+            _ => None,
+        })
+        .expect("sort launch");
+    assert_eq!(sort_launch.code.abi.smem_bytes, 0);
+    assert!(!sort_launch.code.ptx.contains("bar.sync"));
+    assert!(sort_launch.code.ptx.contains("shfl.sync"));
+    assert_eq!(f_u32, w_u32);
+
+    // 2. Non-radix `U64` key + `12 x U64` (104 B/elem) on SM86 stays conservative on `is_fetched=false`
+    //    and lowers via `is_fetched=true` (`sort` + `loops` gathers) with exact Host parity.
+    let (prog_u64, mut rng_u64) = build_sort_top8(Element::U64, 862);
+    let (c_u64, f_u64, w_u64) = both_on(&prog_u64, &mut rng_u64, sm86);
+    let names_u64 = launch_names(&c_u64);
+    assert!(
+        names_u64.contains(&"sort") && names_u64.contains(&"loops"),
+        "SM86 104B non-radix U64 sort must stay conservative and use index gathers, got {names_u64:?}"
+    );
+    assert_eq!(f_u64, w_u64);
+}
