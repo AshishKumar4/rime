@@ -12143,7 +12143,7 @@ pub(crate) mod tests {
                                 "block32 {hd}x{dv} shift={shift} O[{i}] got={g} ref={r} tol={tol}"
                             );
                         }
-                        out_bytes[shift] = res.buffers[3];
+                        out_bytes[shift] = res.buffers[3].clone();
                     }
                     assert_eq!(out_bytes[0], out_bytes[1], "block32 {hd}x{dv}: aligned and +1B-shifted outputs must match bit-for-bit");
                 }
