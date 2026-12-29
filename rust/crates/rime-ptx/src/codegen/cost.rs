@@ -94,11 +94,12 @@ pub(crate) fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<
 }
 
 type LaunchGeometry = (i64, i64, u32, u32);
+type ScoredLaunchEntry = (Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>, f64);
 
 fn score_launches_with_features<F, E>(
     facts: &NvidiaTargetFacts,
     family: &str,
-    entries: &[(Work, LaunchGeometry, u32, i64, Option<rime_facts::work::Serial>, f64)],
+    entries: &[ScoredLaunchEntry],
     scorer: F,
 ) -> Result<f64, IsaLegalityError>
 where

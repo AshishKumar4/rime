@@ -5198,6 +5198,21 @@ fn blackwell_packed_sparse_gqa_and_pair_d256_3k2v_match_fp64() {
 fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
     let (gpu, mut stream, _device_sm) = device();
     let target_sm = TargetSm::Sm80;
+    let sm80_spec = |symbol: String,
+                     direction,
+                     dtype,
+                     (block_q, block_kv, head_dim, stages): (u32, u32, u32, u32),
+                     mask,
+                     softcap,
+                     gqa_ratio,
+                     surface| {
+        AttentionCodegenSpec {
+            symbol, target_sm, direction, dtype, block_q, block_kv, head_dim, value_dim: head_dim,
+            stages, cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false,
+            uses_pdl: false, mask, softcap, gqa_ratio, swizzle: SwizzleMode::None, surface,
+            kv_splits: 1, packed_heads: 1,
+        }
+    };
     for (tag, layout, b, hq, hkv, sq, skv, d, fwd_bkv, bwd_bq, mask, softcap, narrow) in [
         ("d64_bhsd_causal", AttentionLayout::Bhsd, 1usize, 4usize, 2usize, 150usize, 150usize, 64usize, 128u32, 128u32, AttentionMask::Causal, false, true),
         ("d64_bshd_full_sc", AttentionLayout::Bshd, 2, 4, 4, 140, 140, 64, 128, 128, AttentionMask::Full, true, false),
@@ -5212,17 +5227,9 @@ fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
         let cap_val = softcap.then_some(30.0f64);
         let sees = move |_: usize, qi: usize, ki: usize| mask == AttentionMask::Full || ki <= qi;
         let reference = Reference {
-            call,
-            sees: &sees,
-            initial: &|_, _, _| None,
-            values: &v64,
-            value_heads_width: d,
-            bias: &|_, _, _, _| 0.0,
-            fill: None,
-            cap: cap_val,
-            drop: &|_, _, _, _| 1.0,
-            scales: &|_, _, _, _| 1.0,
-            rounds: None,
+            call, sees: &sees, initial: &|_, _, _| None, values: &v64, value_heads_width: d,
+            bias: &|_, _, _, _| 0.0, fill: None, cap: cap_val, drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0, rounds: None,
         };
         let (weights, want_o, want_lse) = reference.forward(&q64, &k64);
         let (want_d, want_grads, _) = reference.backward([&q64, &k64], (&weights, &want_o), &do64);
@@ -5252,28 +5259,16 @@ fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
             narrow_output: narrow,
             ..AttentionSurface::default()
         };
-        let fwd_spec = AttentionCodegenSpec {
-            symbol: format!("mma_fa2_fwd_{tag}"),
-            target_sm,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 128,
-            block_kv: fwd_bkv,
-            head_dim: d as u32,
-            value_dim: d as u32,
-            stages: 1,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
+        let fwd_spec = sm80_spec(
+            format!("mma_fa2_fwd_{tag}"),
+            AttentionDirection::Forward,
+            MmaDType::Bf16,
+            (128, fwd_bkv, d as u32, 1),
             mask,
             softcap,
-            gqa_ratio: (hq / hkv) as u32,
-            swizzle: SwizzleMode::None,
-            surface: fwd_surf,
-            kv_splits: 1,
-            packed_heads: 1,
-        };
+            (hq / hkv) as u32,
+            fwd_surf,
+        );
         let fwd_em = emit_attention_ptx(&fwd_spec).unwrap();
         assert_eq!(fwd_em.threads_per_block, 128, "{tag} FA2 split-KV fwd must use 4 warps");
         let o_dt = if narrow { BufferDType::Bf16 } else { BufferDType::F32 };
@@ -5302,28 +5297,16 @@ fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
                 gqa_splits,
                 ..AttentionSurface::default()
             };
-            let bwd_spec = AttentionCodegenSpec {
-                symbol: format!("mma_fa2_bwd_{tag}{vtag}"),
-                target_sm,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: vbq,
-                block_kv: vbkv,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
+            let bwd_spec = sm80_spec(
+                format!("mma_fa2_bwd_{tag}{vtag}"),
+                AttentionDirection::BackwardDkvDq,
+                MmaDType::Bf16,
+                (vbq, vbkv, d as u32, 2),
                 mask,
                 softcap,
-                gqa_ratio: (hq / hkv) as u32,
-                swizzle: SwizzleMode::None,
-                surface: bwd_surf,
-                kv_splits: 1,
-                packed_heads: 1,
-            };
+                (hq / hkv) as u32,
+                bwd_surf,
+            );
             let bwd_em = emit_attention_ptx(&bwd_spec).unwrap();
             assert_eq!(bwd_em.threads_per_block, want_thr, "{tag}{vtag} bwd thread count");
             let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
@@ -5375,28 +5358,16 @@ fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
         let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
         let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
         let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
-        let fill_spec = AttentionCodegenSpec {
-            symbol: "mma_fa2_bwd_fill_mask_128x128".into(),
-            target_sm,
-            direction: AttentionDirection::BackwardDkvDq,
-            dtype: MmaDType::Bf16,
-            block_q: 128,
-            block_kv: 128,
-            head_dim: 64,
-            value_dim: 64,
-            stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Causal,
-            softcap: false,
-            gqa_ratio: 1,
-            swizzle: SwizzleMode::None,
-            surface: AttentionSurface { fill: true, ..AttentionSurface::default() },
-            kv_splits: 1,
-            packed_heads: 1,
-        };
+        let fill_spec = sm80_spec(
+            "mma_fa2_bwd_fill_mask_128x128".into(),
+            AttentionDirection::BackwardDkvDq,
+            MmaDType::Bf16,
+            (128, 128, 64, 2),
+            AttentionMask::Causal,
+            false,
+            1,
+            AttentionSurface { fill: true, ..AttentionSurface::default() },
+        );
         let fill_em = emit_attention_ptx(&fill_spec).unwrap();
         let fill_scalars = [Scalar::F32(std::f32::consts::LOG2_E), Scalar::F32(0.0)];
         stream
@@ -5491,33 +5462,21 @@ fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
         let bias_ops = bias.operands(&gpu, &mut stream);
         let dbias: Vec<Tensor> = bias.terms.iter().map(|(dims, _)| gpu.zeros(&mut stream, BufferDType::F32, &sizes(dims)).unwrap()).collect();
         let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
-        let f16_dq_spec = AttentionCodegenSpec {
-            symbol: "mma_fa2_bwd_dq_f16_split_halves".into(),
-            target_sm,
-            direction: AttentionDirection::BackwardDq,
-            dtype: MmaDType::F16,
-            block_q: 128,
-            block_kv: 128,
-            head_dim: 64,
-            value_dim: 64,
-            stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Causal,
-            softcap: true,
-            gqa_ratio: 1,
-            swizzle: SwizzleMode::None,
-            surface: AttentionSurface {
+        let f16_dq_spec = sm80_spec(
+            "mma_fa2_bwd_dq_f16_split_halves".into(),
+            AttentionDirection::BackwardDq,
+            MmaDType::F16,
+            (128, 128, 64, 2),
+            AttentionMask::Causal,
+            true,
+            1,
+            AttentionSurface {
                 deterministic: true,
                 bias: Some(Bias::Separable),
                 bias_grads: true,
                 ..AttentionSurface::default()
             },
-            kv_splits: 1,
-            packed_heads: 1,
-        };
+        );
         let f16_dq_em = emit_attention_ptx(&f16_dq_spec).unwrap();
         let mut args: Vec<&Tensor> = vec![&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &d_row_buf];
         args.extend(bias_ops.iter());
@@ -5580,31 +5539,19 @@ fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
         let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
         let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
         let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
-        let span_spec = AttentionCodegenSpec {
-            symbol: "mma_fa2_bwd_span_cut_64x64".into(),
-            target_sm,
-            direction: AttentionDirection::BackwardDkvDq,
-            dtype: MmaDType::Bf16,
-            block_q: 64,
-            block_kv: 64,
-            head_dim: 64,
-            value_dim: 64,
-            stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Full,
-            softcap: false,
-            gqa_ratio: 1,
-            swizzle: SwizzleMode::None,
-            surface: AttentionSurface {
+        let span_spec = sm80_spec(
+            "mma_fa2_bwd_span_cut_64x64".into(),
+            AttentionDirection::BackwardDkvDq,
+            MmaDType::Bf16,
+            (64, 64, 64, 2),
+            AttentionMask::Full,
+            false,
+            1,
+            AttentionSurface {
                 spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
                 ..AttentionSurface::default()
             },
-            kv_splits: 1,
-            packed_heads: 1,
-        };
+        );
         let span_em = emit_attention_ptx(&span_spec).unwrap();
         let scalars = [Scalar::F32(std::f32::consts::LOG2_E)];
         stream

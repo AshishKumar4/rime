@@ -9429,6 +9429,22 @@ fn build_mma_sync_attn_kernel(
                     "%r_swz",
                 );
                 body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
+                let emit_k_addr = |body: &mut Vec<String>, row_reg: &str| {
+                    emit_smem_ld_addr(
+                        body,
+                        "%r_ld_b",
+                        "%r_k_addr",
+                        row_reg,
+                        "%r_lm_bcol",
+                        spec.block_kv,
+                        q_row_bytes,
+                        d_atom_bytes,
+                        k_byte,
+                        uses_tma,
+                        spec.swizzle,
+                        "%r_swz",
+                    );
+                };
                 if use_x4_b {
                     let n_pairs = s_groups / 2;
                     let emit_k_x4 = |body: &mut Vec<String>, pair: u32, bank: usize| {
@@ -9438,20 +9454,7 @@ fn build_mma_sync_attn_kernel(
                         } else {
                             body.push(format!("add.u32 %r_k_row, %r_lm_b4row, {k_row_off};"));
                         }
-                        emit_smem_ld_addr(
-                            body,
-                            "%r_ld_b",
-                            "%r_k_addr",
-                            "%r_k_row",
-                            "%r_lm_bcol",
-                            spec.block_kv,
-                            q_row_bytes,
-                            d_atom_bytes,
-                            k_byte,
-                            uses_tma,
-                            spec.swizzle,
-                            "%r_swz",
-                        );
+                        emit_k_addr(body, "%r_k_row");
                         let b = if bank == 0 { "{%r_b0, %r_b1, %r_b2, %r_b3}" } else { "{%r_b4, %r_b5, %r_b6, %r_b7}" };
                         body.push(format!("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {b}, [%r_ld_b];"));
                     };
@@ -9487,20 +9490,7 @@ fn build_mma_sync_attn_kernel(
                         } else {
                             body.push(format!("add.u32 %r_k_row, %r_lm_brow, {k_row_off};"));
                         }
-                        emit_smem_ld_addr(
-                            body,
-                            "%r_ld_b",
-                            "%r_k_addr",
-                            "%r_k_row",
-                            "%r_lm_bcol",
-                            spec.block_kv,
-                            q_row_bytes,
-                            d_atom_bytes,
-                            k_byte,
-                            uses_tma,
-                            spec.swizzle,
-                            "%r_swz",
-                        );
+                        emit_k_addr(body, "%r_k_row");
                         body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
                         body.push(mma_op("{%r_a0, %r_a1, %r_a2, %r_a3}", &s0, &s1, &s2, &s3, &s0, &s1, &s2, &s3));
                     }
@@ -9733,7 +9723,11 @@ fn build_mma_sync_attn_kernel(
             "mov.u32 %r_stage, 0;".into(),
             "mov.u32 %r_par, 0;".into(),
             "mov.u32 %r_in_flight, 0;".into(),
-            format!("mov.u32 %r_pre_left, {};", spec.stages),
+        ]);
+        if spec.stages > 1 {
+            body.push(format!("mov.u32 %r_pre_left, {};", spec.stages));
+        }
+        body.extend([
             "L_MF_CHK:".into(),
             "setp.lt.u32 %p_kdone, %r_load_tile, %r_kv_tiles;".into(),
             "@%p_kdone bra L_MF_HAVE;".into(),
@@ -9780,11 +9774,17 @@ fn build_mma_sync_attn_kernel(
             format!("setp.eq.u32 %p_wrap, %r_load_stage, {};", spec.stages),
             "@%p_wrap mov.u32 %r_load_stage, 0;".into(),
             "add.u32 %r_in_flight, %r_in_flight, 1;".into(),
-            "setp.gt.u32 %p_kdone, %r_pre_left, 0;".into(),
-            "@!%p_kdone bra L_MF_CONSUME;".into(),
-            "sub.u32 %r_pre_left, %r_pre_left, 1;".into(),
-            "setp.gt.u32 %p_kdone, %r_pre_left, 0;".into(),
-            "@%p_kdone bra L_MF_CHK;".into(),
+        ]);
+        if spec.stages > 1 {
+            body.extend([
+                "setp.gt.u32 %p_kdone, %r_pre_left, 0;".into(),
+                "@!%p_kdone bra L_MF_CONSUME;".into(),
+                "sub.u32 %r_pre_left, %r_pre_left, 1;".into(),
+                "setp.gt.u32 %p_kdone, %r_pre_left, 0;".into(),
+                "@%p_kdone bra L_MF_CHK;".into(),
+            ]);
+        }
+        body.extend([
             "L_MF_CONSUME:".into(),
             "setp.eq.u32 %p_kdone, %r_in_flight, 0;".into(),
             "@%p_kdone bra L_MMA_EXIT;".into(),
@@ -10330,20 +10330,20 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         "mad.lo.u32 %r_q_warp_row, %r_warp, 32, %r_lm_arow;".into(),
         "shl.b32 %r_kv_col, %r_col_lane, 1;".into(),
     ]);
-    // Load Q and K[0] concurrently in one `cp.async` group before entering the loop.
+    // Prologue: launch Group 0 (`Q + K[0]`) and Group 1 (`V[0]`) back-to-back without waiting between
+    // independent destinations, then wait only for `Q + K[0]` (`wait_group 1`) while `V[0]` overlaps `QK[0]`.
     emit_fa2_dense_cp_async(&mut body, spec, Side::Query, (block_q, q_row_bytes), "%rd_q0", "%r_q_row_base", "%r_seq_q", "%r_q_addr", "Q");
     emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes), "%rd_k0", "%r_kv", "%r_seq_kv", "%r_k_addr", "K0");
+    body.push("cp.async.commit_group;".into());
+    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "V0");
     body.extend([
         "cp.async.commit_group;".into(),
-        "cp.async.wait_group 0;".into(),
+        "cp.async.wait_group 1;".into(),
         "bar.sync 0;".into(),
         // `%p_kdone` = true on tile 0 (specializes first tile to skip `alpha` ex2 & `O * 0` rescale), false after.
         "setp.eq.u32 %p_kdone, %r_zero, 0;".into(),
         "L_FA2_LOOP:".into(),
     ]);
-    // 1. Launch V[t] asynchronously — overlaps the entire QK[t] GEMM + online softmax.
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "V");
-    body.push("cp.async.commit_group;".into());
 
     // 2. S_m0 = Q_m0 @ K[t]^T and S_m1 = Q_m1 @ K[t]^T sharing every `ldmatrix.x4` K load.
     //    On `D=128` (`qk_double_b`), pipeline `A_m0[ks+1]`, `A_m1[ks+1]`, and `B[ks+1, 0]` across K steps.
@@ -10679,12 +10679,19 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
             }
         }
     }
-    // 7. Single wait+sync finishes K[t+1] arrival and releases V[t] for next iteration's `cp.async V[t+1]`.
+    // 7. Release `V[t]` via `bar.sync 0`, launch `V[t+1]` BEFORE waiting on `K[t+1]` (`NeededWaits`:
+    //    `V[t+1]` does not depend on `K[t+1]`), then wait only for `K[t+1]` (`wait_group 1`) while `V[t+1]`
+    //    flies across `QK[t+1]`.
     body.extend([
         "@!%p_more bra L_FA2_EPILOGUE;".into(),
-        "cp.async.wait_group 0;".into(),
         "bar.sync 0;".into(),
         "mov.u32 %r_kv, %r_kv_next;".into(),
+    ]);
+    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "VN");
+    body.extend([
+        "cp.async.commit_group;".into(),
+        "cp.async.wait_group 1;".into(),
+        "bar.sync 0;".into(),
         "setp.ne.u32 %p_kdone, %r_zero, 0;".into(),
         "bra L_FA2_LOOP;".into(),
         "L_FA2_EPILOGUE:".into(),
@@ -14572,62 +14579,13 @@ pub(crate) mod tests {
     #[test]
     fn gqa_splits_rejects_cross_part_mma_sync_key_rope() {
         let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
-        for swizzle in [SwizzleMode::None, SwizzleMode::B128] {
-            let base = AttentionCodegenSpec {
-                symbol: "rime_test_sm80_cross_part_rope".into(),
-                target_sm: TargetSm::Sm80,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: 32,
-                block_kv: 32,
-                head_dim: 64,
-                value_dim: 64,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Causal,
-                softcap: false,
-                gqa_ratio: 4,
-                swizzle,
-                surface: AttentionSurface {
-                    layout: AttentionLayout::Bshd,
-                    heads: 8,
-                    rope_pullback: Some(RopePullback {
-                        rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false },
-                        query: false,
-                        key: true,
-                    }),
-                    gqa_splits: 2,
-                    ..AttentionSurface::default()
-                },
-                kv_splits: 1,
-                packed_heads: 1,
-            };
-            assert!(
-                matches!(plan_attention_with_facts(&base, sm80), Err(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily))),
-                "sm_80 cross-part key RoPE with gqa_splits=2 (swizzle={swizzle:?}) must be rejected"
-            );
-            let unsplit = AttentionCodegenSpec {
-                surface: AttentionSurface { gqa_splits: 0, ..base.surface },
-                ..base
-            };
-            assert!(
-                plan_attention_with_facts(&unsplit, sm80).is_ok(),
-                "sm_80 cross-part key RoPE unsplit (swizzle={swizzle:?}) must remain accepted"
-            );
-        }
-        // On rectangular `64x128` `sm_80` backward (256 threads), Q grid is `4x2` (two 32-col parts)
-        // whereas key RoPE disables `kv_2frag` so KV grid is `8x1` (full 64-col part); admission must
-        // check KV ownership and accept `gqa_splits=2` with key-only non-interleaved `rotary_dim=64`.
-        let rect_kv_rope = AttentionCodegenSpec {
-            symbol: "rime_test_sm80_rect_kv_rope_split2".into(),
+        let mut base_rope = AttentionCodegenSpec {
+            symbol: "rime_test_sm80_cross_part_rope".into(),
             target_sm: TargetSm::Sm80,
             direction: AttentionDirection::BackwardDkvDq,
             dtype: MmaDType::Bf16,
-            block_q: 64,
-            block_kv: 128,
+            block_q: 32,
+            block_kv: 32,
             head_dim: 64,
             value_dim: 64,
             stages: 2,
@@ -14652,6 +14610,31 @@ pub(crate) mod tests {
             },
             kv_splits: 1,
             packed_heads: 1,
+        };
+        for swizzle in [SwizzleMode::None, SwizzleMode::B128] {
+            base_rope.swizzle = swizzle;
+            assert!(
+                matches!(plan_attention_with_facts(&base_rope, sm80), Err(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily))),
+                "sm_80 cross-part key RoPE with gqa_splits=2 (swizzle={swizzle:?}) must be rejected"
+            );
+            let unsplit = AttentionCodegenSpec {
+                surface: AttentionSurface { gqa_splits: 0, ..base_rope.surface },
+                ..base_rope.clone()
+            };
+            assert!(
+                plan_attention_with_facts(&unsplit, sm80).is_ok(),
+                "sm_80 cross-part key RoPE unsplit (swizzle={swizzle:?}) must remain accepted"
+            );
+        }
+        // On rectangular `64x128` `sm_80` backward (256 threads), Q grid is `4x2` (two 32-col parts)
+        // whereas key RoPE disables `kv_2frag` so KV grid is `8x1` (full 64-col part); admission must
+        // check KV ownership and accept `gqa_splits=2` with key-only non-interleaved `rotary_dim=64`.
+        let rect_kv_rope = AttentionCodegenSpec {
+            symbol: "rime_test_sm80_rect_kv_rope_split2".into(),
+            block_q: 64,
+            block_kv: 128,
+            swizzle: SwizzleMode::None,
+            ..base_rope
         };
         assert!(
             plan_attention_with_facts(&rect_kv_rope, sm80).is_ok(),
@@ -14812,8 +14795,10 @@ pub(crate) mod tests {
             )
             .unwrap();
             let got: Vec<u32> = run.buffers[0]
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
                 .collect();
             for (i, &(r, c)) in pairs.iter().enumerate() {
                 let want = 1024 + lay.crd2idx(u64::from(r * row_bytes + c)).unwrap() as u32;

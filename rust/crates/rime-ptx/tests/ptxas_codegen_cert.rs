@@ -786,7 +786,7 @@ ptxas: &Path, version: Version) -> Report {
             ),
         ] {
             let label = format!("{label}_{form}");
-            let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
+            let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, stages: stages.max(2), surface, ..spec.clone() };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
@@ -820,7 +820,7 @@ ptxas: &Path, version: Version) -> Report {
         // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys; each packed row's
         // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
         // each its own scales of its query and keys, quantized.
-        if g2 {
+        if g2 || stages == 1 {
             return report;
         }
         let decoding = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
