@@ -8655,7 +8655,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
         · simp only [↓reduceIte]; exact (WP.spec_ok _).mpr ⟨rfl, hact, Or.inl rfl⟩
     apply WP.spec_bind hact_sel
     rintro ⟨facts1, active_ctas1⟩ ⟨hf1, hact1, hact_eq_or_amp⟩
-    dsimp only at hf1 hact1 hact_eq_or_amp ⊢
+    dsimp only at hf1 hact1 hact_eq_or_amp
     subst facts1
     have hexact' : req.kind ≠ .LinearCe →
         ((facts.family ≠ .HopperWgmmaTma ∧ facts.family ≠ .BlackwellTcgen05Tmem) ∨
