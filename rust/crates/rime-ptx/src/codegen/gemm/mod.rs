@@ -17829,7 +17829,7 @@ mod tests {
         // Trace actual MMA descriptor operands to their defining base `or.b64` + literal `add.u64`
         // deltas, and transitively taint registers from `%tid.*` to verify `tcgen05` `%p_acc`
         // predicates are non-empty and lane-uniform.
-        let assert_u64_step_and_uniform_acc = |label: &str, kern: &GeneratedKernel, expect_delta_16b: &[(u64, u64)]| {
+        let assert_u64_step_and_uniform_acc = |label: &str, kern: &GeneratedKernel, expect_delta_16b: &[(u64, u64)], expect_a_uniform: bool| {
             let stmts = kern.module.kernels[0]
                 .body
                 .stmts()
@@ -17838,6 +17838,8 @@ mod tests {
             let mut desc_def: HashMap<Reg, (Reg, u64)> = HashMap::new();
             let mut base_builds = 0usize;
             let mut observed_deltas: Vec<(u64, u64)> = Vec::new();
+            let mut mma_a_regs: HashSet<Reg> = HashSet::new();
+            let mut mma_b_regs: HashSet<Reg> = HashSet::new();
             let mut acc_pred_defs: HashMap<Reg, Vec<bool>> = HashMap::new();
             let mut mma_acc_preds: Vec<Reg> = Vec::new();
 
@@ -17878,6 +17880,8 @@ mod tests {
                         let (_, db) = desc_def
                             .get(b_reg)
                             .unwrap_or_else(|| panic!("{label}: tcgen05 B desc {b_reg} lacks base+add.u64 def"));
+                        mma_a_regs.insert(a_reg.clone());
+                        mma_b_regs.insert(b_reg.clone());
                         observed_deltas.push((*da, *db));
                         let Operand::Reg(pred) = accumulate else {
                             panic!("{label}: tcgen05 accumulate must be a predicate register");
@@ -17891,6 +17895,18 @@ mod tests {
                         let (_, db) = desc_def
                             .get(b_reg)
                             .unwrap_or_else(|| panic!("{label}: wgmma B desc {b_reg} lacks base+add.u64 def"));
+                        assert!(
+                            !tid_dep.contains(b_reg),
+                            "{label}: wgmma B desc {b_reg} transitively depends on %tid.*"
+                        );
+                        if expect_a_uniform {
+                            assert!(
+                                !tid_dep.contains(a_reg),
+                                "{label}: single-WG wgmma A desc {a_reg} transitively depends on %tid.*"
+                            );
+                        }
+                        mma_a_regs.insert(a_reg.clone());
+                        mma_b_regs.insert(b_reg.clone());
                         observed_deltas.push((*da, *db));
                     }
                     _ => {}
@@ -17905,6 +17921,20 @@ mod tests {
                 base_builds == 2,
                 "{label}: expected 2 stage-base descriptor builds (A and B), got {base_builds}"
             );
+            if expect_delta_16b.windows(2).all(|w| w[1].0 >= w[0].0) {
+                assert_eq!(
+                    mma_a_regs.len(),
+                    1,
+                    "{label}: monotonic A descriptor must step in place (no live base reg): {mma_a_regs:?}"
+                );
+            }
+            if expect_delta_16b.windows(2).all(|w| w[1].1 >= w[0].1) {
+                assert_eq!(
+                    mma_b_regs.len(),
+                    1,
+                    "{label}: monotonic B descriptor must step in place (no live base reg): {mma_b_regs:?}"
+                );
+            }
             if !mma_acc_preds.is_empty() {
                 for pred in &mma_acc_preds {
                     let defs = acc_pred_defs
@@ -17936,7 +17966,7 @@ mod tests {
             };
             let dplan = plan_stage4_gemm_with_facts(dspec, facts).unwrap().launch_plan.unwrap();
             let dkern = emit_stage4_gemm_ptx_with_facts(dspec, facts).unwrap();
-            assert_u64_step_and_uniform_acc(&format!("{tag}_dense"), &dkern, &bf16_k64_deltas);
+            assert_u64_step_and_uniform_acc(&format!("{tag}_dense"), &dkern, &bf16_k64_deltas, true);
 
             // Real multi-stage (`K=192 > 2*64`) execution with distinct weights per 16-elem K-subtile
             // and stage so any miscomputed descriptor delta or stage wrap fails exact output equality.
@@ -17990,6 +18020,7 @@ mod tests {
                     facts,
                 ).unwrap(),
                 &bf16_k64_deltas,
+                false,
             );
             let tgmm_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm, output_dtype: GemmOutputDType::F32, ..gmm_req
@@ -18008,6 +18039,7 @@ mod tests {
                     facts,
                 ).unwrap(),
                 &tgmm_mn_deltas,
+                false,
             );
             assert_u64_step_and_uniform_acc(
                 &format!("{tag}_linear_ce"),
@@ -18024,6 +18056,7 @@ mod tests {
                     facts,
                 ).unwrap(),
                 &bf16_k64_deltas,
+                false,
             );
             let bspec = super::specialized::BatchedGemmSpec {
                 target_sm: target, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
@@ -18041,7 +18074,7 @@ mod tests {
                     (u64::from(da), u64::from(db))
                 })
                 .collect();
-            assert_u64_step_and_uniform_acc(&format!("{tag}_batched"), &bkern, &batched_deltas);
+            assert_u64_step_and_uniform_acc(&format!("{tag}_batched"), &bkern, &batched_deltas, bplan.warpgroups <= 1);
             let (bm, bn, bk, batch) = (128usize, 64usize, 192usize, 2usize);
             let ba: Vec<f32> = (0..batch * bm * bk)
                 .map(|i| if i % 7 == 0 { (((i / 16) % 5) as f32 - 2.0) * 0.25 } else { 0.0 })
@@ -18102,7 +18135,7 @@ mod tests {
                 (atom * wo_a_atom + sub, atom * wo_b_atom + sub)
             })
             .collect();
-        assert_u64_step_and_uniform_acc("sm103_weight_only_nvfp4", &wo_kern, &wo_deltas);
+        assert_u64_step_and_uniform_acc("sm103_weight_only_nvfp4", &wo_kern, &wo_deltas, false);
     }
 
     #[test]

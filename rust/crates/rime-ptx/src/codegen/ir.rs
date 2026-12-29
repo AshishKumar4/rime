@@ -580,9 +580,53 @@ pub(crate) fn emit_smem_desc_offset<'a>(
     }
 }
 
-/// Builds uniform stage-base descriptors (`%rd_da_base`, `%rd_db_base`) once from `base_reg`
-/// (+ optional `a_extra`, e.g. `%r_cwg_a`), then calls `emit_step(body, idx, da_reg, db_reg)`
-/// for every `(a_off, b_off)` pair using one uniform `add.u64` offset per distinct operand offset.
+/// Emits `%r_cwg_a = %r_cwg * stride_bytes` and returns `Some("%r_cwg_a")` only when a Hopper
+/// WGMMA kernel runs multiple cooperative consumer warpgroups with a nonzero A-slice stride;
+/// single-warpgroup and ping-pong loops omit the multiply so `%rd_da` stays lane-uniform.
+pub(crate) fn emit_hopper_cwg_a_offset(
+    body: &mut Vec<String>,
+    consumer_wgs: u32,
+    stride_bytes: u32,
+) -> Option<&'static str> {
+    if consumer_wgs > 1 && stride_bytes > 0 {
+        body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {stride_bytes};"));
+        Some("%r_cwg_a")
+    } else {
+        None
+    }
+}
+
+/// Emits `L_PROD_EXIT: ret; L_CONSUMER: setmaxnreg.inc; sub %r_cwg, %r_wg, 1;`, optional
+/// cooperative `%r_cwg_a` stride multiply via [`emit_hopper_cwg_a_offset`], and optional WGMMA
+/// lane coordinates (`%r_w4`, `%r_ln`, `%r_grp`, `%r_lquad`, `%r_pr`).
+pub(crate) fn emit_hopper_consumer_entry(
+    body: &mut Vec<String>,
+    cons_inc_regs: u32,
+    consumer_wgs: u32,
+    cwg_a_stride_bytes: u32,
+    emit_wgmma_coords: bool,
+) -> Option<&'static str> {
+    body.push("L_PROD_EXIT:".into());
+    body.push("ret;".into());
+    body.push("L_CONSUMER:".into());
+    body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
+    body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
+    let a_cwg_reg = emit_hopper_cwg_a_offset(body, consumer_wgs, cwg_a_stride_bytes);
+    if emit_wgmma_coords {
+        body.push("shr.u32 %r_w4, %r_twg, 5;".into());
+        body.push("and.b32 %r_ln, %r_twg, 31;".into());
+        body.push("shr.u32 %r_grp, %r_ln, 2;".into());
+        body.push("and.b32 %r_lquad, %r_ln, 3;".into());
+        body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    }
+    a_cwg_reg
+}
+
+/// Builds uniform stage-base descriptors once from `base_reg` (+ optional `a_extra`, e.g.
+/// `%r_cwg_a`), then calls `emit_step(body, idx, da_reg, db_reg)` for every `(a_off, b_off)` pair.
+/// Monotonically non-decreasing operand sequences step `%rd_da`/`%rd_db` in place (`add.u64`)
+/// without holding separate `%rd_da_base`/`%rd_db_base` live across the MMA loop; non-monotonic
+/// multi-panel sequences retain the stage base register and offset from it.
 pub(crate) fn emit_smem_desc_steps(
     body: &mut Vec<String>,
     base_reg: &str,
@@ -591,29 +635,48 @@ pub(crate) fn emit_smem_desc_steps(
     offsets: &[(u32, u32)],
     mut emit_step: impl FnMut(&mut Vec<String>, u32, &str, &str),
 ) {
+    let a_mono = offsets.windows(2).all(|w| w[1].0 >= w[0].0);
+    let b_mono = offsets.windows(2).all(|w| w[1].1 >= w[0].1);
     let a_base = offsets.iter().map(|&(a, _)| a).min().unwrap_or(0);
     let b_base = offsets.iter().map(|&(_, b)| b).min().unwrap_or(0);
-    emit_smem_desc_base(body, "%rd_da_base", "%r_da", base_reg, a_extra, a_base, templates.0);
-    emit_smem_desc_base(body, "%rd_db_base", "%r_db", base_reg, None, b_base, templates.1);
+    let a_reg_base = if a_mono { "%rd_da" } else { "%rd_da_base" };
+    let b_reg_base = if b_mono { "%rd_db" } else { "%rd_db_base" };
+    emit_smem_desc_base(body, a_reg_base, "%r_da", base_reg, a_extra, a_base, templates.0);
+    emit_smem_desc_base(body, b_reg_base, "%r_db", base_reg, None, b_base, templates.1);
+    let (mut cur_a, mut cur_b) = (a_base, b_base);
     let (mut prev_da, mut prev_db) = (None, None);
+    let step_desc = |body: &mut Vec<String>,
+                     mono: bool,
+                     off: u32,
+                     base: u32,
+                     cur: &mut u32,
+                     prev: &mut Option<u32>,
+                     reg: &'static str,
+                     base_reg: &'static str|
+     -> &'static str {
+        if mono {
+            let step = off - *cur;
+            if step != 0 {
+                *cur = off;
+                emit_smem_desc_offset(body, reg, reg, step)
+            } else {
+                reg
+            }
+        } else {
+            let delta = off - base;
+            if delta == 0 {
+                base_reg
+            } else if *prev == Some(delta) {
+                reg
+            } else {
+                *prev = Some(delta);
+                emit_smem_desc_offset(body, reg, base_reg, delta)
+            }
+        }
+    };
     for (idx, &(a_off, b_off)) in offsets.iter().enumerate() {
-        let (a_delta, b_delta) = (a_off - a_base, b_off - b_base);
-        let da = if a_delta == 0 {
-            "%rd_da_base"
-        } else if prev_da == Some(a_delta) {
-            "%rd_da"
-        } else {
-            prev_da = Some(a_delta);
-            emit_smem_desc_offset(body, "%rd_da", "%rd_da_base", a_delta)
-        };
-        let db = if b_delta == 0 {
-            "%rd_db_base"
-        } else if prev_db == Some(b_delta) {
-            "%rd_db"
-        } else {
-            prev_db = Some(b_delta);
-            emit_smem_desc_offset(body, "%rd_db", "%rd_db_base", b_delta)
-        };
+        let da = step_desc(body, a_mono, a_off, a_base, &mut cur_a, &mut prev_da, "%rd_da", "%rd_da_base");
+        let db = step_desc(body, b_mono, b_off, b_base, &mut cur_b, &mut prev_db, "%rd_db", "%rd_db_base");
         emit_step(body, idx as u32, da, db);
     }
 }
