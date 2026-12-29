@@ -3556,13 +3556,18 @@ fn product_price_with_split<E>(
                 .unwrap_or(launch)
                 .max(launch);
             let zero_exec = zero_fill_seconds(scratch as u64, facts, &target);
-            auxiliary += zero_exec.max(zero + scratch / rate) + handoff;
+            // Stream-ordered memset needs no inter-kernel GPU flag-hop beyond spec handoff.
+            let zero_handoff = spec.handoff_seconds().unwrap_or_default();
+            auxiliary += zero_exec.max(zero + scratch / rate) + zero_handoff;
         }
-        // Small-M dense split-K (`rows <= tile_m`) concentrates all `splits` CTAs onto the same
-        // L2 output sectors via atomic `red.global.add`; price the measured GPU reduction latency
-        // serialization from `pinned_facts.sync_red_release_gpu`.
+        // Small-M underfilled dense split-K (`rows <= tile_m` and fewer output tiles than SMs)
+        // concentrates all `splits` CTAs onto the same L2 output sectors via atomic `red.global.add`;
+        // price the measured GPU reduction latency serialization from `pinned_facts.sync_red_release_gpu`.
+        let out_tiles = u64::from(rows.div_ceil(plan.tile_m))
+            .saturating_mul(u64::from(cols.div_ceil(plan.tile_n)));
         if req.kind.is_dense()
             && rows <= plan.tile_m
+            && out_tiles < u64::from(facts.multiprocessors.max(1))
             && plan.splits > 1
             && let Some(red_cyc) = pinned_facts.and_then(|p| p.sync_red_release_gpu)
             && let Some(clock_hz) = spec.loaded_clock_hz().filter(|&c| c > 0.0)
