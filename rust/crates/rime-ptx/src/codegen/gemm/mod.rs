@@ -17115,7 +17115,7 @@ mod tests {
 
     #[test]
     fn skinny_lora_tiles_and_bf16_f16_coalesced_accumulate_behavioral() {
-        use crate::codegen::cost::{DrainMode, OperandReadHooks, cheapest_gemm_launch};
+        use crate::codegen::cost::{EpiloguePriceInfo, OperandReadHooks, cheapest_gemm_launch};
         use crate::codegen::gemm::plan::{derive_gemm_plan_for_b, GemmReads};
         use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
         use crate::codegen::machine::launch::{
@@ -17156,7 +17156,7 @@ mod tests {
                     (true, 1),
                     GemmReads::NONE,
                     OperandReadHooks::NONE,
-                    DrainMode::default(),
+                    EpiloguePriceInfo::default(),
                     None,
                     |_, _| Ok(()),
                 )
@@ -17179,7 +17179,7 @@ mod tests {
                     (true, 1),
                     GemmReads::NONE,
                     OperandReadHooks::NONE,
-                    DrainMode::default(),
+                    EpiloguePriceInfo::default(),
                     None,
                     |_, _| Ok(()),
                 )
@@ -17209,7 +17209,7 @@ mod tests {
                         (true, 1),
                         GemmReads::NONE,
                         OperandReadHooks::NONE,
-                        DrainMode::default(),
+                        EpiloguePriceInfo::default(),
                         None,
                         |_, _| Ok(()),
                     )

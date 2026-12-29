@@ -7538,7 +7538,7 @@ mod tests {
         for sm in [TargetSm::Sm80, TargetSm::Sm86, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let rank = |req| {
-                let (plan, _) = gemm_tile(req, facts, (false, 1), GemmReads::NONE, DrainMode::default(), 0).ok()?;
+                let (plan, _) = gemm_tile(req, facts, (false, 1), GemmReads::NONE, EpiloguePriceInfo::default(), false, 0).ok()?;
                 gemm_plan_rank_key(&req, &plan, &facts, GemmReads::NONE).unwrap()
             };
             for (m, n, k) in [(1024, 1024, 64), (300, 1000, 256), (128, 4096, 4096)] {
