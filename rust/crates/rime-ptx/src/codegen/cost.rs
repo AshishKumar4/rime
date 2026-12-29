@@ -3553,12 +3553,10 @@ fn product_price_with_split<E>(
             let zero = spec
                 .fixed_seconds()
                 .and_then(|_| spec.step_seconds())
-                .unwrap_or(launch)
+                .unwrap_or(fixed)
                 .max(launch);
             let zero_exec = zero_fill_seconds(scratch as u64, facts, &target);
-            // Stream-ordered memset needs no inter-kernel GPU flag-hop beyond spec handoff.
-            let zero_handoff = spec.handoff_seconds().unwrap_or_default();
-            auxiliary += zero_exec.max(zero + scratch / rate) + zero_handoff;
+            auxiliary += zero_exec.max(zero + scratch / rate) + handoff;
         }
         // Small-M underfilled dense split-K (`rows <= tile_m` and fewer output tiles than SMs)
         // concentrates all `splits` CTAs onto the same L2 output sectors via atomic `red.global.add`;
