@@ -1997,6 +1997,19 @@ fn a_tensor_is_exactly_its_shape() {
 /// Shared VMM workspace high-water marks must record both workspace-only peak and simultaneous
 /// `(pool tensors + workspace)` peak, surviving `trim_workspace()` so device peak HBM stats match
 /// true memory usage even after idle pages are reclaimed.
+fn copy_through_workspace(gpu: &Gpu, stream: &mut Stream, count: u64) -> (Tensor, Tensor, Graph) {
+    let src = gpu.zeros(stream, BufferDType::F32, &[count]).unwrap();
+    let dst = gpu.zeros(stream, BufferDType::F32, &[count]).unwrap();
+    let mut step = Step::new();
+    let a = step.argument(BufferDType::F32, &[count]).unwrap();
+    let b = step.argument(BufferDType::F32, &[count]).unwrap();
+    let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
+    step.copy(a, tmp).unwrap();
+    step.copy(tmp, b).unwrap();
+    let graph = gpu.compile(stream, step).unwrap();
+    (src, dst, graph)
+}
+
 #[test]
 fn shared_workspace_tracks_workspace_and_simultaneous_total_peak_across_trim() {
     let mut driver = Driver::take();
@@ -2005,15 +2018,7 @@ fn shared_workspace_tracks_workspace_and_simultaneous_total_peak_across_trim() {
     let mut stream = gpu.stream().unwrap();
     let count = 1u64 << 18; // 1 MiB f32 tensor
     let tensor_bytes = count * 4;
-    let src = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
-    let dst = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
-    let mut step = Step::new();
-    let a = step.argument(BufferDType::F32, &[count]).unwrap();
-    let b = step.argument(BufferDType::F32, &[count]).unwrap();
-    let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
-    step.copy(a, tmp).unwrap();
-    step.copy(tmp, b).unwrap();
-    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let (src, dst, mut graph) = copy_through_workspace(&gpu, &mut stream, count);
     assert_eq!(gpu.workspace_bytes(), Some(0));
 
     stream.replay_with(&mut graph, &[&src, &dst], None).unwrap();
@@ -2094,16 +2099,7 @@ fn stand_in_allocation_ooms_preserve_host_device_and_vmm_rollback() {
 
     // 3. Shared workspace VMM `cuMemMap` and `cuMemSetAccess` failures preserve OOM context
     //    and roll back without publishing inaccessible pieces, so a subsequent lease succeeds.
-    let count = 1u64 << 18; // 1 MiB f32 tensor -> 2 MiB VMM granularity
-    let src = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
-    let dst = gpu.zeros(&mut stream, BufferDType::F32, &[count]).unwrap();
-    let mut step = Step::new();
-    let a = step.argument(BufferDType::F32, &[count]).unwrap();
-    let b = step.argument(BufferDType::F32, &[count]).unwrap();
-    let tmp = step.workspace(BufferDType::F32, &[count]).unwrap();
-    step.copy(a, tmp).unwrap();
-    step.copy(tmp, b).unwrap();
-    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let (src, dst, mut graph) = copy_through_workspace(&gpu, &mut stream, 1u64 << 18);
     assert_eq!(gpu.workspace_memory().mapped, 0);
 
     for mask in [8, 4] {

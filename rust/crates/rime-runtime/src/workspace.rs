@@ -253,6 +253,7 @@ impl Workspace {
         if let Err(why) = grant(address, bytes, &devices) {
             // SAFETY: this range was just mapped above and has not been published to `held.pieces`.
             self.context.record_err(unsafe { sys::cuMemUnmap(address, bytes) }.result());
+            // SAFETY: unmapped above, so nothing maps `handle`.
             self.context.record_err(unsafe { sys::cuMemRelease(handle) }.result());
             return Err(oom(why, device, bytes as u64, false));
         }
