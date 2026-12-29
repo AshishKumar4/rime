@@ -337,23 +337,42 @@ impl Assembly {
     pub(super) fn elide(self, steps: &mut Vec<Step>, tensors: &[Tensor]) {
         if self.complete.is_empty() && self.direct.is_empty() { return; }
         let direct_roots: HashSet<usize> = self.direct.iter().map(|&(_, tensor, _, _)| tensor).collect();
-        let mut remove = HashSet::new();
-        for (start, tensor, last) in self.complete {
-            if direct_roots.contains(&tensor) { continue; }
-            let touches = |s: &Step| {
-                s.reads.iter().chain(&s.writes).any(|&id| Tensor::root(tensors, id) == tensor)
-            };
-            // Only elide a pure `Action::Zero` fill (`reads.is_empty()`): deleting an `Action::Copy`
-            // from an external/barriered seed would drop the barrier ordering edge on its source.
-            let seed = steps[..start].iter().rposition(touches).filter(|&i| {
+        let mut wanted: HashSet<usize> = direct_roots.clone();
+        wanted.extend(self.complete.iter().map(|&(_, tensor, _)| tensor));
+        let mut root_steps: HashMap<usize, Vec<usize>> = HashMap::with_capacity(wanted.len());
+        for (si, step) in steps.iter().enumerate() {
+            for &id in step.reads.iter().chain(&step.writes) {
+                let root = Tensor::root(tensors, id);
+                if wanted.contains(&root) {
+                    let list = root_steps.entry(root).or_default();
+                    if list.last() != Some(&si) {
+                        list.push(si);
+                    }
+                }
+            }
+        }
+        let pure_zero_before = |steps: &[Step], touched: &[usize], before: usize, tensor: usize| {
+            before.checked_sub(1).map(|k| touched[k]).filter(|&i| {
                 matches!(steps[i].action, Action::Zero)
                     && steps[i].reads.is_empty()
                     && steps[i].writes == [tensor]
-            });
+            })
+        };
+        let mut remove = HashSet::new();
+        for (start, tensor, last) in self.complete {
+            if direct_roots.contains(&tensor) { continue; }
+            let touched = root_steps.get(&tensor).map(Vec::as_slice).unwrap_or(&[]);
+            let before = touched.partition_point(|&i| i < start);
+            // Only elide a pure `Action::Zero` fill (`reads.is_empty()`): deleting an `Action::Copy`
+            // from an external/barriered seed would drop the barrier ordering edge on its source.
+            let seed = pure_zero_before(steps, touched, before, tensor);
             match &steps[start].action {
                 Action::Loop { .. } => {
+                    let lo = touched.partition_point(|&i| i <= start);
+                    let hi = touched[lo..].partition_point(|&i| i <= last) + lo;
                     let mut suffix = 0;
-                    let in_place = steps[start + 1..=last].iter().filter(|s| touches(s)).all(|s| {
+                    let in_place = touched[lo..hi].iter().all(|&si| {
+                        let s = &steps[si];
                         if matches!(s.action, Action::Barrier) { return true; }
                         suffix += 1;
                         matches!(&s.action, Action::Launch(k) if k.launches.len() == 1)
@@ -373,9 +392,10 @@ impl Assembly {
                 }
                 Action::Launch(_) => {
                     let Some(seed) = seed else { continue };
+                    let hi = touched[before..].partition_point(|&i| i <= last) + before;
                     let mut writes = 0usize;
-                    let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
-                        is_assembly_write(s, tensor, tensors, false, &mut writes)
+                    let in_place = touched[before..hi].iter().all(|&si| {
+                        is_assembly_write(&steps[si], tensor, tensors, false, &mut writes)
                     });
                     if !in_place || writes == 0 { continue; }
                     steps[start].assembling.push((tensor, writes - 1));
@@ -385,27 +405,23 @@ impl Assembly {
             }
         }
         for (start, tensor, last, require_seed) in self.direct {
-            let touches = |s: &Step| {
-                s.reads.iter().chain(&s.writes).any(|&id| Tensor::root(tensors, id) == tensor)
-            };
+            let touched = root_steps.get(&tensor).map(Vec::as_slice).unwrap_or(&[]);
+            let before = touched.partition_point(|&i| i < start);
             let seed = if require_seed {
-                let Some(seed) = steps[..start].iter().rposition(touches).filter(|&i| {
-                    matches!(steps[i].action, Action::Zero)
-                        && steps[i].reads.is_empty()
-                        && steps[i].writes == [tensor]
-                }) else {
+                let Some(seed) = pure_zero_before(steps, touched, before, tensor) else {
                     continue;
                 };
                 Some(seed)
             } else {
-                if steps[..start].iter().any(touches) {
+                if before > 0 {
                     continue;
                 }
                 None
             };
+            let hi = touched[before..].partition_point(|&i| i <= last) + before;
             let mut writes = 0usize;
-            let in_place = steps[start..=last].iter().filter(|s| touches(s)).all(|s| {
-                is_assembly_write(s, tensor, tensors, true, &mut writes)
+            let in_place = touched[before..hi].iter().all(|&si| {
+                is_assembly_write(&steps[si], tensor, tensors, true, &mut writes)
             });
             if !in_place || writes == 0 { continue; }
             steps[start].assembling.push((tensor, writes - 1));
