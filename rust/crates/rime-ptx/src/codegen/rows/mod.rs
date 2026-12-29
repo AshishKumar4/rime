@@ -652,18 +652,17 @@ mod tests {
     /// (`D=515`/`576` + FP8 `D=128`), and streaming.
     #[test]
     fn behavioral_witness_gate_first_fp32_staged_vs_streaming_parity() {
-        use crate::codegen::hooks::{Builder, Dtype as HookDtype};
         #[derive(Clone, Copy)]
         enum ModeExpect {
             WprZeroSmem,
             SingleRegScratchOnly,
             StagedFp32Smem,
         }
-        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
-        let mut hb = Builder::new(1);
-        let lane0 = hb.lane(0).unwrap();
-        hb.output(lane0, HookDtype::F32).unwrap();
-        let id_prog = hb.finish().unwrap();
+        let pad_buf = |pad: usize, raw: &[u8]| -> Vec<u8> {
+            let mut out = vec![0x5Au8; pad];
+            out.extend_from_slice(raw);
+            out
+        };
         for (cols, epilogue, expect) in [
             (128u32, RowNormEpilogue::Plain, ModeExpect::WprZeroSmem),
             (131u32, RowNormEpilogue::Plain, ModeExpect::WprZeroSmem),
@@ -682,18 +681,9 @@ mod tests {
                 ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
             };
             let staged = emit_row_norm_fwd_ptx(make_spec(cols)).unwrap();
-            // For Plain epilogue, attach an identity Formed epilogue hook on `hint=0` so the
-            // streaming reference disables `%p_single` as well as SMEM staging.
-            let stream = if matches!(epilogue, RowNormEpilogue::Plain) {
-                emit_row_norm_fwd_ptx_with_operands(
-                    make_spec(0),
-                    RowNormOperands { epilogue_hook: Some(&id_prog), ..RowNormOperands::default() },
-                    facts,
-                )
-                .unwrap()
-            } else {
-                emit_row_norm_fwd_ptx(make_spec(0)).unwrap()
-            };
+            // `hint = 0` drops SMEM staging, and launching with 2B-misaligned pointers disables
+            // `%p_vec`/`%p_single` so the reference executes true 2-pass scalar streaming.
+            let stream = emit_row_norm_fwd_ptx(make_spec(0)).unwrap();
             match expect {
                 ModeExpect::StagedFp32Smem => {
                     assert!(
@@ -717,33 +707,35 @@ mod tests {
             let w = bf16_bytes(&vec![1.0f32; cols as usize]);
             let g = bf16_bytes(&vec![bf16_to_f32(0x3dcd); cols as usize]); // exact 0.10009765625
 
-            let run_one = |k: &crate::codegen::ir::GeneratedKernel| {
+            let run_one = |k: &crate::codegen::ir::GeneratedKernel, pad: usize| {
                 let is_fp8 = matches!(epilogue, RowNormEpilogue::RowQuantizeFp8E4M3);
                 let y_len = if is_fp8 { cols as usize } else { (cols * 2) as usize };
+                let p_at = |idx: usize| if pad > 0 { ParamVal::BufFrom(idx, pad) } else { ParamVal::Buf(idx) };
                 let mut params = vec![
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_y", ParamVal::Buf(1)),
+                    ("p_x", p_at(0)),
+                    ("p_y", p_at(1)),
                     ("p_stat0", ParamVal::Buf(2)),
                 ];
-                let mut bufs = vec![x.clone(), vec![0u8; y_len], vec![0u8; 4]];
+                let mut bufs = vec![pad_buf(pad, &x), vec![0u8; pad + y_len], vec![0u8; 4]];
                 if is_fp8 {
                     params.push(("p_scale_out", ParamVal::Buf(bufs.len())));
                     bufs.push(vec![0u8; 4]);
                 }
-                params.push(("p_w", ParamVal::Buf(bufs.len())));
-                bufs.push(w.clone());
-                params.push(("p_gate", ParamVal::Buf(bufs.len())));
-                bufs.push(g.clone());
+                params.push(("p_w", p_at(bufs.len())));
+                bufs.push(pad_buf(pad, &w));
+                params.push(("p_gate", p_at(bufs.len())));
+                bufs.push(pad_buf(pad, &g));
                 params.push(("p_rows", ParamVal::U32(1)));
                 params.push(("p_cols", ParamVal::U32(cols)));
                 params.push(("p_eps", ParamVal::F32(1e-5)));
                 run_ptx_grid(&k.ptx_text, [1, 1], k.threads_per_block, k.smem_bytes, &params, bufs)
             };
 
-            let r_staged = run_one(&staged);
-            let r_stream = run_one(&stream);
+            let r_staged = run_one(&staged, 0);
+            let r_stream = run_one(&stream, 2);
             assert_eq!(
-                r_staged.buffers[1], r_stream.buffers[1],
+                r_staged.buffers[1].as_slice(),
+                &r_stream.buffers[1][2..],
                 "gate-first staged vs streaming mismatch for cols={cols} epilogue={epilogue:?}"
             );
             if matches!(epilogue, RowNormEpilogue::Plain) {
@@ -7092,17 +7084,35 @@ mod tests {
             b.finish().unwrap()
         };
 
-        // 2. Backward hooked `wpr_bwd_multi` (`D=128`, 4 warps, `weight_period=2`, `has_bias`, `GateAfter`)
-        //    and multi-warp `single_reg` (`D=256`, 2 warps, `row_width_hint=0`), both 1-out (`omit_dx=true`)
-        //    and 2-out (`omit_dx=false`), aligned fast vs unaligned scalar fallback + `f64` oracle.
-        for (is_wpr_multi, two_out) in [(true, false), (true, true), (false, false), (false, true)] {
+        // 2. Backward hooked `wpr_bwd_multi` (split cleanly between gated RMSNorm and biased
+        //    LayerNorm, since gated RMSNorm forbids bias) and multi-warp `single_reg` (`D=256`,
+        //    2 warps, verifying `%rd_coff`-based hook columns across `tid >= 32`), both 1-out
+        //    (`omit_dx=true`) and 2-out (`omit_dx=false`), aligned fast vs unaligned scalar + `f64` oracle.
+        #[derive(Clone, Copy)]
+        enum HookBwdCase {
+            WprGatedRms,
+            WprBiasedLn,
+            SingleRegRms,
+        }
+        for (case, two_out) in [
+            (HookBwdCase::WprGatedRms, false),
+            (HookBwdCase::WprGatedRms, true),
+            (HookBwdCase::WprBiasedLn, false),
+            (HookBwdCase::WprBiasedLn, true),
+            (HookBwdCase::SingleRegRms, false),
+            (HookBwdCase::SingleRegRms, true),
+        ] {
+            let is_wpr_multi = !matches!(case, HookBwdCase::SingleRegRms);
+            let is_ln = matches!(case, HookBwdCase::WprBiasedLn);
+            let is_gated = matches!(case, HookBwdCase::WprGatedRms);
             let cols = if is_wpr_multi { 128usize } else { 256usize };
             let rows = if is_wpr_multi { 13usize } else { 7usize };
             let period = if is_wpr_multi { 2usize } else { 1usize };
             let ctas = 2u32;
             let spec = RowNormSpec {
-                has_bias: is_wpr_multi,
-                gate_form: if is_wpr_multi { GateForm::GateAfter } else { GateForm::None },
+                kind: if is_ln { RowNormKind::LayerNorm } else { RowNormKind::RmsNorm },
+                has_bias: is_ln,
+                gate_form: if is_gated { GateForm::GateAfter } else { GateForm::None },
                 weight_period: period as u32,
                 threads_per_block: if is_wpr_multi { 128 } else { 64 },
                 row_width_hint: if is_wpr_multi { cols as u32 } else { 0 },
@@ -7137,15 +7147,32 @@ mod tests {
             let w_q = read_bf16s(&w_b);
             let g_q = read_bf16s(&g_b);
             let dres_q = read_bf16s(&dres_b);
-            let msq: Vec<f32> = (0..rows)
-                .map(|r| {
+            let mut mean = vec![0f32; rows];
+            let mut msq = vec![0f32; rows];
+            for r in 0..rows {
+                if is_ln {
+                    let mu: f64 = x_q[r * cols..(r + 1) * cols].iter().map(|&v| v as f64).sum::<f64>() / (cols as f64);
+                    let var: f64 = x_q[r * cols..(r + 1) * cols]
+                        .iter()
+                        .map(|&v| {
+                            let d = (v as f64) - mu;
+                            d * d
+                        })
+                        .sum::<f64>()
+                        / (cols as f64)
+                        + eps;
+                    mean[r] = mu as f32;
+                    msq[r] = var as f32;
+                } else {
                     let s: f64 = x_q[r * cols..(r + 1) * cols].iter().map(|&v| (v as f64) * (v as f64)).sum();
-                    (s / (cols as f64) + eps) as f32
-                })
-                .collect();
+                    msq[r] = (s / (cols as f64) + eps) as f32;
+                }
+            }
 
-            let run_bwd = |misalign: bool| {
-                let pad = if misalign { 2usize } else { 0usize };
+            // Exercise `hko`-ONLY misalignment (`p_hook_o0` at +2B while every other tensor stays
+            // 16B-aligned) to prove `emit_bwd_or_base_ptrs` catches misaligned hook outputs alone.
+            let run_bwd = |misalign_hko_only: bool| {
+                let hko_pad = if misalign_hko_only { 2usize } else { 0usize };
                 let mut params: Vec<(&str, ParamVal)> = Vec::new();
                 let mut bufs: Vec<Vec<u8>> = Vec::new();
                 let mut add_buf = |name: &'static str, data: Vec<u8>, off: usize| -> usize {
@@ -7154,90 +7181,117 @@ mod tests {
                     params.push((name, if off > 0 { ParamVal::BufFrom(idx, off) } else { ParamVal::Buf(idx) }));
                     idx
                 };
-                add_buf("p_x", pad_buf(pad, &x_b), pad);
-                add_buf("p_dy", pad_buf(pad, &dy_b), pad);
-                add_buf("p_stat0", f32_bytes(&msq), 0);
-                add_buf("p_w", pad_buf(pad, &w_b), pad);
-                if is_wpr_multi {
-                    add_buf("p_gate", pad_buf(pad, &g_b), pad);
+                add_buf("p_x", x_b.clone(), 0);
+                add_buf("p_dy", dy_b.clone(), 0);
+                if is_ln {
+                    add_buf("p_stat0", f32_bytes(&mean), 0);
+                    add_buf("p_stat1", f32_bytes(&msq), 0);
+                } else {
+                    add_buf("p_stat0", f32_bytes(&msq), 0);
+                }
+                add_buf("p_w", w_b.clone(), 0);
+                if is_gated {
+                    add_buf("p_gate", g_b.clone(), 0);
                 }
                 add_buf("p_hook_s0", dres_b.clone(), 0);
                 if two_out {
                     add_buf("p_hook_s1", rsc_b.clone(), 0);
                 }
-                let dx_idx = (!omit_dx).then(|| add_buf("p_dx", vec![0xFFu8; pad + rows * cols * 2], pad));
-                let dg_idx = is_wpr_multi.then(|| add_buf("p_dgate", vec![0xFFu8; pad + rows * cols * 2], pad));
+                let dx_idx = (!omit_dx).then(|| add_buf("p_dx", vec![0xFFu8; rows * cols * 2], 0));
+                let dg_idx = is_gated.then(|| add_buf("p_dgate", vec![0xFFu8; rows * cols * 2], 0));
                 let dw_idx = add_buf("p_dw", vec![0xFFu8; (ctas as usize) * cols * 4], 0);
-                let db_idx = is_wpr_multi.then(|| add_buf("p_db", vec![0xFFu8; (ctas as usize) * cols * 4], 0));
-                let hko0_idx = add_buf("p_hook_o0", vec![0xFFu8; pad + rows * cols * 2], pad);
+                let db_idx = is_ln.then(|| add_buf("p_db", vec![0xFFu8; (ctas as usize) * cols * 4], 0));
+                let hko0_idx = add_buf("p_hook_o0", vec![0xFFu8; hko_pad + rows * cols * 2], hko_pad);
                 let hko1_idx = two_out.then(|| add_buf("p_hook_o1", vec![0xFFu8; rows * cols * 4], 0));
                 params.push(("p_rows", ParamVal::U32(rows as u32)));
                 params.push(("p_cols", ParamVal::U32(cols as u32)));
                 let res = run_ptx_grid(&k.ptx_text, [ctas, 1], k.threads_per_block, k.smem_bytes, &params, bufs);
-                (res, pad, dx_idx, dg_idx, dw_idx, db_idx, hko0_idx, hko1_idx)
+                (res, hko_pad, dx_idx, dg_idx, dw_idx, db_idx, hko0_idx, hko1_idx)
             };
 
             let (res_fast, p0, dx0, dg0, dw0, db0, ho0_0, ho1_0) = run_bwd(false);
             let (res_sca, p1, dx1, dg1, dw1, db1, ho0_1, ho1_1) = run_bwd(true);
 
+            // Decode all output buffers once outside the element loops.
+            let ho0_fast = read_bf16s(&res_fast.buffers[ho0_0][p0..]);
+            let ho0_sca = read_bf16s(&res_sca.buffers[ho0_1][p1..]);
+            let dx_fast = dx0.map(|i| read_bf16s(&res_fast.buffers[i]));
+            let dx_sca = dx1.map(|i| read_bf16s(&res_sca.buffers[i]));
+            let dg_fast = dg0.map(|i| read_bf16s(&res_fast.buffers[i]));
+            let dg_sca = dg1.map(|i| read_bf16s(&res_sca.buffers[i]));
+            let ho1_fast = ho1_0.map(|i| read_f32s(&res_fast.buffers[i]));
+            let ho1_sca = ho1_1.map(|i| read_f32s(&res_sca.buffers[i]));
+
             let mut exp_dw = vec![0.0f64; period * cols];
             let mut exp_db = vec![0.0f64; period * cols];
             for r in 0..rows {
                 let res_id = r % period;
+                let mu = if is_ln { mean[r] as f64 } else { 0.0 };
                 let m = msq[r] as f64;
                 let inv = 1.0 / m.sqrt();
                 let mut sum0 = 0.0f64;
+                let mut sum1 = 0.0f64;
                 let mut m_row = vec![0.0f64; cols];
+                let mut xhat_row = vec![0.0f64; cols];
                 for j in 0..cols {
-                    let x = x_q[r * cols + j] as f64;
-                    let mut dy = dy_q[r * cols + j] as f64;
+                    let idx = r * cols + j;
+                    let xc = (x_q[idx] as f64) - mu;
+                    let mut dy = dy_q[idx] as f64;
                     let w = w_q[res_id * cols + j] as f64;
-                    let xhat = x * inv;
-                    if is_wpr_multi {
-                        let g = g_q[r * cols + j] as f64;
+                    let xhat = xc * inv;
+                    xhat_row[j] = xhat;
+                    if is_gated {
+                        let g = g_q[idx] as f64;
                         let sig = 1.0 / (1.0 + (-g).exp());
                         let gact = g * sig;
                         let gslope = sig * (1.0 + g * (1.0 - sig));
                         let exp_dg = dy * (xhat * w) * gslope;
                         let tol_dg = 2e-2 * exp_dg.abs().max(1.0);
-                        let got_dg_f = read_bf16s(&res_fast.buffers[dg0.unwrap()][p0..])[r * cols + j] as f64;
-                        let got_dg_s = read_bf16s(&res_sca.buffers[dg1.unwrap()][p1..])[r * cols + j] as f64;
-                        assert!((got_dg_f - exp_dg).abs() < tol_dg, "dgate fast [{r},{j}]");
-                        assert!((got_dg_s - exp_dg).abs() < tol_dg, "dgate sca [{r},{j}]");
+                        assert!(((dg_fast.as_ref().unwrap()[idx] as f64) - exp_dg).abs() < tol_dg, "dgate fast [{r},{j}]");
+                        assert!(((dg_sca.as_ref().unwrap()[idx] as f64) - exp_dg).abs() < tol_dg, "dgate sca [{r},{j}]");
                         dy *= gact;
                     }
                     exp_dw[res_id * cols + j] += dy * xhat;
-                    if is_wpr_multi {
+                    if is_ln {
                         exp_db[res_id * cols + j] += dy;
                     }
                     let mv = dy * w;
                     m_row[j] = mv;
-                    sum0 += mv * xhat;
+                    if is_ln {
+                        sum0 += mv;
+                        sum1 += mv * xhat;
+                    } else {
+                        sum0 += mv * xhat;
+                    }
                 }
-                let corr = -sum0 / (m * (cols as f64));
-                let ho0_fast = read_bf16s(&res_fast.buffers[ho0_0][p0..]);
-                let ho0_sca = read_bf16s(&res_sca.buffers[ho0_1][p1..]);
+                let (s0, s1, corr) = if is_ln {
+                    (sum0 / (cols as f64), sum1 / (cols as f64), 0.0)
+                } else {
+                    (0.0, 0.0, -sum0 / (m * (cols as f64)))
+                };
                 for j in 0..cols {
                     let idx = r * cols + j;
-                    let exp_dx = m_row[j] * inv + (x_q[idx] as f64) * corr;
-                    let exp_o0 = exp_dx + (dres_q[idx] as f64);
+                    let exp_dx = if is_ln {
+                        (m_row[j] - s0) * inv - xhat_row[j] * s1 * inv
+                    } else {
+                        m_row[j] * inv + (x_q[idx] as f64) * corr
+                    };
+                    // Cotangent hook consumes `dx` rounded to `spec.io_dtype` (BF16).
+                    let dx_q = bf16_to_f32(f32_to_bf16(exp_dx as f32)) as f64;
+                    let exp_o0 = dx_q + (dres_q[idx] as f64);
                     let tol = 2.5e-2 * exp_o0.abs().max(1.0);
-                    assert!(((ho0_fast[idx] as f64) - exp_o0).abs() < tol, "wpr={is_wpr_multi} two={two_out} hko0 fast [{r},{j}]: got {} exp {exp_o0}", ho0_fast[idx]);
-                    assert!(((ho0_sca[idx] as f64) - exp_o0).abs() < tol, "wpr={is_wpr_multi} two={two_out} hko0 sca [{r},{j}]: got {} exp {exp_o0}", ho0_sca[idx]);
-                    if let (Some(i0), Some(i1)) = (dx0, dx1) {
-                        let dxf = read_bf16s(&res_fast.buffers[i0][p0..])[idx] as f64;
-                        let dxs = read_bf16s(&res_sca.buffers[i1][p1..])[idx] as f64;
-                        let tol_dx = 2.5e-2 * exp_dx.abs().max(1.0);
-                        assert!((dxf - exp_dx).abs() < tol_dx, "dx fast [{r},{j}]");
-                        assert!((dxs - exp_dx).abs() < tol_dx, "dx sca [{r},{j}]");
+                    assert!(((ho0_fast[idx] as f64) - exp_o0).abs() < tol, "wpr={is_wpr_multi} ln={is_ln} two={two_out} hko0 fast [{r},{j}]: got {} exp {exp_o0}", ho0_fast[idx]);
+                    assert!(((ho0_sca[idx] as f64) - exp_o0).abs() < tol, "wpr={is_wpr_multi} ln={is_ln} two={two_out} hko0 sca [{r},{j}]: got {} exp {exp_o0}", ho0_sca[idx]);
+                    if let (Some(df), Some(ds)) = (dx_fast.as_ref(), dx_sca.as_ref()) {
+                        let tol_dx = 2.5e-2 * dx_q.abs().max(1.0);
+                        assert!(((df[idx] as f64) - dx_q).abs() < tol_dx, "dx fast [{r},{j}]");
+                        assert!(((ds[idx] as f64) - dx_q).abs() < tol_dx, "dx sca [{r},{j}]");
                     }
-                    if let (Some(i0), Some(i1)) = (ho1_0, ho1_1) {
-                        let exp_o1 = exp_dx * (rsc[r] as f64);
+                    if let (Some(o1f), Some(o1s)) = (ho1_fast.as_ref(), ho1_sca.as_ref()) {
+                        let exp_o1 = dx_q * (rsc[r] as f64);
                         let tol_o1 = 2.5e-2 * exp_o1.abs().max(1.0);
-                        let o1f = read_f32s(&res_fast.buffers[i0])[idx] as f64;
-                        let o1s = read_f32s(&res_sca.buffers[i1])[idx] as f64;
-                        assert!((o1f - exp_o1).abs() < tol_o1, "hko1 fast [{r},{j}]");
-                        assert!((o1s - exp_o1).abs() < tol_o1, "hko1 sca [{r},{j}]");
+                        assert!(((o1f[idx] as f64) - exp_o1).abs() < tol_o1, "hko1 fast [{r},{j}]");
+                        assert!(((o1s[idx] as f64) - exp_o1).abs() < tol_o1, "hko1 sca [{r},{j}]");
                     }
                 }
             }
@@ -7267,8 +7321,10 @@ mod tests {
             }
         }
 
-        // 3. Mixed-dtype alignment guard: F32 IO + BF16 cotangent hook output requires `cols % 8 == 0`
-        //    so BF16 `hko0` row strides stay 16B-aligned (`C=128` hits `single_reg`, `C=132` falls back).
+        // 3. Mixed-dtype per-pointer alignment: F32 IO + BF16 cotangent hook output emits 8-byte
+        //    `st.global.v2.b32`, so `single_reg_col_align == 4` and width `132` (`264 B` BF16 stride,
+        //    8B-aligned!) stays `single_reg` (even at an 8B-only aligned `p_hook_o0`), while `130`
+        //    (`130 % 4 != 0`) and 2B-misaligned `p_hook_o0` fall back cleanly to scalar.
         {
             let mix_spec = RowNormSpec {
                 threads_per_block: 64,
@@ -7277,11 +7333,11 @@ mod tests {
             };
             let mix_ops = RowNormOperands { cotangent_hook: Some(&cot_1out), omit_dx: true, ..Default::default() };
             let mix_plan = derive_row_norm_bwd_plan(mix_spec, mix_ops.price_opts(), facts).unwrap();
-            assert_eq!(mix_plan.single_reg_col_align, 8);
-            assert!(mix_plan.single_reg_at_cols(mix_spec, 128));
-            assert!(!mix_plan.single_reg_at_cols(mix_spec, 132));
+            assert_eq!(mix_plan.single_reg_col_align, 4);
+            assert!(mix_plan.single_reg_at_cols(mix_spec, 132));
+            assert!(!mix_plan.single_reg_at_cols(mix_spec, 130));
             let k_mix = emit_row_norm_bwd_ptx_with_operands(mix_spec, mix_ops, facts).unwrap();
-            for cols in [128usize, 132usize] {
+            for (cols, hko_off) in [(132usize, 0usize), (132usize, 8usize), (132usize, 2usize), (130usize, 0usize)] {
                 let rows = 3usize;
                 let x: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.13).sin()).collect();
                 let dy: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.19).cos()).collect();
@@ -7304,7 +7360,7 @@ mod tests {
                         ("p_w", ParamVal::Buf(3)),
                         ("p_hook_s0", ParamVal::Buf(4)),
                         ("p_dw", ParamVal::Buf(5)),
-                        ("p_hook_o0", ParamVal::Buf(6)),
+                        ("p_hook_o0", if hko_off > 0 { ParamVal::BufFrom(6, hko_off) } else { ParamVal::Buf(6) }),
                         ("p_rows", ParamVal::U32(rows as u32)),
                         ("p_cols", ParamVal::U32(cols as u32)),
                     ],
@@ -7315,10 +7371,10 @@ mod tests {
                         f32_bytes(&w),
                         dres_b,
                         vec![0xFFu8; cols * 4],
-                        vec![0xFFu8; rows * cols * 2],
+                        vec![0xFFu8; hko_off + rows * cols * 2],
                     ],
                 );
-                let got_o0 = read_bf16s(&res.buffers[6]);
+                let got_o0 = read_bf16s(&res.buffers[6][hko_off..]);
                 for r in 0..rows {
                     let m = msq[r] as f64;
                     let inv = 1.0 / m.sqrt();
@@ -7327,7 +7383,7 @@ mod tests {
                     for j in 0..cols {
                         let idx = r * cols + j;
                         let exp = (dy[idx] as f64) * (w[j] as f64) * inv + (x[idx] as f64) * corr + (dres_q[idx] as f64);
-                        assert!(((got_o0[idx] as f64) - exp).abs() < 2e-2 * exp.abs().max(1.0), "mix cols={cols} [{r},{j}]");
+                        assert!(((got_o0[idx] as f64) - exp).abs() < 2e-2 * exp.abs().max(1.0), "mix cols={cols} off={hko_off} [{r},{j}]");
                     }
                 }
             }
