@@ -9,6 +9,7 @@ use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, Attentio
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
+use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKind};
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
@@ -17,7 +18,8 @@ use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_standalone_with_output_dims};
 use rime_xla::schema::{
     COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
-    COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
+    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS,
+    schema_for,
 };
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
@@ -27,7 +29,7 @@ use rime_xla::stage4_gemm_ext::{
 };
 use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
-use rime_xla::stage4_rows::MAGIC_STAGE4_ROWS_PLAN;
+use rime_xla::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan};
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
     ScratchZeroRegion, TensorDesc,
@@ -299,9 +301,18 @@ type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
 /// across concurrent threads for the lifetime of the backend. Keeping `Plain` IR keys directly
 /// avoids digest collisions and stays small in practice because parameterization collapses
 /// per-layer variants to a few dozen distinct entries per model/bucket.
+/// Hint controlling whether a validated Stage 4 plan may fold into `Found::Loops` instead of
+/// emitting a standalone kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FoldHint {
+    None,
+    SyrkDot,
+    StridedRowNorm,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Kernels {
-    nodes: Arc<Cache<(Vec<u8>, bool), Found, Error>>,
+    nodes: Arc<Cache<(Vec<u8>, FoldHint), Found, Error>>,
     plains: Arc<PlainCache>,
     narrowed: Arc<NarrowCache>,
 }
@@ -869,13 +880,28 @@ impl Kernel {
         (target, deterministic): (&DeviceTarget, bool),
         kernels: &Kernels,
     ) -> Result<Found, Error> {
+        Self::for_node_with(program, node, (target, deterministic), kernels, FoldHint::None)
+    }
+
+    /// Variant of [`Self::for_node`] carrying a [`FoldHint`] (such as `StridedRowNorm` for plain
+    /// `rime.row_norm_fwd` on a sole-use strided slice) so Stage 4 still validates every attribute
+    /// and launch override before allowing `Found::Loops`.
+    pub(crate) fn for_node_with(
+        program: &Program,
+        node: &Node,
+        (target, deterministic): (&DeviceTarget, bool),
+        kernels: &Kernels,
+        hint: FoldHint,
+    ) -> Result<Found, Error> {
         if let Some(syrk) = syrk_wanted(program, node)
             && let Ok(request) = plan_request(syrk, (target, deterministic))?
         {
             let key = request
                 .encode()
                 .map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-            match kernels.nodes.get_or_build((key, true), move || Self::planned(request, true))? {
+            match kernels.nodes.get_or_build((key, FoldHint::SyrkDot), move || {
+                Self::planned(request, FoldHint::SyrkDot)
+            })? {
                 found @ (Found::Kernel(_) | Found::Loops) => return Ok(found),
                 Found::Nothing(_) => {}
             }
@@ -888,7 +914,7 @@ impl Kernel {
             Err(why) => return Ok(Found::Nothing(Some(why))),
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-        kernels.nodes.get_or_build((key, false), move || Self::planned(request, false))
+        kernels.nodes.get_or_build((key, hint), move || Self::planned(request, hint))
     }
 
     /// Attempts to absorb a single-use `Convert(f32 -> bf16|f16)` directly into a plain `f32`-output
@@ -906,7 +932,7 @@ impl Kernel {
         let Some(candidate) = narrowed_composite_node(program, node, narrow) else {
             return Ok(None);
         };
-        let fold_syrk = matches!(node.op, Op::Dot(_));
+        let hint = if matches!(node.op, Op::Dot(_)) { FoldHint::SyrkDot } else { FoldHint::None };
         let pick_wanted = |n: &Node| syrk_wanted(program, n).or_else(|| wanted(program, n));
         let Some(wide_wanted) = pick_wanted(node) else {
             return Ok(None);
@@ -934,7 +960,7 @@ impl Kernel {
                 return Ok(false);
             };
             if !stored_by_rows(wide_plan)
-                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan, fold_syrk)?
+                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan, hint)?
             {
                 return Ok(false);
             }
@@ -944,7 +970,7 @@ impl Kernel {
                 return Ok(false);
             };
             if !stored_by_rows(narrow_plan)
-                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan, fold_syrk)?
+                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan, hint)?
             {
                 return Ok(false);
             }
@@ -1008,8 +1034,32 @@ impl Kernel {
         request: &RegionPlanRequest,
         gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
         plan: &RegionPlanResponse,
-        fold_syrk: bool,
+        hint: FoldHint,
     ) -> Result<bool, Error> {
+        if hint == FoldHint::StridedRowNorm && request.composite_name == COMPOSITE_ROW_NORM_FWD {
+            let (decoded, _, _) = Stage4RowsPlan::decode(&plan.backend_config)
+                .map_err(|why| Error::internal(format!("{}: {why}", request.composite_name)))?;
+            let Stage4RowsPlan::RowNorm { spec, backward: false, opts, .. } = decoded else {
+                return Ok(false);
+            };
+            let explicit_threads = request
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "threads_per_block" && !matches!(v, AttrValue::I64(0)));
+            return Ok(spec.kind == RowNormKind::RmsNorm
+                && spec.residual == ResidualMode::None
+                && spec.gate_form == GateForm::None
+                && spec.epilogue == RowNormEpilogue::Plain
+                && !spec.has_bias
+                && !spec.accurate
+                && !spec.uses_pdl
+                && !explicit_threads
+                && spec.weight_period <= 1
+                && !opts.has_total
+                && !opts.stat_is_inv
+                && opts.epilogue_hook.is_none()
+                && opts.cotangent.is_none());
+        }
         let Some(tile) = gemm_launch else {
             return Ok(false);
         };
@@ -1018,14 +1068,14 @@ impl Kernel {
                 .map_err(|why| Error::internal(format!("{}: {why}", request.composite_name)))?;
             return Ok(folded(&product.dense_work(tile), request));
         }
-        if fold_syrk && request.composite_name == COMPOSITE_SYRK {
+        if hint == FoldHint::SyrkDot && request.composite_name == COMPOSITE_SYRK {
             return Ok(syrk_dot_folded(request, tile));
         }
         Ok(false)
     }
 
     /// The kernel that `request` is planned and compiled into, or why there is none.
-    fn planned(request: RegionPlanRequest, fold_syrk: bool) -> Result<Found, Error> {
+    fn planned(request: RegionPlanRequest, hint: FoldHint) -> Result<Found, Error> {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let admitted = plan_region_standalone_with_output_dims(&request)
@@ -1038,7 +1088,7 @@ impl Kernel {
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
-        if Self::is_folded(&request, gemm_launch, &plan, fold_syrk)? {
+        if Self::is_folded(&request, gemm_launch, &plan, hint)? {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
@@ -1420,7 +1470,7 @@ fn replay_keeps_unordered_products_at_their_first_execution() {
             attrs: vec![("requested_splits".into(), AttrValue::I64(4))],
             has_inplace_accumulator: false,
         };
-        let Found::Kernel(kernel) = Kernel::planned(request, false).unwrap() else { panic!("requested split product was lost") };
+        let Found::Kernel(kernel) = Kernel::planned(request, FoldHint::None).unwrap() else { panic!("requested split product was lost") };
         assert!(!kernel.repeatable());
     }
 }
@@ -1465,7 +1515,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         tensor(Dtype::F32, &[2, 2, 2, 128, 128]), tensor(Dtype::F32, &[2, 2, 128, 128]), tokens(128),
     ];
     let launched_kernel = |req: &RegionPlanRequest| {
-        let Found::Kernel(kernel) = Kernel::planned(req.clone(), false).unwrap() else { panic!("missing walk") };
+        let Found::Kernel(kernel) = Kernel::planned(req.clone(), FoldHint::None).unwrap() else { panic!("missing walk") };
         kernel
     };
     let state_and_values = 400.0 * (4.0 * 128.0 * 128.0 + 64.0 * 128.0);
