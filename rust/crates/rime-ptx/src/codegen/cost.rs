@@ -3392,16 +3392,19 @@ fn product_price_with_split<E>(
         let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
         let spec = target.spec();
         let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
-        let pinned_gap = sku_of(facts.target_sm)
-            .and_then(rime_facts::catalog::pinned_facts_for)
+        let pinned_facts = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for);
+        let pinned_gap = pinned_facts
             .and_then(|p| p.launch_kernel_gap_ps)
             .map_or(0.0, |ps| (ps as f64) * 1e-12);
+        let pinned_empty = pinned_facts
+            .and_then(|p| p.launch_empty_graph_ps)
+            .map_or(pinned_gap, |ps| (ps as f64) * 1e-12);
+        let pinned_handoff = pinned_facts
+            .and_then(|p| p.sync_flag_hop_ps)
+            .map_or(0.0, |ps| (ps as f64) * 1e-12);
         let launch = spec.launch_seconds().unwrap_or(pinned_gap);
-        let fixed = spec
-            .fixed_seconds()
-            .or_else(|| spec.step_seconds())
-            .unwrap_or(launch);
-        let handoff = spec.handoff_seconds().unwrap_or_default();
+        let fixed = spec.fixed_seconds().unwrap_or(pinned_empty);
+        let handoff = spec.handoff_seconds().unwrap_or(pinned_handoff);
         let scratch = elements * 4.0;
         let partials_bytes = scratch * f64::from(plan.splits);
         let extra_write = partials_bytes - scratch;
@@ -3537,12 +3540,15 @@ fn product_price_with_split<E>(
         let pinned_gap = pinned_facts
             .and_then(|p| p.launch_kernel_gap_ps)
             .map_or(0.0, |ps| (ps as f64) * 1e-12);
+        let pinned_empty = pinned_facts
+            .and_then(|p| p.launch_empty_graph_ps)
+            .map_or(pinned_gap, |ps| (ps as f64) * 1e-12);
+        let pinned_handoff = pinned_facts
+            .and_then(|p| p.sync_flag_hop_ps)
+            .map_or(0.0, |ps| (ps as f64) * 1e-12);
         let launch = spec.launch_seconds().unwrap_or(pinned_gap);
-        let fixed = spec
-            .fixed_seconds()
-            .or_else(|| spec.step_seconds())
-            .unwrap_or(launch);
-        let handoff = spec.handoff_seconds().unwrap_or_default();
+        let fixed = spec.fixed_seconds().unwrap_or(pinned_empty);
+        let handoff = spec.handoff_seconds().unwrap_or(pinned_handoff);
         if !product.accumulate {
             let zero = spec
                 .fixed_seconds()
