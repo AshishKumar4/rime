@@ -877,7 +877,7 @@ ptxas: &Path, version: Version) -> Report {
             ),
             (
                 "decode_pages128",
-                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 128, head_major: true }), sources: false, partials: true, codes: None }), sinks: Some(Sinks::Head), ..decoding },
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 128, head_major: true }), sources: false, partials: true, codes: None }), ..decoding },
                 2,
             ),
             (
@@ -1159,32 +1159,16 @@ ptxas: &Path, version: Version) -> Report {
             continue;
         }
         let pspec = AttentionCodegenSpec {
-            symbol: format!("rime_{ptag}"),
-            target_sm: sm,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 64,
-            block_kv: bkv,
-            head_dim: hd,
-            value_dim: hd,
-            stages,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Full,
-            softcap: false,
-            gqa_ratio: 4,
-            swizzle: SwizzleMode::B128,
+            symbol: format!("rime_{ptag}"), target_sm: sm, direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16, block_q: 64, block_kv: bkv, head_dim: hd, value_dim: hd, stages,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::Full, softcap: false, gqa_ratio: 4, swizzle: SwizzleMode::B128,
             surface: AttentionSurface {
-                layout: AttentionLayout::Bshd,
-                heads: 32,
+                layout: AttentionLayout::Bshd, heads: 32,
                 cache: Some(KeyCache { pages, sources, partials: false, codes: None }),
-                persistent_batch_ctas: persistent_ctas,
-                ..AttentionSurface::default()
+                persistent_batch_ctas: persistent_ctas, ..AttentionSurface::default()
             },
-            kv_splits: 1,
-            packed_heads: 4,
+            kv_splits: 1, packed_heads: 4,
         };
         let pgen = emit_attention_ptx(&pspec).unwrap_or_else(|e| panic!("emit {ptag}: {e}"));
         check_clean_cubin(ptag, &pgen, sm, &pspec.symbol, ptxas, &scratch, &mut report);

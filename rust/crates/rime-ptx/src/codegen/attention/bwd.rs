@@ -4838,13 +4838,13 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         body.push(format!("add.u32 %r_load_bar, %r_smem32, {kv_bar_off};"));
         emit_tma_expect_tx(body, "%r_load_bar", kv_tx_bytes, true);
         emit_tma_tile_atoms_copy(
-            body, MmaDType::Bf16, SwizzleMode::B128, head_cols, 64,
-            "%r_k_addr", "%rd_tmap_k", surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
+            body, (MmaDType::Bf16, SwizzleMode::B128), (head_cols, 64),
+            ("%r_k_addr", "%rd_tmap_k"), surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
             TmaCopy::PairedLoad("%r_load_bar"),
         );
         emit_tma_tile_atoms_copy(
-            body, MmaDType::Bf16, SwizzleMode::B128, value_cols, 64,
-            "%r_v_addr", "%rd_tmap_v", surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
+            body, (MmaDType::Bf16, SwizzleMode::B128), (value_cols, 64),
+            ("%r_v_addr", "%rd_tmap_v"), surface::tile_rows(spec, "%r_kv_local_base", "%r_bid_kv", "%r_kv_head"),
             TmaCopy::PairedLoad("%r_load_bar"),
         );
         emit_tma_tile_atoms_offset(
@@ -4876,8 +4876,8 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         emit_elected_tma_issue(body, "%p_done", tag, false, |body| {
             emit_tma_expect_tx(body, "%r_load_bar", do_bytes, true);
             emit_tma_tile_atoms_copy(
-                body, MmaDType::Bf16, SwizzleMode::B128, value_cols, 64,
-                "%r_load_do", "%rd_tmap_do", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
+                body, (MmaDType::Bf16, SwizzleMode::B128), (value_cols, 64),
+                ("%r_load_do", "%rd_tmap_do"), surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
                 TmaCopy::PairedLoad("%r_load_bar"),
             );
         });
@@ -4887,8 +4887,8 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         emit_elected_tma_issue(body, "%p_done", tag, false, |body| {
             emit_tma_expect_tx(body, "%r_load_bar", q_bytes, true);
             emit_tma_tile_atoms_copy(
-                body, MmaDType::Bf16, SwizzleMode::B128, head_cols, 64,
-                "%r_load_slot", "%rd_tmap_q", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
+                body, (MmaDType::Bf16, SwizzleMode::B128), (head_cols, 64),
+                ("%r_load_slot", "%rd_tmap_q"), surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
                 TmaCopy::PairedLoad("%r_load_bar"),
             );
         });
@@ -4911,13 +4911,13 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         emit_elected_tma_issue(body, "%p_done", tag, false, |body| {
             emit_tma_expect_tx(body, "%r_load_bar", q_row_tx_bytes, true);
             emit_tma_tile_atoms_copy(
-                body, MmaDType::Bf16, SwizzleMode::B128, head_cols, 64,
-                "%r_load_slot", "%rd_tmap_q", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
+                body, (MmaDType::Bf16, SwizzleMode::B128), (head_cols, 64),
+                ("%r_load_slot", "%rd_tmap_q"), surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
                 TmaCopy::PairedLoad("%r_load_bar"),
             );
             emit_tma_tile_atoms_copy(
-                body, MmaDType::Bf16, SwizzleMode::B128, value_cols, 64,
-                "%r_load_do", "%rd_tmap_do", surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
+                body, (MmaDType::Bf16, SwizzleMode::B128), (value_cols, 64),
+                ("%r_load_do", "%rd_tmap_do"), surface::tile_rows(spec, "%r_load_q", "%r_load_bh", "%r_load_head"),
                 TmaCopy::PairedLoad("%r_load_bar"),
             );
             emit_tma_tile_atoms_offset(

@@ -4308,12 +4308,9 @@ fn emit_query_tile_copy(
     } else {
         emit_tma_tile_atoms_copy(
             body,
-            spec.dtype,
-            spec.swizzle,
-            spec.head_cols(),
-            rows,
-            dst,
-            "%rd_tmap_q",
+            (spec.dtype, spec.swizzle),
+            (spec.head_cols(), rows),
+            (dst, "%rd_tmap_q"),
             surface::tile_rows(spec, row, "%r_bid_bh", "%r_q_head"),
             copy,
         );

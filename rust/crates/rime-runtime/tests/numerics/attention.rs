@@ -3417,14 +3417,14 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                     for &(ki, sc) in &logits {
                         let w = (sc - m).exp();
                         denom += w;
-                        for c in 0..dim {
-                            acc[c] += w * bf16(f64::from(v_at(bi, kh, ki, c)));
+                        for (c, slot) in acc.iter_mut().enumerate() {
+                            *slot += w * bf16(f64::from(v_at(bi, kh, ki, c)));
                         }
                     }
                     let want_l = (m + denom.ln()) * std::f64::consts::LOG2_E;
                     assert!((f64::from(got_lse[bi * hq + h]) - want_l).abs() < 2e-2, "{tag} bi={bi} h={h} lse mismatch");
-                    for c in 0..dim {
-                        want_o[(bi * hq + h) * dim + c] = acc[c] / denom;
+                    for (c, &v) in acc.iter().enumerate() {
+                        want_o[(bi * hq + h) * dim + c] = v / denom;
                     }
                 }
             }

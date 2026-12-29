@@ -1274,15 +1274,11 @@ pub(crate) fn emit_tma_tile_atoms_offset(
 
 /// Emits contiguous swizzle-atom `cp.async.bulk.tensor` copies covering `inner_elems` elements across `rows` rows.
 #[cfg(not(rime_auditor))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tma_tile_atoms_copy(
     body: &mut Vec<String>,
-    dtype: crate::codegen::ir::MmaDType,
-    swizzle: crate::codegen::ir::SwizzleMode,
-    inner_elems: u32,
-    rows: u32,
-    dst_reg: &str,
-    tmap_reg: &str,
+    (dtype, swizzle): (crate::codegen::ir::MmaDType, crate::codegen::ir::SwizzleMode),
+    (inner_elems, rows): (u32, u32),
+    (dst_reg, tmap_reg): (&str, &str),
     at: TileRows<'_>,
     copy: TmaCopy<'_>,
 ) {
@@ -1316,7 +1312,7 @@ pub(crate) fn emit_tma_tile_atoms(
     at: TileRows<'_>,
     bar_expr: &str,
 ) {
-    emit_tma_tile_atoms_copy(body, dtype, swizzle, inner_elems, rows, dst_reg, tmap_reg, at, TmaCopy::Load(bar_expr));
+    emit_tma_tile_atoms_copy(body, (dtype, swizzle), (inner_elems, rows), (dst_reg, tmap_reg), at, TmaCopy::Load(bar_expr));
 }
 
 /// Canonical `.param` binding plan for 2D TMA GEMM (`tmap_a, tmap_b, out_ptr, k_tiles, ld_out`).
