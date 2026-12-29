@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rime_ptx::codegen::abi::KernelParamBinding;
 use rime_ptx::codegen::cost::{RowPriceSpec, gated_read_price_opts, resolve_row_plan_seconds};
 use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -33,6 +34,7 @@ use crate::hook_build::{
 use crate::ir::{
     AttrVal, BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement,
     RowLaunchAttrs, SlotShape, ValueId, has_duplicate_attrs, set_attr, validate_abi_slots,
+    validate_abi_slots_with_scalars,
 };
 
 #[derive(Clone, Copy)]
@@ -1760,6 +1762,7 @@ struct ParsedMhcCollapsedAttrs {
     explicit_io: Option<ReductionIoDType>,
     explicit_out: Option<ReductionIoDType>,
     explicit_weight: Option<ReductionIoDType>,
+    eps_bits: u32,
     launch: RowLaunchAttrs,
 }
 
@@ -1782,6 +1785,7 @@ fn parse_mhc_collapsed_attrs(attrs: &[(String, AttrVal)]) -> Option<ParsedMhcCol
     let mut explicit_io: Option<ReductionIoDType> = None;
     let mut explicit_out: Option<ReductionIoDType> = None;
     let mut explicit_weight: Option<ReductionIoDType> = None;
+    let mut eps_bits = 1e-6f32.to_bits();
     let mut launch = RowLaunchAttrs::default();
     for (k, v) in attrs {
         match k.as_str() {
@@ -1847,9 +1851,11 @@ fn parse_mhc_collapsed_attrs(attrs: &[(String, AttrVal)]) -> Option<ParsedMhcCol
             }
             "eps" => {
                 let AttrVal::F64(f) = v else { return None };
-                if !(*f as f32).is_finite() {
+                let eps = *f as f32;
+                if !eps.is_finite() {
                     return None;
                 }
+                eps_bits = eps.to_bits();
             }
             other => {
                 if !launch.parse_attr(other, v, true, true)? {
@@ -1886,6 +1892,7 @@ fn parse_mhc_collapsed_attrs(attrs: &[(String, AttrVal)]) -> Option<ParsedMhcCol
         explicit_io,
         explicit_out,
         explicit_weight,
+        eps_bits,
         launch,
     })
 }
@@ -1993,9 +2000,14 @@ fn try_fuse_mhc_collapsed_norm(
         cotangent: parsed.cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
         epilogue: parsed.epilogue.as_ref(),
     };
+    let mhc_scalars: &[KernelParamBinding] = if parsed.backward {
+        &[]
+    } else {
+        &[KernelParamBinding::ScalarF32(parsed.eps_bits)]
+    };
     let orig_plan =
         plan_mhc_collapsed_norm_with_options(orig_spec, orig_opts, orig_hooks, target).ok()?;
-    if !validate_row_abi(&orig_ops, &orig_rets, target, &orig_plan.formal_abi) {
+    if !validate_abi_slots_with_scalars(&orig_plan.formal_abi, &orig_ops, &orig_rets, mhc_scalars, target) {
         return None;
     }
 
@@ -2181,7 +2193,7 @@ fn try_fuse_mhc_collapsed_norm(
         };
         let fused_plan =
             plan_mhc_collapsed_norm_with_options(fused_spec, fused_opts, fused_hooks, target).ok()?;
-        if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+        if !validate_abi_slots_with_scalars(&fused_plan.formal_abi, &operands, &results, mhc_scalars, target) {
             return None;
         }
         if options.accurate {

@@ -2200,29 +2200,40 @@ mod tests {
             assert_eq!(rep.results[0].value, Some(out[0]));
         }
 
+        let push_mhc_fwd = |g: &mut Graph,
+                            ops: Vec<ValueId>,
+                            dt: Dtype,
+                            rows: u64,
+                            cols: u64,
+                            extra_attrs: &[(&str, AttrVal)]|
+         -> Vec<ValueId> {
+            let mut attrs = vec![
+                ("streams".into(), AttrVal::I64(4)),
+                ("backward".into(), AttrVal::Bool(false)),
+                ("has_weight".into(), AttrVal::Bool(true)),
+            ];
+            for (k, v) in extra_attrs {
+                attrs.push(((*k).into(), v.clone()));
+            }
+            g.push_node(
+                Op::Composite { name: "rime.mhc_collapsed_norm".into(), version: 1, attrs },
+                ops,
+                vec![
+                    Shape::new(dt, [rows, cols]),
+                    Shape::new(dt, [rows, cols]),
+                    Shape::new(Dtype::F32, [rows]),
+                ],
+            )
+            .1
+        };
+
         {
             let mut g = Graph::default();
             let (_, st) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
             let (_, pre) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
             let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [512])]);
             let (_, side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [64, 512])]);
-            let (_, mhc) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_collapsed_norm".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(false)),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![st[0], pre[0], w[0]],
-                vec![
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::F32, [64]),
-                ],
-            );
+            let mhc = push_mhc_fwd(&mut g, vec![st[0], pre[0], w[0]], Dtype::Bf16, 64, 512, &[]);
             let (_, y_f32) = g.push_node(Op::Convert, vec![mhc[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
             let (_, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![y_f32[0], side[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
             g.outputs = vec![out[0], mhc[1], mhc[2]];
@@ -2256,23 +2267,7 @@ mod tests {
             let (_, sum_f) = g.push_node(Op::Binary(BinaryOp::Add), vec![p_f[0], scaled[0]], vec![Shape::new(Dtype::F32, [64, 4, 512])]);
             let (_, sum_bf) = g.push_node(Op::Convert, vec![sum_f[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
             let (_, st_flat) = g.push_node(Op::Reshape, vec![sum_bf[0]], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
-            let (_, mhc) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_collapsed_norm".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(false)),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![st_flat[0], pre[0], w[0]],
-                vec![
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::F32, [64]),
-                ],
-            );
+            let mhc = push_mhc_fwd(&mut g, vec![st_flat[0], pre[0], w[0]], Dtype::Bf16, 64, 512, &[]);
             g.outputs = vec![mhc[0], mhc[1], mhc[2]];
             let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
             let [rep] = &plan.replacements[..] else { panic!("expected 1 formed mhc_collapsed_norm") };
@@ -2297,23 +2292,7 @@ mod tests {
             let sc_bc = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![sc_14], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
             let mul = g.push_node(Op::Binary(BinaryOp::Mul), vec![prev, sc_bc], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
             let flat = g.push_node(Op::Reshape, vec![mul], vec![Shape::new(Dtype::F32, [4, 32])]).1[0];
-            let (_, mhc) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_collapsed_norm".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(false)),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![flat, pre, w],
-                vec![
-                    Shape::new(Dtype::F32, [4, 8]),
-                    Shape::new(Dtype::F32, [4, 8]),
-                    Shape::new(Dtype::F32, [4]),
-                ],
-            );
+            let mhc = push_mhc_fwd(&mut g, vec![flat, pre, w], Dtype::F32, 4, 8, &[]);
             g.outputs = vec![mhc[0], mhc[1], mhc[2]];
             let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
             let [rep] = &plan.replacements[..] else { panic!("expected 1 formed replacement") };
@@ -2379,23 +2358,7 @@ mod tests {
                 .collect();
             let (_, cat) = g.push_node(Op::Concatenate { dim: 1 }, rs, vec![Shape::new(Dtype::Bf16, [64, 4, 512])]);
             let (_, flat) = g.push_node(Op::Reshape, vec![cat[0]], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
-            let (_, mhc) = g.push_node(
-                Op::Composite {
-                    name: "rime.mhc_collapsed_norm".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("streams".into(), AttrVal::I64(4)),
-                        ("backward".into(), AttrVal::Bool(false)),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                    ],
-                },
-                vec![flat[0], pre, w],
-                vec![
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::Bf16, [64, 512]),
-                    Shape::new(Dtype::F32, [64]),
-                ],
-            );
+            let mhc = push_mhc_fwd(&mut g, vec![flat[0], pre, w], Dtype::Bf16, 64, 512, &[]);
             let (_, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![mhc[0], ep_s], vec![Shape::new(Dtype::Bf16, [64, 512])]);
             g.outputs = vec![out[0], mhc[1], mhc[2]];
             let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
@@ -2439,26 +2402,12 @@ mod tests {
                     g.push_node(Op::Binary(BinaryOp::Add), vec![p0, p1], vec![Shape::new(Dtype::Bf16, [64, 4, 512])]).1[0]
                 };
                 let st = g.push_node(Op::Reshape, vec![st_src], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]).1[0];
-                let mut attrs = vec![
-                    ("streams".into(), AttrVal::I64(4)),
-                    ("backward".into(), AttrVal::Bool(false)),
-                    ("has_weight".into(), AttrVal::Bool(true)),
-                ];
-                if case == "dup_attr" {
-                    attrs.push(("streams".into(), AttrVal::I64(4)));
-                }
-                if case == "after_cast_fallback" {
-                    attrs.push(("after_cast".into(), AttrVal::Bool(true)));
-                }
-                let (_, mhc) = g.push_node(
-                    Op::Composite { name: "rime.mhc_collapsed_norm".into(), version: 1, attrs },
-                    vec![st, pre, w],
-                    vec![
-                        Shape::new(Dtype::Bf16, [64, 512]),
-                        Shape::new(Dtype::Bf16, [64, 512]),
-                        Shape::new(Dtype::F32, [64]),
-                    ],
-                );
+                let extra: Vec<(&str, AttrVal)> = match case {
+                    "dup_attr" => vec![("streams", AttrVal::I64(4))],
+                    "after_cast_fallback" => vec![("after_cast", AttrVal::Bool(true))],
+                    _ => Vec::new(),
+                };
+                let mhc = push_mhc_fwd(&mut g, vec![st, pre, w], Dtype::Bf16, 64, 512, &extra);
                 if case == "after_cast_fallback" {
                     let side = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [64, 512])]).1[0];
                     let y32 = g.push_node(Op::Convert, vec![mhc[0]], vec![Shape::new(Dtype::F32, [64, 512])]).1[0];

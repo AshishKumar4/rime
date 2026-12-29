@@ -657,9 +657,16 @@ fn plan_mhc_collapsed_norm_inner(
         if extra_regs > facts.thread_registers {
             return Err(RowSpecError::InvalidStreamCount);
         }
-        // Keep vectorized backward hooks spill-free on wide rows (`threads >= 512`, where
-        // `min_cta_per_sm = 2` caps `ptxas` at 64 regs/thread).
-        if plan.threads_per_block >= 512 {
+        // Keep vectorized backward hooks spill-free across sm_80..sm_120a: wide rows (`512`
+        // threads) cap hardware registers at 128/thread, while `S >= 4` vectorized `formed` +
+        // `cotangent` hooks need ~200 regs/thread (`256` threads, `min_cta_per_sm = 1`).
+        if spec.streams >= 4 && spec.threads_per_block == 0 && plan.threads_per_block > 256 {
+            plan = validate_mhc_collapsed_spec(
+                MhcCollapsedNormSpec { threads_per_block: 256, ..spec },
+                facts,
+            )?;
+            plan.min_cta_per_sm = 1;
+        } else if plan.threads_per_block >= 512 {
             plan.min_cta_per_sm = 1;
         }
     }
@@ -1156,6 +1163,33 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
     let vlen_bwd = mhc_collapsed_vec_elems(spec) as usize;
     let vec_bwd_fast = spec.backward && vlen_bwd > 1;
     let vec_align = |elems: usize, bytes: u32| ((elems as u32) * bytes).min(16);
+    let emit_vec_formed_collapse =
+        |body: &mut Vec<String>, fp: &crate::codegen::hooks::Program, dst_x: &[&str], save_streams: bool| {
+            body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
+            for (i, &xr) in dst_x.iter().enumerate() {
+                if i > 0 {
+                    body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
+                }
+                let formed_regs = emit_program_at(
+                    body,
+                    fp,
+                    RowHookRole::Formed,
+                    &[],
+                    "%r_row",
+                    "%r_hcol",
+                    "%r_rows",
+                    "%r_cols",
+                    spec.accurate,
+                );
+                for (s, (s_reg, out_spec)) in formed_regs.iter().zip(fp.outputs()).enumerate() {
+                    let dst_reg = if save_streams { format!("%f_sv{s}_{i}") } else { "%f_sv".to_owned() };
+                    crate::codegen::hooks::emit::emit_round(body, out_spec.dtype, s_reg, &dst_reg);
+                    body.push(format!("add.u32 %r_saddr, %r_pre_base, {};", s * 4));
+                    body.push("ld.shared.f32 %f_ps, [%r_saddr];".into());
+                    body.push(format!("fma.rn.f32 {xr}, %f_ps, {dst_reg}, {xr};"));
+                }
+            }
+        };
 
     if !spec.backward {
         body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
@@ -1214,29 +1248,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             body.push(format!("mov.f32 {xr}, 0f00000000;"));
         }
         if let Some(fp) = hooks.formed {
-            body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
-            for i in 0..vlen {
-                if i > 0 {
-                    body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
-                }
-                let formed_regs = emit_program_at(
-                    &mut body,
-                    fp,
-                    RowHookRole::Formed,
-                    &[],
-                    "%r_row",
-                    "%r_hcol",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
-                );
-                for (s, (s_reg, out_spec)) in formed_regs.iter().zip(fp.outputs()).enumerate() {
-                    crate::codegen::hooks::emit::emit_round(&mut body, out_spec.dtype, s_reg, "%f_sv");
-                    body.push(format!("add.u32 %r_saddr, %r_pre_base, {};", s * 4));
-                    body.push("ld.shared.f32 %f_ps, [%r_saddr];".into());
-                    body.push(format!("fma.rn.f32 {}, %f_ps, %f_sv, {};", x_vec[i], x_vec[i]));
-                }
-            }
+            emit_vec_formed_collapse(&mut body, fp, &x_vec[..vlen], false);
         } else if s_cnt <= 8 {
             for s in 0..s_cnt {
                 body.push(format!("add.u32 %r_saddr, %r_pre_base, {}; ld.shared.f32 %f_ps, [%r_saddr];", s * 4));
@@ -1614,33 +1626,8 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 body.push(format!("mov.f32 {xr}, 0f00000000;"));
             }
             if let Some(fp) = hooks.formed {
-                body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
-                for i in 0..vlen_bwd {
-                    if i > 0 {
-                        body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
-                    }
-                    let formed_regs = emit_program_at(
-                        body,
-                        fp,
-                        RowHookRole::Formed,
-                        &[],
-                        "%r_row",
-                        "%r_hcol",
-                        "%r_rows",
-                        "%r_cols",
-                        spec.accurate,
-                    );
-                    for (s, (s_reg, out_spec)) in formed_regs.iter().zip(fp.outputs()).enumerate() {
-                        let dst_reg = match stream_dst {
-                            MhcBwdStreamDst::Scratch(_) => "%f_sv".to_owned(),
-                            MhcBwdStreamDst::KeepPerStream => format!("%f_sv{s}_{i}"),
-                        };
-                        crate::codegen::hooks::emit::emit_round(body, out_spec.dtype, s_reg, &dst_reg);
-                        body.push(format!("add.u32 %r_saddr, %r_pre_base, {};", s * 4));
-                        body.push("ld.shared.f32 %f_ps, [%r_saddr];".into());
-                        body.push(format!("fma.rn.f32 {}, %f_ps, {dst_reg}, {};", x_vec[i], x_vec[i]));
-                    }
-                }
+                let save = matches!(stream_dst, MhcBwdStreamDst::KeepPerStream);
+                emit_vec_formed_collapse(body, fp, &x_vec[..vlen_bwd], save);
             } else {
                 for s in 0..s_cnt {
                     body.push(format!(
@@ -1956,16 +1943,16 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     // Finish all `%f_sv{s}_{i}` reads before invoking the cotangent program so
                     // per-stream registers do not overlap with hook temporaries.
                     for s in 0..s_cnt {
-                        for i in 0..vlen_bwd {
-                            body.push(format!("fma.rn.f32 %f_hdp{s}, %f_sv{s}_{i}, {}, %f_hdp{s};", t_vec[i]));
+                        for (i, &dxr) in t_vec[..vlen_bwd].iter().enumerate() {
+                            body.push(format!("fma.rn.f32 %f_hdp{s}, %f_sv{s}_{i}, {dxr}, %f_hdp{s};"));
                         }
                     }
                     body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
-                    for i in 0..vlen_bwd {
+                    for (i, &dxr) in t_vec[..vlen_bwd].iter().enumerate() {
                         if i > 0 {
                             body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                         }
-                        emit_cot_step(&mut body, "%r_hcol", t_vec[i]);
+                        emit_cot_step(&mut body, "%r_hcol", dxr);
                     }
                 } else {
                     for s in 0..s_cnt {
