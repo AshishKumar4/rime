@@ -238,7 +238,7 @@ fn steps(
             Action::Launch(kernel) => {
                 for (nth, from) in reads.iter().enumerate() {
                     let to = writes.iter().position(|to| to == from);
-                    assert!(to.is_none_or(|to| kernel.updates.contains(&(to, nth))), "a kernel writes what it reads");
+                    assert!(to.is_none_or(|to| kernel.allows_alias(to, nth)), "a kernel writes what it reads");
                 }
                 assert!(kernel.updates.iter().all(|(to, from)| writes[*to] == reads[*from]));
                 let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
@@ -3792,37 +3792,101 @@ fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement(
         assert_eq!(found, expected);
         let aliases = compiled.steps.iter().filter(|step| matches!(
             &step.action, Action::Launch(kernel)
-                if kernel.name == "rime.gemm" && kernel.updates == [(0, 2)] && step.writes[0] == step.reads[2]
+                if kernel.name == "rime.gemm" && kernel.allows_alias(0, 2) && step.writes[0] == step.reads[2]
         ));
         assert_eq!(aliases.count(), usize::from(!escape_acc));
     }
 
     // The sum of products is 1 + 1/256, halfway between adjacent
     // BF16 values. Rounding to even before subtracting one gives zero.
+    // Exercise:
+    // (0) B200 (`TmaOutput(0)` dense) undonated parameter -> separate buffers, zero copies;
+    // (1) A100 (`DeviceRet(0)` dense with `optional_updates = [(0, 2)]`) undonated parameter ->
+    //     separate buffers, empty required `updates`, zero copies;
+    // (2) A100 donated parameter -> in-place storage reuse (`writes[0] == reads[2]`), zero copies;
+    // (3) A100 dead intermediate -> in-place storage reuse (`writes[0] == reads[2]`), zero copies,
+    //     and `optional_updates` survives executable serialization round-trip.
     let row = |first, second| {
         let mut bytes = vec![0; 2 * 128];
         Number::Float(first).write(Element::Bf16, &mut bytes[..2]);
         Number::Float(second).write(Element::Bf16, &mut bytes[2..4]);
         bytes.repeat(128)
     };
-    let mut maker = Maker::new(92);
-    let shape = (Element::Bf16, &[128, 128][..]);
-    let a = maker.param(shape.0, shape.1);
-    let b = maker.param(shape.0, shape.1);
-    let res = maker.param(shape.0, shape.1);
-    let dot_op = Op::Dot(Dot { contract: vec![(1, 1)], ..Dot::default() });
-    let prod = maker.op(0, dot_op, &[a, b], shape);
-    let sum = maker.op(0, Op::Binary(Binary::Add), &[prod, res], shape);
-    let program = maker.returns(&[sum]);
-    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let compiled = compile(program, &Options::default(), &target).unwrap();
     let mut minus_one = [0; 2];
     Number::Float(-1.0).write(Element::Bf16, &mut minus_one);
-    let inputs = vec![vec![row(1.0, 1.0 / 256.0), row(1.0, 1.0), minus_one.repeat(128 * 128)]];
+    let b200_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let a100 = DeviceTarget {
+        sm_major: 8,
+        sm_minor: 0,
+        arch_suffix: ArchSuffix::Base,
+        smem_per_block_optin: 163 * 1024,
+        ..B200
+    };
+    let a100_target = Target { device: Some(a100), devices: vec![0], ..Target::default() };
+    let shape = (Element::Bf16, &[128, 128][..]);
+    let dot_op = Op::Dot(Dot { contract: vec![(1, 1)], ..Dot::default() });
+    let is_copy = |step: &crate::compile::Step| {
+        matches!(step.action, Action::Copy)
+            || matches!(&step.action, Action::Launch(k) if k.name == "loops")
+    };
+
+    for (tag, target, donated, expect_optional) in [
+        ("b200_tma_undonated", &b200_target, false, false),
+        ("a100_raw_undonated", &a100_target, false, true),
+        ("a100_raw_donated", &a100_target, true, true),
+    ] {
+        let mut maker = Maker::new(92);
+        let a = maker.param(shape.0, shape.1);
+        let b = maker.param(shape.0, shape.1);
+        let res = maker.param(shape.0, shape.1);
+        if donated {
+            maker.program.functions[0].params[2].alias = Some(0);
+        }
+        let prod = maker.op(0, dot_op.clone(), &[a, b], shape);
+        let sum = maker.op(0, Op::Binary(Binary::Add), &[prod, res], shape);
+        let program = maker.returns(&[sum]);
+        let compiled = compile(program, &Options::default(), target).unwrap();
+        let inputs = vec![vec![row(1.0, 1.0 / 256.0), row(1.0, 1.0), minus_one.repeat(128 * 128)]];
+        let out = run(&compiled, &inputs);
+        assert!(out[0][0].as_chunks::<2>().0.iter().all(|v| Number::read(Element::Bf16, v).float() == 0.0), "{tag}");
+        assert!(compiled.steps.iter().all(|step| !is_copy(step)), "{tag}: unexpected copy step");
+        assert!(compiled.steps.iter().all(|step| !matches!(
+            &step.action, Action::Launch(kernel) if kernel.name == "rime.gemm" && !kernel.updates.is_empty()
+        )), "{tag}");
+        let gemm = compiled
+            .steps
+            .iter()
+            .find(|step| matches!(&step.action, Action::Launch(k) if k.name == "rime.gemm"))
+            .expect("fused rime.gemm launch");
+        let Action::Launch(ref k) = gemm.action else { unreachable!() };
+        assert_eq!(k.optional_updates == [(0, 2)], expect_optional, "{tag}: {:?}", k.optional_updates);
+        assert_eq!(gemm.writes[0] == gemm.reads[2], donated, "{tag}");
+    }
+
+    // Dead intermediate BF16 residual (`res = dot(a, b0); sum = dot(a, b1) + res`).
+    let mut maker = Maker::new(93);
+    let a = maker.param(shape.0, shape.1);
+    let b0 = maker.param(shape.0, shape.1);
+    let b1 = maker.param(shape.0, shape.1);
+    let res = maker.op(0, dot_op.clone(), &[a, b0], shape);
+    let prod = maker.op(0, dot_op, &[a, b1], shape);
+    let sum = maker.op(0, Op::Binary(Binary::Add), &[prod, res], shape);
+    let program = maker.returns(&[sum]);
+    let compiled = compile(program, &Options::default(), &a100_target).unwrap();
+    let inputs = vec![vec![row(1.0, 1.0 / 256.0), row(-1.0, 0.0), row(1.0, 1.0)]];
     let out = run(&compiled, &inputs);
     assert!(out[0][0].as_chunks::<2>().0.iter().all(|v| Number::read(Element::Bf16, v).float() == 0.0));
-    assert!(compiled.steps.iter().all(|step| !matches!(
-        &step.action, Action::Launch(kernel) if kernel.name == "rime.gemm" && !kernel.updates.is_empty()
+    assert!(compiled.steps.iter().all(|step| !is_copy(step)), "dead intermediate must insert zero copies");
+    let inplace = compiled.steps.iter().filter(|step| matches!(
+        &step.action, Action::Launch(k) if k.name == "rime.gemm" && k.optional_updates == [(0, 2)] && k.updates.is_empty() && step.writes[0] == step.reads[2]
+    ));
+    assert_eq!(inplace.count(), 1, "dead intermediate BF16 residual must alias in place");
+    // Round-trip `optional_updates` across executable serialization (`serial::FORMAT`).
+    let bytes = crate::serial::write(&compiled, (b"", b""), &[0], a100_target.device.as_ref()).unwrap();
+    let (reloaded, _) = crate::serial::read(&bytes, a100_target.device.as_ref()).unwrap();
+    assert_eq!(run(&reloaded, &inputs), out);
+    assert!(reloaded.steps.iter().any(|step| matches!(
+        &step.action, Action::Launch(k) if k.name == "rime.gemm" && k.optional_updates == [(0, 2)] && k.updates.is_empty()
     )));
 }
 

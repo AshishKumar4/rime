@@ -64,8 +64,8 @@ use rime_ptx::codegen::rows::{
     emit_top_k_mask_ptx,
 };
 use rime_ptx::ptxas::{
-    assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
-    require_blackwell_ptxas_if_enforced, resolve_ptxas_from_env,
+    assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_mma_throughput,
+    ptxas_supports_target, require_blackwell_ptxas_if_enforced, resolve_ptxas_from_env,
 };
 
 fn resolve_ptxas() -> Option<PathBuf> {
@@ -170,6 +170,25 @@ fn ptxas_accepts_recurrence_steps() {
 #[test]
 fn ptxas_accepts_loops() {
     accepted(certify_loops);
+}
+
+fn check_clean_cubin_with_mma_tput(
+    label: &str,
+    kernel: GeneratedKernel,
+    sm: TargetSm,
+    version: Version,
+    ptxas: &Path,
+    scratch: &Path,
+    report: &mut Report,
+) {
+    let sym = kernel.symbol.clone();
+    check_clean_cubin(label, &kernel, sm, &sym, ptxas, scratch, report);
+    if kernel.prefers_mma_throughput && ptxas_supports_mma_throughput(version) {
+        let tuned = kernel
+            .with_mma_throughput()
+            .unwrap_or_else(|e| panic!("mma_throughput {label}: {e}"));
+        check_clean_cubin(&format!("{label}_mma_tput"), &tuned, sm, &sym, ptxas, scratch, report);
+    }
 }
 
 fn check_clean_cubin(
@@ -569,11 +588,12 @@ fn certify_gemm(ptxas: &Path, version: Version) -> Report {
             continue;
         }
         let generated = emit_gemm_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-        check_clean_cubin(
+        assert_eq!(generated.symbol, spec.symbol);
+        check_clean_cubin_with_mma_tput(
             label,
-            &generated,
+            generated,
             spec.target_sm,
-            &spec.symbol,
+            version,
             ptxas,
             &scratch,
             &mut report,
@@ -670,6 +690,8 @@ ptxas: &Path, version: Version) -> Report {
 
     let fwd_cases = [
         ("attn_fwd_sm80", TargetSm::Sm80, 64, 64, 64, 2, 1, false, SwizzleMode::None),
+        ("attn_fwd_fa2_d64_sm80", TargetSm::Sm80, 128, 128, 64, 1, 1, false, SwizzleMode::None),
+        ("attn_fwd_fa2_d128_sm80", TargetSm::Sm80, 128, 64, 128, 1, 1, false, SwizzleMode::None),
         // Orin: `mma.sync` without `fp8`, whose caches of codes convert by their bits.
         ("attn_fwd_sm87", TargetSm::Sm87, 64, 64, 64, 2, 1, false, SwizzleMode::None),
         ("attn_fwd_sm90a", TargetSm::Sm90a, 64, 64, 128, 2, 1, false, SwizzleMode::B128),
@@ -807,7 +829,7 @@ ptxas: &Path, version: Version) -> Report {
             ),
         ] {
             let label = format!("{label}_{form}");
-            let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
+            let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, stages: stages.max(2), surface, ..spec.clone() };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
@@ -968,6 +990,7 @@ ptxas: &Path, version: Version) -> Report {
                 symbol: format!("rime_{label}"),
                 block_q: 64,
                 value_dim: hd / 2,
+                stages: stages.max(2),
                 gqa_ratio: 8,
                 surface,
                 kv_splits: splits,
@@ -980,7 +1003,7 @@ ptxas: &Path, version: Version) -> Report {
         // Absorbed MLA: queries and keys 576 wide whose leading 512 are the values, one key head for 16 query heads, as
         // the planner tiles it: a prefill, and a decode over head-major pages of 64 keys split, each CTA a part of 256 of
         // the values (`value_parts`) read from its keys' tile (`values_share_keys`).
-        if cluster == 1 {
+        if cluster == 1 && stages >= 2 {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let prefill = AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillForward,
@@ -1067,6 +1090,25 @@ ptxas: &Path, version: Version) -> Report {
         report
     });
 
+    // Genuine single-stage sparse `spans+bits` (`L_MF_CHK` at `stages == 1`) where a second stage
+    // (`225 KiB`) exceeds `sm_80`'s `163 KiB` SMEM budget.
+    if ptxas_supports_target(version, TargetSm::Sm80) {
+        let st1_label = "attn_fwd_sparse_st1_d256_sm80";
+        let st1_spec = AttentionCodegenSpec {
+            symbol: format!("rime_{st1_label}"), target_sm: TargetSm::Sm80, direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16, block_q: 64, block_kv: 128, head_dim: 256, value_dim: 128, stages: 1,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::Causal, softcap: true, gqa_ratio: 4, swizzle: SwizzleMode::None,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: 8,
+                spans: Some(KeySpans { runs: 2, ids: true, bits: true }), ..AttentionSurface::default()
+            },
+            kv_splits: 1, packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&st1_spec).unwrap_or_else(|e| panic!("emit {st1_label}: {e}"));
+        check_clean_cubin(st1_label, &generated, TargetSm::Sm80, &st1_spec.symbol, ptxas, &scratch, &mut report);
+    }
+
     if ptxas_supports_target(version, TargetSm::Sm100a) {
         let fp8_bkv16 = AttentionCodegenSpec {
             symbol: "rime_attn_fwd_fp8_bkv16_sm100a".into(),
@@ -1105,6 +1147,8 @@ ptxas: &Path, version: Version) -> Report {
 
     let bwd_cases = [
         ("attn_bwd_sm80", TargetSm::Sm80, 64, 64, 64, SwizzleMode::None),
+        ("attn_bwd_128x128_d64_sm80", TargetSm::Sm80, 128, 128, 64, SwizzleMode::None),
+        ("attn_bwd_64x128_d128_sm80", TargetSm::Sm80, 64, 128, 128, SwizzleMode::None),
         ("attn_bwd_sm90a", TargetSm::Sm90a, 64, 64, 64, SwizzleMode::B128),
         ("attn_bwd_sm100a", TargetSm::Sm100a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
@@ -1324,6 +1368,17 @@ ptxas: &Path, version: Version) -> Report {
                 let queries = AttentionCodegenSpec { symbol: format!("rime_{label}"), direction: AttentionDirection::BackwardDq, ..spec.clone() };
                 let generated = emit_attention_ptx(&queries).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(&label, &generated, sm, &queries.symbol, ptxas, &scratch, &mut report);
+                if sm == TargetSm::Sm80 && bq == 128 && bkv == 128 && spec.surface.bias_grads {
+                    let f16_label = format!("{label}_f16");
+                    let f16_queries = AttentionCodegenSpec {
+                        symbol: format!("rime_{f16_label}"),
+                        dtype: MmaDType::F16,
+                        value_dim: hd,
+                        ..queries
+                    };
+                    let generated = emit_attention_ptx(&f16_queries).unwrap_or_else(|e| panic!("emit {f16_label}: {e}"));
+                    check_clean_cubin(&f16_label, &generated, sm, &f16_queries.symbol, ptxas, &scratch, &mut report);
+                }
             }
         }
         report
@@ -3641,7 +3696,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, scatter, ..GroupedCall::default() },
                 )
                 .unwrap();
-                check_clean_cubin(label, &grouped, sm, &grouped.module.kernels[0].name, ptxas, &scratch, &mut report);
+                check_clean_cubin_with_mma_tput(label, grouped, sm, version, ptxas, &scratch, &mut report);
             }
         }
 
