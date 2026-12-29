@@ -2756,42 +2756,28 @@ mod tests {
         // budgets must NOT silently emit an unaligned Hopper `ChunkBwdWyKey` layout: whole-key
         // planning refuses (forcing either a smaller 1024B-aligned key stripe or `SmemBudgetExceeded`
         // when at minimum `key_dim = 16`).
+        let mk_bwd_req = |kind, decay, seq_len, key_dim, value_dim, requested_value_block| RecurrencePlanRequest {
+            kind, dtype: MmaDType::Bf16, decay, delta_rule: true, batch: 1, seq_len, num_heads: 2,
+            key_dim, value_dim, conv_width: 0, has_skip: false, has_silu: false, has_bias: false,
+            has_state_in: false, has_state_out: false, accurate: false, uses_pdl: false,
+            requested_chunk_size: 64, requested_value_block,
+        };
         {
             let sm90 = chunk_facts(NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap()).unwrap();
-            let req = RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::ChunkBwdWyKey,
-                dtype: MmaDType::Bf16,
-                decay: DecayKind::PerHead,
-                delta_rule: true,
-                batch: 1,
-                seq_len: 64,
-                num_heads: 2,
-                key_dim: 64,
-                value_dim: 128,
-                conv_width: 0,
-                has_skip: false,
-                has_silu: false,
-                has_bias: false,
-                has_state_in: false,
-                has_state_out: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_chunk_size: 64,
-                requested_value_block: 128,
-            };
+            let req = mk_bwd_req(RecurrenceKernelKind::ChunkBwdWyKey, DecayKind::PerHead, 64, 64, 128, 128);
             let full_plan = plan::derive_recurrence_plan(req, sm90).unwrap();
-            assert_eq!(full_plan.smem_bytes % 1024, 0);
+            assert!(full_plan.smem_bytes.is_multiple_of(1024));
             let tight = NvidiaTargetFacts { max_smem_bytes: full_plan.smem_bytes - 128, ..sm90 };
             assert!(
                 plan::derive_recurrence_plan(req, tight).is_err(),
                 "tight SMEM below Hopper 1024B-aligned layout must refuse whole-key plan"
             );
             let striped = select_recurrence_tile(req, tight).unwrap();
-            assert!(striped.key_dim < req.key_dim && striped.smem_bytes % 1024 == 0 && striped.smem_bytes <= tight.max_smem_bytes);
+            assert!(striped.key_dim < req.key_dim && striped.smem_bytes.is_multiple_of(1024) && striped.smem_bytes <= tight.max_smem_bytes);
 
             let min_req = RecurrencePlanRequest { key_dim: 16, ..req };
             let min_plan = select_recurrence_tile(min_req, sm90).unwrap();
-            assert_eq!(min_plan.smem_bytes % 1024, 0);
+            assert!(min_plan.smem_bytes.is_multiple_of(1024));
             let min_tight = NvidiaTargetFacts { max_smem_bytes: min_plan.smem_bytes - 128, ..sm90 };
             assert!(
                 select_recurrence_tile(min_req, min_tight).is_err(),
@@ -2805,41 +2791,11 @@ mod tests {
         // `v_fastest` lifts `dv / bv` to `CUDA_MAX_GRID_X` with 64-bit head/state strides.
         {
             let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-            let base_req = RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::ChunkBwdDqDh,
-                dtype: MmaDType::Bf16,
-                decay: DecayKind::PerKeyDim,
-                delta_rule: true,
-                batch: 1,
-                seq_len: 128,
-                num_heads: 2,
-                key_dim: 64,
-                value_dim: 64,
-                conv_width: 0,
-                has_skip: false,
-                has_silu: false,
-                has_bias: false,
-                has_state_in: false,
-                has_state_out: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_chunk_size: 64,
-                requested_value_block: 32,
-            };
+            let base_req = mk_bwd_req(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerKeyDim, 128, 64, 64, 32);
             let base_spec = |req: RecurrencePlanRequest| ChunkRecurrenceBwdSpec {
-                target_sm: TargetSm::Sm90a,
-                io_dtype: ReductionIoDType::Bf16,
-                requested_key_heads: 0,
-                requested_chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                req,
+                target_sm: TargetSm::Sm90a, io_dtype: ReductionIoDType::Bf16, requested_key_heads: 0,
+                requested_chunks: 0, reads: false, slots: ChunkSlots::NONE, gated: false,
+                readout: ChunkReadout::After, token_tape: false, score_tape: false, wide: false, own: false, req,
             };
             for decay in [DecayKind::PerKeyDim, DecayKind::PerHead] {
                 let req = RecurrencePlanRequest { decay, ..base_req };
@@ -2952,8 +2908,10 @@ mod tests {
                 vec![vec![0u8; 40]],
             );
             let got: Vec<u64> = ran.buffers[0]
-                .chunks_exact(8)
-                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
                 .collect();
             assert_eq!(got, vec![
                 u64::from(wide_stride.value_dim) * 2,

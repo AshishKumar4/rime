@@ -131,7 +131,7 @@ pub(super) fn pack_instruction(dtype: MmaDType) -> &'static str {
 /// its first query. Both exponents in `exp2(g_i - g_j) = exp2(g_i - anchor) exp2(anchor - g_j)` are
 /// nonpositive within a document. Only the document crossing that boundary contributes.
 fn off_diagonal(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, pitch: u32, core: bool, tma_g: bool, threads: u32,
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, pitch: u32, (core, tma_g): (bool, bool), threads: u32,
     product: Product, (rows, readout, exponent): (&str, ChunkReadout, ChunkReadout),
 ) {
     let req = spec.req;
@@ -261,7 +261,7 @@ pub(super) fn emit(
             if spec.reads { "%r_r_addr" } else { "%r_k_addr" }, ChunkReadout::Before, ChunkReadout::After,
         ),
     };
-    off_diagonal(body, spec, dk_pad * 2, core, tma_g, threads, product, (rows, mask_kind, exponent));
+    off_diagonal(body, spec, dk_pad * 2, (core, tma_g), threads, product, (rows, mask_kind, exponent));
     // Four 8 by 8 quadrants for each 16 by 16 block on the diagonal.
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     body.push("shr.u32 %r_tile, %r_tid, 5;".into());

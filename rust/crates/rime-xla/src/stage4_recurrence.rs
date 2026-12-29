@@ -3282,7 +3282,7 @@ mod tests {
                     has_inplace_accumulator: false,
                 }
             };
-            let h100_cases: [(&str, RegionPlanRequest, Vec<(u32, u8)>); 6] = [
+            let h100_cases = [
                 (
                     "cfwd_wu",
                     h100_req(COMPOSITE_RECURRENCE_CHUNK_WU, vec![keys(), tokens(d), gates(), g_desc()],
