@@ -171,6 +171,7 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::ShrS32 => sem::shr(true, 32, a, b),
         ScalarOp::ShrS64 => sem::shr(true, 64, a, b),
         ScalarOp::ShfRB32 => sem::funnel(a, b, c),
+        ScalarOp::PrmtB32 => sem::prmt(a, b, c),
         ScalarOp::ClzB32 => sem::clz(32, a),
         ScalarOp::ClzB64 => sem::clz(64, a),
         ScalarOp::PopcB32 => sem::popc(32, a),

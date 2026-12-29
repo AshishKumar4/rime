@@ -21,12 +21,23 @@ use crate::codegen::hooks::{Binary, Coordinate, Node, Program, Value};
 use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
 use crate::codegen::gemm::ring::RawSlots;
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode, swizzle_lbo_sbo};
+use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
 /// Lanes of the warp that fetches rows.
 pub(crate) const FETCH_LANES: u32 = 32;
-/// Threads that move rows to their place.
+/// Default threads that move rows to their place (Blackwell warps 6..7).
 pub(crate) const SETTLE_THREADS: u32 = 64;
+/// Hopper producer warpgroup settling threads (warps 1..3 beside warp 0 fetch).
+pub(crate) const HOPPER_SETTLE_THREADS: u32 = 96;
+
+/// Settling thread count for `family`: Hopper uses warps 1..3 (`96`), Blackwell uses warps 6..7 (`64`).
+pub(crate) const fn settle_threads_for(family: NvidiaIsaFamily) -> u32 {
+    match family {
+        NvidiaIsaFamily::HopperWgmmaTma => HOPPER_SETTLE_THREADS,
+        _ => SETTLE_THREADS,
+    }
+}
 /// Size of the `%r_sg_pw` unpacked-word register bank in `StagedRows::emit_settle_read`.
 const PACKING_WORD_REGS: u32 = 32;
 /// Planned Belady slot loads `(slot, word)` and per-element `(slot, shift)` across streams.
@@ -482,16 +493,58 @@ impl StagedRows<'_> {
         body.push(format!("ld.shared.b32 %r_sg_w0, {};", at("%r_sg_slot", self.raw)));
     }
 
-    fn emit_row_done(&self, body: &mut Vec<String>) {
+    fn emit_row_done(&self, body: &mut Vec<String>, settle_threads: u32) {
         let tag = self.tag;
-        body.push(format!("add.u32 %r_sg_row, %r_sg_row, {SETTLE_THREADS};"));
+        body.push(format!("add.u32 %r_sg_row, %r_sg_row, {settle_threads};"));
         body.push(format!("bra L_SETTLE_{tag};"));
         body.push(format!("L_SETTLED_{tag}:"));
     }
 
-    /// Moves the rows that have arrived in the raw slot to their place, `thread` of [`SETTLE_THREADS`] each its
+    /// Computes TMA-swizzled destination address `%r_sg_place` for `(%r_sg_row, %r_sg_pcol)`,
+    /// where each row holds `pieces_per_row` pieces of `piece_bytes` (a power of two dividing
+    /// `place.atom_bytes`) and each TMA atom holds `atom_pieces = place.atom_bytes / piece_bytes`.
+    fn emit_swizzled_piece_addr(
+        &self,
+        body: &mut Vec<String>,
+        stage: &str,
+        place: Place,
+        pieces_per_row: u32,
+        atom_pieces: u32,
+        piece_bytes: u32,
+    ) {
+        let shift = piece_bytes.trailing_zeros();
+        body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
+        if self.at > 0 {
+            body.push(format!("add.u32 %r_sg_place, %r_sg_place, {};", self.at));
+        }
+        if pieces_per_row == atom_pieces {
+            body.push(format!("shl.b32 %r_sg_col, %r_sg_pcol, {shift};"));
+        } else {
+            if atom_pieces.is_power_of_two() {
+                body.push(format!("shr.u32 %r_sg_tmp, %r_sg_pcol, {};", atom_pieces.trailing_zeros()));
+                body.push(format!("and.b32 %r_sg_col, %r_sg_pcol, {};", atom_pieces - 1));
+            } else {
+                body.push(format!("div.u32 %r_sg_tmp, %r_sg_pcol, {atom_pieces};"));
+                body.push(format!("rem.u32 %r_sg_col, %r_sg_pcol, {atom_pieces};"));
+            }
+            body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_tmp, {}, %r_sg_place;", place.rows * place.atom_bytes));
+            body.push(format!("shl.b32 %r_sg_col, %r_sg_col, {shift};"));
+        }
+        emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
+        body.push("xor.b32 %r_sg_place, %r_sg_place, %r_sg_col;".into());
+    }
+
+    /// Moves the rows that have arrived in the raw slot to their place, `thread` of `settle_threads` each its
     /// share.
-    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, place: Place, round_tf32: bool) {
+    pub(crate) fn emit_settle(
+        &self,
+        body: &mut Vec<String>,
+        stage: &str,
+        thread: &str,
+        place: Place,
+        round_tf32: bool,
+        settle_threads: u32,
+    ) {
         self.emit_each_row(body, stage, thread);
         for atom in 0..self.row_bytes / place.atom_bytes {
             body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
@@ -533,7 +586,7 @@ impl StagedRows<'_> {
                 body.push("mov.b32 %r_sg_w0, %r_sg_w4;".into());
             }
         }
-        self.emit_row_done(body);
+        self.emit_row_done(body, settle_threads);
     }
 
     /// As [`emit_settle`](Self::emit_settle), for rows read through their program (`read`): each placed column of
@@ -553,12 +606,13 @@ impl StagedRows<'_> {
         coords: Coords<'_>,
         k: &str,
         hw_e2m1: bool,
+        settle_threads: u32,
     ) {
         let stored = match read.stored {
             Stored::Elements(stored) => stored,
             Stored::Packed(packing) => {
                 return self.emit_settle_packed(
-                    body, stage, thread, place, read, packing, placed, coords, k, hw_e2m1,
+                    body, stage, thread, place, read, packing, placed, coords, k, hw_e2m1, settle_threads,
                 );
             }
         };
@@ -692,27 +746,9 @@ impl StagedRows<'_> {
                 emit_narrow_word(body, placed, 0, &format!("%r_sg_o{j}"));
             }
             body.push(format!("L_RST_{tag}:"));
-            body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
-            if self.at > 0 {
-                body.push(format!("add.u32 %r_sg_place, %r_sg_place, {};", self.at));
-            }
-            if pieces_per_row == atom_pieces {
-                body.push("shl.b32 %r_sg_col, %r_sg_pcol, 4;".into());
-            } else {
-                if atom_pieces.is_power_of_two() {
-                    body.push(format!("shr.u32 %r_sg_tmp, %r_sg_pcol, {};", atom_pieces.trailing_zeros()));
-                    body.push(format!("and.b32 %r_sg_col, %r_sg_pcol, {};", atom_pieces - 1));
-                } else {
-                    body.push(format!("div.u32 %r_sg_tmp, %r_sg_pcol, {atom_pieces};"));
-                    body.push(format!("rem.u32 %r_sg_col, %r_sg_pcol, {atom_pieces};"));
-                }
-                body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_tmp, {}, %r_sg_place;", place.rows * place.atom_bytes));
-                body.push("shl.b32 %r_sg_col, %r_sg_col, 4;".into());
-            }
-            emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
-            body.push("xor.b32 %r_sg_place, %r_sg_place, %r_sg_col;".into());
+            self.emit_swizzled_piece_addr(body, stage, place, pieces_per_row, atom_pieces, 16);
             body.push("st.shared.v4.b32 [%r_sg_place], {%r_sg_o0, %r_sg_o1, %r_sg_o2, %r_sg_o3};".into());
-            body.push(format!("add.u32 %r_sg_p, %r_sg_p, {SETTLE_THREADS};"));
+            body.push(format!("add.u32 %r_sg_p, %r_sg_p, {settle_threads};"));
             body.push(format!("bra L_SETTLE_{tag};"));
             body.push(format!("L_SETTLED_{tag}:"));
             return;
@@ -791,7 +827,45 @@ impl StagedRows<'_> {
                 body.push(format!("mov.b32 %r_sg_rw0, %r_sg_rw{words};"));
             }
         }
-        self.emit_row_done(body);
+        self.emit_row_done(body, settle_threads);
+    }
+
+    /// Decodes one 16-byte fixed packed piece (`col_codes`) into `%r_sg_o0..3`, using either the
+    /// fused `emit_scaled_e2m1_codes` path or general per-element hook evaluation from `base_k_reg`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fixed_packed_piece(
+        body: &mut Vec<String>,
+        col_codes: &[Vec<(String, u32)>],
+        read: StagedRead<'_>,
+        packing: Packing,
+        placed: MmaDType,
+        elements: u32,
+        scaled: Option<ScaledE2m1>,
+        lanes: &[&str],
+        element_row: Element<'_>,
+        held: &[bool],
+        base_k_reg: &str,
+        base_k_off: u32,
+    ) {
+        if let Some(scaled) = scaled {
+            let codes: Vec<(String, u32)> = col_codes.iter().flat_map(|streams| streams.iter().take(1).cloned()).collect();
+            let outs: Vec<String> = (0..elements / 2).map(|j| format!("%r_sg_o{j}")).collect();
+            emit_scaled_e2m1_codes(body, &codes, scaled, &outs);
+        } else {
+            for (e, streams) in (0..elements).zip(col_codes) {
+                body.push(format!("add.u32 %r_sg_kc, {base_k_reg}, {};", base_k_off + e));
+                body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+                for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
+                    body.push(format!("shr.u32 {lane}, {word}, {shift};"));
+                    if plane.bits < 32 {
+                        body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
+                    }
+                }
+                let made = read.hooked.element_held(body, lanes, element_row, read.accurate, held);
+                body.push(format!("selp.f32 %f_sg_e{e}, {made}, 0f00000000, %p_sg_kin;"));
+            }
+            emit_narrow(body, placed, elements);
+        }
     }
 
     /// `emit_settle_read` for an operand whose codes lie packed (`hooked::Packing`), along K alone: each element's
@@ -815,6 +889,7 @@ impl StagedRows<'_> {
         coords: Coords<'_>,
         k: &str,
         hw_e2m1: bool,
+        settle_threads: u32,
     ) {
         if self.along != Along::K {
             defect(body, "a packed GEMM operand staged along N, its words each a run of K");
@@ -844,8 +919,6 @@ impl StagedRows<'_> {
         if let Some(scaled) = scaled {
             emit_e2m1_constants(body, scaled);
         }
-        self.emit_each_row(body, stage, thread);
-        self.emit_row_place(body, coords.step, k);
         let element_row = Element {
             row: "%r_sg_rrow",
             col: "%r_sg_kc",
@@ -856,6 +929,93 @@ impl StagedRows<'_> {
         };
         let lanes: Vec<String> = (0..packing.planes().count()).map(|p| format!("%r_sg_code{p}")).collect();
         let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();
+        let group_bytes = group * placed_bytes;
+        // Distribute `(row, group)` work items across all `settle_threads` whenever a group fits
+        // cleanly inside one TMA swizzle atom: eliminates idle settle lanes on 64/128-row tiles,
+        // skips out-of-bounds padded rows before scale loads, and bounds live code words to one group.
+        if settle_packed_distributes_groups(packed_plan, group, placed_bytes, place.atom_bytes) {
+            let tag = self.tag;
+            let groups_per_row = depths / group;
+            let pieces_per_group = group / elements;
+            let atom_groups = place.atom_bytes / group_bytes;
+            let group_raw_bytes = packing.words * 4;
+            let total_items = self.rows * groups_per_row;
+            let group_places: Vec<Vec<Vec<(u32, u32)>>> = (0..pieces_per_group as usize)
+                .map(|ci| {
+                    let base = (ci as u32) * elements;
+                    (base..base + elements)
+                        .map(|depth| packing.planes().map(|plane| fixed_code(packing, plane, depth)).collect())
+                        .collect()
+                })
+                .collect();
+            body.push(format!("mov.u32 %r_sg_p, {thread};"));
+            body.push(format!("L_SETTLE_{tag}:"));
+            body.push(format!("setp.ge.u32 %p_sg_end, %r_sg_p, {total_items};"));
+            body.push(format!("@%p_sg_end bra L_SETTLED_{tag};"));
+            if groups_per_row.is_power_of_two() {
+                body.push(format!("shr.u32 %r_sg_row, %r_sg_p, {};", groups_per_row.trailing_zeros()));
+                body.push(format!("and.b32 %r_sg_pcol, %r_sg_p, {};", groups_per_row - 1));
+            } else {
+                body.push(format!("div.u32 %r_sg_row, %r_sg_p, {groups_per_row};"));
+                body.push(format!("rem.u32 %r_sg_pcol, %r_sg_p, {groups_per_row};"));
+            }
+            body.push(format!("mad.lo.u32 %r_sg_tmp, %r_sg_row, 4, {stage};"));
+            body.push(format!("ld.shared.u32 %r_sg_start, {};", at("%r_sg_tmp", self.notes())));
+            body.push(format!(
+                "mad.lo.u32 %r_sg_slot, %r_sg_row, {}, {stage};",
+                raw_row_bytes(self.row_bytes)
+            ));
+            body.push("and.b32 %r_sg_tmp, %r_sg_start, 12;".into());
+            body.push("add.u32 %r_sg_slot, %r_sg_slot, %r_sg_tmp;".into());
+            body.push(format!("mad.lo.u32 %r_sg_slot, %r_sg_pcol, {group_raw_bytes}, %r_sg_slot;"));
+            self.emit_row_place(body, coords.step, k);
+            self.emit_swizzled_piece_addr(body, stage, place, groups_per_row, atom_groups, group_bytes);
+            body.push(format!("@%p_sg_rin bra L_RDO_{tag};"));
+            for j in 0..4u32 {
+                body.push(format!("mov.b32 %r_sg_o{j}, 0;"));
+            }
+            for pc in 0..pieces_per_group {
+                let to = if pc == 0 {
+                    "%r_sg_place"
+                } else {
+                    body.push(format!("xor.b32 %r_sg_col, %r_sg_place, {};", pc * 16));
+                    "%r_sg_col"
+                };
+                body.push(format!("st.shared.v4.b32 [{to}], {{%r_sg_o0, %r_sg_o1, %r_sg_o2, %r_sg_o3}};"));
+            }
+            body.push(format!("bra L_NEXT_{tag};"));
+            body.push(format!("L_RDO_{tag}:"));
+            body.push(format!("mad.lo.u32 %r_sg_kw, %r_sg_pcol, {group}, %r_sg_k0;"));
+            body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kw, {k};"));
+            body.push("and.pred %p_sg_kin, %p_sg_kin, %p_sg_rin;".into());
+            body.push("min.u32 %r_sg_kc, %r_sg_kw, %r_sg_klast;".into());
+            read.hooked.hold(body, &lanes, element_row, read.accurate, &held);
+            if let Some(scaled) = scaled {
+                emit_scaled_e2m1_scale(body, &read.hooked.register(scaled.scale), scaled);
+            }
+            let mut word_slots: [Option<u32>; PACKING_WORD_REGS as usize] = [None; PACKING_WORD_REGS as usize];
+            for pc in 0..pieces_per_group {
+                let col_codes = self.emit_cached_fixed_words(body, &group_places, pc as usize, &mut word_slots);
+                Self::emit_fixed_packed_piece(
+                    body, &col_codes, read, packing, placed, elements, scaled, &lanes, element_row,
+                    &held, "%r_sg_kw", pc * elements,
+                );
+                let to = if pc == 0 {
+                    "%r_sg_place"
+                } else {
+                    body.push(format!("xor.b32 %r_sg_col, %r_sg_place, {};", pc * 16));
+                    "%r_sg_col"
+                };
+                body.push(format!("st.shared.v4.b32 [{to}], {{%r_sg_o0, %r_sg_o1, %r_sg_o2, %r_sg_o3}};"));
+            }
+            body.push(format!("L_NEXT_{tag}:"));
+            body.push(format!("add.u32 %r_sg_p, %r_sg_p, {settle_threads};"));
+            body.push(format!("bra L_SETTLE_{tag};"));
+            body.push(format!("L_SETTLED_{tag}:"));
+            return;
+        }
+        self.emit_each_row(body, stage, thread);
+        self.emit_row_place(body, coords.step, k);
         // Precompute `(word, shift)` per column across the step for optimal Belady register reuse
         // over `%r_sg_pw0..PACKING_WORD_REGS`, keeping peak live registers bounded with no `packing.words` cap.
         let total_cols = (depths / elements) as usize;
@@ -901,25 +1061,10 @@ impl StagedRows<'_> {
                 }
                 if fixed {
                     let col_codes = self.emit_cached_fixed_words(body, &step_places, col_idx, &mut word_slots);
-                    if let Some(scaled) = scaled {
-                        let codes: Vec<(String, u32)> = col_codes.iter().flat_map(|streams| streams.iter().take(1).cloned()).collect();
-                        let outs: Vec<String> = (0..elements / 2).map(|j| format!("%r_sg_o{j}")).collect();
-                        emit_scaled_e2m1_codes(body, &codes, scaled, &outs);
-                    } else {
-                        for (e, streams) in (0..elements).zip(&col_codes) {
-                            body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {};", first + e));
-                            body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
-                            for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
-                                body.push(format!("shr.u32 {lane}, {word}, {shift};"));
-                                if plane.bits < 32 {
-                                    body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
-                                }
-                            }
-                            let made = read.hooked.element_held(body, &lanes, element_row, read.accurate, &held);
-                            body.push(format!("selp.f32 %f_sg_e{e}, {made}, 0f00000000, %p_sg_kin;"));
-                        }
-                        emit_narrow(body, placed, elements);
-                    }
+                    Self::emit_fixed_packed_piece(
+                        body, &col_codes, read, packing, placed, elements, scaled, &lanes,
+                        element_row, &held, "%r_sg_k0", first,
+                    );
                 } else {
                     for e in 0..elements {
                         body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {};", first + e));
@@ -954,7 +1099,7 @@ impl StagedRows<'_> {
                 body.push(format!("st.shared.v4.b32 [{to}], {{%r_sg_o0, %r_sg_o1, %r_sg_o2, %r_sg_o3}};"));
             }
         }
-        self.emit_row_done(body);
+        self.emit_row_done(body, settle_threads);
     }
 
     /// Plans Belady farthest-next-use `%r_sg_pw*` slot fills for column `col_idx`, returning the
@@ -1065,6 +1210,7 @@ impl StagedRows<'_> {
         thread: &str,
         place: Place,
         elem_bytes: u32,
+        settle_threads: u32,
     ) {
         let tag = self.tag;
         self.emit_each_row(body, stage, thread);
@@ -1105,7 +1251,7 @@ impl StagedRows<'_> {
         body.push("add.u32 %r_sg_left, %r_sg_left, 4;".into());
         body.push(format!("setp.lt.u32 %p_sg_ok, %r_sg_left, {};", self.row_bytes));
         body.push(format!("@%p_sg_ok bra L_WORD_{tag};"));
-        self.emit_row_done(body);
+        self.emit_row_done(body, settle_threads);
     }
 }
 
@@ -1259,6 +1405,41 @@ pub(crate) fn settle_packed_plan(
     (SettlePackedPlan { fixed, reuse_group, scaled }, held)
 }
 
+/// Whether [`StagedRows::emit_settle_packed`] distributes `(row, group)` work items across all
+/// settling threads instead of assigning whole rows (shared with `cost.rs`).
+pub(crate) const fn settle_packed_distributes_groups(
+    plan: SettlePackedPlan,
+    group: u32,
+    placed_bytes: u32,
+    atom_bytes: u32,
+) -> bool {
+    let group_bytes = group.saturating_mul(placed_bytes);
+    plan.fixed
+        && plan.reuse_group
+        && group_bytes > 0
+        && group_bytes.is_power_of_two()
+        && group_bytes <= atom_bytes
+        && atom_bytes.is_multiple_of(group_bytes)
+}
+
+/// Work-item count scheduled across `settle_threads` by [`StagedRows::emit_settle_packed`]
+/// (shared with `cost.rs` SIMD lane predication).
+pub(crate) const fn settle_packed_items(
+    rows: u32,
+    depths: u32,
+    group: u32,
+    placed_bytes: u32,
+    atom_bytes: u32,
+    plan: SettlePackedPlan,
+) -> u32 {
+    let items = if settle_packed_distributes_groups(plan, group, placed_bytes, atom_bytes) && group > 0 {
+        rows.saturating_mul(depths / group)
+    } else {
+        rows
+    };
+    if items == 0 { 1 } else { items }
+}
+
 /// Whether `program`, read over `packing`'s one stream of 4-bit codes, makes each element its code's E2M1 value
 /// (`Program::is_e2m1`) times a value its column holds (`held`) that BF16 holds exactly with every product
 /// (`Program::bf16_headroom`): an element so is that product rounded once to BF16, which BF16 pairs make two an
@@ -1280,19 +1461,18 @@ fn scaled_e2m1(program: &Program, packing: Packing, held: &[bool], supports_hw_e
     Some(ScaledE2m1 { scale, raised: headroom >= min_headroom, hw })
 }
 
-/// The BF16 pairs `emit_scaled_e2m1` adds and multiplies by, once a kernel: -0 in each half, which keeps a
-/// product's sign of zero, and `2^112` (`scaled.hw`) or `2^126` where the scale cannot hold it.
+/// The BF16 pair `emit_scaled_e2m1` lifts by once a kernel where the scale cannot absorb `2^112`
+/// (`scaled.hw`) or `2^126` directly (`%r_sg_pz` is selected per group with `%r_sg_ps`).
 fn emit_e2m1_constants(body: &mut Vec<String>, scaled: ScaledE2m1) {
-    body.push("mov.b32 %r_sg_pz, 0x80008000;".into());
     if !scaled.raised {
         let k_const = if scaled.hw { "0x77807780" } else { "0x7E807E80" };
         body.push(format!("mov.b32 %r_sg_pk, {k_const};"));
     }
 }
 
-/// BF16 words `outs`, each two elements' E2M1 codes (`codes`, each element's word register and bit) times the
-/// FP32 `scale`, zero where `%p_sg_kin` does not hold. On Blackwell contiguous streams (`scaled.hw`), uses
-/// `cvt.rn.f16x2.e2m1x2` + exact `2^112` BF16x2 FMA; otherwise shifts each nibble into BF16 * 2^-126.
+/// Preloads `%r_sg_ps` (packed BF16x2 scale, zeroed when `!%p_sg_kin`) and `%r_sg_pz` (`-0.0` when
+/// `%p_sg_kin` to preserve signed zero, `+0.0` otherwise so `fma.rn.bf16x2(finite, +0.0, +0.0) == +0.0`
+/// bit-exactly with zero per-pair `selp.b32`).
 fn emit_scaled_e2m1_scale(body: &mut Vec<String>, scale: &str, scaled: ScaledE2m1) {
     if scaled.raised {
         let lift = if scaled.hw { "0f77800000" } else { "0f7E800000" };
@@ -1301,20 +1481,36 @@ fn emit_scaled_e2m1_scale(body: &mut Vec<String>, scale: &str, scaled: ScaledE2m
     } else {
         body.push(format!("cvt.rn.bf16x2.f32 %r_sg_ps, {scale}, {scale};"));
     }
+    body.push("selp.b32 %r_sg_ps, %r_sg_ps, 0, %p_sg_kin;".into());
+    body.push("selp.b32 %r_sg_pz, 0x80008000, 0, %p_sg_kin;".into());
 }
 
+fn emit_scaled_e2m1_fma(body: &mut Vec<String>, dst: &str, src: &str, scaled: ScaledE2m1) {
+    if scaled.raised {
+        body.push(format!("fma.rn.bf16x2 {dst}, {src}, %r_sg_ps, %r_sg_pz;"));
+    } else {
+        body.push(format!("fma.rn.bf16x2 {src}, {src}, %r_sg_pk, %r_sg_pz;"));
+        body.push(format!("fma.rn.bf16x2 {dst}, {src}, %r_sg_ps, %r_sg_pz;"));
+    }
+}
+
+/// BF16 words `outs`, each two elements' E2M1 codes (`codes`, each element's word register and bit) times
+/// `%r_sg_ps` (`emit_scaled_e2m1_scale`). On Blackwell contiguous streams (`scaled.hw`), uses
+/// `cvt.rn.f16x2.e2m1x2` + exact `2^112` BF16x2 FMA; on Hopper/Ampere contiguous 8-nibble streams,
+/// decodes 16-bit-strided pairs `(n0,n4),(n1,n5)` and `(n2,n6),(n3,n7)` in parallel and de-interleaves
+/// with four `prmt.b32` (`0x5410`/`0x7632`), cutting 47 serial ops/word to 27 parallel ops/word.
 fn emit_scaled_e2m1_codes(
     body: &mut Vec<String>,
     codes: &[(String, u32)],
     scaled: ScaledE2m1,
     outs: &[String],
 ) {
+    let contiguous_8 = codes.len() == 8
+        && outs.len() == 4
+        && codes.iter().enumerate().all(|(i, (w, b))| *w == codes[0].0 && *b == (i as u32) * 4)
+        && !outs.iter().any(|o| o == &codes[0].0);
     if scaled.hw {
-        debug_assert!(
-            codes.len() == 8
-                && outs.len() == 4
-                && codes.iter().enumerate().all(|(i, (w, b))| *w == codes[0].0 && *b == (i as u32) * 4)
-        );
+        debug_assert!(contiguous_8);
         body.push(format!("mov.b32 {{%b8_sg0, %b8_sg1, %b8_sg2, %b8_sg3}}, {};", codes[0].0));
         for (j, out) in outs.iter().enumerate() {
             body.push(format!("cvt.rn.f16x2.e2m1x2 %r_sg_pa, %b8_sg{j};"));
@@ -1322,14 +1518,42 @@ fn emit_scaled_e2m1_codes(
             body.push("and.b32 %r_sg_pa, %r_sg_pa, 0x7FFF7FFF;".into());
             body.push("shr.u32 %r_sg_pa, %r_sg_pa, 3;".into());
             body.push("or.b32 %r_sg_pa, %r_sg_pa, %r_sg_pb;".into());
-            if scaled.raised {
-                body.push(format!("fma.rn.bf16x2 {out}, %r_sg_pa, %r_sg_ps, %r_sg_pz;"));
-            } else {
-                body.push("fma.rn.bf16x2 %r_sg_pa, %r_sg_pa, %r_sg_pk, %r_sg_pz;".into());
-                body.push(format!("fma.rn.bf16x2 {out}, %r_sg_pa, %r_sg_ps, %r_sg_pz;"));
-            }
-            body.push(format!("selp.b32 {out}, {out}, 0, %p_sg_kin;"));
+            emit_scaled_e2m1_fma(body, out, "%r_sg_pa", scaled);
         }
+        return;
+    }
+    if contiguous_8 {
+        let w = &codes[0].0;
+        let [o0, o1, o2, o3] = [&outs[0], &outs[1], &outs[2], &outs[3]];
+        // Wave A: decode `(n0, n4)` -> `o1` and `(n1, n5)` -> `o3` concurrently, then permute into `o0, o2`.
+        body.push(format!("shl.b32 {o0}, {w}, 12;"));
+        body.push(format!("shl.b32 {o1}, {w}, 6;"));
+        body.push(format!("shl.b32 %r_sg_pa, {w}, 8;"));
+        body.push(format!("shl.b32 %r_sg_pb, {w}, 2;"));
+        body.push(format!("and.b32 {o0}, {o0}, 0x80008000;"));
+        body.push(format!("and.b32 {o1}, {o1}, 0x01C001C0;"));
+        body.push("and.b32 %r_sg_pa, %r_sg_pa, 0x80008000;".into());
+        body.push("and.b32 %r_sg_pb, %r_sg_pb, 0x01C001C0;".into());
+        body.push(format!("or.b32 {o1}, {o0}, {o1};"));
+        body.push("or.b32 %r_sg_pa, %r_sg_pa, %r_sg_pb;".into());
+        emit_scaled_e2m1_fma(body, o1, o1, scaled);
+        emit_scaled_e2m1_fma(body, o3, "%r_sg_pa", scaled);
+        body.push(format!("prmt.b32 {o0}, {o1}, {o3}, 0x5410;"));
+        body.push(format!("prmt.b32 {o2}, {o1}, {o3}, 0x7632;"));
+        // Wave B: decode `(n2, n6)` -> `%r_sg_pa` and `(n3, n7)` -> `%r_sg_pb` concurrently, then permute into `o1, o3`.
+        body.push(format!("shl.b32 %r_sg_pa, {w}, 4;"));
+        body.push(format!("shr.u32 {o1}, {w}, 2;"));
+        body.push(format!("and.b32 %r_sg_pb, {w}, 0x80008000;"));
+        body.push(format!("shr.u32 {o3}, {w}, 6;"));
+        body.push("and.b32 %r_sg_pa, %r_sg_pa, 0x80008000;".into());
+        body.push(format!("and.b32 {o1}, {o1}, 0x01C001C0;"));
+        body.push(format!("and.b32 {o3}, {o3}, 0x01C001C0;"));
+        body.push(format!("or.b32 %r_sg_pa, %r_sg_pa, {o1};"));
+        body.push(format!("or.b32 %r_sg_pb, %r_sg_pb, {o3};"));
+        emit_scaled_e2m1_fma(body, "%r_sg_pa", "%r_sg_pa", scaled);
+        emit_scaled_e2m1_fma(body, "%r_sg_pb", "%r_sg_pb", scaled);
+        body.push(format!("prmt.b32 {o1}, %r_sg_pa, %r_sg_pb, 0x5410;"));
+        body.push(format!("prmt.b32 {o3}, %r_sg_pa, %r_sg_pb, 0x7632;"));
         return;
     }
     for ([(low, low_bit), (high, high_bit)], out) in codes.as_chunks::<2>().0.iter().zip(outs) {
@@ -1357,13 +1581,7 @@ fn emit_scaled_e2m1_codes(
         body.push("shl.b32 %r_sg_pa, %r_sg_pa, 6;".into());
         body.push("and.b32 %r_sg_pa, %r_sg_pa, 0x01C001C0;".into());
         body.push("or.b32 %r_sg_pa, %r_sg_pa, %r_sg_pb;".into());
-        if scaled.raised {
-            body.push(format!("fma.rn.bf16x2 {out}, %r_sg_pa, %r_sg_ps, %r_sg_pz;"));
-        } else {
-            body.push("fma.rn.bf16x2 %r_sg_pa, %r_sg_pa, %r_sg_pk, %r_sg_pz;".into());
-            body.push(format!("fma.rn.bf16x2 {out}, %r_sg_pa, %r_sg_ps, %r_sg_pz;"));
-        }
-        body.push(format!("selp.b32 {out}, {out}, 0, %p_sg_kin;"));
+        emit_scaled_e2m1_fma(body, out, "%r_sg_pa", scaled);
     }
 }
 
@@ -1568,6 +1786,32 @@ pub(crate) fn fragment_read_scaled_e2m1(
     }
 }
 
+/// How many half-steps (`1` or `2`) of one fragment row share a single held-node evaluation
+/// (`read.hooked.hold` + `emit_scaled_e2m1_scale`) in [`emit_read_fragment`] (shared with `cost.rs`).
+pub(crate) fn fragment_read_group_hoist(
+    stored: Stored,
+    placed: MmaDType,
+    tile_k: u32,
+    program: &Program,
+    held: &[bool],
+) -> u32 {
+    let per_reg = 4 / element_bytes(placed);
+    let half = 4 * per_reg;
+    match stored {
+        Stored::Packed(packing)
+            if fragment_read_is_fixed(stored, placed, tile_k)
+                && packing.group >= 2 * half
+                && packing.group.is_multiple_of(2 * half)
+                && Hooked::of(program, Role::A)
+                    .held(Run { along: Coordinate::Col, length: packing.group as u16 })
+                    == held =>
+        {
+            2
+        }
+        _ => 1,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_read_fragment(
     body: &mut Vec<String>,
@@ -1636,92 +1880,114 @@ pub(crate) fn emit_read_fragment(
         body.push(format!("mov.u32 %r_fr_row{j}, %r_lr;"));
         body.push(format!("selp.u32 %r_fr_in{j}, 1, 0, %p_r_in;"));
     }
-    for (r, reg) in (0_u32..).zip(regs) {
-        let (j, h) = match operand {
-            Fragment::A => (r & 1, r >> 1),
-            Fragment::B => (0, r),
-        };
+    let halves_per_row = (regs.len() as u32) / fragment_rows;
+    let group_hoist = match read.stored {
+        Stored::Packed(packing) if fixed => {
+            packing.group >= halves_per_row * half
+                && packing.group.is_multiple_of(halves_per_row * half)
+                && read.hooked.held(Run { along: Coordinate::Col, length: packing.group as u16 }) == held
+        }
+        _ => false,
+    };
+    for j in 0..fragment_rows {
         body.push(format!("mov.u32 %r_lr, %r_fr_row{j};"));
         body.push(format!("setp.ne.u32 %p_r_in, %r_fr_in{j}, 0;"));
         body.push(format!("mov.u32 %r_sg_rrow, %r_fr_raw{j};"));
         let element = Element { row: "%r_lr", col: "%r_sg_kc", stored: "%r_lr", group: read.group, rows: read.rows, cols: k };
-        if let (true, Stored::Packed(packing)) = (fixed, read.stored) {
-            let offset = k_step + h * half;
-            // The register's first depth clamped within K, where the nodes it holds read their sides, and whether
-            // the register lies within K and the operand has its row.
-            body.push(format!("add.u32 %r_sg_k0, %r_fr_t, {offset};"));
-            body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {k0};"));
-            body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
-            body.push("and.pred %p_sg_kin, %p_sg_kin, %p_r_in;".into());
-            body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
-            read.hooked.hold(body, &lanes, element, read.accurate, &held);
-            let mut codes: Vec<Vec<(String, u32)>> = vec![Vec::new(); per_reg as usize];
-            for (p, plane) in packing.planes().enumerate() {
-                let (block, within) = (plane.block(), offset % packing.group);
-                let word = offset / packing.group * packing.words + u32::from(plane.offset) + within / block;
-                body.push(format!("ld.shared.b32 %r_sg_pw{p}, {};", at("%r_sg_rrow", 4 * word)));
-                body.push(format!("shr.u32 %r_sg_pw{p}, %r_sg_pw{p}, %r_fr_tsh{p};"));
-                for (i, streams) in (0..per_reg).zip(&mut codes) {
-                    streams.push((format!("%r_sg_pw{p}"), (offset % block + i) * u32::from(plane.bits)));
+        let mut held_group: Option<u32> = None;
+        for h in 0..halves_per_row {
+            let r = match operand {
+                Fragment::A => (h << 1) | j,
+                Fragment::B => h,
+            };
+            let reg = regs[r as usize];
+            if let (true, Stored::Packed(packing)) = (fixed, read.stored) {
+                let offset = k_step + h * half;
+                let grp = offset / packing.group;
+                let reuse = group_hoist && held_group == Some(grp);
+                if !reuse {
+                    // The register's first depth clamped within K, where the nodes it holds read their sides, and whether
+                    // the register (and its group, since `K % packing.group == 0`) lies within K and the operand has its row.
+                    body.push(format!("add.u32 %r_sg_k0, %r_fr_t, {offset};"));
+                    body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {k0};"));
+                    body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
+                    body.push("and.pred %p_sg_kin, %p_sg_kin, %p_r_in;".into());
+                    body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+                    read.hooked.hold(body, &lanes, element, read.accurate, &held);
+                    if let Some(scaled) = scaled {
+                        emit_scaled_e2m1_scale(body, &read.hooked.register(scaled.scale), scaled);
+                    }
+                    held_group = Some(grp);
+                } else if scaled.is_none() {
+                    body.push(format!("add.u32 %r_sg_k0, %r_fr_t, {offset};"));
                 }
-            }
-            if let Some(scaled) = scaled {
-                let codes: Vec<(String, u32)> = codes.into_iter().flat_map(|streams| streams.into_iter().take(1)).collect();
-                emit_scaled_e2m1_scale(body, &read.hooked.register(scaled.scale), scaled);
-                emit_scaled_e2m1_codes(body, &codes, scaled, &[(*reg).to_string()]);
-                continue;
-            }
-            for (i, streams) in (0..per_reg).zip(&codes) {
-                body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {i};"));
-                body.push(format!("add.u32 %r_sg_kc, %r_sg_kc, {k0};"));
-                body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
-                for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
-                    body.push(format!("shr.u32 {lane}, {word}, {shift};"));
-                    if plane.bits < 32 {
-                        body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
+                let mut codes: Vec<Vec<(String, u32)>> = vec![Vec::new(); per_reg as usize];
+                for (p, plane) in packing.planes().enumerate() {
+                    let (block, within) = (plane.block(), offset % packing.group);
+                    let word = offset / packing.group * packing.words + u32::from(plane.offset) + within / block;
+                    body.push(format!("ld.shared.b32 %r_sg_pw{p}, {};", at("%r_sg_rrow", 4 * word)));
+                    body.push(format!("shr.u32 %r_sg_pw{p}, %r_sg_pw{p}, %r_fr_tsh{p};"));
+                    for (i, streams) in (0..per_reg).zip(&mut codes) {
+                        streams.push((format!("%r_sg_pw{p}"), (offset % block + i) * u32::from(plane.bits)));
                     }
                 }
-                let made = read.hooked.element_held(body, &lanes, element, read.accurate, &held);
+                if let Some(scaled) = scaled {
+                    let codes: Vec<(String, u32)> = codes.into_iter().flat_map(|streams| streams.into_iter().take(1)).collect();
+                    emit_scaled_e2m1_codes(body, &codes, scaled, &[(*reg).to_string()]);
+                    continue;
+                }
+                for (i, streams) in (0..per_reg).zip(&codes) {
+                    body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {i};"));
+                    body.push(format!("add.u32 %r_sg_kc, %r_sg_kc, {k0};"));
+                    body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+                    for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
+                        body.push(format!("shr.u32 {lane}, {word}, {shift};"));
+                        if plane.bits < 32 {
+                            body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
+                        }
+                    }
+                    let made = read.hooked.element_held(body, &lanes, element, read.accurate, &held);
+                    body.push(format!("selp.f32 %f_sg_e{i}, {made}, 0f00000000, %p_sg_kin;"));
+                }
+                emit_narrow_word(body, placed, 0, reg);
+                continue;
+            }
+            for i in 0..per_reg {
+                body.push(format!("add.u32 %r_sg_k0, %r_fr_t, {};", k_step + h * half + i));
+                body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {k0};"));
+                body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
+                body.push("and.pred %p_sg_kin, %p_sg_kin, %p_r_in;".into());
+                body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+                match read.stored {
+                    Stored::Elements(stored) => {
+                        let bytes = element_bytes(stored);
+                        body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_k0, {bytes}, %r_sg_rrow;"));
+                        match element_type(stored) {
+                            Some(dtype) => emit_load_in(body, "shared", dtype, "%r_sg_wi", lanes[0]),
+                            None => defect(body, "a GEMM operand read through a program lies as packed elements"),
+                        }
+                    }
+                    Stored::Packed(packing) => {
+                        // Past K, the step's first group's codes, which the rows hold (zero whatever they make).
+                        body.push(format!("mul.lo.u32 %r_sg_kw, %r_sg_g0, {};", packing.group));
+                        body.push("selp.u32 %r_sg_kw, %r_sg_kc, %r_sg_kw, %p_sg_kin;".into());
+                        body.push(format!("div.u32 %r_sg_gw, %r_sg_kw, {};", packing.group));
+                        body.push("sub.u32 %r_sg_gw, %r_sg_gw, %r_sg_g0;".into());
+                        body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
+                        body.push(format!("rem.u32 %r_sg_in, %r_sg_kw, {};", packing.group));
+                        for (lane, plane) in lanes.iter().zip(packing.planes()) {
+                            emit_plane_code(body, plane, lane, |body| {
+                                body.push("mad.lo.u32 %r_sg_wi, %r_sg_wi, 4, %r_sg_rrow;".into());
+                                body.push(format!("ld.shared.b32 {lane}, [%r_sg_wi];"));
+                            });
+                        }
+                    }
+                }
+                let made = read.hooked.element(body, &lanes, element, read.accurate);
                 body.push(format!("selp.f32 %f_sg_e{i}, {made}, 0f00000000, %p_sg_kin;"));
             }
             emit_narrow_word(body, placed, 0, reg);
-            continue;
         }
-        for i in 0..per_reg {
-            body.push(format!("add.u32 %r_sg_k0, %r_fr_t, {};", k_step + h * half + i));
-            body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {k0};"));
-            body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
-            body.push("and.pred %p_sg_kin, %p_sg_kin, %p_r_in;".into());
-            body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
-            match read.stored {
-                Stored::Elements(stored) => {
-                    let bytes = element_bytes(stored);
-                    body.push(format!("mad.lo.u32 %r_sg_wi, %r_sg_k0, {bytes}, %r_sg_rrow;"));
-                    match element_type(stored) {
-                        Some(dtype) => emit_load_in(body, "shared", dtype, "%r_sg_wi", lanes[0]),
-                        None => defect(body, "a GEMM operand read through a program lies as packed elements"),
-                    }
-                }
-                Stored::Packed(packing) => {
-                    // Past K, the step's first group's codes, which the rows hold (zero whatever they make).
-                    body.push(format!("mul.lo.u32 %r_sg_kw, %r_sg_g0, {};", packing.group));
-                    body.push("selp.u32 %r_sg_kw, %r_sg_kc, %r_sg_kw, %p_sg_kin;".into());
-                    body.push(format!("div.u32 %r_sg_gw, %r_sg_kw, {};", packing.group));
-                    body.push("sub.u32 %r_sg_gw, %r_sg_gw, %r_sg_g0;".into());
-                    body.push(format!("mul.lo.u32 %r_sg_gw, %r_sg_gw, {};", packing.words));
-                    body.push(format!("rem.u32 %r_sg_in, %r_sg_kw, {};", packing.group));
-                    for (lane, plane) in lanes.iter().zip(packing.planes()) {
-                        emit_plane_code(body, plane, lane, |body| {
-                            body.push("mad.lo.u32 %r_sg_wi, %r_sg_wi, 4, %r_sg_rrow;".into());
-                            body.push(format!("ld.shared.b32 {lane}, [%r_sg_wi];"));
-                        });
-                    }
-                }
-            }
-            let made = read.hooked.element(body, &lanes, element, read.accurate);
-            body.push(format!("selp.f32 %f_sg_e{i}, {made}, 0f00000000, %p_sg_kin;"));
-        }
-        emit_narrow_word(body, placed, 0, reg);
     }
 }
 
@@ -1830,6 +2096,8 @@ pub(crate) struct Staging<'a> {
     raw: u32,
     /// Whether the target supports Blackwell hardware `cvt.rn.f16x2.e2m1x2` for packed NVFP4 settle.
     hw_e2m1: bool,
+    /// Number of threads running `emit_moves` (`64` on Blackwell warps 6..7, `96` on Hopper warps 1..3).
+    settle_threads: u32,
     operands: Vec<(StagedRows<'a>, Settle)>,
 }
 
@@ -1855,8 +2123,15 @@ impl<'a> Staging<'a> {
             beside_tma,
             raw,
             hw_e2m1: false,
+            settle_threads: SETTLE_THREADS,
             operands: Vec::new(),
         }
+    }
+
+    /// Configures how many producer threads run settle (`HOPPER_SETTLE_THREADS` on Hopper warps 1..3).
+    pub(crate) fn with_settle_threads(mut self, settle_threads: u32) -> Self {
+        self.settle_threads = settle_threads;
+        self
     }
 
     /// Configures `(m_dim, a_row)` registers when an M-minor A (`[B, K, M]`) is staged.
@@ -1932,7 +2207,7 @@ impl<'a> Staging<'a> {
     /// Arrivals that complete the barrier of a stage: one for all of its TMA loads, if any, and one for each thread
     /// that puts rows in their place.
     pub(crate) fn loaded_arrivals(&self, tma: bool) -> u32 {
-        u32::from(tma) + if self.is_empty() { 0 } else { SETTLE_THREADS }
+        u32::from(tma) + if self.is_empty() { 0 } else { self.settle_threads }
     }
 
     /// Puts the address of the raw slots' barriers, `offset` bytes from `smem`, in `%r_raw_bars`, and those that say
@@ -1961,8 +2236,9 @@ impl<'a> Staging<'a> {
         }
         if self.waits_for_slots() {
             body.push(format!(
-                "mbarrier.init.shared::cta.b64 [%r_raw_bars + {}], {SETTLE_THREADS};",
-                8 * (self.stages + stage)
+                "mbarrier.init.shared::cta.b64 [%r_raw_bars + {}], {};",
+                8 * (self.stages + stage),
+                self.settle_threads
             ));
         }
     }
@@ -2280,17 +2556,20 @@ impl<'a> Staging<'a> {
         for (rows, settle) in &self.operands {
             match (*settle, rows.read, coords) {
                 (Settle::Rows(place), None, _) => {
-                    rows.emit_settle(body, stage, thread, place, self.dtype == MmaDType::Tf32);
+                    rows.emit_settle(body, stage, thread, place, self.dtype == MmaDType::Tf32, self.settle_threads);
                 }
                 (Settle::Rows(place), Some(read), Some(coords)) => {
-                    rows.emit_settle_read(body, stage, thread, place, read, self.dtype, coords, self.k, self.hw_e2m1);
+                    rows.emit_settle_read(
+                        body, stage, thread, place, read, self.dtype, coords, self.k, self.hw_e2m1,
+                        self.settle_threads,
+                    );
                 }
                 // A kernel staging an operand read through a program names where its elements lie.
                 (Settle::Rows(_), Some(_), None) => {
                     defect(body, "a GEMM operand read through a program, staged where no coordinates are given");
                 }
                 (Settle::Transposed(place), None, _) => {
-                    rows.emit_transpose(body, stage, thread, place, self.elem_bytes());
+                    rows.emit_transpose(body, stage, thread, place, self.elem_bytes(), self.settle_threads);
                 }
                 // A B the tensor cores read only as K-minor, which lies N-minor and is read through a program.
                 (Settle::Transposed(_), Some(_), _) => defect(
@@ -2300,6 +2579,65 @@ impl<'a> Staging<'a> {
             }
         }
     }
+}
+
+/// Shared test builder for canonical NVFP4 (`g<group_cols>`) E2M1 read hook programs across
+/// `staging`, `cost`, and `gemm` witnesses.
+#[cfg(test)]
+pub(crate) fn test_nvfp4_read_program(
+    group_cols: u16,
+    grouped: bool,
+    const_scale: Option<f32>,
+    div_256: bool,
+) -> Program {
+    use crate::codegen::hooks::{Axis, Bits, Builder, Compare, Convert, Dtype, Index, Kind};
+    let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
+    let c = b.lane(0).unwrap();
+    let seven = b.integer(7).unwrap();
+    let mag = b.bits(Bits::And, c, seven).unwrap();
+    let one = b.integer(1).unwrap();
+    let exp = b.bits(Bits::Shr, mag, one).unwrap();
+    let bias = b.integer(126).unwrap();
+    let e_biased = b.bits(Bits::Add, exp, bias).unwrap();
+    let sh23 = b.integer(23).unwrap();
+    let hi = b.bits(Bits::Shl, e_biased, sh23).unwrap();
+    let mant = b.bits(Bits::And, mag, one).unwrap();
+    let sh22 = b.integer(22).unwrap();
+    let lo = b.bits(Bits::Shl, mant, sh22).unwrap();
+    let norm = b.bits(Bits::Or, hi, lo).unwrap();
+    let zero = b.integer(0).unwrap();
+    let half_bits = b.integer(0x3F00_0000).unwrap();
+    let is_zero = b.compare(Compare::Eq, mag, zero).unwrap();
+    let is_sub = b.compare(Compare::Le, mag, one).unwrap();
+    let sub = b.select(is_zero, zero, half_bits).unwrap();
+    let uns = b.select(is_sub, sub, norm).unwrap();
+    let eight = b.integer(8).unwrap();
+    let sbit = b.bits(Bits::And, c, eight).unwrap();
+    let sh28 = b.integer(28).unwrap();
+    let sgn = b.bits(Bits::Shl, sbit, sh28).unwrap();
+    let bits = b.bits(Bits::Or, uns, sgn).unwrap();
+    let val = b.convert(Convert::FromBits, bits).unwrap();
+    let scale = match const_scale {
+        Some(v) => b.constant(v).unwrap(),
+        None => {
+            let s = b
+                .declare(
+                    Dtype::F8E4M3,
+                    Index { group: grouped, row: Axis::EACH, col: Axis::Block(group_cols) },
+                )
+                .unwrap();
+            let raw = b.read(s).unwrap();
+            if div_256 {
+                let inv = b.constant(1.0 / 256.0).unwrap();
+                b.binary(Binary::Mul, raw, inv).unwrap()
+            } else {
+                raw
+            }
+        }
+    };
+    let out = b.binary(Binary::Mul, val, scale).unwrap();
+    b.output(out, Dtype::Bf16).unwrap();
+    b.finish().unwrap()
 }
 
 #[cfg(test)]
@@ -2368,16 +2706,19 @@ mod tests {
         staging.emit_bar_init(&mut body, 0);
         body.push("L_INIT:".into());
         body.push("bar.sync 0;".into());
-        body.push("setp.ge.u32 %p_on, %r_tid, 64;".into());
+        let settle_base = 128 - staging.settle_threads;
+        body.push(format!("setp.ge.u32 %p_on, %r_tid, {settle_base};"));
         body.push("@%p_on bra L_MOVE;".into());
-        body.push(format!("setp.ge.u32 %p_on, %r_tid, {FETCH_LANES};"));
-        body.push("@%p_on bra L_DONE;".into());
+        if settle_base > FETCH_LANES {
+            body.push(format!("setp.ge.u32 %p_on, %r_tid, {FETCH_LANES};"));
+            body.push("@%p_on bra L_DONE;".into());
+        }
         staging.emit_fetch(&mut body, "%r_step", ("%r_col", "%r_half"), "%r_smem", "%r_tid");
         body.push("bra L_DONE;".into());
         body.push("L_MOVE:".into());
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_on, [%r_raw_bars], 0;".into());
         body.push("@!%p_on bra L_MOVE;".into());
-        body.push("sub.u32 %r_sg_tid, %r_tid, 64;".into());
+        body.push(format!("sub.u32 %r_sg_tid, %r_tid, {settle_base};"));
         staging.emit_settle(&mut body, "%r_smem", "%r_sg_tid", Some(Coords { step: "%r_step", b_col: "%r_col", half: "%r_half" }));
         body.push("L_DONE:".into());
         body.push("bar.sync 0;".into());
@@ -2763,39 +3104,7 @@ mod tests {
             -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
         ];
         for scale_val in [1.0f32, 256.0f32] {
-            let prog = {
-                use crate::codegen::hooks::{Bits, Compare};
-                let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
-                let c = b.lane(0).unwrap();
-                let seven = b.integer(7).unwrap();
-                let mag = b.bits(Bits::And, c, seven).unwrap();
-                let one = b.integer(1).unwrap();
-                let exp = b.bits(Bits::Shr, mag, one).unwrap();
-                let bias = b.integer(126).unwrap();
-                let e_biased = b.bits(Bits::Add, exp, bias).unwrap();
-                let sh23 = b.integer(23).unwrap();
-                let hi = b.bits(Bits::Shl, e_biased, sh23).unwrap();
-                let mant = b.bits(Bits::And, mag, one).unwrap();
-                let sh22 = b.integer(22).unwrap();
-                let lo = b.bits(Bits::Shl, mant, sh22).unwrap();
-                let norm = b.bits(Bits::Or, hi, lo).unwrap();
-                let zero = b.integer(0).unwrap();
-                let half_bits = b.integer(0x3F00_0000).unwrap();
-                let is_zero = b.compare(Compare::Eq, mag, zero).unwrap();
-                let is_sub = b.compare(Compare::Le, mag, one).unwrap();
-                let sub = b.select(is_zero, zero, half_bits).unwrap();
-                let uns = b.select(is_sub, sub, norm).unwrap();
-                let eight = b.integer(8).unwrap();
-                let sbit = b.bits(Bits::And, c, eight).unwrap();
-                let sh28 = b.integer(28).unwrap();
-                let sgn = b.bits(Bits::Shl, sbit, sh28).unwrap();
-                let bits = b.bits(Bits::Or, uns, sgn).unwrap();
-                let val = b.convert(Convert::FromBits, bits).unwrap();
-                let sc = b.constant(scale_val).unwrap();
-                let out = b.binary(Binary::Mul, val, sc).unwrap();
-                b.output(out, Dtype::Bf16).unwrap();
-                b.finish().unwrap()
-            };
+            let prog = test_nvfp4_read_program(16, false, Some(scale_val), false);
             let bytes = packed(interleaved);
             let tile_k = 64u32;
             let rows = 64u32;
@@ -2830,7 +3139,49 @@ mod tests {
                     );
                 }
             }
+            // Also verify contiguous `g16 w2 p4.1.0` Hopper 96-thread `(row, group)` distributed
+            // settle with `prmt.b32` interleaved E2M1 decode and bit-exact `+0.0` (`0x0000`) on
+            // out-of-bounds padded rows (`row >= M - 32`).
+            let contiguous = Packing { group: 16, words: 2, planes: [Some(Plane { bits: 4, words: 1, offset: 0 }), None] };
+            let cbytes = packed(contiguous);
+            let mut h_staging = Staging::new(MmaDType::Bf16, tile_k, "%r_K", None, 1, false, size)
+                .with_settle_threads(HOPPER_SETTLE_THREADS);
+            let h_read = StagedRead { stored: Stored::Packed(contiguous), ..read };
+            h_staging.add_k_minor("%rd_op", direct, rows, at, SwizzleMode::B128, "B", Some(h_read));
+            let mut probe_body = Vec::new();
+            h_staging.emit_moves(&mut probe_body, "%r_smem", "%r_sg_tid", Some(Coords { step: "%r_step", b_col: "%r_col", half: "%r_half" }));
+            let stmts = crate::codegen::inst::parse_ptx_body(&probe_body).expect("valid settle PTX");
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::Scalar { op: crate::codegen::inst::ScalarOp::PrmtB32, .. },
+                        ..
+                    }
+                )),
+                "contiguous SW NVFP4 settle must emit prmt.b32"
+            );
+            let hgot = stage_at(&h_staging, (0, 0), size, &cbytes, &[0; M as usize], (DEPTH, 16));
+            for row in [0u32, 7, 31, 40, 63] {
+                for element in 0..tile_k {
+                    let source = 32 + row;
+                    let low = hgot[tma_place(place, at, row, 2 * element)];
+                    let high = hgot[tma_place(place, at, row, 2 * element + 1)];
+                    let bits = u16::from_le_bytes([low, high]);
+                    if source >= M {
+                        assert_eq!(bits, 0u16, "OOB padded row must be bit-exact +0.0 ({row},{element})");
+                    } else {
+                        let nib = (code(0, source, element) & 15) as usize;
+                        let want = round(e2m1_lut[nib] * scale_val);
+                        assert_eq!(bf16_to_f32(bits), want, "hopper 96-thr prmt nvfp4 scale={scale_val} ({row},{element})");
+                    }
+                }
+            }
         }
+        // Verify `semantics::prmt` byte selection and sign-extension (selector bit 3).
+        assert_eq!(crate::codegen::semantics::prmt(0x3322_1100, 0x7766_5544, 0x5410), 0x5544_1100);
+        assert_eq!(crate::codegen::semantics::prmt(0x3322_1100, 0x7766_5544, 0x7632), 0x7766_3322);
+        assert_eq!(crate::codegen::semantics::prmt(0x807F_FF01, 0x0000_0000, 0xBA98), 0xFF00_FF00);
     }
 
     /// An N-minor B lies as TMA puts its box, or K-minor where the tensor cores cannot read it so; both halves of a

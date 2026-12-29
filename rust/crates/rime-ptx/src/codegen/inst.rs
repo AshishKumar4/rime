@@ -395,6 +395,7 @@ spelled! {
         OrPred = "or.pred",
         PopcB32 = "popc.b32",
         PopcB64 = "popc.b64",
+        PrmtB32 = "prmt.b32",
         RcpF32 = "rcp.approx.f32",
         RcpFtzF32 = "rcp.approx.ftz.f32",
         RemS32 = "rem.s32",
@@ -539,6 +540,7 @@ impl ScalarOp {
             | Self::NotPred
             | Self::PopcB32
             | Self::PopcB64
+            | Self::PrmtB32
             | Self::RcpF32
             | Self::RcpFtzF32
             | Self::RoundF32
@@ -556,6 +558,7 @@ impl ScalarOp {
             | Self::FmaF64
             | Self::MadLoU32
             | Self::MadLoU64
+            | Self::PrmtB32
             | Self::SelpB32
             | Self::SelpB64
             | Self::SelpF32
@@ -727,6 +730,7 @@ impl ScalarOp {
             | Self::OrB32
             | Self::PopcB32
             | Self::PopcB64
+            | Self::PrmtB32
             | Self::RcpF32
             | Self::RcpFtzF32
             | Self::RemS32

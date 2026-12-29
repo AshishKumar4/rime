@@ -2343,7 +2343,7 @@ fn derive_plan_splits_and_ctas(
 ) -> Result<(u32, u32), GemmPlanError> {
     let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
     let may_split = gemm_splits_k(req, exec_family);
-    let pays = may_split && (req.kind.is_tgmm() || k_tiles >= 8);
+    let pays = may_split && (req.kind.is_tgmm() || k_tiles >= 2);
     let splits = if req.requested_splits > 0 {
         req.requested_splits
     } else if pays {

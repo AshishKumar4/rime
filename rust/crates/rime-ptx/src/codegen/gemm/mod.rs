@@ -16984,4 +16984,174 @@ mod kani_proofs {
             panic!("valid Blackwell 2-CTA BF16 GEMM spec must legalize (non-vacuity witness)");
         }
     }
+
+    #[test]
+    fn nvfp4_hopper_prmt_splitk_and_ampere_group_hoist_behavioral() {
+        use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_bytes, f32_to_bf16,
+            f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
+        };
+
+        // Canonical NVFP4 read hook (`g16 w2 p4.1.0`, E4M3 block scale per 16 depths).
+        let nvfp4_prog = super::staging::test_nvfp4_read_program(16, false, None, false);
+        let packing = Packing::parse("g16 w2 p4.1.0").unwrap();
+        let read_b = Read { stored: Stored::Packed(packing), program: &nvfp4_prog };
+        let hooks = Hooks { b: Some(read_b), ..Hooks::default() };
+        let e2m1_lut: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        // Coprime 7-entry exact dyadic E4M3FN scale palette so consecutive groups and rows differ.
+        let scale_lut: [u8; 7] = [0.25f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0].map(f32_to_e4m3fn_satfinite);
+        let build_inputs = |m: usize, n: usize, k: usize| {
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 9) as f32 - 4.0) * 0.125)))
+                .collect();
+            let groups_k = k / 16;
+            let mut words = vec![0u32; n * groups_k * 2];
+            let mut scales = vec![0u8; n * groups_k];
+            let mut ref_w = vec![0f32; n * k];
+            for r in 0..n {
+                for g in 0..groups_k {
+                    let sb = scale_lut[(r * 5 + g * 3 + 1) % scale_lut.len()];
+                    scales[r * groups_k + g] = sb;
+                    let sf = e4m3fn_to_f32(sb);
+                    for w_in in 0..16 {
+                        let nib = ((r * 13 + g * 7 + w_in * 5 + 3) & 15) as u32;
+                        words[(r * groups_k + g) * 2 + w_in / 8] |= nib << ((w_in % 8) * 4);
+                        ref_w[r * k + g * 16 + w_in] = bf16_to_f32(f32_to_bf16(e2m1_lut[nib as usize] * sf));
+                    }
+                }
+            }
+            (a, words, scales, ref_w)
+        };
+
+        // 1. Hopper (`sm_90a`) dense NVFP4 at `k_tiles = 4 < 8`: activates Split-K (`splits > 1`),
+        //    emits `prmt.b32` 96-thread `(row, group)` settle, and matches FP64 reference bit-exactly.
+        let (hm, hn, hk) = (16usize, 64usize, 256usize);
+        let (ha, hwords, hscales, href_w) = build_inputs(hm, hn, hk);
+        let mut sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        sm90.multiprocessors = 8;
+        let hreq = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            m: hm as u32,
+            n: hn as u32,
+            k: hk as u32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            ..base_stage4_req()
+        };
+        let hspec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm90a,
+            req: hreq,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let hplan = plan_stage4_gemm_hooked(hspec, sm90, hooks).unwrap().launch_plan.unwrap();
+        assert!(hplan.splits > 1, "Hopper small-M NVFP4 k_tiles=4 must split K: {hplan:?}");
+        let hkern = emit_stage4_gemm_ptx_hooked(hspec, sm90, hooks).unwrap();
+        let hstmts = hkern.module.kernels[0].body.stmts().expect("typed Hopper PTX");
+        assert!(
+            hstmts.iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::PrmtB32, .. }, .. }
+            )),
+            "Hopper NVFP4 dense kernel must emit prmt.b32"
+        );
+        let a_exp = hkern.formal_abi.tma_expectations[0];
+        let tmap_a = ParamVal::Swizzled(
+            Box::new(ParamVal::Tma2d {
+                buf: 0,
+                rows: hm as u32,
+                cols: hk as u32,
+                box_rows: a_exp.box_dim[1],
+                box_cols: a_exp.box_dim[0],
+                elem_bytes: 2,
+            }),
+            a_exp.swizzle,
+        );
+        let hres = run_ptx_grid(
+            &hkern.ptx_text,
+            [hplan.active_ctas, 1],
+            hkern.threads_per_block,
+            hkern.smem_bytes,
+            &[
+                ("tmap_a", tmap_a),
+                ("p_b", ParamVal::Buf(1)),
+                out_bound(&hkern, 2, hm as u32, hn as u32, 4),
+                ("p_m", ParamVal::U32(hm as u32)),
+                ("p_n", ParamVal::U32(hn as u32)),
+                ("p_k", ParamVal::U32(hk as u32)),
+                ("p_hook_b0", ParamVal::Buf(3)),
+            ],
+            vec![
+                bf16_bytes(&ha),
+                hwords.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                vec![0u8; hm * hn * 4],
+                hscales,
+            ],
+        );
+        let hout = read_f32s(&hres.buffers[2]);
+        for r in 0..hm {
+            for c in 0..hn {
+                let want: f64 = (0..hk).map(|kk| f64::from(ha[r * hk + kk]) * f64::from(href_w[c * hk + kk])).sum();
+                assert_eq!(hout[r * hn + c].to_bits(), (want as f32).to_bits(), "sm90 ({r},{c})");
+            }
+        }
+
+        // 2. Ampere A10 (`sm_86`) dense NVFP4 with group-hoisted `emit_read_fragment` across 8
+        //    distinct 16-element K groups and 64 rows: must match FP64 reference bit-exactly.
+        let (am, an, ak) = (32usize, 64usize, 128usize);
+        let (aa, awords, ascales, aref_w) = build_inputs(am, an, ak);
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let areq = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            m: am as u32,
+            n: an as u32,
+            k: ak as u32,
+            persistent: false,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            ..base_stage4_req()
+        };
+        let aspec = Stage4GemmSpec { target_sm: TargetSm::Sm86, req: areq, ..hspec };
+        let akern = emit_stage4_gemm_ptx_hooked(aspec, sm86, hooks).unwrap();
+        let ares = run_ptx_grid(
+            &akern.ptx_text,
+            [1, 1],
+            akern.threads_per_block,
+            akern.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_b", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(am as u32)),
+                ("p_n", ParamVal::U32(an as u32)),
+                ("p_k", ParamVal::U32(ak as u32)),
+                ("p_hook_b0", ParamVal::Buf(3)),
+            ],
+            vec![
+                bf16_bytes(&aa),
+                awords.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                f32_bytes(&vec![999.0; am * an]),
+                ascales,
+            ],
+        );
+        let aout = read_f32s(&ares.buffers[2]);
+        for r in 0..am {
+            for c in 0..an {
+                let want: f64 = (0..ak).map(|kk| f64::from(aa[r * ak + kk]) * f64::from(aref_w[c * ak + kk])).sum();
+                assert_eq!(aout[r * an + c].to_bits(), (want as f32).to_bits(), "sm86 ({r},{c})");
+            }
+        }
+    }
 }

@@ -20826,7 +20826,7 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
       let b ← codegen.gemm.plan.GemmKernelKind.is_tgmm req.kind
       if b
       then ok true
-      else ok (k_tiles >= 8#u32)
+      else ok (k_tiles >= 2#u32)
     else ok false
   let (facts1, splits) ←
     if req.requested_splits > 0#u32

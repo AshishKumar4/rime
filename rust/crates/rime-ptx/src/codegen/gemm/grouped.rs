@@ -59,8 +59,9 @@ use crate::codegen::gemm::ring::{
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
-    Coords, FETCH_LANES, Fragment, ReadTile, SETTLE_THREADS, StagedRead, Staging, emit_issue_read_tile,
-    emit_read_fragment, stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
+    Coords, FETCH_LANES, Fragment, HOPPER_SETTLE_THREADS, ReadTile, SETTLE_THREADS, StagedRead,
+    Staging, emit_issue_read_tile, emit_read_fragment, stage_atom_bytes, stage_lbo_sbo,
+    staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
@@ -1021,8 +1022,16 @@ fn build_gmm_hopper(
     let full_bars = stage_stride * stages;
     let empty_bars = full_bars + stages * 8;
     let raw_bars = empty_bars + stages * 8;
-    let mut staging =
-        Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some(b_rows(spec.b_parts)), stages, tx_bytes > 0, a_bytes + b_bytes);
+    let mut staging = Staging::new(
+        req.dtype,
+        tile_k,
+        "%r_K",
+        spec.b_kn.then_some(b_rows(spec.b_parts)),
+        stages,
+        tx_bytes > 0,
+        a_bytes + b_bytes,
+    )
+    .with_settle_threads(HOPPER_SETTLE_THREADS);
     // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, each by its group.
     let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
     if !plan.uses_tma {
@@ -1210,28 +1219,26 @@ fn build_gmm_hopper(
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
 
-    // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, and all its lanes fetch the rows TMA cannot load.
-    // Warps 2..3 copy gathered rows and put fetched ones in their place.
-    let has_aux = a_copied || !staging.is_empty();
+    // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, all lanes of warp 0 fetch rows TMA
+    // cannot load, and warps 1..3 (96 threads) settle fetched rows (or warps 2..3 copy gathered A).
+    let staged = !staging.is_empty();
+    let has_aux = a_copied || staged;
+    let aux_base = if staged { FETCH_LANES } else { 64 };
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
     if has_aux {
-        body.push("setp.ge.u32 %p_aux, %r_tid, 64;".into());
+        body.push(format!("setp.ge.u32 %p_aux, %r_tid, {aux_base};"));
         body.push("@%p_aux bra L_PROD_AUX;".into());
     }
-    if staging.is_empty() {
+    if !staged {
         body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
         body.push("@!%p_wrap bra L_PROD_EXIT;".into());
         body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
         body.push("@!%p_wrap bra L_PROD_EXIT;".into());
-    } else {
-        body.push(format!("setp.ge.u32 %p_aux, %r_tid, {FETCH_LANES};"));
-        body.push("@%p_aux bra L_PROD_EXIT;".into());
     }
     // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`), a staged
     // operand's through raw slots of its own (`Staging`): every kernel is checked against the engine's templates
     // (`sync_check`), every side's walk claimed.
     let ring = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
-    let staged = !staging.is_empty();
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every group and tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
     // `L_{p}T_NEXT`, after `start` set the walk's counters. `p` keeps the labels apart.
@@ -1339,7 +1346,7 @@ fn build_gmm_hopper(
     }
     if has_aux {
         body.push("L_PROD_AUX:".into());
-        body.push("sub.u32 %r_tid, %r_tid, 64;".into());
+        body.push(format!("sub.u32 %r_tid, %r_tid, {aux_base};"));
         body.push("shl.b32 %r_t16, %r_tid, 4;".into());
         // Gathered rows copied right to their place in the slot at `sbase`, the K step's columns of each.
         let copy_rows = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
