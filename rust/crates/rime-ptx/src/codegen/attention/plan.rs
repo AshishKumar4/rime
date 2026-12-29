@@ -1048,16 +1048,18 @@ fn try_decode_stage(
     None
 }
 
-/// Picks a decode tile via `pick_prefill`, preserving 2-CTA/SM SMEM residency (`<= max_smem_bytes / 2`)
-/// at the deepest ring that fits: tries 3 stages first (keeping `lookahead = 2` on Blackwell `64x64`
-/// at `115.7 KiB <= 116.2 KiB`), then 2 stages (`128x64` at `99.3 KiB`), else keeps `pick_prefill`'s tile.
+/// Picks a decode tile via `pick_prefill`, preserving 2-CTA/SM SMEM residency
+/// (`smem_bytes + reserved_smem_per_cta <= smem_per_sm / 2`, matching `blackwell_fwd_fits_2cta`)
+/// at the deepest ring that fits: tries 3 stages first, then 2 stages (e.g. Blackwell `64x64`
+/// `D=128` at `82.9 KiB <= 115.2 KiB` -> 2 CTAs/SM, 256 threads + `setmaxnreg(40, 208)`), else
+/// keeps `pick_prefill`'s tile.
 fn pick_decode_tile_occupancy(
     tile_req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
     let tile = pick_prefill(tile_req, facts, false)?;
     let (stages, block_q, block_kv, res) = tile;
-    let half_smem = facts.max_smem_bytes / 2;
+    let half_smem = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     if tile_req.requested_stages == 0 && res.smem_bytes > half_smem {
         if stages > 3
             && let Some(alt) = try_decode_stage(tile_req, facts, block_q, block_kv, 3, half_smem)

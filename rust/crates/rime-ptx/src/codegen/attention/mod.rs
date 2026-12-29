@@ -7054,7 +7054,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     surface::emit_initial_row(&mut body, spec, &row0, ("%f_m", "%f_l", "%f_sf_al0"), "SM");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "SM");
     surface::emit_row_terms(&mut body, spec, "0");
-    let skip_dead_warps = consumers == 1 && !rounds && !spec.surface.fill && !surface::starts_with_values(spec);
+    let skip_dead_warps = consumers == 1 && !rounds && !spec.surface.fill;
     if skip_dead_warps {
         emit_warp_active_pred(&mut body, spec, &[("0", "%r_q_tok")], Some("%p_active_warp"));
     }
@@ -7083,6 +7083,9 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("tcgen05.st.sync.aligned.32x32b.x16.b32 [%r_tmem_col], {{{}}};", regs_of(0, 16, "%f_o")),
                 "tcgen05.wait::st.sync.aligned;".into(),
             ]);
+        }
+        if skip_dead_warps {
+            body.push("tcgen05.fence::before_thread_sync;".into());
         }
     }
     // The softmax walks on the walk's coordinate `walk`, its tile's keys at `%r_kv`.
@@ -7591,10 +7594,11 @@ fn build_blackwell_tcgen05_attn_kernel(
             // The data decides whether the output is rescaled, so the fence that orders it comes first, unconditionally.
             body.push("tcgen05.fence::after_thread_sync;".into());
         }
+        body.push("L_SM_RESCALE:".into());
         if skip_dead_warps {
             body.push("@!%p_warp_active bra L_SM_SKIP_ARRIVE;".into());
         }
-        body.extend(["L_SM_RESCALE:".into(), "@!%p_rescale bra L_SM_KEPT;".into()]);
+        body.push("@!%p_rescale bra L_SM_KEPT;".into());
         // P1-11: double-buffered `.x32` / `.x16` TMEM correction reusing dead `%f_s` registers overlaps `tcgen05.ld`
         // of chunk `c+1` with `mul.f32` and `tcgen05.st` of chunk `c` (cutting D=256 correction latency ~2x).
         let use_x32 = o_chunks >= 2 && o_chunks.is_multiple_of(2) && s_regs >= 64;
@@ -16092,6 +16096,51 @@ pub(crate) mod tests {
             },
         );
         emit_attention_ptx(&bw_band).expect("Blackwell vectorized Bias::Band forward must certify");
+        // Blackwell paged 64x64 D=128 decode with partial-tile `Bias::Band(width=64)` + `Carried`
+        // certifies dead-warp skipping with carried TMEM values and 4-column vectorized band fallback.
+        let bw_band_carried = AttentionCodegenSpec {
+            symbol: "rime_test_bw_decode_band_carried".into(),
+            block_kv: 64,
+            head_dim: 128,
+            value_dim: 128,
+            stages: 3,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::B128,
+            packed_heads: 4,
+            ..bshd_fwd(
+                "rime_test_bw_decode_band_carried".into(),
+                TargetSm::Sm103a,
+                64,
+                AttentionMask::Causal,
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 16,
+                    cache: Some(KeyCache {
+                        pages: Some(Pages { size: 64, head_major: true }),
+                        sources: false,
+                        partials: false,
+                        codes: None,
+                    }),
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    bias: Some(Bias::Band {
+                        width: 64,
+                        rows: true,
+                        heads: true,
+                        queries: true,
+                        origin_rows: true,
+                    }),
+                    carried: Some(Carried { values: true }),
+                    ..AttentionSurface::default()
+                },
+            )
+        };
+        let bw_bc_em = emit_attention_ptx(&bw_band_carried)
+            .expect("Blackwell paged decode Bias::Band + Carried must certify");
+        assert_eq!(
+            (bw_bc_em.threads_per_block, bw_bc_em.module.kernels[0].directives.minnctapersm),
+            (256, Some(2)),
+            "Blackwell 64x64 D=128 stages=3 paged decode must promote to 256 threads at 2 CTAs/SM"
+        );
 
         // Persistent Blackwell `tcgen05` decode (paged single/multi/carry/16-page, sourced & unpaged, Full & Causal)
         // certifies multi-item prefetch and handoff cleanly.

@@ -2580,9 +2580,54 @@ pub(super) fn emit_band_bias_tile(
             format!("L_BAND_SCALAR_{slot}:"),
         ]);
     }
-    for col in 0..block_kv {
-        body.push(format!("add.u32 %r_kv_tok, {kv0}, {col};"));
-        emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{col}"));
+    // Boundary / partial-band fallback: skip fully out-of-band 4-column quads in one branch and
+    // load aligned in-band quads with 128-bit `ld.global.v4.f32`, keeping scalar loads only for
+    // the at-most-two quads straddling `[orig, orig + width)`.
+    let hi4_skip = u32::MAX.checked_sub(3).filter(|&hi| width <= hi);
+    let max4_in = width.checked_sub(4);
+    let mut c = 0u32;
+    while c + 4 <= block_kv {
+        body.push(format!("add.u32 %r_kv_tok, {kv0}, {c};"));
+        body.push(format!("sub.u32 %r_bias_c, %r_kv_tok, {orig};"));
+        if let Some(hi4) = hi4_skip {
+            body.extend([
+                format!("setp.ge.u32 %p_b_skip, %r_bias_c, {width};"),
+                format!("setp.le.u32 %p_bias, %r_bias_c, {hi4};"),
+                "and.pred %p_b_skip, %p_b_skip, %p_bias;".into(),
+                format!("@%p_b_skip bra L_BAND_Q4_NEXT_{slot}_{c};"),
+            ]);
+        }
+        if let Some(max4) = max4_in {
+            body.extend([
+                format!("setp.le.u32 %p_bias, %r_bias_c, {max4};"),
+                format!("@!%p_bias bra L_BAND_Q4_SC_{slot}_{c};"),
+                "mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(),
+                format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
+                "cvt.u32.u64 %r_b_al, %rd_sf_ptr;".into(),
+                "and.b32 %r_b_al, %r_b_al, 15;".into(),
+                "setp.eq.u32 %p_b_v4, %r_b_al, 0;".into(),
+                format!("@!%p_b_v4 bra L_BAND_Q4_SC_{slot}_{c};"),
+                "ld.global.v4.f32 {%f_bv0, %f_bv1, %f_bv2, %f_bv3}, [%rd_sf_ptr];".into(),
+            ]);
+            for k in 0..4u32 {
+                body.push(format!("fma.rn.f32 %f_s{}, %f_bv{k}, {LOG2E}, %f_s{};", c + k, c + k));
+            }
+            body.extend([
+                format!("bra L_BAND_Q4_NEXT_{slot}_{c};"),
+                format!("L_BAND_Q4_SC_{slot}_{c}:"),
+            ]);
+        }
+        for k in 0..4u32 {
+            body.push(format!("add.u32 %r_kv_tok, {kv0}, {};", c + k));
+            emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{}", c + k));
+        }
+        body.push(format!("L_BAND_Q4_NEXT_{slot}_{c}:"));
+        c += 4;
+    }
+    while c < block_kv {
+        body.push(format!("add.u32 %r_kv_tok, {kv0}, {c};"));
+        emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{c}"));
+        c += 1;
     }
     body.push(format!("L_BAND_DONE_{slot}:"));
 }

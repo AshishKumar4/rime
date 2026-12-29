@@ -1177,6 +1177,57 @@ ptxas: &Path, version: Version) -> Report {
         check_clean_cubin(ptag, &pgen, sm, &pspec.symbol, ptxas, &scratch, &mut report);
     }
 
+    // Blackwell `_cutlass` paged 64x64 D=128 cache decode with `Bias::Band` + `Carried` + `KeySpans`
+    // (verifying 0 spills under 2-CTA/SM `setmaxnreg(40, 208)` and vectorized 4-column BandBias).
+    for sm in [TargetSm::Sm100a, TargetSm::Sm103a] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let dspec = AttentionCodegenSpec {
+            symbol: format!("rime_attn_fwd_decode_band_carried_{sm:?}_cutlass"),
+            target_sm: sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 128,
+            value_dim: 128,
+            stages: 3,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: true,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 16,
+                cache: Some(KeyCache {
+                    pages: Some(Pages { size: 64, head_major: true }),
+                    sources: false,
+                    partials: false,
+                    codes: None,
+                }),
+                spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                bias: Some(Bias::Band {
+                    width: 64,
+                    rows: true,
+                    heads: true,
+                    queries: true,
+                    origin_rows: true,
+                }),
+                carried: Some(Carried { values: true }),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 4,
+        };
+        let dgen = emit_attention_ptx(&dspec).unwrap_or_else(|e| panic!("emit decode band carried {sm:?}: {e}"));
+        check_clean_cubin("attn_fwd_decode_band_carried_cutlass", &dgen, sm, &dspec.symbol, ptxas, &scratch, &mut report);
+    }
+
     let bwd_cases = [
         ("attn_bwd_sm80", TargetSm::Sm80, 64, 64, 64, SwizzleMode::None),
         ("attn_bwd_128x128_d64_sm80", TargetSm::Sm80, 128, 128, 64, SwizzleMode::None),

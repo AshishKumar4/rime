@@ -1234,7 +1234,7 @@ impl Stage4FamilyPlan {
                 symbol: {
                     let base = self.canonical_symbol(encoded_plan);
                     if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a)
-                        && uses_cta_group_2
+                        && (uses_cta_group_2 || surface.cache.is_some())
                         && direction == AttentionDirection::Forward
                         && head_dim <= 128
                         && value_dim <= 128
