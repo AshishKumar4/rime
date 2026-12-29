@@ -2415,6 +2415,71 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
+        {
+            use rime_ptx::codegen::hooks::{
+                Axis as HookAxis, Binary as HookBinary, Builder as HookBuilder, Dtype as HookDtype,
+                Index as HookIndex,
+            };
+            let gr_pro = {
+                let mut b = HookBuilder::new(1);
+                let l0 = b.lane(0).unwrap();
+                let sc = b.side(HookDtype::F32, HookIndex::COL).unwrap();
+                let y = b.binary(HookBinary::Mul, l0, sc).unwrap();
+                b.output(y, HookDtype::F32).unwrap();
+                b.finish().unwrap()
+            };
+            let gr_cot = {
+                let mut b = HookBuilder::new(4);
+                for s in 0..4u8 {
+                    let ls = b.lane(s).unwrap();
+                    let rs = b
+                        .side(
+                            HookDtype::Bf16,
+                            HookIndex {
+                                group: false,
+                                row: HookAxis::EACH,
+                                col: HookAxis::Part { at: s, count: 4 },
+                            },
+                        )
+                        .unwrap();
+                    let sum = b.binary(HookBinary::Add, ls, rs).unwrap();
+                    b.output(sum, HookDtype::Bf16).unwrap();
+                }
+                b.finish().unwrap()
+            };
+            let gr_hook_base = GatedReadSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                up_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                ways: 4,
+                run_cols: 0,
+                backward: false,
+                has_other: false,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+                row_width_hint: 2048,
+            };
+            for (tag, spec, hooks) in [
+                (
+                    "rows_gated_read_fwd_pro_bf16",
+                    gr_hook_base,
+                    GatedReadHooks { streams_prologue: Some(&gr_pro), cotangent: None },
+                ),
+                (
+                    "rows_gated_read_bwd_cot_parted_bf16",
+                    GatedReadSpec { backward: true, has_other: true, ..gr_hook_base },
+                    GatedReadHooks {
+                        streams_prologue: Some(&gr_pro),
+                        cotangent: Some((&gr_cot, &[CollapsedHookOut::Parted(HookDtype::Bf16)])),
+                    },
+                ),
+            ] {
+                let g = emit_gated_read_ptx_with_facts(spec, hooks, row_facts).unwrap();
+                check_clean_cubin(tag, &g, sm, &g.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+        }
 
         let ln_inj = RowNormSpec {
             kind: RowNormKind::LayerNorm,

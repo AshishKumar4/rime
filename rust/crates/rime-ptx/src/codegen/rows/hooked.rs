@@ -38,7 +38,7 @@ impl RowHookRole {
 }
 
 const OUTPUT_PARAM: &str = "p_hook_o";
-const OUTPUT_REG: &str = "%hko";
+pub(crate) const OUTPUT_REG: &str = "%hko";
 
 /// How one logical output of a `collapsed_bwd` cotangent `Program` is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
