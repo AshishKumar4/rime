@@ -317,7 +317,7 @@ fn emit_matching_vec_addr(
 
 /// Coalesced vector global load of `regs.len()` elements of `op_dtype` at `base_reg + coff_reg * (op_bytes / io_bytes)`,
 /// where `coff_reg` is the byte offset in `io_dtype` units. Handles all `2B`/`4B` `(io_dtype, op_dtype)` pairs
-/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure 16B base alignment.
+/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure `(regs.len() * op_bytes).min(16)`-byte base alignment.
 pub(crate) fn emit_vec_global_load_matching(
     body: &mut Vec<String>,
     regs: &[&str],
@@ -342,7 +342,7 @@ pub(crate) fn emit_vec_global_load_matching(
 
 /// Coalesced vector global store of `regs.len()` elements of `op_dtype` at `base_reg + coff_reg * (op_bytes / io_bytes)`,
 /// where `coff_reg` is the byte offset in `io_dtype` units. Handles all `2B`/`4B` `(io_dtype, op_dtype)` pairs
-/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure 16B base alignment.
+/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure `(regs.len() * op_bytes).min(16)`-byte base alignment.
 pub(crate) fn emit_vec_global_store_matching(
     body: &mut Vec<String>,
     base_reg: &str,

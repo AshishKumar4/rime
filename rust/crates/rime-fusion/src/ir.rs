@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::hooks::Dtype as HookDtype;
 use rime_ptx::codegen::ir::MmaDType;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_ptx::codegen::tma::BufferDType;
+use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 /// Index of a value in [`Graph::values`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -155,6 +157,99 @@ impl Shape {
 
     pub fn byte_size(&self) -> Option<u64> {
         self.num_elements()?.checked_mul(self.dtype.byte_width() as u64)
+    }
+
+    pub fn to_buffer_contract(&self) -> Option<BufferContract> {
+        if self.dims.is_empty() || self.dims.len() > 5 {
+            return None;
+        }
+        let dtype = self.dtype.to_buffer_dtype()?;
+        let mut dims = [0u64; 5];
+        for (i, &d) in self.dims.iter().enumerate() {
+            if d == 0 {
+                return None;
+            }
+            dims[i] = d;
+        }
+        Some(BufferContract { dtype, rank: self.dims.len() as u8, dims })
+    }
+}
+
+/// Returns `true` when `attrs` declares any key more than once.
+pub(crate) fn has_duplicate_attrs(attrs: &[(String, AttrVal)]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(attrs.len());
+    !attrs.iter().all(|(k, _)| seen.insert(k.as_str()))
+}
+
+/// Replaces the first attribute matching `key` or appends `(key, val)`.
+pub(crate) fn set_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrVal) {
+    if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == key) {
+        *slot = val;
+    } else {
+        attrs.push((key.to_owned(), val));
+    }
+}
+
+/// Validates candidate `SlotShape` operands and results against a planned `FormalKernelAbi`.
+pub(crate) fn validate_abi_slots(
+    abi: &FormalKernelAbi,
+    operands: &[SlotShape],
+    results: &[SlotShape],
+    target: NvidiaTargetFacts,
+) -> bool {
+    let to_buf = |s: &SlotShape| Shape::new(s.dtype, s.composite_dims.clone()).to_buffer_contract();
+    let Some(args) = operands.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let Some(rets) = results.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    abi.eval_launch(target.target_sm, &args, &rets, &[], Some(&[])).is_ok()
+}
+
+/// Launch and accuracy control attributes shared across Stage 4 `rows` composites.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowLaunchAttrs {
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub threads_per_block: u32,
+    pub row_width_hint: u32,
+}
+
+impl RowLaunchAttrs {
+    /// Consumes a recognized row-launch attribute (`accurate`, `uses_pdl`, `threads_per_block`,
+    /// `row_width_hint`). Returns `Some(true)` if consumed, `Some(false)` if unrecognized, or
+    /// `None` on wrong value type or out-of-range integer.
+    pub(crate) fn parse_attr(
+        &mut self,
+        key: &str,
+        val: &AttrVal,
+        allow_accurate: bool,
+        allow_row_width_hint: bool,
+    ) -> Option<bool> {
+        match key {
+            "accurate" if allow_accurate => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.accurate = *b;
+                Some(true)
+            }
+            "uses_pdl" => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.uses_pdl = *b;
+                Some(true)
+            }
+            "threads_per_block" => {
+                let AttrVal::I64(x) = val else { return None };
+                self.threads_per_block = u32::try_from(*x).ok()?;
+                Some(true)
+            }
+            "row_width_hint" if allow_row_width_hint => {
+                let AttrVal::I64(x) = val else { return None };
+                self.row_width_hint = u32::try_from(*x).ok()?;
+                Some(true)
+            }
+            _ => Some(false),
+        }
     }
 }
 

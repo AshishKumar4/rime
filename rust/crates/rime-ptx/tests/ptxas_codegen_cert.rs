@@ -55,11 +55,13 @@ use rime_ptx::codegen::rows::{
     GateActivation, GateForm, GatedReadHooks, GatedReadSpec, GatherRowKind, GatherRowSpec,
     MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
     ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue,
-    RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
+    RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout,
+    SwigluSpec, TopKMaskSpec,
     emit_block_quantize_ptx, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
     emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx,
-    emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx,
+    emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
+    emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
 };
 use rime_ptx::ptxas::{
@@ -2326,6 +2328,59 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
         let row_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let (fwd_ep_prog, cot_1out_prog, cot_2out_prog) = {
+            use rime_ptx::codegen::hooks::{Binary as HB, Builder as HBuild, Dtype as HDt, Index as HIdx};
+            let mut fb = HBuild::new(1);
+            let fy = fb.lane(0).unwrap();
+            let fs = fb.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let fo = fb.binary(HB::Add, fy, fs).unwrap();
+            fb.output(fo, HDt::F32).unwrap();
+            let mut c1 = HBuild::new(1);
+            let dx1 = c1.lane(0).unwrap();
+            let s1 = c1.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let o1 = c1.binary(HB::Add, dx1, s1).unwrap();
+            c1.output(o1, HDt::Bf16).unwrap();
+            let mut c2 = HBuild::new(1);
+            let dx2 = c2.lane(0).unwrap();
+            let s2a = c2.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let s2b = c2.side(HDt::F32, HIdx::ROW).unwrap();
+            let o2a = c2.binary(HB::Add, dx2, s2a).unwrap();
+            let o2b = c2.binary(HB::Mul, dx2, s2b).unwrap();
+            c2.output(o2a, HDt::Bf16).unwrap();
+            c2.output(o2b, HDt::F32).unwrap();
+            (fb.finish().unwrap(), c1.finish().unwrap(), c2.finish().unwrap())
+        };
+        let hooked_fwd_ops = RowNormOperands { epilogue_hook: Some(&fwd_ep_prog), ..Default::default() };
+        let hooked_bwd_1out = RowNormOperands { cotangent_hook: Some(&cot_1out_prog), omit_dx: true, ..Default::default() };
+        let hooked_bwd_2out = RowNormOperands { cotangent_hook: Some(&cot_2out_prog), omit_dx: false, ..Default::default() };
+        let hooked_bwd_wpr128 = RowNormSpec {
+            gate_form: GateForm::None,
+            residual: ResidualMode::None,
+            has_stream_cotangent: false,
+            threads_per_block: 128,
+            row_width_hint: 128,
+            ..stream_rms
+        };
+        let hooked_bwd_sr2048 = RowNormSpec {
+            threads_per_block: 256,
+            row_width_hint: 2048,
+            ..hooked_bwd_wpr128
+        };
+        let hooked_bwd_sr4096 = RowNormSpec {
+            threads_per_block: 512,
+            row_width_hint: 4096,
+            ..hooked_bwd_wpr128
+        };
+        for (tag, g) in [
+            ("rows_hooked_rmsnorm_fwd_wpr128", emit_row_norm_fwd_ptx_with_operands(wpr2_ungated_rms, hooked_fwd_ops, row_facts).unwrap()),
+            ("rows_hooked_rmsnorm_fwd_sr2048", emit_row_norm_fwd_ptx_with_operands(single_reg_rms, hooked_fwd_ops, row_facts).unwrap()),
+            ("rows_hooked_rmsnorm_bwd_wpr128", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_wpr128, hooked_bwd_1out, row_facts).unwrap()),
+            ("rows_hooked_rmsnorm_bwd_sr2048", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_sr2048, hooked_bwd_1out, row_facts).unwrap()),
+            ("rows_hooked_rmsnorm_bwd_sr4096_2out", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_sr4096, hooked_bwd_2out, row_facts).unwrap()),
+        ] {
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
         for (tag, backward, has_other, dt) in [
             ("rows_gated_read_fwd_bf16", false, false, ReductionIoDType::Bf16),
             ("rows_gated_read_bwd_bf16", true, false, ReductionIoDType::Bf16),
