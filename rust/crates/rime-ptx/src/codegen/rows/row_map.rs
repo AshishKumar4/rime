@@ -28,8 +28,8 @@ use crate::codegen::rows::plan::{
     ROW_CONTROL_REGISTERS, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_warp_reduce_f32, finalize_planned_row_kernel,
-    plain_row_abi, plan_row_kernel,
+    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_warp_prefix_reduce_f32, emit_warp_reduce_f32,
+    finalize_planned_row_kernel, plain_row_abi, plan_row_kernel,
 };
 
 /// One logical output buffer of [`RowMapSpec`].
@@ -574,7 +574,6 @@ pub fn emit_row_map_ptx_with_facts(
             body.push("setp.eq.u32 %p_w0, %r_warp, 0; @!%p_w0 bra L_exit;".into());
             body.push(format!("setp.lt.u32 %p_inw, %r_lane, {warps};"));
             body.push("shl.b32 %r_soff, %r_lane, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-            let warp_pow2 = warps.checked_next_power_of_two().unwrap_or(32);
             for slot in 0..total_rowsums {
                 let reg = format!("%f_rs{slot}");
                 body.push(format!("mov.f32 {reg}, 0f00000000;"));
@@ -582,15 +581,7 @@ pub fn emit_row_map_ptx_with_facts(
                     "@%p_inw ld.shared.f32 {reg}, [%r_saddr + {}];",
                     (slot as u32) * slot_stride
                 ));
-                for delta in [16u32, 8, 4, 2, 1] {
-                    if delta < warp_pow2 {
-                        body.push(format!("mov.b32 %b_shfl_in, {reg};"));
-                        body.push(format!(
-                            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-                        ));
-                        body.push(format!("mov.b32 %f_shfl, %b_shfl_out; add.f32 {reg}, {reg}, %f_shfl;"));
-                    }
-                }
+                emit_warp_prefix_reduce_f32(&mut body, &reg, &reg, ReduceOp::Sum, warps);
             }
         }
         // Convergent warp-0 lane-parallel stores: every lane in warp 0 holds all final `%f_rs{slot}`
@@ -717,7 +708,13 @@ mod tests {
                 }
             }
         }
-        for &(threads, uses_pdl, want_smem) in &[(32u32, false, 0u32), (128u32, true, 128u32), (192u32, false, 128u32), (512u32, false, 256u32)] {
+        for &(threads, uses_pdl, want_smem) in &[
+            (32u32, false, 0u32),
+            (64u32, false, 128u32),
+            (128u32, true, 128u32),
+            (192u32, false, 128u32),
+            (512u32, false, 256u32),
+        ] {
             let spec = RowMapSpec {
                 target_sm: TargetSm::Sm103a,
                 accurate: false,
