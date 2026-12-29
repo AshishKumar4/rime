@@ -79,7 +79,7 @@ pub(crate) fn blackwell_dense_a_zero_bytes_per_cta(
     }
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let local_m = plan.tile_m / cta_div;
-    let a_copied = matches!(req.kind, GemmKernelKind::GroupedGmm)
+    let a_copied = matches!(req.kind, super::plan::GemmKernelKind::GroupedGmm)
         && matches!(req.gather_mode, GemmGatherMode::GatheredRows)
         && !super::plan::blackwell_gmm_a_gather4(*req, *plan);
     if a_copied {
