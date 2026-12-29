@@ -10747,9 +10747,6 @@ fn emit_mma_sync_gemm_on(
         }
         emit_b_x4(body, 0, 0, 0);
         for ks in 0..k_steps {
-            if ks > 0 && !double_a {
-                body.push("bar.warp.sync 0xffffffff;".into());
-            }
             let cur_a = if double_a { (ks as usize) & 1 } else { 0 };
             if !double_a {
                 emit_a_x4(body, ks, 0);
@@ -10820,7 +10817,7 @@ fn emit_mma_sync_gemm_on(
             for p in 0..n_pairs {
                 emit_b_x4(body, ks, p, 0);
                 emit_mma_x2(body, "{%r_a0, %r_a1, %r_a2, %r_a3}", p, 0);
-                if (p & 1) == 1 && p + 1 < n_pairs {
+                if p == 3 && n_pairs >= 8 {
                     body.push("bar.warp.sync 0xffffffff;".into());
                 }
             }
@@ -11740,18 +11737,21 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // `S`/`dP -> dS` in two 64-key halves so `%f_s` and `%f_dp` allocate 32+32 regs instead of 64+64 (`-64` regs).
     let split_keys_halves =
         keys_walk && !split_sdp && !spec.surface.delta && s_regs >= 64 && spec.block_kv == 128 && grid.cols == 1;
-    // For 128x128 non-deterministic `bias_grads` (`separable`, `dense`, `alibi`), run `split_sdp` Phases 1 and 2
-    // in two 64-key halves so `%f_s` allocates 32 regs instead of 64 (`-32` regs, 0 B spills on `value_dim = 32`).
+    // Run `split_sdp` Phases 1 and 2 in two `block_kv / 2` halves so `%f_s` allocates half as many regs
+    // (`-32` regs on `128x128` `bias_grads`, `-16` regs on `160`-accumulator `64x64 D=128` -> `144` accs, `0 B` spill).
     let split_sdp_halves = split_sdp
         && !q_2frag
         && !keys_walk
         && !uses_f16_ds_scale(spec)
         && !spec.surface.deterministic
         && !spec.surface.orders_band_grads()
-        && spec.surface.bias_grads
-        && spec.block_kv == 128
         && grid.cols == 1
-        && s_regs >= 64;
+        && ((spec.surface.bias_grads && spec.block_kv == 128 && s_regs >= 64)
+            || (spec.makes_key_grads()
+                && spec.block_kv >= 64
+                && (spec.block_kv / 2).is_multiple_of(16)
+                && s_regs >= 32
+                && dk_regs + dv_regs + s_regs >= 160));
     let s_regs_alloc = if split_keys_halves || split_sdp_halves { s_regs / 2 } else { s_regs };
 
     let mut body: Vec<String> = Vec::with_capacity(256);
@@ -12046,10 +12046,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         }
     };
     let adds_dq_outer = walk_adds_dq(spec);
-    // On non-`q_2frag` KV-stationary backward where `dK + dV + dQ > 160` accumulators (e.g. `sm_86` `64x64 D=128`
-    // with `64 + 64 + 64 = 192` regs), compute and reduce `dQ` in two `head_cols / 2` halves reusing `%f_s`
-    // (`32` regs instead of a separate `64`-reg `%f_dq` bank, cutting `-32` live regs and clearing spills).
-    let split_dq_halves = !q_2frag
+    // On non-`q_2frag` KV-stationary backward where `dK + dV + dQ > 160` accumulators (e.g. `sm_86` `64x64 D=128`),
+    // slice `dQ` across 2 or 4 column blocks reusing `%f_s` (`<= s_regs_alloc`, dropping peak accumulators to
+    // `<= 144` with zero separate `%f_dq` bank).
+    let dq_slices = if !q_2frag
         && !keys_walk
         && adds_dq_outer
         && split_sdp
@@ -12057,11 +12057,18 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         && !spec.surface.delta
         && grid.cols == 1
         && head_cols >= 128
-        && (head_cols / 2).is_multiple_of(8)
-        && dq_regs / 2 <= s_regs_alloc
         && dk_regs + dv_regs + dq_regs > 160
-        && spec.surface.rope_pullback.is_none_or(|b| !b.query || b.rope.interleaved);
-    let dq_bank_outer = if split_dq_halves || (!keys_walk && split_sdp && dq_regs <= s_regs_alloc) {
+        && spec.surface.rope_pullback.is_none_or(|b| !b.query || b.rope.interleaved)
+    {
+        [2u32, 4]
+            .into_iter()
+            .find(|&s| head_cols.is_multiple_of(s) && (head_cols / s).is_multiple_of(16) && dq_regs / s <= s_regs_alloc)
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    let split_dq_slices = dq_slices > 1;
+    let dq_bank_outer = if split_dq_slices || (!keys_walk && split_sdp && dq_regs <= s_regs_alloc) {
         "%f_s"
     } else {
         "%f_dq"
@@ -12073,7 +12080,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // conflicts via `(row & 3) << 5` XOR swizzle.
     let coalesced_smem_dq = !uses_tma
         && !keys_walk
-        && !split_dq_halves
+        && !split_dq_slices
         && adds_dq_outer
         && spec.makes_key_grads()
         && !spec.surface.delta
@@ -12175,9 +12182,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         };
         let heavy_surface = spec.surface.dropout.is_some() || spec.surface.bias.is_some() || spec.surface.bias_grads;
         let tight_surface = heavy_surface && (s_regs >= 64 || spec.softcap);
-        let s_double_b = (dk_regs + dv_regs + s_regs) < 160 && !tight_surface;
+        let s_double_b = (dk_regs + dv_regs + s_regs_alloc) < 160 && !tight_surface;
         let dkv_double_b = (dk_regs + dv_regs) <= 128 && !tight_surface;
-        let dq_double_b = (dk_regs + dv_regs + dq_regs) < 160 && !tight_surface;
+        let dq_double_b = (dk_regs + dv_regs + dq_regs / dq_slices) < 160 && !tight_surface;
         let emit_s_gemm = |body: &mut Vec<String>, first: u32, len: u32| {
             emit_mma_sync_gemm(
                 body, (spec.dtype, splits_products(spec), Halved::Neither), uses_tma,
@@ -12193,10 +12200,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         };
         if split_sdp_halves {
             let half_grid = WarpGrid { rows: grid.rows, cols: 2 };
-            // Phase 1 in two 64-key halves (`%f_s0..31` reused across halves).
+            let half_kv = spec.block_kv / 2;
+            // Phase 1 in two `half_kv`-key halves (`%f_s0..s_regs_alloc` reused across halves).
             for half in 0..2u32 {
-                let first = half * 64;
-                emit_s_gemm(body, first, 64);
+                let first = half * half_kv;
+                emit_s_gemm(body, first, half_kv);
                 if half == 0 {
                     emit_normalize_lse(body, "%f_lse0", "%p_in_row");
                     emit_normalize_lse(body, "%f_lse1", "%p_in_row");
@@ -12204,10 +12212,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 body.push(format!("mov.u32 %r_wcol, {half};"));
                 emit_two_row_bwd_p_stage_phase1(body, spec, uses_tma, p_swizzle, half_grid, spec.block_kv, "%r_kv_base");
             }
-            // Phase 2 in two 64-key halves (`%f_s0..31` reused across halves).
+            // Phase 2 in two `half_kv`-key halves (`%f_s0..s_regs_alloc` reused across halves).
             for half in 0..2u32 {
-                let first = half * 64;
-                emit_dp_gemm(body, "%f_s", first, 64);
+                let first = half * half_kv;
+                emit_dp_gemm(body, "%f_s", first, half_kv);
                 body.push(format!("mov.u32 %r_wcol, {half};"));
                 if first == 0 {
                     body.push("mov.u32 %r_kv_w, %r_kv_base;".into());
@@ -12373,16 +12381,17 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
             return;
         }
-        if split_dq_halves {
-            let half_cols = head_cols / 2;
-            for half in 0..2u32 {
-                let first = half * half_cols;
+        if split_dq_slices {
+            let slice_cols = head_cols / dq_slices;
+            let slice_regs = dq_regs / dq_slices;
+            for slice in 0..dq_slices {
+                let first = slice * slice_cols;
                 emit_mma_sync_gemm(
                     body,
                     (spec.dtype, splits_products(spec), Halved::Neither),
                     uses_tma,
                     (p_swizzle, d_swizzle),
-                    (spec.block_q, (first, half_cols, spec.head_cols()), spec.block_kv),
+                    (spec.block_q, (first, slice_cols, spec.head_cols()), spec.block_kv),
                     (false, true),
                     ("%r_ds_addr", "%r_k_addr"),
                     dq_bank_outer,
@@ -12391,9 +12400,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     dq_double_b,
                 );
                 if f16_ds {
-                    emit_f16_ds_scale_bank(body, dq_bank_outer, dq_regs / 2, "%f_ds_scale", &format!("MS_DQ_{half}"));
+                    emit_f16_ds_scale_bank(body, dq_bank_outer, slice_regs, "%f_ds_scale", &format!("MS_DQ_{slice}"));
                 }
-                emit_dq_atomic_slice(body, first, half_cols);
+                emit_dq_atomic_slice(body, first, slice_cols);
             }
             emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
             return;
@@ -12425,7 +12434,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         }
     };
     let dq_store = |body: &mut Vec<String>| {
-        if spec.surface.delta || keys_walk || !adds_dq_outer || split_dq_halves {
+        if spec.surface.delta || keys_walk || !adds_dq_outer || split_dq_slices {
             return;
         }
         if coalesced_smem_dq {
