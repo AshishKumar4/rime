@@ -1753,6 +1753,15 @@ pub(crate) fn emit_stage_rows(
     let total_bytes = tile_rows * row_bytes;
     let vec_stride = threads * 16;
     let n_vecs = total_bytes.div_ceil(vec_stride).max(1);
+    let warps = threads / 32;
+    let total_vecs = total_bytes / 16;
+    let stripe_warps = matches!(row_src, TileRowSource::GatheredCached { .. })
+        && total_bytes < vec_stride
+        && total_bytes.is_multiple_of(16)
+        && threads.is_multiple_of(32)
+        && warps > 1
+        && total_vecs > 0
+        && total_vecs.is_multiple_of(warps);
 
     let paths: &[bool] = match copies {
         Copies::Either => &[true, false],
@@ -1779,16 +1788,28 @@ pub(crate) fn emit_stage_rows(
         }
         for v in 0..n_vecs {
             let off_bytes = v * vec_stride;
-            if off_bytes == 0 {
-                body.push("mov.u32 %r_off, %r_t16;".into());
-            } else {
-                body.push(format!("add.u32 %r_off, %r_t16, {off_bytes};"));
-            }
-            // Every thread's pieces within the tile where it is whole rounds of them: no branch between the pieces'
-            // copies, whose loads then issue together.
-            if !total_bytes.is_multiple_of(vec_stride) {
-                body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
+            if stripe_warps {
+                // Distribute contiguous 16B vectors evenly across all warps so every warp
+                // participates in copying and consumes fresh cached gather addresses.
+                let per_warp = total_vecs / warps;
+                body.push("and.b32 %r_lc, %r_tid, 31;".into());
+                body.push(format!("setp.lt.u32 %p_v, %r_lc, {per_warp};"));
                 body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+                body.push("shr.u32 %r_off, %r_tid, 5;".into());
+                body.push(format!("mad.lo.u32 %r_off, %r_off, {per_warp}, %r_lc;"));
+                body.push("shl.b32 %r_off, %r_off, 4;".into());
+            } else {
+                if off_bytes == 0 {
+                    body.push("mov.u32 %r_off, %r_t16;".into());
+                } else {
+                    body.push(format!("add.u32 %r_off, %r_t16, {off_bytes};"));
+                }
+                // Every thread's pieces within the tile where it is whole rounds of them: no branch between the pieces'
+                // copies, whose loads then issue together.
+                if !total_bytes.is_multiple_of(vec_stride) {
+                    body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
+                    body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+                }
             }
             if row_bytes.is_power_of_two() {
                 body.push(format!("shr.u32 %r_lr, %r_off, {};", row_bytes.trailing_zeros()));
@@ -2506,6 +2527,321 @@ pub fn emit_epilogue_elem_f32(
     }
     if let Some(aptr) = acc_in_ptr {
         emit_accumulated(body, val_f32, out_dtype, aptr, row_u32, col_u32, ld_out_u32);
+    }
+}
+
+/// Unpacks a packed 32-bit `Bf16` or `F16` pair from `word_reg` (low 16 bits -> `acc0`,
+/// high 16 bits -> `acc1`) and adds both into `(acc0, acc1)` in FP32.
+///
+/// Scratch registers used: `%r_cvt`, `%f_ep_tmp`, `%f_ep_tmp2` (plus `%h0`, `%h1` for `F16`).
+pub(crate) fn emit_unpack_add_f32_pair(
+    body: &mut Vec<String>,
+    out_dtype: GemmOutputDType,
+    pred: &str,
+    word_reg: &str,
+    acc0: &str,
+    acc1: &str,
+) {
+    match out_dtype {
+        GemmOutputDType::Bf16 => {
+            body.push(format!("{pred}shl.b32 %r_cvt, {word_reg}, 16;"));
+            body.push(format!("{pred}mov.b32 %f_ep_tmp, %r_cvt;"));
+            body.push(format!("{pred}and.b32 %r_cvt, {word_reg}, 0xFFFF0000;"));
+            body.push(format!("{pred}mov.b32 %f_ep_tmp2, %r_cvt;"));
+        }
+        GemmOutputDType::F16 => {
+            body.push(format!("{pred}mov.b32 {{%h0, %h1}}, {word_reg};"));
+            body.push(format!("{pred}cvt.f32.f16 %f_ep_tmp, %h0;"));
+            body.push(format!("{pred}cvt.f32.f16 %f_ep_tmp2, %h1;"));
+        }
+        _ => unreachable!("emit_unpack_add_f32_pair requires Bf16 or F16"),
+    }
+    body.push(format!("{pred}add.f32 {acc0}, {acc0}, %f_ep_tmp;"));
+    body.push(format!("{pred}add.f32 {acc1}, {acc1}, %f_ep_tmp2;"));
+}
+
+/// Register scratch slots for [`emit_aligned_pair_op`] so Hopper (`%r_st0`/`%p_col_ok`/`%b_stm0`)
+/// and `mma.sync` (`%r_tmp`/`%p_v`/`%b_qpair`) share one bounds/offset/alignment/tail emitter.
+/// `tmp_u32` must not be `%r_cvt` when `emit_scalar` calls `emit_accumulated` before a store,
+/// since BF16 scalar loads clobber `%r_cvt`.
+#[derive(Clone, Copy)]
+pub(crate) struct PairRegs<'a> {
+    pub(crate) tmp_u32: &'a str,
+    pub(crate) pred_align: &'a str,
+    pub(crate) packed_b32: &'a str,
+}
+
+/// Shared aligned 2-column epilogue emitter (`col0`, `col0 + 1` of `row_u32`) for `Bf16`/`F16`/`F32`:
+/// guards `row_ok && col0 + 1 < ld_out`, computes 64-bit byte offset `%rd_ep_off`, checks
+/// `pair_bytes` alignment of `primary_ptr` (into `%rd_ep_ptr`) and optional `secondary_ptr` (into
+/// `%rd_st_tmp`), runs `emit_pair` on the aligned fast path, and falls back to `emit_scalar` per
+/// column on odd or unaligned tails.
+#[allow(clippy::too_many_arguments)]
+fn emit_aligned_pair_op(
+    body: &mut Vec<String>,
+    out_dtype: GemmOutputDType,
+    row_u32: &str,
+    row_ok: &str,
+    col0_u32: &str,
+    ld_out_u32: &str,
+    primary_ptr: &str,
+    secondary_ptr: Option<&str>,
+    regs: PairRegs<'_>,
+    tag: &str,
+    emit_pair: impl FnOnce(&mut Vec<String>),
+    mut emit_scalar: impl FnMut(&mut Vec<String>, usize, &str),
+) {
+    let eb = out_dtype.element_bytes();
+    let pair_bytes = eb * 2;
+    let tmp = regs.tmp_u32;
+    let p_al = regs.pred_align;
+    body.push(format!("add.u32 {tmp}, {col0_u32}, 1;"));
+    body.push(format!("setp.lt.u32 {p_al}, {tmp}, {ld_out_u32};"));
+    body.push(format!("and.pred %p_store, {row_ok}, {p_al};"));
+    body.push(format!("@!%p_store bra L_{tag}_SC;"));
+    body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
+    body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col0_u32};"));
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    if eb > 1 {
+        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
+    }
+    body.push(format!("add.u64 %rd_ep_ptr, {primary_ptr}, %rd_ep_off;"));
+    body.push(format!("cvt.u32.u64 {tmp}, %rd_ep_ptr;"));
+    body.push(format!("and.b32 {tmp}, {tmp}, {};", pair_bytes - 1));
+    body.push(format!("setp.eq.u32 {p_al}, {tmp}, 0;"));
+    body.push(format!("@!{p_al} bra L_{tag}_SC;"));
+    if let Some(sec) = secondary_ptr {
+        body.push(format!("add.u64 %rd_st_tmp, {sec}, %rd_ep_off;"));
+        body.push(format!("cvt.u32.u64 {tmp}, %rd_st_tmp;"));
+        body.push(format!("and.b32 {tmp}, {tmp}, {};", pair_bytes - 1));
+        body.push(format!("setp.eq.u32 {p_al}, {tmp}, 0;"));
+        body.push(format!("@!{p_al} bra L_{tag}_SC;"));
+    }
+    emit_pair(body);
+    body.push(format!("bra L_{tag}_DN;"));
+    body.push(format!("L_{tag}_SC:"));
+    body.push(format!("setp.lt.u32 {p_al}, {col0_u32}, {ld_out_u32};"));
+    body.push(format!("and.pred %p_store, {row_ok}, {p_al};"));
+    body.push(format!("@!%p_store bra L_{tag}_S1;"));
+    emit_scalar(body, 0, col0_u32);
+    body.push(format!("L_{tag}_S1:"));
+    body.push(format!("add.u32 {tmp}, {col0_u32}, 1;"));
+    body.push(format!("setp.lt.u32 {p_al}, {tmp}, {ld_out_u32};"));
+    body.push(format!("and.pred %p_store, {row_ok}, {p_al};"));
+    body.push(format!("@!%p_store bra L_{tag}_DN;"));
+    emit_scalar(body, 1, tmp);
+    body.push(format!("L_{tag}_DN:"));
+}
+
+fn emit_load_add_pair_at(
+    body: &mut Vec<String>,
+    ptr_reg: &str,
+    (val0, val1): (&str, &str),
+    out_dtype: GemmOutputDType,
+    packed_b32: &str,
+) {
+    match out_dtype {
+        GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
+            body.push(format!("ld.global.b32 {packed_b32}, [{ptr_reg}];"));
+            emit_unpack_add_f32_pair(body, out_dtype, "", packed_b32, val0, val1);
+        }
+        GemmOutputDType::F32 => {
+            body.push(format!("ld.global.v2.f32 {{%f_ep_tmp, %f_ep_tmp2}}, [{ptr_reg}];"));
+            body.push(format!("add.f32 {val0}, {val0}, %f_ep_tmp;"));
+            body.push(format!("add.f32 {val1}, {val1}, %f_ep_tmp2;"));
+        }
+        _ => unreachable!("pair accumulate requires Bf16, F16, or F32"),
+    }
+}
+
+/// Vectorized pair accumulate for adjacent columns `(col0_u32, col0_u32 + 1)` of `row_u32`
+/// (`ld.global.b32` for `Bf16`/`F16`, `ld.global.v2.f32` for `F32`) with exact scalar tail
+/// fallback on odd/unaligned edges.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_accumulated_pair(
+    body: &mut Vec<String>,
+    (val0, val1): (&str, &str),
+    out_dtype: GemmOutputDType,
+    acc_in_ptr: &str,
+    row_u32: &str,
+    row_ok: &str,
+    col0_u32: &str,
+    ld_out_u32: &str,
+    tmp_b32: &str,
+    tag: &str,
+) {
+    let regs = PairRegs { tmp_u32: "%r_cvt", pred_align: "%p_col_ok", packed_b32: tmp_b32 };
+    let vals = [val0, val1];
+    emit_aligned_pair_op(
+        body,
+        out_dtype,
+        row_u32,
+        row_ok,
+        col0_u32,
+        ld_out_u32,
+        acc_in_ptr,
+        None,
+        regs,
+        tag,
+        |body| emit_load_add_pair_at(body, "%rd_ep_ptr", (val0, val1), out_dtype, regs.packed_b32),
+        |body, sub, col_reg| {
+            emit_accumulated(body, vals[sub], out_dtype, acc_in_ptr, row_u32, col_reg, ld_out_u32);
+        },
+    );
+}
+
+/// Shared vectorized pair accumulate (optional `acc_in_ptr`) + store (`out_ptr`) for adjacent
+/// columns `(col0_u32, col0_u32 + 1)` of `row_u32` (`Bf16`/`F16`/`F32`) with exact scalar tail
+/// fallback, shared by Hopper raw `DeviceRet(0)` and `mma.sync` epilogues.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_plain_pair_acc_store(
+    body: &mut Vec<String>,
+    (val0, val1): (&str, &str),
+    out_dtype: GemmOutputDType,
+    out_ptr: &str,
+    acc_in_ptr: Option<&str>,
+    row_u32: &str,
+    row_ok: &str,
+    col0_u32: &str,
+    ld_out_u32: &str,
+    regs: PairRegs<'_>,
+    tag: &str,
+) {
+    let vals = [val0, val1];
+    let packed = regs.packed_b32;
+    emit_aligned_pair_op(
+        body,
+        out_dtype,
+        row_u32,
+        row_ok,
+        col0_u32,
+        ld_out_u32,
+        out_ptr,
+        acc_in_ptr,
+        regs,
+        tag,
+        |body| {
+            if acc_in_ptr.is_some() {
+                emit_load_add_pair_at(body, "%rd_st_tmp", (val0, val1), out_dtype, packed);
+            }
+            match out_dtype {
+                GemmOutputDType::Bf16 => {
+                    body.push(format!("cvt.rn.bf16x2.f32 {packed}, {val1}, {val0};"));
+                    body.push(format!("st.global.b32 [%rd_ep_ptr], {packed};"));
+                }
+                GemmOutputDType::F16 => {
+                    body.push(format!("cvt.rn.f16x2.f32 {packed}, {val1}, {val0};"));
+                    body.push(format!("st.global.b32 [%rd_ep_ptr], {packed};"));
+                }
+                GemmOutputDType::F32 => {
+                    body.push(format!("st.global.v2.f32 [%rd_ep_ptr], {{{val0}, {val1}}};"));
+                }
+                _ => unreachable!("emit_plain_pair_acc_store requires Bf16, F16, or F32"),
+            }
+        },
+        |body, sub, col_reg| {
+            if let Some(acc_in) = acc_in_ptr {
+                emit_accumulated(body, vals[sub], out_dtype, acc_in, row_u32, col_reg, ld_out_u32);
+            }
+            emit_epilogue_store_f32(body, vals[sub], out_dtype, out_ptr, row_u32, col_reg, ld_out_u32);
+        },
+    );
+}
+
+/// Shared vectorized pair accumulate (optional `acc_in_ptr`) + store (`out_ptr`) for both
+/// accumulator rows (`%r_gr0` / `%r_gr1`, registers `base_reg..base_reg + 4`) of one 8-column
+/// WGMMA / `mma.sync` atom (`Bf16`/`F16`/`F32`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_plain_pair_acc_store_rows(
+    body: &mut Vec<String>,
+    base_reg: u32,
+    out_dtype: GemmOutputDType,
+    out_ptr: &str,
+    acc_in_ptr: Option<&str>,
+    col0_u32: &str,
+    ld_out_u32: &str,
+    regs: PairRegs<'_>,
+    tag_prefix: &str,
+) {
+    for (rreg, rok, r0, r1, rsub) in [
+        ("%r_gr0", "%p_r0_ok", base_reg, base_reg + 1, 0u32),
+        ("%r_gr1", "%p_r1_ok", base_reg + 2, base_reg + 3, 1u32),
+    ] {
+        let tag = format!("{tag_prefix}_{rsub}");
+        emit_plain_pair_acc_store(
+            body,
+            (&format!("%f{r0}"), &format!("%f{r1}")),
+            out_dtype,
+            out_ptr,
+            acc_in_ptr,
+            rreg,
+            rok,
+            col0_u32,
+            ld_out_u32,
+            regs,
+            &tag,
+        );
+    }
+}
+
+/// Whether Hopper's epilogue can emit paired global accumulate directly without per-element
+/// hook/scale/bias/residual dispatch (shared across `grouped.rs`, `persistent.rs`, and `cost.rs`).
+pub(crate) fn hopper_plain_acc_pair_eligible(
+    req: GemmPlanRequest,
+    is_gated: bool,
+    has_hook: bool,
+    epilogue_scales: GemmEpilogueScales,
+) -> bool {
+    req.accumulate
+        && !is_gated
+        && !has_hook
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !epilogue_scales.has_input_scales()
+        && matches!(
+            req.output_dtype,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+        )
+}
+
+/// Shared Hopper SMEM epilogue Phase A paired global accumulate over one subtile's
+/// `g_start..g_start + ep_groups` WGMMA column groups (used by `grouped.rs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_hopper_plain_acc_subtile(
+    body: &mut Vec<String>,
+    g_start: u32,
+    ep_groups: u32,
+    out_dtype: GemmOutputDType,
+    acc_in: &str,
+    (row0, row1): (&str, &str),
+    tag_prefix: &str,
+) {
+    for g in g_start..g_start + ep_groups {
+        let br = g * 4;
+        body.push(format!("add.u32 %r_gcol, %r_gc0, {};", g * 8));
+        emit_accumulated_pair(
+            body,
+            (&format!("%f{br}"), &format!("%f{}", br + 1)),
+            out_dtype,
+            acc_in,
+            row0,
+            "%p_r0_ok",
+            "%r_gcol",
+            "%r_ldo",
+            "%b_stm0",
+            &format!("{tag_prefix}0_{g}"),
+        );
+        emit_accumulated_pair(
+            body,
+            (&format!("%f{}", br + 2), &format!("%f{}", br + 3)),
+            out_dtype,
+            acc_in,
+            row1,
+            "%p_r1_ok",
+            "%r_gcol",
+            "%r_ldo",
+            "%b_stm0",
+            &format!("{tag_prefix}1_{g}"),
+        );
     }
 }
 

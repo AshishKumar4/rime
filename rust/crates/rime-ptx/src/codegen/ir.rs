@@ -516,18 +516,18 @@ pub const fn decode_tcgen05_idesc(idesc: u32, scaled: bool) -> Tcgen05Shape {
     }
 }
 
-fn emit_smem_desc_from(
+fn emit_smem_desc_pack(
     body: &mut Vec<String>,
     desc_reg: &str,
     desc_base_expr: &str,
-    src_reg: &str,
-    step_reg: &str,
+    src32_reg: &str,
+    tmp32_reg: &str,
     tmp64_reg: &str,
 ) {
     body.extend([
-        format!("shr.u32 {step_reg}, {src_reg}, 4;"),
-        format!("and.b32 {step_reg}, {step_reg}, 0x3FFF;"),
-        format!("cvt.u64.u32 {tmp64_reg}, {step_reg};"),
+        format!("shr.u32 {tmp32_reg}, {src32_reg}, 4;"),
+        format!("and.b32 {tmp32_reg}, {tmp32_reg}, 0x3FFF;"),
+        format!("cvt.u64.u32 {tmp64_reg}, {tmp32_reg};"),
         format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
     ]);
 }
@@ -541,12 +541,12 @@ pub(crate) fn emit_smem_desc_addr(
     step_reg: &str,
     tmp64_reg: &str,
 ) {
-    emit_smem_desc_from(body, desc_reg, desc_base_expr, step_reg, step_reg, tmp64_reg);
+    emit_smem_desc_pack(body, desc_reg, desc_base_expr, step_reg, step_reg, tmp64_reg);
 }
 
 /// Emits one step of an SMEM matrix descriptor sequence whose offsets are 16-byte aligned and
 /// non-decreasing within the CTA's `< 256 KiB` shared-memory space. Step 0 forms the full 14-bit
-/// masked descriptor via [`emit_smem_desc_from`]; subsequent steps advance bits `[13:0]` in place
+/// masked descriptor via [`emit_smem_desc_pack`]; subsequent steps advance bits `[13:0]` in place
 /// via `add.u64 {desc_reg}, {desc_reg}, {(off - prev) >> 4};` with zero carry into LBO bits
 /// `[29:16]`, keeping descriptors uniform across unrolled `tcgen05` / `wgmma` K-loops.
 pub(crate) fn emit_smem_desc_step(
@@ -564,7 +564,7 @@ pub(crate) fn emit_smem_desc_step(
                 body.push(format!("add.u32 {step_reg}, {base_reg}, {off};"));
                 step_reg
             };
-            emit_smem_desc_from(body, desc_reg, desc_base_expr, src_reg, step_reg, tmp64_reg);
+            emit_smem_desc_pack(body, desc_reg, desc_base_expr, src_reg, step_reg, tmp64_reg);
         }
         Some(prev) => {
             debug_assert!(off >= prev, "SMEM descriptor offset must be non-decreasing ({off} < {prev})");
@@ -573,6 +573,94 @@ pub(crate) fn emit_smem_desc_step(
                 body.push(format!("add.u64 {desc_reg}, {desc_reg}, {delta};"));
             }
         }
+    }
+}
+
+/// Builds a 64-bit Hopper/Blackwell SMEM matrix descriptor base once per stage from `base_reg`
+/// (+ optional `extra_reg` + `base_off`), masked to bits `[13:0]` and OR'd with `template`.
+///
+/// CTA shared memory on Hopper/Blackwell (`<= 228 KiB < 256 KiB`) keeps `(addr >> 4) < 0x4000`,
+/// so advancing from this uniform base with [`emit_smem_desc_offset`] (`add.u64`) never carries
+/// into reserved bits `[15:14]` or LBO bits `[29:16]`.
+pub(crate) fn emit_smem_desc_base(
+    body: &mut Vec<String>,
+    dst64: &str,
+    tmp32: &str,
+    base_reg: &str,
+    extra_reg: Option<&str>,
+    base_off: u32,
+    template: u64,
+) {
+    let src32 = match extra_reg {
+        Some(ex) => {
+            body.push(format!("add.u32 {tmp32}, {base_reg}, {ex};"));
+            if base_off != 0 {
+                body.push(format!("add.u32 {tmp32}, {tmp32}, {base_off};"));
+            }
+            tmp32
+        }
+        None if base_off != 0 => {
+            body.push(format!("add.u32 {tmp32}, {base_reg}, {base_off};"));
+            tmp32
+        }
+        None => base_reg,
+    };
+    emit_smem_desc_pack(body, dst64, &template.to_string(), src32, tmp32, dst64);
+}
+
+/// Returns the 64-bit SMEM descriptor register for `base64 + (delta_bytes >> 4)`, emitting a
+/// single uniform `add.u64` into `dst64` when `delta_bytes > 0` and reusing `base64` directly
+/// when `delta_bytes == 0`.
+pub(crate) fn emit_smem_desc_offset<'a>(
+    body: &mut Vec<String>,
+    dst64: &'a str,
+    base64: &'a str,
+    delta_bytes: u32,
+) -> &'a str {
+    debug_assert!(delta_bytes.is_multiple_of(16));
+    if delta_bytes == 0 {
+        base64
+    } else {
+        body.push(format!("add.u64 {dst64}, {base64}, {};", delta_bytes >> 4));
+        dst64
+    }
+}
+
+/// Builds uniform stage-base descriptors (`%rd_da_base`, `%rd_db_base`) once from `base_reg`
+/// (+ optional `a_extra`, e.g. `%r_cwg_a`), then calls `emit_step(body, idx, da_reg, db_reg)`
+/// for every `(a_off, b_off)` pair using one uniform `add.u64` offset per distinct operand offset.
+pub(crate) fn emit_smem_desc_steps(
+    body: &mut Vec<String>,
+    base_reg: &str,
+    a_extra: Option<&str>,
+    templates: (u64, u64),
+    offsets: &[(u32, u32)],
+    mut emit_step: impl FnMut(&mut Vec<String>, u32, &str, &str),
+) {
+    let a_base = offsets.iter().map(|&(a, _)| a).min().unwrap_or(0);
+    let b_base = offsets.iter().map(|&(_, b)| b).min().unwrap_or(0);
+    emit_smem_desc_base(body, "%rd_da_base", "%r_da", base_reg, a_extra, a_base, templates.0);
+    emit_smem_desc_base(body, "%rd_db_base", "%r_db", base_reg, None, b_base, templates.1);
+    let (mut prev_da, mut prev_db) = (None, None);
+    for (idx, &(a_off, b_off)) in offsets.iter().enumerate() {
+        let (a_delta, b_delta) = (a_off - a_base, b_off - b_base);
+        let da = if a_delta == 0 {
+            "%rd_da_base"
+        } else if prev_da == Some(a_delta) {
+            "%rd_da"
+        } else {
+            prev_da = Some(a_delta);
+            emit_smem_desc_offset(body, "%rd_da", "%rd_da_base", a_delta)
+        };
+        let db = if b_delta == 0 {
+            "%rd_db_base"
+        } else if prev_db == Some(b_delta) {
+            "%rd_db"
+        } else {
+            prev_db = Some(b_delta);
+            emit_smem_desc_offset(body, "%rd_db", "%rd_db_base", b_delta)
+        };
+        emit_step(body, idx as u32, da, db);
     }
 }
 

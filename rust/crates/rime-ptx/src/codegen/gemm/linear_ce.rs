@@ -623,33 +623,22 @@ fn build_linear_ce_blackwell(
         );
     };
     let product = |body: &mut Vec<String>| {
-        for ks in 0..k_subtiles {
-            body.push(format!("mov.u32 %r_idesc, {idesc};"));
-            let a_off = subtile_off(plan.tile_m, ks);
-            let b_off = a_bytes + subtile_off(plan.tile_n, ks);
-            if a_off == 0 {
-                body.push("shr.u32 %r_da, %r_sbase, 4;".into());
-            } else {
-                body.push(format!("add.u32 %r_da, %r_sbase, {a_off};"));
-                body.push("shr.u32 %r_da, %r_da, 4;".into());
-            }
-            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-            body.push(format!("add.u32 %r_db, %r_sbase, {b_off};"));
-            body.push("shr.u32 %r_db, %r_db, 4;".into());
-            body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-            body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-            body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
-            if ks == 0 {
-                body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
-            } else {
-                body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
-            }
-            body.push(format!(
-                "tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem], %rd_da, %rd_db, %r_idesc, %p_acc;"
-            ));
-        }
+        body.push(format!("mov.u32 %r_idesc, {idesc};"));
+        let offsets: Vec<(u32, u32)> = (0..k_subtiles)
+            .map(|ks| (subtile_off(plan.tile_m, ks), a_bytes + subtile_off(plan.tile_n, ks)))
+            .collect();
+        crate::codegen::ir::emit_smem_desc_steps(
+            body, "%r_sbase", None, (desc_a, desc_b), &offsets, |body, ks, da, db| {
+                if ks == 0 {
+                    body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
+                } else if ks == 1 {
+                    body.push("setp.eq.u32 %p_acc, %r_kidx, %r_kidx;".into());
+                }
+                body.push(format!(
+                    "tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem], {da}, {db}, %r_idesc, %p_acc;"
+                ));
+            },
+        );
     };
     emit_split_ring(&mut body, ring, bars, &staging, &load, &product);
 
@@ -866,7 +855,7 @@ fn build_linear_ce_blackwell(
                 "%r_cvt", "%r_zcol", "%r_zend", "%r_zal",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
@@ -1046,30 +1035,22 @@ fn build_linear_ce_hopper(
         .map(|i| format!("%f{i}"))
         .collect::<Vec<_>>()
         .join(",");
-    let wgmma_inst =
-        format_hopper_wgmma_ss_inst(req.dtype, plan.tile_n, wk, &acc_tuple, "%rd_da", "%rd_db");
     WsRing::start(&mut body);
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
     let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
-        for ks in 0..k_subtiles {
-            let a_off = tma_atom_subtile_offset(plan.tile_m, atom_bytes, k_sub_stride_bytes, ks);
-            let b_off =
-                a_bytes + tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks);
-            body.push("add.u32 %r_da, %r_sbase, %r_cwg_a;".into());
-            if a_off > 0 {
-                body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
-            }
-            body.push("shr.u32 %r_da, %r_da, 4;".into());
-            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-            body.push(format!("add.u32 %r_db, %r_sbase, {b_off};"));
-            body.push("shr.u32 %r_db, %r_db, 4;".into());
-            body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-            body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
-            body.push(wgmma_inst.clone());
-        }
+        let offsets: Vec<(u32, u32)> = (0..k_subtiles)
+            .map(|ks| {
+                (
+                    tma_atom_subtile_offset(plan.tile_m, atom_bytes, k_sub_stride_bytes, ks),
+                    a_bytes + tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks),
+                )
+            })
+            .collect();
+        crate::codegen::ir::emit_smem_desc_steps(
+            body, "%r_sbase", Some("%r_cwg_a"), (desc_a, desc_b), &offsets, |body, _, da, db| {
+                body.push(format_hopper_wgmma_ss_inst(req.dtype, plan.tile_n, wk, &acc_tuple, da, db));
+            },
+        );
     };
     rings.push(ws.consume_wgmma(&mut body, false, None, multiply));
 
@@ -1197,7 +1178,8 @@ fn build_linear_ce_hopper(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tgt", "%rd_bias", "%rd_out_m", "%rd_out_l",
-                "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_out_z", "%rd_smem", "%rd_da", "%rd_db",
+                "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_out_z", "%rd_smem",
+                "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base",
                 "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),

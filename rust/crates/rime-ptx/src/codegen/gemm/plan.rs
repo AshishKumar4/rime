@@ -1143,9 +1143,11 @@ fn derive_gemm_tile_k(
         }
     } else if matches!(
         req.kind,
-        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
-    ) && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) && matches!(
+        family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+    ) && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
     {
         if red_k >= 64 {
             64
@@ -1258,10 +1260,10 @@ fn is_dense_odd_half_n(req: GemmPlanRequest, eff_n: u32, min_1cta_tn: u32) -> bo
     (eff_n / 2).is_multiple_of(16)
 }
 
-fn is_grouped_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
+fn is_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
     if !matches!(
         req.kind,
-        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
     ) {
         return false;
     }
@@ -1269,6 +1271,9 @@ fn is_grouped_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
         return false;
     }
     if req.epilogue.is_gated_packed() {
+        return false;
+    }
+    if req.output_dtype.is_block_quant() {
         return false;
     }
     min_1cta_tn == 0
@@ -1350,7 +1355,7 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: NvidiaTargetFacts, tile_n: u3
     if clc_blocked || !blackwell_scale_and_m_pairable(req, tile_n) {
         return false;
     }
-    if tile_n < 16 || !tile_n.is_multiple_of(16) {
+    if tile_n < 32 || !tile_n.is_multiple_of(16) {
         return false;
     }
     let min_2cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, true);
@@ -1421,7 +1426,7 @@ fn blackwell_select_raw_tile(
     } else {
         req.n
     };
-    let grp_plain = is_grouped_unscaled_plain(req, min_1cta_tn);
+    let plain_unscaled = is_unscaled_plain(req, min_1cta_tn);
     // A kernel gradient whose unscaled rows lie MN-major in its stages (`tgmm_mn_rows`, of a type the tensor cores read
     // so), by TMA or copied, whatever table gathers them, multiplies one CTA's tiles of 128 by up to 256 columns, which
     // outrun a pair's 256 by 128; when `eff_n` slightly exceeds 256 (e.g. 260) and 256-wide tiles leave most SMs
@@ -1445,7 +1450,7 @@ fn blackwell_select_raw_tile(
         64
     };
     let grp_wide_n = matches!(req.kind, GemmKernelKind::GroupedGmm)
-        && grp_plain
+        && plain_unscaled
         && eff_m >= 128
         && eff_n >= 256
         && ((eff_m.div_ceil(128) as u64).saturating_mul(eff_n.div_ceil(256) as u64)
@@ -1460,9 +1465,9 @@ fn blackwell_select_raw_tile(
         eff_n / 2
     } else if eff_n >= 128 {
         128
-    } else if grp_plain && eff_n <= 16 {
+    } else if plain_unscaled && eff_n <= 16 {
         16
-    } else if grp_plain && eff_n <= 32 {
+    } else if plain_unscaled && eff_n <= 32 {
         32
     } else if min_1cta_tn > 64 {
         min_1cta_tn
@@ -1471,15 +1476,15 @@ fn blackwell_select_raw_tile(
     };
     let active_g = if req.m < req.groups { req.m } else { req.groups };
     let sparse_gmm_n128 = matches!(req.kind, GemmKernelKind::GroupedGmm)
-        && grp_plain
+        && plain_unscaled
         && req.groups > 1
         && eff_n >= 128
         && ((active_g as u64).saturating_mul((eff_n / 128) as u64) >= (facts.multiprocessors as u64));
     if !rows_lie && blackwell_can_pair(req, facts, eff_tn) {
         (256, eff_tn, 2)
-    } else if is_odd_64_dense_m(req) {
+    } else if is_odd_64_dense_m(req) || (rows_lie && eff_m < 128) {
         (64, eff_tn, 1)
-    } else if eff_m >= 128 || needs_m128 || (grp_plain && (eff_tn < 64 || req.k < 64)) {
+    } else if eff_m >= 128 || needs_m128 || (plain_unscaled && (eff_tn < 64 || req.k < 64)) {
         (128, eff_tn, 1)
     } else if req.requested_tile_n > 0 {
         (64, eff_tn, 1)
@@ -1673,12 +1678,17 @@ fn hopper_select_raw_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> (u3
                 .saturating_mul(req.groups as u64);
             tiles_256 >= sms || tiles_128 > sms
         };
+    let hopper_plain_unscaled = is_unscaled_plain(req, 0);
     let tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
     } else if tgmm_wide_n {
         256
     } else if eff_n >= 128 {
         128
+    } else if hopper_plain_unscaled && eff_n <= 16 {
+        16
+    } else if hopper_plain_unscaled && eff_n <= 32 {
+        32
     } else {
         64
     };
@@ -2345,10 +2355,9 @@ fn derive_plan_splits_and_ctas(
 ) -> Result<(u32, u32), GemmPlanError> {
     let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
     let may_split = gemm_splits_k(req, exec_family);
-    let pays = may_split && (req.kind.is_tgmm() || k_tiles >= 8);
     let splits = if req.requested_splits > 0 {
         req.requested_splits
-    } else if pays {
+    } else if may_split {
         // Each group has its own share of the rows a `tgmm` sums over.
         let steps = if req.groups > 1 { (k_tiles - 1) / req.groups + 1 } else { k_tiles };
         let wave = blackwell_max_active_clusters(facts.multiprocessors, cluster_ctas);
@@ -3390,7 +3399,7 @@ pub fn hopper_epilogue_tma_box(
     if !is_dense && !is_gmm && !is_tgmm {
         return (0, 0, 0);
     }
-    if is_dense && !uses_tma {
+    if is_dense && (!uses_tma || req.accumulate) {
         return (0, 0, 0);
     }
     if (is_gmm || is_tgmm) && matches!(req.output_dtype, GemmOutputDType::F8E4M3) {
@@ -3648,6 +3657,7 @@ pub fn blackwell_epilogue_smem_box(
         let r128 = blackwell_ep_try_row(out_row_bytes, seg_bytes, ep_rows, avail_smem, 128, want_double);
         if r128.0 > 0
             && (matches!(req.output_dtype, GemmOutputDType::F32)
+                || req.accumulate
                 || (want_double && (r128.1 == 2 || seg_bytes == 128)))
         {
             return r128;
@@ -3666,13 +3676,40 @@ pub fn blackwell_epilogue_smem_box(
 }
 
 /// Free SMEM per CTA within the same resident-CTA occupancy tier as `base_smem` on `max_smem_bytes`.
-pub fn hopper_epilogue_slack_smem(max_smem_bytes: u32, base_smem: u32) -> u32 {
-    if base_smem == 0 || base_smem >= max_smem_bytes {
+#[allow(clippy::manual_checked_ops)]
+pub fn hopper_epilogue_slack_smem(
+    facts: NvidiaTargetFacts,
+    base_smem: u32,
+    threads_per_block: u32,
+    tmem_columns: u32,
+) -> u32 {
+    if base_smem == 0 || base_smem >= facts.max_smem_bytes {
         return 0;
     }
-    let resident = max_smem_bytes / base_smem;
-    let per_cta = if resident <= 1 { max_smem_bytes } else { max_smem_bytes / resident };
-    #[allow(clippy::implicit_saturating_sub)] if per_cta > base_smem { per_cta - base_smem } else { 0 }
+    let smem_ctas = facts.max_smem_bytes / base_smem;
+    let thr_ctas = if threads_per_block > 0 {
+        facts.resident_threads / threads_per_block
+    } else {
+        smem_ctas
+    };
+    let tmem_ctas = if tmem_columns > 0 && facts.max_tmem_columns > 0 {
+        facts.max_tmem_columns / tmem_columns
+    } else {
+        smem_ctas
+    };
+    let cap = if thr_ctas < tmem_ctas { thr_ctas } else { tmem_ctas };
+    let resident = if cap < smem_ctas { cap } else { smem_ctas };
+    let per_cta = if resident <= 1 {
+        facts.max_smem_bytes
+    } else {
+        facts.max_smem_bytes / resident
+    };
+    #[allow(clippy::implicit_saturating_sub)]
+    if per_cta > base_smem {
+        per_cta - base_smem
+    } else {
+        0
+    }
 }
 
 /// Plans a GEMM whose operands lie as `rows` says.
@@ -3826,7 +3863,7 @@ fn plan_gemm_rows_cluster_once(
             base_smem,
         )
     } else {
-        hopper_epilogue_slack_smem(facts.max_smem_bytes, base_smem)
+        hopper_epilogue_slack_smem(facts, base_smem, threads_per_block, tmem_columns)
     };
     let (_, _, hop_ep) = hopper_epilogue_tma_box(
         req,

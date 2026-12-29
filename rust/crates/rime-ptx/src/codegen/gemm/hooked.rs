@@ -18,7 +18,7 @@ use crate::codegen::hooks::emit::{
     KEPT, Run, SUM, Site, col_vector_sides, defect, emit_load_col_side_vec, emit_store,
     emit_stored_address, emit_where, emit_where_preloaded, held_over, register,
 };
-use crate::codegen::hooks::{Axis, Binary, Dtype, Extent, Index, Kind, Node, Program, Value};
+use crate::codegen::hooks::{Axis, Binary, Coordinate, Dtype, Extent, Index, Kind, Node, Program, Value};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::BufferDType;
@@ -1067,6 +1067,24 @@ impl<'a> Hooked<'a> {
     /// guard all global memory writes.
     pub fn is_pure_kept(&self) -> bool {
         self.program.sides().is_empty() && !self.has_inline_stores()
+    }
+
+    /// Whether this epilogue program writes only its single primary output with zero side memory
+    /// loads and zero extra outputs (no global memory access inside `element`).
+    pub fn is_pure_single_output(&self) -> bool {
+        self.program.sides().is_empty() && self.program.outputs().len() == 1
+    }
+
+    /// Whether this epilogue program references element row or column coordinates (`Coordinate` or
+    /// `Index` for `Row`/`Col`), requiring per-element `(row, col)` setup.
+    pub fn reads_row_or_col(&self) -> bool {
+        self.program.nodes().iter().any(|node| {
+            matches!(
+                node,
+                Node::Coordinate(Coordinate::Row | Coordinate::Col)
+                    | Node::Index(Coordinate::Row | Coordinate::Col)
+            )
+        })
     }
 
     /// Each further output kept over a row of `width` columns (`element_kept`), stored by `stores`, the
