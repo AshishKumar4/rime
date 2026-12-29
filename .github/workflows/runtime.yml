@@ -30,6 +30,8 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_INCREMENTAL: "1"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+      # A backtrace's lines are all CI reads of a test's debug info, and main keeps the whole target for every branch.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - &checkout
         uses: actions/checkout@v4

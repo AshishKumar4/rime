@@ -91,10 +91,10 @@ impl Stage4GemmExtKind {
     /// Whether the launch computes more than its product, as `Stage4GemmPlan::computes_more_than_its_product` says.
     pub(crate) fn computes_more_than_its_product(&self) -> bool {
         match self {
-            Self::Syrk { output_dtype, accumulate, .. } => *accumulate || output_dtype.is_block_quant(),
-            Self::ChainedGemm { output_dtype, has_bias, .. } => *has_bias || output_dtype.is_block_quant(),
-            Self::BatchedGemm { output_dtype, epilogue, accumulate, .. } => {
-                *accumulate || !matches!(epilogue, GemmEpilogue::Plain) || output_dtype.is_block_quant()
+            Self::Syrk { accumulate, .. } => *accumulate,
+            Self::ChainedGemm { has_bias, .. } => *has_bias,
+            Self::BatchedGemm { epilogue, accumulate, .. } => {
+                *accumulate || !matches!(epilogue, GemmEpilogue::Plain)
             }
         }
     }

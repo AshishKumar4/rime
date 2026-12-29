@@ -985,12 +985,16 @@ pub(crate) const fn tma_atom_subtile_offset(
 /// and giving zero bank conflicts on `ldmatrix` across 32/64/128/256/512-byte row strides.
 #[inline]
 pub(crate) const fn row_bank_bits(row_bytes: u32) -> (u32, u32) {
-    if !row_bytes.is_multiple_of(16) {
+    if !row_bytes.is_multiple_of(16) || row_bytes == 0 {
         return (0, 0);
     }
     let tz = (row_bytes / 16).trailing_zeros();
     let sector_bits = if tz < 3 { tz } else { 3 };
-    (sector_bits + 1, ((1u32 << sector_bits) - 1) << 4)
+    if sector_bits == 0 {
+        (0, 0)
+    } else {
+        (sector_bits + 1, ((1u32 << sector_bits) - 1) << 4)
+    }
 }
 
 /// Applies the row-major bank-conflict-free XOR swizzle (`row_bank_bits`) to byte offset `offset` for row `row_reg`.

@@ -3214,24 +3214,18 @@ mod tests {
                 }),
                 ("the commit names a CTA outside the cluster", |s| commit_to(s, 0b111)),
                 ("the commit leaves out the peer", |s| commit_to(s, 0b01)),
-                ("the peer's loads are not passed on", |s| {
-                    drop_first(s, |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. }));
+                ("the peer's TMA load does not signal the leader's barrier", |s| {
+                    drop_first(s, |i| matches!(i, PtxInst::MapaCluster { bits64: false, .. }));
                 }),
-                ("products do not wait for the peer's loads", |s| {
+                ("products do not wait for the cluster's loads", |s| {
                     let first_mma = all(s, |i| matches!(i, PtxInst::Tcgen05Mma { .. }))[0];
-                    let local_full = all(s, |i| {
-                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cta, .. })
-                    })
-                    .into_iter()
-                    .rfind(|&i| i < first_mma)
-                    .expect("expected local CTA full-stage wait before first tcgen05.mma");
-                    let peer_full = all(s, |i| {
+                    let full_wait = all(s, |i| {
                         matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
                     })
                     .into_iter()
-                    .find(|&i| i > local_full && i < first_mma)
-                    .expect("expected peer-full cluster wait between local full wait and first tcgen05.mma");
-                    s.drain(peer_full..peer_full + 2);
+                    .rfind(|&i| i < first_mma)
+                    .expect("expected cluster full-stage wait before first tcgen05.mma");
+                    s.drain(full_wait..full_wait + 2);
                 }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
             ],

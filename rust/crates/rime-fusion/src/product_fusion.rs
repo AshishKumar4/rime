@@ -1178,6 +1178,7 @@ fn try_fuse_matmul_inner(
             // prologues).
             let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
             let mut any_pro_materialized = false;
+            let mut strictly_dominated_replay = false;
             for (is_a, pro, target_val) in [(true, ca, mm.a_val), (false, cb, mm.b_val)] {
                 let Some(pro) = pro else {
                     continue;
@@ -1197,6 +1198,23 @@ fn try_fuse_matmul_inner(
                 }
                 any_pro_materialized = true;
                 let any_kept = mat_nodes.iter().any(|n| keep.contains(n));
+                if !has_synthetic_a
+                    && options.use_cost_gate
+                    && mat_nodes.iter().all(|n| keep.contains(n))
+                {
+                    let target_b = graph.value_shape(target_val).byte_size().unwrap_or(0);
+                    let replay_b = graph.value_shape(pro.root_val).byte_size().unwrap_or(0)
+                        + pro
+                            .hook
+                            .sides
+                            .iter()
+                            .filter_map(|s| s.value)
+                            .filter_map(|v| graph.value_shape(v).byte_size())
+                            .sum::<u64>();
+                    if replay_b >= target_b {
+                        strictly_dominated_replay = true;
+                    }
+                }
                 if mat_nodes.iter().any(|&n| !keep.contains(&n) && credited_pro_nodes.insert(n)) {
                     for &n in &mat_nodes {
                         if !keep.contains(&n) {
@@ -1226,6 +1244,9 @@ fn try_fuse_matmul_inner(
                         net_eliminated_kernels += 1.0;
                     }
                 }
+            }
+            if strictly_dominated_replay {
+                continue;
             }
             if let Some((tid, tbytes)) = b_tr_node
                 && replaced_set.contains(&tid)

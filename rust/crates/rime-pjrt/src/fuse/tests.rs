@@ -2177,18 +2177,12 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
         let program = maker.returns(&[y]);
         let (compiled, found, want) = both_on(&program, &mut maker.random, b200_148);
         near(&found, &want, &compiled);
-        let names: BTreeSet<String> = compiled
-            .steps
-            .iter()
-            .filter_map(|step| match &step.action {
-                Action::Launch(kernel) => Some(kernel.name.clone()),
-                _ => None,
-            })
-            .collect();
+        let expected = if expect_loops { vec!["loops"] } else { vec!["rime.gemm"] };
         assert_eq!(
-            names == loops,
-            expect_loops,
-            "explicit={explicit:?} expected loops={expect_loops}, got {names:?}"
+            launch_names(&compiled),
+            expected,
+            "explicit={explicit:?} expected {expected:?}, got {:?}",
+            launch_names(&compiled)
         );
     }
 }
@@ -5171,9 +5165,9 @@ fn narrowed_composite_epilogue_and_split_guard() {
         assert_eq!(compiled.workspace, 0);
     }
 
-    // 3. Split-eligible deep-K `[8192, 128]^T × [8192, 128] -> f32 -> bf16`: auto mode preserves
-    // split-K wide TGMM + standalone cast (`2` launches), while `deterministic = true` (`splits == 1`)
-    // narrows into 1 `bf16` TGMM launch.
+    // 3. Split-eligible deep-K `[8192, 128]^T × [8192, 128] -> f32 -> bf16`: auto mode narrows
+    // directly into native 2-launch BF16 TGMM Split-K (`Sums` + `Finish`, zero standalone `loops`
+    // cast), while `deterministic = true` (`splits == 1`) narrows into 1 `bf16` TGMM launch.
     {
         let mut maker = Maker::new(207351);
         let a = maker.param(Element::Bf16, &[8192, 128]);
@@ -5185,7 +5179,7 @@ fn narrowed_composite_epilogue_and_split_guard() {
         let auto = compile(prog.clone(), &Options::default(), &h100).expect("auto deep-K");
         let det = compile(prog, &Options { deterministic: true, ..Options::default() }, &h100)
             .expect("det deep-K");
-        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM, "loops"]);
+        assert_eq!(launch_names(&auto), vec![COMPOSITE_GROUPED_TGMM, COMPOSITE_GROUPED_TGMM]);
         assert_eq!(launch_names(&det), vec![COMPOSITE_GROUPED_TGMM]);
         assert_eq!(det.workspace, 0);
     }
@@ -6808,11 +6802,14 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_bf16_1ulp(&found[0][0], &want[0][0], "RMSNorm+MoE SwiGLU");
     }
 
-    // 1e. End-to-end B200 execution witness for Dew-style MoE `rime.row_norm_fwd` split directly
-    //     into BOTH a router `Op::Dot` AND a pre-existing `gather_mode="gathered_rows", b_parts=2,
-    //     epilogue="swiglu", hook=...` `rime.grouped_gmm` over non-identity duplicate gather rows:
-    //     verifies `[rime.row_norm_fwd, rime.gemm, rime.grouped_gmm]`, minimal workspace, and
-    //     1-ULP BF16 parity against Host (which runs the portable Gather + Grouped + SwiGLU body).
+    // 1e. End-to-end execution witness for Dew-style MoE `rime.row_norm_fwd` feeding BOTH a router
+    //     `Op::Dot` AND a pre-existing `gather_mode="gathered_rows", b_parts=2, epilogue="swiglu",
+    //     hook=...` `rime.grouped_gmm` over non-identity duplicate gather rows:
+    //     - on H100 (`sm_90a`, no hardware `TMA gather4`), splits cleanly into
+    //       `[rime.row_norm_fwd, rime.gemm, rime.grouped_gmm]` with minimal `inv`-only workspace;
+    //     - on B200 (`sm_100a`), CM02 retains hardware `TMA gather4` on `rime.grouped_gmm` (verified
+    //       on typed PTX statements) without materializing `[512, 256]` gathered rows;
+    //     both match Host to 1 ULP BF16.
     {
         let mut m = Maker::new(207402);
         let x = m.param(Element::Bf16, &[256, 256]);
@@ -6870,14 +6867,46 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
 
         let prog = m.returns(&[router, moe_out, msq_out]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host rms+gathered moe");
-        let dev = compile(prog, &Options::default(), &full_b200).expect("dev rms+gathered moe");
+        let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
+        let dev = compile(prog.clone(), &Options::default(), &h100).expect("h100 rms+gathered moe");
         assert_eq!(
             launch_names(&dev),
             vec!["rime.row_norm_fwd", "rime.gemm", "rime.grouped_gmm"],
-            "RMSNorm -> [router, gathered b_parts=2 SwiGLU grouped_gmm] must split cleanly, got {:?}",
+            "H100 RMSNorm -> [router, gathered b_parts=2 SwiGLU grouped_gmm] must split cleanly, got {:?}",
             launch_names(&dev)
         );
         assert!(dev.workspace <= 1024, "fused RMSNorm + gathered MoE must avoid [256,256]/[512,256] intermediates, got {}", dev.workspace);
+        // On B200, bare `gathered_rows` grouped_gmm emits hardware `TMA gather4`, so CM02 keeps
+        // the hardware TMA gather4 path instead of downgrading 512 gathered rows to software
+        // `StagedRows` for a 128 KiB L2 norm write.
+        let dev_b200 = compile(prog, &Options::default(), &full_b200).expect("b200 rms+gathered moe");
+        assert_eq!(
+            launch_names(&dev_b200),
+            vec!["rime.row_norm_fwd", "loops", "rime.grouped_gmm"],
+            "B200 must retain hardware TMA gather4 on gathered MoE rather than splitting 128 KiB norm, got {:?}",
+            launch_names(&dev_b200)
+        );
+        let gmm_b200 = dev_b200
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Launch(k) if k.name == "rime.grouped_gmm" => k.launches.first(),
+                _ => None,
+            })
+            .expect("b200 grouped_gmm launch");
+        let (_, _, gmm_stmts) = entry(&gmm_b200.code);
+        assert!(
+            gmm_stmts.iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: rime_ptx::codegen::inst::PtxInst::TmaLoad { gather4: true, .. }, .. }
+            )),
+            "B200 bare gathered_rows grouped_gmm must emit hardware TMA gather4"
+        );
+        assert!(
+            dev_b200.workspace <= 256 * 256 * 2 + 1024,
+            "B200 must materialize at most [256,256] y_norm (never [512,256] gathered rows), got {}",
+            dev_b200.workspace
+        );
         let offsets_512: Vec<u8> = [0i32, 256, 512].into_iter().flat_map(i32::to_le_bytes).collect();
         let gather_bytes: Vec<u8> = (0..512i32)
             .map(|r| (r * 7 + 3) % 256)
@@ -6900,10 +6929,13 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             offsets_512,
             gather_bytes,
         ]];
-        let found = run(&dev, &inputs);
         let want = run(&host, &inputs);
-        assert_bf16_1ulp(&found[0][0], &want[0][0], "RMSNorm+router");
-        assert_bf16_1ulp(&found[0][1], &want[0][1], "RMSNorm+gathered MoE SwiGLU");
+        let found = run(&dev, &inputs);
+        assert_bf16_1ulp(&found[0][0], &want[0][0], "H100 RMSNorm+router");
+        assert_bf16_1ulp(&found[0][1], &want[0][1], "H100 RMSNorm+gathered MoE SwiGLU");
+        let found_b200 = run(&dev_b200, &inputs);
+        assert_bf16_1ulp(&found_b200[0][0], &want[0][0], "B200 RMSNorm+router");
+        assert_bf16_1ulp(&found_b200[0][1], &want[0][1], "B200 RMSNorm+gathered MoE SwiGLU");
     }
 
     let widened_swiglu = |m: &mut Maker, gate: Value, up: Value| {

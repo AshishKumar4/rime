@@ -3338,6 +3338,38 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             );
         }
 
+        // Wide-prefill 320-thread 4-row NVFP4 batch (`64x128x64`, 3 stages, 2 CTAs/SM -> 96-reg budget).
+        let wo_prefill = emit_grouped_gmm_ptx(GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                epilogue: GemmEpilogue::Plain,
+                output_dtype: GemmOutputDType::Bf16,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: 32_768,
+                n: 3_072,
+                k: 4_096,
+                groups: 256,
+                ..base_req
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_weight_only_nvfp4_prefill_4row_2cta",
+            &wo_prefill,
+            sm,
+            &wo_prefill.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
+
         let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
         req: GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,
@@ -4284,6 +4316,48 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+    }
+    for (sm, label, m, n, k, tm, tn, tk, max_regs) in [
+        (TargetSm::Sm80, "gemm_s4_sm80_128x128x32_bf16", 1024, 4096, 4096, 128, 128, 32, 128u32),
+        (TargetSm::Sm80, "gemm_s4_sm80_128x256x64_bf16", 4096, 4096, 4096, 128, 256, 64, 255u32),
+        (TargetSm::Sm86, "gemm_s4_sm86_128x128x32_bf16", 1024, 4096, 4096, 128, 128, 32, 128u32),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let k_amp = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                epilogue: GemmEpilogue::Plain,
+                m,
+                n,
+                k,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                ..default_req(false)
+            },
+            b_kn: true,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        if let Some(regs) = check_clean_cubin(
+            label,
+            &k_amp,
+            sm,
+            &k_amp.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        ) && regs > max_regs
+        {
+            report.failures.push(format!(
+                "{label} ({sm}): expected <= {max_regs} regs for target occupancy, got {regs}"
+            ));
+        }
     }
     report
 }
