@@ -2524,6 +2524,24 @@ mod tests {
             assert_eq!(rep.operands[2].value, Some(bias[0]));
             assert_eq!(rep.operands[3].value, Some(bbc[0]));
         }
+        {
+            // Two-batch-axis `Dot` with a malformed flattened result shape must decline cleanly
+            // without panicking when `match_batched_bias` checks `[batch..., M, N]`.
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 96, 128])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [6, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![3] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [6, 64, 96])],
+            );
+            let (_, bbc) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [6, 64, 96])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bbc[0]], vec![Shape::new(Dtype::F32, [6, 64, 96])]);
+            g.outputs = vec![sum[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert!(plan.replacements.is_empty(), "flattened multi-batch Dot result must decline cleanly");
+        }
 
         // 2e. Activations (`UnaryOp::Silu`, `GeluTanh`, `ReluSq` = `Max(x, 0)^2`) + `accumulate=true`
         //     with dead vs reshaped-parameter/non-materialized/aliased-input `inplace` guards, plus

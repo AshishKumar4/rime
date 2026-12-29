@@ -663,8 +663,11 @@ fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option
     if batch == 0 || m == 0 || n == 0 || k == 0 || bk != k {
         return None;
     }
-    let expected = batch.checked_mul(m)?.checked_mul(n)?;
-    if out_shape.num_elements() != Some(expected) {
+    if out_shape.dims.len() != b_rank + 2
+        || out_shape.dims[..b_rank] != a_shape.dims[..b_rank]
+        || out_shape.dims[b_rank] != m
+        || out_shape.dims[b_rank + 1] != n
+    {
         return None;
     }
     Some(BatchedMatmul { a_val, b_val, out_val, b_rank, batch, m, n, k, a_km, b_kn, mma_dtype })
