@@ -16757,7 +16757,7 @@ mod tests {
         let sl = sb.lane(0).unwrap();
         let sq = sb.binary(Binary::Mul, sl, sl).unwrap();
         sb.output(sl, Dtype::Bf16).unwrap();
-        sb.output_summed(sq, Dtype::F32, 128).unwrap();
+        sb.output_summed(sq, 128).unwrap();
         let sum128_prog = sb.finish().unwrap();
         let gmm_lb_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm,
@@ -16782,10 +16782,13 @@ mod tests {
             input_tiled_scales: false,
             round_pre_act: false,
         };
-        let err = grouped::plan_grouped_gmm_hooked(
+        let err = grouped::plan_grouped_gmm_called(
             gmm_lb_spec,
             facts,
-            Hooks { epilogue: Some(&sum128_prog), ..Hooks::default() },
+            grouped::GroupedCall {
+                hooks: Hooks { epilogue: Some(&sum128_prog), ..Hooks::default() },
+                ..grouped::GroupedCall::default()
+            },
         );
         assert!(
             err.is_err(),
