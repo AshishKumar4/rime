@@ -894,6 +894,9 @@ impl Fuser<'_> {
             read_elsewhere: HashSet::new(),
             asked: HashMap::new(),
             groups: Vec::new(),
+            group_rev_pos: Vec::new(),
+            latest_use_rev: results.iter().map(|&v| (v, 0usize)).collect(),
+            rev_pos: 0,
             makes: HashMap::new(),
             scalar_sfu: HashSet::new(),
             fuser: self,
@@ -931,14 +934,20 @@ impl Fuser<'_> {
                 addressing.insert(node.results[0], node.operands.clone());
             }
         }
-        // In reverse: work as it is, or a group.
+        // In reverse: work as it is, or a group. `rev_pos` starts at 1 (0 is reserved for frame
+        // results), so smaller `rev_pos` means later in forward execution order.
         let mut found: Vec<Result<Work, usize>> = Vec::with_capacity(work.len());
-        for mut work in work.into_iter().rev() {
+        for (rev_idx, mut work) in work.into_iter().rev().enumerate() {
+            let rev_pos = rev_idx + 1;
+            pass.rev_pos = rev_pos;
             match work.doing {
                 Doing::Node(Node { op: Op::Barrier, .. }) => {
                     let mut dependencies = BTreeSet::new();
                     for (&source, result) in work.reads.iter().zip(work.writes.drain(..)) {
                         pass.fuser.views.same.insert(result, source);
+                        if let Some(&lu) = pass.latest_use_rev.get(&result) {
+                            pass.note_read(source, lu);
+                        }
                         let mut root = source;
                         if !pass.needed.contains(&result) && addressing.contains_key(&source) {
                             for (group, part, at) in pass.asked.remove(&result).unwrap_or_default() {
@@ -957,6 +966,9 @@ impl Fuser<'_> {
                     work.reads = dependencies.into_iter().collect();
                     pass.needed.extend(&work.reads);
                     pass.read_elsewhere.extend(&work.reads);
+                    for &read in &work.reads {
+                        pass.note_read(read, rev_pos);
+                    }
                     found.push(Ok(work));
                 }
                 Doing::Node(ref node) if !pass.is_tensor(node) => {
@@ -967,6 +979,9 @@ impl Fuser<'_> {
                 _ => {
                     pass.needed.extend(&work.reads);
                     pass.read_elsewhere.extend(&work.reads);
+                    for &read in &work.reads {
+                        pass.note_read(read, rev_pos);
+                    }
                     found.push(Ok(work));
                 }
             }
@@ -1888,6 +1903,12 @@ struct Pass<'f, 'p> {
     /// The elements of each value that loops ask for, each with the group and part that does.
     asked: HashMap<Value, Vec<(usize, usize, Vec<Index>)>>,
     groups: Vec<Group>,
+    /// Reverse work index at which each group was rooted (smaller = later in forward order).
+    group_rev_pos: Vec<usize>,
+    /// Smallest `rev_pos` (latest forward-order consumer) recorded for each canonical value so far.
+    latest_use_rev: HashMap<Value, usize>,
+    /// Current work item's reverse index during the frame walk (`0` reserved for frame results).
+    rev_pos: usize,
     /// How each value that a node of the frame computes is made: see [`Making`].
     makes: HashMap<Value, Making>,
     /// 0-D scalar values computed by SFU ops (`Divide`/`Sqrt`/`Rsqrt`/`Exp`), kept out of huge consumer grids.
@@ -1913,8 +1934,17 @@ impl Pass<'_, '_> {
         self.fuser.shapes(values)
     }
 
+    fn note_read(&mut self, value: Value, rev_pos: usize) {
+        let canon = self.fuser.views.is(value);
+        self.latest_use_rev
+            .entry(canon)
+            .and_modify(|cur| *cur = (*cur).min(rev_pos))
+            .or_insert(rev_pos);
+    }
+
     fn ask(&mut self, (group, part): (usize, usize), (value, at): At) {
         self.groups[group].asks.insert(value);
+        self.note_read(value, self.group_rev_pos[group]);
         let asked = self.asked.entry(value).or_default();
         let new = (group, part, at);
         if !asked.contains(&new) {
@@ -1955,6 +1985,8 @@ impl Pass<'_, '_> {
             self.fuser.views.same.insert(*result, *source);
             self.needed.insert(*source);
             self.read_elsewhere.insert(*source);
+            let pos = self.latest_use_rev.get(result).copied().unwrap_or(self.rev_pos);
+            self.note_read(*source, pos);
             return;
         }
         if !self.fuser.fits(node) {
@@ -2003,9 +2035,58 @@ impl Pass<'_, '_> {
                 self.groups[group].asks.remove(&node.results[0]);
                 self.compute((group, part), node, at);
             }
+        } else if needed && !asked.is_empty() {
+            self.inline_widening_convert(node, &asked, &results[0]);
         }
         if needed || !joins {
             self.root(node, &results);
+        }
+    }
+
+    /// Inlines a widening `Op::Convert` (`src.bytes < dst.bytes`, same device space) into each
+    /// asking `loops` group where `src` is already live at or past that group (`latest_use_rev`).
+    /// Never extends `src`'s lifetime, cuts HBM read traffic by `dst.bytes / src.bytes >= 2x`, and
+    /// lets `dst` free right after its last non-loop consumer instead of staying pinned for loops.
+    fn inline_widening_convert(
+        &mut self,
+        node: &Node,
+        asked: &[(usize, usize, Vec<Index>)],
+        of: &Shape,
+    ) {
+        let (Op::Convert, &[src], &[result]) = (&node.op, &node.operands[..], &node.results[..])
+        else {
+            return;
+        };
+        let src_el = self.shape(src).element;
+        if stored(src_el).is_none()
+            || src_el.bytes() >= of.element.bytes()
+            || self.fuser.hosted.contains(&src)
+            || self.fuser.hosted.contains(&result)
+        {
+            return;
+        }
+        let canon_src = self.fuser.views.is(src);
+        let Some(&src_last_rev) = self.latest_use_rev.get(&canon_src) else {
+            return;
+        };
+        let mut eligible: HashSet<usize> = HashSet::new();
+        for &(group, _, _) in asked {
+            if src_last_rev <= self.group_rev_pos[group] {
+                let Group { asks, results, .. } = &self.groups[group];
+                let more = usize::from(!asks.contains(&src));
+                if asks.len() - 1 + more + results.len() <= MOST_BUFFERS {
+                    eligible.insert(group);
+                }
+            }
+        }
+        if eligible.is_empty() {
+            return;
+        }
+        for (group, part, at) in asked {
+            if eligible.contains(group) {
+                self.groups[*group].asks.remove(&result);
+                self.compute((*group, *part), node, at.clone());
+            }
         }
     }
 
@@ -2186,6 +2267,7 @@ impl Pass<'_, '_> {
             asks: BTreeSet::new(),
             folded: KernelCost::default(),
         });
+        self.group_rev_pos.push(self.rev_pos);
         self.groups.len() - 1
     }
 
@@ -2331,6 +2413,7 @@ impl Pass<'_, '_> {
         self.groups[group].asks.insert(into);
         self.needed.insert(into);
         self.read_elsewhere.insert(into);
+        self.note_read(into, self.group_rev_pos[group]);
         asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
     }
 

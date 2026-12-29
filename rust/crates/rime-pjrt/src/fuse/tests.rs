@@ -9730,4 +9730,84 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "bank slice 0 and slice 1 must contain distinct GEMM results"
         );
     }
+
+    // 13. Widening `Op::Convert(bf16 -> f32)` inlines into `loops` consumers even when a
+    //     tensor-core kernel forces the `f32` tensor to materialize, strictly when the narrow
+    //     `bf16` source is already live at or past that `loops` consumer (zero lifetime extension;
+    //     negative control leaves the `loops` consumer on `f32` when `bf16` dies at the convert).
+    for keep_bf16_live in [true, false] {
+        let mut m = Maker::new(207430 + u64::from(keep_bf16_live));
+        let x_in = m.param(Element::Bf16, &[128, 128]);
+        let w_f32 = m.param(Element::F32, &[128, 128]);
+        let x_bf16 = m.op(0, Op::Unary(Unary::Sin), &[x_in], (Element::Bf16, &[128, 128]));
+        let x_bar = m.value(Element::Bf16, &[128, 128]);
+        m.node(0, Op::Barrier, &[x_bf16], vec![x_bar]);
+        let x_f32 = m.op(0, Op::Convert, &[x_bar], (Element::F32, &[128, 128]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: true, ..Dot::default() };
+        let prod = m.op(0, Op::Dot(dot), &[x_f32, w_f32], (Element::F32, &[128, 128]));
+        let prod_bar = m.value(Element::F32, &[128, 128]);
+        m.node(0, Op::Barrier, &[prod], vec![prod_bar]);
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[x_f32, x_f32], (Element::F32, &[128, 128]));
+        let zero = m.splat(0, Element::F32, &[], 0);
+        let add = m.body(&[zero, zero]);
+        let [ra, rb] = m.program.bodies[add].args[..] else { unreachable!() };
+        let rsum = m.op(add, Op::Binary(Binary::Add), &[ra, rb], (Element::F32, &[]));
+        m.program.bodies[add].results = vec![rsum];
+        let red = m.op(0, Op::Reduce { dims: vec![1], body: add }, &[sq, zero], (Element::F32, &[128]));
+        let red_bar = m.value(Element::F32, &[128]);
+        m.node(0, Op::Barrier, &[red], vec![red_bar]);
+        let prog = if keep_bf16_live {
+            let x_late = m.op(0, Op::Unary(Unary::Abs), &[x_bar], (Element::Bf16, &[128, 128]));
+            m.returns(&[prod_bar, red_bar, x_late])
+        } else {
+            m.returns(&[prod_bar, red_bar])
+        };
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        let gemm_step = dev
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+            .expect("expected TF32 rime.gemm requiring materialized f32 convert");
+        let wide_tensor = *gemm_step
+            .reads
+            .iter()
+            .find(|&&r| {
+                dev.tensors[r].in_workspace
+                    && dev.tensors[r].shape == Shape { element: Element::F32, dims: vec![128, 128] }
+            })
+            .expect("rime.gemm must read materialized f32 workspace convert");
+        let red_step = dev
+            .steps
+            .iter()
+            .find(|s| {
+                matches!(&s.action, Action::Launch(k) if k.name == "loops")
+                    && s.writes.iter().any(|&w| dev.tensors[w].shape.dims == [128])
+            })
+            .expect("expected loops step writing [128] reduction");
+        let reads_bf16 = red_step
+            .reads
+            .iter()
+            .any(|&r| dev.tensors[r].shape == Shape { element: Element::Bf16, dims: vec![128, 128] });
+        let reads_f32 = red_step.reads.contains(&wide_tensor);
+        if keep_bf16_live {
+            assert!(
+                reads_bf16 && !reads_f32,
+                "live bf16 source must inline widening Convert into loops consumer (reads={:?})",
+                red_step.reads.iter().map(|&r| &dev.tensors[r].shape).collect::<Vec<_>>()
+            );
+            let wide_readers = dev
+                .steps
+                .iter()
+                .filter(|s| !matches!(s.action, Action::Barrier) && s.reads.contains(&wide_tensor))
+                .count();
+            assert_eq!(wide_readers, 1, "materialized f32 convert must only be read by rime.gemm");
+        } else {
+            assert!(
+                reads_f32 && !reads_bf16,
+                "dead bf16 source must not extend lifetime into loops consumer (reads={:?})",
+                red_step.reads.iter().map(|&r| &dev.tensors[r].shape).collect::<Vec<_>>()
+            );
+        }
+    }
 }
