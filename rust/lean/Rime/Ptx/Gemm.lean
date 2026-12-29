@@ -3958,6 +3958,9 @@ private theorem derive_blackwell_dc_tile_cluster_spec
   rw [ite_eq_right hrc4]
   by_cases hrc2 : requested_cluster = 2#u32
   · rw [ite_eq_left hrc2]
+    by_cases hmp2 : facts.multiprocessors < 2#u32
+    · simp only [hmp2, ↓reduceIte, WP.spec_ok]
+    simp only [hmp2, ↓reduceIte]
     by_cases h2 : raw_cg = 2#u32
     · rw [ite_eq_left h2]
       have hallow2 : ¬ KindAllows2Cta req.kind → (2#u32 : Std.U32).val = 1 := fun h => by

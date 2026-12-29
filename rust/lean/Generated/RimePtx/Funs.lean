@@ -19255,32 +19255,12 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
       else
         if requested_cluster = 2#u32
         then
-          if raw_cg = 2#u32
+          if facts.multiprocessors < 2#u32
           then
-            let local_m ← tm / 2#u32
-            let valid_lm ←
-              if local_m = 128#u32
-              then ok true
-              else if local_m = 64#u32
-                   then ok (¬ needs_m128)
-                   else ok false
-            let n_align ← if 2#u32 = 2#u32
-                            then ok 16#u32
-                            else ok 8#u32
-            if valid_lm
-            then
-              let b2 ← core.num.U32.is_multiple_of tn n_align
-              if b2
-              then
-                ok (core.result.Result.Ok (tm, tn, 2#u32, 2#u32, 1#u32, false))
-              else
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            ok (core.result.Result.Err
+              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
           else
-            if layout_b_ok
+            if raw_cg = 2#u32
             then
               let local_m ← tm / 2#u32
               let valid_lm ←
@@ -19306,8 +19286,34 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
                 ok (core.result.Result.Err
                   codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
             else
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              if layout_b_ok
+              then
+                let local_m ← tm / 2#u32
+                let valid_lm ←
+                  if local_m = 128#u32
+                  then ok true
+                  else if local_m = 64#u32
+                       then ok (¬ needs_m128)
+                       else ok false
+                let n_align ← if 2#u32 = 2#u32
+                                then ok 16#u32
+                                else ok 8#u32
+                if valid_lm
+                then
+                  let b2 ← core.num.U32.is_multiple_of tn n_align
+                  if b2
+                  then
+                    ok (core.result.Result.Ok (tm, tn, 2#u32, 2#u32, 1#u32,
+                      false))
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
         else
           if requested_cluster = 1#u32
           then

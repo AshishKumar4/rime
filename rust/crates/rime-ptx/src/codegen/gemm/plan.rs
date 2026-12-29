@@ -1603,6 +1603,9 @@ fn derive_blackwell_dc_tile_cluster(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
     } else if requested_cluster == 2 {
+        if facts.multiprocessors < 2 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         if raw_cg == 2 || layout_b_ok {
             (2, 2)
         } else {
