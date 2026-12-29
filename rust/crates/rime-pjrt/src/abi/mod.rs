@@ -19,6 +19,7 @@
 mod tests;
 mod types;
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::offset_of;
@@ -32,7 +33,7 @@ use types::*;
 use rime_canon::framing::DigestWriter;
 use rime_xla::wire::DeviceTarget;
 
-use crate::client::{Backend, Buffer, Client, Event, Executable, Held, Transfers, strided};
+use crate::client::{Backend, Buffer, Client, Event, Executable, Held, Transfers, is_row_major_contiguous, strided};
 use crate::cluster::{Location, Processes, Store};
 use crate::compile::Target;
 use crate::program::{Shape, Space};
@@ -1272,11 +1273,11 @@ functions! {
             .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {}", (*args).type_)))?;
         let dims = elements((*args).dims, (*args).num_dims)?.iter().map(|size| u64::try_from(*size));
         let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
-        if !(*args).device_layout.is_null() {
-            let strides = layout_strides((*args).device_layout, element, &dims)?;
-            if strides != dense(element, &dims, &by_rows(dims.len())) {
-                return Err(Error::unimplemented("buffers on a device that are not stored by rows"));
-            }
+        if !(*args).device_layout.is_null()
+            && let LayoutStrides::Custom(strides) = layout_strides((*args).device_layout, element, &dims)?
+            && !is_dense_row_major_strides(element, &dims, strides.as_ref())
+        {
+            return Err(Error::unimplemented("buffers on a device that are not stored by rows"));
         }
         let bytes = dims.iter().try_fold(element.bytes(), |n, size| n.checked_mul(usize::try_from(*size).ok()?));
         let bytes = bytes.filter(|bytes| isize::try_from(*bytes).is_ok());
@@ -1284,7 +1285,7 @@ functions! {
         let strides = elements((*args).byte_strides, (*args).num_byte_strides)?;
         let mut held = Vec::new();
         let data = (*args).data.cast::<u8>();
-        let content = if strides.is_empty() {
+        let content = if strides.is_empty() || is_row_major_contiguous(element, &dims, strides) {
             elements(data, bytes)?
         } else {
             held = crate::eval::zeroed(bytes)?;
@@ -1324,11 +1325,11 @@ functions! {
             .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {}", (*args).element_type)))?;
         let dims = elements((*args).dims, (*args).num_dims)?.iter().map(|size| u64::try_from(*size));
         let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
-        if !(*args).layout.is_null() {
-            let strides = layout_strides((*args).layout, element, &dims)?;
-            if strides != dense(element, &dims, &by_rows(dims.len())) {
-                return Err(Error::unimplemented("views of memory on a device that is not stored by rows"));
-            }
+        if !(*args).layout.is_null()
+            && let LayoutStrides::Custom(strides) = layout_strides((*args).layout, element, &dims)?
+            && !is_dense_row_major_strides(element, &dims, strides.as_ref())
+        {
+            return Err(Error::unimplemented("views of memory on a device that is not stored by rows"));
         }
         present((*args).device_buffer_ptr)?;
         let at = (*args).device_buffer_ptr.expose_provenance();
@@ -1944,12 +1945,18 @@ functions! {
     fn buffer_to_host(args: PJRT_Buffer_ToHostBuffer_Args) {
         let buffer = &behind::<_, BufferHandle>((*args).src)?.buffer;
         let Shape { element, dims } = buffer.shape();
-        let strides = if (*args).host_layout.is_null() {
-            dense(*element, dims, &by_rows(dims.len()))
+        let (size, strides) = if (*args).host_layout.is_null() {
+            (buffer.shape().bytes(), None)
         } else {
-            layout_strides((*args).host_layout, *element, dims)?
+            match layout_strides((*args).host_layout, *element, dims)? {
+                LayoutStrides::CanonicalRowMajor => (buffer.shape().bytes(), None),
+                LayoutStrides::Custom(strides) => {
+                    let size = extent(*element, dims, &strides)?;
+                    let strided_opt = (!is_row_major_contiguous(*element, dims, &strides)).then_some(strides);
+                    (size, strided_opt)
+                }
+            }
         };
-        let size = extent(*element, dims, &strides)?;
         if (*args).dst.is_null() {
             ((*args).dst_size, (*args).event) = (size, null_mut());
             return Ok(());
@@ -1957,15 +1964,23 @@ functions! {
         if (*args).dst_size < size {
             return Err(Error::invalid(format!("{} bytes do not hold a buffer of {size}", (*args).dst_size)));
         }
-        let mut runs = Vec::new();
-        strided((*element, dims), &strides, |at, there, count| runs.push((at, there, count)))?;
         let into = Destination((*args).dst.cast::<u8>());
-        let copied = buffer.read_then(0, buffer.shape().bytes(), Box::new(move |bytes: &[u8]| {
-            for (at, there, count) in runs {
-                // `extent` checked that all of it is inside the caller's memory, which it keeps until the event is over.
-                ptr::copy_nonoverlapping(bytes[at..at + count].as_ptr(), into.at(there), count);
+        let copied = match strides {
+            None => buffer.read_then(0, size, Box::new(move |bytes: &[u8]| {
+                // `dst_size >= size` and row-major contiguous layout fills `dst[0..size]` directly.
+                ptr::copy_nonoverlapping(bytes.as_ptr(), into.at(0), bytes.len());
+            }))?,
+            Some(strides) => {
+                let mut runs = Vec::new();
+                strided((*element, dims), &strides, |at, there, count| runs.push((at, there, count)))?;
+                buffer.read_then(0, buffer.shape().bytes(), Box::new(move |bytes: &[u8]| {
+                    for (at, there, count) in runs {
+                        // `extent` checked that all of it is inside the caller's memory, which it keeps until the event is over.
+                        ptr::copy_nonoverlapping(bytes[at..at + count].as_ptr(), into.at(there), count);
+                    }
+                }))?
             }
-        }))?;
+        };
         (*args).event = give_event(copied);
     }
 
@@ -2150,9 +2165,20 @@ fn sharding(split: &Split) -> Vec<u8> {
     message
 }
 
-/// Dimensions from the innermost outwards, where rows are stored one after the other.
-fn by_rows(rank: usize) -> Vec<i64> {
-    (0..rank as i64).rev().collect()
+/// Whether `strides` equals exact dense row-major byte strides (`dense(element, dims, rev(0..rank))`)
+/// without allocating a stride vector.
+fn is_dense_row_major_strides(element: Element, dims: &[u64], strides: &[i64]) -> bool {
+    if strides.len() != dims.len() {
+        return false;
+    }
+    let mut expected = element.bytes() as i64;
+    for (&size, &stride) in dims.iter().zip(strides).rev() {
+        if stride != expected {
+            return false;
+        }
+        expected = expected.wrapping_mul(size.max(1) as i64);
+    }
+    true
 }
 
 /// Bytes from each element to the next along each dimension, with dimensions stored `minor_to_major`.
@@ -2166,35 +2192,48 @@ fn dense(element: Element, dims: &[u64], minor_to_major: &[i64]) -> Vec<i64> {
     strides
 }
 
+/// Decoded host/device layout strides without allocating on canonical row-major tiled layouts
+/// or borrowed explicit byte-stride descriptors.
+enum LayoutStrides<'a> {
+    CanonicalRowMajor,
+    Custom(Cow<'a, [i64]>),
+}
+
 /// The strides that `layout` gives a tensor.
 ///
 /// # Safety
 ///
 /// `layout` is as the module's documentation says.
-unsafe fn layout_strides(
+unsafe fn layout_strides<'a>(
     layout: *const PJRT_Buffer_MemoryLayout,
     element: Element,
     dims: &[u64],
-) -> Result<Vec<i64>, Error> {
+) -> Result<LayoutStrides<'a>, Error> {
     // SAFETY: its type says which of the two it is, and its lists are as long as it says. Its size is not read: XLA's
     // client leaves it unset (`ConvertToBufferMemoryLayoutData`), and the struct has had these fields from the first.
     unsafe {
         present(layout)?;
         if (*layout).type_ == PJRT_Buffer_MemoryLayout_Type_Strides {
             let strides = (*layout).value.strides;
-            return Ok(elements(strides.byte_strides, strides.num_byte_strides)?.to_vec());
+            return Ok(LayoutStrides::Custom(Cow::Borrowed(elements(
+                strides.byte_strides,
+                strides.num_byte_strides,
+            )?)));
         }
         let tiled = (*layout).value.tiled;
         if tiled.num_tiles != 0 {
             return Err(Error::unimplemented("layouts with tiles"));
         }
         let order = elements(tiled.minor_to_major, tiled.minor_to_major_size)?;
+        if order.iter().copied().eq((0..dims.len() as i64).rev()) {
+            return Ok(LayoutStrides::CanonicalRowMajor);
+        }
         let mut sorted = order.to_vec();
         sorted.sort_unstable();
         if !sorted.iter().copied().eq(0..dims.len() as i64) {
             return Err(Error::invalid(format!("{order:?} is no order of {} dimensions", dims.len())));
         }
-        Ok(dense(element, dims, order))
+        Ok(LayoutStrides::Custom(Cow::Owned(dense(element, dims, order))))
     }
 }
 

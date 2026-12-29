@@ -743,6 +743,59 @@ fn emit_d_row_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &st
     }
 }
 
+/// Emits overlapped 2-row (`%r_q_tok`, `%r_q_tok + 8`) statistics loads (`LSE`, `D`, and optional
+/// `lse_tail`) shared by Hopper WGMMA and Ampere/Ada/SM120 `mma.sync` backward: guards the load block
+/// once on `%r_q_tok < %r_seq_q` (since `q_tok1 = q_tok + 8` is OOB whenever `q_tok` is, preventing
+/// `ptxas` from LICM-hoisting `ptr_lse`/`ptr_d_row`/`ptr_lse_tail` across WGMMA under Hopper's 232-reg
+/// budget), computes `%rd_off` once, issues all 4–6 global loads back-to-back (`[%rd_ptr]` and
+/// `[%rd_ptr + 32]`), and normalizes absent `-inf` LSE only after every load is in flight.
+fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, load_bases: bool, normalize_now: bool) {
+    let skip_lbl = format!("L_STATS_SKIP_{}", body.len());
+    body.extend([
+        "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
+        "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
+        "mov.f32 %f_lse0, 0f00000000;".into(),
+        "mov.f32 %f_lse1, 0f00000000;".into(),
+        "mov.f32 %f_drow0, 0f00000000;".into(),
+        "mov.f32 %f_drow1, 0f00000000;".into(),
+    ]);
+    surface::emit_lse_tail_zero(body, spec, "0");
+    surface::emit_lse_tail_zero(body, spec, "1");
+    body.extend([
+        "setp.lt.u32 %p_in_row, %r_q_tok, %r_seq_q;".into(),
+        format!("@!%p_in_row bra {skip_lbl};"),
+        "setp.lt.u32 %p_m2, %r_q_tok1, %r_seq_q;".into(),
+    ]);
+    surface::emit_stats_row_offset(body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
+    let load_pair = |body: &mut Vec<String>, param: Option<&str>, base_reg: &str, (dst0, dst1): (&str, &str)| {
+        if let Some(param) = param {
+            body.extend([
+                format!("ld.param.u64 %rd_ptr, [{param}];"),
+                "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into(),
+                "add.u64 %rd_ptr, %rd_ptr, %rd_off;".into(),
+            ]);
+        } else {
+            body.push(format!("add.u64 %rd_ptr, {base_reg}, %rd_off;"));
+        }
+        body.extend([
+            format!("ld.global.f32 {dst0}, [%rd_ptr];"),
+            format!("@%p_m2 ld.global.f32 {dst1}, [%rd_ptr + 32];"),
+        ]);
+    };
+    load_pair(body, load_bases.then_some("ptr_lse"), "%rd_lse_base", ("%f_lse0", "%f_lse1"));
+    if !spec.delta_walks() {
+        load_pair(body, load_bases.then_some("ptr_d_row"), "%rd_drow_base", ("%f_drow0", "%f_drow1"));
+    }
+    if spec.keeps_tail() {
+        load_pair(body, Some("ptr_lse_tail"), "", ("%f_lse_tail0", "%f_lse_tail1"));
+    }
+    if normalize_now {
+        emit_normalize_lse(body, "%f_lse0", "%p_in_row");
+        emit_normalize_lse(body, "%f_lse1", "%p_m2");
+    }
+    body.push(format!("{skip_lbl}:"));
+}
+
 /// Emits the turn of query tile `%r_q` of head `%r_bid_bh` at its partial (`takes_turns`): its counter `%rd_turn` (of
 /// `i32 [BH, Sq]`, the tile's index), this CTA's rank among the key tiles whose static mask reaches the tile (`%r_rank`,
 /// its key tile's past the first) and their count (`%r_turns`); thread 0 then waits until the counter holds the rank, and
@@ -7058,6 +7111,38 @@ impl Pass {
     }
 }
 
+/// Branches the warp to `masked_lbl` unless every lane's two rows (`%r_q_tok`, `%r_q_tok1`) see all `part`
+/// keys from `%r_kv_w` inside both sequences, static masks, and span bounds.
+fn emit_bwd_tile_cut_check(body: &mut Vec<String>, spec: &AttentionCodegenSpec, part: u32, masked_lbl: &str) {
+    body.extend([
+        format!("add.u32 %r_kv_tok, %r_kv_w, {part};"),
+        "setp.gt.u32 %p_mask, %r_kv_tok, %r_seq_kv;".into(),
+        "setp.ge.u32 %p_m2, %r_q_tok1, %r_seq_q;".into(),
+        "or.pred %p_mask, %p_mask, %p_m2;".into(),
+    ]);
+    if let AttentionMask::Causal | AttentionMask::SlidingWindow { .. } = spec.mask {
+        body.extend([
+            format!("add.u32 %r_kv_tok, %r_kv_w, {};", part - 1),
+            "setp.gt.s32 %p_m2, %r_kv_tok, %r_q_tok;".into(),
+            "or.pred %p_mask, %p_mask, %p_m2;".into(),
+        ]);
+    }
+    if let AttentionMask::SlidingWindow { window_size } = spec.mask {
+        body.extend([
+            "sub.u32 %r_win_hi, %r_q_tok1, %r_kv_w;".into(),
+            format!("setp.ge.u32 %p_m2, %r_win_hi, {window_size};"),
+            "or.pred %p_mask, %p_mask, %p_m2;".into(),
+        ]);
+    }
+    surface::emit_span_cut(body, spec, "0", "%r_kv_w", part);
+    surface::emit_span_cut(body, spec, "1", "%r_kv_w", part);
+    body.extend([
+        "vote.sync.ballot.b32 %r_bwd_bal, %p_mask, 0xffffffff;".into(),
+        "setp.ne.u32 %p_mask, %r_bwd_bal, 0;".into(),
+        format!("@%p_mask bra {masked_lbl};"),
+    ]);
+}
+
 /// Shared 2-row backward softmax + softcap derivative + mask + `P`/`dS` SMEM staging for Hopper
 /// WGMMA (`sm_90a`) and Ampere/Ada/SM120 `mma.sync` (identical Table-139 4-lane fragment layout). A warp holds the scores
 /// of its column group's part of the keys (`grid`, parts of the tile's keys alike), from `%r_kv_w` on.
@@ -7197,33 +7282,7 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
     if spec.tiles_may_be_whole() && !spec.surface.output_only && !spec.surface.bias_grads {
         let lbl_id = body.len();
         let (masked_lbl, done_lbl) = (format!("L_BWD_SM_MASKED_{lbl_id}"), format!("L_BWD_SM_DONE_{lbl_id}"));
-        body.extend([
-            format!("add.u32 %r_kv_tok, %r_kv_w, {part};"),
-            "setp.gt.u32 %p_mask, %r_kv_tok, %r_seq_kv;".into(),
-            "setp.ge.u32 %p_m2, %r_q_tok1, %r_seq_q;".into(),
-            "or.pred %p_mask, %p_mask, %p_m2;".into(),
-        ]);
-        if let AttentionMask::Causal | AttentionMask::SlidingWindow { .. } = spec.mask {
-            body.extend([
-                format!("add.u32 %r_kv_tok, %r_kv_w, {};", part - 1),
-                "setp.gt.s32 %p_m2, %r_kv_tok, %r_q_tok;".into(),
-                "or.pred %p_mask, %p_mask, %p_m2;".into(),
-            ]);
-        }
-        if let AttentionMask::SlidingWindow { window_size } = spec.mask {
-            body.extend([
-                "sub.u32 %r_win_hi, %r_q_tok1, %r_kv_w;".into(),
-                format!("setp.ge.u32 %p_m2, %r_win_hi, {window_size};"),
-                "or.pred %p_mask, %p_mask, %p_m2;".into(),
-            ]);
-        }
-        surface::emit_span_cut(body, spec, "0", "%r_kv_w", part);
-        surface::emit_span_cut(body, spec, "1", "%r_kv_w", part);
-        body.extend([
-            "vote.sync.ballot.b32 %r_bwd_bal, %p_mask, 0xffffffff;".into(),
-            "setp.ne.u32 %p_mask, %r_bwd_bal, 0;".into(),
-            format!("@%p_mask bra {masked_lbl};"),
-        ]);
+        emit_bwd_tile_cut_check(body, spec, part, &masked_lbl);
         emit_bwd_scores(body, false);
         body.extend([format!("bra {done_lbl};"), format!("{masked_lbl}:")]);
         emit_bwd_scores(body, true);
@@ -8720,9 +8779,12 @@ fn emit_hopper_bwd_phase1_p(
     tile_kv: u32,
     kv_base_reg: &str,
     cached_key_ids_off: Option<u32>,
+    negate_lse_in_place: bool,
 ) {
     let part = tile_kv / grid.cols;
     let s_groups = part / 8;
+    let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let fuse_lse = spec.surface.bias.is_none();
     body.push("shl.b32 %r_kv_col, %r_col_lane, 1;".into());
     body.push(if grid.cols > 1 {
         format!("mad.lo.u32 %r_kv_w, %r_wcol, {part}, {kv_base_reg};")
@@ -8734,31 +8796,70 @@ fn emit_hopper_bwd_phase1_p(
         surface::emit_row_terms(body, spec, slot);
         surface::emit_span_bits(body, spec, slot, "%r_kv_w", Some("%r_kv_col"));
     }
-    for g in 0..s_groups {
-        let base_col = g * 8;
-        let r0 = g * 4;
-        for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
-            let col_off = base_col + col_delta;
-            body.push("add.u32 %r_kv_tok, %r_kv_w, %r_kv_col;".into());
-            if col_off > 0 {
-                body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
-            }
-            emit_bwd_key_id(body, spec, "%r_kv_tok", cached_key_ids_off);
-            for (q_reg, slot, idx, lse_reg) in [
-                ("%r_q_tok", "0", top_r, "%f_lse0"),
-                ("%r_q_tok1", "1", bot_r, "%f_lse1"),
-            ] {
-                body.push(format!("mul.rn.f32 %f_s{idx}, %f_s{idx}, %f_scale;"));
-                surface::emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{idx}"));
-                emit_score_mask_pred(body, spec, (q_reg, q_reg), "%r_kv_tok");
-                surface::emit_span_pred(body, spec, (slot, false), "%r_kv_tok", (col_off / 32, col_off % 32));
-                body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
-                surface::emit_lse_tail(body, spec, slot, "%f_p_val");
-                let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-                body.push(format!("{ex2} %f_p_val, %f_p_val;"));
-                body.push(format!("selp.f32 %f_s{idx}, %f_p_val, 0f00000000, %p_mask;"));
+    if fuse_lse && negate_lse_in_place {
+        // Negate `%f_lse0/1` in place so `fma.rn` needs zero extra live FP32 registers under 232-reg Hopper caps.
+        body.extend(["neg.f32 %f_lse0, %f_lse0;".into(), "neg.f32 %f_lse1, %f_lse1;".into()]);
+    }
+    let emit_probs = |body: &mut Vec<String>, cut: bool| {
+        for g in 0..s_groups {
+            let base_col = g * 8;
+            let r0 = g * 4;
+            for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
+                let col_off = base_col + col_delta;
+                if cut || !fuse_lse {
+                    body.push("add.u32 %r_kv_tok, %r_kv_w, %r_kv_col;".into());
+                    if col_off > 0 {
+                        body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
+                    }
+                    if cut {
+                        emit_bwd_key_id(body, spec, "%r_kv_tok", cached_key_ids_off);
+                    }
+                }
+                for (q_reg, slot, idx, lse_reg) in [
+                    ("%r_q_tok", "0", top_r, "%f_lse0"),
+                    ("%r_q_tok1", "1", bot_r, "%f_lse1"),
+                ] {
+                    if !cut {
+                        let dst = format!("%f_s{idx}");
+                        if fuse_lse {
+                            body.push(format!("fma.rn.f32 {dst}, {dst}, %f_scale, {lse_reg};"));
+                        } else {
+                            body.push(format!("mul.rn.f32 {dst}, {dst}, %f_scale;"));
+                            surface::emit_bias(body, spec, slot, "%r_kv_tok", &dst);
+                            body.push(format!("sub.f32 {dst}, {dst}, {lse_reg};"));
+                        }
+                        surface::emit_lse_tail(body, spec, slot, &dst);
+                        body.push(format!("{ex2} {dst}, {dst};"));
+                        continue;
+                    }
+                    if !fuse_lse {
+                        body.push(format!("mul.rn.f32 %f_s{idx}, %f_s{idx}, %f_scale;"));
+                        surface::emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{idx}"));
+                    }
+                    emit_score_mask_pred(body, spec, (q_reg, q_reg), "%r_kv_tok");
+                    surface::emit_span_pred(body, spec, (slot, false), "%r_kv_tok", (col_off / 32, col_off % 32));
+                    if fuse_lse {
+                        body.push(format!("fma.rn.f32 %f_p_val, %f_s{idx}, %f_scale, {lse_reg};"));
+                    } else {
+                        body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
+                    }
+                    surface::emit_lse_tail(body, spec, slot, "%f_p_val");
+                    body.push(format!("{ex2} %f_p_val, %f_p_val;"));
+                    body.push(format!("selp.f32 %f_s{idx}, %f_p_val, 0f00000000, %p_mask;"));
+                }
             }
         }
+    };
+    if spec.tiles_may_be_whole() {
+        let lbl_id = body.len();
+        let (masked_lbl, done_lbl) = (format!("L_HP1_MASKED_{lbl_id}"), format!("L_HP1_DONE_{lbl_id}"));
+        emit_bwd_tile_cut_check(body, spec, part, &masked_lbl);
+        emit_probs(body, false);
+        body.extend([format!("bra {done_lbl};"), format!("{masked_lbl}:")]);
+        emit_probs(body, true);
+        body.push(format!("{done_lbl}:"));
+    } else {
+        emit_probs(body, true);
     }
     if spec.makes_key_grads() {
         emit_two_row_fragment_store_smem(
@@ -9461,34 +9562,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {kv_bar_off}], 0;"),
         "@!%p_done bra L_H_WAIT_HELD;".into(),
     ]);
-    let load_stats = |body: &mut Vec<String>, tag: &str| {
-        body.extend([
-            "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
-            "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
-        ]);
-        emit_d_rows_base(body, spec);
-        body.extend([
-            "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
-            "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
-        ]);
-        for (q_tok, lse_r, drow_r, slot) in [("%r_q_tok", "%f_lse0", "%f_drow0", "0"), ("%r_q_tok1", "%f_lse1", "%f_drow1", "1")] {
-            let lbl = format!("L_SKIP_LD{slot}_{tag}");
-            body.extend([format!("mov.f32 {lse_r}, 0f00000000;"), format!("mov.f32 {drow_r}, 0f00000000;")]);
-            surface::emit_lse_tail_zero(body, spec, slot);
-            body.extend([
-                format!("setp.lt.u32 %p_in_row, {q_tok}, %r_seq_q;"),
-                format!("@!%p_in_row bra {lbl};"),
-            ]);
-            surface::emit_stats_row_offset(body, ("%r_bid_bh", q_tok), "%rd_tmp");
-            body.extend([
-                "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
-                format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
-            ]);
-            emit_normalize_lse(body, lse_r, "%p_in_row");
-            emit_d_row_load(body, spec, drow_r);
-            surface::emit_lse_tail_load(body, spec, slot);
-            body.push(format!("{lbl}:"));
-        }
+    let load_stats = |body: &mut Vec<String>, normalize_now: bool| {
+        emit_two_row_stats_load(body, spec, true, normalize_now);
     };
     let convert_halves = |body: &mut Vec<String>, tag: &str| {
         if split {
@@ -9505,7 +9580,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         }
     };
     if keys_walk {
-        load_stats(&mut body, "HELD");
+        load_stats(&mut body, true);
+        if fast_softmax && spec.surface.bias.is_none() {
+            body.extend(["neg.f32 %f_lse0, %f_lse0;".into(), "neg.f32 %f_lse1, %f_lse1;".into()]);
+        }
         convert_halves(&mut body, "HELD");
         for slot in ["0", "1"] {
             surface::emit_row_terms(&mut body, spec, slot);
@@ -10075,7 +10153,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 "wgmma.wait_group.sync.aligned 1;".into()
             });
             if !keys_walk {
-                load_stats(body, &format!("SM_{tag}"));
+                load_stats(body, true);
             }
             body.extend([
                 "ld.param.f32 %f_scale, [scale_log2e];".into(),
@@ -10084,7 +10162,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             if !cache_key_ids {
                 surface::emit_key_ids_pointer(body, spec);
             }
-            emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids_off);
+            emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids_off, !keys_walk);
             body.push("wgmma.wait_group.sync.aligned 0;".into());
             emit_hopper_bwd_phase2_ds(body, spec, p_swizzle, wg_grid, wg_kv, use_rs_dq, |b, n| emit_hopper_f16_ds(b, n, tag));
             body.push("fence.proxy.async.shared::cta;".into());
@@ -10092,7 +10170,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         } else {
             body.push("wgmma.wait_group.sync.aligned 0;".into());
             if !keys_walk {
-                load_stats(body, &format!("SM_{tag}"));
+                load_stats(body, true);
             }
             body.extend([
                 "ld.param.f32 %f_scale, [scale_log2e];".into(),
@@ -12085,32 +12163,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // Each row's statistics: a step's (deferring `emit_normalize_lse` until after `S = Q @ K^T` so all 4
     // independent global loads overlap `S`), or once where the CTA holds its queries (`keys_walk`).
     let rows = |body: &mut Vec<String>, normalize_now: bool| {
-        body.extend([
-            "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
-            "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
-        ]);
-        for (q_tok, lse_r, drow_r, lbl, slot) in [
-            ("%r_q_tok", "%f_lse0", "%f_drow0", "L_SKIP_LD0", "0"),
-            ("%r_q_tok1", "%f_lse1", "%f_drow1", "L_SKIP_LD1", "1"),
-        ] {
-            body.extend([format!("mov.f32 {lse_r}, 0f00000000;"), format!("mov.f32 {drow_r}, 0f00000000;")]);
-            surface::emit_lse_tail_zero(body, spec, slot);
-            body.extend([
-                format!("setp.lt.u32 %p_in_row, {q_tok}, %r_seq_q;"),
-                format!("@!%p_in_row bra {lbl};"),
-            ]);
-            surface::emit_stats_row_offset(body, ("%r_bid_bh", q_tok), "%rd_tmp");
-            body.extend([
-                "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
-                format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
-            ]);
-            if normalize_now {
-                emit_normalize_lse(body, lse_r, "%p_in_row");
-            }
-            emit_d_row_load(body, spec, drow_r);
-            surface::emit_lse_tail_load(body, spec, slot);
-            body.push(format!("{lbl}:"));
-        }
+        emit_two_row_stats_load(body, spec, false, normalize_now);
     };
     let adds_dq_outer = walk_adds_dq(spec);
     // On non-`q_2frag` KV-stationary backward where `dK + dV + dQ > 160` accumulators (e.g. `sm_86` `64x64 D=128`),

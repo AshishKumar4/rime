@@ -3766,6 +3766,60 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
     }
 }
 
+#[test]
+fn pjrt_fusion_adapter_preserves_gather_and_reverse_for_severed_side_cost_gate() {
+    let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
+    for (kind, expect_hooked) in [("gather", false), ("reverse", false), ("param", true)] {
+        let mut m = Maker::new(41);
+        let a = m.param(Element::Bf16, &[128, 32]);
+        let b = m.param(Element::Bf16, &[32, 256]);
+        let dot_op = Op::Dot(Dot { contract: vec![(1, 0)], ..Dot::default() });
+        let dot = m.op(0, dot_op, &[a, b], (Element::F32, &[128, 256]));
+        let make_side = |m: &mut Maker| match kind {
+            "gather" => {
+                let tbl = m.param(Element::F32, &[4, 256]);
+                let idx = m.param(Element::S32, &[128]);
+                let g = Gather {
+                    from: vec![
+                        Along { start: Some(0), at: None, size: 1 },
+                        Along { start: None, at: Some(1), size: 256 },
+                    ],
+                    starts: vec![Some(0)],
+                };
+                m.op(0, Op::Gather(g), &[tbl, idx], (Element::F32, &[128, 256]))
+            }
+            "reverse" => {
+                let src = m.param(Element::F32, &[128, 256]);
+                m.op(0, Op::Reverse { dims: vec![0] }, &[src], (Element::F32, &[128, 256]))
+            }
+            "param" => m.param(Element::F32, &[128, 256]),
+            _ => unreachable!(),
+        };
+        let s0 = make_side(&mut m);
+        let s1 = make_side(&mut m);
+        let add0 = m.op(0, Op::Binary(Binary::Add), &[dot, s0], (Element::F32, &[128, 256]));
+        let add1 = m.op(0, Op::Binary(Binary::Add), &[add0, s1], (Element::F32, &[128, 256]));
+        let out = m.op(0, Op::Convert, &[add1], (Element::Bf16, &[128, 256]));
+        let mut prog = m.returns(&[out]);
+        crate::fusion::recognize(&mut prog, &device, false).unwrap();
+        let gemm = prog
+            .body_of(prog.main)
+            .nodes
+            .iter()
+            .find_map(|n| match &n.op {
+                Op::Composite(c) if c.name == "rime.gemm" => Some(c),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected recognized rime.gemm for kind={kind}"));
+        let has_hook = gemm.attrs.iter().any(|(k, _)| k == "hook");
+        assert_eq!(
+            has_hook, expect_hooked,
+            "PJRT fusion adapter hook gate mismatch for kind={kind}: {:?}",
+            gemm.attrs
+        );
+    }
+}
+
 /// A dead F32 accumulator may alias the sum. A BF16 product is
 /// rounded before adding a residual, even when the sum cancels.
 #[test]
