@@ -9003,4 +9003,52 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "kind={kind}: loop without foldable sliced-axis counter must stay rolled"
         );
     }
+
+    // 8. Row 21154: unbatched K-major `dot(transpose(A_km, [1, 0]), B_kn)` folds the operand
+    //    transpose directly into `Op::Dot` -> 1-group `rime.grouped_tgmm` with zero transpose
+    //    loops across plain BF16×BF16 -> F32 (no narrowing), narrowed F32 -> BF16, and TF32 F32,
+    //    via shared `Dot::absorb_transpose` and dtype-independent `kernel::unbatched_k_major_dot`.
+    for (seed, mode) in [(211540u64, 0u8), (211541u64, 1u8), (211542u64, 2u8)] {
+        let mut m = Maker::new(seed);
+        let in_el = if mode == 2 { Element::F32 } else { Element::Bf16 };
+        let a_km = m.param(in_el, &[256, 128]);
+        let b_kn = m.param(in_el, &[256, 128]);
+        let out = match mode {
+            1 => {
+                let a32 = m.op(0, Op::Convert, &[a_km], (Element::F32, &[256, 128]));
+                let b32 = m.op(0, Op::Convert, &[b_kn], (Element::F32, &[256, 128]));
+                let a_t = m.op(0, Op::Transpose { dims: vec![1, 0] }, &[a32], (Element::F32, &[128, 256]));
+                let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+                m.op(0, Op::Dot(dot), &[a_t, b32], (Element::F32, &[128, 128]))
+            }
+            2 => {
+                let a_t = m.op(0, Op::Transpose { dims: vec![1, 0] }, &[a_km], (Element::F32, &[128, 256]));
+                let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: true, ..Dot::default() };
+                m.op(0, Op::Dot(dot), &[a_t, b_kn], (Element::F32, &[128, 128]))
+            }
+            _ => {
+                let a_t = m.op(0, Op::Transpose { dims: vec![1, 0] }, &[a_km], (Element::Bf16, &[128, 256]));
+                let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+                m.op(0, Op::Dot(dot), &[a_t, b_kn], (Element::F32, &[128, 128]))
+            }
+        };
+        let orig = m.returns(&[out]);
+        let b200_1 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let dev = compile(orig.clone(), &Options::default(), &b200_1)
+            .expect("unbatched transpose(A_km) x B_kn compiles to 1-group TGMM");
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.grouped_tgmm")),
+            1,
+            "mode={mode}: expected 1-group rime.grouped_tgmm launch"
+        );
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")),
+            0,
+            "mode={mode}: expected zero transpose loops before TGMM"
+        );
+        let before = compile(orig, &Options::default(), &Target::default()).unwrap();
+        let after = compile(dev.program, &Options::default(), &Target::default()).unwrap();
+        let inputs = vec![before.inputs.iter().map(|&i| m.random.tensor(&before.tensors[i].shape)).collect()];
+        assert_eq!(run(&after, &inputs), run(&before, &inputs), "mode={mode}: TGMM IR must match Host");
+    }
 }
