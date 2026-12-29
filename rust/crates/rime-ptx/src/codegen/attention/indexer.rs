@@ -27,7 +27,7 @@ use crate::codegen::cost;
 use crate::codegen::gemm::derive_gemm_swizzle;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
-    align_up, checked_align_up, emit_smem_desc_addr, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
+    align_up, checked_align_up, emit_smem_desc_step, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
     encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
@@ -84,6 +84,23 @@ impl IndexerIntKind {
     }
 }
 
+/// Optional key-origin offset operand: `[1]` broadcast across rows or `[B]` per-row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IndexerOffset {
+    pub kind: IndexerIntKind,
+    pub per_row: bool,
+}
+
+impl IndexerOffset {
+    pub const fn broadcast(kind: IndexerIntKind) -> Self {
+        Self { kind, per_row: false }
+    }
+
+    pub const fn per_row(kind: IndexerIntKind) -> Self {
+        Self { kind, per_row: true }
+    }
+}
+
 /// Complete specification of a `rime.indexer_scores` kernel launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IndexerScoresSpec {
@@ -97,7 +114,7 @@ pub struct IndexerScoresSpec {
     pub chunk: u32,
     pub paged: Option<IndexerPages>,
     pub live: Option<IndexerIntKind>,
-    pub offset: Option<IndexerIntKind>,
+    pub offset: Option<IndexerOffset>,
     pub uses_pdl: bool,
 }
 
@@ -214,7 +231,7 @@ impl IndexerScoresSpec {
         (rows, queries, heads, width): (u32, u32, u32, u32),
         (total_keys, chunk): (u32, u32),
         paged: Option<IndexerPages>,
-        (live, offset, uses_pdl): (Option<IndexerIntKind>, Option<IndexerIntKind>, bool),
+        (live, offset, uses_pdl): (Option<IndexerIntKind>, Option<IndexerOffset>, bool),
     ) -> Self {
         Self { target_sm, dtype, rows, queries, heads, width, total_keys, chunk, paged, live, offset, uses_pdl }
     }
@@ -439,6 +456,10 @@ impl IndexerScoresSpec {
     }
 
     fn layout(self, facts: NvidiaTargetFacts) -> Result<IndexerLayout, AttentionPlanError> {
+        self.layout_with_seconds(facts).map(|(lay, _)| lay)
+    }
+
+    fn layout_with_seconds(self, facts: NvidiaTargetFacts) -> Result<(IndexerLayout, Option<f64>), AttentionPlanError> {
         let (d_pad_16, pack_heads, h_step, head_iters) = self.validate_dimensions()?;
         let m_ladder = self.m_ladder(IndexerBackend::MmaSync, pack_heads);
         let d_pad_64 = align_up(self.width, 64);
@@ -502,19 +523,18 @@ impl IndexerScoresSpec {
             .map(|lay| {
                 let secs = priced
                     .as_deref()
-                    .and_then(|p| indexer_layout_seconds(self, lay, &facts, p))
-                    .unwrap_or(f64::INFINITY);
+                    .and_then(|p| indexer_layout_seconds(self, lay, &facts, p));
                 (lay, secs)
             })
             .min_by(|(a, sa), (b, sb)| {
-                sa.total_cmp(sb)
+                sa.unwrap_or(f64::INFINITY)
+                    .total_cmp(&sb.unwrap_or(f64::INFINITY))
                     .then_with(|| (b.backend != IndexerBackend::MmaSync).cmp(&(a.backend != IndexerBackend::MmaSync)))
                     .then_with(|| b.k_resident.cmp(&a.k_resident))
                     .then_with(|| b.block_k.cmp(&a.block_k))
                     .then_with(|| b.block_m.cmp(&a.block_m))
                     .then_with(|| a.smem_bytes.cmp(&b.smem_bytes))
             })
-            .map(|(lay, _)| lay)
             .ok_or(last_err)
     }
 }
@@ -759,15 +779,23 @@ impl IndexerLayout {
     }
 }
 
-/// Plans `spec` on `facts` and returns both the legalized launch plan and the ranked layout choice
-/// so Stage 4 can carry the chosen layout directly into [`emit_indexer_scores_ptx_for_selection`].
+/// Ranked `rime.indexer_scores` plan together with its chosen layout and hardware cost quote.
+pub struct PlannedIndexerSelection {
+    pub planned: PlannedAttentionKernel,
+    pub selection: IndexerSelectedLayout,
+    pub seconds: Option<f64>,
+}
+
+/// Plans `spec` on `facts` and returns the legalized launch plan, ranked layout choice, and
+/// hardware cost-model runtime quote so Stage 4 carries the winner directly into
+/// [`emit_indexer_scores_ptx_for_selection`].
 pub fn plan_indexer_scores_with_selection(
     spec: IndexerScoresSpec,
     facts: NvidiaTargetFacts,
-) -> Result<(PlannedAttentionKernel, IndexerSelectedLayout), AttentionPlanError> {
-    let lay = spec.layout(facts)?;
+) -> Result<PlannedIndexerSelection, AttentionPlanError> {
+    let (lay, seconds) = spec.layout_with_seconds(facts)?;
     let planned = plan_indexer_scores_for_layout(spec, facts, lay)?;
-    Ok((planned, lay.selection()))
+    Ok(PlannedIndexerSelection { planned, selection: lay.selection(), seconds })
 }
 
 /// Plans `spec` on `facts` without emitting PTX.
@@ -775,7 +803,7 @@ pub fn plan_indexer_scores_with_facts(
     spec: IndexerScoresSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
-    plan_indexer_scores_with_selection(spec, facts).map(|(planned, _)| planned)
+    plan_indexer_scores_with_selection(spec, facts).map(|res| res.planned)
 }
 
 const fn uses_q_tma(spec: IndexerScoresSpec, lay: IndexerLayout) -> bool {
@@ -801,8 +829,9 @@ fn plan_indexer_scores_for_layout(
     if let Some(kind) = spec.live {
         operands.push(("p_live", fixed_buffer(kind.dtype_bit(), &[spec.rows])));
     }
-    if let Some(kind) = spec.offset {
-        operands.push(("p_offset", fixed_buffer(kind.dtype_bit(), &[1])));
+    if let Some(off) = spec.offset {
+        let len = if off.per_row { spec.rows } else { 1 };
+        operands.push(("p_offset", fixed_buffer(off.kind.dtype_bit(), &[len])));
     }
     let mut params: Vec<PtxParam> = operands
         .iter()
@@ -904,7 +933,7 @@ fn plan_indexer_scores_for_layout(
         spec.chunk,
         spec.paged.map_or(String::new(), |p| format!("_pg{}_{}p{}s", p.table_kind.tag(), p.per, p.size)),
         spec.live.map_or(String::new(), |k| format!("_lv{}", k.tag())),
-        spec.offset.map_or(String::new(), |k| format!("_off{}", k.tag())),
+        spec.offset.map_or(String::new(), |o| format!("_off{}{}", o.kind.tag(), if o.per_row { "r" } else { "" })),
     );
     Ok(PlannedAttentionKernel {
         target_sm: spec.target_sm,
@@ -1225,12 +1254,20 @@ fn emit_indexer_prologue(
             "cvta.to.global.u64 %rd_tbl, %rd_tbl;".into(),
         ]);
     }
-    if let Some(off_kind) = spec.offset {
+    if let Some(off) = spec.offset {
         body.extend([
             "ld.param.u64 %rd_off_p, [p_offset];".into(),
             "cvta.to.global.u64 %rd_off_p, %rd_off_p;".into(),
+        ]);
+        if off.per_row {
+            body.extend([
+                "mul.wide.u32 %rd_tmp, %r_batch, 4;".into(),
+                "add.u64 %rd_off_p, %rd_off_p, %rd_tmp;".into(),
+            ]);
+        }
+        body.extend([
             "ld.global.u32 %r_off, [%rd_off_p];".into(),
-            format!("{} %rd_off64, %r_off;", off_kind.widen_to_s64()),
+            format!("{} %rd_off64, %r_off;", off.kind.widen_to_s64()),
         ]);
     } else {
         body.push("mov.u64 %rd_off64, 0;".into());
@@ -1795,16 +1832,16 @@ fn build_blackwell_tcgen05_indexer_kernel(
         "mov.u32 %r_spar, 0;".into(),
     ]);
     let emit_tc5_k_steps = |body: &mut Vec<String>, acc_first: &str| {
+        let desc_expr = format!("{desc_hi}");
+        let (mut prev_q, mut prev_k) = (None, None);
         for step in 0..k_steps {
             let q_off_s = tma_atom_subtile_offset(lay.block_m, lay.atom_bytes, 32, step);
             let k_off_s = tma_atom_subtile_offset(lay.block_k, lay.atom_bytes, 32, step);
             let acc = if step == 0 { acc_first } else { "%p_acc_one" };
-            body.extend([
-                format!("add.u32 %r_step_a, %r_qbase, {q_off_s};"),
-                format!("add.u32 %r_step_b, %r_kbase, {k_off_s};"),
-            ]);
-            emit_smem_desc_addr(body, "%rd_desc_a", &format!("{desc_hi}"), "%r_step_a", "%rd_tmp");
-            emit_smem_desc_addr(body, "%rd_desc_b", &format!("{desc_hi}"), "%r_step_b", "%rd_tmp");
+            emit_smem_desc_step(body, ("%rd_desc_a", &desc_expr), ("%r_qbase", q_off_s, prev_q), ("%r_step_a", "%rd_tmp"));
+            emit_smem_desc_step(body, ("%rd_desc_b", &desc_expr), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
+            prev_q = Some(q_off_s);
+            prev_k = Some(k_off_s);
             body.push(format!(
                 "tcgen05.mma.cta_group::1.kind::f16 [%r_mma_out], %rd_desc_a, %rd_desc_b, %r_idesc, {acc};"
             ));
@@ -2172,17 +2209,19 @@ fn build_hopper_wgmma_indexer_kernel(
     }
     let emit_wgmma_steps = |body: &mut Vec<String>, zero_first: bool| {
         body.push("wgmma.fence.sync.aligned;".into());
+        let desc_expr = format!("{desc_base}");
+        let (mut prev_q, mut prev_k) = (None, None);
         for step in 0..k_steps {
             let q_off_s = tma_atom_subtile_offset(lay.block_m, lay.atom_bytes, 32, step);
             let k_off_s = tma_atom_subtile_offset(lay.block_k, lay.atom_bytes, 32, step);
             let scale_d = if zero_first && step == 0 { 0 } else { 1 };
-            body.extend([
-                "add.u32 %r_step_a, %r_qbase, %r_q_wg_off;".into(),
-                format!("add.u32 %r_step_a, %r_step_a, {q_off_s};"),
-                format!("add.u32 %r_step_b, %r_kbase, {k_off_s};"),
-            ]);
-            emit_smem_desc_addr(body, "%rd_desc_a", &format!("{desc_base}"), "%r_step_a", "%rd_tmp");
-            emit_smem_desc_addr(body, "%rd_desc_b", &format!("{desc_base}"), "%r_step_b", "%rd_tmp");
+            if step == 0 {
+                body.push("add.u32 %r_step_a, %r_qbase, %r_q_wg_off;".into());
+            }
+            emit_smem_desc_step(body, ("%rd_desc_a", &desc_expr), ("%r_step_a", q_off_s, prev_q), ("%r_step_a", "%rd_tmp"));
+            emit_smem_desc_step(body, ("%rd_desc_b", &desc_expr), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
+            prev_q = Some(q_off_s);
+            prev_k = Some(k_off_s);
             body.push(format!(
                 "wgmma.mma_async.sync.aligned.m64n{}k16.f32.{dtype_ptx}.{dtype_ptx} {{{d_list}}}, %rd_desc_a, %rd_desc_b, {scale_d}, 1, 1, 0, 0;",
                 lay.block_k
@@ -2828,47 +2867,53 @@ mod tests {
     #[test]
     fn indexer_scores_dense_paged_decode_unaligned_and_streaming_match_f64() {
         let cases = [
-            // Dense BF16 prefill with live skip + non-zero offset + chunk < total_keys (2-stage Q ring).
-            ("dense_bf16_live_off", TargetSm::Sm100a, MmaDType::Bf16, 2u32, 20u32, 4u32, 32u32, 160u32, 140u32, None, true, 12i32),
-            // Native Blackwell `tcgen05` K-resident (`S=72`, `H=4`, `D=128`, B128 atom-major swizzle, live + offset).
-            ("tc5_bf16_kres_d128_h4", TargetSm::Sm103a, MmaDType::Bf16, 1, 72, 4, 128, 160, 140, None, true, 6),
+            // Dense BF16 prefill with live skip + chunk < total_keys + per-row offsets (incl. negative & live skip).
+            ("dense_bf16_live_off", TargetSm::Sm100a, MmaDType::Bf16, 3u32, 20u32, 4u32, 32u32, 160u32, 140u32, None, true, &[-2i32, 12, 155][..]),
+            // Native Blackwell `tcgen05` K-resident (`S=72`, `H=4`, `D=128`, B128 atom-major swizzle, live + per-row offsets).
+            ("tc5_bf16_kres_d128_h4", TargetSm::Sm103a, MmaDType::Bf16, 3, 72, 4, 128, 160, 140, None, true, &[-1, 6, 155]),
             // Native Blackwell `tcgen05` single-head (`H=1`, `D=64`, chunk not multiple of 4 -> scalar epilogue).
-            ("tc5_f16_kres_d64_h1", TargetSm::Sm100a, MmaDType::F16, 1, 64, 1, 64, 70, 67, None, false, 0),
-            // Native Blackwell `tcgen05` 2-stage streaming (`D=528`, TMA Q + paged pool).
-            ("tc5_bf16_stream_d528_pg", TargetSm::Sm103a, MmaDType::Bf16, 1, 64, 3, 528, 80, 72, Some((2u32, 16u32)), true, 4),
+            ("tc5_f16_kres_d64_h1", TargetSm::Sm100a, MmaDType::F16, 1, 64, 1, 64, 70, 67, None, false, &[]),
+            // Native Blackwell `tcgen05` 2-stage streaming (`D=528`, TMA Q + paged pool, per-row offsets).
+            ("tc5_bf16_stream_d528_pg", TargetSm::Sm103a, MmaDType::Bf16, 2, 64, 3, 528, 80, 72, Some((2u32, 16u32)), true, &[4, 18]),
             // Native Blackwell `tcgen05` unaligned width (`D=20`, non-TMA zero-padded `u16` staging).
-            ("tc5_bf16_unaligned_d20", TargetSm::Sm103a, MmaDType::Bf16, 1, 64, 2, 20, 40, 40, None, false, 0),
-            // Native Hopper `wgmma` K-resident (`S=72`, `H=4`, `D=128`, 2 consumer WGs, paged pool).
-            ("wgmma_bf16_kres_d128_pg", TargetSm::Sm90a, MmaDType::Bf16, 1, 72, 4, 128, 144, 136, Some((4, 32)), true, 4),
+            ("tc5_bf16_unaligned_d20", TargetSm::Sm103a, MmaDType::Bf16, 1, 64, 2, 20, 40, 40, None, false, &[]),
+            // Native Hopper `wgmma` K-resident (`S=72`, `H=4`, `D=128`, 2 consumer WGs, paged pool, per-row offsets).
+            ("wgmma_bf16_kres_d128_pg", TargetSm::Sm90a, MmaDType::Bf16, 2, 72, 4, 128, 144, 136, Some((4, 32)), true, &[4, 18]),
             // Native Hopper `wgmma` single-head + streaming (`D=528`, `H=2`).
-            ("wgmma_f16_stream_d528_h2", TargetSm::Sm90a, MmaDType::F16, 1, 64, 2, 528, 70, 68, None, false, 0),
-            // Head-packed F16 decode (S=1, H=6 <= 16) over paged pool (`size % per == 0`, per=2, size=32 -> 16 entries/page).
-            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 2, 1, 6, 32, 72, 64, Some((2u32, 32u32)), true, 4),
+            ("wgmma_f16_stream_d528_h2", TargetSm::Sm90a, MmaDType::F16, 1, 64, 2, 528, 70, 68, None, false, &[]),
+            // Head-packed F16 decode (S=1, H=6 <= 16) over paged pool (`size % per == 0`, per=2, size=32 -> 16 entries/page), per-row offsets.
+            ("decode_f16_paged_h6", TargetSm::Sm90a, MmaDType::F16, 3, 1, 6, 32, 72, 64, Some((2u32, 32u32)), true, &[-2, 4, 70]),
             // Head-packed BF16 decode with H=20 (> 16, 2-stage Q ring) + boundary-split pow2 page (`per=6, size=16`, 3 entries/page) + unaligned D=20.
-            ("decode_bf16_h20_d20_split_pow2", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some((6, 16)), false, 0),
-            // Boundary-split non-pow2 page (`per=4, size=15`, 4 entries/page -> exercises 64-bit `div.u64`/`rem.u64` + `shr.u32`).
-            ("decode_bf16_split_nonpow2", TargetSm::Sm100a, MmaDType::Bf16, 2, 1, 4, 32, 30, 30, Some((4, 15)), true, 3),
+            ("decode_bf16_h20_d20_split_pow2", TargetSm::Sm80, MmaDType::Bf16, 1, 1, 20, 20, 48, 40, Some((6, 16)), false, &[]),
+            // Boundary-split non-pow2 page (`per=4, size=15`, 4 entries/page -> exercises 64-bit `div.u64`/`rem.u64` + `shr.u32`), broadcast offset.
+            ("decode_bf16_split_nonpow2", TargetSm::Sm100a, MmaDType::Bf16, 2, 1, 4, 32, 30, 30, Some((4, 15)), true, &[3]),
             // QSA `D=320, H=16` on `Sm103a`: K-resident beats streaming with no artificial width cap.
-            ("qsa_bf16_d320_h16", TargetSm::Sm103a, MmaDType::Bf16, 1, 2, 16, 320, 16, 16, None, false, 0),
+            ("qsa_bf16_d320_h16", TargetSm::Sm103a, MmaDType::Bf16, 1, 2, 16, 320, 16, 16, None, false, &[]),
             // Hardware SMEM exhaustion on `Sm89` (`101,376 B`, `D=528`): falls back to 2-stage streaming cleanly.
-            ("stream_bf16_d528_l4", TargetSm::Sm89, MmaDType::Bf16, 1, 4, 2, 528, 66, 66, None, false, 0),
-            // Dense S32 negative offset (`offset=-1, chunk=2`): column 0 must score exact 0.0, column 1 reads key 0.
-            ("dense_bf16_neg_off", TargetSm::Sm100a, MmaDType::Bf16, 1, 2, 2, 16, 4, 2, None, false, -1),
+            ("stream_bf16_d528_l4", TargetSm::Sm89, MmaDType::Bf16, 1, 4, 2, 528, 66, 66, None, false, &[]),
+            // Dense S32 negative broadcast offset (`offset=-1, chunk=2`): column 0 must score exact 0.0, column 1 reads key 0.
+            ("dense_bf16_neg_off", TargetSm::Sm100a, MmaDType::Bf16, 1, 2, 2, 16, 4, 2, None, false, &[-1]),
         ];
-        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_cfg, has_live, offset) in &cases {
+        for &(tag, sm, dtype, rows, queries, heads, width, total_keys, chunk, page_cfg, has_live, offsets) in &cases {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let paged = page_cfg.map(|(per, size)| {
                 let page_size = size.div_ceil(per);
                 let max_pages = (total_keys * per).div_ceil(size);
                 IndexerPages { num_pages: rows * max_pages + 1, page_size, max_pages, per, size, table_kind: IndexerIntKind::S32 }
             });
+            let offset_spec = match offsets.len() {
+                0 => None,
+                1 => Some(IndexerOffset::broadcast(IndexerIntKind::S32)),
+                n if n == rows as usize => Some(IndexerOffset::per_row(IndexerIntKind::S32)),
+                n => panic!("{tag}: unexpected offsets len {n} for rows={rows}"),
+            };
             let spec = IndexerScoresSpec::new(
                 sm,
                 dtype,
                 (rows, queries, heads, width),
                 (total_keys, chunk),
                 paged,
-                (has_live.then_some(IndexerIntKind::S32), (offset != 0).then_some(IndexerIntKind::S32), false),
+                (has_live.then_some(IndexerIntKind::S32), offset_spec, false),
             );
             let emitted = emit_indexer_scores_ptx_with_facts(spec, facts)
                 .unwrap_or_else(|e| panic!("{tag}: {e:?}"));
@@ -2928,9 +2973,9 @@ mod tests {
                 args.push(("p_live", Argument::Buffer { buffer: buffers.len(), first: 0 }));
                 buffers.push(i32_bytes(&live));
             }
-            if offset != 0 {
+            if !offsets.is_empty() {
                 args.push(("p_offset", Argument::Buffer { buffer: buffers.len(), first: 0 }));
-                buffers.push(i32_bytes(&[offset]));
+                buffers.push(i32_bytes(offsets));
             }
             let out_idx = buffers.len();
             args.push(("p_out", Argument::Buffer { buffer: out_idx, first: 0 }));
@@ -2942,9 +2987,14 @@ mod tests {
                 outcome.buffers[out_idx].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
 
             for b in 0..rows as usize {
+                let row_off = match offsets.len() {
+                    0 => 0i64,
+                    1 => i64::from(offsets[0]),
+                    _ => i64::from(offsets[b]),
+                };
                 for s in 0..queries as usize {
                     for lk in 0..chunk as usize {
-                        let key = i64::from(offset) + lk as i64;
+                        let key = row_off + lk as i64;
                         let within = key >= 0
                             && key < i64::from(total_keys)
                             && (!has_live || key < i64::from(live[b]));
@@ -3014,42 +3064,41 @@ mod tests {
         // Behavioral high-bit U32 (`offset=0xffff_ffff` must NOT wrap to -1; `live=0xffff_ffff` must NOT skip)
         // and out-of-range page IDs (`-1` and `num_pages` must mask to exact 0.0 without OOB reads).
         let (q_bytes, q64) = to_narrow_bytes(&[1.0f32; 16], MmaDType::Bf16);
-        let (k_bytes, k64) = to_narrow_bytes(&[2.0f32; 32], MmaDType::Bf16);
+        let (_, k64) = to_narrow_bytes(&[2.0f32; 32], MmaDType::Bf16);
         let u32_off_spec = IndexerScoresSpec::new(
             TargetSm::Sm100a,
             MmaDType::Bf16,
-            (1, 1, 1, 16),
+            (2, 1, 1, 16),
             (2, 2),
             None,
-            (Some(IndexerIntKind::U32), Some(IndexerIntKind::U32), false),
+            (Some(IndexerIntKind::U32), Some(IndexerOffset::per_row(IndexerIntKind::U32)), false),
         );
         let u32_em = emit_indexer_scores_ptx_with_facts(u32_off_spec, sm100).unwrap();
-        let u32_run = |live_w: u32, off_w: u32| -> Vec<f32> {
-            let args = [
-                q_arg(&u32_em, u32_off_spec),
-                ("p_k", Argument::Buffer { buffer: 1, first: 0 }),
-                ("p_live", Argument::Buffer { buffer: 2, first: 0 }),
-                ("p_offset", Argument::Buffer { buffer: 3, first: 0 }),
-                ("p_out", Argument::Buffer { buffer: 4, first: 0 }),
-                ("scale", Argument::Word(u64::from(1.0f32.to_bits()))),
-            ];
-            let res = numbers::launch(
-                &u32_em,
-                &args,
-                vec![
-                    q_bytes.clone(),
-                    k_bytes.clone(),
-                    live_w.to_le_bytes().to_vec(),
-                    off_w.to_le_bytes().to_vec(),
-                    vec![0xabu8; 8],
-                ],
-            )
-            .unwrap();
-            res.buffers[4].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect()
-        };
-        assert_eq!(u32_run(u32::MAX, u32::MAX), vec![0.0, 0.0], "U32 offset=0xffffffff must not wrap to key 0");
+        let (q2_bytes, _) = to_narrow_bytes(&[1.0f32; 32], MmaDType::Bf16);
+        let (k2_bytes, _) = to_narrow_bytes(&[2.0f32; 64], MmaDType::Bf16);
+        let u32_args = [
+            q_arg(&u32_em, u32_off_spec),
+            ("p_k", Argument::Buffer { buffer: 1, first: 0 }),
+            ("p_live", Argument::Buffer { buffer: 2, first: 0 }),
+            ("p_offset", Argument::Buffer { buffer: 3, first: 0 }),
+            ("p_out", Argument::Buffer { buffer: 4, first: 0 }),
+            ("scale", Argument::Word(u64::from(1.0f32.to_bits()))),
+        ];
+        let mut live_u32 = Vec::with_capacity(8);
+        live_u32.extend_from_slice(&u32::MAX.to_le_bytes());
+        live_u32.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut off_u32 = Vec::with_capacity(8);
+        off_u32.extend_from_slice(&0u32.to_le_bytes());
+        off_u32.extend_from_slice(&u32::MAX.to_le_bytes());
+        let u32_res = numbers::launch(
+            &u32_em,
+            &u32_args,
+            vec![q2_bytes, k2_bytes, live_u32, off_u32, vec![0xabu8; 16]],
+        )
+        .unwrap();
+        let u32_got: Vec<f32> = u32_res.buffers[4].as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
         let dot_want: f32 = (0..16).map(|d| (q64[d] * k64[d]) as f32).sum();
-        assert_eq!(u32_run(u32::MAX, 0), vec![dot_want, dot_want], "U32 live=0xffffffff must keep all keys");
+        assert_eq!(u32_got, vec![dot_want, dot_want, 0.0, 0.0], "per-row U32 live/offset=0xffffffff must keep row 0 and mask row 1");
 
         let (pool_bytes, _) = to_narrow_bytes(&[2.0f32; 4 * 16], MmaDType::Bf16);
         for table_kind in [IndexerIntKind::S32, IndexerIntKind::U32] {
@@ -3059,7 +3108,7 @@ mod tests {
                 (1, 1, 1, 16),
                 (12, 12),
                 Some(IndexerPages { num_pages: 1, page_size: 4, max_pages: 3, per: 1, size: 4, table_kind }),
-                (Some(table_kind), Some(table_kind), false),
+                (Some(table_kind), Some(IndexerOffset::broadcast(table_kind)), false),
             );
             let pg_em = emit_indexer_scores_ptx_with_facts(pg_spec, sm100).unwrap();
             let pg_args = [
@@ -3108,7 +3157,7 @@ mod tests {
                 (1, queries, heads, 16),
                 (4, 4),
                 None,
-                (Some(IndexerIntKind::S32), Some(IndexerIntKind::S32), false),
+                (Some(IndexerIntKind::S32), Some(IndexerOffset::broadcast(IndexerIntKind::S32)), false),
             );
             let nan_em = emit_indexer_scores_ptx_with_facts(nan_spec, facts).unwrap();
             let nan_args = [
