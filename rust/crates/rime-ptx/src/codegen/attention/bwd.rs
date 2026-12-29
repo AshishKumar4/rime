@@ -7733,10 +7733,19 @@ fn emit_staged_grads_bar(
         "L_QG_ITEM:".into(),
         format!("setp.ge.u32 %p_go, %r_go_i, {total};"),
         "@%p_go bra L_QG_DONE;".into(),
-        format!("div.u32 %r_go_row, %r_go_i, {per_row};"),
-        format!("mul.lo.u32 %r_go_j, %r_go_row, {per_row};"),
-        "sub.u32 %r_go_j, %r_go_i, %r_go_j;".into(),
     ]);
+    if per_row.is_power_of_two() {
+        body.extend([
+            format!("shr.u32 %r_go_row, %r_go_i, {};", per_row.trailing_zeros()),
+            format!("and.b32 %r_go_j, %r_go_i, {};", per_row - 1),
+        ]);
+    } else {
+        body.extend([
+            format!("div.u32 %r_go_row, %r_go_i, {per_row};"),
+            format!("mul.lo.u32 %r_go_j, %r_go_row, {per_row};"),
+            "sub.u32 %r_go_j, %r_go_i, %r_go_j;".into(),
+        ]);
+    }
     let eff_head = if side == Side::Query && spec.packed_heads > 1 {
         let p = spec.packed_heads;
         if p.is_power_of_two() {
@@ -10763,7 +10772,7 @@ fn emit_mma_sync_gemm_on(
         return;
     }
     for ks in 0..k_steps {
-        if ks > 0 && !double_b && n_groups >= 16 {
+        if ks > 0 && !double_b && !use_x4_b && n_groups >= 16 {
             body.push("bar.warp.sync 0xffffffff;".into());
         }
         let k_elem_off = ks * mk;
@@ -11728,18 +11737,21 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // `S`/`dP -> dS` in two 64-key halves so `%f_s` and `%f_dp` allocate 32+32 regs instead of 64+64 (`-64` regs).
     let split_keys_halves =
         keys_walk && !split_sdp && !spec.surface.delta && s_regs >= 64 && spec.block_kv == 128 && grid.cols == 1;
-    // For 128x128 non-deterministic `bias_grads` (`separable`, `dense`, `alibi`), run `split_sdp` Phases 1 and 2
-    // in two 64-key halves so `%f_s` allocates 32 regs instead of 64 (`-32` regs, 0 B spills on `value_dim = 32`).
+    // Run `split_sdp` Phases 1 and 2 in two `block_kv / 2` halves so `%f_s` allocates half as many regs
+    // (`-32` regs on `128x128` `bias_grads`, `-16` regs on `160`-accumulator `64x64 D=128` -> `144` accs, `0 B` spill).
     let split_sdp_halves = split_sdp
         && !q_2frag
         && !keys_walk
         && !uses_f16_ds_scale(spec)
         && !spec.surface.deterministic
         && !spec.surface.orders_band_grads()
-        && spec.surface.bias_grads
-        && spec.block_kv == 128
         && grid.cols == 1
-        && s_regs >= 64;
+        && ((spec.surface.bias_grads && spec.block_kv == 128 && s_regs >= 64)
+            || (spec.makes_key_grads()
+                && spec.block_kv >= 64
+                && (spec.block_kv / 2).is_multiple_of(16)
+                && s_regs >= 32
+                && dk_regs + dv_regs + s_regs >= 160));
     let s_regs_alloc = if split_keys_halves || split_sdp_halves { s_regs / 2 } else { s_regs };
 
     let mut body: Vec<String> = Vec::with_capacity(256);
@@ -12034,7 +12046,33 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         }
     };
     let adds_dq_outer = walk_adds_dq(spec);
-    let dq_bank_outer = if !keys_walk && split_sdp && dq_regs <= s_regs_alloc { "%f_s" } else { "%f_dq" };
+    // On non-`q_2frag` KV-stationary backward where `dK + dV + dQ > 160` accumulators (e.g. `sm_86` `64x64 D=128`),
+    // slice `dQ` across 2 or 4 column blocks reusing `%f_s` (`<= s_regs_alloc`, dropping peak accumulators to
+    // `<= 144` with zero separate `%f_dq` bank).
+    let dq_slices = if !q_2frag
+        && !keys_walk
+        && adds_dq_outer
+        && split_sdp
+        && spec.makes_key_grads()
+        && !spec.surface.delta
+        && grid.cols == 1
+        && head_cols >= 128
+        && dk_regs + dv_regs + dq_regs > 160
+        && spec.surface.rope_pullback.is_none_or(|b| !b.query || b.rope.interleaved)
+    {
+        [2u32, 4]
+            .into_iter()
+            .find(|&s| head_cols.is_multiple_of(s) && (head_cols / s).is_multiple_of(16) && dq_regs / s <= s_regs_alloc)
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    let split_dq_slices = dq_slices > 1;
+    let dq_bank_outer = if split_dq_slices || (!keys_walk && split_sdp && dq_regs <= s_regs_alloc) {
+        "%f_s"
+    } else {
+        "%f_dq"
+    };
     let dq_row_f32_bytes = head_cols * 4;
     let dq_tile_f32_bytes = spec.block_q * dq_row_f32_bytes;
     // 128B-coalesced SMEM-staged `dQ` reduction reusing the now-free `P + dS` region (`2 * p_bytes`) inside
@@ -12042,6 +12080,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // conflicts via `(row & 3) << 5` XOR swizzle.
     let coalesced_smem_dq = !uses_tma
         && !keys_walk
+        && !split_dq_slices
         && adds_dq_outer
         && spec.makes_key_grads()
         && !spec.surface.delta
@@ -12062,6 +12101,36 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         ([("%r_q_addr", raw_q_tile, "Q"), ("%r_do_addr", raw_do_tile, "DO")], [("%r_k_addr", raw_k_tile, "K"), ("%r_v_addr", raw_v_tile, "V")])
     } else {
         ([("%r_k_addr", raw_k_tile, "K"), ("%r_v_addr", raw_v_tile, "V")], [("%r_q_addr", raw_q_tile, "Q"), ("%r_do_addr", raw_do_tile, "DO")])
+    };
+    let emit_dq_atomic_slice = |body: &mut Vec<String>, first: u32, len: u32| {
+        if let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) {
+            emit_two_row_fused_rope_write(
+                body,
+                spec,
+                Side::Query,
+                rope,
+                (first, len),
+                "%rd_dq_base",
+                ("%r_bid_bh", "%r_q_head"),
+                ("%r_seq_q", "%r_q_tok"),
+                |i| format!("{dq_bank_outer}{i}"),
+                true,
+                &format!("L_MS_DQ_{first}"),
+            );
+        } else {
+            emit_two_row_matrix_write(
+                body,
+                spec,
+                Side::Query,
+                (spec.head_dim, first, len / 8),
+                "%rd_dq_base",
+                ("%r_bid_bh", "%r_q_head"),
+                ("%r_seq_q", "%r_q_tok"),
+                dq_bank_outer,
+                true,
+                &format!("L_MS_DQ_{first}"),
+            );
+        }
     };
     let step = |body: &mut Vec<String>| {
         if staged {
@@ -12113,9 +12182,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         };
         let heavy_surface = spec.surface.dropout.is_some() || spec.surface.bias.is_some() || spec.surface.bias_grads;
         let tight_surface = heavy_surface && (s_regs >= 64 || spec.softcap);
-        let s_double_b = (dk_regs + dv_regs + s_regs) < 160 && !tight_surface;
+        let s_double_b = (dk_regs + dv_regs + s_regs_alloc) < 160 && !tight_surface;
         let dkv_double_b = (dk_regs + dv_regs) <= 128 && !tight_surface;
-        let dq_double_b = (dk_regs + dv_regs + dq_regs) < 160 && !tight_surface;
+        let dq_double_b = (dk_regs + dv_regs + dq_regs / dq_slices) < 160 && !tight_surface;
         let emit_s_gemm = |body: &mut Vec<String>, first: u32, len: u32| {
             emit_mma_sync_gemm(
                 body, (spec.dtype, splits_products(spec), Halved::Neither), uses_tma,
@@ -12131,10 +12200,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         };
         if split_sdp_halves {
             let half_grid = WarpGrid { rows: grid.rows, cols: 2 };
-            // Phase 1 in two 64-key halves (`%f_s0..31` reused across halves).
+            let half_kv = spec.block_kv / 2;
+            // Phase 1 in two `half_kv`-key halves (`%f_s0..s_regs_alloc` reused across halves).
             for half in 0..2u32 {
-                let first = half * 64;
-                emit_s_gemm(body, first, 64);
+                let first = half * half_kv;
+                emit_s_gemm(body, first, half_kv);
                 if half == 0 {
                     emit_normalize_lse(body, "%f_lse0", "%p_in_row");
                     emit_normalize_lse(body, "%f_lse1", "%p_in_row");
@@ -12142,10 +12212,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 body.push(format!("mov.u32 %r_wcol, {half};"));
                 emit_two_row_bwd_p_stage_phase1(body, spec, uses_tma, p_swizzle, half_grid, spec.block_kv, "%r_kv_base");
             }
-            // Phase 2 in two 64-key halves (`%f_s0..31` reused across halves).
+            // Phase 2 in two `half_kv`-key halves (`%f_s0..s_regs_alloc` reused across halves).
             for half in 0..2u32 {
-                let first = half * 64;
-                emit_dp_gemm(body, "%f_s", first, 64);
+                let first = half * half_kv;
+                emit_dp_gemm(body, "%f_s", first, half_kv);
                 body.push(format!("mov.u32 %r_wcol, {half};"));
                 if first == 0 {
                     body.push("mov.u32 %r_kv_w, %r_kv_base;".into());
@@ -12311,6 +12381,32 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
             return;
         }
+        if split_dq_slices {
+            let slice_cols = head_cols / dq_slices;
+            let slice_regs = dq_regs / dq_slices;
+            for slice in 0..dq_slices {
+                let first = slice * slice_cols;
+                emit_mma_sync_gemm(
+                    body,
+                    (spec.dtype, splits_products(spec), Halved::Neither),
+                    uses_tma,
+                    (p_swizzle, d_swizzle),
+                    (spec.block_q, (first, slice_cols, spec.head_cols()), spec.block_kv),
+                    (false, true),
+                    ("%r_ds_addr", "%r_k_addr"),
+                    dq_bank_outer,
+                    true,
+                    (false, staged),
+                    dq_double_b,
+                );
+                if f16_ds {
+                    emit_f16_ds_scale_bank(body, dq_bank_outer, slice_regs, "%f_ds_scale", &format!("MS_DQ_{slice}"));
+                }
+                emit_dq_atomic_slice(body, first, slice_cols);
+            }
+            emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
+            return;
+        }
         grid.emit_parts(body, &dq_parts, "MS_DQ", |body, first, len| {
             emit_mma_sync_gemm(
                 body,
@@ -12338,7 +12434,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         }
     };
     let dq_store = |body: &mut Vec<String>| {
-        if spec.surface.delta || keys_walk || !adds_dq_outer {
+        if spec.surface.delta || keys_walk || !adds_dq_outer || split_dq_slices {
             return;
         }
         if coalesced_smem_dq {
@@ -12378,36 +12474,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             body.push("L_MS_DQ_SMEM_DONE:".into());
             return;
         }
-        grid.emit_parts(body, &dq_parts, "MS_DQW", |body, first, len| {
-            if let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) {
-                emit_two_row_fused_rope_write(
-                    body,
-                    spec,
-                    Side::Query,
-                    rope,
-                    (first, len),
-                    "%rd_dq_base",
-                    ("%r_bid_bh", "%r_q_head"),
-                    ("%r_seq_q", "%r_q_tok"),
-                    |i| format!("{dq_bank_outer}{i}"),
-                    true,
-                    &format!("L_MS_DQ_{first}"),
-                );
-            } else {
-                emit_two_row_matrix_write(
-                    body,
-                    spec,
-                    Side::Query,
-                    (spec.head_dim, first, len / 8),
-                    "%rd_dq_base",
-                    ("%r_bid_bh", "%r_q_head"),
-                    ("%r_seq_q", "%r_q_tok"),
-                    dq_bank_outer,
-                    true,
-                    &format!("L_MS_DQ_{first}"),
-                );
-            }
-        });
+        grid.emit_parts(body, &dq_parts, "MS_DQW", &emit_dq_atomic_slice);
     };
     // A stage's copies: a query tile and its output gradient, or where the CTA walks the keys a key tile and its values.
     let (side, seq, copies) = if keys_walk {
@@ -13322,7 +13389,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             PtxRegDecl::bank(PtxType::F32, "%f_dp", if split_sdp { 1 } else { s_regs_alloc }),
             PtxRegDecl::bank(PtxType::F32, "%f_dk", if keys_walk || !spec.makes_key_grads() { 1 } else { dk_regs }),
             PtxRegDecl::bank(PtxType::F32, "%f_dv", if keys_walk || !spec.makes_key_grads() { 1 } else { dv_regs }),
-            PtxRegDecl::bank(PtxType::F32, "%f_dq", if !keys_walk && split_sdp && dq_regs <= s_regs_alloc { 1 } else { dq_regs }),
+            PtxRegDecl::bank(PtxType::F32, "%f_dq", if dq_bank_outer == "%f_s" { 1 } else { dq_regs }),
             PtxRegDecl::named(
                 PtxType::F32,
                 &[
@@ -13359,12 +13426,61 @@ pub(super) fn products_tile_bytes(spec: &AttentionCodegenSpec) -> u32 {
 /// `dP` product (`emit_dp_product`) over a tile of `dO` and the rows of `O` in `V`'s place, and read off its diagonal.
 /// One CTA a tile of `block_q` queries of a head, as the forward's grid; 128 threads, with the tensor memory the planner
 /// gives it (`plan::output_delta_resources`, whose shared memory its two tiles fill).
-/// Coalesced warp-per-row FP32 vector dot-product + fused gate pullback kernel for default (`!accurate`)
-/// `rime.attention_delta`: zero SMEM, zero TMEM, 512 threads (16 warps × 1 row/warp strided by 16 over `block_q`),
-/// 100%-coalesced 16-byte FP32 vectorized loads/stores across all 32 lanes, hoisted `D_init` load overlapping with
-/// vector loads and warp reduction, and exact rounded 16-bit `dO_eff` matching `ptr_do_eff` when gated.
+/// Unpacks `words` packed 16-bit pairs (`{src_prefix}0..{words}`) into `2 * words` FP32 registers (`{dst_prefix}0..`).
+fn emit_unpack_16_pairs(body: &mut Vec<String>, dtype: MmaDType, words: u32, src_prefix: &str, dst_prefix: &str) {
+    for i in 0..words {
+        match dtype {
+            MmaDType::F16 => body.extend([
+                format!("mov.b32 {{%h_lo, %h_hi}}, {src_prefix}{i};"),
+                format!("cvt.f32.f16 {dst_prefix}{}, %h_lo;", 2 * i),
+                format!("cvt.f32.f16 {dst_prefix}{}, %h_hi;", 2 * i + 1),
+            ]),
+            _ => body.extend([
+                format!("shl.b32 %r_cvt, {src_prefix}{i}, 16;"),
+                format!("mov.b32 {dst_prefix}{}, %r_cvt;", 2 * i),
+                format!("and.b32 %r_cvt, {src_prefix}{i}, 0xFFFF0000;"),
+                format!("mov.b32 {dst_prefix}{}, %r_cvt;", 2 * i + 1),
+            ]),
+        }
+    }
+}
+
+/// Loads `n ∈ {4, 8}` contiguous 16-bit elements (`n / 2` packed 32-bit words) from `[{ptr} + {byte_off}]`.
+fn emit_load_16_vec(body: &mut Vec<String>, pred: &str, ptr: &str, byte_off: u32, words_prefix: &str, n: u32) {
+    debug_assert!(matches!(n, 4 | 8));
+    let words = n / 2;
+    body.extend((0..words).map(|i| format!("mov.b32 {words_prefix}{i}, 0;")));
+    if words == 4 {
+        body.push(format!(
+            "@{pred} ld.global.v4.b32 {{{words_prefix}0, {words_prefix}1, {words_prefix}2, {words_prefix}3}}, [{ptr} + {byte_off}];"
+        ));
+    } else {
+        body.push(format!(
+            "@{pred} ld.global.v2.b32 {{{words_prefix}0, {words_prefix}1}}, [{ptr} + {byte_off}];"
+        ));
+    }
+}
+
+/// Loads `n ∈ {4, 8}` contiguous FP32 elements from `[{ptr} + {byte_off}]` into `{dst}0..{n}`.
+fn emit_load_f32_vec(body: &mut Vec<String>, pred: &str, ptr: &str, byte_off: u32, dst: &str, n: u32) {
+    debug_assert!(matches!(n, 4 | 8));
+    body.extend((0..n).map(|i| format!("mov.f32 {dst}{i}, 0f00000000;")));
+    body.push(format!(
+        "@{pred} ld.global.v4.f32 {{{dst}0, {dst}1, {dst}2, {dst}3}}, [{ptr} + {byte_off}];"
+    ));
+    if n == 8 {
+        body.push(format!(
+            "@{pred} ld.global.v4.f32 {{{dst}4, {dst}5, {dst}6, {dst}7}}, [{ptr} + {}];",
+            byte_off + 16
+        ));
+    }
+}
+
+/// Coalesced subwarp-per-row FP32 vector dot-product + fused gate pullback kernel for default (`!accurate`)
+/// `rime.attention_delta`: zero SMEM, zero TMEM, 512 threads packed into warp-converged subwarps (`row_lanes ∈ {4, 8, 16, 32}`),
+/// 100%-coalesced 16-byte `LDG.E.128`/`STG.E.128` vector loads/stores with overlapped `dO`/`O`/`gate` reads, hoisted `D_init`
+/// overlapping vector loads and subwarp butterfly reduction, and exact rounded 16-bit `dO_eff` matching `ptr_do_eff` when gated.
 fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<PtxParam>, threads: u32) -> PtxKernel {
-    let warps = threads / 32;
     let (bq, dv) = (spec.block_q, spec.value_dim);
     let grad = grad_tile(spec).0;
     let do_wide = grad == MmaDType::Tf32;
@@ -13372,77 +13488,36 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let do_elem = if do_wide { 4 } else { elem };
     let o_elem = if o_wide { 4 } else { elem };
-    // Cap at 4 elements (16-byte FP32 `v4.f32` vector) so all 32 warp lanes access contiguous
-    // 512-byte (16-sector) chunks with zero stride gaps on FP32 `O`, `dO`, and `dO_eff`.
-    let vec_w = if dv.is_multiple_of(4) && dv >= 128 {
-        4u32
-    } else if dv.is_multiple_of(2) && dv >= 64 {
-        2
-    } else {
-        1
-    };
-    let iters = dv.div_ceil(32 * vec_w);
-    let need_col_check = !dv.is_multiple_of(32 * vec_w);
+    // `tile_family` guarantees `dv % (16 / elem) == 0`, so `vec_w = 16 / max(do_elem, o_elem) ∈ {4, 8}`
+    // always divides `dv` and issues full 16-byte `LDG.E.128`/`STG.E.128` transactions.
+    let vec_w = 16 / do_elem.max(o_elem);
+    debug_assert!(matches!(vec_w, 4 | 8) && dv.is_multiple_of(vec_w));
+    let mut row_lanes = (dv / vec_w).clamp(1, 32).next_power_of_two().max(4);
+    while row_lanes < 32 && !bq.is_multiple_of(32 / row_lanes) {
+        row_lanes *= 2;
+    }
+    let subwarps = threads / row_lanes;
+    let iters = dv.div_ceil(row_lanes * vec_w);
+    let need_col_check = !dv.is_multiple_of(row_lanes * vec_w);
     let gate = spec.surface.gate;
 
-    let emit_unpack_16 = |body: &mut Vec<String>, dtype: MmaDType, words: u32, src_prefix: &str, dst_prefix: &str| {
-        for i in 0..words {
-            match dtype {
-                MmaDType::F16 => body.extend([
-                    format!("mov.b32 {{%h_lo, %h_hi}}, {src_prefix}{i};"),
-                    format!("cvt.f32.f16 {dst_prefix}{}, %h_lo;", 2 * i),
-                    format!("cvt.f32.f16 {dst_prefix}{}, %h_hi;", 2 * i + 1),
-                ]),
-                _ => body.extend([
-                    format!("shl.b32 %r_cvt, {src_prefix}{i}, 16;"),
-                    format!("mov.b32 {dst_prefix}{}, %r_cvt;", 2 * i),
-                    format!("and.b32 %r_cvt, {src_prefix}{i}, 0xFFFF0000;"),
-                    format!("mov.b32 {dst_prefix}{}, %r_cvt;", 2 * i + 1),
-                ]),
-            }
+    let emit_store_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, n: u32| {
+        debug_assert!(matches!(n, 4 | 8));
+        if n == 8 {
+            body.push(format!(
+                "@{pred} st.global.v4.b32 [{ptr} + 0], {{{words_prefix}0, {words_prefix}1, {words_prefix}2, {words_prefix}3}};"
+            ));
+        } else {
+            body.push(format!(
+                "@{pred} st.global.v2.b32 [{ptr} + 0], {{{words_prefix}0, {words_prefix}1}};"
+            ));
         }
     };
-    let emit_unpack_16_scalar = |body: &mut Vec<String>, dtype: MmaDType, src_h: &str, dst_f: &str| {
-        match dtype {
-            MmaDType::F16 => body.push(format!("cvt.f32.f16 {dst_f}, {src_h};")),
-            _ => body.extend([
-                format!("mov.b32 %r_cvt, {{{src_h}, {src_h}}};"),
-                "shl.b32 %r_cvt, %r_cvt, 16;".into(),
-                format!("mov.b32 {dst_f}, %r_cvt;"),
-            ]),
-        }
-    };
-    let emit_load_f32_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, dst: &str, n: u32| {
-        body.extend((0..n).map(|i| format!("mov.f32 {dst}{i}, 0f00000000;")));
-        match n {
-            4 => body.push(format!("@{pred} ld.global.v4.f32 {{{dst}0, {dst}1, {dst}2, {dst}3}}, [{ptr} + 0];")),
-            2 => body.push(format!("@{pred} ld.global.v2.f32 {{{dst}0, {dst}1}}, [{ptr} + 0];")),
-            _ => body.push(format!("@{pred} ld.global.f32 {dst}0, [{ptr} + 0];")),
-        }
-    };
-    let emit_load_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, n: u32| match n {
-        4 => {
-            body.extend((0..2).map(|i| format!("mov.b32 {words_prefix}{i}, 0;")));
-            body.push(format!("@{pred} ld.global.v2.b32 {{{words_prefix}0, {words_prefix}1}}, [{ptr} + 0];"));
-        }
-        2 => {
-            body.push(format!("mov.b32 {words_prefix}0, 0;"));
-            body.push(format!("@{pred} ld.global.b32 {words_prefix}0, [{ptr} + 0];"));
-        }
-        _ => {
-            body.push("mov.b16 %h_lo, 0;".into());
-            body.push(format!("@{pred} ld.global.b16 %h_lo, [{ptr} + 0];"));
-        }
-    };
-    let emit_store_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, n: u32| match n {
-        4 => body.push(format!("@{pred} st.global.v2.b32 [{ptr} + 0], {{{words_prefix}0, {words_prefix}1}};")),
-        2 => body.push(format!("@{pred} st.global.b32 [{ptr} + 0], {words_prefix}0;")),
-        _ => body.push(format!("@{pred} st.global.b16 [{ptr} + 0], %h_lo;")),
-    };
-    let emit_store_f32_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, src: &str, n: u32| match n {
-        4 => body.push(format!("@{pred} st.global.v4.f32 [{ptr} + 0], {{{src}0, {src}1, {src}2, {src}3}};")),
-        2 => body.push(format!("@{pred} st.global.v2.f32 [{ptr} + 0], {{{src}0, {src}1}};")),
-        _ => body.push(format!("@{pred} st.global.f32 [{ptr} + 0], {src}0;")),
+    let emit_store_f32_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, src: &str, n: u32| {
+        debug_assert_eq!(n, 4);
+        body.push(format!(
+            "@{pred} st.global.v4.f32 [{ptr} + 0], {{{src}0, {src}1, {src}2, {src}3}};"
+        ));
     };
 
     let mut body: Vec<String> = Vec::with_capacity(256);
@@ -13451,9 +13526,9 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     }
     body.extend([
         "mov.u32 %r_tid, %tid.x;".into(),
-        "and.b32 %r_lane, %r_tid, 31;".into(),
-        "shr.u32 %r_warp, %r_tid, 5;".into(),
-        "setp.eq.u32 %p_w0, %r_lane, 0;".into(),
+        format!("and.b32 %r_slane, %r_tid, {};", row_lanes - 1),
+        format!("shr.u32 %r_sub, %r_tid, {};", row_lanes.trailing_zeros()),
+        "setp.eq.u32 %p_w0, %r_slane, 0;".into(),
         "mov.u32 %r_bid_q, %ctaid.x;".into(),
         format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {bq};"),
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
@@ -13476,7 +13551,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     }
     surface::emit_forward_heads(&mut body, spec);
     body.extend([
-        "mov.u32 %r_row, %r_warp;".into(),
+        "mov.u32 %r_row, %r_sub;".into(),
         "L_DV_ROW:".into(),
         format!("setp.ge.u32 %p_done, %r_row, {bq};"),
         "@%p_done bra L_DV_EXIT;".into(),
@@ -13484,7 +13559,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         "setp.lt.u32 %p_in_q, %r_tok, %r_seq_q;".into(),
         "and.pred %p_w0_q, %p_in_q, %p_w0;".into(),
     ]);
-    // Hoist lane 0's `D_init` load before the row's `dO`/`O`/`gate` vector loads and warp butterfly reduction.
+    // Hoist subwarp leader's `D_init` load before the row's `dO`/`O`/`gate` vector loads and butterfly reduction.
     surface::emit_stats_row_offset(&mut body, ("%r_bid_bh", "%r_tok"), "%rd_dq_ptr");
     body.extend([
         "add.u64 %rd_dq_ptr, %rd_dq_base, %rd_off;".into(),
@@ -13514,12 +13589,8 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let cvt2 = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
     let cvt1 = if spec.dtype == MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
     for step in 0..iters {
-        let base_c = step * 32 * vec_w;
-        body.push(if vec_w == 1 {
-            "mov.u32 %r_col, %r_lane;".into()
-        } else {
-            format!("shl.b32 %r_col, %r_lane, {};", vec_w.trailing_zeros())
-        });
+        let base_c = step * row_lanes * vec_w;
+        body.push(format!("shl.b32 %r_col, %r_slane, {};", vec_w.trailing_zeros()));
         if base_c > 0 {
             body.push(format!("add.u32 %r_col, %r_col, {base_c};"));
         }
@@ -13532,52 +13603,42 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         } else {
             "%p_in_q"
         };
+        // Issue `dO`, `O`, and optional elementwise `gate` loads back-to-back into disjoint registers
+        // before any unpack instruction so all HBM reads overlap in flight.
         body.extend([
             format!("mul.wide.u32 %rd_off, %r_col, {do_elem};"),
             "add.u64 %rd_ptr, %rd_do_row, %rd_off;".into(),
         ]);
         if do_wide {
-            emit_load_f32_vec(&mut body, pred, "%rd_ptr", "%f_p", vec_w);
+            emit_load_f32_vec(&mut body, pred, "%rd_ptr", 0, "%f_p", vec_w);
         } else {
-            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_v", vec_w);
-            if vec_w == 1 {
-                emit_unpack_16_scalar(&mut body, spec.dtype, "%h_lo", "%f_p0");
-            } else {
-                emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_v", "%f_p");
-            }
+            emit_load_16_vec(&mut body, pred, "%rd_ptr", 0, "%r_dv", vec_w);
         }
         body.extend([
             format!("mul.wide.u32 %rd_off, %r_col, {o_elem};"),
             "add.u64 %rd_ptr, %rd_o_row, %rd_off;".into(),
         ]);
         if o_wide {
-            emit_load_f32_vec(&mut body, pred, "%rd_ptr", "%f_x", vec_w);
+            emit_load_f32_vec(&mut body, pred, "%rd_ptr", 0, "%f_x", vec_w);
         } else {
-            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_v", vec_w);
-            if vec_w == 1 {
-                emit_unpack_16_scalar(&mut body, spec.dtype, "%h_lo", "%f_x0");
-            } else {
-                emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_v", "%f_x");
-            }
+            emit_load_16_vec(&mut body, pred, "%rd_ptr", 0, "%r_ov", vec_w);
+        }
+        if gate.is_some_and(|g| !g.per_head) {
+            body.extend([
+                format!("mul.wide.u32 %rd_off, %r_col, {elem};"),
+                "add.u64 %rd_ptr, %rd_gate_row, %rd_off;".into(),
+            ]);
+            emit_load_16_vec(&mut body, pred, "%rd_ptr", 0, "%r_gw", vec_w);
+        }
+        if !do_wide {
+            emit_unpack_16_pairs(&mut body, spec.dtype, vec_w / 2, "%r_dv", "%f_p");
+        }
+        if !o_wide {
+            emit_unpack_16_pairs(&mut body, spec.dtype, vec_w / 2, "%r_ov", "%f_x");
         }
 
         if let Some(gate) = gate {
             let scale = format!("0f{:08X}", gate.scale);
-            if !gate.per_head {
-                body.extend([
-                    format!("mul.wide.u32 %rd_off, %r_col, {elem};"),
-                    "add.u64 %rd_ptr, %rd_gate_row, %rd_off;".into(),
-                ]);
-                if vec_w == 1 {
-                    body.extend([
-                        "mov.b16 %h_glo, 0;".into(),
-                        format!("@{pred} ld.global.b16 %h_glo, [%rd_ptr];"),
-                        "mov.b32 %r_gw0, {%h_glo, %h_glo};".into(),
-                    ]);
-                } else {
-                    emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_gw", vec_w);
-                }
-            }
             for i in 0..vec_w {
                 if !gate.per_head {
                     surface::emit_gate_element(&mut body, spec, &format!("%r_gw{}", i / 2), (i & 1) == 1);
@@ -13598,12 +13659,8 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                     format!("mul.wide.u32 %rd_off, %r_col, {elem};"),
                     "add.u64 %rd_ptr, %rd_dg_row, %rd_off;".into(),
                 ]);
-                if vec_w == 1 {
-                    body.push(format!("{cvt1} %h_lo, %f_dg0;"));
-                } else {
-                    for pair in 0..vec_w / 2 {
-                        body.push(format!("{cvt2} %r_dg{pair}, %f_dg{}, %f_dg{};", 2 * pair + 1, 2 * pair));
-                    }
+                for pair in 0..vec_w / 2 {
+                    body.push(format!("{cvt2} %r_dg{pair}, %f_dg{}, %f_dg{};", 2 * pair + 1, 2 * pair));
                 }
                 emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_dg", vec_w);
             }
@@ -13614,20 +13671,12 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
             if do_wide {
                 emit_store_f32_vec(&mut body, pred, "%rd_ptr", "%f_p", vec_w);
             } else {
-                if vec_w == 1 {
-                    body.push(format!("{cvt1} %h_lo, %f_p0;"));
-                } else {
-                    for pair in 0..vec_w / 2 {
-                        body.push(format!("{cvt2} %r_v{pair}, %f_p{}, %f_p{};", 2 * pair + 1, 2 * pair));
-                    }
+                for pair in 0..vec_w / 2 {
+                    body.push(format!("{cvt2} %r_dv{pair}, %f_p{}, %f_p{};", 2 * pair + 1, 2 * pair));
                 }
-                emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_v", vec_w);
+                emit_store_16_vec(&mut body, pred, "%rd_ptr", "%r_dv", vec_w);
                 // Match `D` to the exact rounded 16-bit `dO_eff` just written to `ptr_do_eff`.
-                if vec_w == 1 {
-                    emit_unpack_16_scalar(&mut body, spec.dtype, "%h_lo", "%f_p0");
-                } else {
-                    emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_v", "%f_p");
-                }
+                emit_unpack_16_pairs(&mut body, spec.dtype, vec_w / 2, "%r_dv", "%f_p");
             }
         }
 
@@ -13636,8 +13685,9 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         }
     }
 
-    // Warp-wide butterfly reduction for `%f_dsum` (and `%f_gsum` for per-head gates).
-    for delta in [16u32, 8, 4, 2, 1] {
+    // Subwarp butterfly reduction across `row_lanes` lanes (`delta = row_lanes/2 .. 1`).
+    let mut delta = row_lanes / 2;
+    while delta >= 1 {
         body.extend([
             "mov.b32 %r_shfl, %f_dsum;".into(),
             format!("shfl.sync.bfly.b32 %r_shfl, %r_shfl, {delta}, 31, 0xffffffff;"),
@@ -13652,6 +13702,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                 "add.f32 %f_gsum, %f_gsum, %f_tmp;".into(),
             ]);
         }
+        delta /= 2;
     }
     body.extend([
         "@%p_w0_q add.f32 %f_dsum, %f_dsum, %f_dinit;".into(),
@@ -13664,7 +13715,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         ]);
     }
     body.extend([
-        format!("add.u32 %r_row, %r_row, {warps};"),
+        format!("add.u32 %r_row, %r_row, {subwarps};"),
         "bra L_DV_ROW;".into(),
         "L_DV_EXIT:".into(),
     ]);
@@ -13699,8 +13750,8 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                     PtxType::U32,
                     &[
                         "%r_tid",
-                        "%r_lane",
-                        "%r_warp",
+                        "%r_slane",
+                        "%r_sub",
                         "%r_bid_q",
                         "%r_bid_bh",
                         "%r_bid_kv",
@@ -13712,7 +13763,10 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
                         "%r_cvt",
                     ],
                 ),
-                PtxRegDecl::named(PtxType::B32, &["%r_v0", "%r_v1", "%r_v2", "%r_v3", "%r_shfl"]),
+                PtxRegDecl::named(
+                    PtxType::B32,
+                    &["%r_dv0", "%r_dv1", "%r_dv2", "%r_dv3", "%r_ov0", "%r_ov1", "%r_ov2", "%r_ov3", "%r_shfl"],
+                ),
                 PtxRegDecl::named(PtxType::B16, &["%h_lo", "%h_hi"]),
                 PtxRegDecl::named(PtxType::U64, &u64_regs),
                 PtxRegDecl::bank(PtxType::F32, "%f_p", vec_w),
@@ -13823,32 +13877,15 @@ pub(super) fn build_attention_delta_kernel(
                 emit_delta_gate_rows(&mut body, spec, gate);
             }
             for c in 0..cols / 8 {
-                body.extend((0..8).map(|i| format!("mov.f32 %f_p{i}, 0f00000000;")));
                 // The tile's columns past the head stay zeros.
                 let inside = c < dv / 8;
                 if inside && wide {
-                    body.extend([
-                        format!("@%p_in_q ld.global.v4.f32 {{%f_p0, %f_p1, %f_p2, %f_p3}}, [%rd_row + {}];", c * 32),
-                        format!("@%p_in_q ld.global.v4.f32 {{%f_p4, %f_p5, %f_p6, %f_p7}}, [%rd_row + {}];", c * 32 + 16),
-                    ]);
+                    emit_load_f32_vec(&mut body, "%p_in_q", "%rd_row", c * 32, "%f_p", 8);
                 } else if inside {
-                    body.extend((0..4).map(|i| format!("mov.b32 %r_v{i}, 0;")));
-                    body.push(format!("@%p_in_q ld.global.v4.b32 {{%r_v0, %r_v1, %r_v2, %r_v3}}, [%rd_row + {}];", c * 16));
-                    for i in 0..4 {
-                        match spec.dtype {
-                            MmaDType::F16 => body.extend([
-                                format!("mov.b32 {{%h_lo, %h_hi}}, %r_v{i};"),
-                                format!("cvt.f32.f16 %f_p{}, %h_lo;", 2 * i),
-                                format!("cvt.f32.f16 %f_p{}, %h_hi;", 2 * i + 1),
-                            ]),
-                            _ => body.extend([
-                                format!("shl.b32 %r_cvt, %r_v{i}, 16;"),
-                                format!("mov.b32 %f_p{}, %r_cvt;", 2 * i),
-                                format!("and.b32 %r_cvt, %r_v{i}, 0xFFFF0000;"),
-                                format!("mov.b32 %f_p{}, %r_cvt;", 2 * i + 1),
-                            ]),
-                        }
-                    }
+                    emit_load_16_vec(&mut body, "%p_in_q", "%rd_row", c * 16, "%r_v", 8);
+                    emit_unpack_16_pairs(&mut body, spec.dtype, 4, "%r_v", "%f_p");
+                } else {
+                    body.extend((0..8).map(|i| format!("mov.f32 %f_p{i}, 0f00000000;")));
                 }
                 if let Some(gate) = gate.filter(|_| inside) {
                     emit_delta_gate_chunk(&mut body, spec, gate, c);
@@ -14281,10 +14318,11 @@ fn emit_ordered_rows_bar<'a>(
 fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let grad_elem = grad_tile(spec).0.checked_tile_bytes(1).unwrap_or(2);
+    let o_elem = if spec.narrow_output() { elem } else { 4 };
     let (dv, width) = (spec.value_dim, if gate.per_head { 1 } else { spec.value_dim });
     let row = surface::QueryRow { tok: "%r_tok".into(), pos: "%r_tok".into(), head: "%r_q_head".into(), bh: "%r_bid_bh".into() };
     surface::emit_gate_rows(body, spec, &row, 0);
-    for (reg, param, bytes) in [("%rd_dg_row", "ptr_dgate", elem * width), ("%rd_de_row", "ptr_do_eff", grad_elem * dv), ("%rd_ou_row", "ptr_d_row", 4 * dv)] {
+    for (reg, param, bytes) in [("%rd_dg_row", "ptr_dgate", elem * width), ("%rd_de_row", "ptr_do_eff", grad_elem * dv), ("%rd_ou_row", "ptr_d_row", o_elem * dv)] {
         body.extend([format!("ld.param.u64 %rd_gate_at, [{param}];"), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
         surface::emit_row_address(body, spec, Side::Query, reg, "%rd_gate_at", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), bytes);
     }
@@ -14302,17 +14340,20 @@ fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gat
 /// for a gate of each head).
 fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate, c: u32) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let o_narrow = spec.narrow_output();
     let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
     let scale = format!("0f{:08X}", gate.scale);
-    body.extend((0..8).map(|i| format!("mov.f32 %f_x{i}, 0f00000000;")));
-    body.extend([
-        format!("@%p_in_q ld.global.v4.f32 {{%f_x0, %f_x1, %f_x2, %f_x3}}, [%rd_ou_row + {}];", c * 32),
-        format!("@%p_in_q ld.global.v4.f32 {{%f_x4, %f_x5, %f_x6, %f_x7}}, [%rd_ou_row + {}];", c * 32 + 16),
-    ]);
+    if o_narrow {
+        emit_load_16_vec(body, "%p_in_q", "%rd_ou_row", c * 8 * elem, "%r_v", 8);
+    } else {
+        emit_load_f32_vec(body, "%p_in_q", "%rd_ou_row", c * 32, "%f_x", 8);
+    }
     // A gate of each column: its eight elements, and their gradients, 16 bytes at a time.
     if !gate.per_head {
-        body.extend((0..4).map(|k| format!("mov.b32 %r_gw{k}, 0;")));
-        body.push(format!("@%p_in_q ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_gate_row + {}];", c * 8 * elem));
+        emit_load_16_vec(body, "%p_in_q", "%rd_gate_row", c * 8 * elem, "%r_gw", 8);
+    }
+    if o_narrow {
+        emit_unpack_16_pairs(body, spec.dtype, 4, "%r_v", "%f_x");
     }
     for pair in 0..4u32 {
         for high in 0..2u32 {

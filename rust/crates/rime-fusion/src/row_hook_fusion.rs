@@ -11,7 +11,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::cost::{RowPriceSpec, gated_read_price_opts, resolve_row_plan_seconds};
 use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -31,7 +30,7 @@ use crate::hook_build::{
 };
 use crate::ir::{
     AttrVal, BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement,
-    RowLaunchAttrs, Shape, SlotShape, ValueId, has_duplicate_attrs, set_attr,
+    RowLaunchAttrs, SlotShape, ValueId, has_duplicate_attrs, set_attr, validate_abi_slots,
 };
 
 #[derive(Clone, Copy)]
@@ -457,7 +456,7 @@ fn validate_bare_gated_read(
     let bare_plan = plan_gated_read_with_facts(bare_spec, bare_hooks, target).ok()?;
     let orig_ops = graph.bound_slots(&node.operands);
     let orig_rets = graph.bound_slots(&node.results);
-    validate_row_abi(&orig_ops, &orig_rets, target, &bare_plan.formal_abi)
+    validate_abi_slots(&bare_plan.formal_abi, &orig_ops, &orig_rets, target)
         .then_some((bare_spec, orig_ops, orig_rets))
 }
 
@@ -562,24 +561,6 @@ pub(crate) fn parse_gated_read_attrs(
         threads_per_block: launch.threads_per_block,
         row_width_hint: launch.row_width_hint,
     })
-}
-
-fn validate_row_abi(
-    operands: &[SlotShape],
-    results: &[SlotShape],
-    target: NvidiaTargetFacts,
-    abi: &FormalKernelAbi,
-) -> bool {
-    let to_buf = |slot: &SlotShape| {
-        Shape::new(slot.dtype, slot.composite_dims.clone()).to_buffer_contract()
-    };
-    let Some(args) = operands.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
-        return false;
-    };
-    let Some(rets) = results.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
-        return false;
-    };
-    abi.eval_launch(target.target_sm, &args, &rets, &[], Some(&[])).is_ok()
 }
 
 /// Walks forward from `seed_val` across zero or more private dtype-preserving `Reshape`/`Bitcast`
@@ -740,7 +721,7 @@ fn try_fuse_gated_read_bwd_other(
         ..bare_spec
     };
     let fused_plan = plan_gated_read_with_facts(fused_spec, GatedReadHooks::default(), target).ok()?;
-    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+    if !validate_abi_slots(&fused_plan.formal_abi, &operands, &results, target) {
         return None;
     }
 
@@ -816,7 +797,7 @@ fn try_fuse_gated_read_fwd_prologue(
     let mut operands = orig_ops;
     operands[1] = graph.bound_slot(pro.root_val);
     operands.extend(pro.compiled.sides.iter().cloned());
-    if !validate_row_abi(&operands, &orig_rets, target, &fused_plan.formal_abi) {
+    if !validate_abi_slots(&fused_plan.formal_abi, &operands, &orig_rets, target) {
         return None;
     }
 
@@ -919,7 +900,7 @@ fn try_hook_gated_read_bwd(
         cotangent: Some((&compiled.program, &cot_outs)),
     };
     let fused_plan = plan_gated_read_with_facts(fused_spec, fused_hooks, target).ok()?;
-    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+    if !validate_abi_slots(&fused_plan.formal_abi, &operands, &results, target) {
         return None;
     }
 
@@ -1047,7 +1028,7 @@ fn try_fuse_gather_row(
     let bare_plan = plan_gather_row_with_facts(bare_spec, target).ok()?;
     let orig_ops = graph.bound_slots(&node.operands);
     let orig_rets = graph.bound_slots(&node.results);
-    if !validate_row_abi(&orig_ops, &orig_rets, target, &bare_plan.formal_abi) {
+    if !validate_abi_slots(&bare_plan.formal_abi, &orig_ops, &orig_rets, target) {
         return None;
     }
 
@@ -1156,7 +1137,7 @@ fn try_fuse_gather_row(
         ..bare_spec
     };
     let fused_plan = plan_gather_row_with_facts(fused_spec, target).ok()?;
-    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+    if !validate_abi_slots(&fused_plan.formal_abi, &operands, &results, target) {
         return None;
     }
 
@@ -1402,7 +1383,7 @@ fn try_fuse_chunked_prefix_scan(
     let bare_plan = plan_channel_scan_with_terms(spec, target, bare_terms).ok()?;
     let orig_ops = graph.bound_slots(&node.operands);
     let orig_rets = graph.bound_slots(&node.results);
-    if !validate_row_abi(&orig_ops, &orig_rets, target, &bare_plan.formal_abi) {
+    if !validate_abi_slots(&bare_plan.formal_abi, &orig_ops, &orig_rets, target) {
         return None;
     }
 
@@ -1558,7 +1539,7 @@ fn try_fuse_chunked_prefix_scan(
     .ok()?
     .for_channels(channels);
     let fused_plan = plan_channel_scan_with_terms(spec, target, fused_terms).ok()?;
-    if !validate_row_abi(&operands, &results, target, &fused_plan.formal_abi) {
+    if !validate_abi_slots(&fused_plan.formal_abi, &operands, &results, target) {
         return None;
     }
 

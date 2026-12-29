@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::hooks::Dtype as HookDtype;
 use rime_ptx::codegen::ir::MmaDType;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -186,6 +188,23 @@ pub(crate) fn set_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrV
     } else {
         attrs.push((key.to_owned(), val));
     }
+}
+
+/// Validates candidate `SlotShape` operands and results against a planned `FormalKernelAbi`.
+pub(crate) fn validate_abi_slots(
+    abi: &FormalKernelAbi,
+    operands: &[SlotShape],
+    results: &[SlotShape],
+    target: NvidiaTargetFacts,
+) -> bool {
+    let to_buf = |s: &SlotShape| Shape::new(s.dtype, s.composite_dims.clone()).to_buffer_contract();
+    let Some(args) = operands.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let Some(rets) = results.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    abi.eval_launch(target.target_sm, &args, &rets, &[], Some(&[])).is_ok()
 }
 
 /// Launch and accuracy control attributes shared across Stage 4 `rows` composites.
