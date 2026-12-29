@@ -1423,6 +1423,45 @@ pub fn emit_recurrence_chunk_fwd_h_ptx(
     emit_recurrence_chunk_fwd_h_ptx_with_facts(spec, facts)
 }
 
+struct ChunkFwdVars {
+    plan: RecurrenceLaunchPlan,
+    req: RecurrencePlanRequest,
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    eb: u32,
+    eb_shift: u32,
+    core_matrix: bool,
+    c: u32,
+    dk: u32,
+    dv: u32,
+    bv: u32,
+    hv: u32,
+    hk: u32,
+}
+
+impl ChunkFwdVars {
+    fn from(spec: ChunkRecurrenceBwdSpec, planned: &PlannedRecurrenceKernel) -> Result<Self, RecurrencePlanError> {
+        let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+        let (req, family) = (spec.req, plan.family);
+        let (eb, eb_shift, core_matrix) = super::chunk_bwd::chunk_layout_elem(family, req.dtype);
+        Ok(Self {
+            plan,
+            req,
+            family,
+            dtype: req.dtype,
+            eb,
+            eb_shift,
+            core_matrix,
+            c: CHUNK,
+            dk: req.key_dim,
+            dv: req.value_dim,
+            bv: plan.value_block,
+            hv: req.num_heads,
+            hk: spec.key_heads(),
+        })
+    }
+}
+
 /// Emits the delta rule's state launch (`ChunkState` of the delta rule) under explicit [`NvidiaTargetFacts`]: a CTA a
 /// value head's block of values (`ctaid.x` the batch's row of value heads, `ctaid.y` the block), its keys `[B, T,
 /// Hk, Dk]`, `W [B, T, Hv, Dk]` and `U [B, T, Hv, Dv]` (the chunked WY launch's; the linear rule's, `delta_rule`
@@ -1438,12 +1477,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout) = plan_chunk_fwd_h_internal(spec, facts)?;
-    let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let (req, family) = (spec.req, plan.family);
-    let dtype = req.dtype;
-    let (eb, eb_shift, core_matrix) = super::chunk_bwd::chunk_layout_elem(family, dtype);
-    let (c, dk, dv, bv) = (CHUNK, req.key_dim, req.value_dim, plan.value_block);
-    let (hv, hk) = (req.num_heads, spec.key_heads());
+    let ChunkFwdVars { plan, req, family, dtype, eb, eb_shift, core_matrix, c, dk, dv, bv, hv, hk } =
+        ChunkFwdVars::from(spec, &planned)?;
     // The bytes between a value head's tokens' rows of `V_new`, every value head's between them.
     let value_rows = token_stride(hv, dv) * u64::from(eb);
     let dk_pad = align_up(dk, 64);
@@ -2283,12 +2318,8 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout, dk_tile) = plan_chunk_fwd_o_internal(spec, facts)?;
-    let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let (req, family) = (spec.req, plan.family);
-    let dtype = req.dtype;
-    let (eb, eb_shift, core_matrix) = super::chunk_bwd::chunk_layout_elem(family, dtype);
-    let (c, dk, dv, bv) = (CHUNK, req.key_dim, req.value_dim, plan.value_block);
-    let (hv, hk) = (req.num_heads, spec.key_heads());
+    let ChunkFwdVars { plan: _, req, family, dtype, eb, eb_shift, core_matrix, c, dk, dv, bv, hv, hk } =
+        ChunkFwdVars::from(spec, &planned)?;
     let dk_pad = align_up(dk, 64);
     let streamed_dk = dk_tile < dk_pad;
     let decays = !matches!(req.decay, DecayKind::None);
