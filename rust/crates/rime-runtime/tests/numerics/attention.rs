@@ -4576,8 +4576,8 @@ fn blackwell_pair_128x128_single_pass_backward_matches_fp64() {
         let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &tail_of(&want_lse)).unwrap();
         let drow_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &along.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap();
         let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hq, sq, hd)).unwrap();
-        let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hkv, skv, hd)).unwrap();
-        let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hkv, skv, dv)).unwrap();
+        let dk_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.dims(hkv, skv, hd), &vec![7.5f32; b * skv * hkv * hd]).unwrap();
+        let dv_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.dims(hkv, skv, dv), &vec![-3.25f32; b * skv * hkv * dv]).unwrap();
         let mut scalars = vec![Scalar::F32((scale_of(hd) * std::f64::consts::LOG2_E) as f32)];
         if let Some(c) = cap_opt {
             scalars.push(Scalar::F32(c as f32));
@@ -4589,9 +4589,22 @@ fn blackwell_pair_128x128_single_pass_backward_matches_fp64() {
                     .unwrap(),
             )
             .unwrap();
+        let got_dk = values(&mut stream, &dk_buf);
+        let got_dv = values(&mut stream, &dv_buf);
         assert_near(&format!("pair bwd {tag} dQ"), &values(&mut stream, &dq_buf), &want_dq, 0.05);
-        assert_near(&format!("pair bwd {tag} dK"), &values(&mut stream, &dk_buf), &want_dk, 0.05);
-        assert_near(&format!("pair bwd {tag} dV"), &values(&mut stream, &dv_buf), &want_dv, 0.05);
+        assert_near(&format!("pair bwd {tag} dK"), &got_dk, &want_dk, 0.05);
+        assert_near(&format!("pair bwd {tag} dV"), &got_dv, &want_dv, 0.05);
+        if tag == "d128_causal_empty_kv_bhsd" {
+            // Keys 128..192 belong to an empty causal KV cluster (`!%p_acc_kv`) and must overwrite the nonzero sentinels with exact 0.0.
+            assert!(
+                got_dk[128 * hd..192 * hd].iter().all(|&v| v == 0.0),
+                "pair bwd {tag} dK keys 128..192 must overwrite sentinel with exact 0.0"
+            );
+            assert!(
+                got_dv[128 * dv..192 * dv].iter().all(|&v| v == 0.0),
+                "pair bwd {tag} dV keys 128..192 must overwrite sentinel with exact 0.0"
+            );
+        }
     }
 
     // Non-zero `lse_tail` witness: uniform large logits `s = 2^24` across 2 identical keys yield
