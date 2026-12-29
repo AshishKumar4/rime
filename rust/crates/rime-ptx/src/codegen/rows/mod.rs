@@ -7596,7 +7596,7 @@ mod tests {
             b.finish().unwrap()
         };
         let formed_id = make_identity_formed();
-        let run_fwd = |k: &GeneratedKernel, formed: bool, bufs: Vec<Vec<u8>>, rows: usize, cols: usize| {
+        let run_fwd = |k: &crate::codegen::ir::GeneratedKernel, formed: bool, bufs: Vec<Vec<u8>>, rows: usize, cols: usize| {
             let mut params: Vec<(&str, ParamVal)> = if formed {
                 vec![
                     ("p_pre", ParamVal::Buf(0)),
@@ -7840,18 +7840,13 @@ mod tests {
             assert_eq!(rb_both.buffers[5], rb_raw.buffers[6], "bwd formed+cot dpre bits mismatch (cols={cols})");
             assert_eq!(rb_both.buffers[6], rb_raw.buffers[7], "bwd formed+cot dw bits mismatch (cols={cols})");
             assert_eq!(rb_both.buffers[7], rb_raw.buffers[5], "bwd formed+cot parted dstreams bits mismatch (cols={cols})");
-            let raw_dstreams_u16: Vec<u16> = rb_raw.buffers[5]
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect();
+            let raw_dstreams = read_bf16s(&rb_raw.buffers[5]);
             let got_rowsums = read_f32s(&rb_both.buffers[8]);
             assert_eq!(got_rowsums.len(), rows * streams);
             for r in 0..rows {
                 for s in 0..streams {
-                    let mut exp = 0.0f32;
-                    for c in 0..cols {
-                        exp += bf16_to_f32(raw_dstreams_u16[(r * streams + s) * cols + c]);
-                    }
+                    let base = (r * streams + s) * cols;
+                    let exp: f32 = raw_dstreams[base..base + cols].iter().copied().sum();
                     let got = got_rowsums[r * streams + s];
                     assert!(
                         (got - exp).abs() <= 1e-4,
@@ -7872,9 +7867,8 @@ mod tests {
             let row_vals = [1.0f32, 2.0f32.powi(-12), 2.0f32.powi(-12), 2.0f32.powi(-12)];
             let mut st_f32 = vec![0.0f32; rows * streams * cols];
             for r in 0..rows {
-                for c in 0..cols {
-                    st_f32[(r * streams) * cols + c] = row_vals[c];
-                }
+                let off = r * streams * cols;
+                st_f32[off..off + cols].copy_from_slice(&row_vals);
             }
             let pre_b = f32_bytes(&[1.0, 0.0, 1.0, 0.0]);
             let st_b = f32_bytes(&st_f32);

@@ -478,8 +478,6 @@ fn validate_row_norm_operands(
     Ok(())
 }
 
-/// ORs `ptr_reg` into `dst_reg` shifted so `(dst_reg & 15) == 0` enforces exact `req_align`-byte
-/// alignment (`req_align` is a power of 2 in `1..=16`). Uses `%rd_ptr` as scratch when `req_align < 16`.
 fn emit_elems_global_load_to_f32(
     body: &mut Vec<String>,
     regs: &[&str],
