@@ -7254,7 +7254,7 @@ mod tests {
                 .collect()
         };
 
-        for (r_knots, threads, cols) in [(2usize, 32u32, 16usize), (2, 32, 10), (1, 64, 16), (1, 64, 10), (1, 32, 160)] {
+        for (r_knots, threads, cols) in [(2usize, 32u32, 16usize), (2, 32, 10), (1, 64, 16), (1, 64, 10), (1, 32, 160), (1, 32, 288)] {
             let spec = MixedSourcesSpec {
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
@@ -7726,7 +7726,7 @@ mod tests {
                 emit_normed: false,
             };
             let kern_fwd = emit_mixed_sources_ptx_with_options(spec, fwd_opts, facts).unwrap();
-            if r_knots == 1 && cols % 4 == 0 {
+            if r_knots == 1 && cols % 4 == 0 && cols <= threads as usize * 8 {
                 assert!(
                     kern_fwd.ptx_text.contains("L_ffwd_entry:"),
                     "expected single-pass fast_fwd_reg path for r_knots=1 cols={cols}"
@@ -7776,7 +7776,7 @@ mod tests {
                 ("p_weight_rows", ParamVal::U32(wrows as u32)),
                 ("p_eps", ParamVal::F32(eps)),
             ]);
-            let fwd_grid_x = if r_knots == 1 && cols % 4 == 0 { 2u32 } else { rows as u32 };
+            let fwd_grid_x = if r_knots == 1 && cols % 4 == 0 && cols <= threads as usize * 8 { 2u32 } else { rows as u32 };
             let res_fwd = run_ptx_grid(
                 &kern_fwd.ptx_text,
                 [fwd_grid_x, 1],
@@ -7922,6 +7922,12 @@ mod tests {
                             && kern_snb.ptx_text.contains("ld.global.v4.b32")
                             && kern_snb.ptx_text.contains("st.global.v4.b32"),
                         "expected 128-bit vlen=8 fast_r1_reg stream_norm_bwd for cols=160"
+                    );
+                }
+                if r_knots == 1 && cols == 288 {
+                    assert!(
+                        kern_snb.ptx_text.contains("L_f1_snb_c:") && !kern_snb.ptx_text.contains("L_f1r_row:"),
+                        "expected SMEM-cached fast_r1 stream_norm_bwd path for cols=288 (> 32*8)"
                     );
                 }
                 let mut snb_params: Vec<(&str, ParamVal)> = Vec::new();

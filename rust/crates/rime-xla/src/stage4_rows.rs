@@ -1828,7 +1828,7 @@ impl Stage4RowsPlan {
                         0
                     };
                     let opts_ext = if (ob & (1 << 7)) != 0 {
-                        let ext = cur.read_flags_u8(4, "MixedSources opts_ext")?;
+                        let ext = cur.read_flags_u8(6, "MixedSources opts_ext")?;
                         if ext == 0 {
                             return Err(XlaError::Wire("MixedSources opts_ext flag set with 0".into()));
                         }
@@ -6915,6 +6915,67 @@ mod tests {
         );
         assert!(ms_ptx.contains("L_f1r_row:"));
         assert!(ms_ptx.contains(".minnctapersm 2"));
+
+        // 1b. Wire encode/decode/compile round trip for fused `stream_norm_bwd=true` + `emit_normed=true`
+        //     (`opts_ext = 0x3b`, bits 0,1,3,4,5) at exact 40L LoopRes+ geometry (D=2048, 6 split sources).
+        let (_, ms_snb_c, ms_snb_ptx) = compile_and_probe(
+            "mixed_sources_bwd_snb_2048",
+            RegionPlanRequest {
+                composite_name: COMPOSITE_MIXED_SOURCES.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::F32, &[1, 1], false),
+                    tensor(Dtype::F32, &[1, 2048], false),
+                    tensor(Dtype::F32, &[6], false),
+                    tensor(Dtype::F32, &[1, 12288], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::F32, &[131072], false),
+                    tensor(Dtype::F32, &[131072, 6], false),
+                    tensor(Dtype::F32, &[131072, 6], false),
+                    tensor(Dtype::F32, &[131072, 6], false),
+                ],
+                results: vec![
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::F32, &[296, 1, 2048], false),
+                    tensor(Dtype::F32, &[296, 1, 12288], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                    tensor(Dtype::Bf16, &[131072, 2048], false),
+                ],
+                attrs: vec![
+                    ("kind".into(), AttrValue::String("anchored".into())),
+                    ("sources".into(), AttrValue::I64(6)),
+                    ("table_rows".into(), AttrValue::I64(1)),
+                    ("scaled".into(), AttrValue::Bool(true)),
+                    ("backward".into(), AttrValue::Bool(true)),
+                    ("last_partial".into(), AttrValue::Bool(true)),
+                    ("emit_stream".into(), AttrValue::Bool(true)),
+                    ("saved_stats".into(), AttrValue::Bool(true)),
+                    ("skip_dstarts".into(), AttrValue::Bool(true)),
+                    ("split_sources".into(), AttrValue::Bool(true)),
+                    ("stream_norm_bwd".into(), AttrValue::Bool(true)),
+                    ("emit_normed".into(), AttrValue::Bool(true)),
+                    ("shifted".into(), AttrValue::Bool(true)),
+                    ("eps".into(), AttrValue::F64(1e-6)),
+                ],
+                has_inplace_accumulator: false,
+            },
+        );
+        assert_eq!(ms_snb_c.launches[0].block_dims[0], 256);
+        assert!(ms_snb_ptx.contains("L_f1r_row:") && ms_snb_ptx.contains("p_normed_out"));
 
         // 2 & 3. Wide gated_read fwd & bwd (`32768 x 2048, ways=4`) must use >= 128 threads.
         let (_, gf_c, _) = compile_and_probe(

@@ -62,7 +62,8 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
-    mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_layout,
+    mhc_stream_mix_vec_elems, mixed_sources_est_regs, mixed_sources_fast_reg_est,
+    validate_mixed_sources_layout,
 };
 use crate::codegen::rows::quantize::{
     RouterGroupScore, RouterOptions, RouterScore, router_warp_grouped,
@@ -5171,13 +5172,23 @@ fn row_launch_work(
                 let reread = if fast_r1_reg {
                     if !opts.stream_norm_bwd && need_dsd_red { dstr_bytes } else { 0.0 }
                 } else if fast_r1 {
-                    (if layout.has_v_cache { 0.0 } else { elems * elem * src_io_tensors })
+                    (if layout.has_v_cache {
+                        0.0
+                    } else {
+                        elems * elem * src_io_tensors * (1.0 + if opts.stream_norm_bwd { 1.0 } else { 0.0 })
+                    })
                         + (if layout.has_cot_cache { 0.0 } else { dout_bytes * s })
-                        + (if !need_dsd_red || layout.has_dstr_cache { 0.0 } else { dstr_bytes * s })
+                        + (if opts.stream_norm_bwd {
+                            dstr_bytes * (1.0 + if need_dsd_red { s } else { 0.0 })
+                        } else if !need_dsd_red || layout.has_dstr_cache {
+                            0.0
+                        } else {
+                            dstr_bytes * s
+                        })
                         + (if is_anchored { elems * 8.0 * s } else { 0.0 })
                         + db_nonres_rmw
                 } else {
-                    elems * elem * src_io_tensors * (1.0 + if opts.stream_norm_bwd { 2.0 } else { 0.0 })
+                    elems * elem * src_io_tensors * (1.0 + if opts.stream_norm_bwd { if need_dsd_red { 3.0 } else { 2.0 } } else { 0.0 })
                         + table_l2 + dout_bytes * s + if need_dsd_red { dstr_bytes * s } else { 0.0 }
                 };
                 let active_per_s = f64::from(
@@ -5200,8 +5211,20 @@ fn row_launch_work(
                     elems * 4.0 * (if need_score_red { scored_s + 1.0 } else if scored_s > 0.0 { 1.0 } else { 0.0 })
                         + elems * 4.0 * 2.0 * (if scored_s > 0.0 { 1.0 } else { 0.0 } + if layout.has_db_acc { s } else { 0.0 })
                         + if layout.has_cot_cache { dout_bytes * (s + 2.0) } else { 0.0 }
-                        + if layout.has_dstr_cache { dstr_bytes * (s + 2.0) } else { 0.0 }
-                        + if layout.has_v_cache { elems * elem * s * 2.0 } else { 0.0 }
+                        + if layout.has_dstr_cache {
+                            if opts.stream_norm_bwd {
+                                elems * 4.0 * (2.0 + if need_dsd_red { s } else { 0.0 })
+                            } else {
+                                dstr_bytes * (s + 2.0)
+                            }
+                        } else {
+                            0.0
+                        }
+                        + if layout.has_v_cache {
+                            elems * elem * s * (2.0 + if opts.stream_norm_bwd { 1.0 } else { 0.0 })
+                        } else {
+                            0.0
+                        }
                 } else {
                     0.0
                 };
@@ -5240,10 +5263,8 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if layout.fast_fwd_reg {
-                if layout.fast_r1_vlen == 8 { 80 } else { 64 }
-            } else if layout.fast_r1_reg {
-                if layout.fast_r1_vlen == 8 { 128 } else { 64 }
+            let live_regs = if layout.fast_fwd_reg || layout.fast_r1_reg {
+                mixed_sources_fast_reg_est(opts, spec.sources, layout.fast_r1_vlen)
             } else {
                 mixed_sources_est_regs(opts)
             };
@@ -5757,7 +5778,7 @@ fn row_candidate_warps(
                 && !opts.want_dweights
                 && cols > 0
                 && cols.is_multiple_of(4)
-                && ms.sources <= 6
+                && ms.sources <= 16
             {
                 let max_vlen = if cols.is_multiple_of(8) { 8 } else { 4 };
                 let reg_w = cols.div_ceil(max_vlen * 32).next_power_of_two();
