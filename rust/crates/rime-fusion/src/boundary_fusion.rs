@@ -245,17 +245,13 @@ pub fn fuse_product_boundaries(
 }
 
 /// Runs post-product cross-template boundary fusions on remaining unclaimed composites:
-/// 1. `rime.gemm` / `rime.grouped_gmm` weight `Op::Transpose` flip (`b_layout`),
-/// 2. Packed `rime.swiglu` -> `rime.block_quantize(fused_gated_swiglu=true)`,
-/// 3. Private elementwise prologue (with optional `prologue_sides`) -> `rime.block_quantize(prologue=...)`.
+/// 1. Packed `rime.swiglu` -> `rime.block_quantize(fused_gated_swiglu=true)`,
+/// 2. Private elementwise prologue (with optional `prologue_sides`) -> `rime.block_quantize(prologue=...)`.
 pub fn fuse_post_boundaries(
     graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
     admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     run_composite_boundary_pass(graph, admit, claimed, |node_id, name, attrs, claimed| match name {
-        "rime.gemm" | "rime.grouped_gmm" => {
-            try_fuse_gemm_weight_transpose(graph, index, target, claimed, node_id, name, attrs)
-        }
         "rime.block_quantize" => {
             try_fuse_swiglu_into_block_quantize(graph, index, target, claimed, node_id, attrs)
                 .or_else(|| try_fuse_block_quantize_prologue(graph, index, target, claimed, node_id, attrs))
@@ -578,9 +574,13 @@ fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) ->
 }
 
 /// Strict allow-list parser for `rime.gemm` / `rime.grouped_gmm` eligible to flip `b_layout`
-/// (`schema.rs`: default `"nk"` -> `false`). Declines any B-axis-dependent or unknown attribute.
-fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Option<bool> {
+/// (`schema.rs`: default `"nk"` -> `false`), returning `(b_kn, b_parts)`. Allows `b_parts` in
+/// `{1, 2}` and coordinate-free elementwise `prologue_b` (without `prologue_b_packing`), while
+/// declining any B-axis-dependent, scaled, or unknown attribute.
+fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Option<(bool, u8)> {
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
+    let mut b_parts = 1u8;
+    let mut has_prologue_b = false;
     for (k, v) in attrs {
         match k.as_str() {
             "b_layout" => {
@@ -594,9 +594,20 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
                 }
             }
             "b_parts" => {
-                if *v != AttrVal::I64(1) {
+                let AttrVal::I64(p) = v else { return None };
+                b_parts = match *p {
+                    1 => 1,
+                    2 => 2,
+                    _ => return None,
+                };
+            }
+            "prologue_b" => {
+                let AttrVal::Str(s) = v else { return None };
+                let prog = HookProgram::parse(s).ok()?;
+                if !crate::product_fusion::is_coordinate_free_elementwise(&prog) {
                     return None;
                 }
+                has_prologue_b = true;
             }
             "has_b_tensor_scale" | "has_b_column_scales" => {
                 if *v != AttrVal::Bool(false) {
@@ -625,11 +636,14 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
             "out_tensor_scale" if !grouped => {
                 let AttrVal::F64(_) = v else { return None };
             }
-            // Decline `prologue_b`, `prologue_b_packing`, `input_dtype`, and any unknown attr.
+            // Decline `prologue_b_packing`, `input_dtype`, and any unknown attr.
             _ => return None,
         }
     }
-    Some(b_kn)
+    if b_parts == 2 && has_prologue_b {
+        return None;
+    }
+    Some((b_kn, b_parts))
 }
 
 #[derive(Clone, Copy)]
@@ -1007,6 +1021,7 @@ impl SwigluQuantFusion {
                 has_out_tensor_scale_buf: self.has_out_tensor_scale_buf,
                 ..GemmEpilogueScales::default()
             },
+            input_tiled_scales: false,
             round_pre_act: self.round_pre_act,
             first: false,
             scatter: false,
@@ -1030,14 +1045,7 @@ impl SwigluQuantFusion {
         let bare_acc = options.accurate || self.mm.controls.accurate;
         let bare_req = self.mm.plan_request(bare_out_dtype, GemmEpilogue::Plain, 1, false, bare_acc)?;
         let quote_one = |b_kn: bool| -> Option<f64> {
-            let opts = GemmLaunchOptions {
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                round_pre_act: false,
-                first: false,
-                scatter: false,
-            };
+            let opts = GemmLaunchOptions::plain(b_kn);
             let (planned, is_split) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
             gemm_product_seconds(&bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), is_split)
                 .ok()?
@@ -1909,96 +1917,364 @@ pub(crate) fn unwrap_gemm_b_transpose(
     (src, !b_kn, Some(pid), bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_fuse_gemm_weight_transpose(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    claimed: &HashSet<NodeId>,
-    anchor_id: NodeId,
-    composite_name: &str,
-    orig_attrs: &[(String, AttrVal)],
-) -> Option<Replacement> {
-    let grouped = composite_name == "rime.grouped_gmm";
-    let b_kn = parse_gemm_transpose_attrs(orig_attrs, grouped)?;
-    let node = graph.node(anchor_id);
-    if node.operands.len() < 2 {
-        return None;
-    }
-    let b_val = node.operands[1];
-    let (new_b, new_b_kn, Some(tid), bytes) =
-        unwrap_gemm_b_transpose(graph, index, claimed, b_val, b_kn, grouped)
-    else {
-        return None;
-    };
-    let anchor_set: HashSet<NodeId> = [anchor_id].into_iter().collect();
-    if index.escapes(b_val, &anchor_set) {
-        // Shared transpose still has to run for another reader; skipping it saves zero DRAM traffic.
-        return None;
-    }
-    let replaced_nodes = vec![anchor_id, tid];
+pub(crate) type TransposeGroupCommitFn<'a> =
+    dyn Fn(&[(NodeId, ValueId, ValueId)], &[(NodeId, ValueId, ValueId)], &[Replacement]) -> bool + 'a;
 
-    let operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let bound_v = if i == 1 { new_b } else { v };
-            let sh = graph.value_shape(bound_v);
-            SlotShape::bound(bound_v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    let results: Vec<SlotShape> = node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+/// Flips `"b_layout"` to `new_b_kn`, rechecks epilogue `inplace_side` uniqueness, and rejects the
+/// rewrite (`None`) if any native `accumulate`/`inplace` accumulator operand would alias another
+/// operand (such as `gemm(A, transpose(W), W)` becoming `gemm(A, W, W)` and overwriting `W`).
+fn flip_gemm_b_layout_attrs(
+    orig_attrs: &[(String, AttrVal)],
+    new_b_kn: bool,
+    operands: &[SlotShape],
+) -> Option<Vec<(String, AttrVal)>> {
+    let hook_sides = |key: &str| {
+        orig_attrs
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                (name, AttrVal::Str(text)) if name == key => {
+                    HookProgram::parse(text).ok().map(|p| p.sides().len())
+                }
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    let flag = |key: &str| orig_attrs.iter().any(|(k, v)| k == key && *v == AttrVal::Bool(true));
+    let ep_sides = hook_sides("hook");
+    let trailing = hook_sides("prologue_a")
+        + hook_sides("prologue_b")
+        + usize::from(flag("first"))
+        + usize::from(flag("scatter"));
+    if flag("accumulate") || flag("inplace") {
+        let acc_idx = operands.len().checked_sub(1 + ep_sides + trailing)?;
+        let acc_val = operands[acc_idx].value?;
+        if operands.iter().filter(|s| s.value == Some(acc_val)).count() != 1 {
+            return None;
+        }
+    }
     let mut attrs = orig_attrs.to_vec();
     set_attr(
         &mut attrs,
         "b_layout",
         AttrVal::Str(if new_b_kn { "kn" } else { "nk" }.to_owned()),
     );
-    let hook_sides = |key: &str| {
-        orig_attrs
-            .iter()
-            .find_map(|(k, v)| match (k.as_str(), v) {
-                (name, AttrVal::Str(text)) if name == key => {
-                    rime_ptx::codegen::hooks::Program::parse(text).ok().map(|p| p.sides().len())
-                }
-                _ => None,
-            })
-            .unwrap_or(0)
-    };
-    let flag = |key: &str| {
-        orig_attrs.iter().any(|(k, v)| k == key && *v == AttrVal::Bool(true))
-    };
-    let trailing = hook_sides("prologue_a")
-        + hook_sides("prologue_b")
-        + usize::from(flag("first"))
-        + usize::from(flag("scatter"));
     crate::product_fusion::retain_unique_inplace_side(
         &mut attrs,
-        &operands,
-        hook_sides("hook"),
+        operands,
+        ep_sides,
         trailing,
         true,
     );
-    let saved_seconds = saved_kernel_dram_seconds(target, bytes.saturating_mul(2), 1);
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes,
-        composite_name: composite_name.to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    Some(attrs)
+}
+
+#[derive(Clone, Copy)]
+enum TransposeReader {
+    Committed(usize),
+    Unclaimed(NodeId),
+}
+
+fn lift_transpose_reader(
+    graph: &Graph,
+    replacements: &[Replacement],
+    reader: TransposeReader,
+) -> Option<Replacement> {
+    match reader {
+        TransposeReader::Committed(ri) => Some(replacements[ri].clone()),
+        TransposeReader::Unclaimed(uid) => {
+            let node = graph.node(uid);
+            let Op::Composite { name, version: 1, attrs } = &node.op else {
+                return None;
+            };
+            Some(Replacement::new(
+                uid,
+                vec![uid],
+                name.clone(),
+                attrs.clone(),
+                graph.bound_slots(&node.operands),
+                graph.bound_slots(&node.results),
+                0.0,
+            ))
+        }
+    }
+}
+
+/// Validates and rewrites B-weight operand slots (`b_pairs`: `(old_t, new_w)` per part) on a
+/// normalized `rime.gemm` / `rime.grouped_gmm` replacement, flipping `"b_layout"`, rechecking
+/// native accumulator & `inplace_side` aliasing, and gating through `admit`.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_gemm_b_slots(
+    graph: &Graph,
+    index: &GraphIndex,
+    mut rep: Replacement,
+    expected_name: &str,
+    grouped: bool,
+    b_pairs: &[(ValueId, ValueId)],
+    extra_replaced: &[NodeId],
+    saved_seconds: f64,
+    admit: &dyn Fn(&Replacement) -> bool,
+) -> Option<Replacement> {
+    if rep.composite_name != expected_name {
+        return None;
+    }
+    let (b_kn, b_parts) = parse_gemm_transpose_attrs(&rep.attrs, grouped)?;
+    let n_parts = usize::from(b_parts);
+    if b_pairs.len() != n_parts || rep.operands.len() < 1 + n_parts {
+        return None;
+    }
+    if (0..n_parts).any(|k| rep.operands[1 + k].value != Some(b_pairs[k].0))
+        || rep.operands.iter().enumerate().any(|(i, s)| {
+            !(1..=n_parts).contains(&i)
+                && s.value.is_some_and(|v| b_pairs.iter().any(|&(old, _)| old == v))
+        })
+    {
+        return None;
+    }
+    for (k, &(_, new_w)) in b_pairs.iter().enumerate() {
+        rep.operands[1 + k] = bound_slot(graph, new_w);
+    }
+    rep.attrs = flip_gemm_b_layout_attrs(&rep.attrs, !b_kn, &rep.operands)?;
+    if !extra_replaced.is_empty() {
+        rep.replaced_nodes.extend_from_slice(extra_replaced);
+        rep.replaced_nodes
+            .sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        rep.replaced_nodes.dedup();
+    }
+    rep.estimated_saved_seconds += saved_seconds;
+    admit(&rep).then_some(rep)
+}
+
+/// Unwraps single- and multi-consumer weight `Op::Transpose` ops across both already-committed
+/// `rime.gemm` / `rime.grouped_gmm` `Replacement`s and remaining unclaimed composites (including
+/// `b_parts=2` pairs and coordinate-free `prologue_b` weights), committing each transpose group
+/// atomically through `commit_group` only when every live reader of the transpose is rewritten.
+pub(crate) fn fuse_gemm_weight_transposes(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    admit: &dyn Fn(&Replacement) -> bool,
+    commit_group: &TransposeGroupCommitFn<'_>,
+    claimed: &mut HashSet<NodeId>,
+    replacements: &mut Vec<Replacement>,
+) {
+    // Pass 1: `b_parts == 2` composites (committed or unclaimed) reading two DISTINCT private
+    // transposes `(b0, b1)`. Shared `b0 == b1` and all single-part transposes run in Pass 2.
+    let dual_readers: Vec<TransposeReader> = (0..replacements.len())
+        .map(TransposeReader::Committed)
+        .chain(
+            graph
+                .nodes
+                .iter()
+                .filter(|n| !claimed.contains(&n.id))
+                .map(|n| TransposeReader::Unclaimed(n.id)),
+        )
+        .collect();
+    for reader in dual_readers {
+        if let TransposeReader::Unclaimed(uid) = reader
+            && claimed.contains(&uid)
+        {
+            continue;
+        }
+        let Some(rep) = lift_transpose_reader(graph, replacements, reader) else {
+            continue;
+        };
+        let grouped = match rep.composite_name.as_str() {
+            "rime.gemm" => false,
+            "rime.grouped_gmm" => true,
+            _ => continue,
+        };
+        let Some((b_kn, 2)) = parse_gemm_transpose_attrs(&rep.attrs, grouped) else {
+            continue;
+        };
+        if rep.operands.len() < 3 {
+            continue;
+        }
+        let (Some(b0), Some(b1)) = (rep.operands[1].value, rep.operands[2].value) else {
+            continue;
+        };
+        if b0 == b1 {
+            continue;
+        }
+        let (w0, _, Some(tid0), bytes0) =
+            unwrap_gemm_b_transpose(graph, index, claimed, b0, b_kn, grouped)
+        else {
+            continue;
+        };
+        let (w1, _, Some(tid1), bytes1) =
+            unwrap_gemm_b_transpose(graph, index, claimed, b1, b_kn, grouped)
+        else {
+            continue;
+        };
+        let sole_nid = match reader {
+            TransposeReader::Unclaimed(uid) => Some(uid),
+            TransposeReader::Committed(_) => None,
+        };
+        let sole_ri = match reader {
+            TransposeReader::Committed(ri) => Some(ri),
+            TransposeReader::Unclaimed(_) => None,
+        };
+        let sole_live = |t_val: ValueId| -> bool {
+            !index.is_graph_output(t_val)
+                && !index
+                    .users_of(t_val)
+                    .iter()
+                    .any(|&u| !claimed.contains(&u) && Some(u) != sole_nid)
+                && !replacements.iter().enumerate().any(|(ri, r)| {
+                    Some(ri) != sole_ri && r.operands.iter().any(|s| s.value == Some(t_val))
+                })
+        };
+        if w0 == b1 || w1 == b0 || !sole_live(b0) || !sole_live(b1) {
+            continue;
+        }
+        let extra_replaced: &[NodeId] = match reader {
+            TransposeReader::Unclaimed(_) => &[tid0, tid1],
+            TransposeReader::Committed(_) => &[],
+        };
+        let expected_name = rep.composite_name.clone();
+        let saved_seconds =
+            saved_kernel_dram_seconds(target, bytes0.saturating_add(bytes1).saturating_mul(2), 2);
+        let Some(cand) = rewrite_gemm_b_slots(
+            graph,
+            index,
+            rep,
+            &expected_name,
+            grouped,
+            &[(b0, w0), (b1, w1)],
+            extra_replaced,
+            saved_seconds,
+            admit,
+        ) else {
+            continue;
+        };
+        let erased = [(tid0, b0, w0), (tid1, b1, w1)];
+        match reader {
+            TransposeReader::Committed(ri) => {
+                let rebinds = [(cand.anchor, b0, w0), (cand.anchor, b1, w1)];
+                if commit_group(&erased, &rebinds, &[]) {
+                    claimed.insert(tid0);
+                    claimed.insert(tid1);
+                    replacements[ri] = cand;
+                }
+            }
+            TransposeReader::Unclaimed(_) => {
+                if commit_group(&erased, &[], std::slice::from_ref(&cand)) {
+                    claimed.extend(cand.replaced_nodes.iter().copied());
+                    replacements.push(cand);
+                }
+            }
+        }
+    }
+
+    // Pass 2: All single- and multi-consumer `Op::Transpose` nodes feeding `rime.gemm` /
+    // `rime.grouped_gmm` composites (both already-committed replacements and unclaimed nodes).
+    for tr_node in &graph.nodes {
+        let tid = tr_node.id;
+        if claimed.contains(&tid) {
+            continue;
+        }
+        let Op::Transpose { perm } = &tr_node.op else {
+            continue;
+        };
+        if tr_node.operands.len() != 1 || tr_node.results.len() != 1 {
+            continue;
+        }
+        let grouped_tr = match perm.as_slice() {
+            [1, 0] => false,
+            [0, 2, 1] => true,
+            _ => continue,
+        };
+        let expected_name = if grouped_tr { "rime.grouped_gmm" } else { "rime.gemm" };
+        let t_val = tr_node.results[0];
+        let w_val = tr_node.operands[0];
+        if index.is_graph_output(t_val) {
+            continue;
+        }
+
+        let mut readers: Vec<TransposeReader> = replacements
+            .iter()
+            .enumerate()
+            .filter_map(|(ri, rep)| {
+                rep.operands
+                    .iter()
+                    .any(|s| s.value == Some(t_val))
+                    .then_some(TransposeReader::Committed(ri))
+            })
+            .collect();
+        let mut unclaimed_nids: Vec<NodeId> = index
+            .users_of(t_val)
+            .iter()
+            .copied()
+            .filter(|uid| !claimed.contains(uid))
+            .collect();
+        unclaimed_nids.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        unclaimed_nids.dedup();
+        let single_unclaimed = readers.is_empty() && unclaimed_nids.len() == 1;
+        readers.extend(unclaimed_nids.into_iter().map(TransposeReader::Unclaimed));
+        if readers.is_empty() {
+            continue;
+        }
+
+        let bytes = graph.value_shape(t_val).byte_size().unwrap_or(0);
+        let saved_seconds = saved_kernel_dram_seconds(target, bytes.saturating_mul(2), 1);
+        let mut existing_updates: Vec<(usize, Replacement)> = Vec::new();
+        let mut new_reps: Vec<Replacement> = Vec::new();
+        let mut rebinds: Vec<(NodeId, ValueId, ValueId)> = Vec::new();
+        let mut all_ok = true;
+
+        for (idx, reader) in readers.into_iter().enumerate() {
+            let Some(rep) = lift_transpose_reader(graph, replacements, reader) else {
+                all_ok = false;
+                break;
+            };
+            let Some((_, b_parts)) = parse_gemm_transpose_attrs(&rep.attrs, grouped_tr) else {
+                all_ok = false;
+                break;
+            };
+            let pairs: &[(ValueId, ValueId)] = if b_parts == 2 {
+                &[(t_val, w_val), (t_val, w_val)]
+            } else {
+                &[(t_val, w_val)]
+            };
+            let extra_replaced: &[NodeId] = if single_unclaimed { &[tid] } else { &[] };
+            let credit = if idx == 0 { saved_seconds } else { 0.0 };
+            let Some(cand) = rewrite_gemm_b_slots(
+                graph,
+                index,
+                rep,
+                expected_name,
+                grouped_tr,
+                pairs,
+                extra_replaced,
+                credit,
+                admit,
+            ) else {
+                all_ok = false;
+                break;
+            };
+            match reader {
+                TransposeReader::Committed(ri) => {
+                    rebinds.push((cand.anchor, t_val, w_val));
+                    existing_updates.push((ri, cand));
+                }
+                TransposeReader::Unclaimed(_) => new_reps.push(cand),
+            }
+        }
+        if !all_ok {
+            continue;
+        }
+
+        let erased = [(tid, t_val, w_val)];
+        if commit_group(&erased, &rebinds, &new_reps) {
+            claimed.insert(tid);
+            for (ri, updated) in existing_updates {
+                replacements[ri] = updated;
+            }
+            for rep in new_reps {
+                claimed.extend(rep.replaced_nodes.iter().copied());
+                replacements.push(rep);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
