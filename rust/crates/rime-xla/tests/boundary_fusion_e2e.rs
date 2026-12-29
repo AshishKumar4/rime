@@ -1095,6 +1095,13 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
             vec![Shape::new(FusionDtype::Bf16, [m, n])],
         )[0]
     };
+    let add_raw_swiglu = |g: &mut Graph, gate: ValueId, up: ValueId, m: u64, n: u64| {
+        let gf = add_node(g, Op::Convert, vec![gate], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
+        let uf = add_node(g, Op::Convert, vec![up], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
+        let silu = add_node(g, Op::Unary(UnaryOp::Silu), vec![gf], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
+        let prod = add_node(g, Op::Binary(BinaryOp::Mul), vec![silu, uf], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
+        add_node(g, Op::Convert, vec![prod], vec![Shape::new(FusionDtype::Bf16, [m, n])])[0]
+    };
 
     let build_nvfp4_gathered_apart = |sfb_u_dt: FusionDtype,
                                       distinct_gather: bool,
@@ -1158,6 +1165,7 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         assert!(rep.attrs.iter().any(|(k, v)| k == "gather_mode" && *v == AttrVal::Str("gathered_rows".into())));
         assert!(rep.attrs.iter().any(|(k, v)| k == "first" && *v == AttrVal::Bool(true)));
         assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "round_pre_act" && *v == AttrVal::Bool(true)));
         assert_eq!(
             rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
             expected_ops.into_iter().map(Some).collect::<Vec<_>>()
@@ -1178,11 +1186,7 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         let attrs = vec![("scale_mode".into(), AttrVal::Str("mxfp8_w".into()))];
         let gate = add_gmm(&mut g, attrs.clone(), vec![a, wg, off, sfbg], 256, 256);
         let up = add_gmm(&mut g, attrs, vec![a, wu, off, sfbu], 256, 256);
-        let gf = add_node(&mut g, Op::Convert, vec![gate], vec![Shape::new(FusionDtype::F32, [256, 256])])[0];
-        let uf = add_node(&mut g, Op::Convert, vec![up], vec![Shape::new(FusionDtype::F32, [256, 256])])[0];
-        let silu = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![gf], vec![Shape::new(FusionDtype::F32, [256, 256])])[0];
-        let prod = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![silu, uf], vec![Shape::new(FusionDtype::F32, [256, 256])])[0];
-        let out = add_node(&mut g, Op::Convert, vec![prod], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        let out = add_raw_swiglu(&mut g, gate, up, 256, 256);
         g.outputs = vec![out];
 
         let plan = rewrite_graph_admitted(&g, target, &opts)
@@ -1193,6 +1197,7 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         assert!(rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
         assert!(rep.attrs.iter().any(|(k, v)| k == "scale_mode" && *v == AttrVal::Str("mxfp8_w".into())));
         assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(!rep.attrs.iter().any(|(k, _)| k == "round_pre_act"));
         assert_eq!(
             rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
             vec![Some(a), Some(wg), Some(wu), Some(off), Some(sfbg), Some(sfbu)]
@@ -1200,16 +1205,23 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         compile_admitted_replacement(target, rep);
     }
 
-    // 3. Packed (`b_parts=1`) weight-only NVFP4 `rime.grouped_gmm` + `rime.swiglu(layout="packed")`.
-    {
+    // 3. Packed (`b_parts=1`) weight-only NVFP4 `rime.grouped_gmm` + explicit `rime.swiglu(layout="packed")`
+    //    AND raw packed `silu(slice0) * slice1`.
+    for raw_packed in [false, true] {
         let mut g = Graph::default();
         let a = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [256, 512]));
         let w = add_param(&mut g, 1, Shape::new(FusionDtype::U8, [4, 512, 256]));
         let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [5]));
         let sfb = add_param(&mut g, 3, Shape::new(FusionDtype::F8E4M3Fn, [4, 512, 32]));
         let gmm = add_gmm(&mut g, vec![("scale_mode".into(), AttrVal::Str("nvfp4_w".into()))], vec![a, w, off, sfb], 256, 512);
-        let sw = add_swiglu(&mut g, "packed", vec![gmm], 256, 256);
-        g.outputs = vec![sw];
+        let out = if raw_packed {
+            let s0 = add_node(&mut g, Op::Slice { starts: vec![0, 0], limits: vec![256, 256], strides: vec![1, 1] }, vec![gmm], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+            let s1 = add_node(&mut g, Op::Slice { starts: vec![0, 256], limits: vec![256, 512], strides: vec![1, 1] }, vec![gmm], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+            add_raw_swiglu(&mut g, s0, s1, 256, 256)
+        } else {
+            add_swiglu(&mut g, "packed", vec![gmm], 256, 256)
+        };
+        g.outputs = vec![out];
 
         let plan = rewrite_graph_admitted(&g, target, &opts)
             .expect("admit packed weight_only_nvfp4 swiglu");
@@ -1218,11 +1230,66 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
         assert_eq!(rep.composite_name, "rime.grouped_gmm");
         assert!(rep.attrs.iter().any(|(k, v)| k == "scale_mode" && *v == AttrVal::Str("nvfp4_w".into())));
         assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+        if raw_packed {
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+            assert!(!rep.attrs.iter().any(|(k, _)| k == "round_pre_act"));
+        } else {
+            assert!(rep.attrs.iter().any(|(k, v)| k == "round_pre_act" && *v == AttrVal::Bool(true)));
+        }
         compile_admitted_replacement(target, rep);
     }
 
-    // 4. Negative guards: mismatched scale_mode, mismatched sfb dtype, mismatched gather/first,
-    //    `scatter=true`, and pre-Blackwell `sm_90a` must NOT emit an invalid fused launch.
+    // 4. Negative guards:
+    //    4a. Direct matcher checks via `rime_fusion::rewrite_graph` with `use_cost_gate=false` and
+    //        unconditional admission so invalid contracts cannot silently disappear behind cost or
+    //        Stage 4 admission filtering (paired with a positive control on the exact same harness).
+    let sm103 = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm103a)
+        .expect("sm103 facts");
+    let no_cost = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+    let build_contract_case = |extra_attr: Option<(&str, AttrVal)>,
+                               off_dt: FusionDtype,
+                               bank: u64,
+                               k: u64| {
+        let mut g = Graph::default();
+        let a = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [128, k]));
+        let wg = add_param(&mut g, 1, Shape::new(FusionDtype::U8, [bank, 256, k / 2]));
+        let wu = add_param(&mut g, 2, Shape::new(FusionDtype::U8, [bank, 256, k / 2]));
+        let off = add_param(&mut g, 3, Shape::new(off_dt, [5]));
+        let sfbg = add_param(&mut g, 4, Shape::new(FusionDtype::F8E4M3Fn, [bank, 256, k / 16]));
+        let sfbu = add_param(&mut g, 5, Shape::new(FusionDtype::F8E4M3Fn, [bank, 256, k / 16]));
+        let first = add_param(&mut g, 6, Shape::new(FusionDtype::S32, [1]));
+        let mut attrs = vec![
+            ("scale_mode".into(), AttrVal::Str("nvfp4_w".into())),
+            ("first".into(), AttrVal::Bool(true)),
+        ];
+        if let Some((ek, ev)) = extra_attr {
+            attrs.push((ek.into(), ev));
+        }
+        let gate = add_gmm(&mut g, attrs.clone(), vec![a, wg, off, sfbg, first], 128, 256);
+        let up = add_gmm(&mut g, attrs, vec![a, wu, off, sfbu, first], 128, 256);
+        let sw = add_swiglu(&mut g, "apart", vec![gate, up], 128, 256);
+        g.outputs = vec![sw];
+        g
+    };
+    let pos_g = build_contract_case(None, FusionDtype::S32, 8, 512);
+    let pos_plan = rime_fusion::rewrite_graph(&pos_g, sm103, &no_cost);
+    assert_eq!(pos_plan.replacements.len(), 1, "positive control must fuse without cost/admit");
+    for (label, extra_attr, off_dt, bank, k) in [
+        ("mismatched explicit output_dtype=f32", Some(("output_dtype", AttrVal::Str("f32".into()))), FusionDtype::S32, 8, 512),
+        ("unknown explicit output_dtype=bogus", Some(("output_dtype", AttrVal::Str("bogus".into()))), FusionDtype::S32, 8, 512),
+        ("duplicate scale_mode attr", Some(("scale_mode", AttrVal::Str("nvfp4_w".into()))), FusionDtype::S32, 8, 512),
+        ("duplicate first attr", Some(("first", AttrVal::Bool(false))), FusionDtype::S32, 8, 512),
+        ("non-S32 offsets", None, FusionDtype::S64, 8, 512),
+        ("first=true bank < groups", None, FusionDtype::S32, 2, 512),
+        ("weight-only K=16 not multiple of 32", None, FusionDtype::S32, 8, 16),
+    ] {
+        let g = build_contract_case(extra_attr, off_dt, bank, k);
+        let plan = rime_fusion::rewrite_graph(&g, sm103, &no_cost);
+        assert!(plan.replacements.is_empty(), "{label}: unexpected {:?}", plan.replacements);
+    }
+
+    //    4b. Admitted negative guards: mismatched scale_mode/sfb dtype/gather/first, `scatter=true`,
+    //        and pre-Blackwell `sm_90a` declining `b_parts=2` weight-only.
     let assert_declined = |g: &Graph, tgt: DeviceTarget, label: &str| {
         let plan = rewrite_graph_admitted(g, tgt, &opts).expect(label);
         assert!(plan.replacements.is_empty(), "{label}: unexpected {:?}", plan.replacements);

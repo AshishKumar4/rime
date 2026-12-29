@@ -55,15 +55,6 @@ fn record_admitted(
     }
 }
 
-fn bound_slot(graph: &Graph, v: ValueId) -> SlotShape {
-    let sh = graph.value_shape(v);
-    SlotShape::bound(v, sh.dtype, sh.dims.clone())
-}
-
-fn bound_slots(graph: &Graph, vals: &[ValueId]) -> Vec<SlotShape> {
-    vals.iter().map(|&v| bound_slot(graph, v)).collect()
-}
-
 fn single_unclaimed_composite<'a>(
     graph: &'a Graph,
     index: &GraphIndex,
@@ -136,8 +127,8 @@ impl BoundaryBuilder {
         let node = graph.node(anchor);
         Self {
             anchor,
-            operands: bound_slots(graph, &node.operands),
-            results: bound_slots(graph, &node.results),
+            operands: graph.bound_slots(&node.operands),
+            results: graph.bound_slots(&node.results),
             attrs: orig_attrs.to_vec(),
             replaced_nodes: vec![anchor],
             saved_bytes: 0,
@@ -1157,7 +1148,7 @@ fn finalize_gemm_swiglu_and_quant(
         SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![a_rows, mm_fused.k]),
     ];
     for &bv in b_parts {
-        operands.push(bound_slot(graph, bv));
+        operands.push(graph.bound_slot(bv));
     }
     if let Some((offsets_val, g)) = mm_fused.grouped {
         operands.push(SlotShape::bound(
@@ -1167,10 +1158,10 @@ fn finalize_gemm_swiglu_and_quant(
         ));
     }
     for &sfb in sfb_parts {
-        operands.push(bound_slot(graph, sfb));
+        operands.push(graph.bound_slot(sfb));
     }
     if let Some(gv) = extras.gather_val {
-        operands.push(bound_slot(graph, gv));
+        operands.push(graph.bound_slot(gv));
     }
 
     let post_bytes = graph.value_shape(post_val).byte_size().unwrap_or(0);
@@ -1239,7 +1230,7 @@ fn finalize_gemm_swiglu_and_quant(
         operands.extend(pro_a.capture.hook.sides.iter().cloned());
     }
     if let Some(fv) = extras.first_val {
-        operands.push(bound_slot(graph, fv));
+        operands.push(graph.bound_slot(fv));
     }
 
     // Include each unwrapped B transpose only when it has no surviving external user.
@@ -1883,24 +1874,20 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     } else {
         Vec::new()
     };
-    let (b_gate, b_up, b_kn, tr_g, tr_u) = if is_weight_only {
-        (mm_gate.b_val, mm_up.b_val, false, None, None)
+    let (bg_u, bg_kn_u, bg_tr, bg_bytes) =
+        unwrap_unscaled_gemm_b_transpose(graph, index, claimed, &mm_gate);
+    let (bu_u, bu_kn_u, bu_tr, bu_bytes) =
+        unwrap_unscaled_gemm_b_transpose(graph, index, claimed, &mm_up);
+    let (b_gate, b_up, b_kn, tr_g, tr_u) = if bg_kn_u == bu_kn_u {
+        (bg_u, bu_u, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), bu_tr.map(|t| (t, bu_bytes)))
+    } else if mm_gate.b_kn == bu_kn_u {
+        (mm_gate.b_val, bu_u, bu_kn_u, None, bu_tr.map(|t| (t, bu_bytes)))
+    } else if bg_kn_u == mm_up.b_kn {
+        (bg_u, mm_up.b_val, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), None)
+    } else if mm_gate.b_kn == mm_up.b_kn {
+        (mm_gate.b_val, mm_up.b_val, mm_gate.b_kn, None, None)
     } else {
-        let (bg_u, bg_kn_u, bg_tr, bg_bytes) =
-            unwrap_gemm_b_transpose(graph, index, claimed, mm_gate.b_val, mm_gate.b_kn, grouped);
-        let (bu_u, bu_kn_u, bu_tr, bu_bytes) =
-            unwrap_gemm_b_transpose(graph, index, claimed, mm_up.b_val, mm_up.b_kn, grouped);
-        if bg_kn_u == bu_kn_u {
-            (bg_u, bu_u, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), bu_tr.map(|t| (t, bu_bytes)))
-        } else if mm_gate.b_kn == bu_kn_u {
-            (mm_gate.b_val, bu_u, bu_kn_u, None, bu_tr.map(|t| (t, bu_bytes)))
-        } else if bg_kn_u == mm_up.b_kn {
-            (bg_u, mm_up.b_val, bg_kn_u, bg_tr.map(|t| (t, bg_bytes)), None)
-        } else if mm_gate.b_kn == mm_up.b_kn {
-            (mm_gate.b_val, mm_up.b_val, mm_gate.b_kn, None, None)
-        } else {
-            return None;
-        }
+        return None;
     };
     let bg_sh = graph.value_shape(b_gate);
     let bu_sh = graph.value_shape(b_up);
@@ -2086,7 +2073,7 @@ fn rewrite_gemm_b_slots(
         return None;
     }
     for (k, &(_, new_w)) in b_pairs.iter().enumerate() {
-        rep.operands[1 + k] = bound_slot(graph, new_w);
+        rep.operands[1 + k] = graph.bound_slot(new_w);
     }
     rep.attrs = flip_gemm_b_layout_attrs(&rep.attrs, !b_kn, &rep.operands)?;
     if !extra_replaced.is_empty() {
@@ -3167,7 +3154,7 @@ fn try_fuse_attention_backward_bshd(
         Some((dk_out, dv_out))
     };
 
-    let mut operands = bound_slots(graph, &node.operands);
+    let mut operands = graph.bound_slots(&node.operands);
     operands[0] = SlotShape::bound(q_ch.bshd_val, graph.value_shape(q_ch.bshd_val).dtype, q_ch.dims.to_vec());
     operands[1] = SlotShape::bound(k_ch.bshd_val, graph.value_shape(k_ch.bshd_val).dtype, k_ch.dims.to_vec());
     if let Some(ref v) = v_ch {
@@ -3202,7 +3189,7 @@ fn try_fuse_attention_backward_bshd(
         }
     }
 
-    let mut results = bound_slots(graph, &node.results);
+    let mut results = graph.bound_slots(&node.results);
     results[0] = SlotShape::bound(dq_out.bshd_val, graph.value_shape(dq_out.bshd_val).dtype, dq_out.dims.to_vec());
 
     let mut replaced_nodes = vec![anchor_id];
@@ -3362,8 +3349,8 @@ fn try_fuse_recurrence_step_staged(
     if node.results.is_empty() {
         return None;
     }
-    let mut operands = bound_slots(graph, &node.operands);
-    let mut results = bound_slots(graph, &node.results);
+    let mut operands = graph.bound_slots(&node.operands);
+    let mut results = graph.bound_slots(&node.results);
     let mut attrs = orig_attrs.to_vec();
     let mut replaced_nodes = vec![anchor_id];
     let mut saved_bytes = 0u64;
@@ -3642,7 +3629,7 @@ fn try_fuse_depthwise_conv1d_fwd(
             })
         {
             // Insert `bias` at operand index 2 (right after `x, weight`, before `state_in`/`valid`/`documents`).
-            b.operands.insert(2, bound_slot(graph, bias_val));
+            b.operands.insert(2, graph.bound_slot(bias_val));
             set_attr(&mut b.attrs, "has_bias", AttrVal::Bool(true));
             b.replaced_nodes.push(add_id);
             let mut region: HashSet<NodeId> = b.replaced_nodes.iter().copied().collect();
@@ -3657,7 +3644,7 @@ fn try_fuse_depthwise_conv1d_fwd(
             b.saved_bytes = b.saved_bytes.saturating_add(out0_sh.byte_size().unwrap_or(0).saturating_mul(2));
             b.saved_launches += 1;
             active_val = add_out;
-            b.results[0] = bound_slot(graph, active_val);
+            b.results[0] = graph.bound_slot(active_val);
             b.changed = true;
         }
     }
@@ -3698,7 +3685,7 @@ fn try_fuse_depthwise_conv1d_fwd(
             b.saved_bytes = b.saved_bytes.saturating_add(out0_sh.byte_size().unwrap_or(0).saturating_mul(2));
             b.saved_launches += 1;
             active_val = silu_out;
-            b.results[0] = bound_slot(graph, active_val);
+            b.results[0] = graph.bound_slot(active_val);
             b.changed = true;
         }
     }
@@ -3771,8 +3758,8 @@ fn try_fuse_recurrence_trailing_cast(
     }
     let (cast_id, cast_out, cast_dt, out_bytes) =
         match_trailing_narrow_cast(graph, index, claimed, node.results[0], Some(io_dt))?;
-    let operands = bound_slots(graph, &node.operands);
-    let mut results = bound_slots(graph, &node.results);
+    let operands = graph.bound_slots(&node.operands);
+    let mut results = graph.bound_slots(&node.results);
     results[0] = SlotShape::bound(cast_out, cast_dt, results[0].composite_dims.clone());
     let mut attrs = orig_attrs.to_vec();
     set_attr(&mut attrs, "wide", AttrVal::Bool(false));
@@ -3929,7 +3916,7 @@ fn try_fuse_swiglu_into_block_quantize(
         })
         .collect();
 
-    let mut results = bound_slots(graph, &bq_node.results);
+    let mut results = graph.bound_slots(&bq_node.results);
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "fused_gated_swiglu", AttrVal::Bool(true));
     set_attr(&mut attrs, "input_parts", AttrVal::I64(2));
@@ -3937,7 +3924,7 @@ fn try_fuse_swiglu_into_block_quantize(
         set_attr(&mut attrs, "uses_pdl", AttrVal::Bool(true));
     }
     if sw_escapes {
-        results.push(bound_slot(graph, sw_val));
+        results.push(graph.bound_slot(sw_val));
         set_attr(&mut attrs, "keep_activation", AttrVal::Bool(true));
     }
 
@@ -4046,10 +4033,10 @@ fn try_fuse_block_quantize_prologue(
     if !side_producers.is_empty() && index.reaches_any(graph, &replaced_nodes, &side_producers) {
         return None;
     }
-    let mut operands = bound_slots(graph, &bq_node.operands);
-    operands[0] = bound_slot(graph, root_val);
+    let mut operands = graph.bound_slots(&bq_node.operands);
+    operands[0] = graph.bound_slot(root_val);
     operands.extend(compiled.sides);
-    let results = bound_slots(graph, &bq_node.results);
+    let results = graph.bound_slots(&bq_node.results);
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "prologue", AttrVal::Str(compiled.program.canonical()));
 
