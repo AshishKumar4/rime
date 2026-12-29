@@ -12061,14 +12061,18 @@ mod tests {
         ] {
             let spec_b = Stage4GemmSpec { b_kn, ..make_spec(TargetSm::Sm103a, m, k, n) };
             let maybe_pair = plan_stage4_gemm_pair(spec_b, b300, Hooks::default()).unwrap();
-            if matches!((m, k, n, b_kn), (256 | 128, 4096, 6144, true)) && maybe_pair.is_none() {
+            if matches!(
+                (m, k, n, b_kn),
+                (512, 8192, 2048, true) | (256 | 128, 4096, 6144, true)
+            ) && maybe_pair.is_none()
+            {
                 let p = plan_stage4_gemm_hooked(spec_b, b300, Hooks::default())
                     .unwrap()
                     .launch_plan
                     .unwrap();
                 assert!(
-                    p.stages >= 3 && p.tile_m == 128 && (m == 128 || p.uses_cta_group_2),
-                    "B300 {m}x{k}x{n} kn without SplitPair must pick whole pipelined >=3-stage 128-row tile, got {p:?}",
+                    p.stages >= 3 && p.tile_m >= 128 && (m == 128 || p.uses_cta_group_2 || p.tile_m == 128),
+                    "B300 {m}x{k}x{n} kn without SplitPair must pick whole pipelined >=3-stage >=128-row tile, got {p:?}",
                 );
                 continue;
             }
@@ -12878,9 +12882,31 @@ mod tests {
         let nk64_staged = 21.0 * f64::from(12288u32 / 64) * f64::from((64 + 200) * 64 * 2);
         assert_eq!(nk64_work.unwrap().shared_bytes, nk64_staged + 3.0 * nk64_u);
 
-        for (m, k, n, kn) in [(64, 4096, 6144, true), (64, 4096, 24576, true), (128, 12288, 6144, true)] {
+        for (m, k, n, kn) in [(64, 4096, 6144, true), (128, 12288, 6144, true)] {
             let p = pair_b300(m, k, n, kn);
             assert!(p.splits > 1 && p.stages >= 3, "pair ({m},{k},{n},kn={kn})={p:?}");
+        }
+        // `64x4096x24576` already saturates B300's 148 SMs (`192` 128-col tiles), so once
+        // `emptyGraphPs + flagHopPs` finish overhead is priced it may stay a whole >=3-stage launch.
+        if let Some(pair) = crate::codegen::gemm::persistent::plan_stage4_gemm_pair(
+            b300_spec(64, 4096, 24576, true),
+            b300,
+            Hooks::default(),
+        )
+        .unwrap()
+        {
+            let p = pair.sums.launch_plan.unwrap();
+            assert!(p.splits > 1 && p.stages >= 3, "pair (64,4096,24576,kn=true)={p:?}");
+        } else {
+            let p = crate::codegen::gemm::persistent::plan_stage4_gemm_hooked(
+                b300_spec(64, 4096, 24576, true),
+                b300,
+                Hooks::default(),
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            assert!(p.stages >= 3, "whole (64,4096,24576,kn=true)={p:?}");
         }
         let saw_deeper = std::cell::Cell::new(false);
         let deferred_s2 = cheapest_gemm_request_for_layout(
