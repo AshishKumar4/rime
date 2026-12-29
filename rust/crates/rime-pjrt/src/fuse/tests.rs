@@ -10562,8 +10562,10 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         assert!(
             loop_steps.iter().any(|s| {
                 compiled.outputs[..2 * n_pairs]
-                    .chunks_exact(2)
-                    .filter(|pair| s.writes.contains(&pair[0]) && s.writes.contains(&pair[1]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .filter(|&[p, m]| s.writes.contains(p) && s.writes.contains(m))
                     .count()
                     >= 2
             }),
