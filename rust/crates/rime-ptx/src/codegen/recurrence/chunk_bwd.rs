@@ -451,17 +451,11 @@ fn emit_core_matrix_addr(
 /// in the corresponding bits of the row number, within each aligned part of the row.
 /// This keeps all eight accesses in different banks and leaves each sector intact.
 pub(super) fn bank_bits(row_bytes: u32) -> (u32, u32) {
-    let sector_bits = (row_bytes / 16).trailing_zeros().min(3);
-    (sector_bits + 1, ((1 << sector_bits) - 1) << 4)
+    crate::codegen::tma::row_bank_bits(row_bytes)
 }
 
 fn emit_bank_address(body: &mut Vec<String>, dst: &str, row: &str, row_bytes: u32) {
-    let (shift, mask) = bank_bits(row_bytes);
-    if mask != 0 {
-        body.push(format!("shl.b32 %r_cm_o, {row}, {shift};"));
-        body.push(format!("and.b32 %r_cm_o, %r_cm_o, {mask};"));
-        body.push(format!("xor.b32 {dst}, {dst}, %r_cm_o;"));
-    }
+    crate::codegen::tma::emit_row_bank_swizzle(body, dst, row, "%r_cm_o", row_bytes);
 }
 
 /// The same address for staging, elementwise updates and matrix reads. Matrix tiles

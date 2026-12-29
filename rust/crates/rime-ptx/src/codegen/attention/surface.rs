@@ -1105,10 +1105,13 @@ pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 /// Emits `%r_bid_kv`, `%r_batch` and `%r_kv_head` of a backward CTA, whose grid is `(key tiles, BH_kv)` for `[BH, S, D]`
 /// and `(key tiles, B, Hkv)` for `[B, S, H, D]`.
 pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
+    emit_backward_heads_on(body, spec, &y, &z);
+}
+
+pub(super) fn emit_backward_heads_on(body: &mut Vec<String>, spec: &AttentionCodegenSpec, y: &str, z: &str) {
     let kv_heads = spec.kv_heads();
     let gqa_splits = spec.bwd_gqa_splits();
-    // A deterministic backward's coordinates are those of the ticket it drew (`bwd::emit_ticket`), on every axis.
-    let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
             if gqa_splits > 1 {
@@ -3214,7 +3217,11 @@ fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile
             crate::codegen::tma::emit_tma_swizzle(body, dst, "%r_pl_bytes", swizzle);
             body.push(format!("mad.lo.u32 {dst}, %r_pl_atom, {}, {dst};", pitch * atom));
         }
-        QueryTile::Rows => body.push(format!("mad.lo.u32 {dst}, {local}, {}, %r_pl_bytes;", elem * spec.head_cols())),
+        QueryTile::Rows => {
+            let row_bytes = elem * spec.head_cols();
+            body.push(format!("mad.lo.u32 {dst}, {local}, {row_bytes}, %r_pl_bytes;"));
+            crate::codegen::tma::emit_row_bank_swizzle(body, dst, local, "%r_pl_bytes", row_bytes);
+        }
     }
     body.push(format!("add.u32 {dst}, {dst}, {tile};"));
 }

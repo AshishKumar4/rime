@@ -5127,13 +5127,13 @@ mod tests {
             assert_eq!(compiled.launches[0].grid_dims, [expected_q_tiles, 4, 4]);
         }
 
-        // P1-5 orientation preservation: large `seq_q = 65_536` with `batch = 1, Hq = 64, Hkv = 1, D = 64`
-        // keeps natural `[q_blks = 65536, batch = 1, hkv = 1]` (`batch_on_x = false`) on `Sm80` instead of
-        // overflowing `grid.y`.
+        // P1-5 orientation preservation: large `seq_q = 131_072` with `batch = 1, Hq = 64, Hkv = 1, D = 64`
+        // keeps natural `[q_blks >= 65536, batch = 1, hkv = 1]` (`batch_on_x = false`) on `Sm80` instead of
+        // overflowing `grid.y` even when `block_q = 128` packs 2 query tokens per CTA.
         {
             let make_ops = |laid: bool| {
                 vec![
-                    tensor(Dtype::Bf16, &[1, 65_536, 64, 64], laid),
+                    tensor(Dtype::Bf16, &[1, 131_072, 64, 64], laid),
                     tensor(Dtype::Bf16, &[1, 65_536, 1, 64], laid),
                     tensor(Dtype::Bf16, &[1, 65_536, 1, 64], laid),
                     tensor(Dtype::S32, &[1], laid),
@@ -5141,8 +5141,8 @@ mod tests {
             };
             let make_rets = |laid: bool| {
                 vec![
-                    tensor(Dtype::Bf16, &[1, 65_536, 64, 64], laid),
-                    tensor(Dtype::F32, &[1, 64, 65_536], laid),
+                    tensor(Dtype::Bf16, &[1, 131_072, 64, 64], laid),
+                    tensor(Dtype::F32, &[1, 64, 131_072], laid),
                 ]
             };
             let req = RegionPlanRequest {
@@ -5160,15 +5160,17 @@ mod tests {
                 ],
                 has_inplace_accumulator: false,
             };
-            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("65536 seq_q decode plan") else {
-                panic!("Sm80 B=1 Hq=64/1 Sq=Skv=65536 D=64 decode must remain accepted");
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("131072 seq_q decode plan") else {
+                panic!("Sm80 B=1 Hq=64/1 Sq=131072 Skv=65536 D=64 decode must remain accepted");
             };
             let decoded = Stage4FamilyPlan::decode(&plan.backend_config).expect("decode plan");
-            let Stage4FamilyPlan::Attention { surface, packed_heads, .. } = decoded else {
+            let Stage4FamilyPlan::Attention { surface, packed_heads, block_q, .. } = decoded else {
                 panic!("expected Stage4FamilyPlan::Attention");
             };
             assert!(!surface.batch_on_x);
             assert_eq!(packed_heads, 64);
+            let expected_q_tiles = 131_072u32.div_ceil(block_q / packed_heads);
+            assert!(expected_q_tiles > 65_535, "fixture must exceed 16-bit grid.y");
             let compiled = compile_kernel(&CompileKernelRequest {
                 backend_config: plan.backend_config,
                 target: a100,
@@ -5178,8 +5180,8 @@ mod tests {
                 ptxas_path: None,
                 scratch_dir: None,
             })
-            .expect("65536 seq_q decode compile");
-            assert_eq!(compiled.launches[0].grid_dims, [65_536, 1, 1]);
+            .expect("131072 seq_q decode compile");
+            assert_eq!(compiled.launches[0].grid_dims, [expected_q_tiles, 1, 1]);
         }
 
         // P1-5 sparse latent prefill shape (`sm90 B=65536 Sq=1 Hq=16 Hkv=1 D=192 V=128`):

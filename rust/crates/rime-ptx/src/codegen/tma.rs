@@ -979,6 +979,39 @@ pub(crate) const fn tma_atom_subtile_offset(
     column / atom_bytes * rows * atom_bytes + column % atom_bytes
 }
 
+/// Bank-conflict-free 16-byte-sector row-major XOR swizzle `(shift, mask)` for non-TMA SMEM tiles:
+/// `sector_bits = (row_bytes / 16).trailing_zeros().min(3)` -> `(sector_bits + 1, ((1 << sector_bits) - 1) << 4)`.
+/// Permutes 16-byte sectors strictly within row `row` (`(row << shift) & mask`), keeping every 16B sector intact
+/// and giving zero bank conflicts on `ldmatrix` across 32/64/128/256/512-byte row strides.
+#[inline]
+pub(crate) const fn row_bank_bits(row_bytes: u32) -> (u32, u32) {
+    if !row_bytes.is_multiple_of(16) {
+        return (0, 0);
+    }
+    let tz = (row_bytes / 16).trailing_zeros();
+    let sector_bits = if tz < 3 { tz } else { 3 };
+    (sector_bits + 1, ((1u32 << sector_bits) - 1) << 4)
+}
+
+/// Applies the row-major bank-conflict-free XOR swizzle (`row_bank_bits`) to byte offset `offset` for row `row_reg`.
+/// `tmp` is overwritten; `offset` stays strictly inside row `row_reg`'s `[0 .. row_bytes)`.
+pub(crate) fn emit_row_bank_swizzle(
+    body: &mut Vec<String>,
+    offset: &str,
+    row_reg: &str,
+    tmp: &str,
+    row_bytes: u32,
+) {
+    let (shift, mask) = row_bank_bits(row_bytes);
+    if mask != 0 {
+        body.extend([
+            format!("shl.b32 {tmp}, {row_reg}, {shift};"),
+            format!("and.b32 {tmp}, {tmp}, {mask};"),
+            format!("xor.b32 {offset}, {offset}, {tmp};"),
+        ]);
+    }
+}
+
 /// Swizzles `offset`, a register with the byte of a tile that starts at a multiple of 1024, as TMA does when it writes the
 /// tile. `tmp` is overwritten.
 pub(crate) fn emit_tma_swizzle(body: &mut Vec<String>, offset: &str, tmp: &str, swizzle: crate::codegen::ir::SwizzleMode) {
@@ -991,7 +1024,8 @@ pub(crate) fn emit_tma_swizzle(body: &mut Vec<String>, offset: &str, tmp: &str, 
 }
 
 /// Emits SMEM address calculation for `ldmatrix`, automatically handling multi-atom TMA layout
-/// (`atom_bytes` stride + `atom_blk` offset) and `Swizzle<B, 4, 3>` XOR decoding when `uses_tma`.
+/// (`atom_bytes` stride + `atom_blk` offset) with `Swizzle<B, 4, 3>` when `uses_tma`, and
+/// bank-conflict-free row-major XOR swizzle (`emit_row_bank_swizzle`) when `!uses_tma`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_smem_ld_addr(
     body: &mut Vec<String>,
@@ -1021,6 +1055,8 @@ pub(crate) fn emit_smem_ld_addr(
     }
     if uses_tma {
         emit_tma_swizzle(body, dst_reg, tmp_swz_reg, swizzle);
+    } else {
+        emit_row_bank_swizzle(body, dst_reg, row_reg, tmp_swz_reg, row_bytes);
     }
     if atom_blk > 0 {
         body.push(format!("add.u32 {dst_reg}, {dst_reg}, {atom_blk};"));

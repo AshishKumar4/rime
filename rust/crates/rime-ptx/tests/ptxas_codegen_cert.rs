@@ -645,6 +645,8 @@ ptxas: &Path, version: Version) -> Report {
 
     let fwd_cases = [
         ("attn_fwd_sm80", TargetSm::Sm80, 64, 64, 64, 2, 1, false, SwizzleMode::None),
+        ("attn_fwd_fa2_d64_sm80", TargetSm::Sm80, 128, 128, 64, 1, 1, false, SwizzleMode::None),
+        ("attn_fwd_fa2_d128_sm80", TargetSm::Sm80, 128, 64, 128, 1, 1, false, SwizzleMode::None),
         // Orin: `mma.sync` without `fp8`, whose caches of codes convert by their bits.
         ("attn_fwd_sm87", TargetSm::Sm87, 64, 64, 64, 2, 1, false, SwizzleMode::None),
         ("attn_fwd_sm90a", TargetSm::Sm90a, 64, 64, 128, 2, 1, false, SwizzleMode::B128),
@@ -1080,6 +1082,8 @@ ptxas: &Path, version: Version) -> Report {
 
     let bwd_cases = [
         ("attn_bwd_sm80", TargetSm::Sm80, 64, 64, 64, SwizzleMode::None),
+        ("attn_bwd_128x128_d64_sm80", TargetSm::Sm80, 128, 128, 64, SwizzleMode::None),
+        ("attn_bwd_64x128_d128_sm80", TargetSm::Sm80, 64, 128, 128, SwizzleMode::None),
         ("attn_bwd_sm90a", TargetSm::Sm90a, 64, 64, 64, SwizzleMode::B128),
         ("attn_bwd_sm100a", TargetSm::Sm100a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),

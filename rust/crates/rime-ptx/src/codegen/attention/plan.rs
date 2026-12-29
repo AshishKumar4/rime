@@ -1722,7 +1722,7 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
     if rows == 64 {
         is_hopper || !(is_bwd && wide)
     } else if rows == 128 {
-        is_hopper && !is_bwd
+        !is_bwd || (!is_hopper && !wide)
     } else {
         rows == 32 && is_bwd && !is_hopper
     }
@@ -1748,7 +1748,7 @@ pub const fn hopper_bwd_consumers(walks_keys: bool, wide: bool, block_kv: u32) -
 
 /// Whether a non-Blackwell backward key tile `block_kv` is legal for `local_q` query rows:
 /// Hopper supports `64` (1 WG, or 2 col-split WGs for wide heads) and `128` (2 KV-split WGs when `!wide`);
-/// `mma.sync` stays square (`block_kv == local_q`).
+/// `mma.sync` supports square tiles (`block_kv == local_q`) and rectangular `64x128` when `!wide` (8 warps).
 const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32) -> bool {
     if is_hopper {
         if block_kv == 64 {
@@ -1759,7 +1759,7 @@ const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32
             false
         }
     } else {
-        block_kv == local_q
+        block_kv == local_q || (!wide && local_q == 64 && block_kv == 128)
     }
 }
 
@@ -2264,7 +2264,7 @@ pub fn derive_prefill_resources(
     let threads_per_block = if cfg.is_bwd {
         if is_hopper {
             128 * (1 + hopper_bwd_consumers(cfg.walks_keys, wide, cfg.block_kv))
-        } else if !is_blackwell_dc && wide {
+        } else if !is_blackwell_dc && (wide || local_q == 128 || cfg.block_kv == 128) {
             256
         } else {
             128
@@ -2278,6 +2278,8 @@ pub fn derive_prefill_resources(
         }
     } else if is_blackwell_dc {
         if blackwell_prefill_consumers(local_q) == 2 { 384 } else { 192 }
+    } else if local_q == 128 && cfg.stages > 1 {
+        256
     } else {
         128
     };

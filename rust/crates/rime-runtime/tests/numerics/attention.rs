@@ -5189,3 +5189,160 @@ fn blackwell_packed_sparse_gqa_and_pair_d256_3k2v_match_fp64() {
         assert_near(&format!("pair_d256_3k2v {mask:?} LSE"), &values(&mut stream, &pl), &p_want_lse, 1e-3);
     }
 }
+
+/// FP64 accuracy witness for the `sm_80` / `AmpereAdaMmaSync` FA2 forward (`128x128 D=64 st=1` and
+/// `128x64 D=128 st=1` 4-warp 2-fragment split K-then-V) and 8-warp backward (`128x128 D=64 st=2` and
+/// `64x128 D=128 st=2` separate Q/KV warp grids) with bank-conflict-free row-major XOR swizzle,
+/// double-buffered `ldmatrix.x4`, and whole-interior backward mask skip.
+#[test]
+fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
+    let (gpu, mut stream, _device_sm) = device();
+    let target_sm = TargetSm::Sm80;
+    for (tag, layout, b, hq, hkv, sq, skv, d, fwd_bkv, bwd_bq, mask, softcap, narrow) in [
+        ("d64_bhsd_causal", AttentionLayout::Bhsd, 1usize, 4usize, 2usize, 150usize, 150usize, 64usize, 128u32, 128u32, AttentionMask::Causal, false, true),
+        ("d64_bshd_full_sc", AttentionLayout::Bshd, 2, 4, 4, 140, 140, 64, 128, 128, AttentionMask::Full, true, false),
+        ("d128_bshd_gqa_causal", AttentionLayout::Bshd, 1, 4, 2, 150, 150, 128, 64, 64, AttentionMask::Causal, false, true),
+    ] {
+        let call = Call { layout, batch: b, heads: hq, kv_heads: hkv, queries: sq, keys: skv, width: d, value_width: d };
+        let q = filled(b * hq * sq * d, 31 + d);
+        let k = filled(b * hkv * skv * d, 37 + d);
+        let v = filled(b * hkv * skv * d, 41 + d);
+        let d_out = filled(b * hq * sq * d, 43 + d);
+        let (q64, k64, v64, do64) = (wide(&q), wide(&k), wide(&v), wide(&d_out));
+        let cap_val = softcap.then_some(30.0f64);
+        let sees = move |_: usize, qi: usize, ki: usize| mask == AttentionMask::Full || ki <= qi;
+        let reference = Reference {
+            call,
+            sees: &sees,
+            initial: &|_, _, _| None,
+            values: &v64,
+            value_heads_width: d,
+            bias: &|_, _, _, _| 0.0,
+            fill: None,
+            cap: cap_val,
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (weights, want_o, want_lse) = reference.forward(&q64, &k64);
+        let (want_d, want_grads, _) = reference.backward([&q64, &k64], (&weights, &want_o), &do64);
+
+        let q_dims = match layout {
+            AttentionLayout::Bhsd => sizes(&[b * hq, sq, d]),
+            AttentionLayout::Bshd => sizes(&[b, sq, hq, d]),
+        };
+        let kv_dims = match layout {
+            AttentionLayout::Bhsd => sizes(&[b * hkv, skv, d]),
+            AttentionLayout::Bshd => sizes(&[b, skv, hkv, d]),
+        };
+        let lse_dims = match layout {
+            AttentionLayout::Bhsd => sizes(&[b * hq, sq]),
+            AttentionLayout::Bshd => sizes(&[b, hq, sq]),
+        };
+        let q_buf = upload(&gpu, &mut stream, &q_dims, &q);
+        let k_buf = upload(&gpu, &mut stream, &kv_dims, &k);
+        let v_buf = upload(&gpu, &mut stream, &kv_dims, &v);
+        let do_buf = upload(&gpu, &mut stream, &q_dims, &d_out);
+        let sc = Scalar::F32((scale_of(d) * std::f64::consts::LOG2_E) as f32);
+        let fwd_scalars: Vec<Scalar> = if softcap { vec![sc, Scalar::F32(30.0)] } else { vec![sc] };
+
+        let fwd_surf = AttentionSurface {
+            layout,
+            heads: if layout == AttentionLayout::Bshd { hq as u32 } else { 1 },
+            narrow_output: narrow,
+            ..AttentionSurface::default()
+        };
+        let fwd_spec = AttentionCodegenSpec {
+            symbol: format!("mma_fa2_fwd_{tag}"),
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: fwd_bkv,
+            head_dim: d as u32,
+            value_dim: d as u32,
+            stages: 1,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask,
+            softcap,
+            gqa_ratio: (hq / hkv) as u32,
+            swizzle: SwizzleMode::None,
+            surface: fwd_surf,
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let fwd_em = emit_attention_ptx(&fwd_spec).unwrap();
+        assert_eq!(fwd_em.threads_per_block, 128, "{tag} FA2 split-KV fwd must use 4 warps");
+        let o_dt = if narrow { BufferDType::Bf16 } else { BufferDType::F32 };
+        let o_buf = gpu.zeros(&mut stream, o_dt, &q_dims).unwrap();
+        let lse_buf = gpu.zeros(&mut stream, BufferDType::F32, &lse_dims).unwrap();
+        let tail_buf = gpu.zeros(&mut stream, BufferDType::F32, &lse_dims).unwrap();
+        stream.run(load(&gpu, &fwd_em).launch(&[&q_buf, &k_buf, &v_buf], &[&o_buf, &lse_buf, &tail_buf], &fwd_scalars).unwrap()).unwrap();
+        assert_near(&format!("{tag} fwd O"), &values(&mut stream, &o_buf), &laid(call, &want_o, d), 0.02);
+        assert_near(&format!("{tag} fwd LSE"), &values(&mut stream, &lse_buf), &want_lse, 2e-3);
+
+        let d_row: Vec<f32> = want_d.iter().map(|&x| x as f32).collect();
+        let d_row_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &d_row).unwrap();
+        // Exercise `q_2frag` (`128x128` / `64x128`), `gqa_splits = 2` (looped coalesced atomic `dK`/`dV`),
+        // and `64x64 D=64` (1-frag coalesced `dK`/`dV` + `coalesced_smem_dq`) against the same FP64 truth.
+        let mut bwd_variants: Vec<(&str, u32, u32, u32, u32)> = vec![("", bwd_bq, 128, 256, 0)];
+        if !softcap && d == 128 && hq / hkv >= 2 {
+            bwd_variants.push(("_gs2", bwd_bq, 128, 256, 2));
+        }
+        if !softcap && d == 64 {
+            bwd_variants.push(("_64x64", 64, 64, 128, 0));
+        }
+        for (vtag, vbq, vbkv, want_thr, gqa_splits) in bwd_variants {
+            let bwd_surf = AttentionSurface {
+                layout,
+                heads: if layout == AttentionLayout::Bshd { hq as u32 } else { 1 },
+                gqa_splits,
+                ..AttentionSurface::default()
+            };
+            let bwd_spec = AttentionCodegenSpec {
+                symbol: format!("mma_fa2_bwd_{tag}{vtag}"),
+                target_sm,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: vbq,
+                block_kv: vbkv,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask,
+                softcap,
+                gqa_ratio: (hq / hkv) as u32,
+                swizzle: SwizzleMode::None,
+                surface: bwd_surf,
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let bwd_em = emit_attention_ptx(&bwd_spec).unwrap();
+            assert_eq!(bwd_em.threads_per_block, want_thr, "{tag}{vtag} bwd thread count");
+            let dq_buf = gpu.zeros(&mut stream, BufferDType::F32, &q_dims).unwrap();
+            let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &kv_dims).unwrap();
+            let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &kv_dims).unwrap();
+            stream
+                .run(
+                    load(&gpu, &bwd_em)
+                        .launch(
+                            &[&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &d_row_buf, &dq_buf],
+                            &[&dq_buf, &dk_buf, &dv_buf],
+                            &fwd_scalars,
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_near(&format!("{tag}{vtag} bwd dQ"), &values(&mut stream, &dq_buf), &want_grads[0], 0.03);
+            assert_near(&format!("{tag}{vtag} bwd dK"), &values(&mut stream, &dk_buf), &want_grads[1], 0.03);
+            assert_near(&format!("{tag}{vtag} bwd dV"), &values(&mut stream, &dv_buf), &want_grads[2], 0.03);
+        }
+    }
+}
