@@ -1759,19 +1759,20 @@ fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
         let y2d = add_node(g, Op::Reshape, vec![rms[0]], vec![Shape::new(FusionDtype::Bf16, [1024, 2048])])[0];
         (y2d, rms[1])
     };
-    let split_pair = |plan: &rime_fusion::RewritePlan, label: &str| {
-        let norm_rep = plan
-            .replacements
+    fn split_pair<'a>(
+        reps: &'a [rime_fusion::ir::Replacement],
+        label: &str,
+    ) -> (&'a rime_fusion::ir::Replacement, &'a rime_fusion::ir::Replacement) {
+        let norm_rep = reps
             .iter()
             .find(|r| r.composite_name == "rime.row_norm_fwd")
-            .unwrap_or_else(|| panic!("{label}: expected stats_only row_norm_fwd: {:?}", plan.replacements));
-        let gmm_rep = plan
-            .replacements
+            .unwrap_or_else(|| panic!("{label}: expected stats_only row_norm_fwd: {reps:?}"));
+        let gmm_rep = reps
             .iter()
             .find(|r| r.composite_name == "rime.grouped_gmm")
-            .unwrap_or_else(|| panic!("{label}: expected fused grouped_gmm: {:?}", plan.replacements));
+            .unwrap_or_else(|| panic!("{label}: expected fused grouped_gmm: {reps:?}"));
         (norm_rep, gmm_rep)
-    };
+    }
 
     // 1. Rank-3 `row_norm_fwd` -> Reshape([1024, 2048]) -> two unscaled gathered+banked `grouped_gmm`
     //    feeding `rime.swiglu(layout="apart")` -> `stats_only` + ONE `b_parts=2` `prologue_a` launch
@@ -1797,7 +1798,7 @@ fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
 
         let plan = rewrite_graph_admitted(&g, target, &opts)
             .expect("rms_split gathered+banked b_parts=2 swiglu");
-        let (norm_rep, gmm_rep) = split_pair(&plan, "b_parts=2 swiglu");
+        let (norm_rep, gmm_rep) = split_pair(&plan.replacements, "b_parts=2 swiglu");
         assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
         assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
         assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
@@ -1839,7 +1840,7 @@ fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
 
         let plan = rewrite_graph_admitted(&g, target, &opts)
             .expect("rms_split gathered+banked gmm + epilogue");
-        let (norm_rep, gmm_rep) = split_pair(&plan, "single gmm + epilogue");
+        let (norm_rep, gmm_rep) = split_pair(&plan.replacements, "single gmm + epilogue");
         assert!(gmm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
         assert!(gmm_rep.attrs.iter().any(|(k, _)| k == "hook"));
         assert!(gmm_rep.attrs.iter().any(|(k, v)| k == "gather_mode" && *v == AttrVal::Str("gathered_rows".into())));
