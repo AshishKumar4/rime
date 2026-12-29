@@ -11975,7 +11975,7 @@ pub(crate) mod tests {
         // starts across Ampere/Hopper/Blackwell and match FP64 truth for both aligned and +1B-shifted
         // scale pointers (proving both the vectorized path and byte fallback).
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid_3d, s32_bytes,
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, run_ptx_grid_3d, s32_bytes,
         };
         let fp8_e4m3_to_f64 = |b: u8| -> f64 {
             let sign = if (b & 0x80) != 0 { -1.0 } else { 1.0 };
@@ -12083,41 +12083,202 @@ pub(crate) mod tests {
                             }
                         }
                     }
+                    let launch = abi
+                        .eval_launch(
+                            sm,
+                            &[
+                                BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 1, sq as u64, hd as u64, 1] },
+                                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [1, 1, cap as u64, hd as u64, 1] },
+                                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [1, 1, cap as u64, dv as u64, 1] },
+                                BufferContract { dtype: BufferDType::S32, rank: 1, dims: [1, 1, 1, 1, 1] },
+                                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [1, 1, cap as u64, (hd / 32) as u64, 1] },
+                                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [1, 1, cap as u64, (dv / 32) as u64, 1] },
+                            ],
+                            &[
+                                BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 1, sq as u64, dv as u64, 1] },
+                                BufferContract { dtype: BufferDType::F32, rank: 3, dims: [1, 1, sq as u64, 1, 1] },
+                            ],
+                            &[KernelParamBinding::ScalarF32Bits(scale_log2e.to_bits())],
+                            None,
+                        )
+                        .unwrap_or_else(|e| panic!("block32 {hd}x{dv} eval_launch: {e}"));
                     for shift in [0usize, 1usize] {
                         let mut k_exp_buf = vec![0xFFu8; shift];
                         k_exp_buf.extend_from_slice(&k_exp);
                         let mut v_exp_buf = vec![0xFFu8; shift];
                         v_exp_buf.extend_from_slice(&v_exp);
-                        let mut bufs = vec![
+                        let bufs = vec![
                             q_bytes.clone(),
                             k_codes.clone(),
                             v_codes.clone(),
-                            vec![0u8; sq * dvu * 4],
-                            vec![0u8; sq * 4],
+                            vec![0xAAu8; sq * dvu * 2],
+                            vec![0xAAu8; sq * 4],
                             s32_bytes(&[skv as i32]),
                             k_exp_buf,
                             v_exp_buf,
                         ];
                         let p_val = |idx: usize| if shift == 0 { ParamVal::Buf(idx) } else { ParamVal::BufFrom(idx, shift) };
-                        let params = vec![
-                            ("ptr_q".into(), ParamVal::Buf(0)),
-                            ("ptr_k".into(), ParamVal::Buf(1)),
-                            ("ptr_v".into(), ParamVal::Buf(2)),
-                            ("ptr_o".into(), ParamVal::Buf(3)),
-                            ("ptr_lse".into(), ParamVal::Buf(4)),
-                            ("ptr_kv_lens".into(), ParamVal::Buf(5)),
-                            ("ptr_key_code_scales".into(), p_val(6)),
-                            ("ptr_value_code_scales".into(), p_val(7)),
-                            ("seq_q".into(), ParamVal::U32(sq as u32)),
-                            ("seq_kv".into(), ParamVal::U32(cap as u32)),
-                            ("scale_log2e".into(), ParamVal::F32(scale_log2e)),
+                        let params = [
+                            ("ptr_q", ParamVal::Buf(0)),
+                            ("ptr_k", ParamVal::Buf(1)),
+                            ("ptr_v", ParamVal::Buf(2)),
+                            ("ptr_o", ParamVal::Buf(3)),
+                            ("ptr_lse", ParamVal::Buf(4)),
+                            ("ptr_kv_lens", ParamVal::Buf(5)),
+                            ("ptr_key_code_scales", p_val(6)),
+                            ("ptr_value_code_scales", p_val(7)),
+                            ("seq_q", ParamVal::U32(sq as u32)),
+                            ("seq_kv", ParamVal::U32(cap as u32)),
+                            ("scale_log2e", ParamVal::F32(scale_log2e)),
                         ];
-                        run_ptx_grid_3d(&emitted.module.kernels[0], (1, 1, 1), &params, &mut bufs, emitted.smem_bytes);
-                        let got = read_f32s(&bufs[3]);
-                        let max_err = got.iter().zip(&ref_o).map(|(&g, &r)| (f64::from(g) - r).abs()).fold(0.0f64, f64::max);
-                        assert!(max_err < 1e-2, "block32 {hd}x{dv} shift={shift} max_err={max_err}");
+                        let res = run_ptx_grid_3d(
+                            &emitted.ptx_text,
+                            launch.grid_dims,
+                            emitted.threads_per_block,
+                            emitted.smem_bytes,
+                            &params,
+                            bufs,
+                        );
+                        let got: Vec<f32> = res.buffers[3]
+                            .chunks_exact(2)
+                            .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                            .collect();
+                        assert_eq!(got.len(), ref_o.len());
+                        let mut max_err = 0.0f64;
+                        for (i, (&g, &r)) in got.iter().zip(&ref_o).enumerate() {
+                            assert!(g.is_finite(), "block32 {hd}x{dv} shift={shift} O[{i}] non-finite: {g}");
+                            max_err = max_err.max((f64::from(g) - r).abs());
+                        }
+                        assert!(max_err < 2e-2, "block32 {hd}x{dv} shift={shift} max_err={max_err}");
                     }
                 }
+            }
+        }
+
+        // Unswizzled `Sm120a` `QueryTile::Atoms` non-power-of-two head width (`D = 96`, 192B atom)
+        // with leading non-interleaved `rotary_dim = 64` + RMSNorm (`keeps = true`): row 1 sits at
+        // `base + 192`, so XOR 64 would corrupt it to `base + 128` unless `atom % (2 * half_bytes) == 0`.
+        {
+            use super::surface::{QueryPrologue, Rope};
+            let (sq, d, rot, half) = (4usize, 96usize, 64usize, 32usize);
+            let eps = 1e-5f32;
+            let scale_log2e = (1.0 / (d as f64).sqrt() * std::f64::consts::LOG2_E) as f32;
+            let spec = AttentionCodegenSpec {
+                symbol: "rime_test_sm120a_d96_unswizzled_prologue".into(),
+                target_sm: TargetSm::Sm120a,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: 64,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::None,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bhsd,
+                    heads: 1,
+                    query_prologue: Some(QueryPrologue {
+                        norm_eps: Some(eps.to_bits()),
+                        rope: Some(Rope { rotary_dim: rot as u32, interleaved: false, trailing: false, rows: false }),
+                        rope_first: false,
+                        keeps: true,
+                    }),
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let emitted = emit_attention_ptx(&spec).expect("sm120a d96 unswizzled prologue must emit");
+            let q_host: Vec<f32> = (0..sq * d)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 5) % 19) as f32 - 9.0) * 0.1)))
+                .collect();
+            let w_host: Vec<f32> = (0..d).map(|c| 0.75 + ((c * 3) % 7) as f32 * 0.08).collect();
+            let cos_host: Vec<f32> = (0..sq * half)
+                .map(|i| (0.17 * (i as f64 + 1.0)).cos() as f32)
+                .collect();
+            let sin_host: Vec<f32> = (0..sq * half)
+                .map(|i| (0.17 * (i as f64 + 1.0)).sin() as f32)
+                .collect();
+            let mut ref_qp = vec![0.0f64; sq * d];
+            for r in 0..sq {
+                let row = &q_host[r * d..(r + 1) * d];
+                let mean_sq: f64 = row.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / d as f64;
+                let inv = 1.0 / (mean_sq + f64::from(eps)).sqrt();
+                for p in 0..half {
+                    let xa = f64::from(row[p]) * inv * f64::from(w_host[p]);
+                    let xb = f64::from(row[p + half]) * inv * f64::from(w_host[p + half]);
+                    let c = f64::from(cos_host[r * half + p]);
+                    let s = f64::from(sin_host[r * half + p]);
+                    ref_qp[r * d + p] = xa * c - xb * s;
+                    ref_qp[r * d + p + half] = xa * s + xb * c;
+                }
+                for (dst, (&x, &w)) in ref_qp[r * d + rot..(r + 1) * d]
+                    .iter_mut()
+                    .zip(row[rot..].iter().zip(&w_host[rot..]))
+                {
+                    *dst = f64::from(x) * inv * f64::from(w);
+                }
+            }
+            let tma_qkv = |buf: usize| ParamVal::Tma3d {
+                buf,
+                batches: 1,
+                rows: sq as u32,
+                cols: d as u32,
+                box_rows: 64,
+                box_cols: d as u32,
+                elem_bytes: 2,
+            };
+            let res = run_ptx_grid_3d(
+                &emitted.ptx_text,
+                [1, 1, 1],
+                emitted.threads_per_block,
+                emitted.smem_bytes,
+                &[
+                    ("tmap_q", tma_qkv(0)),
+                    ("tmap_k", tma_qkv(1)),
+                    ("tmap_v", tma_qkv(2)),
+                    ("ptr_o", ParamVal::Buf(3)),
+                    ("ptr_lse", ParamVal::Buf(4)),
+                    ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("ptr_q_prologued", ParamVal::Buf(6)),
+                    ("ptr_query_norm", ParamVal::Buf(7)),
+                    ("ptr_query_cos", ParamVal::Buf(8)),
+                    ("ptr_query_sin", ParamVal::Buf(9)),
+                    ("seq_q", ParamVal::U32(sq as u32)),
+                    ("seq_kv", ParamVal::U32(sq as u32)),
+                    ("scale_log2e", ParamVal::F32(scale_log2e)),
+                ],
+                vec![
+                    bf16_bytes(&q_host),
+                    bf16_bytes(&q_host),
+                    bf16_bytes(&q_host),
+                    vec![0xAAu8; sq * d * 4],
+                    vec![0xAAu8; sq * 4],
+                    vec![0xAAu8; sq * 4],
+                    vec![0xAAu8; sq * d * 2],
+                    f32_bytes(&w_host),
+                    f32_bytes(&cos_host),
+                    f32_bytes(&sin_host),
+                ],
+            );
+            let got_qp: Vec<f32> = res.buffers[6]
+                .chunks_exact(2)
+                .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect();
+            assert_eq!(got_qp.len(), ref_qp.len());
+            for (i, (&g, &r)) in got_qp.iter().zip(&ref_qp).enumerate() {
+                assert!(g.is_finite(), "sm120a d96 prologue Q'[{i}] non-finite: {g}");
+                assert!(
+                    (f64::from(g) - r).abs() < 2e-2,
+                    "sm120a d96 prologue Q'[{i}] got={g} ref={r}"
+                );
             }
         }
     }

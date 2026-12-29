@@ -3575,6 +3575,7 @@ pub(super) fn emit_query_prologue(
                         body.push(format!("add.u32 %r_pl_bb, %r_pl_a, {};", (half_bytes / atom) * pitch * atom));
                     } else if half_bytes < atom
                         && half_bytes.is_power_of_two()
+                        && atom.is_multiple_of(2 * half_bytes)
                         && (first * elem).is_multiple_of(2 * half_bytes)
                         && 1024u32.is_multiple_of(2 * half_bytes)
                     {
