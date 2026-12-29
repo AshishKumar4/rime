@@ -31000,6 +31000,120 @@ def codegen.recurrence.plan.plan_chunked
                           | core.result.Result.Err _ =>
                             ok (core.result.Result.Err first_err)
 
+/-- [rime_ptx::codegen::recurrence::plan::chunk_elem_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
+def codegen.recurrence.plan.chunk_elem_bytes
+  (dtype : codegen.ir.MmaDType) : Result Std.U32 := do
+  let b ←
+    match dtype with
+    | codegen.ir.MmaDType.Bf16 => ok false
+    | codegen.ir.MmaDType.F16 => ok false
+    | codegen.ir.MmaDType.Tf32 => ok true
+    | codegen.ir.MmaDType.F8E4M3 => ok false
+    | codegen.ir.MmaDType.F8E5M2 => ok false
+    | codegen.ir.MmaDType.NvFp4 => ok false
+    | codegen.ir.MmaDType.MxFp4 => ok false
+  if b
+  then ok 4#u32
+  else ok 2#u32
+
+/-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_max_vb]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
+def codegen.recurrence.plan.chunk_bwd_max_vb
+  (dtype : codegen.ir.MmaDType) : Result Std.U32 := do
+  let b ←
+    match dtype with
+    | codegen.ir.MmaDType.Bf16 => ok false
+    | codegen.ir.MmaDType.F16 => ok false
+    | codegen.ir.MmaDType.Tf32 => ok true
+    | codegen.ir.MmaDType.F8E4M3 => ok false
+    | codegen.ir.MmaDType.F8E5M2 => ok false
+    | codegen.ir.MmaDType.NvFp4 => ok false
+    | codegen.ir.MmaDType.MxFp4 => ok false
+  if b
+  then ok 64#u32
+  else ok 128#u32
+
+/-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_dtype_ok]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
+def codegen.recurrence.plan.chunk_bwd_dtype_ok
+  (dtype : codegen.ir.MmaDType) (decay : codegen.recurrence.DecayKind) :
+  Result Bool
+  := do
+  match dtype with
+  | codegen.ir.MmaDType.Bf16 => ok true
+  | codegen.ir.MmaDType.F16 => ok true
+  | codegen.ir.MmaDType.Tf32 =>
+    let b ←
+      match decay with
+      | codegen.recurrence.DecayKind.None => ok false
+      | codegen.recurrence.DecayKind.PerHead => ok false
+      | codegen.recurrence.DecayKind.PerKeyDim => ok true
+    ok (¬ b)
+  | codegen.ir.MmaDType.F8E4M3 => ok false
+  | codegen.ir.MmaDType.F8E5M2 => ok false
+  | codegen.ir.MmaDType.NvFp4 => ok false
+  | codegen.ir.MmaDType.MxFp4 => ok false
+
+/-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_striped_ok]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
+def codegen.recurrence.plan.chunk_bwd_striped_ok
+  (is_wy_key : Bool) (striped : Bool) (dtype : codegen.ir.MmaDType)
+  (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32) :
+  Result Bool
+  := do
+  if is_wy_key
+  then ok true
+  else
+    if striped
+    then
+      let b ←
+        match dtype with
+        | codegen.ir.MmaDType.Bf16 => ok false
+        | codegen.ir.MmaDType.F16 => ok false
+        | codegen.ir.MmaDType.Tf32 => ok true
+        | codegen.ir.MmaDType.F8E4M3 => ok false
+        | codegen.ir.MmaDType.F8E5M2 => ok false
+        | codegen.ir.MmaDType.NvFp4 => ok false
+        | codegen.ir.MmaDType.MxFp4 => ok false
+      if b
+      then
+        let b1 ←
+          match decay with
+          | codegen.recurrence.DecayKind.None => ok false
+          | codegen.recurrence.DecayKind.PerHead => ok false
+          | codegen.recurrence.DecayKind.PerKeyDim => ok true
+        if b1
+        then ok false
+        else ok (key_dim > 64#u32)
+      else ok false
+    else ok true
+
+/-- [rime_ptx::codegen::recurrence::plan::bwd_gate_columns]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
+def codegen.recurrence.plan.bwd_gate_columns
+  (is_wy_key : Bool) (striped : Bool) (elem_bytes : Std.U32)
+  (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32) :
+  Result Std.U32
+  := do
+  if is_wy_key
+  then
+    if striped
+    then
+      if elem_bytes = 4#u32
+      then
+        let b ←
+          match decay with
+          | codegen.recurrence.DecayKind.None => ok false
+          | codegen.recurrence.DecayKind.PerHead => ok true
+          | codegen.recurrence.DecayKind.PerKeyDim => ok false
+        if b
+        then key_dim / 16#u32
+        else codegen.recurrence.plan.gate_columns decay key_dim 1#u32
+      else codegen.recurrence.plan.gate_columns decay key_dim 1#u32
+    else codegen.recurrence.plan.gate_columns decay key_dim 1#u32
+  else codegen.recurrence.plan.gate_columns decay key_dim 1#u32
+
 /-- [rime_ptx::codegen::recurrence::plan::prefetched_bytes]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
 def codegen.recurrence.plan.prefetched_bytes
@@ -31016,7 +31130,8 @@ def codegen.recurrence.plan.backward_tiles
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
   (chunk_size : Std.U32) (key_dim : Std.U32) (value_block : Std.U32)
   (reuse : Bool) (register_bytes : Std.U32) (overlay_h_ds : Bool)
-  (single : Bool) (uses_tmem : Bool) (align_1024 : Bool) :
+  (single : Bool) (uses_tmem : Bool) (align_1024 : Bool) (elem_bytes : Std.U32)
+  (striped : Bool) :
   Result (core.result.Result codegen.recurrence.plan.ChunkBwdSmemLayout
     codegen.recurrence.plan.RecurrencePlanError)
   := do
@@ -31045,9 +31160,11 @@ def codegen.recurrence.plan.backward_tiles
           let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue _ =>
-            let i1 ← codegen.recurrence.plan.gate_columns decay key_dim 1#u32
+            let g_cols ←
+              codegen.recurrence.plan.bwd_gate_columns is_wy_key striped
+                elem_bytes decay key_dim
             let (r2, val2) ←
-              rime_cute.storage.SmemStorage.tile val1 chunk_size i1 4#u32
+              rime_cute.storage.SmemStorage.tile val1 chunk_size g_cols 4#u32
             let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
             match cf2 with
             | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -31084,7 +31201,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r6, tiles) ←
                               rime_cute.storage.SmemStorage.tile val8
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf6 ←
                               core.result.Result.Insts.CoreOpsTry.branch r6
                             match cf6 with
@@ -31092,7 +31209,7 @@ def codegen.recurrence.plan.backward_tiles
                               =>
                               let (r7, tiles1) ←
                                 rime_cute.storage.SmemStorage.tile tiles
-                                  chunk_size a_cols 2#u32
+                                  chunk_size a_cols elem_bytes
                               let cf7 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r7
                               match cf7 with
@@ -31112,7 +31229,7 @@ def codegen.recurrence.plan.backward_tiles
                                     else ok key_dim
                                   let (r9, tiles3) ←
                                     rime_cute.storage.SmemStorage.tile tiles
-                                      b_rows value_block 2#u32
+                                      b_rows value_block elem_bytes
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r9
@@ -31129,12 +31246,12 @@ def codegen.recurrence.plan.backward_tiles
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       _ =>
-                                      let i2 ←
+                                      let i1 ←
                                         rime_cute.storage.SmemStorage.bytes
                                           tiles4
                                       ok (core.result.Result.Ok
                                         {
-                                          total_bytes := i2,
+                                          total_bytes := i1,
                                           g_off := val3,
                                           q_off := 0#u32,
                                           k_off := 0#u32,
@@ -31199,7 +31316,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r6, tiles) ←
                               rime_cute.storage.SmemStorage.tile val8
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf6 ←
                               core.result.Result.Insts.CoreOpsTry.branch r6
                             match cf6 with
@@ -31207,7 +31324,7 @@ def codegen.recurrence.plan.backward_tiles
                               =>
                               let (r7, tiles1) ←
                                 rime_cute.storage.SmemStorage.tile tiles
-                                  chunk_size a_cols 2#u32
+                                  chunk_size a_cols elem_bytes
                               let cf7 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r7
                               match cf7 with
@@ -31227,7 +31344,7 @@ def codegen.recurrence.plan.backward_tiles
                                     else ok key_dim
                                   let (r9, tiles3) ←
                                     rime_cute.storage.SmemStorage.tile tiles
-                                      b_rows value_block 2#u32
+                                      b_rows value_block elem_bytes
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r9
@@ -31244,12 +31361,12 @@ def codegen.recurrence.plan.backward_tiles
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       _ =>
-                                      let i2 ←
+                                      let i1 ←
                                         rime_cute.storage.SmemStorage.bytes
                                           tiles4
                                       ok (core.result.Result.Ok
                                         {
-                                          total_bytes := i2,
+                                          total_bytes := i1,
                                           g_off := val3,
                                           q_off := 0#u32,
                                           k_off := 0#u32,
@@ -31314,14 +31431,14 @@ def codegen.recurrence.plan.backward_tiles
                             else ok key_dim
                           let (r6, tiles) ←
                             rime_cute.storage.SmemStorage.tile val8 chunk_size
-                              a_cols 2#u32
+                              a_cols elem_bytes
                           let cf6 ←
                             core.result.Result.Insts.CoreOpsTry.branch r6
                           match cf6 with
                           | core.ops.control_flow.ControlFlow.Continue val10 =>
                             let (r7, tiles1) ←
                               rime_cute.storage.SmemStorage.tile tiles
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf7 ←
                               core.result.Result.Insts.CoreOpsTry.branch r7
                             match cf7 with
@@ -31341,7 +31458,7 @@ def codegen.recurrence.plan.backward_tiles
                                   else ok key_dim
                                 let (r9, tiles3) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    b_rows value_block 2#u32
+                                    b_rows value_block elem_bytes
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r9
                                 match cf9 with
@@ -31356,12 +31473,12 @@ def codegen.recurrence.plan.backward_tiles
                                   match cf10 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     _ =>
-                                    let i2 ←
+                                    let i1 ←
                                       rime_cute.storage.SmemStorage.bytes
                                         tiles4
                                     ok (core.result.Result.Ok
                                       {
-                                        total_bytes := i2,
+                                        total_bytes := i1,
                                         g_off := val3,
                                         q_off := 0#u32,
                                         k_off := 0#u32,
@@ -31458,7 +31575,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r7, tiles) ←
                                 rime_cute.storage.SmemStorage.tile val10
-                                  chunk_size a_cols 2#u32
+                                  chunk_size a_cols elem_bytes
                               let cf7 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r7
                               match cf7 with
@@ -31470,7 +31587,7 @@ def codegen.recurrence.plan.backward_tiles
                                   else ok key_dim
                                 let (r8, tiles1) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    b_rows value_block 2#u32
+                                    b_rows value_block elem_bytes
                                 let cf8 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r8
                                 match cf8 with
@@ -31478,7 +31595,7 @@ def codegen.recurrence.plan.backward_tiles
                                   val13 =>
                                   let (r9, tiles2) ←
                                     rime_cute.storage.SmemStorage.tile tiles
-                                      chunk_size key_dim 2#u32
+                                      chunk_size key_dim elem_bytes
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r9
@@ -31497,7 +31614,7 @@ def codegen.recurrence.plan.backward_tiles
                                       _ =>
                                       let r11 ←
                                         codegen.recurrence.plan.chunk_tile_bytes
-                                          chunk_size key_dim 2#u32
+                                          chunk_size key_dim elem_bytes
                                       let cf11 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r11
@@ -31505,12 +31622,12 @@ def codegen.recurrence.plan.backward_tiles
                                       |
                                         core.ops.control_flow.ControlFlow.Continue
                                         val14 =>
-                                        let i2 ←
+                                        let i1 ←
                                           codegen.recurrence.plan.prefetched_bytes
                                             reuse val14 val14
                                         let (r12, tiles4) ←
                                           rime_cute.storage.SmemStorage.tile
-                                            tiles3 1#u32 i2 1#u32
+                                            tiles3 1#u32 i1 1#u32
                                         let cf12 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r12
@@ -31520,7 +31637,7 @@ def codegen.recurrence.plan.backward_tiles
                                           val15 =>
                                           let (r13, tiles5) ←
                                             rime_cute.storage.SmemStorage.tile
-                                              tiles4 1#u32 i2 1#u32
+                                              tiles4 1#u32 i1 1#u32
                                           let cf13 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r13
@@ -31530,7 +31647,8 @@ def codegen.recurrence.plan.backward_tiles
                                             val16 =>
                                             let r14 ←
                                               codegen.recurrence.plan.chunk_tile_bytes
-                                                chunk_size value_block 2#u32
+                                                chunk_size value_block
+                                                elem_bytes
                                             let cf14 ←
                                               core.result.Result.Insts.CoreOpsTry.branch
                                                 r14
@@ -31538,12 +31656,12 @@ def codegen.recurrence.plan.backward_tiles
                                             |
                                               core.ops.control_flow.ControlFlow.Continue
                                               val17 =>
-                                              let i3 ←
+                                              let i2 ←
                                                 codegen.recurrence.plan.prefetched_bytes
                                                   reuse val17 val17
                                               let (r15, tiles6) ←
                                                 rime_cute.storage.SmemStorage.tile
-                                                  tiles5 1#u32 i3 1#u32
+                                                  tiles5 1#u32 i2 1#u32
                                               let cf15 ←
                                                 core.result.Result.Insts.CoreOpsTry.branch
                                                   r15
@@ -31551,12 +31669,12 @@ def codegen.recurrence.plan.backward_tiles
                                               |
                                                 core.ops.control_flow.ControlFlow.Continue
                                                 val18 =>
-                                                let i4 ←
+                                                let i3 ←
                                                   rime_cute.storage.SmemStorage.bytes
                                                     tiles6
                                                 ok (core.result.Result.Ok
                                                   {
-                                                    total_bytes := i4,
+                                                    total_bytes := i3,
                                                     g_off := val3,
                                                     q_off := val15,
                                                     k_off := val16,
@@ -31653,7 +31771,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r7, tiles) ←
                                 rime_cute.storage.SmemStorage.tile val10
-                                  chunk_size a_cols 2#u32
+                                  chunk_size a_cols elem_bytes
                               let cf7 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r7
                               match cf7 with
@@ -31665,7 +31783,7 @@ def codegen.recurrence.plan.backward_tiles
                                   else ok key_dim
                                 let (r8, tiles1) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    b_rows value_block 2#u32
+                                    b_rows value_block elem_bytes
                                 let cf8 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r8
                                 match cf8 with
@@ -31673,7 +31791,7 @@ def codegen.recurrence.plan.backward_tiles
                                   val13 =>
                                   let (r9, tiles2) ←
                                     rime_cute.storage.SmemStorage.tile tiles
-                                      chunk_size key_dim 2#u32
+                                      chunk_size key_dim elem_bytes
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r9
@@ -31692,7 +31810,7 @@ def codegen.recurrence.plan.backward_tiles
                                       _ =>
                                       let r11 ←
                                         codegen.recurrence.plan.chunk_tile_bytes
-                                          chunk_size key_dim 2#u32
+                                          chunk_size key_dim elem_bytes
                                       let cf11 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r11
@@ -31700,12 +31818,12 @@ def codegen.recurrence.plan.backward_tiles
                                       |
                                         core.ops.control_flow.ControlFlow.Continue
                                         val14 =>
-                                        let i2 ←
+                                        let i1 ←
                                           codegen.recurrence.plan.prefetched_bytes
                                             reuse val14 val14
                                         let (r12, tiles4) ←
                                           rime_cute.storage.SmemStorage.tile
-                                            tiles3 1#u32 i2 1#u32
+                                            tiles3 1#u32 i1 1#u32
                                         let cf12 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r12
@@ -31715,7 +31833,7 @@ def codegen.recurrence.plan.backward_tiles
                                           val15 =>
                                           let (r13, tiles5) ←
                                             rime_cute.storage.SmemStorage.tile
-                                              tiles4 1#u32 i2 1#u32
+                                              tiles4 1#u32 i1 1#u32
                                           let cf13 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r13
@@ -31725,7 +31843,8 @@ def codegen.recurrence.plan.backward_tiles
                                             val16 =>
                                             let r14 ←
                                               codegen.recurrence.plan.chunk_tile_bytes
-                                                chunk_size value_block 2#u32
+                                                chunk_size value_block
+                                                elem_bytes
                                             let cf14 ←
                                               core.result.Result.Insts.CoreOpsTry.branch
                                                 r14
@@ -31733,12 +31852,12 @@ def codegen.recurrence.plan.backward_tiles
                                             |
                                               core.ops.control_flow.ControlFlow.Continue
                                               val17 =>
-                                              let i3 ←
+                                              let i2 ←
                                                 codegen.recurrence.plan.prefetched_bytes
                                                   reuse val17 val17
                                               let (r15, tiles6) ←
                                                 rime_cute.storage.SmemStorage.tile
-                                                  tiles5 1#u32 i3 1#u32
+                                                  tiles5 1#u32 i2 1#u32
                                               let cf15 ←
                                                 core.result.Result.Insts.CoreOpsTry.branch
                                                   r15
@@ -31746,12 +31865,12 @@ def codegen.recurrence.plan.backward_tiles
                                               |
                                                 core.ops.control_flow.ControlFlow.Continue
                                                 val18 =>
-                                                let i4 ←
+                                                let i3 ←
                                                   rime_cute.storage.SmemStorage.bytes
                                                     tiles6
                                                 ok (core.result.Result.Ok
                                                   {
-                                                    total_bytes := i4,
+                                                    total_bytes := i3,
                                                     g_off := val3,
                                                     q_off := val15,
                                                     k_off := val16,
@@ -31847,7 +31966,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r7, tiles) ←
                               rime_cute.storage.SmemStorage.tile val10
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf7 ←
                               core.result.Result.Insts.CoreOpsTry.branch r7
                             match cf7 with
@@ -31859,7 +31978,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r8, tiles1) ←
                                 rime_cute.storage.SmemStorage.tile tiles b_rows
-                                  value_block 2#u32
+                                  value_block elem_bytes
                               let cf8 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r8
                               match cf8 with
@@ -31867,7 +31986,7 @@ def codegen.recurrence.plan.backward_tiles
                                 val13 =>
                                 let (r9, tiles2) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    chunk_size key_dim 2#u32
+                                    chunk_size key_dim elem_bytes
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r9
                                 match cf9 with
@@ -31884,7 +32003,7 @@ def codegen.recurrence.plan.backward_tiles
                                     _ =>
                                     let r11 ←
                                       codegen.recurrence.plan.chunk_tile_bytes
-                                        chunk_size key_dim 2#u32
+                                        chunk_size key_dim elem_bytes
                                     let cf11 ←
                                       core.result.Result.Insts.CoreOpsTry.branch
                                         r11
@@ -31892,12 +32011,12 @@ def codegen.recurrence.plan.backward_tiles
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       val14 =>
-                                      let i2 ←
+                                      let i1 ←
                                         codegen.recurrence.plan.prefetched_bytes
                                           reuse val14 val14
                                       let (r12, tiles4) ←
                                         rime_cute.storage.SmemStorage.tile
-                                          tiles3 1#u32 i2 1#u32
+                                          tiles3 1#u32 i1 1#u32
                                       let cf12 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r12
@@ -31907,7 +32026,7 @@ def codegen.recurrence.plan.backward_tiles
                                         val15 =>
                                         let (r13, tiles5) ←
                                           rime_cute.storage.SmemStorage.tile
-                                            tiles4 1#u32 i2 1#u32
+                                            tiles4 1#u32 i1 1#u32
                                         let cf13 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r13
@@ -31917,7 +32036,7 @@ def codegen.recurrence.plan.backward_tiles
                                           val16 =>
                                           let r14 ←
                                             codegen.recurrence.plan.chunk_tile_bytes
-                                              chunk_size value_block 2#u32
+                                              chunk_size value_block elem_bytes
                                           let cf14 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r14
@@ -31925,12 +32044,12 @@ def codegen.recurrence.plan.backward_tiles
                                           |
                                             core.ops.control_flow.ControlFlow.Continue
                                             val17 =>
-                                            let i3 ←
+                                            let i2 ←
                                               codegen.recurrence.plan.prefetched_bytes
                                                 reuse val17 val17
                                             let (r15, tiles6) ←
                                               rime_cute.storage.SmemStorage.tile
-                                                tiles5 1#u32 i3 1#u32
+                                                tiles5 1#u32 i2 1#u32
                                             let cf15 ←
                                               core.result.Result.Insts.CoreOpsTry.branch
                                                 r15
@@ -31938,12 +32057,12 @@ def codegen.recurrence.plan.backward_tiles
                                             |
                                               core.ops.control_flow.ControlFlow.Continue
                                               val18 =>
-                                              let i4 ←
+                                              let i3 ←
                                                 rime_cute.storage.SmemStorage.bytes
                                                   tiles6
                                               ok (core.result.Result.Ok
                                                 {
-                                                  total_bytes := i4,
+                                                  total_bytes := i3,
                                                   g_off := val3,
                                                   q_off := val15,
                                                   k_off := val16,
@@ -32039,127 +32158,93 @@ def codegen.recurrence.plan.backward_tiles
                       codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
                       residual
               else
-                let i2 ← rime_cute.storage.SmemStorage.bytes val2
-                let g_bytes ← i2 - val3
-                let (r3, val4) ←
-                  rime_cute.storage.SmemStorage.tile val2 chunk_size v 2#u32
+                let i1 ← rime_cute.storage.SmemStorage.bytes val2
+                let g_bytes ← i1 - val3
+                let r3 ←
+                  codegen.recurrence.plan.chunk_tile_bytes v value_block
+                    elem_bytes
                 let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                 match cf3 with
-                | core.ops.control_flow.ControlFlow.Continue val5 =>
-                  let (r4, val6) ←
-                    rime_cute.storage.SmemStorage.tile val4 chunk_size v 2#u32
+                | core.ops.control_flow.ControlFlow.Continue val4 =>
+                  let r4 ←
+                    codegen.recurrence.plan.chunk_tile_bytes chunk_size
+                      value_block elem_bytes
                   let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                   match cf4 with
-                  | core.ops.control_flow.ControlFlow.Continue val7 =>
-                    let qk ← val7 - val5
-                    let r5 ←
-                      codegen.recurrence.plan.chunk_tile_bytes v value_block
-                        2#u32
-                    let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-                    match cf5 with
-                    | core.ops.control_flow.ControlFlow.Continue val8 =>
-                      let r6 ←
-                        codegen.recurrence.plan.chunk_tile_bytes chunk_size
-                          value_block 2#u32
-                      let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
-                      match cf6 with
-                      | core.ops.control_flow.ControlFlow.Continue val9 =>
-                        let i3 ←
-                          codegen.recurrence.plan.prefetched_bytes reuse val9
-                            g_bytes
-                        let (r7, val10) ←
-                          rime_cute.storage.SmemStorage.tile val6 1#u32 i3
-                            1#u32
-                        let cf7 ←
-                          core.result.Result.Insts.CoreOpsTry.branch r7
-                        match cf7 with
-                        | core.ops.control_flow.ControlFlow.Continue val11 =>
-                          let separate ←
-                            if delta_rule
-                            then ok qk
-                            else ok 0#u32
-                          let (w, gram) ←
-                            match decay with
-                            | codegen.recurrence.DecayKind.None =>
-                              ok (separate, 0#u32)
-                            | codegen.recurrence.DecayKind.PerHead =>
-                              ok (separate, 0#u32)
-                            | codegen.recurrence.DecayKind.PerKeyDim =>
-                              ok (0#u32, chunk_size)
-                          let i4 ←
-                            codegen.recurrence.plan.prefetched_bytes reuse w
-                              val8
-                          let (r8, tiles) ←
-                            rime_cute.storage.SmemStorage.tile val10 1#u32 i4
-                              1#u32
-                          let cf8 ←
-                            core.result.Result.Insts.CoreOpsTry.branch r8
-                          match cf8 with
-                          | core.ops.control_flow.ControlFlow.Continue val12 =>
-                            let (r9, tiles1) ←
-                              rime_cute.storage.SmemStorage.tile tiles
-                                chunk_size gram 2#u32
-                            let cf9 ←
-                              core.result.Result.Insts.CoreOpsTry.branch r9
-                            match cf9 with
-                            | core.ops.control_flow.ControlFlow.Continue val13
+                  | core.ops.control_flow.ControlFlow.Continue val5 =>
+                    if striped
+                    then
+                      let i2 ←
+                        codegen.recurrence.plan.prefetched_bytes reuse val5
+                          g_bytes
+                      let (r5, val6) ←
+                        rime_cute.storage.SmemStorage.tile val2 1#u32 i2 1#u32
+                      let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                      match cf5 with
+                      | core.ops.control_flow.ControlFlow.Continue val7 =>
+                        let w_off ← rime_cute.storage.SmemStorage.bytes val6
+                        let (r6, val8) ←
+                          rime_cute.storage.SmemStorage.tile val6 chunk_size
+                            chunk_size elem_bytes
+                        let cf6 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r6
+                        match cf6 with
+                        | core.ops.control_flow.ControlFlow.Continue val9 =>
+                          let (r7, val10) ←
+                            rime_cute.storage.SmemStorage.tile val8 chunk_size
+                              chunk_size elem_bytes
+                          let cf7 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r7
+                          match cf7 with
+                          | core.ops.control_flow.ControlFlow.Continue val11 =>
+                            let r8 ←
+                              codegen.recurrence.plan.chunk_tile_bytes v
+                                value_block 4#u32
+                            let cf8 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r8
+                            match cf8 with
+                            | core.ops.control_flow.ControlFlow.Continue val12
                               =>
-                              let r10 ←
-                                codegen.recurrence.plan.chunk_tile_bytes v
-                                  value_block 4#u32
-                              let cf10 ←
-                                core.result.Result.Insts.CoreOpsTry.branch r10
-                              match cf10 with
+                              let i3 ←
+                                codegen.recurrence.plan.prefetched_bytes true
+                                  val12 register_bytes
+                              let (r9, val13) ←
+                                rime_cute.storage.SmemStorage.tile val10 1#u32
+                                  i3 1#u32
+                              let cf9 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r9
+                              match cf9 with
                               | core.ops.control_flow.ControlFlow.Continue
                                 val14 =>
-                                let i5 ←
-                                  codegen.recurrence.plan.prefetched_bytes true
-                                    val14 register_bytes
-                                let (r11, tiles2) ←
-                                  rime_cute.storage.SmemStorage.tile tiles1
-                                    1#u32 i5 1#u32
-                                let cf11 ←
+                                let (r10, val15) ←
+                                  rime_cute.storage.SmemStorage.tile val13
+                                    1#u32 val4 1#u32
+                                let cf10 ←
                                   core.result.Result.Insts.CoreOpsTry.branch
-                                    r11
-                                match cf11 with
+                                    r10
+                                match cf10 with
                                 | core.ops.control_flow.ControlFlow.Continue
-                                  val15 =>
-                                  let (r12, tiles3) ←
-                                    rime_cute.storage.SmemStorage.tile tiles2
-                                      1#u32 val8 1#u32
-                                  let cf12 ←
-                                    core.result.Result.Insts.CoreOpsTry.branch
-                                      r12
-                                  match cf12 with
-                                  | core.ops.control_flow.ControlFlow.Continue
-                                    val16 =>
-                                    let i6 ←
-                                      rime_cute.storage.SmemStorage.bytes
-                                        tiles3
-                                    ok (core.result.Result.Ok
-                                      {
-                                        total_bytes := i6,
-                                        g_off := val3,
-                                        q_off := val5,
-                                        k_off := val7,
-                                        do_off := val11,
-                                        w_off := val12,
-                                        s_off := val13,
-                                        dh_f32_off := val15,
-                                        dh_16_off := val16,
-                                        ds_off := 0#u32,
-                                        dq_off := 0#u32,
-                                        dk_off := 0#u32,
-                                        dw_off := 0#u32,
-                                        sa_off := 0#u32,
-                                        sb_off := 0#u32
-                                      })
-                                  | core.ops.control_flow.ControlFlow.Break
-                                    residual =>
-                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                                      codegen.recurrence.plan.ChunkBwdSmemLayout
-                                      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                                      residual
+                                  val16 =>
+                                  let i4 ←
+                                    rime_cute.storage.SmemStorage.bytes val15
+                                  ok (core.result.Result.Ok
+                                    {
+                                      total_bytes := i4,
+                                      g_off := val3,
+                                      q_off := val9,
+                                      k_off := val11,
+                                      do_off := val7,
+                                      w_off,
+                                      s_off := w_off,
+                                      dh_f32_off := val14,
+                                      dh_16_off := val16,
+                                      ds_off := 0#u32,
+                                      dq_off := 0#u32,
+                                      dk_off := 0#u32,
+                                      dw_off := 0#u32,
+                                      sa_off := 0#u32,
+                                      sb_off := 0#u32
+                                    })
                                 | core.ops.control_flow.ControlFlow.Break
                                   residual =>
                                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -32170,8 +32255,162 @@ def codegen.recurrence.plan.backward_tiles
                                 residual =>
                                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                   codegen.recurrence.plan.ChunkBwdSmemLayout
-                                  (core.convert.FromSame
-                                  codegen.recurrence.plan.RecurrencePlanError)
+                                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                  residual
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                codegen.recurrence.plan.ChunkBwdSmemLayout
+                                (core.convert.FromSame
+                                codegen.recurrence.plan.RecurrencePlanError)
+                                residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.recurrence.plan.ChunkBwdSmemLayout
+                              codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.recurrence.plan.ChunkBwdSmemLayout
+                            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                            residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          codegen.recurrence.plan.ChunkBwdSmemLayout
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
+                    else
+                      let (r5, val6) ←
+                        rime_cute.storage.SmemStorage.tile val2 chunk_size v
+                          elem_bytes
+                      let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                      match cf5 with
+                      | core.ops.control_flow.ControlFlow.Continue val7 =>
+                        let (r6, val8) ←
+                          rime_cute.storage.SmemStorage.tile val6 chunk_size v
+                            elem_bytes
+                        let cf6 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r6
+                        match cf6 with
+                        | core.ops.control_flow.ControlFlow.Continue val9 =>
+                          let qk ← val9 - val7
+                          let i2 ←
+                            codegen.recurrence.plan.prefetched_bytes reuse val5
+                              g_bytes
+                          let (r7, val10) ←
+                            rime_cute.storage.SmemStorage.tile val8 1#u32 i2
+                              1#u32
+                          let cf7 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r7
+                          match cf7 with
+                          | core.ops.control_flow.ControlFlow.Continue val11 =>
+                            let separate ←
+                              if delta_rule
+                              then ok qk
+                              else ok 0#u32
+                            let (w, gram) ←
+                              match decay with
+                              | codegen.recurrence.DecayKind.None =>
+                                ok (separate, 0#u32)
+                              | codegen.recurrence.DecayKind.PerHead =>
+                                ok (separate, 0#u32)
+                              | codegen.recurrence.DecayKind.PerKeyDim =>
+                                ok (0#u32, chunk_size)
+                            let i3 ←
+                              codegen.recurrence.plan.prefetched_bytes reuse w
+                                val4
+                            let (r8, tiles) ←
+                              rime_cute.storage.SmemStorage.tile val10 1#u32 i3
+                                1#u32
+                            let cf8 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r8
+                            match cf8 with
+                            | core.ops.control_flow.ControlFlow.Continue val12
+                              =>
+                              let (r9, tiles1) ←
+                                rime_cute.storage.SmemStorage.tile tiles
+                                  chunk_size gram elem_bytes
+                              let cf9 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r9
+                              match cf9 with
+                              | core.ops.control_flow.ControlFlow.Continue
+                                val13 =>
+                                let r10 ←
+                                  codegen.recurrence.plan.chunk_tile_bytes v
+                                    value_block 4#u32
+                                let cf10 ←
+                                  core.result.Result.Insts.CoreOpsTry.branch
+                                    r10
+                                match cf10 with
+                                | core.ops.control_flow.ControlFlow.Continue
+                                  val14 =>
+                                  let i4 ←
+                                    codegen.recurrence.plan.prefetched_bytes
+                                      true val14 register_bytes
+                                  let (r11, val15) ←
+                                    rime_cute.storage.SmemStorage.tile tiles1
+                                      1#u32 i4 1#u32
+                                  let cf11 ←
+                                    core.result.Result.Insts.CoreOpsTry.branch
+                                      r11
+                                  match cf11 with
+                                  | core.ops.control_flow.ControlFlow.Continue
+                                    val16 =>
+                                    let (r12, val17) ←
+                                      rime_cute.storage.SmemStorage.tile val15
+                                        1#u32 val4 1#u32
+                                    let cf12 ←
+                                      core.result.Result.Insts.CoreOpsTry.branch
+                                        r12
+                                    match cf12 with
+                                    |
+                                      core.ops.control_flow.ControlFlow.Continue
+                                      val18 =>
+                                      let i5 ←
+                                        rime_cute.storage.SmemStorage.bytes
+                                          val17
+                                      ok (core.result.Result.Ok
+                                        {
+                                          total_bytes := i5,
+                                          g_off := val3,
+                                          q_off := val7,
+                                          k_off := val9,
+                                          do_off := val11,
+                                          w_off := val12,
+                                          s_off := val13,
+                                          dh_f32_off := val16,
+                                          dh_16_off := val18,
+                                          ds_off := 0#u32,
+                                          dq_off := 0#u32,
+                                          dk_off := 0#u32,
+                                          dw_off := 0#u32,
+                                          sa_off := 0#u32,
+                                          sb_off := 0#u32
+                                        })
+                                    | core.ops.control_flow.ControlFlow.Break
+                                      residual =>
+                                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                        codegen.recurrence.plan.ChunkBwdSmemLayout
+                                        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                        residual
+                                  | core.ops.control_flow.ControlFlow.Break
+                                    residual =>
+                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                      codegen.recurrence.plan.ChunkBwdSmemLayout
+                                      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                      residual
+                                | core.ops.control_flow.ControlFlow.Break
+                                  residual =>
+                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                    codegen.recurrence.plan.ChunkBwdSmemLayout
+                                    (core.convert.FromSame
+                                    codegen.recurrence.plan.RecurrencePlanError)
+                                    residual
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                  codegen.recurrence.plan.ChunkBwdSmemLayout
+                                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
                                   residual
                             | core.ops.control_flow.ControlFlow.Break residual
                               =>
@@ -32192,23 +32431,18 @@ def codegen.recurrence.plan.backward_tiles
                       | core.ops.control_flow.ControlFlow.Break residual =>
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                           codegen.recurrence.plan.ChunkBwdSmemLayout
-                          (core.convert.FromSame
-                          codegen.recurrence.plan.RecurrencePlanError) residual
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                        codegen.recurrence.plan.ChunkBwdSmemLayout
-                        (core.convert.FromSame
-                        codegen.recurrence.plan.RecurrencePlanError) residual
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                       codegen.recurrence.plan.ChunkBwdSmemLayout
-                      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                      residual
+                      (core.convert.FromSame
+                      codegen.recurrence.plan.RecurrencePlanError) residual
                 | core.ops.control_flow.ControlFlow.Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     codegen.recurrence.plan.ChunkBwdSmemLayout
-                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                    residual
+                    (core.convert.FromSame
+                    codegen.recurrence.plan.RecurrencePlanError) residual
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                 codegen.recurrence.plan.ChunkBwdSmemLayout
@@ -32225,9 +32459,11 @@ def codegen.recurrence.plan.backward_tiles
           let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue _ =>
-            let i1 ← codegen.recurrence.plan.gate_columns decay key_dim 1#u32
+            let g_cols ←
+              codegen.recurrence.plan.bwd_gate_columns is_wy_key striped
+                elem_bytes decay key_dim
             let (r2, val2) ←
-              rime_cute.storage.SmemStorage.tile val1 chunk_size i1 4#u32
+              rime_cute.storage.SmemStorage.tile val1 chunk_size g_cols 4#u32
             let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
             match cf2 with
             | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -32264,7 +32500,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r6, tiles) ←
                               rime_cute.storage.SmemStorage.tile val8
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf6 ←
                               core.result.Result.Insts.CoreOpsTry.branch r6
                             match cf6 with
@@ -32272,7 +32508,7 @@ def codegen.recurrence.plan.backward_tiles
                               =>
                               let (r7, tiles1) ←
                                 rime_cute.storage.SmemStorage.tile tiles
-                                  chunk_size a_cols 2#u32
+                                  chunk_size a_cols elem_bytes
                               let cf7 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r7
                               match cf7 with
@@ -32292,7 +32528,7 @@ def codegen.recurrence.plan.backward_tiles
                                     else ok key_dim
                                   let (r9, tiles3) ←
                                     rime_cute.storage.SmemStorage.tile tiles
-                                      b_rows value_block 2#u32
+                                      b_rows value_block elem_bytes
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r9
@@ -32309,12 +32545,12 @@ def codegen.recurrence.plan.backward_tiles
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       _ =>
-                                      let i2 ←
+                                      let i1 ←
                                         rime_cute.storage.SmemStorage.bytes
                                           tiles4
                                       ok (core.result.Result.Ok
                                         {
-                                          total_bytes := i2,
+                                          total_bytes := i1,
                                           g_off := val3,
                                           q_off := 0#u32,
                                           k_off := 0#u32,
@@ -32379,7 +32615,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r6, tiles) ←
                               rime_cute.storage.SmemStorage.tile val8
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf6 ←
                               core.result.Result.Insts.CoreOpsTry.branch r6
                             match cf6 with
@@ -32387,7 +32623,7 @@ def codegen.recurrence.plan.backward_tiles
                               =>
                               let (r7, tiles1) ←
                                 rime_cute.storage.SmemStorage.tile tiles
-                                  chunk_size a_cols 2#u32
+                                  chunk_size a_cols elem_bytes
                               let cf7 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r7
                               match cf7 with
@@ -32407,7 +32643,7 @@ def codegen.recurrence.plan.backward_tiles
                                     else ok key_dim
                                   let (r9, tiles3) ←
                                     rime_cute.storage.SmemStorage.tile tiles
-                                      b_rows value_block 2#u32
+                                      b_rows value_block elem_bytes
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r9
@@ -32424,12 +32660,12 @@ def codegen.recurrence.plan.backward_tiles
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       _ =>
-                                      let i2 ←
+                                      let i1 ←
                                         rime_cute.storage.SmemStorage.bytes
                                           tiles4
                                       ok (core.result.Result.Ok
                                         {
-                                          total_bytes := i2,
+                                          total_bytes := i1,
                                           g_off := val3,
                                           q_off := 0#u32,
                                           k_off := 0#u32,
@@ -32494,14 +32730,14 @@ def codegen.recurrence.plan.backward_tiles
                             else ok key_dim
                           let (r6, tiles) ←
                             rime_cute.storage.SmemStorage.tile val8 chunk_size
-                              a_cols 2#u32
+                              a_cols elem_bytes
                           let cf6 ←
                             core.result.Result.Insts.CoreOpsTry.branch r6
                           match cf6 with
                           | core.ops.control_flow.ControlFlow.Continue val10 =>
                             let (r7, tiles1) ←
                               rime_cute.storage.SmemStorage.tile tiles
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf7 ←
                               core.result.Result.Insts.CoreOpsTry.branch r7
                             match cf7 with
@@ -32521,7 +32757,7 @@ def codegen.recurrence.plan.backward_tiles
                                   else ok key_dim
                                 let (r9, tiles3) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    b_rows value_block 2#u32
+                                    b_rows value_block elem_bytes
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r9
                                 match cf9 with
@@ -32536,12 +32772,12 @@ def codegen.recurrence.plan.backward_tiles
                                   match cf10 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     _ =>
-                                    let i2 ←
+                                    let i1 ←
                                       rime_cute.storage.SmemStorage.bytes
                                         tiles4
                                     ok (core.result.Result.Ok
                                       {
-                                        total_bytes := i2,
+                                        total_bytes := i1,
                                         g_off := val3,
                                         q_off := 0#u32,
                                         k_off := 0#u32,
@@ -32638,7 +32874,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r7, tiles) ←
                                 rime_cute.storage.SmemStorage.tile val10
-                                  chunk_size a_cols 2#u32
+                                  chunk_size a_cols elem_bytes
                               let cf7 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r7
                               match cf7 with
@@ -32650,7 +32886,7 @@ def codegen.recurrence.plan.backward_tiles
                                   else ok key_dim
                                 let (r8, tiles1) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    b_rows value_block 2#u32
+                                    b_rows value_block elem_bytes
                                 let cf8 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r8
                                 match cf8 with
@@ -32658,7 +32894,7 @@ def codegen.recurrence.plan.backward_tiles
                                   val13 =>
                                   let (r9, tiles2) ←
                                     rime_cute.storage.SmemStorage.tile tiles
-                                      chunk_size key_dim 2#u32
+                                      chunk_size key_dim elem_bytes
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r9
@@ -32677,7 +32913,7 @@ def codegen.recurrence.plan.backward_tiles
                                       _ =>
                                       let r11 ←
                                         codegen.recurrence.plan.chunk_tile_bytes
-                                          chunk_size key_dim 2#u32
+                                          chunk_size key_dim elem_bytes
                                       let cf11 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r11
@@ -32685,12 +32921,12 @@ def codegen.recurrence.plan.backward_tiles
                                       |
                                         core.ops.control_flow.ControlFlow.Continue
                                         val14 =>
-                                        let i2 ←
+                                        let i1 ←
                                           codegen.recurrence.plan.prefetched_bytes
                                             reuse val14 val14
                                         let (r12, tiles4) ←
                                           rime_cute.storage.SmemStorage.tile
-                                            tiles3 1#u32 i2 1#u32
+                                            tiles3 1#u32 i1 1#u32
                                         let cf12 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r12
@@ -32700,7 +32936,7 @@ def codegen.recurrence.plan.backward_tiles
                                           val15 =>
                                           let (r13, tiles5) ←
                                             rime_cute.storage.SmemStorage.tile
-                                              tiles4 1#u32 i2 1#u32
+                                              tiles4 1#u32 i1 1#u32
                                           let cf13 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r13
@@ -32710,7 +32946,8 @@ def codegen.recurrence.plan.backward_tiles
                                             val16 =>
                                             let r14 ←
                                               codegen.recurrence.plan.chunk_tile_bytes
-                                                chunk_size value_block 2#u32
+                                                chunk_size value_block
+                                                elem_bytes
                                             let cf14 ←
                                               core.result.Result.Insts.CoreOpsTry.branch
                                                 r14
@@ -32718,12 +32955,12 @@ def codegen.recurrence.plan.backward_tiles
                                             |
                                               core.ops.control_flow.ControlFlow.Continue
                                               val17 =>
-                                              let i3 ←
+                                              let i2 ←
                                                 codegen.recurrence.plan.prefetched_bytes
                                                   reuse val17 val17
                                               let (r15, tiles6) ←
                                                 rime_cute.storage.SmemStorage.tile
-                                                  tiles5 1#u32 i3 1#u32
+                                                  tiles5 1#u32 i2 1#u32
                                               let cf15 ←
                                                 core.result.Result.Insts.CoreOpsTry.branch
                                                   r15
@@ -32731,12 +32968,12 @@ def codegen.recurrence.plan.backward_tiles
                                               |
                                                 core.ops.control_flow.ControlFlow.Continue
                                                 val18 =>
-                                                let i4 ←
+                                                let i3 ←
                                                   rime_cute.storage.SmemStorage.bytes
                                                     tiles6
                                                 ok (core.result.Result.Ok
                                                   {
-                                                    total_bytes := i4,
+                                                    total_bytes := i3,
                                                     g_off := val3,
                                                     q_off := val15,
                                                     k_off := val16,
@@ -32833,7 +33070,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r7, tiles) ←
                                 rime_cute.storage.SmemStorage.tile val10
-                                  chunk_size a_cols 2#u32
+                                  chunk_size a_cols elem_bytes
                               let cf7 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r7
                               match cf7 with
@@ -32845,7 +33082,7 @@ def codegen.recurrence.plan.backward_tiles
                                   else ok key_dim
                                 let (r8, tiles1) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    b_rows value_block 2#u32
+                                    b_rows value_block elem_bytes
                                 let cf8 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r8
                                 match cf8 with
@@ -32853,7 +33090,7 @@ def codegen.recurrence.plan.backward_tiles
                                   val13 =>
                                   let (r9, tiles2) ←
                                     rime_cute.storage.SmemStorage.tile tiles
-                                      chunk_size key_dim 2#u32
+                                      chunk_size key_dim elem_bytes
                                   let cf9 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r9
@@ -32872,7 +33109,7 @@ def codegen.recurrence.plan.backward_tiles
                                       _ =>
                                       let r11 ←
                                         codegen.recurrence.plan.chunk_tile_bytes
-                                          chunk_size key_dim 2#u32
+                                          chunk_size key_dim elem_bytes
                                       let cf11 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r11
@@ -32880,12 +33117,12 @@ def codegen.recurrence.plan.backward_tiles
                                       |
                                         core.ops.control_flow.ControlFlow.Continue
                                         val14 =>
-                                        let i2 ←
+                                        let i1 ←
                                           codegen.recurrence.plan.prefetched_bytes
                                             reuse val14 val14
                                         let (r12, tiles4) ←
                                           rime_cute.storage.SmemStorage.tile
-                                            tiles3 1#u32 i2 1#u32
+                                            tiles3 1#u32 i1 1#u32
                                         let cf12 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r12
@@ -32895,7 +33132,7 @@ def codegen.recurrence.plan.backward_tiles
                                           val15 =>
                                           let (r13, tiles5) ←
                                             rime_cute.storage.SmemStorage.tile
-                                              tiles4 1#u32 i2 1#u32
+                                              tiles4 1#u32 i1 1#u32
                                           let cf13 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r13
@@ -32905,7 +33142,8 @@ def codegen.recurrence.plan.backward_tiles
                                             val16 =>
                                             let r14 ←
                                               codegen.recurrence.plan.chunk_tile_bytes
-                                                chunk_size value_block 2#u32
+                                                chunk_size value_block
+                                                elem_bytes
                                             let cf14 ←
                                               core.result.Result.Insts.CoreOpsTry.branch
                                                 r14
@@ -32913,12 +33151,12 @@ def codegen.recurrence.plan.backward_tiles
                                             |
                                               core.ops.control_flow.ControlFlow.Continue
                                               val17 =>
-                                              let i3 ←
+                                              let i2 ←
                                                 codegen.recurrence.plan.prefetched_bytes
                                                   reuse val17 val17
                                               let (r15, tiles6) ←
                                                 rime_cute.storage.SmemStorage.tile
-                                                  tiles5 1#u32 i3 1#u32
+                                                  tiles5 1#u32 i2 1#u32
                                               let cf15 ←
                                                 core.result.Result.Insts.CoreOpsTry.branch
                                                   r15
@@ -32926,12 +33164,12 @@ def codegen.recurrence.plan.backward_tiles
                                               |
                                                 core.ops.control_flow.ControlFlow.Continue
                                                 val18 =>
-                                                let i4 ←
+                                                let i3 ←
                                                   rime_cute.storage.SmemStorage.bytes
                                                     tiles6
                                                 ok (core.result.Result.Ok
                                                   {
-                                                    total_bytes := i4,
+                                                    total_bytes := i3,
                                                     g_off := val3,
                                                     q_off := val15,
                                                     k_off := val16,
@@ -33027,7 +33265,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r7, tiles) ←
                               rime_cute.storage.SmemStorage.tile val10
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf7 ←
                               core.result.Result.Insts.CoreOpsTry.branch r7
                             match cf7 with
@@ -33039,7 +33277,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r8, tiles1) ←
                                 rime_cute.storage.SmemStorage.tile tiles b_rows
-                                  value_block 2#u32
+                                  value_block elem_bytes
                               let cf8 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r8
                               match cf8 with
@@ -33047,7 +33285,7 @@ def codegen.recurrence.plan.backward_tiles
                                 val13 =>
                                 let (r9, tiles2) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    chunk_size key_dim 2#u32
+                                    chunk_size key_dim elem_bytes
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r9
                                 match cf9 with
@@ -33064,7 +33302,7 @@ def codegen.recurrence.plan.backward_tiles
                                     _ =>
                                     let r11 ←
                                       codegen.recurrence.plan.chunk_tile_bytes
-                                        chunk_size key_dim 2#u32
+                                        chunk_size key_dim elem_bytes
                                     let cf11 ←
                                       core.result.Result.Insts.CoreOpsTry.branch
                                         r11
@@ -33072,12 +33310,12 @@ def codegen.recurrence.plan.backward_tiles
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       val14 =>
-                                      let i2 ←
+                                      let i1 ←
                                         codegen.recurrence.plan.prefetched_bytes
                                           reuse val14 val14
                                       let (r12, tiles4) ←
                                         rime_cute.storage.SmemStorage.tile
-                                          tiles3 1#u32 i2 1#u32
+                                          tiles3 1#u32 i1 1#u32
                                       let cf12 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r12
@@ -33087,7 +33325,7 @@ def codegen.recurrence.plan.backward_tiles
                                         val15 =>
                                         let (r13, tiles5) ←
                                           rime_cute.storage.SmemStorage.tile
-                                            tiles4 1#u32 i2 1#u32
+                                            tiles4 1#u32 i1 1#u32
                                         let cf13 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r13
@@ -33097,7 +33335,7 @@ def codegen.recurrence.plan.backward_tiles
                                           val16 =>
                                           let r14 ←
                                             codegen.recurrence.plan.chunk_tile_bytes
-                                              chunk_size value_block 2#u32
+                                              chunk_size value_block elem_bytes
                                           let cf14 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r14
@@ -33105,12 +33343,12 @@ def codegen.recurrence.plan.backward_tiles
                                           |
                                             core.ops.control_flow.ControlFlow.Continue
                                             val17 =>
-                                            let i3 ←
+                                            let i2 ←
                                               codegen.recurrence.plan.prefetched_bytes
                                                 reuse val17 val17
                                             let (r15, tiles6) ←
                                               rime_cute.storage.SmemStorage.tile
-                                                tiles5 1#u32 i3 1#u32
+                                                tiles5 1#u32 i2 1#u32
                                             let cf15 ←
                                               core.result.Result.Insts.CoreOpsTry.branch
                                                 r15
@@ -33118,12 +33356,12 @@ def codegen.recurrence.plan.backward_tiles
                                             |
                                               core.ops.control_flow.ControlFlow.Continue
                                               val18 =>
-                                              let i4 ←
+                                              let i3 ←
                                                 rime_cute.storage.SmemStorage.bytes
                                                   tiles6
                                               ok (core.result.Result.Ok
                                                 {
-                                                  total_bytes := i4,
+                                                  total_bytes := i3,
                                                   g_off := val3,
                                                   q_off := val15,
                                                   k_off := val16,
@@ -33219,127 +33457,93 @@ def codegen.recurrence.plan.backward_tiles
                       codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
                       residual
               else
-                let i2 ← rime_cute.storage.SmemStorage.bytes val2
-                let g_bytes ← i2 - val3
-                let (r3, val4) ←
-                  rime_cute.storage.SmemStorage.tile val2 chunk_size v 2#u32
+                let i1 ← rime_cute.storage.SmemStorage.bytes val2
+                let g_bytes ← i1 - val3
+                let r3 ←
+                  codegen.recurrence.plan.chunk_tile_bytes v value_block
+                    elem_bytes
                 let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
                 match cf3 with
-                | core.ops.control_flow.ControlFlow.Continue val5 =>
-                  let (r4, val6) ←
-                    rime_cute.storage.SmemStorage.tile val4 chunk_size v 2#u32
+                | core.ops.control_flow.ControlFlow.Continue val4 =>
+                  let r4 ←
+                    codegen.recurrence.plan.chunk_tile_bytes chunk_size
+                      value_block elem_bytes
                   let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                   match cf4 with
-                  | core.ops.control_flow.ControlFlow.Continue val7 =>
-                    let qk ← val7 - val5
-                    let r5 ←
-                      codegen.recurrence.plan.chunk_tile_bytes v value_block
-                        2#u32
-                    let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-                    match cf5 with
-                    | core.ops.control_flow.ControlFlow.Continue val8 =>
-                      let r6 ←
-                        codegen.recurrence.plan.chunk_tile_bytes chunk_size
-                          value_block 2#u32
-                      let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
-                      match cf6 with
-                      | core.ops.control_flow.ControlFlow.Continue val9 =>
-                        let i3 ←
-                          codegen.recurrence.plan.prefetched_bytes reuse val9
-                            g_bytes
-                        let (r7, val10) ←
-                          rime_cute.storage.SmemStorage.tile val6 1#u32 i3
-                            1#u32
-                        let cf7 ←
-                          core.result.Result.Insts.CoreOpsTry.branch r7
-                        match cf7 with
-                        | core.ops.control_flow.ControlFlow.Continue val11 =>
-                          let separate ←
-                            if delta_rule
-                            then ok qk
-                            else ok 0#u32
-                          let (w, gram) ←
-                            match decay with
-                            | codegen.recurrence.DecayKind.None =>
-                              ok (separate, 0#u32)
-                            | codegen.recurrence.DecayKind.PerHead =>
-                              ok (separate, 0#u32)
-                            | codegen.recurrence.DecayKind.PerKeyDim =>
-                              ok (0#u32, chunk_size)
-                          let i4 ←
-                            codegen.recurrence.plan.prefetched_bytes reuse w
-                              val8
-                          let (r8, tiles) ←
-                            rime_cute.storage.SmemStorage.tile val10 1#u32 i4
-                              1#u32
-                          let cf8 ←
-                            core.result.Result.Insts.CoreOpsTry.branch r8
-                          match cf8 with
-                          | core.ops.control_flow.ControlFlow.Continue val12 =>
-                            let (r9, tiles1) ←
-                              rime_cute.storage.SmemStorage.tile tiles
-                                chunk_size gram 2#u32
-                            let cf9 ←
-                              core.result.Result.Insts.CoreOpsTry.branch r9
-                            match cf9 with
-                            | core.ops.control_flow.ControlFlow.Continue val13
+                  | core.ops.control_flow.ControlFlow.Continue val5 =>
+                    if striped
+                    then
+                      let i2 ←
+                        codegen.recurrence.plan.prefetched_bytes reuse val5
+                          g_bytes
+                      let (r5, val6) ←
+                        rime_cute.storage.SmemStorage.tile val2 1#u32 i2 1#u32
+                      let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                      match cf5 with
+                      | core.ops.control_flow.ControlFlow.Continue val7 =>
+                        let w_off ← rime_cute.storage.SmemStorage.bytes val6
+                        let (r6, val8) ←
+                          rime_cute.storage.SmemStorage.tile val6 chunk_size
+                            chunk_size elem_bytes
+                        let cf6 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r6
+                        match cf6 with
+                        | core.ops.control_flow.ControlFlow.Continue val9 =>
+                          let (r7, val10) ←
+                            rime_cute.storage.SmemStorage.tile val8 chunk_size
+                              chunk_size elem_bytes
+                          let cf7 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r7
+                          match cf7 with
+                          | core.ops.control_flow.ControlFlow.Continue val11 =>
+                            let r8 ←
+                              codegen.recurrence.plan.chunk_tile_bytes v
+                                value_block 4#u32
+                            let cf8 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r8
+                            match cf8 with
+                            | core.ops.control_flow.ControlFlow.Continue val12
                               =>
-                              let r10 ←
-                                codegen.recurrence.plan.chunk_tile_bytes v
-                                  value_block 4#u32
-                              let cf10 ←
-                                core.result.Result.Insts.CoreOpsTry.branch r10
-                              match cf10 with
+                              let i3 ←
+                                codegen.recurrence.plan.prefetched_bytes true
+                                  val12 register_bytes
+                              let (r9, val13) ←
+                                rime_cute.storage.SmemStorage.tile val10 1#u32
+                                  i3 1#u32
+                              let cf9 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r9
+                              match cf9 with
                               | core.ops.control_flow.ControlFlow.Continue
                                 val14 =>
-                                let i5 ←
-                                  codegen.recurrence.plan.prefetched_bytes true
-                                    val14 register_bytes
-                                let (r11, tiles2) ←
-                                  rime_cute.storage.SmemStorage.tile tiles1
-                                    1#u32 i5 1#u32
-                                let cf11 ←
+                                let (r10, val15) ←
+                                  rime_cute.storage.SmemStorage.tile val13
+                                    1#u32 val4 1#u32
+                                let cf10 ←
                                   core.result.Result.Insts.CoreOpsTry.branch
-                                    r11
-                                match cf11 with
+                                    r10
+                                match cf10 with
                                 | core.ops.control_flow.ControlFlow.Continue
-                                  val15 =>
-                                  let (r12, tiles3) ←
-                                    rime_cute.storage.SmemStorage.tile tiles2
-                                      1#u32 val8 1#u32
-                                  let cf12 ←
-                                    core.result.Result.Insts.CoreOpsTry.branch
-                                      r12
-                                  match cf12 with
-                                  | core.ops.control_flow.ControlFlow.Continue
-                                    val16 =>
-                                    let i6 ←
-                                      rime_cute.storage.SmemStorage.bytes
-                                        tiles3
-                                    ok (core.result.Result.Ok
-                                      {
-                                        total_bytes := i6,
-                                        g_off := val3,
-                                        q_off := val5,
-                                        k_off := val7,
-                                        do_off := val11,
-                                        w_off := val12,
-                                        s_off := val13,
-                                        dh_f32_off := val15,
-                                        dh_16_off := val16,
-                                        ds_off := 0#u32,
-                                        dq_off := 0#u32,
-                                        dk_off := 0#u32,
-                                        dw_off := 0#u32,
-                                        sa_off := 0#u32,
-                                        sb_off := 0#u32
-                                      })
-                                  | core.ops.control_flow.ControlFlow.Break
-                                    residual =>
-                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                                      codegen.recurrence.plan.ChunkBwdSmemLayout
-                                      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                                      residual
+                                  val16 =>
+                                  let i4 ←
+                                    rime_cute.storage.SmemStorage.bytes val15
+                                  ok (core.result.Result.Ok
+                                    {
+                                      total_bytes := i4,
+                                      g_off := val3,
+                                      q_off := val9,
+                                      k_off := val11,
+                                      do_off := val7,
+                                      w_off,
+                                      s_off := w_off,
+                                      dh_f32_off := val14,
+                                      dh_16_off := val16,
+                                      ds_off := 0#u32,
+                                      dq_off := 0#u32,
+                                      dk_off := 0#u32,
+                                      dw_off := 0#u32,
+                                      sa_off := 0#u32,
+                                      sb_off := 0#u32
+                                    })
                                 | core.ops.control_flow.ControlFlow.Break
                                   residual =>
                                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -33350,8 +33554,162 @@ def codegen.recurrence.plan.backward_tiles
                                 residual =>
                                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                   codegen.recurrence.plan.ChunkBwdSmemLayout
-                                  (core.convert.FromSame
-                                  codegen.recurrence.plan.RecurrencePlanError)
+                                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                  residual
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                codegen.recurrence.plan.ChunkBwdSmemLayout
+                                (core.convert.FromSame
+                                codegen.recurrence.plan.RecurrencePlanError)
+                                residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.recurrence.plan.ChunkBwdSmemLayout
+                              codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.recurrence.plan.ChunkBwdSmemLayout
+                            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                            residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          codegen.recurrence.plan.ChunkBwdSmemLayout
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
+                    else
+                      let (r5, val6) ←
+                        rime_cute.storage.SmemStorage.tile val2 chunk_size v
+                          elem_bytes
+                      let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                      match cf5 with
+                      | core.ops.control_flow.ControlFlow.Continue val7 =>
+                        let (r6, val8) ←
+                          rime_cute.storage.SmemStorage.tile val6 chunk_size v
+                            elem_bytes
+                        let cf6 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r6
+                        match cf6 with
+                        | core.ops.control_flow.ControlFlow.Continue val9 =>
+                          let qk ← val9 - val7
+                          let i2 ←
+                            codegen.recurrence.plan.prefetched_bytes reuse val5
+                              g_bytes
+                          let (r7, val10) ←
+                            rime_cute.storage.SmemStorage.tile val8 1#u32 i2
+                              1#u32
+                          let cf7 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r7
+                          match cf7 with
+                          | core.ops.control_flow.ControlFlow.Continue val11 =>
+                            let separate ←
+                              if delta_rule
+                              then ok qk
+                              else ok 0#u32
+                            let (w, gram) ←
+                              match decay with
+                              | codegen.recurrence.DecayKind.None =>
+                                ok (separate, 0#u32)
+                              | codegen.recurrence.DecayKind.PerHead =>
+                                ok (separate, 0#u32)
+                              | codegen.recurrence.DecayKind.PerKeyDim =>
+                                ok (0#u32, chunk_size)
+                            let i3 ←
+                              codegen.recurrence.plan.prefetched_bytes reuse w
+                                val4
+                            let (r8, tiles) ←
+                              rime_cute.storage.SmemStorage.tile val10 1#u32 i3
+                                1#u32
+                            let cf8 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r8
+                            match cf8 with
+                            | core.ops.control_flow.ControlFlow.Continue val12
+                              =>
+                              let (r9, tiles1) ←
+                                rime_cute.storage.SmemStorage.tile tiles
+                                  chunk_size gram elem_bytes
+                              let cf9 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r9
+                              match cf9 with
+                              | core.ops.control_flow.ControlFlow.Continue
+                                val13 =>
+                                let r10 ←
+                                  codegen.recurrence.plan.chunk_tile_bytes v
+                                    value_block 4#u32
+                                let cf10 ←
+                                  core.result.Result.Insts.CoreOpsTry.branch
+                                    r10
+                                match cf10 with
+                                | core.ops.control_flow.ControlFlow.Continue
+                                  val14 =>
+                                  let i4 ←
+                                    codegen.recurrence.plan.prefetched_bytes
+                                      true val14 register_bytes
+                                  let (r11, val15) ←
+                                    rime_cute.storage.SmemStorage.tile tiles1
+                                      1#u32 i4 1#u32
+                                  let cf11 ←
+                                    core.result.Result.Insts.CoreOpsTry.branch
+                                      r11
+                                  match cf11 with
+                                  | core.ops.control_flow.ControlFlow.Continue
+                                    val16 =>
+                                    let (r12, val17) ←
+                                      rime_cute.storage.SmemStorage.tile val15
+                                        1#u32 val4 1#u32
+                                    let cf12 ←
+                                      core.result.Result.Insts.CoreOpsTry.branch
+                                        r12
+                                    match cf12 with
+                                    |
+                                      core.ops.control_flow.ControlFlow.Continue
+                                      val18 =>
+                                      let i5 ←
+                                        rime_cute.storage.SmemStorage.bytes
+                                          val17
+                                      ok (core.result.Result.Ok
+                                        {
+                                          total_bytes := i5,
+                                          g_off := val3,
+                                          q_off := val7,
+                                          k_off := val9,
+                                          do_off := val11,
+                                          w_off := val12,
+                                          s_off := val13,
+                                          dh_f32_off := val16,
+                                          dh_16_off := val18,
+                                          ds_off := 0#u32,
+                                          dq_off := 0#u32,
+                                          dk_off := 0#u32,
+                                          dw_off := 0#u32,
+                                          sa_off := 0#u32,
+                                          sb_off := 0#u32
+                                        })
+                                    | core.ops.control_flow.ControlFlow.Break
+                                      residual =>
+                                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                        codegen.recurrence.plan.ChunkBwdSmemLayout
+                                        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                        residual
+                                  | core.ops.control_flow.ControlFlow.Break
+                                    residual =>
+                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                      codegen.recurrence.plan.ChunkBwdSmemLayout
+                                      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                      residual
+                                | core.ops.control_flow.ControlFlow.Break
+                                  residual =>
+                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                    codegen.recurrence.plan.ChunkBwdSmemLayout
+                                    (core.convert.FromSame
+                                    codegen.recurrence.plan.RecurrencePlanError)
+                                    residual
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                  codegen.recurrence.plan.ChunkBwdSmemLayout
+                                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
                                   residual
                             | core.ops.control_flow.ControlFlow.Break residual
                               =>
@@ -33372,23 +33730,18 @@ def codegen.recurrence.plan.backward_tiles
                       | core.ops.control_flow.ControlFlow.Break residual =>
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                           codegen.recurrence.plan.ChunkBwdSmemLayout
-                          (core.convert.FromSame
-                          codegen.recurrence.plan.RecurrencePlanError) residual
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                        codegen.recurrence.plan.ChunkBwdSmemLayout
-                        (core.convert.FromSame
-                        codegen.recurrence.plan.RecurrencePlanError) residual
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                       codegen.recurrence.plan.ChunkBwdSmemLayout
-                      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                      residual
+                      (core.convert.FromSame
+                      codegen.recurrence.plan.RecurrencePlanError) residual
                 | core.ops.control_flow.ControlFlow.Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     codegen.recurrence.plan.ChunkBwdSmemLayout
-                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                    residual
+                    (core.convert.FromSame
+                    codegen.recurrence.plan.RecurrencePlanError) residual
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                 codegen.recurrence.plan.ChunkBwdSmemLayout
@@ -33405,9 +33758,11 @@ def codegen.recurrence.plan.backward_tiles
         let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue _ =>
-          let i1 ← codegen.recurrence.plan.gate_columns decay key_dim 1#u32
+          let g_cols ←
+            codegen.recurrence.plan.bwd_gate_columns is_wy_key striped
+              elem_bytes decay key_dim
           let (r2, val2) ←
-            rime_cute.storage.SmemStorage.tile val1 chunk_size i1 4#u32
+            rime_cute.storage.SmemStorage.tile val1 chunk_size g_cols 4#u32
           let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -33444,14 +33799,14 @@ def codegen.recurrence.plan.backward_tiles
                             else ok key_dim
                           let (r6, tiles) ←
                             rime_cute.storage.SmemStorage.tile val8 chunk_size
-                              a_cols 2#u32
+                              a_cols elem_bytes
                           let cf6 ←
                             core.result.Result.Insts.CoreOpsTry.branch r6
                           match cf6 with
                           | core.ops.control_flow.ControlFlow.Continue val10 =>
                             let (r7, tiles1) ←
                               rime_cute.storage.SmemStorage.tile tiles
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf7 ←
                               core.result.Result.Insts.CoreOpsTry.branch r7
                             match cf7 with
@@ -33471,7 +33826,7 @@ def codegen.recurrence.plan.backward_tiles
                                   else ok key_dim
                                 let (r9, tiles3) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    b_rows value_block 2#u32
+                                    b_rows value_block elem_bytes
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r9
                                 match cf9 with
@@ -33486,12 +33841,12 @@ def codegen.recurrence.plan.backward_tiles
                                   match cf10 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     _ =>
-                                    let i2 ←
+                                    let i1 ←
                                       rime_cute.storage.SmemStorage.bytes
                                         tiles4
                                     ok (core.result.Result.Ok
                                       {
-                                        total_bytes := i2,
+                                        total_bytes := i1,
                                         g_off := val3,
                                         q_off := 0#u32,
                                         k_off := 0#u32,
@@ -33555,14 +33910,14 @@ def codegen.recurrence.plan.backward_tiles
                             else ok key_dim
                           let (r6, tiles) ←
                             rime_cute.storage.SmemStorage.tile val8 chunk_size
-                              a_cols 2#u32
+                              a_cols elem_bytes
                           let cf6 ←
                             core.result.Result.Insts.CoreOpsTry.branch r6
                           match cf6 with
                           | core.ops.control_flow.ControlFlow.Continue val10 =>
                             let (r7, tiles1) ←
                               rime_cute.storage.SmemStorage.tile tiles
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf7 ←
                               core.result.Result.Insts.CoreOpsTry.branch r7
                             match cf7 with
@@ -33582,7 +33937,7 @@ def codegen.recurrence.plan.backward_tiles
                                   else ok key_dim
                                 let (r9, tiles3) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    b_rows value_block 2#u32
+                                    b_rows value_block elem_bytes
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r9
                                 match cf9 with
@@ -33597,12 +33952,12 @@ def codegen.recurrence.plan.backward_tiles
                                   match cf10 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     _ =>
-                                    let i2 ←
+                                    let i1 ←
                                       rime_cute.storage.SmemStorage.bytes
                                         tiles4
                                     ok (core.result.Result.Ok
                                       {
-                                        total_bytes := i2,
+                                        total_bytes := i1,
                                         g_off := val3,
                                         q_off := 0#u32,
                                         k_off := 0#u32,
@@ -33665,14 +34020,14 @@ def codegen.recurrence.plan.backward_tiles
                           else ok key_dim
                         let (r6, tiles) ←
                           rime_cute.storage.SmemStorage.tile val8 chunk_size
-                            a_cols 2#u32
+                            a_cols elem_bytes
                         let cf6 ←
                           core.result.Result.Insts.CoreOpsTry.branch r6
                         match cf6 with
                         | core.ops.control_flow.ControlFlow.Continue val10 =>
                           let (r7, tiles1) ←
                             rime_cute.storage.SmemStorage.tile tiles chunk_size
-                              a_cols 2#u32
+                              a_cols elem_bytes
                           let cf7 ←
                             core.result.Result.Insts.CoreOpsTry.branch r7
                           match cf7 with
@@ -33691,7 +34046,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r9, tiles3) ←
                                 rime_cute.storage.SmemStorage.tile tiles b_rows
-                                  value_block 2#u32
+                                  value_block elem_bytes
                               let cf9 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r9
                               match cf9 with
@@ -33705,11 +34060,11 @@ def codegen.recurrence.plan.backward_tiles
                                 match cf10 with
                                 | core.ops.control_flow.ControlFlow.Continue _
                                   =>
-                                  let i2 ←
+                                  let i1 ←
                                     rime_cute.storage.SmemStorage.bytes tiles4
                                   ok (core.result.Result.Ok
                                     {
-                                      total_bytes := i2,
+                                      total_bytes := i1,
                                       g_off := val3,
                                       q_off := 0#u32,
                                       k_off := 0#u32,
@@ -33804,7 +34159,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r7, tiles) ←
                               rime_cute.storage.SmemStorage.tile val10
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf7 ←
                               core.result.Result.Insts.CoreOpsTry.branch r7
                             match cf7 with
@@ -33816,7 +34171,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r8, tiles1) ←
                                 rime_cute.storage.SmemStorage.tile tiles b_rows
-                                  value_block 2#u32
+                                  value_block elem_bytes
                               let cf8 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r8
                               match cf8 with
@@ -33824,7 +34179,7 @@ def codegen.recurrence.plan.backward_tiles
                                 val13 =>
                                 let (r9, tiles2) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    chunk_size key_dim 2#u32
+                                    chunk_size key_dim elem_bytes
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r9
                                 match cf9 with
@@ -33841,7 +34196,7 @@ def codegen.recurrence.plan.backward_tiles
                                     _ =>
                                     let r11 ←
                                       codegen.recurrence.plan.chunk_tile_bytes
-                                        chunk_size key_dim 2#u32
+                                        chunk_size key_dim elem_bytes
                                     let cf11 ←
                                       core.result.Result.Insts.CoreOpsTry.branch
                                         r11
@@ -33849,12 +34204,12 @@ def codegen.recurrence.plan.backward_tiles
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       val14 =>
-                                      let i2 ←
+                                      let i1 ←
                                         codegen.recurrence.plan.prefetched_bytes
                                           reuse val14 val14
                                       let (r12, tiles4) ←
                                         rime_cute.storage.SmemStorage.tile
-                                          tiles3 1#u32 i2 1#u32
+                                          tiles3 1#u32 i1 1#u32
                                       let cf12 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r12
@@ -33864,7 +34219,7 @@ def codegen.recurrence.plan.backward_tiles
                                         val15 =>
                                         let (r13, tiles5) ←
                                           rime_cute.storage.SmemStorage.tile
-                                            tiles4 1#u32 i2 1#u32
+                                            tiles4 1#u32 i1 1#u32
                                         let cf13 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r13
@@ -33874,7 +34229,7 @@ def codegen.recurrence.plan.backward_tiles
                                           val16 =>
                                           let r14 ←
                                             codegen.recurrence.plan.chunk_tile_bytes
-                                              chunk_size value_block 2#u32
+                                              chunk_size value_block elem_bytes
                                           let cf14 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r14
@@ -33882,12 +34237,12 @@ def codegen.recurrence.plan.backward_tiles
                                           |
                                             core.ops.control_flow.ControlFlow.Continue
                                             val17 =>
-                                            let i3 ←
+                                            let i2 ←
                                               codegen.recurrence.plan.prefetched_bytes
                                                 reuse val17 val17
                                             let (r15, tiles6) ←
                                               rime_cute.storage.SmemStorage.tile
-                                                tiles5 1#u32 i3 1#u32
+                                                tiles5 1#u32 i2 1#u32
                                             let cf15 ←
                                               core.result.Result.Insts.CoreOpsTry.branch
                                                 r15
@@ -33895,12 +34250,12 @@ def codegen.recurrence.plan.backward_tiles
                                             |
                                               core.ops.control_flow.ControlFlow.Continue
                                               val18 =>
-                                              let i4 ←
+                                              let i3 ←
                                                 rime_cute.storage.SmemStorage.bytes
                                                   tiles6
                                               ok (core.result.Result.Ok
                                                 {
-                                                  total_bytes := i4,
+                                                  total_bytes := i3,
                                                   g_off := val3,
                                                   q_off := val15,
                                                   k_off := val16,
@@ -33994,7 +34349,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r7, tiles) ←
                               rime_cute.storage.SmemStorage.tile val10
-                                chunk_size a_cols 2#u32
+                                chunk_size a_cols elem_bytes
                             let cf7 ←
                               core.result.Result.Insts.CoreOpsTry.branch r7
                             match cf7 with
@@ -34006,7 +34361,7 @@ def codegen.recurrence.plan.backward_tiles
                                 else ok key_dim
                               let (r8, tiles1) ←
                                 rime_cute.storage.SmemStorage.tile tiles b_rows
-                                  value_block 2#u32
+                                  value_block elem_bytes
                               let cf8 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r8
                               match cf8 with
@@ -34014,7 +34369,7 @@ def codegen.recurrence.plan.backward_tiles
                                 val13 =>
                                 let (r9, tiles2) ←
                                   rime_cute.storage.SmemStorage.tile tiles
-                                    chunk_size key_dim 2#u32
+                                    chunk_size key_dim elem_bytes
                                 let cf9 ←
                                   core.result.Result.Insts.CoreOpsTry.branch r9
                                 match cf9 with
@@ -34031,7 +34386,7 @@ def codegen.recurrence.plan.backward_tiles
                                     _ =>
                                     let r11 ←
                                       codegen.recurrence.plan.chunk_tile_bytes
-                                        chunk_size key_dim 2#u32
+                                        chunk_size key_dim elem_bytes
                                     let cf11 ←
                                       core.result.Result.Insts.CoreOpsTry.branch
                                         r11
@@ -34039,12 +34394,12 @@ def codegen.recurrence.plan.backward_tiles
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       val14 =>
-                                      let i2 ←
+                                      let i1 ←
                                         codegen.recurrence.plan.prefetched_bytes
                                           reuse val14 val14
                                       let (r12, tiles4) ←
                                         rime_cute.storage.SmemStorage.tile
-                                          tiles3 1#u32 i2 1#u32
+                                          tiles3 1#u32 i1 1#u32
                                       let cf12 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r12
@@ -34054,7 +34409,7 @@ def codegen.recurrence.plan.backward_tiles
                                         val15 =>
                                         let (r13, tiles5) ←
                                           rime_cute.storage.SmemStorage.tile
-                                            tiles4 1#u32 i2 1#u32
+                                            tiles4 1#u32 i1 1#u32
                                         let cf13 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r13
@@ -34064,7 +34419,7 @@ def codegen.recurrence.plan.backward_tiles
                                           val16 =>
                                           let r14 ←
                                             codegen.recurrence.plan.chunk_tile_bytes
-                                              chunk_size value_block 2#u32
+                                              chunk_size value_block elem_bytes
                                           let cf14 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r14
@@ -34072,12 +34427,12 @@ def codegen.recurrence.plan.backward_tiles
                                           |
                                             core.ops.control_flow.ControlFlow.Continue
                                             val17 =>
-                                            let i3 ←
+                                            let i2 ←
                                               codegen.recurrence.plan.prefetched_bytes
                                                 reuse val17 val17
                                             let (r15, tiles6) ←
                                               rime_cute.storage.SmemStorage.tile
-                                                tiles5 1#u32 i3 1#u32
+                                                tiles5 1#u32 i2 1#u32
                                             let cf15 ←
                                               core.result.Result.Insts.CoreOpsTry.branch
                                                 r15
@@ -34085,12 +34440,12 @@ def codegen.recurrence.plan.backward_tiles
                                             |
                                               core.ops.control_flow.ControlFlow.Continue
                                               val18 =>
-                                              let i4 ←
+                                              let i3 ←
                                                 rime_cute.storage.SmemStorage.bytes
                                                   tiles6
                                               ok (core.result.Result.Ok
                                                 {
-                                                  total_bytes := i4,
+                                                  total_bytes := i3,
                                                   g_off := val3,
                                                   q_off := val15,
                                                   k_off := val16,
@@ -34184,7 +34539,7 @@ def codegen.recurrence.plan.backward_tiles
                             else ok key_dim
                           let (r7, tiles) ←
                             rime_cute.storage.SmemStorage.tile val10 chunk_size
-                              a_cols 2#u32
+                              a_cols elem_bytes
                           let cf7 ←
                             core.result.Result.Insts.CoreOpsTry.branch r7
                           match cf7 with
@@ -34195,7 +34550,7 @@ def codegen.recurrence.plan.backward_tiles
                               else ok key_dim
                             let (r8, tiles1) ←
                               rime_cute.storage.SmemStorage.tile tiles b_rows
-                                value_block 2#u32
+                                value_block elem_bytes
                             let cf8 ←
                               core.result.Result.Insts.CoreOpsTry.branch r8
                             match cf8 with
@@ -34203,7 +34558,7 @@ def codegen.recurrence.plan.backward_tiles
                               =>
                               let (r9, tiles2) ←
                                 rime_cute.storage.SmemStorage.tile tiles
-                                  chunk_size key_dim 2#u32
+                                  chunk_size key_dim elem_bytes
                               let cf9 ←
                                 core.result.Result.Insts.CoreOpsTry.branch r9
                               match cf9 with
@@ -34219,19 +34574,19 @@ def codegen.recurrence.plan.backward_tiles
                                   =>
                                   let r11 ←
                                     codegen.recurrence.plan.chunk_tile_bytes
-                                      chunk_size key_dim 2#u32
+                                      chunk_size key_dim elem_bytes
                                   let cf11 ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r11
                                   match cf11 with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     val14 =>
-                                    let i2 ←
+                                    let i1 ←
                                       codegen.recurrence.plan.prefetched_bytes
                                         reuse val14 val14
                                     let (r12, tiles4) ←
                                       rime_cute.storage.SmemStorage.tile tiles3
-                                        1#u32 i2 1#u32
+                                        1#u32 i1 1#u32
                                     let cf12 ←
                                       core.result.Result.Insts.CoreOpsTry.branch
                                         r12
@@ -34241,7 +34596,7 @@ def codegen.recurrence.plan.backward_tiles
                                       val15 =>
                                       let (r13, tiles5) ←
                                         rime_cute.storage.SmemStorage.tile
-                                          tiles4 1#u32 i2 1#u32
+                                          tiles4 1#u32 i1 1#u32
                                       let cf13 ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r13
@@ -34251,7 +34606,7 @@ def codegen.recurrence.plan.backward_tiles
                                         val16 =>
                                         let r14 ←
                                           codegen.recurrence.plan.chunk_tile_bytes
-                                            chunk_size value_block 2#u32
+                                            chunk_size value_block elem_bytes
                                         let cf14 ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r14
@@ -34259,12 +34614,12 @@ def codegen.recurrence.plan.backward_tiles
                                         |
                                           core.ops.control_flow.ControlFlow.Continue
                                           val17 =>
-                                          let i3 ←
+                                          let i2 ←
                                             codegen.recurrence.plan.prefetched_bytes
                                               reuse val17 val17
                                           let (r15, tiles6) ←
                                             rime_cute.storage.SmemStorage.tile
-                                              tiles5 1#u32 i3 1#u32
+                                              tiles5 1#u32 i2 1#u32
                                           let cf15 ←
                                             core.result.Result.Insts.CoreOpsTry.branch
                                               r15
@@ -34272,12 +34627,12 @@ def codegen.recurrence.plan.backward_tiles
                                           |
                                             core.ops.control_flow.ControlFlow.Continue
                                             val18 =>
-                                            let i4 ←
+                                            let i3 ←
                                               rime_cute.storage.SmemStorage.bytes
                                                 tiles6
                                             ok (core.result.Result.Ok
                                               {
-                                                total_bytes := i4,
+                                                total_bytes := i3,
                                                 g_off := val3,
                                                 q_off := val15,
                                                 k_off := val16,
@@ -34371,120 +34726,90 @@ def codegen.recurrence.plan.backward_tiles
                     codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
                     residual
             else
-              let i2 ← rime_cute.storage.SmemStorage.bytes val2
-              let g_bytes ← i2 - val3
-              let (r3, val4) ←
-                rime_cute.storage.SmemStorage.tile val2 chunk_size v 2#u32
+              let i1 ← rime_cute.storage.SmemStorage.bytes val2
+              let g_bytes ← i1 - val3
+              let r3 ←
+                codegen.recurrence.plan.chunk_tile_bytes v value_block
+                  elem_bytes
               let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
               match cf3 with
-              | core.ops.control_flow.ControlFlow.Continue val5 =>
-                let (r4, val6) ←
-                  rime_cute.storage.SmemStorage.tile val4 chunk_size v 2#u32
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                let r4 ←
+                  codegen.recurrence.plan.chunk_tile_bytes chunk_size
+                    value_block elem_bytes
                 let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
                 match cf4 with
-                | core.ops.control_flow.ControlFlow.Continue val7 =>
-                  let qk ← val7 - val5
-                  let r5 ←
-                    codegen.recurrence.plan.chunk_tile_bytes v value_block
-                      2#u32
-                  let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val8 =>
-                    let r6 ←
-                      codegen.recurrence.plan.chunk_tile_bytes chunk_size
-                        value_block 2#u32
-                    let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val9 =>
-                      let i3 ←
-                        codegen.recurrence.plan.prefetched_bytes reuse val9
-                          g_bytes
-                      let (r7, val10) ←
-                        rime_cute.storage.SmemStorage.tile val6 1#u32 i3 1#u32
-                      let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
-                      match cf7 with
-                      | core.ops.control_flow.ControlFlow.Continue val11 =>
-                        let separate ← if delta_rule
-                                         then ok qk
-                                         else ok 0#u32
-                        let (w, gram) ←
-                          match decay with
-                          | codegen.recurrence.DecayKind.None =>
-                            ok (separate, 0#u32)
-                          | codegen.recurrence.DecayKind.PerHead =>
-                            ok (separate, 0#u32)
-                          | codegen.recurrence.DecayKind.PerKeyDim =>
-                            ok (0#u32, chunk_size)
-                        let i4 ←
-                          codegen.recurrence.plan.prefetched_bytes reuse w val8
-                        let (r8, tiles) ←
-                          rime_cute.storage.SmemStorage.tile val10 1#u32 i4
-                            1#u32
-                        let cf8 ←
-                          core.result.Result.Insts.CoreOpsTry.branch r8
-                        match cf8 with
-                        | core.ops.control_flow.ControlFlow.Continue val12 =>
-                          let (r9, tiles1) ←
-                            rime_cute.storage.SmemStorage.tile tiles chunk_size
-                              gram 2#u32
-                          let cf9 ←
-                            core.result.Result.Insts.CoreOpsTry.branch r9
-                          match cf9 with
-                          | core.ops.control_flow.ControlFlow.Continue val13 =>
-                            let r10 ←
-                              codegen.recurrence.plan.chunk_tile_bytes v
-                                value_block 4#u32
-                            let cf10 ←
-                              core.result.Result.Insts.CoreOpsTry.branch r10
-                            match cf10 with
+                | core.ops.control_flow.ControlFlow.Continue val5 =>
+                  if striped
+                  then
+                    let i2 ←
+                      codegen.recurrence.plan.prefetched_bytes reuse val5
+                        g_bytes
+                    let (r5, val6) ←
+                      rime_cute.storage.SmemStorage.tile val2 1#u32 i2 1#u32
+                    let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                    match cf5 with
+                    | core.ops.control_flow.ControlFlow.Continue val7 =>
+                      let w_off ← rime_cute.storage.SmemStorage.bytes val6
+                      let (r6, val8) ←
+                        rime_cute.storage.SmemStorage.tile val6 chunk_size
+                          chunk_size elem_bytes
+                      let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+                      match cf6 with
+                      | core.ops.control_flow.ControlFlow.Continue val9 =>
+                        let (r7, val10) ←
+                          rime_cute.storage.SmemStorage.tile val8 chunk_size
+                            chunk_size elem_bytes
+                        let cf7 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r7
+                        match cf7 with
+                        | core.ops.control_flow.ControlFlow.Continue val11 =>
+                          let r8 ←
+                            codegen.recurrence.plan.chunk_tile_bytes v
+                              value_block 4#u32
+                          let cf8 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r8
+                          match cf8 with
+                          | core.ops.control_flow.ControlFlow.Continue val12 =>
+                            let i3 ←
+                              codegen.recurrence.plan.prefetched_bytes true
+                                val12 register_bytes
+                            let (r9, val13) ←
+                              rime_cute.storage.SmemStorage.tile val10 1#u32 i3
+                                1#u32
+                            let cf9 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r9
+                            match cf9 with
                             | core.ops.control_flow.ControlFlow.Continue val14
                               =>
-                              let i5 ←
-                                codegen.recurrence.plan.prefetched_bytes true
-                                  val14 register_bytes
-                              let (r11, tiles2) ←
-                                rime_cute.storage.SmemStorage.tile tiles1 1#u32
-                                  i5 1#u32
-                              let cf11 ←
-                                core.result.Result.Insts.CoreOpsTry.branch r11
-                              match cf11 with
+                              let (r10, val15) ←
+                                rime_cute.storage.SmemStorage.tile val13 1#u32
+                                  val4 1#u32
+                              let cf10 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r10
+                              match cf10 with
                               | core.ops.control_flow.ControlFlow.Continue
-                                val15 =>
-                                let (r12, tiles3) ←
-                                  rime_cute.storage.SmemStorage.tile tiles2
-                                    1#u32 val8 1#u32
-                                let cf12 ←
-                                  core.result.Result.Insts.CoreOpsTry.branch
-                                    r12
-                                match cf12 with
-                                | core.ops.control_flow.ControlFlow.Continue
-                                  val16 =>
-                                  let i6 ←
-                                    rime_cute.storage.SmemStorage.bytes tiles3
-                                  ok (core.result.Result.Ok
-                                    {
-                                      total_bytes := i6,
-                                      g_off := val3,
-                                      q_off := val5,
-                                      k_off := val7,
-                                      do_off := val11,
-                                      w_off := val12,
-                                      s_off := val13,
-                                      dh_f32_off := val15,
-                                      dh_16_off := val16,
-                                      ds_off := 0#u32,
-                                      dq_off := 0#u32,
-                                      dk_off := 0#u32,
-                                      dw_off := 0#u32,
-                                      sa_off := 0#u32,
-                                      sb_off := 0#u32
-                                    })
-                                | core.ops.control_flow.ControlFlow.Break
-                                  residual =>
-                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                                    codegen.recurrence.plan.ChunkBwdSmemLayout
-                                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                                    residual
+                                val16 =>
+                                let i4 ←
+                                  rime_cute.storage.SmemStorage.bytes val15
+                                ok (core.result.Result.Ok
+                                  {
+                                    total_bytes := i4,
+                                    g_off := val3,
+                                    q_off := val9,
+                                    k_off := val11,
+                                    do_off := val7,
+                                    w_off,
+                                    s_off := w_off,
+                                    dh_f32_off := val14,
+                                    dh_16_off := val16,
+                                    ds_off := 0#u32,
+                                    dq_off := 0#u32,
+                                    dk_off := 0#u32,
+                                    dw_off := 0#u32,
+                                    sa_off := 0#u32,
+                                    sb_off := 0#u32
+                                  })
                               | core.ops.control_flow.ControlFlow.Break
                                 residual =>
                                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -34495,8 +34820,156 @@ def codegen.recurrence.plan.backward_tiles
                               =>
                               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                 codegen.recurrence.plan.ChunkBwdSmemLayout
-                                (core.convert.FromSame
-                                codegen.recurrence.plan.RecurrencePlanError)
+                                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.recurrence.plan.ChunkBwdSmemLayout
+                              (core.convert.FromSame
+                              codegen.recurrence.plan.RecurrencePlanError)
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.recurrence.plan.ChunkBwdSmemLayout
+                            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                            residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          codegen.recurrence.plan.ChunkBwdSmemLayout
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        codegen.recurrence.plan.ChunkBwdSmemLayout
+                        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                        residual
+                  else
+                    let (r5, val6) ←
+                      rime_cute.storage.SmemStorage.tile val2 chunk_size v
+                        elem_bytes
+                    let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                    match cf5 with
+                    | core.ops.control_flow.ControlFlow.Continue val7 =>
+                      let (r6, val8) ←
+                        rime_cute.storage.SmemStorage.tile val6 chunk_size v
+                          elem_bytes
+                      let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+                      match cf6 with
+                      | core.ops.control_flow.ControlFlow.Continue val9 =>
+                        let qk ← val9 - val7
+                        let i2 ←
+                          codegen.recurrence.plan.prefetched_bytes reuse val5
+                            g_bytes
+                        let (r7, val10) ←
+                          rime_cute.storage.SmemStorage.tile val8 1#u32 i2
+                            1#u32
+                        let cf7 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r7
+                        match cf7 with
+                        | core.ops.control_flow.ControlFlow.Continue val11 =>
+                          let separate ←
+                            if delta_rule
+                            then ok qk
+                            else ok 0#u32
+                          let (w, gram) ←
+                            match decay with
+                            | codegen.recurrence.DecayKind.None =>
+                              ok (separate, 0#u32)
+                            | codegen.recurrence.DecayKind.PerHead =>
+                              ok (separate, 0#u32)
+                            | codegen.recurrence.DecayKind.PerKeyDim =>
+                              ok (0#u32, chunk_size)
+                          let i3 ←
+                            codegen.recurrence.plan.prefetched_bytes reuse w
+                              val4
+                          let (r8, tiles) ←
+                            rime_cute.storage.SmemStorage.tile val10 1#u32 i3
+                              1#u32
+                          let cf8 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r8
+                          match cf8 with
+                          | core.ops.control_flow.ControlFlow.Continue val12 =>
+                            let (r9, tiles1) ←
+                              rime_cute.storage.SmemStorage.tile tiles
+                                chunk_size gram elem_bytes
+                            let cf9 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r9
+                            match cf9 with
+                            | core.ops.control_flow.ControlFlow.Continue val13
+                              =>
+                              let r10 ←
+                                codegen.recurrence.plan.chunk_tile_bytes v
+                                  value_block 4#u32
+                              let cf10 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r10
+                              match cf10 with
+                              | core.ops.control_flow.ControlFlow.Continue
+                                val14 =>
+                                let i4 ←
+                                  codegen.recurrence.plan.prefetched_bytes true
+                                    val14 register_bytes
+                                let (r11, val15) ←
+                                  rime_cute.storage.SmemStorage.tile tiles1
+                                    1#u32 i4 1#u32
+                                let cf11 ←
+                                  core.result.Result.Insts.CoreOpsTry.branch
+                                    r11
+                                match cf11 with
+                                | core.ops.control_flow.ControlFlow.Continue
+                                  val16 =>
+                                  let (r12, val17) ←
+                                    rime_cute.storage.SmemStorage.tile val15
+                                      1#u32 val4 1#u32
+                                  let cf12 ←
+                                    core.result.Result.Insts.CoreOpsTry.branch
+                                      r12
+                                  match cf12 with
+                                  | core.ops.control_flow.ControlFlow.Continue
+                                    val18 =>
+                                    let i5 ←
+                                      rime_cute.storage.SmemStorage.bytes val17
+                                    ok (core.result.Result.Ok
+                                      {
+                                        total_bytes := i5,
+                                        g_off := val3,
+                                        q_off := val7,
+                                        k_off := val9,
+                                        do_off := val11,
+                                        w_off := val12,
+                                        s_off := val13,
+                                        dh_f32_off := val16,
+                                        dh_16_off := val18,
+                                        ds_off := 0#u32,
+                                        dq_off := 0#u32,
+                                        dk_off := 0#u32,
+                                        dw_off := 0#u32,
+                                        sa_off := 0#u32,
+                                        sb_off := 0#u32
+                                      })
+                                  | core.ops.control_flow.ControlFlow.Break
+                                    residual =>
+                                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                      codegen.recurrence.plan.ChunkBwdSmemLayout
+                                      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                      residual
+                                | core.ops.control_flow.ControlFlow.Break
+                                  residual =>
+                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                    codegen.recurrence.plan.ChunkBwdSmemLayout
+                                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                    residual
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                  codegen.recurrence.plan.ChunkBwdSmemLayout
+                                  (core.convert.FromSame
+                                  codegen.recurrence.plan.RecurrencePlanError)
+                                  residual
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                codegen.recurrence.plan.ChunkBwdSmemLayout
+                                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
                                 residual
                           | core.ops.control_flow.ControlFlow.Break residual =>
                             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -34516,23 +34989,18 @@ def codegen.recurrence.plan.backward_tiles
                     | core.ops.control_flow.ControlFlow.Break residual =>
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                         codegen.recurrence.plan.ChunkBwdSmemLayout
-                        (core.convert.FromSame
-                        codegen.recurrence.plan.RecurrencePlanError) residual
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      codegen.recurrence.plan.ChunkBwdSmemLayout
-                      (core.convert.FromSame
-                      codegen.recurrence.plan.RecurrencePlanError) residual
+                        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                        residual
                 | core.ops.control_flow.ControlFlow.Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     codegen.recurrence.plan.ChunkBwdSmemLayout
-                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                    residual
+                    (core.convert.FromSame
+                    codegen.recurrence.plan.RecurrencePlanError) residual
               | core.ops.control_flow.ControlFlow.Break residual =>
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                   codegen.recurrence.plan.ChunkBwdSmemLayout
-                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-                  residual
+                  (core.convert.FromSame
+                  codegen.recurrence.plan.RecurrencePlanError) residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               codegen.recurrence.plan.ChunkBwdSmemLayout
@@ -34559,7 +35027,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   codegen.recurrence.plan.backward_tiles is_wy_key decay delta_rule chunk_size
-    key_dim value_block false 0#u32 false false true false
+    key_dim value_block false 0#u32 false false true false 2#u32 false
 
 /-- [rime_ptx::codegen::recurrence::plan::carry_register_bytes]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
@@ -34628,10 +35096,10 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
   Result (core.result.Result codegen.recurrence.plan.ChunkBwdSmemLayout
     codegen.recurrence.plan.RecurrencePlanError)
   := do
-  let (req1, single) ←
-    if is_wy_key
-    then ok (req, vb = req.value_dim)
-    else ok (req, false)
+  let elem_bytes ← codegen.recurrence.plan.chunk_elem_bytes req.dtype
+  let single ← if is_wy_key
+                 then ok (vb = req.value_dim)
+                 else ok false
   let overlay_h_ds ← if single
                        then ok (¬ striped)
                        else ok false
@@ -34645,35 +35113,38 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
       ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
       ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)
-  let align_1024 ←
+  let b ←
     match nif with
     | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
     | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
     | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  let align_1024 ← if b
+                     then ok (elem_bytes = 2#u32)
+                     else ok false
   let r ←
-    codegen.recurrence.plan.backward_tiles is_wy_key req1.decay req1.delta_rule
-      chunk req1.key_dim vb false 0#u32 overlay_h_ds single uses_tmem
-      align_1024
+    codegen.recurrence.plan.backward_tiles is_wy_key req.decay req.delta_rule
+      chunk req.key_dim vb false 0#u32 overlay_h_ds single uses_tmem align_1024
+      elem_bytes striped
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let i ← val.dh_16_off - val.dh_f32_off
     let registers ←
       codegen.recurrence.plan.carry_register_bytes { facts with family := nif }
-        req1.decay i
+        req.decay i
     let ahead ←
       codegen.recurrence.plan.wy_copies_ahead { facts with family := nif } vb
-        req1.value_dim
+        req.value_dim
     let reuse ←
       if val.total_bytes > facts.max_smem_bytes
       then ok true
       else if is_wy_key
            then ok (¬ ahead)
            else ok false
-    codegen.recurrence.plan.backward_tiles is_wy_key req1.decay req1.delta_rule
-      chunk req1.key_dim vb reuse registers overlay_h_ds single uses_tmem
-      align_1024
+    codegen.recurrence.plan.backward_tiles is_wy_key req.decay req.delta_rule
+      chunk req.key_dim vb reuse registers overlay_h_ds single uses_tmem
+      align_1024 elem_bytes striped
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       codegen.recurrence.plan.ChunkBwdSmemLayout (core.convert.FromSame
@@ -34743,12 +35214,13 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
     codegen.recurrence.plan.RecurrencePlanError)
   := do
+  let max_vb ← codegen.recurrence.plan.chunk_bwd_max_vb req.dtype
   if vb < 16#u32
   then
     ok (core.result.Result.Err
       codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
   else
-    if vb > 128#u32
+    if vb > max_vb
     then
       ok (core.result.Result.Err
         codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
@@ -34907,15 +35379,7 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
   Result (core.result.Result codegen.recurrence.plan.RecurrenceLaunchPlan
     codegen.recurrence.plan.RecurrencePlanError)
   := do
-  let (md, b) ←
-    match req.dtype with
-    | codegen.ir.MmaDType.Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
-    | codegen.ir.MmaDType.F16 => ok (codegen.ir.MmaDType.F16, true)
-    | codegen.ir.MmaDType.Tf32 => ok (codegen.ir.MmaDType.Tf32, false)
-    | codegen.ir.MmaDType.F8E4M3 => ok (codegen.ir.MmaDType.F8E4M3, false)
-    | codegen.ir.MmaDType.F8E5M2 => ok (codegen.ir.MmaDType.F8E5M2, false)
-    | codegen.ir.MmaDType.NvFp4 => ok (codegen.ir.MmaDType.NvFp4, false)
-    | codegen.ir.MmaDType.MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)
+  let b ← codegen.recurrence.plan.chunk_bwd_dtype_ok req.dtype req.decay
   if b
   then
     if req.num_heads = 0#u32
@@ -34965,6 +35429,248 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                         ok (core.result.Result.Err
                           codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                       else
+                        let b1 ←
+                          codegen.recurrence.plan.chunk_bwd_striped_ok
+                            is_wy_key striped req.dtype req.decay req.key_dim
+                        if b1
+                        then
+                          if req.key_dim < 16#u32
+                          then
+                            ok (core.result.Result.Err
+                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                          else
+                            if req.key_dim > 256#u32
+                            then
+                              ok (core.result.Result.Err
+                                codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                            else
+                              let b2 ←
+                                core.num.U32.is_multiple_of req.key_dim 16#u32
+                              if b2
+                              then
+                                let chunk_size ←
+                                  if req.requested_chunk_size > 0#u32
+                                  then ok req.requested_chunk_size
+                                  else ok 64#u32
+                                if chunk_size != 64#u32
+                                then
+                                  ok (core.result.Result.Err
+                                    codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
+                                else
+                                  let num_chunks ←
+                                    core.num.U32.div_ceil req.seq_len
+                                      chunk_size
+                                  let i ← lift (UScalar.cast .U64 req.batch)
+                                  let i1 ←
+                                    lift (UScalar.cast .U64 req.num_heads)
+                                  let bh ← i * i1
+                                  if is_wy_key
+                                  then
+                                    if num_chunks >
+                                      codegen.recurrence.plan.CUDA_MAX_GRID_X
+                                    then
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                                    else
+                                      let i2 ←
+                                        lift (UScalar.cast .U64
+                                          codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                                      if bh > i2
+                                      then
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                                      else
+                                        if 128#u32 >
+                                          facts.max_threads_per_block
+                                        then
+                                          ok (core.result.Result.Err
+                                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                                        else
+                                          let r ←
+                                            codegen.recurrence.plan.pick_chunk_bwd_stages
+                                              req facts is_wy_key chunk_size
+                                              striped
+                                          let cf ←
+                                            core.result.Result.Insts.CoreOpsTry.branch
+                                              r
+                                          match cf with
+                                          |
+                                            core.ops.control_flow.ControlFlow.Continue
+                                            val =>
+                                            let (stages, value_block,
+                                              smem_bytes, tmem_columns) :=
+                                              val
+                                            if is_wy_key
+                                            then
+                                              ok (core.result.Result.Ok
+                                                {
+                                                  family := facts.family,
+                                                  chunk_size,
+                                                  key_dim := req.key_dim,
+                                                  value_block,
+                                                  conv_width := 0#u32,
+                                                  stages,
+                                                  threads_per_block := 128#u32,
+                                                  smem_bytes,
+                                                  tmem_columns,
+                                                  swizzle :=
+                                                    rime_cute.swizzle.SwizzleMode.None,
+                                                  v_swizzle :=
+                                                    rime_cute.swizzle.SwizzleMode.None,
+                                                  k_outer_box := 1#u32,
+                                                  v_outer_box := 1#u32
+                                                })
+                                            else
+                                              let i3 ←
+                                                lift (UScalar.cast .U64
+                                                  codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                                              let v_limit ←
+                                                if bh <= i3
+                                                then
+                                                  ok
+                                                    codegen.recurrence.plan.CUDA_MAX_GRID_X
+                                                else
+                                                  ok
+                                                    codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                              let i4 ←
+                                                req.value_dim / value_block
+                                              if i4 > v_limit
+                                              then
+                                                ok (core.result.Result.Err
+                                                  codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                                              else
+                                                ok (core.result.Result.Ok
+                                                  {
+                                                    family := facts.family,
+                                                    chunk_size,
+                                                    key_dim := req.key_dim,
+                                                    value_block,
+                                                    conv_width := 0#u32,
+                                                    stages,
+                                                    threads_per_block :=
+                                                      128#u32,
+                                                    smem_bytes,
+                                                    tmem_columns,
+                                                    swizzle :=
+                                                      rime_cute.swizzle.SwizzleMode.None,
+                                                    v_swizzle :=
+                                                      rime_cute.swizzle.SwizzleMode.None,
+                                                    k_outer_box := 1#u32,
+                                                    v_outer_box := 1#u32
+                                                  })
+                                          |
+                                            core.ops.control_flow.ControlFlow.Break
+                                            residual =>
+                                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                              codegen.recurrence.plan.RecurrenceLaunchPlan
+                                              (core.convert.FromSame
+                                              codegen.recurrence.plan.RecurrencePlanError)
+                                              residual
+                                  else
+                                    let i2 ←
+                                      lift (UScalar.cast .U64
+                                        codegen.recurrence.plan.CUDA_MAX_GRID_X)
+                                    if bh > i2
+                                    then
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                                    else
+                                      if 128#u32 > facts.max_threads_per_block
+                                      then
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                                      else
+                                        let r ←
+                                          codegen.recurrence.plan.pick_chunk_bwd_stages
+                                            req facts is_wy_key chunk_size
+                                            striped
+                                        let cf ←
+                                          core.result.Result.Insts.CoreOpsTry.branch
+                                            r
+                                        match cf with
+                                        |
+                                          core.ops.control_flow.ControlFlow.Continue
+                                          val =>
+                                          let (stages, value_block, smem_bytes,
+                                            tmem_columns) :=
+                                            val
+                                          if is_wy_key
+                                          then
+                                            ok (core.result.Result.Ok
+                                              {
+                                                family := facts.family,
+                                                chunk_size,
+                                                key_dim := req.key_dim,
+                                                value_block,
+                                                conv_width := 0#u32,
+                                                stages,
+                                                threads_per_block := 128#u32,
+                                                smem_bytes,
+                                                tmem_columns,
+                                                swizzle :=
+                                                  rime_cute.swizzle.SwizzleMode.None,
+                                                v_swizzle :=
+                                                  rime_cute.swizzle.SwizzleMode.None,
+                                                k_outer_box := 1#u32,
+                                                v_outer_box := 1#u32
+                                              })
+                                          else
+                                            let i3 ←
+                                              lift (UScalar.cast .U64
+                                                codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
+                                            let v_limit ←
+                                              if bh <= i3
+                                              then
+                                                ok
+                                                  codegen.recurrence.plan.CUDA_MAX_GRID_X
+                                              else
+                                                ok
+                                                  codegen.recurrence.plan.CUDA_MAX_GRID_YZ
+                                            let i4 ←
+                                              req.value_dim / value_block
+                                            if i4 > v_limit
+                                            then
+                                              ok (core.result.Result.Err
+                                                codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
+                                            else
+                                              ok (core.result.Result.Ok
+                                                {
+                                                  family := facts.family,
+                                                  chunk_size,
+                                                  key_dim := req.key_dim,
+                                                  value_block,
+                                                  conv_width := 0#u32,
+                                                  stages,
+                                                  threads_per_block := 128#u32,
+                                                  smem_bytes,
+                                                  tmem_columns,
+                                                  swizzle :=
+                                                    rime_cute.swizzle.SwizzleMode.None,
+                                                  v_swizzle :=
+                                                    rime_cute.swizzle.SwizzleMode.None,
+                                                  k_outer_box := 1#u32,
+                                                  v_outer_box := 1#u32
+                                                })
+                                        |
+                                          core.ops.control_flow.ControlFlow.Break
+                                          residual =>
+                                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                            codegen.recurrence.plan.RecurrenceLaunchPlan
+                                            (core.convert.FromSame
+                                            codegen.recurrence.plan.RecurrencePlanError)
+                                            residual
+                              else
+                                ok (core.result.Result.Err
+                                  codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                        else
+                          ok (core.result.Result.Err
+                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
+                    else
+                      let b1 ←
+                        codegen.recurrence.plan.chunk_bwd_striped_ok is_wy_key
+                          striped req.dtype req.decay req.key_dim
+                      if b1
+                      then
                         if req.key_dim < 16#u32
                         then
                           ok (core.result.Result.Err
@@ -34975,9 +35681,9 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                             ok (core.result.Result.Err
                               codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                           else
-                            let b1 ←
+                            let b2 ←
                               core.num.U32.is_multiple_of req.key_dim 16#u32
-                            if b1
+                            if b2
                             then
                               let chunk_size ←
                                 if req.requested_chunk_size > 0#u32
@@ -35017,8 +35723,8 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                                       else
                                         let r ←
                                           codegen.recurrence.plan.pick_chunk_bwd_stages
-                                            { req with dtype := md } facts
-                                            is_wy_key chunk_size striped
+                                            req facts is_wy_key chunk_size
+                                            striped
                                         let cf ←
                                           core.result.Result.Insts.CoreOpsTry.branch
                                             r
@@ -35110,8 +35816,8 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                                     else
                                       let r ←
                                         codegen.recurrence.plan.pick_chunk_bwd_stages
-                                          { req with dtype := md } facts
-                                          is_wy_key chunk_size striped
+                                          req facts is_wy_key chunk_size
+                                          striped
                                       let cf ←
                                         core.result.Result.Insts.CoreOpsTry.branch
                                           r
@@ -35189,228 +35895,9 @@ def codegen.recurrence.plan.plan_chunk_bwd_mode
                             else
                               ok (core.result.Result.Err
                                 codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                    else
-                      if req.key_dim < 16#u32
-                      then
+                      else
                         ok (core.result.Result.Err
                           codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                      else
-                        if req.key_dim > 256#u32
-                        then
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                        else
-                          let b1 ←
-                            core.num.U32.is_multiple_of req.key_dim 16#u32
-                          if b1
-                          then
-                            let chunk_size ←
-                              if req.requested_chunk_size > 0#u32
-                              then ok req.requested_chunk_size
-                              else ok 64#u32
-                            if chunk_size != 64#u32
-                            then
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.InvalidChunkSize)
-                            else
-                              let num_chunks ←
-                                core.num.U32.div_ceil req.seq_len chunk_size
-                              let i ← lift (UScalar.cast .U64 req.batch)
-                              let i1 ← lift (UScalar.cast .U64 req.num_heads)
-                              let bh ← i * i1
-                              if is_wy_key
-                              then
-                                if num_chunks >
-                                  codegen.recurrence.plan.CUDA_MAX_GRID_X
-                                then
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                                else
-                                  let i2 ←
-                                    lift (UScalar.cast .U64
-                                      codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
-                                  if bh > i2
-                                  then
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                                  else
-                                    if 128#u32 > facts.max_threads_per_block
-                                    then
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                    else
-                                      let r ←
-                                        codegen.recurrence.plan.pick_chunk_bwd_stages
-                                          { req with dtype := md } facts
-                                          is_wy_key chunk_size striped
-                                      let cf ←
-                                        core.result.Result.Insts.CoreOpsTry.branch
-                                          r
-                                      match cf with
-                                      |
-                                        core.ops.control_flow.ControlFlow.Continue
-                                        val =>
-                                        let (stages, value_block, smem_bytes,
-                                          tmem_columns) :=
-                                          val
-                                        if is_wy_key
-                                        then
-                                          ok (core.result.Result.Ok
-                                            {
-                                              family := facts.family,
-                                              chunk_size,
-                                              key_dim := req.key_dim,
-                                              value_block,
-                                              conv_width := 0#u32,
-                                              stages,
-                                              threads_per_block := 128#u32,
-                                              smem_bytes,
-                                              tmem_columns,
-                                              swizzle :=
-                                                rime_cute.swizzle.SwizzleMode.None,
-                                              v_swizzle :=
-                                                rime_cute.swizzle.SwizzleMode.None,
-                                              k_outer_box := 1#u32,
-                                              v_outer_box := 1#u32
-                                            })
-                                        else
-                                          let i3 ←
-                                            lift (UScalar.cast .U64
-                                              codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
-                                          let v_limit ←
-                                            if bh <= i3
-                                            then
-                                              ok
-                                                codegen.recurrence.plan.CUDA_MAX_GRID_X
-                                            else
-                                              ok
-                                                codegen.recurrence.plan.CUDA_MAX_GRID_YZ
-                                          let i4 ←
-                                            req.value_dim / value_block
-                                          if i4 > v_limit
-                                          then
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                                          else
-                                            ok (core.result.Result.Ok
-                                              {
-                                                family := facts.family,
-                                                chunk_size,
-                                                key_dim := req.key_dim,
-                                                value_block,
-                                                conv_width := 0#u32,
-                                                stages,
-                                                threads_per_block := 128#u32,
-                                                smem_bytes,
-                                                tmem_columns,
-                                                swizzle :=
-                                                  rime_cute.swizzle.SwizzleMode.None,
-                                                v_swizzle :=
-                                                  rime_cute.swizzle.SwizzleMode.None,
-                                                k_outer_box := 1#u32,
-                                                v_outer_box := 1#u32
-                                              })
-                                      | core.ops.control_flow.ControlFlow.Break
-                                        residual =>
-                                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                                          codegen.recurrence.plan.RecurrenceLaunchPlan
-                                          (core.convert.FromSame
-                                          codegen.recurrence.plan.RecurrencePlanError)
-                                          residual
-                              else
-                                let i2 ←
-                                  lift (UScalar.cast .U64
-                                    codegen.recurrence.plan.CUDA_MAX_GRID_X)
-                                if bh > i2
-                                then
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                                else
-                                  if 128#u32 > facts.max_threads_per_block
-                                  then
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
-                                  else
-                                    let r ←
-                                      codegen.recurrence.plan.pick_chunk_bwd_stages
-                                        { req with dtype := md } facts
-                                        is_wy_key chunk_size striped
-                                    let cf ←
-                                      core.result.Result.Insts.CoreOpsTry.branch
-                                        r
-                                    match cf with
-                                    |
-                                      core.ops.control_flow.ControlFlow.Continue
-                                      val =>
-                                      let (stages, value_block, smem_bytes,
-                                        tmem_columns) :=
-                                        val
-                                      if is_wy_key
-                                      then
-                                        ok (core.result.Result.Ok
-                                          {
-                                            family := facts.family,
-                                            chunk_size,
-                                            key_dim := req.key_dim,
-                                            value_block,
-                                            conv_width := 0#u32,
-                                            stages,
-                                            threads_per_block := 128#u32,
-                                            smem_bytes,
-                                            tmem_columns,
-                                            swizzle :=
-                                              rime_cute.swizzle.SwizzleMode.None,
-                                            v_swizzle :=
-                                              rime_cute.swizzle.SwizzleMode.None,
-                                            k_outer_box := 1#u32,
-                                            v_outer_box := 1#u32
-                                          })
-                                      else
-                                        let i3 ←
-                                          lift (UScalar.cast .U64
-                                            codegen.recurrence.plan.CUDA_MAX_GRID_YZ)
-                                        let v_limit ←
-                                          if bh <= i3
-                                          then
-                                            ok
-                                              codegen.recurrence.plan.CUDA_MAX_GRID_X
-                                          else
-                                            ok
-                                              codegen.recurrence.plan.CUDA_MAX_GRID_YZ
-                                        let i4 ← req.value_dim / value_block
-                                        if i4 > v_limit
-                                        then
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions)
-                                        else
-                                          ok (core.result.Result.Ok
-                                            {
-                                              family := facts.family,
-                                              chunk_size,
-                                              key_dim := req.key_dim,
-                                              value_block,
-                                              conv_width := 0#u32,
-                                              stages,
-                                              threads_per_block := 128#u32,
-                                              smem_bytes,
-                                              tmem_columns,
-                                              swizzle :=
-                                                rime_cute.swizzle.SwizzleMode.None,
-                                              v_swizzle :=
-                                                rime_cute.swizzle.SwizzleMode.None,
-                                              k_outer_box := 1#u32,
-                                              v_outer_box := 1#u32
-                                            })
-                                    | core.ops.control_flow.ControlFlow.Break
-                                      residual =>
-                                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                                        codegen.recurrence.plan.RecurrenceLaunchPlan
-                                        (core.convert.FromSame
-                                        codegen.recurrence.plan.RecurrencePlanError)
-                                        residual
-                          else
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
   else
     ok (core.result.Result.Err
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
@@ -36055,7 +36542,8 @@ def codegen.recurrence.plan.derive_recurrence_plan_mode
             | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward =>
               codegen.recurrence.plan.plan_step_or_bwd req facts
             | codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdDqDh =>
-              codegen.recurrence.plan.plan_chunk_bwd_mode req facts false false
+              codegen.recurrence.plan.plan_chunk_bwd_mode req facts false
+                striped
             | codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdWyKey =>
               codegen.recurrence.plan.plan_chunk_bwd_mode req facts true
                 striped
@@ -36100,7 +36588,7 @@ def codegen.recurrence.plan.derive_recurrence_plan_mode
           | codegen.recurrence.plan.RecurrenceKernelKind.RecurrentBackward =>
             codegen.recurrence.plan.plan_step_or_bwd req facts
           | codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdDqDh =>
-            codegen.recurrence.plan.plan_chunk_bwd_mode req facts false false
+            codegen.recurrence.plan.plan_chunk_bwd_mode req facts false striped
           | codegen.recurrence.plan.RecurrenceKernelKind.ChunkBwdWyKey =>
             codegen.recurrence.plan.plan_chunk_bwd_mode req facts true striped
           | codegen.recurrence.plan.RecurrenceKernelKind.DepthwiseConv1dFwd =>

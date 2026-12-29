@@ -142,6 +142,7 @@ pub fn select_recurrence_tile(
         let io_dtype = match req.dtype {
             MmaDType::Bf16 => ReductionIoDType::Bf16,
             MmaDType::F16 => ReductionIoDType::F16,
+            MmaDType::Tf32 => ReductionIoDType::F32,
             _ => return Err(RecurrencePlanError::UnsupportedDTypeOnTarget),
         };
         let spec = ChunkRecurrenceBwdSpec {
@@ -179,11 +180,16 @@ pub fn select_recurrence_tile(
             }
             plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.requested_value_block), facts, striped)
         };
-        match stripe(req.key_dim) {
-            Err(RecurrencePlanError::SmemBudgetExceeded) => {}
-            full => return full,
+        // TF32 doubles `StatePairs` register-held adjoint words (`8` vs `4` per packet); cap each
+        // key stripe at 64 keys so `%b_adj` stays <= 32 registers with zero spills across `sm_80..sm_120a`.
+        let max_width = if req.dtype == MmaDType::Tf32 { req.key_dim.min(64) } else { req.key_dim };
+        if max_width == req.key_dim {
+            match stripe(req.key_dim) {
+                Err(RecurrencePlanError::SmemBudgetExceeded) => {}
+                full => return full,
+            }
         }
-        for n in (1..req.key_dim / 16).rev() {
+        for n in (1..=max_width / 16).rev() {
             let width = n * 16;
             if req.key_dim.is_multiple_of(width) && let Ok(plan) = stripe(width) {
                 return Ok(plan);

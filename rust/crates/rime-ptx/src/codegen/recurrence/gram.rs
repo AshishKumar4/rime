@@ -400,6 +400,10 @@ const PART: Quad = ["%f_c24", "%f_c25", "%f_c26", "%f_c27"];
 
 /// Four contiguous token elements at the shared address, widened to fp32.
 pub(super) fn load_quad(body: &mut Vec<String>, values: Quad, dtype: MmaDType) {
+    if dtype == MmaDType::Tf32 {
+        body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", values.join(", ")));
+        return;
+    }
     body.push("ld.shared.v2.b32 {%r_pk0, %r_pk1}, [%r_saddr];".into());
     for (pair, &[low, high]) in values.as_chunks::<2>().0.iter().enumerate() {
         body.push(format!("mov.b32 {{%h0, %h1}}, %r_pk{pair};"));
