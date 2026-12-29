@@ -2825,64 +2825,84 @@ mod tests {
 
     /// Low-rank `K=16, N=2048, b_layout="kn"` BF16 products (`rime.gemm` and `rime.grouped_gmm`)
     /// with a hooked elementwise add onto a dead prior rewrite to native in-place
-    /// `accumulate=true, inplace=true` with output aliasing and stay out-of-place when the prior escapes.
+    /// `accumulate=true, inplace=true` with output aliasing across both Blackwell (`sm_103a`) and
+    /// Hopper (`sm_90a`, exercising raw `DeviceRet(0)` in-place accumulate through Stage 4), and
+    /// stay out-of-place when the prior escapes.
     #[test]
     fn skinny_lora_b_hooked_add_reuses_dead_bf16_operand_in_place() {
-        let target = sm103_target();
+        let sm103 = sm103_target();
+        let h100 = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            sm_count: 132,
+            ..sm103
+        };
         let hook = "h1 l1;s bf16 * *;lane 0;side 0;add 0 1;o 2 bf16";
-        let run_rewrite = |graph: Graph| {
-            let request = GraphRewriteRequest { target, graph, options: RewriteOptions::default() };
-            let received = GraphRewriteRequest::decode(&request.encode().unwrap()).unwrap();
-            rewrite_computation(&received).unwrap().plan.replacements
-        };
-        let verify = |label: &str, mut g: Graph, prior_val, alias_op: u32| {
-            let reps = run_rewrite(g.clone());
-            let [rep] = &reps[..] else { panic!("{label} skinny K=16 hooked add must rewrite: {reps:?}") };
-            assert!(
-                rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true))
-                    && rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true))
-                    && !rep.attrs.iter().any(|(k, _)| k == "hook"),
-                "{label} rewrite attrs: {:?}", rep.attrs
-            );
-            let admitted = plan_replacement(target, rep)
-                .unwrap()
-                .unwrap_or_else(|| panic!("{label} K=16 inplace must admit"));
-            assert_eq!(admitted.output_aliases, vec![OutputAlias { result_index: 0, operand_index: alias_op }]);
-            g.outputs.push(prior_val);
-            assert!(run_rewrite(g).is_empty(), "{label} escaping prior must not alias in place");
-        };
         let base_attrs = || vec![
             ("b_layout".into(), AttrVal::Str("kn".into())),
             ("output_dtype".into(), AttrVal::Str("bf16".into())),
             ("hook".into(), AttrVal::Str(hook.into())),
         ];
+        for (arch, target) in [("sm103a", sm103), ("sm90a", h100)] {
+            let run_rewrite = |graph: Graph| {
+                let request = GraphRewriteRequest { target, graph, options: RewriteOptions::default() };
+                let received = GraphRewriteRequest::decode(&request.encode().unwrap()).unwrap();
+                rewrite_computation(&received).unwrap().plan.replacements
+            };
+            let verify = |label: &str, mut g: Graph, prior_val, alias_op: u32| {
+                let reps = run_rewrite(g.clone());
+                let [rep] = &reps[..] else {
+                    panic!("{arch} {label} skinny K=16 hooked add must rewrite: {reps:?}");
+                };
+                assert!(
+                    rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true))
+                        && rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true))
+                        && !rep.attrs.iter().any(|(k, _)| k == "hook"),
+                    "{arch} {label} rewrite attrs: {:?}", rep.attrs
+                );
+                let admitted = plan_replacement(target, rep)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{arch} {label} K=16 inplace must admit"));
+                assert_eq!(admitted.output_aliases, vec![OutputAlias { result_index: 0, operand_index: alias_op }]);
+                #[cfg(not(miri))]
+                {
+                    let (_, _, compiled) = compile_admitted(target, rep);
+                    assert!(
+                        !compiled.launches[0].tma_descriptors.iter().any(|d| d.is_result),
+                        "{arch} {label} in-place accumulate must use raw DeviceRet(0), not TmaOutput(0)"
+                    );
+                }
+                g.outputs.push(prior_val);
+                assert!(run_rewrite(g).is_empty(), "{arch} {label} escaping prior must not alias in place");
+            };
 
-        // 1. Dense `rime.gemm`: `[262144, 16] @ [16, 2048]`.
-        let mut g_dense = Graph::default();
-        let (_, a) = g_dense.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [262_144, 16])]);
-        let (_, b) = g_dense.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [16, 2048])]);
-        let (_, prior) = g_dense.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [262_144, 2048])]);
-        let (_, y) = g_dense.push_node(
-            Op::Composite { name: "rime.gemm".into(), version: 1, attrs: base_attrs() },
-            vec![a[0], b[0], prior[0]],
-            vec![Shape::new(FusionDtype::Bf16, [262_144, 2048])],
-        );
-        g_dense.outputs = vec![y[0]];
-        verify("dense", g_dense, prior[0], 2);
+            // 1. Dense `rime.gemm`: `[262144, 16] @ [16, 2048]`.
+            let mut g_dense = Graph::default();
+            let (_, a) = g_dense.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [262_144, 16])]);
+            let (_, b) = g_dense.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [16, 2048])]);
+            let (_, prior) = g_dense.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [262_144, 2048])]);
+            let (_, y) = g_dense.push_node(
+                Op::Composite { name: "rime.gemm".into(), version: 1, attrs: base_attrs() },
+                vec![a[0], b[0], prior[0]],
+                vec![Shape::new(FusionDtype::Bf16, [262_144, 2048])],
+            );
+            g_dense.outputs = vec![y[0]];
+            verify("dense", g_dense, prior[0], 2);
 
-        // 2. Grouped `rime.grouped_gmm`: `[262144, 16] @ [256, 16, 2048]`.
-        let mut g_grp = Graph::default();
-        let (_, ga) = g_grp.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [262_144, 16])]);
-        let (_, gb) = g_grp.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 16, 2048])]);
-        let (_, goff) = g_grp.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::S32, [257])]);
-        let (_, gprior) = g_grp.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [262_144, 2048])]);
-        let (_, gy) = g_grp.push_node(
-            Op::Composite { name: "rime.grouped_gmm".into(), version: 1, attrs: base_attrs() },
-            vec![ga[0], gb[0], goff[0], gprior[0]],
-            vec![Shape::new(FusionDtype::Bf16, [262_144, 2048])],
-        );
-        g_grp.outputs = vec![gy[0]];
-        verify("grouped", g_grp, gprior[0], 3);
+            // 2. Grouped `rime.grouped_gmm`: `[262144, 16] @ [256, 16, 2048]`.
+            let mut g_grp = Graph::default();
+            let (_, ga) = g_grp.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [262_144, 16])]);
+            let (_, gb) = g_grp.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 16, 2048])]);
+            let (_, goff) = g_grp.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::S32, [257])]);
+            let (_, gprior) = g_grp.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [262_144, 2048])]);
+            let (_, gy) = g_grp.push_node(
+                Op::Composite { name: "rime.grouped_gmm".into(), version: 1, attrs: base_attrs() },
+                vec![ga[0], gb[0], goff[0], gprior[0]],
+                vec![Shape::new(FusionDtype::Bf16, [262_144, 2048])],
+            );
+            g_grp.outputs = vec![gy[0]];
+            verify("grouped", g_grp, gprior[0], 3);
+        }
     }
 
     /// MoE `dX_gate + dX_up` (`rime.grouped_gmm` f32 + dead `dX_gate` f32) lowers to

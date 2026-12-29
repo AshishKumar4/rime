@@ -464,7 +464,7 @@ fn gemm_chains(
             );
             let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
             let local_m = if hopper_mcast { plan.tile_m / plan.cluster_ctas } else { plan.tile_m };
-            if drain.scratch || atom == 0 {
+            if drain.scratch || (req.kind.is_dense() && req.accumulate) || atom == 0 {
                 let elems_per_thr = f64::from(local_m * out_tile_n) / f64::from((plan.warpgroups * 128).max(1));
                 (
                     elems_per_thr,
@@ -2915,8 +2915,9 @@ fn gemm_tile(
     if req.kind.is_dense() {
         let family = plan.exec_family();
         match family {
-            NvidiaIsaFamily::HopperWgmmaTma if drain.scratch ||
-                crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family).is_none() =>
+            NvidiaIsaFamily::HopperWgmmaTma if drain.scratch
+                || req.accumulate
+                || crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family).is_none() =>
             {
                 plan.smem_bytes = plan.stages * plan.stage_stride_bytes + gemm_stage_trailer_bytes(plan.stages);
             }

@@ -8114,7 +8114,7 @@ mod tests {
     fn a_kernel_gradients_element_program_stores_each_groups_sums_narrow_behavioral_ptx_eval() {
         use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16,
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16,
             read_bf16s, run_ptx_grid, s32_bytes,
         };
 
@@ -17161,28 +17161,52 @@ mod tests {
         }
 
         // 3. Vectorized BF16 & F16 accumulate=true (aliased in-place & disjoint, K=16, b_kn=true
-        //    plus unaligned/odd tail N=34) on Blackwell sm103, Hopper sm90, and Ampere sm80.
-        for (label, target, facts, m, n, k, dtype, out_dtype, b_kn) in [
-            ("sm103_bf16_k16_n64", TargetSm::Sm103a, sm103_4, 128usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, true),
-            ("sm103_f16_k16_n64", TargetSm::Sm103a, sm103_4, 128usize, 64usize, 16usize, MmaDType::F16, GemmOutputDType::F16, true),
-            ("sm103_bf16_k16_odd34", TargetSm::Sm103a, sm103_4, 128usize, 34usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false),
-            ("sm90_bf16_k16_n64", TargetSm::Sm90a, sm90_4, 64usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, true),
-            ("sm80_bf16_k16_n64", TargetSm::Sm80, sm80_4, 64usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false),
+        //    plus unaligned/odd tail N=34) on Blackwell sm103, Hopper sm90 (raw DeviceRet paired
+        //    accumulate+store), and Ampere sm80, with rounding-sensitive inputs asserting exact
+        //    once-rounded output (early narrow rounding before adding `init` fails bit equality).
+        for (label, target, facts, m, n, k, dtype, out_dtype, b_kn, expect_bw_smem) in [
+            ("sm103_bf16_k16_n64", TargetSm::Sm103a, sm103_4, 128usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, true, true),
+            ("sm103_f16_k16_n64", TargetSm::Sm103a, sm103_4, 128usize, 64usize, 16usize, MmaDType::F16, GemmOutputDType::F16, true, true),
+            ("sm103_bf16_k16_odd34", TargetSm::Sm103a, sm103_4, 128usize, 34usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false, false),
+            ("sm90_bf16_k16_n64", TargetSm::Sm90a, sm90_4, 64usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, true, false),
+            ("sm80_bf16_k16_n64", TargetSm::Sm80, sm80_4, 64usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false, false),
         ] {
-            let a: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 2) % 9) as f32 - 4.0) * 0.25).collect();
-            let b: Vec<f32> = if b_kn {
-                (0..k * n).map(|i| (((i * 13 + 1) % 9) as f32 - 4.0) * 0.25).collect()
-            } else {
-                (0..n * k).map(|i| (((i * 13 + 1) % 9) as f32 - 4.0) * 0.25).collect()
-            };
-            let init: Vec<f32> = (0..m * n).map(|i| (((i * 3 + 5) % 11) as f32 - 5.0) * 0.5).collect();
+            let is_f16 = matches!(out_dtype, GemmOutputDType::F16);
+            // At 1.0: BF16 1 ULP = 2^-7 (quarter = 2^-9, half = 2^-8); F16 1 ULP = 2^-10
+            // (quarter = 2^-12, half = 2^-11). Early narrow round of `1 + quarter` yields `1.0`
+            // and `round(1.0 + half) = 1.0` (tie-to-even), whereas single-rounded FP32 accumulate
+            // computes `round(1.0 + 3*quarter) = 1.0 + 1 ULP`.
+            let quarter = if is_f16 { 2.0f32.powi(-12) } else { 2.0f32.powi(-9) };
+            let half = if is_f16 { 2.0f32.powi(-11) } else { 2.0f32.powi(-8) };
+            let round_once = |v: f32| if is_f16 { f16_to_f32(f32_to_f16(v)) } else { bf16_to_f32(f32_to_bf16(v)) };
+            let mut a = vec![0.0f32; m * k];
+            let mut b = vec![0.0f32; k * n];
+            let mut init = vec![0.0f32; m * n];
+            for r in 0..m {
+                a[r * k] = if r % 2 == 0 { 1.0 } else { 1.0 + ((r % 3) as f32) * 0.5 };
+                a[r * k + 1] = quarter;
+                a[r * k + 2] = if r % 2 == 0 { 0.0 } else { ((r % 5) as f32 - 2.0) * 0.25 };
+            }
+            for c in 0..n {
+                let set_b = |buf: &mut [f32], kk: usize, val: f32| {
+                    if b_kn { buf[kk * n + c] = val; } else { buf[c * k + kk] = val; }
+                };
+                set_b(&mut b, 0, 1.0);
+                set_b(&mut b, 1, 1.0);
+                set_b(&mut b, 2, ((c % 7) as f32 - 3.0) * 0.25);
+            }
+            for r in 0..m {
+                for c in 0..n {
+                    init[r * n + c] = if r % 2 == 0 { half } else { (((r + c) % 7) as f32 - 3.0) * 0.5 };
+                }
+            }
             let mut want = vec![0.0f32; m * n];
             for r in 0..m {
                 for c in 0..n {
                     let prod: f32 = (0..k)
                         .map(|kk| a[r * k + kk] * if b_kn { b[kk * n + c] } else { b[c * k + kk] })
                         .sum();
-                    want[r * n + c] = init[r * n + c] + prod;
+                    want[r * n + c] = round_once(prod + init[r * n + c]);
                 }
             }
             let req = GemmPlanRequest {
@@ -17201,22 +17225,34 @@ mod tests {
                 requested_splits: 1,
                 ..base_stage4_req()
             };
-            let plan = derive_gemm_plan_for_b(req, facts, b_kn, GemmReads::NONE)
+            let dspec = Stage4GemmSpec {
+                target_sm: target,
+                req,
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let planned = plan_stage4_gemm_with_facts(dspec, facts)
                 .unwrap_or_else(|e| panic!("{label} plan failed: {e:?}"));
-            let kern = emit_stage4_gemm_ptx_with_facts(
-                Stage4GemmSpec {
-                    target_sm: target,
-                    req,
-                    b_kn,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                facts,
-            )
-            .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
-            let is_f16 = matches!(out_dtype, GemmOutputDType::F16);
+            let plan = planned.launch_plan.unwrap();
+            let base_smem = plan.stages * plan.stage_stride_bytes
+                + crate::codegen::gemm::plan::gemm_stage_trailer_bytes(plan.stages);
+            if expect_bw_smem {
+                assert!(
+                    plan.smem_bytes > base_smem,
+                    "{label} must allocate Blackwell SMEM coalesced accumulate box: smem={} base={base_smem}",
+                    plan.smem_bytes
+                );
+            }
+            let kern = emit_stage4_gemm_ptx_with_facts(dspec, facts)
+                .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
+            assert!(
+                kern.formal_abi.param_roles.contains(&crate::codegen::abi::FormalParamRole::DeviceRet(0)),
+                "{label} accumulate=true must bind raw DeviceRet(0), got {:?}",
+                kern.formal_abi.param_roles
+            );
             let pack = |v: &[f32]| if is_f16 { f16_bytes(v) } else { bf16_bytes(v) };
             let unpack = |v: &[u8]| if is_f16 { read_f16s(v) } else { read_bf16s(v) };
             for aliased in [true, false] {
@@ -17252,25 +17288,42 @@ mod tests {
                 );
                 let out_buf = if aliased { &res.buffers[2] } else { &res.buffers[3] };
                 for (idx, (&g, &w)) in unpack(out_buf).iter().zip(&want).enumerate() {
-                    assert!(
-                        (g - w).abs() <= 0.25,
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
                         "{label} aliased={aliased} mismatch at {idx}: got={g} want={w}"
                     );
                 }
             }
         }
 
-        // 4. GroupedGmm BF16 accumulate=true (K=16, b_kn=true, aliased & disjoint) on sm103 & sm90.
-        for (label, target, facts, m_grp) in [
-            ("sm103_gmm_bf16_k16", TargetSm::Sm103a, sm103_4, 64usize),
-            ("sm90_gmm_bf16_k16", TargetSm::Sm90a, sm90_4, 64usize),
+        // 4. GroupedGmm BF16 accumulate=true (K=16, b_kn=true, aliased & disjoint) on sm103 & sm90,
+        //    with rounding-sensitive inputs and exact once-rounded BF16 bit equality.
+        for (label, target, facts, m_grp, expect_bw_smem) in [
+            ("sm103_gmm_bf16_k16", TargetSm::Sm103a, sm103_4, 64usize, true),
+            ("sm90_gmm_bf16_k16", TargetSm::Sm90a, sm90_4, 64usize, false),
         ] {
             let (g, n, k) = (2usize, 64usize, 16usize);
             let m_tot = g * m_grp;
             let offsets: [i32; 3] = [0, m_grp as i32, m_tot as i32];
-            let a: Vec<f32> = (0..m_tot * k).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
-            let w: Vec<f32> = (0..g * k * n).map(|i| (((i * 9 + 2) % 7) as f32 - 3.0) * 0.25).collect();
-            let init: Vec<f32> = (0..m_tot * n).map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.5).collect();
+            let mut a = vec![0.0f32; m_tot * k];
+            let mut w = vec![0.0f32; g * k * n];
+            let mut init = vec![0.0f32; m_tot * n];
+            for r in 0..m_tot {
+                a[r * k] = if r % 2 == 0 { 1.0 } else { 1.0 + ((r % 3) as f32) * 0.5 };
+                a[r * k + 1] = 2.0f32.powi(-9);
+            }
+            for grp in 0..g {
+                for c in 0..n {
+                    w[(grp * k) * n + c] = 1.0 + (grp as f32) * 0.5;
+                    w[(grp * k + 1) * n + c] = 1.0;
+                }
+            }
+            for r in 0..m_tot {
+                for c in 0..n {
+                    init[r * n + c] = if r % 2 == 0 { 2.0f32.powi(-8) } else { (((r + c) % 5) as f32 - 2.0) * 0.25 };
+                }
+            }
             let req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedGmm,
                 dtype: MmaDType::Bf16,
@@ -17300,6 +17353,15 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{label} plan failed: {e:?}"))
                 .launch_plan
                 .unwrap();
+            let base_smem = lp.stages * lp.stage_stride_bytes
+                + crate::codegen::gemm::plan::gemm_stage_trailer_bytes(lp.stages);
+            if expect_bw_smem {
+                assert!(
+                    lp.smem_bytes > base_smem,
+                    "{label} must allocate Blackwell SMEM coalesced accumulate box: smem={} base={base_smem}",
+                    lp.smem_bytes
+                );
+            }
             let kern = emit_grouped_gmm_ptx_with_facts(gspec, facts)
                 .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
             let a_exp = kern.formal_abi.tma_expectations[0];
@@ -17333,9 +17395,10 @@ mod tests {
                     for r in grp * m_grp..(grp + 1) * m_grp {
                         for c in 0..n {
                             let dot: f32 = (0..k).map(|kk| a[r * k + kk] * w[(grp * k + kk) * n + c]).sum();
-                            let want = init[r * n + c] + dot;
-                            assert!(
-                                (got[r * n + c] - want).abs() <= 0.25,
+                            let want = bf16_to_f32(f32_to_bf16(init[r * n + c] + dot));
+                            assert_eq!(
+                                got[r * n + c].to_bits(),
+                                want.to_bits(),
                                 "{label} aliased={aliased} g={grp} ({r},{c}): got={} want={want}",
                                 got[r * n + c]
                             );
@@ -17346,13 +17409,34 @@ mod tests {
         }
 
         // 5. Blackwell GroupedTgmm BF16 accumulate=true with an empty group + active group
-        //    (aliased in-place empty-group no-op AND out-of-place copy + coalesced add).
+        //    (aliased in-place empty-group no-op AND out-of-place copy + coalesced once-rounded add).
         {
             let (g, m_tok, n, k) = (2usize, 64usize, 64usize, 64usize);
             let offsets: [i32; 3] = [0, 0, m_tok as i32]; // group 0 empty, group 1 has 64 tokens
-            let dy: Vec<f32> = (0..m_tok * n).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
-            let x: Vec<f32> = (0..m_tok * k).map(|i| (((i * 5 + 2) % 7) as f32 - 3.0) * 0.25).collect();
-            let init: Vec<f32> = (0..g * n * k).map(|i| (((i * 11 + 3) % 9) as f32 - 4.0) * 0.5).collect();
+            let mut dy = vec![0.0f32; m_tok * n];
+            let mut x = vec![0.0f32; m_tok * k];
+            let mut init = vec![0.0f32; g * n * k];
+            for r in 0..n {
+                dy[r] = if r % 2 == 0 { 1.0 } else { 1.5 };
+                dy[n + r] = 2.0f32.powi(-9);
+            }
+            for c in 0..k {
+                x[c] = 1.0;
+                x[k + c] = 1.0;
+            }
+            for grp in 0..g {
+                for r in 0..n {
+                    for c in 0..k {
+                        init[(grp * n + r) * k + c] = if grp == 0 {
+                            (((r * 3 + c) % 9) as f32 - 4.0) * 0.5
+                        } else if r % 2 == 0 {
+                            2.0f32.powi(-8)
+                        } else {
+                            (((r + c) % 7) as f32 - 3.0) * 0.25
+                        };
+                    }
+                }
+            }
             let req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm,
                 dtype: MmaDType::Bf16,
@@ -17382,6 +17466,13 @@ mod tests {
                 round_pre_act: false,
             };
             let lp = plan_grouped_tgmm_with_facts(tspec, sm103_4).unwrap().launch_plan.unwrap();
+            let base_smem = lp.stages * lp.stage_stride_bytes
+                + crate::codegen::gemm::plan::gemm_stage_trailer_bytes(lp.stages);
+            assert!(
+                lp.smem_bytes > base_smem,
+                "sm103 TGMM BF16 acc must allocate SMEM coalesced box: smem={} base={base_smem}",
+                lp.smem_bytes
+            );
             let kern = emit_grouped_tgmm_ptx_with_facts(tspec, sm103_4)
                 .expect("sm103 GroupedTgmm BF16 accumulate must certify");
             for aliased in [true, false] {
@@ -17416,9 +17507,10 @@ mod tests {
                                 .map(|t| dy[t * n + r] * x[t * k + c])
                                 .sum();
                             let idx = (grp * n + r) * k + c;
-                            let want = init[idx] + dot;
-                            assert!(
-                                (got[idx] - want).abs() <= 0.25,
+                            let want = bf16_to_f32(f32_to_bf16(init[idx] + dot));
+                            assert_eq!(
+                                got[idx].to_bits(),
+                                want.to_bits(),
                                 "sm103 TGMM BF16 acc aliased={aliased} g={grp} ({r},{c}): got={} want={want}",
                                 got[idx]
                             );
@@ -17436,11 +17528,11 @@ mod tests {
         let h_sum = hb.binary(Binary::Add, h_acc, h_prior).unwrap();
         hb.output(h_sum, Dtype::Bf16).unwrap();
         let wide_add_hook = hb.finish().unwrap();
-        for (label, target, facts, m, k, want_tk) in [
-            ("sm103_hook_f32_side_k16", TargetSm::Sm103a, sm103_4, 128usize, 16usize, 16u32),
-            ("sm103_hook_f32_side_k48", TargetSm::Sm103a, sm103_4, 128usize, 48usize, 64u32),
-            ("sm90_hook_f32_side_k16", TargetSm::Sm90a, sm90_4, 64usize, 16usize, 16u32),
-            ("sm90_hook_f32_side_k48", TargetSm::Sm90a, sm90_4, 64usize, 48usize, 64u32),
+        for (label, target, facts, m, k) in [
+            ("sm103_hook_f32_side_k16", TargetSm::Sm103a, sm103_4, 128usize, 16usize),
+            ("sm103_hook_f32_side_k48", TargetSm::Sm103a, sm103_4, 128usize, 48usize),
+            ("sm90_hook_f32_side_k16", TargetSm::Sm90a, sm90_4, 64usize, 16usize),
+            ("sm90_hook_f32_side_k48", TargetSm::Sm90a, sm90_4, 64usize, 48usize),
         ] {
             let n = 64usize;
             let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 3) % 9) as f32 - 4.0) * 0.25).collect();
@@ -17474,7 +17566,9 @@ mod tests {
             let planned = super::persistent::plan_stage4_gemm_hooked(hspec, facts, hooks)
                 .unwrap_or_else(|e| panic!("{label} plan failed: {e:?}"));
             let plan = planned.launch_plan.unwrap();
-            assert_eq!(plan.tile_k, want_tk, "{label} unexpected tile_k: {plan:?}");
+            if k == 16 {
+                assert_eq!(plan.tile_k, 16, "{label} skinny K=16 must keep tile_k=16: {plan:?}");
+            }
             let kern = super::persistent::emit_stage4_gemm_ptx_hooked(hspec, facts, hooks)
                 .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
             let res = run_ptx_grid(
@@ -17499,7 +17593,8 @@ mod tests {
                     let dot: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
                     let want = bf16_to_f32(f32_to_bf16(dot + prior[r * n + c]));
                     assert_eq!(
-                        got[r * n + c], want,
+                        got[r * n + c].to_bits(),
+                        want.to_bits(),
                         "{label} mismatch at ({r},{c})"
                     );
                 }

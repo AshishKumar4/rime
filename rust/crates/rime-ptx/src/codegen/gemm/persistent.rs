@@ -132,7 +132,9 @@ fn hopper_tma_epilogue(
     exec_family: NvidiaIsaFamily,
     launch: Launch,
 ) -> Option<HopperTmaEpilogue> {
-    if launch != Launch::Whole {
+    // Accumulating dense GEMMs bind `p_acc_in` as a `DeviceArg` that can alias `ret[0]` in place,
+    // which conflicts with `TmaOutput(0)` (`stage4_gemm.rs`); keep them on raw `DeviceRet(0)`.
+    if launch != Launch::Whole || req.accumulate {
         return None;
     }
     hopper_smem_epilogue(req, plan, exec_family)
@@ -2240,25 +2242,9 @@ fn build_stage4_hopper_wgmma(
         } else {
             ("", "")
         };
-        let plain_acc_pair = crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
-            req,
-            is_swiglu,
-            hooked.is_some(),
-            spec.epilogue_scales,
-        );
         for s in 0..ep.subtiles {
             let g_start = s * ep_groups;
-            if plain_acc_pair {
-                crate::codegen::gemm::epilogue::emit_hopper_plain_acc_subtile(
-                    &mut body,
-                    g_start,
-                    ep_groups,
-                    req.output_dtype,
-                    acc_in_ptr.expect("accumulate requires acc_in_ptr"),
-                    ("%r_gr0", "%r_gr1"),
-                    "HPA",
-                );
-            } else if needs_elem_ep {
+            if needs_elem_ep {
                 for g in g_start..g_start + ep_groups {
                     let br = g * 4;
                     for (row_reg, rok, reg_i, coff, tag) in [
@@ -2347,6 +2333,32 @@ fn build_stage4_hopper_wgmma(
                 body.push("xor.b32 %r_ep_buf, %r_ep_buf, 1;".into());
             }
         }
+    } else if !dense_split_k
+        && crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+            req,
+            is_swiglu,
+            hooked.is_some(),
+            spec.epilogue_scales,
+        )
+    {
+        let acc_in = acc_in_ptr.expect("accumulate requires acc_in_ptr");
+        crate::codegen::gemm::epilogue::emit_hopper_plain_acc_subtile(
+            &mut body,
+            0,
+            eff_groups,
+            req.output_dtype,
+            acc_in,
+            ("%r_gr0", "%r_gr1"),
+            "HDPA",
+        );
+        crate::codegen::gemm::epilogue::emit_hopper_plain_store_pairs(
+            &mut body,
+            eff_groups,
+            req.output_dtype,
+            "%rd_out",
+            ("%r_gr0", "%r_gr1"),
+            "HDPS",
+        );
     } else {
         for g in 0..eff_groups {
             let br = g * 4;

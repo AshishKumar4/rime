@@ -8235,30 +8235,51 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
           fun _ => rfl⟩
 
 set_option linter.unusedSimpArgs false in
-/-- Free SMEM per CTA within the same resident-CTA occupancy tier fits inside `max_smem_bytes`. -/
+/-- Free SMEM per CTA within the same resident-CTA occupancy tier fits inside `facts.max_smem_bytes`. -/
 @[step]
-private theorem hopper_epilogue_slack_smem_spec (max_smem_bytes base_smem : Std.U32) :
-    codegen.gemm.plan.hopper_epilogue_slack_smem max_smem_bytes base_smem ⦃ slack =>
-      base_smem.val ≤ max_smem_bytes.val → base_smem.val + slack.val ≤ max_smem_bytes.val ⦄ := by
+private theorem hopper_epilogue_slack_smem_spec
+    (facts : codegen.legalize.NvidiaTargetFacts) (base_smem threads_per_block tmem_columns : Std.U32) :
+    codegen.gemm.plan.hopper_epilogue_slack_smem facts base_smem threads_per_block tmem_columns ⦃ slack =>
+      base_smem.val ≤ facts.max_smem_bytes.val → base_smem.val + slack.val ≤ facts.max_smem_bytes.val ⦄ := by
   unfold codegen.gemm.plan.hopper_epilogue_slack_smem
   by_cases h0 : base_smem = 0#u32
   · simp only [h0, ↓reduceIte, WP.spec_ok]; intro h; scalar_tac
   simp only [h0, ↓reduceIte]
-  by_cases hge : base_smem ≥ max_smem_bytes
+  by_cases hge : base_smem ≥ facts.max_smem_bytes
   · simp only [hge, ↓reduceIte, WP.spec_ok]; intro h; scalar_tac
   simp only [hge, ↓reduceIte]
   have hbpos : base_smem.val > 0 := by scalar_tac
-  step as ⟨resident, hres⟩
-  have hres_pos : resident.val ≥ 1 := by
-    have : base_smem.val < max_smem_bytes.val := by scalar_tac
-    have : 1 ≤ max_smem_bytes.val / base_smem.val := Nat.div_pos (by omega) hbpos
-    omega
-  apply WP.spec_bind (Pₘ := fun (per_cta : Std.U32) => per_cta.val ≤ max_smem_bytes.val)
+  step as ⟨smem_ctas, _⟩
+  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+  · by_cases ht : threads_per_block > 0#u32
+    · simp only [ht, ↓reduceIte]
+      have htpos : threads_per_block.val > 0 := by scalar_tac
+      step as ⟨_, _⟩
+    · simp only [ht, ↓reduceIte, WP.spec_ok]
+  intro thr_ctas _
+  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+  · by_cases htm : tmem_columns > 0#u32
+    · simp only [htm, ↓reduceIte]
+      by_cases hm : facts.max_tmem_columns > 0#u32
+      · simp only [hm, ↓reduceIte]
+        have htmpos : tmem_columns.val > 0 := by scalar_tac
+        step as ⟨_, _⟩
+      · simp only [hm, ↓reduceIte, WP.spec_ok]
+    · simp only [htm, ↓reduceIte, WP.spec_ok]
+  intro tmem_ctas _
+  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+  · split_ifs <;> simp only [WP.spec_ok]
+  intro cap _
+  apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+  · split_ifs <;> simp only [WP.spec_ok]
+  intro resident _
+  apply WP.spec_bind (Pₘ := fun (per_cta : Std.U32) => per_cta.val ≤ facts.max_smem_bytes.val)
   · by_cases hr1 : resident ≤ 1#u32
     · simp only [hr1, ↓reduceIte, WP.spec_ok]; omega
     · simp only [hr1, ↓reduceIte]
+      have hrpos : resident.val > 0 := by scalar_tac
       step as ⟨q, hq⟩
-      have : max_smem_bytes.val / resident.val ≤ max_smem_bytes.val := Nat.div_le_self _ _
+      have : facts.max_smem_bytes.val / resident.val ≤ facts.max_smem_bytes.val := Nat.div_le_self _ _
       omega
   intro per_cta hper
   by_cases hgt : per_cta > base_smem
@@ -8414,7 +8435,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                 match cf8 with
                 | core.ops.control_flow.ControlFlow.Continue val7 =>
                   let (stages, stage_stride_bytes, base_smem) := val7
-                  let ep_slack ← codegen.gemm.plan.hopper_epilogue_slack_smem facts.max_smem_bytes base_smem
+                  let ep_slack ← codegen.gemm.plan.hopper_epilogue_slack_smem facts base_smem val4 tmem_columns
                   let b4 ← if loaded.a_tma = true then ok true else ok loaded.b_tma
                   let (_, _, hop_ep) ← codegen.gemm.plan.hopper_epilogue_tma_box req f warpgroups tile_n ep_slack b4 persistent
                   let bw_total ← codegen.gemm.plan.blackwell_epilogue_and_prefix_smem req f tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma ep_slack
@@ -8769,7 +8790,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                       match cf8 with
                       | core.ops.control_flow.ControlFlow.Continue val7 =>
                         let (stages, stage_stride_bytes, base_smem) := val7
-                        let ep_slack ← codegen.gemm.plan.hopper_epilogue_slack_smem facts.max_smem_bytes base_smem
+                        let ep_slack ← codegen.gemm.plan.hopper_epilogue_slack_smem facts base_smem val4 tmem_columns
                         let b4 ← if loaded.a_tma = true then ok true else ok loaded.b_tma
                         let (_, _, hop_ep) ← codegen.gemm.plan.hopper_epilogue_tma_box req f warpgroups tile_n ep_slack b4 persistent
                         let bw_total ← codegen.gemm.plan.blackwell_epilogue_and_prefix_smem req f tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma ep_slack
@@ -8849,7 +8870,7 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
                   match cf8 with
                   | core.ops.control_flow.ControlFlow.Continue val7 =>
                     let (stages, stage_stride_bytes, base_smem) := val7
-                    let ep_slack ← codegen.gemm.plan.hopper_epilogue_slack_smem facts.max_smem_bytes base_smem
+                    let ep_slack ← codegen.gemm.plan.hopper_epilogue_slack_smem facts base_smem val4 tmem_columns
                     let b4 ← if loaded.a_tma = true then ok true else ok loaded.b_tma
                     let (_, _, hop_ep) ← codegen.gemm.plan.hopper_epilogue_tma_box req f warpgroups tile_n ep_slack b4 persistent
                     let bw_total ← codegen.gemm.plan.blackwell_epilogue_and_prefix_smem req f tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma ep_slack

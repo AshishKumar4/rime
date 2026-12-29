@@ -26081,18 +26081,38 @@ def codegen.gemm.plan.plan_linear_ce_merge
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
 def codegen.gemm.plan.hopper_epilogue_slack_smem
-  (max_smem_bytes : Std.U32) (base_smem : Std.U32) : Result Std.U32 := do
+  (facts : codegen.legalize.NvidiaTargetFacts) (base_smem : Std.U32)
+  (threads_per_block : Std.U32) (tmem_columns : Std.U32) :
+  Result Std.U32
+  := do
   if base_smem = 0#u32
   then ok 0#u32
   else
-    if base_smem >= max_smem_bytes
+    if base_smem >= facts.max_smem_bytes
     then ok 0#u32
     else
-      let resident ← max_smem_bytes / base_smem
+      let smem_ctas ← facts.max_smem_bytes / base_smem
+      let thr_ctas ←
+        if threads_per_block > 0#u32
+        then facts.resident_threads / threads_per_block
+        else ok smem_ctas
+      let tmem_ctas ←
+        if tmem_columns > 0#u32
+        then
+          if facts.max_tmem_columns > 0#u32
+          then facts.max_tmem_columns / tmem_columns
+          else ok smem_ctas
+        else ok smem_ctas
+      let cap ← if thr_ctas < tmem_ctas
+                  then ok thr_ctas
+                  else ok tmem_ctas
+      let resident ← if cap < smem_ctas
+                       then ok cap
+                       else ok smem_ctas
       let per_cta ←
         if resident <= 1#u32
-        then ok max_smem_bytes
-        else max_smem_bytes / resident
+        then ok facts.max_smem_bytes
+        else facts.max_smem_bytes / resident
       if per_cta > base_smem
       then per_cta - base_smem
       else ok 0#u32
@@ -26278,7 +26298,7 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                     val7
                                   let ep_slack ←
                                     codegen.gemm.plan.hopper_epilogue_slack_smem
-                                      facts.max_smem_bytes base_smem
+                                      facts base_smem val4 tmem_columns
                                   let b3 ←
                                     if loaded.a_tma
                                     then ok true
@@ -26455,7 +26475,7 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                 val7
                               let ep_slack ←
                                 codegen.gemm.plan.hopper_epilogue_slack_smem
-                                  facts.max_smem_bytes base_smem
+                                  facts base_smem val4 tmem_columns
                               let b3 ←
                                 if loaded.a_tma
                                 then ok true
@@ -26636,7 +26656,7 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                   val7
                                 let ep_slack ←
                                   codegen.gemm.plan.hopper_epilogue_slack_smem
-                                    facts.max_smem_bytes base_smem
+                                    facts base_smem val4 tmem_columns
                                 let b3 ←
                                   if loaded.a_tma
                                   then ok true
@@ -26806,7 +26826,7 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                             let (stages, stage_stride_bytes, base_smem) := val7
                             let ep_slack ←
                               codegen.gemm.plan.hopper_epilogue_slack_smem
-                                facts.max_smem_bytes base_smem
+                                facts base_smem val4 tmem_columns
                             let b3 ←
                               if loaded.a_tma
                               then ok true
@@ -26980,7 +27000,7 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                                 val7
                               let ep_slack ←
                                 codegen.gemm.plan.hopper_epilogue_slack_smem
-                                  facts.max_smem_bytes base_smem
+                                  facts base_smem val4 tmem_columns
                               let b3 ←
                                 if loaded.a_tma
                                 then ok true
@@ -27144,8 +27164,8 @@ def codegen.gemm.plan.plan_gemm_rows_cluster_once
                         | core.ops.control_flow.ControlFlow.Continue val7 =>
                           let (stages, stage_stride_bytes, base_smem) := val7
                           let ep_slack ←
-                            codegen.gemm.plan.hopper_epilogue_slack_smem
-                              facts.max_smem_bytes base_smem
+                            codegen.gemm.plan.hopper_epilogue_slack_smem facts
+                              base_smem val4 tmem_columns
                           let b3 ←
                             if loaded.a_tma
                             then ok true

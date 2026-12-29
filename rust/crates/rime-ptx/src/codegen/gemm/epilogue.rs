@@ -2518,6 +2518,74 @@ pub(crate) fn emit_hopper_plain_acc_subtile(
     }
 }
 
+/// Vectorized pair store for adjacent WGMMA columns `(col0, col0 + 1)` on Hopper raw `DeviceRet(0)`
+/// (`st.global.b32` for `Bf16`/`F16`, `st.global.v2.f32` for `F32`) with exact scalar tail fallback
+/// on odd/unaligned edges. Uses only `%p_col_ok`/`%p_store`/`%r_cvt`/`%b_stm0`/`%rd_ep_*`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_hopper_plain_store_pairs(
+    body: &mut Vec<String>,
+    eff_groups: u32,
+    out_dtype: GemmOutputDType,
+    out_ptr: &str,
+    (row0, row1): (&str, &str),
+    tag_prefix: &str,
+) {
+    let eb = out_dtype.element_bytes();
+    let pair_bytes = eb * 2;
+    for g in 0..eff_groups {
+        let br = g * 4;
+        body.push(format!("add.u32 %r_gcol, %r_gc0, {};", g * 8));
+        for (row_reg, rok, r0, r1, ptag) in [
+            (row0, "%p_r0_ok", br, br + 1, format!("{tag_prefix}0_{g}")),
+            (row1, "%p_r1_ok", br + 2, br + 3, format!("{tag_prefix}1_{g}")),
+        ] {
+            let (f0, f1) = (format!("%f{r0}"), format!("%f{r1}"));
+            body.push("add.u32 %r_cvt, %r_gcol, 1;".into());
+            body.push("setp.lt.u32 %p_col_ok, %r_cvt, %r_ldo;".into());
+            body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
+            body.push(format!("@!%p_store bra L_{ptag}_SC;"));
+            body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, %r_ldo;"));
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            if eb > 1 {
+                body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
+            }
+            body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
+            body.push("cvt.u32.u64 %r_cvt, %rd_ep_ptr;".into());
+            body.push(format!("and.b32 %r_cvt, %r_cvt, {};", pair_bytes - 1));
+            body.push("setp.eq.u32 %p_col_ok, %r_cvt, 0;".into());
+            body.push(format!("@!%p_col_ok bra L_{ptag}_SC;"));
+            match out_dtype {
+                GemmOutputDType::Bf16 => {
+                    body.push(format!("cvt.rn.bf16x2.f32 %b_stm0, {f1}, {f0};"));
+                    body.push("st.global.b32 [%rd_ep_ptr], %b_stm0;".into());
+                }
+                GemmOutputDType::F16 => {
+                    body.push(format!("cvt.rn.f16x2.f32 %b_stm0, {f1}, {f0};"));
+                    body.push("st.global.b32 [%rd_ep_ptr], %b_stm0;".into());
+                }
+                GemmOutputDType::F32 => {
+                    body.push(format!("st.global.v2.f32 [%rd_ep_ptr], {{{f0}, {f1}}};"));
+                }
+                _ => unreachable!("emit_hopper_plain_store_pairs requires Bf16, F16, or F32"),
+            }
+            body.push(format!("bra L_{ptag}_DN;"));
+            body.push(format!("L_{ptag}_SC:"));
+            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
+            body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
+            body.push(format!("@!%p_store bra L_{ptag}_S1;"));
+            emit_epilogue_store_f32(body, &f0, out_dtype, out_ptr, row_reg, "%r_gcol", "%r_ldo");
+            body.push(format!("L_{ptag}_S1:"));
+            body.push("add.u32 %r_cvt, %r_gcol, 1;".into());
+            body.push("setp.lt.u32 %p_col_ok, %r_cvt, %r_ldo;".into());
+            body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
+            body.push(format!("@!%p_store bra L_{ptag}_DN;"));
+            emit_epilogue_store_f32(body, &f1, out_dtype, out_ptr, row_reg, "%r_cvt", "%r_ldo");
+            body.push(format!("L_{ptag}_DN:"));
+        }
+    }
+}
+
 /// `val_f32` plus the output it accumulates into (`acc_in_ptr`, of `out_dtype`) at `[row_u32, col_u32]`.
 pub fn emit_accumulated(
     body: &mut Vec<String>,

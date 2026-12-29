@@ -3607,13 +3607,39 @@ pub fn blackwell_epilogue_smem_box(
 }
 
 /// Free SMEM per CTA within the same resident-CTA occupancy tier as `base_smem` on `max_smem_bytes`.
-pub fn hopper_epilogue_slack_smem(max_smem_bytes: u32, base_smem: u32) -> u32 {
-    if base_smem == 0 || base_smem >= max_smem_bytes {
+pub fn hopper_epilogue_slack_smem(
+    facts: NvidiaTargetFacts,
+    base_smem: u32,
+    threads_per_block: u32,
+    tmem_columns: u32,
+) -> u32 {
+    if base_smem == 0 || base_smem >= facts.max_smem_bytes {
         return 0;
     }
-    let resident = max_smem_bytes / base_smem;
-    let per_cta = if resident <= 1 { max_smem_bytes } else { max_smem_bytes / resident };
-    #[allow(clippy::implicit_saturating_sub)] if per_cta > base_smem { per_cta - base_smem } else { 0 }
+    let smem_ctas = facts.max_smem_bytes / base_smem;
+    let thr_ctas = if threads_per_block > 0 {
+        facts.resident_threads / threads_per_block
+    } else {
+        smem_ctas
+    };
+    let tmem_ctas = if tmem_columns > 0 && facts.max_tmem_columns > 0 {
+        facts.max_tmem_columns / tmem_columns
+    } else {
+        smem_ctas
+    };
+    let cap = if thr_ctas < tmem_ctas { thr_ctas } else { tmem_ctas };
+    let resident = if cap < smem_ctas { cap } else { smem_ctas };
+    let per_cta = if resident <= 1 {
+        facts.max_smem_bytes
+    } else {
+        facts.max_smem_bytes / resident
+    };
+    #[allow(clippy::implicit_saturating_sub)]
+    if per_cta > base_smem {
+        per_cta - base_smem
+    } else {
+        0
+    }
 }
 
 /// Plans a GEMM whose operands lie as `rows` says.
@@ -3713,7 +3739,7 @@ fn plan_gemm_rows_cluster_once(
         raw_bytes,
         splits,
     )?;
-    let ep_slack = hopper_epilogue_slack_smem(facts.max_smem_bytes, base_smem);
+    let ep_slack = hopper_epilogue_slack_smem(facts, base_smem, threads_per_block, tmem_columns);
     let (_, _, hop_ep) = hopper_epilogue_tma_box(
         req,
         exec_family,
