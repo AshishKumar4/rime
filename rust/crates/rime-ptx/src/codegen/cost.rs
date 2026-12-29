@@ -8392,13 +8392,26 @@ mod tests {
             },
             backward: false,
             fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let sr_hooked = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                threads_per_block: 256,
+                row_width_hint: 2048,
+                ..rms_norm_spec(TargetSm::Sm103a, 2048)
+            },
+            backward: false,
+            fixed_ctas: None,
             opts: RowNormPriceOpts { has_epilogue_hook: true, ..Default::default() },
         };
         let (w_sr, _, _, smem_sr, _) = row_launch_work(sr_2048, 64, 2048, &sm103).unwrap();
-        let (w_sr_stream, _, _, smem_sr_stream, _) = row_launch_work(sr_stream, 64, 2048, &sm103).unwrap();
+        let (w_sr_stream, _, _, smem_sr_stream, _) = row_launch_work(sr_stream, 64, 2052, &sm103).unwrap();
+        let (w_sr_hooked, _, _, smem_sr_hooked, _) = row_launch_work(sr_hooked, 64, 2048, &sm103).unwrap();
         assert_eq!(smem_sr, 128);
         assert_eq!(smem_sr, smem_sr_stream);
+        assert_eq!(smem_sr, smem_sr_hooked);
         assert_eq!(w_sr.shared_bytes, w_sr_stream.shared_bytes);
+        assert_eq!(w_sr.l2_bytes, w_sr_hooked.l2_bytes);
         assert!(w_sr.l2_bytes < w_sr_stream.l2_bytes);
         let ln_384_spec = RowNormSpec {
             kind: RowNormKind::LayerNorm,
@@ -8441,11 +8454,34 @@ mod tests {
         let w_ln520_fast = fwd_work(RowNormSpec { accurate: false, row_width_hint: 0, ..ln_384_spec }, d_opts, 520);
         assert_eq!(w_ln520_stream.l2_bytes - w_ln520_fast.l2_bytes, 16.0 * 520.0 * 2.0);
         let w_ln384_fast_st = fwd_work(
-            RowNormSpec { accurate: false, ..ln_384_spec },
-            RowNormPriceOpts { has_epilogue_hook: true, ..d_opts },
+            RowNormSpec { accurate: false, threads_per_block: 32, ..ln_384_spec },
+            d_opts,
             384,
         );
         assert_eq!(w_ln384.shared_bytes - w_ln384_fast_st.shared_bytes, 16.0 * 384.0 * 2.0);
+        // Hooked backward (`cotangent_vec_out_bytes = 2`, `omit_dx = true`) stays register-resident
+        // with zero partial SMEM RMW and zero Pass-2 `x`/`dy`/`w` L2 reread.
+        let bwd_hook_sr = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                threads_per_block: 256,
+                row_width_hint: 2048,
+                ..rms_norm_spec(TargetSm::Sm103a, 2048)
+            },
+            backward: true,
+            fixed_ctas: Some(64),
+            opts: RowNormPriceOpts {
+                has_cotangent_hook: true,
+                omit_dx: true,
+                cotangent_vec_out_bytes: 2,
+                cotangent_out_bytes_per_elem: 2,
+                cotangent_side_bytes: 64 * 2048 * 2,
+                cotangent_narrow_convs_per_elem: 2,
+                ..d_opts
+            },
+        };
+        let (w_bwd_hk, ..) = row_launch_work(bwd_hook_sr, 64, 2048, &sm103).unwrap();
+        assert_eq!(w_bwd_hk.l2_bytes, w_bwd_hk.device_bytes, "hooked bwd single-reg must skip Pass-2 L2 reread");
+        assert_eq!(w_bwd_hk.shared_bytes, 0.0, "hooked bwd single-reg must keep dw partials in registers");
         let stream_64 = RowNormSpec { threads_per_block: 64, row_width_hint: 0, ..rms_norm_spec(TargetSm::Sm103a, 0) };
         let fp8_64 = RowNormSpec { epilogue: RowNormEpilogue::RowQuantizeFp8E4M3, ..stream_64 };
         let w_fp8_st = fwd_work(fp8_64, d_opts, 520);
