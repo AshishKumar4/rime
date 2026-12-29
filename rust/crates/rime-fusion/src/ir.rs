@@ -341,6 +341,15 @@ impl Graph {
         &self.nodes[id.0 as usize]
     }
 
+    pub fn bound_slot(&self, v: ValueId) -> SlotShape {
+        let sh = self.value_shape(v);
+        SlotShape::bound(v, sh.dtype, sh.dims.clone())
+    }
+
+    pub fn bound_slots(&self, vals: &[ValueId]) -> Vec<SlotShape> {
+        vals.iter().map(|&v| self.bound_slot(v)).collect()
+    }
+
     /// Convenience builder helper for tests and frontend adapters.
     pub fn push_node(&mut self, op: Op, operands: Vec<ValueId>, result_shapes: Vec<Shape>) -> (NodeId, Vec<ValueId>) {
         let id = NodeId(self.nodes.len() as u32);
@@ -693,6 +702,30 @@ pub struct Replacement {
     pub model_flops: f64,
     /// Hardware multiply-add FLOPs executed by this fused launch.
     pub hardware_flops: f64,
+}
+
+impl Replacement {
+    pub fn new(
+        anchor: NodeId,
+        replaced_nodes: Vec<NodeId>,
+        composite_name: impl Into<String>,
+        attrs: Vec<(String, AttrVal)>,
+        operands: Vec<SlotShape>,
+        results: Vec<SlotShape>,
+        estimated_saved_seconds: f64,
+    ) -> Self {
+        Self {
+            anchor,
+            replaced_nodes,
+            composite_name: composite_name.into(),
+            attrs,
+            operands,
+            results,
+            estimated_saved_seconds,
+            model_flops: 0.0,
+            hardware_flops: 0.0,
+        }
+    }
 }
 
 /// Full output of [`crate::rewrite_graph`].
