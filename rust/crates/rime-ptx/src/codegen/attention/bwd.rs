@@ -7733,10 +7733,19 @@ fn emit_staged_grads_bar(
         "L_QG_ITEM:".into(),
         format!("setp.ge.u32 %p_go, %r_go_i, {total};"),
         "@%p_go bra L_QG_DONE;".into(),
-        format!("div.u32 %r_go_row, %r_go_i, {per_row};"),
-        format!("mul.lo.u32 %r_go_j, %r_go_row, {per_row};"),
-        "sub.u32 %r_go_j, %r_go_i, %r_go_j;".into(),
     ]);
+    if per_row.is_power_of_two() {
+        body.extend([
+            format!("shr.u32 %r_go_row, %r_go_i, {};", per_row.trailing_zeros()),
+            format!("and.b32 %r_go_j, %r_go_i, {};", per_row - 1),
+        ]);
+    } else {
+        body.extend([
+            format!("div.u32 %r_go_row, %r_go_i, {per_row};"),
+            format!("mul.lo.u32 %r_go_j, %r_go_row, {per_row};"),
+            "sub.u32 %r_go_j, %r_go_i, %r_go_j;".into(),
+        ]);
+    }
     let eff_head = if side == Side::Query && spec.packed_heads > 1 {
         let p = spec.packed_heads;
         if p.is_power_of_two() {
@@ -13359,10 +13368,10 @@ pub(super) fn products_tile_bytes(spec: &AttentionCodegenSpec) -> u32 {
 /// `dP` product (`emit_dp_product`) over a tile of `dO` and the rows of `O` in `V`'s place, and read off its diagonal.
 /// One CTA a tile of `block_q` queries of a head, as the forward's grid; 128 threads, with the tensor memory the planner
 /// gives it (`plan::output_delta_resources`, whose shared memory its two tiles fill).
-/// Coalesced warp-per-row FP32 vector dot-product + fused gate pullback kernel for default (`!accurate`)
-/// `rime.attention_delta`: zero SMEM, zero TMEM, 512 threads (16 warps × 1 row/warp strided by 16 over `block_q`),
-/// 100%-coalesced 16-byte FP32 vectorized loads/stores across all 32 lanes, hoisted `D_init` load overlapping with
-/// vector loads and subwarp butterfly reduction, and exact rounded 16-bit `dO_eff` matching `ptr_do_eff` when gated.
+/// Coalesced subwarp-per-row FP32 vector dot-product + fused gate pullback kernel for default (`!accurate`)
+/// `rime.attention_delta`: zero SMEM, zero TMEM, 512 threads packed into warp-converged subwarps (`row_lanes ∈ {4, 8, 16, 32}`),
+/// 100%-coalesced 16-byte `LDG.E.128`/`STG.E.128` vector loads/stores with overlapped `dO`/`O`/`gate` reads, hoisted `D_init`
+/// overlapping vector loads and subwarp butterfly reduction, and exact rounded 16-bit `dO_eff` matching `ptr_do_eff` when gated.
 fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<PtxParam>, threads: u32) -> PtxKernel {
     let (bq, dv) = (spec.block_q, spec.value_dim);
     let grad = grad_tile(spec).0;

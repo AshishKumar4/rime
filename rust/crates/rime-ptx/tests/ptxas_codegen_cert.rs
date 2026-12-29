@@ -1500,10 +1500,15 @@ ptxas: &Path, version: Version) -> Report {
                     check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
                 }
             }
-            // Default zero-SMEM coalesced warp-per-row gated `attention_delta` at `D=256` + Hopper `128x64 st=2`
-            // packed-document forward with SMEM `key_ids` cache and uniform-doc fast path.
-            for (delta_tag, split_grads) in [("bf16", false), ("f32", true)] {
-                let label = format!("attn_delta_vec_gated_{delta_tag}_d256_{sm_tag}");
+            // Default zero-SMEM coalesced subwarp-per-row gated `attention_delta` across `row_lanes ∈ {4, 16, 32}`
+            // (`D=32`, `D=72` predicated per-head, `D=256` BF16/FP32) + Hopper `128x64 st=2` packed-document forward.
+            for (delta_tag, dv, split_grads, per_head) in [
+                ("bf16_d32", 32u32, false, false),
+                ("bf16_d72_ph", 72, false, true),
+                ("bf16_d256", 256, false, false),
+                ("f32_d256", 256, true, false),
+            ] {
+                let label = format!("attn_delta_vec_gated_{delta_tag}_{sm_tag}");
                 let spec = AttentionCodegenSpec {
                     symbol: format!("rime_{label}"),
                     target_sm: sm,
@@ -1511,8 +1516,8 @@ ptxas: &Path, version: Version) -> Report {
                     dtype: MmaDType::Bf16,
                     block_q: 64,
                     block_kv: 64,
-                    head_dim: 256,
-                    value_dim: 256,
+                    head_dim: dv,
+                    value_dim: dv,
                     stages: 1,
                     cluster_ctas: 1,
                     allow_nonportable_cluster: false,
@@ -1525,7 +1530,7 @@ ptxas: &Path, version: Version) -> Report {
                     surface: AttentionSurface {
                         layout: AttentionLayout::Bshd,
                         heads: 16,
-                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head, scale: 1.0f32.to_bits(), keeps_ungated: false }),
                         delta: true,
                         delta_products: false,
                         dq_only: true,
@@ -1891,6 +1896,8 @@ ptxas: &Path, version: Version) -> Report {
     // precision too.
     for (sm, width, dtype) in [
         (TargetSm::Sm80, 72, MmaDType::Bf16),
+        (TargetSm::Sm86, 64, MmaDType::Bf16),
+        (TargetSm::Sm86, 128, MmaDType::Bf16),
         (TargetSm::Sm90a, 72, MmaDType::Bf16),
         (TargetSm::Sm100a, 72, MmaDType::Bf16),
         (TargetSm::Sm120a, 72, MmaDType::Bf16),

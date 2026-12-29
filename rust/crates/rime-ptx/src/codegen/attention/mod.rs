@@ -7628,11 +7628,6 @@ fn build_blackwell_tcgen05_attn_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
         "L_SM_EMPTY:".into(),
     ]);
-    if persistent {
-        body.push("@!%p_first_kv bra L_SM_HAVE_O;".into());
-        body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
-        body.push("L_SM_HAVE_O:".into());
-    }
     body.extend([
         "setp.eq.f32 %p_zero_l, %f_l, 0f00000000;".into(),
         "selp.f32 %f_l_safe, 0f3f800000, %f_l, %p_zero_l;".into(),
@@ -7658,50 +7653,97 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
 
     let o_regs: Vec<String> = (0..16).map(|i| format!("%f_o{i}")).collect();
+    let s_ep_regs: Vec<String> = (0..16).map(|i| format!("%f_s{i}")).collect();
     // A value head narrower than its tile ends within a chunk: its halves of 8 columns, each on one side of the end.
-    let store_o = |body: &mut Vec<String>, chunk: u32| {
+    let store_o = |body: &mut Vec<String>, chunk: u32, regs: &[String]| {
         if spec.value_dim < spec.value_cols() {
             for half in 0..2 {
-                emit_output_values(body, spec, "%rd_out", (None, chunk * 16 + half * 8), &o_regs[8 * half as usize..8 * (half as usize + 1)], "@%p_in_q ");
+                emit_output_values(
+                    body,
+                    spec,
+                    "%rd_out",
+                    (None, chunk * 16 + half * 8),
+                    &regs[8 * half as usize..8 * (half as usize + 1)],
+                    "@%p_in_q ",
+                );
             }
         } else {
-            emit_output_values(body, spec, "%rd_out", (None, chunk * 16), &o_regs, "@%p_in_q ");
+            emit_output_values(body, spec, "%rd_out", (None, chunk * 16), regs, "@%p_in_q ");
         }
     };
+    // Double-buffer `tcgen05.ld.x16` of `O` across `%f_o0..15` and dead `%f_s0..15` so chunk `c+1`'s TMEM
+    // load overlaps chunk `c`'s scale/pack/gate/store, while always landing the last chunk in `%f_o0..15`.
+    // Empty-KV and inactive-warp paths split once into the cold `L_SM_O_EMPTY` tail.
+    let has_empty_o = !carried || skip_dead_warps;
+    if !carried {
+        body.push("@%p_first_kv bra L_SM_O_EMPTY;".into());
+    }
+    if skip_dead_warps {
+        body.push("@!%p_warp_active bra L_SM_O_EMPTY;".into());
+    }
+    let ep_buf = |chunk: u32| -> (&str, &[String]) {
+        if ((o_chunks - 1 - chunk) & 1) == 0 {
+            ("%f_o", &o_regs)
+        } else {
+            ("%f_s", &s_ep_regs)
+        }
+    };
+    let (first_bank, _) = ep_buf(0);
+    body.extend([
+        "mov.u32 %r_tmem_col, %r_tmem_o;".into(),
+        format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, first_bank)),
+    ]);
     for chunk in 0..o_chunks {
-        // Without a tile of keys the output holds nothing, unless a carried sum of values is there.
-        if !carried {
-            body.push(format!("@%p_first_kv bra L_SM_STORE_O_{chunk};"));
-        }
-        if skip_dead_warps {
-            if persistent && chunk + 1 == o_chunks {
-                body.push(format!("@!%p_warp_active bra L_SM_O_REL_{chunk};"));
-            } else {
-                body.push(format!("@!%p_warp_active bra L_SM_STORE_O_{chunk};"));
-            }
-        }
-        body.extend([
-            format!("add.u32 %r_tmem_col, %r_tmem_o, {};", chunk * 16),
-            format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_o")),
-            "tcgen05.wait::ld.sync.aligned;".into(),
-        ]);
-        if persistent && chunk + 1 == o_chunks {
+        let (_, regs) = ep_buf(chunk);
+        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        if chunk + 1 < o_chunks {
+            let (next_bank, _) = ep_buf(chunk + 1);
+            body.extend([
+                format!("add.u32 %r_tmem_col, %r_tmem_o, {};", (chunk + 1) * 16),
+                format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, next_bank)),
+            ]);
+        } else if persistent {
             body.extend([
                 "tcgen05.fence::before_thread_sync;".into(),
-                format!("L_SM_O_REL_{chunk}:"),
                 "bar.warp.sync 0xffffffff;".into(),
                 format!("@%p_l0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_smem32 + {o_empty_off}];"),
             ]);
-            if skip_dead_warps {
-                body.push(format!("@!%p_warp_active bra L_SM_STORE_O_{chunk};"));
-            }
         }
-        body.push(format!("L_SM_STORE_O_{chunk}:"));
-        for i in 0..16 {
-            body.push(format!("mul.f32 %f_o{i}, %f_o{i}, %f_inv_l;"));
+        for reg in regs {
+            body.push(format!("mul.f32 {reg}, {reg}, %f_inv_l;"));
         }
         if persistent || chunk + 1 < o_chunks {
-            store_o(&mut body, chunk);
+            store_o(&mut body, chunk, regs);
+        }
+    }
+    if has_empty_o {
+        body.push(if persistent { "bra L_SM_O_DONE;".into() } else { "bra L_REJOIN;".into() });
+        body.push("L_SM_O_EMPTY:".into());
+        if persistent && skip_dead_warps {
+            if !carried {
+                body.push("@%p_first_kv bra L_SM_O_EMPTY_NO_REL;".into());
+            }
+            body.extend([
+                "bar.warp.sync 0xffffffff;".into(),
+                format!("@%p_l0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_smem32 + {o_empty_off}];"),
+            ]);
+            if !carried {
+                body.push("L_SM_O_EMPTY_NO_REL:".into());
+            }
+        }
+        let empty_chunks = if persistent { o_chunks } else { o_chunks - 1 };
+        let gate_mutates = spec.surface.gate.is_some() && !spec.writes_partials();
+        for chunk in 0..empty_chunks {
+            if chunk == 0 || gate_mutates {
+                body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
+            }
+            store_o(&mut body, chunk, &o_regs);
+        }
+        if !persistent && (empty_chunks == 0 || gate_mutates) {
+            body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
+        }
+        if persistent {
+            body.push("L_SM_O_DONE:".into());
         }
     }
     if persistent {
@@ -7732,7 +7774,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         "L_TMEM_FREED:".into(),
     ]);
     if !persistent {
-        store_o(&mut body, o_chunks - 1);
+        store_o(&mut body, o_chunks - 1, &o_regs);
     }
     emit_pdl_exit(&mut body, spec.uses_pdl, Some(&meet));
     if fast_empty {

@@ -506,84 +506,99 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
             assert_near(&format!("{dtype:?} delta, products {products}, fp32 gradient {split_grads}"), &values(&mut stream, &terms), &along, 0.01);
         }
     }
-    // Coalesced `Dv = 256` gated output delta (`vec_w = 4`, two 16-byte rounds) across BF16 and FP32 `dO`.
-    {
-        let (h, sq, dv) = (2usize, 64usize, 256usize);
+    // Coalesced subwarp-per-row gated output delta (`LDG.E.128`/`STG.E.128`) across `row_lanes = 4` (`Dv = 32`),
+    // `row_lanes = 16` with column predication + per-head gate (`Dv = 72`), and `row_lanes = 32` (`Dv = 256`, BF16/FP32 `dO`).
+    for (dv, split_grads, per_head) in [
+        (32usize, false, false),
+        (72, false, true),
+        (256, false, false),
+        (256, true, false),
+    ] {
+        let (h, sq) = (2usize, 64usize);
         let gate_scale = 1.25f32;
-        let gate = Gate { act: GateAct::Sigmoid, per_head: false, scale: gate_scale.to_bits(), keeps_ungated: false };
+        let gate = Gate { act: GateAct::Sigmoid, per_head, scale: gate_scale.to_bits(), keeps_ungated: false };
+        let g_width = if per_head { 1 } else { dv };
         let o_h = filled(h * sq * dv, 11);
         let do_h = filled(h * sq * dv, 17);
-        let g_h = filled(h * sq * dv, 23);
+        let g_h = filled(h * sq * g_width, 23);
         let o_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq, dv]), &o_h).unwrap();
-        let g_buf = upload_as(&gpu, &mut stream, &sizes(&[h, sq, dv]), &g_h, MmaDType::Bf16);
+        let g_buf = upload_as(&gpu, &mut stream, &sizes(&[h, sq, g_width]), &g_h, MmaDType::Bf16);
         let dummy = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
-        for split_grads in [false, true] {
-            let do_dt = if split_grads { MmaDType::Tf32 } else { MmaDType::Bf16 };
-            let do_buf = upload_as(&gpu, &mut stream, &sizes(&[h, sq, dv]), &do_h, do_dt);
-            let mut want_d = vec![0.0f64; h * sq];
-            let mut want_dg = vec![0.0f64; h * sq * dv];
-            let mut want_de = vec![0.0f64; h * sq * dv];
-            for hi in 0..h {
-                for qi in 0..sq {
-                    let mut sum = 0.0f64;
-                    for ci in 0..dv {
-                        let idx = (hi * sq + qi) * dv + ci;
-                        let o = f64::from(o_h[idx]);
-                        let d_o = if split_grads { f64::from(do_h[idx]) } else { f64::from(f32::from_bits(do_h[idx].to_bits() & 0xFFFF_0000)) };
-                        let g = f64::from(f32::from_bits(g_h[idx].to_bits() & 0xFFFF_0000));
-                        let (sig, dsig) = act_of(GateAct::Sigmoid, g);
-                        let scaled = d_o * f64::from(gate_scale);
-                        let de = if split_grads { scaled * sig } else { bf16(scaled * sig) };
-                        want_de[idx] = de;
-                        want_dg[idx] = scaled * o * dsig;
-                        sum += de * o;
+        let do_dt = if split_grads { MmaDType::Tf32 } else { MmaDType::Bf16 };
+        let do_buf = upload_as(&gpu, &mut stream, &sizes(&[h, sq, dv]), &do_h, do_dt);
+        let mut want_d = vec![0.0f64; h * sq];
+        let mut want_dg = vec![0.0f64; h * sq * g_width];
+        let mut want_de = vec![0.0f64; h * sq * dv];
+        for hi in 0..h {
+            for qi in 0..sq {
+                let mut sum = 0.0f64;
+                let mut gsum = 0.0f64;
+                for ci in 0..dv {
+                    let idx = (hi * sq + qi) * dv + ci;
+                    let g_idx = if per_head { hi * sq + qi } else { idx };
+                    let o = f64::from(o_h[idx]);
+                    let d_o = if split_grads { f64::from(do_h[idx]) } else { f64::from(f32::from_bits(do_h[idx].to_bits() & 0xFFFF_0000)) };
+                    let g = f64::from(f32::from_bits(g_h[g_idx].to_bits() & 0xFFFF_0000));
+                    let (sig, dsig) = act_of(GateAct::Sigmoid, g);
+                    let scaled = d_o * f64::from(gate_scale);
+                    let de = if split_grads { scaled * sig } else { bf16(scaled * sig) };
+                    want_de[idx] = de;
+                    let dg_term = scaled * o * dsig;
+                    if per_head {
+                        gsum += dg_term;
+                    } else {
+                        want_dg[idx] = dg_term;
                     }
-                    want_d[hi * sq + qi] = sum;
+                    sum += de * o;
+                }
+                want_d[hi * sq + qi] = sum;
+                if per_head {
+                    want_dg[hi * sq + qi] = gsum;
                 }
             }
-            let block = if matches!(family(target, MmaDType::Bf16), NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
-                32
-            } else {
-                64
-            };
-            let spec = AttentionCodegenSpec {
-                symbol: format!("delta_d256_sg{}", usize::from(split_grads)),
-                target_sm: target,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: block,
-                block_kv: block,
-                head_dim: dv as u32,
-                value_dim: dv as u32,
-                stages: 1,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: 1,
-                swizzle: derive_gemm_swizzle(family(target, MmaDType::Bf16), MmaDType::Bf16, dv as u32),
-                surface: AttentionSurface {
-                    delta: true,
-                    delta_products: false,
-                    dq_only: true,
-                    split_grads,
-                    gate: Some(gate),
-                    ..AttentionSurface::default()
-                },
-                kv_splits: 1,
-                packed_heads: 1,
-            };
-            let kernel = load(&gpu, &emit_attention_ptx(&spec).unwrap());
-            let d_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
-            let de_buf = gpu.zeros(&mut stream, if split_grads { BufferDType::F32 } else { BufferDType::Bf16 }, &sizes(&[h, sq, dv])).unwrap();
-            let dg_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[h, sq, dv])).unwrap();
-            stream.run(kernel.launch(&[&g_buf, &g_buf, &g_buf, &g_buf, &do_buf, &dummy, &dummy, &o_buf, &d_buf], &[&d_buf, &de_buf, &dg_buf], &[scale_log2e()]).unwrap()).unwrap();
-            assert_near(&format!("Dv=256 gated delta D sg={split_grads}"), &values(&mut stream, &d_buf), &want_d, 1e-2);
-            assert_near(&format!("Dv=256 gated delta dO_eff sg={split_grads}"), &values(&mut stream, &de_buf), &want_de, 2e-2);
-            assert_near(&format!("Dv=256 gated delta dgate sg={split_grads}"), &values(&mut stream, &dg_buf), &want_dg, 2e-2);
         }
+        let block = if matches!(family(target, MmaDType::Bf16), NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+            32
+        } else {
+            64
+        };
+        let spec = AttentionCodegenSpec {
+            symbol: format!("delta_d{dv}_sg{}_ph{}", usize::from(split_grads), usize::from(per_head)),
+            target_sm: target,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: block,
+            block_kv: block,
+            head_dim: dv as u32,
+            value_dim: dv as u32,
+            stages: 1,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: derive_gemm_swizzle(family(target, MmaDType::Bf16), MmaDType::Bf16, dv as u32),
+            surface: AttentionSurface {
+                delta: true,
+                delta_products: false,
+                dq_only: true,
+                split_grads,
+                gate: Some(gate),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let kernel = load(&gpu, &emit_attention_ptx(&spec).unwrap());
+        let d_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        let de_buf = gpu.zeros(&mut stream, if split_grads { BufferDType::F32 } else { BufferDType::Bf16 }, &sizes(&[h, sq, dv])).unwrap();
+        let dg_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[h, sq, g_width])).unwrap();
+        stream.run(kernel.launch(&[&g_buf, &g_buf, &g_buf, &g_buf, &do_buf, &dummy, &dummy, &o_buf, &d_buf], &[&d_buf, &de_buf, &dg_buf], &[scale_log2e()]).unwrap()).unwrap();
+        assert_near(&format!("Dv={dv} gated delta D sg={split_grads} ph={per_head}"), &values(&mut stream, &d_buf), &want_d, 1e-2);
+        assert_near(&format!("Dv={dv} gated delta dO_eff sg={split_grads} ph={per_head}"), &values(&mut stream, &de_buf), &want_de, 2e-2);
+        assert_near(&format!("Dv={dv} gated delta dgate sg={split_grads} ph={per_head}"), &values(&mut stream, &dg_buf), &want_dg, 2e-2);
     }
 }
 
