@@ -38,6 +38,8 @@ pub(super) struct Parser<'t, 'm> {
     at: usize,
     aliases: HashMap<&'t str, Alias>,
     types: HashMap<Type, TypeId>,
+    element_types: HashMap<&'t str, TypeId>,
+    tensor_cache: HashMap<&'t str, TypeId>,
     module: &'m mut Module,
 }
 
@@ -92,19 +94,34 @@ enum Pending {
     Dict(Vec<(String, AttrId)>, String, &'static str),
 }
 
-const fn is_name(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '-')
+const fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'-')
 }
 
-/// The leading part of `text` whose characters are all `of`.
-fn run(text: &str, of: impl Fn(char) -> bool) -> &str {
-    &text[..text.find(|c| !of(c)).unwrap_or(text.len())]
+/// Byte length of the leading prefix of `text` whose bytes satisfy `of` (ASCII-safe boundary).
+#[inline]
+fn run_len(text: &str, of: impl Fn(u8) -> bool) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && of(bytes[i]) {
+        i += 1;
+    }
+    i
 }
 
 impl<'t, 'm> Parser<'t, 'm> {
     pub(super) fn new(text: &'t str, module: &'m mut Module) -> Result<Self, Malformed> {
-        let (aliases, types) = (HashMap::new(), HashMap::new());
-        let mut parser = Self { text, token: Token::End, from: 0, at: 0, aliases, types, module };
+        let mut parser = Self {
+            text,
+            token: Token::End,
+            from: 0,
+            at: 0,
+            aliases: HashMap::new(),
+            types: HashMap::new(),
+            element_types: HashMap::new(),
+            tensor_cache: HashMap::new(),
+            module,
+        };
         parser.advance()?;
         Ok(parser)
     }
@@ -121,53 +138,81 @@ impl<'t, 'm> Parser<'t, 'm> {
     /// Goes to the next token.
     fn advance(&mut self) -> Result<Token<'t>, Malformed> {
         let last = self.token;
+        let bytes = self.text.as_bytes();
         loop {
-            let rest = &self.text[self.at..];
-            let blank = run(rest, |c| c.is_ascii_whitespace()).len();
-            self.at += blank;
-            if !rest[blank..].starts_with("//") {
-                break;
+            while self.at < bytes.len() && bytes[self.at].is_ascii_whitespace() {
+                self.at += 1;
             }
-            self.at += run(&rest[blank..], |c| c != '\n').len();
+            if self.at + 1 < bytes.len() && bytes[self.at] == b'/' && bytes[self.at + 1] == b'/' {
+                self.at += 2;
+                while self.at < bytes.len() && bytes[self.at] != b'\n' {
+                    self.at += 1;
+                }
+                continue;
+            }
+            break;
         }
         self.from = self.at;
-        let rest = &self.text[self.at..];
-        let Some(first) = rest.chars().next() else {
+        let Some(&first) = bytes.get(self.at) else {
             self.token = Token::End;
             return Ok(last);
         };
-        let after = &rest[first.len_utf8()..];
-        let named = run(after, is_name);
+        let rest = &self.text[self.at..];
         let (len, token) = match first {
-            '%' => {
-                let len = run(after, |c| is_name(c) || matches!(c, '#' | ':')).len();
+            b'%' => {
+                let after = &rest[1..];
+                let raw = run_len(after, |b| is_name_byte(b) || matches!(b, b'#' | b':'));
                 // `%0:2` names two results, but in `%0 : i32` the colon is apart.
-                let name = after[..len].trim_end_matches(':');
+                let name = after[..raw].trim_end_matches(':');
                 (1 + name.len(), Token::Value(name))
             }
-            '^' => (1 + named.len(), Token::Block(named)),
-            '@' if after.starts_with('"') => {
-                let quoted = quoted(after).map_or_else(|| self.error("a closing quote"), Ok)?;
-                (1 + quoted.len(), Token::Symbol(quoted))
+            b'^' => {
+                let after = &rest[1..];
+                let n = run_len(after, is_name_byte);
+                (1 + n, Token::Block(&after[..n]))
             }
-            '@' => (1 + named.len(), Token::Symbol(named)),
-            '#' | '!' if !named.is_empty() => (1 + named.len(), Token::Alias(&rest[..=named.len()])),
-            '"' => {
+            b'@' => {
+                let after = &rest[1..];
+                if after.starts_with('"') {
+                    let quoted = quoted(after).map_or_else(|| self.error("a closing quote"), Ok)?;
+                    (1 + quoted.len(), Token::Symbol(quoted))
+                } else {
+                    let n = run_len(after, is_name_byte);
+                    (1 + n, Token::Symbol(&after[..n]))
+                }
+            }
+            b'#' | b'!' => {
+                let n = run_len(&rest[1..], is_name_byte);
+                if n > 0 {
+                    (1 + n, Token::Alias(&rest[..=n]))
+                } else {
+                    (1, Token::Mark(&rest[..1]))
+                }
+            }
+            b'"' => {
                 let quoted = quoted(rest).map_or_else(|| self.error("a closing quote"), Ok)?;
                 (quoted.len(), Token::Text(&quoted[1..quoted.len() - 1]))
             }
-            '0'..='9' => (number(rest), Token::Number(&rest[..number(rest)])),
-            '-' if after.starts_with(|c: char| c.is_ascii_digit()) => {
-                let len = 1 + number(after);
-                (len, Token::Number(&rest[..len]))
+            b'0'..=b'9' => {
+                let n = number(rest);
+                (n, Token::Number(&rest[..n]))
             }
-            '-' if after.starts_with('>') => (2, Token::Mark("->")),
-            ':' if after.starts_with(':') => (2, Token::Mark("::")),
-            c if c.is_ascii_alphabetic() || c == '_' => {
-                let word = run(rest, |c| is_name(c) && c != '-');
-                (word.len(), Token::Word(word))
+            b'-' if bytes.get(self.at + 1).is_some_and(u8::is_ascii_digit) => {
+                let n = 1 + number(&rest[1..]);
+                (n, Token::Number(&rest[..n]))
             }
-            _ => (first.len_utf8(), Token::Mark(&rest[..first.len_utf8()])),
+            b'-' if bytes.get(self.at + 1) == Some(&b'>') => (2, Token::Mark("->")),
+            b':' if bytes.get(self.at + 1) == Some(&b':') => (2, Token::Mark("::")),
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let n = run_len(rest, |b| is_name_byte(b) && b != b'-');
+                (n, Token::Word(&rest[..n]))
+            }
+            b if b.is_ascii() => (1, Token::Mark(&rest[..1])),
+            _ => {
+                let ch = rest.chars().next().expect("non-empty UTF-8 slice");
+                let n = ch.len_utf8();
+                (n, Token::Mark(&rest[..n]))
+            }
         };
         self.at += len;
         self.token = token;
@@ -264,6 +309,15 @@ impl<'t, 'm> Parser<'t, 'm> {
         })
     }
 
+    fn element_type_id(&mut self, name: &'t str) -> TypeId {
+        if let Some(&id) = self.element_types.get(name) {
+            return id;
+        }
+        let id = self.type_id(Type::Element(name.into()));
+        self.element_types.insert(name, id);
+        id
+    }
+
     fn attr_id(&mut self, attr: Attr) -> AttrId {
         self.module.attrs.push(attr);
         self.module.attrs.len() - 1
@@ -324,7 +378,7 @@ impl<'t, 'm> Parser<'t, 'm> {
             return Ok(self.type_id(Type::Element(format!("complex<{part}>"))));
         }
         if element_bits(name).is_some() {
-            return Ok(self.type_id(Type::Element(name.into())));
+            return Ok(self.element_type_id(name));
         }
         if self.take("<")? {
             self.skip_brackets()?;
@@ -338,12 +392,27 @@ impl<'t, 'm> Parser<'t, 'm> {
         if self.token != Token::Mark("<") {
             return self.error("`<`");
         }
+        let body_start = self.at;
+        let bytes = self.text.as_bytes();
+        let mut scan = body_start;
+        while scan < bytes.len() && (bytes[scan].is_ascii_alphanumeric() || matches!(bytes[scan], b'?' | b'*' | b'_')) {
+            scan += 1;
+        }
+        let simple_key = (scan < bytes.len() && bytes[scan] == b'>').then(|| &self.text[body_start..scan]);
+        if let Some(key) = simple_key
+            && let Some(&cached) = self.tensor_cache.get(key)
+        {
+            self.at = scan + 1;
+            self.advance()?;
+            return Ok(cached);
+        }
         let mut dims = Vec::new();
         loop {
             let rest = self.text[self.at..].trim_start();
             self.at = self.text.len() - rest.len();
-            let digits = run(rest, |c| c.is_ascii_digit());
-            let len = if rest.starts_with(['?', '*']) { 1 } else { digits.len() };
+            let digit_len = run_len(rest, |b| b.is_ascii_digit());
+            let digits = &rest[..digit_len];
+            let len = if rest.starts_with(['?', '*']) { 1 } else { digit_len };
             if len == 0 || !rest[len..].starts_with('x') {
                 break;
             }
@@ -367,7 +436,11 @@ impl<'t, 'm> Parser<'t, 'm> {
         } else {
             self.expect(">")?;
         }
-        Ok(self.type_id(Type::Tensor { dims, element, encoded }))
+        let id = self.type_id(Type::Tensor { dims, element, encoded });
+        if let Some(key) = simple_key {
+            self.tensor_cache.insert(key, id);
+        }
+        Ok(id)
     }
 
     // --- attributes -----------------------------------------------------------------------------
@@ -477,11 +550,17 @@ impl<'t, 'm> Parser<'t, 'm> {
 
     /// The attributes between braces, by their names.
     fn dict(&mut self) -> Result<Vec<(String, AttrId)>, Malformed> {
+        let before = self.module.attrs.len();
         let id = self.attr()?;
-        match &self.module.attrs[id] {
-            Attr::Dict(items) => Ok(items.clone()),
-            _ => self.error("a dictionary"),
+        if !matches!(self.module.attrs[id], Attr::Dict(_)) {
+            return self.error("a dictionary");
         }
+        if id >= before && id + 1 == self.module.attrs.len() {
+            let Some(Attr::Dict(items)) = self.module.attrs.pop() else { unreachable!() };
+            return Ok(items);
+        }
+        let Attr::Dict(items) = &self.module.attrs[id] else { unreachable!() };
+        Ok(items.clone())
     }
 
     /// An attribute that is no list.
@@ -561,7 +640,7 @@ impl<'t, 'm> Parser<'t, 'm> {
         let ty = if self.take(":")? {
             self.plain_type()?
         } else {
-            self.type_id(Type::Element(if is_float { "f64" } else { "i64" }.into()))
+            self.element_type_id(if is_float { "f64" } else { "i64" })
         };
         let Type::Element(name) = &self.module.types[ty] else {
             return self.error("a number's type");
@@ -708,7 +787,7 @@ impl<'t, 'm> Parser<'t, 'm> {
             let fields = self.list(">", |parser| {
                 let field = parser.word("a field of a channel handle")?.to_owned();
                 parser.expect("=")?;
-                let ty = parser.type_id(Type::Element("i64".into()));
+                let ty = parser.element_type_id("i64");
                 let value = parser.integer()?;
                 Ok((field, parser.attr_id(Attr::Integer { ty, value })))
             })?;
@@ -1047,19 +1126,25 @@ impl<'t, 'm> Parser<'t, 'm> {
             self.module.ops[op].results.push(value);
         }
         // The fields of a struct are attributes of their own in StableHLO's portable form.
-        let attrs = std::mem::take(&mut self.module.ops[op].attrs);
-        let mut flat = Vec::with_capacity(attrs.len());
-        for (name, attr) in attrs {
-            match &self.module.attrs[attr] {
-                Attr::Dict(fields) if name == "channel_handle" => {
-                    let handle = fields.iter().find(|(field, _)| field == "handle");
-                    flat.extend(handle.map(|(_, handle)| ("channel_id".into(), *handle)));
+        if self.module.ops[op]
+            .attrs
+            .iter()
+            .any(|(name, _)| name == "channel_handle" || name.ends_with("dimension_numbers"))
+        {
+            let attrs = std::mem::take(&mut self.module.ops[op].attrs);
+            let mut flat = Vec::with_capacity(attrs.len());
+            for (name, attr) in attrs {
+                match &self.module.attrs[attr] {
+                    Attr::Dict(fields) if name == "channel_handle" => {
+                        let handle = fields.iter().find(|(field, _)| field == "handle");
+                        flat.extend(handle.map(|(_, handle)| ("channel_id".into(), *handle)));
+                    }
+                    Attr::Dict(fields) if name.ends_with("dimension_numbers") => flat.extend(fields.iter().cloned()),
+                    _ => flat.push((name, attr)),
                 }
-                Attr::Dict(fields) if name.ends_with("dimension_numbers") => flat.extend(fields.iter().cloned()),
-                _ => flat.push((name, attr)),
             }
+            self.module.ops[op].attrs = flat;
         }
-        self.module.ops[op].attrs = flat;
         Ok(())
     }
 
@@ -1091,9 +1176,9 @@ fn quoted(text: &str) -> Option<&str> {
 /// The length of the number `text` starts with.
 fn number(text: &str) -> usize {
     if let Some(digits) = text.strip_prefix("0x") {
-        return 2 + run(digits, |c| c.is_ascii_hexdigit()).len();
+        return 2 + run_len(digits, |b| b.is_ascii_hexdigit());
     }
-    let digits = |from: usize| run(&text[from..], |c| c.is_ascii_digit()).len();
+    let digits = |from: usize| run_len(&text[from..], |b| b.is_ascii_digit());
     let mut len = digits(0);
     if !text[len..].starts_with('.') {
         return len;
@@ -1110,6 +1195,9 @@ fn number(text: &str) -> usize {
 }
 
 fn unescaped(text: &str) -> Result<String, Malformed> {
+    if !text.as_bytes().contains(&b'\\') {
+        return Ok(text.to_owned());
+    }
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((first, more)) = rest.split_first() {
@@ -1209,5 +1297,47 @@ mod tests {
         assert!(read(around).is_ok());
         assert!(read("%0:2 = \"b\"() : () -> i32").is_err());
         assert!(read("stablehlo.add %0, %1 : tensor<f32>").is_err());
+    }
+
+    #[test]
+    fn cached_tensors_and_dicts_match_uncached_parsing() {
+        // Consecutive aliased `<#d>` dicts immediately after `#d` (must not pop `#d`), inline `{}`
+        // dict pop, repeated simple tensors, encoded/complex bypass, and `ty()` nested `tuple<...>`.
+        let src = r#"
+          #d = {k = "a\nb", plain = "ok"}
+          %0 = "op.a"() <#d> : () -> tensor<2x?xf32>
+          %1 = "op.b"(%0) <#d> : (tensor<2x?xf32>) -> tensor<2x?xf32>
+          %2 = "op.c"(%1) {x = 1 : i64, t = tuple<tensor<2x?xf32>, tensor<2x?xf32>>} : (tensor<2x?xf32>) -> tensor<2x?xf32, #sdy.sharding<@m, [{}, {}]>>
+          %3 = "op.d"(%2) : (tensor<2x?xf32, #sdy.sharding<@m, [{}, {}]>>) -> tensor<complex<f32>>
+        "#;
+        let m = read(src).expect("module parses");
+        assert_eq!(m.ops.len(), 4);
+        // Both consecutive <#d> ops keep exact escaped/unescaped entries without dangling #d.
+        for op_i in [0usize, 1] {
+            let k_attr = m.ops[op_i].attrs.iter().find(|(k, _)| k == "k").expect("k attr").1;
+            let p_attr = m.ops[op_i].attrs.iter().find(|(k, _)| k == "plain").expect("plain attr").1;
+            assert_eq!(m.attrs[k_attr], Attr::String("a\nb".into()));
+            assert_eq!(m.attrs[p_attr], Attr::String("ok".into()));
+        }
+        // Repeated simple tensor<2x?xf32> shares the exact interned TypeId, including inside tuple<...>.
+        let t_a = m.values[m.ops[0].results[0]];
+        let t_b = m.values[m.ops[1].results[0]];
+        assert_eq!(t_a, t_b);
+        let t_attr = m.ops[2].attrs.iter().find(|(k, _)| k == "t").expect("t attr").1;
+        let Attr::Type(tuple_ty) = m.attrs[t_attr] else { panic!("expected type attr") };
+        let Type::Tuple(items) = &m.types[tuple_ty] else { panic!("expected tuple type") };
+        assert_eq!(items.as_slice(), &[t_a, t_a]);
+        // Standalone lone_type exercises nested `>>` right after a cached tensor.
+        let mut lone_mod = Module::default();
+        let lone_tuple = Parser::new("tuple<tensor<2x?xf32>, tensor<2x?xf32>>", &mut lone_mod)
+            .and_then(Parser::lone_type)
+            .expect("lone tuple parses");
+        assert!(matches!(lone_tuple, Type::Tuple(ref elems) if elems.len() == 2 && elems[0] == elems[1]));
+        // Encoded tensor must stay distinct from unencoded tensor<2x?xf32>.
+        let t_c = m.values[m.ops[2].results[0]];
+        assert_ne!(t_a, t_c);
+        assert!(matches!(m.types[t_c], Type::Tensor { encoded: true, .. }));
+        // Invalid simple-looking tensor must never poison cache.
+        assert!(read("%0 = \"a\"() : () -> tensor<tensor>").is_err());
     }
 }

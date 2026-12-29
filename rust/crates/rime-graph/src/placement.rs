@@ -78,12 +78,12 @@ impl Placement {
         }
         let before = match original {
             Some(wide) => {
-                let base = crate::plan::with_waits(&wide, plan.waits.clone())?;
-                if base.bytes < plan.bytes {
-                    plan.offsets = base.offsets;
-                    plan.bytes = base.bytes;
+                let (base_offsets, base_bytes) = crate::plan::pack_with_waits(&wide, &plan.waits)?;
+                if base_bytes < plan.bytes {
+                    plan.offsets = base_offsets;
+                    plan.bytes = base_bytes;
                 }
-                base.bytes
+                base_bytes
             }
             None => plan.bytes,
         };

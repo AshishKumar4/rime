@@ -2839,34 +2839,38 @@ fn own_constants(program: &mut Program) {
 /// read by `nodes` (operands plus captures).
 fn body_node_captures<'a>(
     nodes: &mut [Node],
-    free_of: impl Fn(usize) -> &'a BTreeSet<Value>,
-) -> BTreeSet<Value> {
-    let mut around = BTreeSet::new();
+    free_of: impl Fn(usize) -> &'a HashSet<Value>,
+) -> HashSet<Value> {
+    let mut around = HashSet::with_capacity(nodes.len());
     for node in nodes {
-        let captures: BTreeSet<Value> = match &node.op {
-            Op::While { condition, body } => free_of(*condition).union(free_of(*body)).copied().collect(),
+        let mut captures: Vec<Value> = match &node.op {
+            Op::While { condition, body } => free_of(*condition).iter().chain(free_of(*body)).copied().collect(),
             Op::Case { bodies } => bodies.iter().flat_map(|body| free_of(*body)).copied().collect(),
             Op::Manual { body, .. } if !free_of(*body).is_empty() => {
                 node.op = Op::Unknown("sdy.manual_computation that uses values from around it".into());
-                BTreeSet::new()
+                Vec::new()
             }
             Op::Reduce { body, .. } | Op::Sort { body, .. } if !free_of(*body).is_empty() => {
                 let name = if matches!(node.op, Op::Sort { .. }) { "sort" } else { "reduce" };
                 node.op = Op::Unknown(format!("stablehlo.{name} that uses values from around it"));
-                BTreeSet::new()
+                Vec::new()
             }
-            _ => BTreeSet::new(),
+            _ => Vec::new(),
         };
+        if captures.len() > 1 {
+            captures.sort_unstable();
+            captures.dedup();
+        }
         around.extend(node.operands.iter().chain(&captures));
-        node.captures = captures.into_iter().collect();
+        node.captures = captures;
     }
     around
 }
 
 /// Populates `node.captures` for freshly copied `nodes` and their bottom-up nested `bodies`.
 pub(crate) fn populate_captures(program: &mut Program, nodes: &mut [Node], bodies: &[(usize, usize)]) {
-    let mut free: HashMap<usize, BTreeSet<Value>> = HashMap::with_capacity(bodies.len());
-    let empty = BTreeSet::new();
+    let mut free: HashMap<usize, HashSet<Value>> = HashMap::with_capacity(bodies.len());
+    let empty = HashSet::new();
     for &(_, body) in bodies {
         let mut around = body_node_captures(&mut program.bodies[body].nodes, |b| free.get(&b).unwrap_or(&empty));
         let of = &program.bodies[body];
@@ -2881,7 +2885,7 @@ pub(crate) fn populate_captures(program: &mut Program, nodes: &mut [Node], bodie
 
 /// Finds what the bodies of each operation use of the values around it. `order` has every body before those inside.
 fn find_captures(program: &mut Program, order: &[usize]) -> Result<(), Error> {
-    let mut free: Vec<BTreeSet<Value>> = vec![BTreeSet::new(); program.bodies.len()];
+    let mut free: Vec<HashSet<Value>> = vec![HashSet::new(); program.bodies.len()];
     for body in order.iter().rev() {
         let mut around = body_node_captures(&mut program.bodies[*body].nodes, |b| &free[b]);
         let of = &program.bodies[*body];
