@@ -200,34 +200,16 @@ fn try_hook_gated_read_bwd(
         return None;
     }
 
-    let region = collect_forward_elementwise_region_matching(
+    let (region, compiled) = compile_parted_row_hook(
         graph,
         index,
+        target,
         claimed,
         anchor_id,
         d_streams_val,
-        |sh| parted_grid.matches_parted_grid(sh, ways),
-        |op| op.is_elementwise() || matches!(op, Op::Reshape),
-        true,
-    )?;
-    if !region.nodes.iter().any(|&nid| !is_pure_view_node(graph, nid)) {
-        return None;
-    }
-
-    // `rows/gated_read.rs` already rounds each stream cotangent lane to `io_dtype` before the hook.
-    let compiled = compile_parted_hook_subgraph(
-        graph,
-        index,
         &parted_grid,
         ways,
-        d_streams_val,
-        &region.compile_nodes,
-        &region.outputs,
     )?;
-    let ways_u8 = u8::try_from(ways).ok()?;
-    if validate_row_program(&compiled.program, ways_u8, target).is_err() {
-        return None;
-    }
 
     let mut operands: Vec<SlotShape> = anchor_node
         .operands
@@ -339,6 +321,46 @@ fn try_hook_mhc_collapsed_fwd(
         "rime.mhc_collapsed_norm",
         "epilogue_hook",
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_parted_row_hook(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    seed_val: ValueId,
+    parted_grid: &TileGrid,
+    lanes: u32,
+) -> Option<(crate::hook_build::ForwardElementwiseRegion, crate::hook_build::CompiledHook)> {
+    let region = collect_forward_elementwise_region_matching(
+        graph,
+        index,
+        claimed,
+        anchor_id,
+        seed_val,
+        |sh| parted_grid.matches_parted_grid(sh, lanes),
+        |op| op.is_elementwise() || matches!(op, Op::Reshape),
+        true,
+    )?;
+    if !region.nodes.iter().any(|&nid| !is_pure_view_node(graph, nid)) {
+        return None;
+    }
+    let compiled = compile_parted_hook_subgraph(
+        graph,
+        index,
+        parted_grid,
+        lanes,
+        seed_val,
+        &region.compile_nodes,
+        &region.outputs,
+    )?;
+    let lanes_u8 = u8::try_from(lanes).ok()?;
+    if validate_row_program(&compiled.program, lanes_u8, target).is_err() {
+        return None;
+    }
+    Some((region, compiled))
 }
 
 fn collect_row_hook_region(
@@ -672,36 +694,16 @@ fn try_hook_mhc_collapsed_bwd(
         return None;
     }
 
-    let region = collect_forward_elementwise_region_matching(
+    let (region, compiled) = compile_parted_row_hook(
         graph,
         index,
+        target,
         claimed,
         anchor_id,
         dstreams_val,
-        |sh| parted_grid.matches_parted_grid(sh, streams),
-        |op| op.is_elementwise() || matches!(op, Op::Reshape),
-        true,
-    )?;
-
-    // Do not rewrite if the only captured nodes are pure reshapes (no arithmetic absorbed).
-    if !region.nodes.iter().any(|&nid| !is_pure_view_node(graph, nid)) {
-        return None;
-    }
-
-    // `rows/pointwise.rs:1208` already rounds each stream lane to `io_dtype` before the hook.
-    let compiled = compile_parted_hook_subgraph(
-        graph,
-        index,
         parted_grid,
         streams,
-        dstreams_val,
-        &region.compile_nodes,
-        &region.outputs,
     )?;
-    let streams_u8 = u8::try_from(streams).ok()?;
-    if validate_row_program(&compiled.program, streams_u8, target).is_err() {
-        return None;
-    }
 
     let anchor_node = graph.node(anchor_id);
     let mut operands: Vec<SlotShape> = anchor_node
