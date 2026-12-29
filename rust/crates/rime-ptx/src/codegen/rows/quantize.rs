@@ -60,9 +60,53 @@ pub struct BlockQuantizeOptions<'a> {
     pub kept_dtype: Option<ReductionIoDType>,
     pub scale_group_blocks: u32,
     pub slices: &'a [u8],
+    /// Per-row `amax / 1536` + 4/6 minimum-MAE block-scale selection (`V/ops/nvfp4.py` contract),
+    /// returning `(codes, scales, row_scales[rows])` (plus optional `kept`) in one CTA per row.
+    pub per_row_46_mae: bool,
+    /// Optional statically known output column width for `per_row_46_mae` single-pass SMEM caching
+    /// (`0` = two-pass global fallback without SMEM cache).
+    pub row_width_hint: u32,
 }
 
 impl<'a> BlockQuantizeOptions<'a> {
+    /// Cached column count held in SMEM across Pass 1 (row amax) and Pass 2 (4/6 MAE quantize)
+    /// when `per_row_46_mae` is active (`0` falls back seamlessly to a two-pass global walk).
+    /// Shared by planning, PTX emission, and `cost.rs`.
+    pub const fn per_row_46_cache_cols(
+        self,
+        threads: u32,
+        facts: NvidiaTargetFacts,
+    ) -> u32 {
+        if !self.per_row_46_mae || self.row_width_hint == 0 {
+            return 0;
+        }
+        let warp_smem = align_up((threads / 32) * 4, 16);
+        let Some(raw) = self.row_width_hint.checked_mul(4) else {
+            return 0;
+        };
+        let cache_bytes = align_up(raw, 16);
+        let total = warp_smem.saturating_add(cache_bytes);
+        if total <= facts.max_smem_bytes / 4 {
+            self.row_width_hint
+        } else {
+            0
+        }
+    }
+
+    /// Exact dynamic SMEM bytes required for `per_row_46_mae` (`warp_max` scratch + optional cache).
+    pub const fn per_row_46_smem_bytes(
+        self,
+        threads: u32,
+        facts: NvidiaTargetFacts,
+    ) -> u32 {
+        let warp_smem = align_up((threads / 32) * 4, 16);
+        let cache_cols = self.per_row_46_cache_cols(threads, facts);
+        if cache_cols > 0 {
+            warp_smem + align_up(cache_cols * 4, 16)
+        } else {
+            warp_smem
+        }
+    }
     pub const fn effective_parts(self, spec: BlockQuantizeSpec) -> u32 {
         if spec.fused_gated_swiglu {
             2
@@ -123,6 +167,7 @@ impl<'a> BlockQuantizeOptions<'a> {
             && self.kept_dtype.is_none()
             && self.scale_group_blocks <= 1
             && !self.has_slices()
+            && !self.per_row_46_mae
     }
 }
 
@@ -134,6 +179,19 @@ fn validate_block_quant_with_options(
     let parts = opts.effective_parts(spec);
     let group_blocks = opts.effective_scale_group_blocks();
     let is_mx = matches!(spec.format, BlockQuantFormat::MxFp8);
+    if opts.per_row_46_mae
+        && (is_mx
+            || spec.transpose
+            || spec.dual_orientation
+            || spec.batched
+            || spec.dynamic_tensor_scale
+            || spec.fused_gated_swiglu
+            || opts.decoded_dtype.is_some()
+            || opts.has_slices()
+            || group_blocks != 1)
+    {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
     if opts.has_slices()
         && (is_mx
             || spec.dual_orientation
@@ -193,7 +251,9 @@ fn validate_block_quant_with_options(
     if group_blocks == 4 && (threads < 128 || !threads.is_multiple_of(128)) {
         return Err(RowSpecError::InvalidThreadsPerBlock);
     }
-    let smem_bytes = if group_blocks > 1 {
+    let smem_bytes = if opts.per_row_46_mae {
+        opts.per_row_46_smem_bytes(threads, facts)
+    } else if group_blocks > 1 {
         align_up((threads / 32) * 4, 16)
     } else {
         0
@@ -388,10 +448,22 @@ fn plan_block_quantize_single_inner(
         ret_specs.push(code_spec);
         ret_specs.push(scale_spec);
 
+        if opts.per_row_46_mae {
+            params.push(PtxParam { name: "p_row_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            scalar_rules.push(ScalarParamRule::Any);
+            ret_specs.push(FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(1),
+                dims: [eq_r, d_any, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            });
+        }
+
         if keep_act {
             let kept_same = (kept_dt == spec.io_dtype).then_some(0);
             params.push(PtxParam { name: "p_kept".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(2));
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
             scalar_rules.push(ScalarParamRule::Any);
             ret_specs.push(FormalBufferSpec {
                 dtype_mask: kept_mask,
@@ -421,14 +493,16 @@ fn plan_block_quantize_single_inner(
             ScalarParamRule::EqArgDim { arg: 0, dim: col_dim }
         },
     ]);
-    if is_fp4 && !spec.dynamic_tensor_scale {
+    if is_fp4 && !spec.dynamic_tensor_scale && !opts.per_row_46_mae {
         params.push(PtxParam { name: "p_tensor_scale".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
         param_roles.push(FormalParamRole::ScalarF32);
         scalar_rules.push(ScalarParamRule::Any);
     }
     check_param_budget(params.len())?;
 
-    let (grid0, grid1) = if spec.transpose {
+    let (grid0, grid1) = if opts.per_row_46_mae {
+        (GridDimRule::EqArgDim { arg: 0, dim: row_dim }, GridDimRule::Fixed(1))
+    } else if spec.transpose {
         (
             if parts > 1 {
                 GridDimRule::CeilDivArgDim { arg: 0, dim: col_dim, div: parts, mul: 1 }
@@ -650,6 +724,9 @@ pub fn emit_block_quantize_ptx_with_options(
         return emit_block_quantize_dual_ptx(spec, facts, planned);
     }
     let planned = plan_block_quantize_single_inner(spec, opts, facts, threads, smem_bytes)?;
+    if opts.per_row_46_mae {
+        return emit_block_quantize_per_row_46_ptx(spec, opts, facts, threads, planned);
+    }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_89");
     let elem_bytes = spec.io_dtype.element_bytes();
     let is_fp4 = matches!(spec.format, BlockQuantFormat::NvFp4);
@@ -1192,6 +1269,338 @@ pub fn emit_block_quantize_ptx_with_options(
         planned,
         kernel_name,
         (group_blocks > 1).then(|| "smem_bq".into()),
+        reg_decls,
+        body,
+    )
+}
+
+/// Emits single-CTA-per-row NVFP4 quantization with per-token `amax / 1536` outer scale and
+/// 4/6 minimum-MAE block-scale selection (`V/ops/nvfp4.py` contract), returning
+/// `(codes[rows, cols/2], scales, row_scales[rows])` plus optional `kept` activation.
+/// Supports arbitrary `prologue` (including `input_parts = 2` fused `SiTU * gamma -> bf16`) and
+/// single-read SMEM caching when `opts.per_row_46_cache_cols(threads, facts) > 0`.
+fn emit_block_quantize_per_row_46_ptx(
+    spec: BlockQuantizeSpec,
+    opts: BlockQuantizeOptions<'_>,
+    facts: NvidiaTargetFacts,
+    threads: u32,
+    planned: PlannedRowKernel,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_100a");
+    let elem_bytes = spec.io_dtype.element_bytes();
+    let warps = threads / 32;
+    let parts = opts.effective_parts(spec);
+    let keep_act = opts.keeps_activation(spec);
+    let kept_dt = opts.effective_kept_dtype(spec);
+    let kept_bytes = kept_dt.element_bytes();
+    let warp_smem = align_up(warps * 4, 16);
+    let cache_cols = opts.per_row_46_cache_cols(threads, facts);
+    let round_tag = match spec.rounded_to {
+        Some(rt) => format!("_r{}", rt.tag()),
+        None => String::new(),
+    };
+    let mut opt_tag = format!("_pr46_t{threads}");
+    if cache_cols > 0 {
+        opt_tag.push_str(&format!("_c{cache_cols}"));
+    }
+    if keep_act && kept_dt != spec.io_dtype {
+        opt_tag.push_str("_kd_");
+        opt_tag.push_str(kept_dt.tag());
+    }
+    if parts > 1 {
+        opt_tag.push_str(&format!("_p{parts}"));
+    }
+    if let Some(prog) = opts.prologue {
+        opt_tag.push_str(&hooks_symbol_tag(Some(prog), None, &[]));
+    }
+    let spec_key = format!(
+        "rime_rows_bquant_nvfp4_{}_n{}{}{}{}{}{}_{}",
+        spec.io_dtype.tag(),
+        if spec.has_live { "_live" } else { "" },
+        round_tag,
+        if spec.tiled_scales { "_tiled" } else { "" },
+        if keep_act { "_kept" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        opt_tag,
+        arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_bquant_nvfp4_pr46_{}", spec.io_dtype.tag()),
+        &spec_key,
+    );
+
+    let mut body = Vec::with_capacity(384);
+    body.push("// Stage 4 per-row 4/6 MAE NVFP4 block quantization".into());
+    if spec.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    body.push("ld.param.u64 %rd_x0, [p_x]; cvta.to.global.u64 %rd_x0, %rd_x0;".into());
+    if spec.has_live {
+        body.push("ld.param.u64 %rd_live, [p_live]; cvta.to.global.u64 %rd_live, %rd_live;".into());
+        body.push("ld.global.s32 %r_live, [%rd_live]; max.s32 %r_live, %r_live, 0;".into());
+    }
+    if let Some(prog) = opts.prologue
+        && !prog.sides().is_empty()
+    {
+        emit_load_side_ptrs(&mut body, prog.sides().len(), RowHookRole::Formed);
+    }
+    body.push("ld.param.u64 %rd_codes, [p_codes]; cvta.to.global.u64 %rd_codes, %rd_codes;".into());
+    body.push("ld.param.u64 %rd_scales, [p_scales]; cvta.to.global.u64 %rd_scales, %rd_scales;".into());
+    body.push("ld.param.u64 %rd_rscales, [p_row_scales]; cvta.to.global.u64 %rd_rscales, %rd_rscales;".into());
+    if keep_act {
+        body.push("ld.param.u64 %rd_kept, [p_kept]; cvta.to.global.u64 %rd_kept, %rd_kept;".into());
+    }
+    body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_cols, [p_cols];".into());
+    body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
+    body.push("mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
+    body.push("and.b32 %r_blane, %r_tid, 15; shr.u32 %r_nblks, %r_cols, 4; shr.u32 %r_hlen, %r_cols, 1;".into());
+    body.push("mov.u64 %rd_smem_tmp, smem_bq; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
+    if cache_cols > 0 {
+        body.push(format!("setp.le.u32 %p_cached, %r_cols, {cache_cols};"));
+        body.push(format!("add.u32 %r_cache_base, %r_smem_base, {warp_smem};"));
+    }
+
+    let emit_load_elem = |body: &mut Vec<String>, tag: &str| {
+        body.push("mov.f32 %f_val, 0f00000000;".into());
+        if let Some(prog) = opts.prologue {
+            let lane_regs = ["%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3"];
+            for &lreg in lane_regs.iter().take(parts as usize) {
+                body.push(format!("mov.f32 {lreg}, 0f00000000;"));
+            }
+            if spec.has_live {
+                body.push("setp.lt.u32 %p_live, %r_row, %r_live;".into());
+                body.push(format!("@!%p_live bra L_pro_ld_{tag};"));
+            }
+            if parts == 1 {
+                body.push("mul.wide.u32 %rd_el, %r_row, %r_cols;".into());
+            } else {
+                body.push(format!("mul.lo.u32 %r_stride2, %r_cols, {parts};"));
+                body.push("mul.wide.u32 %rd_el, %r_row, %r_stride2;".into());
+            }
+            body.push("cvt.u64.u32 %rd_tmp, %r_col; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x0, %rd_off;"));
+            if parts > 1 {
+                body.push(format!("mul.wide.u32 %rd_pstep, %r_cols, {elem_bytes};"));
+            }
+            for (p, &lreg) in lane_regs.iter().take(parts as usize).enumerate() {
+                if p > 0 {
+                    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
+                }
+                emit_scalar_load_to_f32(body, lreg, "%rd_ptr", spec.io_dtype);
+                if let Some(rt) = spec.rounded_to {
+                    emit_round_to_io_f32(body, lreg, rt);
+                }
+            }
+            if spec.has_live {
+                body.push(format!("L_pro_ld_{tag}:"));
+            }
+            let outs = emit_program_at(
+                body,
+                prog,
+                RowHookRole::Formed,
+                &lane_regs[..parts as usize],
+                "%r_row",
+                "%r_col",
+                "%r_rows",
+                "%r_cols",
+                spec.accurate,
+            );
+            if let Some(out_reg) = outs.first() {
+                crate::codegen::hooks::emit::emit_round(body, prog.outputs()[0].dtype, out_reg, "%f_val");
+            }
+        } else {
+            if spec.has_live {
+                body.push("setp.lt.u32 %p_live, %r_row, %r_live;".into());
+                body.push(format!("@!%p_live bra L_ld_end_{tag};"));
+            }
+            body.push("mul.wide.u32 %rd_el, %r_row, %r_cols;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_col; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x0, %rd_off;"));
+            emit_scalar_load_to_f32(body, "%f_val", "%rd_ptr", spec.io_dtype);
+            if let Some(rt) = spec.rounded_to {
+                emit_round_to_io_f32(body, "%f_val", rt);
+            }
+            if spec.has_live {
+                body.push(format!("L_ld_end_{tag}:"));
+            }
+        }
+    };
+
+    // Pass 1: single-pass row amax (+ optional SMEM cache and kept-activation write).
+    body.push("mov.f32 %f_rmax, 0f00000000;".into());
+    body.push("mov.u32 %r_col, %r_tid;".into());
+    body.push("L_P1:".into());
+    body.push("setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_P1_DONE;".into());
+    emit_load_elem(&mut body, "p1");
+    if keep_act {
+        body.push("mul.wide.u32 %rd_ke, %r_row, %r_cols; cvt.u64.u32 %rd_tmp, %r_col; add.u64 %rd_ke, %rd_ke, %rd_tmp;".into());
+        body.push(format!("mul.lo.u64 %rd_off, %rd_ke, {kept_bytes}; add.u64 %rd_ptr, %rd_kept, %rd_off;"));
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_val", kept_dt);
+    }
+    if cache_cols > 0 {
+        body.push("@!%p_cached bra L_P1_NC;".into());
+        body.push("shl.b32 %r_tmp, %r_col, 2; add.u32 %r_tmp, %r_cache_base, %r_tmp;".into());
+        body.push("st.shared.f32 [%r_tmp], %f_val;".into());
+        body.push("L_P1_NC:".into());
+    }
+    body.push("abs.f32 %f_abs, %f_val; max.f32 %f_rmax, %f_rmax, %f_abs;".into());
+    body.push(format!("add.u32 %r_col, %r_col, {threads}; bra L_P1;"));
+    body.push("L_P1_DONE:".into());
+
+    emit_block_reduce_f32_disjoint(&mut body, "%f_rmax", "%f_rmax", ReduceOp::Max, warps, 0, "PR46");
+
+    let inv_1536_bits = (1.0_f32 / 1536.0_f32).to_bits();
+    let inv_6_bits = (1.0_f32 / 6.0_f32).to_bits();
+    body.push(format!("mul.rn.f32 %f_outer, %f_rmax, 0f{inv_1536_bits:08x};"));
+    body.push("setp.eq.u32 %p_l0, %r_tid, 0; @!%p_l0 bra L_RS_DONE;".into());
+    body.push("mul.wide.u32 %rd_off, %r_row, 4; add.u64 %rd_ptr, %rd_rscales, %rd_off;".into());
+    body.push("st.global.f32 [%rd_ptr], %f_outer;".into());
+    body.push("L_RS_DONE:".into());
+
+    body.push("setp.gt.f32 %p_rpos, %f_rmax, 0f00000000;".into());
+    body.push("selp.f32 %f_den, %f_rmax, 0f3f800000, %p_rpos;".into());
+    body.push("div.rn.f32 %f_enc, 0f44c00000, %f_den; min.f32 %f_enc, %f_enc, 0f7f7fffff;".into());
+    body.push("selp.f32 %f_enc, %f_enc, 0f00000000, %p_rpos;".into());
+    body.push("selp.f32 %f_den, %f_enc, 0f3f800000, %p_rpos;".into());
+    body.push("div.rn.f32 %f_dec, 0f3f800000, %f_den; selp.f32 %f_dec, %f_dec, 0f3f800000, %p_rpos;".into());
+    body.push(format!("mul.rn.f32 %f_enc6, %f_enc, 0f{inv_6_bits:08x};"));
+    body.push("mul.rn.f32 %f_enc4, %f_enc, 0f3e800000;".into());
+
+    // Pass 2: subwarp-16 dual-candidate (6 vs 4) minimum-MAE quantization and coalesced stores.
+    body.push("mov.u32 %r_base, 0;".into());
+    body.push("L_P2:".into());
+    body.push("setp.ge.u32 %p_done, %r_base, %r_cols; @%p_done bra L_exit;".into());
+    body.push("add.u32 %r_col, %r_base, %r_tid;".into());
+    body.push("setp.lt.u32 %p_in, %r_col, %r_cols;".into());
+    body.push("mov.f32 %f_val, 0f00000000;".into());
+    if cache_cols > 0 {
+        body.push("and.pred %p_ld, %p_in, %p_cached; @!%p_ld bra L_P2_GLOB;".into());
+        body.push("shl.b32 %r_tmp, %r_col, 2; add.u32 %r_tmp, %r_cache_base, %r_tmp;".into());
+        body.push("ld.shared.f32 %f_val, [%r_tmp]; bra L_P2_VAL;".into());
+        body.push("L_P2_GLOB:".into());
+        body.push("@!%p_in bra L_P2_VAL;".into());
+        emit_load_elem(&mut body, "p2");
+        body.push("L_P2_VAL:".into());
+    } else {
+        body.push("@!%p_in bra L_P2_VAL;".into());
+        emit_load_elem(&mut body, "p2");
+        body.push("L_P2_VAL:".into());
+    }
+
+    body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff;".into());
+    emit_subwarp_max_u32(&mut body, "%r_abs", "%r_peak", true);
+    body.push("mov.b32 %f_bmax, %r_peak;".into());
+
+    let emit_cand = |body: &mut Vec<String>, enc_reg: &str, s_reg: &str, p_reg: &str, err_reg: &str| {
+        body.push(format!("mul.rn.f32 %f_cand, %f_bmax, {enc_reg}; min.f32 %f_cand, %f_cand, 0f43e00000;"));
+        body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_cand, %f_cand;".into());
+        body.push(format!("mov.b16 %uh0, %h0; cvt.u32.u16 {s_reg}, %uh0; and.b32 {s_reg}, {s_reg}, 0xff;"));
+        body.push("cvt.rn.f16x2.e4m3x2 %b_f16x2, %h0; mov.b32 {%h0, %h1}, %b_f16x2; cvt.f32.f16 %f_cand, %h0;".into());
+        body.push("mul.rn.f32 %f_den, %f_cand, %f_dec;".into());
+        body.push("setp.gt.f32 %p_pos, %f_den, 0f00000000;".into());
+        body.push("selp.f32 %f_den, %f_den, 0f3f800000, %p_pos;".into());
+        body.push("div.rn.f32 %f_inv, 0f3f800000, %f_den; min.f32 %f_inv, %f_inv, 0f7f7fffff;".into());
+        body.push("selp.f32 %f_inv, %f_inv, 0f00000000, %p_pos;".into());
+        body.push("mul.rn.f32 %f_sc, %f_val, %f_inv; selp.f32 %f_sc, %f_sc, 0f00000000, %p_pos;".into());
+        body.push("mov.b32 %b_shfl_in, %f_sc;".into());
+        body.push("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, 1, 31, 0xffffffff;".into());
+        body.push("mov.b32 %f_odd, %b_shfl_out;".into());
+        body.push(format!("cvt.rn.satfinite.e2m1x2.f32 {p_reg}, %f_odd, %f_sc;"));
+        body.push(format!("cvt.rn.f16x2.e2m1x2 %b_f16x2, {p_reg};"));
+        body.push("mov.b32 {%h0, %h1}, %b_f16x2; cvt.f32.f16 %f_q, %h0;".into());
+        body.push("mul.rn.f32 %f_q, %f_q, %f_cand; mul.rn.f32 %f_q, %f_q, %f_outer;".into());
+        body.push(format!("sub.rn.f32 {err_reg}, %f_q, %f_val; abs.f32 {err_reg}, {err_reg};"));
+    };
+    emit_cand(&mut body, "%f_enc6", "%r_s6", "%b8_p6", "%f_err6");
+    emit_cand(&mut body, "%f_enc4", "%r_s4", "%b8_p4", "%f_err4");
+
+    // Pairwise 16-lane MAE sum tree (`delta = 1, 2, 4, 8`) matching `V/ops/nvfp4.py:_block_error`.
+    for delta in [1u32, 2, 4, 8] {
+        body.push("mov.b32 %b_shfl_in, %f_err6;".into());
+        body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+        body.push("mov.b32 %f_shfl, %b_shfl_out; add.rn.f32 %f_err6, %f_err6, %f_shfl;".into());
+        body.push("mov.b32 %b_shfl_in, %f_err4;".into());
+        body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+        body.push("mov.b32 %f_shfl, %b_shfl_out; add.rn.f32 %f_err4, %f_err4, %f_shfl;".into());
+    }
+    body.push("setp.lt.f32 %p_c4, %f_err4, %f_err6;".into());
+    body.push("mov.b32 %b_pair, {%b8_p6, %b8_p6, %b8_p6, %b8_p6}; mov.b32 %r_p6, %b_pair;".into());
+    body.push("mov.b32 %b_pair, {%b8_p4, %b8_p4, %b8_p4, %b8_p4}; mov.b32 %r_p4, %b_pair;".into());
+    body.push("selp.u32 %r_cvt, %r_p4, %r_p6, %p_c4;".into());
+    body.push("selp.u32 %r_stored, %r_s4, %r_s6, %p_c4;".into());
+
+    body.push("and.b32 %r_tmp, %r_blane, 1; setp.eq.u32 %p_even, %r_tmp, 0; and.pred %p_even, %p_even, %p_in;".into());
+    body.push("@!%p_even bra L_P2_SC;".into());
+    body.push("shr.u32 %r_hidx, %r_col, 1;".into());
+    body.push("mul.wide.u32 %rd_co, %r_row, %r_hlen; cvt.u64.u32 %rd_tmp, %r_hidx; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
+    body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
+    body.push("L_P2_SC:".into());
+
+    body.push("setp.eq.u32 %p_l0, %r_blane, 0; and.pred %p_l0, %p_l0, %p_in;".into());
+    body.push("@!%p_l0 bra L_P2_NEXT;".into());
+    body.push("shr.u32 %r_blk, %r_col, 4;".into());
+    if spec.tiled_scales {
+        emit_place(&mut body, "%rd_soff", ("%r_row", "%r_blk", "%r_nblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+    } else {
+        body.push("mul.wide.u32 %rd_soff, %r_row, %r_nblks; cvt.u64.u32 %rd_tmp, %r_blk; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
+    }
+    body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
+    body.push("L_P2_NEXT:".into());
+    body.push(format!("add.u32 %r_base, %r_base, {threads}; bra L_P2;"));
+
+    body.push("L_exit:".into());
+    if spec.uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+
+    let reg_decls = vec![
+        PtxRegDecl::named(
+            PtxType::F32,
+            &[
+                "%f_val", "%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3", "%f_abs", "%f_rmax", "%f_wacc",
+                "%f_shfl", "%f_outer", "%f_enc", "%f_dec", "%f_enc6", "%f_enc4", "%f_bmax",
+                "%f_cand", "%f_den", "%f_inv", "%f_sc", "%f_odd", "%f_q", "%f_err6", "%f_err4",
+            ],
+        ),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_live", "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_lane", "%r_warp",
+                "%r_blane", "%r_nblks", "%r_hlen", "%r_smem_base", "%r_cache_base", "%r_soff",
+                "%r_saddr", "%r_col", "%r_base", "%r_stride2", "%r_abs", "%r_peak", "%r_tmp",
+                "%r_s6", "%r_s4", "%r_p6", "%r_p4", "%r_cvt", "%r_stored", "%r_hidx", "%r_blk",
+                "%r_st0", "%r_st1",
+            ],
+        ),
+        PtxRegDecl::named(
+            PtxType::U64,
+            &[
+                "%rd_x0", "%rd_live", "%rd_codes", "%rd_scales", "%rd_rscales", "%rd_kept",
+                "%rd_smem_tmp", "%rd_pstep", "%rd_el", "%rd_ke", "%rd_off", "%rd_co", "%rd_soff",
+                "%rd_tmp", "%rd_st_tmp", "%rd_ptr",
+            ],
+        ),
+        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_f16x2", "%b_pair"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B8, &["%b8_p6", "%b8_p4"]),
+        PtxRegDecl::named(
+            PtxType::Pred,
+            &[
+                "%p_oob", "%p_done", "%p_in", "%p_live", "%p_cached", "%p_ld", "%p_lane0", "%p_inw",
+                "%p_l0", "%p_rpos", "%p_pos", "%p_c4", "%p_even",
+            ],
+        ),
+    ];
+
+    finalize_planned_row_kernel(
+        Emitter::BlockQuantize,
+        facts,
+        planned,
+        kernel_name,
+        Some("smem_bq".into()),
         reg_decls,
         body,
     )

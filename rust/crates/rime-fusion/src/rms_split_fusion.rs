@@ -1066,6 +1066,8 @@ fn try_split_row_norm(
                         decoded_dtype: parsed.decoded_dtype,
                         kept_dtype: parsed.kept_dtype,
                         scale_group_blocks: parsed.scale_group_blocks,
+                        per_row_46_mae: false,
+                        row_width_hint: 0,
                         prologue: fused_bq_price_opts,
                     },
                     bq_rows,
@@ -1084,6 +1086,8 @@ fn try_split_row_norm(
                     kept_dtype: parsed.kept_dtype,
                     scale_group_blocks: parsed.scale_group_blocks,
                     slices: &[],
+                    per_row_46_mae: false,
+                    row_width_hint: 0,
                 };
                 plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
                 let (rep, _side_bytes) = build_norm_row_consumer_replacement(
@@ -1114,6 +1118,8 @@ fn try_split_row_norm(
                         decoded_dtype: parsed.decoded_dtype,
                         kept_dtype: parsed.kept_dtype,
                         scale_group_blocks: parsed.scale_group_blocks,
+                        per_row_46_mae: false,
+                        row_width_hint: 0,
                         prologue: BlockQuantizePriceOpts::default(),
                     },
                     bq_rows,

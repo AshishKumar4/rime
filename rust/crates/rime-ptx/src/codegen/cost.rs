@@ -5959,6 +5959,8 @@ pub enum RowPriceSpec {
         decoded_dtype: Option<ReductionIoDType>,
         kept_dtype: Option<ReductionIoDType>,
         scale_group_blocks: u32,
+        per_row_46_mae: bool,
+        row_width_hint: u32,
         prologue: BlockQuantizePriceOpts,
     },
     Router(RouterSpec, RouterOptions),
@@ -6029,6 +6031,8 @@ impl RowPriceSpec {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                per_row_46_mae,
+                row_width_hint,
                 prologue,
             } => Self::BlockQuantize {
                 spec: BlockQuantizeSpec { threads_per_block: threads, ..spec },
@@ -6036,6 +6040,8 @@ impl RowPriceSpec {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                per_row_46_mae,
+                row_width_hint,
                 prologue,
             },
             Self::Router(spec, opts) => {
@@ -6916,6 +6922,8 @@ fn row_launch_work(
             decoded_dtype,
             kept_dtype,
             scale_group_blocks,
+            per_row_46_mae,
+            row_width_hint,
             prologue,
         } => {
             let group_blocks = if scale_group_blocks == 0 { 1 } else { scale_group_blocks };
@@ -6950,10 +6958,24 @@ fn row_launch_work(
                 elems * f64::from(dec_dt.element_bytes())
             } else {
                 copies * (elems * code_bytes_per_elem + elems / block_sz)
+                    + if per_row_46_mae { r * 4.0 } else { 0.0 }
             };
+            let pr_opts = crate::codegen::rows::quantize::BlockQuantizeOptions {
+                per_row_46_mae,
+                row_width_hint,
+                ..Default::default()
+            };
+            let pr_cached = per_row_46_mae && pr_opts.per_row_46_cache_cols(threads, *facts) >= cols;
+            let read_passes = if per_row_46_mae && !pr_cached { 2.0 } else { 1.0 };
             let device_bytes =
                 parts * elems * elem + out_bytes + kept_bytes + prologue.prologue_side_bytes as f64;
-            let (programs, shared, shared_traffic) = if spec.dual_orientation {
+            let l2_bytes = device_bytes
+                + (read_passes - 1.0) * (parts * elems * elem + prologue.prologue_side_bytes as f64);
+            let (programs, shared, shared_traffic) = if per_row_46_mae {
+                let sh = pr_opts.per_row_46_smem_bytes(threads, *facts);
+                let traf = if pr_cached { elems * 8.0 } else { 0.0 } + r * f64::from(threads / 32) * 8.0;
+                (i64::from(rows), sh, traf)
+            } else if spec.dual_orientation {
                 let p = i64::from(rows.div_ceil(32)) * i64::from(cols.div_ceil(32));
                 (p, BLOCK_QUANT_DUAL_SMEM_BYTES, elems * 8.0)
             } else if spec.transpose {
@@ -6963,27 +6985,30 @@ fn row_launch_work(
                 let sh = if group_blocks > 1 { (threads / 32) * 4 } else { 0 };
                 (i64::from(rows) * i64::from(cols.div_ceil(threads)), sh, if group_blocks > 1 { elems / 8.0 } else { 0.0 })
             };
+            let cand_mult = if per_row_46_mae { 2.0 } else { 1.0 };
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes,
+                l2_bytes,
                 shared_bytes: shared_traffic,
                 operations: elems
-                    * (5.0 * copies
-                        + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 } else { 0.0 }
-                        + f64::from(prologue.prologue_fp_ops)),
+                    * (5.0 * copies * cand_mult
+                        + if per_row_46_mae { 8.0 } else { 0.0 }
+                        + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 * read_passes } else { 0.0 }
+                        + f64::from(prologue.prologue_fp_ops) * read_passes),
                 exponentials: elems
-                    * (if spec.fused_gated_swiglu { 1.0 } else { 0.0 }
-                        + f64::from(prologue.prologue_special_ops)),
-                integer_operations: elems * f64::from(prologue.prologue_int_ops),
+                    * (if spec.fused_gated_swiglu { read_passes } else { 0.0 }
+                        + f64::from(prologue.prologue_special_ops) * read_passes),
+                integer_operations: elems * f64::from(prologue.prologue_int_ops) * read_passes,
                 conversions: elems
-                    * (2.0 * copies
-                        + if elem < 4.0 { parts } else { 0.0 }
-                        + f64::from(prologue.prologue_convs)),
-                shuffles: elems * 4.0 * copies,
+                    * (2.0 * copies * cand_mult
+                        + if per_row_46_mae { 4.0 } else { 0.0 }
+                        + if elem < 4.0 { parts * read_passes } else { 0.0 }
+                        + f64::from(prologue.prologue_convs) * read_passes),
+                shuffles: elems * (if per_row_46_mae { 14.0 } else { 4.0 * copies }),
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.dual_orientation { 64 } else { 40 };
+            let live_regs = if spec.dual_orientation { 64 } else if per_row_46_mae { 52 } else { 40 };
             Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec, opts) => {
@@ -8552,6 +8577,8 @@ mod tests {
                         decoded_dtype: None,
                         kept_dtype: None,
                         scale_group_blocks: 1,
+                        per_row_46_mae: false,
+                        row_width_hint: 0,
                         prologue: BlockQuantizePriceOpts::default(),
                     },
                     1024,
@@ -8858,6 +8885,8 @@ mod tests {
                 decoded_dtype: None,
                 kept_dtype: None,
                 scale_group_blocks: 4,
+                per_row_46_mae: false,
+                row_width_hint: 0,
                 prologue: BlockQuantizePriceOpts::default(),
             },
             1024,
@@ -8894,6 +8923,8 @@ mod tests {
                     decoded_dtype: None,
                     kept_dtype: None,
                     scale_group_blocks: 1,
+                    per_row_46_mae: false,
+                    row_width_hint: 0,
                     prologue: BlockQuantizePriceOpts::default(),
                 },
                 512,
@@ -8908,6 +8939,8 @@ mod tests {
                     decoded_dtype: None,
                     kept_dtype: None,
                     scale_group_blocks: 1,
+                    per_row_46_mae: false,
+                    row_width_hint: 0,
                     prologue: pro_opts,
                 },
                 512,

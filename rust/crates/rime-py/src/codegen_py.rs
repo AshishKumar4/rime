@@ -1909,6 +1909,8 @@ fn codegen_emit_block_quantize_ptx<'py>(
         kept_dtype: kept_dt,
         scale_group_blocks,
         slices: &slice_vec,
+        per_row_46_mae: false,
+        row_width_hint: 0,
     };
     let generated = emit_block_quantize_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("block quantize", err))?;
