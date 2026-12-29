@@ -481,6 +481,23 @@ fn emit_query_doc_in_key_bounds(body: &mut Vec<String>, (dlo, dhi): (&str, &str)
     ]);
 }
 
+fn certify_packing_kernel(
+    facts: NvidiaTargetFacts,
+    planned: PlannedAttentionKernel,
+    reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let kernel = PtxKernel {
+        name: planned.kernel_name,
+        params: planned.params,
+        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+        extern_shared_sym: Some("smem_bits".into()),
+        reg_decls,
+        body: body.into(),
+    };
+    certify_kernel(Emitter::PackedBits, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
+}
+
 /// The registers of a packing, its own (`own`) beside those every packing has.
 fn packing_registers(own: (&[&str], &[&str], &[&str])) -> Vec<PtxRegDecl> {
     let preds = ["%p_held", "%p_t", "%p_st"].iter().chain(own.0).copied().collect::<Vec<_>>();
@@ -716,15 +733,7 @@ pub fn emit_packed_bits_ptx_with_facts(
         ],
         &["%rd_chosen", "%rd_entry", "%rd_own", "%rd_qid", "%rd_kid", "%rd_sel", "%rd_krow", "%rd_smem", "%rd_rowq", "%rd_qsel"],
     ));
-    let kernel = PtxKernel {
-        name: planned.kernel_name.clone(),
-        params: planned.params.clone(),
-        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
-        extern_shared_sym: Some("smem_bits".into()),
-        reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::PackedBits, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
+    certify_packing_kernel(facts, planned, reg_decls, body)
 }
 
 /// One packing of kept slots: `rows` rows of `queries` queries, each the first `count [B, Q]` of its `kept` ascending
@@ -940,15 +949,7 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
         &words_own,
         &["%rd_slots", "%rd_count", "%rd_qid", "%rd_kid", "%rd_srow", "%rd_krow", "%rd_smem"],
     ));
-    let kernel = PtxKernel {
-        name: planned.kernel_name.clone(),
-        params: planned.params.clone(),
-        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
-        extern_shared_sym: Some("smem_bits".into()),
-        reg_decls,
-        body: body.into(),
-    };
-    certify_kernel(Emitter::PackedBits, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
+    certify_packing_kernel(facts, planned, reg_decls, body)
 }
 
 #[cfg(test)]
@@ -1136,10 +1137,10 @@ mod tests {
         for target_sm in TARGETS {
             run_case(PackedSlotBitsSpec { target_sm, rows, queries, kept, keys, uses_pdl: false }, &slots, &count, (&qids, &kids));
         }
-        // `kept == 1` boundary (hit, negative slot, OOB slot, zero count, and doc mismatch).
+        // `kept == 1` boundary (negative slot, hit at 7, live in-range doc mismatch at 130, zero count, and OOB slot).
         let k1_slots = [-3, 7, 130, 5, 200];
         let k1_count = [1, 1, 1, 0, 2];
-        let k1_qids = [1, 1, 1, 1, 2];
+        let k1_qids = [1, 1, 2, 1, 2];
         let k1_kids: Vec<i32> = (0..160).map(|k| if k == 7 || k == 130 { 1 } else { 2 }).collect();
         run_case(
             PackedSlotBitsSpec { target_sm: TargetSm::Sm100a, rows: 1, queries: 5, kept: 1, keys: 160, uses_pdl: false },
