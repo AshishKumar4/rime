@@ -3094,10 +3094,11 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         let big0 = m.op(0, Op::Concatenate { dim: 0 }, &[x1, x2], (Element::S32, &[512, 512]));
         let big1 = m.op(0, Op::Concatenate { dim: 0 }, &[x3, x4], (Element::S32, &[512, 512]));
         // Two 4-byte scalar reductions over sharded inputs -> two small AllReduce(Max) coalesced early.
+        let scalar_rep = over2(vec![]);
         let sc0 = m.reduce(0, s0_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
         let sc1 = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
-        let sc0_r = m.op(0, Op::Constrain(rep.clone()), &[sc0], (Element::S32, &[]));
-        let sc1_r = m.op(0, Op::Constrain(rep.clone()), &[sc1], (Element::S32, &[]));
+        let sc0_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc0], (Element::S32, &[]));
+        let sc1_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc1], (Element::S32, &[]));
         // Epoch 1 consumes `big0` and collapses it to a 4-byte scalar, then fences via `Op::Barrier`.
         let red0 = m.reduce(0, big0, &[0, 1], Binary::Add, 0);
         let y0 = m.op(0, Op::Binary(Binary::Add), &[red0, sc0_r], (Element::S32, &[]));
@@ -3114,8 +3115,8 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         prog.functions[0].params[0].sharding = Some(rep.clone());
         prog.functions[0].params[1].sharding = Some(sh0.clone());
         prog.functions[0].params[2].sharding = Some(sh0.clone());
-        prog.functions[0].results[0] = Some(rep.clone());
-        prog.functions[0].results[1] = Some(rep.clone());
+        prog.functions[0].results[0] = Some(scalar_rep.clone());
+        prog.functions[0].results[1] = Some(scalar_rep);
 
         let opts = Options { partitions: 2, ..Options::default() };
         let dev = compile(prog.clone(), &opts, &dev2).expect("compile cross-epoch peak-memory test");
