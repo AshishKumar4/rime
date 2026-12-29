@@ -3075,17 +3075,24 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 ..bq_base
             };
             let pr46_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-            for (label, pro, parts) in [
-                ("rows_nvfp4_pr46_cached", None, 1u32),
-                ("rows_nvfp4_pr46_pro2_cached", Some(&pr46_pro), 2u32),
+            for (label, pro, parts, hint, tpb, keep) in [
+                ("rows_nvfp4_pr46_cached", None, 1u32, 2304u32, 128u32, false),
+                ("rows_nvfp4_pr46_pro2_cached", Some(&pr46_pro), 2u32, 2304u32, 128u32, false),
+                ("rows_nvfp4_pr46_reg_fast", None, 1u32, 1152u32, 128u32, false),
+                ("rows_nvfp4_pr46_pro2_reg_fast", Some(&pr46_pro), 2u32, 1152u32, 128u32, true),
+                ("rows_nvfp4_pr46_pro2_256t_reg", Some(&pr46_pro), 2u32, 2304u32, 256u32, false),
             ] {
                 let k = emit_block_quantize_ptx_with_options(
-                    pr46_spec,
+                    BlockQuantizeSpec {
+                        threads_per_block: tpb,
+                        keep_activation: keep,
+                        ..pr46_spec
+                    },
                     BlockQuantizeOptions {
                         prologue: pro,
                         input_parts: parts,
                         per_row_46_mae: true,
-                        row_width_hint: 2304,
+                        row_width_hint: hint,
                         ..Default::default()
                     },
                     pr46_facts,

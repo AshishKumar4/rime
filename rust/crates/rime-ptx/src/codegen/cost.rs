@@ -6721,8 +6721,10 @@ fn row_launch_work(
                 row_width_hint: prologue.row_width_hint,
                 ..Default::default()
             };
-            let pr_cached = per_row_46 && pr_opts.per_row_46_cache_cols(threads, *facts) >= cols;
-            let read_passes = if per_row_46 && !pr_cached { 2.0 } else { 1.0 };
+            let pr_reg = pr_opts.per_row_46_reg_resident_for_cols(cols, threads);
+            let pr_cached =
+                per_row_46 && !pr_reg && pr_opts.per_row_46_cache_cols(threads, *facts) >= cols;
+            let read_passes = if per_row_46 && !pr_reg && !pr_cached { 2.0 } else { 1.0 };
             let device_bytes = parts * total_elems * elem
                 + out_bytes
                 + kept_bytes
@@ -6769,13 +6771,26 @@ fn row_launch_work(
                 )
             };
             let cand_mult = if per_row_46 { 2.0 } else { 1.0 };
+            let pr_ops = if pr_reg {
+                3.0 * cand_mult + 2.0
+            } else if per_row_46 {
+                5.0 * cand_mult + 8.0
+            } else {
+                5.0 * work_copies
+            };
+            let pr_shuffles = if pr_reg {
+                r * f64::from(threads / 32) * 5.0
+            } else if per_row_46 {
+                total_elems * 14.0
+            } else {
+                total_elems * 4.0 * work_copies
+            };
             let work = Work {
                 device_bytes,
                 l2_bytes,
                 shared_bytes: shared_traffic,
                 operations: total_elems
-                    * (5.0 * work_copies * cand_mult
-                        + if per_row_46 { 8.0 } else { 0.0 }
+                    * (pr_ops
                         + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 * read_passes } else { 0.0 }
                         + f64::from(prologue.prologue_fp_ops) * read_passes),
                 exponentials: total_elems
@@ -6784,14 +6799,14 @@ fn row_launch_work(
                 integer_operations: total_elems * f64::from(prologue.prologue_int_ops) * read_passes,
                 conversions: total_elems
                     * (2.0 * work_copies * cand_mult
-                        + if per_row_46 { 4.0 } else { 0.0 }
+                        + if per_row_46 { if pr_reg { 2.0 } else { 4.0 } } else { 0.0 }
                         + if elem < 4.0 { parts * read_passes } else { 0.0 }
                         + f64::from(prologue.prologue_convs) * read_passes),
-                shuffles: total_elems * if per_row_46 { 14.0 } else { 4.0 * work_copies },
+                shuffles: pr_shuffles,
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.dual_orientation || tiled_tr {
+            let live_regs = if spec.dual_orientation || tiled_tr || pr_reg {
                 64
             } else if per_row_46 {
                 52
@@ -8581,6 +8596,15 @@ mod tests {
         assert_eq!(pr_smu, 16);
         assert_eq!(pr_wc.l2_bytes, pr_wc.device_bytes);
         assert!(pr_wu.l2_bytes > pr_wc.l2_bytes, "uncached per_row_46_mae must charge Pass-2 reread");
+        // Register-resident (`cols <= threads * 16`, `cols % 16 == 0`): 0 SMEM cache, 64 regs, minimal shuffles.
+        let (pr_wr, pr_pr, _, pr_smr, pr_rr) =
+            row_launch_work(mk_pr46(pr46_base, 1152), 32, 1152, &sm103).unwrap();
+        assert_eq!((pr_pr, pr_smr, pr_rr), (32, 16, 64));
+        assert_eq!(pr_wr.l2_bytes, pr_wr.device_bytes);
+        assert!(pr_wr.shuffles < pr_wc.shuffles / 10.0);
+        // Wide-hint kernel invoked at narrower `cols` retains the kernel's allocated SMEM bytes.
+        let (_, _, _, pr_smw, pr_rw) = row_launch_work(pr46_cached, 32, 1152, &sm103).unwrap();
+        assert_eq!((pr_smw, pr_rw), (16 + 2304 * 4, 64));
         assert_eq!(row_candidate_warps(pr46_cached, 32, 64, &sm103), vec![1, 2]);
         assert!(
             row_launch_work(mk_pr46(BlockQuantizeSpec { transpose: true, ..pr46_base }, 64), 32, 64, &sm103)
