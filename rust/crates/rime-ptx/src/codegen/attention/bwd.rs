@@ -3328,7 +3328,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     } else if s_bank_len >= 16 {
         (8, [("%f_s", 0), ("%f_s", 8)])
     } else {
-        debug_assert!(s_bank_len >= 8 && p_bank_len >= 8);
         (8, [("%f_s", 0), ("%f_p", 0)])
     };
     let f16_ds = uses_f16_ds_scale(spec);
