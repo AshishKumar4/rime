@@ -10995,33 +10995,39 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     // - Q RoPE, K scatter, and residual add split into >= 6 select-free 64-wide parts;
     // - `pad_out` folds away `Select`/`Start::Padded`;
     // - `odd_out` keeps 1 unsplit `Select` part because 3 is not 16-byte aligned.
-    let mut local = crate::partition::partition(&prog, &opts, &b300, true).expect("partition b300");
-    crate::simplify::simplify(&mut local.program).expect("simplify");
-    let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let hosted = crate::spaces::hosted(&local.program).expect("hosted");
-    let mut fresh = HashMap::new();
-    let main = crate::frames::frames(&mut local, (&b300, false), &mut without, &mut declined, &mut refused)
-        .expect("frames");
     let loop_target = rime_xla::loops::LoopTarget::new(
         b300.device.as_ref().expect("b300 device"),
         b300.sku().as_deref(),
     )
     .expect("loop target");
-    let viewable: HashSet<Value> = main.args.iter().copied().collect();
-    let constants = crate::flat::constants(&local.program);
-    let aliases = vec![(main.results[1], main.args[4]), (main.results[2], main.args[6])];
-    let mut fuser = Fuser {
-        program: &mut local.program,
-        parallel: loop_target.parallelism(),
-        views: Views::default(),
-        constants,
-        viewable: &viewable,
-        updated: HashMap::new(),
-        refused: BTreeSet::new(),
-        hosted: &hosted,
-        fresh: &mut fresh,
+    let fuse_frame = |program: &Program, donated: &[(usize, usize)]| -> crate::frames::Frame {
+        let mut local = crate::partition::partition(program, &opts, &b300, true).expect("partition b300");
+        crate::simplify::simplify(&mut local.program).expect("simplify");
+        let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+        let mut fresh = HashMap::new();
+        let main = crate::frames::frames(&mut local, (&b300, false), &mut without, &mut declined, &mut refused)
+            .expect("frames");
+        let viewable: HashSet<Value> = main.args.iter().copied().collect();
+        let constants = crate::flat::constants(&local.program);
+        let aliases: Vec<(Value, Value)> = donated
+            .iter()
+            .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
+            .collect();
+        let mut fuser = Fuser {
+            program: &mut local.program,
+            parallel: loop_target.parallelism(),
+            views: Views::default(),
+            constants,
+            viewable: &viewable,
+            updated: HashMap::new(),
+            refused: BTreeSet::new(),
+            hosted: &hosted,
+            fresh: &mut fresh,
+        };
+        fuser.frame(main, &aliases)
     };
-    let fused_frame = fuser.frame(main, &aliases);
+    let fused_frame = fuse_frame(&prog, &[(1, 4), (2, 6)]);
     let mut split_64_parts = 0usize;
     let mut select_parts_128 = 0usize;
     let mut pad_selects = 0usize;
@@ -11154,4 +11160,91 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let got_pad: Vec<f32> = outs[4].as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
     let want_pad: Vec<f32> = pad_f.iter().map(|&v| -v).collect();
     assert_eq!(got_pad, want_pad, "folded in-bounds sliced Pad must match exact oracle");
+
+    // 6. Orthogonal outer concats (`12` distinct size-2 outer axes on `[2, ..., 2, 8]`) must
+    //    fuse into `1` part (zero Cartesian `2^12` explosion), while `18` distinct aligned
+    //    innermost BF16 pieces (`18 * 8 = 144`) split into all 18 select-free parts (no static cap).
+    let mut ms = Maker::new(42101);
+    let shape_12d = [2u64, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 8];
+    let mut outer_sum: Option<Value> = None;
+    for ax in 0..12usize {
+        let outer_a = ms.param(Element::Bf16, &[1, 8]);
+        let outer_b = ms.param(Element::Bf16, &[1, 8]);
+        let pair = ms.op(0, Op::Concatenate { dim: 0 }, &[outer_a, outer_b], (Element::Bf16, &[2, 8]));
+        let bcast = ms.op(0, Op::Broadcast { dims: vec![ax, 12] }, &[pair], (Element::Bf16, &shape_12d));
+        outer_sum = Some(match outer_sum {
+            None => bcast,
+            Some(prev) => ms.op(0, Op::Binary(Binary::Add), &[prev, bcast], (Element::Bf16, &shape_12d)),
+        });
+    }
+    let outer_out = outer_sum.expect("12 outer concats");
+
+    let inner_pieces = 18usize;
+    let inner_srcs: Vec<Value> = (0..inner_pieces).map(|_| ms.param(Element::Bf16, &[4, 8])).collect();
+    let mut inner_chain = ms.op(
+        0,
+        Op::Concatenate { dim: 1 },
+        &[inner_srcs[0], inner_srcs[1]],
+        (Element::Bf16, &[4, 16]),
+    );
+    for (idx, &piece) in inner_srcs.iter().enumerate().skip(2) {
+        let neg = ms.op(
+            0,
+            Op::Unary(Unary::Negate),
+            &[inner_chain],
+            (Element::Bf16, &[4, (idx as u64) * 8]),
+        );
+        inner_chain = ms.op(
+            0,
+            Op::Concatenate { dim: 1 },
+            &[neg, piece],
+            (Element::Bf16, &[4, ((idx + 1) as u64) * 8]),
+        );
+    }
+    let inner_out = ms.op(0, Op::Convert, &[inner_chain], (Element::F32, &[4, (inner_pieces as u64) * 8]));
+
+    let scale_prog = ms.returns(&[outer_out, inner_out]);
+    let scale_compiled = compile(scale_prog.clone(), &opts, &b300).expect("compile scale prog");
+    scale_compiled.program.clone().checked().expect("scale prog checked");
+    let sfused = fuse_frame(&scale_prog, &[]);
+    let mut total_parts = 0usize;
+    let mut outer_parts = 0usize;
+    let mut outer_selects = 0usize;
+    let mut inner_split_f32_parts = 0usize;
+    for work in &sfused.work {
+        if let crate::frames::Doing::Loops(loops) = &work.doing {
+            for part in &loops.parts {
+                total_parts += 1;
+                let selects = part
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n, rime_xla::loops::Node::Select(..)))
+                    .count();
+                if part.dims.as_slice() == shape_12d {
+                    outer_parts += 1;
+                    outer_selects += selects;
+                }
+                if part.dims.as_slice() == [4, 8]
+                    && selects == 0
+                    && part.stores.iter().any(|s| loops.outputs[s.output].ty == rime_xla::loops::Ty::F32)
+                {
+                    inner_split_f32_parts += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(outer_parts, 1, "12 orthogonal outer concats must stay 1 part (no 2^12 blowup)");
+    assert_eq!(
+        outer_selects, 12,
+        "all 12 distinct outer concats must fuse into the single outer loop"
+    );
+    assert_eq!(
+        inner_split_f32_parts, inner_pieces,
+        "all {inner_pieces} aligned innermost concat pieces must split cleanly without any static cap"
+    );
+    assert_eq!(
+        total_parts,
+        1 + inner_pieces,
+        "zero intermediate concats should materialize outside the 1 outer + {inner_pieces} split inner parts"
+    );
 }

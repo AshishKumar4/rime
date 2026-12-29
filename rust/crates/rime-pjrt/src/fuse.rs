@@ -2594,8 +2594,10 @@ impl Pass<'_, '_> {
         extents: &[Vec<u64>],
     ) {
         let mut extra = Vec::new();
+        let mut matched = 0usize;
         for entry in &mut entries[start..] {
             if entry.0 == group && entry.1 == part {
+                matched += 1;
                 let orig_at = entry.2.clone();
                 for (idx, (&sub_part, &(shift, _))) in part_ids.iter().zip(pieces).enumerate() {
                     let shifted = Index::dim(axis).plus(&Index::constant(shift as i64));
@@ -2612,17 +2614,34 @@ impl Pass<'_, '_> {
                 }
             }
         }
-        for item in extra {
-            if !entries.contains(&item) {
-                entries.push(item);
+        if matched <= 1 {
+            // `part_ids[1..]` are brand-new part indices, so one source ask cannot produce duplicates.
+            entries.extend(extra);
+        } else {
+            let mut seen: HashSet<(usize, usize, Vec<Index>)> = HashSet::with_capacity(matched + extra.len());
+            let mut write = start;
+            for read in start..entries.len() {
+                if entries[read].0 != group || entries[read].1 != part || seen.insert(entries[read].clone()) {
+                    if write != read {
+                        entries.swap(write, read);
+                    }
+                    write += 1;
+                }
             }
+            entries.truncate(write);
+            entries.extend(extra.into_iter().filter(|item| seen.insert(item.clone())));
         }
     }
 
-    /// When a non-folding `Open` part asks for an `Op::Concatenate { dim }` along a unit-stride
-    /// counter `axis` spanning multiple operands (e.g. RoPE `Concat(q_lo, q_hi)` feeding `Convert`
-    /// or KV-cache `Scatter`), returns `(axis, pieces)` (`(local_shift, piece_len)`) so splitting
-    /// the part preserves 16-byte vectorization and avoids `Start::Padded` / `Select` dead reads.
+    /// When a non-folding `Open` part asks for an `Op::Concatenate { dim }` along its innermost
+    /// unit-stride vector axis spanning multiple operands (e.g. RoPE `Concat(q_lo, q_hi)` feeding
+    /// `Convert` or KV-cache `Scatter`), returns `(axis, pieces)` (`(local_shift, piece_len)`) so
+    /// splitting eliminates `Start::Padded` scalar load fallbacks and dead-branch reads.
+    ///
+    /// Outer concat axes stay unsplit because `Start::Padded` on an outer counter already stays
+    /// vector-invariant along the innermost axis (`!needs[start].axis`) and avoiding orthogonal
+    /// outer splits prevents Cartesian `2^k` part growth. Restricting to the single innermost axis
+    /// bounds total parts linearly by distinct aligned split points without any static cap.
     fn concat_split_pieces(
         &self,
         group: usize,
@@ -2633,11 +2652,11 @@ impl Pass<'_, '_> {
     ) -> Option<(usize, Vec<(u64, u64)>)> {
         let grp = &self.groups[group];
         let open = &grp.parts[part];
-        if open.fold.is_some() {
+        if open.fold.is_some() || open.dims.is_empty() {
             return None;
         }
         let (axis, base_off) = at.get(dim)?.dim_offset()?;
-        if axis >= open.dims.len() || base_off < 0 {
+        if axis + 1 != open.dims.len() || base_off < 0 {
             return None;
         }
         let base = base_off as u64;
@@ -2661,22 +2680,20 @@ impl Pass<'_, '_> {
         if pieces.len() <= 1 {
             return None;
         }
-        // Preserve 16-byte store vectorization when splitting the innermost dimension.
-        if axis + 1 == open.dims.len() {
-            let min_elem_bytes = open
-                .stores
-                .iter()
-                .map(|put| self.shape(grp.results[put.result]).element.bytes() as u64)
-                .min()
-                .unwrap_or(16)
-                .max(1);
-            let vec_lanes = (16 / min_elem_bytes).max(1);
-            if vec_lanes > 1
-                && open.dims[axis].is_multiple_of(vec_lanes)
-                && pieces.iter().any(|&(_, len)| !len.is_multiple_of(vec_lanes))
-            {
-                return None;
-            }
+        // Preserve 16-byte store vectorization on the innermost dimension.
+        let min_elem_bytes = open
+            .stores
+            .iter()
+            .map(|put| self.shape(grp.results[put.result]).element.bytes() as u64)
+            .min()
+            .unwrap_or(16)
+            .max(1);
+        let vec_lanes = (16 / min_elem_bytes).max(1);
+        if vec_lanes > 1
+            && open.dims[axis].is_multiple_of(vec_lanes)
+            && pieces.iter().any(|&(_, len)| !len.is_multiple_of(vec_lanes))
+        {
+            return None;
         }
         Some((axis, pieces))
     }
