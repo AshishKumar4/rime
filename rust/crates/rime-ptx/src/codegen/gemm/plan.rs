@@ -1558,6 +1558,21 @@ pub const fn blackwell_is_layout_b(
         && tile_m == 128
 }
 
+/// Physical column width owned by each epilogue warp-pair / CTA slice (`tile_n / 2` for Blackwell
+/// Layout B, where warps 0..1 own `[0..tile_n/2)` and warps 2..3 own `[tile_n/2..tile_n)`).
+/// Shared across dense and grouped epilogue hook admission (`sums_on`).
+pub(crate) const fn blackwell_epilogue_tile_n(
+    exec_family: NvidiaIsaFamily,
+    plan: GemmLaunchPlan,
+) -> u32 {
+    let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+    if blackwell_is_layout_b(exec_family, plan.tile_m, cta_group) {
+        plan.tile_n / 2
+    } else {
+        plan.tile_n
+    }
+}
+
 fn derive_blackwell_dc_tile_cluster(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,

@@ -12421,6 +12421,7 @@ pub(crate) mod tests {
                     ("tmap_v", tma_16(2, hkv, skv, vd, 64)),
                     ("tmap_do", tma_16(3, hq, sq, vd, 128)),
                     ("ptr_lse", ParamVal::Buf(4)),
+                    ("ptr_lse_tail", ParamVal::Buf(10)),
                     ("ptr_d_row", ParamVal::Buf(5)),
                     ("ptr_dk", ParamVal::Buf(6)),
                     ("ptr_dv", ParamVal::Buf(7)),
@@ -12441,6 +12442,7 @@ pub(crate) mod tests {
                     vec![0u8; hkv * skv * vd * 4],
                     f32_bytes(&k_cos),
                     f32_bytes(&k_sin),
+                    f32_bytes(&vec![0.0f32; hq * sq]),
                 ],
             );
             let got_dk = read_f32s(&dkv_res.buffers[6]);

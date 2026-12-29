@@ -16629,36 +16629,53 @@ mod tests {
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         facts.multiprocessors = 2;
 
-        // Build pure residual-add hooks: plain `Lane(0) + Side(0)` (`_add_base`) and scaled LoRA `Side(0) + 0.25 * Round(Lane(0))`.
-        let make_hook = |dt: Dtype, scale: Option<f32>, round_lane: bool| -> Program {
+        // Build pure residual-add hooks covering same-dtype (`Bf16+Bf16`, `F32+F32`), scaled LoRA,
+        // and mixed-dtype (`F32` base + `Bf16` output, and `Bf16` base + `F32` output).
+        let make_hook = |side_dt: Dtype, out_dt: Dtype, scale: Option<f32>, round_lane: bool| -> Program {
             let mut b = Builder::new(1);
             let mut cur = b.lane(0).unwrap();
-            let side = b.side(dt, Index::ELEMENT).unwrap();
+            let side = b.side(side_dt, Index::ELEMENT).unwrap();
             if round_lane {
-                cur = b.round(dt, cur).unwrap();
+                cur = b.round(out_dt, cur).unwrap();
             }
             if let Some(s) = scale {
                 let sc = b.constant(s).unwrap();
                 cur = b.binary(Binary::Mul, cur, sc).unwrap();
             }
             let sum = b.binary(Binary::Add, cur, side).unwrap();
-            b.output(sum, dt).unwrap();
+            b.output(sum, out_dt).unwrap();
             b.finish().unwrap()
         };
 
-        let hook_add_bf16 = make_hook(Dtype::Bf16, None, false);
-        let hook_lora_bf16 = make_hook(Dtype::Bf16, Some(0.25), true);
-        let hook_add_f32 = make_hook(Dtype::F32, None, false);
+        let hook_add_bf16 = make_hook(Dtype::Bf16, Dtype::Bf16, None, false);
+        let hook_lora_bf16 = make_hook(Dtype::Bf16, Dtype::Bf16, Some(0.25), true);
+        let hook_add_f32 = make_hook(Dtype::F32, Dtype::F32, None, false);
+        let hook_f32_base_to_bf16 = make_hook(Dtype::F32, Dtype::Bf16, None, false);
+        let hook_bf16_base_to_f32 = make_hook(Dtype::Bf16, Dtype::F32, None, false);
         assert!(Hooked::is_pure_residual_add_program(&hook_add_bf16, GemmOutputDType::Bf16));
         assert!(Hooked::is_pure_residual_add_program(&hook_lora_bf16, GemmOutputDType::Bf16));
         assert!(Hooked::is_pure_residual_add_program(&hook_add_f32, GemmOutputDType::F32));
+        assert_eq!(
+            Hooked::pure_residual_add_program(&hook_f32_base_to_bf16, GemmOutputDType::Bf16)
+                .map(|r| r.side_dtype),
+            Some(Dtype::F32),
+        );
+        assert_eq!(
+            Hooked::pure_residual_add_program(&hook_bf16_base_to_f32, GemmOutputDType::F32)
+                .map(|r| r.side_dtype),
+            Some(Dtype::Bf16),
+        );
 
-        for (label, m, n, k, out_dt, ep, hook_opt, scale) in [
-            ("res_enum_bf16_128x128", 128usize, 128usize, 64usize, GemmOutputDType::Bf16, GemmEpilogue::ResidualAdd, None, 1.0f32),
-            ("hook_add_bf16_128x128", 128, 128, 64, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_add_bf16), 1.0),
-            ("hook_lora_bf16_128x128", 128, 128, 64, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_lora_bf16), 0.25),
-            ("hook_add_f32_128x128", 128, 128, 64, GemmOutputDType::F32, GemmEpilogue::Plain, Some(&hook_add_f32), 1.0),
-            ("hook_odd_n130_bf16", 128, 130, 64, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_add_bf16), 1.0),
+        for (label, m, n, k, side_dt, out_dt, ep, hook_opt, scale, expect_coalesced) in [
+            ("res_enum_bf16_128x128", 128usize, 128usize, 64usize, GemmOutputDType::Bf16, GemmOutputDType::Bf16, GemmEpilogue::ResidualAdd, None, 1.0f32, true),
+            ("hook_add_bf16_128x128", 128, 128, 64, GemmOutputDType::Bf16, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_add_bf16), 1.0, true),
+            ("hook_lora_bf16_128x128", 128, 128, 64, GemmOutputDType::Bf16, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_lora_bf16), 0.25, true),
+            ("hook_add_f32_128x128", 128, 128, 64, GemmOutputDType::F32, GemmOutputDType::F32, GemmEpilogue::Plain, Some(&hook_add_f32), 1.0, true),
+            ("hook_f32_base_bf16_out_128x128", 128, 128, 64, GemmOutputDType::F32, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_f32_base_to_bf16), 1.0, true),
+            ("hook_bf16_base_f32_out_128x128", 128, 128, 64, GemmOutputDType::Bf16, GemmOutputDType::F32, GemmEpilogue::Plain, Some(&hook_bf16_base_to_f32), 1.0, true),
+            ("hook_tail_n136_f32_base_bf16_out", 128, 136, 64, GemmOutputDType::F32, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_f32_base_to_bf16), 1.0, true),
+            ("hook_odd_n130_bf16_fallback", 128, 130, 64, GemmOutputDType::Bf16, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_add_bf16), 1.0, false),
+            ("hook_odd_n130_f32_base_bf16_fallback", 128, 130, 64, GemmOutputDType::F32, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_f32_base_to_bf16), 1.0, false),
         ] {
             let mut spec = mcast_stage4_spec(
                 TargetSm::Sm103a,
@@ -16669,13 +16686,17 @@ mod tests {
             spec.req.requested_stages = 2;
             let hooks = Hooks { epilogue: hook_opt, ..Hooks::default() };
             let plan = plan_stage4_gemm_hooked(spec, facts, hooks).unwrap().launch_plan.unwrap();
-            assert!(ring::blackwell_uses_coalesced_residual(
-                spec.req, plan, plan.exec_family(), hooks.epilogue, false, false, false
-            ));
+            assert_eq!(
+                ring::blackwell_uses_coalesced_residual(
+                    spec.req, plan, plan.exec_family(), hooks.epilogue, false, false, false
+                ),
+                expect_coalesced,
+                "{label}: unexpected coalesced residual decision"
+            );
             let kernel = emit_stage4_gemm_ptx_hooked(spec, facts, hooks).unwrap();
             assert!(
                 !kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out"),
-                "{label}: coalesced residual must disable TMA store epilogue"
+                "{label}: coalesced residual or odd-N fallback must not emit TMA store epilogue"
             );
             let a = draw(m * k, 1);
             let b = draw(n * k, 2);
@@ -16691,11 +16712,11 @@ mod tests {
                 )
             };
             let out_eb = out_dt.element_bytes() as usize;
-            let res_bytes = if out_dt == GemmOutputDType::F32 { f32_bytes(&res_in) } else { bf16_bytes(&res_in) };
+            let res_bytes = if side_dt == GemmOutputDType::F32 { f32_bytes(&res_in) } else { bf16_bytes(&res_in) };
             let res_param_name = kernel.module.kernels[0]
                 .params
                 .iter()
-                .find(|p| p.name == "p_residual" || p.name.starts_with("p_hk"))
+                .find(|p| p.name == "p_residual" || p.name == "p_hook_s0")
                 .expect("residual or hook side param")
                 .name
                 .clone();
@@ -16729,6 +16750,47 @@ mod tests {
                 }
             }
         }
+
+        // Grouped Layout B (`128x128x128`, 4 stages) must reject `output_summed(..., 128)` since
+        // each Layout B warp pair owns only 64 columns (`plan::blackwell_epilogue_tile_n`).
+        let mut sb = Builder::new(1);
+        let sl = sb.lane(0).unwrap();
+        let sq = sb.binary(Binary::Mul, sl, sl).unwrap();
+        sb.output(sl, Dtype::Bf16).unwrap();
+        sb.output_summed(sq, Dtype::F32, 128).unwrap();
+        let sum128_prog = sb.finish().unwrap();
+        let gmm_lb_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            groups: 4,
+            m: 512,
+            n: 256,
+            k: 256,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 128,
+            requested_stages: 4,
+            requested_splits: 1,
+            persistent: true,
+            ..base_stage4_req()
+        };
+        let gmm_lb_spec = grouped::GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: gmm_lb_req,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let err = grouped::plan_grouped_gmm_hooked(
+            gmm_lb_spec,
+            facts,
+            Hooks { epilogue: Some(&sum128_prog), ..Hooks::default() },
+        );
+        assert!(
+            err.is_err(),
+            "grouped Layout B 128x128x128 st=4 must reject 128-col output_summed (physical epilogue width is 64)"
+        );
     }
 }
 

@@ -4101,7 +4101,7 @@ pub fn plan_grouped_gmm_called(
         {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
-        hooks.sums_on(ef, plan.tile_n, req)?;
+        hooks.sums_on(ef, super::plan::blackwell_epilogue_tile_n(ef, *plan), req)?;
         hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
         // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
         // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
@@ -4131,13 +4131,19 @@ pub fn plan_grouped_gmm_called(
         legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
         Ok(())
     };
+    let ep_info = crate::codegen::cost::EpiloguePriceInfo::of(
+        req,
+        spec.epilogue_scales.has_b_column_scales,
+        hooks.epilogue,
+        call.scatter,
+    );
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         req,
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
+        ep_info,
         None,
         admit_plan,
     )?;
@@ -6462,13 +6468,23 @@ fn plan_grouped_tgmm_internal(
         legalize_gemm_isa_request(spec.target_sm, req, *plan, plan.family, facts)?;
         Ok(())
     };
+    let ep_info = if !is_sums {
+        crate::codegen::cost::EpiloguePriceInfo::of(
+            req,
+            spec.epilogue_scales.has_b_column_scales,
+            hooks.epilogue,
+            false,
+        )
+    } else {
+        crate::codegen::cost::EpiloguePriceInfo::default()
+    };
     let (_, plan, _) = crate::codegen::cost::cheapest_gemm_launch(
         req,
         &facts,
         (false, 1),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
+        ep_info,
         None,
         admit_plan,
     )?;

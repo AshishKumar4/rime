@@ -552,11 +552,13 @@ pub struct Hooked<'a> {
 }
 
 /// Structured match for a pure single-output elementwise residual add `term(Lane(0)) + Side(0)`
-/// where `Side(0)` is an `[rows, cols]` buffer matching `out_dtype` (`F32`/`Bf16`/`F16`), allowing
-/// optional pre-scale rounding, scalar constant scale, and pre-add rounding (covering `ResidualAdd`,
-/// `_add_base`, Stage-5 fused `base + gemm`, and LoRA `base + scale * (low @ B)`).
+/// where `Side(0)` is an `[rows, cols]` buffer of `side_dtype` (`F32`/`Bf16`/`F16`) and the output
+/// has `out_dtype` (`F32`/`Bf16`/`F16`), allowing optional pre-scale rounding, scalar constant
+/// scale, and pre-add rounding (covering `ResidualAdd`, mixed-dtype `_add_base`, Stage-5 fused
+/// `base + gemm`, and LoRA `base + scale * (low @ B)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PureResidualAdd {
+    pub side_dtype: Dtype,
     pub round_lane_before_scale: Option<Dtype>,
     pub lane_scale_bits: Option<u32>,
     pub round_term_before_add: Option<Dtype>,
@@ -853,8 +855,8 @@ impl<'a> Hooked<'a> {
 
     /// Whether `program` is a pure single-output elementwise residual add `term(Lane(0)) + Side(0)`
     /// (with optional `Round(F32/Bf16/F16)` and scalar constant scale on `Lane(0)`), reading one
-    /// `[rows, cols]` side buffer of `out_dtype` (`F32`/`Bf16`/`F16`). Shared across `ring.rs`,
-    /// `persistent.rs`, and `cost.rs`.
+    /// `[rows, cols]` side buffer of `F32`/`Bf16`/`F16` and storing `out_dtype` (`F32`/`Bf16`/`F16`).
+    /// Shared across `ring.rs`, `persistent.rs`, and `cost.rs`.
     pub fn pure_residual_add_program(
         program: &Program,
         out_dtype: GemmOutputDType,
@@ -871,7 +873,7 @@ impl<'a> Hooked<'a> {
         let side = program.sides()[0];
         let out = program.outputs()[0];
         if side.index != Index::ELEMENT
-            || side.dtype != want
+            || !matches!(side.dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16)
             || out.summed.is_some()
             || out.dtype != want
         {
@@ -890,7 +892,9 @@ impl<'a> Hooked<'a> {
         };
         let is_side0 = |v: Value| match nodes[v.index()] {
             Node::Side(0) => true,
-            Node::Round(dt, inner) if dt == want => matches!(nodes[inner.index()], Node::Side(0)),
+            Node::Round(dt, inner) if dt == side.dtype || dt == Dtype::F32 => {
+                matches!(nodes[inner.index()], Node::Side(0))
+            }
             _ => false,
         };
         let lane_term = if is_side0(a) {
@@ -935,6 +939,7 @@ impl<'a> Hooked<'a> {
             return None;
         }
         Some(PureResidualAdd {
+            side_dtype: side.dtype,
             round_lane_before_scale,
             lane_scale_bits,
             round_term_before_add,

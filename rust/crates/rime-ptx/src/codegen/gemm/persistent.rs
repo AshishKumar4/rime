@@ -3767,8 +3767,7 @@ fn plan_dense(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         let ef = plan.exec_family();
-        let layout_b = super::plan::blackwell_is_layout_b(ef, plan.tile_m, if plan.uses_cta_group_2 { 2 } else { 1 });
-        hooks.sums_on(ef, if layout_b { plan.tile_n / 2 } else { plan.tile_n }, spec.req)?;
+        hooks.sums_on(ef, super::plan::blackwell_epilogue_tile_n(ef, *plan), spec.req)?;
         if matches!(
             ef,
             NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
@@ -3781,15 +3780,23 @@ fn plan_dense(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
-    let ep_elem_ops =
-        finish.is_none() && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some());
+    let ep_info = if finish.is_none() {
+        crate::codegen::cost::EpiloguePriceInfo::of(
+            spec.req,
+            spec.epilogue_scales.has_b_column_scales,
+            hooks.epilogue,
+            false,
+        )
+    } else {
+        crate::codegen::cost::EpiloguePriceInfo::default()
+    };
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        ep_elem_ops,
+        ep_info,
         finish.map(|(req, _)| req),
         admit_plan,
     )?;

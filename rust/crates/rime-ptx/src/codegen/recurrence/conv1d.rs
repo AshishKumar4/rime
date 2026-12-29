@@ -434,16 +434,23 @@ pub fn derive_conv1d_layout(
     let fewest = length.div_ceil(if backward { CUDA_MAX_GRID_YZ } else { CUDA_MAX_GRID_YZ / blocks });
     let mut target = length.div_ceil(spans_wanted);
     if backward && !req.accurate {
-        // Balance the two serial depths: tokens in a span and partials
-        // per accumulator in the second pass. Floor the split target at
-        // `32 * taps` so long sequences keep halo recompute and partial
-        // dW traffic bounded without collapsing short multi-span walks.
+        // Balance the two serial depths: tokens in a span and partials per accumulator in the second pass.
+        // Floor spans at 256 tokens on long sequences (`length >= 512`) so partial scratch writes stay
+        // compact while still preserving multi-span coverage on short sequences.
         let streams = sum_streams(facts, threads, vec, false);
         let terms = (u64::from(req.batch) * u64::from(length)).div_ceil(u64::from(streams));
-        let balanced = (terms.isqrt() as u32).max(length.min(256)).max(taps.saturating_mul(32));
-        target = target.min(balanced);
+        target = target.min(terms.isqrt() as u32);
     }
-    let tokens = target.max(length.min(taps.saturating_mul(8))).max(fewest).max(1);
+    let long_bwd_floor = if backward && !req.accurate && length >= 512 {
+        256u32.max(taps.saturating_mul(32)).min(length)
+    } else {
+        0
+    };
+    let tokens = target
+        .max(long_bwd_floor)
+        .max(length.min(taps.saturating_mul(8)))
+        .max(fewest)
+        .max(1);
     let spans = length.div_ceil(tokens);
     // A walk's positions are `u32` registers, one wrapped below zero naming the history before the call
     // (`emit_window_input`): the furthest, a backward's last span's past its tokens, and its history slot, held.

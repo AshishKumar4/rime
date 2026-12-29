@@ -275,6 +275,54 @@ fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
 /// on each step's copy in series.
 /// Epilogue drain mode carried across tile ranking, cache keys, and quotes so Blackwell TMA vs
 /// LSU drain pricing matches `persistent::blackwell_smem_epilogue` exactly.
+/// Epilogue pricing properties threaded across tile ranking (`cheapest_gemm_launch`), its rank
+/// cache key, and `product_price` so ranking and emission share the exact same TMA vs Phase-B
+/// coalesced residual decision and global side-operand traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct EpiloguePriceInfo {
+    pub has_b_col_scales: bool,
+    pub has_epilogue_hook: bool,
+    pub pure_residual_side: Option<GemmOutputDType>,
+    pub is_scattered: bool,
+}
+
+impl EpiloguePriceInfo {
+    pub(crate) fn of(
+        req: GemmPlanRequest,
+        has_b_col_scales: bool,
+        epilogue_hook: Option<&crate::codegen::hooks::Program>,
+        is_scattered: bool,
+    ) -> Self {
+        let pure_residual_side = if matches!(req.epilogue, GemmEpilogue::ResidualAdd)
+            && epilogue_hook.is_none()
+            && matches!(
+                req.output_dtype,
+                GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
+            )
+        {
+            Some(req.output_dtype)
+        } else if matches!(req.epilogue, GemmEpilogue::Plain)
+            && let Some(res) = epilogue_hook.and_then(|p| {
+                crate::codegen::gemm::hooked::Hooked::pure_residual_add_program(p, req.output_dtype)
+            })
+        {
+            crate::codegen::gemm::ring::hook_residual_side_dtype(res.side_dtype)
+        } else {
+            None
+        };
+        Self {
+            has_b_col_scales,
+            has_epilogue_hook: epilogue_hook.is_some(),
+            pure_residual_side,
+            is_scattered,
+        }
+    }
+
+    const fn has_elem_ops(self) -> bool {
+        self.has_b_col_scales || self.has_epilogue_hook
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 struct DrainMode {
     elem_ops: bool,
@@ -2027,7 +2075,10 @@ fn gemm_work(
                 extra_l1_bytes += ep_bytes;
             }
             BlackwellDrainKind::SmemCoalesced(_) => {
-                extra_l1_bytes += 2.0 * ep_bytes;
+                // Phase-B coalesced residual add stages exact FP32 accumulators in SMEM (4 B/elem),
+                // regardless of whether the final global output is BF16/F16 or F32.
+                let staged_bytes = if drain.coalesced_res { ep_elems * 4.0 } else { ep_bytes };
+                extra_l1_bytes += 2.0 * staged_bytes;
                 let vecs = ep_bytes / 16.0;
                 tensor.integer_operations += 6.0 * vecs;
                 tensor.control += vecs;
@@ -2492,13 +2543,18 @@ pub fn gemm_product_seconds_for(
     has_b_column_scales: bool,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
+    let ep_info = if pair {
+        EpiloguePriceInfo::default()
+    } else {
+        EpiloguePriceInfo::of(*req, has_b_column_scales, hooks.epilogue, false)
+    };
     product_price(
         req,
         plan,
         facts,
         b_kn,
         (hooks.reads(), hooks),
-        (has_b_column_scales, pair),
+        (ep_info, pair),
         rime_facts::quote::quote_tiled,
     )
 }
@@ -2509,22 +2565,22 @@ fn product_price<E>(
     facts: &NvidiaTargetFacts,
     b_kn: bool,
     (reads, hooks): (GemmReads, Hooks<'_>),
-    (ep_elem_ops, pair): (bool, bool),
+    (ep_info, pair): (EpiloguePriceInfo, bool),
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let product = if pair { req.fp32_sums() } else { *req };
     let coalesced_res = !pair
-        && crate::codegen::gemm::ring::blackwell_uses_coalesced_residual(
+        && crate::codegen::gemm::ring::blackwell_uses_coalesced_residual_for_side(
             product,
             *plan,
             plan.exec_family(),
-            hooks.epilogue,
-            ep_elem_ops,
+            ep_info.pure_residual_side,
+            ep_info.has_b_col_scales,
             plan.splits > 1 && product.kind.is_dense(),
-            false,
+            ep_info.is_scattered,
         );
     let drain = DrainMode {
-        elem_ops: !pair && (ep_elem_ops || hooks.epilogue.is_some()),
+        elem_ops: !pair && (ep_info.has_elem_ops() || hooks.epilogue.is_some()),
         scratch: pair,
         coalesced_res,
     };
@@ -2553,6 +2609,12 @@ fn product_price<E>(
             let written = made.summed.map_or(out_cols, |span| out_cols.div_ceil(span.into()));
             extra += f64::from(rows) * f64::from(written) * f64::from(groups) * f64::from(made.dtype.bytes());
         }
+    } else if let Some(side_dt) = ep_info.pure_residual_side {
+        // Count the `[rows, out_cols]` residual read both for enum `ResidualAdd` and when ranking
+        // strips the epilogue hook pointer from `Hooks`.
+        extra += f64::from(rows) * f64::from(groups) * output_row_bytes(side_dt, out_cols);
+    } else if req.epilogue.has_residual() {
+        extra += output;
     }
     let reduced = plan.splits > 1 && (req.kind.is_dense() || req.kind.is_tgmm());
     if req.accumulate && (pair || !reduced) {
@@ -2755,7 +2817,7 @@ type DenseGemmCacheKey = (
     (bool, u8),
     GemmReads,
     (Option<[u8; 8]>, Option<[u8; 8]>),
-    bool,
+    EpiloguePriceInfo,
 );
 type TileTriple = (u32, u32, u32);
 type TileChoice = (u32, u32, u32, u32);
@@ -2967,7 +3029,7 @@ fn rank_dense_gemm_tiles_pass(
     facts: &NvidiaTargetFacts,
     b_layout: (bool, u8),
     (reads, read_hooks): (GemmReads, OperandReadHooks<'_>),
-    ep_elem_ops: bool,
+    ep_info: EpiloguePriceInfo,
     finish: Option<GemmPlanRequest>,
     part_rows_only: bool,
 ) -> Result<RankedPass, GemmPlanError> {
@@ -3107,7 +3169,7 @@ fn rank_dense_gemm_tiles_pass(
         facts,
         b_layout.0,
         (reads, hooks),
-        (ep_elem_ops, finish.is_some()),
+        (ep_info, finish.is_some()),
         rank_key,
     );
     let derive = |asked, cl| gemm_tile(asked, *facts, b_layout, reads, finish.is_some(), cl);
@@ -3302,11 +3364,6 @@ fn rank_dense_gemm_tiles_pass(
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
-        let k_fit_cap = if req.requested_tile_k == 0 && red_k > 0 && red_k < row_k {
-            u64::from(red_k.next_multiple_of(k_step).max(k_step))
-        } else {
-            u64::MAX
-        };
         for tile_n in sides(req.requested_tile_n, n_step, max_n) {
             for &cl in clusters {
                 let is_bw_2cta = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
@@ -3466,11 +3523,11 @@ fn rank_dense_gemm_tiles(
     facts: &NvidiaTargetFacts,
     b_layout: (bool, u8),
     reads_hooks: (GemmReads, OperandReadHooks<'_>),
-    ep_elem_ops: bool,
+    ep_info: EpiloguePriceInfo,
     finish: Option<GemmPlanRequest>,
 ) -> Result<RankedGemmTiles, GemmPlanError> {
     let (own_err, tiles, has_part_rows) =
-        rank_dense_gemm_tiles_pass(req, facts, b_layout, reads_hooks, ep_elem_ops, finish, false)?;
+        rank_dense_gemm_tiles_pass(req, facts, b_layout, reads_hooks, ep_info, finish, false)?;
     Ok(RankedGemmTiles {
         own_err,
         tiles,
@@ -3492,7 +3549,16 @@ pub fn cheapest_gemm_request_for_layout_hooked(
     read_hooks: OperandReadHooks<'_>,
     admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    cheapest_gemm_launch(req, facts, b_layout, reads, read_hooks, false, None, admit)
+    cheapest_gemm_launch(
+        req,
+        facts,
+        b_layout,
+        reads,
+        read_hooks,
+        EpiloguePriceInfo::of(req, false, None, false),
+        None,
+        admit,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3502,7 +3568,7 @@ pub(crate) fn cheapest_gemm_launch(
     b_layout: (bool, u8),
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
-    ep_elem_ops: bool,
+    ep_info: EpiloguePriceInfo,
     finish: Option<GemmPlanRequest>,
     admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
@@ -3517,9 +3583,9 @@ pub(crate) fn cheapest_gemm_launch(
     }
 
     let cache_key: DenseGemmCacheKey =
-        (req, finish, *facts, b_layout, reads, read_hooks.cache_key(), ep_elem_ops);
+        (req, finish, *facts, b_layout, reads, read_hooks.cache_key(), ep_info);
     let ranked = dense_gemm_rank_cache().get_or_try_insert_with(cache_key, || {
-        rank_dense_gemm_tiles(req, facts, b_layout, (reads, read_hooks), ep_elem_ops, finish)
+        rank_dense_gemm_tiles(req, facts, b_layout, (reads, read_hooks), ep_info, finish)
     })?;
 
     let mut own_admit_err: Option<GemmPlanError> = None;
@@ -3560,7 +3626,7 @@ pub(crate) fn cheapest_gemm_launch(
                     facts,
                     b_layout,
                     (reads, read_hooks),
-                    ep_elem_ops,
+                    ep_info,
                     finish,
                     true,
                 )
@@ -4532,17 +4598,42 @@ fn backward_attention_work_with_grid(
         ),
         _ => 1,
     });
+    // Unified `D=256` 1-CTA epilogue stages and rereads both transposed FP32 `[64, 260]` slabs
+    // (`2 × 2 × 64 × 260 × 4 = 266,240 B` per KV-tile CTA).
+    let unified_transpose_smem = if unified_dkv_128 {
+        let kv_tiles = f64::from(req.seq_kv.div_ceil(plan.block_kv)) * kv_heads;
+        2.0 * 2.0 * f64::from(plan.block_kv) * 260.0 * 4.0 * kv_tiles * gqa_split_f
+    } else {
+        0.0
+    };
     work.shared_bytes = split_ctas * walked * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
-        + held_bytes * gqa_split_f;
+        + held_bytes * gqa_split_f
+        + unified_transpose_smem;
     work.kernels = 1.0;
     let mmas_per_step = 2.0
-        + if makes.key_grads { if blackwell_split { 1.0 } else { 2.0 } } else { 0.0 }
+        + if makes.key_grads {
+            if unified_dkv_128 {
+                4.0
+            } else if blackwell_split {
+                1.0
+            } else {
+                2.0
+            }
+        } else {
+            0.0
+        }
         + if makes.query_grads && (walks_keys || makes.adds_query_grads) { 1.0 } else { 0.0 }
         + if hopper_two_walk { 1.0 } else { 0.0 };
     // Hopper `two_walk_wide` runs both walks sequentially on the same CTA, doubling barriers and TMA ring copies
     // while adding the repeated `S` contraction's `block_kv` columns to the serial chain.
     let chain_walks = if hopper_two_walk { 2.0 } else { 1.0 };
-    let chain_key_widths = if blackwell_split { head_cols } else { key_widths };
+    let chain_key_widths = if unified_dkv_128 {
+        4.0 * block_kv
+    } else if blackwell_split {
+        head_cols
+    } else {
+        key_widths
+    };
     // On Blackwell split, the `dK+dQ` CTA holds `K + V` (while `dV` holds `K`), so the longest CTA
     // prologue copy is `K + V` in both split and unsplit query walks.
     let held_cta_bytes = if walks_keys {
@@ -4795,14 +4886,35 @@ fn attention_launch_entries_with_grid(
         let tile_tokens = (plan.block_q / packed).max(1);
         let group = (effective_gqa(req, grid_z) / packed).max(1);
         let walks_keys = crate::codegen::attention::backward_walks_keys(true, req.makes);
+        let unified_dkv_128 = !walks_keys
+            && !plan.uses_cta_group_2
+            && crate::codegen::attention::plan::unified_dkv_128_bwd(
+                plan.family,
+                true,
+                false,
+                req.dtype,
+                plan.block_q,
+                plan.block_kv,
+                plan.head_dim,
+                plan.value_dim,
+                req.makes.key_grads,
+                crate::codegen::attention::plan::makes_gradients(req.makes),
+                req.makes.adds_query_grads,
+                plan.stages,
+                req.split_grads,
+                req.makes.ordered_band,
+                plan.swizzle,
+            );
         let Some(splits) = validated_gqa_splits(group, surface) else {
             return Ok(None);
         };
         let heads = if walks_keys { 1 } else { group / splits };
         let visits = max_walked_tiles_for_mask(walks_keys, req.mask, tile_tokens, plan.block_kv, heads);
-        if let Some(single) = crate::codegen::attention::SingleVisit::of(
-            walks_keys, req.makes.key_grads, visits, req.dtype, plan.block_kv, plan.head_dim, plan.value_dim,
-        ) {
+        if !unified_dkv_128
+            && let Some(single) = crate::codegen::attention::SingleVisit::of(
+                walks_keys, req.makes.key_grads, visits, req.dtype, plan.block_kv, plan.head_dim, plan.value_dim,
+            )
+        {
             tmem = single.columns;
         }
     }
