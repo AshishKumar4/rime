@@ -430,6 +430,33 @@ fn only_the_elements_are_read_and_written() {
     }));
     get!(Event_Destroy(PJRT_Event_Destroy_Args { event: read_contig.event }));
     assert_eq!(contig_out, contig_host);
+    // Canonical row-major tiled layout also hits the zero-allocation contiguous D2H fast path.
+    let minor_to_major = [2i64, 1, 0];
+    let tiled_layout = PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+                extension_start: null_mut(),
+                minor_to_major: minor_to_major.as_ptr(),
+                minor_to_major_size: 3,
+                tile_dims: null_mut(),
+                tile_dim_sizes: null_mut(),
+                num_tiles: 0,
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+    };
+    let mut tiled_out = [0f32; 6];
+    let read_tiled = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+        src: contig.buffer,
+        host_layout: (&raw const tiled_layout).cast_mut(),
+        dst: tiled_out.as_mut_ptr().cast(),
+        dst_size: size_of_val(&tiled_out),
+    }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: read_tiled.event }));
+    assert_eq!(tiled_out, contig_host);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: contig.buffer }));
     let empty_dims = [0i64, 4];
     let bad_strides = [16i64];
