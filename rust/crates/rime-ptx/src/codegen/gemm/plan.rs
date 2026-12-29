@@ -3168,8 +3168,48 @@ fn ring_stage_bytes(
     }
 }
 
-/// Whether a single-step (`K <= tile_k`) single-CTA unscaled dense Blackwell `tcgen05` tile
-/// fits 2 resident CTAs/SM in both TMEM (`2 * tmem_columns <= max_tmem_columns`) and SMEM
+/// Maximum stage cap for single-CTA unscaled dense Blackwell `tcgen05` tiles that fit
+/// 2 resident CTAs/SM in both TMEM (`2 * tmem_columns <= max_tmem_columns`) and SMEM
+/// (`smem_bytes + reserved <= smem_per_sm / 2`):
+/// - Single-step (`K <= tile_k`) `128×<=128` tiles cap at 2 stages;
+/// - Shallow-K (`2..=8` K-tiles) multi-wave (`total_tiles >= 2 * sms`) `{64,128}×<=128` tiles
+///   cap at `min(k_tiles, 4)` stages so high-wave skinny-K products (e.g. readout projections)
+///   double occupancy to 2 CTAs/SM (`2 * sms` active CTAs) and hide cold-DRAM tile switches.
+pub(crate) const fn blackwell_shallow_2cta_target_stages(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile: (u32, u32, u32, u32),
+) -> u32 {
+    let (tile_m, tile_n, tile_k, cluster_ctas) = tile;
+    if !req.kind.is_dense()
+        || !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !matches!(req.scale_mode, GemmScaleMode::None)
+        || req.dtype.is_block_scaled_fp4()
+        || cluster_ctas != 1
+        || tile_k == 0
+        || tile_n == 0
+        || tile_n > 128
+    {
+        return 0;
+    }
+    let k_tiles = (req.k - 1) / tile_k + 1;
+    if k_tiles == 1 && tile_m == 128 {
+        return 2;
+    }
+    if (tile_m == 64 || tile_m == 128) && k_tiles >= 2 && k_tiles <= 8 {
+        let tiles_m = ((req.m - 1) / tile_m + 1) as u64;
+        let tiles_n = ((req.n - 1) / tile_n + 1) as u64;
+        let total_tiles = tiles_m.saturating_mul(tiles_n);
+        if total_tiles >= (facts.multiprocessors as u64).saturating_mul(2) {
+            return if k_tiles < 4 { k_tiles } else { 4 };
+        }
+    }
+    0
+}
+
+/// Whether a shallow-K single-CTA unscaled dense Blackwell `tcgen05` tile fits 2 resident
+/// CTAs/SM in both TMEM (`2 * tmem_columns <= max_tmem_columns`) and SMEM
 /// (`smem_bytes + reserved <= smem_per_sm / 2`). Shared across stage capping (`gemm_stages`),
 /// epilogue slack (`blackwell_epilogue_slack_smem`), and 2-CTA/SM persistent grid sizing.
 #[allow(clippy::too_many_arguments)]
@@ -3181,16 +3221,7 @@ pub(crate) const fn blackwell_shallow_2cta_fits(
     tmem_columns: u32,
     smem_bytes: u32,
 ) -> bool {
-    let (tile_m, tile_n, tile_k, cluster_ctas) = tile;
-    req.kind.is_dense()
-        && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(req.scale_mode, GemmScaleMode::None)
-        && !req.dtype.is_block_scaled_fp4()
-        && cluster_ctas == 1
-        && tile_k > 0
-        && req.k <= tile_k
-        && tile_m == 128
-        && tile_n <= 128
+    blackwell_shallow_2cta_target_stages(req, exec_family, facts, tile) > 0
         && tmem_columns > 0
         && tmem_columns.saturating_mul(2) <= facts.max_tmem_columns
         && smem_bytes > 0
@@ -3231,36 +3262,54 @@ fn gemm_stages(
         crate::codegen::prefetch::CP_ASYNC_PENDING + 1
     };
     let k_cap = pinned_ring_k_cap(req, streams_across_tiles, loaded, tile_k, splits);
-    // Shallow-K non-TGMM products (`k_tiles <= 2`, e.g. low-rank r=16/32 LoRA/adapter projections)
-    // complete each output tile in 1-2 K-steps. Single-step (`k_tiles == 1`) single-CTA dense
-    // Blackwell `128×<=128` tiles cap at 2 stages ONLY when 2 stages + trailer + reservation
-    // actually fit 2 CTAs/SM in both SMEM and TMEM (`blackwell_shallow_2cta_fits`), avoiding
-    // capping 1-CTA/SM tiles such as `128×128×128`; other shallow-K shapes cap at 4 stages.
-    let shallow_k_cap = if req.requested_stages == 0
-        && !req.kind.is_tgmm()
-        && tile_k > 0
-        && req.k.div_ceil(tile_k) <= 2
-    {
-        let two_stage_base = match ring_stage_bytes(
-            req, exec_family, tile_m, tile_n, tile_k, cta_group, cluster_ctas, loaded, extra_bytes,
-        ) {
-            Ok(raw) => match checked_align_up(raw, 1024) {
-                Some(stride) => stride.saturating_mul(2).saturating_add(gemm_stage_trailer_bytes(2)),
-                None => 0,
-            },
-            Err(_) => 0,
-        };
-        if blackwell_shallow_2cta_fits(
+    // Shallow-K non-TGMM products:
+    // - Single-CTA dense Blackwell `{64, 128}×<=128` tiles eligible for 2 CTAs/SM
+    //   (`blackwell_shallow_2cta_target_stages`) cap stages to the largest `s` in `min_s..=target`
+    //   fitting half-SMEM (reserving epilogue slack on multi-step tiles so TMA store stays enabled);
+    // - Other `k_tiles <= 2` shapes cap at 4 stages.
+    let shallow_k_cap = if req.requested_stages == 0 && !req.kind.is_tgmm() && tile_k > 0 {
+        let k_tiles = req.k.div_ceil(tile_k);
+        let target_2cta = blackwell_shallow_2cta_target_stages(
             req,
             exec_family,
             facts,
             (tile_m, tile_n, tile_k, cluster_ctas),
-            tmem_columns,
-            two_stage_base,
-        ) {
-            2u32
-        } else {
+        );
+        let mut cap_2cta = 0u32;
+        if target_2cta > 0
+            && let Ok(raw) = ring_stage_bytes(
+                req, exec_family, tile_m, tile_n, tile_k, cta_group, cluster_ctas, loaded, extra_bytes,
+            )
+            && let Some(stride) = checked_align_up(raw, 1024)
+        {
+            let min_s = if k_tiles >= 3 { 3u32 } else { 2u32 };
+            let ep_reserve = if k_tiles == 1 { 0u32 } else { tile_m.saturating_mul(64) };
+            let mut s = target_2cta;
+            while s >= min_s {
+                let total = stride
+                    .saturating_mul(s)
+                    .saturating_add(gemm_stage_trailer_bytes(s))
+                    .saturating_add(ep_reserve);
+                if blackwell_shallow_2cta_fits(
+                    req,
+                    exec_family,
+                    facts,
+                    (tile_m, tile_n, tile_k, cluster_ctas),
+                    tmem_columns,
+                    total,
+                ) {
+                    cap_2cta = s;
+                    break;
+                }
+                s -= 1;
+            }
+        }
+        if cap_2cta > 0 {
+            cap_2cta
+        } else if k_tiles <= 2 {
             4u32
+        } else {
+            0u32
         }
     } else {
         0u32

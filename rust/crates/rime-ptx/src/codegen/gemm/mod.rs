@@ -20046,6 +20046,131 @@ mod tests {
                 "packed-B partial sums must preserve Fixed(K) so replay cannot shift packed row stride"
             );
         }
+
+        // 4. Vectorized `ResidualAdd` partial finish behavioral witness + B300 SM saturation on
+        //    `512x2304x2304` and 2-CTA/SM shallow-K scheduling on `64x155648x{256,512}`.
+        {
+            let res_spec = Stage4GemmSpec {
+                req: GemmPlanRequest {
+                    epilogue: GemmEpilogue::ResidualAdd,
+                    ..pair_spec.req
+                },
+                ..pair_spec
+            };
+            let res_pair = emit_stage4_gemm_pair_ptx(res_spec, b300, Hooks::default())
+                .unwrap()
+                .expect("residual partial pair");
+            assert!(
+                res_pair.finish.ptx_text.contains("ld.global.v2.b32")
+                    && res_pair.finish.ptx_text.contains("st.global.v2.b32"),
+                "ResidualAdd BF16 finish must use vectorized v4/v2 path"
+            );
+            let res_in: Vec<f32> = (0..m * n)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 13) as f32 - 6.0) * 0.25)))
+                .collect();
+            let fin_grid = [
+                m as u32,
+                match res_pair.finish.formal_abi.grid_rules[1] {
+                    crate::codegen::abi::GridDimRule::Fixed(c) => c,
+                    _ => 1,
+                },
+            ];
+            let fin_res = run_ptx_grid(
+                &res_pair.finish.ptx_text,
+                fin_grid,
+                res_pair.finish.threads_per_block,
+                res_pair.finish.smem_bytes,
+                &[
+                    ("p_sums", ParamVal::Buf(0)),
+                    ("p_residual", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                ],
+                vec![
+                    sums_res.buffers[2].clone(),
+                    bf16_bytes(&res_in),
+                    vec![0x77u8; m * n * 2],
+                ],
+            );
+            let got_res = read_bf16s(&fin_res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let acc: f64 = (0..k)
+                        .map(|kk| f64::from(a[r * k + kk]) * f64::from(b[c * k + kk]))
+                        .sum();
+                    let want = bf16_to_f32(f32_to_bf16((acc as f32) + res_in[r * n + c]));
+                    assert_eq!(got_res[r * n + c], want, "residual partial finish mismatch at ({r},{c})");
+                }
+            }
+
+            let sat_spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: 512,
+                    n: 2304,
+                    k: 2304,
+                    groups: 1,
+                    persistent: true,
+                    uses_pdl: false,
+                    uses_clc: false,
+                    accumulate: false,
+                    accurate: false,
+                    tiled_scales: false,
+                    requested_tile_m: 0,
+                    requested_tile_n: 0,
+                    requested_tile_k: 0,
+                    requested_stages: 0,
+                    requested_splits: 0,
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let sat_plan = plan_stage4_gemm_with_facts(sat_spec, b300)
+                .unwrap()
+                .launch_plan
+                .unwrap();
+            let sat_ctas = (512u32.div_ceil(sat_plan.tile_m))
+                * (2304u32.div_ceil(sat_plan.tile_n * sat_plan.blackwell_a_mcast_peers()))
+                * sat_plan.splits
+                * sat_plan.cluster_ctas;
+            assert!(
+                sat_ctas >= 144,
+                "B300 512x2304x2304 dense must saturate SMs (>=144 CTAs), got {sat_ctas} ({sat_plan:?})"
+            );
+
+            for skinny_k in [256u32, 512u32] {
+                let skinny_req = GemmPlanRequest {
+                    m: 64,
+                    n: 155_648,
+                    k: skinny_k,
+                    requested_tile_m: 64,
+                    requested_tile_n: 128,
+                    requested_tile_k: 64,
+                    requested_splits: 1,
+                    ..sat_spec.req
+                };
+                let skinny_plan = derive_gemm_plan(skinny_req, b300).unwrap();
+                assert_eq!(
+                    skinny_plan.active_ctas,
+                    b300.multiprocessors * 2,
+                    "B300 64x155648x{skinny_k} 64x128x64 must reach 2 CTAs/SM: {skinny_plan:?}"
+                );
+                assert!(
+                    skinny_plan.stages >= 3 && skinny_plan.stages <= 4,
+                    "B300 64x155648x{skinny_k} 64x128x64 must keep 3..=4 half-SMEM stages: {skinny_plan:?}"
+                );
+            }
+        }
     }
 }
 

@@ -467,11 +467,11 @@ pub(crate) fn finish_threads(columns: u32, facts: NvidiaTargetFacts) -> u32 {
 }
 
 /// Whether `Launch::Finish` uses the vectorized 4-element-per-thread (`ld.global.v4.f32` +
-/// `st.global.v2.b32`/`v4.f32`) fast path: plain non-quantized BF16/F16/F32 with 4-aligned columns.
+/// `st.global.v2.b32`/`v4.f32`) fast path: plain or residual-add non-quantized BF16/F16/F32 with 4-aligned columns.
 fn finish_vectorized_v4(spec: Stage4GemmSpec, hooks: Hooks<'_>) -> bool {
     let req = spec.req;
     !req.output_dtype.is_block_quant()
-        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && matches!(req.epilogue, GemmEpilogue::Plain | GemmEpilogue::ResidualAdd)
         && hooks.epilogue().is_none()
         && !spec.epilogue_scales.any()
         && !req.accumulate
@@ -4545,6 +4545,38 @@ fn build_dense_finish(
                 body.push("bra L_SP_V4;".into());
                 body.push("L_SP_V4_END:".into());
             }
+        }
+        if matches!(req.epilogue, GemmEpilogue::ResidualAdd) {
+            match req.output_dtype {
+                GemmOutputDType::F32 => {
+                    body.extend([
+                        "shl.b64 %rd_ep_off, %rd_off, 2;".into(),
+                        "add.u64 %rd_ep_ptr, %rd_res, %rd_ep_off;".into(),
+                        "ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ep_ptr];".into(),
+                    ]);
+                }
+                GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
+                    let unpack = if matches!(req.output_dtype, GemmOutputDType::F16) {
+                        "cvt.f32.f16"
+                    } else {
+                        "cvt.f32.bf16"
+                    };
+                    body.extend([
+                        "shl.b64 %rd_ep_off, %rd_off, 1;".into(),
+                        "add.u64 %rd_ep_ptr, %rd_res, %rd_ep_off;".into(),
+                        "ld.global.v2.b32 {%b_qf16x2, %b_qpair}, [%rd_ep_ptr];".into(),
+                        format!("mov.b32 {{%h0, %h1}}, %b_qf16x2; {unpack} %f_v0, %h0; {unpack} %f_v1, %h1;"),
+                        format!("mov.b32 {{%h0, %h1}}, %b_qpair; {unpack} %f_v2, %h0; {unpack} %f_v3, %h1;"),
+                    ]);
+                }
+                _ => unreachable!("finish_vectorized_v4 only admits F32/Bf16/F16"),
+            }
+            body.extend([
+                "add.f32 %f_g, %f_g, %f_v0;".into(),
+                "add.f32 %f_u, %f_u, %f_v1;".into(),
+                "add.f32 %f_ep_tmp, %f_ep_tmp, %f_v2;".into(),
+                "add.f32 %f_ep_tmp2, %f_ep_tmp2, %f_v3;".into(),
+            ]);
         }
         match req.output_dtype {
             GemmOutputDType::F32 => {
