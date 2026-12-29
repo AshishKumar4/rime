@@ -10935,14 +10935,15 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         ]);
         let emit_frag_score_max = |body: &mut Vec<String>, cut: bool| {
             for g in 0..s_groups {
-                let base_col = g * 8;
                 let r0 = g * 4;
                 for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
-                    let col_off = base_col + col_delta;
                     if cut {
-                        body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
-                        if col_off > 0 {
-                            body.push(format!("add.u32 %r_kv_tok, %r_kv_tok, {col_off};"));
+                        if g == 0 && col_delta == 0 {
+                            body.push("add.u32 %r_kv_tok, %r_kv, %r_kv_col;".into());
+                        } else if col_delta == 1 {
+                            body.push("add.u32 %r_kv_tok, %r_kv_tok, 1;".into());
+                        } else {
+                            body.push("add.u32 %r_kv_tok, %r_kv_tok, 7;".into());
                         }
                     }
                     for (q_reg, idx, max_reg) in [(q_a, top_r, "%f_row_max0"), (q_b, bot_r, "%f_row_max1")] {
@@ -11186,17 +11187,10 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
         body.push("bar.sync 0;".into());
         body.push("setp.eq.u32 %p_lse_w, %r_col_lane, 0;".into());
         body.push("shl.b32 %r_col_base, %r_col_lane, 2;".into());
-        for (frag, o_bank, r_a, r_b, m_a, m_b, l_a, l_b) in [
-            (0u32, "%f_o", &row0, &row1, "%f_m0", "%f_m1", "%f_l0", "%f_l1"),
-            (1u32, "%f_u", &row2, &row3, "%f_m2", "%f_m3", "%f_l2", "%f_l3"),
+        for (frag, r_a, r_b, m_a, m_b, l_a, l_b) in [
+            (0u32, &row0, &row1, "%f_m0", "%f_m1", "%f_l0", "%f_l1"),
+            (1u32, &row2, &row3, "%f_m2", "%f_m3", "%f_l2", "%f_l3"),
         ] {
-            for (l, inv_l) in [(l_a, "%f_inv_l0"), (l_b, "%f_inv_l1")] {
-                body.extend([
-                    format!("setp.eq.f32 %p_zero_l, {l}, 0f00000000;"),
-                    format!("selp.f32 %f_l_safe, 0f3f800000, {l}, %p_zero_l;"),
-                ]);
-                surface::emit_reciprocal(&mut body, spec, inv_l, "%f_l_safe");
-            }
             if fused_softmax_scale(spec) {
                 for m in [m_a, m_b] {
                     body.extend([
@@ -11207,35 +11201,46 @@ fn build_mma_sync_2frag_split_kv_fwd_kernel(spec: &AttentionCodegenSpec) -> PtxK
             }
             emit_lse_store_regs(&mut body, spec, r_a, m_a, l_a, &format!("L_FA2_M{frag}_SKIP_LSE0"));
             emit_lse_store_regs(&mut body, spec, r_b, m_b, l_b, &format!("L_FA2_M{frag}_SKIP_LSE1"));
-            for (row_off, first, inv_l) in [(frag * 16, 0u32, "%f_inv_l0"), (frag * 16 + 8, 2u32, "%f_inv_l1")] {
-                if row_off == 0 {
-                    body.push("mov.u32 %r_k_row, %r_local_q;".into());
-                } else {
-                    body.push(format!("add.u32 %r_k_row, %r_local_q, {row_off};"));
-                }
-                for g in 0..o_n_tiles {
-                    let (r_even, r_odd) = (g * 4 + first, g * 4 + first + 1);
-                    body.extend([
-                        format!("mul.f32 %f_out, {o_bank}{r_even}, {inv_l};"),
-                        format!("mul.f32 %f_tmp, {o_bank}{r_odd}, {inv_l};"),
-                        format!("{pack_op} %r_a0, %f_tmp, %f_out;"),
-                    ]);
-                    emit_smem_ld_addr(
-                        &mut body,
-                        "%r_ld_a",
-                        "%r_q_addr",
-                        "%r_k_row",
-                        "%r_col_base",
-                        block_q,
-                        v_row_bytes,
-                        v_row_bytes,
-                        g * 16,
-                        false,
-                        SwizzleMode::None,
-                        "%r_swz",
-                    );
-                    body.push("st.shared.b32 [%r_ld_a], %r_a0;".into());
-                }
+            // LSE is stored; overwrite `%f_l0..3` in place with `1 / l` so all 4 rows share one swizzle per `g`.
+            for l in [l_a, l_b] {
+                body.extend([
+                    format!("setp.eq.f32 %p_zero_l, {l}, 0f00000000;"),
+                    format!("selp.f32 %f_l_safe, 0f3f800000, {l}, %p_zero_l;"),
+                ]);
+                surface::emit_reciprocal(&mut body, spec, l, "%f_l_safe");
+            }
+        }
+        // `row_bank_swizzle` has `bits <= 3`, so `row + {8, 16, 24}` share identical swizzle bits with `row`.
+        for g in 0..o_n_tiles {
+            emit_smem_ld_addr(
+                &mut body,
+                "%r_ld_a",
+                "%r_q_addr",
+                "%r_local_q",
+                "%r_col_base",
+                block_q,
+                v_row_bytes,
+                v_row_bytes,
+                g * 16,
+                false,
+                SwizzleMode::None,
+                "%r_swz",
+            );
+            for (row_off, o_bank, first, inv_l) in [
+                (0u32, "%f_o", 0u32, "%f_l0"),
+                (8, "%f_o", 2, "%f_l1"),
+                (16, "%f_u", 0, "%f_l2"),
+                (24, "%f_u", 2, "%f_l3"),
+            ] {
+                let (r_even, r_odd) = (g * 4 + first, g * 4 + first + 1);
+                let byte_off = row_off * v_row_bytes;
+                let dst = if byte_off == 0 { "[%r_ld_a]".to_string() } else { format!("[%r_ld_a + {byte_off}]") };
+                body.extend([
+                    format!("mul.f32 %f_out, {o_bank}{r_even}, {inv_l};"),
+                    format!("mul.f32 %f_tmp, {o_bank}{r_odd}, {inv_l};"),
+                    format!("{pack_op} %r_a0, %f_tmp, %f_out;"),
+                    format!("st.shared.b32 {dst}, %r_a0;"),
+                ]);
             }
         }
         body.extend([
