@@ -457,14 +457,14 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     driver.hold(handle);
     source.write(&mut stream, &values).unwrap();
     let pulled = remote.from_peer(&mut dest, &mut stream, &source, false).unwrap();
-    // The first upload reuses the download's lease. The direct peer
-    // handoff needs no further staging, even with that lease still busy.
+    // Both held small uploads pack into the reused 64 KiB pinned slab with zero new pins,
+    // and the direct peer handoff needs no further staging even while that slab is busy.
     assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
     source.write(&mut stream, &[-1.0f32; 16]).unwrap();
     driver.finish(handle);
     stream.synchronize().unwrap();
     assert_eq!(pulled.to_host::<f32>(&mut dest).unwrap(), values);
-    assert_eq!(driver.journal().iter().filter(|line| line.starts_with("pin ")).count(), 1);
+    assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
     driver.assert_no_misuse();
 }
 
@@ -2472,5 +2472,120 @@ fn event_pool_recycles_completed_events_skips_inflight_and_pinned_from_host_skip
     driver.refuse_events(false);
     assert_eq!(fbuf.to_host::<u8>(&mut fs).unwrap(), [42u8; 16]);
     drop((_invalidate, fbuf, fresh_other, fs, fresh_gpu, pinned, buf, stream));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn small_inflight_uploads_pack_into_one_pinned_slab_and_recycle() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+
+    // 1. 96 concurrent in-flight small uploads (8..32 B) held on one stream must share ONE
+    //    64 KiB pinned slab (`pin 65536`) instead of issuing 96 `cuMemHostAlloc` driver calls,
+    //    with zero cross-slice aliasing across adjacent 64-byte-aligned slots.
+    let small_bufs: Vec<Tensor> = (0..96)
+        .map(|i| {
+            let len = 8 * (1 + (i % 4)) as u64;
+            gpu.uninitialized(&mut stream, BufferDType::U8, &[len]).unwrap()
+        })
+        .collect();
+    stream.synchronize().unwrap();
+
+    let run_wave = |driver: &mut Driver,
+                    stream: &mut Stream,
+                    bufs: &[Tensor],
+                    seed: u8,
+                    step_mul: usize,
+                    want_pins: &[&str]| {
+        let before = driver.journal().len();
+        driver.hold(handle);
+        for (i, dst) in bufs.iter().enumerate() {
+            let len = dst.storage().len_bytes();
+            let payload: Vec<u8> = (0..len).map(|b| seed.wrapping_add((i * step_mul + b * 3) as u8)).collect();
+            dst.write(stream, &payload).unwrap();
+        }
+        driver.finish(handle);
+        stream.synchronize().unwrap();
+        let delta = &driver.journal()[before..];
+        let pins: Vec<&str> = delta.iter().filter(|l| l.starts_with("pin ")).map(String::as_str).collect();
+        assert_eq!(pins, want_pins, "unexpected cuMemHostAlloc sequence for upload wave");
+        assert_eq!(delta.iter().filter(|l| l.starts_with("upload ")).count(), bufs.len());
+        for (i, dst) in bufs.iter().enumerate() {
+            let len = dst.storage().len_bytes();
+            let want: Vec<u8> = (0..len).map(|b| seed.wrapping_add((i * step_mul + b * 3) as u8)).collect();
+            assert_eq!(dst.to_host::<u8>(stream).unwrap(), want, "upload slot {i} corrupted");
+        }
+    };
+    run_wave(&mut driver, &mut stream, &small_bufs, 17, 7, &["pin 65536"]);
+    // 2. Once retired, `ActiveSlab` rewinds to offset 0 in place with zero new `cuMemHostAlloc`.
+    run_wave(&mut driver, &mut stream, &small_bufs, 91, 7, &[]);
+
+    // 3. Overflowing one 64 KiB slab with 130 concurrent 512 B uploads allocates at most one
+    //    second 64 KiB slab, then recycles both slabs with zero allocations on the next wave.
+    let med_bufs: Vec<Tensor> = (0..130)
+        .map(|_| gpu.uninitialized(&mut stream, BufferDType::U8, &[512]).unwrap())
+        .collect();
+    stream.synchronize().unwrap();
+    run_wave(&mut driver, &mut stream, &med_bufs, 5, 13, &["pin 65536"]);
+    run_wave(&mut driver, &mut stream, &med_bufs, 43, 13, &[]);
+
+    // 4. Large upload (`> 32 KiB`) takes its own power-of-two bucket (`128 KiB`) without evicting
+    //    the hot 64 KiB small-upload slab.
+    let big = gpu.uninitialized(&mut stream, BufferDType::U8, &[70 * 1024]).unwrap();
+    stream.synchronize().unwrap();
+    let before_big = driver.journal().len();
+    let big_data: Vec<u8> = (0..70 * 1024).map(|i| ((i * 5 + 11) & 0xff) as u8).collect();
+    big.write(&mut stream, &big_data).unwrap();
+    stream.synchronize().unwrap();
+    let big_pins: Vec<&str> = driver.journal()[before_big..]
+        .iter()
+        .filter(|l| l.starts_with("pin "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(big_pins, ["pin 131072"]);
+    assert_eq!(big.to_host::<u8>(&mut stream).unwrap(), big_data);
+    run_wave(&mut driver, &mut stream, &small_bufs, 123, 7, &[]);
+
+    // 5. Bidirectional reuse: an idle upload slab lends itself to D2H `transfer_staging` even
+    //    when new `cuMemHostAlloc` calls are refused, and an exact-size D2H buffer on a fresh
+    //    GPU is reused by the first small H2D upload without pinning a second buffer.
+    let fresh_d2h = Gpu::open(1).unwrap();
+    let mut s_d2h = fresh_d2h.stream().unwrap();
+    let t_d2h = fresh_d2h.uninitialized(&mut s_d2h, BufferDType::U8, &[64]).unwrap();
+    t_d2h.write(&mut s_d2h, &[7u8; 64]).unwrap();
+    s_d2h.synchronize().unwrap();
+    // Idle 64 KiB upload slab lends cleanly to D2H under `cuMemHostAlloc` OOM (mask 2).
+    driver.set(b"stand_in_refuse_allocs", 2);
+    let lent = fresh_d2h.transfer_staging(64).expect("idle upload slab must lend to D2H under OOM");
+    lent.copy_from(&mut s_d2h, &t_d2h, 0, 64).unwrap();
+    s_d2h.synchronize().unwrap();
+    // SAFETY: stream has finished the 64-byte D2H copy into `lent`.
+    assert_eq!(unsafe { lent.bytes(64) }, &[7u8; 64]);
+    drop(lent);
+    // Exact-size D2H -> H2D reuse on a brand-new GPU with no prior upload slab.
+    driver.set(b"stand_in_refuse_allocs", 0);
+    let fresh_pair = Gpu::open(1).unwrap();
+    let mut s_pair = fresh_pair.stream().unwrap();
+    let t_pair = fresh_pair.zeros(&mut s_pair, BufferDType::U8, &[64]).unwrap();
+    s_pair.synchronize().unwrap();
+    let before_pair = driver.journal().len();
+    let st_pair = fresh_pair.transfer_staging(64).unwrap();
+    st_pair.copy_from(&mut s_pair, &t_pair, 0, 64).unwrap();
+    s_pair.synchronize().unwrap();
+    drop(st_pair);
+    driver.set(b"stand_in_refuse_allocs", 2);
+    t_pair.write(&mut s_pair, &[9u8; 64]).expect("first H2D upload must reuse exact-size D2H buffer");
+    driver.set(b"stand_in_refuse_allocs", 0);
+    s_pair.synchronize().unwrap();
+    let pair_pins: Vec<&str> = driver.journal()[before_pair..]
+        .iter()
+        .filter(|l| l.starts_with("pin "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(pair_pins, ["pin 64"]);
+    assert_eq!(t_pair.to_host::<u8>(&mut s_pair).unwrap(), [9u8; 64]);
+
+    drop((t_pair, s_pair, fresh_pair, t_d2h, s_d2h, fresh_d2h, big, med_bufs, small_bufs, stream, gpu));
     driver.assert_no_misuse();
 }
