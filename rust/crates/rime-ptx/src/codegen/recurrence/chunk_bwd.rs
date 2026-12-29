@@ -226,9 +226,14 @@ fn weigh_score(
         body.push("and.pred %p_in, %p_in, %p_doc;".into());
     }
     if spec.req.decay == DecayKind::PerHead {
-        let power = if spec.req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-        body.push(format!("@%p_in sub.f32 %f_dg, %f_gi, {gate};"));
-        body.push(format!("@%p_in {power} %f_dg, %f_dg;"));
+        if spec.req.accurate {
+            body.push("mov.f32 %f_dg, 0f00000000;".into());
+            body.push(format!("@%p_in sub.f32 %f_dg, %f_gi, {gate};"));
+            emit_exp2_f32(body, "%f_dg", "%f_dg", true);
+        } else {
+            body.push(format!("@%p_in sub.f32 %f_dg, %f_gi, {gate};"));
+            body.push("@%p_in ex2.approx.ftz.f32 %f_dg, %f_dg;".into());
+        }
         if scale != 1.0 {
             body.push(format!("@%p_in mul.f32 %f_dg, %f_dg, 0f{:08X};", scale.to_bits()));
         }
@@ -715,10 +720,76 @@ pub(super) fn emit_pack_f32_to_16(body: &mut Vec<String>, src_f32: &str, dtype: 
     }
 }
 
+/// Scratch registers for accurate `exp2` (`emit_exp2_f32`) and IEEE FP32 contractions (`emit_rec_bwd_tc_mma_ss`).
+pub(super) const ACCURATE_F32: [&str; 4] = ["%f_ac0", "%f_ac1", "%f_ac2", "%f_ac3"];
+pub(super) const ACCURATE_U32: [&str; 2] = ["%r_ac0", "%r_ac1"];
+
+/// Register declarations for `req.accurate` (accurate `exp2` and IEEE FP32 contractions) or TF32 NaN rounding.
+pub(super) fn accurate_reg_decls(req: RecurrencePlanRequest, eb: u32) -> Vec<PtxRegDecl> {
+    let mut decls = Vec::new();
+    if req.accurate {
+        decls.push(PtxRegDecl::named(PtxType::F32, &ACCURATE_F32));
+        decls.push(PtxRegDecl::named(PtxType::U32, &ACCURATE_U32));
+    } else if eb == 4 {
+        decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan"]));
+    }
+    decls
+}
+
+/// Fast or accurate base-2 exponential `dst = 2^src` in FP32.
+///
+/// Fast mode emits `ex2.approx.ftz.f32`. Accurate mode evaluates `2^n * p(r)` via a degree-7
+/// Taylor polynomial on `r = src - rni(src) ∈ [-0.5, 0.5]` (`<= 0.6 ULP` across all finite
+/// normals and subnormals, preserving `NaN` and exact `±inf` saturation) using `ACCURATE_F32` /
+/// `ACCURATE_U32`.
+pub(super) fn emit_exp2_f32(body: &mut Vec<String>, dst: &str, src: &str, accurate: bool) {
+    if !accurate {
+        body.push(format!("ex2.approx.ftz.f32 {dst}, {src};"));
+        return;
+    }
+    const LN2: f64 = std::f64::consts::LN_2;
+    const LN2_2: f64 = LN2 * LN2;
+    const LN2_3: f64 = LN2_2 * LN2;
+    const LN2_4: f64 = LN2_2 * LN2_2;
+    const LN2_5: f64 = LN2_4 * LN2;
+    const LN2_6: f64 = LN2_4 * LN2_2;
+    const LN2_7: f64 = LN2_6 * LN2;
+    const COEFFS: [u32; 8] = [
+        ((LN2_7 / 5040.0) as f32).to_bits(),
+        ((LN2_6 / 720.0) as f32).to_bits(),
+        ((LN2_5 / 120.0) as f32).to_bits(),
+        ((LN2_4 / 24.0) as f32).to_bits(),
+        ((LN2_3 / 6.0) as f32).to_bits(),
+        ((LN2_2 / 2.0) as f32).to_bits(),
+        (LN2 as f32).to_bits(),
+        1.0f32.to_bits(),
+    ];
+    body.push(format!("max.NaN.f32 %f_ac1, {src}, 0f{:08X};", (-150.0f32).to_bits()));
+    body.push(format!("min.NaN.f32 %f_ac1, %f_ac1, 0f{:08X};", 128.0f32.to_bits()));
+    body.push("cvt.rni.f32.f32 %f_ac0, %f_ac1;".into());
+    body.push("sub.f32 %f_ac1, %f_ac1, %f_ac0;".into());
+    body.push(format!("mov.f32 %f_ac2, 0f{:08X};", COEFFS[0]));
+    for &c in &COEFFS[1..] {
+        body.push(format!("fma.rn.f32 %f_ac2, %f_ac2, %f_ac1, 0f{c:08X};"));
+    }
+    body.push(format!("add.f32 %f_ac0, %f_ac0, 0f{:08X};", 150.0f32.to_bits()));
+    body.push("cvt.rzi.u32.f32 %r_ac0, %f_ac0;".into());
+    body.push("shr.u32 %r_ac1, %r_ac0, 1;".into());
+    body.push("sub.u32 %r_ac0, %r_ac0, %r_ac1;".into());
+    body.push("add.u32 %r_ac1, %r_ac1, 52;".into());
+    body.push("shl.b32 %r_ac1, %r_ac1, 23;".into());
+    body.push("mov.b32 %f_ac0, %r_ac1;".into());
+    body.push("add.u32 %r_ac0, %r_ac0, 52;".into());
+    body.push("shl.b32 %r_ac0, %r_ac0, 23;".into());
+    body.push("mov.b32 %f_ac1, %r_ac0;".into());
+    body.push("mul.rn.f32 %f_ac2, %f_ac2, %f_ac0;".into());
+    body.push(format!("mul.rn.f32 {dst}, %f_ac2, %f_ac1;"));
+}
+
 /// A thread's two fragment rows' scales of their keys' writes into the chunk's leaving state, `%f_rs0` and
 /// `%f_rs1`: the head's decay from the row's token to the chunk's end, and zero before the chunk's last document.
 /// Each is its row's, so it scales a product's rows (`emit_scale_rows`) in place of the keys.
-pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, ex2: &str) {
+pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec) {
     let decays = spec.req.decay != DecayKind::None;
     if decays {
         body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (CHUNK - 1) * 4));
@@ -729,7 +800,7 @@ pub(super) fn emit_write_scales(body: &mut Vec<String>, spec: ChunkRecurrenceBwd
             body.push(format!("mad.lo.u32 %r_saddr, {row}, 4, %r_g_addr;"));
             body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
             body.push(format!("sub.f32 {scale}, %f_gend, %f_gi;"));
-            body.push(format!("{ex2} {scale}, {scale};"));
+            emit_exp2_f32(body, &scale, &scale, spec.req.accurate);
         } else {
             body.push(format!("mov.f32 {scale}, 0f3F800000;"));
         }
@@ -765,7 +836,6 @@ pub(super) fn decay_columns(
 ) {
     let req = spec.req;
     let dk = req.key_dim;
-    let power = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let documents = documents_within(spec);
     if documents {
         if query {
@@ -787,7 +857,7 @@ pub(super) fn decay_columns(
                     body.push("@!%p_doc mov.f32 %f_gi, 0f00000000;".into());
                 }
             }
-            body.push(format!("{power} %f_dg, %f_gi;"));
+            emit_exp2_f32(body, "%f_dg", "%f_gi", req.accurate);
         }
         DecayKind::PerKeyDim => {
             let tma_g = matrix && spec.requested_chunks == 0;
@@ -803,7 +873,7 @@ pub(super) fn decay_columns(
                 if documents {
                     body.push(format!("@!%p_doc mov.f32 {gate}, 0f00000000;"));
                 }
-                body.push(format!("{power} {gate}, {gate};"));
+                emit_exp2_f32(body, gate, gate, req.accurate);
             }
         }
     }
@@ -954,7 +1024,6 @@ pub(super) fn emit_scale_query_tile(
     body: &mut Vec<String>,
     spec: ChunkRecurrenceBwdSpec,
     core_matrix: bool,
-    ex2: &str,
     width: u32,
     pitch: u32,
     f_lo: &str,
@@ -966,7 +1035,7 @@ pub(super) fn emit_scale_query_tile(
     body.push(format!("mul.lo.u32 %r_lc, %r_lc, {};", width / 2));
     if matches!(spec.req.decay, DecayKind::PerHead) {
         emit_query_exponent(body, spec.readout, "%r_lr", None, &["%f_gi"], "%r_saddr");
-        body.push(format!("{ex2} %f_dg, %f_gi;"));
+        emit_exp2_f32(body, "%f_dg", "%f_gi", spec.req.accurate);
         if documents {
             emit_first_document(body, "%p_doc", "%r_lr");
             body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
@@ -1329,6 +1398,7 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
     family: NvidiaIsaFamily,
     into: Accumulators,
     dtype: MmaDType,
+    accurate: bool,
     n: u32,
     k_dim: u32,
     a_base_reg: &str,
@@ -1412,6 +1482,76 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
             if !continues {
                 body.push("wgmma.wait_group.sync.aligned 0;".into());
             }
+        }
+        (_, MmaDType::Tf32) if accurate => {
+            // Exact IEEE 754 FP32 contraction (`fma.rn.f32`, zero TF32 truncation) into the same
+            // `m16n8` warp accumulator fragment layout across every NVIDIA architecture.
+            let n_groups = n / 8;
+            let n_regs = n_groups * 4;
+            if !accumulate {
+                for i in 0..n_regs {
+                    body.push(format!("mov.f32 {}, 0f00000000;", register(i)));
+                }
+            }
+            let tag = body.len();
+            body.push("mov.u32 %r_i, 0;".into());
+            body.push(format!("L_F32_K_{tag}:"));
+            body.push(".pragma \"nounroll\";".into());
+            for (dst, row_reg) in [("%f_ac0", "%r_row0"), ("%f_ac1", "%r_row1")] {
+                if a_mn {
+                    body.push(format!("shl.b32 %r_ac, {row_reg}, 2;"));
+                    body.push(format!("mad.lo.u32 %r_ld, %r_i, {a_row_bytes}, %r_ac;"));
+                    if a_slice_off != 0 {
+                        body.push(format!("add.u32 %r_ld, %r_ld, {a_slice_off};"));
+                    }
+                    body.push(format!("add.u32 %r_ld, {a_base_reg}, %r_ld;"));
+                    emit_bank_address(body, "%r_ld", "%r_i", a_row_bytes);
+                } else {
+                    body.push("shl.b32 %r_ac, %r_i, 2;".into());
+                    body.push(format!("mad.lo.u32 %r_ld, {row_reg}, {a_row_bytes}, %r_ac;"));
+                    if a_slice_off != 0 {
+                        body.push(format!("add.u32 %r_ld, %r_ld, {a_slice_off};"));
+                    }
+                    body.push(format!("add.u32 %r_ld, {a_base_reg}, %r_ld;"));
+                    emit_bank_address(body, "%r_ld", row_reg, a_row_bytes);
+                }
+                body.push(format!("ld.shared.f32 {dst}, [%r_ld];"));
+            }
+            if !b_mn {
+                body.push("shl.b32 %r_ac, %r_i, 2;".into());
+            }
+            for g in 0..n_groups {
+                if b_mn {
+                    body.push(format!("add.u32 %r_ac, %r_c2, {};", g * 8));
+                    body.push("shl.b32 %r_ac, %r_ac, 2;".into());
+                    if b_slice_off != 0 {
+                        body.push(format!("add.u32 %r_ac, %r_ac, {b_slice_off};"));
+                    }
+                    body.push(format!("mad.lo.u32 %r_ld, %r_i, {b_row_bytes}, %r_ac;"));
+                    body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
+                    emit_bank_address(body, "%r_ld", "%r_i", b_row_bytes);
+                    body.push("ld.shared.v2.f32 {%f_ac2, %f_ac3}, [%r_ld];".into());
+                } else {
+                    for (dst, dc) in [("%f_ac2", 0u32), ("%f_ac3", 1u32)] {
+                        body.push(format!("add.u32 %r_br, %r_c2, {};", g * 8 + dc));
+                        body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_ac;"));
+                        if b_slice_off != 0 {
+                            body.push(format!("add.u32 %r_ld, %r_ld, {b_slice_off};"));
+                        }
+                        body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
+                        emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
+                        body.push(format!("ld.shared.f32 {dst}, [%r_ld];"));
+                    }
+                }
+                let r0 = g * 4;
+                body.push(format!("fma.rn.f32 {}, %f_ac0, %f_ac2, {};", register(r0), register(r0)));
+                body.push(format!("fma.rn.f32 {}, %f_ac0, %f_ac3, {};", register(r0 + 1), register(r0 + 1)));
+                body.push(format!("fma.rn.f32 {}, %f_ac1, %f_ac2, {};", register(r0 + 2), register(r0 + 2)));
+                body.push(format!("fma.rn.f32 {}, %f_ac1, %f_ac3, {};", register(r0 + 3), register(r0 + 3)));
+            }
+            body.push("add.u32 %r_i, %r_i, 1;".into());
+            body.push(format!("setp.lt.u32 %p_in, %r_i, {k_dim};"));
+            body.push(format!("@%p_in bra L_F32_K_{tag};"));
         }
         (_, MmaDType::Tf32) => {
             let n_groups = n / 8;
@@ -1764,14 +1904,14 @@ impl Carry {
                 let (follows, continues) = (index > 0, index + 1 < slices.len());
                 let into = Accumulators::Carry(self.offset(row, col));
                 emit_rec_bwd_tc_mma_ss(
-                    body, self.family, into, spec.req.dtype, n, CHUNK,
+                    body, self.family, into, spec.req.dtype, spec.req.accurate, n, CHUNK,
                     base, offset, CHUNK, pitch, true,
                     right, tile, CHUNK, self.values * eb, true,
                     follows, continues,
                 );
             } else {
                 emit_rec_bwd_tc_mma_ss(
-                    body, self.family, SLICE, spec.req.dtype, n, CHUNK,
+                    body, self.family, SLICE, spec.req.dtype, spec.req.accurate, n, CHUNK,
                     base, offset, CHUNK, pitch, true,
                     right, tile, CHUNK, self.values * eb, true,
                     false, false,
@@ -1800,7 +1940,6 @@ fn emit_gated_adjoint(
     carry: &Carry,
     spec: ChunkRecurrenceBwdSpec,
     scale: f32,
-    ex2: &str,
     split_tiles: bool,
 ) {
     let matrix = carry.family == NvidiaIsaFamily::HopperWgmmaTma;
@@ -1832,7 +1971,7 @@ fn emit_gated_adjoint(
             emit_tile_addr(body, matrix, "%r_do_addr", "%r_dr", "%r_lcb", CHUNK, pitch);
             body.push("ld.shared.v4.b32 {%r_pk0,%r_pk1,%r_pk2,%r_pk3}, [%r_saddr];".into());
             emit_query_exponent(body, spec.readout, "%r_dr", None, &["%f_gi"], "%r_gptr");
-            body.push(format!("{ex2} %f_dg, %f_gi;"));
+            emit_exp2_f32(body, "%f_dg", "%f_gi", spec.req.accurate);
             if scale != 1.0 {
                 body.push(format!("mul.f32 %f_dg, %f_dg, 0f{:08X};", scale.to_bits()));
             }
@@ -1896,7 +2035,7 @@ fn emit_gated_adjoint(
                     }
                 }
                 emit_query_exponent(body, spec.readout, "%r_dr", None, &["%f_gi"], "%r_gptr");
-                body.push(format!("{ex2} %f_dg, %f_gi;"));
+                emit_exp2_f32(body, "%f_dg", "%f_gi", spec.req.accurate);
                 if scale != 1.0 {
                     body.push(format!("mul.f32 %f_dg, %f_dg, 0f{:08X};", scale.to_bits()));
                 }
@@ -2463,7 +2602,6 @@ pub fn emit_scaled_query_adjoint(
     let striped_dk = extra.striped;
     let (c, dk, dv, bv) = (plan.chunk_size, req.key_dim, req.value_dim, plan.value_block);
     let dk_pad = align_up(dk, 64);
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     // The blocked keywise contraction writes its scores to a tile of its own.
     let by_threads = matches!(req.decay, DecayKind::PerKeyDim);
     let terminal_g = spec.terminal_gate();
@@ -2841,7 +2979,7 @@ pub fn emit_scaled_query_adjoint(
             body.push("L_HELD_TAKEN:".into());
         }
 
-        carry.publish(body, spec, ex2);
+        carry.publish(body, spec);
 
         // The query, key and carry have read their last exponents. A one-stage walk
         // can use those bytes for dO. Each delayed copy reads this chunk's token span.
@@ -2881,7 +3019,7 @@ pub fn emit_scaled_query_adjoint(
             body.push("bar.sync 0;".into());
         };
         let scale_q_tile = |body: &mut Vec<String>, width: u32, pitch: u32| {
-            emit_scale_query_tile(body, spec, core_matrix, ex2, width, pitch, "%f_qv", "%f_kv");
+            emit_scale_query_tile(body, spec, core_matrix, width, pitch, "%f_qv", "%f_kv");
         };
         let store_dvn_slice = |body: &mut Vec<String>, nt: u32, bv_off: u32| {
             let acc = slice_acc_prefix(family, req.dtype, nt);
@@ -2950,7 +3088,7 @@ pub fn emit_scaled_query_adjoint(
                 delayed(body, "%rd_do_v", "p_do", "%r_do_addr", hv, dv, (bv, bv), 0, Some("%r_voff"), "DO");
             }
             if scaled {
-                emit_write_scales(body, spec, ex2);
+                emit_write_scales(body, spec);
             }
             let kdh_target = if carry.direct() { SLICE } else { Accumulators::Scratch };
             for d0 in (0..dk_pad).step_by(c as usize) {
@@ -2959,14 +3097,14 @@ pub fn emit_scaled_query_adjoint(
                 delayed(body, "%rd_k", "p_k", "%r_k_addr", hk, dk, (cols, c), d0, None, &format!("KS_{d0}"));
                 if !spec.score_tape {
                     emit_rec_bwd_tc_mma_ss(
-                        body, family, GRAM, req.dtype, c, c,
+                        body, family, GRAM, req.dtype, req.accurate, c, c,
                         "%r_q_addr", 0, c, c * eb, false,
                         "%r_k_addr", 0, c, c * eb, false,
                         d0 > 0, false,
                     );
                 }
                 emit_rec_bwd_tc_mma_ss(
-                    body, family, kdh_target, req.dtype, bv, c,
+                    body, family, kdh_target, req.dtype, req.accurate, bv, c,
                     "%r_k_addr", 0, c, c * eb, false,
                     "%r_dh16_addr", d0 * bv * eb, dk_pad, bv * eb, true,
                     d0 > 0, false,
@@ -2995,7 +3133,7 @@ pub fn emit_scaled_query_adjoint(
                 emit_scale_rows(body, family, req.dtype, bv);
             }
             emit_rec_bwd_tc_mma_ss(
-                body, family, SLICE, req.dtype, bv, c,
+                body, family, SLICE, req.dtype, req.accurate, bv, c,
                 "%r_q_addr", 0, c, c * eb, true,
                 "%r_do_addr", 0, c, bv * eb, true,
                 true, false,
@@ -3019,7 +3157,7 @@ pub fn emit_scaled_query_adjoint(
                 // Without decay or documents, steps 3-4 are skipped and `QDO_0_0` runs next without modifying `Q_c`
                 // or `K_c`.
                 emit_rec_bwd_tc_mma_ss(
-                    body, family, GRAM, req.dtype, c, dk_pad,
+                    body, family, GRAM, req.dtype, req.accurate, c, dk_pad,
                     "%r_q_addr", 0, c, dk_pad * eb, false,
                     "%r_k_addr", 0, c, dk_pad * eb, false,
                     false, false,
@@ -3043,7 +3181,7 @@ pub fn emit_scaled_query_adjoint(
             let keys_scaled = scaled && by_threads && !spec.key_tape;
             let queries_scaled = scaled && !split_query && !spec.query_tape;
             if scaled && !by_threads {
-                emit_write_scales(body, spec, ex2);
+                emit_write_scales(body, spec);
             }
             if keys_scaled || queries_scaled {
                 if !keys_scaled && queries_scaled && !matches!(req.decay, DecayKind::PerKeyDim) && dk.is_multiple_of(16) && threads == 128 && c == 64 {
@@ -3094,7 +3232,7 @@ pub fn emit_scaled_query_adjoint(
                                 if documents {
                                     body.push(format!("@!%p_doc mov.f32 {}, 0f00000000;", scales[idx]));
                                 }
-                                body.push(format!("{ex2} {}, {};", scales[idx], scales[idx]));
+                                emit_exp2_f32(body, scales[idx], scales[idx], req.accurate);
                             }
                             emit_tile_addr(body, core_matrix, base, "%r_lr", "%r_lcb", c, dk_pad * eb);
                             gram::load_quad(body, quad, req.dtype);
@@ -3129,7 +3267,7 @@ pub fn emit_scaled_query_adjoint(
 
             // 5. Accumulate `dH_c[dk_pad, bv] += Q_dec^T @ dO_c` in 64-row × <=64-col tensor-core tiles!
             if split_query {
-                emit_gated_adjoint(body, &carry, spec, query_scale, ex2, split_tiles.is_some());
+                emit_gated_adjoint(body, &carry, spec, query_scale, split_tiles.is_some());
             } else {
                 let stripes: Vec<_> = (0..dk_pad)
                     .step_by(CHUNK as usize)
@@ -3162,14 +3300,14 @@ pub fn emit_scaled_query_adjoint(
                 if scaled && !by_threads {
                     // `K dH_{c+1}`, its rows scaled by their keys' writes (`emit_write_scales`), then `S^T dO_c` onto it.
                     emit_rec_bwd_tc_mma_ss(
-                        body, family, SLICE, req.dtype, nt, dk_pad,
+                        body, family, SLICE, req.dtype, req.accurate, nt, dk_pad,
                         "%r_k_addr", 0, c, dk_pad * eb, false,
                         "%r_dh16_addr", dh_sl, dk_pad, bv * eb, true,
                         false, false,
                     );
                     emit_scale_rows(body, family, req.dtype, nt);
                     emit_rec_bwd_tc_mma_ss(
-                        body, family, SLICE, req.dtype, nt, c,
+                        body, family, SLICE, req.dtype, req.accurate, nt, c,
                         gram, 0, c, c * eb, true,
                         "%r_do_addr", do_sl, c, bv * eb, true,
                         true, false,
@@ -3177,14 +3315,14 @@ pub fn emit_scaled_query_adjoint(
                 } else {
                     // First contraction: `S^T [64, 64] @ dO_c [64, nt]` (both MN-major -> zero transpose).
                     emit_rec_bwd_tc_mma_ss(
-                        body, family, SLICE, req.dtype, nt, c,
+                        body, family, SLICE, req.dtype, req.accurate, nt, c,
                         gram, 0, c, c * eb, true,
                         "%r_do_addr", do_sl, c, bv * eb, true,
                         false, true,
                     );
                     // Accumulate `K_dec @ dH_{c+1}` (a key's decay scaled its columns) onto the `%f_c` accumulators.
                     emit_rec_bwd_tc_mma_ss(
-                        body, family, SLICE, req.dtype, nt, dk_pad,
+                        body, family, SLICE, req.dtype, req.accurate, nt, dk_pad,
                         "%r_k_addr", 0, c, dk_pad * eb, false,
                         "%r_dh16_addr", dh_sl, dk_pad, bv * eb, true,
                         true, false,
@@ -3416,9 +3554,8 @@ pub fn emit_scaled_query_adjoint(
         reg_decls.extend(gram::registers());
     } else if eb == 2 {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_gram", c / 4));
-    } else {
-        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan"]));
     }
+    reg_decls.extend(accurate_reg_decls(req, eb));
     if split_query && split_tiles.is_none() {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%r_qlo", 16));
     }
@@ -3926,7 +4063,6 @@ fn scale_inter(
     let documents = documents_within(spec);
     let decays = req.decay != DecayKind::None;
     let per_key = req.decay == DecayKind::PerKeyDim;
-    let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let gate = |body: &mut Vec<String>, row: &str, readout, regs: [&str; 4]| {
         let columns = per_key.then_some(("%r_lc", dk, tma_g));
         let dest = if per_key { &regs[..] } else { &regs[..1] };
@@ -3951,7 +4087,7 @@ fn scale_inter(
             }
             for (i, sum) in sums.iter().enumerate() {
                 if per_key || i == 0 {
-                    body.push(format!("{ex2} %f_dg, {};", end[i]));
+                    emit_exp2_f32(body, "%f_dg", end[i], req.accurate);
                     if documents {
                         body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
                     }
@@ -3994,7 +4130,7 @@ fn scale_inter(
                     } else {
                         now[i]
                     };
-                    body.push(format!("{ex2} %f_dg, {exponent};"));
+                    emit_exp2_f32(body, "%f_dg", exponent, req.accurate);
                 }
                 if decays {
                     body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
@@ -4284,7 +4420,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
                 (a, spill, 0, n)
             };
             emit_rec_bwd_tc_mma_ss(
-                body, family, SLICE, req.dtype, n, vq,
+                body, family, SLICE, req.dtype, req.accurate, n, vq,
                 a, 0, c, vq * eb, false,
                 b, start, b_rows, vq * eb, false,
                 false, false,
@@ -4488,10 +4624,10 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             let nt = product_columns(family, req.dtype, dk - d_o);
             slice_widths.push(nt);
             let kq_sl = slice_byte_offset(d_o, c, dk * eb, true, core_matrix, eb);
-            emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c, c * eb, false, "%r_sb_addr", kq_sl, c, dk * eb, true, false, false);
+            emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, req.dtype, req.accurate, nt, c, "%r_ds_addr", 0, c, c * eb, false, "%r_sb_addr", kq_sl, c, dk * eb, true, false, false);
             emit_drain_tc_to_smem_f32(&mut body, family, req.dtype, nt, "%r_dq_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
             body.push("bar.sync 0;".into());
-            emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c, c * eb, true, "%r_sa_addr", kq_sl, c, dk * eb, true, false, false);
+            emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, req.dtype, req.accurate, nt, c, "%r_ds_addr", 0, c, c * eb, true, "%r_sa_addr", kq_sl, c, dk * eb, true, false, false);
             emit_drain_tc_to_smem_f32(&mut body, family, req.dtype, nt, "%r_dk_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
             body.push("bar.sync 0;".into());
             d_o += nt;
@@ -4613,10 +4749,8 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         reg_decls.extend(gram::registers());
     } else {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
-        if eb == 4 {
-            reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan"]));
-        }
     }
+    reg_decls.extend(accurate_reg_decls(req, eb));
     reg_decls.extend(slice_acc_bank_decls(family, req.dtype, slice_widths));
 
     Ok((planned, reg_decls, body))

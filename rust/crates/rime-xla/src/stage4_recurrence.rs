@@ -3322,6 +3322,71 @@ mod tests {
         let mut bwd_bad = bwd_narrow;
         bwd_bad.attrs.push(wide);
         assert!(!matches!(plan_region(&bwd_bad), Ok(PlanOutcome::Accepted(_))), "wide bwd_dq_dh requires fp32 dV_new");
+
+        // Accurate-forms fp32 linear scan (`accurate=true`, IEEE FP32 FMA + accurate exp2) across all four
+        // launches (`ChunkFwdH`, `ChunkFwdO`, `ChunkBwdDqDh`, `ChunkBwdWyKey`): planned, RXR4 round-tripped,
+        // distinct symbols from TF32 (`accurate=false`), while bf16 accurate forward launches stay declined.
+        {
+            let f32_k = || tensor(Dtype::F32, &[b, t, hk, d]);
+            let f32_v = || tensor(Dtype::F32, &[b, t, hv, d]);
+            let acc_cases: [(&str, Vec<TensorDesc>, Vec<TensorDesc>, Vec<(&str, AttrValue)>); 4] = [
+                (
+                    COMPOSITE_RECURRENCE_CHUNK_H,
+                    vec![f32_k(), f32_v(), gates(), gates(), state()],
+                    vec![chunks(), state()],
+                    vec![
+                        ("delta_rule", AttrValue::Bool(false)),
+                        ("has_write_gate", AttrValue::Bool(true)),
+                        ("has_state_in", AttrValue::Bool(true)),
+                        ("has_state_out", AttrValue::Bool(true)),
+                    ],
+                ),
+                (
+                    COMPOSITE_RECURRENCE_CHUNK_O,
+                    vec![f32_k(), f32_k(), f32_v(), chunks(), gates()],
+                    vec![f32_v()],
+                    vec![],
+                ),
+                (
+                    COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+                    vec![f32_k(), f32_k(), f32_v(), gates()],
+                    vec![chunks(), state(), f32_v()],
+                    vec![("delta_rule", AttrValue::Bool(false))],
+                ),
+                (
+                    COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+                    vec![f32_k(), f32_k(), f32_v(), f32_v(), chunks(), chunks(), gates()],
+                    vec![f32_v(), f32_v(), gates()],
+                    vec![("delta_rule", AttrValue::Bool(false))],
+                ),
+            ];
+            for (name, ops, rets, extra) in acc_cases {
+                let mut fast = request(name, ops, rets, false);
+                fast.attrs.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
+                let PlanOutcome::Accepted(fast_plan) = plan_region(&fast).unwrap() else {
+                    panic!("fast f32 {name} must be accepted");
+                };
+                let fast_sym = compile_planned(&fast, &fast_plan).entry_symbol;
+                let mut acc = fast;
+                acc.attrs.push(("accurate".into(), AttrValue::Bool(true)));
+                let PlanOutcome::Accepted(acc_plan) = plan_region(&acc).unwrap() else {
+                    panic!("accurate f32 {name} must be accepted");
+                };
+                let decoded = Stage4RecurrencePlan::decode(&acc_plan.backend_config).unwrap();
+                assert_eq!(decoded.encode().unwrap(), acc_plan.backend_config);
+                assert!(decoded.accurate);
+                let acc_sym = compile_planned(&acc, &acc_plan).entry_symbol;
+                assert_ne!(acc_sym, fast_sym, "{name} accurate symbol must differ from fast TF32");
+            }
+            let mut bf16_acc = request(
+                COMPOSITE_RECURRENCE_CHUNK_O,
+                vec![keys(), keys(), tokens(d), chunks(), gates()],
+                vec![tokens(d)],
+                false,
+            );
+            bf16_acc.attrs.push(("accurate".into(), AttrValue::Bool(true)));
+            assert!(!matches!(plan_region(&bf16_acc), Ok(PlanOutcome::Accepted(_))), "bf16 accurate ChunkFwdO declined");
+        }
         // The output launch weighing each token's own write before its update (`has_own`, `F32 [Hv, Dk]` after the
         // decays; RWKV6's bonus): planned, round-tripped and compiled to its own kernel; after the update, whose
         // scores' diagonal is the token's write itself, it declines the weight.
