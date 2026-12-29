@@ -686,16 +686,11 @@ pub const fn align_up(val: u32, align: u32) -> u32 {
 }
 
 /// Derives Hopper (`sm_90a`) warp-specialized `setmaxnreg.{dec,inc}` register budgets
-/// `(prod_dec_regs, cons_inc_regs)` mechanically from the CTA 65,536-register pool (`65536 / (n_wgs * 128)`)
-/// for a requested producer register target `target_prod_regs` (rounded down to an 8-reg multiple >= 24),
-/// clamping `n_wgs` to hardware CTA capacity `[2, 8]` (256..=1024 threads): the entry count at most 248
-/// (`.maxnreg` holds 255, in steps of 8), the consumers' at most 256 (`setmaxnreg`'s range, 24 to 256),
-/// always 8-aligned with `prod_dec * 128 * prod_wgs + cons_inc * 128 * cons_wgs <= 65536`.
-pub const fn hopper_setmaxnreg_budgets_with_prod(
-    total_wgs: u32,
-    prod_wgs: u32,
-    target_prod_regs: u32,
-) -> (u32, u32) {
+/// `(prod_dec_regs, cons_inc_regs)` mechanically from the CTA 65,536-register pool (`65536 / (n_wgs * 128)`),
+/// clamping `n_wgs` to hardware CTA capacity `[2, 8]` (256..=1024 threads): the entry count at most 248 (`.maxnreg` holds
+/// 255, in steps of 8), the consumers' at most 256 (`setmaxnreg`'s range, 24 to 256), always 8-aligned with
+/// `prod_dec * 128 * prod_wgs + cons_inc * 128 * cons_wgs <= 65536`.
+pub const fn hopper_setmaxnreg_budgets(total_wgs: u32, prod_wgs: u32) -> (u32, u32) {
     let n_wgs = if total_wgs < 2 {
         2
     } else if total_wgs > 8 {
@@ -713,12 +708,10 @@ pub const fn hopper_setmaxnreg_budgets_with_prod(
     let c_wgs = n_wgs - p_wgs;
     let raw_entry = (65536 / (n_wgs * 128)) / 8 * 8;
     let entry_regs = if raw_entry > 248 { 248 } else { raw_entry };
-    let target = (target_prod_regs / 8) * 8;
-    let prod_cap = if target < 24 { 24 } else { target };
-    let prod_dec = if entry_regs < prod_cap {
+    let prod_dec = if entry_regs < 40 {
         if entry_regs < 24 { 24 } else { entry_regs }
     } else {
-        prod_cap
+        40
     };
     let rem = (entry_regs * n_wgs).saturating_sub(prod_dec * p_wgs);
     let raw_cons = (rem / c_wgs) / 8 * 8;
@@ -730,11 +723,6 @@ pub const fn hopper_setmaxnreg_budgets_with_prod(
         raw_cons
     };
     (prod_dec, cons_inc)
-}
-
-/// Default Hopper (`sm_90a`) warp-specialized `setmaxnreg.{dec,inc}` budgets with a 40-register producer budget.
-pub const fn hopper_setmaxnreg_budgets(total_wgs: u32, prod_wgs: u32) -> (u32, u32) {
-    hopper_setmaxnreg_budgets_with_prod(total_wgs, prod_wgs, 40)
 }
 
 /// Complete certified PTX kernel artifact shared across all families (GEMM, Attention, Recurrence),
@@ -1044,8 +1032,6 @@ mod tests {
                 assert!(p * 128 * p_wgs + c * 128 * c_wgs <= 65536);
             }
         }
-        assert_eq!(hopper_setmaxnreg_budgets_with_prod(3, 1, 24), (24, 240));
-        assert_eq!(24 * 128 + 240 * 128 * 2, 504 * 128);
     }
 
     #[test]

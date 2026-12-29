@@ -39,8 +39,7 @@ use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major,
-    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, hopper_setmaxnreg_budgets_with_prod,
-    swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::prefetch::{
     Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
@@ -8855,13 +8854,14 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         && !spec.surface.fill
         && !spec.softcap;
     // Derive Hopper `setmaxnreg` budgets strictly within the CTA's allocated entry pool
-    // (`3 * 168 = 504` WG-regs -> `(40, 232)` default, or `(24, 240)` = `24 + 2 * 240 = 504` exact for
-    // simple `!skip_bits` split-grad `kv_split` producers, giving consumers `+8` regs with zero overlap loss).
-    // When derived consumer live registers (`dK`+`dV`+`S`+`dP` + surface) exceed `cons_inc_regs`, split into
-    // `dV` then `dK+dQ` walks with disjoint live ranges (`%f_dv` dead before `%f_dk` starts) -> -64 physical regs.
-    let prod_target_regs = if consumer_wgs == 2 && kv_split && split && !skip_bits { 24 } else { 40 };
-    let (prod_dec_regs, cons_inc_regs) =
-        hopper_setmaxnreg_budgets_with_prod(1 + consumer_wgs, 1, prod_target_regs);
+    // (`3 * 168 = 504` WG-regs -> `(40, 232)` default; for simple `!skip_bits` split-grad `kv_split`,
+    // shift 16 producer regs across the 2 consumers (`(40 - 16, 232 + 8) = (24, 240)`, exact same `504` pool)).
+    let (base_prod_regs, base_cons_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
+    let (prod_dec_regs, cons_inc_regs) = if consumer_wgs == 2 && kv_split && split && !skip_bits {
+        (base_prod_regs - 16, base_cons_regs + 8)
+    } else {
+        (base_prod_regs, base_cons_regs)
+    };
     let two_walk_wide = hopper_bwd_two_walk_wide(
         spec.dtype,
         keys_walk,
