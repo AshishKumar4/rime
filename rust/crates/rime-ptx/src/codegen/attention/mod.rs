@@ -4574,11 +4574,18 @@ pub(super) fn emit_composed_place(
     if flat.modes.len() == 3 {
         let atom_bytes = flat.modes[0].shape as u32;
         let atom_stride = flat.modes[1].stride as u32;
-        body.extend([
-            format!("div.u32 {tmp}, {col}, {atom_bytes};"),
-            format!("rem.u32 {col}, {col}, {atom_bytes};"),
-            format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {col};"),
-        ]);
+        if atom_bytes.is_power_of_two() {
+            body.extend([
+                format!("shr.u32 {tmp}, {col}, {};", atom_bytes.trailing_zeros()),
+                format!("and.b32 {col}, {col}, {};", atom_bytes - 1),
+            ]);
+        } else {
+            body.extend([
+                format!("div.u32 {tmp}, {col}, {atom_bytes};"),
+                format!("rem.u32 {col}, {col}, {atom_bytes};"),
+            ]);
+        }
+        body.push(format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {col};"));
         crate::codegen::tma::emit_swizzle(body, dst, col, composed.swizzle);
         body.push(format!("mad.lo.u32 {dst}, {tmp}, {atom_stride}, {dst};"));
     } else {
@@ -5371,13 +5378,13 @@ fn emit_publish_fwd_sparse_meta(
             "mul.wide.u32 %rd_sf, %r_bt_q, 4;".into(),
             "add.u64 %rd_sf_ptr, %rd_sf_kids, %rd_sf;".into(),
             "ld.global.u32 %r_bt_prev, [%rd_sf_ptr];".into(),
-            format!("st.shared.u32 [%r_bt_t + {}], %r_bt_prev;", smem.v_kids_off),
             format!("add.u32 %r_bt_q, {kv_reg}, %r_lane;"),
             "add.u32 %r_bt_q, %r_bt_q, 32;".into(),
             "min.u32 %r_bt_q, %r_bt_q, %r_sf_kv_last;".into(),
             "mul.wide.u32 %rd_sf, %r_bt_q, 4;".into(),
             "add.u64 %rd_sf_ptr, %rd_sf_kids, %rd_sf;".into(),
             "ld.global.u32 %r_bt_next, [%rd_sf_ptr];".into(),
+            format!("st.shared.u32 [%r_bt_t + {}], %r_bt_prev;", smem.v_kids_off),
             format!("st.shared.u32 [%r_bt_t + {}], %r_bt_next;", smem.v_kids_off + 128),
             "min.s32 %r_bt_v, %r_bt_prev, %r_bt_next;".into(),
             "max.s32 %r_bt_any, %r_bt_prev, %r_bt_next;".into(),
@@ -7240,31 +7247,23 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.extend([
             "add.u32 %r_bt_t, %r_bt_t, %r_bt_v;".into(),
             format!("ld.shared.v2.u32 {{%r_vm0, %r_vm1}}, [%r_bt_t + {}];", smem_cfg.v_bits_off),
+            // Intersect `[%r_vm_lo, %r_vm_hi)` with `[%r_kv, %r_kv + 64)` in one 64-bit shift mask.
+            "add.u32 %r_vm_t, %r_kv, 64;".into(),
+            "min.u32 %r_bt_v, %r_vm_hi, %r_vm_t;".into(),
+            "max.u32 %r_bt_q, %r_vm_lo, %r_kv;".into(),
+            "setp.lt.u32 %p_vm, %r_bt_q, %r_bt_v;".into(),
+            "sub.u32 %r_vm_t, %r_bt_v, %r_bt_q;".into(),
+            "sub.u32 %r_bt_q, %r_bt_q, %r_kv;".into(),
+            "sub.u32 %r_vm_t, 64, %r_vm_t;".into(),
+            "shr.u64 %rd_tmp, 0xFFFFFFFFFFFFFFFF, %r_vm_t;".into(),
+            "shl.b64 %rd_tmp, %rd_tmp, %r_bt_q;".into(),
+            "selp.b64 %rd_tmp, %rd_tmp, 0, %p_vm;".into(),
+            "cvt.u32.u64 %r_bt_v, %rd_tmp;".into(),
+            "and.b32 %r_vm0, %r_vm0, %r_bt_v;".into(),
+            "shr.u64 %rd_tmp, %rd_tmp, 32;".into(),
+            "cvt.u32.u64 %r_bt_v, %rd_tmp;".into(),
+            "and.b32 %r_vm1, %r_vm1, %r_bt_v;".into(),
         ]);
-        for (base_off, dst) in [(0u32, "%r_vm0"), (32u32, "%r_vm1")] {
-            if base_off == 0 {
-                body.push("mov.u32 %r_bt_q, %r_kv;".into());
-            } else {
-                body.push(format!("add.u32 %r_bt_q, %r_kv, {base_off};"));
-            }
-            body.extend([
-                "setp.gt.u32 %p_vm, %r_vm_lo, %r_bt_q;".into(),
-                "sub.u32 %r_vm_t, %r_vm_lo, %r_bt_q;".into(),
-                "selp.u32 %r_vm_t, %r_vm_t, 0, %p_vm;".into(),
-                "min.u32 %r_vm_t, %r_vm_t, 32;".into(),
-                "mov.u32 %r_bt_v, 0xFFFFFFFF;".into(),
-                "shl.b32 %r_bt_v, %r_bt_v, %r_vm_t;".into(),
-                format!("and.b32 {dst}, {dst}, %r_bt_v;"),
-                "setp.gt.u32 %p_vm, %r_vm_hi, %r_bt_q;".into(),
-                "sub.u32 %r_vm_t, %r_vm_hi, %r_bt_q;".into(),
-                "selp.u32 %r_vm_t, %r_vm_t, 0, %p_vm;".into(),
-                "min.u32 %r_vm_t, %r_vm_t, 32;".into(),
-                "sub.u32 %r_vm_t, 32, %r_vm_t;".into(),
-                "mov.u32 %r_bt_v, 0xFFFFFFFF;".into(),
-                "shr.u32 %r_bt_v, %r_bt_v, %r_vm_t;".into(),
-                format!("and.b32 {dst}, {dst}, %r_bt_v;"),
-            ]);
-        }
         if spec.surface.spans.is_some_and(|s| s.ids) {
             body.extend([
                 "shl.b32 %r_bt_t, %r_sm_stage, 3;".into(),
@@ -7300,7 +7299,15 @@ fn build_blackwell_tcgen05_attn_kernel(
             }
             body.push("L_SM_DOC_DONE:".into());
         }
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        // Warp-uniform all-visible test overlapped behind the in-flight TMEM score loads: interior dense/QSA
+        // tiles skip all 64 per-column bit tests and selects (-192 ALU insns/tile).
+        body.extend([
+            "and.b32 %r_vm_t, %r_vm0, %r_vm1;".into(),
+            "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
+            "vote.sync.ballot.b32 %r_vm_t, %p_vm, 0xffffffff;".into(),
+            "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
+            "tcgen05.wait::ld.sync.aligned;".into(),
+        ]);
         if fused_scale {
             body.push("@%p_pos_scale bra L_SM_PS_META_DONE;".into());
             for col in 0..spec.block_kv {
@@ -7308,21 +7315,30 @@ fn build_blackwell_tcgen05_attn_kernel(
             }
             body.push("L_SM_PS_META_DONE:".into());
         }
-        for col in 0..spec.block_kv {
-            let sr = format!("%f_s{col}");
-            let vm = if col < 32 { "%r_vm0" } else { "%r_vm1" };
-            let acc = rmax_lanes[(col & 3) as usize];
-            if !fused_scale {
-                body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
+        let emit_meta_scores = |body: &mut Vec<String>, masked: bool| {
+            for col in 0..spec.block_kv {
+                let sr = format!("%f_s{col}");
+                let acc = rmax_lanes[(col & 3) as usize];
+                if !fused_scale {
+                    body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
+                }
+                emit_forward_softcap(body, spec, &sr);
+                if masked {
+                    let vm = if col < 32 { "%r_vm0" } else { "%r_vm1" };
+                    body.extend([
+                        format!("and.b32 %r_vm_t, {vm}, {};", 1u32 << (col & 31)),
+                        "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
+                        format!("selp.f32 {sr}, {sr}, 0fFF800000, %p_mask;"),
+                    ]);
+                }
+                body.push(format!("max.f32 {acc}, {acc}, {sr};"));
             }
-            emit_forward_softcap(&mut body, spec, &sr);
-            body.extend([
-                format!("and.b32 %r_vm_t, {vm}, {};", 1u32 << (col & 31)),
-                "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
-                format!("selp.f32 {sr}, {sr}, 0fFF800000, %p_mask;"),
-                format!("max.f32 {acc}, {acc}, {sr};"),
-            ]);
-        }
+        };
+        body.push("@!%p_vm bra L_SM_META_MASKED;".into());
+        emit_meta_scores(&mut body, false);
+        body.extend(["bra L_SM_META_SCORED;".into(), "L_SM_META_MASKED:".into()]);
+        emit_meta_scores(&mut body, true);
+        body.push("L_SM_META_SCORED:".into());
     } else if in_regs {
         for chunk in 0..chunks {
             body.extend([
@@ -11954,6 +11970,156 @@ pub(crate) mod tests {
                 }
             }
         }
+
+        // `CodeScales::Block32` vectorized scale gathers (`align ∈ {2, 4, 8}`) preserve 1-byte ABI
+        // starts across Ampere/Hopper/Blackwell and match FP64 truth for both aligned and +1B-shifted
+        // scale pointers (proving both the vectorized path and byte fallback).
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid_3d, s32_bytes,
+        };
+        let fp8_e4m3_to_f64 = |b: u8| -> f64 {
+            let sign = if (b & 0x80) != 0 { -1.0 } else { 1.0 };
+            let exp = (b >> 3) & 0x0F;
+            let mant = b & 0x07;
+            if exp == 0 {
+                sign * (f64::from(mant) * 2.0f64.powi(-9))
+            } else {
+                sign * (1.0 + f64::from(mant) / 8.0) * 2.0f64.powi(i32::from(exp) - 7)
+            }
+        };
+        for (hd, dv) in [(128u32, 64u32), (256u32, 256u32)] {
+            for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_test_block32_{hd}_{dv}_{sm:?}"),
+                    target_sm: sm,
+                    direction: AttentionDirection::Forward,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: hd,
+                    value_dim: dv,
+                    stages: if hd == 256 && sm == TargetSm::Sm80 { 1 } else { 2 },
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: false,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    gqa_ratio: 1,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bhsd,
+                        heads: 1,
+                        cache: Some(KeyCache {
+                            pages: None,
+                            sources: false,
+                            partials: false,
+                            codes: Some(Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 }),
+                        }),
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let emitted = emit_attention_ptx(&spec)
+                    .unwrap_or_else(|e| panic!("block32 {hd}x{dv} {sm:?}: {e}"));
+                let abi = &emitted.formal_abi;
+                let find_arg = |name: &str| {
+                    emitted.module.kernels[0]
+                        .params
+                        .iter()
+                        .zip(&abi.param_roles)
+                        .find_map(|(p, r)| match r {
+                            crate::codegen::abi::FormalParamRole::DeviceArg(a) if p.name == name => Some(usize::from(*a)),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {name} arg"))
+                };
+                assert_eq!(abi.starts.args[find_arg("ptr_key_code_scales")], 1, "block32 {hd}x{dv} {sm:?} K scales must keep 1B ABI start");
+                assert_eq!(abi.starts.args[find_arg("ptr_value_code_scales")], 1, "block32 {hd}x{dv} {sm:?} V scales must keep 1B ABI start");
+
+                if sm == TargetSm::Sm80 {
+                    let (sq, skv, cap) = (2usize, 70usize, 72usize);
+                    let (hdu, dvu) = (hd as usize, dv as usize);
+                    let scale = 1.0 / (hdu as f64).sqrt();
+                    let scale_log2e = (scale * std::f64::consts::LOG2_E) as f32;
+                    let q_f32: Vec<f32> = (0..sq * hdu)
+                        .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.08)))
+                        .collect();
+                    let q_bytes: Vec<u8> = q_f32.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect();
+                    // Finite non-NaN E4M3 codes (0x20..0x5F) + E8M0 scale exponents (124..130).
+                    let k_codes: Vec<u8> = (0..cap * hdu).map(|i| (0x20 + ((i * 5 + 3) % 48) as u8) | if i % 3 == 0 { 0x80 } else { 0 }).collect();
+                    let v_codes: Vec<u8> = (0..cap * dvu).map(|i| (0x20 + ((i * 11 + 1) % 48) as u8) | if i % 2 == 0 { 0x80 } else { 0 }).collect();
+                    let k_exp: Vec<u8> = (0..cap * (hdu / 32)).map(|i| 124 + ((i * 3 + 1) % 6) as u8).collect();
+                    let v_exp: Vec<u8> = (0..cap * (dvu / 32)).map(|i| 124 + ((i * 5 + 2) % 6) as u8).collect();
+                    let decode_row = |codes: &[u8], exps: &[u8], row: usize, w: usize| -> Vec<f64> {
+                        (0..w)
+                            .map(|c| {
+                                let raw = fp8_e4m3_to_f64(codes[row * w + c]);
+                                let s = f64::from(f32::from_bits(u32::from(exps[row * (w / 32) + c / 32]) << 23));
+                                f64::from(bf16_to_f32(f32_to_bf16((raw * s) as f32)))
+                            })
+                            .collect()
+                    };
+                    let mut ref_o = vec![0.0f64; sq * dvu];
+                    for qi in 0..sq {
+                        let q_row = &q_f32[qi * hdu..(qi + 1) * hdu];
+                        let mut scores = vec![0.0f64; skv];
+                        let mut peak = f64::NEG_INFINITY;
+                        for (ki, score) in scores.iter_mut().enumerate() {
+                            let kd = decode_row(&k_codes, &k_exp, ki, hdu);
+                            let dot: f64 = q_row.iter().zip(&kd).map(|(&qv, &kv)| f64::from(qv) * kv).sum();
+                            *score = dot * scale;
+                            peak = peak.max(*score);
+                        }
+                        let exps: Vec<f64> = scores.iter().map(|&s| (s - peak).exp()).collect();
+                        let denom: f64 = exps.iter().sum();
+                        let out_row = &mut ref_o[qi * dvu..(qi + 1) * dvu];
+                        for (ki, &ev) in exps.iter().enumerate() {
+                            let p = ev / denom;
+                            let vd = decode_row(&v_codes, &v_exp, ki, dvu);
+                            for (dst, &vv) in out_row.iter_mut().zip(&vd) {
+                                *dst += p * vv;
+                            }
+                        }
+                    }
+                    for shift in [0usize, 1usize] {
+                        let mut k_exp_buf = vec![0xFFu8; shift];
+                        k_exp_buf.extend_from_slice(&k_exp);
+                        let mut v_exp_buf = vec![0xFFu8; shift];
+                        v_exp_buf.extend_from_slice(&v_exp);
+                        let mut bufs = vec![
+                            q_bytes.clone(),
+                            k_codes.clone(),
+                            v_codes.clone(),
+                            vec![0u8; sq * dvu * 4],
+                            vec![0u8; sq * 4],
+                            s32_bytes(&[skv as i32]),
+                            k_exp_buf,
+                            v_exp_buf,
+                        ];
+                        let p_val = |idx: usize| if shift == 0 { ParamVal::Buf(idx) } else { ParamVal::BufFrom(idx, shift) };
+                        let params = vec![
+                            ("ptr_q".into(), ParamVal::Buf(0)),
+                            ("ptr_k".into(), ParamVal::Buf(1)),
+                            ("ptr_v".into(), ParamVal::Buf(2)),
+                            ("ptr_o".into(), ParamVal::Buf(3)),
+                            ("ptr_lse".into(), ParamVal::Buf(4)),
+                            ("ptr_kv_lens".into(), ParamVal::Buf(5)),
+                            ("ptr_key_code_scales".into(), p_val(6)),
+                            ("ptr_value_code_scales".into(), p_val(7)),
+                            ("seq_q".into(), ParamVal::U32(sq as u32)),
+                            ("seq_kv".into(), ParamVal::U32(cap as u32)),
+                            ("scale_log2e".into(), ParamVal::F32(scale_log2e)),
+                        ];
+                        run_ptx_grid_3d(&emitted.module.kernels[0], (1, 1, 1), &params, &mut bufs, emitted.smem_bytes);
+                        let got = read_f32s(&bufs[3]);
+                        let max_err = got.iter().zip(&ref_o).map(|(&g, &r)| (f64::from(g) - r).abs()).fold(0.0f64, f64::max);
+                        assert!(max_err < 1e-2, "block32 {hd}x{dv} shift={shift} max_err={max_err}");
+                    }
+                }
+            }
+        }
     }
 
     /// `spans.bits` tile skipping in forward and backward matches f64 truth on both Blackwell
@@ -12008,7 +12174,8 @@ pub(crate) mod tests {
                 } else if qi < 128 {
                     false
                 } else {
-                    ((83..146).contains(&ki) && (qi + ki * 2) % 3 == 0)
+                    (64..128).contains(&ki)
+                        || ((128..146).contains(&ki) && (qi + ki * 2) % 3 == 0)
                         || ((211..250).contains(&ki) && (qi + ki) % 5 == 0)
                 };
                 if on {
