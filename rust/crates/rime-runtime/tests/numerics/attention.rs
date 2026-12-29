@@ -3382,12 +3382,15 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         let nan_o: Vec<f32> = vec![f32::NAN; b * sq * hq * d];
         let nan_lse: Vec<f32> = vec![f32::NAN; b * hq * sq];
         let check_decode_ref = |tag: &str,
+                                q_ref: &[f32],
+                                dim: usize,
+                                sc_nat: f64,
                                 lens_h: &[i32],
                                 got_o: &[f32],
                                 got_lse: &[f32],
                                 k_at: &dyn Fn(usize, usize, usize, usize) -> f32,
                                 v_at: &dyn Fn(usize, usize, usize, usize) -> f32| {
-            let mut want_o = vec![0.0f64; b * sq * hq * d];
+            let mut want_o = vec![0.0f64; b * sq * hq * dim];
             for (bi, &klen) in lens_h.iter().enumerate() {
                 for h in 0..hq {
                     let kh = h / (hq / hkv);
@@ -3402,26 +3405,26 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                     let mut logits = Vec::with_capacity(klen as usize);
                     for ki in 0..klen as usize {
                         let mut dot = 0.0f64;
-                        for c in 0..d {
-                            dot += bf16(f64::from(q_h[(bi * hq + h) * d + c])) * bf16(f64::from(k_at(bi, kh, ki, c)));
+                        for c in 0..dim {
+                            dot += bf16(f64::from(q_ref[(bi * hq + h) * dim + c])) * bf16(f64::from(k_at(bi, kh, ki, c)));
                         }
-                        let sc = dot * scale_nat;
+                        let sc = dot * sc_nat;
                         m = m.max(sc);
                         logits.push((ki, sc));
                     }
                     let mut denom = 0.0f64;
-                    let mut acc = vec![0.0f64; d];
+                    let mut acc = vec![0.0f64; dim];
                     for &(ki, sc) in &logits {
                         let w = (sc - m).exp();
                         denom += w;
-                        for c in 0..d {
+                        for c in 0..dim {
                             acc[c] += w * bf16(f64::from(v_at(bi, kh, ki, c)));
                         }
                     }
                     let want_l = (m + denom.ln()) * std::f64::consts::LOG2_E;
                     assert!((f64::from(got_lse[bi * hq + h]) - want_l).abs() < 2e-2, "{tag} bi={bi} h={h} lse mismatch");
-                    for c in 0..d {
-                        want_o[(bi * hq + h) * d + c] = acc[c] / denom;
+                    for c in 0..dim {
+                        want_o[(bi * hq + h) * dim + c] = acc[c] / denom;
                     }
                 }
             }
@@ -3468,6 +3471,9 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             let got_lse = values(&mut stream, &lse);
             check_decode_ref(
                 tag,
+                &q_h,
+                d,
+                scale_nat,
                 &lens_h,
                 &got_o,
                 &got_lse,
@@ -3478,6 +3484,67 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                 &|bi, kh, ki, c| {
                     let phys = pt_h[bi * max_pg + ki / pg] as usize;
                     v_h[((kh * pool + phys) * pg + ki % pg) * d + c]
+                },
+            );
+        }
+
+        // Persistent Blackwell `bkv = 256, page_size = 8, D = 64` (32 pages/tile partitioned into 13 pre-wait
+        // prefetched + 19 streamed pages): distinct K/V across all 48 physical pages with `max_pg = 35` (`280`
+        // tokens), so tile 0 crosses the prefetched/streamed boundary (`0..13` vs `13..32`) and tile 1 clamps
+        // logical pages `35..63` to `table_last = 34` across both prefetched and streamed tail entries.
+        {
+            let (d32, bkv32, pg32, max_pg32, pool32) = (64usize, 256u32, 8usize, 35usize, 48usize);
+            let q32_h: Vec<f32> = (0..b * sq * hq * d32).map(|i| (((i * 19 + 7) % 17) as f32 - 8.0) * 0.06).collect();
+            let k32_h: Vec<f32> = (0..hkv * pool32 * pg32 * d32).map(|i| (((i * 23 + 11) % 19) as f32 - 9.0) * 0.05).collect();
+            let v32_h: Vec<f32> = (0..hkv * pool32 * pg32 * d32).map(|i| (((i * 29 + 5) % 17) as f32 - 8.0) * 0.05).collect();
+            let lens32 = [0i32, 37, 131, 200, 260, 275, 19];
+            let pt32_h: Vec<i32> = (0..b * max_pg32).map(|i| ((i * 7 + 3) % pool32) as i32).collect();
+            let spec32 = make_fwd(
+                "rime_test_bw_persistent_pg8_bkv256_32pg_num",
+                [64, bkv32, d32 as u32, 3, (hq / hkv) as u32, (hq / hkv) as u32],
+                AttentionMask::Full,
+                SwizzleMode::B128,
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: hq as u32,
+                    cache: Some(KeyCache {
+                        pages: Some(Pages { size: pg32 as u32, head_major: true }),
+                        sources: false,
+                        partials: false,
+                        codes: None,
+                    }),
+                    persistent_batch_ctas: 2,
+                    ..AttentionSurface::default()
+                },
+            );
+            let em32 = emit_attention_ptx(&spec32).expect("32-page partitioned persistent decode emit");
+            let q32 = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d32]), &q32_h);
+            let k32 = upload(&gpu, &mut stream, &sizes(&[hkv, pool32, pg32, d32]), &k32_h);
+            let v32 = upload(&gpu, &mut stream, &sizes(&[hkv, pool32, pg32, d32]), &v32_h);
+            let lens32_b = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &lens32).unwrap();
+            let pt32_b = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, max_pg32]), &pt32_h).unwrap();
+            let out32 = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d32]), &vec![f32::NAN; b * sq * hq * d32]);
+            let lse32 = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq]), &nan_lse).unwrap();
+            let scale32_nat = scale_of(d32);
+            let scale32 = Scalar::F32((scale32_nat * std::f64::consts::LOG2_E) as f32);
+            stream.run(load(&gpu, &em32).launch(&[&q32, &k32, &v32, &lens32_b, &pt32_b], &[&out32, &lse32], &[scale32]).unwrap()).unwrap();
+            let got_o32 = values(&mut stream, &out32);
+            let got_lse32 = values(&mut stream, &lse32);
+            check_decode_ref(
+                "pg8_bkv256_32pg",
+                &q32_h,
+                d32,
+                scale32_nat,
+                &lens32,
+                &got_o32,
+                &got_lse32,
+                &|bi, kh, ki, c| {
+                    let phys = pt32_h[bi * max_pg32 + ki / pg32] as usize;
+                    k32_h[((kh * pool32 + phys) * pg32 + ki % pg32) * d32 + c]
+                },
+                &|bi, kh, ki, c| {
+                    let phys = pt32_h[bi * max_pg32 + ki / pg32] as usize;
+                    v32_h[((kh * pool32 + phys) * pg32 + ki % pg32) * d32 + c]
                 },
             );
         }
@@ -3515,6 +3582,9 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             let got_lse = values(&mut stream, &lse);
             check_decode_ref(
                 "persistent_sourced",
+                &q_h,
+                d,
+                scale_nat,
                 &lens_s,
                 &got_o,
                 &got_lse,

@@ -4129,8 +4129,20 @@ fn emit_key_sources(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     }
 }
 
-/// Base live scalar registers held across empty-stage waits by a TMA paged-decode loader warp.
-const LOADER_LIVE_REGS: u32 = 24;
+/// Exact count of 32-bit scalar registers live across `mbarrier.try_wait` in a paged TMA loader warp
+/// (loop/ring/page-coord state plus 2 regs per 64-bit pointer), bounding the pre-wait `%r_kv_pg` bank
+/// inside `loader_regs` without spilling `setmaxnreg.dec` producer warpgroups.
+const fn loader_live_regs(persistent: bool, split_kv_d256: bool, rounds: bool, has_sources: bool) -> u32 {
+    // Common live state: smem32, kv, kv_end, stage, phase, loads, table_last, kv_head, kv_in, kv_pidx, bar, parity (12)
+    // plus rd_pages (2) and TMA descriptor/table pointers.
+    if persistent {
+        // One tmap (2) + rd_pages_base (2) + rd_kv_lens_base (2) + batch/stride/total/table_cols/reach/seq_q/pf_len (7).
+        12 + 8 + 7 + if has_sources { 4 } else { 0 }
+    } else {
+        // Both tmap_k and tmap_v (4) + optional split-V ring (2) / double-walk (3).
+        12 + 6 + if split_kv_d256 { 2 } else { 0 } + if rounds { 3 } else { 0 }
+    }
+}
 
 /// Pre-wait page-table prefetch mode for a TMA key/value tile of `rows` rows from a paged cache.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4142,12 +4154,12 @@ enum KeyPagePrefetch {
     /// `pages.size == rows`: prefetch the tile's single page entry into `%r_kv_page` before empty-wait.
     SinglePage,
     /// `pages.size < rows`: batch-prefetch the first `prefetched` pages (`1..=rows/per`, bounded by the loader
-    /// warp's actual register budget) into `%r_kv_pg0..prefetched` ahead of empty-wait, streaming any remaining
-    /// pages via `%r_kv_pidx + page` while the prefetched TMA boxes are already in flight.
+    /// warp's actual register budget minus `loader_live_regs`) into `%r_kv_pg0..prefetched` ahead of empty-wait,
+    /// streaming any remaining pages via `%r_kv_pidx + page` while the prefetched TMA boxes are already in flight.
     MultiPage { prefetched: u32 },
 }
 
-fn key_tile_page_prefetch(spec: &AttentionCodegenSpec, rows: u32, loader_regs: u32) -> KeyPagePrefetch {
+fn key_tile_page_prefetch(spec: &AttentionCodegenSpec, rows: u32, loader_regs: u32, live_regs: u32) -> KeyPagePrefetch {
     let Some(KeyCache { pages: Some(pages), .. }) = spec.surface.cache else {
         return KeyPagePrefetch::None;
     };
@@ -4159,7 +4171,7 @@ fn key_tile_page_prefetch(spec: &AttentionCodegenSpec, rows: u32, loader_regs: u
     if n_pages == 1 {
         if pages.size > rows { KeyPagePrefetch::CarrySinglePage } else { KeyPagePrefetch::SinglePage }
     } else {
-        let bank = loader_regs.saturating_sub(LOADER_LIVE_REGS).max(1);
+        let bank = loader_regs.saturating_sub(live_regs).max(1);
         KeyPagePrefetch::MultiPage { prefetched: n_pages.min(bank) }
     }
 }
@@ -5716,8 +5728,14 @@ fn build_blackwell_tcgen05_attn_kernel(
     let idle_warps = if persistent { 0 } else { threads_per_block / 32 - load_warp - 2 };
     let registers = blackwell_fwd_setmaxnreg(persistent, two_cta_resident, consumers, threads_per_block);
     let loader_regs = registers.map_or(255, |(fewer, _)| fewer);
+    let has_sources = spec.surface.cache.is_some_and(|cache| cache.sources);
     let page_prefetch = if persistent || (!pair && !gathers && !fwd_sparse_meta && codes.is_none()) {
-        key_tile_page_prefetch(spec, spec.block_kv, loader_regs)
+        key_tile_page_prefetch(
+            spec,
+            spec.block_kv,
+            loader_regs,
+            loader_live_regs(persistent, split_kv_d256, rounds, has_sources),
+        )
     } else {
         KeyPagePrefetch::None
     };
@@ -8152,7 +8170,12 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
     }
     let hopper_page_prefetch = if !gathers && !cache_fwd_key_ids && codes.is_none() {
-        key_tile_page_prefetch(spec, spec.block_kv, prod_dec_regs)
+        key_tile_page_prefetch(
+            spec,
+            spec.block_kv,
+            prod_dec_regs,
+            loader_live_regs(false, values_ring, rounds, false),
+        )
     } else {
         KeyPagePrefetch::None
     };
@@ -15116,10 +15139,16 @@ pub(crate) mod tests {
             };
             let emitted = emit_attention_ptx(&pdec).unwrap_or_else(|e| panic!("persistent decode {tag}: {e}"));
             if tag == "paged8_bkv128_16pg" {
-                let has_pg16 = emitted.module.kernels[0].reg_decls.iter().any(|decl| {
-                    matches!(decl, PtxRegDecl::Bank { prefix, count, .. } if prefix == "%r_kv_pg" && *count == 16)
+                let kernel = &emitted.module.kernels[0];
+                let has_pg13 = kernel.reg_decls.iter().any(|decl| {
+                    matches!(decl, PtxRegDecl::Bank { prefix, count, .. } if prefix == "%r_kv_pg" && *count == 13)
                 });
-                assert!(has_pg16, "128-row tile with page_size=8 must prefetch all 16 pages without falling back");
+                assert!(has_pg13, "persistent 40-reg 16-page tile must partition into 13 prefetched + 3 streamed pages");
+                // Q (2 atoms) + K (16 pages * 2 atoms = 32) + V (16 pages * 2 atoms = 32) = 66 TMA loads total.
+                let tma_loads = kernel.body.stmts().unwrap().iter().filter(|s| {
+                    matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::TmaLoad { .. }, .. })
+                }).count();
+                assert_eq!(tma_loads, 66, "partitioned 16-page persistent decode must emit all K/V page TMA loads");
             }
             if tag == "st32_d16" {
                 assert!(emitted.smem_bytes >= 135_168, "st=32 persistent header must reserve >=2 KiB");
@@ -15147,8 +15176,9 @@ pub(crate) mod tests {
             ));
         }
 
-        // Hopper 256-row paged tile with `page_size=8` (32 pages > 16-reg producer bank on `setmaxnreg 40`)
-        // partitions cleanly into 16 pre-wait prefetched pages + 16 streamed pages and certifies cleanly.
+        // Hopper 256-row paged tile with `page_size=8` (32 pages > 22-reg producer bank on `setmaxnreg 40`)
+        // partitions cleanly into 22 pre-wait prefetched pages + 10 streamed pages, emitting all 32 K + 32 V
+        // TMA loads and certifying cleanly.
         {
             let h_stream = AttentionCodegenSpec {
                 block_kv: 256,
@@ -15177,10 +15207,16 @@ pub(crate) mod tests {
                 )
             };
             let h_em = emit_attention_ptx(&h_stream).expect("Hopper 32-page partitioned prefetch must certify");
-            let has_pg16 = h_em.module.kernels[0].reg_decls.iter().any(|decl| {
-                matches!(decl, PtxRegDecl::Bank { prefix, count, .. } if prefix == "%r_kv_pg" && *count == 16)
+            let kernel = &h_em.module.kernels[0];
+            let has_pg22 = kernel.reg_decls.iter().any(|decl| {
+                matches!(decl, PtxRegDecl::Bank { prefix, count, .. } if prefix == "%r_kv_pg" && *count == 22)
             });
-            assert!(has_pg16, "Hopper 32-page tile on setmaxnreg 40 must partition into 16 prefetched + 16 streamed pages");
+            assert!(has_pg22, "Hopper 32-page tile on setmaxnreg 40 must partition into 22 prefetched + 10 streamed pages");
+            // Q (1 atom) + K (32 pages * 1 atom) + V (32 pages * 1 atom) = 65 TMA loads total.
+            let tma_loads = kernel.body.stmts().unwrap().iter().filter(|s| {
+                matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::TmaLoad { .. }, .. })
+            }).count();
+            assert_eq!(tma_loads, 65, "Hopper 32-page partitioned decode must emit all 32 K + 32 V TMA loads");
         }
 
         // Blackwell `cta_group::2` Layout B (`M=128`) 128x128 single-pass backward certifies for D=128 and D=256
