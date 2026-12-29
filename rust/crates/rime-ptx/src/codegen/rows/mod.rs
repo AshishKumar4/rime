@@ -2438,6 +2438,103 @@ mod tests {
             }
         }
 
+        // Also cover BF16 linear (multi-tile `L_TC_LOOP` with `grid.y = 1` over 64x64) and F16
+        // mixed tiled/linear + `has_live=true` (128x128) against single-orientation emitters.
+        for &(io_dt, rows, cols, gy, tiled_r, tiled_c, live_opt) in &[
+            (ReductionIoDType::Bf16, 64usize, 64usize, 1u32, false, false, None),
+            (ReductionIoDType::F16, 128, 128, 4, true, false, Some(73i32)),
+        ] {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    let v = (((i * 29 + 7) % 89) as f32 - 44.0) * 0.0625;
+                    match io_dt {
+                        ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(v)),
+                        ReductionIoDType::F16 => f16_to_f32(f32_to_f16(v)),
+                        ReductionIoDType::F32 => v,
+                    }
+                })
+                .collect();
+            let x_b: Vec<u8> = match io_dt {
+                ReductionIoDType::Bf16 => bf16_bytes(&vals),
+                ReductionIoDType::F16 => vals.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
+                ReductionIoDType::F32 => f32_bytes(&vals),
+            };
+            let base = BlockQuantizeSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: io_dt,
+                format: BlockQuantFormat::MxFp8,
+                transpose: false,
+                tiled_scales: tiled_r,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: live_opt.is_some(),
+                rounded_to: None,
+                dynamic_tensor_scale: false,
+                fused_gated_swiglu: false,
+                keep_activation: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 128,
+            };
+            let kd = emit_block_quantize_ptx(BlockQuantizeSpec {
+                dual_orientation: true,
+                tiled_scales_col: tiled_c,
+                ..base
+            })
+            .unwrap();
+            let kr = emit_block_quantize_ptx(base).unwrap();
+            let kc = emit_block_quantize_ptx(BlockQuantizeSpec {
+                transpose: true,
+                tiled_scales: tiled_c,
+                ..base
+            })
+            .unwrap();
+            let run_2d = |k: &crate::codegen::ir::GeneratedKernel,
+                          grid: [u32; 2],
+                          ret_specs: &[(&str, usize)]|
+             -> Vec<Vec<u8>> {
+                let mut params = vec![("p_x", ParamVal::Buf(0))];
+                let mut bufs = vec![x_b.clone()];
+                if let Some(lv) = live_opt {
+                    params.push(("p_live", ParamVal::Buf(bufs.len())));
+                    bufs.push(s32_bytes(&[lv]));
+                }
+                let ret_start = bufs.len();
+                for &(name, len) in ret_specs {
+                    params.push((name, ParamVal::Buf(bufs.len())));
+                    bufs.push(vec![0u8; len]);
+                }
+                params.extend([("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32))]);
+                let res = run_ptx_grid(&k.ptx_text, grid, k.threads_per_block, k.smem_bytes, &params, bufs);
+                res.buffers[ret_start..].to_vec()
+            };
+            let d_outs = run_2d(
+                &kd,
+                [(rows / 32) as u32, gy],
+                &[
+                    ("p_codes_r", rows * cols),
+                    ("p_scales_r", rows * (cols / 32)),
+                    ("p_codes_c", cols * rows),
+                    ("p_scales_c", cols * (rows / 32)),
+                ],
+            );
+            let r_outs = run_2d(
+                &kr,
+                [rows as u32, cols.div_ceil(128) as u32],
+                &[("p_codes", rows * cols), ("p_scales", rows * (cols / 32))],
+            );
+            let c_outs = run_2d(
+                &kc,
+                [cols as u32, rows.div_ceil(128) as u32],
+                &[("p_codes", cols * rows), ("p_scales", cols * (rows / 32))],
+            );
+            assert_eq!(d_outs[0], r_outs[0], "dual {io_dt:?} codes_r mismatch");
+            assert_eq!(d_outs[1], r_outs[1], "dual {io_dt:?} scales_r mismatch");
+            assert_eq!(d_outs[2], c_outs[0], "dual {io_dt:?} codes_c mismatch");
+            assert_eq!(d_outs[3], c_outs[1], "dual {io_dt:?} scales_c mismatch");
+        }
+
         // 2. Dynamic NVFP4 tensor_scale (`F32 [1]`) + `has_live` + `batched` (`[2, 4, 16]`):
         //    bitwise identical to static scalar `p_tensor_scale` on live rows and 0 on dead rows.
         let nv_dyn = emit_block_quantize_ptx(BlockQuantizeSpec {

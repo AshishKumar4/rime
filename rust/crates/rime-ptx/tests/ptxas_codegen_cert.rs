@@ -2739,6 +2739,40 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+            for (tag, io_dt, tiled_r, tiled_c, has_live) in [
+                ("rows_mxfp8_dual_bf16_tiled", ReductionIoDType::Bf16, true, true, false),
+                ("rows_mxfp8_dual_f32_linear", ReductionIoDType::F32, false, false, false),
+                ("rows_mxfp8_dual_f16_live", ReductionIoDType::F16, true, false, true),
+            ] {
+                let dual = emit_block_quantize_ptx(BlockQuantizeSpec {
+                    target_sm: sm,
+                    io_dtype: io_dt,
+                    format: BlockQuantFormat::MxFp8,
+                    transpose: false,
+                    tiled_scales: tiled_r,
+                    dual_orientation: true,
+                    tiled_scales_col: tiled_c,
+                    batched: false,
+                    has_live,
+                    rounded_to: None,
+                    dynamic_tensor_scale: false,
+                    fused_gated_swiglu: false,
+                    keep_activation: false,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 128,
+                })
+                .unwrap();
+                check_clean_cubin(
+                    tag,
+                    &dual,
+                    sm,
+                    &dual.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
         }
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
             let fp4 = emit_block_quantize_ptx(BlockQuantizeSpec {

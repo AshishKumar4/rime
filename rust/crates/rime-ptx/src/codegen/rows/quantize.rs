@@ -1253,6 +1253,18 @@ fn emit_block_quantize_dual_ptx(
     body.push("shl.b32 %r_w8, %r_warp, 3; setp.eq.u32 %p_l0, %r_lane, 0;".into());
     body.push("mov.u32 %r_gy, %nctaid.y;".into());
     body.push("mov.u64 %rd_smem, smem_bq; cvt.u32.u64 %r_smem_base, %rd_smem;".into());
+    // Hoist loop-invariant row/column strides and padded SMEM bases once outside `L_B_LOOP`/`L_TC_LOOP`.
+    body.push("add.u32 %r_r_base, %r_r0, %r_w8;".into());
+    body.push("cvt.u64.u32 %rd_cols64, %r_cols; cvt.u64.u32 %rd_rows64, %r_rows;".into());
+    body.push(format!("mul.wide.u32 %rd_col_bytes, %r_cols, {elem_bytes};"));
+    if !spec.tiled_scales {
+        body.push("cvt.u64.u32 %rd_ntc64, %r_ntc;".into());
+    }
+    if !spec.tiled_scales_col {
+        body.push("cvt.u64.u32 %rd_ntr64, %r_ntr;".into());
+    }
+    body.push("mad.lo.u32 %r_soff, %r_w8, 33, %r_lane; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr_r, %r_smem_base, %r_soff;".into());
+    body.push("mad.lo.u32 %r_soff, %r_lane, 33, %r_w8; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr_c, %r_smem_base, %r_soff;".into());
 
     if spec.batched {
         body.push("mov.u32 %r_b, %ctaid.z; mov.u32 %r_gz, %nctaid.z;".into());
@@ -1276,17 +1288,18 @@ fn emit_block_quantize_dual_ptx(
 
     struct DualMxfp8Store<'a> {
         across: &'a str,
-        along: &'a str,
-        along_len: &'a str,
         blk: &'a str,
         nblks: &'a str,
         codes_ptr: &'a str,
+        codes_stride: &'a str,
+        scales_base: &'a str,
         scales_ptr: &'a str,
+        scales_stride: &'a str,
         tiled: bool,
     }
     let emit_dual_mxfp8_quant_store =
-        |body: &mut Vec<String>, dst: &DualMxfp8Store<'_>, skip_lbl: &str| {
-            body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff;".into());
+        |body: &mut Vec<String>, val_reg: &str, dst: &DualMxfp8Store<'_>, skip_lbl: &str, advance: bool| {
+            body.push(format!("mov.b32 %r_abs, {val_reg}; and.b32 %r_abs, %r_abs, 0x7fffffff;"));
             emit_subwarp_max_u32(body, "%r_abs", "%r_peak", false);
             emit_mxfp8_scale_from_peak(
                 body,
@@ -1299,19 +1312,15 @@ fn emit_block_quantize_dual_ptx(
                 "%p_fin",
                 "%p_gt8",
             );
-            body.push("mul.f32 %f_sc, %f_val, %f_inv;".into());
+            body.push(format!("mul.f32 %f_sc, {val_reg}, %f_inv;"));
             body.push(
                 "cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc; mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;"
                     .into(),
             );
-            body.push(format!(
-                "mul.wide.u32 %rd_co, {}, {}; cvt.u64.u32 %rd_tmp, {}; add.u64 %rd_co, %rd_co, %rd_tmp;",
-                dst.across, dst.along_len, dst.along
-            ));
-            body.push(format!(
-                "add.u64 %rd_ptr, {}, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;",
-                dst.codes_ptr
-            ));
+            body.push(format!("st.global.u8 [{}], %r_cvt;", dst.codes_ptr));
+            if advance {
+                body.push(format!("add.u64 {}, {}, {};", dst.codes_ptr, dst.codes_ptr, dst.codes_stride));
+            }
             body.push(format!("@!%p_l0 bra {skip_lbl};"));
             if dst.tiled {
                 emit_place(
@@ -1321,69 +1330,109 @@ fn emit_block_quantize_dual_ptx(
                     ["%r_st0", "%r_st1"],
                     "%rd_st_tmp",
                 );
-            } else {
                 body.push(format!(
-                    "mul.wide.u32 %rd_soff, {}, {}; cvt.u64.u32 %rd_tmp, {}; add.u64 %rd_soff, %rd_soff, %rd_tmp;",
-                    dst.across, dst.nblks, dst.blk
+                    "add.u64 %rd_ptr, {}, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;",
+                    dst.scales_base
                 ));
+            } else {
+                body.push(format!("st.global.u8 [{}], %r_stored;", dst.scales_ptr));
+                if advance {
+                    body.push(format!("add.u64 {}, {}, {};", dst.scales_ptr, dst.scales_ptr, dst.scales_stride));
+                }
             }
-            body.push(format!(
-                "add.u64 %rd_ptr, {}, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;",
-                dst.scales_ptr
-            ));
             body.push(format!("{skip_lbl}:"));
         };
     let row_dst = DualMxfp8Store {
         across: "%r_r",
-        along: "%r_c",
-        along_len: "%r_cols",
         blk: "%r_tc",
         nblks: "%r_ntc",
-        codes_ptr: "%rd_cr",
-        scales_ptr: "%rd_sr",
+        codes_ptr: "%rd_crp",
+        codes_stride: "%rd_cols64",
+        scales_base: "%rd_sr",
+        scales_ptr: "%rd_srp",
+        scales_stride: "%rd_ntc64",
         tiled: spec.tiled_scales,
     };
     let col_dst = DualMxfp8Store {
         across: "%r_c",
-        along: "%r_r",
-        along_len: "%r_rows",
         blk: "%r_tr",
         nblks: "%r_ntr",
-        codes_ptr: "%rd_cc",
-        scales_ptr: "%rd_sc",
+        codes_ptr: "%rd_ccp",
+        codes_stride: "%rd_rows64",
+        scales_base: "%rd_sc",
+        scales_ptr: "%rd_scp",
+        scales_stride: "%rd_ntr64",
         tiled: spec.tiled_scales_col,
     };
 
-    // Phase 1: coalesced row loads -> padded SMEM[lr * 33 + lane] + immediate row-orientation MXFP8.
+    // Phase 1: issue all 8 row global loads back-to-back into distinct registers to hide HBM/L2
+    // latency, then unpack into padded SMEM (`%r_saddr_r + i * 132`) and emit row MXFP8.
+    body.push("mul.wide.u32 %rd_el, %r_r_base, %r_cols; cvt.u64.u32 %rd_tmp, %r_c; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
+    body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_xp, %rd_x, %rd_off;"));
     for i in 0..8u32 {
-        body.push(format!("add.u32 %r_lr, %r_w8, {i}; add.u32 %r_r, %r_r0, %r_lr;"));
-        body.push("mov.f32 %f_val, 0f00000000;".into());
         if spec.has_live {
-            body.push(format!("setp.lt.u32 %p_live, %r_r, %r_live; @!%p_live bra L_D1L_{i};"));
+            match spec.io_dtype {
+                ReductionIoDType::F32 => body.push(format!("mov.f32 %f_v{i}, 0f00000000;")),
+                ReductionIoDType::Bf16 => body.push(format!("mov.u16 %uh_p{i}, 0;")),
+                ReductionIoDType::F16 => body.push(format!("mov.b16 %h_p{i}, 0;")),
+            }
+            body.push(format!("add.u32 %r_r, %r_r_base, {i}; setp.lt.u32 %p_live, %r_r, %r_live; @!%p_live bra L_D1L_{i};"));
         }
-        body.push("mul.wide.u32 %rd_el, %r_r, %r_cols; cvt.u64.u32 %rd_tmp, %r_c; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
-        emit_scalar_load_to_f32(&mut body, "%f_val", "%rd_ptr", spec.io_dtype);
-        if let Some(rt) = spec.rounded_to {
-            emit_round_to_io_f32(&mut body, "%f_val", rt);
+        match spec.io_dtype {
+            ReductionIoDType::F32 => body.push(format!("ld.global.f32 %f_v{i}, [%rd_xp];")),
+            ReductionIoDType::Bf16 => body.push(format!("ld.global.u16 %uh_p{i}, [%rd_xp];")),
+            ReductionIoDType::F16 => body.push(format!("ld.global.b16 %h_p{i}, [%rd_xp];")),
         }
         if spec.has_live {
             body.push(format!("L_D1L_{i}:"));
         }
-        body.push("mad.lo.u32 %r_soff, %r_lr, 33, %r_lane; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-        body.push("st.shared.f32 [%r_saddr], %f_val;".into());
-        emit_dual_mxfp8_quant_store(&mut body, &row_dst, &format!("L_D1S_{i}"));
+        if i < 7 {
+            body.push("add.u64 %rd_xp, %rd_xp, %rd_col_bytes;".into());
+        }
+    }
+    body.push("add.u64 %rd_crp, %rd_cr, %rd_el;".into());
+    if !spec.tiled_scales {
+        body.push("mul.wide.u32 %rd_srp, %r_r_base, %r_ntc; cvt.u64.u32 %rd_tmp, %r_tc; add.u64 %rd_srp, %rd_srp, %rd_tmp; add.u64 %rd_srp, %rd_sr, %rd_srp;".into());
+    }
+    for i in 0..8u32 {
+        let val_reg = match spec.io_dtype {
+            ReductionIoDType::F32 => format!("%f_v{i}"),
+            ReductionIoDType::Bf16 => {
+                body.push(format!("cvt.u32.u16 %r_cvt, %uh_p{i}; shl.b32 %r_cvt, %r_cvt, 16; mov.b32 %f_val, %r_cvt;"));
+                "%f_val".to_owned()
+            }
+            ReductionIoDType::F16 => {
+                body.push(format!("cvt.f32.f16 %f_val, %h_p{i};"));
+                "%f_val".to_owned()
+            }
+        };
+        if let Some(rt) = spec.rounded_to {
+            emit_round_to_io_f32(&mut body, &val_reg, rt);
+        }
+        body.push(format!("st.shared.f32 [%r_saddr_r + {}], {val_reg};", i * 132));
+        if spec.tiled_scales {
+            body.push(format!("add.u32 %r_r, %r_r_base, {i};"));
+        }
+        emit_dual_mxfp8_quant_store(&mut body, &val_reg, &row_dst, &format!("L_D1S_{i}"), i < 7);
     }
 
     body.push("bar.sync 0;".into());
 
-    // Phase 2: bank-conflict-free SMEM column reads -> coalesced transposed column-orientation MXFP8.
-    body.push("add.u32 %r_r, %r_r0, %r_lane;".into());
+    // Phase 2: prefetch all 8 bank-conflict-free SMEM column floats back-to-back, then emit
+    // coalesced transposed column MXFP8 with stepped pointers.
     for i in 0..8u32 {
-        body.push(format!("add.u32 %r_lc, %r_w8, {i}; add.u32 %r_c, %r_c0, %r_lc;"));
-        body.push("mad.lo.u32 %r_soff, %r_lane, 33, %r_lc; shl.b32 %r_soff, %r_soff, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_val, [%r_saddr];".into());
-        emit_dual_mxfp8_quant_store(&mut body, &col_dst, &format!("L_D2S_{i}"));
+        body.push(format!("ld.shared.f32 %f_v{i}, [%r_saddr_c + {}];", i * 4));
+    }
+    body.push("add.u32 %r_r, %r_r0, %r_lane; add.u32 %r_c_base, %r_c0, %r_w8;".into());
+    body.push("mul.wide.u32 %rd_ccp, %r_c_base, %r_rows; cvt.u64.u32 %rd_tmp, %r_r; add.u64 %rd_ccp, %rd_ccp, %rd_tmp; add.u64 %rd_ccp, %rd_cc, %rd_ccp;".into());
+    if !spec.tiled_scales_col {
+        body.push("mul.wide.u32 %rd_scp, %r_c_base, %r_ntr; cvt.u64.u32 %rd_tmp, %r_tr; add.u64 %rd_scp, %rd_scp, %rd_tmp; add.u64 %rd_scp, %rd_sc, %rd_scp;".into());
+    }
+    for i in 0..8u32 {
+        if spec.tiled_scales_col {
+            body.push(format!("add.u32 %r_c, %r_c_base, {i};"));
+        }
+        emit_dual_mxfp8_quant_store(&mut body, &format!("%f_v{i}"), &col_dst, &format!("L_D2S_{i}"), i < 7);
     }
 
     body.push("bar.sync 0;".into());
@@ -1400,15 +1449,21 @@ fn emit_block_quantize_dual_ptx(
     }
     body.push("ret;".into());
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_inv", "%f_sc"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_batch", "%r_b", "%r_gz", "%r_gy", "%r_live", "%r_rows", "%r_cols", "%r_ntr", "%r_ntc", "%r_tr", "%r_tc", "%r_r0", "%r_c0", "%r_tid", "%r_lane", "%r_warp", "%r_w8", "%r_smem_base", "%r_lr", "%r_lc", "%r_r", "%r_c", "%r_soff", "%r_saddr", "%r_abs", "%r_peak", "%r_biased", "%r_tmp", "%r_stored", "%r_inv_b", "%r_shfl_u", "%r_cvt", "%r_st0", "%r_st1", "%r_st2"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_x0", "%rd_x", "%rd_live", "%rd_cr0", "%rd_cr", "%rd_sr0", "%rd_sr", "%rd_cc0", "%rd_cc", "%rd_sc0", "%rd_sc", "%rd_smem", "%rd_b", "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_el", "%rd_off", "%rd_co", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr"]),
+        PtxRegDecl::bank(PtxType::F32, "%f_v", 8),
+        PtxRegDecl::named(PtxType::U32, &["%r_batch", "%r_b", "%r_gz", "%r_gy", "%r_live", "%r_rows", "%r_cols", "%r_ntr", "%r_ntc", "%r_tr", "%r_tc", "%r_r0", "%r_c0", "%r_r_base", "%r_c_base", "%r_tid", "%r_lane", "%r_warp", "%r_w8", "%r_smem_base", "%r_r", "%r_c", "%r_soff", "%r_saddr_r", "%r_saddr_c", "%r_abs", "%r_peak", "%r_biased", "%r_tmp", "%r_stored", "%r_inv_b", "%r_shfl_u", "%r_cvt", "%r_st0", "%r_st1"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_x0", "%rd_x", "%rd_live", "%rd_cr0", "%rd_cr", "%rd_sr0", "%rd_sr", "%rd_cc0", "%rd_cc", "%rd_sc0", "%rd_sc", "%rd_smem", "%rd_b", "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_cols64", "%rd_rows64", "%rd_col_bytes", "%rd_ntc64", "%rd_ntr64", "%rd_el", "%rd_off", "%rd_xp", "%rd_crp", "%rd_srp", "%rd_ccp", "%rd_scp", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_bdone", "%p_tcdone", "%p_live", "%p_fin", "%p_gt8", "%p_l0"]),
     ];
+    match spec.io_dtype {
+        ReductionIoDType::Bf16 => reg_decls.push(PtxRegDecl::bank(PtxType::U16, "%uh_p", 8)),
+        ReductionIoDType::F16 => reg_decls.push(PtxRegDecl::bank(PtxType::B16, "%h_p", 8)),
+        ReductionIoDType::F32 => {}
+    }
 
     finalize_planned_row_kernel(
         Emitter::BlockQuantize,
