@@ -2034,14 +2034,15 @@ mod tests {
                 launch_step("sub_b", vec![0], vec![2]),
                 launch_step("sub_a", vec![0], vec![3]),
                 launch_step("sub_drain", vec![1], vec![4]),
-                launch_step("sub_c", vec![2, 3], vec![5]),
                 launch_step("sub_m", vec![0], vec![6]),
+                launch_step("sub_c", vec![2, 3], vec![5]),
                 launch_step("sub_fwd_m", vec![6], vec![7]),
                 launch_step("sub_d", vec![5, 6], vec![8]),
                 launch_step("sub_anc", vec![0], vec![9]),
                 launch_step("sub_late", vec![8, 9], vec![10]),
             ];
             let mut rel = Releases::new(&s0, &t0, &m0, &speeds).expect("subsumed 2-prop releases");
+            assert_eq!(rel.cuts.len(), 2, "only B (step 1) and D (step 7) must be cuts");
             assert!(rel.advance(2 << 20, 0).expect("proposal 0 picks B alone"));
             let b_cut = rel.cuts.iter().find(|c| c.producer == 1).expect("B cut");
             let d_cut = rel.cuts.iter().find(|c| c.producer == 7).expect("D cut");
