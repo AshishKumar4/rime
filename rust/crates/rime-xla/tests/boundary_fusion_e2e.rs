@@ -1597,39 +1597,51 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         compile_admitted_replacement(target, rep);
     }
 
-    // 2e. Live-input alias guard: `gmm(cast(acc), W) + acc` with dead `acc` absorbs `prologue_a` +
-    //     `hook`, verifying NEITHER native `accumulate`/`inplace` NOR hook `inplace_side` overwrites `acc`.
-    {
+    // 2e. Live-input alias guard paired with native-accumulate positive control:
+    //     F32 `acc` -> `Convert_BF16(acc)` -> F32-output `grouped_gmm` + F32 dead residual.
+    //     Distinct dead `res` admits native `accumulate=true, inplace=true`; aliasing `res == acc`
+    //     declines BOTH native `accumulate`/`inplace` AND hook `inplace_side` (non-aliasing hook).
+    for alias_input in [false, true] {
         let mut g = Graph::default();
-        let acc = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [64, 512]));
+        let acc = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [64, 512]));
         let w = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [16, 512, 512]));
         let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [17]));
         let gath = add_param(&mut g, 3, Shape::new(FusionDtype::S32, [64]));
-        let half = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.5)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
-        let acc_f = add_node(&mut g, Op::Convert, vec![acc], vec![Shape::new(FusionDtype::F32, [64, 512])])[0];
-        let bhalf = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![half], vec![Shape::new(FusionDtype::F32, [64, 512])])[0];
-        let scaled = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![acc_f, bhalf], vec![Shape::new(FusionDtype::F32, [64, 512])])[0];
-        let a_bf = add_node(&mut g, Op::Convert, vec![scaled], vec![Shape::new(FusionDtype::Bf16, [64, 512])])[0];
-        let gmm = add_grouped_gmm(
+        let add_rhs = if alias_input {
+            acc
+        } else {
+            add_param(&mut g, 4, Shape::new(FusionDtype::F32, [64, 512]))
+        };
+        let a_bf = add_node(&mut g, Op::Convert, vec![acc], vec![Shape::new(FusionDtype::Bf16, [64, 512])])[0];
+        let gmm = add_node(
             &mut g,
-            vec![("gather_mode".into(), AttrVal::Str("gathered_rows".into()))],
+            Op::Composite {
+                name: "rime.grouped_gmm".into(),
+                version: 1,
+                attrs: vec![("gather_mode".into(), AttrVal::Str("gathered_rows".into()))],
+            },
             vec![a_bf, w, off, gath],
-            64,
-            512,
-        );
-        let out = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![gmm, acc], vec![Shape::new(FusionDtype::Bf16, [64, 512])])[0];
+            vec![Shape::new(FusionDtype::F32, [64, 512])],
+        )[0];
+        let out = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![gmm, add_rhs], vec![Shape::new(FusionDtype::F32, [64, 512])])[0];
         g.outputs = vec![out];
 
         let no_cost = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
-        let plan = rewrite_graph_admitted(&g, target, &no_cost).expect("gmm(scaled(acc), W) + acc");
+        let plan = rewrite_graph_admitted(&g, target, &no_cost).expect("f32 gmm(cast(acc), W) + rhs");
         assert_eq!(plan.replacements.len(), 1);
         let rep = &plan.replacements[0];
         assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
-        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
-        assert!(!rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
-        assert!(!rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
-        assert!(!rep.attrs.iter().any(|(k, _)| k == "inplace_side"));
         assert_eq!(rep.operands[0].value, Some(acc));
+        if alias_input {
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+            assert!(!rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+            assert!(!rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
+            assert!(!rep.attrs.iter().any(|(k, _)| k == "inplace_side"));
+        } else {
+            assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
+            assert!(!rep.attrs.iter().any(|(k, _)| k == "hook"));
+        }
         compile_admitted_replacement(target, rep);
     }
 
