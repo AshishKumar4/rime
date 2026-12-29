@@ -14,7 +14,8 @@ use rime_ptx::codegen::rows::hooked::validate_row_program;
 use crate::RewriteOptions;
 use crate::hook_build::{
     TileGrid, collect_forward_elementwise_region, collect_forward_elementwise_region_matching,
-    compile_hook_subgraph, compile_parted_hook_subgraph, severed_side_materialization_cost,
+    compile_hook_subgraph, compile_parted_hook_subgraph, is_pure_view_node,
+    severed_side_materialization_cost,
 };
 use crate::ir::{
     AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement, SlotShape,
@@ -47,7 +48,9 @@ pub fn fuse_row_hooks(
         };
         let rep = match name.as_str() {
             "rime.row_norm_bwd" => {
-                if attrs.iter().any(|(k, _)| k == "hook") {
+                if attrs.iter().any(|(k, v)| {
+                    k == "hook" || matches!((k.as_str(), v), ("omit_dx", AttrVal::Bool(true)))
+                }) {
                     None
                 } else {
                     try_hook_row_norm_bwd(
@@ -197,38 +200,16 @@ fn try_hook_gated_read_bwd(
         return None;
     }
 
-    let region = collect_forward_elementwise_region_matching(
+    let (region, compiled) = compile_parted_row_hook(
         graph,
         index,
+        target,
         claimed,
         anchor_id,
         d_streams_val,
-        |sh| parted_grid.matches_parted_grid(sh, ways),
-        |op| op.is_elementwise() || matches!(op, Op::Reshape),
-        true,
-    )?;
-    if !region
-        .nodes
-        .iter()
-        .any(|&nid| graph.node(nid).op.is_elementwise())
-    {
-        return None;
-    }
-
-    // `rows/gated_read.rs` already rounds each stream cotangent lane to `io_dtype` before the hook.
-    let compiled = compile_parted_hook_subgraph(
-        graph,
-        index,
         &parted_grid,
         ways,
-        d_streams_val,
-        &region.nodes,
-        &region.outputs,
     )?;
-    let ways_u8 = u8::try_from(ways).ok()?;
-    if validate_row_program(&compiled.program, ways_u8, target).is_err() {
-        return None;
-    }
 
     let mut operands: Vec<SlotShape> = anchor_node
         .operands
@@ -342,6 +323,46 @@ fn try_hook_mhc_collapsed_fwd(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compile_parted_row_hook(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    claimed: &HashSet<NodeId>,
+    anchor_id: NodeId,
+    seed_val: ValueId,
+    parted_grid: &TileGrid,
+    lanes: u32,
+) -> Option<(crate::hook_build::ForwardElementwiseRegion, crate::hook_build::CompiledHook)> {
+    let region = collect_forward_elementwise_region_matching(
+        graph,
+        index,
+        claimed,
+        anchor_id,
+        seed_val,
+        |sh| parted_grid.matches_parted_grid(sh, lanes),
+        |op| op.is_elementwise() || matches!(op, Op::Reshape),
+        true,
+    )?;
+    if !region.nodes.iter().any(|&nid| !is_pure_view_node(graph, nid)) {
+        return None;
+    }
+    let compiled = compile_parted_hook_subgraph(
+        graph,
+        index,
+        parted_grid,
+        lanes,
+        seed_val,
+        &region.compile_nodes,
+        &region.outputs,
+    )?;
+    let lanes_u8 = u8::try_from(lanes).ok()?;
+    if validate_row_program(&compiled.program, lanes_u8, target).is_err() {
+        return None;
+    }
+    Some((region, compiled))
+}
+
 fn collect_row_hook_region(
     graph: &Graph,
     index: &GraphIndex,
@@ -363,7 +384,7 @@ fn collect_row_hook_region(
     region
         .nodes
         .iter()
-        .any(|&nid| graph.node(nid).op.is_elementwise())
+        .any(|&nid| !is_pure_view_node(graph, nid))
         .then_some(region)
 }
 
@@ -395,7 +416,7 @@ fn try_hook_forward_norm_epilogue(
         index,
         grid,
         &[y_val],
-        &region.nodes,
+        &region.compile_nodes,
         &region.outputs,
         true,
     )?;
@@ -673,40 +694,16 @@ fn try_hook_mhc_collapsed_bwd(
         return None;
     }
 
-    let region = collect_forward_elementwise_region_matching(
+    let (region, compiled) = compile_parted_row_hook(
         graph,
         index,
+        target,
         claimed,
         anchor_id,
         dstreams_val,
-        |sh| parted_grid.matches_parted_grid(sh, streams),
-        |op| op.is_elementwise() || matches!(op, Op::Reshape),
-        true,
-    )?;
-
-    // Do not rewrite if the only captured nodes are pure reshapes (no arithmetic absorbed).
-    if !region
-        .nodes
-        .iter()
-        .any(|&nid| graph.node(nid).op.is_elementwise())
-    {
-        return None;
-    }
-
-    // `rows/pointwise.rs:1208` already rounds each stream lane to `io_dtype` before the hook.
-    let compiled = compile_parted_hook_subgraph(
-        graph,
-        index,
         parted_grid,
         streams,
-        dstreams_val,
-        &region.nodes,
-        &region.outputs,
     )?;
-    let streams_u8 = u8::try_from(streams).ok()?;
-    if validate_row_program(&compiled.program, streams_u8, target).is_err() {
-        return None;
-    }
 
     let anchor_node = graph.node(anchor_id);
     let mut operands: Vec<SlotShape> = anchor_node
@@ -779,13 +776,13 @@ fn try_hook_row_norm_bwd(
 ) -> Option<Replacement> {
     let region = collect_row_hook_region(graph, index, claimed, anchor_id, dx_val, grid)?;
 
-    // `rows/norm.rs:1335` already rounds `dx` to `io_dtype` before feeding hook lane 0.
+    // `rows/norm.rs` already rounds `dx` to `io_dtype` before feeding hook lane 0.
     let compiled = compile_hook_subgraph(
         graph,
         index,
         grid,
         &[dx_val],
-        &region.nodes,
+        &region.compile_nodes,
         &region.outputs,
         false,
     )?;
@@ -805,23 +802,33 @@ fn try_hook_row_norm_bwd(
         .collect();
     operands.extend(compiled.sides.iter().cloned());
 
-    // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs:1573-1628`):
-    // `[dx (slot 0, auxiliary if absorbed privately), original non-dx results..., hook_outs...]`.
+    // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs`):
+    // - when `dx` escapes: `[dx, original non-dx results..., hook_outs...]`,
+    // - when `dx` is private to the hook: `omit_dx = true`, `[original non-dx results..., hook_outs...]`
+    //   so no dead `p_dx` buffer is allocated or written.
+    let dx_escapes = index.escapes(dx_val, &region.region_set);
     let dx_shape = graph.value_shape(dx_val);
-    let dx_slot = if index.escapes(dx_val, &region.region_set) {
-        SlotShape::bound(dx_val, dx_shape.dtype, vec![grid.rows, grid.cols])
-    } else {
-        SlotShape::auxiliary(dx_shape.dtype, vec![grid.rows, grid.cols])
-    };
-    let mut results = vec![dx_slot];
+    let mut results = Vec::with_capacity(
+        usize::from(dx_escapes) + anchor_node.results.len().saturating_sub(1) + compiled.outputs.len(),
+    );
+    if dx_escapes {
+        results.push(SlotShape::bound(dx_val, dx_shape.dtype, vec![grid.rows, grid.cols]));
+    }
     for &orig_r in anchor_node.results.iter().skip(1) {
         let sh = graph.value_shape(orig_r);
         results.push(SlotShape::bound(orig_r, sh.dtype, sh.dims.clone()));
     }
     results.extend(compiled.outputs.iter().cloned());
 
-    let mut attrs = orig_attrs.to_vec();
+    let mut attrs: Vec<(String, AttrVal)> = orig_attrs
+        .iter()
+        .filter(|(k, _)| k != "omit_dx")
+        .cloned()
+        .collect();
     attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
+    if !dx_escapes {
+        attrs.push(("omit_dx".to_owned(), AttrVal::Bool(true)));
+    }
 
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&region.nodes);

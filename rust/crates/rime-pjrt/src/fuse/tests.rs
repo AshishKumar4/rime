@@ -7699,8 +7699,33 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
     }
 
-    // 3b. Same-side `Reshape` + residual `Add` after `rime.row_norm_bwd` fuses into its hook.
+    // 3b & 3c. `rime.row_norm_bwd` hook ABI:
+    //     (3b) private `Reshape(dx) + residual` sets `omit_dx = true`, writing only `[dw, dx_sum]`;
+    //     (3c) escaping `Reshape(dx)` feeding both `Op::Barrier` and `Convert -> Mul` stays
+    //          zero-copy outside the hook so `[dx, dw, mul]` are written once each with 0 workspace.
     {
+        let check_norm_bwd = |m: &mut Maker, prog: Program, rows: u64, want_writes: usize, msg: &str| {
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host norm bwd");
+            let dev = compile(prog, &Options::default(), &b200).expect("dev norm bwd");
+            assert_eq!(launch_names(&dev), vec!["rime.row_norm_bwd"], "{msg}");
+            let bwd_step = dev
+                .steps
+                .iter()
+                .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.row_norm_bwd"))
+                .unwrap();
+            assert_eq!(bwd_step.writes.len(), want_writes, "{msg}");
+            assert_eq!(dev.workspace, 0, "{msg}: expected zero workspace bytes");
+            let msq_vals: Vec<u8> = (0..rows).flat_map(|i| (1.0f32 + (i as f32) * 0.01).to_le_bytes()).collect();
+            let inputs: Held = vec![vec![
+                m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+                m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+                msq_vals,
+                m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+                m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
+            ]];
+            near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+        };
+
         let (rows, cols) = (128u64, 128u64);
         let mut m = Maker::new(207424);
         let x = m.param(Element::Bf16, &[rows, cols]);
@@ -7712,22 +7737,22 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         let dx_rsh = m.op(0, Op::Reshape, &[dx], (Element::Bf16, &[1, rows, cols]));
         let dx_sum = m.op(0, Op::Binary(Binary::Add), &[dx_rsh, residual], (Element::Bf16, &[1, rows, cols]));
         let prog = m.returns(&[dx_sum, dw]);
-        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host norm bwd reshape add");
-        let dev = compile(prog, &Options::default(), &b200).expect("dev norm bwd reshape add");
-        assert_eq!(
-            launch_names(&dev),
-            vec!["rime.row_norm_bwd"],
-            "same-side Reshape + residual Add must fuse into rime.row_norm_bwd hook"
-        );
-        let msq_vals: Vec<u8> = (0..rows).flat_map(|i| (1.0f32 + (i as f32) * 0.01).to_le_bytes()).collect();
-        let inputs: Held = vec![vec![
-            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
-            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
-            msq_vals,
-            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
-            m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
-        ]];
-        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+        check_norm_bwd(&mut m, prog, rows, 2, "private-dx Reshape + Add omits p_dx");
+
+        let mut m2 = Maker::new(207425);
+        let x2 = m2.param(Element::Bf16, &[rows, cols]);
+        let dy2 = m2.param(Element::Bf16, &[rows, cols]);
+        let msq2 = m2.param(Element::F32, &[rows]);
+        let sc2 = m2.param(Element::Bf16, &[cols]);
+        let side = m2.param(Element::F32, &[2, rows / 2, cols]);
+        let (dx2, dw2) = push_row_norm_bwd(&mut m2, (rows, cols), (x2, dy2, msq2, sc2));
+        let dx_3d = m2.op(0, Op::Reshape, &[dx2], (Element::Bf16, &[2, rows / 2, cols]));
+        let bar = m2.value(Element::Bf16, &[2, rows / 2, cols]);
+        m2.node(0, Op::Barrier, &[dx_3d], vec![bar]);
+        let dx_f32 = m2.op(0, Op::Convert, &[dx_3d], (Element::F32, &[2, rows / 2, cols]));
+        let scaled = m2.op(0, Op::Binary(Binary::Multiply), &[dx_f32, side], (Element::F32, &[2, rows / 2, cols]));
+        let prog2 = m2.returns(&[bar, scaled, dw2]);
+        check_norm_bwd(&mut m2, prog2, rows, 3, "shared Reshape(dx) + Barrier + Convert/Mul writes [dx, dw, scaled]");
     }
 
     // 4. CM02-priced `rime.grouped_tgmm(f32) -> Convert(bf16)` narrowing on H100 (132 SMs):

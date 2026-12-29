@@ -963,16 +963,87 @@ mod tests {
         assert_eq!(sw.operands[0].value, Some(packed[0]));
         assert!(sw.attrs.iter().any(|(k, v)| k == "layout" && *v == AttrVal::Str("packed".into())));
 
-        // Verify row_norm_bwd absorbed `dx + d_res` into `hook=` with `d_res` as side 0 and
-        // exact ABI result layout `[aux dx, dw, hook_out]`.
+        // Verify row_norm_bwd absorbed `dx + d_res` into `hook=` with `d_res` as side 0,
+        // `omit_dx = true`, and exact ABI result layout `[dw, hook_out]` (no dead `p_dx`).
         let bwd = &plan.replacements[2];
         assert_eq!(bwd.operands.len(), 3);
         assert_eq!(bwd.operands[2].value, Some(d_res[0]));
-        assert_eq!(bwd.results.len(), 3);
-        assert_eq!(bwd.results[0].value, None);
-        assert_eq!(bwd.results[1].value, Some(bwd_r[1]));
-        assert_eq!(bwd.results[2].value, Some(dx_sum[0]));
+        assert_eq!(bwd.results.len(), 2);
+        assert_eq!(bwd.results[0].value, Some(bwd_r[1]));
+        assert_eq!(bwd.results[1].value, Some(dx_sum[0]));
         assert!(bwd.attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(bwd.attrs.iter().any(|(k, v)| k == "omit_dx" && *v == AttrVal::Bool(true)));
+
+        // 4. Escaping pure `Reshape(dx)` feeding both an external consumer and `Convert -> Mul`
+        //    stays outside `replaced_nodes` so slot 0 (`p_dx`) is live and hook emits only `mul`
+        //    (zero dead `p_dx`, zero duplicate reshape copy in hook outputs).
+        {
+            let mut g2 = Graph::default();
+            let (_, gx) = g2.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+            let (_, gdy) = g2.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+            let (_, gscale) = g2.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [2, 32, 256])]);
+            let (b_id, br) = g2.push_node(
+                Op::Composite {
+                    name: "rime.row_norm_bwd".into(),
+                    version: 1,
+                    attrs: vec![("kind".into(), AttrVal::Str("rmsnorm".into()))],
+                },
+                vec![gx[0], gdy[0]],
+                vec![Shape::new(Dtype::Bf16, [64, 256]), Shape::new(Dtype::F32, [256])],
+            );
+            let (r_id, dx_3d) = g2.push_node(Op::Reshape, vec![br[0]], vec![Shape::new(Dtype::Bf16, [2, 32, 256])]);
+            let (c_id, dx_f32) = g2.push_node(Op::Convert, vec![dx_3d[0]], vec![Shape::new(Dtype::F32, [2, 32, 256])]);
+            let (m_id, scaled) = g2.push_node(
+                Op::Binary(BinaryOp::Mul),
+                vec![dx_f32[0], gscale[0]],
+                vec![Shape::new(Dtype::F32, [2, 32, 256])],
+            );
+            g2.outputs = vec![dx_3d[0], scaled[0], br[1]];
+
+            let p2 = rewrite_graph(&g2, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(p2.replacements.len(), 1);
+            let rep = &p2.replacements[0];
+            assert_eq!(rep.anchor, b_id);
+            assert_eq!(rep.replaced_nodes, vec![b_id, c_id, m_id], "escaping Reshape must stay outside replaced_nodes");
+            assert!(!rep.replaced_nodes.contains(&r_id));
+            assert!(!rep.attrs.iter().any(|(k, v)| k == "omit_dx" && *v == AttrVal::Bool(true)));
+            assert_eq!(rep.results.len(), 3, "must bind [dx, dw, scaled] with zero dead/duplicate slots");
+            assert_eq!(rep.results[0].value, Some(br[0]));
+            assert_eq!(rep.results[1].value, Some(br[1]));
+            assert_eq!(rep.results[2].value, Some(scaled[0]));
+        }
+
+        // 5. Multi-escape `Reshape`s around a `Dot` epilogue stay outside `replaced_nodes` so
+        //    neither `dot_out` nor the elementwise output is duplicated across hook outputs.
+        {
+            let mut g3 = Graph::default();
+            let (_, ga) = g3.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, gb) = g3.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (_, gbias) = g3.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [256])]);
+            let (d_id, dot) = g3.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![ga[0], gb[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 256])],
+            );
+            let (r1_id, r1) = g3.push_node(Op::Reshape, vec![dot[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+            let (r2_id, r2) = g3.push_node(Op::Reshape, vec![dot[0]], vec![Shape::new(Dtype::Bf16, [4, 32, 256])]);
+            let (_, bb) = g3.push_node(Op::Broadcast { dims: vec![2] }, vec![gbias[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+            let (add_id, added) = g3.push_node(Op::Binary(BinaryOp::Add), vec![r1[0], bb[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+            let (r3_id, r3) = g3.push_node(Op::Reshape, vec![added[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            g3.outputs = vec![r1[0], r2[0], r3[0]];
+
+            let p3 = rewrite_graph(&g3, sm103_facts(), &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() });
+            assert_eq!(p3.replacements.len(), 1);
+            let rep = &p3.replacements[0];
+            assert_eq!(rep.anchor, d_id);
+            assert!(!rep.replaced_nodes.contains(&r1_id));
+            assert!(!rep.replaced_nodes.contains(&r2_id));
+            assert!(!rep.replaced_nodes.contains(&r3_id));
+            assert!(rep.replaced_nodes.contains(&add_id));
+            assert_eq!(rep.results.len(), 2, "must emit [added, dot] once each, never duplicating reshapes");
+            assert_eq!(rep.results[0].value, Some(added[0]));
+            assert_eq!(rep.results[1].value, Some(dot[0]));
+        }
     }
 
     #[test]
