@@ -790,20 +790,6 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
-        // Genuine single-stage sparse `spans+bits` (`L_MF_CHK` at `stages == 1`) where a second stage
-        // (`225 KiB`) exceeds `sm_80`'s `163 KiB` SMEM budget.
-        if label == "attn_fwd_fa2_d64_sm80" {
-            let st1_label = "attn_fwd_sparse_st1_d256_sm80";
-            let st1_spec = AttentionCodegenSpec {
-                symbol: format!("rime_{st1_label}"), block_q: 64, block_kv: 128, head_dim: 256, value_dim: 128,
-                stages: 1, surface: AttentionSurface {
-                    layout: AttentionLayout::Bshd, heads: 8,
-                    spans: Some(KeySpans { runs: 2, ids: true, bits: true }), ..AttentionSurface::default()
-                }, ..spec.clone()
-            };
-            let generated = emit_attention_ptx(&st1_spec).unwrap_or_else(|e| panic!("emit {st1_label}: {e}"));
-            check_clean_cubin(st1_label, &generated, sm, &st1_spec.symbol, ptxas, &scratch, &mut report);
-        }
         // On a Blackwell tile of 128 keys, a row's every score in registers beside what each key adds: packed documents'
         // bits of its keys (Dew's packed bf16 heads of 64, row 20043), and a key's and a separable bias's terms.
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) && !g2 {
@@ -1060,6 +1046,25 @@ ptxas: &Path, version: Version) -> Report {
         }
         report
     });
+
+    // Genuine single-stage sparse `spans+bits` (`L_MF_CHK` at `stages == 1`) where a second stage
+    // (`225 KiB`) exceeds `sm_80`'s `163 KiB` SMEM budget.
+    if ptxas_supports_target(version, TargetSm::Sm80) {
+        let st1_label = "attn_fwd_sparse_st1_d256_sm80";
+        let st1_spec = AttentionCodegenSpec {
+            symbol: format!("rime_{st1_label}"), target_sm: TargetSm::Sm80, direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16, block_q: 64, block_kv: 128, head_dim: 256, value_dim: 128, stages: 1,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::Causal, softcap: true, gqa_ratio: 4, swizzle: SwizzleMode::None,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: 8,
+                spans: Some(KeySpans { runs: 2, ids: true, bits: true }), ..AttentionSurface::default()
+            },
+            kv_splits: 1, packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&st1_spec).unwrap_or_else(|e| panic!("emit {st1_label}: {e}"));
+        check_clean_cubin(st1_label, &generated, TargetSm::Sm80, &st1_spec.symbol, ptxas, &scratch, &mut report);
+    }
 
     if ptxas_supports_target(version, TargetSm::Sm100a) {
         let fp8_bkv16 = AttentionCodegenSpec {
