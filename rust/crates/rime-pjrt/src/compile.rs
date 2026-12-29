@@ -11,8 +11,7 @@
 mod stacks;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
@@ -1779,30 +1778,17 @@ impl Placer<'_> {
         if workers <= 1 {
             return Ok(bound);
         }
-        let cursor = AtomicUsize::new(0);
         let cache = &self.target.kernels;
-        let errors: Vec<Mutex<Option<Error>>> = (0..unique.len()).map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let (unique, cursor, sku, errors) = (&unique, &cursor, &sku, &errors);
-                scope.spawn(move || {
-                    loop {
-                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(plain) = unique.get(idx) else {
-                            break;
-                        };
-                        if let Err(err) = cache.plain(plain.clone(), device_target, sku.clone(), device) {
-                            *errors[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                        }
-                    }
-                });
-            }
-        });
-        for slot in errors {
-            if let Some(err) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                return Err(err);
-            }
-        }
+        rime_xla::try_map_lpt(
+            &unique,
+            workers,
+            |plain| match plain {
+                Plain::Loops(l) => l.parts.len(),
+                Plain::Phases(p) => p.phases.iter().map(|l| l.parts.len()).sum(),
+                Plain::Sort(_) => 1,
+            },
+            |plain| cache.plain(plain.clone(), device_target, sku.clone(), device).map(|_| ()),
+        )?;
         Ok(bound)
     }
 

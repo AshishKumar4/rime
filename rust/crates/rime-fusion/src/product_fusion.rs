@@ -1675,7 +1675,7 @@ fn capture_epilogue(
         index,
         grid,
         &[dot_out],
-        &region.nodes,
+        &region.compile_nodes,
         &region.outputs,
         true,
     )?;
