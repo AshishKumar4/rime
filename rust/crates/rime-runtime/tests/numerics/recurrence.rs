@@ -2,7 +2,7 @@
 
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
+    ChunkRecurrenceBwdSpec, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
     emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -141,39 +141,33 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
     decays.iter_mut().for_each(|decay| *decay *= std::f64::consts::LN_2);
 
     let spec = |kind, token_tape| ChunkRecurrenceBwdSpec {
-        target_sm,
-        io_dtype: ReductionIoDType::Bf16,
         requested_key_heads: KEY_HEADS as u32,
-        requested_chunks: 0,
-        reads: false,
-        slots: ChunkSlots::NONE,
-        gated: false,
-        readout: ChunkReadout::After,
         token_tape,
-        score_tape: false,
-        wide: false,
-        own: false,
-        req: RecurrencePlanRequest {
-            kind,
-            dtype: MmaDType::Bf16,
-            decay: DecayKind::PerHead,
-            delta_rule: false,
-            batch: 1,
-            seq_len: TOKENS as u32,
-            num_heads: VALUE_HEADS as u32,
-            key_dim: SIDE as u32,
-            value_dim: SIDE as u32,
-            conv_width: 0,
-            has_skip: false,
-            has_state_in: false,
-            has_state_out: false,
-            has_silu: false,
-            has_bias: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_chunk_size: SIDE as u32,
-            requested_value_block: 0,
-        },
+        ..ChunkRecurrenceBwdSpec::plain(
+            target_sm,
+            ReductionIoDType::Bf16,
+            RecurrencePlanRequest {
+                kind,
+                dtype: MmaDType::Bf16,
+                decay: DecayKind::PerHead,
+                delta_rule: false,
+                batch: 1,
+                seq_len: TOKENS as u32,
+                num_heads: VALUE_HEADS as u32,
+                key_dim: SIDE as u32,
+                value_dim: SIDE as u32,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_chunk_size: SIDE as u32,
+                requested_value_block: 0,
+            },
+        )
     };
     let keys = sizes(&[1, TOKENS, KEY_HEADS, SIDE]);
     let tokens = sizes(&[1, TOKENS, VALUE_HEADS, SIDE]);
