@@ -1911,37 +1911,25 @@ fn build_stage4_hopper_wgmma(
     let acc_list: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
     let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
-        for ks in 0..k_subtiles {
-            let a_sub_off = tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks);
-            let b_sub_off = a_bytes
-                + if let Some(b_ab) = b_kn_atom_bytes {
-                    ks * wk * b_ab
-                } else {
-                    tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks)
-                };
-            body.push("add.u32 %r_da, %r_sbase, %r_cwg_a;".into());
-            if a_sub_off != 0 {
-                body.push(format!("add.u32 %r_da, %r_da, {a_sub_off};"));
-            }
-            body.push("shr.u32 %r_da, %r_da, 4;".into());
-            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-            body.push(format!("add.u32 %r_db, %r_sbase, {b_sub_off};"));
-            body.push("shr.u32 %r_db, %r_db, 4;".into());
-            body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_template};"));
-            body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-            body.push(format!("or.b64 %rd_db, %rd_db, {desc_b_template};"));
-            body.push(format_hopper_wgmma_ss_inst_major(
-                req.dtype,
-                wgmma_n,
-                wk,
-                &acc_list,
-                "%rd_da",
-                "%rd_db",
-                (false, b_kn_swz.is_some()),
-            ));
-        }
+        let offsets: Vec<(u32, u32)> = (0..k_subtiles)
+            .map(|ks| {
+                let a_sub_off = tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks);
+                let b_sub_off = a_bytes
+                    + if let Some(b_ab) = b_kn_atom_bytes {
+                        ks * wk * b_ab
+                    } else {
+                        tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks)
+                    };
+                (a_sub_off, b_sub_off)
+            })
+            .collect();
+        crate::codegen::ir::emit_smem_desc_steps(
+            body, "%r_sbase", Some("%r_cwg_a"), (desc_template, desc_b_template), &offsets, |body, _, da, db| {
+                body.push(format_hopper_wgmma_ss_inst_major(
+                    req.dtype, wgmma_n, wk, &acc_list, da, db, (false, b_kn_swz.is_some()),
+                ));
+            },
+        );
     };
     let emit_wgmma_rows = |body: &mut Vec<String>, quad_reg: &str| {
         body.push("shr.u32 %r_w4, %r_twg, 5;".into());
@@ -2429,7 +2417,8 @@ fn build_stage4_hopper_wgmma(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_tmap_out", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
-                "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem", "%rd_da", "%rd_db",
+                "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem",
+                "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base",
                 "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr", "%rd_st_tmp",
             ],
         ),

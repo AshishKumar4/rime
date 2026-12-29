@@ -1420,15 +1420,6 @@ fn build_gmm_hopper(
     }
 
     let acc_tuple: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
-    let wgmma_inst = format_hopper_wgmma_ss_inst_major(
-        req.dtype,
-        tile_n,
-        wk,
-        &acc_tuple,
-        "%rd_da",
-        "%rd_db",
-        (false, b_kn_swz.is_some()),
-    );
 
     body.push("mov.u32 %r_g, 0;".into());
     body.push("mov.u32 %r_gtile_base, 0;".into());
@@ -1483,33 +1474,29 @@ fn build_gmm_hopper(
 
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
     let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
-        for ks in 0..k_subtiles {
-            let a_off = if a_copied {
-                ks * (k_sub_stride_bytes / 16) * 128
-            } else {
-                tma_atom_subtile_offset(tile_m, atom_bytes, k_sub_stride_bytes, ks)
-            };
-            let b_off = a_bytes
-                + if let Some(b_ab) = b_kn_atom_bytes {
-                    ks * wk * b_ab
+        let offsets: Vec<(u32, u32)> = (0..k_subtiles)
+            .map(|ks| {
+                let a_off = if a_copied {
+                    ks * (k_sub_stride_bytes / 16) * 128
                 } else {
-                    tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks)
+                    tma_atom_subtile_offset(tile_m, atom_bytes, k_sub_stride_bytes, ks)
                 };
-            body.push(format!("add.u32 %r_da, {sbase}, %r_cwg_a;"));
-            if a_off > 0 {
-                body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
-            }
-            body.push("shr.u32 %r_da, %r_da, 4;".into());
-            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-            body.push(format!("add.u32 %r_db, {sbase}, {b_off};"));
-            body.push("shr.u32 %r_db, %r_db, 4;".into());
-            body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-            body.push(format!("or.b64 %rd_db, %rd_db, {desc_w};"));
-            body.push(wgmma_inst.clone());
-        }
+                let b_off = a_bytes
+                    + if let Some(b_ab) = b_kn_atom_bytes {
+                        ks * wk * b_ab
+                    } else {
+                        tma_atom_subtile_offset(tile_n, atom_bytes, k_sub_stride_bytes, ks)
+                    };
+                (a_off, b_off)
+            })
+            .collect();
+        crate::codegen::ir::emit_smem_desc_steps(
+            body, sbase, Some("%r_cwg_a"), (desc_a, desc_w), &offsets, |body, _, da, db| {
+                body.push(format_hopper_wgmma_ss_inst_major(
+                    req.dtype, tile_n, wk, &acc_tuple, da, db, (false, b_kn_swz.is_some()),
+                ));
+            },
+        );
     };
     // Blockwise FP8: the step's products scaled into the accumulators, which then start the next step's products at
     // zero (the tile's first step's are zeroed before its walk).
@@ -1769,7 +1756,7 @@ fn build_gmm_hopper(
             &[
                 "%rd_tmap_a", "%rd_tmap_w", "%rd_tmap_w1", "%rd_a", "%rd_off", "%rd_gath", "%rd_bias_all",
                 "%rd_bias", "%rd_b_col_all", "%rd_b_col_s", "%rd_res", "%rd_acc_in", "%rd_out",
-                "%rd_smem", "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_smem", "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base", "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -5644,8 +5631,6 @@ fn build_tgmm_hopper(
     }
     let acc_tuple: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
     let mn = mn_major.is_some();
-    let wgmma_inst =
-        format_hopper_wgmma_ss_inst_major(req.dtype, tile_n, wk, &acc_tuple, "%rd_da", "%rd_db", (mn, mn));
     walk(&mut body, "C", "L_CONS_DONE", &mut |body: &mut Vec<String>| {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -5656,30 +5641,22 @@ fn build_tgmm_hopper(
         // Each step's products of its stage, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
         let multiply = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
             body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));
-            for ks in 0..k_subtiles {
-                // A K step `wk` rows on in an MN-major operand's atoms.
-                let (a_off, b_off) = match mn_atoms {
+            let offsets: Vec<(u32, u32)> = (0..k_subtiles)
+                .map(|ks| match mn_atoms {
                     Some((atom_a, atom_b)) => (ks * wk * atom_a, a_bytes + ks * wk * atom_b),
                     None => {
                         let sub_off = ks * (k_sub_stride_bytes / 16) * 128;
                         (sub_off, a_bytes + sub_off)
                     }
-                };
-                body.push(format!("add.u32 %r_da, {sbase}, %r_cwg_a;"));
-                if a_off > 0 {
-                    body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
-                }
-                body.push("shr.u32 %r_da, %r_da, 4;".into());
-                body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-                body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-                body.push(format!("add.u32 %r_db, {sbase}, {b_off};"));
-                body.push("shr.u32 %r_db, %r_db, 4;".into());
-                body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-                body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
-                body.push(wgmma_inst.clone());
-            }
+                })
+                .collect();
+            crate::codegen::ir::emit_smem_desc_steps(
+                body, sbase, Some("%r_cwg_a"), (desc_a, desc_b), &offsets, |body, _, da, db| {
+                    body.push(format_hopper_wgmma_ss_inst_major(
+                        req.dtype, tile_n, wk, &acc_tuple, da, db, (mn, mn),
+                    ));
+                },
+            );
         };
         // Blockwise FP8: the step's products scaled into the sums, which the next step's start again from zero.
         let promote = |body: &mut Vec<String>, _kidx: &str| {
@@ -5860,7 +5837,7 @@ fn build_tgmm_hopper(
             &[
                 "%rd_dy", "%rd_x", "%rd_tmap_a", "%rd_tmap_b", "%rd_off", "%rd_gath", "%rd_b_col_all", "%rd_b_col_s",
                 "%rd_acc_in", "%rd_acc_g", "%rd_dw", "%rd_dw_g", "%rd_dw_stride", "%rd_smem",
-                "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr",
+                "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base", "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),

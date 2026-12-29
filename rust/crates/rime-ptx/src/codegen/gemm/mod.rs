@@ -16885,6 +16885,170 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn smem_descriptors_advance_via_add_u64_and_acc_pred_is_uniform() {
+        use crate::codegen::inst::{Axis, Operand, PtxInst, PtxStmt, ScalarOp, SpecialReg};
+        let assert_u64_step_and_uniform_acc = |label: &str, kern: &GeneratedKernel| {
+            let stmts = kern.module.kernels[0]
+                .body
+                .stmts()
+                .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
+            let tid_regs: Vec<_> = stmts
+                .iter()
+                .filter_map(|s| match s {
+                    PtxStmt::Op {
+                        inst: PtxInst::Scalar { op: ScalarOp::MovU32, dst, srcs },
+                        ..
+                    } if srcs.as_slice() == [Operand::Special(SpecialReg::Tid(Axis::X))] => Some(dst.clone()),
+                    _ => None,
+                })
+                .collect();
+            let acc_preds: Vec<_> = stmts
+                .iter()
+                .filter_map(|s| match s {
+                    PtxStmt::Op {
+                        inst: PtxInst::Tcgen05Mma { accumulate: Operand::Reg(r), .. },
+                        ..
+                    } => Some(r.clone()),
+                    _ => None,
+                })
+                .collect();
+            for stmt in stmts {
+                if let PtxStmt::Op {
+                    inst: PtxInst::Scalar { op: ScalarOp::SetpEqU32 | ScalarOp::SetpNeU32, dst, srcs },
+                    ..
+                } = stmt
+                    && acc_preds.contains(dst)
+                {
+                    assert!(
+                        !srcs.iter().any(|src| matches!(src, Operand::Reg(r) if tid_regs.contains(r))),
+                        "{label}: accumulate predicate {dst} must not depend on lane-varying %tid.x"
+                    );
+                }
+            }
+            let mma_count = stmts
+                .iter()
+                .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Mma { .. } | PtxInst::WgmmaMma { .. }, .. }))
+                .count();
+            let desc_or_count = stmts
+                .iter()
+                .filter(|s| match s {
+                    PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::OrB64, srcs, .. }, .. } => {
+                        srcs.iter().any(|src| matches!(src, Operand::Imm(imm) if imm.bits() > 0xFFFF))
+                    }
+                    _ => false,
+                })
+                .count();
+            let add_u64_imm_count = stmts
+                .iter()
+                .filter(|s| match s {
+                    PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::AddU64, srcs, .. }, .. } => {
+                        srcs.iter().any(|src| matches!(src, Operand::Imm(imm) if imm.bits() > 0))
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(mma_count >= 4, "{label}: expected >= 4 K-subtile MMAs, got {mma_count}");
+            assert!(
+                desc_or_count > 0 && desc_or_count * 2 <= mma_count,
+                "{label}: SMEM descriptor base must build once per stage (desc_or={desc_or_count}, mma={mma_count})"
+            );
+            assert!(
+                add_u64_imm_count >= 2,
+                "{label}: K-subtile descriptor steps must advance via literal add.u64, got {add_u64_imm_count}"
+            );
+        };
+
+        let base = base_stage4_req();
+        for (tag, target) in [("sm103", TargetSm::Sm103a), ("sm90", TargetSm::Sm90a)] {
+            let facts = NvidiaTargetFacts::for_sm(target).unwrap();
+            let dense_req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense, m: 256, n: 256, k: 256, persistent: true,
+                requested_tile_k: 64, requested_stages: 2, requested_splits: 1, ..base
+            };
+            assert_u64_step_and_uniform_acc(
+                &format!("{tag}_dense"),
+                &emit_stage4_gemm_ptx_with_facts(
+                    Stage4GemmSpec {
+                        target_sm: target, req: dense_req, b_kn: false, b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false, round_pre_act: false,
+                    },
+                    facts,
+                ).unwrap(),
+            );
+            let gmm_req = GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, ..dense_req };
+            assert_u64_step_and_uniform_acc(
+                &format!("{tag}_gmm"),
+                &emit_grouped_gmm_ptx_with_facts(
+                    GroupedGemmSpec {
+                        target_sm: target, req: gmm_req, b_kn: false, b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false, round_pre_act: false,
+                    },
+                    facts,
+                ).unwrap(),
+            );
+            let tgmm_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm, output_dtype: GemmOutputDType::F32, groups: 4, ..dense_req
+            };
+            assert_u64_step_and_uniform_acc(
+                &format!("{tag}_tgmm"),
+                &emit_grouped_tgmm_ptx_with_facts(
+                    GroupedGemmSpec {
+                        target_sm: target, req: tgmm_req, b_kn: false, b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false, round_pre_act: false,
+                    },
+                    facts,
+                ).unwrap(),
+            );
+            assert_u64_step_and_uniform_acc(
+                &format!("{tag}_linear_ce"),
+                &super::linear_ce::emit_linear_ce_fwd_ptx_with_facts(
+                    super::linear_ce::LinearCeSpec {
+                        target_sm: target,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::LinearCe, m: 128, n: 256, k: 256,
+                            persistent: false, requested_tile_k: 64, requested_stages: 2,
+                            requested_splits: 1, ..base
+                        },
+                        round_logits: false, emit_best: false, keep_oob_logsumexp: false, store_logits: false,
+                    },
+                    facts,
+                ).unwrap(),
+            );
+            assert_u64_step_and_uniform_acc(
+                &format!("{tag}_batched"),
+                &super::specialized::emit_batched_gemm_ptx_with_facts(
+                    super::specialized::BatchedGemmSpec {
+                        target_sm: target, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
+                        epilogue: GemmEpilogue::Plain, batch: 4, m: 128, n: 128, k: 256,
+                        a_km: false, b_kn: false, accumulate: false, uses_pdl: false, accurate: false,
+                    },
+                    facts,
+                ).unwrap(),
+            );
+        }
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        assert_u64_step_and_uniform_acc(
+            "sm103_weight_only_nvfp4",
+            &emit_grouped_gmm_ptx_with_facts(
+                GroupedGemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm, scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                        m: 128, n: 128, k: 256, groups: 4, persistent: true,
+                        requested_tile_n: 128, requested_tile_k: 128, requested_stages: 2, ..base
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
+                },
+                sm103,
+            ).unwrap(),
+        );
+    }
 }
 
 #[cfg(kani)]

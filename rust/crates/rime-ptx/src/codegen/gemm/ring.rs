@@ -2405,36 +2405,6 @@ fn emit_ring_post_init_sync_and_const_fp4(
     }
 }
 
-/// Emits SMEM matrix descriptor construction (at `prev == None`) or single-instruction incremental
-/// advance (`add.u64`, when `off >= prev` and 16B-aligned) for one Blackwell `tcgen05.mma` subtile.
-fn emit_tcgen05_smem_desc_step(
-    body: &mut Vec<String>,
-    tmp32: &str,
-    dst64: &str,
-    off: u32,
-    prev: Option<u32>,
-    template: u64,
-) {
-    if let Some(p) = prev
-        && off >= p
-        && (off - p).is_multiple_of(16)
-    {
-        if off > p {
-            body.push(format!("add.u64 {dst64}, {dst64}, {};", (off - p) >> 4));
-        }
-        return;
-    }
-    if off == 0 {
-        body.push(format!("shr.u32 {tmp32}, %r_sbase, 4;"));
-    } else {
-        body.push(format!("add.u32 {tmp32}, %r_sbase, {off};"));
-        body.push(format!("shr.u32 {tmp32}, {tmp32}, 4;"));
-    }
-    body.push(format!("and.b32 {tmp32}, {tmp32}, 0x3FFF;"));
-    body.push(format!("cvt.u64.u32 {dst64}, {tmp32};"));
-    body.push(format!("or.b64 {dst64}, {dst64}, {template};"));
-}
-
 /// Emits one `tcgen05.commit` arrival on `bar_base + boff`.
 fn emit_tcgen05_commit_mask(
     body: &mut Vec<String>,
@@ -2608,12 +2578,10 @@ fn emit_sm103_k96_triple_loop(
         emit_tcgen05_commit(body, cta_group, bar_base, boff);
     };
     let emit_cp_panel = |body: &mut Vec<String>, stage_reg: &str, smem_off: u32, tmem_col: u32| {
-        body.push(format!("add.u32 %r_sf_base, {stage_reg}, {smem_off};"));
+        crate::codegen::ir::emit_smem_desc_base(
+            body, "%rd_da", "%r_da", stage_reg, None, smem_off, desc_sf_template,
+        );
         body.push(format!("add.u32 %r_tcol, %r_tmem_base, {tmem_col};"));
-        body.push("shr.u32 %r_da, %r_sf_base, 4;".into());
-        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-        body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
         body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
     };
     let emit_load_quartets = |body: &mut Vec<String>, sources: [(&str, u32); 3]| {
@@ -2667,7 +2635,7 @@ fn emit_sm103_k96_triple_loop(
         if first_of_triple {
             body.push("setp.ne.u32 %p_acc, %r_kidx, %r_kstart;".into());
         } else {
-            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
+            body.push("setp.eq.u32 %p_acc, %r_kidx, %r_kidx;".into());
         }
         body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {};", sf_tmem_off + sf_q * 4));
         body.push(format!(
@@ -2735,19 +2703,17 @@ fn emit_mma_copy_block_scales(
     total_panels: u32,
     desc_sf_template: u64,
 ) {
-    body.push(format!("add.u32 %r_sf_base, %r_sbase, {a_plus_b_bytes};"));
+    crate::codegen::ir::emit_smem_desc_base(
+        body, "%rd_da", "%r_da", "%r_sbase", None, a_plus_b_bytes, desc_sf_template,
+    );
     body.push(format!("add.u32 %r_tcol, %r_tmem_base, {sf_tmem_off};"));
     if total_panels > 1 {
         body.push("mov.u32 %r_sf_ch, 0;".into());
         body.push("L_MMA_CP:".into());
     }
-    body.push("shr.u32 %r_da, %r_sf_base, 4;".into());
-    body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-    body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-    body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
     body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
     if total_panels > 1 {
-        body.push("add.u32 %r_sf_base, %r_sf_base, 512;".into());
+        body.push("add.u64 %rd_da, %rd_da, 32;".into());
         body.push("add.u32 %r_tcol, %r_tcol, 4;".into());
         body.push("add.u32 %r_sf_ch, %r_sf_ch, 1;".into());
         body.push(format!("setp.lt.u32 %p_v, %r_sf_ch, {total_panels};"));
@@ -4503,7 +4469,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
@@ -4651,43 +4617,44 @@ fn emit_tcgen05_k_subtiles(
     if constant_idesc {
         body.push(format!("mov.u32 %r_idesc, {idesc};"));
     }
-    let mut prev_a_off: Option<u32> = None;
-    let mut prev_b_off: Option<u32> = None;
-    for ks in 0..k_subtiles {
-        if !constant_idesc {
-            let sf_id = ((ks % subtiles_per_slot) * scale_vec) & 0x3;
-            let ks_idesc = idesc | (sf_id << 29) | (sf_id << 4);
-            body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
-        }
-        let (a_off, b_off) = ab_offsets(ks);
-        emit_tcgen05_smem_desc_step(body, "%r_da", "%rd_da", a_off, prev_a_off, desc_a_template);
-        emit_tcgen05_smem_desc_step(body, "%r_db", "%rd_db", b_off, prev_b_off, desc_b_template);
-        prev_a_off = Some(a_off);
-        prev_b_off = Some(b_off);
-        if ks == 0 {
-            if has_step_scales {
-                body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
-            } else {
-                body.push(format!("setp.ne.u32 %p_acc, {}, {};", k_loop_cmp.0, k_loop_cmp.1));
+    let offsets: Vec<(u32, u32)> = (0..k_subtiles).map(&mut ab_offsets).collect();
+    crate::codegen::ir::emit_smem_desc_steps(
+        body,
+        "%r_sbase",
+        None,
+        (desc_a_template, desc_b_template),
+        &offsets,
+        |body, ks, da, db| {
+            if !constant_idesc {
+                let sf_id = ((ks % subtiles_per_slot) * scale_vec) & 0x3;
+                let ks_idesc = idesc | (sf_id << 29) | (sf_id << 4);
+                body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
             }
-        } else if ks == 1 {
-            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
-        }
-        if is_block_scaled_tc {
-            let slot = if is_const_fp4 { 0 } else { ks / subtiles_per_slot };
-            let sfa_off = sf_tmem_off + slot * sub_sf_cols;
-            let sfb_off = sfa_off + 4;
-            body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {sfa_off};"));
-            body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {sfb_off};"));
-            body.push(format!(
-                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
-            ));
-        } else {
-            body.push(format!(
-                "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, %p_acc;"
-            ));
-        }
-    }
+            if ks == 0 {
+                if has_step_scales {
+                    body.push(format!("setp.ne.u32 %p_acc, {}, {};", k_loop_cmp.0, k_loop_cmp.0));
+                } else {
+                    body.push(format!("setp.ne.u32 %p_acc, {}, {};", k_loop_cmp.0, k_loop_cmp.1));
+                }
+            } else if ks == 1 {
+                body.push(format!("setp.eq.u32 %p_acc, {}, {};", k_loop_cmp.0, k_loop_cmp.0));
+            }
+            if is_block_scaled_tc {
+                let slot = if is_const_fp4 { 0 } else { ks / subtiles_per_slot };
+                let sfa_off = sf_tmem_off + slot * sub_sf_cols;
+                let sfb_off = sfa_off + 4;
+                body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {sfa_off};"));
+                body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {sfb_off};"));
+                body.push(format!(
+                    "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], {da}, {db}, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
+                ));
+            } else {
+                body.push(format!(
+                    "tcgen05.mma.{cta_mod}.{tc_kind} [%r_tmem_cur], {da}, {db}, %r_idesc, %p_acc;"
+                ));
+            }
+        },
+    );
 }
 
 /// Mode A (`WarpSpecializedTcgen05`) entry for MoE ragged Stage 4 Blackwell `tcgen05` `grouped_gmm`.
@@ -6001,7 +5968,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
