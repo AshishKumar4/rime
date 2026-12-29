@@ -3181,6 +3181,8 @@ private theorem blackwell_can_pair_spec
       · simp only [hi0, ↓reduceIte]
         have hmp2 : facts.multiprocessors.val ≥ 2 := by
           have hipos : i.val ≥ 1 := by scalar_tac
+          have h2v : (2#u32 : Std.U32).val = 2 := by decide
+          rw [h2v] at hi
           omega
         have hclc :
             ((if req.uses_clc = true then do
@@ -3281,9 +3283,12 @@ private theorem blackwell_select_raw_tile_spec
   intro tn1 _
   by_cases hrm : req.requested_tile_m > 0#u32
   · simp only [hrm, ↓reduceIte]
-    apply WP.spec_mono (P := fun res =>
-      (res.2.2.val = 1 ∨ res.2.2.val = 2) ∧ (¬ KindAllows2Cta req.kind → res.2.2.val = 1))
-      _ (fun _ hr => ⟨hr.1, hr.2, fun h0 => by exfalso; scalar_tac⟩)
+    have hmono : ∀ (m : Result (Std.U32 × Std.U32 × Std.U32)),
+        m ⦃ res => (res.2.2.val = 1 ∨ res.2.2.val = 2) ∧ (¬ KindAllows2Cta req.kind → res.2.2.val = 1) ⦄ →
+        m ⦃ res => (res.2.2.val = 1 ∨ res.2.2.val = 2) ∧ (¬ KindAllows2Cta req.kind → res.2.2.val = 1) ∧
+          (req.requested_tile_m.val = 0 → res.2.2.val = 2 → facts.multiprocessors.val ≥ 2) ⦄ :=
+      fun _ h => WP.spec_mono h (fun _ hr => ⟨hr.1, hr.2, fun h0 => by exfalso; scalar_tac⟩)
+    apply hmono
     have hclc_req :
         (if req.uses_clc = true then
            match req.kind with
@@ -3950,8 +3955,7 @@ private theorem derive_blackwell_dc_tile_cluster_spec
       · simp only [hi0, ↓reduceIte]
         have hcap : cl.val > 1 → facts.multiprocessors.val ≥ cl.val := fun _ => by
           have hipos : i.val ≥ 1 := by scalar_tac
-          have hdiv : facts.multiprocessors.val / cl.val ≥ 1 := by omega
-          exact (Nat.div_pos_iff (by omega)).mp hdiv
+          exact (Nat.div_pos_iff.mp (by omega : 0 < facts.multiprocessors.val / cl.val)).2
         exact hfinish_core cg cl hcg hcl1 hcl4 hnd hcap
     · simp only [hgt1, ↓reduceIte]
       have hcap : cl.val > 1 → facts.multiprocessors.val ≥ cl.val := fun h => by
@@ -3992,11 +3996,11 @@ private theorem derive_blackwell_dc_tile_cluster_spec
     apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaTargetFacts × Bool) =>
         p.1 = facts ∧ (p.2 = true → KindAllows2Cta req.kind))
     · cases b2
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨rfl, fun h => by cases h⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨trivial, fun h => by cases h⟩
       · simp only [↓reduceIte]
         have hallow : KindAllows2Cta req.kind := Or.inl (hgkk.symm.trans (hb2.mp rfl))
         cases req.persistent
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨rfl, fun h => by cases h⟩
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨trivial, fun h => by cases h⟩
         · simp only [↓reduceIte]
           cases req.uses_clc
           · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -4011,13 +4015,13 @@ private theorem derive_blackwell_dc_tile_cluster_spec
                 · simp only [h2, ↓reduceIte]; exact WP.spec_mono hmcast_tail (fun _ hp => ⟨hp, fun _ => hallow⟩)
                 · simp only [h2, ↓reduceIte]
                   cases layout_b_ok
-                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨rfl, fun h => by cases h⟩
+                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨trivial, fun h => by cases h⟩
                   · simp only [↓reduceIte]; exact WP.spec_mono hmcast_tail (fun _ hp => ⟨hp, fun _ => hallow⟩)
-              · simp only [↓reduceIte, WP.spec_ok]; exact ⟨rfl, fun h => by cases h⟩
-            · simp only [↓reduceIte, WP.spec_ok]; exact ⟨rfl, fun h => by cases h⟩
-          · simp only [↓reduceIte, WP.spec_ok]; exact ⟨rfl, fun h => by cases h⟩
+              · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, fun h => by cases h⟩
+            · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, fun h => by cases h⟩
+          · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, fun h => by cases h⟩
     rintro ⟨facts1, mcast_4_ok⟩ ⟨hfacts1, hm4⟩
-    dsimp only at hfacts1 hm4
+    dsimp only at hfacts1 hm4 ⊢
     subst hfacts1
     cases mcast_4_ok
     · rw [ite_eq_right Bool.false_ne_true]; exact (WP.spec_ok _).mpr trivial
