@@ -1098,22 +1098,51 @@ const fn produces_fresh_writable_buffer(op: &Op) -> bool {
     )
 }
 
-/// Strips zero-copy `Reshape`/`Bitcast` views to find the underlying storage root of `val`.
+/// If `node` can lower as a zero-copy buffer alias of its sole operand (`Reshape`, `Bitcast`,
+/// same-dtype `Convert`, 1-input `Concatenate`, or a `Transpose` keeping all non-unit axes in
+/// ascending order), returns that operand.
+fn zero_copy_view_source(graph: &Graph, node: &crate::ir::Node) -> Option<ValueId> {
+    if node.operands.len() != 1 || node.results.len() != 1 {
+        return None;
+    }
+    let src = node.operands[0];
+    let res = node.results[0];
+    let is_view = match &node.op {
+        Op::Reshape | Op::Bitcast | Op::Concatenate { .. } => true,
+        Op::Convert => graph.value_shape(src).dtype == graph.value_shape(res).dtype,
+        Op::Transpose { perm } => {
+            let src_dims = &graph.value_shape(src).dims;
+            let mut prev_non_unit: Option<usize> = None;
+            perm.iter().all(|&ax| {
+                if src_dims.get(ax).copied().unwrap_or(0) <= 1 {
+                    true
+                } else {
+                    let ok = prev_non_unit.is_none_or(|p| ax > p);
+                    prev_non_unit = Some(ax);
+                    ok
+                }
+            })
+        }
+        _ => false,
+    };
+    is_view.then_some(src)
+}
+
+/// Strips zero-copy view ops (`zero_copy_view_source`) to find the underlying storage root of `val`.
 fn storage_root_of(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> ValueId {
     let mut seen = HashSet::new();
     while seen.insert(val)
         && let Some((pid, _)) = index.producer_of(val)
-        && matches!(graph.node(pid).op, Op::Reshape | Op::Bitcast)
-        && graph.node(pid).operands.len() == 1
+        && let Some(src) = zero_copy_view_source(graph, graph.node(pid))
     {
-        val = graph.node(pid).operands[0];
+        val = src;
     }
     val
 }
 
-/// True iff `val` (tracing through zero-copy `Reshape`/`Bitcast` views) is backed by a proven
-/// freshly-allocated, non-aliasing, dead materialized intermediate whose storage does not escape
-/// `rep_set` and does not alias any other operand of the replacement.
+/// True iff `val` (tracing through zero-copy views) is backed by a proven freshly-allocated,
+/// non-aliasing, dead materialized intermediate whose storage does not escape `rep_set` and does
+/// not alias any other operand of the replacement.
 fn is_dead_non_param_acc(
     graph: &Graph,
     index: &GraphIndex,
@@ -1137,12 +1166,11 @@ fn is_dead_non_param_acc(
             return false;
         };
         let node = graph.node(pid);
-        match node.op {
-            Op::Reshape | Op::Bitcast if node.operands.len() == 1 => {
-                dead_nodes.insert(pid);
-                cur = node.operands[0];
-            }
-            _ => return produces_fresh_writable_buffer(&node.op) && !other_roots.contains(&cur),
+        if let Some(src) = zero_copy_view_source(graph, node) {
+            dead_nodes.insert(pid);
+            cur = src;
+        } else {
+            return produces_fresh_writable_buffer(&node.op) && !other_roots.contains(&cur);
         }
     }
     false

@@ -2551,7 +2551,16 @@ mod tests {
             ("gelu", "gelu"),
             ("relu_sq", "relu_sq"),
         ] {
-            for acc_kind in ["dead_inter", "reshaped_param", "broadcast", "slice", "opaque"] {
+            for acc_kind in [
+                "dead_inter",
+                "reshaped_param",
+                "singleton_tr_param",
+                "same_dt_convert_param",
+                "one_input_concat_param",
+                "broadcast",
+                "slice",
+                "opaque",
+            ] {
                 let mut g = Graph::default();
                 let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
                 let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
@@ -2563,6 +2572,19 @@ mod tests {
                     }
                     "reshaped_param" => {
                         g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "singleton_tr_param" => {
+                        let (_, p1) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, 4, 64, 96])]);
+                        let (_, tr) = g.push_node(Op::Transpose { perm: vec![1, 0, 2, 3] }, vec![p1[0]], vec![Shape::new(Dtype::F32, [4, 1, 64, 96])]);
+                        g.push_node(Op::Reshape, vec![tr[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "same_dt_convert_param" => {
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Convert, vec![r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "one_input_concat_param" => {
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Concatenate { dim: 0 }, vec![r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
                     }
                     "broadcast" => {
                         let (_, s) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [96])]);
@@ -2638,8 +2660,14 @@ mod tests {
             assert!(!rep.replaced_nodes.contains(&sig_id) && !rep.replaced_nodes.contains(&mul_id));
         }
 
-        // 2f. `rime.syrk` `accumulate=true` (out-of-place for parameter or aliased `X`, in-place for dead intermediate).
-        for (case, expect_inplace) in [("param_acc", false), ("dead_acc", true), ("aliased_x", false)] {
+        // 2f. `rime.syrk` `accumulate=true` (out-of-place for parameter, aliased `X`, or identity
+        //     transpose of `X`; in-place for proven dead intermediate).
+        for (case, expect_inplace) in [
+            ("param_acc", false),
+            ("dead_acc", true),
+            ("aliased_x", false),
+            ("aliased_x_identity_tr", false),
+        ] {
             let mut g = Graph::default();
             let (_, x_p) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
             let (_, x) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x_p[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
@@ -2655,6 +2683,9 @@ mod tests {
                     g.push_node(Op::Unary(UnaryOp::Neg), vec![p1[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]).1[0]
                 }
                 "aliased_x" => x[0],
+                "aliased_x_identity_tr" => {
+                    g.push_node(Op::Transpose { perm: vec![0, 1, 2] }, vec![x[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]).1[0]
+                }
                 _ => unreachable!(),
             };
             let (_, acc_f32) = g.push_node(Op::Convert, vec![acc_bf], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
