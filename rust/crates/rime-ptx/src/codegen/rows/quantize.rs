@@ -23,11 +23,12 @@ use crate::codegen::rows::plan::{
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
     emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
-    emit_nvfp4_accurate_block, emit_nvfp4_scale_from_peak, emit_results_store,
+    emit_nvfp4_accurate_block, emit_nvfp4_scale_from_peak, emit_or_aligned_ptr, emit_results_store,
     emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_softplus_f32,
-    emit_subwarp_max_u32, emit_warp_argmax_key_idx_val, emit_warp_reduce_f32,
-    finalize_planned_row_kernel, finalize_planned_row_kernel_turning, io_to_buffer_dtype,
-    plain_row_abi, plan_row_kernel, results_per_store, row_legalize_dtype,
+    emit_subwarp_max_u32, emit_vec_global_load_matching, emit_vec_global_store_matching,
+    emit_warp_argmax_key_idx_val, emit_warp_reduce_f32, finalize_planned_row_kernel,
+    finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
+    results_per_store, row_legalize_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -2800,49 +2801,21 @@ pub fn emit_gather_row_ptx_with_facts(
         && routes <= 8
         && plan.warps_per_block.saturating_mul(routes).saturating_mul(4)
             <= plan.reduce_scratch_bytes;
+    // At >256 threads (`min_cta_per_sm = 2` -> 64 reg cap), keep hoisted route banks to `<= 4`
+    // so 128-bit vector loads stay zero-spill across `sm_80..sm_120a`.
+    let max_hoist_routes = if plan.threads_per_block <= 256 { 8 } else { 4 };
+    let unrolled_sum = !is_dot && routes <= max_hoist_routes;
+    let hoisted_routes = unrolled_sum || fused_dot;
 
-    if !is_dot {
-        body.push("mul.wide.u32 %rd_out_row_off, %r_t, %r_cols;".into());
-        body.push(format!("mul.lo.u64 %rd_out_row_off, %rd_out_row_off, {out_elem_bytes};"));
-        body.push("add.u64 %rd_out_row, %rd_out, %rd_out_row_off;".into());
-        if spec.has_initial {
-            body.push("add.u64 %rd_init_row, %rd_init, %rd_out_row_off;".into());
-        }
-        body.push("mov.u32 %r_col, %r_tid;".into());
-        body.push("L_gc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
-        body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
-        body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
-        body.push("mov.f32 %f_acc, 0f00000000;".into());
-        body.push("mov.u32 %r_k, 0;".into());
-        body.push(format!("L_gk: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_gke;"));
-        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; ld.shared.u32 %r_idx, [%r_saddr];".into());
-        // Reject negative S32 padding (bit 31 set) and out-of-bounds indices before address formation.
-        body.push("setp.ge.u32 %p_neg, %r_idx, 0x80000000; setp.ge.u32 %p_hi, %r_idx, %r_src_rows; or.pred %p_inv, %p_neg, %p_hi;".into());
-        body.push("@%p_inv bra L_gkn;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
-        body.push("add.u64 %rd_ptr, %rd_src, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-        if spec.has_weights {
-            body.push("add.u32 %r_saddr, %r_wgt_base, %r_soff; ld.shared.f32 %f_w, [%r_saddr];".into());
-            body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
-        } else {
-            body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
-        }
-        body.push("L_gkn: add.u32 %r_k, %r_k, 1; bra L_gk; L_gke:".into());
-        if spec.has_initial {
-            // Add `initial` after the route sum so large residuals never absorb cancelling route terms
-            // and post-sum `gather_sum(...) + initial` fusion stays bit-exact.
-            body.push("add.u64 %rd_ptr, %rd_init_row, %rd_out_coff;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.out_dtype);
-            body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
-        }
-        body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
-        body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_gc;"));
-    } else if fused_dot {
-        // Single-pass fused multi-route dot product (`routes <= 8`): reads `ag[t, col]` ONCE
-        // across all routes and reduces all `routes` warp partials behind ONE `bar.sync 0`.
-        body.push("add.u64 %rd_ag_row, %rd_ag, %rd_row_off;".into());
+    let vlen = (16 / elem_bytes) as usize;
+    let vstride_bytes = stride * 16;
+    let vec_align = |elems: usize, bytes: u32| ((elems as u32) * bytes).min(16);
+    let acc_vec = ["%f_a0", "%f_a1", "%f_a2", "%f_a3", "%f_a4", "%f_a5", "%f_a6", "%f_a7"];
+    let v_vec = ["%f_v0", "%f_v1", "%f_v2", "%f_v3", "%f_v4", "%f_v5", "%f_v6", "%f_v7"];
+
+    // Hoist route bounds checks, source row pointers, and optional weights ONCE per CTA
+    // (eliminating repeated SMEM loads and 64-bit multiplies inside the column loop).
+    if hoisted_routes {
         for k in 0..routes {
             let k_off = k * 4;
             body.push(format!("ld.shared.u32 %r_idx, [%r_tbl_base + {k_off}];"));
@@ -2852,81 +2825,281 @@ pub fn emit_gather_row_ptx_with_facts(
             body.push(format!("selp.u32 %r_idx, 0, %r_idx, %p_inv{k};"));
             body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
             body.push(format!("add.u64 %rd_src{k}, %rd_src, %rd_tmp;"));
-            body.push(format!("mov.f32 %f_acc{k}, 0f00000000;"));
-        }
-        body.push("mov.u32 %r_col, %r_tid;".into());
-        body.push("L_dc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_dce;".into());
-        body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_coff;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr", spec.io_dtype);
-        for k in 0..routes {
-            body.push(format!("@%p_inv{k} bra L_dc_sk_{k};"));
-            body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_coff;"));
-            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-            body.push(format!("fma.rn.f32 %f_acc{k}, %f_v, %f_w, %f_acc{k};"));
-            body.push(format!("L_dc_sk_{k}:"));
-        }
-        body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_dc; L_dce:"));
-
-        let warps = plan.warps_per_block;
-        body.push("setp.eq.u32 %p_lane0, %r_lane, 0;".into());
-        for k in 0..routes {
-            emit_warp_reduce_f32(&mut body, &format!("%f_acc{k}"), &format!("%f_acc{k}"), ReduceOp::Sum);
-            body.push(format!("@!%p_lane0 bra L_wred_{k};"));
-            body.push(format!("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_smem_base, %r_soff; st.shared.f32 [%r_saddr + {}], %f_acc{k};", k * warps * 4));
-            body.push(format!("L_wred_{k}:"));
-        }
-        body.push("bar.sync 0;".into());
-        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
-        for k in 0..routes {
-            body.push("mov.f32 %f_sum, 0f00000000;".into());
-            for w in 0..warps {
-                body.push(format!("ld.shared.f32 %f_v, [%r_smem_base + {}];", (k * warps + w) * 4));
-                body.push("add.f32 %f_sum, %f_sum, %f_v;".into());
+            if unrolled_sum && spec.has_weights {
+                body.push(format!("ld.shared.f32 %f_rw{k}, [%r_wgt_base + {k_off}];"));
             }
-            body.push(format!("st.shared.f32 [%r_tbl_base + {}], %f_sum;", k * 4));
         }
+    }
 
-        let lanes = results_per_store(routes, ReductionIoDType::F32);
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_t, {}; add.u64 %rd_tmp, %rd_out, %rd_tmp; mov.u32 %r_k, 0;", routes * 4));
-        body.push(format!("L_dw: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_exit;"));
-        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff;".into());
-        for i in 0..lanes {
-            body.push(format!("ld.shared.f32 %f_w{i}, [%r_saddr + {}];", 4 * i));
+    // CTA-uniform alignment predicate: when `%p_vec` holds, `%rd_d_bytes` is a multiple of 16 B,
+    // every source row `p_rows + idx * d_bytes` is 16 B aligned, and each extra pointer satisfies
+    // its `(vlen * op_bytes).min(16)` access alignment, so the vector loop covers the full row.
+    let emit_vec_align_guard = |body: &mut Vec<String>, extra_ptrs: &[(&str, u32)]| {
+        body.push("or.b64 %rd_or_ptrs, %rd_src, %rd_d_bytes;".into());
+        for &(ptr, align) in extra_ptrs {
+            emit_or_aligned_ptr(body, "%rd_or_ptrs", ptr, align);
         }
-        body.push("mul.wide.u32 %rd_ptr, %r_k, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
-        emit_results_store(&mut body, "%rd_ptr", lanes, ReductionIoDType::F32);
-        body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_dw;"));
+        body.push("cvt.u32.u64 %r_align, %rd_or_ptrs; and.b32 %r_align, %r_align, 15;".into());
+        body.push("setp.eq.u32 %p_vec, %r_align, 0;".into());
+    };
+
+    let emit_load_checked_route_row = |body: &mut Vec<String>, skip_lbl: &str| {
+        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; ld.shared.u32 %r_idx, [%r_saddr];".into());
+        // Reject negative S32 padding (bit 31 set) and out-of-bounds indices before address formation.
+        body.push("setp.ge.u32 %p_neg, %r_idx, 0x80000000; setp.ge.u32 %p_hi, %r_idx, %r_src_rows; or.pred %p_inv, %p_neg, %p_hi;".into());
+        body.push(format!("@%p_inv bra {skip_lbl};"));
+        body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes; add.u64 %rd_src_row, %rd_src, %rd_tmp;".into());
+    };
+
+    if !is_dot {
+        body.push("mul.wide.u32 %rd_out_row_off, %r_t, %r_cols;".into());
+        body.push(format!("mul.lo.u64 %rd_out_row_off, %rd_out_row_off, {out_elem_bytes};"));
+        body.push("add.u64 %rd_out_row, %rd_out, %rd_out_row_off;".into());
+        let out_align = vec_align(vlen, out_elem_bytes);
+        let mut align_ptrs = vec![("%rd_out_row", out_align)];
+        if spec.has_initial {
+            body.push("add.u64 %rd_init_row, %rd_init, %rd_out_row_off;".into());
+            align_ptrs.push(("%rd_init_row", out_align));
+        }
+        emit_vec_align_guard(&mut body, &align_ptrs);
+
+        // Coalesced 128-bit `v4` full-row loop (`8` BF16/F16 or `4` F32 columns per iteration) in
+        // exact `0..routes` order + post-sum `initial` add (bit-exact with the scalar fallback).
+        body.push("@!%p_vec bra L_gc_init;".into());
+        body.push("mul.wide.u32 %rd_coff, %r_tid, 16;".into());
+        body.push("L_gc_vec: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_exit;".into());
+        for &ar in &acc_vec[..vlen] {
+            body.push(format!("mov.f32 {ar}, 0f00000000;"));
+        }
+        let emit_vec_sum_step = |body: &mut Vec<String>, src_base: &str, weight_reg: Option<&str>| {
+            emit_vec_global_load_matching(
+                body,
+                &v_vec[..vlen],
+                src_base,
+                "%rd_coff",
+                "%rd_ptr2",
+                spec.io_dtype,
+                spec.io_dtype,
+            );
+            for (&ar, &vr) in acc_vec[..vlen].iter().zip(&v_vec[..vlen]) {
+                if let Some(wr) = weight_reg {
+                    body.push(format!("fma.rn.f32 {ar}, {vr}, {wr}, {ar};"));
+                } else {
+                    body.push(format!("add.f32 {ar}, {ar}, {vr};"));
+                }
+            }
+        };
+        if unrolled_sum {
+            for k in 0..routes {
+                body.push(format!("@%p_inv{k} bra L_gcv_sk_{k};"));
+                let wr = spec.has_weights.then(|| format!("%f_rw{k}"));
+                emit_vec_sum_step(&mut body, &format!("%rd_src{k}"), wr.as_deref());
+                body.push(format!("L_gcv_sk_{k}:"));
+            }
+        } else {
+            body.push("mov.u32 %r_k, 0;".into());
+            body.push(format!("L_gkv: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_gkve;"));
+            emit_load_checked_route_row(&mut body, "L_gkvn");
+            if spec.has_weights {
+                body.push("add.u32 %r_saddr, %r_wgt_base, %r_soff; ld.shared.f32 %f_w, [%r_saddr];".into());
+            }
+            emit_vec_sum_step(&mut body, "%rd_src_row", spec.has_weights.then_some("%f_w"));
+            body.push("L_gkvn: add.u32 %r_k, %r_k, 1; bra L_gkv; L_gkve:".into());
+        }
+        if spec.has_initial {
+            // Add `initial` after the route sum so large residuals never absorb cancelling route terms
+            // and post-sum `gather_sum(...) + initial` fusion stays bit-exact.
+            emit_vec_global_load_matching(
+                &mut body,
+                &v_vec[..vlen],
+                "%rd_init_row",
+                "%rd_coff",
+                "%rd_ptr2",
+                spec.io_dtype,
+                spec.out_dtype,
+            );
+            for (&ar, &vr) in acc_vec[..vlen].iter().zip(&v_vec[..vlen]) {
+                body.push(format!("add.f32 {ar}, {ar}, {vr};"));
+            }
+        }
+        emit_vec_global_store_matching(
+            &mut body,
+            "%rd_out_row",
+            "%rd_coff",
+            "%rd_ptr2",
+            &acc_vec[..vlen],
+            spec.io_dtype,
+            spec.out_dtype,
+        );
+        body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_gc_vec;"));
+
+        // Scalar fallback for unaligned pointers or non-multiple-of-16B row strides.
+        body.push("L_gc_init: mov.u32 %r_col, %r_tid;".into());
+        body.push("L_gc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
+        body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
+        body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
+        body.push("mov.f32 %f_acc, 0f00000000;".into());
+        if unrolled_sum {
+            for k in 0..routes {
+                body.push(format!("@%p_inv{k} bra L_gcs_sk_{k};"));
+                body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_coff;"));
+                emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+                if spec.has_weights {
+                    body.push(format!("fma.rn.f32 %f_acc, %f_v, %f_rw{k}, %f_acc;"));
+                } else {
+                    body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
+                }
+                body.push(format!("L_gcs_sk_{k}:"));
+            }
+        } else {
+            body.push("mov.u32 %r_k, 0;".into());
+            body.push(format!("L_gk: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_gke;"));
+            emit_load_checked_route_row(&mut body, "L_gkn");
+            body.push("add.u64 %rd_ptr, %rd_src_row, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+            if spec.has_weights {
+                body.push("add.u32 %r_saddr, %r_wgt_base, %r_soff; ld.shared.f32 %f_w, [%r_saddr];".into());
+                body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
+            } else {
+                body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
+            }
+            body.push("L_gkn: add.u32 %r_k, %r_k, 1; bra L_gk; L_gke:".into());
+        }
+        if spec.has_initial {
+            body.push("add.u64 %rd_ptr, %rd_init_row, %rd_out_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.out_dtype);
+            body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
+        }
+        body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
+        body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_gc;"));
     } else {
         body.push("add.u64 %rd_ag_row, %rd_ag, %rd_row_off;".into());
-        body.push("mov.u32 %r_k, 0;".into());
-        body.push(format!("L_dk: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_dke;"));
-        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; ld.shared.u32 %r_idx, [%r_saddr];".into());
-        // CTA-uniform bounds check before forming source row pointer.
-        body.push("setp.ge.u32 %p_neg, %r_idx, 0x80000000; setp.ge.u32 %p_hi, %r_idx, %r_src_rows; or.pred %p_inv, %p_neg, %p_hi;".into());
-        // All threads have read the route before its slot changes: a reduction over several warps synchronizes them.
-        body.push("mov.f32 %f_sum, 0f00000000; @!%p_inv bra L_dk_sum; bar.sync 0; bra L_dk_store; L_dk_sum:".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes; add.u64 %rd_src_row, %rd_src, %rd_tmp;".into());
-        body.push("mov.f32 %f_acc, 0f00000000; mov.u32 %r_col, %r_tid;".into());
-        body.push("L_dc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_dce;".into());
-        body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_src_row, %rd_coff;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-        body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_coff;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr", spec.io_dtype);
-        body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
-        body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_dc; L_dce:"));
-        emit_block_reduce_f32(&mut body, "%f_acc", "%f_sum", ReduceOp::Sum, plan.warps_per_block, 0, "gd_sum");
-        if plan.warps_per_block == 1 {
-            body.push("bar.sync 0;".into());
-        }
-        // The route is used up, so its sum takes its place until all of the row are known.
-        body.push("L_dk_store: setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_dkn;".into());
-        body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; st.shared.f32 [%r_saddr], %f_sum;".into());
-        body.push("L_dkn: add.u32 %r_k, %r_k, 1; bra L_dk;".into());
+        emit_vec_align_guard(&mut body, &[("%rd_ag_row", 16)]);
+        if fused_dot {
+            // Single-pass vectorized multi-route dot product (`routes <= 8`): reads `ag[t, col..+vlen]`
+            // ONCE per 128-bit vector across all routes and reduces all `routes` warp partials behind ONE `bar.sync 0`.
+            for k in 0..routes {
+                body.push(format!("mov.f32 %f_acc{k}, 0f00000000;"));
+            }
+            body.push("@!%p_vec bra L_dc_init;".into());
+            body.push("mul.wide.u32 %rd_coff, %r_tid, 16;".into());
+            body.push("L_dc_vec: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
+            emit_vec_global_load_matching(
+                &mut body,
+                &acc_vec[..vlen],
+                "%rd_ag_row",
+                "%rd_coff",
+                "%rd_ptr2",
+                spec.io_dtype,
+                spec.io_dtype,
+            );
+            for k in 0..routes {
+                body.push(format!("@%p_inv{k} bra L_dcv_sk_{k};"));
+                emit_vec_global_load_matching(
+                    &mut body,
+                    &v_vec[..vlen],
+                    &format!("%rd_src{k}"),
+                    "%rd_coff",
+                    "%rd_ptr2",
+                    spec.io_dtype,
+                    spec.io_dtype,
+                );
+                for (&ag_r, &vr) in acc_vec[..vlen].iter().zip(&v_vec[..vlen]) {
+                    body.push(format!("fma.rn.f32 %f_acc{k}, {vr}, {ag_r}, %f_acc{k};"));
+                }
+                body.push(format!("L_dcv_sk_{k}:"));
+            }
+            body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc_vec;"));
 
+            body.push("L_dc_init: mov.u32 %r_col, %r_tid;".into());
+            body.push("L_dc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_dce;".into());
+            body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
+            body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr", spec.io_dtype);
+            for k in 0..routes {
+                body.push(format!("@%p_inv{k} bra L_dc_sk_{k};"));
+                body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_coff;"));
+                emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+                body.push(format!("fma.rn.f32 %f_acc{k}, %f_v, %f_w, %f_acc{k};"));
+                body.push(format!("L_dc_sk_{k}:"));
+            }
+            body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_dc; L_dce:"));
+
+            let warps = plan.warps_per_block;
+            body.push("setp.eq.u32 %p_lane0, %r_lane, 0;".into());
+            for k in 0..routes {
+                emit_warp_reduce_f32(&mut body, &format!("%f_acc{k}"), &format!("%f_acc{k}"), ReduceOp::Sum);
+                body.push(format!("@!%p_lane0 bra L_wred_{k};"));
+                body.push(format!("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_smem_base, %r_soff; st.shared.f32 [%r_saddr + {}], %f_acc{k};", k * warps * 4));
+                body.push(format!("L_wred_{k}:"));
+            }
+            body.push("bar.sync 0;".into());
+            body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
+            for k in 0..routes {
+                body.push("mov.f32 %f_sum, 0f00000000;".into());
+                for w in 0..warps {
+                    body.push(format!("ld.shared.f32 %f_v, [%r_smem_base + {}];", (k * warps + w) * 4));
+                    body.push("add.f32 %f_sum, %f_sum, %f_v;".into());
+                }
+                body.push(format!("st.shared.f32 [%r_tbl_base + {}], %f_sum;", k * 4));
+            }
+        } else {
+            body.push("mov.u32 %r_k, 0;".into());
+            body.push(format!("L_dk: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_dke;"));
+            body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; ld.shared.u32 %r_idx, [%r_saddr];".into());
+            // CTA-uniform bounds check before forming source row pointer.
+            body.push("setp.ge.u32 %p_neg, %r_idx, 0x80000000; setp.ge.u32 %p_hi, %r_idx, %r_src_rows; or.pred %p_inv, %p_neg, %p_hi;".into());
+            // All threads have read the route before its slot changes: a reduction over several warps synchronizes them.
+            body.push("mov.f32 %f_sum, 0f00000000; @!%p_inv bra L_dk_sum; bar.sync 0; bra L_dk_store; L_dk_sum:".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_idx; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes; add.u64 %rd_src_row, %rd_src, %rd_tmp;".into());
+            body.push("mov.f32 %f_acc, 0f00000000; @!%p_vec bra L_dc_init;".into());
+            body.push("mul.wide.u32 %rd_coff, %r_tid, 16;".into());
+            body.push("L_dc_vec: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
+            emit_vec_global_load_matching(
+                &mut body,
+                &v_vec[..vlen],
+                "%rd_src_row",
+                "%rd_coff",
+                "%rd_ptr2",
+                spec.io_dtype,
+                spec.io_dtype,
+            );
+            emit_vec_global_load_matching(
+                &mut body,
+                &acc_vec[..vlen],
+                "%rd_ag_row",
+                "%rd_coff",
+                "%rd_ptr2",
+                spec.io_dtype,
+                spec.io_dtype,
+            );
+            for (&vr, &ag_r) in v_vec[..vlen].iter().zip(&acc_vec[..vlen]) {
+                body.push(format!("fma.rn.f32 %f_acc, {vr}, {ag_r}, %f_acc;"));
+            }
+            body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc_vec;"));
+            body.push("L_dc_init: mov.u32 %r_col, %r_tid;".into());
+            body.push("L_dc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_dce;".into());
+            body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
+            body.push("add.u64 %rd_ptr, %rd_src_row, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+            body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr", spec.io_dtype);
+            body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
+            body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_dc; L_dce:"));
+            emit_block_reduce_f32(&mut body, "%f_acc", "%f_sum", ReduceOp::Sum, plan.warps_per_block, 0, "gd_sum");
+            if plan.warps_per_block == 1 {
+                body.push("bar.sync 0;".into());
+            }
+            // The route is used up, so its sum takes its place until all of the row are known.
+            body.push("L_dk_store: setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_dkn;".into());
+            body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; st.shared.f32 [%r_saddr], %f_sum;".into());
+            body.push("L_dkn: add.u32 %r_k, %r_k, 1; bra L_dk;".into());
+            body.push("L_dke: setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
+        }
+
+        // Shared `tid == 0` write-out from `%r_tbl_base` -> `p_out[t, 0..routes]`.
         let lanes = results_per_store(routes, ReductionIoDType::F32);
-        body.push("L_dke: setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
         body.push(format!("mul.wide.u32 %rd_tmp, %r_t, {}; add.u64 %rd_tmp, %rd_out, %rd_tmp; mov.u32 %r_k, 0;", routes * 4));
         body.push(format!("L_dw: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_exit;"));
         body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff;".into());
@@ -2948,17 +3121,24 @@ pub fn emit_gather_row_ptx_with_facts(
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_acc", "%f_v", "%f_w", "%f_sum", "%f_shfl", "%f_wacc"]),
         PtxRegDecl::named(PtxType::F32, &RESULTS[..4]),
-        PtxRegDecl::named(PtxType::U32, &["%r_src_rows", "%r_T", "%r_cols", "%r_t", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_tbl_base", "%r_wgt_base", "%r_off", "%r_soff", "%r_saddr", "%r_idx", "%r_col", "%r_k", "%r_cvt"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_src", "%rd_tbl", "%rd_ag", "%rd_w", "%rd_init", "%rd_out", "%rd_smem_tmp", "%rd_d_bytes", "%rd_row_off", "%rd_out_row_off", "%rd_out_row", "%rd_init_row", "%rd_ag_row", "%rd_src_row", "%rd_coff", "%rd_out_coff", "%rd_tmp", "%rd_ptr"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
-        PtxRegDecl::named(PtxType::B16, &["%h0"]),
+        PtxRegDecl::named(PtxType::F32, &acc_vec[..vlen]),
+        PtxRegDecl::named(PtxType::F32, &v_vec[..vlen]),
+        PtxRegDecl::named(PtxType::U32, &["%r_src_rows", "%r_T", "%r_cols", "%r_t", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_tbl_base", "%r_wgt_base", "%r_soff", "%r_saddr", "%r_idx", "%r_col", "%r_k", "%r_cvt", "%r_align"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_src", "%rd_tbl", "%rd_ag", "%rd_w", "%rd_init", "%rd_out", "%rd_smem_tmp", "%rd_d_bytes", "%rd_row_off", "%rd_out_row_off", "%rd_out_row", "%rd_init_row", "%rd_ag_row", "%rd_src_row", "%rd_coff", "%rd_out_coff", "%rd_tmp", "%rd_ptr", "%rd_ptr2", "%rd_or_ptrs"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3", "%b_cvt"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_kd", "%p_lane0", "%p_w0", "%p_inw", "%p_t0", "%p_neg", "%p_hi", "%p_inv"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_kd", "%p_lane0", "%p_w0", "%p_inw", "%p_t0", "%p_neg", "%p_hi", "%p_inv", "%p_vec"]),
     ];
-    if fused_dot {
-        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", routes));
+    if hoisted_routes {
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_src", routes));
         reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_inv", routes));
+    }
+    if unrolled_sum && spec.has_weights {
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rw", routes));
+    }
+    if fused_dot {
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_acc", routes));
     }
 
     finalize_planned_row_kernel(

@@ -32,7 +32,7 @@ use crate::codegen::prefetch::{
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode, align_up,
-    emit_smem_desc_addr, encode_smem_matrix_desc, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    emit_smem_desc_step, encode_smem_matrix_desc, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use super::RecurrenceLaunchPlan;
@@ -1365,25 +1365,25 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
             let swz = tile_swizzle(pitch);
             let atom = tile_atom_bytes(pitch);
             let step_off = |s: u32| {
-                if mn {
-                    s * 16 * atom
-                } else {
-                    tma_atom_subtile_offset(phys_rows, atom, 32, s)
-                }
+                offset
+                    + if mn {
+                        s * 16 * atom
+                    } else {
+                        tma_atom_subtile_offset(phys_rows, atom, 32, s)
+                    }
             };
-            if step == 0 {
-                let (lbo, sbo) = if mn {
-                    swizzle_mn_major_lbo_sbo(swz, phys_rows)
-                } else {
-                    swizzle_lbo_sbo(swz)
-                };
-                let layout = encode_smem_matrix_desc(0, lbo, sbo, 0, swz);
-                body.push(format!("add.u32 {addr}, {base}, {offset};"));
-                emit_smem_desc_addr(body, desc, &layout.to_string(), addr, desc);
+            let (lbo, sbo) = if mn {
+                swizzle_mn_major_lbo_sbo(swz, phys_rows)
             } else {
-                let delta_enc = (step_off(step) - step_off(step - 1)) >> 4;
-                body.push(format!("add.u64 {desc}, {desc}, {delta_enc};"));
-            }
+                swizzle_lbo_sbo(swz)
+            };
+            let layout = encode_smem_matrix_desc(0, lbo, sbo, 0, swz);
+            emit_smem_desc_step(
+                body,
+                (desc, &layout.to_string()),
+                (base, step_off(step), step.checked_sub(1).map(step_off)),
+                (addr, desc),
+            );
         }
     };
     match (family, dtype) {

@@ -2675,26 +2675,26 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
-        for (tag, kind, routes, hw, hi, tpb) in [
-            ("rows_gather_sum_k8", GatherRowKind::GatherSum, 8u32, true, true, 128u32),
-            ("rows_gather_dot_k8", GatherRowKind::GatherDot, 8u32, false, false, 128u32),
-            ("rows_gather_sum_k64_1w", GatherRowKind::GatherSum, 64u32, true, false, 32u32),
+        for (tag, kind, out_dt, routes, hw, hi, tpb, width) in [
+            ("rows_gather_sum_k8", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2560u32),
+            ("rows_gather_sum_k8_f32out_256t", GatherRowKind::GatherSum, ReductionIoDType::F32, 8u32, true, true, 256u32, 4096u32),
+            ("rows_gather_sum_k8_f32out_512t", GatherRowKind::GatherSum, ReductionIoDType::F32, 8u32, true, true, 512u32, 4096u32),
+            ("rows_gather_sum_k4_512t", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 4u32, true, true, 512u32, 4096u32),
+            ("rows_gather_dot_k8", GatherRowKind::GatherDot, ReductionIoDType::F32, 8u32, false, false, 128u32, 2560u32),
+            ("rows_gather_dot_k16", GatherRowKind::GatherDot, ReductionIoDType::F32, 16u32, false, false, 128u32, 2560u32),
+            ("rows_gather_sum_k64_1w", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 64u32, true, false, 32u32, 2560u32),
         ] {
             let g = emit_gather_row_ptx(GatherRowSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
-                out_dtype: if matches!(kind, GatherRowKind::GatherDot) {
-                    ReductionIoDType::F32
-                } else {
-                    ReductionIoDType::Bf16
-                },
+                out_dtype: out_dt,
                 kind,
                 routes,
                 has_weights: hw,
                 has_initial: hi,
                 uses_pdl: pdl,
                 threads_per_block: tpb,
-                row_width_hint: 2560,
+                row_width_hint: width,
             })
             .unwrap();
             check_clean_cubin(
