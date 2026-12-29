@@ -842,7 +842,7 @@ pub(super) fn emit_terminal_g_row(
     body.push("add.u64 %rd_load_src, %rd_load_src, %rd_tmp;".into());
     body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
     if async_copy {
-        body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 16;".into());
+        body.push("cp.async.cg.shared.global [%r_saddr], [%rd_load_src], 16;".into());
     } else {
         body.push("ld.global.v4.f32 {%f_sg0, %f_sg1, %f_sg2, %f_sg3}, [%rd_load_src];".into());
         body.push("st.shared.v4.f32 [%r_saddr], {%f_sg0, %f_sg1, %f_sg2, %f_sg3};".into());

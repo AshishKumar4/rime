@@ -3067,16 +3067,16 @@ mod tests {
         // through RXR4 wire encoding, compile cleanly, and reject invalid combinations.
         let g_pkd = || tensor(Dtype::F32, &[b, t, hv, d]);
         let pkd_req = |name: &str, operands, results, state_io: bool, extra: &[(&str, AttrValue)]| {
-            let mut attrs = vec![("decay".into(), AttrValue::Str("per_key_dim".into()))];
+            let mut attrs: Vec<(String, AttrValue)> = vec![("decay".into(), AttrValue::Str("per_key_dim".into()))];
             if state_io {
                 attrs.push(("has_state_in".into(), AttrValue::Bool(true)));
                 attrs.push(("has_state_out".into(), AttrValue::Bool(true)));
             }
-            attrs.extend(extra.iter().cloned());
+            attrs.extend(extra.iter().map(|(k, v)| ((*k).into(), v.clone())));
             RegionPlanRequest {
                 composite_name: name.into(),
                 composite_version: 1,
-                target: target(),
+                target: b300,
                 operands,
                 results,
                 attrs,
