@@ -458,6 +458,11 @@ fn emit_role_tile_exit(body: &mut Vec<String>, role: &str, active_ctas: u32) {
     body.push(format!("bra L_{role}_PTILE;"));
 }
 
+/// Weight-only Blackwell `tcgen05` loader+decoder thread count (shared by `weight_only.rs` and `cost.rs`).
+pub(crate) const fn weight_only_copier_threads(threads_per_block: u32) -> u32 {
+    threads_per_block.saturating_sub(192)
+}
+
 /// Emits wrap-free ceiling tile counts `%r_tn = ceil(%r_ldo / out_tile_n)` and `%r_kt = ceil(%r_K / tile_k)`.
 pub(crate) fn emit_wo_tile_counts(body: &mut Vec<String>, out_tile_n: u32, tile_k: u32) {
     emit_pos_ceil_div_u32(body, "%r_tn", "%r_ldo", out_tile_n);
@@ -515,7 +520,7 @@ pub(crate) fn build_tcgen05_weight_only(
         layout.smem_bytes,
         plan.threads_per_block,
     );
-    let w_warps = (plan.threads_per_block - 192) / 32;
+    let w_warps = weight_only_copier_threads(plan.threads_per_block) / 32;
     let full_arrivals = 32 + w_warps * 32;
 
     let mut body = Vec::with_capacity(1024);
@@ -545,10 +550,7 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("mov.u32 %r_ldo, %r_N;".into());
     }
 
-    body.push(format!("add.u32 %r_tn, %r_ldo, {};", out_tile_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {out_tile_n};"));
-    body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
+    emit_wo_tile_counts(&mut body, out_tile_n, tile_k);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
@@ -1941,9 +1943,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
                 body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
                 body.push(format!("@!%p_v bra L_EPS_SCALAR_{ptag};"));
-                body.push(format!("add.u32 %r_tmp, %r_bcol, {out_tile_n};"));
-                body.push("setp.le.u32 %p_v, %r_tmp, %r_ldo;".into());
-                body.push(format!("@!%p_v bra L_EPS_SCALAR_{ptag};"));
+                emit_wo_v4_tile_in_bounds(&mut body, out_tile_n, &format!("L_EPS_SCALAR_{ptag}"));
 
                 body.push(format!("and.b32 %r_ep_c, %r_tid, {vec_mask};"));
                 body.push(format!("shl.b32 %r_ep_c, %r_ep_c, {};", v_elems.trailing_zeros()));

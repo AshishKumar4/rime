@@ -3519,9 +3519,6 @@ pub(crate) fn validate_mixed_sources_layout(
     }
     let mut plan = validate_mixed_sources_spec(spec, facts)?;
     let est_regs = mixed_sources_est_regs(opts);
-    if facts.block_registers / plan.threads_per_block < est_regs {
-        return Err(RowSpecError::InvalidThreadsPerBlock);
-    }
     let mut head = rime_cute::SmemStorage::new(1).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     head.tile(1, plan.reduce_scratch_bytes, 1)
         .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
@@ -3530,6 +3527,9 @@ pub(crate) fn validate_mixed_sources_layout(
         .tile(spec.sources, src_slots, 4)
         .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     if !opts.is_table_folded() {
+        if facts.block_registers / plan.threads_per_block < est_regs {
+            return Err(RowSpecError::InvalidThreadsPerBlock);
+        }
         let mut aligned =
             rime_cute::SmemStorage::new(128).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
         aligned
@@ -3775,6 +3775,9 @@ pub(crate) fn validate_mixed_sources_layout(
     plan.stage_smem_bytes = total - shares_off;
     plan.total_smem_bytes = total;
     let eff_est_regs = if fast_r1_reg { 64 } else { est_regs };
+    if facts.block_registers / plan.threads_per_block < eff_est_regs {
+        return Err(RowSpecError::InvalidThreadsPerBlock);
+    }
     let fits_two = total <= half_cap
         && plan.threads_per_block <= 512
         && plan.threads_per_block * 2 <= facts.resident_threads

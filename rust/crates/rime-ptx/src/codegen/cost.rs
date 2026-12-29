@@ -1377,10 +1377,10 @@ fn gemm_work(
     };
 
     if tcgen05_weights {
-        // `weight_only::build_tcgen05_weight_only`: 64-thread W loader+decoder decodes directly from
-        // global into swizzled BF16/F16 SMEM (no raw-slot round-trip).
+        // `weight_only::build_tcgen05_weight_only`: `(threads_per_block - 192)`-thread W loader+decoder
+        // decodes directly from global into swizzled BF16/F16 SMEM (no raw-slot round-trip).
         let w_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
-        copier_threads = 64;
+        copier_threads = super::gemm::weight_only::weight_only_copier_threads(plan.threads_per_block);
         if matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) {
             if req.dtype == MmaDType::Bf16 {
                 producer_work.integer_operations = 1.5 * w_elems;
@@ -5053,7 +5053,7 @@ fn row_launch_work(
                     && cols <= layout.fast_r1_cols
                     && cols.is_multiple_of(4);
                 let reread = if fast_r1_reg {
-                    0.0
+                    if need_dsd_red { dstr_bytes } else { 0.0 }
                 } else if fast_r1 {
                     (if layout.has_v_cache { 0.0 } else { elems * elem * src_io_tensors })
                         + (if layout.has_cot_cache { 0.0 } else { dout_bytes * s })
