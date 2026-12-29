@@ -485,6 +485,12 @@ impl CompositeAnalysis<'_> {
                     }
                     continue;
                 }
+                Op::Barrier => {
+                    for (&op, &res) in node.operands.iter().zip(&node.results) {
+                        self.join_values(op, res);
+                    }
+                    continue;
+                }
                 _ => {}
             }
             let own = rule(self.program, node);

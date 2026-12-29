@@ -144,16 +144,19 @@ jobs:
         with:
           enable-cache: false
 
+      # Main alone keeps the toolchains (each job's last step), as it keeps the builds: each branch's own copy, 300 to
+      # 600 MB a toolchain, put main's out of the repository's 10 GB, and every branch then installed them again.
       - name: Cache shared Rust toolchain, registry, and HiGHS
-        uses: actions/cache@v4
+        id: rust-base
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &rust-base-paths |
             ~/.cache/dew/rust/rustup
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ needs.passed.outputs.lock }}
+          key: &rust-base-key rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ needs.passed.outputs.lock }}
           restore-keys: rime-rust-base-
 
       - name: Restore rolling Rust clippy target
@@ -199,6 +202,7 @@ jobs:
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$target/release/librime_pjrt_host.so"
+          "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_processes.py "$target/release/librime_pjrt_host.so"
 
       - name: Keep the times of the sources this target was built of
         run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
@@ -209,6 +213,13 @@ jobs:
         with:
           path: ~/.cache/dew/rust/target
           key: ${{ steps.clippy-target.outputs.cache-primary-key }}
+
+      - name: Keep main's shared Rust toolchain, registry and HiGHS for every branch
+        if: github.ref == 'refs/heads/main' && steps.rust-base.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-base-paths
+          key: *rust-base-key
 
   # Compile and enumerate all workspace test binaries once, then hand the archive to only the missing test shards.
   rust-test-build:
@@ -235,15 +246,11 @@ jobs:
           enable-cache: false
 
       - name: Cache shared Rust toolchain, registry, and HiGHS
-        uses: actions/cache@v4
+        id: rust-base
+        uses: actions/cache/restore@v4
         with:
-          path: |
-            ~/.cache/dew/rust/rustup
-            ~/.cache/dew/rust/cargo/bin
-            ~/.cache/dew/rust/cargo/registry
-            ~/.cache/dew/rust/cargo/git
-            ~/.cache/dew/rust/highs
-          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ needs.passed.outputs.lock }}
+          path: *rust-base-paths
+          key: *rust-base-key
           restore-keys: rime-rust-base-
 
       - name: Restore rolling Rust test target
@@ -300,6 +307,13 @@ jobs:
         with:
           path: ~/.cache/dew/rust/target
           key: ${{ steps.tests-target.outputs.cache-primary-key }}
+
+      - name: Keep main's shared Rust toolchain, registry and HiGHS for every branch
+        if: github.ref == 'refs/heads/main' && steps.rust-base.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *rust-base-paths
+          key: *rust-base-key
 
   # Execute only the missing shards from the single prebuilt test bundle (zero Rust compilation here).
   rust-tests:
@@ -627,18 +641,26 @@ jobs:
           persist-credentials: false
 
       - name: Cache Verus and Rust toolchains
-        uses: actions/cache@v4
+        id: verus-toolchain
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &verus-toolchain-paths |
             ~/.cache/dew/verify
             ~/.cache/dew/rust/rustup
             ~/.cache/dew/rust/cargo/bin
-          key: rime-verus-${{ hashFiles('tools/verus.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml') }}
+          key: &verus-toolchain-key rime-verus-${{ hashFiles('tools/verus.sh', 'tools/rust_toolchain.sh', 'rust-toolchain.toml') }}
           restore-keys: |
             rime-verus-
 
       - name: Run trust-surface audit and Verus harnesses
         run: sh tools/verus.sh
+
+      - name: Keep main's Verus and Rust toolchains for every branch
+        if: github.ref == 'refs/heads/main' && steps.verus-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *verus-toolchain-paths
+          key: *verus-toolchain-key
 
   miri:
     name: Miri UB checks
@@ -652,16 +674,17 @@ jobs:
           persist-credentials: false
 
       - name: Cache Miri toolchain and Cargo registry
-        uses: actions/cache@v4
+        id: miri-toolchain
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &miri-toolchain-paths |
             ~/.cache/dew/rust/rustup
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/.miri-*
             ~/.cache/miri
-          key: rime-miri-${{ hashFiles('tools/miri.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
+          key: &miri-toolchain-key rime-miri-${{ hashFiles('tools/miri.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
           restore-keys: |
             rime-miri-
 
@@ -682,6 +705,13 @@ jobs:
         with:
           path: ~/.cache/dew/miri-passed
           key: rime-miri-passed-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Keep main's Miri toolchain and Cargo registry for every branch
+        if: github.ref == 'refs/heads/main' && steps.miri-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *miri-toolchain-paths
+          key: *miri-toolchain-key
 
   # rime-algebra's harnesses take most of all crates' checking, 40 minutes of a checker's time: they run in shares
   # (tools/ci/plan.py's ALGEBRA_KANI_SHARES) beside the others'.
@@ -705,15 +735,16 @@ jobs:
           persist-credentials: false
 
       - name: Cache Kani and Cargo registry
-        uses: actions/cache@v4
+        id: kani-toolchain
+        uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &kani-toolchain-paths |
             ~/.cache/dew/kani
             ~/.cache/dew/rust/rustup
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: rime-kani-${{ hashFiles('tools/kani.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
+          key: &kani-toolchain-key rime-kani-${{ hashFiles('tools/kani.sh', 'tools/rust_toolchain.sh') }}-${{ needs.passed.outputs.lock }}
           restore-keys: |
             rime-kani-
 
@@ -765,6 +796,13 @@ jobs:
         with:
           path: ~/.cache/dew/kani-passed
           key: rime-kani-passed-${{ matrix.part }}-${{ github.run_id }}
+
+      - name: Keep main's Kani and Cargo registry for every branch
+        if: github.ref == 'refs/heads/main' && steps.kani-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *kani-toolchain-paths
+          key: *kani-toolchain-key
 
   lean:
     name: Aeneas Lean 4 proofs & audit
@@ -855,3 +893,25 @@ jobs:
       group: runtime-lane-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
     uses: ./.github/workflows/runtime.yml
+
+  # Main keeps the newest entry of each cache it rolls forward, a key a commit or a run (tools/ci/kept_newest.sh).
+  kept:
+    name: Main's newest rolled caches kept
+    needs: [clippy, rust-test-build, lean, runtime]
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+
+      - name: Let main's older rolled caches go
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          bash tools/ci/kept_newest.sh rime-x86_64-clippy-target- rime-x86_64-tests-target- runtime-target-
+          runtime-nvgpu-launches- rime-lean-built-

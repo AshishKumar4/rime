@@ -57,6 +57,7 @@ READERS: tuple[tuple[str, frozenset[str]], ...] = (
     ("tools/miri_checks.sh", frozenset({"miri"})),
     ("tools/kani.sh", KANI),
     ("tools/ci/kani_share.py", KANI),
+    ("tools/ci/kept_newest.sh", frozenset()),
     ("rust/packaging/", PACKAGES),
     ("tests/", PACKAGES),
     ("tools/ci/wheel_deps.sh", PACKAGES),

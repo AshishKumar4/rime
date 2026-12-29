@@ -422,6 +422,56 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 node.op = Op::transpose(composed, &program.values[orig].dims);
                 node.operands[0] = orig;
             }
+            // Fold explicit operand `Op::Transpose` directly into tensor-core `Op::Dot` when the
+            // resulting contraction preserves output free-dimension order and lands natively in
+            // `kernel_order` (avoiding materialized transpose loops before `rime.gemm` / `rime.batched_gemm`).
+            if let (Op::Dot(dot), &[a, b], &[dst]) = (&node.op, &node.operands[..], &node.results[..]) {
+                let (free_a, free_b) = dot.free(program.values[a].dims.len(), program.values[b].dims.len());
+                let preserves_free = |free: &[usize], perm: &[usize]| {
+                    free.windows(2).all(|w| perm[w[0]] < perm[w[1]])
+                };
+                let ta = transposes
+                    .get(&a)
+                    .filter(|(orig, perm)| {
+                        !hosted.contains(&a) && !hosted.contains(orig) && preserves_free(&free_a, perm)
+                    })
+                    .cloned();
+                let tb = transposes
+                    .get(&b)
+                    .filter(|(orig, perm)| {
+                        !hosted.contains(&b) && !hosted.contains(orig) && preserves_free(&free_b, perm)
+                    })
+                    .cloned();
+                if ta.is_some() || tb.is_some() {
+                    let candidates = [
+                        (ta.as_ref(), tb.as_ref()),
+                        (ta.as_ref(), None),
+                        (None, tb.as_ref()),
+                    ];
+                    for (ca, cb) in candidates {
+                        if ca.is_none() && cb.is_none() {
+                            continue;
+                        }
+                        let new_a = ca.map_or(a, |(orig, _)| *orig);
+                        let new_b = cb.map_or(b, |(orig, _)| *orig);
+                        let map_a = |d: usize| ca.map_or(d, |(_, perm)| perm[d]);
+                        let map_b = |d: usize| cb.map_or(d, |(_, perm)| perm[d]);
+                        let new_dot = crate::program::Dot {
+                            batch: dot.batch.iter().map(|&(i, j)| (map_a(i), map_b(j))).collect(),
+                            contract: dot.contract.iter().map(|&(i, j)| (map_a(i), map_b(j))).collect(),
+                            ..dot.clone()
+                        };
+                        let (sa, sb, sd) = (&program.values[new_a], &program.values[new_b], &program.values[dst]);
+                        if crate::kernel::on_tensor_cores(&new_dot, sa, sb, sd)
+                            && crate::kernel::kernel_order(&new_dot, sa.dims.len(), sb.dims.len()).is_some()
+                        {
+                            node.op = Op::Dot(new_dot);
+                            node.operands = vec![new_a, new_b];
+                            break;
+                        }
+                    }
+                }
+            }
             // An optimizer may select a whole parameter bank against its old value. A
             // uniform predicate or identical alternatives need no data from the other arm.
             // Resolve the name here, before donation and before the last-use analysis.
@@ -1153,15 +1203,14 @@ const fn is_each(op: &Op) -> bool {
     is_pointwise(op) || op.is_move()
 }
 
-/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
-/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
-fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+/// Whether `node`'s op and element types are eligible for compile-time constant folding in [`folded`].
+fn can_fold_op(program: &Program, node: &Node) -> bool {
     if matches!(node.op, Op::BitcastBytes)
         || (matches!(node.op, Op::Reshape)
             && program.values[node.operands[0]].element != program.values[node.results[0]].element)
     {
         // A repeated wide element need not have identical sub-elements or lanes.
-        return Ok(None);
+        return false;
     }
     let computes = !matches!(
         node.op,
@@ -1181,15 +1230,89 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
             | Op::Send { .. }
             | Op::Recv { .. }
     );
+    computes
+        && node
+            .operands
+            .iter()
+            .chain(&node.captures)
+            .chain(&node.results)
+            .all(|value| program.values[*value].element.is_number())
+}
+
+#[derive(Clone, Copy)]
+enum FoldKind {
+    SplatEach,
+    WithinBudget,
+}
+
+/// Shared splat and byte-budget eligibility rule for [`folded`] and [`folds_to_literals`].
+fn fold_eligibility(op: &Op, all_splat: bool, held: usize, made: usize) -> Option<FoldKind> {
+    if all_splat && is_each(op) {
+        Some(FoldKind::SplatEach)
+    } else if made <= held {
+        Some(FoldKind::WithinBudget)
+    } else {
+        None
+    }
+}
+
+/// Abstract counterpart of [`folded`]: given `known` values with `(guaranteed_splat, min_held_bytes)`,
+/// returns the sound `(guaranteed_splat, min_held_bytes)` lower bound of `node`'s results when
+/// [`folded`] is guaranteed to fold `node` to compile-time literals (e.g. after loop-counter
+/// substitution in `apart`), accounting for [`literal`] compressing multi-element all-equal outputs
+/// to a single element.
+pub(crate) fn folds_to_literals(
+    program: &Program,
+    node: &Node,
+    known: &HashMap<Value, (bool, usize)>,
+) -> Option<Vec<(bool, usize)>> {
+    if !can_fold_op(program, node) {
+        return None;
+    }
+    let inputs: Vec<(bool, usize)> = node
+        .operands
+        .iter()
+        .chain(&node.captures)
+        .map(|value| known.get(value).copied())
+        .collect::<Option<_>>()?;
+    let all_splat = inputs.iter().all(|(splat, _)| *splat);
+    let min_held: usize = inputs.iter().map(|(_, bytes)| *bytes).sum();
+    let made: usize = node.results.iter().map(|&r| program.values[r].bytes()).sum();
+    match fold_eligibility(&node.op, all_splat, min_held, made)? {
+        FoldKind::SplatEach => Some(
+            node.results
+                .iter()
+                .map(|&r| (true, program.values[r].element.bytes()))
+                .collect(),
+        ),
+        FoldKind::WithinBudget => Some(
+            node.results
+                .iter()
+                .map(|&r| {
+                    let s = &program.values[r];
+                    (s.count() == 1, s.bytes().min(s.element.bytes()))
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
+/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
+fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+    if !can_fold_op(program, node) {
+        return Ok(None);
+    }
     let read: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
-    let numbers = read.iter().chain(&node.results).all(|value| program.values[*value].element.is_number());
-    let literals: Option<Vec<&Literal>> = read.iter().map(|value| known.get(value)).collect();
-    let (true, true, Some(literals)) = (computes, numbers, literals) else {
+    let Some(literals) = read.iter().map(|value| known.get(value)).collect::<Option<Vec<&Literal>>>() else {
         return Ok(None);
     };
     let shapes: Vec<&Shape> = read.iter().map(|value| &program.values[*value]).collect();
     let made: Vec<&Shape> = node.results.iter().map(|value| &program.values[*value]).collect();
-    if literals.iter().all(|literal| literal.splat) && is_each(&node.op) {
+    let all_splat = literals.iter().all(|literal| literal.splat);
+    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
+    let made_bytes = made.iter().map(|shape| shape.bytes()).sum::<usize>();
+    if matches!(fold_eligibility(&node.op, all_splat, held, made_bytes), Some(FoldKind::SplatEach)) {
         let one = |shape: &Shape| Shape { element: shape.element, dims: Vec::new() };
         let bytes = if node.op.is_move() {
             literals[0].bytes.clone()
@@ -1217,8 +1340,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
     {
         return Ok(Some(vec![Literal { bytes: literals[1].bytes.clone(), splat: true }]));
     }
-    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
-    if made.iter().map(|shape| shape.bytes()).sum::<usize>() > held {
+    if fold_eligibility(&node.op, false, held, made_bytes).is_none() {
         return Ok(None);
     }
     let ins: Vec<Bytes> = (literals.iter().zip(&shapes))

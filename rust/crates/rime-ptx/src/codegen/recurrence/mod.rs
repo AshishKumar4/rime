@@ -142,6 +142,7 @@ pub fn select_recurrence_tile(
         let io_dtype = match req.dtype {
             MmaDType::Bf16 => ReductionIoDType::Bf16,
             MmaDType::F16 => ReductionIoDType::F16,
+            MmaDType::Tf32 => ReductionIoDType::F32,
             _ => return Err(RecurrencePlanError::UnsupportedDTypeOnTarget),
         };
         let spec = ChunkRecurrenceBwdSpec {
@@ -170,45 +171,60 @@ pub fn select_recurrence_tile(
     let backward = matches!(req.kind, RecurrenceKernelKind::ChunkBwdDqDh | RecurrenceKernelKind::ChunkBwdWyKey);
     let facts = if backward { chunk_facts(facts)? } else { facts };
     if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
-        let stripe = |width| {
+        let try_tile = |width, vb| {
             let striped = width < req.key_dim;
-            if req.delta_rule && req.requested_value_block == 0 && req.value_dim != 0
-                && let Ok(full) = plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.value_dim), facts, striped)
-            {
-                return Ok(full);
+            let plan = plan::plan_chunk_bwd_wy_key(wy_tile(req, width, vb), facts, striped)?;
+            if !chunk_bwd::wy_key_fits_registers(facts, req, width, plan.value_block, striped) {
+                return Err(RecurrencePlanError::SmemBudgetExceeded);
             }
-            plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.requested_value_block), facts, striped)
+            Ok(plan)
         };
-        match stripe(req.key_dim) {
-            Err(RecurrencePlanError::SmemBudgetExceeded) => {}
-            full => return full,
+        let widths = |vb| {
+            match try_tile(req.key_dim, vb) {
+                Err(RecurrencePlanError::SmemBudgetExceeded) => {}
+                full => return full,
+            }
+            for n in (1..req.key_dim / 16).rev() {
+                let width = n * 16;
+                if req.key_dim.is_multiple_of(width) && let Ok(plan) = try_tile(width, vb) {
+                    return Ok(plan);
+                }
+            }
+            Err(RecurrencePlanError::SmemBudgetExceeded)
+        };
+        if req.requested_value_block != 0 {
+            return widths(req.requested_value_block);
         }
-        for n in (1..req.key_dim / 16).rev() {
-            let width = n * 16;
-            if req.key_dim.is_multiple_of(width) && let Ok(plan) = stripe(width) {
-                return Ok(plan);
+        let mut first_err = None;
+        let candidates = [
+            if req.delta_rule { req.value_dim } else { 0 },
+            128,
+            req.value_dim,
+            64,
+            32,
+            16,
+        ];
+        for (idx, &vb) in candidates.iter().enumerate() {
+            if vb == 0 || candidates[..idx].contains(&vb) {
+                continue;
+            }
+            match widths(vb) {
+                Ok(plan) => return Ok(plan),
+                Err(RecurrencePlanError::SmemBudgetExceeded) => {
+                    first_err = Some(RecurrencePlanError::SmemBudgetExceeded);
+                }
+                Err(RecurrencePlanError::TileUnsupportedOnFamily) => {
+                    first_err.get_or_insert(RecurrencePlanError::TileUnsupportedOnFamily);
+                }
+                Err(other) => return Err(other),
             }
         }
-        return Err(RecurrencePlanError::SmemBudgetExceeded);
+        return Err(first_err.unwrap_or(RecurrencePlanError::SmemBudgetExceeded));
     }
-    let first = derive_recurrence_plan(req, facts)?;
-    if req.kind != RecurrenceKernelKind::ChunkBwdDqDh || req.requested_value_block != 0 {
-        return Ok(first);
+    if req.kind == RecurrenceKernelKind::ChunkBwdDqDh {
+        return chunk_bwd::select_dq_dh_tile(None, req, facts).map(|(plan, _, _)| plan);
     }
-    let heads = u64::from(req.batch) * u64::from(req.num_heads);
-    let alternatives = chunk_fwd::value_blocks(req)
-        .filter(|&bv| bv != first.value_block)
-        .filter_map(|bv| {
-            derive_recurrence_plan(RecurrencePlanRequest { requested_value_block: bv, ..req }, facts).ok()
-        });
-    std::iter::once(first).chain(alternatives).filter_map(|plan| {
-        let bv = plan.value_block;
-        let blocks = heads * u64::from(req.value_dim / bv);
-        let grid = state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv)?;
-        Some((grid.work, plan))
-    }).min_by_key(|&(cost, plan)| (cost, std::cmp::Reverse(plan.value_block)))
-        .map(|(_, plan)| plan)
-        .ok_or(RecurrencePlanError::SmemBudgetExceeded)
+    derive_recurrence_plan(req, facts)
 }
 
 /// Chunkwise recurrence stage lowered to its own specialized kernel.
@@ -1964,12 +1980,17 @@ mod tests {
                     params.push(("p_turns", ParamVal::Buf(13)));
                     buffers.push(f32_bytes(&frames.data));
                 }
+                let g1 = if matches!(k1.formal_abi.grid_rules[0], crate::codegen::abi::GridDimRule::Fixed(_)) {
+                    [(dv_c / vq_c) as u32, hv_n as u32]
+                } else {
+                    [hv_n as u32, (dv_c / vq_c) as u32]
+                };
                 let r1 = run_ptx_grid(
                     &k1.ptx_text,
-                    [hv_n as u32, (dv_c / vq_c) as u32],
+                    g1,
                     k1.threads_per_block,
                     k1.smem_bytes,
-                    &params,
+                    &crate::codegen::machine::launch::bind_head_tma_params(&k1, &params),
                     buffers,
                 );
                 if forked {
@@ -2010,27 +2031,28 @@ mod tests {
                     },
                 })
                 .unwrap();
+                let k2_params = tabled(vec![
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v_new", ParamVal::Buf(2)),
+                    ("p_do", ParamVal::Buf(3)),
+                    ("p_h_chunks", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dv_new", ParamVal::Buf(6)),
+                    ("p_g", ParamVal::Buf(7)),
+                    ("p_dq", ParamVal::Buf(8)),
+                    ("p_dk", ParamVal::Buf(9)),
+                    ("p_dw", ParamVal::Buf(10)),
+                    ("p_dg", ParamVal::Buf(11)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(t_sz as u32)),
+                ], 12);
                 let r2 = run_ptx_grid(
                     &k2.ptx_text,
                     [nc as u32, hv_n as u32],
                     k2.threads_per_block,
                     k2.smem_bytes,
-                    &tabled(vec![
-                        ("p_q", ParamVal::Buf(0)),
-                        ("p_k", ParamVal::Buf(1)),
-                        ("p_v_new", ParamVal::Buf(2)),
-                        ("p_do", ParamVal::Buf(3)),
-                        ("p_h_chunks", ParamVal::Buf(4)),
-                        ("p_dh_chunks", ParamVal::Buf(5)),
-                        ("p_dv_new", ParamVal::Buf(6)),
-                        ("p_g", ParamVal::Buf(7)),
-                        ("p_dq", ParamVal::Buf(8)),
-                        ("p_dk", ParamVal::Buf(9)),
-                        ("p_dw", ParamVal::Buf(10)),
-                        ("p_dg", ParamVal::Buf(11)),
-                        ("p_batch", ParamVal::U32(1)),
-                        ("p_seq", ParamVal::U32(t_sz as u32)),
-                    ], 12),
+                    &crate::codegen::machine::launch::bind_head_tma_params(&k2, &k2_params),
                     vec![
                         bf16_bytes(&cq),
                         bf16_bytes(&ck),
@@ -2214,25 +2236,26 @@ mod tests {
             .unwrap();
             // A tcgen05 part's chunked launches take warp tensor cores (`chunk_facts`), no tensor memory.
             assert_eq!(kw.tmem_columns, 0);
+            let kw_params = [
+                ("p_q", ParamVal::Buf(0)),
+                ("p_k", ParamVal::Buf(1)),
+                ("p_v_new", ParamVal::Buf(2)),
+                ("p_do", ParamVal::Buf(3)),
+                ("p_h_chunks", ParamVal::Buf(4)),
+                ("p_dh_chunks", ParamVal::Buf(5)),
+                ("p_g", ParamVal::Buf(6)),
+                ("p_dq", ParamVal::Buf(7)),
+                ("p_dk", ParamVal::Buf(8)),
+                ("p_dg", ParamVal::Buf(9)),
+                ("p_batch", ParamVal::U32(1)),
+                ("p_seq", ParamVal::U32(t_w as u32)),
+            ];
             let rw = run_ptx_grid(
                 &kw.ptx_text,
                 [nc_w as u32, 1],
                 kw.threads_per_block,
                 kw.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_v_new", ParamVal::Buf(2)),
-                    ("p_do", ParamVal::Buf(3)),
-                    ("p_h_chunks", ParamVal::Buf(4)),
-                    ("p_dh_chunks", ParamVal::Buf(5)),
-                    ("p_g", ParamVal::Buf(6)),
-                    ("p_dq", ParamVal::Buf(7)),
-                    ("p_dk", ParamVal::Buf(8)),
-                    ("p_dg", ParamVal::Buf(9)),
-                    ("p_batch", ParamVal::U32(1)),
-                    ("p_seq", ParamVal::U32(t_w as u32)),
-                ],
+                &crate::codegen::machine::launch::bind_head_tma_params(&kw, &kw_params),
                 vec![
                     bf16_bytes(&q_w),
                     bf16_bytes(&k_w),
@@ -2321,24 +2344,25 @@ mod tests {
                     req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
                 };
                 let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
+                let first_params = [
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_do", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_g", ParamVal::Buf(4)),
+                    ("p_dh_final", ParamVal::Buf(5)),
+                    ("p_dh_chunks", ParamVal::Buf(6)),
+                    ("p_dh0", ParamVal::Buf(7)),
+                    ("p_dv_new", ParamVal::Buf(8)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(n as u32)),
+                ];
                 let carried = run_ptx_grid(
                     &first.ptx_text,
                     [1, 1],
                     first.threads_per_block,
                     first.smem_bytes,
-                    &[
-                        ("p_q", ParamVal::Buf(0)),
-                        ("p_k", ParamVal::Buf(1)),
-                        ("p_do", ParamVal::Buf(2)),
-                        ("p_w", ParamVal::Buf(3)),
-                        ("p_g", ParamVal::Buf(4)),
-                        ("p_dh_final", ParamVal::Buf(5)),
-                        ("p_dh_chunks", ParamVal::Buf(6)),
-                        ("p_dh0", ParamVal::Buf(7)),
-                        ("p_dv_new", ParamVal::Buf(8)),
-                        ("p_batch", ParamVal::U32(1)),
-                        ("p_seq", ParamVal::U32(n as u32)),
-                    ],
+                    &crate::codegen::machine::launch::bind_head_tma_params(&first, &first_params),
                     vec![
                         bf16_bytes(&q),
                         bf16_bytes(&k),
@@ -2352,27 +2376,28 @@ mod tests {
                     ],
                 );
                 let second = emit_recurrence_chunk_bwd_wy_key_ptx(spec(RecurrenceKernelKind::ChunkBwdWyKey)).unwrap();
+                let second_params = [
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v_new", ParamVal::Buf(2)),
+                    ("p_do", ParamVal::Buf(3)),
+                    ("p_h_chunks", ParamVal::Buf(4)),
+                    ("p_dh_chunks", ParamVal::Buf(5)),
+                    ("p_dv_new", ParamVal::Buf(6)),
+                    ("p_g", ParamVal::Buf(7)),
+                    ("p_dq", ParamVal::Buf(8)),
+                    ("p_dk", ParamVal::Buf(9)),
+                    ("p_dw", ParamVal::Buf(10)),
+                    ("p_dg", ParamVal::Buf(11)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq", ParamVal::U32(n as u32)),
+                ];
                 let pulled = run_ptx_grid(
                     &second.ptx_text,
                     [chunks as u32, 1],
                     second.threads_per_block,
                     second.smem_bytes,
-                    &[
-                        ("p_q", ParamVal::Buf(0)),
-                        ("p_k", ParamVal::Buf(1)),
-                        ("p_v_new", ParamVal::Buf(2)),
-                        ("p_do", ParamVal::Buf(3)),
-                        ("p_h_chunks", ParamVal::Buf(4)),
-                        ("p_dh_chunks", ParamVal::Buf(5)),
-                        ("p_dv_new", ParamVal::Buf(6)),
-                        ("p_g", ParamVal::Buf(7)),
-                        ("p_dq", ParamVal::Buf(8)),
-                        ("p_dk", ParamVal::Buf(9)),
-                        ("p_dw", ParamVal::Buf(10)),
-                        ("p_dg", ParamVal::Buf(11)),
-                        ("p_batch", ParamVal::U32(1)),
-                        ("p_seq", ParamVal::U32(n as u32)),
-                    ],
+                    &crate::codegen::machine::launch::bind_head_tma_params(&second, &second_params),
                     vec![
                         bf16_bytes(&q),
                         bf16_bytes(&k),
@@ -2731,10 +2756,20 @@ mod tests {
                 plan::resident_backward_tiles_mode(wy_tile(req, stripe, vq), facts, true, c, vq, striped).unwrap();
             let emitted = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
             assert_eq!(emitted.smem_bytes, layout.total_bytes, "{sm:?} Dk {key_dim} Dv {value_dim} vb {value_block}");
+            let has_cp_async_16 = crate::codegen::machine::launch::parse_ptx_kernel_body(&emitted.ptx_text)
+                .expect("parsed emitted PTX")
+                .stmts
+                .iter()
+                .any(|stmt| matches!(
+                    stmt,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::CpAsync { bytes: 16, .. },
+                        ..
+                    }
+                ));
             // Striped, its state over its scores (the scores' tile after the state's), its inputs' own tiles,
             // and its copies ahead.
-            (striped, layout.ds_off > layout.sb_off, layout.k_off > layout.q_off,
-             emitted.ptx_text.contains("cp.async.cg"))
+            (striped, layout.ds_off > layout.sb_off, layout.k_off > layout.q_off, has_cp_async_16)
         };
         let head = DecayKind::PerHead;
         // A B300's single value block of its keys whole lays its state over its scores and copies nothing ahead.
@@ -2746,5 +2781,175 @@ mod tests {
         // A Hopper launch and a B300 launch streaming two value blocks reserve none and copy nothing ahead.
         assert_eq!(launch(TargetSm::Sm90a, head, 64, 128, 128), (false, true, false, false));
         assert_eq!(launch(TargetSm::Sm103a, head, 64, 256, 128), (false, false, false, false));
+
+        // Tight SMEM between unpadded (128B-aligned) and padded (1024B Hopper swizzle-aligned)
+        // budgets must NOT silently emit an unaligned Hopper `ChunkBwdWyKey` layout: whole-key
+        // planning refuses (forcing either a smaller 1024B-aligned key stripe or `SmemBudgetExceeded`
+        // when at minimum `key_dim = 16`).
+        let mk_bwd_req = |kind, decay, seq_len, key_dim, value_dim, requested_value_block| RecurrencePlanRequest {
+            kind, dtype: MmaDType::Bf16, decay, delta_rule: true, batch: 1, seq_len, num_heads: 2,
+            key_dim, value_dim, conv_width: 0, has_skip: false, has_silu: false, has_bias: false,
+            has_state_in: false, has_state_out: false, accurate: false, uses_pdl: false,
+            requested_chunk_size: 64, requested_value_block,
+        };
+        {
+            let sm90 = chunk_facts(NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap()).unwrap();
+            let req = mk_bwd_req(RecurrenceKernelKind::ChunkBwdWyKey, DecayKind::PerHead, 64, 64, 128, 128);
+            let full_plan = plan::derive_recurrence_plan(req, sm90).unwrap();
+            assert!(full_plan.smem_bytes.is_multiple_of(1024));
+            let tight = NvidiaTargetFacts { max_smem_bytes: full_plan.smem_bytes - 128, ..sm90 };
+            assert!(
+                plan::derive_recurrence_plan(req, tight).is_err(),
+                "tight SMEM below Hopper 1024B-aligned layout must refuse whole-key plan"
+            );
+            let striped = select_recurrence_tile(req, tight).unwrap();
+            assert!(striped.key_dim < req.key_dim && striped.smem_bytes.is_multiple_of(1024) && striped.smem_bytes <= tight.max_smem_bytes);
+
+            let min_req = RecurrencePlanRequest { key_dim: 16, ..req };
+            let min_plan = select_recurrence_tile(min_req, sm90).unwrap();
+            assert!(min_plan.smem_bytes.is_multiple_of(1024));
+            let min_tight = NvidiaTargetFacts { max_smem_bytes: min_plan.smem_bytes - 128, ..sm90 };
+            assert!(
+                select_recurrence_tile(min_req, min_tight).is_err(),
+                "tight SMEM at minimum key_dim=16 must refuse instead of dropping Hopper 1024B alignment"
+            );
+        }
+
+        // `select_recurrence_tile` and `plan_recurrence_chunk_bwd_dq_dh_with_facts` share one
+        // promoted layout (both `PerKeyDim` staged `W` and `PerHead` BF16 split `dO` tiles),
+        // `batch * heads > 65535` keeps `heads` on grid.x (within `CUDA_MAX_GRID_X`), and
+        // `v_fastest` lifts `dv / bv` to `CUDA_MAX_GRID_X` with 64-bit head/state strides.
+        {
+            let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+            let base_req = mk_bwd_req(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerKeyDim, 128, 64, 64, 32);
+            let base_spec = |req: RecurrencePlanRequest| ChunkRecurrenceBwdSpec {
+                target_sm: TargetSm::Sm90a, io_dtype: ReductionIoDType::Bf16, requested_key_heads: 0,
+                requested_chunks: 0, reads: false, slots: ChunkSlots::NONE, gated: false,
+                readout: ChunkReadout::After, token_tape: false, score_tape: false, wide: false, own: false, req,
+            };
+            for decay in [DecayKind::PerKeyDim, DecayKind::PerHead] {
+                let req = RecurrencePlanRequest { decay, ..base_req };
+                let selected = select_recurrence_tile(req, sm90).unwrap();
+                let planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(base_spec(req), sm90).unwrap();
+                assert_eq!(selected.smem_bytes, planned.formal_abi.smem_bytes, "{decay:?}");
+            }
+
+            let huge_bh = RecurrencePlanRequest { batch: 65_536, num_heads: 2, ..base_req };
+            let huge_bh_planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(base_spec(huge_bh), sm90).unwrap();
+            assert_eq!(huge_bh_planned.formal_abi.grid_rules[1], crate::codegen::abi::GridDimRule::Fixed(2));
+
+            let wide_v = RecurrencePlanRequest {
+                decay: DecayKind::PerHead,
+                batch: 1,
+                num_heads: 1,
+                key_dim: 16,
+                value_dim: 1_048_576,
+                requested_value_block: 16,
+                ..base_req
+            };
+            let wide_v_planned = plan_recurrence_chunk_bwd_dq_dh_with_facts(base_spec(wide_v), sm90).unwrap();
+            assert_eq!(wide_v_planned.formal_abi.grid_rules[0], crate::codegen::abi::GridDimRule::Fixed(65_536));
+
+            let wide_stride = RecurrencePlanRequest {
+                decay: DecayKind::PerHead,
+                batch: 1,
+                num_heads: 2,
+                key_dim: 256,
+                value_dim: 4_194_304,
+                requested_value_block: 64,
+                ..base_req
+            };
+            let wide_wy = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                ..wide_stride
+            };
+            // Both `ChunkBwdDqDh` and `ChunkBwdWyKey` at `Dk=256, Dv=4_194_304` (4 GiB/head FP32
+            // state) must emit `MulLoU64` with `1u64 << 32` (never wrapping `u32`), and executing
+            // the shared 64-bit address helpers (`emit_heads`, `emit_wide_index_bytes`, and both
+            // branches of `emit_block_offset` with element indices exceeding `u32::MAX`) must
+            // produce exact >4 GiB byte offsets into a tiny output buffer.
+            let dqdh_wide = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(base_spec(wide_stride), sm90).unwrap();
+            let dqdh_parsed = crate::codegen::machine::launch::parse_ptx_kernel_body(&dqdh_wide.ptx_text).unwrap();
+            let (_, _, wy_body) = chunk_bwd::build_chunk_bwd_wy_key_body(base_spec(wide_wy), sm90).unwrap();
+            let wy_refs: Vec<&str> = wy_body.iter().map(String::as_str).collect();
+            let wy_stmts = crate::codegen::inst::parse_ptx_body(&wy_refs).unwrap();
+            let check_wide_muls = |stmts: &[crate::codegen::inst::PtxStmt], want: u64, min_count: usize| {
+                let hits = stmts
+                    .iter()
+                    .filter(|s| matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Scalar {
+                                op: crate::codegen::inst::ScalarOp::MulLoU64,
+                                srcs,
+                                ..
+                            },
+                            ..
+                        } if matches!(
+                            srcs.get(1),
+                            Some(crate::codegen::inst::Operand::Imm(crate::codegen::inst::Imm::Dec(v))) if *v == want
+                        )
+                    ))
+                    .count();
+                assert!(hits >= min_count, "expected >= {min_count} u64 multiplies by {want}, got {hits}");
+            };
+            let head_bytes = heads::state_head_bytes(wide_stride.key_dim, wide_stride.value_dim, 4);
+            assert_eq!(head_bytes, 1u64 << 32);
+            check_wide_muls(&dqdh_parsed.stmts, head_bytes, 2);
+            check_wide_muls(&wy_stmts, head_bytes, 1);
+
+            let (mid_dv, wide_dv) = (1u32 << 29, 1u32 << 30);
+            let mut probe = vec![
+                ".version 8.0".to_string(),
+                ".target sm_90a".to_string(),
+                ".address_size 64".to_string(),
+                ".visible .entry probe_wide(.param .u64 p_out)".to_string(),
+                "{".to_string(),
+                ".reg .u32 %r_b, %r_h, %r_hk, %r_bh, %r_lr, %r_lc, %r_stripe;".to_string(),
+                ".reg .u64 %rd_out, %rd_tmp, %rd_ptr, %rd_off_mid, %rd_off_wide, %rd_head, %rd_state, %rd_stripe;".to_string(),
+                "ld.param.u64 %rd_out, [p_out];".to_string(),
+                "cvta.to.global.u64 %rd_out, %rd_out;".to_string(),
+                "mov.u32 %r_bh, 3;".to_string(),
+                "mov.u32 %r_lr, 255;".to_string(),
+                "mov.u32 %r_lc, 128;".to_string(),
+                "mov.u32 %r_stripe, 128;".to_string(),
+                "mov.u64 %rd_head, 0;".to_string(),
+            ];
+            heads::emit_heads(&mut probe, base_spec(wide_stride), &[("%rd_head", "%r_h", u64::from(wide_stride.value_dim) * 2)]);
+            heads::emit_wide_index_bytes(&mut probe, "%rd_state", "%r_bh", head_bytes);
+            heads::emit_wide_index_bytes(&mut probe, "%rd_stripe", "%r_stripe", u64::from(wide_stride.value_dim) * 4);
+            heads::emit_block_offset(&mut probe, "%rd_off_mid", "%rd_ptr", "%r_lr", mid_dv, "%r_lc", 4);
+            heads::emit_block_offset(&mut probe, "%rd_off_wide", "%rd_ptr", "%r_lr", wide_dv, "%r_lc", 4);
+            probe.extend([
+                "st.global.u64 [%rd_out], %rd_head;".to_string(),
+                "st.global.u64 [%rd_out + 8], %rd_state;".to_string(),
+                "st.global.u64 [%rd_out + 16], %rd_stripe;".to_string(),
+                "st.global.u64 [%rd_out + 24], %rd_off_mid;".to_string(),
+                "st.global.u64 [%rd_out + 32], %rd_off_wide;".to_string(),
+                "ret;".to_string(),
+                "}".to_string(),
+            ]);
+            let ran = crate::codegen::machine::launch::run_ptx_grid(
+                &probe.join("\n"),
+                [1, 1],
+                1,
+                0,
+                &[("p_out", crate::codegen::machine::launch::ParamVal::Buf(0))],
+                vec![vec![0u8; 40]],
+            );
+            let got: Vec<u64> = ran.buffers[0]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
+                .collect();
+            assert_eq!(got, vec![
+                u64::from(wide_stride.value_dim) * 2,
+                3 * head_bytes,
+                128 * u64::from(wide_stride.value_dim) * 4,
+                (255u64 * u64::from(mid_dv) + 128u64) * 4,
+                (255u64 * u64::from(wide_dv) + 128u64) * 4,
+            ]);
+        }
     }
 }

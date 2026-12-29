@@ -37,6 +37,10 @@ pub(crate) enum Copies<'a> {
     /// One thread (`%p_t0`) issues TMA loads that complete the stage's barrier: the first of them at
     /// `bars`, the current stage's in `bar`.
     Tma { bars: &'a str, bar: &'a str },
+    /// Elected TMA loads paired with ordinary per-thread scalar loads (e.g. tiny 256 B `[B, T, Hv]`
+    /// vectors whose stride cannot satisfy 16-byte TMA alignment). `load` runs on all threads and
+    /// wraps its TMA issue in `emit_elected_tma_issue`; `bar.sync 0` publishes the scalar writes.
+    TmaWithScalar { bars: &'a str, bar: &'a str },
     /// Every thread issues `cp.async`. `tensor_cores` read the stages through the asynchronous proxy.
     CpAsync { tensor_cores: bool },
 }
@@ -104,7 +108,7 @@ impl StepRing<'_> {
 
     fn emit_stage(&self, body: &mut Vec<String>, copies: Copies<'_>) {
         self.emit_stage_address(body);
-        if let Copies::Tma { bars, bar } = copies {
+        if let Copies::Tma { bars, bar } | Copies::TmaWithScalar { bars, bar } = copies {
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push(format!("add.u32 {bar}, {bars}, %r_boff;"));
         }
@@ -394,6 +398,10 @@ fn emit_ring_walk(
     ring.emit_stage(body, copies);
     match copies {
         Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par"),
+        Copies::TmaWithScalar { bar, .. } => {
+            emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par");
+            body.push("bar.sync 0;".into());
+        }
         Copies::CpAsync { tensor_cores } => {
             body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
             if tensor_cores {
@@ -405,7 +413,7 @@ fn emit_ring_walk(
     step(body);
     // The stage changes hands between the proxies unless both sides use the same one.
     let crosses = match copies {
-        Copies::Tma { .. } => true,
+        Copies::Tma { .. } | Copies::TmaWithScalar { .. } => true,
         Copies::CpAsync { tensor_cores } => tensor_cores,
     };
     emit_slot_release(body, crosses);
