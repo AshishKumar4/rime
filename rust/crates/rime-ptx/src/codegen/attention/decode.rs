@@ -2434,15 +2434,27 @@ mod plan_only_tests {
             mask: AttentionMask::Full,
             ..base_decode_req(AttentionScheduleKind::DecodeDirect, 1)
         };
+        struct DecodeCase<'a> {
+            tag: &'a str,
+            kind: AttentionScheduleKind,
+            io_dtype: ReductionIoDType,
+            batch: usize,
+            hq: usize,
+            dqk: usize,
+            dv: usize,
+            splits: usize,
+            kv_lens: &'a [i32],
+            shift_bytes: usize,
+        }
         // 1. Striped GQA=8 D=128 BF16 Direct (2 batches of 4 heads, 2nd batch item empty KV=0, +2B shifted output).
         // 2. Striped MHA (g_blk=1 -> o_warp_slots < warps tree reduce) D=64 F32 SplitKv (splits=2, +4B shifted output).
         // 3. Non-striped MLA 576/512 GQA=2 BF16 Direct (v4.f32 SMEM L_ZO/L_DOT/L_ACC_V + 16B store, +2B shifted output).
-        let cases: &[(&str, AttentionScheduleKind, ReductionIoDType, usize, usize, usize, usize, usize, &[i32], usize)] = &[
-            ("striped_gqa8_d128_bf16_direct", AttentionScheduleKind::DecodeDirect, ReductionIoDType::Bf16, 2, 8, 128, 128, 1, &[25, 0], 2),
-            ("striped_mha_d64_f32_split2", AttentionScheduleKind::DecodeSplitKv, ReductionIoDType::F32, 1, 1, 64, 64, 2, &[19], 4),
-            ("mla_576_512_bf16_direct", AttentionScheduleKind::DecodeDirect, ReductionIoDType::Bf16, 1, 2, 576, 512, 1, &[7], 2),
+        let cases = [
+            DecodeCase { tag: "striped_gqa8_d128_bf16_direct", kind: AttentionScheduleKind::DecodeDirect, io_dtype: ReductionIoDType::Bf16, batch: 2, hq: 8, dqk: 128, dv: 128, splits: 1, kv_lens: &[25, 0], shift_bytes: 2 },
+            DecodeCase { tag: "striped_mha_d64_f32_split2", kind: AttentionScheduleKind::DecodeSplitKv, io_dtype: ReductionIoDType::F32, batch: 1, hq: 1, dqk: 64, dv: 64, splits: 2, kv_lens: &[19], shift_bytes: 4 },
+            DecodeCase { tag: "mla_576_512_bf16_direct", kind: AttentionScheduleKind::DecodeDirect, io_dtype: ReductionIoDType::Bf16, batch: 1, hq: 2, dqk: 576, dv: 512, splits: 1, kv_lens: &[7], shift_bytes: 2 },
         ];
-        for &(tag, kind, io_dtype, batch, hq, dqk, dv, splits, kv_lens, shift_bytes) in cases {
+        for DecodeCase { tag, kind, io_dtype, batch, hq, dqk, dv, splits, kv_lens, shift_bytes } in cases {
             let is_direct = matches!(kind, AttentionScheduleKind::DecodeDirect);
             let kv_cap = kv_lens.iter().copied().max().unwrap_or(1).max(1) as usize;
             let spec = FlashDecodeSpec {
