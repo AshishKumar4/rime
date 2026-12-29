@@ -569,7 +569,8 @@ mod tests {
     use crate::codegen::reduction::ReductionIoDType;
     use crate::codegen::rows::{
         GateActivation, GateForm, MhcCollapsedNormSpec, ResidualMode, RowNormEpilogue,
-        RowNormKind, RowNormSpec, emit_mhc_collapsed_norm_ptx_hooked, emit_row_norm_bwd_ptx_hooked,
+        RowNormKind, RowNormOperands, RowNormSpec, emit_mhc_collapsed_norm_ptx_hooked,
+        emit_row_norm_bwd_ptx_hooked, emit_row_norm_bwd_ptx_with_operands,
     };
     use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
@@ -739,6 +740,154 @@ mod tests {
                 assert!((got_o0[idx] - exp_o0).abs() <= 2e-2, "o0[{r},{c}]: {} vs {exp_o0}", got_o0[idx]);
                 assert!((got_o1[idx] - exp_o1).abs() <= 2e-3, "o1[{r},{c}]: {} vs {exp_o1}", got_o1[idx]);
             }
+        }
+
+        // `omit_dx = true` omits `p_dx` from ABI & PTX and matches `dw`, `o0`, `o1` bit-for-bit
+        // across both scalar (`cols = 19`) and 16B-vectorized (`cols = 32`) backward paths.
+        assert!(
+            emit_row_norm_bwd_ptx_with_operands(
+                spec,
+                RowNormOperands { omit_dx: true, ..Default::default() },
+                facts,
+            )
+            .is_err(),
+            "omit_dx without cotangent_hook must fail validation"
+        );
+        for &test_cols in &[19usize, 32usize] {
+            let mut s = spec;
+            s.row_width_hint = test_cols as u32;
+            let keep = emit_row_norm_bwd_ptx_hooked(s, Some(&cot), facts).unwrap();
+            let nodx = emit_row_norm_bwd_ptx_with_operands(
+                s,
+                RowNormOperands { cotangent_hook: Some(&cot), omit_dx: true, ..Default::default() },
+                facts,
+            )
+            .unwrap();
+            assert_eq!(nodx.formal_abi.arg_specs.len(), 7);
+            assert_eq!(nodx.formal_abi.ret_specs.len(), 3); // dw, hook_o0, hook_o1
+            assert!(!nodx.ptx_text.contains("p_dx"), "omit_dx PTX must not declare or load p_dx");
+            assert_ne!(nodx.entry_symbol, keep.entry_symbol);
+
+            let tx: Vec<f32> = (0..rows * test_cols).map(|i| round_bf16(((i % 13) as f32 - 6.0) * 0.25)).collect();
+            let tdy: Vec<f32> = (0..rows * test_cols).map(|i| round_bf16(((i % 7) as f32 - 3.0) * 0.2)).collect();
+            let tw: Vec<f32> = (0..test_cols).map(|i| round_bf16(0.75 + (i as f32) * 0.03)).collect();
+            let tds: Vec<f32> = (0..rows * test_cols).map(|i| round_bf16(((i % 5) as f32 - 2.0) * 0.1)).collect();
+            let ts_el: Vec<f32> = (0..rows * test_cols).map(|i| round_bf16(0.5 + ((i % 9) as f32) * 0.1)).collect();
+            let tmsq: Vec<f32> = (0..rows)
+                .map(|r| (0..test_cols).map(|c| tx[r * test_cols + c].powi(2)).sum::<f32>() / (test_cols as f32) + 1e-6)
+                .collect();
+
+            let targs = vec![
+                buf2(BufferDType::Bf16, rows as u64, test_cols as u64),
+                buf2(BufferDType::Bf16, rows as u64, test_cols as u64),
+                buf1(BufferDType::F32, rows as u64),
+                buf1(BufferDType::Bf16, test_cols as u64),
+                buf2(BufferDType::Bf16, rows as u64, test_cols as u64),
+                buf2(BufferDType::Bf16, rows as u64, test_cols as u64),
+                buf1(BufferDType::F32, rows as u64),
+            ];
+            let nodx_rets = vec![
+                buf2(BufferDType::F32, 2, test_cols as u64),
+                buf2(BufferDType::Bf16, rows as u64, test_cols as u64),
+                buf2(BufferDType::F32, rows as u64, test_cols as u64),
+            ];
+            let nodx_bindings = vec![
+                KernelParamBinding::DeviceArg(0),
+                KernelParamBinding::DeviceArg(1),
+                KernelParamBinding::DeviceArg(2),
+                KernelParamBinding::DeviceArg(3),
+                KernelParamBinding::DeviceArg(4),
+                KernelParamBinding::DeviceArg(5),
+                KernelParamBinding::DeviceArg(6),
+                KernelParamBinding::DeviceRet(0),
+                KernelParamBinding::DeviceRet(1),
+                KernelParamBinding::DeviceRet(2),
+                KernelParamBinding::ScalarU32(rows as u32),
+                KernelParamBinding::ScalarU32(test_cols as u32),
+            ];
+            validate_stage4_launch_against_abi(
+                &nodx.formal_abi,
+                &nodx_bindings,
+                TargetSm::Sm90a,
+                &targs,
+                &nodx_rets,
+                [2, 1, 1],
+                [nodx.threads_per_block, 1, 1],
+                [1, 1, 1],
+                nodx.smem_bytes,
+                None,
+            )
+            .unwrap();
+
+            let r_keep = run_ptx_grid(
+                &keep.ptx_text,
+                [2, 1],
+                keep.threads_per_block,
+                keep.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_ds", ParamVal::Buf(4)),
+                    ("p_hook_s0", ParamVal::Buf(5)),
+                    ("p_hook_s1", ParamVal::Buf(6)),
+                    ("p_dx", ParamVal::Buf(7)),
+                    ("p_dw", ParamVal::Buf(8)),
+                    ("p_hook_o0", ParamVal::Buf(9)),
+                    ("p_hook_o1", ParamVal::Buf(10)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(test_cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&tx),
+                    bf16_bytes(&tdy),
+                    f32_bytes(&tmsq),
+                    bf16_bytes(&tw),
+                    bf16_bytes(&tds),
+                    bf16_bytes(&ts_el),
+                    f32_bytes(&s_row),
+                    vec![0u8; rows * test_cols * 2],
+                    vec![0u8; 2 * test_cols * 4],
+                    vec![0u8; rows * test_cols * 2],
+                    vec![0u8; rows * test_cols * 4],
+                ],
+            );
+            let r_nodx = run_ptx_grid(
+                &nodx.ptx_text,
+                [2, 1],
+                nodx.threads_per_block,
+                nodx.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_ds", ParamVal::Buf(4)),
+                    ("p_hook_s0", ParamVal::Buf(5)),
+                    ("p_hook_s1", ParamVal::Buf(6)),
+                    ("p_dw", ParamVal::Buf(7)),
+                    ("p_hook_o0", ParamVal::Buf(8)),
+                    ("p_hook_o1", ParamVal::Buf(9)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(test_cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&tx),
+                    bf16_bytes(&tdy),
+                    f32_bytes(&tmsq),
+                    bf16_bytes(&tw),
+                    bf16_bytes(&tds),
+                    bf16_bytes(&ts_el),
+                    f32_bytes(&s_row),
+                    vec![0u8; 2 * test_cols * 4],
+                    vec![0u8; rows * test_cols * 2],
+                    vec![0u8; rows * test_cols * 4],
+                ],
+            );
+            assert_eq!(r_nodx.buffers[7], r_keep.buffers[8], "dw mismatch at cols={test_cols}");
+            assert_eq!(r_nodx.buffers[8], r_keep.buffers[9], "o0 mismatch at cols={test_cols}");
+            assert_eq!(r_nodx.buffers[9], r_keep.buffers[10], "o1 mismatch at cols={test_cols}");
         }
     }
 

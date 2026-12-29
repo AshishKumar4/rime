@@ -7699,7 +7699,8 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
         near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
     }
 
-    // 3b. Same-side `Reshape` + residual `Add` after `rime.row_norm_bwd` fuses into its hook.
+    // 3b. Same-side `Reshape` + residual `Add` after `rime.row_norm_bwd` fuses into its hook with
+    //     `omit_dx = true`, writing only `[dw, dx_sum]` (zero dead `p_dx` workspace allocation).
     {
         let (rows, cols) = (128u64, 128u64);
         let mut m = Maker::new(207424);
@@ -7718,6 +7719,70 @@ fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
             launch_names(&dev),
             vec!["rime.row_norm_bwd"],
             "same-side Reshape + residual Add must fuse into rime.row_norm_bwd hook"
+        );
+        let bwd_step = dev
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.row_norm_bwd"))
+            .unwrap();
+        assert_eq!(
+            bwd_step.writes.len(),
+            2,
+            "private-dx row_norm_bwd hook must omit dead p_dx and write only [dw, dx_sum]"
+        );
+        assert_eq!(
+            dev.workspace, 0,
+            "omitting dead p_dx must leave zero workspace bytes when both results are outputs"
+        );
+        let msq_vals: Vec<u8> = (0..rows).flat_map(|i| (1.0f32 + (i as f32) * 0.01).to_le_bytes()).collect();
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            msq_vals,
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 3c. Escaping `Reshape(dx)` feeding both an external `Op::Barrier`/output and `Convert -> Mul`
+    //     keeps `Reshape(dx)` zero-copy outside the hook so `rime.row_norm_bwd` writes `[dx, dw, mul]`
+    //     once each (zero dead `p_dx`, zero duplicate reshape copy in hook outputs, zero workspace).
+    {
+        let (rows, cols) = (128u64, 128u64);
+        let mut m = Maker::new(207425);
+        let x = m.param(Element::Bf16, &[rows, cols]);
+        let dy = m.param(Element::Bf16, &[rows, cols]);
+        let msq = m.param(Element::F32, &[rows]);
+        let sc = m.param(Element::Bf16, &[cols]);
+        let side = m.param(Element::F32, &[2, rows / 2, cols]);
+        let (dx, dw) = push_row_norm_bwd(&mut m, (rows, cols), (x, dy, msq, sc));
+        let dx_3d = m.op(0, Op::Reshape, &[dx], (Element::Bf16, &[2, rows / 2, cols]));
+        let bar = m.value(Element::Bf16, &[2, rows / 2, cols]);
+        m.node(0, Op::Barrier, &[dx_3d], vec![bar]);
+        let dx_f32 = m.op(0, Op::Convert, &[dx_3d], (Element::F32, &[2, rows / 2, cols]));
+        let scaled = m.op(0, Op::Binary(Binary::Multiply), &[dx_f32, side], (Element::F32, &[2, rows / 2, cols]));
+        let prog = m.returns(&[bar, scaled, dw]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host norm bwd shared reshape");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev norm bwd shared reshape");
+        assert_eq!(
+            launch_names(&dev),
+            vec!["rime.row_norm_bwd"],
+            "shared Reshape(dx) + Convert -> Mul must fuse into rime.row_norm_bwd hook"
+        );
+        let bwd_step = dev
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.row_norm_bwd"))
+            .unwrap();
+        assert_eq!(
+            bwd_step.writes.len(),
+            3,
+            "shared-reshape row_norm_bwd must write only [dx, dw, scaled] with zero dead/duplicate outputs"
+        );
+        assert_eq!(
+            dev.workspace, 0,
+            "shared-reshape row_norm_bwd must leave zero dead workspace bytes"
         );
         let msq_vals: Vec<u8> = (0..rows).flat_map(|i| (1.0f32 + (i as f32) * 0.01).to_le_bytes()).collect();
         let inputs: Held = vec![vec![

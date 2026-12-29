@@ -23,13 +23,28 @@ pub struct CompiledHook {
 
 /// Collected acyclic forward consumer region anchored on one seed value (`dot_out` or `dx`).
 pub(crate) struct ForwardElementwiseRegion {
-    /// Absorbed consumer nodes in original topological order.
+    /// Actually replaced consumer nodes in original topological order (escaping pure views kept
+    /// outside so consumers share one zero-copy value instead of duplicating DRAM outputs).
     pub nodes: Vec<NodeId>,
-    /// Anchor + absorbed consumer nodes (for escape checks).
+    /// Minimal topological subset needed by hook compilers (`nodes` plus any kept ancestor view
+    /// nodes feeding them).
+    pub compile_nodes: Vec<NodeId>,
+    /// Anchor + actually replaced consumer nodes (for escape checks).
     pub region_set: HashSet<NodeId>,
     /// Escaping output values in canonical hook order (last consumer first, then earlier escaping
     /// consumers, optionally followed by `seed_val` when `include_escaping_seed` is true).
     pub outputs: Vec<ValueId>,
+}
+
+fn is_pure_view_node(graph: &Graph, nid: NodeId) -> bool {
+    let node = graph.node(nid);
+    match node.op {
+        Op::Reshape => true,
+        Op::Bitcast => node.operands.first().is_some_and(|&src| {
+            graph.value_shape(src).dtype == graph.value_shape(node.results[0]).dtype
+        }),
+        _ => false,
+    }
 }
 
 /// Shared forward BFS collecting fusible elementwise/reshape consumers of `seed_val` on `grid`
@@ -126,25 +141,58 @@ pub(crate) fn collect_forward_elementwise_region_matching(
 
     region_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
 
+    // Keep any escaping pure view (`Op::Reshape` / dtype-preserving `Op::Bitcast`) outside the
+    // replaced set so external users read the single producer output through a zero-copy view
+    // instead of duplicating full-size DRAM outputs across the hook ABI.
+    let bfs_set: HashSet<NodeId> = region_nodes.iter().copied().collect();
+    for &nid in region_nodes.iter().rev() {
+        if is_pure_view_node(graph, nid) && index.escapes(graph.node(nid).results[0], &region_set) {
+            region_set.remove(&nid);
+        }
+    }
+
+    let nodes: Vec<NodeId> =
+        region_nodes.iter().copied().filter(|nid| region_set.contains(nid)).collect();
+    if nodes.is_empty() {
+        return None;
+    }
+
     let mut outputs: Vec<ValueId> = Vec::new();
-    let last_res = graph.node(*region_nodes.last()?).results[0];
+    let last_res = graph.node(*nodes.last()?).results[0];
     if index.escapes(last_res, &region_set) {
         outputs.push(last_res);
     }
-    for &nid in &region_nodes {
+    for &nid in &nodes {
         let r = graph.node(nid).results[0];
         if r != last_res && index.escapes(r, &region_set) {
             outputs.push(r);
         }
     }
-    if include_escaping_seed && index.escapes(seed_val, &region_set) {
-        outputs.push(seed_val);
-    }
+    // Require at least one live non-seed output produced by the absorbed nodes.
     if outputs.is_empty() {
         return None;
     }
+    if include_escaping_seed && index.escapes(seed_val, &region_set) {
+        outputs.push(seed_val);
+    }
 
-    Some(ForwardElementwiseRegion { nodes: region_nodes, region_set, outputs })
+    // Minimal compile set: every replaced node plus any kept ancestor view node feeding it.
+    let mut needed: HashSet<NodeId> = nodes.iter().copied().collect();
+    for &nid in region_nodes.iter().rev() {
+        if needed.contains(&nid) {
+            for &op_v in &graph.node(nid).operands {
+                if let Some((pid, _)) = index.producer_of(op_v)
+                    && bfs_set.contains(&pid)
+                {
+                    needed.insert(pid);
+                }
+            }
+        }
+    }
+    let compile_nodes: Vec<NodeId> =
+        region_nodes.into_iter().filter(|nid| needed.contains(nid)).collect();
+
+    Some(ForwardElementwiseRegion { nodes, compile_nodes, region_set, outputs })
 }
 
 /// Logical coordinate grid `[rows, cols]` (or grouped `[groups, rows, cols]`) that a hook

@@ -319,6 +319,7 @@ pub enum Stage4RowsPlan {
         stat_is_inv: bool,
         epilogue_hook: Option<Program>,
         cotangent: Option<Program>,
+        omit_dx: bool,
     },
     Swiglu {
         spec: SwigluSpec,
@@ -498,6 +499,7 @@ impl Stage4RowsPlan {
             stat_is_inv,
             epilogue_hook,
             cotangent,
+            omit_dx,
             ..
         } = self
         else {
@@ -516,6 +518,7 @@ impl Stage4RowsPlan {
                 stat_is_inv: *backward && *stat_is_inv,
                 epilogue_hook: epilogue_hook.as_ref(),
                 cotangent_hook: backward.then_some(cotangent.as_ref()).flatten(),
+                omit_dx: *backward && *omit_dx,
             },
         ))
     }
@@ -546,12 +549,12 @@ impl Stage4RowsPlan {
         let op0 = operands.first();
         let op1 = operands.get(1);
         let Some((price_spec, rows, cols)) = (|| -> Option<(RowPriceSpec, u32, u32)> {
-            if let Some((spec, backward, opts)) = self.row_norm_price_opts() {
+            if let Some((spec, backward, ops)) = self.row_norm_operands() {
                 if spec.threads_per_block != 0 {
                     return None;
                 }
                 let fixed_ctas = if backward && (spec.has_weight || spec.has_bias) {
-                    let partial_idx = 1
+                    let partial_idx = usize::from(!ops.omit_dx)
                         + usize::from(spec.gate_form.is_gated())
                         + usize::from(matches!(spec.residual, ResidualMode::Injected));
                     dim_u32(results.get(partial_idx), 0)
@@ -559,7 +562,7 @@ impl Stage4RowsPlan {
                     None
                 };
                 return Some((
-                    RowPriceSpec::RowNorm { spec, backward, fixed_ctas, opts },
+                    RowPriceSpec::RowNorm { spec, backward, fixed_ctas, opts: ops.price_opts() },
                     dim_u32(op0, 0)?,
                     dim_u32(op0, 1)?,
                 ));
@@ -898,6 +901,7 @@ impl Stage4RowsPlan {
                 emit_msq,
                 stat_is_inv,
                 cotangent,
+                omit_dx,
                 ..
             } => {
                 if !f32::from_bits(*eps_bits).is_finite() {
@@ -914,6 +918,9 @@ impl Stage4RowsPlan {
                 }
                 if cotangent.is_some() && !*backward {
                     return Err("RowNorm cotangent hook is valid on backward only".into());
+                }
+                if *omit_dx && (!*backward || cotangent.is_none()) {
+                    return Err("RowNorm omit_dx requires backward with a cotangent hook".into());
                 }
             }
             Self::GatedRead {
@@ -1081,6 +1088,7 @@ impl Stage4RowsPlan {
                 stat_is_inv,
                 epilogue_hook,
                 cotangent,
+                omit_dx,
             } => {
                 out.push(TAG_ROW_NORM);
                 write_wire(&mut out, backward)?;
@@ -1110,6 +1118,7 @@ impl Stage4RowsPlan {
                     has_mixed,
                     *stat_is_inv,
                     *emit_msq,
+                    *omit_dx,
                 ]);
                 write_wire(&mut out, &flags)?;
                 write_wire(&mut out, &spec.weight_period)?;
@@ -1509,7 +1518,7 @@ impl Stage4RowsPlan {
                 let gate_form: GateForm = cur.read_wire()?;
                 let gate_activation: GateActivation = cur.read_wire()?;
                 let epilogue: RowNormEpilogue = cur.read_wire()?;
-                let flags = cur.read_flags_u16(15, "RowNorm")?;
+                let flags = cur.read_flags_u16(16, "RowNorm")?;
                 let weight_period = cur.read_u32()?;
                 let inject_group_size = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
@@ -1528,6 +1537,7 @@ impl Stage4RowsPlan {
                 let has_total = (flags & (1 << 10)) != 0;
                 let stat_is_inv = (flags & (1 << 13)) != 0;
                 let emit_msq = (flags & (1 << 14)) != 0;
+                let omit_dx = (flags & (1 << 15)) != 0;
                 if stat_is_inv && !backward {
                     return Err(XlaError::Wire(
                         "RowNorm stat_is_inv flag set on forward plan".into(),
@@ -1536,6 +1546,11 @@ impl Stage4RowsPlan {
                 if emit_msq && backward {
                     return Err(XlaError::Wire(
                         "RowNorm emit_msq flag set on backward plan".into(),
+                    ));
+                }
+                if omit_dx && (!backward || cotangent.is_none()) {
+                    return Err(XlaError::Wire(
+                        "RowNorm omit_dx flag requires backward plan with cotangent hook".into(),
                     ));
                 }
                 let epilogue_hook = if (flags & (1 << 11)) != 0 {
@@ -1588,6 +1603,7 @@ impl Stage4RowsPlan {
                     stat_is_inv,
                     epilogue_hook,
                     cotangent,
+                    omit_dx,
                 }
             }
             TAG_SWIGLU => {
@@ -2464,6 +2480,11 @@ fn build_rows_plan(
             } else {
                 None
             };
+            let omit_dx = if backward {
+                attrs.take_bool("omit_dx", false)?
+            } else {
+                false
+            };
             // Infer per-operand storage dtypes from actual composite operands & results.
             let opt_diff = |t: Option<&TensorDesc>| -> Option<ReductionIoDType> {
                 let dt = wire_dtype_to_io_dtype(t?.dtype)?;
@@ -2557,6 +2578,7 @@ fn build_rows_plan(
                 stat_is_inv,
                 epilogue_hook,
                 cotangent,
+                omit_dx,
             }
         }
         COMPOSITE_SWIGLU => {
@@ -5206,6 +5228,7 @@ mod tests {
                 stat_is_inv: false,
                 epilogue_hook: None,
                 cotangent: None,
+                omit_dx: false,
             },
             Stage4RowsPlan::RowNorm {
                 spec: RowNormSpec {
@@ -5223,6 +5246,7 @@ mod tests {
                 stat_is_inv: true,
                 epilogue_hook: None,
                 cotangent: None,
+                omit_dx: false,
             },
             Stage4RowsPlan::Swiglu {
                 spec: SwigluSpec {
@@ -5627,13 +5651,108 @@ mod tests {
             panic!("hooked rms_bwd should plan");
         };
         let (decoded, _, _) = Stage4RowsPlan::decode(&rms_plan.backend_config).unwrap();
-        assert!(matches!(decoded, Stage4RowsPlan::RowNorm { cotangent: Some(_), .. }));
+        assert!(matches!(decoded, Stage4RowsPlan::RowNorm { cotangent: Some(_), omit_dx: false, .. }));
         let rms_omitted = RegionPlanRequest { results: Vec::new(), ..rms_req.clone() };
         let rms_dims = crate::plan::plan_composite_output_dims(&rms_omitted)
             .unwrap()
             .expect("hooked rms_bwd output_dims");
         assert_eq!(rms_dims.len(), 3);
         assert_eq!(rms_dims[2], Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]));
+
+        // `omit_dx = true` with `hook` omits slot 0 (`p_dx`), shifts `dw` to result 0 and
+        // `hook_out` to result 1, round-trips through RXS4 bit 15, and rejects missing `hook`.
+        let nodx_rets = vec![
+            tensor(Dtype::F32, &[32, 256], false),
+            tensor(Dtype::Bf16, &[32, 256], false),
+        ];
+        let mut nodx_attrs = rms_req.attrs.clone();
+        nodx_attrs.push(("omit_dx".into(), AttrValue::Bool(true)));
+        let nodx_compiled = plan_and_compile(
+            COMPOSITE_ROW_NORM_BWD,
+            rms_req.operands.clone(),
+            nodx_rets.clone(),
+            nodx_attrs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect(),
+        );
+        assert!(
+            matches!(nodx_compiled.payload, CompiledKernelPayload::Ptx(ref p) if !p.contains("p_dx")),
+            "omit_dx compiled PTX must not declare or load p_dx"
+        );
+        let nodx_req = RegionPlanRequest {
+            results: nodx_rets,
+            attrs: nodx_attrs,
+            ..rms_req.clone()
+        };
+        let PlanOutcome::Accepted(nodx_plan) = plan_region(&nodx_req).unwrap() else {
+            panic!("omit_dx hooked rms_bwd should plan");
+        };
+        let (nodx_decoded, _, _) = Stage4RowsPlan::decode(&nodx_plan.backend_config).unwrap();
+        assert!(matches!(
+            nodx_decoded,
+            Stage4RowsPlan::RowNorm { cotangent: Some(_), omit_dx: true, .. }
+        ));
+        let nodx_dims = crate::plan::plan_composite_output_dims(&RegionPlanRequest {
+            results: Vec::new(),
+            ..nodx_req.clone()
+        })
+        .unwrap()
+        .expect("omit_dx hooked rms_bwd output_dims");
+        assert_eq!(nodx_dims.len(), 2);
+        assert_eq!(nodx_dims[1], Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]));
+        let bad_nodx_req = RegionPlanRequest {
+            operands: rms_req.operands[..4].to_vec(),
+            results: vec![tensor(Dtype::F32, &[32, 256], false)],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
+                ("has_weight".into(), AttrValue::Bool(true)),
+                ("omit_dx".into(), AttrValue::Bool(true)),
+            ],
+            ..rms_req.clone()
+        };
+        assert!(
+            matches!(plan_region(&bad_nodx_req), Ok(PlanOutcome::Declined(_)) | Err(_)),
+            "omit_dx without hook must not be accepted"
+        );
+
+        // Frozen legacy 15-bit RXS4 `RowNorm` payload (bit 15 clear) decodes cleanly as `omit_dx = false`.
+        let legacy_rxs4_row_norm: [u8; 48] = [
+            b'R', b'X', b'S', b'4',
+            6, 0, 0, 0,             // RIME_XLA_ABI_VERSION = 6
+            0x85, 0x03,             // TargetSm::Sm90a = 901
+            0x00, 0x8c, 0x03, 0x00, // max_smem_bytes = 232448
+            0x84, 0x00, 0x00, 0x00, // sm_count = 132
+            1,                      // TAG_ROW_NORM
+            1,                      // backward = true
+            0,                      // RowNormKind::RmsNorm
+            1,                      // ReductionIoDType::Bf16
+            0,                      // ResidualMode::None
+            0,                      // GateForm::None
+            0,                      // GateActivation::Silu
+            0,                      // RowNormEpilogue::Plain
+            0x01, 0x00,             // flags: has_weight = true, bit 15 (omit_dx) = 0
+            1, 0, 0, 0,             // weight_period = 1
+            1, 0, 0, 0,             // inject_group_size = 1
+            0, 0, 0, 0,             // threads_per_block = 0
+            0x00, 0x01, 0x00, 0x00, // row_width_hint = 256
+            0xbd, 0x37, 0x86, 0x35, // eps = 1e-6_f32
+        ];
+        let (legacy_plan, legacy_smem, legacy_sms) =
+            Stage4RowsPlan::decode(&legacy_rxs4_row_norm).expect("legacy 15-bit RXS4 RowNorm");
+        assert_eq!((legacy_smem, legacy_sms), (232_448, 132));
+        assert!(matches!(
+            legacy_plan,
+            Stage4RowsPlan::RowNorm {
+                backward: true,
+                omit_dx: false,
+                cotangent: None,
+                ..
+            }
+        ));
+        let mut bad_legacy_nodx = legacy_rxs4_row_norm;
+        bad_legacy_nodx[27] |= 0x80; // set bit 15 (omit_dx) without bit 9 (cotangent)
+        assert!(Stage4RowsPlan::decode(&bad_legacy_nodx).is_err());
 
         // Forward rejects cotangent hook.
         let bad_fwd = RegionPlanRequest {

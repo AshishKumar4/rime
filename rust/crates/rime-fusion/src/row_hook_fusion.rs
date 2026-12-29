@@ -47,7 +47,9 @@ pub fn fuse_row_hooks(
         };
         let rep = match name.as_str() {
             "rime.row_norm_bwd" => {
-                if attrs.iter().any(|(k, _)| k == "hook") {
+                if attrs.iter().any(|(k, v)| {
+                    k == "hook" || matches!((k.as_str(), v), ("omit_dx", AttrVal::Bool(true)))
+                }) {
                     None
                 } else {
                     try_hook_row_norm_bwd(
@@ -222,7 +224,7 @@ fn try_hook_gated_read_bwd(
         &parted_grid,
         ways,
         d_streams_val,
-        &region.nodes,
+        &region.compile_nodes,
         &region.outputs,
     )?;
     let ways_u8 = u8::try_from(ways).ok()?;
@@ -395,7 +397,7 @@ fn try_hook_forward_norm_epilogue(
         index,
         grid,
         &[y_val],
-        &region.nodes,
+        &region.compile_nodes,
         &region.outputs,
         true,
     )?;
@@ -700,7 +702,7 @@ fn try_hook_mhc_collapsed_bwd(
         parted_grid,
         streams,
         dstreams_val,
-        &region.nodes,
+        &region.compile_nodes,
         &region.outputs,
     )?;
     let streams_u8 = u8::try_from(streams).ok()?;
@@ -779,13 +781,13 @@ fn try_hook_row_norm_bwd(
 ) -> Option<Replacement> {
     let region = collect_row_hook_region(graph, index, claimed, anchor_id, dx_val, grid)?;
 
-    // `rows/norm.rs:1335` already rounds `dx` to `io_dtype` before feeding hook lane 0.
+    // `rows/norm.rs` already rounds `dx` to `io_dtype` before feeding hook lane 0.
     let compiled = compile_hook_subgraph(
         graph,
         index,
         grid,
         &[dx_val],
-        &region.nodes,
+        &region.compile_nodes,
         &region.outputs,
         false,
     )?;
@@ -805,23 +807,33 @@ fn try_hook_row_norm_bwd(
         .collect();
     operands.extend(compiled.sides.iter().cloned());
 
-    // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs:1573-1628`):
-    // `[dx (slot 0, auxiliary if absorbed privately), original non-dx results..., hook_outs...]`.
+    // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs`):
+    // - when `dx` escapes: `[dx, original non-dx results..., hook_outs...]`,
+    // - when `dx` is private to the hook: `omit_dx = true`, `[original non-dx results..., hook_outs...]`
+    //   so no dead `p_dx` buffer is allocated or written.
+    let dx_escapes = index.escapes(dx_val, &region.region_set);
     let dx_shape = graph.value_shape(dx_val);
-    let dx_slot = if index.escapes(dx_val, &region.region_set) {
-        SlotShape::bound(dx_val, dx_shape.dtype, vec![grid.rows, grid.cols])
-    } else {
-        SlotShape::auxiliary(dx_shape.dtype, vec![grid.rows, grid.cols])
-    };
-    let mut results = vec![dx_slot];
+    let mut results = Vec::with_capacity(
+        usize::from(dx_escapes) + anchor_node.results.len().saturating_sub(1) + compiled.outputs.len(),
+    );
+    if dx_escapes {
+        results.push(SlotShape::bound(dx_val, dx_shape.dtype, vec![grid.rows, grid.cols]));
+    }
     for &orig_r in anchor_node.results.iter().skip(1) {
         let sh = graph.value_shape(orig_r);
         results.push(SlotShape::bound(orig_r, sh.dtype, sh.dims.clone()));
     }
     results.extend(compiled.outputs.iter().cloned());
 
-    let mut attrs = orig_attrs.to_vec();
+    let mut attrs: Vec<(String, AttrVal)> = orig_attrs
+        .iter()
+        .filter(|(k, _)| k != "omit_dx")
+        .cloned()
+        .collect();
     attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
+    if !dx_escapes {
+        attrs.push(("omit_dx".to_owned(), AttrVal::Bool(true)));
+    }
 
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&region.nodes);
