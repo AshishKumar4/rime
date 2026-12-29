@@ -3272,6 +3272,10 @@ fn emit_two_row_scores_cached(
                     body.push(format!("max.f32 {max_reg}, {max_reg}, %f_s{s_idx};"));
                 }
             }
+            if s_groups >= 16 && (g & 3) == 3 && g + 1 < s_groups {
+                // Bound `ptxas` live-temporary hoisting across 16 unrolled groups (`block_kv >= 128`).
+                body.push("bar.warp.sync 0xffffffff;".into());
+            }
         }
     };
     let cached_doc_whole = cached_kids.is_some() && spec.surface.spans.is_some_and(|s| s.ids && !s.bits);
@@ -3449,6 +3453,9 @@ fn emit_two_row_softmax_cached(
                     body.push(format!("mul.f32 %f_s{r}, %f_s{r}, %f_drop;"));
                 }
             }
+        }
+        if s_groups >= 16 && (g & 3) == 3 && g + 1 < s_groups {
+            body.push("bar.warp.sync 0xffffffff;".into());
         }
     }
     body.extend([
