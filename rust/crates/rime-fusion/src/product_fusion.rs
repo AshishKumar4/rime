@@ -378,28 +378,6 @@ fn push_epilogue_hook_attrs(
     }
 }
 
-fn gemm_composite_replacement(
-    anchor: NodeId,
-    replaced_nodes: Vec<NodeId>,
-    grouped: bool,
-    attrs: Vec<(String, AttrVal)>,
-    operands: Vec<SlotShape>,
-    results: Vec<SlotShape>,
-    estimated_saved_seconds: f64,
-) -> Replacement {
-    Replacement {
-        anchor,
-        replaced_nodes,
-        composite_name: if grouped { "rime.grouped_gmm" } else { "rime.gemm" }.to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    }
-}
-
 pub(crate) fn is_coordinate_free_elementwise(program: &HookProgram) -> bool {
     program.sides().is_empty()
         && !program
@@ -1498,10 +1476,10 @@ fn try_fuse_matmul_inner(
 
         let n_rep = replaced_nodes.len();
         let hook_count = u8::from(use_a) + u8::from(use_b) + u8::from(use_e);
-        let candidate = gemm_composite_replacement(
+        let candidate = Replacement::new(
             dot_id,
             replaced_nodes,
-            mm.grouped.is_some(),
+            if mm.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" },
             attrs,
             operands,
             results,
@@ -2315,10 +2293,10 @@ fn try_fuse_existing_product_epilogue(
         );
     }
 
-    let candidate = gemm_composite_replacement(
+    let candidate = Replacement::new(
         node_id,
         replaced_nodes,
-        grouped,
+        if grouped { "rime.grouped_gmm" } else { "rime.gemm" },
         attrs,
         operands,
         results,

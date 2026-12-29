@@ -21,26 +21,13 @@ use crate::ir::{
     ValueId,
 };
 
-fn row_replacement(
-    anchor: NodeId,
-    replaced_nodes: Vec<NodeId>,
-    composite_name: &str,
-    attrs: Vec<(String, AttrVal)>,
-    operands: Vec<SlotShape>,
-    results: Vec<SlotShape>,
-    estimated_saved_seconds: f64,
-) -> Replacement {
-    Replacement {
-        anchor,
-        replaced_nodes,
-        composite_name: composite_name.to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    }
+#[derive(Clone, Copy)]
+struct RowHookCtx<'a> {
+    graph: &'a Graph,
+    index: &'a GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &'a RewriteOptions,
+    claimed: &'a HashSet<NodeId>,
 }
 
 fn attr_bool(attrs: &[(String, AttrVal)], key: &str, default: bool) -> bool {
@@ -313,76 +300,33 @@ pub fn fuse_row_hooks(
         let Some(&primary_val) = node.results.first() else {
             continue;
         };
+        let ctx = RowHookCtx { graph, index, target, options, claimed };
         let rep = match name.as_str() {
             "rime.row_norm_bwd" => {
                 if attrs.iter().any(|(k, _)| k == "hook") {
                     None
                 } else {
                     TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
-                        try_hook_row_norm_bwd(
-                            graph,
-                            index,
-                            target,
-                            options,
-                            claimed,
-                            node.id,
-                            attrs,
-                            primary_val,
-                            &grid,
-                        )
+                        try_hook_row_norm_bwd(ctx, node.id, attrs, primary_val, &grid)
                     })
                 }
             }
-            "rime.row_norm_fwd" => try_fuse_row_norm_fwd(
-                graph,
-                index,
-                target,
-                options,
-                claimed,
-                node.id,
-                attrs,
-            ),
+            "rime.row_norm_fwd" => try_fuse_row_norm_fwd(ctx, node.id, attrs),
             "rime.mhc_collapsed_norm" => {
-                let is_bwd = attrs
-                    .iter()
-                    .find_map(|(k, v)| match (k.as_str(), v) {
-                        ("backward", AttrVal::Bool(b)) => Some(*b),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
+                let is_bwd = attr_bool(attrs, "backward", false);
                 if is_bwd {
                     if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
                         None
                     } else {
                         TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
-                            try_hook_mhc_collapsed_bwd(
-                                graph,
-                                index,
-                                target,
-                                options,
-                                claimed,
-                                node.id,
-                                attrs,
-                                primary_val,
-                                &grid,
-                            )
+                            try_hook_mhc_collapsed_bwd(ctx, node.id, attrs, primary_val, &grid)
                         })
                     }
                 } else if attrs.iter().any(|(k, _)| k == "epilogue_hook") {
                     None
                 } else {
                     TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
-                        try_hook_mhc_collapsed_fwd(
-                            graph,
-                            index,
-                            target,
-                            options,
-                            claimed,
-                            node.id,
-                            attrs,
-                            primary_val,
-                            &grid,
-                        )
+                        try_hook_mhc_collapsed_fwd(ctx, node.id, attrs, primary_val, &grid)
                     })
                 }
             }
@@ -390,30 +334,12 @@ pub fn fuse_row_hooks(
                 if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
                     None
                 } else {
-                    try_hook_gated_read_bwd(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                    )
+                    try_hook_gated_read_bwd(ctx, node.id, attrs)
                 }
             }
             "rime.mhc_stream_mix" => {
                 TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
-                    try_fuse_mhc_stream_mix_squares(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                        primary_val,
-                        &grid,
-                    )
+                    try_fuse_mhc_stream_mix_squares(ctx, node.id, attrs, primary_val, &grid)
                 })
             }
             _ => None,
@@ -432,16 +358,12 @@ pub fn fuse_row_hooks(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_hook_gated_read_bwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
     if !attr_bool(orig_attrs, "backward", false) {
         return None;
     }
@@ -521,7 +443,7 @@ fn try_hook_gated_read_bwd(
         return None;
     }
 
-    Some(row_replacement(
+    Some(Replacement::new(
         anchor_id,
         replaced_nodes,
         "rime.gated_read",
@@ -534,17 +456,13 @@ fn try_hook_gated_read_bwd(
 
 /// Compiles a single-output post-norm forward epilogue hook on `y_val`, preserving `y_val`'s
 /// source rounding site and enforcing the row-hook validation and cost gates.
-#[allow(clippy::too_many_arguments)]
 fn compile_forward_norm_epilogue(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     y_val: ValueId,
     grid: &TileGrid,
 ) -> Option<(crate::hook_build::ForwardElementwiseRegion, crate::hook_build::CompiledHook, f64)> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
     let region = collect_row_hook_region(graph, index, claimed, anchor_id, y_val, grid)?;
     // Single-output forward epilogue replaces `results[0]`, so `y_val` must be private to the
     // consumer chain and produce exactly one escaping elementwise output.
@@ -581,16 +499,12 @@ fn compile_forward_norm_epilogue(
 
 /// Absorbs an upstream pre-norm residual `Add` (`residual="none" -> "add"`) and/or a downstream
 /// post-norm elementwise epilogue hook (`hook=`) into `rime.row_norm_fwd`.
-#[allow(clippy::too_many_arguments)]
 fn try_fuse_row_norm_fwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
     let anchor_node = graph.node(anchor_id);
     let x_val = *anchor_node.operands.first()?;
     let x_grid = TileGrid::from_shape(graph.value_shape(x_val))?;
@@ -604,11 +518,8 @@ fn try_fuse_row_norm_fwd(
     // 1. Check optional downstream post-norm epilogue hook on `y` (`epilogue="plain"`, no hook yet).
     let y_val = *anchor_node.results.first()?;
     let downstream = if ep == "plain" && !has_hook {
-        TileGrid::from_shape(graph.value_shape(y_val)).and_then(|y_grid| {
-            compile_forward_norm_epilogue(
-                graph, index, target, options, claimed, anchor_id, y_val, &y_grid,
-            )
-        })
+        TileGrid::from_shape(graph.value_shape(y_val))
+            .and_then(|y_grid| compile_forward_norm_epilogue(ctx, anchor_id, y_val, &y_grid))
     } else {
         None
     };
@@ -692,7 +603,7 @@ fn try_fuse_row_norm_fwd(
         return None;
     }
 
-    Some(row_replacement(
+    Some(Replacement::new(
         anchor_id,
         replaced_nodes,
         "rime.row_norm_fwd",
@@ -703,27 +614,21 @@ fn try_fuse_row_norm_fwd(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_hook_mhc_collapsed_fwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
     y_val: ValueId,
     grid: &TileGrid,
 ) -> Option<Replacement> {
-    let (region, compiled, estimated_saved_seconds) = compile_forward_norm_epilogue(
-        graph, index, target, options, claimed, anchor_id, y_val, grid,
-    )?;
-    let anchor_node = graph.node(anchor_id);
-    let mut operands = graph.bound_slots(&anchor_node.operands);
+    let (region, compiled, estimated_saved_seconds) =
+        compile_forward_norm_epilogue(ctx, anchor_id, y_val, grid)?;
+    let anchor_node = ctx.graph.node(anchor_id);
+    let mut operands = ctx.graph.bound_slots(&anchor_node.operands);
     operands.extend(compiled.sides.iter().cloned());
 
     let mut results = vec![compiled.outputs[0].clone()];
-    results.extend(graph.bound_slots(&anchor_node.results[1..]));
+    results.extend(ctx.graph.bound_slots(&anchor_node.results[1..]));
 
     let mut attrs = orig_attrs.to_vec();
     attrs.push(("epilogue_hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
@@ -731,7 +636,7 @@ fn try_hook_mhc_collapsed_fwd(
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&region.nodes);
 
-    Some(row_replacement(
+    Some(Replacement::new(
         anchor_id,
         replaced_nodes,
         "rime.mhc_collapsed_norm",
@@ -771,18 +676,14 @@ fn collect_row_hook_region(
 /// (`reduce_sum(mul(wide, wide), axis=trailing)` through optional reshapes and F32 cast, e.g.,
 /// the next hyper-connection site's `stream_mixes` RMS statistics). Keeps shared `reshape`/`convert`
 /// nodes alive when read by another consumer such as `dot(flat, fn.T)`.
-#[allow(clippy::too_many_arguments)]
 fn try_fuse_mhc_stream_mix_squares(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
     out_val: ValueId,
     grid: &TileGrid,
 ) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
     let is_backward = attr_bool(orig_attrs, "backward", false);
     let already_squares = attr_bool(orig_attrs, "emit_squares", false);
     let anchor_node = graph.node(anchor_id);
@@ -925,7 +826,7 @@ fn try_fuse_mhc_stream_mix_squares(
         .collect();
     attrs.push(("emit_squares".to_owned(), AttrVal::Bool(true)));
 
-    Some(row_replacement(
+    Some(Replacement::new(
         anchor_id,
         replaced_nodes,
         "rime.mhc_stream_mix",
@@ -936,18 +837,14 @@ fn try_fuse_mhc_stream_mix_squares(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_hook_mhc_collapsed_bwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
     dstreams_val: ValueId,
     parted_grid: &TileGrid,
 ) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
     if !attr_bool(orig_attrs, "backward", false) {
         return None;
     }
@@ -1023,7 +920,7 @@ fn try_hook_mhc_collapsed_bwd(
         return None;
     }
 
-    Some(row_replacement(
+    Some(Replacement::new(
         anchor_id,
         replaced_nodes,
         "rime.mhc_collapsed_norm",
@@ -1034,18 +931,14 @@ fn try_hook_mhc_collapsed_bwd(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_hook_row_norm_bwd(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
+    ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
     dx_val: ValueId,
     grid: &TileGrid,
 ) -> Option<Replacement> {
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
     let region = collect_row_hook_region(graph, index, claimed, anchor_id, dx_val, grid)?;
 
     // `rows/norm.rs:1335` already rounds `dx` to `io_dtype` before feeding hook lane 0.
@@ -1097,7 +990,7 @@ fn try_hook_row_norm_bwd(
         return None;
     }
 
-    Some(row_replacement(
+    Some(Replacement::new(
         anchor_id,
         replaced_nodes,
         "rime.row_norm_bwd",
