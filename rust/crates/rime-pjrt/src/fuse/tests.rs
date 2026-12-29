@@ -8250,6 +8250,36 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
         assert!(has_constrain, "non-scalar sdy.sharding_constraint inside chlo.scan must be preserved");
         let opts = Options { partitions: 2, ..Options::default() };
         compile(prog, &opts, &b300_2).expect("constrained chlo.scan compiles on b300:2");
+
+        // Distinct TypeIds across `builtin.unrealized_conversion_cast` + scalar `sdy.sharding_constraint`
+        // inside a `stablehlo.all_reduce` combiner (matching VHLO <-> builtin casts emitted by Shardy).
+        let ar_mlir = r#""builtin.module"() ({
+          "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
+          "func.func"() <{
+            sym_name = "main",
+            function_type = (tensor<2xf32>) -> tensor<2xf32>
+          }> ({
+          ^bb0(%x: tensor<2xf32>):
+            %y = "stablehlo.all_reduce"(%x) <{
+              channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+              replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+              use_global_device_ids
+            }> ({
+            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+              %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+              %c1 = "builtin.unrealized_conversion_cast"(%s) : (tensor<f32>) -> tensor<f32, #sdy.enc>
+              %sc = "sdy.sharding_constraint"(%c1) <{sharding = #sdy.sharding<@m, []>}> : (tensor<f32, #sdy.enc>) -> tensor<f32, #sdy.enc>
+              %c2 = "builtin.unrealized_conversion_cast"(%sc) : (tensor<f32, #sdy.enc>) -> tensor<f32>
+              "stablehlo.return"(%c2) : (tensor<f32>) -> ()
+            }) : (tensor<2xf32>) -> tensor<2xf32>
+            "func.return"(%y) : (tensor<2xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let ar_prog = Program::read(ar_mlir.as_bytes()).expect("parse all_reduce with cast+sharding combiner");
+        assert!(
+            ar_prog.bodies.iter().flat_map(|b| &b.nodes).any(|n| matches!(n.op, Op::Exchange(_))),
+            "scalar cast+sharding combiner must lower to Op::Exchange"
+        );
     }
 
     // 2d. `chlo.scan` validates `scan_dim_size` (accepting matching extent, rejecting mismatch)

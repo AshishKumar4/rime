@@ -1957,6 +1957,19 @@ impl Builder {
         Ok(Op::Manual { body: self.region(op, 0)?, inputs, outputs, manual })
     }
 
+    /// Whether `a` and `b` denote the same tensor `(dims, element)` regardless of distinct MLIR
+    /// `TypeId`s or dialect encodings (e.g. VHLO vs builtin `tensor<f32>` around `sdy.sharding_constraint`).
+    fn same_tensor_type(&self, a: ValueId, b: ValueId) -> bool {
+        let unpack = |v: ValueId| match &self.module.types[self.module.values[v]] {
+            Type::Tensor { dims, element, .. } => match &self.module.types[*element] {
+                Type::Element(name) => Some((dims.as_slice(), name.as_str())),
+                _ => None,
+            },
+            _ => None,
+        };
+        unpack(a).is_some_and(|ta| unpack(b) == Some(ta))
+    }
+
     /// Matches a 2-argument single-op block `[one, same..., last]` whose `last` returns `repeat`
     /// copies of the single result (`1` for reduce/scatter, `2` for `chlo.scan` `(out, carry)`).
     /// `sdy.sharding_constraint` is only elided when `scalar` is true, matching `Op::Same` in `op()`.
@@ -1975,7 +1988,7 @@ impl Builder {
             if !elidable
                 || op.operands != *result
                 || op.results.len() != result.len()
-                || op.operands.iter().zip(&op.results).any(|(&a, &b)| self.module.values[a] != self.module.values[b])
+                || op.operands.iter().zip(&op.results).any(|(&a, &b)| !self.same_tensor_type(a, b))
             {
                 return None;
             }
