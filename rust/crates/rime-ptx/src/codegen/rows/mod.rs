@@ -8731,4 +8731,196 @@ mod tests {
             "multi-tile dweights oracle mismatch (tile 0 knot 0 and extra tile 1 knot 6)"
         );
     }
+
+    #[test]
+    fn mhc_stream_mix_alignment_guards_squares_order_and_pointwise_symbol_keys() {
+        use crate::codegen::machine::launch::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
+
+        // 1. `MhcStreamMix` forward (`emit_squares=true`) with misaligned pointer fallback (`BufFrom(0, 4)`)
+        //    on cancellation values `[64.0, 2^-10, 1.0, 0.0]` (`squares = [4096, 2^-20, 1, 0]`):
+        //    sequential lane order gives `(((4096 + 2^-20) + 1) + 0) == 4097.0` (2^-20 lost at 4096),
+        //    whereas unaligned scalar-per-thread butterfly would differ; aligned (v4) and misaligned must
+        //    both stay safe (zero misaligned access) and produce bit-exact identical outputs and squares.
+        let (rows, cols, streams) = (2usize, 4usize, 2usize);
+        let mix_spec = MhcStreamMixSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: StreamMixKind::MhcMix,
+            io_dtype: ReductionIoDType::F32,
+            branch_dtype: ReductionIoDType::F32,
+            streams: streams as u32,
+            backward: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: cols as u32,
+        };
+        let k_fwd = emit_mhc_stream_mix_ptx_with_options(
+            mix_spec,
+            MhcStreamMixOptions { emit_squares: true },
+            NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+        )
+        .unwrap();
+        // Identity mix M = I, rate = 0 => out == lanes.
+        let lanes: Vec<f32> = vec![
+            64.0, 2.0f32.powi(-10), 1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.25, -0.5, 0.75, 1.0,
+            -0.25, 0.5, -0.75, -1.0,
+        ];
+        let mix = vec![1.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
+        let rate = vec![0.0f32; rows * streams];
+        let branch = vec![0.0f32; rows * cols];
+        let run_mix = |misalign_branch_only: bool, misalign_in: bool| {
+            let mut in_b = if misalign_in { vec![0u8; 4] } else { Vec::new() };
+            in_b.extend_from_slice(&f32_bytes(&lanes));
+            let mut br_b = if misalign_branch_only { vec![0u8; 4] } else { Vec::new() };
+            br_b.extend_from_slice(&f32_bytes(&branch));
+            let res = run_ptx_grid(
+                &k_fwd.ptx_text,
+                [rows as u32, 1],
+                k_fwd.threads_per_block,
+                k_fwd.smem_bytes,
+                &[
+                    ("p_lanes", if misalign_in { ParamVal::BufFrom(0, 4) } else { ParamVal::Buf(0) }),
+                    ("p_mix", ParamVal::Buf(1)),
+                    ("p_rate", ParamVal::Buf(2)),
+                    ("p_branch", if misalign_branch_only { ParamVal::BufFrom(3, 4) } else { ParamVal::Buf(3) }),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_squares", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    in_b,
+                    f32_bytes(&mix),
+                    f32_bytes(&rate),
+                    br_b,
+                    vec![0u8; rows * streams * cols * 4],
+                    vec![0u8; rows * 4],
+                ],
+            );
+            (read_f32s(&res.buffers[4]), read_f32s(&res.buffers[5]))
+        };
+        let (out_al, sq_al) = run_mix(false, false);
+        let (out_mi, sq_mi) = run_mix(false, true);
+        let (out_mb, sq_mb) = run_mix(true, false);
+        assert_eq!(out_al, out_mi, "mhc_stream_mix misaligned p_lanes output mismatch");
+        assert_eq!(out_al, out_mb, "mhc_stream_mix misaligned p_branch output mismatch");
+        assert_eq!(sq_al, sq_mi, "mhc_stream_mix misaligned p_lanes squares order drift");
+        assert_eq!(sq_al, sq_mb, "mhc_stream_mix misaligned p_branch squares order drift");
+        assert_eq!(sq_al[0], 4097.0f32, "expected exact sequential square sum 4097.0 on row 0");
+
+        // 1b. Non-multiple width (`cols = 5`, `S = 2`, `emit_squares = true`): stream 0 starts
+        //     16-byte aligned (coalesced v4 store on cols 0..4 + scalar tail at col 4) while stream 1
+        //     starts at byte offset 20 (4 mod 16, scalar fallback). Verify exact outputs & squares.
+        let lanes5: Vec<f32> = (0..2 * 5).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let res5 = run_ptx_grid(
+            &k_fwd.ptx_text,
+            [1, 1],
+            k_fwd.threads_per_block,
+            k_fwd.smem_bytes,
+            &[
+                ("p_lanes", ParamVal::Buf(0)),
+                ("p_mix", ParamVal::Buf(1)),
+                ("p_rate", ParamVal::Buf(2)),
+                ("p_branch", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_squares", ParamVal::Buf(5)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(5)),
+            ],
+            vec![
+                f32_bytes(&lanes5),
+                f32_bytes(&[1.0f32, 0.0, 0.0, 1.0]),
+                f32_bytes(&[0.0f32, 0.0]),
+                f32_bytes(&[0.0f32; 5]),
+                vec![0u8; 2 * 5 * 4],
+                vec![0u8; 4],
+            ],
+        );
+        assert_eq!(read_f32s(&res5.buffers[4]), lanes5, "cols=5 mixed-stream alignment output mismatch");
+        let want_sq5: f32 = lanes5.iter().map(|&v| v * v).sum();
+        assert!((read_f32s(&res5.buffers[5])[0] - want_sq5).abs() < 1e-5, "cols=5 squares mismatch");
+
+        // 2. `MhcStreamMix` MemoryBlend backward aligned vs misaligned `p_dbranch`-only parity.
+        let bwd_spec = MhcStreamMixSpec {
+            kind: StreamMixKind::MemoryBlend,
+            backward: true,
+            ..mix_spec
+        };
+        let k_bwd = emit_mhc_stream_mix_ptx(bwd_spec).unwrap();
+        let bwd_mix = vec![0.6f32, 0.4, 0.3, 0.7, 0.8, 0.2, 0.1, 0.9];
+        let bwd_rate = vec![0.25f32, 0.5, 0.35, 0.15];
+        let run_bwd = |shift_dbr: bool| {
+            let dbr_off = if shift_dbr { 4 } else { 0 };
+            let res = run_ptx_grid(
+                &k_bwd.ptx_text,
+                [rows as u32, 1],
+                k_bwd.threads_per_block,
+                k_bwd.smem_bytes,
+                &[
+                    ("p_dout", ParamVal::Buf(0)),
+                    ("p_mix", ParamVal::Buf(1)),
+                    ("p_rate", ParamVal::Buf(2)),
+                    ("p_dlanes", ParamVal::Buf(3)),
+                    (
+                        "p_dbranch",
+                        if shift_dbr { ParamVal::BufFrom(4, 4) } else { ParamVal::Buf(4) },
+                    ),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    f32_bytes(&lanes),
+                    f32_bytes(&bwd_mix),
+                    f32_bytes(&bwd_rate),
+                    vec![0u8; rows * streams * cols * 4],
+                    vec![0u8; dbr_off + rows * cols * 4],
+                ],
+            );
+            (read_f32s(&res.buffers[3]), read_f32s(&res.buffers[4][dbr_off..]))
+        };
+        assert_eq!(run_bwd(false), run_bwd(true), "mhc_stream_mix bwd misaligned p_dbranch drift");
+
+        // 3. Distinct CUPTI symbols across `threads_per_block` for SwiGLU, MhcStreamMix, and Sinkhorn.
+        let sw_base = SwigluSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16,
+            layout: SwigluLayout::Packed,
+            backward: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 512,
+        };
+        assert_ne!(
+            emit_swiglu_ptx(sw_base).unwrap().module.kernels[0].name,
+            emit_swiglu_ptx(SwigluSpec { threads_per_block: 128, ..sw_base }).unwrap().module.kernels[0].name,
+            "threads_per_block must disambiguate swiglu symbol"
+        );
+        assert_ne!(
+            emit_mhc_stream_mix_ptx(mix_spec).unwrap().module.kernels[0].name,
+            emit_mhc_stream_mix_ptx(MhcStreamMixSpec { threads_per_block: 128, ..mix_spec })
+                .unwrap()
+                .module
+                .kernels[0]
+                .name,
+            "threads_per_block must disambiguate mhc_stream_mix symbol"
+        );
+        let sk_base = SinkhornSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            dim: 4,
+            iters: 10,
+            backward: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+        };
+        assert_ne!(
+            emit_sinkhorn_ptx(sk_base).unwrap().module.kernels[0].name,
+            emit_sinkhorn_ptx(SinkhornSpec { threads_per_block: 128, ..sk_base }).unwrap().module.kernels[0].name,
+            "threads_per_block must disambiguate sinkhorn symbol"
+        );
+    }
 }
