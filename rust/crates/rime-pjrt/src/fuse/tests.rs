@@ -3545,31 +3545,32 @@ fn projection(maker: &mut Maker, y: Value, w: Value, rows: u64, out_cols: u64) -
     }
 }
 
-fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> Program {
+/// Appends a portable `rime.row_norm_fwd(x, sc) -> (y, msq)` fallback function to `maker`
+/// and returns its `Composite` descriptor.
+fn row_norm_fwd_composite(
+    maker: &mut Maker,
+    (rows, cols): (u64, u64),
+    x: Value,
+    sc: Value,
+    training: bool,
+) -> crate::program::Composite {
     use crate::program::{Composite, Setting};
 
-    let mut maker = Maker::new(19634);
-    let x = maker.param(Element::Bf16, &[rows, cols]);
-    let scale = if training { Element::Bf16 } else { Element::F32 };
-    let sc = maker.param(scale, &[cols]);
-    let w = maker.param(Element::Bf16, &[cols, out_cols]);
     let (wide, row) = ((Element::F32, &[rows, cols][..]), (Element::F32, &[rows][..]));
-
     let float_in = |maker: &mut Maker, body: usize, val: f64, dims: &[u64]| -> Value {
         let mut bytes = vec![0; Element::F32.bytes()];
         Number::Float(val).write(Element::F32, &mut bytes);
         maker.op(body, Op::Constant(Literal { bytes, splat: true }), &[], (Element::F32, dims))
     };
 
-    // Fallback body for `rime.row_norm_fwd(x, sc) -> (y, msq)`.
     let fwd_body = maker.body(&[x, sc]);
     let [fx, fsc] = maker.program.bodies[fwd_body].args[..] else { unreachable!() };
     let fx32 = maker.op(fwd_body, Op::Convert, &[fx], wide);
     let fsq = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, fx32], wide);
     let fsum = maker.reduce(fwd_body, fsq, &[1], Binary::Add, 0);
-    let fcols = float_in(&mut maker, fwd_body, cols as f64, &[rows]);
+    let fcols = float_in(maker, fwd_body, cols as f64, &[rows]);
     let fmean = maker.op(fwd_body, Op::Binary(Binary::Divide), &[fsum, fcols], row);
-    let feps = float_in(&mut maker, fwd_body, 1e-6, &[rows]);
+    let feps = float_in(maker, fwd_body, 1e-6, &[rows]);
     let fmsq = maker.op(fwd_body, Op::Binary(Binary::Add), &[fmean, feps], row);
     let finv = maker.op(fwd_body, Op::Unary(Unary::Rsqrt), &[fmsq], row);
     let finv_b = maker.op(fwd_body, Op::Broadcast { dims: vec![0] }, &[finv], wide);
@@ -3592,19 +3593,25 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
         results: vec![None; 2],
         spaces: vec![Space::Device; 2],
     });
-    let y = maker.value(Element::Bf16, &[rows, cols]);
-    let msq = maker.value(Element::F32, &[rows]);
     let fwd_attrs = vec![
         ("kind".into(), Setting::Text("rmsnorm".into())),
         ("after_cast".into(), Setting::Bool(!training)),
         ("eps".into(), Setting::Float(1e-6)),
     ];
-    maker.node(
-        0,
-        Op::Composite(Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs: fwd_attrs, function: fwd_fn }),
-        &[x, sc],
-        vec![y, msq],
-    );
+    Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs: fwd_attrs, function: fwd_fn }
+}
+
+fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> Program {
+    let mut maker = Maker::new(19634);
+    let x = maker.param(Element::Bf16, &[rows, cols]);
+    let scale = if training { Element::Bf16 } else { Element::F32 };
+    let sc = maker.param(scale, &[cols]);
+    let w = maker.param(Element::Bf16, &[cols, out_cols]);
+
+    let fwd_comp = row_norm_fwd_composite(&mut maker, (rows, cols), x, sc, training);
+    let y = maker.value(Element::Bf16, &[rows, cols]);
+    let msq = maker.value(Element::F32, &[rows]);
+    maker.node(0, Op::Composite(fwd_comp), &[x, sc], vec![y, msq]);
 
     // Fallback body for `rime.gemm(y, w, b_layout="kn") -> out`.
     let view = maker.op(0, Op::Reshape, &[y], (Element::Bf16, &[2, rows / 2, cols]));
@@ -9201,49 +9208,15 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
     //     so both turns split into 4-operand `rime.gemm` with distinct per-turn definitions matching
     //     Host bit-for-bit.
     {
-        use crate::program::{Composite, Setting};
-
         let (rows, cols, out_cols) = (128u64, 128u64, 128u64);
         let mut m = Maker::new(207333);
         let xs = m.param(Element::Bf16, &[2, rows, cols]);
         let sc = m.param(Element::F32, &[cols]);
         let ws = m.param(Element::Bf16, &[2, cols, out_cols]);
-        let (wide, row) = ((Element::F32, &[rows, cols][..]), (Element::F32, &[rows][..]));
-
-        let float_in = |maker: &mut Maker, body: usize, val: f64, dims: &[u64]| -> Value {
-            let mut bytes = vec![0; Element::F32.bytes()];
-            Number::Float(val).write(Element::F32, &mut bytes);
-            maker.op(body, Op::Constant(Literal { bytes, splat: true }), &[], (Element::F32, dims))
-        };
 
         let fx_proto = m.value(Element::Bf16, &[rows, cols]);
         let fw_proto = m.value(Element::Bf16, &[cols, out_cols]);
-        let fwd_body = m.body(&[fx_proto, sc]);
-        let [fx, fsc] = m.program.bodies[fwd_body].args[..] else { unreachable!() };
-        let fx32 = m.op(fwd_body, Op::Convert, &[fx], wide);
-        let fsq = m.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, fx32], wide);
-        let fsum = m.reduce(fwd_body, fsq, &[1], Binary::Add, 0);
-        let fcols = float_in(&mut m, fwd_body, cols as f64, &[rows]);
-        let fmean = m.op(fwd_body, Op::Binary(Binary::Divide), &[fsum, fcols], row);
-        let feps = float_in(&mut m, fwd_body, 1e-6, &[rows]);
-        let fmsq = m.op(fwd_body, Op::Binary(Binary::Add), &[fmean, feps], row);
-        let finv = m.op(fwd_body, Op::Unary(Unary::Rsqrt), &[fmsq], row);
-        let finv_b = m.op(fwd_body, Op::Broadcast { dims: vec![0] }, &[finv], wide);
-        let fnorm = m.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, finv_b], wide);
-        let frounded = m.op(fwd_body, Op::Convert, &[fnorm], (Element::Bf16, &[rows, cols]));
-        let fnorm32 = m.op(fwd_body, Op::Convert, &[frounded], wide);
-        let fsc_b = m.op(fwd_body, Op::Broadcast { dims: vec![1] }, &[fsc], wide);
-        let fy32 = m.op(fwd_body, Op::Binary(Binary::Multiply), &[fnorm32, fsc_b], wide);
-        let fy = m.op(fwd_body, Op::Convert, &[fy32], (Element::Bf16, &[rows, cols]));
-        m.program.bodies[fwd_body].results = vec![fy, fmsq];
-        let fwd_fn = m.program.functions.len();
-        m.program.functions.push(Function {
-            name: "rime.row_norm_fwd".into(),
-            body: fwd_body,
-            params: vec![Param::default(); 2],
-            results: vec![None; 2],
-            spaces: vec![Space::Device; 2],
-        });
+        let fwd_comp = row_norm_fwd_composite(&mut m, (rows, cols), fx_proto, sc, false);
         let gemm_comp = projection(&mut m, fx_proto, fw_proto, rows, out_cols);
 
         let z0 = m.splat(0, Element::S32, &[], 0);
@@ -9265,21 +9238,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let w2 = m.op(turn, Op::Reshape, &[wsl], (Element::Bf16, &[cols, out_cols]));
         let ny = m.value(Element::Bf16, &[rows, cols]);
         let nmsq = m.value(Element::F32, &[rows]);
-        m.node(
-            turn,
-            Op::Composite(Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), Setting::Text("rmsnorm".into())),
-                    ("after_cast".into(), Setting::Bool(true)),
-                    ("eps".into(), Setting::Float(1e-6)),
-                ],
-                function: fwd_fn,
-            }),
-            &[x2, sc],
-            vec![ny, nmsq],
-        );
+        m.node(turn, Op::Composite(fwd_comp), &[x2, sc], vec![ny, nmsq]);
         let g_out = m.op(turn, Op::Composite(gemm_comp), &[ny, w2], (Element::Bf16, &[rows, out_cols]));
         let one = m.splat(turn, Element::S32, &[], 1);
         let ni = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));

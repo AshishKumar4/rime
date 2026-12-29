@@ -130,17 +130,21 @@ impl Recording<'_> {
     }
 
     fn network(&mut self) -> usize {
-        match self.network {
-            Some(id) => id,
-            None => *self.network.insert(self.place(0, 0)),
+        if let Some(id) = self.network {
+            return id;
         }
+        let id = self.place(0, 0);
+        self.network = Some(id);
+        id
     }
 
     fn compute(&mut self) -> usize {
-        match self.compute {
-            Some(id) => id,
-            None => *self.compute.insert(self.place(0, 0)),
+        if let Some(id) = self.compute {
+            return id;
         }
+        let id = self.place(0, 0);
+        self.compute = Some(id);
+        id
     }
 
     fn push_compute(&mut self, frame: &mut Frame, mut accesses: Vec<Access>) {

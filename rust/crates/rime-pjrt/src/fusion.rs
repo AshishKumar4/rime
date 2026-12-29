@@ -116,42 +116,39 @@ impl Read {
         };
         let mut ids: HashMap<Value, ValueId> = HashMap::new();
         let mut constants: HashMap<Value, ScalarConst> = HashMap::new();
-        let args = program.bodies[body].args.clone();
-        let results = program.bodies[body].results.clone();
-        let node_count = program.bodies[body].nodes.len();
-        for value in args {
+        for &value in &program.bodies[body].args {
             read.parameter(program, &mut ids, value);
         }
+        let node_count = program.bodies[body].nodes.len();
         for nth in 0..node_count {
-            let (operands_and_captures, row_norm_fn, node_operands, node_results) = {
+            let row_norm = {
                 let node = &program.bodies[body].nodes[nth];
-                let row_norm_fn = match &node.op {
-                    Op::Composite(c) if c.name == COMPOSITE_ROW_NORM_FWD => Some(c.function),
-                    _ => None,
-                };
-                (
-                    node.operands.iter().chain(&node.captures).copied().collect::<Vec<_>>(),
-                    row_norm_fn,
-                    node.operands.clone(),
-                    node.results.clone(),
-                )
+                for &value in node.operands.iter().chain(&node.captures) {
+                    read.parameter(program, &mut ids, value);
+                }
+                match &node.op {
+                    Op::Composite(c) if c.name == COMPOSITE_ROW_NORM_FWD => {
+                        Some((c.function, node.operands.clone(), node.results.clone()))
+                    }
+                    _ => {
+                        read.made.extend(node.results.iter().map(|&v| (v, (nth, 0))));
+                        None
+                    }
+                }
             };
-            for value in operands_and_captures {
-                read.parameter(program, &mut ids, value);
-            }
             // A split producer no longer takes the affine weight, and
             // its consumer binds the saved statistic instead of y. Slice
             // the actual portable function at those new boundaries, minting
             // fresh internal Value IDs so unrolled calls sharing one fallback
             // function never collide in `read.made` or `splice`.
-            if let Some(function) = row_norm_fn {
+            if let Some((function, node_operands, node_results)) = row_norm {
                 let (def_args, def_results, mut definition) = {
                     let def = program.body_of(function);
                     (def.args.clone(), def.results.clone(), def.nodes.clone())
                 };
-                let mut names: HashMap<_, _> = def_args.into_iter().zip(node_operands.iter().copied()).collect();
+                let mut names: HashMap<_, _> = def_args.into_iter().zip(node_operands).collect();
                 let mut aliases = Vec::new();
-                for (inside, &outside) in def_results.into_iter().zip(&node_results) {
+                for (inside, outside) in def_results.into_iter().zip(node_results) {
                     if let Some(&prior) = names.get(&inside) {
                         aliases.push(Node { op: Op::Reshape, operands: vec![prior], results: vec![outside], ..Node::default() });
                     } else {
@@ -182,8 +179,6 @@ impl Read {
                     read.made.extend(op.results.iter().map(|&v| (v, (nth, inner))));
                 }
                 read.expanded.insert(nth, definition);
-            } else {
-                read.made.extend(node_results.iter().map(|&v| (v, (nth, 0))));
             }
             let node = &program.bodies[body].nodes[nth];
             let op = fused(program, node, &constants);
@@ -206,10 +201,10 @@ impl Read {
             read.nodes.push(Some(nth));
         }
         // A result may be a value from around the body that nothing in it reads, as a branch that returns its input is.
-        for &value in &results {
+        for &value in &program.bodies[body].results {
             read.parameter(program, &mut ids, value);
         }
-        read.graph.outputs = results.iter().map(|value| ids[value]).collect();
+        read.graph.outputs = program.bodies[body].results.iter().map(|value| ids[value]).collect();
         read
     }
 
