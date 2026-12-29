@@ -7683,6 +7683,7 @@ mod tests {
         // including 8B-aligned width `132` (`F32 -> BF16` stride 264B = 8 mod 16) and distinct `_t{stride}` symbols.
         for &(io_dt, up_dt, out_dt, ways, cols) in &[
             (ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32, 4usize, 20usize),
+            (ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32, 9, 20),
             (ReductionIoDType::F32, ReductionIoDType::Bf16, ReductionIoDType::F32, 4, 20),
             (ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::Bf16, 4, 32),
             (ReductionIoDType::F32, ReductionIoDType::F32, ReductionIoDType::Bf16, 3, 132),
@@ -7750,7 +7751,7 @@ mod tests {
                     vec![0u8; out_eb + out_len],
                 ],
             );
-            assert_eq!(vf.buffers[2], sf.buffers[2][out_eb..], "mixed fwd ({io_dt:?}/{up_dt:?}/{out_dt:?})");
+            assert_eq!(vf.buffers[2], sf.buffers[2][out_eb..], "mixed fwd ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
 
             let bwd_spec = GatedReadSpec { backward: true, has_other: true, ..fwd_spec };
             let bwd = emit_gated_read_ptx_with_facts(bwd_spec, GatedReadHooks::default(), facts).unwrap();
@@ -7771,32 +7772,36 @@ mod tests {
                 ],
                 vec![up_b.clone(), st_b.clone(), dr_b.clone(), oth_b.clone(), vec![0u8; up_b.len()], vec![0u8; st_b.len()]],
             );
+            // For `ways == 9`, shift ONLY `p_dup` to verify single-pointer misalignment guards
+            // the `ways > 8` paired-loop + odd-tail vectorized path cleanly.
+            let dup_only = ways == 9;
             let sb = run_ptx_grid(
                 &bwd.ptx_text,
                 [rows as u32, 1],
                 bwd.threads_per_block,
                 bwd.smem_bytes,
                 &[
-                    ("p_up", ParamVal::BufFrom(0, up_eb)),
-                    ("p_streams", ParamVal::BufFrom(1, io_eb)),
-                    ("p_dread", ParamVal::BufFrom(2, out_eb)),
-                    ("p_other", ParamVal::BufFrom(3, io_eb)),
+                    ("p_up", if dup_only { ParamVal::Buf(0) } else { ParamVal::BufFrom(0, up_eb) }),
+                    ("p_streams", if dup_only { ParamVal::Buf(1) } else { ParamVal::BufFrom(1, io_eb) }),
+                    ("p_dread", if dup_only { ParamVal::Buf(2) } else { ParamVal::BufFrom(2, out_eb) }),
+                    ("p_other", if dup_only { ParamVal::Buf(3) } else { ParamVal::BufFrom(3, io_eb) }),
                     ("p_dup", ParamVal::BufFrom(4, up_eb)),
-                    ("p_dstreams", ParamVal::BufFrom(5, io_eb)),
+                    ("p_dstreams", if dup_only { ParamVal::Buf(5) } else { ParamVal::BufFrom(5, io_eb) }),
                     ("p_rows", ParamVal::U32(rows as u32)),
                     ("p_cols", ParamVal::U32(cols as u32)),
                 ],
                 vec![
-                    prepend(up_eb, &up_b),
-                    prepend(io_eb, &st_b),
-                    prepend(out_eb, &dr_b),
-                    prepend(io_eb, &oth_b),
+                    if dup_only { up_b.clone() } else { prepend(up_eb, &up_b) },
+                    if dup_only { st_b.clone() } else { prepend(io_eb, &st_b) },
+                    if dup_only { dr_b.clone() } else { prepend(out_eb, &dr_b) },
+                    if dup_only { oth_b.clone() } else { prepend(io_eb, &oth_b) },
                     vec![0u8; up_eb + up_b.len()],
-                    vec![0u8; io_eb + st_b.len()],
+                    vec![0u8; if dup_only { 0 } else { io_eb } + st_b.len()],
                 ],
             );
-            assert_eq!(vb.buffers[4], sb.buffers[4][up_eb..], "mixed bwd d_up ({io_dt:?}/{up_dt:?}/{out_dt:?})");
-            assert_eq!(vb.buffers[5], sb.buffers[5][io_eb..], "mixed bwd d_streams ({io_dt:?}/{up_dt:?}/{out_dt:?})");
+            assert_eq!(vb.buffers[4], sb.buffers[4][up_eb..], "mixed bwd d_up ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
+            let dst_off = if dup_only { 0 } else { io_eb };
+            assert_eq!(vb.buffers[5], sb.buffers[5][dst_off..], "mixed bwd d_streams ({io_dt:?}/{up_dt:?}/{out_dt:?}, ways={ways})");
         }
         let gr32 = emit_gated_read_ptx_with_facts(
             GatedReadSpec {

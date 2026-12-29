@@ -143,8 +143,8 @@ pub(crate) fn gated_read_launch_plan(
         spec.threads_per_block,
         facts,
     )?;
+    let vlen = gated_read_vec_elems(spec, has_hooks);
     let warps = if spec.threads_per_block == 0 && spec.row_width_hint > 0 {
-        let vlen = gated_read_vec_elems(spec, has_hooks);
         let width = if spec.row_width_hint.is_multiple_of(vlen) { vlen } else { 1 };
         plan.warps_per_block.min(spec.row_width_hint.div_ceil(width * 32).max(1))
     } else {
@@ -153,6 +153,7 @@ pub(crate) fn gated_read_launch_plan(
     Ok(RowLaunchPlan {
         threads_per_block: warps * 32,
         warps_per_block: warps,
+        vec_elems: vlen,
         reduce_scratch_bytes: 0,
         stage_smem_bytes: 0,
         total_smem_bytes: 0,
@@ -505,7 +506,7 @@ pub fn emit_gated_read_ptx_with_facts(
     let contiguous = run_cols == 0;
     // Coalesced 128-bit (`v4.b32`) / 64-bit (`v2.b32` for narrower mixed-dtype operands) fast path
     // for contiguous, hookless BF16/F16/F32 forward & backward (uniform or mixed-dtype).
-    let vec_elems: u32 = gated_read_vec_elems(spec, hooks.has_any());
+    let vec_elems: u32 = plan.vec_elems;
     let can_vec16 = vec_elems > 1;
     if can_vec16 {
         // Runtime alignment check: `cols % vec_elems == 0` (also guarantees stream-stride alignment)
