@@ -867,7 +867,12 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     np_c2 = np.asarray([1.0, 2.0, 3.0, 5.0], np.float32)
     with_np1 = jax.make_jaxpr(lambda x: x + np_c1)(jnp.ones((4,), jnp.float32))
     with_np2 = jax.make_jaxpr(lambda x: x + np_c2)(jnp.ones((4,), jnp.float32))
-    dev_lit = jex_core.Literal(jnp.asarray(2.0, jnp.float32), jax.core.ShapedArray((), jnp.float32))
+    # Build fresh untouched device arrays (never read by `canonical_parameter_key` / `np.asarray`)
+    # so JAX's host `_value` cache cannot mask a D2H transfer under `disallow`.
+    fresh_const = jnp.arange(4, dtype=jnp.float32) + 1.0
+    fresh_const_prog = jax.make_jaxpr(lambda x: x + fresh_const)(jnp.ones((4,), jnp.float32))
+    fresh_lit_val = jnp.ones((), jnp.float32) + 2.0
+    dev_lit = jex_core.Literal(fresh_lit_val, jax.core.ShapedArray((), jnp.float32))
     eqns_with_dev_lit = [
         eqn.replace(invars=[dev_lit if isinstance(v, jex_core.Literal) else v for v in eqn.invars])
         for eqn in closed.jaxpr.eqns
@@ -880,11 +885,15 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         for v in eqn.invars
     )
     with jax.transfer_guard_device_to_host("disallow"):
-        for local_prog in (with_c1, dev_lit_closed, dev_lit_jaxpr):
+        for local_prog in (fresh_const_prog, dev_lit_closed, dev_lit_jaxpr):
             with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
                 w_cb.digest(local_prog, "prog", ROOT)
             with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
                 w_no_own.digest(local_prog, "prog", ROOT)
+        # Confirm both device arrays are genuinely uncached and guarded against D2H.
+        for guarded in (fresh_const, fresh_lit_val):
+            with pytest.raises(Exception, match="transfer"):
+                np.asarray(guarded)
         d_np1 = w_cb.digest((with_np1, with_np1), "prog", ROOT)[0]
         d_np2 = w_cb.digest((with_np2, with_np2), "prog", ROOT)[0]
         assert d_np1 != d_np2
