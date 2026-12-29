@@ -74,6 +74,7 @@ pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
 pub const COMPOSITE_DIAGONAL_SCAN: &str = "rime.diagonal_scan";
 pub const COMPOSITE_PACKED_BITS: &str = "rime.packed_bits";
 pub const COMPOSITE_PACKED_SLOT_BITS: &str = "rime.packed_slot_bits";
+pub const COMPOSITE_INDEXER_SCORES: &str = "rime.indexer_scores";
 pub const COMPOSITE_DIAGONAL_SCAN_BWD: &str = "rime.diagonal_scan_bwd";
 pub const COMPOSITE_SELECTIVE_SCAN: &str = "rime.selective_scan";
 pub const COMPOSITE_SELECTIVE_SCAN_BWD: &str = "rime.selective_scan_bwd";
@@ -92,6 +93,7 @@ pub enum CompositeFamily {
     RecurrenceStep,
     ChannelWalk,
     BitPacking,
+    IndexerScores,
 }
 
 impl CompositeFamily {
@@ -106,6 +108,7 @@ impl CompositeFamily {
             Self::RecurrenceStep => "recurrence_step",
             Self::ChannelWalk => "channel_walk",
             Self::BitPacking => "bit_packing",
+            Self::IndexerScores => "indexer_scores",
         }
     }
 }
@@ -647,8 +650,12 @@ macro_rules! gemm_attrs {
     };
 }
 
-const GEMM_DENSE_ATTRS: &[AttrSpec] =
-    gemm_attrs!(opt_u32("requested_splits", 0), opt_f64_none("out_tensor_scale"), opt_bool("deterministic", false));
+const GEMM_DENSE_ATTRS: &[AttrSpec] = gemm_attrs!(
+    opt_u32("requested_splits", 0),
+    opt_f64_none("out_tensor_scale"),
+    opt_bool("deterministic", false),
+    opt_bool("explicit", false),
+);
 
 const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = gemm_attrs!();
 
@@ -708,6 +715,7 @@ const LINEAR_CE_MERGE_ATTRS: &[AttrSpec] = &[
 
 const SYRK_ATTRS: &[AttrSpec] = &[
     opt_str_none("output_dtype", IO_DTYPE_NAMES),
+    opt_str("a_layout", "mk", &["mk", "km"]),
     opt_bool_inferred("accumulate"),
     opt_u32("requested_tile", 0),
     opt_bool("uses_pdl", false),
@@ -722,6 +730,8 @@ const CHAINED_GEMM_ATTRS: &[AttrSpec] = &[
 const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
     opt_str_none("output_dtype", GEMM_OUT_DTYPES),
     opt_str("epilogue", "plain", GEMM_EPILOGUES),
+    opt_str("a_layout", "mk", &["mk", "km"]),
+    opt_str("b_layout", "nk", &["nk", "kn"]),
     opt_bool_inferred("accumulate"),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -801,6 +811,8 @@ const RECURRENCE_BWD_ATTRS: &[AttrSpec] = &[
 /// held ones').
 const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_bool("score_tape", false),
+    opt_bool("key_tape", false),
+    opt_bool("query_tape", false),
     opt_f64("q_scale", 1.0),
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
@@ -826,6 +838,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
 /// own write (`has_own`, `F32 [Hv, Dk]` after the decays; `ChunkRecurrenceBwdSpec::own`).
 const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     opt_bool("score_tape", false),
+    opt_bool("query_tape", false),
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
@@ -849,6 +862,7 @@ const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
 const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("delta_rule", true),
+    opt_bool("key_tape", false),
     opt_bool("has_write_gate", false),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
@@ -864,8 +878,21 @@ const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-/// The WY launch's and its backward's attributes: the chunked forward's and whether the correction reads along
-/// reads of its own (`has_reads`, its operand after the decays).
+/// The forward WY launch's attributes (`rime.recurrence_chunk_wu`).
+const RECURRENCE_CHUNK_WU_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    opt_bool("has_state_in", false),
+    opt_bool("has_state_out", false),
+    opt_u32("requested_chunk_size", 0),
+    opt_u32("requested_value_block", 0),
+    opt_bool("has_chunks", false),
+    opt_bool("has_reads", false),
+    opt_bool("key_tape", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+/// The WY backward launch's attributes (`rime.recurrence_chunk_wu_bwd`).
 const RECURRENCE_CHUNK_WY_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
@@ -934,6 +961,17 @@ const SELECTIVE_SCAN_ATTRS: &[AttrSpec] = &[
 
 /// QSA's packing: whether it launches as its grid's dependent.
 const PACKED_BITS_ATTRS: &[AttrSpec] = &[opt_bool("uses_pdl", false)];
+
+const INDEXER_SCORES_ATTRS: &[AttrSpec] = &[
+    req_f64("scale"),
+    opt_bool("paged", false),
+    opt_u32("per", 0),
+    opt_u32("size", 0),
+    opt_bool("has_live", false),
+    opt_bool("has_offset", false),
+    opt_u32("total_keys", 0),
+    opt_bool("uses_pdl", false),
+];
 
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.so`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
@@ -1638,7 +1676,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_RECURRENCE_CHUNK_WU,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNK_WY_ATTRS,
+        attrs: RECURRENCE_CHUNK_WU_ATTRS,
         operands: &[
             req_slot("k"),
             req_slot("v"),
@@ -1647,7 +1685,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("reads", "has_reads"),
             opt_slot("chunks", "has_chunks"),
         ],
-        results: &[req_slot("w"), req_slot("u"), req_slot("inverse")],
+        results: &[req_slot("w"), req_slot("u"), req_slot("inverse"), opt_slot("kg", "key_tape")],
     },
     CompositeSchema {
         name: COMPOSITE_RECURRENCE_CHUNK_H,
@@ -1687,7 +1725,11 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("own", "has_own"),
             opt_slot("chunks", "has_chunks"),
         ],
-        results: &[req_slot("out"), opt_slot("scores", "score_tape")],
+        results: &[
+            req_slot("out"),
+            opt_slot("scores", "score_tape"),
+            opt_slot("qg", "query_tape"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
@@ -1877,6 +1919,20 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         attrs: PACKED_BITS_ATTRS,
         operands: &[req_slot("slots"), req_slot("count"), req_slot("query_ids"), req_slot("key_ids")],
         results: &[req_slot("words")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_INDEXER_SCORES,
+        family: CompositeFamily::IndexerScores,
+        version: COMPOSITE_VERSION,
+        attrs: INDEXER_SCORES_ATTRS,
+        operands: &[
+            req_slot("query"),
+            req_slot("keys_or_pool"),
+            opt_slot("table", "paged"),
+            opt_slot("live", "has_live"),
+            opt_slot("offset", "has_offset"),
+        ],
+        results: &[req_slot("scores")],
     },
 ];
 

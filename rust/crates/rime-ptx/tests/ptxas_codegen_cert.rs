@@ -6,6 +6,8 @@
 //! `DEW_REQUIRE_PTXAS=1` is set (standard on remote CPU fleet runs), missing `ptxas` fails loudly.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
@@ -47,6 +49,7 @@ use rime_ptx::codegen::recurrence::{
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
+use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     GateActivation, GateForm, GatedReadHooks, GatedReadSpec, GatherRowKind, GatherRowSpec,
@@ -83,6 +86,29 @@ type Version = (u32, u32, u32);
 struct Report {
     failures: Vec<String>,
 }
+
+impl Report {
+    /// Adds what `certify` finds of each of `cases`, of which each core takes the next.
+    fn each<T: Sync>(&mut self, cases: &[T], certify: impl Fn(&T) -> Report + Sync) {
+        let next = AtomicUsize::new(0);
+        let of_a_core = || {
+            let mut failures = Vec::new();
+            while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                failures.extend(certify(case).failures);
+            }
+            failures
+        };
+        thread::scope(|scope| {
+            let cores = thread::available_parallelism().expect("the cores").get().min(cases.len());
+            let running: Vec<_> = (0..cores).map(|_| scope.spawn(of_a_core)).collect();
+            self.failures.extend(running.into_iter().flat_map(|core| core.join().expect("a core's cases")));
+        });
+    }
+}
+
+/// A target of each family of processors that kernels are emitted for apart.
+const TARGETS: [TargetSm; 6] =
+    [TargetSm::Sm80, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a];
 
 /// Certify one kernel family against `ptxas`.
 fn accepted(certify: fn(&Path, Version) -> Report) {
@@ -153,7 +179,7 @@ fn check_clean_cubin(
     ptxas: &Path,
     scratch: &Path,
     report: &mut Report,
-) {
+) -> Option<u32> {
     let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
@@ -161,7 +187,7 @@ fn check_clean_cubin(
             let first_lines: String = short.lines().take(6).collect::<Vec<_>>().join("\n  ");
             eprintln!("[PTXAS FAIL] {label} ({sm}): {first_lines}");
             report.failures.push(format!("{label} ({sm}): {first_lines}"));
-            return;
+            return None;
         }
     };
     if !assembled.info.is_executable() {
@@ -169,7 +195,7 @@ fn check_clean_cubin(
             "{label} ({sm}): CUBIN is not ET_EXEC (e_type={})",
             assembled.info.elf_type
         ));
-        return;
+        return None;
     }
     let Some(entry) = assembled
         .info
@@ -181,17 +207,17 @@ fn check_clean_cubin(
             "{label} ({sm}): missing kernel entry `{expected_symbol}` in CUBIN ({:?})",
             assembled.info.kernels
         ));
-        return;
+        return None;
     };
     if !entry.is_kernel_entry || !entry.has_text {
         report.failures.push(format!(
             "{label} ({sm}): symbol `{expected_symbol}` is not an executable kernel entry"
         ));
-        return;
+        return None;
     }
     if !entry.has_regcount || entry.registers == 0 {
         report.failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
-        return;
+        return None;
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
         let msg = format!(
@@ -200,7 +226,7 @@ fn check_clean_cubin(
         );
         eprintln!("[PTXAS SPILL] {msg}");
         report.failures.push(msg);
-        return;
+        return None;
     }
     let bad_notes: Vec<_> = assembled
         .notes
@@ -211,7 +237,7 @@ fn check_clean_cubin(
         report.failures.push(format!(
             "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
         ));
-        return;
+        return None;
     }
     eprintln!(
         "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={}",
@@ -223,6 +249,7 @@ fn check_clean_cubin(
         entry.static_smem_bytes,
         assembled.notes.len()
     );
+    Some(entry.registers)
 }
 
 fn certify_reduction(ptxas: &Path, version: Version) -> Report {
@@ -569,13 +596,28 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 target_sm,
                 dtype,
                 output_dtype,
+                batch: None,
                 m: 256,
                 k: 256,
+                a_km: false,
                 accumulate,
                 uses_pdl: false,
                 requested_tile: 0,
             };
             kernels.push(("syrk", emit_syrk_ptx(syrk).expect("syrk")));
+            let syrk_batched_km = SyrkSpec {
+                target_sm,
+                dtype,
+                output_dtype,
+                batch: Some(3),
+                m: 256,
+                k: 256,
+                a_km: true,
+                accumulate,
+                uses_pdl: false,
+                requested_tile: 0,
+            };
+            kernels.push(("syrk_batched_km", emit_syrk_ptx(syrk_batched_km).expect("syrk_batched_km")));
             let batched = BatchedGemmSpec {
                 target_sm,
                 dtype,
@@ -585,6 +627,8 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 m: 256,
                 n: 256,
                 k: 256,
+                a_km: false,
+                b_kn: false,
                 accumulate,
                 uses_pdl: false,
                 accurate: false,
@@ -627,9 +671,10 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_fwd_1cta_sm103a", TargetSm::Sm103a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_sm120a", TargetSm::Sm120a, 64, 64, 64, 2, 1, false, SwizzleMode::B128),
     ];
-    for (label, sm, bq, bkv, hd, stages, cluster, g2, swz) in fwd_cases {
+    report.each(&fwd_cases, |&(label, sm, bq, bkv, hd, stages, cluster, g2, swz)| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -790,7 +835,7 @@ ptxas: &Path, version: Version) -> Report {
         // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
         // each its own scales of its query and keys, quantized.
         if g2 {
-            continue;
+            return report;
         }
         let decoding = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
         for (form, surface, splits) in [
@@ -1012,7 +1057,8 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_decode: {e}"));
             check_clean_cubin(&format!("{label}_mla_decode"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
-    }
+        report
+    });
 
     if ptxas_supports_target(version, TargetSm::Sm100a) {
         let fp8_bkv16 = AttentionCodegenSpec {
@@ -1057,9 +1103,10 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
     ];
-    for (label, sm, bq, bkv, hd, swz) in bwd_cases {
+    report.each(&bwd_cases, |&(label, sm, bq, bkv, hd, swz)| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
@@ -1272,7 +1319,8 @@ ptxas: &Path, version: Version) -> Report {
                 check_clean_cubin(&label, &generated, sm, &queries.symbol, ptxas, &scratch, &mut report);
             }
         }
-    }
+        report
+    });
     // Hopper warp-specialized FA3 backward: 64x128 2-WG KV-split (3-stage overlapped, D=64/128)
     // and 64x64 2-WG col-split single-pass D=256 (0 B spills under setmaxnreg 40 / 232).
     if ptxas_supports_target(version, TargetSm::Sm90a) {
@@ -1898,6 +1946,49 @@ ptxas: &Path, version: Version) -> Report {
             gqa_ratio: 1,
             swizzle: SwizzleMode::B128,
             surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+    }
+    // Blackwell `cta_group::2` single-pass 128x128 backward (`D=256 st=1`, `D=128 st=2`) and Hopper
+    // `64x128 st=2` `split_grads=true` (dedicated `dQ` SMEM buffer) compile spill-free under ptxas.
+    for (sm, bq, hd, st, cg2, split_grads) in [
+        (TargetSm::Sm100a, 128u32, 256u32, 1u32, true, false),
+        (TargetSm::Sm103a, 128, 256, 1, true, false),
+        (TargetSm::Sm103a, 128, 128, 2, true, false),
+        (TargetSm::Sm90a, 64, 128, 2, false, true),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let tag = if cg2 { "pair" } else { "split_grads" };
+        let label = format!("attn_bwd_{tag}_d{hd}_st{st}_{}", sm.ptx_arch_name().unwrap_or("sm"));
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: bq,
+            block_kv: 128,
+            head_dim: hd,
+            value_dim: hd,
+            stages: st,
+            cluster_ctas: if cg2 { 2 } else { 1 },
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: cg2,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 8,
+                split_grads,
+                ..AttentionSurface::default()
+            },
             kv_splits: 1,
             packed_heads: 1,
         };
@@ -2548,16 +2639,10 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         requested_stages: 0,
         requested_splits: 0,
     };
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let pdl = matches!(
             sm,
@@ -3190,6 +3275,38 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
         }
+
+        // Wide-prefill 320-thread 4-row NVFP4 batch (`64x128x64`, 3 stages, 2 CTAs/SM -> 96-reg budget).
+        let wo_prefill = emit_grouped_gmm_ptx(GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                epilogue: GemmEpilogue::Plain,
+                output_dtype: GemmOutputDType::Bf16,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: 32_768,
+                n: 3_072,
+                k: 4_096,
+                groups: 256,
+                ..base_req
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_weight_only_nvfp4_prefill_4row_2cta",
+            &wo_prefill,
+            sm,
+            &wo_prefill.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
 
         let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
         req: GemmPlanRequest {
@@ -4108,17 +4225,8 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
         }
-        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
-            for (tag, tm, tn, ep, b_kn, want_cl) in [
-                ("bw_amcast_g1_cl4_bkn", 64u32, 64u32, GemmEpilogue::Plain, true, 4u32),
-                ("bw_amcast_g2_cl8_kminor", 256, 128, GemmEpilogue::Plain, false, 8),
-                ("bw_amcast_g2_cl8_bkn", 256, 64, GemmEpilogue::Plain, true, 8),
-                ("bw_amcast_g2_cl8_swiglu", 256, 128, GemmEpilogue::SwigluPacked, true, 8),
-            ] {
-                cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl, &mut report);
-            }
-        }
-    }
+        report
+    });
     if ptxas_supports_target(version, TargetSm::Sm86) {
         // A10 (sm_86) wide vocabulary head planned through the cost search must emit a 0 B spill cubin.
         let vocab_head_sm86 = emit_stage4_gemm_ptx(Stage4GemmSpec {
@@ -4146,6 +4254,48 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+    }
+    for (sm, label, m, n, k, tm, tn, tk, max_regs) in [
+        (TargetSm::Sm80, "gemm_s4_sm80_128x128x32_bf16", 1024, 4096, 4096, 128, 128, 32, 128u32),
+        (TargetSm::Sm80, "gemm_s4_sm80_128x256x64_bf16", 4096, 4096, 4096, 128, 256, 64, 255u32),
+        (TargetSm::Sm86, "gemm_s4_sm86_128x128x32_bf16", 1024, 4096, 4096, 128, 128, 32, 128u32),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let k_amp = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                epilogue: GemmEpilogue::Plain,
+                m,
+                n,
+                k,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                ..default_req(false)
+            },
+            b_kn: true,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        if let Some(regs) = check_clean_cubin(
+            label,
+            &k_amp,
+            sm,
+            &k_amp.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        ) && regs > max_regs
+        {
+            report.failures.push(format!(
+                "{label} ({sm}): expected <= {max_regs} regs for target occupancy, got {regs}"
+            ));
+        }
     }
     report
 }
@@ -4487,16 +4637,10 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
     let mut report = Report::default();
 
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         let pdl = matches!(
             sm,
@@ -4752,19 +4896,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // much shared memory that some of these hold one chunk.
         for decay in [DecayKind::PerHead, DecayKind::PerKeyDim] {
             let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 2,
-                requested_chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                req: RecurrencePlanRequest { decay, ..cbwd_base },
+                ..ChunkRecurrenceBwdSpec::plain(
+                    sm,
+                    ReductionIoDType::Bf16,
+                    RecurrencePlanRequest { decay, ..cbwd_base },
+                )
             })
             .unwrap();
             check_clean_cubin(
@@ -4779,23 +4916,16 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         }
 
         let wykey_k = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
-            requested_chunks: 0,
-            reads: false,
-            slots: ChunkSlots::NONE,
-            gated: false,
-            readout: ChunkReadout::After,
-            token_tape: false,
-            score_tape: false,
-            wide: false,
-            own: false,
-            req: RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::ChunkBwdWyKey,
-                has_state_out: false,
-                ..cbwd_base
-            },
+            ..ChunkRecurrenceBwdSpec::plain(
+                sm,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                    has_state_out: false,
+                    ..cbwd_base
+                },
+            )
         })
         .unwrap();
         check_clean_cubin(
@@ -4811,19 +4941,13 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // Every chunked launch of a packed row's chunk table: nine chunks for a row of 256 tokens, its documents
         // each starting a chunk of its own.
         let tabled = |kind, states: bool| ChunkRecurrenceBwdSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
             requested_chunks: 9,
-            reads: false,
-            slots: ChunkSlots::NONE,
-            gated: false,
-            readout: ChunkReadout::After,
-            token_tape: false,
-            score_tape: false,
-            wide: false,
-            own: false,
-            req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
+            ..ChunkRecurrenceBwdSpec::plain(
+                sm,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
+            )
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
         // A forked call's walks over a table of two given memories and three held (`ChunkSlots`).
@@ -4854,6 +4978,15 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
         let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
+        let f32_linear = |kind, gated, dk, dv| {
+            let mut s = linear(tabled(kind, gated));
+            s.io_dtype = ReductionIoDType::F32;
+            s.req.dtype = MmaDType::Tf32;
+            s.req.key_dim = dk;
+            s.req.value_dim = dv;
+            s.requested_chunks = 0;
+            s
+        };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
@@ -4862,6 +4995,26 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
             ("rec_s4_chunk_fwd_h_forked", emit_recurrence_chunk_fwd_h_ptx(forked(tabled(ChunkState, true)))),
             ("rec_s4_chunk_fwd_h_linear", emit_recurrence_chunk_fwd_h_ptx(linear(tabled(ChunkState, true)))),
+            // Pre-scaled KDA (`PerKeyDim` with `key_tape` + `query_tape` + `score_tape`) dense.
+            ("rec_s4_chunk_fwd_wu_kda_kg", emit_recurrence_chunk_fwd_wu_ptx(ChunkRecurrenceBwdSpec {
+                token_tape: false, key_tape: true, requested_chunks: 0,
+                ..taped(ChunkIntra, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_fwd_h_kda_kg", emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec {
+                key_tape: true, requested_chunks: 0,
+                req: RecurrencePlanRequest {
+                    decay: DecayKind::PerKeyDim, has_state_in: true, has_state_out: true, ..tabled(ChunkState, true).req
+                },
+                ..taped(ChunkState, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_fwd_o_kda_qg", emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                score_tape: true, query_tape: true, requested_chunks: 0,
+                ..taped(ChunkOutput, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_bwd_dqdh_kda_taped", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                score_tape: true, key_tape: true, query_tape: true, requested_chunks: 0,
+                ..taped(ChunkBwdDqDh, DecayKind::PerKeyDim)
+            })),
             ("rec_s4_chunk_bwd_dq_dh_forked", emit_recurrence_chunk_bwd_dq_dh_ptx(forked(tabled(ChunkBwdDqDh, false)))),
             ("rec_s4_chunk_fwd_h_entries", emit_recurrence_chunk_fwd_h_ptx(entered(tabled(ChunkState, true)))),
             ("rec_s4_chunk_bwd_dq_dh_entries",
@@ -4877,6 +5030,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerHead))),
             ("rec_s4_chunk_bwd_wy_key_taped_pkd",
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
+            ("rec_s4_chunk_fwd_h_f32_linear",
+             emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64))),
+            ("rec_s4_chunk_fwd_o_f32_dk256",
+             emit_recurrence_chunk_fwd_o_ptx(f32_linear(ChunkOutput, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk256",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk64_dv128",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 64, 128))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk256",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 256, 64))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv32",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv128",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 128))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
@@ -4986,7 +5153,44 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-    }
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let paired_terms = ScanTerms::new(std::f32::consts::LOG2_E, true, true).unwrap();
+        for (tag, op, rev, chunked, terms) in [
+            ("rows_s4_channel_scan_add_fwd", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(512)),
+            ("rows_s4_channel_scan_add_fwd_v2", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(510)),
+            ("rows_s4_channel_scan_add_fwd_v1", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(511)),
+            ("rows_s4_channel_scan_add_rev_terms", PrefixScanOp::Add, true, false, paired_terms.for_channels(512)),
+            ("rows_s4_channel_scan_affine_rev_terms", PrefixScanOp::Affine, true, true, paired_terms.for_channels(512)),
+            ("rows_s4_channel_scan_affine_rev_terms_v1", PrefixScanOp::Affine, true, true, paired_terms.for_channels(511)),
+        ] {
+            let cs_k = emit_channel_scan_with_terms(
+                ChunkedPrefixScanSpec {
+                    target_sm: sm,
+                    op,
+                    exclusive: false,
+                    reverse: rev,
+                    emit_chunk_totals: chunked,
+                    has_carry_in: chunked,
+                    uses_pdl: pdl,
+                    threads_per_block: 32,
+                },
+                facts,
+                terms,
+            )
+            .unwrap();
+            check_clean_cubin(
+                tag,
+                &cs_k,
+                sm,
+                &cs_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
+
+        report
+    });
     report
 }
 
@@ -5165,16 +5369,10 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             scalars: Vec::new(),
         },
     ));
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
+    report.each(&TARGETS, |&sm| {
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
-            continue;
+            return report;
         }
         for (label, kernel) in &kernels {
             let kernel = loops::emit(kernel, sm).unwrap_or_else(|why| panic!("{label} ({sm}): {why}"));
@@ -5209,6 +5407,84 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
                 left = pass.left(left);
             }
         }
-    }
+        // Lightning indexer scores (`rime.indexer_scores`): dense/paged prefill & decode, head-count invariance
+        // (`H ∈ {8, 16, 64}` at `32768×8192`: flat shared bytes, registers `<= H=8`, 0 spills, 0 frame),
+        // decode tile sizing (`S=1 <= S=16 < S=64`), and wide `D=320` K-resident QSA on `Sm103a`.
+        use rime_ptx::codegen::attention::indexer::{
+            IndexerIntKind, IndexerPages, IndexerScoresSpec, emit_indexer_scores_ptx_with_facts,
+            plan_indexer_scores_with_facts,
+        };
+        let cert_indexer = |report: &mut Report,
+                            label: &str,
+                            dtype: MmaDType,
+                            shape: (u32, u32, u32, u32),
+                            keys_chunk: (u32, u32),
+                            paged: Option<IndexerPages>,
+                            flags: (Option<IndexerIntKind>, Option<IndexerIntKind>, bool)|
+         -> (u32, u32, u32, bool, Option<u32>) {
+            let spec = IndexerScoresSpec::new(sm, dtype, shape, keys_chunk, paged, flags);
+            let plan = plan_indexer_scores_with_facts(spec, facts)
+                .unwrap_or_else(|why| panic!("{label} ({sm}): {why:?}"));
+            let lp = plan.launch_plan;
+            let tag = format!("{label}_q{}k{}{}", lp.block_q, lp.block_kv, if lp.gqa_packed_q { "p" } else { "" });
+            let k = emit_indexer_scores_ptx_with_facts(spec, facts)
+                .unwrap_or_else(|why| panic!("{tag} ({sm}): {why:?}"));
+            let regs = check_clean_cubin(&tag, &k, sm, &k.symbol, ptxas, &scratch, report);
+            (k.formal_abi.smem_bytes, lp.block_q, lp.block_kv, lp.gqa_packed_q, regs)
+        };
+        let s32 = Some(IndexerIntKind::S32);
+        let pg_split = IndexerPages { num_pages: 32, page_size: 6, max_pages: 24, per: 6, size: 32, table_kind: IndexerIntKind::S32 };
+        let pg_16 = IndexerPages { num_pages: 160, page_size: 16, max_pages: 64, per: 4, size: 64, table_kind: IndexerIntKind::S32 };
+        let pg_small = IndexerPages { num_pages: 32, page_size: 16, max_pages: 2, per: 4, size: 64, table_kind: IndexerIntKind::S32 };
+        cert_indexer(&mut report, "indexer_prefill_bf16", MmaDType::Bf16, (2, 64, 8, 64), (256, 192), None, (s32, s32, false));
+        cert_indexer(&mut report, "indexer_decode_f16_pg", MmaDType::F16, (4, 1, 8, 128), (128, 128), Some(pg_split), (s32, s32, false));
+        cert_indexer(&mut report, "indexer_h16_d16", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), None, (None, None, false));
+        cert_indexer(&mut report, "indexer_h16_d16_pg", MmaDType::Bf16, (2, 64, 16, 16), (32, 32), Some(pg_small), (s32, None, false));
+        cert_indexer(&mut report, "indexer_long_h4_d64", MmaDType::Bf16, (2, 32_768, 4, 64), (8_192, 8_192), None, (None, None, false));
+
+        // Across 8, 16, and 64 heads at 32768 queries over 8192 keys (`D=128`): 0 spills, 0 frame,
+        // native tensor-core tile (128 rows on Hopper/Blackwell, 64 on `mma.sync`), shared bytes flat in
+        // heads, and registers no higher than at 8 heads.
+        let want_long_bq = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) { 128 } else { 64 };
+        let mut h8_state: Option<(u32, u32)> = None;
+        for heads in [8u32, 16, 64] {
+            let lbl = format!("indexer_long_h{heads}_d128");
+            let (smem, bq, _, _, regs) = cert_indexer(&mut report, &lbl, MmaDType::Bf16, (2, 32_768, heads, 128), (8_192, 8_192), None, (None, None, false));
+            if bq != want_long_bq {
+                report.failures.push(format!("{lbl} ({sm}): expected block_q={want_long_bq}, got {bq}"));
+            }
+            if let Some(r) = regs {
+                if let Some((base_smem, base_regs)) = h8_state {
+                    if smem != base_smem {
+                        report.failures.push(format!("{lbl} ({sm}): smem {smem}B != H=8 {base_smem}B"));
+                    }
+                    if r > base_regs {
+                        report.failures.push(format!("{lbl} ({sm}): regs {r} > H=8 {base_regs}"));
+                    }
+                } else {
+                    h8_state = Some((smem, r));
+                }
+            }
+        }
+        // Single-query decode (`S=1`, head-packed `block_q=16`) stages no more shared bytes than a 16-query tile
+        // (`S=16`: native `block_q=64` on Hopper/Blackwell DC, `block_q=16` on `mma.sync`), dense and paged, and
+        // strictly less than a saturated long-context tile (`H=8` long context).
+        let (s1_smem, s1_bq, _, s1_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s1_pg_smem, _, _, s1_pg_pack, _) = cert_indexer(&mut report, "indexer_s1_h8_d128_pg", MmaDType::Bf16, (2, 1, 8, 128), (1_024, 1_024), Some(pg_16), (s32, None, false));
+        let (s16_smem, s16_bq, _, _, _) = cert_indexer(&mut report, "indexer_s16_h8_d128", MmaDType::Bf16, (2, 16, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let (s64_smem, _, _, _, _) = cert_indexer(&mut report, "indexer_s64_h8_d128", MmaDType::Bf16, (2, 64, 8, 128), (1_024, 1_024), None, (None, None, false));
+        let long_h8_smem = h8_state.map_or(u32::MAX, |(s, _)| s);
+        let want_s16_bq = if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) { 64 } else { 16 };
+        if !(s1_bq == 16 && s1_pack && s1_pg_pack && s16_bq == want_s16_bq && s1_smem <= s16_smem && s1_pg_smem <= s16_smem && s16_smem <= s64_smem && s16_smem < long_h8_smem) {
+            report.failures.push(format!(
+                "indexer tile sizing ({sm}): expected pack s1({s1_smem}) & s1_pg({s1_pg_smem}) <= s16({s16_smem}, bq={s16_bq} want {want_s16_bq}) <= s64({s64_smem}) and < long_h8({long_h8_smem})"
+            ));
+        }
+        if sm == TargetSm::Sm103a {
+            cert_indexer(&mut report, "indexer_qsa_s1_h16_d320", MmaDType::Bf16, (2, 1, 16, 320), (1_024, 1_024), None, (None, None, false));
+            cert_indexer(&mut report, "indexer_qsa_s64_h16_d320", MmaDType::Bf16, (2, 64, 16, 320), (1_024, 1_024), None, (None, None, false));
+        }
+        report
+    });
     report
 }

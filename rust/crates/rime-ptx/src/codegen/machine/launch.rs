@@ -64,6 +64,17 @@ pub enum ParamVal {
         box_cols: u32,
         elem_bytes: u32,
     },
+    /// Rank-4 `[batches, rows, heads, cols]` tensor map (box `[box_cols, 1, box_rows, 1]`).
+    Tma4d {
+        buf: usize,
+        batches: u32,
+        rows: u32,
+        heads: u32,
+        cols: u32,
+        box_rows: u32,
+        box_cols: u32,
+        elem_bytes: u32,
+    },
     /// A tensor map with another swizzle than one as wide as its rows, which the others have.
     Swizzled(Box<ParamVal>, TmaSwizzle),
     /// A writable output tensor map (e.g. FP32 `tmap_dq` for `cp.reduce.async.bulk.tensor.add`).
@@ -174,6 +185,19 @@ fn argument(val: &ParamVal) -> Argument {
                 elem_bytes,
             )
         }
+        ParamVal::Tma4d { buf, batches, rows, heads, cols, box_rows, box_cols, elem_bytes } => {
+            let head_stride = u64::from(cols) * u64::from(elem_bytes);
+            let row_stride = u64::from(heads) * head_stride;
+            let batch_stride = u64::from(rows) * row_stride;
+            map(
+                buf,
+                4,
+                [cols, heads, rows, batches],
+                [box_cols, 1, box_rows, 1],
+                [head_stride, row_stride, batch_stride],
+                elem_bytes,
+            )
+        }
         ParamVal::Swizzled(ref of, swizzle) => match argument(of) {
             Argument::Map(map) => {
                 let swizzle = match swizzle {
@@ -192,6 +216,63 @@ fn argument(val: &ParamVal) -> Argument {
             other => panic!("{other:?} is not a tensor map"),
         },
     }
+}
+
+pub fn bind_head_tma_params<'a>(
+    kernel: &crate::codegen::ir::GeneratedKernel,
+    params: &[(&'a str, ParamVal)],
+) -> Vec<(&'a str, ParamVal)> {
+    use crate::codegen::abi::{DimConstraint, FormalParamRole};
+    let abi = &kernel.formal_abi;
+    let kparams = kernel
+        .module
+        .kernels
+        .first()
+        .map(|k| k.params.as_slice())
+        .unwrap_or(&[]);
+    let mut batch = 0u32;
+    let mut seq = 0u32;
+    for &(name, ref val) in params {
+        if let ParamVal::U32(v) = *val {
+            if name == "p_batch" {
+                batch = v;
+            } else if name == "p_seq" {
+                seq = v;
+            }
+        }
+    }
+    params
+        .iter()
+        .map(|&(name, ref val)| {
+            if let Some(p) = kparams.iter().position(|kp| kp.name == name)
+                && let (Some(FormalParamRole::TmaInput(arg_idx)), ParamVal::Buf(buf)) =
+                    (abi.param_roles.get(p).copied(), val)
+                && let Some(exp) = abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == p)
+                && exp.rank == 4
+            {
+                let spec = abi.arg_specs[usize::from(arg_idx)];
+                let DimConstraint::Fixed(heads) = spec.dims[2] else {
+                    panic!("expected fixed heads dim for TMA arg {arg_idx}");
+                };
+                let DimConstraint::Fixed(cols) = spec.dims[3] else {
+                    panic!("expected fixed cols dim for TMA arg {arg_idx}");
+                };
+                let elem_bytes = exp.data_type.element_bytes().expect("TMA elem_bytes") as u32;
+                let tma = ParamVal::Tma4d {
+                    buf: *buf,
+                    batches: batch,
+                    rows: seq,
+                    heads: heads as u32,
+                    cols: cols as u32,
+                    box_rows: exp.box_dim[2],
+                    box_cols: exp.box_dim[0],
+                    elem_bytes,
+                };
+                return (name, ParamVal::Swizzled(Box::new(tma), exp.swizzle));
+            }
+            (name, val.clone())
+        })
+        .collect()
 }
 
 /// Runs `ptx_text` across `grid = [gx, gy, 1]` CTAs of `threads` threads with `smem_bytes` of shared memory. Whatever the

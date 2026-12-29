@@ -48,6 +48,18 @@ pub(crate) fn kernel_launch_seconds(facts: NvidiaTargetFacts) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Estimates time saved (seconds) by eliminating `saved_bytes` of DRAM traffic and
+/// `saved_launches` standalone kernel launches on `target`.
+pub fn saved_kernel_dram_seconds(
+    target: NvidiaTargetFacts,
+    saved_bytes: u64,
+    saved_launches: u32,
+) -> f64 {
+    let bw = dram_bytes_per_sec(target);
+    let launch = kernel_launch_seconds(target);
+    (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
+}
+
 /// Controls which fusion and recognition passes [`rewrite_graph`] runs.
 #[derive(Debug, Clone)]
 pub struct RewriteOptions {
@@ -90,19 +102,22 @@ impl Default for RewriteOptions {
 /// `target`, returning disjoint, cycle-free composite replacements in topological order.
 ///
 /// Order matches Dew's algebraic pass contract:
-/// 1. Structural recognition (attention, RMSNorm/LayerNorm, SwiGLU) claims high-level patterns
-///    first so a norm's or softmax's reductions are not partially torn apart by adjacent ops.
+/// 1. Structural attention and RMSNorm/LayerNorm recognition claims high-level patterns first so
+///    a norm's or softmax's reductions are not partially torn apart by adjacent ops.
 /// 2. Split-RMSNorm fusion splits shared pre-GEMM norms into downstream GEMM prologues.
 /// 3. Producer boundary fusion narrows attention/recurrence/conv outputs, unwraps BSHD transposes,
 ///    and absorbs query norms, output gates, and conv bias/SiLU BEFORE downstream GEMMs run so
 ///    output projections (`W_o`) see narrowed inputs and keep full hardware TMA.
-/// 4. Product boundary fusion absorbs packed and split (`b_parts=2`) SwiGLU + post-GEMM
-///    MXFP8/NVFP4 quantization into `rime.gemm` / `rime.grouped_gmm`.
+/// 4. Product boundary fusion absorbs explicit and raw packed/split (`b_parts=2`) SwiGLU +
+///    post-GEMM MXFP8/NVFP4 quantization into `rime.gemm` / `rime.grouped_gmm`.
 /// 5. Product-region fusion absorbs remaining entrywise/scale/norm-inv-rms prologues and
-///    bias/activation/cast/residual epilogues into `rime.gemm` hooks, priced with CM02.
-/// 6. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
+///    bias/activation/cast/residual epilogues into `rime.gemm` / `rime.grouped_gmm` /
+///    `rime.grouped_tgmm` hooks, priced with CM02.
+/// 6. Standalone SwiGLU recognition claims any remaining unfused raw SwiGLU regions into
+///    `rime.swiglu`.
+/// 7. Row-hook fusion absorbs fusible elementwise consumers of `rime.row_norm_bwd` and
 ///    `rime.mhc_collapsed_norm` outputs into their `hook=` programs.
-/// 7. Post-product boundary fusion absorbs remaining GEMM weight transposes, `rime.swiglu` ->
+/// 8. Post-product boundary fusion absorbs remaining GEMM weight transposes, `rime.swiglu` ->
 ///    `rime.block_quantize`, and `rime.block_quantize` elementwise prologues (with side buffers).
 pub fn rewrite_graph(
     graph: &Graph,
@@ -180,9 +195,10 @@ where
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
-        for rep in recognize::recognize_all(graph, &index, target, options, &safe_admit, &mut claimed) {
-            replacements.push(rep);
-        }
+        replacements.extend(recognize::recognize_stage(
+            recognize::RecognizeStage::AttentionAndNorms,
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_products {
         for rep in rms_split_fusion::split_row_norms(
@@ -222,6 +238,12 @@ where
         for rep in product_fusion::fuse_products(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
+    }
+    if options.recognize_patterns {
+        replacements.extend(recognize::recognize_stage(
+            recognize::RecognizeStage::Swiglu,
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
     }
     if options.fuse_row_hooks {
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
@@ -912,7 +934,9 @@ mod tests {
         let (_, c1) = g.push_node(Op::Constant(ScalarConst::from_f32(1.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
         let (_, denom) = g.push_node(Op::Binary(BinaryOp::Add), vec![c1[0], eg[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
         let (_, silu) = g.push_node(Op::Binary(BinaryOp::Div), vec![g32[0], denom[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
-        let (_, sw32) = g.push_node(Op::Binary(BinaryOp::Mul), vec![silu[0], u32[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
+        let (_, silu_bf16) = g.push_node(Op::Convert, vec![silu[0]], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+        let (_, silu_f32) = g.push_node(Op::Convert, vec![silu_bf16[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
+        let (_, sw32) = g.push_node(Op::Binary(BinaryOp::Mul), vec![silu_f32[0], u32[0]], vec![Shape::new(Dtype::F32, [64, 256])]);
         let (_, sw_out) = g.push_node(Op::Convert, vec![sw32[0]], vec![Shape::new(Dtype::Bf16, [64, 256])]);
 
         // 3. `rime.row_norm_bwd` + residual cotangent sum `dx + d_res` absorbed into `hook=`
@@ -2182,11 +2206,72 @@ mod tests {
             assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
         }
 
+        // 2b. Multi-dim K-major batched dot (`[2, 3, 128, 64]^T @ [2, 3, 128, 96]`) maps to
+        //     `rime.batched_gemm(a_layout="km", b_layout="kn")` with zero transposes.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 128, 64])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 128, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0, 1],
+                    rhs_batch: vec![0, 1],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [2, 3, 64, 96])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert_eq!(rep.operands[0].composite_dims, vec![6, 128, 64]);
+            assert_eq!(rep.operands[1].composite_dims, vec![6, 128, 96]);
+            assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
+            assert!(rep.attrs.iter().any(|(k, v)| k == "a_layout" && *v == AttrVal::Str("km".into())));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("kn".into())));
+        }
+
+        // 2c. Symmetric batched self-dots (`X^T @ X` and `X @ X^T`) map to 1-operand `rime.syrk`,
+        //     while non-symmetric `X @ X` stays `rime.batched_gemm`.
+        for (dims, contract, expect_name, expect_km) in [
+            ([2u64, 3, 128, 64], (2usize, 2usize), "rime.syrk", true),
+            ([2, 3, 64, 128], (3, 3), "rime.syrk", false),
+            ([2, 3, 64, 64], (3, 2), "rime.batched_gemm", false),
+        ] {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, dims)]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0, 1],
+                    rhs_batch: vec![0, 1],
+                    lhs_contract: vec![contract.0],
+                    rhs_contract: vec![contract.1],
+                }),
+                vec![x[0], x[0]],
+                vec![Shape::new(Dtype::F32, [2, 3, 64, 64])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, expect_name);
+            if expect_name == "rime.syrk" {
+                assert_eq!(rep.operands.len(), 1);
+                assert_eq!(
+                    rep.attrs.iter().any(|(k, v)| k == "a_layout" && *v == AttrVal::Str("km".into())),
+                    expect_km
+                );
+            }
+        }
+
         // A private A prologue can save the input pass or cost more
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.
         let mut decisions = HashSet::new();
-        for n in [128, 1024, 2048] {
+        for n in [128, 256, 512, 1024, 2048] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
@@ -2223,22 +2308,34 @@ mod tests {
                 }
             };
             let options = RewriteOptions::default();
+            let ungated = RewriteOptions { use_cost_gate: false, ..options };
             let score = |a| {
-                let plan = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
-                let [rep] = &plan.replacements[..] else { panic!("missing admitted variant for N={n}, A={a}") };
-                assert!(rep.estimated_saved_seconds > 0.0);
+                let gated = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
+                if let [rep] = &gated.replacements[..] {
+                    assert!(rep.estimated_saved_seconds > 0.0);
+                    assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
+                    assert!(!rep.replaced_nodes.contains(&bw_id));
+                    return Some(rep.estimated_saved_seconds);
+                }
+                assert!(gated.replacements.is_empty());
+                let plan = rewrite_graph_with_admission(&g, facts, &ungated, choose(a, false));
+                let [rep] = &plan.replacements[..] else { panic!("missing variant for N={n}, A={a}") };
                 assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
                 assert!(!rep.replaced_nodes.contains(&bw_id));
-                rep.estimated_saved_seconds
+                None
             };
             let (with_a, alone) = (score(true), score(false));
-            decisions.insert(with_a.total_cmp(&alone));
+            let alone = alone.unwrap_or_else(|| panic!("expected admitted bare+bias for N={n}"));
+            if let Some(s) = with_a {
+                decisions.insert(s.total_cmp(&alone));
+            }
             let best = rewrite_graph(&g, facts, &options);
             let [winner] = &best.replacements[..] else { panic!("expected a single product region") };
             assert_eq!(winner.composite_name, "rime.gemm");
-            assert!(choose(with_a > alone, false)(winner));
-            assert_eq!(winner.estimated_saved_seconds, with_a.max(alone));
-            assert_eq!(winner.replaced_nodes.contains(&ax_id), with_a > alone);
+            let prefer_a = with_a.is_some_and(|s| s > alone);
+            assert!(choose(prefer_a, false)(winner));
+            assert_eq!(winner.estimated_saved_seconds, with_a.map_or(alone, |s| s.max(alone)));
+            assert_eq!(winner.replaced_nodes.contains(&ax_id), prefer_a);
             assert!(!winner.replaced_nodes.contains(&bw_id));
 
             // Replaying the escaping B side is legal, but the extra
@@ -2246,7 +2343,6 @@ mod tests {
             let both = choose(true, true);
             let gated = rewrite_graph_with_admission(&g, facts, &options, both);
             assert!(gated.replacements.is_empty());
-            let ungated = RewriteOptions { use_cost_gate: false, ..options };
             let all = rewrite_graph_with_admission(&g, facts, &ungated, both);
             assert_eq!(all.replacements.len(), 1);
         }

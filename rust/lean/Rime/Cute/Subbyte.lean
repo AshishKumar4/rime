@@ -177,9 +177,14 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
       | none => U64.max < blockScaleOffsetNat row.val k_block.val k_sf_tiles.val
       | some off => off.val = blockScaleOffsetNat row.val k_block.val k_sf_tiles.val ⦄ := by
   unfold subbyte.block_scale_tiled_offset_128x4
-  apply WP.spec_bind (U64.div_spec row (by decide : (128#u64).val ≠ 0))
+  simp only [subbyte.BLACKWELL_SCALE_TILE_128X4]
+  have hm_rows_fit : (32#u64).val * (4#u64).val ≤ U64.max := by rw [U64.max_eq]; decide
+  step as ⟨m_tile_rows, hm_rows⟩
+  have hm_rows_eq : m_tile_rows.val = 128 := by rw [hm_rows]
+  have hm_rows_ne : m_tile_rows.val ≠ 0 := by omega
+  apply WP.spec_bind (U64.div_spec row hm_rows_ne)
   intro m_tile hm_tile
-  apply WP.spec_bind (U64.rem_spec row (by decide : (128#u64).val ≠ 0))
+  apply WP.spec_bind (U64.rem_spec row hm_rows_ne)
   intro m_in_tile hm_in
   apply WP.spec_bind (U64.rem_spec m_in_tile (by decide : (32#u64).val ≠ 0))
   intro lane hlane
@@ -189,7 +194,7 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
   intro k_tile hk_tile
   apply WP.spec_bind (U64.rem_spec k_block (by decide : (4#u64).val ≠ 0))
   intro k_in_tile hk_in
-  have h128 : (128#u64).val = 128 := rfl
+  have h128 : m_tile_rows.val = 128 := hm_rows_eq
   have h32 : (32#u64).val = 32 := rfl
   have h4 : (4#u64).val = 4 := rfl
   have h16 : (16#u64).val = 16 := rfl
@@ -250,14 +255,21 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
           have h4_fit : rep.val * (4#u64).val ≤ U64.max := by
             rw [h4, U64.max_eq]; omega
           step as ⟨r4, hr4⟩
-          have hr4_add : r4.val + k_in_tile.val ≤ U64.max := by
-            rw [hr4, U64.max_eq]; omega
+          have h1 : (1#u64).val = 1 := rfl
+          have h1_fit : k_in_tile.val * (1#u64).val ≤ U64.max := by
+            rw [h1, U64.max_eq]; omega
+          step as ⟨k1, hk1⟩
+          have hk1_eq : k1.val = k_in_tile.val := by
+            rw [hk1]; omega
+          have hr4_add : r4.val + k1.val ≤ U64.max := by
+            rw [hr4, hk1_eq, U64.max_eq]; omega
           step as ⟨r4k, hr4k⟩
+          have hr4k' : r4k.val = r4.val + k_in_tile.val := by rw [hr4k, hk1_eq]
           cases h4c : U64.checked_add in_tile r4k with
           | none =>
             exfalso
             have hgt := u64_checked_add_none_sub h4c
-            rw [hin0, h16, hr4k, hr4, U64.max_eq] at hgt
+            rw [hin0, h16, hr4k', hr4, U64.max_eq] at hgt
             omega
           | some in_tile1 =>
             dsimp only
@@ -267,14 +279,14 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
             | none =>
               have hgt := u64_checked_add_none_sub h5
               unfold blockScaleOffsetNat
-              rw [htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k, hr4,
+              rw [htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k', hr4,
                 hlane', hrep', hk_in'] at hgt
               simpa [Nat.add_assoc] using hgt
             | some off =>
               dsimp only
               have hoff := u64_checked_add_some_sub h5
               unfold blockScaleOffsetNat
-              rw [hoff, htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k, hr4,
+              rw [hoff, htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k', hr4,
                 hlane', hrep', hk_in']
               simp [Nat.add_assoc]
 
@@ -286,7 +298,7 @@ def blackwell128x4Modes (m_tiles k_sf_tiles m_stride : U64) : List layout.Mode :
     { shape := 4#u64, stride := 1#u64 },
     { shape := k_sf_tiles, stride := 512#u64 } ]
 
-private theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (idx : ℕ)
+theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (idx : ℕ)
     (hm : 0 < m_tiles.val) (_hk : 0 < k_sf_tiles.val) (hstr : m_stride.val = k_sf_tiles.val * 512)
     (hidx : idx < 512 * m_tiles.val * k_sf_tiles.val) :
     let ms := blackwell128x4Modes m_tiles k_sf_tiles m_stride
@@ -329,6 +341,43 @@ private theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (i
   rw [hsub_mod, hsub_div]
   ring
 
+/-- Shared spec for `blackwell_scale_factor_modes_128x4`: validates non-zero tile counts and
+`k_sf_tiles * 512 ≤ U64.max`, returning the exact 5-mode array from `BLACKWELL_SCALE_TILE_128X4`. -/
+theorem blackwell_scale_factor_modes_128x4_spec (m_tiles k_sf_tiles : U64) :
+    subbyte.blackwell_scale_factor_modes_128x4 m_tiles k_sf_tiles ⦃ r =>
+      match r with
+      | .Err .ZeroExtent => m_tiles.val = 0 ∨ k_sf_tiles.val = 0
+      | .Err .Overflow => 0 < m_tiles.val ∧ 0 < k_sf_tiles.val ∧ U64.max < k_sf_tiles.val * 512
+      | .Err _ => False
+      | .Ok modes =>
+          0 < m_tiles.val ∧ 0 < k_sf_tiles.val ∧ k_sf_tiles.val * 512 ≤ U64.max ∧
+            ∃ m_stride : U64,
+              m_stride.val = k_sf_tiles.val * 512 ∧
+              modes.val = blackwell128x4Modes m_tiles k_sf_tiles m_stride ⦄ := by
+  unfold subbyte.blackwell_scale_factor_modes_128x4
+  simp only [subbyte.BLACKWELL_SCALE_TILE_128X4]
+  by_cases hm0 : m_tiles = 0#u64
+  · simp only [hm0, ↓reduceIte, WP.spec_ok]
+    exact Or.inl rfl
+  have hm_pos : 0 < m_tiles.val := by
+    by_contra h0; apply hm0; apply UScalar.eq_of_val_eq; change m_tiles.val = 0; omega
+  simp only [hm0, ↓reduceIte]
+  by_cases hk0 : k_sf_tiles = 0#u64
+  · simp only [hk0, ↓reduceIte, WP.spec_ok]
+    exact Or.inr rfl
+  have hk_pos : 0 < k_sf_tiles.val := by
+    by_contra h0; apply hk0; apply UScalar.eq_of_val_eq; change k_sf_tiles.val = 0; omega
+  simp only [hk0, ↓reduceIte, lift, bind_ok]
+  cases hmul : U64.checked_mul k_sf_tiles 512#u64 with
+  | none =>
+    rw [WP.spec_ok]
+    exact ⟨hm_pos, hk_pos, u64_checked_mul_none_sub hmul⟩
+  | some m_stride =>
+    have hstr_eq : m_stride.val = k_sf_tiles.val * 512 := u64_checked_mul_some_sub hmul
+    have hstr_le : k_sf_tiles.val * 512 ≤ U64.max := by rw [← hstr_eq]; exact u64_val_le_max m_stride
+    rw [WP.spec_ok]
+    exact ⟨hm_pos, hk_pos, hstr_le, m_stride, hstr_eq, by rfl⟩
+
 /-- `blackwell_scale_factor_flat_128x4` characterizes `ZeroExtent` and `Overflow` exactly, produces
 a valid 5-mode `FlatLayout` of size and cosize `512 * m_tiles * k_sf_tiles`, agrees with
 `blockScaleOffsetNat`, and maps `[0, 512 * m_tiles * k_sf_tiles)` bijectively onto itself. -/
@@ -362,45 +411,36 @@ theorem blackwell_scale_factor_flat_128x4_spec (m_tiles k_sf_tiles : U64) :
               ∃ idx < 512 * m_tiles.val * k_sf_tiles.val,
                 crd2idxPrefix flat.modes.val idx 5 = off) ⦄ := by
   unfold subbyte.blackwell_scale_factor_flat_128x4
-  by_cases hm0 : m_tiles = 0#u64
-  · simp only [hm0, ↓reduceIte, WP.spec_ok]
-    exact Or.inl rfl
-  have hm_pos : 0 < m_tiles.val := by
-    by_contra h0; apply hm0; apply UScalar.eq_of_val_eq; change m_tiles.val = 0; omega
-  simp only [hm0, ↓reduceIte]
-  by_cases hk0 : k_sf_tiles = 0#u64
-  · simp only [hk0, ↓reduceIte, WP.spec_ok]
-    exact Or.inr rfl
-  have hk_pos : 0 < k_sf_tiles.val := by
-    by_contra h0; apply hk0; apply UScalar.eq_of_val_eq; change k_sf_tiles.val = 0; omega
-  simp only [hk0, ↓reduceIte, lift, bind_ok]
-  cases hmul : U64.checked_mul k_sf_tiles 512#u64 with
-  | none =>
-    simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+  apply WP.spec_bind (blackwell_scale_factor_modes_128x4_spec m_tiles k_sf_tiles)
+  intro r hr
+  cases r with
+  | Err e =>
+    cases e <;> simp [core.result.Result.Insts.CoreOpsTry.branch,
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
-      core.convert.FromSame.from, WP.spec_ok]
-    have hgt := u64_checked_mul_none_sub hmul
-    exact ⟨hm_pos, hk_pos, hgt⟩
-  | some m_stride =>
-    have hstr := u64_checked_mul_some_sub hmul
-    have hstr_eq : m_stride.val = k_sf_tiles.val * 512 := hstr
-    have hstr_le : k_sf_tiles.val * 512 ≤ U64.max := by rw [← hstr_eq]; exact u64_val_le_max m_stride
-    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+      core.convert.FromSame.from, WP.spec_ok] at hr ⊢ <;> exact hr
+  | Ok modes =>
+    obtain ⟨hm_pos, hk_pos, hstr_le, m_stride, hstr_eq, hmodes_eq⟩ := hr
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     have hmax_usize : 5 < Usize.max := by scalar_tac
+    step with Array.index_usize_spec as ⟨m0, hm0⟩
     have hroom0 : (alloc.vec.Vec.new layout.Mode).val.length < Usize.max := by
       simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v1, hv1⟩
+    step with Array.index_usize_spec as ⟨m1, hm1⟩
     have hroom1 : v1.val.length < Usize.max := by rw [hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v2, hv2⟩
+    step with Array.index_usize_spec as ⟨m2, hm2⟩
     have hroom2 : v2.val.length < Usize.max := by rw [hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v3, hv3⟩
+    step with Array.index_usize_spec as ⟨m3, hm3⟩
     have hroom3 : v3.val.length < Usize.max := by rw [hv3, hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v4, hv4⟩
+    step with Array.index_usize_spec as ⟨m4, hm4⟩
     have hroom4 : v4.val.length < Usize.max := by rw [hv4, hv3, hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v5, hv5⟩
     have hv5_eq : v5.val = blackwell128x4Modes m_tiles k_sf_tiles m_stride := by
       rw [hv5, hv4, hv3, hv2, hv1]
-      simp [alloc.vec.Vec.new, blackwell128x4Modes]
+      simp [alloc.vec.Vec.new, hm0, hm1, hm2, hm3, hm4, hmodes_eq, blackwell128x4Modes]
     apply WP.spec_mono (flat_layout_new_spec v5)
     rintro r hr
     cases r with
@@ -875,5 +915,161 @@ theorem tma_inner_extent_elems_roundtrip (dt : copy.TmaDataType) (elems : U64)
     | Ok out =>
       dsimp only at hres2 ⊢
       rw [hres2.2.2, hdiv_back]
+
+/-- `TmaDataType::element_bytes` returns `none` iff the dtype is a sub-byte packed Blackwell
+format (`tmaGroupElemsNat = 16`), and `some gb` matching `tmaGroupBytesNat` for dense types. -/
+theorem tma_data_type_element_bytes_spec (dt : copy.TmaDataType) :
+    copy.TmaDataType.element_bytes dt ⦃ r =>
+      match r with
+      | none => tmaGroupElemsNat dt = 16
+      | some b => tmaGroupElemsNat dt = 1 ∧ b.val = tmaGroupBytesNat dt ⦄ := by
+  cases dt <;> simp [copy.TmaDataType.element_bytes, tmaGroupElemsNat, tmaGroupBytesNat, WP.spec_ok]
+
+/-- `TmaDataType::inner_box_bytes` computes exact inner box width for `u32` box extents by
+widening to `u64` and delegating to `inner_extent_bytes`. -/
+theorem tma_data_type_inner_box_bytes_spec (dt : copy.TmaDataType) (box_dim_0 : U32) :
+    copy.TmaDataType.inner_box_bytes dt box_dim_0 ⦃ r =>
+      let ge := tmaGroupElemsNat dt
+      let gb := tmaGroupBytesNat dt
+      match r with
+      | .Err (.InnerBoxBytesInvalid b) =>
+          b = 0#u64 ∧ ge = 16 ∧ (box_dim_0.val = 0 ∨ box_dim_0.val % 16 ≠ 0)
+      | .Err .ArithmeticOverflow =>
+          (ge = 1 ∨ (0 < box_dim_0.val ∧ box_dim_0.val % 16 = 0)) ∧
+            U64.max < (box_dim_0.val / ge) * gb
+      | .Err _ => False
+      | .Ok bytes =>
+          (ge = 1 ∨ (0 < box_dim_0.val ∧ box_dim_0.val % 16 = 0)) ∧
+            bytes.val = (box_dim_0.val / ge) * gb ⦄ := by
+  unfold copy.TmaDataType.inner_box_bytes
+  simp only [lift, bind_ok]
+  have hcast : (UScalar.cast .U64 box_dim_0).val = box_dim_0.val := by scalar_tac
+  apply WP.spec_mono (tma_data_type_inner_extent_bytes_spec dt (UScalar.cast .U64 box_dim_0))
+  intro r hr
+  simpa only [hcast] using hr
+
+/-- `TmaDataType::requires_blackwell` is `true` iff the dtype is one of the 3 sub-byte packed formats. -/
+theorem tma_data_type_requires_blackwell_spec (dt : copy.TmaDataType) :
+    copy.TmaDataType.requires_blackwell dt ⦃ b =>
+      b = true ↔ tmaGroupElemsNat dt = 16 ⦄ := by
+  cases dt <;> simp [copy.TmaDataType.requires_blackwell, tmaGroupElemsNat, WP.spec_ok]
+
+/-- `TmaDataType::is_float_for_nan_oob` is `true` iff the dtype is one of the 7 CUDA float TMA formats. -/
+theorem tma_data_type_is_float_for_nan_oob_spec (dt : copy.TmaDataType) :
+    copy.TmaDataType.is_float_for_nan_oob dt ⦃ b =>
+      b = true ↔ (dt = .Float16 ∨ dt = .Float32 ∨ dt = .Float64 ∨ dt = .BFloat16 ∨
+        dt = .Float32Ftz ∨ dt = .TFloat32 ∨ dt = .TFloat32Ftz) ⦄ := by
+  cases dt <;> simp [copy.TmaDataType.is_float_for_nan_oob, WP.spec_ok]
+
+/-- `TmaDataType::from_code` is an exact bijection between `0..=15` and the 16 CUDA TMA dtypes. -/
+theorem tma_data_type_from_code_spec (code : U32) :
+    copy.TmaDataType.from_code code ⦃ r =>
+      match r with
+      | none => 15 < code.val
+      | some .Uint8 => code.val = 0
+      | some .Uint16 => code.val = 1
+      | some .Uint32 => code.val = 2
+      | some .Int32 => code.val = 3
+      | some .Uint64 => code.val = 4
+      | some .Int64 => code.val = 5
+      | some .Float16 => code.val = 6
+      | some .Float32 => code.val = 7
+      | some .Float64 => code.val = 8
+      | some .BFloat16 => code.val = 9
+      | some .Float32Ftz => code.val = 10
+      | some .TFloat32 => code.val = 11
+      | some .TFloat32Ftz => code.val = 12
+      | some .U4x16Align8B => code.val = 13
+      | some .U4x16Align16B => code.val = 14
+      | some .U6x16Align16B => code.val = 15 ⦄ := by
+  unfold copy.TmaDataType.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 ∨
+        code.val = 4 ∨ code.val = 5 ∨ code.val = 6 ∨ code.val = 7 ∨
+        code.val = 8 ∨ code.val = 9 ∨ code.val = 10 ∨ code.val = 11 ∨
+        code.val = 12 ∨ code.val = 13 ∨ code.val = 14 ∨ code.val = 15 := by omega
+    rcases hcases with hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv)
+    · exact h2 (UScalar.eq_of_val_eq hv)
+    · exact h3 (UScalar.eq_of_val_eq hv)
+    · exact h4 (UScalar.eq_of_val_eq hv)
+    · exact h5 (UScalar.eq_of_val_eq hv)
+    · exact h6 (UScalar.eq_of_val_eq hv)
+    · exact h7 (UScalar.eq_of_val_eq hv)
+    · exact h8 (UScalar.eq_of_val_eq hv)
+    · exact h9 (UScalar.eq_of_val_eq hv)
+    · exact h10 (UScalar.eq_of_val_eq hv)
+    · exact h11 (UScalar.eq_of_val_eq hv)
+    · exact h12 (UScalar.eq_of_val_eq hv)
+    · exact h13 (UScalar.eq_of_val_eq hv)
+    · exact h14 (UScalar.eq_of_val_eq hv)
+    · exact h15 (UScalar.eq_of_val_eq hv))
+
+/-- `TmaInterleave::required_addr_alignment` returns `32` for `B32` and `16` otherwise. -/
+theorem tma_interleave_required_addr_alignment_spec (il : copy.TmaInterleave) :
+    copy.TmaInterleave.required_addr_alignment il ⦃ a =>
+      a.val = match il with | .B32 => 32 | .None | .B16 => 16 ⦄ := by
+  cases il <;> simp [copy.TmaInterleave.required_addr_alignment, WP.spec_ok]
+
+/-- `TmaInterleave::from_code` is an exact bijection on `0..=2`. -/
+theorem tma_interleave_from_code_spec (code : U32) :
+    copy.TmaInterleave.from_code code ⦃ r =>
+      match r with
+      | none => 2 < code.val
+      | some .None => code.val = 0
+      | some .B16 => code.val = 1
+      | some .B32 => code.val = 2 ⦄ := by
+  unfold copy.TmaInterleave.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 h2 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 ∨ code.val = 2 := by omega
+    rcases hcases with hv | hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv)
+    · exact h2 (UScalar.eq_of_val_eq hv))
+
+/-- `TmaL2Promotion::from_code` is an exact bijection on `0..=3`. -/
+theorem tma_l2_promotion_from_code_spec (code : U32) :
+    copy.TmaL2Promotion.from_code code ⦃ r =>
+      match r with
+      | none => 3 < code.val
+      | some .None => code.val = 0
+      | some .B64 => code.val = 1
+      | some .B128 => code.val = 2
+      | some .B256 => code.val = 3 ⦄ := by
+  unfold copy.TmaL2Promotion.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 h2 h3 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 ∨ code.val = 2 ∨ code.val = 3 := by omega
+    rcases hcases with hv | hv | hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv)
+    · exact h2 (UScalar.eq_of_val_eq hv)
+    · exact h3 (UScalar.eq_of_val_eq hv))
+
+/-- `TmaOobFill::from_code` is an exact bijection on `0..=1`. -/
+theorem tma_oob_fill_from_code_spec (code : U32) :
+    copy.TmaOobFill.from_code code ⦃ r =>
+      match r with
+      | none => 1 < code.val
+      | some .Zero => code.val = 0
+      | some .NanRequestZeroFma => code.val = 1 ⦄ := by
+  unfold copy.TmaOobFill.from_code
+  split <;> simp only [WP.spec_ok]
+  all_goals first | decide | (
+    next h0 h1 =>
+    by_contra h
+    have hcases : code.val = 0 ∨ code.val = 1 := by omega
+    rcases hcases with hv | hv
+    · exact h0 (UScalar.eq_of_val_eq hv)
+    · exact h1 (UScalar.eq_of_val_eq hv))
 
 end Rime.Cute

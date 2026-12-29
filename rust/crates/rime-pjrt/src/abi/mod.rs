@@ -101,7 +101,7 @@ static ERROR_FUNCTIONS: Constant<PJRT_Error_FunctionTable> = Constant(PJRT_Error
     destroy: Some(destroy_error),
     message: Some(error_message),
     get_code: Some(error_code),
-    for_each_payload: Some(no_payloads),
+    for_each_payload: Some(error_payloads),
 });
 
 fn give_error(error: Error) -> *mut PJRT_Error {
@@ -227,7 +227,33 @@ unsafe extern "C" fn error_code(error: *const PJRT_Error) -> PJRT_Error_Code {
     unsafe { (*error.cast::<ErrorHandle>()).error.code as c_int }
 }
 
-unsafe extern "C" fn no_payloads(_: *const PJRT_Error, _: PJRT_Error_PayloadVisitor, _: *mut c_void) {}
+unsafe fn visit_payloads(
+    error: &Error,
+    visitor: unsafe extern "C" fn(*const c_char, usize, *const c_char, usize, *mut c_void),
+    user_arg: *mut c_void,
+) {
+    for (key, value) in &error.payloads {
+        // SAFETY: key and value slices live for the duration of the visitor call.
+        unsafe {
+            visitor(key.as_ptr().cast(), key.len(), value.as_ptr().cast(), value.len(), user_arg);
+        }
+    }
+}
+
+unsafe extern "C" fn error_payloads(
+    error: *const PJRT_Error,
+    visitor: PJRT_Error_PayloadVisitor,
+    user_arg: *mut c_void,
+) {
+    let Some(visitor) = visitor else {
+        return;
+    };
+    if error.is_null() {
+        return;
+    }
+    // SAFETY: non-null errors are `ErrorHandle`s.
+    unsafe { visit_payloads(&(*error.cast::<ErrorHandle>()).error, visitor, user_arg) };
+}
 
 unsafe extern "C" fn api_error_destroy(args: *mut PJRT_Error_Destroy_Args) {
     // SAFETY: the arguments are there, and hold an error or null.
@@ -250,8 +276,17 @@ unsafe extern "C" fn api_error_code(args: *mut PJRT_Error_GetCode_Args) -> *mut 
 }
 
 unsafe extern "C" fn api_error_payloads(args: *mut PJRT_Error_ForEachPayload_Args) -> *mut PJRT_Error {
-    // SAFETY: arguments are as the module says. Errors have no payloads to visit.
-    unsafe { call(args, |_| Ok(())) }
+    // SAFETY: arguments and handles are as the module says.
+    unsafe {
+        call(args, |args| {
+            let error = behind::<_, ErrorHandle>((*args).error)?;
+            let Some(visitor) = (*args).visitor else {
+                return Err(Error::invalid("missing error payload visitor"));
+            };
+            visit_payloads(&error.error, visitor, (*args).user_arg);
+            Ok(())
+        })
+    }
 }
 
 /// A function this plugin does not have.
@@ -357,29 +392,13 @@ impl DeviceHandle {
     }
 }
 
-/// Builds the `PJRT_NamedValue` attribute list and backing capability string for one device.
-fn device_attributes_for(target: &Target, location: Location) -> (String, Vec<PJRT_NamedValue>) {
-    let dev = target.device.as_ref();
-    let capability = dev.map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
-    let mut attrs = attributes(dev, &capability);
-    if target.topology.described() {
-        attrs.push(PJRT_NamedValue {
-            struct_size: PJRT_NamedValue::SIZE,
-            extension_start: null_mut(),
-            name: b"slice_index".as_ptr().cast(),
-            name_size: b"slice_index".len(),
-            type_: PJRT_NamedValue_kInt64,
-            value: PJRT_NamedValue_Value { int64_value: location.partition.into() },
-            value_size: 1,
-        });
-    }
-    (capability, attrs)
-}
-
-/// What a device of `target` says of itself by name, as XLA's CUDA devices do: its compute capability, `major.minor`
-/// (in `capability`, whose bytes stay where they are as long as it does), and how many multiprocessors it has.
-fn attributes(target: Option<&DeviceTarget>, capability: &str) -> Vec<PJRT_NamedValue> {
-    let named = |name: &'static str, type_, value, value_size| PJRT_NamedValue {
+fn named_attr(
+    name: &'static str,
+    type_: PJRT_NamedValue_Type,
+    value: PJRT_NamedValue_Value,
+    value_size: usize,
+) -> PJRT_NamedValue {
+    PJRT_NamedValue {
         struct_size: PJRT_NamedValue::SIZE,
         extension_start: null_mut(),
         name: name.as_ptr().cast(),
@@ -387,16 +406,45 @@ fn attributes(target: Option<&DeviceTarget>, capability: &str) -> Vec<PJRT_Named
         type_,
         value,
         value_size,
-    };
+    }
+}
+
+/// Builds the `PJRT_NamedValue` attribute list and backing capability string for one device.
+fn device_attributes_for(target: &Target, location: Location) -> (String, Vec<PJRT_NamedValue>) {
+    let dev = target.device.as_ref();
+    let capability = dev.map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
+    let mut attrs = attributes(dev, &capability);
+    if let Some(bytes) = target.memory.filter(|&b| b > 0).and_then(|b| i64::try_from(b).ok()) {
+        attrs.push(named_attr(
+            "memory_bytes",
+            PJRT_NamedValue_kInt64,
+            PJRT_NamedValue_Value { int64_value: bytes },
+            1,
+        ));
+    }
+    if target.topology.described() {
+        attrs.push(named_attr(
+            "slice_index",
+            PJRT_NamedValue_kInt64,
+            PJRT_NamedValue_Value { int64_value: location.partition.into() },
+            1,
+        ));
+    }
+    (capability, attrs)
+}
+
+/// What a device of `target` says of itself by name, as XLA's CUDA devices do: its compute capability, `major.minor`
+/// (in `capability`, whose bytes stay where they are as long as it does), and how many multiprocessors it has.
+fn attributes(target: Option<&DeviceTarget>, capability: &str) -> Vec<PJRT_NamedValue> {
     target.map_or_else(Vec::new, |target| {
         vec![
-            named(
+            named_attr(
                 "compute_capability",
                 PJRT_NamedValue_kString,
                 PJRT_NamedValue_Value { string_value: capability.as_ptr().cast() },
                 capability.len(),
             ),
-            named("core_count", PJRT_NamedValue_kInt64, PJRT_NamedValue_Value { int64_value: target.sm_count.into() }, 1),
+            named_attr("core_count", PJRT_NamedValue_kInt64, PJRT_NamedValue_Value { int64_value: target.sm_count.into() }, 1),
         ]
     })
 }
@@ -482,7 +530,7 @@ impl Shardings {
 }
 
 /// Owned array of PJRT cost-analysis properties pointing at `ExecutableHandle::plan_report`.
-struct CostProperties([PJRT_NamedValue; 1]);
+struct CostProperties(Vec<PJRT_NamedValue>);
 
 // SAFETY: `CostProperties` holds immutable pointers to a `'static` key and to the immutable buffer
 // owned by `ExecutableHandle::plan_report` (which drops after `cost_properties`).
@@ -747,7 +795,7 @@ unsafe extern "C" fn callback_error(code_of: PJRT_Error_Code, message: *const c_
     // SAFETY: the callback gives a message of `size` bytes.
     let message = unsafe { text(message, size) }.unwrap_or_default();
     let code = code(code_of).unwrap_or(Code::Unknown);
-    give_error(Error { code, message })
+    give_error(Error::with_code(code, message))
 }
 
 /// What a callback returned: nothing, or an error it made through `callback_error`, taken back.
@@ -802,7 +850,7 @@ impl Received {
         if held.0.len() < self.total {
             let (had, total) = (held.0.len(), self.total);
             let message = format!("the host let go of a receive of {total} bytes after {had}");
-            return Err(Error { code: Code::Aborted, message });
+            return Err(Error::with_code(Code::Aborted, message));
         }
         into.copy_from_slice(&held.0);
         Ok(())
@@ -845,10 +893,22 @@ impl ExecutableHandle {
 
     fn cost_analysis(&self) -> &[PJRT_NamedValue] {
         let properties = self.cost_properties.get_or_init(|| {
+            let compiled = self.executable.compiled();
             let report = self.plan_report.get_or_init(|| {
-                crate::plan::encode_report(&crate::plan::of(self.executable.compiled()))
+                crate::plan::encode_report(&crate::plan::of(compiled))
             });
-            CostProperties([PJRT_NamedValue {
+            let cost = crate::plan::cost_analysis(compiled);
+            let float_prop = |name: &'static str, value: f64| PJRT_NamedValue {
+                struct_size: size_of::<PJRT_NamedValue>(),
+                extension_start: null_mut(),
+                name: name.as_ptr().cast(),
+                name_size: name.len(),
+                type_: PJRT_NamedValue_kFloat,
+                value: PJRT_NamedValue_Value { float_value: value as f32 },
+                value_size: 1,
+            };
+            let mut props = Vec::with_capacity(6);
+            props.push(PJRT_NamedValue {
                 struct_size: size_of::<PJRT_NamedValue>(),
                 extension_start: null_mut(),
                 name: crate::plan::COST_ANALYSIS_KEY.as_ptr().cast(),
@@ -856,7 +916,15 @@ impl ExecutableHandle {
                 type_: PJRT_NamedValue_kString,
                 value: PJRT_NamedValue_Value { string_value: report.as_ptr().cast() },
                 value_size: report.len(),
-            }])
+            });
+            props.push(float_prop(crate::plan::FLOPS_KEY, cost.hardware_flops));
+            props.push(float_prop(crate::plan::HARDWARE_FLOPS_KEY, cost.hardware_flops));
+            props.push(float_prop(crate::plan::BOUNDED_FLOPS_KEY, cost.bounded_flops));
+            props.push(float_prop(crate::plan::UNSIZED_LAUNCHES_KEY, cost.unsized_launches));
+            if let Some(model_flops) = cost.model_flops {
+                props.push(float_prop(crate::plan::MODEL_FLOPS_KEY, model_flops));
+            }
+            CostProperties(props)
         });
         &properties.0
     }
@@ -887,22 +955,36 @@ static ATTRIBUTES: Constant<[PJRT_NamedValue; 2]> = Constant([
     versions("stablehlo_minimum_version", &OLDEST_STABLEHLO),
 ]);
 
+/// A slice of versioned C-ABI structs whose caller element size matches this plugin's layout.
+///
+/// # Safety
+///
+/// `first` is null or points to `count` versioned structs starting with `struct_size`.
+unsafe fn sized_elements<'a, A: Args>(first: *const A, count: usize, what: &str) -> Result<&'a [A], Error> {
+    if count > 0 {
+        // SAFETY: the first element's size field is readable; check stride before building `&[A]`.
+        let size = unsafe { whole(first)?.cast::<usize>().read() };
+        if size > size_of::<A>() {
+            return Err(Error::invalid(format!("{what} of {size} bytes each are of a later version than this plugin")));
+        }
+    }
+    // SAFETY: `count == 0` or the caller's element size fits `A`.
+    let items = unsafe { elements(first, count)? };
+    for item in items {
+        // SAFETY: each element in `items` begins with its `struct_size`.
+        unsafe { whole(item)? };
+    }
+    Ok(items)
+}
+
 /// The options a caller gives, by name.
 ///
 /// # Safety
 ///
 /// `first` points to `count` named values as the module's documentation says.
 unsafe fn options(first: *const PJRT_NamedValue, count: usize) -> Result<Vec<(String, Value)>, Error> {
-    if count > 0 {
-        // SAFETY: there is one.
-        let size = unsafe { whole(first)?.cast::<usize>().read() };
-        // Only in a list of these is the next where it is looked for.
-        if size > size_of::<PJRT_NamedValue>() {
-            return Err(Error::invalid(format!("options of {size} bytes each are of a later version than this plugin")));
-        }
-    }
     // SAFETY: as the caller of this says.
-    let values = unsafe { elements(first, count)? };
+    let values = unsafe { sized_elements(first, count, "options")? };
     let option = |value: &PJRT_NamedValue| {
         // SAFETY: the name is there, and the value is of the kind its type says.
         unsafe {
@@ -1080,9 +1162,8 @@ functions! {
 
     fn client_processes(args: PJRT_Client_UpdateGlobalProcessInfo_Args) {
         let handle: &ClientHandle = behind((*args).client)?;
-        let infos = elements((*args).process_infos, (*args).num_process_infos)?;
+        let infos = sized_elements((*args).process_infos, (*args).num_process_infos, "process infos")?;
         for info in infos {
-            whole(info)?;
             match info.state {
                 PJRT_ProcessState_kConnected => handle.client.update_process(info.task_id, Some(info.incarnation_id)),
                 PJRT_ProcessState_kDisconnected | PJRT_ProcessState_kError => handle.client.update_process(info.task_id, None),
@@ -1482,7 +1563,7 @@ functions! {
             Ok(())
         } else {
             let message = text((*args).error_message, (*args).error_message_size)?;
-            Err(Error { code: code((*args).error_code)?, message })
+            Err(Error::with_code(code((*args).error_code)?, message))
         };
         if !event.set(outcome) {
             return Err(Error::precondition("the event was over already"));

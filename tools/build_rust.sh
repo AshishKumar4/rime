@@ -31,6 +31,10 @@ case "$crate" in
     library=rime_xla
     extension=lib$library.so
     ;;
+  rime-pjrt-cuda)
+    library=rime_pjrt_cuda
+    extension=lib$library.so
+    ;;
   *)
     echo "build_rust.sh: unsupported DEW_RUST_CRATE=$crate" >&2
     exit 1

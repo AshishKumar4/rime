@@ -136,9 +136,9 @@ fn with_staging_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
             PtxType::U32,
             &[
                 "%r_sg_row", "%r_sg_src", "%r_sg_tmp", "%r_sg_left", "%r_sg_start", "%r_sg_slot", "%r_sg_n",
-                "%r_sg_bits", "%r_sg_place", "%r_sg_col", "%r_sg_kstride", "%r_sg_nstride", "%r_sg_kfirst",
-                "%r_sg_krow", "%r_sg_nfirst", "%r_sg_nfirst_u", "%r_sg_tid", "%r_sg_par",
-                "%r_sg_bar", "%r_raw_bars", "%r_moved_bars",
+                "%r_sg_bits", "%r_sg_place", "%r_sg_col", "%r_sg_kstride", "%r_sg_mstride", "%r_sg_nstride",
+                "%r_sg_kfirst", "%r_sg_mfirst", "%r_sg_krow", "%r_sg_nfirst", "%r_sg_nfirst_u", "%r_sg_tid",
+                "%r_sg_par", "%r_sg_bar", "%r_raw_bars", "%r_moved_bars",
             ],
         ),
         // The rows a lane fetches of a tile, 256 at most.
@@ -288,9 +288,115 @@ impl StagedRows<'_> {
         body.push("selp.u32 %r_sg_src, %r_sg_src, 0, %p_sg_in;".into());
     }
 
+    /// Computes aligned global pointer `%rd_sg_at`, lead offset `%r_sg_start`, valid byte count
+    /// `%r_sg_left`, and raw stage slot address `%r_sg_slot` for `%r_sg_src` / `%r_sg_row`.
+    fn emit_aligned_row_window(&self, body: &mut Vec<String>, stride: &str, stage: &str, raw_stride: u32) {
+        body.push(format!("setp.lt.u32 %p_sg_ok, {}, {stride};", self.from.first));
+        body.push("and.pred %p_sg_in, %p_sg_in, %p_sg_ok;".into());
+        body.push(format!("sub.u32 %r_sg_left, {stride}, {};", self.from.first));
+        body.push(format!("min.u32 %r_sg_left, %r_sg_left, {};", self.row_bytes));
+        body.push(format!("mul.wide.u32 %rd_sg_off, %r_sg_src, {stride};"));
+        body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.row_base()));
+        body.push(format!("cvt.u64.u32 %rd_sg_off, {};", self.from.first));
+        body.push("add.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
+        body.push("cvt.u32.u64 %r_sg_start, %rd_sg_at;".into());
+        body.push("and.b32 %r_sg_start, %r_sg_start, 15;".into());
+        body.push("cvt.u64.u32 %rd_sg_off, %r_sg_start;".into());
+        body.push("sub.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
+        body.push("add.u32 %r_sg_left, %r_sg_left, %r_sg_start;".into());
+        body.push("selp.u32 %r_sg_left, %r_sg_left, 0, %p_sg_in;".into());
+        body.push(format!("mad.lo.u32 %r_sg_slot, %r_sg_row, {raw_stride}, {stage};"));
+    }
+
     /// Starts copying the rows to the raw slot of the stage at `stage`, `lane` of the fetching warp each its share.
     pub(crate) fn emit_fetch(&self, body: &mut Vec<String>, stage: &str, lane: &str) {
         let (tag, stride) = (self.tag, self.from.stride);
+        // Unified coalesced path for `Along::K` direct rows (both 16B-aligned and unaligned):
+        // `lanes_per_row` consecutive lanes copy contiguous 16B chunks across the same row (4x fewer
+        // L2/HBM cache lines than 32-way strided rows) and cover the full `raw_row_bytes` incl. tail.
+        if self.along == Along::K
+            && self.row_bytes >= 32
+            && let TileRowSource::Direct { base_row, row_lim } = self.from.rows
+        {
+            let raw_stride = raw_row_bytes(self.row_bytes);
+            let total_chunks = raw_stride / 16;
+            let lanes_per_row = if total_chunks >= 4 { 4u32 } else { 2u32 };
+            let rows_per_step = FETCH_LANES / lanes_per_row;
+            let lpr_shift = lanes_per_row.trailing_zeros();
+            let c_steps = total_chunks.div_ceil(lanes_per_row);
+            body.push(format!("and.b32 %r_sg_col, {lane}, {};", lanes_per_row - 1));
+            body.push(format!("shr.u32 %r_sg_row, {lane}, {lpr_shift};"));
+            for r_step in 0..self.rows.div_ceil(rows_per_step) {
+                if r_step > 0 {
+                    body.push(format!("add.u32 %r_sg_row, %r_sg_row, {rows_per_step};"));
+                }
+                if (r_step + 1) * rows_per_step > self.rows {
+                    body.push(format!("setp.ge.u32 %p_sg_end, %r_sg_row, {};", self.rows));
+                    body.push(format!("@%p_sg_end bra L_FETCHED_{tag};"));
+                }
+                body.push(format!("add.u32 %r_sg_src, {base_row}, %r_sg_row;"));
+                body.push(format!("setp.lt.u32 %p_sg_in, %r_sg_src, {row_lim};"));
+                body.push("selp.u32 %r_sg_src, %r_sg_src, 0, %p_sg_in;".into());
+                self.emit_aligned_row_window(body, stride, stage, raw_stride);
+                for c_step in 0..c_steps {
+                    let c_base = c_step * lanes_per_row;
+                    let may_oob = c_base + lanes_per_row > total_chunks;
+                    if c_step == 0 {
+                        body.push("shl.b32 %r_sg_tmp, %r_sg_col, 4;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_sg_tmp, %r_sg_col, {c_base};"));
+                        if may_oob {
+                            body.push(format!("setp.ge.u32 %p_sg_ok, %r_sg_tmp, {total_chunks};"));
+                            body.push(format!("@%p_sg_ok bra L_FC_{tag}_{r_step}_{c_step};"));
+                        }
+                        body.push("shl.b32 %r_sg_tmp, %r_sg_tmp, 4;".into());
+                    }
+                    body.push("max.u32 %r_sg_n, %r_sg_left, %r_sg_tmp;".into());
+                    body.push("sub.u32 %r_sg_n, %r_sg_n, %r_sg_tmp;".into());
+                    body.push("min.u32 %r_sg_n, %r_sg_n, 16;".into());
+                    body.push("cvt.u64.u32 %rd_sg_off, %r_sg_tmp;".into());
+                    body.push("add.u64 %rd_sg_off, %rd_sg_at, %rd_sg_off;".into());
+                    body.push("add.u32 %r_sg_place, %r_sg_slot, %r_sg_tmp;".into());
+                    let copy = format!(
+                        "cp.async.cg.shared.global {}, [%rd_sg_off], 16, %r_sg_n;",
+                        at("%r_sg_place", self.raw)
+                    );
+                    if c_step == 0 {
+                        // Only lane 0 (`chunk == 0`) can underflow `row_base` when the allocation is unaligned.
+                        body.push(format!("setp.lt.u64 %p_sg_ok, %rd_sg_off, {};", self.row_base()));
+                        body.push(format!("@!%p_sg_ok {copy}"));
+                        body.push(format!("@!%p_sg_ok bra L_PIECE_{tag}_{r_step};"));
+                        for word in 0..4 {
+                            body.push(format!("st.shared.u32 {}, 0;", at("%r_sg_slot", self.raw + 4 * word)));
+                        }
+                        body.push("mov.u32 %r_sg_tmp, %r_sg_start;".into());
+                        body.push(format!("L_BYTE_{tag}_{r_step}:"));
+                        body.push("setp.ge.u32 %p_sg_ok, %r_sg_tmp, %r_sg_n;".into());
+                        body.push(format!("@%p_sg_ok bra L_PIECE_{tag}_{r_step};"));
+                        body.push("cvt.u64.u32 %rd_sg_off, %r_sg_tmp;".into());
+                        body.push("add.u64 %rd_sg_off, %rd_sg_at, %rd_sg_off;".into());
+                        body.push("ld.global.u8 %r_sg_bits, [%rd_sg_off];".into());
+                        body.push("add.u32 %r_sg_place, %r_sg_slot, %r_sg_tmp;".into());
+                        body.push(format!("st.shared.u8 {}, %r_sg_bits;", at("%r_sg_place", self.raw)));
+                        body.push("add.u32 %r_sg_tmp, %r_sg_tmp, 1;".into());
+                        body.push(format!("bra L_BYTE_{tag}_{r_step};"));
+                        body.push(format!("L_PIECE_{tag}_{r_step}:"));
+                    } else {
+                        body.push(copy);
+                        if may_oob {
+                            body.push(format!("L_FC_{tag}_{r_step}_{c_step}:"));
+                        }
+                    }
+                }
+                body.push("setp.eq.u32 %p_sg_ok, %r_sg_col, 0;".into());
+                body.push(format!("mad.lo.u32 %r_sg_tmp, %r_sg_row, 4, {stage};"));
+                body.push(format!("@%p_sg_ok st.shared.u32 {}, %r_sg_start;", at("%r_sg_tmp", self.notes())));
+            }
+            if !self.rows.is_multiple_of(rows_per_step) {
+                body.push(format!("L_FETCHED_{tag}:"));
+            }
+            return;
+        }
         self.emit_row_numbers(body, lane);
         body.push(format!("mov.u32 %r_sg_row, {lane};"));
         for i in 0..self.rows.div_ceil(FETCH_LANES) {
@@ -302,25 +408,7 @@ impl StagedRows<'_> {
                 body.push(format!("@%p_sg_end bra L_FETCHED_{tag};"));
             }
             self.emit_which_row(body, i);
-            // Bytes of the row from where the tile starts: none past its end, or of a row there is not.
-            body.push(format!("setp.lt.u32 %p_sg_ok, {}, {stride};", self.from.first));
-            body.push("and.pred %p_sg_in, %p_sg_in, %p_sg_ok;".into());
-            body.push(format!("sub.u32 %r_sg_left, {stride}, {};", self.from.first));
-            body.push(format!("min.u32 %r_sg_left, %r_sg_left, {};", self.row_bytes));
-            body.push(format!("mul.wide.u32 %rd_sg_off, %r_sg_src, {stride};"));
-            body.push(format!("add.u64 %rd_sg_at, {}, %rd_sg_off;", self.row_base()));
-            body.push(format!("cvt.u64.u32 %rd_sg_off, {};", self.from.first));
-            body.push("add.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
-            body.push("cvt.u32.u64 %r_sg_start, %rd_sg_at;".into());
-            body.push("and.b32 %r_sg_start, %r_sg_start, 15;".into());
-            body.push("cvt.u64.u32 %rd_sg_off, %r_sg_start;".into());
-            body.push("sub.u64 %rd_sg_at, %rd_sg_at, %rd_sg_off;".into());
-            body.push("add.u32 %r_sg_left, %r_sg_left, %r_sg_start;".into());
-            body.push("selp.u32 %r_sg_left, %r_sg_left, 0, %p_sg_in;".into());
-            body.push(format!(
-                "mad.lo.u32 %r_sg_slot, %r_sg_row, {}, {stage};",
-                raw_row_bytes(self.row_bytes)
-            ));
+            self.emit_aligned_row_window(body, stride, stage, raw_row_bytes(self.row_bytes));
             for piece in (0..raw_row_bytes(self.row_bytes)).step_by(16) {
                 if piece == 0 {
                     body.push("min.u32 %r_sg_n, %r_sg_left, 16;".into());
@@ -564,6 +652,13 @@ impl StagedRows<'_> {
                 }
             }
             self.emit_row_place(body, coords.step, k);
+            // Skip global side loads, rsqrt/hook ALU, and widening on out-of-bounds padded rows.
+            body.push(format!("@%p_sg_rin bra L_RDO_{tag};"));
+            for j in 0..4u32 {
+                body.push(format!("mov.b32 %r_sg_o{j}, 0;"));
+            }
+            body.push(format!("bra L_RST_{tag};"));
+            body.push(format!("L_RDO_{tag}:"));
             body.push(format!("mad.lo.u32 %r_sg_kw, %r_sg_pcol, {elements}, %r_sg_k0;"));
             body.push("min.u32 %r_sg_kc, %r_sg_kw, %r_sg_klast;".into());
             read.hooked.hold(body, &["%f_sg_e0"], element_row, read.accurate, &held);
@@ -596,6 +691,7 @@ impl StagedRows<'_> {
                 }
                 emit_narrow_word(body, placed, 0, &format!("%r_sg_o{j}"));
             }
+            body.push(format!("L_RST_{tag}:"));
             body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
             if self.at > 0 {
                 body.push(format!("add.u32 %r_sg_place, %r_sg_place, {};", self.at));
@@ -728,16 +824,16 @@ impl StagedRows<'_> {
         let elements = 16 / placed_bytes;
         let depths = self.placed_bytes / placed_bytes;
         let group = packing.group;
-        let fixed = depths.is_multiple_of(group) && group.is_multiple_of(elements);
-        let held = read.hooked.held(Run { along: Coordinate::Col, length: elements as u16 });
-        let reuse_group = fixed
-            && group > elements
-            && read.hooked.held(Run { along: Coordinate::Col, length: group as u16 }) == held;
-        let scaled = if fixed && placed == MmaDType::Bf16 {
-            scaled_e2m1(read.hooked.program, packing, &held, hw_e2m1)
-        } else {
-            None
-        };
+        let (packed_plan, held) = settle_packed_plan(
+            read.hooked.program,
+            packing,
+            placed,
+            depths,
+            hw_e2m1,
+        );
+        let fixed = packed_plan.fixed;
+        let reuse_group = packed_plan.reuse_group;
+        let scaled = packed_plan.scaled;
         body.push(format!("sub.u32 %r_sg_klast, {k}, 1;"));
         body.push(format!("sub.u32 %r_sg_rlast, {}, 1;", read.rows));
         body.push(format!("mul.lo.u32 %r_sg_k0, {}, {depths};", coords.step));
@@ -1123,10 +1219,44 @@ fn fixed_code(packing: Packing, plane: Plane, depth: u32) -> (u32, u32) {
 /// (`cvt.rn.f16x2.e2m1x2` + `2^112` lift) is selected for BOTH scale lift and nibble unpack (contiguous
 /// single-word 4-bit stream on a target with HW E2M1), and whether `scale` has enough headroom (`raised`).
 #[derive(Debug, Clone, Copy)]
-struct ScaledE2m1 {
-    scale: Value,
-    raised: bool,
-    hw: bool,
+pub(crate) struct ScaledE2m1 {
+    pub(crate) scale: Value,
+    pub(crate) raised: bool,
+    pub(crate) hw: bool,
+}
+
+/// Shared lowering decision for [`StagedRows::emit_settle_packed`] (used by both the PTX emitter
+/// and `cost.rs` staging pricing).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SettlePackedPlan {
+    pub(crate) fixed: bool,
+    pub(crate) reuse_group: bool,
+    pub(crate) scaled: Option<ScaledE2m1>,
+}
+
+/// Derives `emit_settle_packed`'s fixed-word, group-scale reuse, and `scaled_e2m1` decisions along
+/// with the per-piece held mask.
+pub(crate) fn settle_packed_plan(
+    program: &Program,
+    packing: Packing,
+    placed: MmaDType,
+    depths: u32,
+    hw_e2m1: bool,
+) -> (SettlePackedPlan, Vec<bool>) {
+    let elements = 16 / element_bytes(placed);
+    let group = packing.group;
+    let fixed = depths.is_multiple_of(group) && group.is_multiple_of(elements);
+    let hooked = Hooked::of(program, Role::A);
+    let held = hooked.held(Run { along: Coordinate::Col, length: elements as u16 });
+    let reuse_group = fixed
+        && group > elements
+        && hooked.held(Run { along: Coordinate::Col, length: group as u16 }) == held;
+    let scaled = if fixed && placed == MmaDType::Bf16 {
+        scaled_e2m1(program, packing, &held, hw_e2m1)
+    } else {
+        None
+    };
+    (SettlePackedPlan { fixed, reuse_group, scaled }, held)
 }
 
 /// Whether `program`, read over `packing`'s one stream of 4-bit codes, makes each element its code's E2M1 value
@@ -1385,6 +1515,59 @@ pub(crate) enum Fragment {
 /// `mma.sync` fragments lay them; each element's lanes read where its copy lies (its element widened, or its codes of
 /// its words), the program run at its row (as `row_src` resolves it) and depth, zero past K or where the operand has no
 /// such row. K and the step's first depth are in `k` and `k0`.
+/// Whether `emit_read_fragment` takes its fixed-word, column-held register path at depth step
+/// `k_step` for an operand stored as `stored` inside a `tile_k`-deep stage.
+pub(crate) fn fragment_read_step_fixed(
+    stored: Stored,
+    placed: MmaDType,
+    tile_k: u32,
+    k_step: u32,
+) -> bool {
+    let per_reg = 4 / element_bytes(placed);
+    let half = 4 * per_reg;
+    match stored {
+        Stored::Packed(packing) => {
+            let fits = |offset: u32| {
+                packing
+                    .planes()
+                    .all(|plane| plane.words == 1 && offset % plane.block() + 4 * per_reg <= plane.block())
+            };
+            tile_k.is_multiple_of(packing.group)
+                && packing.group.is_multiple_of(per_reg)
+                && fits(k_step)
+                && fits(k_step + half)
+        }
+        Stored::Elements(_) => false,
+    }
+}
+
+/// Whether every `mma.sync` K-subtile of a `tile_k`-deep stage takes the fixed-word path in
+/// [`emit_read_fragment`].
+pub(crate) fn fragment_read_is_fixed(stored: Stored, placed: MmaDType, tile_k: u32) -> bool {
+    let mk = placed.mma_sync_k();
+    tile_k >= mk
+        && (0..tile_k / mk).all(|ks| fragment_read_step_fixed(stored, placed, tile_k, ks * mk))
+}
+
+/// Returns `Some(scaled)` when [`emit_read_fragment`] lowers `program` through its fused
+/// `emit_scaled_e2m1_codes` pair path (`placed == Bf16`, fixed-word packed E2M1 stream).
+pub(crate) fn fragment_read_scaled_e2m1(
+    stored: Stored,
+    placed: MmaDType,
+    tile_k: u32,
+    program: &Program,
+    held: &[bool],
+) -> Option<ScaledE2m1> {
+    match stored {
+        Stored::Packed(packing)
+            if placed == MmaDType::Bf16 && fragment_read_is_fixed(stored, placed, tile_k) =>
+        {
+            scaled_e2m1(program, packing, held, false)
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_read_fragment(
     body: &mut Vec<String>,
@@ -1410,18 +1593,7 @@ pub(crate) fn emit_read_fragment(
     // fixes, read once, and at the thread's bit past the quad's first (`%r_fr_tsh*`); a register lies wholly within
     // K or past it, K a whole number of groups (`Hooks::admitted`). There a program making each element an E2M1
     // code times a value the register holds makes the register's pair in one instruction (`emit_scaled_e2m1`).
-    let fixed = match read.stored {
-        Stored::Packed(packing) => {
-            let fits = |offset: u32| {
-                packing.planes().all(|plane| plane.words == 1 && offset % plane.block() + 4 * per_reg <= plane.block())
-            };
-            tile.depths.is_multiple_of(packing.group)
-                && packing.group.is_multiple_of(per_reg)
-                && fits(k_step)
-                && fits(k_step + half)
-        }
-        Stored::Elements(_) => false,
-    };
+    let fixed = fragment_read_step_fixed(read.stored, placed, tile.depths, k_step);
     let held = read.hooked.held(Run { along: Coordinate::Col, length: per_reg as u16 });
     let scaled = match read.stored {
         Stored::Packed(packing) if fixed && placed == MmaDType::Bf16 => {
@@ -1644,9 +1816,12 @@ enum Settle {
 pub(crate) struct Staging<'a> {
     dtype: MmaDType,
     tile_k: u32,
-    /// Registers with K, and with N where B may lie N-minor.
+    /// Registers with K, optional `(M, a_row)` where A lies M-minor, and optional N (plus default
+    /// `b_col` register) where B lies N-minor.
     k: &'a str,
+    m: Option<(&'a str, &'a str)>,
     n: Option<&'a str>,
+    n_col: Option<&'a str>,
     stages: u32,
     /// Whether TMA loads the other operand. It may only once the products have read the stage, and the rows of a step
     /// are fetched right after that. If all operands are fetched, that only takes a raw slot whose rows have moved on.
@@ -1669,7 +1844,32 @@ impl<'a> Staging<'a> {
         beside_tma: bool,
         raw: u32,
     ) -> Self {
-        Self { dtype, tile_k, k, n, stages, beside_tma, raw, hw_e2m1: false, operands: Vec::new() }
+        Self {
+            dtype,
+            tile_k,
+            k,
+            m: None,
+            n,
+            n_col: None,
+            stages,
+            beside_tma,
+            raw,
+            hw_e2m1: false,
+            operands: Vec::new(),
+        }
+    }
+
+    /// Configures `(m_dim, a_row)` registers when an M-minor A (`[B, K, M]`) is staged.
+    pub(crate) fn with_m_minor(mut self, m_dim: &'a str, a_row: &'a str) -> Self {
+        self.m = Some((m_dim, a_row));
+        self
+    }
+
+    /// Overrides the starting column register for N-minor B when fetched through [`emit_split_ring`]
+    /// or [`emit_producer`].
+    pub(crate) fn with_n_col(mut self, b_col: &'a str) -> Self {
+        self.n_col = Some(b_col);
+        self
     }
 
     /// Sets whether packed NVFP4 settle uses hardware `cvt.rn.f16x2.e2m1x2` + `2^112` FMA
@@ -1844,6 +2044,58 @@ impl<'a> Staging<'a> {
         self.add(from, rows, self.tile_k, at, settle, tag, (read, Along::K));
     }
 
+    /// Adds an A that lies M-minor (`[B, K, M]`), `rows_m` of it at byte `at` of a stage with
+    /// swizzle `m_minor`, or transposed K-minor with `k_minor` where tensor cores require K-major.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_m_minor(
+        &mut self,
+        base: &'a str,
+        rows_m: u32,
+        at: u32,
+        m_minor: Option<SwizzleMode>,
+        k_minor: SwizzleMode,
+        tag: &'a str,
+    ) {
+        self.add_mn_minor_part(
+            base,
+            "%r_sg_mstride",
+            "%r_sg_mfirst",
+            rows_m,
+            rows_m,
+            at,
+            m_minor,
+            k_minor,
+            tag,
+            (None, Along::K),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_mn_minor_part(
+        &mut self,
+        base: &'a str,
+        stride: &'a str,
+        first: &'a str,
+        total_columns: u32,
+        width: u32,
+        at: u32,
+        mn_minor: Option<SwizzleMode>,
+        k_minor: SwizzleMode,
+        tag: &'a str,
+        read_along: (Option<StagedRead<'a>>, Along),
+    ) {
+        let rows = TileRowSource::Direct { base_row: "%r_sg_krow", row_lim: self.k };
+        let from = GlobalRows { base, stride, first, rows };
+        let settle = if let Some(swizzle) = mn_minor {
+            let atom_bytes = stage_atom_bytes(self.dtype, swizzle, width);
+            Settle::Rows(Place { rows: self.tile_k, atom_bytes, swizzle })
+        } else {
+            let atom_bytes = stage_atom_bytes(self.dtype, k_minor, self.tile_k);
+            Settle::Transposed(Place { rows: total_columns, atom_bytes, swizzle: k_minor })
+        };
+        self.add(from, self.tile_k, width, at, settle, tag, read_along);
+    }
+
     /// Adds a B that lies N-minor, `columns` of it, in halves where `gated`. It goes to byte `at` of a stage with
     /// swizzle `n_minor`, or K-minor with `k_minor` where the tensor cores cannot read it as it is.
     #[allow(clippy::too_many_arguments)]
@@ -1869,23 +2121,30 @@ impl<'a> Staging<'a> {
                 Some(up) => (up, "%r_sg_nfirst"),
                 None => (base, first),
             };
-            let rows = TileRowSource::Direct { base_row: "%r_sg_krow", row_lim: self.k };
-            let from = GlobalRows { base, stride: "%r_sg_nstride", first, rows };
-            let (at, settle) = if let Some(swizzle) = n_minor {
-                let atom_bytes = stage_atom_bytes(self.dtype, swizzle, width);
+            let part_at = if n_minor.is_some() {
                 let box_bytes = self.tile_k * self.dtype.checked_tile_bytes(width).unwrap_or(0);
-                let place = Place { rows: self.tile_k, atom_bytes, swizzle };
-                (at + i as u32 * box_bytes, Settle::Rows(place))
+                at + i as u32 * box_bytes
             } else {
                 let atom_bytes = stage_atom_bytes(self.dtype, k_minor, self.tile_k);
-                let place = Place { rows: columns, atom_bytes, swizzle: k_minor };
-                (at + i as u32 * width * atom_bytes, Settle::Transposed(place))
+                at + i as u32 * width * atom_bytes
             };
-            self.add(from, self.tile_k, width, at, settle, tag, (read, Along::N { up: i == 1 }));
+            self.add_mn_minor_part(
+                base,
+                "%r_sg_nstride",
+                first,
+                columns,
+                width,
+                part_at,
+                n_minor,
+                k_minor,
+                tag,
+                (read, Along::N { up: i == 1 }),
+            );
         }
     }
 
-    /// Works out what does not change between steps. K and N must be in their registers.
+    /// Works out what does not change between steps. K, M (where staged M-minor), and N (where
+    /// staged N-minor) must be in their registers.
     pub(crate) fn emit_setup(&self, body: &mut Vec<String>) {
         if self.is_empty() {
             return;
@@ -1898,6 +2157,9 @@ impl<'a> Staging<'a> {
             }
         };
         stride("%r_sg_kstride", self.k);
+        if let Some((m, _)) = self.m {
+            stride("%r_sg_mstride", m);
+        }
         if let Some(n) = self.n {
             stride("%r_sg_nstride", n);
         }
@@ -1936,8 +2198,14 @@ impl<'a> Staging<'a> {
     ) {
         let row_bytes = self.dtype.checked_tile_bytes(self.tile_k).unwrap_or(0);
         body.push(format!("mul.lo.u32 %r_sg_kfirst, {step}, {row_bytes};"));
-        if self.n.is_some() {
+        if self.m.is_some() || self.n.is_some() {
             body.push(format!("mul.lo.u32 %r_sg_krow, {step}, {};", self.tile_k));
+        }
+        if let Some((_, a_row)) = self.m {
+            body.push(format!("mul.lo.u32 %r_sg_mfirst, {a_row}, {};", self.elem_bytes()));
+        }
+        if self.n.is_some() {
+            let b_col = self.n_col.unwrap_or(b_col);
             body.push(format!("mul.lo.u32 %r_sg_nfirst, {b_col}, {};", self.elem_bytes()));
             body.push(format!("mad.lo.u32 %r_sg_nfirst_u, {half}, {}, %r_sg_nfirst;", self.elem_bytes()));
         }

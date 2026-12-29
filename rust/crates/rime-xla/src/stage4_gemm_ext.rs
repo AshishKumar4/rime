@@ -56,8 +56,10 @@ pub enum Stage4GemmExtKind {
     Syrk {
         dtype: MmaDType,
         output_dtype: GemmOutputDType,
+        batch: Option<u32>,
         m: u32,
         k: u32,
+        a_km: bool,
         accumulate: bool,
         requested_tile: u32,
     },
@@ -78,9 +80,24 @@ pub enum Stage4GemmExtKind {
         m: u32,
         n: u32,
         k: u32,
+        a_km: bool,
+        b_kn: bool,
         accumulate: bool,
         accurate: bool,
     },
+}
+
+impl Stage4GemmExtKind {
+    /// Whether the launch computes more than its product, as `Stage4GemmPlan::computes_more_than_its_product` says.
+    pub(crate) fn computes_more_than_its_product(&self) -> bool {
+        match self {
+            Self::Syrk { accumulate, .. } => *accumulate,
+            Self::ChainedGemm { has_bias, .. } => *has_bias,
+            Self::BatchedGemm { epilogue, accumulate, .. } => {
+                *accumulate || !matches!(epilogue, GemmEpilogue::Plain)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,21 +124,12 @@ impl Stage4GemmExtPlan {
         let facts = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count)?;
         let spec = match &self.kind {
             Stage4GemmExtKind::Syrk {
-                dtype,
-                output_dtype,
-                m,
-                k,
-                accumulate,
-                requested_tile,
+                dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
             } => Stage4GemmExtSpec::Syrk(SyrkSpec {
                 target_sm: self.target_sm,
-                dtype: *dtype,
-                output_dtype: *output_dtype,
-                m: *m,
-                k: *k,
-                accumulate: *accumulate,
-                uses_pdl: self.uses_pdl,
-                requested_tile: *requested_tile,
+                dtype: *dtype, output_dtype: *output_dtype, batch: *batch,
+                m: *m, k: *k, a_km: *a_km, accumulate: *accumulate,
+                uses_pdl: self.uses_pdl, requested_tile: *requested_tile,
             }),
             Stage4GemmExtKind::ChainedGemm {
                 dtype,
@@ -143,15 +151,7 @@ impl Stage4GemmExtPlan {
                 uses_pdl: self.uses_pdl,
             }),
             Stage4GemmExtKind::BatchedGemm {
-                dtype,
-                output_dtype,
-                epilogue,
-                batch,
-                m,
-                n,
-                k,
-                accumulate,
-                accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
             } => Stage4GemmExtSpec::BatchedGemm(BatchedGemmSpec {
                 target_sm: self.target_sm,
                 dtype: *dtype,
@@ -161,6 +161,8 @@ impl Stage4GemmExtPlan {
                 m: *m,
                 n: *n,
                 k: *k,
+                a_km: *a_km,
+                b_kn: *b_kn,
                 accumulate: *accumulate,
                 uses_pdl: self.uses_pdl,
                 accurate: *accurate,
@@ -206,12 +208,7 @@ impl Stage4GemmExtPlan {
         write_wire(&mut out, &self.uses_pdl)?;
         match &self.kind {
             Stage4GemmExtKind::Syrk {
-                dtype,
-                output_dtype,
-                m,
-                k,
-                accumulate,
-                requested_tile,
+                dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
             } => {
                 out.push(TAG_SYRK);
                 write_wire(&mut out, dtype)?;
@@ -220,6 +217,13 @@ impl Stage4GemmExtPlan {
                 write_wire(&mut out, k)?;
                 write_wire(&mut out, accumulate)?;
                 write_wire(&mut out, requested_tile)?;
+                let flags = u8::from(*a_km) | (u8::from(batch.is_some()) << 1);
+                if flags != 0 {
+                    out.push(flags);
+                    if let Some(b) = batch {
+                        write_wire(&mut out, b)?;
+                    }
+                }
             }
             Stage4GemmExtKind::ChainedGemm {
                 dtype,
@@ -245,26 +249,21 @@ impl Stage4GemmExtPlan {
                 write_wire(&mut out, has_bias)?;
             }
             Stage4GemmExtKind::BatchedGemm {
-                dtype,
-                output_dtype,
-                epilogue,
-                batch,
-                m,
-                n,
-                k,
-                accumulate,
-                accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
             } => {
                 out.push(TAG_BATCHED_GEMM);
                 write_wire(&mut out, dtype)?;
                 write_wire(&mut out, output_dtype)?;
                 write_wire(&mut out, epilogue)?;
-                write_wire(&mut out, batch)?;
-                write_wire(&mut out, m)?;
-                write_wire(&mut out, n)?;
-                write_wire(&mut out, k)?;
+                for dim in [batch, m, n, k] {
+                    write_wire(&mut out, dim)?;
+                }
                 write_wire(&mut out, accumulate)?;
                 write_wire(&mut out, accurate)?;
+                let layout_flags = u8::from(*a_km) | (u8::from(*b_kn) << 1);
+                if layout_flags != 0 {
+                    out.push(layout_flags);
+                }
             }
         }
         Ok(out)
@@ -275,14 +274,30 @@ impl Stage4GemmExtPlan {
             read_plan_header(bytes, MAGIC_STAGE4_GEMM_EXT_PLAN, "Stage4GemmExtPlan")?;
         let uses_pdl = cur.read_bool()?;
         let kind = match cur.read_u8()? {
-            TAG_SYRK => Stage4GemmExtKind::Syrk {
-                dtype: cur.read_wire()?,
-                output_dtype: cur.read_wire()?,
-                m: cur.read_u32()?,
-                k: cur.read_u32()?,
-                accumulate: cur.read_bool()?,
-                requested_tile: cur.read_u32()?,
-            },
+            TAG_SYRK => {
+                let dtype = cur.read_wire()?;
+                let output_dtype = cur.read_wire()?;
+                let m = cur.read_u32()?;
+                let k = cur.read_u32()?;
+                let accumulate = cur.read_bool()?;
+                let requested_tile = cur.read_u32()?;
+                let (a_km, batch) = if cur.remaining() > 0 {
+                    let flags = cur.read_u8()?;
+                    if flags == 0 || flags > 3 {
+                        return Err(XlaError::Wire(format!(
+                            "invalid Syrk layout/batch trailer 0x{flags:02x}"
+                        )));
+                    }
+                    let a_km = (flags & 1) != 0;
+                    let batch = if (flags & 2) != 0 { Some(cur.read_u32()?) } else { None };
+                    (a_km, batch)
+                } else {
+                    (false, None)
+                };
+                Stage4GemmExtKind::Syrk {
+                    dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
+                }
+            }
             TAG_CHAINED_GEMM => {
                 let dtype = cur.read_wire()?;
                 let output_dtype = cur.read_wire()?;
@@ -317,17 +332,31 @@ impl Stage4GemmExtPlan {
                     has_bias,
                 }
             }
-            TAG_BATCHED_GEMM => Stage4GemmExtKind::BatchedGemm {
-                dtype: cur.read_wire()?,
-                output_dtype: cur.read_wire()?,
-                epilogue: cur.read_wire()?,
-                batch: cur.read_u32()?,
-                m: cur.read_u32()?,
-                n: cur.read_u32()?,
-                k: cur.read_u32()?,
-                accumulate: cur.read_bool()?,
-                accurate: cur.read_bool()?,
-            },
+            TAG_BATCHED_GEMM => {
+                let dtype = cur.read_wire()?;
+                let output_dtype = cur.read_wire()?;
+                let epilogue = cur.read_wire()?;
+                let batch = cur.read_u32()?;
+                let m = cur.read_u32()?;
+                let n = cur.read_u32()?;
+                let k = cur.read_u32()?;
+                let accumulate = cur.read_bool()?;
+                let accurate = cur.read_bool()?;
+                let (a_km, b_kn) = if cur.remaining() > 0 {
+                    let flags = cur.read_u8()?;
+                    if flags == 0 || flags > 3 {
+                        return Err(XlaError::Wire(format!(
+                            "invalid BatchedGemm layout trailer 0x{flags:02x}"
+                        )));
+                    }
+                    ((flags & 1) != 0, (flags & 2) != 0)
+                } else {
+                    (false, false)
+                };
+                Stage4GemmExtKind::BatchedGemm {
+                    dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
+                }
+            }
             other => {
                 return Err(XlaError::Wire(format!(
                     "unknown Stage4GemmExtKind tag {other}"
@@ -351,6 +380,7 @@ impl Stage4GemmExtPlan {
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
+                batch,
                 m,
                 k,
                 ..
@@ -364,8 +394,8 @@ impl Stage4GemmExtPlan {
                 ) {
                     return Err("Syrk output_dtype must be f32, bf16, or f16".into());
                 }
-                if *m == 0 || *k == 0 {
-                    return Err("Syrk m and k must be positive".into());
+                if *m == 0 || *k == 0 || *batch == Some(0) {
+                    return Err("Syrk batch, m, and k must be positive".into());
                 }
                 Ok(())
             }
@@ -429,13 +459,14 @@ fn build_plan(
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let kind = match req.composite_name.as_str() {
         COMPOSITE_SYRK => {
+            let rank = req.operands.first().map_or(0, |op| op.dims.len());
             if req.operands.is_empty()
                 || (!results_optional && req.results.len() != 1)
-                || req.operands[0].dims.len() != 2
+                || !matches!(rank, 2 | 3)
             {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "rime.syrk requires rank-2 A[M, K] and 1 result C[M, M]".into(),
+                    detail: "rime.syrk requires rank-2 A[M, K]/A[K, M] or rank-3 A[B, M, K]/A[B, K, M] and 1 result".into(),
                 });
             }
             let Some(dtype) = wire_dtype_to_mma_dtype(req.operands[0].dtype) else {
@@ -462,6 +493,15 @@ fn build_plan(
                     }
                 },
             };
+            let a_km = match attrs.take_str("a_layout")? {
+                None | Some("mk") => false,
+                Some("km") => true,
+                Some(other) => {
+                    return Ok(Err(format!(
+                        "unsupported rime.syrk a_layout {other:?} (expected \"mk\" or \"km\")"
+                    )));
+                }
+            };
             let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
             if req.has_inplace_accumulator && !accumulate {
                 return Err(XlaError::InvalidContract {
@@ -470,19 +510,22 @@ fn build_plan(
                 });
             }
             let requested_tile = attrs.take_u32("requested_tile", 0)?;
+            let (batch, m_dim, k_dim) = if rank == 3 {
+                let Ok(b) = positive_u32_dim(req.operands[0].dims[0], "B") else {
+                    return Ok(Err("rime.syrk batch dimension exceeds u32 or is zero".into()));
+                };
+                (Some(b), if a_km { 2 } else { 1 }, if a_km { 1 } else { 2 })
+            } else {
+                (None, if a_km { 1 } else { 0 }, if a_km { 0 } else { 1 })
+            };
             let (Ok(m), Ok(k)) = (
-                positive_u32_dim(req.operands[0].dims[0], "M"),
-                positive_u32_dim(req.operands[0].dims[1], "K"),
+                positive_u32_dim(req.operands[0].dims[m_dim], "M"),
+                positive_u32_dim(req.operands[0].dims[k_dim], "K"),
             ) else {
                 return Ok(Err("rime.syrk dimensions exceed u32 or are zero".into()));
             };
             Stage4GemmExtKind::Syrk {
-                dtype,
-                output_dtype,
-                m,
-                k,
-                accumulate,
-                requested_tile,
+                dtype, output_dtype, batch, m, k, a_km, accumulate, requested_tile,
             }
         }
         COMPOSITE_CHAINED_GEMM => {
@@ -616,6 +659,24 @@ fn build_plan(
                     }
                 },
             };
+            let a_km = match attrs.take_str("a_layout")? {
+                None | Some("mk") => false,
+                Some("km") => true,
+                Some(other) => {
+                    return Ok(Err(format!(
+                        "unsupported rime.batched_gemm a_layout {other:?} (expected \"mk\" or \"km\")"
+                    )));
+                }
+            };
+            let b_kn = match attrs.take_str("b_layout")? {
+                None | Some("nk") => false,
+                Some("kn") => true,
+                Some(other) => {
+                    return Ok(Err(format!(
+                        "unsupported rime.batched_gemm b_layout {other:?} (expected \"nk\" or \"kn\")"
+                    )));
+                }
+            };
             let epilogue = match attrs.take_str("epilogue")? {
                 Some(s) => match GemmEpilogue::from_str_name(s) {
                     Ok(ep) => ep,
@@ -631,26 +692,27 @@ fn build_plan(
                 });
             }
             let accurate = attrs.take_bool("accurate", false)?;
+            let (a_m_dim, a_k_dim) = if a_km { (2, 1) } else { (1, 2) };
+            let (b_n_dim, b_k_dim) = if b_kn { (2, 1) } else { (1, 2) };
             let (Ok(batch), Ok(m), Ok(n), Ok(k)) = (
                 positive_u32_dim(req.operands[0].dims[0], "B"),
-                positive_u32_dim(req.operands[0].dims[1], "M"),
-                positive_u32_dim(req.operands[1].dims[1], "N"),
-                positive_u32_dim(req.operands[0].dims[2], "K"),
+                positive_u32_dim(req.operands[0].dims[a_m_dim], "M"),
+                positive_u32_dim(req.operands[1].dims[b_n_dim], "N"),
+                positive_u32_dim(req.operands[0].dims[a_k_dim], "K"),
             ) else {
                 return Ok(Err(
                     "rime.batched_gemm dimensions exceed u32 or are zero".into(),
                 ));
             };
+            if req.operands[1].dims[0] != req.operands[0].dims[0]
+                || req.operands[1].dims[b_k_dim] != req.operands[0].dims[a_k_dim]
+            {
+                return Ok(Err(
+                    "rime.batched_gemm batch or contracting dimensions mismatch".into(),
+                ));
+            }
             Stage4GemmExtKind::BatchedGemm {
-                dtype,
-                output_dtype,
-                epilogue,
-                batch,
-                m,
-                n,
-                k,
-                accumulate,
-                accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
             }
         }
         other => return Ok(Err(format!("unsupported specialized GEMM composite {other:?}"))),
@@ -719,7 +781,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Vec::new()
     };
     let backend_config = plan.encode()?;
-    finalize_stage4_plan_abi(
+    Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
         &planned.formal_abi,
@@ -730,7 +792,8 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         b"rime.xla.plan.stage4_gemm_ext.v1",
         plan.composite_name(),
         results_optional,
-    )
+    )?
+    .with_launch(planned.launch_plan))
 }
 
 pub fn compile_stage4_gemm_ext_kernel(
@@ -755,7 +818,7 @@ pub fn compile_stage4_gemm_ext_kernel(
 mod tests {
     use super::*;
     use crate::compile::compile_kernel;
-    use crate::plan::plan_region;
+    use crate::plan::{plan_region, plan_region_with_output_dims};
     use crate::stage4_bridge::row_major_layout;
     use crate::wire::{CompileKernelRequest, DeviceTarget, Dtype, TensorDesc};
 
@@ -964,5 +1027,242 @@ mod tests {
                 Some(vec![Some(vec![(0, 0)]), Some(vec![(3, 0)])]),
             ]
         );
+    }
+
+    #[test]
+    fn batched_gemm_a_and_b_layouts_plan_encode_compile_and_reject_invalid() {
+        let b300 = b300_target();
+        for (a_layout, b_layout, a_dims, b_dims) in [
+            ("mk", "kn", vec![3u64, 64, 128], vec![3u64, 128, 96]),
+            ("km", "nk", vec![3, 128, 64], vec![3, 96, 128]),
+            ("km", "kn", vec![3, 128, 64], vec![3, 128, 96]),
+        ] {
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_BATCHED_GEMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &a_dims, false),
+                    tensor(Dtype::Bf16, &b_dims, false),
+                ],
+                results: vec![tensor(Dtype::F32, &[3, 64, 96], false)],
+                attrs: vec![
+                    ("a_layout".into(), crate::wire::AttrValue::Str(a_layout.into())),
+                    ("b_layout".into(), crate::wire::AttrValue::Str(b_layout.into())),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan_res) = plan_region(&req).unwrap() else {
+                panic!("expected batched_gemm ({a_layout}, {b_layout}) accepted");
+            };
+            let dec = Stage4GemmExtPlan::decode(&plan_res.backend_config).unwrap();
+            assert_eq!(dec.encode().unwrap(), plan_res.backend_config);
+            let ok = compile_kernel(&CompileKernelRequest {
+                backend_config: plan_res.backend_config,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &a_dims, true),
+                    tensor(Dtype::Bf16, &b_dims, true),
+                ],
+                results: vec![tensor(Dtype::F32, &[3, 64, 96], true)],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            });
+            assert!(ok.is_ok(), "batched_gemm ({a_layout}, {b_layout}) compile failed: {ok:?}");
+            // Verify output-dim inference tracks the right free dimensions of A and B.
+            let inferred = crate::plan::plan_composite_output_dims(&RegionPlanRequest {
+                results: Vec::new(),
+                ..req
+            })
+            .unwrap()
+            .expect("output dims inferred");
+            let a_m = if a_layout == "km" { 2 } else { 1 };
+            let b_n = if b_layout == "kn" { 2 } else { 1 };
+            assert_eq!(
+                inferred,
+                vec![Some(vec![Some(vec![(0, 0)]), Some(vec![(0, a_m)]), Some(vec![(1, b_n)])])]
+            );
+        }
+
+        // Invalid layout name or mismatched K dim must be declined cleanly.
+        for (bad_attrs, a_dims, b_dims) in [
+            (vec![("a_layout".into(), crate::wire::AttrValue::Str("bad".into()))], vec![2, 64, 64], vec![2, 64, 64]),
+            (vec![("b_layout".into(), crate::wire::AttrValue::Str("bad".into()))], vec![2, 64, 64], vec![2, 64, 64]),
+            (
+                vec![("a_layout".into(), crate::wire::AttrValue::Str("km".into())), ("b_layout".into(), crate::wire::AttrValue::Str("kn".into()))],
+                vec![2, 128, 64],
+                vec![2, 64, 96],
+            ),
+        ] {
+            let bad = RegionPlanRequest {
+                composite_name: COMPOSITE_BATCHED_GEMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &a_dims, false),
+                    tensor(Dtype::Bf16, &b_dims, false),
+                ],
+                results: vec![tensor(Dtype::F32, &[2, 64, 96], false)],
+                attrs: bad_attrs,
+                has_inplace_accumulator: false,
+            };
+            assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)));
+        }
+
+        // Legacy RXE4 tag 4 wire compatibility: frozen byte literal (magic "RXE4", ABI v6,
+        // Sm103a=1031, smem=232448, sm_count=160, uses_pdl=0, tag=4, Bf16=0, F32=0, Plain=0,
+        // B=2, M=64, N=64, K=64, accumulate=1, accurate=0) so header/tag/discriminant drift fails.
+        const PRIOR_BATCHED_BYTES: &[u8] = &[
+            b'R', b'X', b'E', b'4',
+            6, 0, 0, 0,             // RIME_XLA_ABI_VERSION = 6
+            0x07, 0x04,             // TargetSm::Sm103a = 1031
+            0x00, 0x8c, 0x03, 0x00, // max_smem_bytes = 232_448
+            0xa0, 0x00, 0x00, 0x00, // sm_count = 160
+            0,                      // uses_pdl = false
+            4,                      // TAG_BATCHED_GEMM = 4
+            0, 0, 0,                // Bf16=0, F32=0, Plain=0
+            2, 0, 0, 0,             // batch = 2
+            64, 0, 0, 0,            // m = 64
+            64, 0, 0, 0,            // n = 64
+            64, 0, 0, 0,            // k = 64
+            1, 0,                   // accumulate = true, accurate = false
+        ];
+
+        let mk_nk = Stage4GemmExtPlan {
+            target_sm: TargetSm::Sm103a,
+            max_smem_bytes: 232_448,
+            sm_count: 160,
+            uses_pdl: false,
+            kind: Stage4GemmExtKind::BatchedGemm {
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                batch: 2,
+                m: 64,
+                n: 64,
+                k: 64,
+                a_km: false,
+                b_kn: false,
+                accumulate: true,
+                accurate: false,
+            },
+        };
+        assert_eq!(Stage4GemmExtPlan::decode(PRIOR_BATCHED_BYTES).unwrap(), mk_nk);
+        assert_eq!(mk_nk.encode().unwrap().as_slice(), PRIOR_BATCHED_BYTES);
+        let mut km_kn = mk_nk;
+        if let Stage4GemmExtKind::BatchedGemm { ref mut a_km, ref mut b_kn, .. } = km_kn.kind {
+            *a_km = true;
+            *b_kn = true;
+        }
+        let trailer_bytes = km_kn.encode().unwrap();
+        assert_eq!(trailer_bytes.len(), PRIOR_BATCHED_BYTES.len() + 1);
+        assert_eq!(*trailer_bytes.last().unwrap(), 0x03);
+        assert_eq!(Stage4GemmExtPlan::decode(&trailer_bytes).unwrap(), km_kn);
+        for bad_trailer in [0x00u8, 0x04u8] {
+            let mut bad_wire = PRIOR_BATCHED_BYTES.to_vec();
+            bad_wire.push(bad_trailer);
+            assert!(
+                Stage4GemmExtPlan::decode(&bad_wire).is_err(),
+                "layout trailer 0x{bad_trailer:02x} must be rejected"
+            );
+        }
+
+        // Batched & K-major `rime.syrk` planning, compilation, and frozen RXE4 tag 2 literal fixture.
+        const PRIOR_SYRK_BYTES: &[u8] = &[
+            b'R', b'X', b'E', b'4',
+            6, 0, 0, 0,             // RIME_XLA_ABI_VERSION = 6
+            0x07, 0x04,             // TargetSm::Sm103a = 1031
+            0x00, 0x8c, 0x03, 0x00, // max_smem_bytes = 232_448
+            0xa0, 0x00, 0x00, 0x00, // sm_count = 160
+            0,                      // uses_pdl = false
+            2,                      // TAG_SYRK = 2
+            0, 0,                   // Bf16=0, F32=0
+            128, 0, 0, 0,           // m = 128
+            64, 0, 0, 0,            // k = 64
+            1,                      // accumulate = true
+            0, 0, 0, 0,             // requested_tile = 0
+        ];
+
+        let syrk_2d_mk = Stage4GemmExtPlan {
+            target_sm: TargetSm::Sm103a,
+            max_smem_bytes: 232_448,
+            sm_count: 160,
+            uses_pdl: false,
+            kind: Stage4GemmExtKind::Syrk {
+                dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::F32, batch: None,
+                m: 128, k: 64, a_km: false, accumulate: true, requested_tile: 0,
+            },
+        };
+        assert_eq!(Stage4GemmExtPlan::decode(PRIOR_SYRK_BYTES).unwrap(), syrk_2d_mk);
+        assert_eq!(syrk_2d_mk.encode().unwrap().as_slice(), PRIOR_SYRK_BYTES);
+
+        for (batch, a_km, want_flag, extra_len) in [
+            (None, true, 0x01u8, 1usize),
+            (Some(4), false, 0x02u8, 5usize),
+            (Some(4), true, 0x03u8, 5usize),
+        ] {
+            let mut p = syrk_2d_mk.clone();
+            if let Stage4GemmExtKind::Syrk { batch: ref mut b, a_km: ref mut km, .. } = p.kind {
+                *b = batch;
+                *km = a_km;
+            }
+            let encoded = p.encode().unwrap();
+            assert_eq!(encoded.len(), PRIOR_SYRK_BYTES.len() + extra_len);
+            assert_eq!(encoded[PRIOR_SYRK_BYTES.len()], want_flag);
+            assert_eq!(Stage4GemmExtPlan::decode(&encoded).unwrap(), p);
+        }
+        for bad_trailer in [0x00u8, 0x04u8] {
+            let mut bad_wire = PRIOR_SYRK_BYTES.to_vec();
+            bad_wire.push(bad_trailer);
+            assert!(Stage4GemmExtPlan::decode(&bad_wire).is_err());
+        }
+
+        let bad_syrk_req = RegionPlanRequest {
+            composite_name: COMPOSITE_SYRK.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[2, 64, 128], false)],
+            results: vec![tensor(Dtype::F32, &[2, 64, 65], false)],
+            attrs: vec![("a_layout".into(), crate::wire::AttrValue::Str("mk".into()))],
+            has_inplace_accumulator: false,
+        };
+        let bad_syrk = plan_region_with_output_dims(&bad_syrk_req).unwrap();
+        assert!(matches!(bad_syrk.outcome, PlanOutcome::Declined(_)));
+        assert_eq!(bad_syrk.gemm_launch, None);
+        assert_eq!(bad_syrk.splits, None);
+
+        for (a_dims, out_dims, layout) in [
+            (vec![128, 64], vec![64, 64], "km"),
+            (vec![4, 64, 128], vec![4, 64, 64], "mk"),
+            (vec![4, 128, 64], vec![4, 64, 64], "km"),
+        ] {
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_SYRK.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![tensor(Dtype::Bf16, &a_dims, false)],
+                results: vec![tensor(Dtype::F32, &out_dims, false)],
+                attrs: vec![("a_layout".into(), crate::wire::AttrValue::Str(layout.into()))],
+                has_inplace_accumulator: false,
+            };
+            let detailed = plan_region_with_output_dims(&req).unwrap();
+            assert!(detailed.gemm_launch.is_some());
+            assert_eq!(detailed.splits, Some(1));
+            let PlanOutcome::Accepted(plan) = detailed.outcome else {
+                panic!("expected Accepted for rime.syrk a_dims={a_dims:?} layout={layout}");
+            };
+            let compile_req = CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands: vec![tensor(Dtype::Bf16, &a_dims, true)],
+                results: vec![tensor(Dtype::F32, &out_dims, true)],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let compiled = compile_kernel(&compile_req).unwrap();
+            assert_eq!(compiled.launches.len(), 1);
+        }
     }
 }

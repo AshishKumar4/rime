@@ -2536,34 +2536,6 @@ mod tests {
         sc[cols_k + 17] = f32::NEG_INFINITY;
         sc[cols_k + 400] = f32::NAN;
 
-        let radix_u8 = emit_top_k_mask_ptx(TopKMaskSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::F32,
-            top_k: k_val as u32,
-            emit_indices: false,
-            emit_values: false,
-            has_keep: true,
-            mask_output: true,
-            uses_pdl: false,
-            threads_per_block: 128,
-        })
-        .unwrap();
-        assert!(radix_u8.module.kernels[0].name.contains("topk_radix"));
-        let r_res = run_ptx_grid(
-            &radix_u8.ptx_text,
-            [rows_k as u32, 1],
-            radix_u8.threads_per_block,
-            radix_u8.smem_bytes,
-            &[
-                ("p_logits", ParamVal::Buf(0)),
-                ("p_keep", ParamVal::Buf(1)),
-                ("p_masked", ParamVal::Buf(2)),
-                ("p_rows", ParamVal::U32(rows_k as u32)),
-                ("p_cols", ParamVal::U32(cols_k as u32)),
-            ],
-            vec![f32_bytes(&sc), keep.clone(), vec![0u8; rows_k * cols_k]],
-        );
-
         let order_key = |v: f32| -> u32 {
             let c = v + 0.0f32;
             if c.is_nan() {
@@ -2573,18 +2545,53 @@ mod tests {
                 if b >= 0x8000_0000 { !b } else { b ^ 0x8000_0000 }
             }
         };
-        for ri in 0..rows_k {
-            let mut pairs: Vec<(u32, usize)> = (0..cols_k)
-                .filter(|&c| keep[ri * cols_k + c] != 0)
-                .map(|c| (order_key(sc[ri * cols_k + c]), c))
-                .collect();
-            pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut expected = vec![0u8; cols_k];
-            for &(_, c) in pairs.iter().take(k_val) {
-                expected[c] = 1;
+        let make_radix_u8 = |threads_per_block: u32| {
+            emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                top_k: k_val as u32,
+                emit_indices: false,
+                emit_values: false,
+                has_keep: true,
+                mask_output: true,
+                uses_pdl: false,
+                threads_per_block,
+            })
+            .unwrap()
+        };
+        let radix_u8 = make_radix_u8(128);
+        let radix_u8_192 = make_radix_u8(192);
+        for radix_k in [&radix_u8, &radix_u8_192] {
+            let threads = radix_k.threads_per_block;
+            assert!(radix_k.module.kernels[0].name.contains("topk_radix"));
+            let r_res = run_ptx_grid(
+                &radix_k.ptx_text,
+                [rows_k as u32, 1],
+                radix_k.threads_per_block,
+                radix_k.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_keep", ParamVal::Buf(1)),
+                    ("p_masked", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows_k as u32)),
+                    ("p_cols", ParamVal::U32(cols_k as u32)),
+                ],
+                vec![f32_bytes(&sc), keep.clone(), vec![0u8; rows_k * cols_k]],
+            );
+
+            for ri in 0..rows_k {
+                let mut pairs: Vec<(u32, usize)> = (0..cols_k)
+                    .filter(|&c| keep[ri * cols_k + c] != 0)
+                    .map(|c| (order_key(sc[ri * cols_k + c]), c))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut expected = vec![0u8; cols_k];
+                for &(_, c) in pairs.iter().take(k_val) {
+                    expected[c] = 1;
+                }
+                let got = &r_res.buffers[2][ri * cols_k..(ri + 1) * cols_k];
+                assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch (threads={threads}) on row {ri}");
             }
-            let got = &r_res.buffers[2][ri * cols_k..(ri + 1) * cols_k];
-            assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch on row {ri}");
         }
 
         // Multi-chunk vectorized 4-aligned (`V = 1540`, 4 `L_P4V` iterations at 128 threads,
@@ -6680,105 +6687,125 @@ mod tests {
 
         // 1. Large K=8192 `mask_output=true` with `has_keep=true` must emit and pass full
         //    protocol audit across Hopper/Blackwell (no unreachable duplicate scalar ballot loop).
-        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
-            let _ = emit_top_k_mask_ptx(TopKMaskSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::F32,
-                top_k: 8192,
-                emit_indices: false,
-                emit_values: false,
-                has_keep: true,
-                mask_output: true,
-                uses_pdl: false,
-                threads_per_block: 0,
-            })
-            .expect("radix top_k_mask k=8192 mask_output must pass audit");
-        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a]
+                .into_iter()
+                .map(|sm| {
+                    scope.spawn(move || {
+                        let _ = emit_top_k_mask_ptx(TopKMaskSpec {
+                            target_sm: sm,
+                            io_dtype: ReductionIoDType::F32,
+                            top_k: 8192,
+                            emit_indices: false,
+                            emit_values: false,
+                            has_keep: true,
+                            mask_output: true,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                        })
+                        .expect("radix top_k_mask k=8192 mask_output must pass audit");
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("radix top_k_mask k=8192 audit worker panicked");
+            }
+        });
 
         // 2. Behavioral PTX evaluation for 3-byte tail without `keep` (`cols=67, k=17`) and
         //    1-byte tail with `keep` (`cols=73, k=17`) under ties and `mask_output=true`.
-        for (cols, top_k, has_keep) in [(67usize, 17usize, false), (73usize, 17usize, true)] {
-            let rows = 2usize;
-            let kern = emit_top_k_mask_ptx(TopKMaskSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: ReductionIoDType::F32,
-                top_k: top_k as u32,
-                emit_indices: false,
-                emit_values: false,
-                has_keep,
-                mask_output: true,
-                uses_pdl: false,
-                threads_per_block: 64,
-            })
-            .expect("radix top_k_mask behavioral witness must emit");
-            let mut logits = vec![0.0f32; rows * cols];
-            let mut keep = vec![1u8; rows * cols];
-            for r in 0..rows {
-                for c in 0..cols {
-                    logits[r * cols + c] = match (c + r * 5) % 7 {
-                        0 => 5.0,
-                        1 => 2.0,
-                        2 => -1.5,
-                        3 => 2.0,
-                        4 => 0.0,
-                        5 => 5.0,
-                        _ => 1.0,
-                    };
-                    if has_keep && (c + r) % 9 == 0 {
-                        keep[r * cols + c] = 0;
-                    }
-                }
-                logits[r * cols + cols - 1] = 5.0;
-                keep[r * cols + cols - 1] = 1;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = [(67usize, 17usize, false), (73usize, 17usize, true)]
+                .into_iter()
+                .map(|(cols, top_k, has_keep)| {
+                    scope.spawn(move || {
+                        let rows = 2usize;
+                        let kern = emit_top_k_mask_ptx(TopKMaskSpec {
+                            target_sm: TargetSm::Sm103a,
+                            io_dtype: ReductionIoDType::F32,
+                            top_k: top_k as u32,
+                            emit_indices: false,
+                            emit_values: false,
+                            has_keep,
+                            mask_output: true,
+                            uses_pdl: false,
+                            threads_per_block: 64,
+                        })
+                        .expect("radix top_k_mask behavioral witness must emit");
+                        let mut logits = vec![0.0f32; rows * cols];
+                        let mut keep = vec![1u8; rows * cols];
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                logits[r * cols + c] = match (c + r * 5) % 7 {
+                                    0 => 5.0,
+                                    1 => 2.0,
+                                    2 => -1.5,
+                                    3 => 2.0,
+                                    4 => 0.0,
+                                    5 => 5.0,
+                                    _ => 1.0,
+                                };
+                                if has_keep && (c + r) % 9 == 0 {
+                                    keep[r * cols + c] = 0;
+                                }
+                            }
+                            logits[r * cols + cols - 1] = 5.0;
+                            keep[r * cols + cols - 1] = 1;
+                        }
+                        let res = if has_keep {
+                            run_ptx_grid(
+                                &kern.ptx_text,
+                                [rows as u32, 1],
+                                kern.threads_per_block,
+                                kern.smem_bytes,
+                                &[
+                                    ("p_logits", ParamVal::Buf(0)),
+                                    ("p_keep", ParamVal::Buf(1)),
+                                    ("p_masked", ParamVal::Buf(2)),
+                                    ("p_rows", ParamVal::U32(rows as u32)),
+                                    ("p_cols", ParamVal::U32(cols as u32)),
+                                ],
+                                vec![f32_bytes(&logits), keep.clone(), vec![0xAAu8; rows * cols]],
+                            )
+                        } else {
+                            run_ptx_grid(
+                                &kern.ptx_text,
+                                [rows as u32, 1],
+                                kern.threads_per_block,
+                                kern.smem_bytes,
+                                &[
+                                    ("p_logits", ParamVal::Buf(0)),
+                                    ("p_masked", ParamVal::Buf(1)),
+                                    ("p_rows", ParamVal::U32(rows as u32)),
+                                    ("p_cols", ParamVal::U32(cols as u32)),
+                                ],
+                                vec![f32_bytes(&logits), vec![0xAAu8; rows * cols]],
+                            )
+                        };
+                        let got = &res.buffers[if has_keep { 2 } else { 1 }];
+                        for r in 0..rows {
+                            let mut eligible: Vec<(f32, usize)> = (0..cols)
+                                .filter(|&c| !has_keep || keep[r * cols + c] != 0)
+                                .map(|c| (logits[r * cols + c], c))
+                                .collect();
+                            eligible.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                            let mut exp = vec![0u8; cols];
+                            for &(_, c) in eligible.iter().take(top_k) {
+                                exp[c] = 1;
+                            }
+                            assert_eq!(
+                                &got[r * cols..(r + 1) * cols],
+                                &exp[..],
+                                "radix top_k_mask mismatch for cols={cols} k={top_k} has_keep={has_keep} row={r}"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("radix_topk_mask worker panicked");
             }
-            let res = if has_keep {
-                run_ptx_grid(
-                    &kern.ptx_text,
-                    [rows as u32, 1],
-                    kern.threads_per_block,
-                    kern.smem_bytes,
-                    &[
-                        ("p_logits", ParamVal::Buf(0)),
-                        ("p_keep", ParamVal::Buf(1)),
-                        ("p_masked", ParamVal::Buf(2)),
-                        ("p_rows", ParamVal::U32(rows as u32)),
-                        ("p_cols", ParamVal::U32(cols as u32)),
-                    ],
-                    vec![f32_bytes(&logits), keep.clone(), vec![0xAAu8; rows * cols]],
-                )
-            } else {
-                run_ptx_grid(
-                    &kern.ptx_text,
-                    [rows as u32, 1],
-                    kern.threads_per_block,
-                    kern.smem_bytes,
-                    &[
-                        ("p_logits", ParamVal::Buf(0)),
-                        ("p_masked", ParamVal::Buf(1)),
-                        ("p_rows", ParamVal::U32(rows as u32)),
-                        ("p_cols", ParamVal::U32(cols as u32)),
-                    ],
-                    vec![f32_bytes(&logits), vec![0xAAu8; rows * cols]],
-                )
-            };
-            let got = &res.buffers[if has_keep { 2 } else { 1 }];
-            for r in 0..rows {
-                let mut eligible: Vec<(f32, usize)> = (0..cols)
-                    .filter(|&c| !has_keep || keep[r * cols + c] != 0)
-                    .map(|c| (logits[r * cols + c], c))
-                    .collect();
-                eligible.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                let mut exp = vec![0u8; cols];
-                for &(_, c) in eligible.iter().take(top_k) {
-                    exp[c] = 1;
-                }
-                assert_eq!(
-                    &got[r * cols..(r + 1) * cols],
-                    &exp[..],
-                    "radix top_k_mask mismatch for cols={cols} k={top_k} has_keep={has_keep} row={r}"
-                );
-            }
-        }
+        });
     }
 
     #[test]

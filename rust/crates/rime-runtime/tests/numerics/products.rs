@@ -1,18 +1,19 @@
 //! Products of small integers, which every type holds and F32 sums exactly, by each kind of kernel that multiplies.
 
+use rime_facts::TargetSm;
 use rime_ptx::codegen::gemm::{
     BatchedGemmSpec, ChainedGemmSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind,
-    GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, SyrkSpec,
-    emit_batched_gemm_ptx, emit_chained_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
-    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
-    emit_syrk_ptx,
+    GemmOutputDType, GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, Hooks, LinearCeSpec, SplitKGemvSpec,
+    Stage4GemmSpec, SyrkSpec, emit_batched_gemm_ptx, emit_chained_gemm_ptx, emit_grouped_gmm_ptx,
+    emit_grouped_tgmm_ptx, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
+    emit_splitk_gemv_ptx, emit_stage4_gemm_pair, emit_syrk_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
-use rime_ptx::codegen::legalize::dtype_supported_on;
+use rime_ptx::codegen::legalize::{NvidiaTargetFacts, dtype_supported_on};
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_runtime::{BufferDType, Gpu, Stream, Tensor};
+use rime_runtime::{BufferDType, Gpu, Step, Stream, Tensor};
 
-use crate::common::{dense, gemm_of, load};
+use crate::common::{dense, gemm_of, image, load};
 use crate::{STAGED, device, matrix, product};
 
 /// The products of every type but BF16, whose are launched and replayed elsewhere, on rows that threads load and not TMA:
@@ -150,6 +151,8 @@ fn a_batch_of_products_is_exact() {
         m: m as u32,
         n: n as u32,
         k: K as u32,
+        a_km: false,
+        b_kn: false,
         accumulate: false,
         uses_pdl: false,
         accurate: false,
@@ -196,8 +199,10 @@ fn a_product_with_itself_is_exact() {
         target_sm,
         dtype: MmaDType::Bf16,
         output_dtype: GemmOutputDType::F32,
+        batch: None,
         m: m as u32,
         k: K as u32,
+        a_km: false,
         accumulate: false,
         uses_pdl: false,
         requested_tile: 0,
@@ -307,6 +312,90 @@ fn a_product_of_few_rows_is_exact_whole_and_in_parts() {
     let [partial] = run(&gpu, &mut stream, &parts, &operands.each_ref(), [&[m, 4, n]]);
     let [y] = run(&gpu, &mut stream, &merge, &[&partial], [&[m, n]]);
     assert!(y.to_host::<f32>(&mut stream).unwrap() == expected, "in parts");
+
+    if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+        // Dense BF16 with `M < tile_m` (`64 < 128`) and multi-atom `tile_k = 128` (2 B128 swizzle atoms)
+        // exercises tail-only `L_ZERO_A` zeroing across unloaded rows `[64, 128)` on Blackwell TMA.
+        let [dm, dn, dk] = [64u64, 128, 256];
+        let (da, db) = (matrix(dm, dk as usize, 3), matrix(dn, dk as usize, 4));
+        let dexpected = product(&da, &db, dk as usize);
+        let dops = [(dm, &da), (dn, &db)].map(|(rows, vals)| upload(&gpu, &mut stream, &[rows, dk], vals));
+        let dkernel = gemm_of(
+            target_sm,
+            GemmPlanRequest {
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 128,
+                ..dense(MmaDType::Bf16, [dm, dn, dk])
+            },
+        );
+        let _ = image(&dkernel);
+        let [dy] = run(&gpu, &mut stream, &dkernel, &dops.each_ref(), [&[dm, dn]]);
+        assert!(dy.to_host::<f32>(&mut stream).unwrap() == dexpected, "dense short-M multi-atom K=128");
+
+        // Short-M Blackwell SplitPair (`128x200x64`) with `{-1, 0, 1}` entries over `K = 256`
+        // (exact in BF16) executes both `sums` (tail-only `L_ZERO_A` + `SmemCoalesced(32)`) and `finish`.
+        let [pm, pn, pk] = [64u64, 200, 256];
+        let pa: Vec<i32> = matrix(pm, pk as usize, 5).into_iter().map(|v| v.clamp(-1, 1)).collect();
+        let pb: Vec<i32> = matrix(pn, pk as usize, 6).into_iter().map(|v| v.clamp(-1, 1)).collect();
+        let pexpected = product(&pa, &pb, pk as usize);
+        let pops = [(pm, &pa), (pn, &pb)].map(|(rows, vals)| upload(&gpu, &mut stream, &[rows, pk], vals));
+        let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+        let pair_spec = |req| Stage4GemmSpec {
+            target_sm,
+            req,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let pair = emit_stage4_gemm_pair(
+            pair_spec(GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16,
+                requested_tile_m: 128,
+                requested_tile_n: 200,
+                requested_tile_k: 64,
+                requested_splits: 2,
+                ..dense(MmaDType::Bf16, [pm, pn, pk])
+            }),
+            facts,
+            Hooks::default(),
+        )
+        .unwrap()
+        .expect("short-M Blackwell SplitPair");
+        let _ = image(&pair.sums);
+        let _ = image(&pair.finish);
+        let sums_k = load(&gpu, &pair.sums);
+        let finish_k = load(&gpu, &pair.finish);
+        let out = gpu.zeros(&mut stream, BufferDType::Bf16, &[pm, pn]).unwrap();
+        let mut step = Step::new();
+        let args = [step.tensor(&pops[0]), step.tensor(&pops[1])];
+        let out_v = step.tensor(&out);
+        let scratch = step.workspace(BufferDType::F32, &[pm, pn]).unwrap();
+        step.zero(scratch).unwrap();
+        step.launch_with_scratch(&sums_k, &args, &[], &[(scratch, 0)], &[]).unwrap();
+        step.launch_with_scratch(&finish_k, &args, &[out_v], &[(scratch, 0)], &[]).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        stream.replay(&mut graph).unwrap();
+        stream.synchronize().unwrap();
+        assert!(crate::values(&mut stream, &out) == pexpected, "short-M Blackwell SplitPair");
+
+        // Assemble the full production `64x12288x4096 nk` selected SplitPair (`128x200x64 s5 sp7`)
+        // through `ptxas` on the target Blackwell architecture.
+        let prod_pair = emit_stage4_gemm_pair(
+            pair_spec(GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16,
+                ..dense(MmaDType::Bf16, [64, 4096, 12288])
+            }),
+            facts,
+            Hooks::default(),
+        )
+        .unwrap()
+        .expect("production 64x12288x4096 nk SplitPair");
+        let _ = image(&prod_pair.sums);
+        let _ = image(&prod_pair.finish);
+    }
 }
 
 /// The decode products a server's steps run, for their cycles (`NVGPU_LEAN_TIMED=rime_gemv NVGPU_LEAN_VERBOSE=1`

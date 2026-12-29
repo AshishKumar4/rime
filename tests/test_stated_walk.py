@@ -29,6 +29,25 @@ class Opaque:
     pass
 
 
+def _saved_scalar_or_enum_payload(value) -> bytes:
+    """Independent reference matching `_plain_check(parameter_key(value))` for scalar subclasses and enums."""
+    if isinstance(value, str):
+        kn = type(value).__name__
+        return f"T2:\0S{len(kn)}:{kn}\0S{len(value)}:{value}".encode()
+    if isinstance(value, int):
+        return f"T2:\0S3:int\0I{int(value)}".encode()
+    if isinstance(value, float):
+        h = float(value).hex()
+        return f"T2:\0S5:float\0S{len(h)}:{h}".encode()
+    if isinstance(value, complex):
+        rh, ih = value.real.hex(), value.imag.hex()
+        return f"T3:\0S7:complex\0S{len(rh)}:{rh}\0S{len(ih)}:{ih}".encode()
+    kind = type(value)
+    dotted = f"{kind.__module__}.{kind.__qualname__}"
+    tail = "N" if value.name is None else f"S{len(value.name)}:{value.name}"
+    return f"T3:\0S4:enum\0S{len(dotted)}:{dotted}\0{tail}".encode()
+
+
 def named(value, at, entry):
     """States a class by its name, `Opaque` as a leaf, and nothing else."""
     if isinstance(value, type):
@@ -383,20 +402,107 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     e2 = w.digest(Color.BLUE, "v", ROOT)[0]
     assert e1 != e2 and asked_enums == []
 
-    # Unnamed `enum.IntFlag` members (`name is None`) state by class + `.value` (never TypeError
-    # and never collapsing distinct unnamed values onto a shared `None` tag).
+    # `StatedWalk(..., jax_values=True)` emits the exact checkpoint saved form (`NodeKind::Native`
+    # matching `_keys.parameter_key` precedence: `str`/`int`/`float`/`complex` enum subclasses before
+    # plain `enum.Enum` `T3:\0S4:enum\0S{n}:{mod.qual}\0S{m}:{name}` / `N`) without consulting `ask`,
+    # while `plain_key` (`KeyMode::Param`) retains `EnumValue` + `.value` distinction across flags.
     class Flags(enum.IntFlag):
         A = 1
+        B = 2
 
     class OtherFlags(enum.IntFlag):
         A = 1
 
-    f0, f1, f2 = Flags(0), Flags.A, Flags(2)
+    class PlainFlag(enum.Flag):
+        A = 1
+
+    class CodeInt(enum.IntEnum):
+        ONE = 1
+
+    class CodeStr(enum.StrEnum):
+        HI = "hi"
+
+    class ModeStrMixin(str, enum.Enum):
+        FAST = "fast"
+
+    class CodeFloat(float, enum.Enum):
+        HALF = 0.5
+
+    class CodeComplex(complex, enum.Enum):
+        UNIT = 1.0 + 2.0j
+
+    class MyStr(str):
+        pass
+
+    class MyInt(int):
+        pass
+
+    class MyFloat(float):
+        pass
+
+    class MyComplex(complex):
+        pass
+
+    class DictNoneInt(int):
+        __dict__ = None
+
+    class PropDictInt(int):
+        @property
+        def __dict__(self):
+            raise AssertionError("dynamic __dict__ property must not be invoked")
+
+    class OpaqueDictNone:
+        __dict__ = None
+
+    class WrappedInt(int):
+        __wrapped__ = staticmethod(lambda x: x)
+
+    class SubWrappedInt(WrappedInt):
+        pass
+
+    @dataclasses.dataclass
+    class ClassWrappedRecord:
+        x: int
+        __wrapped__ = staticmethod(lambda v: v)
+
+    f0, f1, f2, fab = Flags(0), Flags.A, Flags(4), Flags.A | Flags.B
     of0 = OtherFlags(0)
-    assert f0.name is None and f2.name is None
-    assert len({w.digest(x, "v", ROOT)[0] for x in (f0, f1, f2, of0, 0, 2)}) == 6
-    assert w.digest(Flags(0), "v", ROOT)[0] == w.digest(Flags(0), "v", ROOT)[0]
-    assert len({rime.plain_key(x, domain=dom) for x in (f0, f1, f2, of0, 0, 2)}) == 6
+    pf0 = PlainFlag(0)
+    assert f0.name is None and f2.name is None and fab.name == "A|B" and pf0.name is None
+
+    for sample in (
+        Color.RED, f0, f1, f2, fab, of0, pf0, CodeInt.ONE, CodeStr.HI, ModeStrMixin.FAST,
+        CodeFloat.HALF, CodeComplex.UNIT,
+        MyStr("a"), MyInt(3), MyFloat(1.25), MyComplex(2.0 - 0.5j), DictNoneInt(3), PropDictInt(3),
+    ):
+        s = rime.CanonSession()
+        root = s.alloc_node(K.NATIVE, _saved_scalar_or_enum_payload(sample))
+        assert w.digest(sample, "v", ROOT)[0] == s.finalize(root)[0], f"payload mismatch for {sample!r}"
+    # Scalar subclasses stay distinct from exact scalars (`NodeKind::Native` vs scalar kinds).
+    assert w.digest(MyInt(3), "v", ROOT)[0] != w.digest(3, "v", ROOT)[0]
+    assert w.digest(MyStr("a"), "v", ROOT)[0] != w.digest("a", "v", ROOT)[0]
+    assert w.digest(MyFloat(1.25), "v", ROOT)[0] != w.digest(1.25, "v", ROOT)[0]
+    assert w.digest(MyComplex(2.0 - 0.5j), "v", ROOT)[0] != w.digest(2.0 - 0.5j, "v", ROOT)[0]
+    # Distinct unnamed IntFlag values stay distinct in both `StatedWalk` (`I0` vs `I4`) and `plain_key`.
+    assert len({w.digest(x, "v", ROOT)[0] for x in (f0, f1, f2, fab, 0, 4)}) == 6
+    assert asked_enums == []
+    # Record dispatch keeps instance-only `names_another` even with class-level `__wrapped__`.
+    w_rec = rime.StatedWalk(named, records, {}, Refused, jax_values=False)
+    assert w_rec.digest(ClassWrappedRecord(1), "v", ROOT)[0] != w_rec.digest(ClassWrappedRecord(2), "v", ROOT)[0]
+    # Opaque objects with non-dict `__dict__` and class/inherited `__wrapped__` scalars reach `ask`.
+    asked_special: list[object] = []
+
+    def ask_special(value, at, entry):
+        asked_special.append(value)
+        return rime.StatedLeaf(K.NATIVE, f"asked:{type(value).__name__}".encode())
+
+    w_special = rime.StatedWalk(ask_special, records, {}, Refused, jax_values=True)
+    for sample in (OpaqueDictNone(), WrappedInt(3), SubWrappedInt(3)):
+        s = rime.CanonSession()
+        root = s.alloc_node(K.NATIVE, f"asked:{type(sample).__name__}".encode())
+        assert w_special.digest(sample, "v", ROOT)[0] == s.finalize(root)[0]
+    assert len(asked_special) == 3
+    assert len({rime.plain_key(x, domain=dom) for x in (f0, f1, f2, of0, 0, 4)}) == 6
     assert all(rime.plain_key(x, domain=dom) is not None for x in (f0, f1, f2, of0))
 
 
@@ -460,7 +566,7 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     d_global = w_global.digest((live_mesh, live_sh, jax.devices()[0], arr, closed), "v", ROOT)[0]
     assert d_here != d_global
 
-    # `own=False` refuses top-level jax.Array (while still allowing ClosedJaxpr constants).
+    # `own=False` refuses top-level jax.Array (while still allowing portable ClosedJaxpr programs).
     w_no_own = rime.StatedWalk(named, records, {}, Refused, jax_values=True, own=False)
     with pytest.raises(Refused, match=r"^v: an array on a device, which naming it would read whole$"):
         w_no_own.digest(arr, "v", ROOT)
@@ -499,7 +605,6 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
 
     k_rbg = jax.random.wrap_key_data(jax.random.key_data(jax.random.key(0, impl="rbg")), impl="rbg")
     k_urbg = jax.random.wrap_key_data(jax.random.key_data(jax.random.key(0, impl="rbg")), impl="unsafe_rbg")
-    assert w_here.digest(k_rbg, "v", ROOT)[0] != w_here.digest(k_urbg, "v", ROOT)[0]
     pk_rbg = rime.plain_key(k_rbg, domain=dom)
     pk_urbg = rime.plain_key(k_urbg, domain=dom)
     assert pk_rbg is not None and pk_urbg is not None and pk_rbg != pk_urbg
@@ -522,7 +627,11 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     pk_wr, pk_wu = rime.plain_key(jp_wrap_rbg, domain=dom), rime.plain_key(jp_wrap_urbg, domain=dom)
     assert pk_wr is not None and pk_wu is not None and pk_wr != pk_wu
 
+    asked_prng_objs: list[object] = []
+
     def ask_with_fns(value, at, entry):
+        if isinstance(value, (type(k_rbg.dtype), type(jex_random.rbg_prng_impl))):
+            asked_prng_objs.append(value)
         if callable(value) and not isinstance(value, type):
             return rime.StatedLeaf(K.FUNCTION, f"{value.__module__}\0{value.__qualname__}".encode())
         t_val = type(value)
@@ -544,6 +653,10 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         return named(value, at, entry)
 
     w_fn = rime.StatedWalk(ask_with_fns, records, {}, Refused, jax_values=True, own=True, here=True)
+    # In `KeyMode::Ask`, `KeyTy` and `PRNGImpl` delegate to `ask` (as with `jax_values=False`).
+    assert w_fn.digest(k_rbg, "v", ROOT)[0] != w_fn.digest(k_urbg, "v", ROOT)[0]
+    assert any(isinstance(v, type(k_rbg.dtype)) for v in asked_prng_objs)
+    assert any(isinstance(v, type(jex_random.rbg_prng_impl)) for v in asked_prng_objs)
     ck_a1 = _custom_key(flipped=False)
     ck_a2 = _custom_key(flipped=False)
     ck_b = _custom_key(flipped=True)
@@ -555,6 +668,92 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     assert rime.plain_key(ck_b, domain=dom) is None
     assert w_fn.digest(jax.typeof(ck_a1), "v", ROOT)[0] != w_fn.digest(jax.typeof(ck_b), "v", ROOT)[0]
     assert rime.canonical_parameter_key(jax.typeof(ck_a1), domain=dom) != rime.canonical_parameter_key(jax.typeof(ck_b), domain=dom)
+
+    # Saved-form digest parity between `jax_values=True` and `jax_values=False` (Dew's exact
+    # `_stated` saved forms for enums, `jax.Array`, weak/int8/bf16 arrays, raw & typed PRNG keys).
+    import enum
+
+    class SavedEnum(enum.Enum):
+        ALPHA = 1
+
+    class SavedFlags(enum.IntFlag):
+        X = 1
+        Y = 2
+
+    class SavedStrEnum(enum.StrEnum):
+        MODE = "fast"
+
+    class SavedStrMixin(str, enum.Enum):
+        FAST = "fast"
+
+    class SavedIntEnum(enum.IntEnum):
+        TWO = 2
+
+    class SavedStr(str):
+        pass
+
+    class SavedInt(int):
+        pass
+
+    class SavedFloat(float):
+        pass
+
+    class SavedComplex(complex):
+        pass
+
+    def ask_saved_form(value, at, entry, *, placed: bool, here: bool):
+        if isinstance(value, (str, int, float, complex, enum.Enum)):
+            return rime.StatedLeaf(K.NATIVE, _saved_scalar_or_enum_payload(value))
+        if isinstance(value, jax.Array):
+            weak = b"\x01" if jax.typeof(value).weak_type else b"\x00"
+            if jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
+                dt, bits = value.dtype, np.asarray(jax.random.key_data(value))
+            else:
+                bits = np.asarray(value)
+                dt = str(bits.dtype)
+            parts = [(dt, f"{at}.dtype", entry), (bits, at, entry)]
+            if placed:
+                parts.append((value.sharding, f"{at}.sharding", entry))
+            return rime.StatedNode(K.JAX_ARRAY, weak, parts)
+        if isinstance(value, jax.Device):
+            devs = value.client.local_devices() if here else []
+            dev_name = f"here {devs.index(value)}" if value in devs else value.id
+            return rime.StatedLeaf(K.DEVICE, f"{value.platform}\0{dev_name}\0{value.device_kind}".encode())
+        if isinstance(value, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(value):
+            [dev] = value.device_set
+            return rime.StatedNode(K.DEVICE_SHARDING, str(value.memory_kind).encode(), [(dev, at, entry)])
+        return ask_with_fns(value, at, entry)
+
+    saved_cases = [
+        SavedEnum.ALPHA,
+        SavedFlags.X | SavedFlags.Y,
+        SavedFlags(0),
+        SavedFlags(4),
+        SavedStrEnum.MODE,
+        SavedStrMixin.FAST,
+        SavedIntEnum.TWO,
+        SavedStr("a"),
+        SavedInt(3),
+        SavedFloat(1.25),
+        SavedComplex(2.0 - 0.5j),
+        jax.lax.Precision.HIGHEST,
+        jnp.arange(4.0),
+        jnp.asarray(2.0) * 1.0,
+        jnp.ones((2, 2), jnp.int8),
+        jnp.ones(3, jnp.bfloat16),
+        jax.random.PRNGKey(1),
+        jax.random.key(3),
+        jax.random.split(jax.random.key(3), 2),
+    ]
+    for placed, here in [(False, False), (True, False), (True, True)]:
+        ask_cb = functools.partial(ask_saved_form, placed=placed, here=here)
+        w_native = rime.StatedWalk(ask_cb, records, {}, Refused, jax_values=True, own=True, placed=placed, here=here)
+        w_legacy = rime.StatedWalk(ask_cb, records, {}, Refused, jax_values=False, own=True, placed=placed, here=here)
+        cases = [*saved_cases, sh_a] if not placed else saved_cases
+        for sample in cases:
+            assert w_native.digest(sample, "v", ROOT)[0] == w_legacy.digest(sample, "v", ROOT)[0], (
+                f"saved-form parity mismatch for {sample!r} (placed={placed}, here={here})"
+            )
 
     # Tracers are refused in `StatedWalk` (under both `own=True` and `own=False`) and `plain_key`.
     seen_tracer_refused = False
@@ -621,5 +820,89 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         rime.canonical_parameter_key(
             GoodHi(sample_fn, "boom"), domain=dom, stated_functions=StatedBase, unstated=UnstatedErr
         )
+
+    # `StatedWalk(..., jax_values=True)` must enforce portable plain-program semantics inside
+    # `ClosedJaxpr`/`Jaxpr` rather than delegating callback params to `ask`, while accepting
+    # matched pure nested `@jax.jit` programs (carrying `named_sharding.UNSPECIFIED`).
+    seen = []
+
+    @jax.jit
+    def pure_inner(v):
+        return v + 1
+
+    @jax.jit
+    def observed(v):
+        jax.debug.callback(seen.append, v)
+        return v
+
+    pure_nested = jax.make_jaxpr(lambda v: pure_inner(v) * 2)(1.0)
+    pure_nested_diff = jax.make_jaxpr(lambda v: pure_inner(v) * 3)(1.0)
+    cb_closed = jax.make_jaxpr(lambda v: observed(v) * 2)(1.0)
+    pk_pure = rime.plain_key(pure_nested, domain=dom, stated_functions=StatedBase, unstated=UnstatedErr)
+    pk_pure_diff = rime.plain_key(pure_nested_diff, domain=dom, stated_functions=StatedBase, unstated=UnstatedErr)
+    assert pk_pure is not None and pk_pure_diff is not None and pk_pure != pk_pure_diff
+    assert rime.plain_key(cb_closed, domain=dom, stated_functions=StatedBase, unstated=UnstatedErr) is None
+    w_cb = rime.StatedWalk(
+        ask_with_fns,
+        records,
+        {},
+        Refused,
+        jax_values=True,
+        own=True,
+        here=True,
+        stated_functions=StatedBase,
+        unstated=UnstatedErr,
+    )
+    d_pure = w_cb.digest(pure_nested, "prog", ROOT)[0]
+    d_pure_diff = w_cb.digest(pure_nested_diff, "prog", ROOT)[0]
+    assert d_pure != d_pure_diff
+    with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
+        w_cb.digest(cb_closed, "prog", ROOT)
+    # Programs holding a device `jax.Array` (either in `consts` or as a `Literal`) are refused as
+    # local dependencies without triggering any device-to-host transfer, while NumPy constants and
+    # literals stay portable and top-level `jax.Array`s outside programs stay readable under `own=True`.
+    from jax.extend import core as jex_core
+
+    np_c1 = np.asarray([1.0, 2.0, 3.0, 4.0], np.float32)
+    np_c2 = np.asarray([1.0, 2.0, 3.0, 5.0], np.float32)
+    with_np1 = jax.make_jaxpr(lambda x: x + np_c1)(jnp.ones((4,), jnp.float32))
+    with_np2 = jax.make_jaxpr(lambda x: x + np_c2)(jnp.ones((4,), jnp.float32))
+    # Build fresh untouched device arrays (never read by `canonical_parameter_key` / `np.asarray`)
+    # so JAX's host `_value` cache cannot mask a D2H transfer under `disallow`.
+    fresh_const = jnp.arange(4, dtype=jnp.float32) + 1.0
+    fresh_const_prog = jax.make_jaxpr(lambda x: x + fresh_const)(jnp.ones((4,), jnp.float32))
+    fresh_lit_val = jnp.ones((), jnp.float32) + 2.0
+    dev_lit = jex_core.Literal(fresh_lit_val, jax.core.ShapedArray((), jnp.float32))
+    eqns_with_dev_lit = [
+        eqn.replace(invars=[dev_lit if isinstance(v, jex_core.Literal) else v for v in eqn.invars])
+        for eqn in closed.jaxpr.eqns
+    ]
+    dev_lit_jaxpr = closed.jaxpr.replace(eqns=eqns_with_dev_lit)
+    dev_lit_closed = dev_lit_jaxpr if closed.jaxpr is closed else closed.replace(jaxpr=dev_lit_jaxpr)
+    assert any(
+        isinstance(v, jex_core.Literal) and isinstance(v.val, jax.Array)
+        for eqn in dev_lit_jaxpr.eqns
+        for v in eqn.invars
+    )
+    with jax.transfer_guard_device_to_host("disallow"):
+        for local_prog in (fresh_const_prog, dev_lit_closed, dev_lit_jaxpr):
+            with pytest.raises(Refused):
+                w_cb.digest(local_prog, "prog", ROOT)
+            with pytest.raises(Refused):
+                w_no_own.digest(local_prog, "prog", ROOT)
+        # Confirm both device arrays are genuinely uncached and guarded against D2H.
+        for guarded in (fresh_const, fresh_lit_val):
+            with pytest.raises(jax.errors.JaxRuntimeError):
+                np.asarray(guarded)
+        d_np1 = w_cb.digest((with_np1, with_np1), "prog", ROOT)[0]
+        d_np2 = w_cb.digest((with_np2, with_np2), "prog", ROOT)[0]
+        assert d_np1 != d_np2
+        assert w_cb.digest(closed, "prog", ROOT)[0] == w_cb.digest(closed2, "prog", ROOT)[0]
+        assert w_cb.digest(closed, "prog", ROOT)[0] != w_cb.digest(closed_diff, "prog", ROOT)[0]
+    # Outside the guard, both device arrays read cleanly and top-level `own=True` arrays stay readable.
+    assert np.array_equal(np.asarray(fresh_const), np.arange(4, dtype=np.float32) + 1.0)
+    assert float(np.asarray(fresh_lit_val)) == 3.0
+    assert w_cb.digest(c1, "arr", ROOT)[0] != w_cb.digest(c2, "arr", ROOT)[0]
+
 
 

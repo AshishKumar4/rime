@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar
+from typing import Any, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar, overload
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -670,6 +670,32 @@ class LaunchFeatureDict(TypedDict):
     live_regs: NotRequired[float]
     shared_bytes_cta: NotRequired[int]
 
+class QuoteEmittedBaseDict(TypedDict):
+    total: float
+    calibrated: float | None
+    launch_inputs: list[LaunchFeatureDict]
+
+class QuoteEmittedByKernelDict(QuoteEmittedBaseDict):
+    by_kernel: dict[str, float]
+
+class QuoteEmittedPerKernelDict(QuoteEmittedBaseDict):
+    per_kernel: list[tuple[str, float]]
+
+class QuoteEmittedFullDict(QuoteEmittedByKernelDict):
+    per_kernel: list[tuple[str, float]]
+
+QuoteEmittedDict = (
+    QuoteEmittedBaseDict
+    | QuoteEmittedByKernelDict
+    | QuoteEmittedPerKernelDict
+    | QuoteEmittedFullDict
+)
+
+class FusedPriceDict(TypedDict):
+    work: Work
+    seconds: float
+    extra: float
+
 _ResidualObservation = (
     tuple[str, str, float, float]
     | tuple[str, str, float, float, Sequence[float] | None]
@@ -1162,6 +1188,8 @@ class PlannedLoop:
     def stack_lifetimes(self) -> tuple[TensorLifetime, ...]: ...
 
 class MemoryPlan:
+    @classmethod
+    def from_records(cls, records: Mapping[str, Any]) -> MemoryPlan: ...
     @property
     def format(self) -> int: ...
     @property
@@ -1229,8 +1257,13 @@ def facts_sku_of(
     identifier: str, generation: str | None = None, pinned_only: bool = False
 ) -> str | None: ...
 def facts_resolve_generation(identifier: str) -> str | None: ...
-def describe_plan_b64(plan_b64: str) -> dict[str, str | None] | None: ...
-def describe_custom_call_attributes(attrs: str) -> dict[str, str | None] | None: ...
+class PlanDescription(TypedDict):
+    family: str
+    arithmetic: str | None
+    fused: bool | None
+
+def describe_plan_b64(plan_b64: str) -> PlanDescription | None: ...
+def describe_custom_call_attributes(attrs: str) -> PlanDescription | None: ...
 def facts_has_pinned_facts(sku: str) -> bool: ...
 def facts_sku_bounds_summary(sku: str) -> SkuBoundsSummaryDict: ...
 def facts_sku_roofline_bound(
@@ -1276,13 +1309,56 @@ def facts_calibrated_seconds(
     *,
     profile: NodeSiliconProfile | None = None,
 ) -> float: ...
+@overload
 def facts_quote_emitted(
     launches: Sequence[object],
     target: object,
     *,
     family: str | None = None,
     profile: NodeSiliconProfile | None = None,
-) -> dict[str, object]: ...
+    by_kernel: Literal[True] = True,
+    per_kernel: Literal[False] = False,
+) -> QuoteEmittedByKernelDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[True] = True,
+    per_kernel: Literal[True],
+) -> QuoteEmittedFullDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[False],
+    per_kernel: Literal[True],
+) -> QuoteEmittedPerKernelDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[False],
+    per_kernel: Literal[False] = False,
+) -> QuoteEmittedBaseDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: bool = True,
+    per_kernel: bool = False,
+) -> QuoteEmittedDict: ...
 def facts_rank_key(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
 def facts_operation_prim_names() -> list[str]: ...
@@ -1771,7 +1847,7 @@ def facts_price_fused_equations(
     *,
     min_kernels: float = 1.0,
     forms_kind: str | None = None,
-) -> dict[str, object]: ...
+) -> FusedPriceDict: ...
 def algebra_dtype_limits(dtype_name: str) -> tuple[int, int] | None: ...
 def algebra_reduction_fact(
     prim_name: str,
@@ -3124,6 +3200,8 @@ def codegen_plan_attention_launch(
     values_in_key: bool = False,
     dq_only: bool = False,
     delta_form: str | None = None,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> AttentionLaunchPlanDict: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,
@@ -3189,6 +3267,8 @@ def codegen_plan_recurrence_launch(
     uses_pdl: bool = False,
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> RecurrenceLaunchPlanDict: ...
 def codegen_emit_recurrence_step_ptx(
     target_sm: str,
@@ -3259,6 +3339,8 @@ def codegen_plan_recurrence_step_staged(
     gate_limit_hi: float | None = None,
     write_step: bool = False,
     gate_dtype: str | None = None,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> RecurrenceStepStagedPlanDict: ...
 def codegen_emit_recurrence_step_staged_ptx(
     target_sm: str,
@@ -3345,6 +3427,8 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     slots_entries: int = 0,
     slots_turns: int = 0,
     score_tape: bool = False,
+    key_tape: bool = False,
+    query_tape: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,
@@ -3373,6 +3457,8 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     independent: bool = False,
     token_tape: bool = False,
     score_tape: bool = False,
+    key_tape: bool = False,
+    query_tape: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,
@@ -3510,6 +3596,7 @@ def codegen_plan_channel_walk(
     uses_pdl: bool = False,
     span_tokens: int = 0,
     sm_count: int = 0,
+    smem_per_block_optin: int = 0,
     slots_given: int = 0,
     slots_held: int = 0,
 ) -> ChannelWalkPlanDict: ...

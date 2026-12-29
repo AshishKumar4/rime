@@ -65,8 +65,8 @@ pub struct Target {
 }
 
 /// Default CUDA driver PTX ISA ceiling shared by live CUDA devices and offline AOT compilation
-/// when no explicit `driver_ptx` topology option is supplied.
-pub const DEFAULT_DRIVER_PTX: (u16, u16) = (9, 0);
+/// when no explicit `driver_ptx` topology option is supplied (CUDA 12.8 -> PTX 8.7).
+pub const DEFAULT_DRIVER_PTX: (u16, u16) = (8, 7);
 
 /// Parses a `"major.minor"` PTX ISA version string (such as `"9.0"` or `"8.8"`).
 fn parse_ptx_version(text: &str) -> Result<(u16, u16), Error> {
@@ -136,17 +136,16 @@ impl Target {
             }
             (sm, Some(spec))
         } else {
-            let direct = TargetSm::parse_exact(device_name).or_else(|_| {
-                let lower = device_name.to_ascii_lowercase();
-                if let Some(rest) = lower.strip_prefix("sm").filter(|r| !r.starts_with('_')) {
-                    TargetSm::parse_exact(&format!("sm_{rest}a"))
-                        .or_else(|_| TargetSm::parse_exact(&format!("sm_{rest}")))
-                } else if lower.starts_with("sm_") && !lower.ends_with('a') {
-                    TargetSm::parse_exact(&format!("{lower}a"))
-                } else {
-                    Err(rime_facts::FactsError::UnknownTarget(device_name.to_owned()))
-                }
-            });
+            let lower = device_name.to_ascii_lowercase();
+            // Bare generation names without an underscore (`sm90`, `sm100`, `sm103`, `sm86`)
+            // resolve to their accelerated catalog variant when one exists; explicit PTX targets
+            // (`sm_90`, `sm_90a`) stay exact and never silently promote `sm_90` -> `sm_90a`.
+            let direct = if let Some(rest) = lower.strip_prefix("sm").filter(|r| !r.starts_with('_')) {
+                TargetSm::parse_exact(&format!("sm_{rest}a"))
+                    .or_else(|_| TargetSm::parse_exact(&format!("sm_{rest}")))
+            } else {
+                TargetSm::parse_exact(device_name)
+            };
             let sm = direct.map_err(|_| {
                 Error::invalid(format!("unknown offline CUDA topology {spec:?}"))
             })?;
@@ -414,6 +413,8 @@ pub struct Step {
     /// Complete stacks whose initial seed was elided before this straight-line launch:
     /// each `(tensor, remaining)` counts how many subsequent in-place launches complete coverage.
     pub assembling: Vec<(usize, usize)>,
+    /// True when this step was cloned by Rime's memory-budget rematerialization (`ahead::replay`).
+    pub(crate) recomputed: bool,
 }
 
 impl Step {
@@ -424,6 +425,7 @@ impl Step {
             writes: vec![to],
             definitions: Vec::new(),
             assembling: Vec::new(),
+            recomputed: false,
         }
     }
 }
@@ -498,7 +500,22 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     // What does not fit fails where it is compiled, as it would where it ran, and says by how much.
     let (least, most) = (least.unwrap_or_default(), target.memory.unwrap_or_default());
     found.ok_or_else(|| {
-        Error::exhausted(format!("the program takes {least} bytes of each device's memory at least, of {most} it can have"))
+        let assigned = if options.devices.is_empty() {
+            &target.devices[..target.devices.len().min(program.partitions as usize)]
+        } else {
+            &options.devices[..]
+        };
+        let device_ordinal = assigned
+            .iter()
+            .find_map(|&id| target.topology.local(id).ok().map(|ord| ord as i64))
+            .unwrap_or(-1);
+        Error::exhausted_memory(
+            format!("the program takes {least} bytes of each device's memory at least, of {most} it can have"),
+            device_ordinal,
+            least,
+            false,
+            "rime",
+        )
     })
 }
 
@@ -711,25 +728,25 @@ impl Placer<'_> {
     /// The tensor that `value` is in. One of no bytes is computed by nothing.
     fn tensor(&mut self, value: Value) -> usize {
         let value = self.views.is(value);
-        if let Some(tensor) = self.of.get(&value) {
-            return *tensor;
+        if let Some((of, from)) = self.views.within.get(&value).copied() {
+            let of = self.tensor(of);
+            let (of, from) = self.tensors[of].within.map_or((of, from), |(within, at)| (within, at + from));
+            if let Some(&cached) = self.of.get(&value)
+                && self.tensors[cached].within == Some((of, from))
+            {
+                return cached;
+            }
+            let shape = self.program.values[value].clone();
+            let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
+            self.tensors[tensor].within = Some((of, from));
+            self.of.insert(value, tensor);
+            return tensor;
         }
-        let tensor = match self.views.within.get(&value).copied() {
-            Some((of, from)) => self.view(value, of, from),
-            None => self.fresh(value),
-        };
+        if let Some(&tensor) = self.of.get(&value) {
+            return tensor;
+        }
+        let tensor = self.fresh(value);
         self.of.insert(value, tensor);
-        tensor
-    }
-
-    /// A tensor for `value`, which is the bytes of `of` from byte `from`: of those of the tensor whose bytes they are,
-    /// which the caller gives where it gives that one.
-    fn view(&mut self, value: Value, of: Value, from: u64) -> usize {
-        let of = self.tensor(of);
-        let (of, from) = self.tensors[of].within.map_or((of, from), |(within, at)| (within, at + from));
-        let shape = self.program.values[value].clone();
-        let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
-        self.tensors[tensor].within = Some((of, from));
         tensor
     }
 
@@ -799,10 +816,13 @@ impl Placer<'_> {
 
     /// Gives the constants of `frame` tensors, and has nothing else of it computed anywhere yet.
     fn open(&mut self, frame: &Frame) {
-        // One that is written out more than once has new tensors each time.
-        for value in frame.work.iter().flat_map(|work| &work.writes) {
-            self.of.remove(value);
-        }
+        // One that is written out more than once has new tensors each time, including elided
+        // `within` / `same` views rooted in any value redefined by this frame.
+        let redefined: HashSet<Value> = frame.work.iter().flat_map(|work| &work.writes).copied().collect();
+        self.of.retain(|value, _| {
+            let root = self.views.viewed(*value).0;
+            !redefined.contains(value) && !redefined.contains(&root)
+        });
         for (value, constant) in frame.constants() {
             let shape = self.program.values[value].clone();
             let tensor = self.add(&shape, Some(constant), Memory::Elsewhere, Space::Device);
@@ -823,8 +843,10 @@ impl Placer<'_> {
         let mut placed = HashSet::new();
         for (nth, work) in frame.work.iter().enumerate() {
             let updates = work.updates();
-            for &(output, input) in &updates {
-                producers.insert(work.writes[output], (nth, input));
+            if !matches!(work.doing, Doing::Exchange(_) | Doing::Agreed { .. }) {
+                for &(output, input) in &updates {
+                    producers.insert(work.writes[output], (nth, input));
+                }
             }
             let Doing::Loops(loops) = &work.doing else { continue };
             for (output, &result) in work.writes.iter().enumerate() {
@@ -1461,11 +1483,11 @@ impl Placer<'_> {
         let scatter = Exchange { kind: Kind::AllToAll { split: 0, concat: 0 }, groups: what.groups };
         steps.push(Step {
             action: Action::Exchange(gather, vec![shapes[0].clone()]), reads: vec![inputs[0]],
-            writes: vec![sources], definitions: vec![], assembling: Vec::new(),
+            writes: vec![sources], definitions: vec![], assembling: Vec::new(), recomputed: false,
         });
         steps.push(Step {
             action: Action::Exchange(scatter, shapes[2..5].to_vec()), reads: inputs[1..].to_vec(),
-            writes: offsets.clone(), definitions: vec![], assembling: Vec::new(),
+            writes: offsets.clone(), definitions: vec![], assembling: Vec::new(), recomputed: false,
         });
         // The gather and descriptor transpose have matching sender
         // order, so one block per update can land every sender's rows.
@@ -1482,7 +1504,7 @@ impl Placer<'_> {
         assembly: &mut stacks::Assembly,
     ) -> Result<(), Error> {
         let updates = work.updates();
-        let Work { reads, writes, doing } = work;
+        let Work { reads, writes, doing, folded } = work;
         if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
             return Ok(());
         }
@@ -1509,14 +1531,22 @@ impl Placer<'_> {
                 to.extend(scratch.iter().map(|shape| self.workspace(shape)));
                 Action::Launch(kernel)
             }
-            Doing::Loops(loops) => match parameterized {
-                Some((plain, scalars)) => Action::Launch(self.kernel(plain)?.with_scalars(scalars)?),
-                None => Action::Launch(self.kernel(Plain::Loops(*loops))?),
-            },
-            Doing::Phases(phases) => match parameterized {
-                Some((plain, scalars)) => Action::Launch(self.kernel(plain)?.with_scalars(scalars)?),
-                None => Action::Launch(self.kernel(Plain::Phases(*phases))?),
-            },
+            Doing::Loops(loops) => {
+                let kernel = match parameterized {
+                    Some((plain, scalars)) => self.kernel(plain)?.with_scalars(scalars)?,
+                    None => self.kernel(Plain::Loops(*loops))?,
+                };
+                let kernel = if folded.hardware_flops > 0.0 { kernel.with_cost(folded) } else { kernel };
+                Action::Launch(kernel)
+            }
+            Doing::Phases(phases) => {
+                let kernel = match parameterized {
+                    Some((plain, scalars)) => self.kernel(plain)?.with_scalars(scalars)?,
+                    None => self.kernel(Plain::Phases(*phases))?,
+                };
+                let kernel = if folded.hardware_flops > 0.0 { kernel.with_cost(folded) } else { kernel };
+                Action::Launch(kernel)
+            }
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();
@@ -1575,7 +1605,7 @@ impl Placer<'_> {
         assembly.begin(&self.stacks.fresh, &writes, &to, steps.len());
         assembly.finish(&writes, &to, steps.len());
         let definitions = writes.into_iter().enumerate().filter(|(_, v)| self.program.origins.contains_key(v)).collect();
-        steps.push(Step { action, reads: from, writes: to, definitions, assembling: Vec::new() });
+        steps.push(Step { action, reads: from, writes: to, definitions, assembling: Vec::new(), recomputed: false });
         Ok(())
     }
 
@@ -1631,6 +1661,7 @@ impl Placer<'_> {
             writes,
             definitions: Vec::new(),
             assembling: Vec::new(),
+            recomputed: false,
         }
     }
 

@@ -16,13 +16,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
     BlockQuantizePriceOpts, RowPriceSpec, block_quantize_price_opts, gated_read_price_opts,
-    gemm_product_seconds, resolve_row_plan_seconds,
+    gemm_product_seconds_for, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
-use rime_ptx::codegen::gemm::grouped::{
-    GroupedGemmSpec, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
+use rime_ptx::codegen::gemm::hooked::{
+    Hooks, Packing, Read, Stored, infer_output_dtype as infer_gemm_output_dtype, multiplied_as,
 };
-use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
 };
@@ -36,12 +35,17 @@ use rime_ptx::codegen::rows::{
 };
 
 use crate::RewriteOptions;
+use crate::boundary_fusion::{
+    NormPrologueA, SwigluQuantFusion, try_fuse_norm_apart_swiglu,
+    try_fuse_norm_packed_swiglu_or_quant,
+};
 use crate::hook_build::CompiledHook;
 use crate::ir::{
     AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
 };
 use crate::product_fusion::{
-    DenseMatmul, PrologueCapture, match_dense_matmul, match_plain_gemm_composite,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
+    match_plain_gemm_composite, parse_b_layout_str, plan_gemm_launch,
     try_fuse_matmul_with_synthetic_a,
 };
 
@@ -71,16 +75,27 @@ struct SplittableRowNorm {
     row_width_hint: u32,
 }
 
-struct GroupedTgmmConsumer {
+/// Pre-existing unscaled (`scale_mode="none"`) `rime.gemm`, `rime.grouped_gmm`, or
+/// `rime.grouped_tgmm` composite consuming normalized activations on operand 0 (`is_a = true`) or
+/// operand 1 (`GroupedTgmm` `is_a = false`), carrying pre-fused `b_parts=2`, `epilogue="swiglu"`,
+/// `hook`, `gather_mode="gathered_rows"`, `first`, `scatter`, `accumulate`/`inplace`, or
+/// `prologue_b`.
+struct ExistingProductConsumer {
+    kind: GemmKernelKind,
     /// `true` when the normalized activation is operand 0 (`A`, `prologue_a`); `false` for operand 1 (`B`, `prologue_b`).
     is_a: bool,
     attrs: Vec<(String, AttrVal)>,
     epilogue_hook: Option<HookProgram>,
+    other_prologue: Option<(Stored, HookProgram)>,
     epilogue: GemmEpilogue,
     output_dtype: GemmOutputDType,
-    scale_mode: GemmScaleMode,
     gather_mode: GemmGatherMode,
     epilogue_scales: GemmEpilogueScales,
+    b_kn: bool,
+    b_parts: u8,
+    round_pre_act: bool,
+    first: bool,
+    scatter: bool,
     accumulate: bool,
     tiled_scales: bool,
     persistent: bool,
@@ -98,11 +113,13 @@ struct GroupedTgmmConsumer {
     groups: u32,
     cons_rows: u64,
     cons_cols: u64,
+    /// Operand insertion slot for the new prologue's sides (strictly before `b_sides`, `first`, `scatter`).
+    sides_insert_at: usize,
 }
 
 enum ConsumerKind {
     Matmul(DenseMatmul),
-    GroupedTgmm(GroupedTgmmConsumer),
+    ExistingProduct(ExistingProductConsumer),
     GatedRead {
         attrs: Vec<(String, AttrVal)>,
         ways: u32,
@@ -476,21 +493,33 @@ fn try_split_row_norm(
                 ConsumerKind::Matmul(mm)
             }
             Op::Composite { name, version: 1, attrs } if name == "rime.gemm" => {
-                let mm = match_plain_gemm_composite(graph, uid, attrs, false)?;
-                if mm.a_val != consumed_val || mm.b_val == consumed_val {
-                    return None;
+                if let Some(mm) = match_plain_gemm_composite(graph, uid, attrs, false)
+                    && mm.a_val == consumed_val
+                    && mm.b_val != consumed_val
+                {
+                    ConsumerKind::Matmul(mm)
+                } else {
+                    ConsumerKind::ExistingProduct(match_existing_product(
+                        graph, uid, GemmKernelKind::Dense, attrs, consumed_val,
+                    )?)
                 }
-                ConsumerKind::Matmul(mm)
             }
             Op::Composite { name, version: 1, attrs } if name == "rime.grouped_gmm" => {
-                let mm = match_plain_gemm_composite(graph, uid, attrs, true)?;
-                if mm.a_val != consumed_val || mm.b_val == consumed_val {
-                    return None;
+                if let Some(mm) = match_plain_gemm_composite(graph, uid, attrs, true)
+                    && mm.a_val == consumed_val
+                    && mm.b_val != consumed_val
+                {
+                    ConsumerKind::Matmul(mm)
+                } else {
+                    ConsumerKind::ExistingProduct(match_existing_product(
+                        graph, uid, GemmKernelKind::GroupedGmm, attrs, consumed_val,
+                    )?)
                 }
-                ConsumerKind::Matmul(mm)
             }
             Op::Composite { name, version: 1, attrs } if name == "rime.grouped_tgmm" => {
-                ConsumerKind::GroupedTgmm(match_grouped_tgmm(graph, uid, attrs, consumed_val)?)
+                ConsumerKind::ExistingProduct(match_existing_product(
+                    graph, uid, GemmKernelKind::GroupedTgmm, attrs, consumed_val,
+                )?)
             }
             Op::Composite { name, version: 1, attrs } if name == "rime.gated_read" => {
                 match_gated_read(graph, uid, attrs, consumed_val)?
@@ -536,138 +565,219 @@ fn try_split_row_norm(
         local_claimed.insert(c.node_id);
     }
 
+    let allowed_matmuls: HashSet<NodeId> = consumers
+        .iter()
+        .filter(|c| matches!(c.kind, ConsumerKind::Matmul(_)))
+        .map(|c| c.node_id)
+        .collect();
+    let mut handled: HashSet<NodeId> = HashSet::new();
+    let make_synth = |m: u64, k: u64| -> Option<PrologueCapture> {
+        let root_mma = source_dtype.to_stored_mma_dtype()?;
+        let hook = build_norm_prologue_hook(
+            norm, m, k, out_dtype, out_hdt, weight_dtype, weight_hdt,
+        )?;
+        Some(PrologueCapture {
+            root_val: source_val,
+            root_stored: Stored::Elements(root_mma),
+            hook,
+            all_nodes: Vec::new(),
+        })
+    };
+
+    // Pre-pass: pair split gate/up matmul consumers of the same `row_norm_fwd` feeding SwiGLU
+    // (+ optional block_quantize) into ONE `b_parts=2, epilogue="swiglu", prologue_a=...` launch
+    // so `x`, `msq`, and `w` are read and normalized once instead of twice.
+    if allowed_matmuls.len() >= 2 {
+        for consumer in &consumers {
+            if handled.contains(&consumer.node_id) {
+                continue;
+            }
+            let ConsumerKind::Matmul(mm) = &consumer.kind else { continue };
+            let Some(synth) = make_synth(mm.m, mm.k) else { continue };
+            let mut pair_claimed = local_claimed.clone();
+            for &mid in &allowed_matmuls {
+                if !handled.contains(&mid) {
+                    pair_claimed.remove(&mid);
+                }
+            }
+            let Some(fusion) = try_fuse_norm_apart_swiglu(
+                graph, index, target, options, &pair_claimed, &allowed_matmuls, mm,
+                NormPrologueA { capture: &synth, accurate: norm.accurate },
+            ) else {
+                continue;
+            };
+            if fusion.matmul_nodes.iter().any(|mid| handled.contains(mid)) {
+                continue;
+            }
+            if let Some((mut rep, delta_s)) =
+                price_norm_swiglu_fusion(graph, target, options, admit_single, &synth, fusion)
+            {
+                rep.estimated_saved_seconds = 0.0;
+                total_consumer_delta_s += delta_s;
+                for &mid in &rep.replaced_nodes {
+                    if allowed_matmuls.contains(&mid) {
+                        handled.insert(mid);
+                    }
+                    local_claimed.insert(mid);
+                }
+                dependents.push(rep);
+            }
+        }
+    }
+
     for consumer in &consumers {
+        if handled.contains(&consumer.node_id) {
+            continue;
+        }
         local_claimed.remove(&consumer.node_id);
         let (mut rep, consumer_delta_s) = match &consumer.kind {
             ConsumerKind::Matmul(mm) => {
-                let root_mma = source_dtype.to_stored_mma_dtype()?;
-                let hook = build_norm_prologue_hook(
-                    norm,
-                    mm.m,
-                    mm.k,
-                    out_dtype,
-                    out_hdt,
-                    weight_dtype,
-                    weight_hdt,
-                )?;
-                let synth = PrologueCapture {
-                    root_val: source_val,
-                    root_stored: Stored::Elements(root_mma),
-                    hook,
-                    all_nodes: Vec::new(),
-                };
-                let mut mm_prec = mm.clone();
-                mm_prec.controls.accurate |= norm.accurate;
-                let cand = try_fuse_matmul_with_synthetic_a(
-                    graph,
-                    index,
-                    target,
-                    options,
-                    admit_single,
-                    &local_claimed,
-                    consumer.node_id,
-                    &mm_prec,
-                    synth,
-                )?;
-                (cand.replacement, cand.cost_delta_seconds)
+                let synth = make_synth(mm.m, mm.k)?;
+                // First try packed SwiGLU / post-GEMM block_quantize + `prologue_a` so packed
+                // MLP projections absorb both the norm prologue and SwiGLU/quant epilogue at once.
+                if let Some(fusion) = try_fuse_norm_packed_swiglu_or_quant(
+                    graph, index, target, options, &local_claimed, consumer.node_id, mm,
+                    NormPrologueA { capture: &synth, accurate: norm.accurate },
+                ) && let Some(priced) =
+                    price_norm_swiglu_fusion(graph, target, options, admit_single, &synth, fusion)
+                {
+                    priced
+                } else {
+                    let mut mm_prec = mm.clone();
+                    mm_prec.controls.accurate |= norm.accurate;
+                    let cand = try_fuse_matmul_with_synthetic_a(
+                        graph, index, target, options, admit_single,
+                        &local_claimed, consumer.node_id, &mm_prec, synth,
+                    )?;
+                    (cand.replacement, cand.cost_delta_seconds)
+                }
             }
-            ConsumerKind::GroupedTgmm(tgmm) => {
+            ConsumerKind::ExistingProduct(prod) => {
                 let source_mma = source_dtype.to_stored_mma_dtype()?;
                 let out_mma = out_dtype.to_mma_dtype()?;
                 let hook = build_norm_prologue_hook(
-                    norm,
-                    tgmm.cons_rows,
-                    tgmm.cons_cols,
-                    out_dtype,
-                    out_hdt,
-                    weight_dtype,
-                    weight_hdt,
+                    norm, prod.cons_rows, prod.cons_cols,
+                    out_dtype, out_hdt, weight_dtype, weight_hdt,
                 )?;
-                let fused_accurate = options.accurate || norm.accurate || tgmm.accurate;
+                let fused_accurate = options.accurate || norm.accurate || prod.accurate;
                 // Pin deterministic split count identically for bare and fused plans (matching
                 // `product_fusion.rs` and PJRT) so neither side prices a fictitious split pair.
-                let requested_splits = if options.deterministic {
-                    crate::deterministic_splits(tgmm.requested_splits)?
+                let requested_splits = if matches!(prod.kind, GemmKernelKind::GroupedGmm) {
+                    0
+                } else if options.deterministic {
+                    crate::deterministic_splits(prod.requested_splits)?
                 } else {
-                    tgmm.requested_splits
+                    prod.requested_splits
                 };
                 let bare_req = GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedTgmm,
+                    kind: prod.kind,
                     dtype: out_mma,
-                    output_dtype: tgmm.output_dtype,
-                    epilogue: tgmm.epilogue,
-                    scale_mode: tgmm.scale_mode,
-                    gather_mode: tgmm.gather_mode,
-                    m: tgmm.m,
-                    n: tgmm.n,
-                    k: tgmm.k,
-                    groups: tgmm.groups,
-                    accumulate: tgmm.accumulate,
-                    tiled_scales: tgmm.tiled_scales,
-                    persistent: tgmm.persistent,
-                    uses_pdl: tgmm.uses_pdl,
-                    uses_clc: tgmm.uses_clc,
-                    accurate: options.accurate || tgmm.accurate,
-                    requested_tile_m: tgmm.requested_tile_m,
-                    requested_tile_n: tgmm.requested_tile_n,
-                    requested_tile_k: tgmm.requested_tile_k,
-                    requested_stages: tgmm.requested_stages,
+                    output_dtype: prod.output_dtype,
+                    epilogue: prod.epilogue,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: prod.gather_mode,
+                    m: prod.m,
+                    n: prod.n,
+                    k: prod.k,
+                    groups: prod.groups,
+                    accumulate: prod.accumulate,
+                    tiled_scales: prod.tiled_scales,
+                    persistent: prod.persistent,
+                    uses_pdl: prod.uses_pdl,
+                    uses_clc: prod.uses_clc,
+                    accurate: options.accurate || prod.accurate,
+                    requested_tile_m: prod.requested_tile_m,
+                    requested_tile_n: prod.requested_tile_n,
+                    requested_tile_k: prod.requested_tile_k,
+                    requested_stages: prod.requested_stages,
                     requested_splits,
                 };
-                let fused_req = GemmPlanRequest {
-                    accurate: fused_accurate,
-                    ..bare_req
+                let fused_req = GemmPlanRequest { accurate: fused_accurate, ..bare_req };
+                let node = graph.node(consumer.node_id);
+                let (eff_b_kn, b_tr_node) = if prod.is_a
+                    && prod.b_parts == 1
+                    && prod.other_prologue.is_none()
+                    && !prod.epilogue_scales.has_b_tensor_scale
+                    && !prod.epilogue_scales.has_b_column_scales
+                    && matches!(prod.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+                    && let Some(&b_val) = node.operands.get(1)
+                {
+                    let grouped = matches!(prod.kind, GemmKernelKind::GroupedGmm);
+                    let (ub_val, ub_kn, ub_tid, ub_bytes) =
+                        crate::boundary_fusion::unwrap_gemm_b_transpose(
+                            graph, index, &local_claimed, b_val, prod.b_kn, grouped,
+                        );
+                    if let Some(tid) = ub_tid {
+                        let check_set: HashSet<NodeId> = [consumer.node_id, tid].into_iter().collect();
+                        let aliased = b_val == source_val
+                            || node.operands.iter().enumerate().any(|(i, &v)| i != 1 && v == b_val)
+                            || hook.sides.iter().any(|s| s.value == Some(b_val));
+                        if !aliased && !index.escapes(b_val, &check_set) {
+                            (ub_kn, Some((ub_val, tid, ub_bytes)))
+                        } else {
+                            (prod.b_kn, None)
+                        }
+                    } else {
+                        (prod.b_kn, None)
+                    }
+                } else {
+                    (prod.b_kn, None)
                 };
-                let make_spec = |req: GemmPlanRequest| GroupedGemmSpec {
-                    target_sm: target.target_sm,
-                    req,
-                    b_kn: false,
-                    b_parts: 1,
-                    epilogue_scales: tgmm.epilogue_scales,
-                    input_tiled_scales: false,
-                    round_pre_act: false,
+                let bare_opts = GemmLaunchOptions {
+                    b_kn: prod.b_kn,
+                    b_parts: prod.b_parts,
+                    epilogue_scales: prod.epilogue_scales,
+                    round_pre_act: prod.round_pre_act,
+                    first: prod.first,
+                    scatter: prod.scatter,
+                    deterministic: options.deterministic,
                 };
-                let plan_tgmm_seconds = |req: GemmPlanRequest, hooks: Hooks<'_>| -> Option<Option<f64>> {
-                    let spec = make_spec(req);
-                    let (kernel, split) = match plan_grouped_tgmm_pair(spec, target, hooks).ok()? {
-                        Some(pair) => (pair.sums, true),
-                        None => (plan_grouped_tgmm_called(spec, target, hooks).ok()?, false),
-                    };
-                    gemm_product_seconds(&req, kernel.launch_plan.as_ref()?, &target, spec.b_kn, hooks, split).ok()
-                };
+                let fused_opts = GemmLaunchOptions { b_kn: eff_b_kn, ..bare_opts };
                 let read = Read { stored: Stored::Elements(source_mma), program: &hook.program };
+                let other_read = prod
+                    .other_prologue
+                    .as_ref()
+                    .map(|(stored, prog)| Read { stored: *stored, program: prog });
                 let hooks_fused = Hooks {
-                    epilogue: tgmm.epilogue_hook.as_ref(),
-                    a: tgmm.is_a.then_some(read),
-                    b: (!tgmm.is_a).then_some(read),
+                    epilogue: prod.epilogue_hook.as_ref(),
+                    a: if prod.is_a { Some(read) } else { other_read },
+                    b: if prod.is_a { other_read } else { Some(read) },
                 };
                 let hooks_bare = Hooks {
-                    epilogue: tgmm.epilogue_hook.as_ref(),
-                    a: None,
-                    b: None,
+                    epilogue: prod.epilogue_hook.as_ref(),
+                    a: if prod.is_a { None } else { other_read },
+                    b: if prod.is_a { other_read } else { None },
                 };
-                let fused_secs = plan_tgmm_seconds(fused_req, hooks_fused)?;
-                let bare_secs = plan_tgmm_seconds(bare_req, hooks_bare)?;
-                let node = graph.node(consumer.node_id);
-                let replace_idx = usize::from(!tgmm.is_a);
+                let (fused_k, fused_split) = plan_gemm_launch(target, fused_req, fused_opts, hooks_fused)?;
+                let (bare_k, bare_split) = plan_gemm_launch(target, bare_req, bare_opts, hooks_bare)?;
+                let fused_secs = gemm_product_seconds_for(
+                    &fused_req, fused_k.launch_plan.as_ref()?, &target,
+                    eff_b_kn, hooks_fused, prod.epilogue_scales.has_b_column_scales, fused_split,
+                ).ok()?;
+                let bare_secs = gemm_product_seconds_for(
+                    &bare_req, bare_k.launch_plan.as_ref()?, &target,
+                    prod.b_kn, hooks_bare, prod.epilogue_scales.has_b_column_scales, bare_split,
+                ).ok()?;
+                let replace_idx = usize::from(!prod.is_a);
                 let mut operands: Vec<SlotShape> = node
                     .operands
                     .iter()
                     .enumerate()
                     .map(|(i, &val)| {
                         if i == replace_idx {
-                            SlotShape::bound(
-                                source_val,
-                                source_dtype,
-                                vec![tgmm.cons_rows, tgmm.cons_cols],
-                            )
+                            SlotShape::bound(source_val, source_dtype, vec![prod.cons_rows, prod.cons_cols])
+                        } else if i == 1
+                            && let Some((ub_val, _, _)) = b_tr_node
+                        {
+                            let sh = graph.value_shape(ub_val);
+                            SlotShape::bound(ub_val, sh.dtype, sh.dims.clone())
                         } else {
                             let sh = graph.value_shape(val);
                             SlotShape::bound(val, sh.dtype, sh.dims.clone())
                         }
                     })
                     .collect();
-                operands.extend(hook.sides.iter().cloned());
+                operands.splice(prod.sides_insert_at..prod.sides_insert_at, hook.sides.iter().cloned());
                 let results: Vec<SlotShape> = node
                     .results
                     .iter()
@@ -676,27 +786,45 @@ fn try_split_row_norm(
                         SlotShape::bound(val, sh.dtype, sh.dims.clone())
                     })
                     .collect();
-                let mut attrs: Vec<(String, AttrVal)> = tgmm
+                let mut attrs: Vec<(String, AttrVal)> = prod
                     .attrs
                     .iter()
-                    .filter(|(k, _)| k != "accurate" && k != "requested_splits")
+                    .filter(|(k, _)| {
+                        k != "accurate"
+                            && k != "requested_splits"
+                            && (b_tr_node.is_none() || k != "b_layout")
+                    })
                     .cloned()
                     .collect();
-                attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
-                if fused_req.requested_splits > 0 {
+                if b_tr_node.is_some() {
                     attrs.push((
-                        "requested_splits".to_owned(),
-                        AttrVal::I64(i64::from(fused_req.requested_splits)),
+                        "b_layout".to_owned(),
+                        AttrVal::Str(if eff_b_kn { "kn" } else { "nk" }.to_owned()),
                     ));
                 }
+                attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
+                if !matches!(prod.kind, GemmKernelKind::GroupedGmm) && fused_req.requested_splits > 0 {
+                    attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(fused_req.requested_splits))));
+                }
                 attrs.push((
-                    if tgmm.is_a { "prologue_a" } else { "prologue_b" }.to_owned(),
+                    if prod.is_a { "prologue_a" } else { "prologue_b" }.to_owned(),
                     AttrVal::Str(hook.program.canonical()),
                 ));
+                let composite_name = match prod.kind {
+                    GemmKernelKind::Dense => "rime.gemm",
+                    GemmKernelKind::GroupedGmm => "rime.grouped_gmm",
+                    GemmKernelKind::GroupedTgmm => "rime.grouped_tgmm",
+                    _ => return None,
+                };
+                let mut replaced_nodes = vec![consumer.node_id];
+                if let Some((_, tid, _)) = b_tr_node {
+                    replaced_nodes.push(tid);
+                    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+                }
                 let rep = Replacement {
                     anchor: consumer.node_id,
-                    replaced_nodes: vec![consumer.node_id],
-                    composite_name: "rime.grouped_tgmm".to_owned(),
+                    replaced_nodes,
+                    composite_name: composite_name.to_owned(),
                     attrs,
                     operands,
                     results,
@@ -713,12 +841,15 @@ fn try_split_row_norm(
                     .filter_map(|s| s.value)
                     .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
                     .sum();
-                let tgmm_delta_s = match (fused_secs, bare_secs) {
-                    (Some(fused_s), Some(bare_s)) => fused_s - bare_s,
+                let tr_saved_s = b_tr_node.map_or(0.0, |(_, _, bytes)| {
+                    crate::kernel_launch_seconds(target) + (bytes.saturating_mul(2) as f64) / bw
+                });
+                let prod_delta_s = match (fused_secs, bare_secs) {
+                    (Some(fused_s), Some(bare_s)) => (fused_s - bare_s) - tr_saved_s,
                     _ if options.use_cost_gate => return None,
-                    _ => (side_bytes as f64) / bw,
+                    _ => (side_bytes as f64) / bw - tr_saved_s,
                 };
-                (rep, tgmm_delta_s)
+                (rep, prod_delta_s)
             }
             ConsumerKind::GatedRead {
                 attrs: orig_attrs,
@@ -1025,30 +1156,75 @@ fn try_split_row_norm(
     Some((dependents, norm_rep, view_nodes))
 }
 
-fn match_grouped_tgmm(
+fn price_norm_swiglu_fusion(
+    graph: &Graph,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit_single: &dyn Fn(&Replacement) -> bool,
+    synth: &PrologueCapture,
+    fusion: SwigluQuantFusion,
+) -> Option<(Replacement, f64)> {
+    let read_a = Read { stored: synth.root_stored, program: &synth.hook.program };
+    let fused_secs = fusion.plan_and_quote_fused(target, Some(read_a), fusion.fused_accurate)?;
+    if !admit_single(&fusion.replacement) {
+        return None;
+    }
+
+    // Compare against the best non-split baseline: under `use_cost_gate`, `boundary_fusion`
+    // declines slower fused SwiGLU/quant schedules, so the baseline is `min(boundary_fused, unfused)`.
+    let base_secs = fusion.cost_gated_baseline_seconds(graph, target, options)?;
+    let delta_s = match (fused_secs, base_secs) {
+        (Some(fused_s), Some(base_s)) => fused_s - base_s,
+        _ if options.use_cost_gate => return None,
+        _ => {
+            let side_bytes: u64 = synth
+                .hook
+                .sides
+                .iter()
+                .filter_map(|s| s.value)
+                .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+                .sum();
+            (side_bytes as f64) / crate::dram_bytes_per_sec(target)
+        }
+    };
+    Some((fusion.replacement, delta_s))
+}
+
+fn match_existing_product(
     graph: &Graph,
     node_id: NodeId,
+    kind: GemmKernelKind,
     attrs: &[(String, AttrVal)],
     consumed_val: ValueId,
-) -> Option<GroupedTgmmConsumer> {
+) -> Option<ExistingProductConsumer> {
     let node = graph.node(node_id);
-    if node.operands.len() < 3 || node.results.is_empty() {
+    let min_ops = if matches!(kind, GemmKernelKind::Dense) { 2 } else { 3 };
+    if node.operands.len() < min_ops || node.results.is_empty() {
         return None;
     }
     let is_a = if node.operands[0] == consumed_val {
         true
-    } else if node.operands[1] == consumed_val {
+    } else if matches!(kind, GemmKernelKind::GroupedTgmm) && node.operands[1] == consumed_val {
         false
     } else {
         return None;
     };
+
     let mut epilogue_hook: Option<HookProgram> = None;
+    let mut prologue_a: Option<HookProgram> = None;
+    let mut prologue_b: Option<HookProgram> = None;
+    let mut prologue_b_packing: Option<&str> = None;
     let mut epilogue = GemmEpilogue::Plain;
     let mut explicit_output_dtype: Option<GemmOutputDType> = None;
-    let mut scale_mode = GemmScaleMode::None;
     let mut gather_mode = GemmGatherMode::None;
     let mut epilogue_scales = GemmEpilogueScales::default();
-    let mut accumulate = false;
+    let mut b_kn = DEFAULT_B_LAYOUT_KN;
+    let mut b_parts = 1u8;
+    let mut round_pre_act = false;
+    let mut first = false;
+    let mut scatter = false;
+    let mut accumulate_attr: Option<bool> = None;
+    let mut inplace = false;
     let mut tiled_scales = false;
     let mut persistent = true;
     let mut uses_pdl = false;
@@ -1066,8 +1242,28 @@ fn match_grouped_tgmm(
     };
     for (k, v) in attrs {
         match k.as_str() {
-            "prologue_a" | "prologue_b" | "prologue_a_packing" | "prologue_b_packing"
-            | "input_dtype" => return None,
+            "prologue_a_packing" | "input_dtype" => return None,
+            "prologue_a" => {
+                if is_a {
+                    return None;
+                }
+                let AttrVal::Str(s) = v else { return None };
+                prologue_a = Some(HookProgram::parse(s).ok()?);
+            }
+            "prologue_b" => {
+                if !is_a {
+                    return None;
+                }
+                let AttrVal::Str(s) = v else { return None };
+                prologue_b = Some(HookProgram::parse(s).ok()?);
+            }
+            "prologue_b_packing" => {
+                if !is_a || matches!(kind, GemmKernelKind::GroupedTgmm) {
+                    return None;
+                }
+                let AttrVal::Str(s) = v else { return None };
+                prologue_b_packing = Some(s.as_str());
+            }
             "hook" => {
                 let AttrVal::Str(s) = v else { return None };
                 epilogue_hook = Some(HookProgram::parse(s).ok()?);
@@ -1081,12 +1277,29 @@ fn match_grouped_tgmm(
                 explicit_output_dtype = Some(GemmOutputDType::from_str_name(s).ok()?);
             }
             "scale_mode" => {
-                let AttrVal::Str(s) = v else { return None };
-                scale_mode = GemmScaleMode::from_str_name(s).ok()?;
+                // `hooked.rs:487` rejects any non-`None` `scale_mode` when an operand read hook is present.
+                if !matches!(v, AttrVal::Str(s) if s == "none") {
+                    return None;
+                }
             }
             "gather_mode" => {
                 let AttrVal::Str(s) = v else { return None };
                 gather_mode = GemmGatherMode::from_str_name(s).ok()?;
+            }
+            "b_layout" => {
+                let AttrVal::Str(s) = v else { return None };
+                b_kn = parse_b_layout_str(s)?;
+                if b_kn && matches!(kind, GemmKernelKind::GroupedTgmm) {
+                    return None;
+                }
+            }
+            "b_parts" => {
+                let parts = req_u32(v)?;
+                b_parts = match parts {
+                    1 => 1,
+                    2 if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) => 2,
+                    _ => return None,
+                };
             }
             "has_a_tensor_scale" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -1101,13 +1314,46 @@ fn match_grouped_tgmm(
                 epilogue_scales.has_b_column_scales = *b;
             }
             "has_out_tensor_scale_buf" => {
-                if *v != AttrVal::Bool(false) {
+                let AttrVal::Bool(b) = v else { return None };
+                if *b && !matches!(kind, GemmKernelKind::Dense) {
+                    return None;
+                }
+                epilogue_scales.has_out_tensor_scale_buf = *b;
+            }
+            "out_tensor_scale" => {
+                let AttrVal::F64(f) = v else { return None };
+                if !f.is_finite() || !matches!(kind, GemmKernelKind::Dense) {
                     return None;
                 }
             }
             "accumulate" => {
                 let AttrVal::Bool(b) = v else { return None };
-                accumulate = *b;
+                accumulate_attr = Some(*b);
+            }
+            "inplace" => {
+                let AttrVal::Bool(b) = v else { return None };
+                inplace = *b;
+            }
+            "first" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if *b && !matches!(kind, GemmKernelKind::GroupedGmm) {
+                    return None;
+                }
+                first = *b;
+            }
+            "scatter" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if *b && !matches!(kind, GemmKernelKind::GroupedGmm) {
+                    return None;
+                }
+                scatter = *b;
+            }
+            "round_pre_act" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if *b && matches!(kind, GemmKernelKind::GroupedTgmm) {
+                    return None;
+                }
+                round_pre_act = *b;
             }
             "tiled_scales" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -1134,78 +1380,161 @@ fn match_grouped_tgmm(
             "requested_tile_k" => requested_tile_k = req_u32(v)?,
             "requested_stages" => requested_stages = req_u32(v)?,
             "requested_splits" => requested_splits = req_u32(v)?,
-            "b_layout" => {
-                if *v != AttrVal::Str("nk".to_owned()) {
-                    return None;
-                }
-            }
-            "b_parts" => {
-                if *v != AttrVal::I64(1) {
-                    return None;
-                }
-            }
-            "first" | "scatter" | "round_pre_act" | "inplace" => {
-                if *v != AttrVal::Bool(false) {
-                    return None;
-                }
+            "explicit" if matches!(kind, GemmKernelKind::Dense) => {
+                let AttrVal::Bool(_) = v else { return None };
             }
             _ => return None,
         }
     }
-    if matches!(
-        scale_mode,
-        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
-    ) {
+    let accumulate = accumulate_attr.unwrap_or(inplace);
+    if inplace && !accumulate {
         return None;
+    }
+    if matches!(kind, GemmKernelKind::GroupedGmm) && requested_splits != 0 {
+        return None;
+    }
+    let consumed_mma = graph.value_shape(consumed_val).dtype.to_mma_dtype()?;
+    let other_prologue = if is_a {
+        match (prologue_b, prologue_b_packing) {
+            (None, Some(_)) => return None,
+            (None, None) => None,
+            (Some(prog), packing) => {
+                if multiplied_as(&prog)? != consumed_mma {
+                    return None;
+                }
+                let b_dt = graph.value_shape(node.operands[1]).dtype;
+                let stored = match (packing, b_dt) {
+                    (Some(text), Dtype::U32) => Stored::Packed(Packing::parse(text)?),
+                    (None, dt) => Stored::Elements(dt.to_stored_mma_dtype()?),
+                    _ => return None,
+                };
+                Some((stored, prog))
+            }
+        }
+    } else {
+        match prologue_a {
+            None => None,
+            Some(prog) => {
+                if multiplied_as(&prog)? != consumed_mma {
+                    return None;
+                }
+                let a_dt = graph.value_shape(node.operands[0]).dtype;
+                Some((Stored::Elements(a_dt.to_stored_mma_dtype()?), prog))
+            }
+        }
+    };
+    if other_prologue.is_none()
+        && graph.value_shape(node.operands[usize::from(is_a)]).dtype.to_mma_dtype()? != consumed_mma
+    {
+        return None;
+    }
+    if b_parts == 2 {
+        if other_prologue.is_some() {
+            return None;
+        }
+        let b1 = graph.value_shape(*node.operands.get(1)?);
+        let b2 = graph.value_shape(*node.operands.get(2)?);
+        if b1.dtype != b2.dtype || b1.dims != b2.dims {
+            return None;
+        }
     }
     let a_sh = graph.value_shape(node.operands[0]);
     let b_sh = graph.value_shape(node.operands[1]);
-    let off_sh = graph.value_shape(node.operands[2]);
-    if a_sh.rank() != 2 || b_sh.rank() != 2 || off_sh.rank() != 1 || off_sh.dims[0] < 2 {
-        return None;
-    }
-    let m_raw = if matches!(
-        gather_mode,
-        GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth
-    ) {
-        let tbl = graph.value_shape(*node.operands.get(3)?);
-        if tbl.rank() != 1 {
-            return None;
+    let (m_raw, n_raw, k_raw, g_raw, cons_rows, cons_cols) = match kind {
+        GemmKernelKind::Dense => {
+            if !matches!(gather_mode, GemmGatherMode::None) || a_sh.rank() != 2 || b_sh.rank() != 2 {
+                return None;
+            }
+            let b_n = b_sh.dims[usize::from(b_kn)].checked_mul(u64::from(b_parts))?;
+            (a_sh.dims[0], b_n, a_sh.dims[1], 1u64, a_sh.dims[0], a_sh.dims[1])
         }
-        tbl.dims[0]
-    } else {
-        a_sh.dims[0]
+        GemmKernelKind::GroupedGmm => {
+            if !matches!(gather_mode, GemmGatherMode::None | GemmGatherMode::GatheredRows)
+                || a_sh.rank() != 2
+                || b_sh.rank() != 3
+            {
+                return None;
+            }
+            let past = usize::from(b_parts) - 1;
+            let off_sh = graph.value_shape(*node.operands.get(2 + past)?);
+            if off_sh.rank() != 1 || off_sh.dims[0] < 2 {
+                return None;
+            }
+            let m_raw = if matches!(gather_mode, GemmGatherMode::GatheredRows) {
+                let g_sh = graph.value_shape(*node.operands.get(past + 3)?);
+                if g_sh.rank() != 1 {
+                    return None;
+                }
+                g_sh.dims[0]
+            } else {
+                a_sh.dims[0]
+            };
+            let g_raw = if first { off_sh.dims[0] - 1 } else { b_sh.dims[0] };
+            let w_n = b_sh.dims[1 + usize::from(b_kn)].checked_mul(u64::from(b_parts))?;
+            (m_raw, w_n, a_sh.dims[1], g_raw, a_sh.dims[0], a_sh.dims[1])
+        }
+        GemmKernelKind::GroupedTgmm => {
+            let off_sh = graph.value_shape(*node.operands.get(2)?);
+            if a_sh.rank() != 2 || b_sh.rank() != 2 || off_sh.rank() != 1 || off_sh.dims[0] < 2 {
+                return None;
+            }
+            let m_raw = if matches!(gather_mode, GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth) {
+                let tbl = graph.value_shape(*node.operands.get(3)?);
+                if tbl.rank() != 1 {
+                    return None;
+                }
+                tbl.dims[0]
+            } else {
+                a_sh.dims[0]
+            };
+            let (cr, cc) = if is_a { (a_sh.dims[0], a_sh.dims[1]) } else { (b_sh.dims[0], b_sh.dims[1]) };
+            (m_raw, a_sh.dims[1], b_sh.dims[1], off_sh.dims[0] - 1, cr, cc)
+        }
+        _ => return None,
     };
     let m = u32::try_from(m_raw).ok().filter(|&x| x > 0)?;
-    let n = u32::try_from(a_sh.dims[1]).ok().filter(|&x| x > 0)?;
-    let k = u32::try_from(b_sh.dims[1]).ok().filter(|&x| x > 0)?;
-    let groups = u32::try_from(off_sh.dims[0] - 1).ok().filter(|&x| x > 0)?;
+    let n = u32::try_from(n_raw).ok().filter(|&x| x > 0)?;
+    let k = u32::try_from(k_raw).ok().filter(|&x| x > 0)?;
+    let groups = u32::try_from(g_raw).ok().filter(|&x| x > 0)?;
+
+    let further = epilogue_hook.as_ref().map_or(0, |p| p.outputs().len().saturating_sub(1));
+    let own_len = node.results.len().checked_sub(further).filter(|&len| len > 0)?;
     let output_dtype = match explicit_output_dtype {
         Some(dt) => dt,
-        None => match graph.value_shape(node.results[0]).dtype {
-            Dtype::Bf16 => GemmOutputDType::Bf16,
-            Dtype::F16 => GemmOutputDType::F16,
-            Dtype::F32 => GemmOutputDType::F32,
-            _ => return None,
-        },
+        None => {
+            let r0 = graph.value_shape(node.results[0]);
+            infer_gemm_output_dtype(r0.dtype.to_buffer_dtype()?, &r0.dims, own_len, n, epilogue)?
+        }
     };
     if tiled_scales && !output_dtype.is_block_quant() {
         return None;
     }
-    let (cons_rows, cons_cols) = if is_a {
-        (a_sh.dims[0], a_sh.dims[1])
+    let tail_len = if is_a {
+        other_prologue.as_ref().map_or(0, |(_, p)| p.sides().len())
     } else {
-        (b_sh.dims[0], b_sh.dims[1])
-    };
-    Some(GroupedTgmmConsumer {
+        0
+    } + usize::from(first)
+        + usize::from(scatter);
+    let sides_insert_at = node.operands.len().checked_sub(tail_len)?;
+    if sides_insert_at < min_ops + usize::from(b_parts - 1) {
+        return None;
+    }
+
+    Some(ExistingProductConsumer {
+        kind,
         is_a,
         attrs: attrs.to_vec(),
         epilogue_hook,
+        other_prologue,
         epilogue,
         output_dtype,
-        scale_mode,
         gather_mode,
         epilogue_scales,
+        b_kn,
+        b_parts,
+        round_pre_act,
+        first,
+        scatter,
         accumulate,
         tiled_scales,
         persistent,
@@ -1223,6 +1552,7 @@ fn match_grouped_tgmm(
         groups,
         cons_rows,
         cons_cols,
+        sides_insert_at,
     })
 }
 

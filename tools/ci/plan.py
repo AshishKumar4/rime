@@ -8,28 +8,41 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 RUST_SHARD_COUNT = 5
-ALL_RUST_SHARD_CELLS = frozenset(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))
-ZERO_SHA = "0" * 40
 VALID_JOBS = frozenset({"all", "rust", "packages", "verus", "miri", "kani", "lean"})
 
 PACKAGE_X86_64 = {"name": "linux-x86_64", "os": "ubuntu-latest", "glibc": "2.28"}
 PACKAGE_AARCH64 = {"name": "linux-aarch64", "os": "ubuntu-24.04-arm", "glibc": "2.28"}
 
+ALGEBRA_KANI_SHARES = 4
+"""The runners rime-algebra's harnesses share (`tools/ci/kani_share.py`): 25 minutes of a checker's time, the dearest 2.3,
+of which a runner's two cores do two minutes a minute."""
+
 KANI_CELLS: tuple[tuple[str, dict[str, str]], ...] = (
-    ("algebra-proofs", {"part": "rime-algebra", "crates": "rime-algebra"}),
+    *(
+        (f"algebra-proofs-{i}", {"part": f"rime-algebra {i}/{ALGEBRA_KANI_SHARES}", "crates": "rime-algebra",
+                                 "share": f"{i}/{ALGEBRA_KANI_SHARES}"})
+        for i in range(1, ALGEBRA_KANI_SHARES + 1)
+    ),
+    ("ptx-proofs", {"part": "rime-ptx", "crates": "rime-ptx"}),
     (
         "crate-proofs",
         {
             "part": "the other crates",
-            "crates": "rime-facts rime-canon rime-schedule rime-ptx rime-fusion rime-xla rime-ffi",
+            "crates": "rime-facts rime-canon rime-schedule rime-xla rime-ffi",
         },
     ),
 )
+
+MIRI_CELLS = {"miri-pjrt": "rime-pjrt", "miri-boundaries": "rime-ffi rime-xla rime-fs"}
+"""The crates each Miri job checks (tools/miri_checks.sh)."""
+
+EMULATED_SHARES = {"emulated-1": "1/2", "emulated-2": "2/2"}
+"""The shares of the checks of JAX on an emulated GPU (rime-pjrt-cuda's tests/jax_client.py)."""
 
 JOB_NAME_TO_CELL: dict[str, str] = {
     "Build, test & package (linux-x86_64, clippy)": "rust-clippy",
@@ -40,12 +53,69 @@ JOB_NAME_TO_CELL: dict[str, str] = {
     "Build, test & package (linux-x86_64, packages)": "packages-x86_64",
     "Build, test & package (linux-aarch64, packages)": "packages-aarch64",
     "Verus SMT verification": "verus",
-    "Miri UB checks": "miri",
-    "Kani harnesses (rime-algebra)": "algebra-proofs",
-    "Kani harnesses (the other crates)": "crate-proofs",
-    "Aeneas Lean 4 proofs & audit": "lean",
+    **{f"Miri UB checks ({crates})": cell for cell, crates in MIRI_CELLS.items()},
+    **{f"Kani harnesses ({entry['part']})": cell for cell, entry in KANI_CELLS},
+    "Aeneas extraction": "extraction",
+    "Lean 4 proofs & audit": "proofs",
     "Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4": "runtime",
+    **{f"JAX on the emulated B200 ({share})": cell for cell, share in EMULATED_SHARES.items()},
 }
+CELLS = frozenset(JOB_NAME_TO_CELL.values())
+
+KANI = frozenset(cell for cell, _ in KANI_CELLS)
+LEAN = frozenset({"extraction", "proofs"})
+MIRI = frozenset(MIRI_CELLS)
+RUNTIME = frozenset({"runtime", *EMULATED_SHARES})
+PACKAGES = frozenset({"packages-x86_64", "packages-aarch64"})
+READERS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("docs/", frozenset()),
+    # A wheel is named by a digest of all of rust/ but its proofs in Lean (tools/rust_inputs.py's EXTENSION_BUILD).
+    ("rust/docs/", PACKAGES),
+    ("rust/spock/", PACKAGES),
+    ("site/", frozenset()),
+    (".github/workflows/release.yml", frozenset()),
+    (".github/workflows/scratch.yml", frozenset()),
+    (".github/workflows/caches.yml", frozenset()),
+    (".github/workflows/runtime.yml", RUNTIME),
+    # The proofs are of the extraction rust/lean holds, whatever the crates it was made from say now.
+    ("rust/lean/Rime/", frozenset({"proofs"})),
+    ("rust/lean/Rime.lean", frozenset({"proofs"})),
+    ("rust/lean/", LEAN),
+    ("tools/aeneas_lean.sh", LEAN),
+    *((path, CELLS - {"proofs"}) for path in ("rust/crates/", "rust/Cargo.toml", "rust/Cargo.lock", "rust-toolchain.toml")),
+    ("rust/verus/", PACKAGES | {"verus"}),
+    ("tools/verus.sh", frozenset({"verus"})),
+    ("tools/miri.sh", MIRI),
+    ("tools/miri_checks.sh", MIRI),
+    ("tools/kani.sh", KANI),
+    ("tools/ci/kani_share.py", KANI),
+    ("tools/ci/kept_newest.sh", frozenset()),
+    ("rust/packaging/", PACKAGES),
+    ("tests/", PACKAGES),
+    ("tools/ci/wheel_deps.sh", PACKAGES),
+)
+"""The cells that read a file, or what is under a directory. Every cell reads any other."""
+
+SEEDS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (
+        frozenset({"rust/Cargo.lock", "rust/Cargo.toml", "rust-toolchain.toml"}),
+        frozenset({"rust-clippy", "runtime", "emulated-1", *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))}),
+    ),
+    (frozenset({"rust/crates/rime-highs/build.rs", "rust/crates/rime-highs/highs_pin.txt"}), frozenset({"rust-clippy"})),
+    (frozenset({"rust-toolchain.toml", "tools/rust_toolchain.sh", "tools/verus.sh"}), frozenset({"verus"})),
+    (frozenset({"rust/Cargo.lock", "tools/rust_toolchain.sh", "tools/miri.sh"}), frozenset({"miri-boundaries"})),
+    (frozenset({"rust/Cargo.lock", "tools/rust_toolchain.sh", "tools/kani.sh"}), frozenset({"crate-proofs"})),
+    (
+        frozenset({"rust/Cargo.lock", "rust-toolchain.toml", "tools/rust_toolchain.sh", "tools/aeneas_lean.sh",
+                   "rust/lean/lakefile.toml", "rust/lean/aeneas-ieee754.patch"}),
+        frozenset({"extraction"}),
+    ),
+    (frozenset({"rust/lean/lakefile.toml", "rust/lean/lake-manifest.json", "rust/lean/lean-toolchain"}), frozenset({"proofs"})),
+    (frozenset({".github/workflows/runtime.yml"}), RUNTIME),
+    (frozenset({".github/workflows/ci.yml"}), CELLS - PACKAGES),
+)
+"""The paths that make the keys of the builds and toolchains main keeps, and the cells that keep them. Main skipped each
+that the branch it merged had passed: no run kept the new key's entry, and every branch after installed or built it again."""
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -57,7 +127,11 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     )
 
 
-def _diff_paths_no_renames(repo: Path, old_rev: str, new_rev: str) -> set[str]:
+def _diff_paths_no_renames(repo: Path, old_rev: str, new_rev: str) -> set[str] | None:
+    """The paths `new_rev` changed since `old_rev`; None where the checkout holds no `old_rev` commit (a push's
+    `before` that created its branch, all zeros, or that a rewrite left behind), which changed what it may have."""
+    if _git(repo, "cat-file", "-e", f"{old_rev}^{{commit}}", check=False).returncode:
+        return None
     proc = _git(repo, "diff", "--no-renames", "-z", "--name-only", old_rev, new_rev)
     return {
         raw.decode("utf-8", errors="surrogateescape")
@@ -66,56 +140,18 @@ def _diff_paths_no_renames(repo: Path, old_rev: str, new_rev: str) -> set[str]:
     }
 
 
-def creditable_branch_parent(repo: Path, head_sha: str, before_sha: str) -> str | None:
-    """Return the branch parent SHA iff `head_sha` is a clean, path-disjoint 2-parent merge.
+def unread(changed: Iterable[str], cells: Iterable[str]) -> set[str]:
+    """Those of `cells` that read none of the `changed` paths."""
+    readers = [next((read_by for held, read_by in READERS if path == held or held.endswith("/") and path.startswith(held)), None)
+               for path in changed]
+    return {cell for cell in cells if all(read_by is not None and cell not in read_by for read_by in readers)}
 
-    Uses `--no-renames` from the unique merge base so rename sources and destinations both
-    participate in both path sets, and verifies bit-for-bit `git merge-tree --write-tree`
-    equality against `head_sha^{tree}`.
-    """
-    if not before_sha or before_sha == ZERO_SHA:
-        return None
-    before_proc = _git(repo, "rev-parse", "--verify", f"{before_sha}^{{commit}}", check=False)
-    if before_proc.returncode != 0:
-        return None
-    before_full = before_proc.stdout.decode().strip()
 
-    parents_proc = _git(repo, "rev-list", "--parents", "-n", "1", head_sha, check=False)
-    if parents_proc.returncode != 0:
-        return None
-    tokens = parents_proc.stdout.decode().split()
-    parents = tokens[1:]
-    if len(parents) != 2:
-        return None
-    p1, p2 = parents
-    if p1 == before_full and p2 != before_full:
-        base, branch = p1, p2
-    elif p2 == before_full and p1 != before_full:
-        base, branch = p2, p1
-    else:
-        return None
-
-    mb_proc = _git(repo, "merge-base", "--all", base, branch, check=False)
-    if mb_proc.returncode != 0:
-        return None
-    merge_bases = [line.strip() for line in mb_proc.stdout.decode().splitlines() if line.strip()]
-    if len(merge_bases) != 1:
-        return None
-    merge_base = merge_bases[0]
-
-    f_base = _diff_paths_no_renames(repo, merge_base, base)
-    f_branch = _diff_paths_no_renames(repo, merge_base, branch)
-    if not f_branch or not f_base.isdisjoint(f_branch):
-        return None
-
-    mt_proc = _git(repo, "merge-tree", "--write-tree", base, branch, check=False)
-    if mt_proc.returncode != 0:
-        return None
-    merge_tree = mt_proc.stdout.decode().splitlines()[0].strip() if mt_proc.stdout else ""
-    head_tree = _git(repo, "rev-parse", f"{head_sha}^{{tree}}").stdout.decode().strip()
-    if not merge_tree or merge_tree != head_tree:
-        return None
-    return branch
+def seeds(changed: Iterable[str] | None) -> set[str]:
+    """The cells that main runs though a branch passed them, where it has `changed` these paths (any, where None): those of
+    `SEEDS`, whose caches main alone keeps, under keys these paths make."""
+    changed = None if changed is None else set(changed)
+    return {cell for paths, cells in SEEDS if changed is None or changed & paths for cell in cells}
 
 
 def extract_passed_cells(job_names: Iterable[str]) -> set[str]:
@@ -140,72 +176,42 @@ def _gh_lines(*args: str) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def merge_evidence(head_cells: set[str], branch_cells: set[str]) -> set[str]:
-    """Union same-SHA evidence with disjoint branch-parent evidence.
-
-    Rust test shards from a disjoint branch parent are credited only as a complete set so a
-    partial branch run cannot mask a failing test whose shard shifts across commits or schemes.
-    """
-    usable_branch = set(branch_cells)
-    if not ALL_RUST_SHARD_CELLS.issubset(usable_branch):
-        usable_branch -= ALL_RUST_SHARD_CELLS
-    return set(head_cells) | usable_branch
-
-
-def _collect_sha_cells(
-    repository: str,
-    sha: str,
-    current_run_id: str,
-    *,
-    is_head: bool,
-) -> set[str]:
-    ev_filter = (
-        '(.event == "workflow_dispatch" or .event == "push")'
-        if is_head
-        else '(.event == "workflow_dispatch")'
-    )
-    workflows = ("ci.yml", "release.yml") if is_head else ("ci.yml",)
+def credit(repo: Path, head_sha: str, runs: Iterable[tuple[str, str]], jobs_of: Callable[[str], Iterable[str]]) -> set[str]:
+    """The cells of `runs`, each its id and commit, that passed on a tree with the same of all they read as `head_sha`'s.
+    `jobs_of` a run names its jobs that succeeded. That main and a branch changed no path both did says nothing of their
+    merge, for one may call what the other changed: a run counts for the trees it ran on alone."""
     passed: set[str] = set()
-    for wf in workflows:
-        run_ids = _gh_lines(
-            "--paginate",
-            f"repos/{repository}/actions/workflows/{wf}/runs?head_sha={sha}",
-            "--jq",
-            f'.workflow_runs[] | select((.id | tostring) != "{current_run_id}" '
-            f'and .status != "queued" and {ev_filter}) | .id',
-        )
-        for run_id in run_ids:
-            job_names = _gh_lines(
-                "--paginate",
-                f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
-                "--jq",
-                '.jobs[] | select(.conclusion == "success") | .name',
-            )
-            passed.update(extract_passed_cells(job_names))
-    rt_ok = _gh_lines(
-        f"repos/{repository}/actions/workflows/runtime.yml/runs?head_sha={sha}",
-        "--jq",
-        '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty',
-    )
-    if rt_ok:
-        passed.add("runtime")
+    for run_id, sha in runs:
+        if (changed := _diff_paths_no_renames(repo, sha, head_sha)) is None:
+            continue
+        same = unread(changed, CELLS) - passed
+        if same and (found := same & extract_passed_cells(jobs_of(run_id))):
+            print(f"run {run_id} of {sha[:9]} passed {' '.join(sorted(found))}")
+            passed |= found
     return passed
 
 
-def collect_passed_cells_from_github(
-    repository: str,
-    head_sha: str,
-    current_run_id: str,
-    branch_parent: str | None,
-) -> set[str]:
-    """Query completed successful job evidence for `head_sha` and optional disjoint `branch_parent`."""
-    head_cells = _collect_sha_cells(repository, head_sha, current_run_id, is_head=True)
-    branch_cells = (
-        _collect_sha_cells(repository, branch_parent, current_run_id, is_head=False)
-        if branch_parent
-        else set()
+def recent_runs(repository: str, current_run_id: str) -> Iterable[tuple[str, str]]:
+    """The last hundred runs, newest first, of each workflow that has a cell; none of a fork's or a pull request's."""
+    for workflow in ("ci.yml", "release.yml", "runtime.yml"):
+        for line in _gh_lines(
+            f"repos/{repository}/actions/workflows/{workflow}/runs?per_page=100",
+            "--jq",
+            '.workflow_runs[] | select(.status != "queued" and (.event == "workflow_dispatch" or .event == "push") '
+            'and .head_repository.id == .repository.id) | [.id, .head_sha] | @tsv',
+        ):
+            run_id, sha = line.split("\t")
+            if run_id != current_run_id:
+                yield run_id, sha
+
+
+def passed_jobs(repository: str, run_id: str) -> list[str]:
+    return _gh_lines(
+        "--paginate",
+        f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100",
+        "--jq",
+        '.jobs[] | select(.conclusion == "success") | .name',
     )
-    return merge_evidence(head_cells, branch_cells)
 
 
 def compute_ci_plan(
@@ -214,6 +220,7 @@ def compute_ci_plan(
     job_input: str,
     upload_artifacts: bool,
     packages_only: bool,
+    candidate: bool,
     run_number: int,
     passed_cells: set[str],
 ) -> dict[str, Any]:
@@ -222,7 +229,7 @@ def compute_ci_plan(
     if effective_job not in VALID_JOBS:
         raise ValueError(f"unsupported ci job input: {effective_job!r}")
 
-    lane = "" if (upload_artifacts or ref == "refs/heads/main") else str(run_number % 2 + 1)
+    lane = "" if (upload_artifacts or candidate or ref == "refs/heads/main") else str(run_number % 2 + 1)
 
     if upload_artifacts:
         run_clippy = not packages_only
@@ -236,10 +243,10 @@ def compute_ci_plan(
         )
         packages_matrix = [dict(PACKAGE_X86_64), dict(PACKAGE_AARCH64)]
         run_verus = not packages_only
-        run_miri = not packages_only
+        miri_matrix = [] if packages_only else [{"crates": crates} for crates in MIRI_CELLS.values()]
         kani_matrix = [] if packages_only else [dict(entry) for _, entry in KANI_CELLS]
-        run_lean = not packages_only
-        run_runtime = False
+        run_extraction = run_proofs = not packages_only
+        runtime_tests, emulated_shares = False, []
     else:
         want_rust = effective_job in ("all", "rust")
         run_clippy = want_rust and "rust-clippy" not in passed_cells
@@ -257,15 +264,25 @@ def compute_ci_plan(
             if effective_job in ("all", "packages") and "packages-x86_64" not in passed_cells
             else []
         )
+        if candidate:
+            packages_matrix = [dict(PACKAGE_X86_64), dict(PACKAGE_AARCH64)]
         run_verus = effective_job in ("all", "verus") and "verus" not in passed_cells
-        run_miri = effective_job in ("all", "miri") and "miri" not in passed_cells
+        miri_matrix = (
+            [{"crates": crates} for cell, crates in MIRI_CELLS.items() if cell not in passed_cells]
+            if effective_job in ("all", "miri")
+            else []
+        )
         kani_matrix = (
             [dict(entry) for cell, entry in KANI_CELLS if cell not in passed_cells]
             if effective_job in ("all", "kani")
             else []
         )
-        run_lean = effective_job in ("all", "lean") and "lean" not in passed_cells
-        run_runtime = effective_job == "all" and "runtime" not in passed_cells
+        run_extraction, run_proofs = (effective_job in ("all", "lean") and cell not in passed_cells
+                                      for cell in ("extraction", "proofs"))
+        runtime_tests = effective_job == "all" and "runtime" not in passed_cells
+        emulated_shares = (
+            [share for cell, share in EMULATED_SHARES.items() if cell not in passed_cells] if effective_job == "all" else []
+        )
 
     return {
         "lane": lane,
@@ -276,11 +293,15 @@ def compute_ci_plan(
         "run_packages": bool(packages_matrix),
         "packages_matrix": packages_matrix,
         "run_verus": run_verus,
-        "run_miri": run_miri,
+        "run_miri": bool(miri_matrix),
+        "miri_matrix": miri_matrix,
         "run_kani": bool(kani_matrix),
         "kani_matrix": kani_matrix,
-        "run_lean": run_lean,
-        "run_runtime": run_runtime,
+        "run_extraction": run_extraction,
+        "run_proofs": run_proofs,
+        "run_runtime": runtime_tests or bool(emulated_shares),
+        "runtime_tests": runtime_tests,
+        "emulated_shares": emulated_shares,
     }
 
 
@@ -304,18 +325,14 @@ def main(argv: list[str] | None = None) -> int:
     job_input = os.environ.get("INPUT_JOB", "")
     upload_artifacts = _parse_bool(os.environ.get("INPUT_UPLOAD_ARTIFACTS", ""))
     packages_only = _parse_bool(os.environ.get("INPUT_PACKAGES_ONLY", ""))
+    candidate = _parse_bool(os.environ.get("INPUT_CANDIDATE", ""))
 
     passed_cells: set[str] = set()
-    if not upload_artifacts and event_name == "push" and ref == "refs/heads/main":
-        branch_parent = creditable_branch_parent(args.repo, head_sha, before_sha)
-        if branch_parent:
-            print(
-                f"verified clean disjoint merge over {before_sha}: "
-                f"also checking passed jobs on branch parent {branch_parent}"
-            )
-        passed_cells = collect_passed_cells_from_github(
-            repository, head_sha, current_run_id, branch_parent
-        )
+    if not upload_artifacts:
+        passed_cells = credit(args.repo, head_sha, recent_runs(repository, current_run_id),
+                              lambda run_id: passed_jobs(repository, run_id))
+        if event_name == "push" and ref == "refs/heads/main":
+            passed_cells -= seeds(_diff_paths_no_renames(args.repo, before_sha, head_sha))
         print(f"passed already: {' '.join(sorted(passed_cells)) or 'nothing'}")
 
     plan = compute_ci_plan(
@@ -323,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
         job_input=job_input,
         upload_artifacts=upload_artifacts,
         packages_only=packages_only,
+        candidate=candidate,
         run_number=run_number,
         passed_cells=passed_cells,
     )

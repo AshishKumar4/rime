@@ -10,12 +10,15 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 MANIFEST_NAME = "rime-test-manifest.json"
-BUILD_SCRIPT_ENV_KEYS = ("RIME_HIGHS_BUILD_SCRIPT",)
+HELPERS = ("RIME_HIGHS_BUILD_SCRIPT",)
+"""The variables by which a build script names a file of the target directory that its crate's tests run."""
 
 
 def parse_test_list(stdout: str) -> list[str]:
@@ -53,12 +56,13 @@ def parse_cargo_messages(
     workspace_root: Path,
     target_dir: Path,
     package_info: dict[str, tuple[str, str]],
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Parse Cargo JSON messages into deterministic test binary descriptors and helper files."""
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Parse Cargo JSON messages into deterministic test binary descriptors and each of `HELPERS`' files, by its
+    variable, all relative to `target_dir`."""
     ws_resolved = workspace_root.resolve()
     target_resolved = target_dir.resolve()
     seen_exes: dict[str, dict[str, Any]] = {}
-    extra_files: set[str] = set()
+    helpers: dict[str, str] = {}
 
     for line_no, raw_line in enumerate(lines, start=1):
         line = raw_line.strip()
@@ -96,22 +100,22 @@ def parse_cargo_messages(
                 if not isinstance(env_pair, list) or len(env_pair) != 2:
                     continue
                 key, value = env_pair
-                if key not in BUILD_SCRIPT_ENV_KEYS or not value:
+                if key not in HELPERS or not value:
                     continue
                 helper = Path(value).resolve()
                 if not helper.is_file():
                     raise FileNotFoundError(f"{key} points to missing file: {helper}")
-                extra_files.add(helper.relative_to(target_resolved).as_posix())
+                helpers[key] = helper.relative_to(target_resolved).as_posix()
 
     binaries = sorted(
         seen_exes.values(),
         key=lambda b: (b["package"], b["target_kind"], b["target"], b["rel_exe"]),
     )
-    if any(b["package"] == "rime-highs" for b in binaries) and not extra_files:
+    if any(b["package"] == "rime-highs" for b in binaries) and not helpers:
         raise RuntimeError(
             "rime-highs test binary built without RIME_HIGHS_BUILD_SCRIPT in Cargo messages"
         )
-    return binaries, sorted(extra_files)
+    return binaries, helpers
 
 
 def _binary_env(
@@ -120,8 +124,10 @@ def _binary_env(
     workspace_root: Path,
     target_dir: Path,
     entry: dict[str, Any],
+    helpers: dict[str, str],
 ) -> dict[str, str]:
     env = dict(base_env)
+    env.update({key: str(target_dir / rel) for key, rel in helpers.items()})
     env["CARGO_MANIFEST_DIR"] = str(workspace_root / entry["manifest_dir"])
     env["CARGO_PKG_NAME"] = entry["package"]
     env["CARGO_PKG_VERSION"] = entry["pkg_version"]
@@ -135,10 +141,12 @@ def pack_bundle(
     workspace_root: Path,
     target_dir: Path,
     binaries: list[dict[str, Any]],
-    extra_files: list[str],
+    helpers: dict[str, str],
     out_path: Path,
+    libraries: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Enumerate tests for every compiled binary once and archive binaries + manifest."""
+    """Enumerate tests for every compiled binary once and archive binaries + manifest, with `libraries` of `target_dir`,
+    which no test here reads, for what a shard runs beside them."""
     if not binaries:
         raise RuntimeError("no compiled test binaries found")
     ws_resolved = workspace_root.resolve()
@@ -155,7 +163,11 @@ def pack_bundle(
             [str(exe), "--list", "--format", "terse"],
             cwd=ws_resolved / entry["manifest_dir"],
             env=_binary_env(
-                os.environ, workspace_root=ws_resolved, target_dir=target_resolved, entry=entry
+                os.environ,
+                workspace_root=ws_resolved,
+                target_dir=target_resolved,
+                entry=entry,
+                helpers=helpers,
             ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -175,11 +187,11 @@ def pack_bundle(
         raise RuntimeError("workspace test inventory is empty across all compiled test binaries")
 
     manifest = {
-        "format": 1,
+        "format": 2,
         "binaries": enumerated,
-        "extra_files": sorted(set(extra_files)),
+        "helpers": helpers,
     }
-    rel_files = sorted({b["rel_exe"] for b in enumerated} | set(manifest["extra_files"]))
+    rel_files = sorted({b["rel_exe"] for b in enumerated} | set(helpers.values()) | set(libraries))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out_path.parent) as meta_dir:
@@ -205,7 +217,7 @@ def pack_bundle(
     size_mib = out_path.stat().st_size / (1024 * 1024)
     print(
         f"Packed {len(enumerated)} test binaries ({total_tests} tests) + "
-        f"{len(manifest['extra_files'])} helper files -> {out_path} ({size_mib:.1f} MiB)"
+        f"{len(helpers)} helper files -> {out_path} ({size_mib:.1f} MiB)"
     )
     return manifest
 
@@ -264,7 +276,7 @@ def run_bundle(
         check=True,
     )
     manifest = json.loads((target_resolved / MANIFEST_NAME).read_text(encoding="utf-8"))
-    if manifest.get("format") != 1:
+    if manifest.get("format") != 2:
         raise RuntimeError(f"unsupported test bundle manifest format: {manifest.get('format')!r}")
     total_inventory = sum(len(b["tests"]) for b in manifest["binaries"])
     if total_inventory == 0:
@@ -278,25 +290,37 @@ def run_bundle(
         flush=True,
     )
 
-    failures: list[str] = []
-    for entry, tests in shard_plan:
+    # As many at once as there are cores: a binary of one long test leaves the others idle.
+    def run(planned: tuple[dict[str, Any], list[str]]) -> str | None:
+        entry, tests = planned
         exe = target_resolved / entry["rel_exe"]
         if not exe.is_file():
             raise FileNotFoundError(f"unpacked test binary missing: {exe}")
-        print(
-            f"=== {entry['package']}::{entry['target']} ({len(tests)} tests) ===",
-            flush=True,
-        )
+        began = time.monotonic()
         proc = subprocess.run(
             [str(exe), "--exact", *extra_args, "--", *tests],
             cwd=ws_resolved / entry["manifest_dir"],
             env=_binary_env(
-                os.environ, workspace_root=ws_resolved, target_dir=target_resolved, entry=entry
+                os.environ,
+                workspace_root=ws_resolved,
+                target_dir=target_resolved,
+                entry=entry,
+                helpers=manifest["helpers"],
             ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             check=False,
         )
-        if proc.returncode != 0:
-            failures.append(f"{entry['package']}::{entry['target']} (exit {proc.returncode})")
+        name = f"{entry['package']}::{entry['target']}"
+        # Written whole: the outputs of those that end together do not mix.
+        sys.stdout.buffer.write(
+            f"=== {name} ({len(tests)} tests, {time.monotonic() - began:.0f} s) ===\n".encode() + proc.stdout
+        )
+        sys.stdout.flush()
+        return f"{name} (exit {proc.returncode})" if proc.returncode else None
+
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        failures = [failure for failure in pool.map(run, shard_plan) if failure]
 
     if failures:
         print("FAILED test binaries:", ", ".join(failures), file=sys.stderr, flush=True)
@@ -333,7 +357,6 @@ def _cmd_build(args: argparse.Namespace) -> int:
         "test",
         "--manifest-path",
         str(args.manifest_path),
-        "--workspace",
         "--tests",
         "--no-run",
         "--release",
@@ -343,18 +366,27 @@ def _cmd_build(args: argparse.Namespace) -> int:
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
     if proc.returncode != 0:
         return proc.returncode
-    binaries, extra_files = parse_cargo_messages(
-        proc.stdout.splitlines(),
+    lines = proc.stdout.splitlines()
+    binaries, helpers = parse_cargo_messages(
+        lines,
         workspace_root=args.workspace_root,
         target_dir=args.target_dir,
         package_info=pkg_info,
     )
+    if args.library:
+        # The packages of the tests but for the Python extension: any others would have other features, and compile again.
+        built = subprocess.run([*cargo_prefix, "build", "--manifest-path", str(args.manifest_path), "--release", "--locked",
+                                "--workspace", *(f"--exclude={name}" for name in ("rime-py", "rime-runtime", "rime-pjrt-cuda"))],
+                               check=False)
+        if built.returncode != 0:
+            return built.returncode
     pack_bundle(
         workspace_root=args.workspace_root,
         target_dir=args.target_dir,
         binaries=binaries,
-        extra_files=extra_files,
+        helpers=helpers,
         out_path=args.out,
+        libraries=args.library,
     )
     return 0
 
@@ -381,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--workspace-root", type=Path, default=Path("."))
     p_build.add_argument("--target-dir", type=Path, required=True)
     p_build.add_argument("--out", type=Path, required=True)
+    p_build.add_argument("--library", action="append", default=[], help="a library of the workspace to carry too, by its path in the target directory")
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--bundle", type=Path, required=True)

@@ -6,7 +6,11 @@ Provides the single source of truth for:
 - `sync-except`: top-level subdirectories under `rust/` excluded when syncing sources into the
   build cache via `tools/sync_tree.py`.
 - `crate-digest`: SHA-256 digest over every file of one crate's own build and the settings Cargo builds it
-  under here, which its Lean extraction (`tools/aeneas_lean.sh`) is kept by.
+  under here, which its Lean extraction (`tools/aeneas_lean.sh`) and its passes under Kani and Miri are kept by. A
+  release's bump of the workspace's version moves it only where a file of the build reads that version.
+- `auditor-digest`: the same of what audits a PTX kernel, which the audits a run passed are kept by.
+- `lock-digest`: SHA-256 digest of lockfiles but for the version of the workspace's own crates, which CI's caches of
+  toolchains and downloaded crates are kept by.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ import re
 import stat
 import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 RUST_ROOT = "rust"
@@ -99,6 +103,16 @@ def crate_build(root: Path, crate: str) -> tuple[str, ...]:
             f"{RUST_ROOT}/Cargo.toml", f"{RUST_ROOT}/Cargo.lock", "rust-toolchain.toml")
 
 
+def auditor_build(root: Path) -> tuple[str, ...]:
+    """What an audit of a PTX kernel depends on beside that kernel: `rime-ptx`'s build without the modules its `codegen`
+    leaves out under `cfg(rime_auditor)`, as CI compiles it to prove."""
+    codegen = root / RUST_ROOT / "crates/rime-ptx/src/codegen"
+    emitters = {codegen / name for name in re.findall(r"^#\[cfg\(not\((?:any\(miri, )?rime_auditor\)?\)\)\]\n(?:pub )?mod (\w+);",
+                                                      (codegen / "mod.rs").read_text(), re.MULTILINE)}
+    return tuple(path.relative_to(root).as_posix() for path in iter_files(root, crate_build(root, "rime-ptx"))
+                 if emitters.isdisjoint((path.with_suffix(""), *path.parents)))
+
+
 UNBUILT = ("tests", "benches", "examples", "target")
 """A crate's directories that no build of its library reads."""
 
@@ -107,13 +121,28 @@ def cargo_settings(directory: Path) -> Iterator[tuple[str, bytes]]:
     """What Cargo builds the crate at `directory` under beside its files: the variables it and rustc read, but where
     they keep things, and each configuration file it merges, from that directory up and its home."""
     for name, value in sorted(os.environ.items()):
-        if re.fullmatch(r"RUSTFLAGS|RUSTC\w*|RUSTUP_TOOLCHAIN|CARGO_(?!HOME$|TARGET_DIR$|TERM_|NET_)\w+", name):
+        if re.fullmatch(r"(?:RUST|MIRI)FLAGS|RUSTC\w*|RUSTUP_TOOLCHAIN|CARGO_(?!HOME$|TARGET_DIR$|TERM_|NET_)\w+", name):
             yield name, value.encode()
     home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
     for held in dict.fromkeys((*(up / ".cargo" for up in (directory, *directory.parents)), home)):
         for name in ("config", "config.toml"):
             if (held / name).is_file():
                 yield name, (held / name).read_bytes()
+
+
+READS_VERSION = "CARGO_PKG_VERSION"
+
+
+def versionless(name: str, data: bytes, version: str, members: Iterable[str]) -> bytes:
+    """The bytes of the file called `name`, but where a release's bump writes the workspace's `version` a placeholder: in
+    `[workspace.package]` of its manifest, and in a lock's entries of the workspace's `members`, which have no source."""
+    quoted = re.escape(version)
+    if name == "Cargo.toml":
+        return re.sub(rf'(^\[workspace\.package\]\n(?:[^\[\n].*\n|\n)*?version\s*=\s*)"{quoted}"'.encode(), rb'\1"@version@"', data, flags=re.M)
+    if name == "Cargo.lock":
+        named = "|".join(re.escape(member) for member in sorted(members))
+        return re.sub(rf'^(name = "(?:{named})"\nversion = )"{quoted}"$(?!\nsource)'.encode(), rb'\1"@version@"', data, flags=re.M)
+    return data
 
 
 def digest_of(root: Path, paths: tuple[str, ...]) -> bytes:
@@ -133,6 +162,30 @@ def extension_digest(root: Path = Path(".")) -> bytes:
     return digest_of(root, EXTENSION_BUILD)
 
 
+def workspace(root: Path) -> tuple[str, set[str]]:
+    """The workspace's version, and the names of the crates that have it."""
+    manifest = tomllib.loads((root / RUST_ROOT / "Cargo.toml").read_text())
+    crates = [tomllib.loads(path.read_text())["package"] for path in (root / RUST_ROOT / "crates").glob("*/Cargo.toml")]
+    return manifest["workspace"]["package"]["version"], {crate["name"] for crate in crates if crate.get("version") == {"workspace": True}}
+
+
+def built_digest(paths: tuple[str, ...], crate: str) -> str:
+    """The digest of `paths`, of the workspace's version where one of them reads it, and of the settings Cargo builds
+    `crate` under."""
+    built, root = hashlib.sha256(), Path(".")
+    version, members = workspace(root)
+    reads = False
+    for path in iter_files(root, paths):
+        data = versionless(path.name, path.read_bytes(), version, members)
+        reads |= path.suffix == ".rs" and READS_VERSION.encode() in data
+        built.update(f"{path.as_posix()}\0{len(data)}\0".encode() + data)
+    if reads:
+        built.update(f"version\0{version}\0".encode())
+    for setting, value in cargo_settings(Path(RUST_ROOT, "crates", crate).resolve()):
+        built.update(f"{setting}\0{len(value)}\0".encode() + value)
+    return built.hexdigest()
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "extension-digest":
@@ -140,9 +193,11 @@ if __name__ == "__main__":
     elif cmd == "sync-except":
         print("\n".join(CARGO_EXCLUDED_SUBDIRS))
     elif cmd == "crate-digest" and len(sys.argv) > 2:
-        built = hashlib.sha256(digest_of(Path("."), (*crate_build(Path("."), sys.argv[2]), *sys.argv[3:])))
-        for setting, value in cargo_settings(Path(RUST_ROOT, "crates", sys.argv[2]).resolve()):
-            built.update(f"{setting}\0{len(value)}\0".encode() + value)
-        print(built.hexdigest())
+        print(built_digest((*crate_build(Path("."), sys.argv[2]), *sys.argv[3:]), sys.argv[2]))
+    elif cmd == "auditor-digest":
+        print(built_digest(auditor_build(Path(".")), "rime-ptx"))
+    elif cmd == "lock-digest" and len(sys.argv) > 2:
+        locks = (versionless("Cargo.lock", Path(lock).read_bytes(), *workspace(Path("."))) for lock in sys.argv[2:])
+        print(hashlib.sha256(b"\0".join(locks)).hexdigest())
     else:
-        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|crate-digest CRATE FILE...>")
+        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|crate-digest CRATE FILE...|auditor-digest|lock-digest LOCK...>")

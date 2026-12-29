@@ -22,6 +22,56 @@ use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::BufferDType;
 
+/// The product MMA type a read program's one output is, which an operand read through it is multiplied as.
+pub fn multiplied_as(program: &Program) -> Option<MmaDType> {
+    match program.outputs().first().map(|output| output.dtype) {
+        Some(Dtype::Bf16) => Some(MmaDType::Bf16),
+        Some(Dtype::F16) => Some(MmaDType::F16),
+        Some(Dtype::F32) => Some(MmaDType::Tf32),
+        Some(Dtype::F8E4M3) => Some(MmaDType::F8E4M3),
+        Some(Dtype::F8E5M2) => Some(MmaDType::F8E5M2),
+        Some(Dtype::F8E8M0 | Dtype::Pred | Dtype::U8 | Dtype::U32) | None => None,
+    }
+}
+
+/// Infers [`GemmOutputDType`] when `output_dtype` is omitted, matching Stage 4's own result
+/// contract for scalar (`own_results == 1`) and block-quantized `(codes, scales)` (`own_results == 2`)
+/// outputs, including U8-coded MXFP8 and packed NVFP4 with gated width halving.
+pub fn infer_output_dtype(
+    primary: BufferDType,
+    primary_dims: &[u64],
+    own_results: usize,
+    logical_n: u32,
+    epilogue: GemmEpilogue,
+) -> Option<GemmOutputDType> {
+    match (primary, own_results) {
+        (BufferDType::F32, 1) => Some(GemmOutputDType::F32),
+        (BufferDType::Bf16, 1) => Some(GemmOutputDType::Bf16),
+        (BufferDType::F16, 1) => Some(GemmOutputDType::F16),
+        (BufferDType::F8E4M3Fn, 1) => Some(GemmOutputDType::F8E4M3),
+        (BufferDType::F8E4M3Fn, 2) => Some(GemmOutputDType::MxFp8),
+        (BufferDType::U8, 2) if primary_dims.len() == 2 => {
+            let post_n = if epilogue.is_gated_packed() {
+                if !logical_n.is_multiple_of(2) {
+                    return None;
+                }
+                u64::from(logical_n / 2)
+            } else {
+                u64::from(logical_n)
+            };
+            let code_cols = primary_dims[1];
+            if code_cols == post_n {
+                Some(GemmOutputDType::MxFp8)
+            } else if code_cols.checked_mul(2) == Some(post_n) {
+                Some(GemmOutputDType::NvFp4)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A kernel's parameters and formal buffers as its builder lays them, which `Hooked::declare` extends.
 pub struct Declared<'a> {
     pub params: &'a mut Vec<PtxParam>,
@@ -394,18 +444,28 @@ impl<'a> Hooks<'a> {
     /// Whether the kernel `plan` lays out stores the epilogue's outputs summed over runs of a row's columns
     /// (`hooks::Output::summed`): a kernel walking each row's columns in order, a thread a row (Blackwell's
     /// tcgen05 epilogue, `Kept`; Hopper's and the mma.sync kernels' fragments hold a row's columns across a
-    /// quad's threads, whose runs none of them sums yet), whose output tile (a gated pair's half of `tile_n`)
-    /// holds whole runs, so no run's columns lie in two CTAs.
-    pub fn sums_on(&self, family: NvidiaIsaFamily, tile_n: u32, req: GemmPlanRequest) -> Result<(), GemmPlanError> {
+    /// quad's threads, whose runs none of them sums yet), whose per-thread output column width (halved by
+    /// gated pairs and halved again under Blackwell Layout B where warps 0..1 and 2..3 split columns)
+    /// holds whole runs, so no run's columns lie in two CTAs or two warps.
+    pub fn sums_on(
+        &self,
+        family: NvidiaIsaFamily,
+        plan: &super::plan::GemmLaunchPlan,
+        req: GemmPlanRequest,
+    ) -> Result<(), GemmPlanError> {
         let Some(program) = self.epilogue.filter(|program| program.sums_rows()) else {
             return Ok(());
         };
-        let tile = if req.epilogue.is_gated_packed() { tile_n / 2 } else { tile_n };
-        let whole_runs = program
-            .outputs()
-            .iter()
-            .filter_map(|output| output.summed)
-            .all(|span| tile.is_multiple_of(u32::from(span)));
+        let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let layout_b = super::plan::blackwell_is_layout_b(family, plan.tile_m, cta_group);
+        let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+        let tile = if layout_b { out_tile_n / 2 } else { out_tile_n };
+        let whole_runs = tile > 0
+            && program
+                .outputs()
+                .iter()
+                .filter_map(|output| output.summed)
+                .all(|span| tile.is_multiple_of(u32::from(span)));
         if family != NvidiaIsaFamily::BlackwellTcgen05Tmem || !whole_runs {
             return Err(GemmPlanError::ProgramUnfit);
         }
@@ -788,6 +848,20 @@ impl<'a> Hooked<'a> {
             }
         }
         outputs[0].clone()
+    }
+
+    /// Whether this epilogue program performs pure register ALU (zero side memory loads) and
+    /// routes all extra outputs into kept registers (no inline global stores or row sums).
+    /// Such hooks need no per-element bounds branch because `store_kept` and the main store
+    /// guard all global memory writes.
+    pub fn is_pure_kept(&self) -> bool {
+        self.program.sides().is_empty()
+            && self
+                .program
+                .outputs()
+                .iter()
+                .skip(1)
+                .all(|o| o.summed.is_none() && row_stored(o.dtype).is_some())
     }
 
     /// Each further output kept over a row of `width` columns (`element_kept`), stored by `stores`, the

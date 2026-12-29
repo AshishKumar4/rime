@@ -1162,13 +1162,23 @@ pub(super) fn emit_query_heads(body: &mut Vec<String>, spec: &AttentionCodegenSp
             }
         }
         AttentionLayout::Bshd => {
-            body.extend([
-                "mov.u32 %r_batch, %ctaid.y;".into(),
-                "mov.u32 %r_q_head, %ctaid.z;".into(),
-                format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
-            ]);
-            emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
-            body.push(format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"));
+            if spec.packed_heads > 1 {
+                body.extend([
+                    "mov.u32 %r_batch, %ctaid.y;".into(),
+                    "mov.u32 %r_kv_head, %ctaid.z;".into(),
+                    format!("mul.lo.u32 %r_q_head, %r_kv_head, {};", spec.gqa_ratio),
+                    format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
+                    format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
+                ]);
+            } else {
+                body.extend([
+                    "mov.u32 %r_batch, %ctaid.y;".into(),
+                    "mov.u32 %r_q_head, %ctaid.z;".into(),
+                    format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
+                ]);
+                emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
+                body.push(format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"));
+            }
         }
     }
 }
@@ -2304,9 +2314,10 @@ pub(super) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodege
 /// Adds a whole KV tile of `Bias::Band` (`block_kv` columns from `kv0` on, `block_kv` a multiple of 4)
 /// times `log2(e)` into `%f_s0..%f_s{block_kv-1}` for row slot `slot`:
 /// - skips the entire tile when out of band or out of `seq_q` (exact mod-2^32 interval test);
-/// - issues `block_kv / 4` vectorized 16-byte `ld.global.v4.f32` loads when the entire tile lies inside
-///   `[0, width)` at a 16-byte-aligned row address (the common case for aligned `band_origins`);
-/// - falls back to exact column-wise `emit_bias` on boundary or unaligned tiles.
+/// - vectorizes ALL four 4-byte pointer alignments (`%rd_sf_ptr & 15 ∈ {0, 4, 8, 12}`) on interior
+///   tiles (`%r_bias_c <= width - block_kv`) using aligned `ld.global.v4.f32` / `v2.f32` loads
+///   with zero out-of-bounds reads;
+/// - falls back to exact column-wise `emit_bias` only on band-boundary partial tiles.
 pub(super) fn emit_band_bias_tile(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -2335,27 +2346,90 @@ pub(super) fn emit_band_bias_tile(
         }
     }
     if let Some(max_c0) = width.checked_sub(block_kv) {
+        let emit_v4_run = |body: &mut Vec<String>, start_col: u32, end_col: u32| {
+            let mut c = start_col;
+            while c + 4 <= end_col {
+                let off = c * 4;
+                if off == 0 {
+                    body.push("ld.global.v4.f32 {%f_bv0, %f_bv1, %f_bv2, %f_bv3}, [%rd_sf_ptr];".into());
+                } else {
+                    body.push(format!("ld.global.v4.f32 {{%f_bv0, %f_bv1, %f_bv2, %f_bv3}}, [%rd_sf_ptr + {off}];"));
+                }
+                for k in 0..4 {
+                    body.push(format!("fma.rn.f32 %f_s{}, %f_bv{k}, {LOG2E}, %f_s{};", c + k, c + k));
+                }
+                c += 4;
+            }
+        };
+        let emit_v2_at = |body: &mut Vec<String>, col: u32| {
+            let off = col * 4;
+            if off == 0 {
+                body.push("ld.global.v2.f32 {%f_bv0, %f_bv1}, [%rd_sf_ptr];".into());
+            } else {
+                body.push(format!("ld.global.v2.f32 {{%f_bv0, %f_bv1}}, [%rd_sf_ptr + {off}];"));
+            }
+            body.push(format!("fma.rn.f32 %f_s{col}, %f_bv0, {LOG2E}, %f_s{col};"));
+            body.push(format!("fma.rn.f32 %f_s{}, %f_bv1, {LOG2E}, %f_s{};", col + 1, col + 1));
+        };
+        let emit_f32_at = |body: &mut Vec<String>, col: u32| {
+            let off = col * 4;
+            if off == 0 {
+                body.push("ld.global.f32 %f_bv0, [%rd_sf_ptr];".into());
+            } else {
+                body.push(format!("ld.global.f32 %f_bv0, [%rd_sf_ptr + {off}];"));
+            }
+            body.push(format!("fma.rn.f32 %f_s{col}, %f_bv0, {LOG2E}, %f_s{col};"));
+        };
         body.extend([
             format!("setp.le.u32 %p_bias, %r_bias_c, {max_c0};"),
+            format!("@!%p_bias bra L_BAND_SCALAR_{slot};"),
             "mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(),
             format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
             "cvt.u32.u64 %r_b_al, %rd_sf_ptr;".into(),
             "and.b32 %r_b_al, %r_b_al, 15;".into(),
             "setp.eq.u32 %p_b_v4, %r_b_al, 0;".into(),
-            "and.pred %p_b_v4, %p_b_v4, %p_bias;".into(),
+            format!("@!%p_b_v4 bra L_BAND_AL8_{slot};"),
+        ]);
+        emit_v4_run(body, 0, block_kv);
+        body.push(format!("bra L_BAND_DONE_{slot};"));
+
+        body.extend([
+            format!("L_BAND_AL8_{slot}:"),
+            "setp.eq.u32 %p_b_v4, %r_b_al, 8;".into(),
+            format!("@!%p_b_v4 bra L_BAND_AL12_{slot};"),
+        ]);
+        if block_kv >= 4 {
+            emit_v2_at(body, 0);
+            emit_v4_run(body, 2, block_kv - 2);
+            emit_v2_at(body, block_kv - 2);
+        } else {
+            emit_v2_at(body, 0);
+        }
+        body.push(format!("bra L_BAND_DONE_{slot};"));
+
+        body.extend([
+            format!("L_BAND_AL12_{slot}:"),
+            "setp.eq.u32 %p_b_v4, %r_b_al, 12;".into(),
+            format!("@!%p_b_v4 bra L_BAND_AL4_{slot};"),
+        ]);
+        emit_f32_at(body, 0);
+        if block_kv >= 4 {
+            emit_v4_run(body, 1, block_kv - 3);
+            emit_v2_at(body, block_kv - 3);
+            emit_f32_at(body, block_kv - 1);
+        }
+        body.push(format!("bra L_BAND_DONE_{slot};"));
+
+        body.extend([
+            format!("L_BAND_AL4_{slot}:"),
+            "setp.eq.u32 %p_b_v4, %r_b_al, 4;".into(),
             format!("@!%p_b_v4 bra L_BAND_SCALAR_{slot};"),
         ]);
-        for q in 0..(block_kv / 4) {
-            let off = q * 16;
-            let c0 = q * 4;
-            if off == 0 {
-                body.push("ld.global.v4.f32 {%f_bv0, %f_bv1, %f_bv2, %f_bv3}, [%rd_sf_ptr];".into());
-            } else {
-                body.push(format!("ld.global.v4.f32 {{%f_bv0, %f_bv1, %f_bv2, %f_bv3}}, [%rd_sf_ptr + {off}];"));
-            }
-            for k in 0..4 {
-                body.push(format!("fma.rn.f32 %f_s{}, %f_bv{k}, {LOG2E}, %f_s{};", c0 + k, c0 + k));
-            }
+        emit_f32_at(body, 0);
+        if block_kv >= 4 {
+            emit_v2_at(body, 1);
+            emit_v4_run(body, 3, block_kv - 1);
+            emit_f32_at(body, block_kv - 1);
         }
         body.extend([
             format!("bra L_BAND_DONE_{slot};"),
@@ -2841,7 +2915,7 @@ pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSp
         "@%p_sf mov.u32 %r_sf_lo, 0;".into(),
         "@%p_sf mov.u32 %r_sf_hi, 0;".into(),
     ]);
-    emit_round_down(body, "%r_sf_lo", "%r_sf_lo", spec.block_q);
+    emit_round_down(body, "%r_sf_lo", "%r_sf_lo", spec.tile_tokens());
     body.extend([
         "max.u32 %r_q, %r_q, %r_sf_lo;".into(),
         "min.u32 %r_q_end, %r_q_end, %r_sf_hi;".into(),
@@ -2985,24 +3059,24 @@ pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<S
 
 /// The gate's registers `emit_gate_act` takes, with those its callers add.
 pub(super) const GATE_ACT_F32S: [&str; 8] = ["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gn", "%f_gt0", "%f_gt1", "%f_gt2"];
-pub(super) const GATE_ACT_PREDS: [&str; 2] = ["%p_gz", "%p_gneg"];
+pub(super) const GATE_ACT_PREDS: [&str; 1] = ["%p_gneg"];
 
 /// Emits the gate's activation of `%f_gx` into `%f_ga` and, with `slope`, its derivative into `%f_gd`, in `f32`. All follow
 /// from `u = e^(-|x|)` (`2^(-|x|)` for the base-2 softplus) without cancelling: `σ(|x|) = 1 / (1 + u)` and `σ(-|x|) = u σ(|x|)`,
 /// so a sigmoid's slope `σ(x) σ(-x)` and a SiLU's `σ(x) (1 + x σ(-x))` keep their tails (at `x = 17`, `4.1e-8`, not 0). A
-/// softplus adds to `max(x, 0)` the log of `1 + u`, which `log1p`'s identity `log(1 + u) u / ((1 + u) - 1)` keeps exact
-/// where `1 + u` rounds; its slope is `σ(x)` (of `x ln 2` for base 2, which the same `u` gives).
+/// softplus adds to `max(x, 0)` the log of `1 + u` to its own size (`emit_log1p_unit_f32`), however small `u`; its slope is
+/// `σ(x)` (of `x ln 2` for base 2, which the same `u` gives).
 pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
     let base2 = act == GateAct::Softplus2;
     body.extend([
         "abs.f32 %f_gt0, %f_gx;".into(),
         format!("mul.f32 %f_gt0, %f_gt0, {};", if base2 { "0fBF800000" } else { "0fBFB8AA3B" }),
         "ex2.approx.ftz.f32 %f_gt0, %f_gt0;".into(),
-        "add.f32 %f_gt1, %f_gt0, 0f3F800000;".into(),
     ]);
     // `%f_gs = σ(x)` and `%f_gn = σ(-x)`.
     let sigmoids = |body: &mut Vec<String>| {
         body.extend([
+            "add.f32 %f_gt1, %f_gt0, 0f3F800000;".into(),
             "rcp.approx.ftz.f32 %f_gs, %f_gt1;".into(),
             "mul.f32 %f_gn, %f_gt0, %f_gs;".into(),
             "setp.lt.f32 %p_gneg, %f_gx, 0f00000000;".into(),
@@ -3031,9 +3105,7 @@ pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
                 sigmoids(body);
                 body.push("mov.f32 %f_gd, %f_gs;".into());
             }
-            crate::codegen::rows::primitives::emit_log1p_unit_f32(
-                body, "%f_gt0", "%f_gt1", "%f_gt2", "%p_gz", base2,
-            );
+            crate::codegen::rows::primitives::emit_log1p_unit_f32(body, "%f_gt0", "%f_gt1", "%f_gt2", base2);
             body.extend(["max.f32 %f_ga, %f_gx, 0f00000000;".into(), "add.f32 %f_ga, %f_ga, %f_gt1;".into()]);
         }
     }

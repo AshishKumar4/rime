@@ -669,13 +669,17 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
 
 
 def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
-    # Blackwell B300 dense persistent plan: 2-CTA 256×128, double-buffered TMEM turns=2.
+    # Blackwell B300 dense persistent plan: double-buffered TMEM turns=2, wide tile_n, planar snake band >= 4.
     plan_b300 = rime.codegen_plan_gemm_launch(
         "sm_103a", 4096, 2560, 5120, epilogue="bias_residual", persistent=True, uses_pdl=True
     )
-    assert plan_b300["uses_cta_group_2"] is True and plan_b300["tmem_turns"] == 2
-    n_peers = max(1, plan_b300["cluster_ctas"] // 2)
-    assert plan_b300["grid_block_n"] * n_peers >= 4
+    assert plan_b300["tmem_turns"] == 2 and plan_b300["tile_n"] >= 128
+    assert plan_b300["cluster_ctas"] == (2 if plan_b300["uses_cta_group_2"] else 1)
+    assert plan_b300["grid_block_n"] >= 4
+    plan_b300_2cta = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4096, 2560, 5120, epilogue="bias_residual", persistent=True, uses_pdl=True, requested_tile_m=256
+    )
+    assert plan_b300_2cta["uses_cta_group_2"] is True and plan_b300_2cta["cluster_ctas"] == 2 and plan_b300_2cta["tmem_turns"] == 2
 
     # GatheredRows disables 2-CTA cluster multicast; GatheredSteps forces band=1 and derives split-K.
     plan_gmm = rime.codegen_plan_gemm_launch(
@@ -955,10 +959,19 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     clc_tma_b = rime.codegen_derive_tma_2d(
         256, 256, True, plan_clc["tma_box_n"], plan_clc["tile_k"], "bf16", "sm_103a", plan_clc["swizzle"]
     )
+    if "tma_output:0" in clc_k["param_signature"]:
+        clc_out_cols = 16 if (plan_clc["tma_box_n"] % 16 == 0) else 8
+        clc_tma_out = rime.codegen_derive_tma_2d(
+            512, 128, True, plan_clc["tile_m"] // clc_cta_div, clc_out_cols, "bf16", "sm_103a",
+            f"b{clc_out_cols * 2}",
+        )
+        clc_ret_bind = {"kind": "tma_output", "index": 0, "spec": clc_tma_out}
+    else:
+        clc_ret_bind = {"kind": "device_ret", "index": 0}
     clc_bindings = [
         {"kind": "tma_input", "index": 0, "spec": clc_tma_a},
         {"kind": "tma_input", "index": 1, "spec": clc_tma_b},
-        {"kind": "device_ret", "index": 0},
+        clc_ret_bind,
         {"kind": "u32", "value": 512},
         {"kind": "u32", "value": 256},
         {"kind": "u32", "value": 256},
@@ -1092,6 +1105,18 @@ def test_stage4_attention_decode_direct_ptx_codegen_and_abi() -> None:
     assert plan_dec["admitted"] is True and plan_dec["reason"] is None
     assert plan_dec["gqa_ratio"] == 8 and plan_dec["gqa_packed_q"] is True
     assert plan_dec["kv_splits"] >= 8 and plan_dec["page_size"] == 16
+    plan_dec_small_sm = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True, sm_count=8,
+    )
+    assert plan_dec_small_sm["admitted"] is True
+    assert plan_dec_small_sm["kv_splits"] < plan_dec["kv_splits"]
+    plan_dec_tight_smem = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True,
+        smem_per_block_optin=1024,
+    )
+    assert plan_dec_tight_smem["admitted"] is False and plan_dec_tight_smem["reason"]
 
     for bad_plan in (
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128),
@@ -1228,6 +1253,23 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         "sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_bwd", conv_width=31, has_state_in=True, has_state_out=True
     )
     assert conv31_plan["conv_width"] == 31
+    rec_tight_smem = rime.codegen_plan_recurrence_launch(
+        "sm_103a", 2, 1, 16, 128, 128, kind="step", decay="per_key_dim",
+        delta_rule=True, has_state_in=True, has_state_out=True, smem_per_block_optin=1024,
+    )
+    assert rec_tight_smem["admitted"] is False and rec_tight_smem["reason"]
+    staged_ok = rime.codegen_plan_recurrence_step_staged(
+        "sm_103a", 2, 1, 16, 128, 128, decay="per_head", delta_rule=True,
+    )
+    staged_tight = rime.codegen_plan_recurrence_step_staged(
+        "sm_103a", 2, 1, 16, 128, 128, decay="per_head", delta_rule=True, smem_per_block_optin=1024,
+    )
+    assert staged_ok["admitted"] is True
+    assert staged_tight["admitted"] is False and staged_tight["reason"]
+    walk_tight = rime.codegen_plan_channel_walk(
+        "sm_103a", 1, 4096, 5120, states=16, backward=True, sm_count=8, smem_per_block_optin=256,
+    )
+    assert walk_tight["admitted"] is False and walk_tight["reason"]
 
     kernels = [
         rime.codegen_emit_recurrence_step_ptx(

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_int, c_void};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{
@@ -10,13 +10,30 @@ use cuda_core::{
 use rime_ptx::codegen::tma::BufferDType;
 
 use crate::communicator::Network;
-use crate::error::INVALID_CONTEXT;
+use crate::error::{INVALID_CONTEXT, oom};
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::tensor::contract;
 pub use crate::workspace::WorkspaceMemory;
 use crate::workspace::{MemoryTracker, Workspace};
 use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Tensor};
+
+/// CUDA driver version that introduced `CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE` (CUDA 12.9).
+pub const CHILD_GRAPH_MOVE_CUDA_VERSION: i32 = 12_090;
+
+/// Returns the live CUDA driver version (`major * 1000 + minor * 10`, e.g. `13000` for CUDA 13.0),
+/// cached once after the first successful query.
+pub fn driver_version() -> Result<i32, DriverError> {
+    static VERSION: OnceLock<i32> = OnceLock::new();
+    if let Some(&version) = VERSION.get() {
+        return Ok(version);
+    }
+    let mut version: c_int = 0;
+    // SAFETY: `version` is a valid out-pointer for `cuDriverGetVersion`.
+    unsafe { sys::cuDriverGetVersion(&mut version) }.result()?;
+    let _ = VERSION.set(version);
+    Ok(version)
+}
 
 /// A CUDA device: its context, the memory pool [`Tensor`]s are allocated from, and a thread that lets go of
 /// what was dropped before the device was done with it.
@@ -485,7 +502,9 @@ impl Gpu {
         let mut memory = PinnedMemory { host: std::ptr::null_mut(), address: 0, bytes, context: context.clone(), pool: Weak::new() };
         let flags = sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP;
         // SAFETY: the context is current, and the driver writes one pointer.
-        unsafe { sys::cuMemHostAlloc(&mut memory.host, bytes, flags) }.result()?;
+        unsafe { sys::cuMemHostAlloc(&mut memory.host, bytes, flags) }
+            .result()
+            .map_err(|err| oom(err, context.cu_device(), bytes as u64, true))?;
         // SAFETY: the driver gave `bytes` bytes there, mapped, which nothing else has yet.
         unsafe {
             if pool.strong_count() == 0 {
@@ -524,7 +543,8 @@ impl Gpu {
                     // Reclaim both deferred pool frees and idle workspace pages before failing OOM.
                     Err(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)) if reclaim()? => asked(),
                     asked => asked,
-                }?
+                }
+                .map_err(|err| oom(err, self.context.cu_device(), bytes as u64, false))?
             }
         };
         self.tracker.add_pool(bytes as u64);

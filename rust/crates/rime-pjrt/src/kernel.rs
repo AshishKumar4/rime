@@ -8,23 +8,26 @@ use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
-use rime_ptx::codegen::recurrence::RECURRENCE_CHUNK;
+use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
-use rime_xla::plan::{PlanOutcome, plan_region_with_output_dims};
+use rime_xla::plan::{PlanOutcome, plan_region_standalone_with_output_dims};
 use rime_xla::schema::{
-    COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_PARTS,
+    COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
+    COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
 };
-use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
+use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite};
 use rime_xla::stage4_gemm_ext::{
-    COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
+    COMPOSITE_BATCHED_GEMM, COMPOSITE_SYRK, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
 };
-use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan, is_stage4_recurrence_composite};
+use rime_xla::stage4_indexer::IndexerPlan;
+use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
+use rime_xla::stage4_rows::MAGIC_STAGE4_ROWS_PLAN;
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
     ScratchZeroRegion, TensorDesc,
@@ -32,7 +35,67 @@ use rime_xla::wire::{
 
 use crate::Error;
 use crate::number::Element;
-use crate::program::{Composite, Dot, Grouped, Node, Op, Program, Setting, Shape, Value};
+use crate::program::{Composite, Dot, Node, Op, Program, Setting, Shape, Value};
+
+/// Static per-launch FLOP accounting derived from the compiled Stage 4 plan (or folded dot group).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KernelCost {
+    /// Hardware FLOPs executed per launch (`2 * MACs`), counting internal recomputations
+    /// (such as FlashAttention backward's recomputed score matrix).
+    pub hardware_flops: f64,
+    /// Model FLOPs per launch excluding kernel-internal recomputations (and, when
+    /// `folded_provenance` is set on folded dot loops, excluding rematted dots).
+    pub model_flops: f64,
+    /// True when `hardware_flops` is a declared upper bound (ragged grouped GEMM over runtime
+    /// offsets or packed/paged/cached decode attention) rather than an exact count.
+    pub bounded: bool,
+    /// For 1-group `rime.grouped_gmm` / `rime.grouped_tgmm`, `(offsets_operand_index, logical_m)`
+    /// from the decoded Stage 4 plan so `plan::cost_analysis` can clear `bounded` iff that exact
+    /// operand is the constant `[0, logical_m]`.
+    pub exact_group: Option<(u32, u32)>,
+    /// True when the kernel is an unrecognized composite whose work cannot be sized.
+    pub unknown_work: bool,
+    /// When `Some(known)`, call-site remat provenance was already resolved per-op during loop
+    /// fusion (`false` if any folded dot lacked location provenance). `None` defers remat check
+    /// to the step's `definitions` / tensor origins (keeping cached Stage 4 kernels call-site free).
+    pub folded_provenance: Option<bool>,
+}
+
+impl KernelCost {
+    pub(crate) const fn exact(flops: f64) -> Self {
+        Self {
+            hardware_flops: flops,
+            model_flops: flops,
+            bounded: false,
+            exact_group: None,
+            unknown_work: false,
+            folded_provenance: None,
+        }
+    }
+
+    const fn unknown() -> Self {
+        Self { unknown_work: true, ..Self::exact(0.0) }
+    }
+
+    pub(crate) fn merge_folded(self, other: Self) -> Self {
+        if self.hardware_flops == 0.0 && !self.unknown_work {
+            return other;
+        }
+        if other.hardware_flops == 0.0 && !other.unknown_work {
+            return self;
+        }
+        Self {
+            hardware_flops: self.hardware_flops + other.hardware_flops,
+            model_flops: self.model_flops + other.model_flops,
+            bounded: self.bounded || other.bounded,
+            exact_group: None,
+            unknown_work: self.unknown_work || other.unknown_work,
+            folded_provenance: Some(
+                self.folded_provenance.unwrap_or(false) && other.folded_provenance.unwrap_or(false),
+            ),
+        }
+    }
+}
 
 /// Kernels that compute one operation, or many in one loop, launched one after the other, with all a launch of them needs.
 #[derive(Clone, Debug)]
@@ -50,6 +113,8 @@ pub struct Kernel {
     /// The operations that the device's own cores take, of loops: each turn of a fold one at least, as a product folded
     /// in loops multiplies and adds.
     pub turns: f64,
+    /// Per-launch FLOP accounting reported through `PJRT_Executable_GetCostAnalysis`.
+    pub cost: KernelCost,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
     /// Aliased inputs that provide storage without contributing data.
@@ -100,6 +165,14 @@ impl Kernel {
         let mut cloned = self.clone();
         cloned.launches[0].scalars = scalars;
         Ok(Arc::new(cloned))
+    }
+
+    /// Returns a clone of this kernel sharing its compiled `Arc<Code>` with per-step folded-dot
+    /// FLOP accounting attached.
+    pub(crate) fn with_cost(&self, cost: KernelCost) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.cost = cost;
+        Arc::new(cloned)
     }
 }
 
@@ -180,7 +253,19 @@ impl TryFrom<EmittedKernel> for Launch {
             turns: kernel.turns,
             repeatable,
         });
-        let scalars = scalars.into_iter().map(u64::from).collect();
+        let scalars: Vec<u64> = scalars
+            .into_iter()
+            .map(|binding| match binding {
+                KernelParamBinding::ScalarU32(v) => Ok(u64::from(v)),
+                KernelParamBinding::ScalarU64(v) => Ok(v),
+                KernelParamBinding::ScalarF32Bits(bits) => Ok(u64::from(bits)),
+                KernelParamBinding::ScalarF64Bits(bits) => Ok(bits),
+                other => Err(Error::internal(format!(
+                    "{}: unsupported free scalar binding {other:?}",
+                    code.symbol
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { code, args, rets, scalars, operands, results, scratch, zeroed_scratch })
     }
 }
@@ -195,7 +280,7 @@ pub enum Plain {
 
 type PlainKey = (DeviceTarget, Option<String>, Plain);
 type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
-type NarrowCache = Cache<(Vec<u8>, Vec<u8>), bool, Error>;
+type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -205,7 +290,7 @@ type NarrowCache = Cache<(Vec<u8>, Vec<u8>), bool, Error>;
 /// per-layer variants to a few dozen distinct entries per model/bucket.
 #[derive(Clone, Debug, Default)]
 pub struct Kernels {
-    nodes: Arc<Cache<Vec<u8>, Found, Error>>,
+    nodes: Arc<Cache<(Vec<u8>, bool), Found, Error>>,
     plains: Arc<PlainCache>,
     narrowed: Arc<NarrowCache>,
 }
@@ -294,23 +379,25 @@ pub(crate) fn matrix_product(rows: u64, columns: u64) -> bool {
 }
 
 /// Whether the dimensions of the operands of `dot`, of ranks `a` and `b`, are in the order the kernels for products read
-/// them, each its batch, then its rows or columns, then what is summed over, or for the second where there is no batch,
-/// what is summed over first: then whether the second has its columns first.
-pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<bool> {
+/// them: each operand its batch, then `(rows, contract)` or `(contract, rows)` (K-major A supported on batched dots),
+/// and `(columns, contract)` or `(contract, columns)`. Returns `(a_km, b_kn)`.
+pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<(bool, bool)> {
     let (rows, columns) = dot.free(a, b);
     let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
     let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
     let order = |parts: &[&[usize]]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
-    let columns_first = order(&[&b_batch, &columns, &by]);
-    let over_first = dot.batch.is_empty() && order(&[&by, &columns]);
-    (order(&[&a_batch, &rows, &over]) && (columns_first || over_first)).then_some(columns_first)
+    let a_mk = order(&[&a_batch, &rows, &over]);
+    let a_km = !dot.batch.is_empty() && order(&[&a_batch, &over, &rows]);
+    let b_nk = order(&[&b_batch, &columns, &by]);
+    let b_kn = order(&[&b_batch, &by, &columns]);
+    ((a_mk || a_km) && (b_nk || b_kn)).then_some((a_km, b_kn))
 }
 
 /// The matrices that product `dot` of `a` and `b` into `to` is of, where tensor cores compute it and its operands are in
 /// the order their kernels read them, as the operands and the result, each with its batch first where it has one; and
-/// whether the second has its columns as rows. Neighbouring dimensions that go the same way are one.
-fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool)> {
-    let columns_first = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
+/// `(a_km, b_kn)` indicating whether A is `[..., K, M]` and/or B is `[..., K, N]`.
+fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool, bool)> {
+    let (a_km, b_kn) = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let firsts = |pairs: &[(usize, usize)]| -> Vec<usize> { pairs.iter().map(|pair| pair.0).collect() };
     let (a_batch, over) = (firsts(&dot.batch), firsts(&dot.contract));
@@ -320,8 +407,9 @@ fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], 
         let dims = if dot.batch.is_empty() { vec![first, second] } else { vec![batch, first, second] };
         Shape { element, dims }
     };
-    let second = matrix(b.element, if columns_first { [n, k] } else { [k, n] });
-    Some(([matrix(a.element, [m, k]), second, matrix(to.element, [m, n])], columns_first))
+    let first = matrix(a.element, if a_km { [k, m] } else { [m, k] });
+    let second = matrix(b.element, if b_kn { [k, n] } else { [n, k] });
+    Some(([first, second, matrix(to.element, [m, n])], a_km, b_kn))
 }
 
 /// A contraction whose layer can be read directly from an input bank.
@@ -333,19 +421,125 @@ pub(crate) fn product(op: &Op) -> bool {
     }
 }
 
+/// Whether `op` carries matrix, attention, recurrence, or indexer FLOPs whose provenance governs
+/// `model_flops` when a fused region absorbs casts or epilogues around it.
+/// Exhaustive over [`CompositeFamily`] so new Stage 4 families cannot be silently missed.
+pub(crate) fn is_work_op(op: &Op) -> bool {
+    match op {
+        Op::Dot(_) | Op::Grouped(_) => true,
+        Op::Composite(c) => {
+            if matches!(
+                c.name.as_str(),
+                COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE | COMPOSITE_ATTENTION_DECODE_MERGE
+            ) {
+                return false;
+            }
+            schema_for(&c.name).is_some_and(|s| match s.family {
+                CompositeFamily::Gemm
+                | CompositeFamily::GemmExt
+                | CompositeFamily::AttentionPrefill
+                | CompositeFamily::AttentionDecodeQsa
+                | CompositeFamily::RecurrenceStep
+                | CompositeFamily::IndexerScores => true,
+                CompositeFamily::Rows
+                | CompositeFamily::Reduction
+                | CompositeFamily::ChannelWalk
+                | CompositeFamily::BitPacking => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a tensor-core `Op::Dot` is a symmetric self-contraction (`a == b`, same batch and
+/// contracting axes in matching order) in canonical `mk` (`A @ A^T`) or `km` (`A^T @ A`) layout.
+/// Returns `Some(a_km)`.
+pub(crate) fn symmetric_dot_layout(dot: &Dot, a: Value, b: Value, rank: usize) -> Option<bool> {
+    if a != b
+        || !dot.batch.iter().all(|&(i, j)| i == j)
+        || !dot.contract.iter().all(|&(i, j)| i == j)
+    {
+        return None;
+    }
+    let (rows, _) = dot.free(rank, rank);
+    let batch: Vec<usize> = dot.batch.iter().map(|&(i, _)| i).collect();
+    let over: Vec<usize> = dot.contract.iter().map(|&(i, _)| i).collect();
+    let order = |parts: &[&[usize]]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
+    if order(&[&batch, &rows, &over]) {
+        Some(false)
+    } else if order(&[&batch, &over, &rows]) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Builds a `rime.syrk` [`Wanted`] for a symmetric tensor-core `Op::Dot` (`A @ A^T` or `A^T @ A`,
+/// 2D or 3D batched).
+fn syrk_wanted(program: &Program, node: &Node) -> Option<Wanted> {
+    let (Op::Dot(dot), &[a_val, b_val], &[to_val]) = (&node.op, &node.operands[..], &node.results[..]) else {
+        return None;
+    };
+    let (a, b, to) = (&program.values[a_val], &program.values[b_val], &program.values[to_val]);
+    let a_km = symmetric_dot_layout(dot, a_val, b_val, a.dims.len())
+        .filter(|_| on_tensor_cores(dot, a, b, to))?;
+    let (rows, _) = dot.free(a.dims.len(), b.dims.len());
+    let batch_dims: Vec<usize> = dot.batch.iter().map(|&(i, _)| i).collect();
+    let over_dims: Vec<usize> = dot.contract.iter().map(|&(i, _)| i).collect();
+    let prod = |dims: &[usize]| -> u64 { dims.iter().map(|&d| a.dims[d]).product() };
+    let (batch, m, k) = (prod(&batch_dims), prod(&rows), prod(&over_dims));
+    let (in_dims, out_dims) = if dot.batch.is_empty() {
+        (if a_km { vec![k, m] } else { vec![m, k] }, vec![m, m])
+    } else {
+        (if a_km { vec![batch, k, m] } else { vec![batch, m, k] }, vec![batch, m, m])
+    };
+    let attrs = if a_km {
+        vec![("a_layout".to_owned(), AttrValue::Str("km".into()))]
+    } else {
+        Vec::new()
+    };
+    Some(Wanted {
+        name: COMPOSITE_SYRK.into(),
+        version: COMPOSITE_VERSION,
+        attrs,
+        operands: vec![Shape { element: a.element, dims: in_dims }],
+        results: vec![Shape { element: to.element, dims: out_dims }],
+    })
+}
+
+/// Whether an unbatched `Op::Dot` routed to `rime.syrk` is L2-resident and under-occupied so it
+/// should stay folded in `rime_loops`, using the admitted launch tile directly from `rime-ptx`.
+fn syrk_dot_folded(
+    request: &RegionPlanRequest,
+    launch: rime_ptx::codegen::gemm::GemmLaunchPlan,
+) -> bool {
+    let ([a], [out]) = (&request.operands[..], &request.results[..]) else {
+        return false;
+    };
+    if a.dims.len() != 2 || out.dims.len() != 2 {
+        return false;
+    }
+    let Some(target_sm) = request.target.to_target_sm() else {
+        return false;
+    };
+    let m = out.dims[0];
+    let k = if a.dims[0] == m { a.dims[1] } else { a.dims[0] };
+    let tiles = m.div_ceil(u64::from(launch.tile_m));
+    let blocks = tiles.saturating_mul(tiles + 1) / 2;
+    let products = u128::from(m) * u128::from(m) * u128::from(k);
+    let rereads = u64::try_from(products * (a.dtype.byte_width() as u128) * 2).unwrap_or(u64::MAX);
+    let work = GemmWork { blocks, processors: request.target.sm_count, rereads, target_sm };
+    folded(&work, request)
+}
+
 /// The composite that `node` is, or that computes the same.
 fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     let shapes = |values: &[Value]| values.iter().map(|value| program.values[*value].clone()).collect::<Vec<_>>();
     let (operands, results) = (|| shapes(&node.operands), || shapes(&node.results));
     match &node.op {
         Op::Grouped(kind) => {
-            let (name, attrs) = match kind {
-                Grouped::Weight => (COMPOSITE_GROUPED_TGMM, Vec::new()),
-                Grouped::Forward | Grouped::Input => {
-                    let layout = if *kind == Grouped::Forward { "kn" } else { "nk" };
-                    (COMPOSITE_GROUPED_GMM, vec![("b_layout".into(), AttrValue::Str(layout.into()))])
-                }
-            };
+            let (name, layout) = kind.composite();
+            let attrs = layout.map(|l| ("b_layout".into(), AttrValue::Str(l.into()))).into_iter().collect();
             Some(Wanted { name: name.into(), version: COMPOSITE_VERSION, attrs, operands: operands(), results: results() })
         }
         Op::Composite(Composite { name, version, attrs, .. }) => {
@@ -367,13 +561,19 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
             let ([a, b], [to]) = (&operands[..], &results[..]) else {
                 return None;
             };
-            let ([a, b, to], columns_first) = matrices(dot, a, b, to)?;
-            // Batches of products take the second with its columns first, as `kernel_order` has it.
+            let ([a, b, to], a_km, b_kn) = matrices(dot, a, b, to)?;
+            let b_layout = AttrValue::Str(if b_kn { "kn" } else { "nk" }.into());
             let (name, attrs) = if dot.batch.is_empty() {
-                let layout = AttrValue::Str(if columns_first { "nk" } else { "kn" }.into());
-                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), layout)])
+                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), b_layout)])
             } else {
-                (COMPOSITE_BATCHED_GEMM, Vec::new())
+                let mut attrs = Vec::new();
+                if a_km {
+                    attrs.push(("a_layout".to_owned(), AttrValue::Str("km".into())));
+                }
+                if b_kn {
+                    attrs.push(("b_layout".to_owned(), b_layout));
+                }
+                (COMPOSITE_BATCHED_GEMM, attrs)
             };
             Some(Wanted { name: name.into(), version: 1, attrs, operands: vec![a, b], results: vec![to] })
         }
@@ -463,7 +663,8 @@ pub(crate) fn admits_single_group_tgmm(
     let Ok(request) = plan_request(wanted, (device, deterministic))? else {
         return Ok(false);
     };
-    let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+    let admitted = plan_region_standalone_with_output_dims(&request)
+        .map_err(|why| Error::invalid(why.to_string()))?;
     let PlanOutcome::Accepted(plan) = admitted.outcome else {
         return Ok(false);
     };
@@ -499,7 +700,11 @@ pub(crate) fn narrowed_composite_node(program: &Program, node: &Node, narrow: Va
         Op::Composite(comp) => {
             if !matches!(
                 comp.name.as_str(),
-                COMPOSITE_GROUPED_TGMM | COMPOSITE_STAGE4_GEMM | COMPOSITE_GROUPED_GMM
+                COMPOSITE_GROUPED_TGMM
+                    | COMPOSITE_STAGE4_GEMM
+                    | COMPOSITE_GROUPED_GMM
+                    | COMPOSITE_BATCHED_GEMM
+                    | COMPOSITE_SYRK
             ) {
                 return None;
             }
@@ -550,10 +755,10 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
     // Treat a plain dense composite like the bare dot in its definition. Preserve a requested launch
     // configuration and composite epilogues, which have their own kernels.
     let plain = request.attrs.iter().all(|(name, value)| match name.as_str() {
-        "b_layout" => true,
+        "a_layout" | "b_layout" => true,
         // Product recognition spells these two defaults out even on a
         // bare dot. Explicit changes to either stay with its kernel.
-        "accurate" => matches!(value, AttrValue::Bool(false)),
+        "accurate" | "explicit" => matches!(value, AttrValue::Bool(false)),
         "persistent" => matches!(value, AttrValue::Bool(true)),
         "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
         _ => false,
@@ -610,7 +815,16 @@ impl Kernel {
             Plain::Sort(_) => 0.0,
         };
         let fill_inputs = fill_inputs(plain, &updates);
-        Ok(Self { name: name.into(), launches: vec![code.try_into()?], scratch: Vec::new(), products: 0.0, turns, updates, fill_inputs })
+        Ok(Self {
+            name: name.into(),
+            launches: vec![code.try_into()?],
+            scratch: Vec::new(),
+            products: 0.0,
+            turns,
+            cost: KernelCost::default(),
+            updates,
+            fill_inputs,
+        })
     }
 
     /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before; one that
@@ -621,6 +835,17 @@ impl Kernel {
         (target, deterministic): (&DeviceTarget, bool),
         kernels: &Kernels,
     ) -> Result<Found, Error> {
+        if let Some(syrk) = syrk_wanted(program, node)
+            && let Ok(request) = plan_request(syrk, (target, deterministic))?
+        {
+            let key = request
+                .encode()
+                .map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
+            match kernels.nodes.get_or_build((key, true), move || Self::planned(request, true))? {
+                found @ (Found::Kernel(_) | Found::Loops) => return Ok(found),
+                Found::Nothing(_) => {}
+            }
+        }
         let Some(wanted) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
@@ -629,7 +854,7 @@ impl Kernel {
             Err(why) => return Ok(Found::Nothing(Some(why))),
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-        kernels.nodes.get_or_build(key, move || Self::planned(request))
+        kernels.nodes.get_or_build((key, false), move || Self::planned(request, false))
     }
 
     /// Attempts to absorb a single-use `Convert(f32 -> bf16|f16)` directly into a plain `f32`-output
@@ -647,13 +872,15 @@ impl Kernel {
         let Some(candidate) = narrowed_composite_node(program, node, narrow) else {
             return Ok(None);
         };
-        let Some(wide_wanted) = wanted(program, node) else {
+        let fold_syrk = matches!(node.op, Op::Dot(_));
+        let pick_wanted = |n: &Node| syrk_wanted(program, n).or_else(|| wanted(program, n));
+        let Some(wide_wanted) = pick_wanted(node) else {
             return Ok(None);
         };
         let Ok(wide_req) = plan_request(wide_wanted, (target, deterministic))? else {
             return Ok(None);
         };
-        let Some(narrow_wanted) = wanted(program, &candidate) else {
+        let Some(narrow_wanted) = pick_wanted(&candidate) else {
             return Ok(None);
         };
         let Ok(narrow_req) = plan_request(narrow_wanted, (target, deterministic))? else {
@@ -665,41 +892,74 @@ impl Kernel {
         let narrow_key = narrow_req
             .encode()
             .map_err(|why| Error::invalid(format!("{}: {why}", narrow_req.composite_name)))?;
-        let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key), move || {
-            let wide_admitted =
-                plan_region_with_output_dims(&wide_req).map_err(|why| Error::invalid(why.to_string()))?;
+        let target_copy = *target;
+        let eligible = kernels.narrowed.get_or_build((wide_key, narrow_key, deterministic), move || {
+            let wide_admitted = plan_region_standalone_with_output_dims(&wide_req)
+                .map_err(|why| Error::invalid(why.to_string()))?;
             let PlanOutcome::Accepted(wide_plan) = &wide_admitted.outcome else {
                 return Ok(false);
             };
             if !stored_by_rows(wide_plan)
-                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan)?
+                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan, fold_syrk)?
             {
                 return Ok(false);
             }
-            let narrow_admitted =
-                plan_region_with_output_dims(&narrow_req).map_err(|why| Error::invalid(why.to_string()))?;
+            let narrow_admitted = plan_region_standalone_with_output_dims(&narrow_req)
+                .map_err(|why| Error::invalid(why.to_string()))?;
             let PlanOutcome::Accepted(narrow_plan) = &narrow_admitted.outcome else {
                 return Ok(false);
             };
             if !stored_by_rows(narrow_plan)
-                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan)?
+                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan, fold_syrk)?
             {
                 return Ok(false);
             }
-            // Unequal split counts in either direction (or differing split-K `tile_k` partitions)
-            // change reduction order or serialize an auto-split wide kernel; keep wide + cast.
             let wide_splits = wide_admitted.splits.unwrap_or(1);
             let narrow_splits = narrow_admitted.splits.unwrap_or(1);
-            if narrow_splits != wide_splits {
+            let same_partition = narrow_splits == wide_splits
+                && (wide_splits <= 1
+                    || wide_admitted.gemm_launch.map(|l| l.tile_k)
+                        == narrow_admitted.gemm_launch.map(|l| l.tile_k));
+            if same_partition {
+                return Ok(true);
+            }
+            // Under deterministic runs or explicit `requested_splits > 1`, preserve the exact split
+            // partition. Under auto non-deterministic planning (e.g. single-group `rime.grouped_tgmm`
+            // where `f32` auto-splits atomically while `bf16` writes directly in 1 split), admit
+            // direct narrowing when CM02 proves the narrow launch beats `wide + standalone cast`.
+            let explicit_split = wide_req
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "requested_splits" && matches!(v, AttrValue::I64(n) if *n > 1));
+            if deterministic || explicit_split {
                 return Ok(false);
             }
-            if wide_splits > 1
-                && wide_admitted.gemm_launch.map(|l| l.tile_k)
-                    != narrow_admitted.gemm_launch.map(|l| l.tile_k)
-            {
+            let (Some(wide_s), Some(narrow_s)) = (
+                wide_admitted
+                    .gemm_seconds()
+                    .map_err(|why| Error::invalid(why.to_string()))?,
+                narrow_admitted
+                    .gemm_seconds()
+                    .map_err(|why| Error::invalid(why.to_string()))?,
+            ) else {
                 return Ok(false);
-            }
-            Ok(true)
+            };
+            let Some(sm) = target_copy.to_target_sm() else {
+                return Ok(false);
+            };
+            let Ok(facts) = rime_xla::device_facts(sm, target_copy.smem_per_block_optin, target_copy.sm_count) else {
+                return Ok(false);
+            };
+            let Some(out_elems) = narrow_req
+                .results
+                .first()
+                .and_then(|r| r.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)))
+            else {
+                return Ok(false);
+            };
+            let cast_bytes = out_elems.saturating_mul(6); // read f32 (4B) + write bf16/f16 (2B)
+            let cast_s = rime_fusion::saved_kernel_dram_seconds(facts, cast_bytes, 1);
+            Ok(narrow_s < wide_s + cast_s)
         })?;
         if !eligible {
             return Ok(None);
@@ -714,31 +974,37 @@ impl Kernel {
         request: &RegionPlanRequest,
         gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
         plan: &RegionPlanResponse,
+        fold_syrk: bool,
     ) -> Result<bool, Error> {
-        if request.composite_name == COMPOSITE_STAGE4_GEMM
-            && let Some(tile) = gemm_launch
-        {
+        let Some(tile) = gemm_launch else {
+            return Ok(false);
+        };
+        if request.composite_name == COMPOSITE_STAGE4_GEMM {
             let product = Stage4GemmPlan::decode(&plan.backend_config)
                 .map_err(|why| Error::internal(format!("{}: {why}", request.composite_name)))?;
             return Ok(folded(&product.dense_work(tile), request));
+        }
+        if fold_syrk && request.composite_name == COMPOSITE_SYRK {
+            return Ok(syrk_dot_folded(request, tile));
         }
         Ok(false)
     }
 
     /// The kernel that `request` is planned and compiled into, or why there is none.
-    fn planned(request: RegionPlanRequest) -> Result<Found, Error> {
+    fn planned(request: RegionPlanRequest, fold_syrk: bool) -> Result<Found, Error> {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
-        let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+        let admitted = plan_region_standalone_with_output_dims(&request)
+            .map_err(|why| Error::invalid(why.to_string()))?;
         let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(why) => return because(&why),
+            PlanOutcome::Declined(why) | PlanOutcome::Reference(why) => return because(&why),
         };
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
-        if Self::is_folded(&request, gemm_launch, &plan)? {
+        if Self::is_folded(&request, gemm_launch, &plan, fold_syrk)? {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
@@ -755,11 +1021,12 @@ impl Kernel {
             scratch_dir: None,
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
-        let (products, turns) = work_of(&name, &request.backend_config, &request.operands, &compiled.response.launches)
-            .map_err(|why| Error::internal(format!("{name}: {why}")))?;
+        let (products, turns, cost) =
+            work_of(&name, &request.backend_config, &request.operands, &compiled.response.launches)
+                .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::try_from).collect::<Result<_, _>>()?;
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates, fill_inputs: Vec::new() })))
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, cost, updates, fill_inputs: Vec::new() })))
     }
 }
 
@@ -794,49 +1061,95 @@ fn fill_inputs(plain: &Plain, updates: &[(usize, usize)]) -> Vec<usize> {
     }).collect()
 }
 
-/// Logical multiply-adds on tensor cores and on CUDA cores. These are for
-/// the overlap schedule. A tile's padding is not part of a logical product.
+/// Logical multiply-adds on tensor cores and on CUDA cores (for overlap scheduling), plus exact
+/// per-launch FLOP accounting (`KernelCost`). A tile's padding is not part of a logical product.
+/// Exhaustive over [`CompositeFamily`] so every registered Stage 4 family has explicit accounting.
 fn work_of(
     name: &str, config: &[u8], operands: &[TensorDesc], launches: &[KernelLaunchSpec],
-) -> Result<(f64, f64), XlaError> {
-    use rime_xla::schema::{COMPOSITE_LINEAR_CE_MERGE, COMPOSITE_SPLITK_GEMV_MERGE};
+) -> Result<(f64, f64, KernelCost), XlaError> {
     let (config, _) = rime_xla::compile::plan_config(config)?;
     if config.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
         return Ok(family_work(Stage4FamilyPlan::decode(config)?, operands));
     }
-    let products = match name {
-        COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE => {
-            return Ok((0.0, operands.iter().map(|op| op.dims.iter().product::<u64>() as f64).sum()));
+    if config.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
+        return Ok((0.0, 0.0, KernelCost::default()));
+    }
+    if matches!(name, COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE) {
+        let turns = operands.iter().map(|op| op.dims.iter().product::<u64>() as f64).sum();
+        return Ok((0.0, turns, KernelCost::default()));
+    }
+    let Some(family) = schema_for(name).map(|s| s.family) else {
+        return Ok((0.0, 0.0, KernelCost::unknown()));
+    };
+    let (products, cost) = match family {
+        CompositeFamily::Rows | CompositeFamily::Reduction | CompositeFamily::ChannelWalk | CompositeFamily::BitPacking => {
+            return Ok((0.0, 0.0, KernelCost::default()));
+        }
+        CompositeFamily::AttentionPrefill => {
+            return Ok((0.0, 0.0, KernelCost::unknown()));
         }
         // The plan restores packed depths and pre-gate widths. In both
         // grouped directions its rows already count every group's tokens.
-        _ if is_stage4_gemm_composite(name) => {
-            let req = Stage4GemmPlan::decode(config)?.req;
-            f64::from(req.m) * f64::from(req.n) * f64::from(req.k)
+        CompositeFamily::Gemm => {
+            let plan = Stage4GemmPlan::decode(config)?;
+            let req = plan.req;
+            let products = f64::from(req.m) * f64::from(req.n) * f64::from(req.k);
+            let flops = 2.0 * products;
+            let grouped = matches!(name, COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM);
+            let exact_group = (grouped && req.groups == 1)
+                .then(|| (1 + u32::from(plan.b_parts), req.m));
+            (
+                products,
+                KernelCost {
+                    hardware_flops: flops,
+                    model_flops: flops,
+                    bounded: grouped,
+                    exact_group,
+                    unknown_work: false,
+                    folded_provenance: None,
+                },
+            )
         }
-        _ if is_stage4_gemm_ext_composite(name) => {
-            match Stage4GemmExtPlan::decode(config)?.kind {
+        CompositeFamily::GemmExt => {
+            let products = match Stage4GemmExtPlan::decode(config)?.kind {
                 Stage4GemmExtKind::BatchedGemm { batch, m, n, k, .. } =>
                     f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k),
-                Stage4GemmExtKind::Syrk { m, k, .. } =>
-                    f64::from(m) * (f64::from(m) + 1.0) * f64::from(k) / 2.0,
+                Stage4GemmExtKind::Syrk { batch, m, k, .. } =>
+                    f64::from(batch.unwrap_or(1)) * f64::from(m) * (f64::from(m) + 1.0) * f64::from(k) / 2.0,
                 Stage4GemmExtKind::ChainedGemm { m, k, num_outputs, n_dims, .. } => {
                     let columns: f64 = n_dims[..usize::from(num_outputs)].iter().copied().map(f64::from).sum();
                     f64::from(m) * f64::from(k) * columns
                 }
-            }
+            };
+            (products, KernelCost::exact(2.0 * products))
         }
-        _ if is_stage4_attention_composite(name) => {
+        CompositeFamily::AttentionDecodeQsa => {
             let p = Stage4AttentionPlan::decode(config)?;
             let [b, h, q, n, d, v] = [p.batch, p.num_q_heads, p.seq_q, p.seq_kv, p.head_dim, p.value_dim].map(f64::from);
-            let turns = match p.kind {
-                Attention::DecodeDirect | Attention::DecodeSplitKv => b * h * q * n * (d + v),
+            let (turns, cost) = match p.kind {
+                Attention::DecodeDirect | Attention::DecodeSplitKv => {
+                    let macs = b * h * q * n * (d + v);
+                    let flops = 2.0 * macs;
+                    // Vector decode clamps runtime `kv_lens` and stops early, so static `seq_kv`
+                    // is always an upper bound even without paging or spans.
+                    (
+                        macs,
+                        KernelCost {
+                            hardware_flops: flops,
+                            model_flops: flops,
+                            bounded: true,
+                            exact_group: None,
+                            unknown_work: false,
+                            folded_provenance: None,
+                        },
+                    )
+                }
                 // The merge receives [B·H, Sq, splits, Dv].
-                Attention::DecodeMerge => b * q * v * f64::from(p.requested_splits),
+                Attention::DecodeMerge => (b * q * v * f64::from(p.requested_splits), KernelCost::default()),
             };
-            return Ok((0.0, turns));
+            return Ok((0.0, turns, cost));
         }
-        _ if is_stage4_recurrence_composite(name) => {
+        CompositeFamily::RecurrenceStep => {
             let p = Stage4RecurrencePlan::decode(config)?;
             // Zero is an omitted request. A packed table has a row per
             // chunk, including any padding needed between documents.
@@ -854,32 +1167,102 @@ fn work_of(
                 let stripes: f64 = launches.iter().map(|launch| f64::from(launch.grid_dims[axis])).sum();
                 stripes * c * k
             };
-            let work = match p.kind {
+            // Single launch work description: `(hw_macs_per_row, model_macs_per_row, bounded, on_tensor_cores)`.
+            let (hw_work, model_work, bounded, tensor_cores) = match p.kind {
                 Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
                     let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
-                    return Ok((0.0, passes * rows * v * f64::from(p.conv_width)));
+                    return Ok((0.0, passes * rows * v * f64::from(p.conv_width), KernelCost::default()));
                 }
-                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool | Recurrence::RecurrentStepStaged =>
-                    return Ok((0.0, rows * state * (2.0 + delta))),
-                Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta))),
+                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool => {
+                    // `step.rs:589` skips delta prediction `vhat = k @ H_{t-1}` when `!has_state_in`.
+                    let delta_pred = f64::from(u8::from(p.delta_rule && p.has_state_in));
+                    let w = state * (2.0 + delta_pred);
+                    (w, w, p.has_active, false)
+                }
+                Recurrence::RecurrentStepStaged => {
+                    let has_output = p.staged.is_none_or(|st| st.has_output);
+                    let readout_after =
+                        p.staged.is_some_and(|st| st.has_output && st.readout == StagedReadout::After);
+                    let model_w = state * (1.0 + delta + f64::from(u8::from(has_output)));
+                    // `step.rs:3378,3421` emits both `y0 += (q*dec)*h` and `y1 += q*wr` for `After` readout.
+                    let hw_w = model_w + if readout_after { state } else { 0.0 };
+                    let masked = p.has_active || p.staged.is_some_and(|st| st.has_active);
+                    (hw_w, model_w, masked, false)
+                }
+                Recurrence::RecurrentBackward => {
+                    // `step.rs:1595,1618` reconstructs `H_t` (`+1` state MAC) and `step.rs:1519`
+                    // recomputes `vhat` under delta rule (`+delta` state MACs); charge recomputation
+                    // only to hardware FLOPs and scheduler turns, keeping `model_flops` logical.
+                    let has_decay = f64::from(u8::from(p.decay != DecayKind::None));
+                    let model_w = state * (4.0 + 2.0 * delta + has_decay);
+                    let recompute = state * (1.0 + delta);
+                    (model_w + recompute, model_w, p.has_active, false)
+                }
                 // Per token, multiply by the state (K×V) or the chunk's
                 // rows (C×K, C×V). The WY solve also contracts across C.
-                Recurrence::ChunkFwdWu => c * (2.0 * k + v + c),
-                Recurrence::ChunkWuBwd => 2.0 * c * (2.0 * k + v + c),
-                Recurrence::ChunkFwdH => (1.0 + delta) * state,
-                Recurrence::ChunkFwdO => state + c * v + grams(2),
+                // Recomputed QK across value stripes or without a score tape counts in hardware only.
+                Recurrence::ChunkFwdWu => {
+                    let w = c * (2.0 * k + v + c);
+                    (w, w, false, true)
+                }
+                Recurrence::ChunkWuBwd => {
+                    let w = 2.0 * c * (2.0 * k + v + c);
+                    (w, w, false, true)
+                }
+                Recurrence::ChunkFwdH => {
+                    let w = (1.0 + delta) * state;
+                    (w, w, false, true)
+                }
+                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k, false, true),
                 Recurrence::ChunkBwdDqDh => {
                     let low = f64::from(u8::from(p.chunk_spec().split_head_gate()));
+                    let base = (2.0 + delta + low) * state + c * v;
                     let scores = if p.score_tape { 0.0 } else { grams(1) };
-                    (2.0 + delta + low) * state + c * v + scores
+                    (base + scores, base, false, true)
                 }
-                Recurrence::ChunkBwdWyKey => (2.0 + delta) * state + c * (2.0 * k + v),
+                Recurrence::ChunkBwdWyKey => {
+                    let w = (2.0 + delta) * state + c * (2.0 * k + v);
+                    (w, w, false, true)
+                }
             };
-            rows * work
+            let hw_macs = rows * hw_work;
+            let cost = KernelCost {
+                hardware_flops: 2.0 * hw_macs,
+                model_flops: 2.0 * rows * model_work,
+                bounded,
+                exact_group: None,
+                unknown_work: false,
+                folded_provenance: None,
+            };
+            if !tensor_cores {
+                return Ok((0.0, hw_macs, cost));
+            }
+            (hw_macs, cost)
         }
-        _ => 0.0,
+        CompositeFamily::IndexerScores => {
+            let p = IndexerPlan::decode(config)?;
+            let s = p.spec;
+            let scored_keys = s.chunk.min(s.total_keys);
+            let products = f64::from(s.rows)
+                * f64::from(s.queries)
+                * f64::from(s.heads)
+                * f64::from(scored_keys)
+                * f64::from(s.width);
+            let flops = 2.0 * products;
+            (
+                products,
+                KernelCost {
+                    hardware_flops: flops,
+                    model_flops: flops,
+                    bounded: s.live.is_some() || s.offset.is_some() || s.paged.is_some(),
+                    exact_group: None,
+                    unknown_work: false,
+                    folded_provenance: None,
+                },
+            )
+        }
     };
-    Ok((products, 0.0))
+    Ok((products, 0.0, cost))
 }
 
 fn pairs(queries: f64, keys: f64, mask: AttentionMask) -> f64 {
@@ -897,9 +1280,9 @@ fn pairs(queries: f64, keys: f64, mask: AttentionMask) -> f64 {
 /// Unified prefill, decode on the forward kernel, and chunked recurrence.
 /// The launch plan holds the tile choices. Its sequence lengths are ABI
 /// parameters and come from the concrete operands of the planned call.
-fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64) {
-    let products = match plan {
-        Stage4FamilyPlan::Reduction { .. } => 0.0,
+fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64, KernelCost) {
+    match plan {
+        Stage4FamilyPlan::Reduction { .. } => (0.0, 0.0, KernelCost::default()),
         Stage4FamilyPlan::Attention { direction, surface, mask, head_dim, value_dim, .. } => {
             let q = &operands[0].dims;
             let tokens = q[1] as f64;
@@ -922,23 +1305,40 @@ fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64) {
                 pairs(tokens, keys, mask)
             };
             let grad = if surface.split_grads { 2.0 * v } else { v };
-            let per_head = match direction {
-                AttentionDirection::Forward => scores * (d + v),
-                _ if surface.delta && !surface.delta_products => tokens * grad,
-                _ if surface.delta => scores * (d + grad),
-                AttentionDirection::BackwardDq => scores * (2.0 * d + grad),
+            let (per_head, hw_per_head, model_per_head) = match direction {
+                AttentionDirection::Forward => {
+                    let macs = scores * (d + v);
+                    (macs, macs, macs)
+                }
+                _ if surface.delta && !surface.delta_products => (tokens * grad, 0.0, 0.0),
+                _ if surface.delta => {
+                    let macs = scores * (d + grad);
+                    (macs, macs, 0.0)
+                }
+                AttentionDirection::BackwardDq => (scores * (2.0 * d + grad), scores * (2.0 * d + grad), scores * (d + grad)),
                 AttentionDirection::BackwardDkvDq => {
                     let scores_and_dp = d + grad;
                     let dk_dv = if surface.dq_only { 0.0 } else { d + grad };
                     let walks_keys = !surface.dq_only || surface.bias_grads;
                     let again = if two_passes(&surface) && walks_keys { scores_and_dp } else { 0.0 };
-                    scores * (scores_and_dp + d + dk_dv + again)
+                    let hw = scores * (scores_and_dp + d + dk_dv + again);
+                    let model = scores * if surface.dq_only { d + grad } else { 2.0 * (d + grad) };
+                    (hw, hw, model)
                 }
             };
-            heads * per_head
+            let products = heads * per_head;
+            let bounded = surface.spans.is_some() || surface.cache.is_some();
+            let cost = KernelCost {
+                hardware_flops: 2.0 * heads * hw_per_head,
+                model_flops: 2.0 * heads * model_per_head,
+                bounded,
+                exact_group: None,
+                unknown_work: false,
+                folded_provenance: None,
+            };
+            (products, 0.0, cost)
         }
-    };
-    (products, 0.0)
+    }
 }
 
 /// Even when the partial sums are in private scratch, a second
@@ -956,7 +1356,7 @@ fn replay_keeps_unordered_products_at_their_first_execution() {
             attrs: vec![("requested_splits".into(), AttrValue::I64(4))],
             has_inplace_accumulator: false,
         };
-        let Found::Kernel(kernel) = Kernel::planned(request).unwrap() else { panic!("requested split product was lost") };
+        let Found::Kernel(kernel) = Kernel::planned(request, false).unwrap() else { panic!("requested split product was lost") };
         assert!(!kernel.repeatable());
     }
 }
@@ -979,9 +1379,13 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         attrs: vec![("decay".into(), AttrValue::Str("per_head".into()))],
         has_inplace_accumulator: false,
     };
-    let work = |req: &RegionPlanRequest| {
+    let work_full = |req: &RegionPlanRequest| {
         let PlanOutcome::Accepted(plan) = rime_xla::plan::plan_region(req).unwrap() else { panic!("no plan for {}", req.composite_name) };
         work_of(&req.composite_name, &plan.backend_config, &req.operands, &[]).unwrap()
+    };
+    let work = |req: &RegionPlanRequest| {
+        let (products, turns, _) = work_full(req);
+        (products, turns)
     };
     // Four stripes read one tape, or each forms its own QK product.
     // The per-head case also multiplies the low part of the gated factor.
@@ -995,15 +1399,21 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     walk.results = vec![
         tensor(Dtype::F32, &[2, 2, 2, 128, 128]), tensor(Dtype::F32, &[2, 2, 128, 128]), tokens(128),
     ];
-    let launched = |req: &RegionPlanRequest| {
-        let Found::Kernel(kernel) = Kernel::planned(req.clone()).unwrap() else { panic!("missing walk") };
-        kernel.products
+    let launched_kernel = |req: &RegionPlanRequest| {
+        let Found::Kernel(kernel) = Kernel::planned(req.clone(), false).unwrap() else { panic!("missing walk") };
+        kernel
     };
     let state_and_values = 400.0 * (4.0 * 128.0 * 128.0 + 64.0 * 128.0);
-    assert_eq!(launched(&walk), state_and_values + 400.0 * 4.0 * 64.0 * 128.0);
+    let no_tape = launched_kernel(&walk);
+    assert_eq!(no_tape.products, state_and_values + 400.0 * 4.0 * 64.0 * 128.0);
+    assert_eq!(no_tape.cost.hardware_flops, 2.0 * no_tape.products);
+    assert_eq!(no_tape.cost.model_flops, 2.0 * state_and_values);
     walk.attrs.push(("score_tape".into(), AttrValue::Bool(true)));
     walk.operands.push(tokens(64));
-    assert_eq!(launched(&walk), state_and_values);
+    let with_tape = launched_kernel(&walk);
+    assert_eq!(with_tape.products, state_and_values);
+    assert_eq!(with_tape.cost.hardware_flops, 2.0 * state_and_values);
+    assert_eq!(with_tape.cost.model_flops, 2.0 * state_and_values);
     let implicit = work(&request);
     request.attrs.push(("requested_chunk_size".into(), AttrValue::I64(RECURRENCE_CHUNK.into())));
     assert_eq!(implicit, work(&request));
@@ -1015,6 +1425,21 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     request.results = vec![input];
     request.attrs = vec![("epilogue".into(), AttrValue::Str("swiglu".into()))];
     assert_eq!(work(&request), (256.0 * 512.0 * 256.0, 0.0));
+    // Routed 1-group GMM (64-row source gathered to 128 rows) records decoded logical M=128 and
+    // offsets operand index 2 (`exact_group == Some((2, 128))`) so `[0, 64]` stays bounded.
+    request.composite_name = COMPOSITE_GROUPED_GMM.into();
+    request.operands = vec![
+        tensor(Dtype::Bf16, &[64, 128]),
+        tensor(Dtype::Bf16, &[1, 128, 128]),
+        tensor(Dtype::S32, &[2]),
+        tensor(Dtype::S32, &[128]),
+    ];
+    request.results = vec![tensor(Dtype::Bf16, &[128, 128])];
+    request.attrs = vec![("gather_mode".into(), AttrValue::Str("gathered_rows".into()))];
+    let (_, _, routed_cost) = work_full(&request);
+    assert!(routed_cost.bounded);
+    assert_eq!(routed_cost.exact_group, Some((2, 128)));
+    assert_eq!(routed_cost.hardware_flops, 2.0 * 128.0 * 128.0 * 128.0);
     // Each token has one independent four-tap product per channel.
     request.composite_name = COMPOSITE_DEPTHWISE_CONV1D_FWD.into();
     let x = tensor(Dtype::Bf16, &[2, 64, 256]);
@@ -1051,7 +1476,12 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         ("mask".into(), AttrValue::Str("causal".into())),
         ("scale".into(), AttrValue::F64(1.0 / 128.0f64.sqrt())),
     ];
-    assert_eq!(work(&request), (16.0 * (2048.0 * 2049.0 / 2.0) * 3.0 * 128.0, 0.0));
+    let (_, _, bwd_dq_cost) = work_full(&request);
+    let bwd_dq_scores = 16.0 * (2048.0 * 2049.0 / 2.0);
+    assert_eq!(work(&request), (bwd_dq_scores * 3.0 * 128.0, 0.0));
+    assert_eq!(bwd_dq_cost.hardware_flops, 2.0 * bwd_dq_scores * 3.0 * 128.0);
+    assert_eq!(bwd_dq_cost.model_flops, 2.0 * bwd_dq_scores * 2.0 * 128.0);
+    assert!(!bwd_dq_cost.bounded && !bwd_dq_cost.unknown_work);
 
     // A decode with spans uses prefill kernels, despite the name of the
     // source composite. Its queries can reach the entire key cache.
@@ -1066,7 +1496,9 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         ("mask".into(), AttrValue::Str("causal".into())),
         ("scale".into(), AttrValue::F64(0.125)),
     ];
-    assert_eq!(work(&request), (2.0 * 4.0 * 2.0 * 64.0 * (64.0 + 64.0), 0.0));
+    let (dec_prod, dec_turns, dec_cost) = work_full(&request);
+    assert_eq!((dec_prod, dec_turns), (2.0 * 4.0 * 2.0 * 64.0 * (64.0 + 64.0), 0.0));
+    assert!(dec_cost.bounded && !dec_cost.unknown_work && dec_cost.hardware_flops == 2.0 * dec_prod);
     request.composite_name = rime_xla::schema::COMPOSITE_ATTENTION_DECODE_MERGE.into();
     request.operands = vec![
         tensor(Dtype::F32, &[16, 4, 2, 64]),
@@ -1077,4 +1509,59 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     request.attrs = vec![("sinks".into(), AttrValue::Str("head".into()))];
     assert_eq!(work(&request), (0.0, 8192.0));
 
+    // Lightning indexer scores (`rime.indexer_scores`): exact when dense without runtime bounds,
+    // clamping padded `chunk > total_keys` to `total_keys`; bounded when `has_live`, `has_offset`,
+    // or `paged` (which can mask `-1` / out-of-pool page IDs at runtime) is set.
+    request.composite_name = rime_xla::stage4_indexer::COMPOSITE_INDEXER_SCORES.into();
+    request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
+    let idx_products = |keys: u64| 2.0 * 16.0 * 4.0 * (keys as f64) * 64.0;
+    for keys in [128u64, 96] {
+        request.operands = vec![tensor(Dtype::Bf16, &[2, 16, 4, 64]), tensor(Dtype::Bf16, &[2, keys, 64])];
+        request.attrs = vec![("scale".into(), AttrValue::F64(0.125))];
+        let (prod, turns, cost) = work_full(&request);
+        let want = idx_products(keys);
+        assert_eq!((prod, turns), (want, 0.0));
+        assert_eq!((cost.hardware_flops, cost.model_flops), (2.0 * want, 2.0 * want));
+        assert!(!cost.bounded && !cost.unknown_work);
+    }
+
+    // Runtime `has_live`: bounded.
+    request.operands.push(tensor(Dtype::S32, &[2]));
+    request.attrs.push(("has_live".into(), AttrValue::Bool(true)));
+    let (_, _, idx_live_cost) = work_full(&request);
+    assert!(idx_live_cost.bounded && !idx_live_cost.unknown_work && idx_live_cost.hardware_flops == 2.0 * idx_products(96));
+
+    // Paged-only (no `has_live` or `has_offset`): bounded because page table IDs can be masked.
+    request.operands = vec![
+        tensor(Dtype::Bf16, &[2, 16, 4, 64]),
+        tensor(Dtype::Bf16, &[8, 32, 64]),
+        tensor(Dtype::S32, &[2, 4]),
+    ];
+    request.attrs = vec![
+        ("scale".into(), AttrValue::F64(0.125)),
+        ("paged".into(), AttrValue::Bool(true)),
+        ("per".into(), AttrValue::I64(1)),
+        ("size".into(), AttrValue::I64(32)),
+    ];
+    let want_idx_prod = idx_products(128);
+    let (pg_prod, pg_turns, pg_cost) = work_full(&request);
+    assert_eq!((pg_prod, pg_turns), (want_idx_prod, 0.0));
+    assert!(pg_cost.bounded && !pg_cost.unknown_work && pg_cost.hardware_flops == 2.0 * want_idx_prod);
+
+    // Zero-FLOP merge ops are excluded from `is_work_op`.
+    assert!(!is_work_op(&Op::Composite(Composite {
+        name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
+        version: COMPOSITE_VERSION,
+        attrs: Vec::new(),
+        function: 0,
+    })));
+
+    // QSA bit packing (`CompositeFamily::BitPacking`) carries 0 matrix FLOPs and is sized (`!unknown_work`).
+    request.composite_name = rime_xla::schema::COMPOSITE_PACKED_BITS.into();
+    request.operands = vec![tensor(Dtype::U8, &[2, 64, 16]), tensor(Dtype::S32, &[2, 128])];
+    request.results = vec![tensor(Dtype::S32, &[2, 4, 64])];
+    request.attrs.clear();
+    let (bits_prod, bits_turns, bits_cost) = work_full(&request);
+    assert_eq!((bits_prod, bits_turns), (0.0, 0.0));
+    assert!(!bits_cost.unknown_work && bits_cost.hardware_flops == 0.0 && bits_cost.model_flops == 0.0);
 }

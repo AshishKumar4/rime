@@ -17,7 +17,8 @@
 //! so hidden behind the kernels before those that need them, as far as these take long enough, whether there is anything
 //! to share or not.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
 use rime_graph::Memory;
 
@@ -56,6 +57,7 @@ pub(crate) fn share(
         Some(own) => own.contains(tensor),
         None => matches!(memory[*tensor], Memory::Workspace { .. }),
     };
+    order_exchanges(steps, &is_own, tensors, speeds);
     let uses = Uses::of(steps, tensors);
     let times = Times::of(steps, &is_own, &uses, speeds);
     let mut order = times.order();
@@ -196,11 +198,19 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
 
 type Insertions = HashMap<usize, (Vec<Step>, HashMap<usize, usize>)>;
 
+fn mark_recomputed(step: &mut Step) {
+    step.recomputed = true;
+    if let Action::Loop { steps, .. } = &mut step.action {
+        steps.iter_mut().for_each(mark_recomputed);
+    }
+}
+
 /// Each replay has its own outputs, including every scratch allocation.
 fn replay(
     step: &Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>,
 ) -> Step {
     let mut again = step.clone();
+    mark_recomputed(&mut again);
     for &tensor in &step.writes {
         tensors.push(tensors[tensor].clone());
         memory.push(memory[tensor]);
@@ -277,11 +287,16 @@ struct Uses<'a> {
 
 impl<'a> Uses<'a> {
     fn of(steps: &[Step], tensors: &'a [Tensor]) -> Self {
+        Self::build(steps, tensors, true)
+    }
+
+    fn build(steps: &[Step], tensors: &'a [Tensor], order_links: bool) -> Self {
         let mut writers: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut readers: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut waits = Vec::with_capacity(steps.len());
         let mut links = Vec::with_capacity(steps.len());
         let mut previous = HashMap::new();
+        let mut prev_transfer: Option<usize> = None;
         let root = |id: &usize| Tensor::root(tensors, *id);
         for (nth, step) in steps.iter().enumerate() {
             let made = step.reads.iter().chain(&step.writes).filter_map(|id| writers.get(&root(id)));
@@ -292,7 +307,14 @@ impl<'a> Uses<'a> {
                 _ => Vec::new(),
             };
             let mut before: Vec<usize> = made.chain(needed).flatten().copied().collect();
-            before.extend(ranks.iter().filter_map(|rank| previous.insert(*rank, nth)));
+            if order_links {
+                before.extend(ranks.iter().filter_map(|rank| previous.insert(*rank, nth)));
+            }
+            if has_transfer(step)
+                && let Some(prev) = prev_transfer.replace(nth)
+            {
+                before.push(prev);
+            }
             before.sort_unstable();
             before.dedup();
             waits.push(before);
@@ -315,6 +337,252 @@ impl<'a> Uses<'a> {
 
     fn read(&self, id: usize) -> &[usize] {
         self.readers.get(&Tensor::root(self.tensors, id)).map_or(&[], Vec::as_slice)
+    }
+}
+
+fn has_transfer(step: &Step) -> bool {
+    match &step.action {
+        Action::Transfer { .. } => true,
+        Action::Loop { steps, .. } => steps.iter().any(has_transfer),
+        _ => false,
+    }
+}
+
+fn loop_ranks(step: &Step, out: &mut BTreeSet<u32>) {
+    match &step.action {
+        Action::Exchange(what, _) | Action::Peer(what, _) => {
+            out.extend(what.groups.iter().filter(|g| g.len() > 1).flatten().copied());
+        }
+        Action::Loop { steps, .. } => {
+            for inner in steps {
+                loop_ranks(inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Orders independent collectives (and their private prefetch producers such as weight casts) in
+/// Earliest-Deadline-First order using true data dependencies alone, eliminating head-of-line
+/// blocking where future-layer `AllGather`s stall urgent small collectives on the same rank link.
+/// Every rank compiles the same `steps` with the same deterministic key, so the resulting global
+/// collective order stays identical and deadlock-free across all ranks.
+fn order_exchanges(
+    steps: &mut Vec<Step>,
+    is_own: &dyn Fn(&usize) -> bool,
+    tensors: &[Tensor],
+    speeds: &Speeds,
+) {
+    let n = steps.len();
+    if n < 2 {
+        return;
+    }
+    let accesses = Uses::build(steps, tensors, false);
+    let is_exchange: Vec<bool> = accesses.links.iter().map(|ranks| !ranks.is_empty()).collect();
+    if is_exchange.iter().filter(|&&e| e).count() < 2 {
+        return;
+    }
+    let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (nth, before) in accesses.waits.iter().enumerate() {
+        for &b in before {
+            succs[b].push(nth);
+        }
+    }
+
+    // Steps that solely feed collectives (e.g. f32 -> bf16 weight casts) float with their
+    // consumer collective instead of pinning compute time or holding buffers prematurely.
+    let mut prefetch_only = vec![false; n];
+    for nth in (0..n).rev() {
+        if is_exchange[nth]
+            || matches!(steps[nth].action, Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier)
+            || succs[nth].is_empty()
+        {
+            continue;
+        }
+        let own_writes = steps[nth].writes.iter().all(|t| {
+            is_own(t) && accesses.wrote(*t).len() == 1 && !accesses.read(*t).contains(&nth)
+        });
+        if own_writes && succs[nth].iter().all(|&s| is_exchange[s] || prefetch_only[s]) {
+            prefetch_only[nth] = true;
+        }
+    }
+
+    // Approximate compute stream timeline for non-prefetch compute steps, keeping their order.
+    let mut comp_start = vec![0.0f64; n];
+    let mut comp_end = vec![0.0f64; n];
+    let mut comm_loops: Vec<(f64, f64, BTreeSet<u32>)> = Vec::new();
+    let mut compute = 0.0f64;
+    for nth in 0..n {
+        if is_exchange[nth] || prefetch_only[nth] {
+            let ready = accesses.waits[nth].iter().map(|&b| comp_end[b]).fold(0.0f64, f64::max);
+            comp_start[nth] = ready;
+            comp_end[nth] = ready + takes[nth];
+        } else {
+            comp_start[nth] = compute;
+            compute += takes[nth];
+            comp_end[nth] = compute;
+            if matches!(steps[nth].action, Action::Loop { .. }) {
+                let mut ranks = BTreeSet::new();
+                loop_ranks(&steps[nth], &mut ranks);
+                if !ranks.is_empty() {
+                    comm_loops.push((comp_start[nth], comp_end[nth], ranks));
+                }
+            }
+        }
+    }
+
+    // True compute deadline: latest finish time before any non-prefetch compute consumer needs the result.
+    let mut deadline = vec![f64::INFINITY; n];
+    for nth in (0..n).rev() {
+        if !is_exchange[nth] && !prefetch_only[nth] {
+            deadline[nth] = deadline[nth].min(comp_start[nth]);
+        }
+        let must_start = if is_exchange[nth] || prefetch_only[nth] {
+            deadline[nth] - takes[nth]
+        } else {
+            deadline[nth]
+        };
+        for &b in &accesses.waits[nth] {
+            deadline[b] = deadline[b].min(must_start);
+        }
+    }
+
+    // Earliest time each collective's non-prefetch compute data operands are ready (`0.0` for
+    // collectives depending only on program inputs and private prefetch producers).
+    let mut data_ready = vec![0.0f64; n];
+    for nth in 0..n {
+        data_ready[nth] = accesses.waits[nth]
+            .iter()
+            .map(|&b| {
+                if is_exchange[b] {
+                    data_ready[b] + takes[b]
+                } else if prefetch_only[b] {
+                    data_ready[b]
+                } else {
+                    comp_end[b]
+                }
+            })
+            .fold(0.0f64, f64::max);
+    }
+
+    // Sort all collectives Earliest-Deadline-First (`deadline`, then `data_ready`, then `nth`).
+    let mut exchanges: Vec<usize> = (0..n).filter(|&nth| is_exchange[nth]).collect();
+    exchanges.sort_by(|&a, &b| {
+        deadline[a]
+            .total_cmp(&deadline[b])
+            .then(data_ready[a].total_cmp(&data_ready[b]))
+            .then(a.cmp(&b))
+    });
+
+    // Backward EDF link pass: delay only input-only prefetches (`data_ready == 0` with an
+    // in-frame consumer) toward `deadline - 2*takes` so they neither bloat memory early nor
+    // head-of-line block urgent collectives. Data-dependent collectives (`data_ready > 0`, e.g.
+    // `RaggedAllToAll` / gradient `ReduceScatter`) and frame-escaping outputs (`!deadline.is_finite()`,
+    // e.g. next-turn loop prefetches) fire ASAP at `data_ready` to overlap with sibling compute.
+    let mut target_start = vec![0.0f64; n];
+    let mut link_due: HashMap<u32, f64> = HashMap::new();
+    for &e in exchanges.iter().rev() {
+        let is_in_frame_prefetch = data_ready[e] == 0.0 && deadline[e].is_finite();
+        let start = if is_in_frame_prefetch {
+            let next_due = accesses.links[e]
+                .iter()
+                .filter_map(|r| link_due.get(r).copied())
+                .fold(f64::INFINITY, f64::min);
+            let must_finish = deadline[e].min(next_due);
+            let mut s = (must_finish - 2.0 * takes[e]).max(0.0);
+            // Avoid scheduling a top-level prefetch inside an opaque loop that holds the same rank link.
+            if let Some(&(lo, _, _)) = comm_loops
+                .iter()
+                .find(|(lo, hi, ranks)| *lo < s && s < *hi && accesses.links[e].iter().any(|r| ranks.contains(r)))
+            {
+                s = lo;
+            }
+            s
+        } else {
+            data_ready[e]
+        };
+        target_start[e] = start;
+        for &r in &accesses.links[e] {
+            let prev = link_due.get(&r).copied().unwrap_or(f64::INFINITY);
+            link_due.insert(r, prev.min(start));
+        }
+    }
+    // Forward pass in EDF order: ensure no later-deadline prefetch starts before an earlier-deadline
+    // collective finishes on a shared rank.
+    let mut rank_busy_until: HashMap<u32, f64> = HashMap::new();
+    for &e in &exchanges {
+        let busy = accesses.links[e]
+            .iter()
+            .filter_map(|r| rank_busy_until.get(r).copied())
+            .fold(0.0f64, f64::max);
+        let start = target_start[e].max(busy).max(data_ready[e]);
+        target_start[e] = start;
+        let finish = start + takes[e];
+        for &r in &accesses.links[e] {
+            rank_busy_until.insert(r, finish);
+        }
+    }
+
+    // Propagate collective target starts back to their private prefetch producers (`f32 -> bf16` casts).
+    for nth in (0..n).rev() {
+        if prefetch_only[nth] {
+            let need = succs[nth]
+                .iter()
+                .map(|&s| target_start[s])
+                .fold(f64::INFINITY, f64::min);
+            target_start[nth] = if need.is_finite() { (need - takes[nth]).max(0.0) } else { compute };
+        }
+    }
+
+    // Topological list schedule over `accesses.waits` (true data + transfer order only).
+    #[derive(Clone, Copy, PartialEq)]
+    struct OrdF64(f64);
+    impl Eq for OrdF64 {}
+    impl PartialOrd for OrdF64 {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for OrdF64 {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.0.total_cmp(&other.0)
+        }
+    }
+    let mut indeg: Vec<usize> = accesses.waits.iter().map(Vec::len).collect();
+    // Break equal-timestamp ties by emitting collectives and their prefetch producers BEFORE
+    // non-prefetch compute steps (matching `Times::order`), so a turn's next-iteration gather
+    // launches ahead of the compute it overlaps with.
+    let key_of = |nth: usize| -> (OrdF64, bool, OrdF64, usize) {
+        let is_comm_side = is_exchange[nth] || prefetch_only[nth];
+        let t = if is_comm_side {
+            target_start[nth]
+        } else {
+            comp_start[nth]
+        };
+        let d = if deadline[nth].is_finite() { deadline[nth] } else { f64::MAX };
+        (OrdF64(t), !is_comm_side, OrdF64(d), nth)
+    };
+    let mut ready: BinaryHeap<Reverse<(OrdF64, bool, OrdF64, usize)>> = BinaryHeap::new();
+    for (nth, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(key_of(nth)));
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse((_, _, _, nth))) = ready.pop() {
+        order.push(nth);
+        for &s in &succs[nth] {
+            indeg[s] -= 1;
+            if indeg[s] == 0 {
+                ready.push(Reverse(key_of(s)));
+            }
+        }
+    }
+    debug_assert_eq!(order.len(), n);
+    if order.len() == n {
+        let mut old: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
+        steps.extend(order.into_iter().filter_map(|nth| old[nth].take()));
     }
 }
 
@@ -471,7 +739,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
         let groups = crate::exchange::together(4, joined.iter().map(|pair| &pair[..]));
         Step {
             action: Action::Exchange(Exchange { kind: Kind::Permute(pairs), groups }, vec![shape.clone()]),
-            reads: vec![i], writes: vec![i + 1], definitions: Vec::new(), assembling: Vec::new(),
+            reads: vec![i], writes: vec![i + 1], definitions: Vec::new(), assembling: Vec::new(), recomputed: false,
         }
     };
     let steps = [

@@ -11,6 +11,10 @@
 #   sh tools/aeneas_lean.sh --setup   # install and fetch all it needs, checking nothing (CI's install)
 #   sh tools/aeneas_lean.sh --check   # extract, compare, build and audit, fetching nothing (CI's check)
 #   sh tools/aeneas_lean.sh --extract # extract into rust/lean/Generated as --write does, fetching and building nothing
+# The proofs are of the extraction checked in, so CI checks that and them at once, on two machines, each of which
+# installs what its half needs (with --check, nothing):
+#   sh tools/aeneas_lean.sh --extraction   # extract and compare
+#   sh tools/aeneas_lean.sh --proofs       # build and audit
 # Everything is installed once a machine under ${DEW_VERIFY_HOME:-~/.cache/dew/verify}, under its lock: Charon
 # and its nightly from the Aeneas release of the revision Lake's dependency pins (tools/rust_toolchain.sh's
 # rustup); Aeneas built from that revision with rust/lean/aeneas-ieee754.patch (Rust floats as
@@ -25,15 +29,19 @@ elan_version=v4.5.0
 write=false
 setup=true
 check=true
+extract=true
 prove=true
-case "${1:-}" in
-  --write) write=true ;;
-  --setup) check=false ;;
-  --check) setup=false ;;
-  --extract) write=true setup=false prove=false ;;
-  "") ;;
-  *) echo "aeneas_lean.sh: unknown argument $1" >&2; exit 2 ;;
-esac
+for argument in "$@"; do
+  case $argument in
+    --write) write=true ;;
+    --setup) check=false ;;
+    --check) setup=false ;;
+    --extract) write=true setup=false prove=false ;;
+    --extraction) prove=false ;;
+    --proofs) extract=false ;;
+    *) echo "aeneas_lean.sh: unknown argument $argument" >&2; exit 2 ;;
+  esac
+done
 tools=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$tools")
 lean=$root/rust/lean
@@ -140,7 +148,7 @@ build=$home/aeneas-build-$({ echo "$aeneas_rev $opam_version $ocaml_version"; ca
 export OPAMROOT="$home/opam" OPAMYES=1 OPAMCOLOR=never OPAMCONFIRMLEVEL=unsafe-yes
 export ELAN_HOME="$home/elan"
 # Installed only by the setup (--check reads what it left).
-if $setup; then (
+if $setup && $extract; then (
   flock 9
   # Charon, its driver and the nightly it runs on, from the Aeneas release.
   if [ ! -x "$release/charon" ]; then
@@ -175,6 +183,9 @@ if $setup; then (
     mkdir -p "$build" && cp "$src/src/_build/default/main.exe" "$build/aeneas"
     rm -rf "$src"
   fi
+) 9>"$home/.lock"; fi
+if $setup && $prove; then (
+  flock 9
   if [ ! -x "$ELAN_HOME/bin/elan" ]; then
     fetch "https://github.com/leanprover/elan/releases/download/$elan_version/elan-$elan_triple.tar.gz" \
       "$elan_sha" "$home/elan-$elan_version.tar.gz"
@@ -199,11 +210,75 @@ mkdir -p "$home/lake-packages" "$lean/.lake"
 [ -e "$lean/.lake/packages" ] || ln -s "$home/lake-packages" "$lean/.lake/packages"
 # rust/'s locked dependencies are fetched whenever setup runs, a regeneration's (--write) too, whose Charon
 # builds them offline as the check's does; Mathlib's build alone waits for the check.
-if $setup; then
-  sh "$tools/rust_toolchain.sh" cargo fetch --manifest-path "$root/rust/Cargo.toml" --locked
-  $write || (cd "$lean" && flock 9 && lake exe cache get > /dev/null) 9>"$home/.lake.lock"
-fi
+if $setup && $extract; then sh "$tools/rust_toolchain.sh" cargo fetch --manifest-path "$root/rust/Cargo.toml" --locked; fi
+# Fetches the build of what the proofs reach of Mathlib, 3,700 of its 8,700 modules, whose build takes 7 GB. Lake builds a
+# module that is missing, for an hour if all are, so the modules asked for are read from the imports themselves.
+mathlib() {
+  lake env true # clones the packages
+  modules=$(python3 - <<'EOF'
+import json
+import re
+from pathlib import Path
+
+HEADER = re.compile(r"\s+|--[^\n]*|/-|(?:module|prelude)\b|(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([\w.«»]+)")
+"""What may stand before a module's first command."""
+
+
+def imports(text):
+    at = depth = 0
+    while True:
+        if depth:  # in a comment, which may hold others
+            end = re.compile(r"/-|-/").search(text, at)
+            depth, at = depth + (1 if end[0] == "/-" else -1), end.end()
+        elif found := HEADER.match(text, at):
+            depth, at = int(found[0] == "/-"), found.end()
+            if found[1]:
+                yield found[1]
+        else:
+            return
+
+
+def file_of(name, roots):
+    return next((file for root in roots if (file := root / (name.replace(".", "/") + ".lean")).is_file()), None)
+
+
+# Mathlib and what it requires itself, which its cache has with it, are inherited from the packages Rime requires.
+packages = json.loads(Path("lake-manifest.json").read_text())["packages"]
+places = {inherited: [Path(".lake/packages", each["name"], each.get("subDir") or "") for each in packages
+                      if each["inherited"] == inherited] for inherited in (False, True)}
+own = [Path("."), Path("Generated"), *places[False]]
+asked, seen, left = set(), set(), ["Rime"]
+while left:
+    if (name := left.pop()) not in seen:
+        seen.add(name)
+        if file := file_of(name, own):
+            left += imports(file.read_text())
+        elif file_of(name, places[True]):
+            asked.add(name)
+print("\n".join(sorted(asked)))
+EOF
+  )
+  # shellcheck disable=SC2086 # one module a word
+  lake exe cache get $modules > /dev/null
+}
+if $setup && $prove && ! $write; then (cd "$lean" && flock 9 && mathlib) 9>"$home/.lake.lock"; fi
 $check || exit 0
+# Build every proof, the audit of the guarantees among them, against the packages kept for this machine (which
+# one build at a time writes); --write pins them again first, and fetches Mathlib's build for the new pin.
+# Rime's lakefile has Lake keep what it builds in its artifact cache; the packages' own builds stay where they are.
+proofs() {
+  export LAKE_ARTIFACT_CACHE=false
+  cd "$lean"
+  (
+    flock 9
+    if $write; then
+      lake update -q
+      mathlib
+    fi
+    lake build
+  ) 9>"$home/.lake.lock"
+}
+$extract || { proofs; exit; }
 export CARGO_NET_OFFLINE=true
 staged=$(mktemp -d "$home/extract.XXXXXX")
 extracted=${DEW_EXTRACTED:-$home/extracted}
@@ -228,32 +303,63 @@ for dir in "$lean"/Generated/*/; do
   dir=${dir%/}
   [ -f "$dir/charon-args" ] || retire "$dir"
 done
+# taken NAME DIR: DIR is a copy, which no other run changes, of the extraction kept as NAME. Only a whole one: a template
+# missing of a cache cut short would have its models retired.
+taken() {
+  mkdir -p "$2"
+  cp "$extracted/$1"/* "$2/" 2>/dev/null || true
+  whole "$2" || { rm -rf "$2"; return 1; }
+}
+# keep DIR NAME: DIR's extraction is kept as NAME, whole at once; another run's stays where it is whole too.
+keep() {
+  making=$(mktemp -d "$extracted/.making.XXXXXX")
+  cp "$1"/*.lean "$1/SHA256SUMS" "$making/"
+  chmod 755 "$making"
+  if ! mv -T "$making" "$extracted/$2" 2>/dev/null; then
+    whole "$extracted/$2" || { rm -rf "${extracted:?}/$2"; mv -T "$making" "$extracted/$2" 2>/dev/null || true; }
+    rm -rf "$making"
+  fi
+}
 # extraction MODULE CRATE DIGEST: Aeneas's extraction of the crate from the .llbc Charon staged, in the module's staged
-# directory and kept under the digest of all it is made of.
+# directory and kept under the digest of all it is made of. It is kept by the .llbc too, which holds what the chain
+# reaches of the crate, so an edit out of its reach is Charon's to read (11 s of rime-ptx) and not Aeneas's (71 s). The
+# text of each source file, which Charon adds for error messages, is left out: a warning or an error fails the extraction.
 extraction() {
   from=$staged/$1
-  mkdir "$from"
-  if ! said=$("$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
-      -warnings-as-errors -no-progress-bar -dest "$from" "$staged/$1.llbc" 2>&1); then
-    echo "$said" >&2
-    return 1
+  reached=$(python3 - "$staged/$1.llbc" "$patch" "$tools/aeneas_lean.sh" <<'EOF'
+import hashlib
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    llbc = json.load(f)
+for file in llbc["translated"]["files"]:
+    del file["contents"]
+digest = hashlib.sha256(json.dumps(llbc).encode())
+for path in sys.argv[2:]:
+    with open(path, "rb") as f:
+        digest.update(hashlib.sha256(f.read()).digest())
+print(digest.hexdigest())
+EOF
+  )
+  of_llbc=$aeneas_rev-llbc-$reached
+  if ! taken "$of_llbc" "$from"; then
+    mkdir "$from"
+    if ! said=$(flock "$staged/.aeneas" "$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
+        -warnings-as-errors -no-progress-bar -dest "$from" "$staged/$1.llbc" 2>&1); then
+      echo "$said" >&2
+      return 1
+    fi
+    # A definition's comment names its source file, not its lines there, which any edit above it moves.
+    sed -E -i "/^ *Source: '/s/', lines [0-9]+:[0-9]+-[0-9]+:[0-9]+/'/g" "$from"/*.lean
+    (cd "$from" && sha256sum ./*.lean > SHA256SUMS)
+    keep "$from" "$of_llbc"
   fi
   if [ "$(made_of "$1" "$2")" != "$3" ]; then
     echo "aeneas_lean.sh: $2 changed while it was extracted: run this again" >&2
     return 1
   fi
-  # A definition's comment names its source file, not its lines there, which any edit above it moves.
-  sed -E -i "/^ *Source: '/s/', lines [0-9]+:[0-9]+-[0-9]+:[0-9]+/'/g" "$from"/*.lean
-  (cd "$from" && sha256sum ./*.lean > SHA256SUMS)
-  # Kept whole under its name at once; another run's stays where it is whole too.
-  making=$(mktemp -d "$extracted/.making.XXXXXX")
-  kept_as=$extracted/$arch-$aeneas_rev-$3
-  cp "$from"/*.lean "$from/SHA256SUMS" "$making/"
-  chmod 755 "$making"
-  if ! mv -T "$making" "$kept_as" 2>/dev/null; then
-    whole "$kept_as" || { rm -rf "$kept_as"; mv -T "$making" "$kept_as" 2>/dev/null || true; }
-    rm -rf "$making"
-  fi
+  keep "$from" "$arch-$aeneas_rev-$3"
 }
 # made_of MODULE CRATE: the digest of all the extraction is made of: the crate's build and the settings Cargo has here,
 # its chain, the float patch, this script, which names each revision's release and the arguments, and the revision, which
@@ -262,21 +368,16 @@ made_of() {
   (cd "$root" && python3 tools/rust_inputs.py crate-digest "$2" "rust/lean/Generated/$1/charon-args" \
     rust/lean/aeneas-ieee754.patch tools/aeneas_lean.sh)
 }
-# Charon builds one crate after another, in the one Cargo target; Aeneas, nearly all of the time, extracts them side by
-# side.
+# Charon builds one crate after another, in the one Cargo target, and beside it Aeneas extracts one after another. Aeneas
+# takes every core for one crate: of eight at once on four cores, each one's collector waited for threads that had none,
+# and they took 13 minutes where one after another takes three.
 extracting=
 for chain in "$lean"/Generated/*/charon-args; do
   [ -f "$chain" ] || continue
   module=$(basename "$(dirname "$chain")")
   crate=$(echo "$module" | sed -E 's/([a-z0-9])([A-Z])/\1-\2/g' | tr '[:upper:]' '[:lower:]')
   digest=$(made_of "$module" "$crate")
-  # Taken as a copy, which no other run changes, and only if whole: a template missing of a cache cut short would have
-  # its models retired.
-  from=$staged/$module
-  mkdir -p "$from"
-  cp "$extracted/$arch-$aeneas_rev-$digest"/* "$from/" 2>/dev/null || true
-  if ! whole "$from"; then
-    rm -rf "$from"
+  if ! taken "$arch-$aeneas_rev-$digest" "$staged/$module"; then
     # shellcheck disable=SC2046 # one Charon argument a line, none holding a space
     # `--cfg charon` turns on the crates' `#[cfg_attr(charon, charon::...)]` extraction attributes; Charon hands
     # it to rustc beside whatever flags the caller's Cargo takes (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, config).
@@ -332,17 +433,4 @@ if $stale; then
   exit 1
 fi
 
-$prove || exit 0
-# Build every proof, the audit of the guarantees among them, against the packages kept for this machine (which
-# one build at a time writes); --write pins them again first, and fetches Mathlib's build for the new pin.
-# Rime's lakefile has Lake keep what it builds in its artifact cache; the packages' own builds stay where they are.
-export LAKE_ARTIFACT_CACHE=false
-cd "$lean"
-(
-  flock 9
-  if $write; then
-    lake update -q
-    lake exe cache get > /dev/null
-  fi
-  lake build
-) 9>"$home/.lake.lock"
+if $prove; then proofs; fi

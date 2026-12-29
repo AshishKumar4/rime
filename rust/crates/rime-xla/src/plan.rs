@@ -75,6 +75,9 @@ pub enum PlanOutcome {
     /// Not handled by Rime on this target/family/dtype; XLA leaves the `kCall` intact so
     /// `CallInliner` inlines its portable decomposition.
     Declined(String),
+    /// Rime launches it, and leaves it to XLA's own kernel, the faster there: inlined as a declined one is, and no
+    /// launch lost. Never a standalone plan's, whose host has no other kernel.
+    Reference(String),
 }
 
 /// Planning outcome paired with `OUTPUT_DIMS` provenance derived from the planned
@@ -96,8 +99,27 @@ pub struct PlanResult {
 
 impl PlanResult {
     pub(crate) fn declined(reason: String) -> Self {
+        Self::unlaunched(PlanOutcome::Declined(reason))
+    }
+
+    pub(crate) fn reference(reason: String) -> Self {
+        Self::unlaunched(PlanOutcome::Reference(reason))
+    }
+
+    pub(crate) fn with_launch(
+        mut self,
+        launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+    ) -> Self {
+        if matches!(self.outcome, PlanOutcome::Accepted(_)) {
+            self.gemm_launch = launch;
+            self.splits = launch.map(|l| l.splits);
+        }
+        self
+    }
+
+    fn unlaunched(outcome: PlanOutcome) -> Self {
         Self {
-            outcome: PlanOutcome::Declined(reason),
+            outcome,
             output_dims: None,
             splits: None,
             gemm_launch: None,
@@ -107,24 +129,38 @@ impl PlanResult {
 }
 
 #[cfg(not(miri))]
-static PLAN_CACHE: LazyLock<Cache<([u8; 32], bool), PlanResult, ()>> =
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PlanCacheKey {
+    digest: [u8; 32],
+    results_optional: bool,
+    defer_to_xla_reference: bool,
+}
+
+#[cfg(not(miri))]
+static PLAN_CACHE: LazyLock<Cache<PlanCacheKey, PlanResult, ()>> =
     LazyLock::new(|| Cache::with_capacity(2048));
 
-fn dispatch_plan(req: &RegionPlanRequest, results_optional: bool) -> Result<PlanResult, XlaError> {
+fn dispatch_plan(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+    defer_to_xla_reference: bool,
+) -> Result<PlanResult, XlaError> {
     #[cfg(not(miri))]
     {
         let digest = rime_canon::framing::blake3_domain(b"rime.xla.plan_req.v1", &req.encode()?);
-        PLAN_CACHE.get_or_try_build((digest, results_optional), || {
-            dispatch_plan_uncached(req, results_optional)
+        let key = PlanCacheKey { digest, results_optional, defer_to_xla_reference };
+        PLAN_CACHE.get_or_try_build(key, || {
+            dispatch_plan_uncached(req, results_optional, defer_to_xla_reference)
         })
     }
     #[cfg(miri)]
-    dispatch_plan_uncached(req, results_optional)
+    dispatch_plan_uncached(req, results_optional, defer_to_xla_reference)
 }
 
 fn dispatch_plan_uncached(
     req: &RegionPlanRequest,
     results_optional: bool,
+    defer_to_xla_reference: bool,
 ) -> Result<PlanResult, XlaError> {
     let Some(schema) = schema_for(&req.composite_name) else {
         return Ok(PlanResult::declined(format!(
@@ -143,32 +179,53 @@ fn dispatch_plan_uncached(
         CompositeFamily::RecurrenceStep => {
             plan_stage4_recurrence_composite_detailed(req, results_optional)
         }
-        CompositeFamily::Gemm => plan_stage4_gemm_composite_detailed(req, results_optional),
+        CompositeFamily::Gemm => {
+            plan_stage4_gemm_composite_detailed(req, results_optional, defer_to_xla_reference)
+        }
         CompositeFamily::GemmExt => plan_stage4_gemm_ext_composite_detailed(req, results_optional),
         CompositeFamily::ChannelWalk => {
             crate::stage4_walk::plan_stage4_walk_composite_detailed(req, results_optional)
         }
         CompositeFamily::BitPacking => crate::stage4_bits::plan_stage4_bits_composite_detailed(req, results_optional),
+        CompositeFamily::IndexerScores => {
+            crate::stage4_indexer::plan_stage4_indexer_composite_detailed(req, results_optional)
+        }
     }
 }
 
-/// Plans lowering of one `stablehlo.composite` request.
+/// Plans lowering of one `stablehlo.composite` request for XLA:GPU ([`PlanOutcome::Reference`] for plain dense BF16
+/// products on architectures where XLA's native reference currently outruns Rime).
 pub fn plan_region(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
     Ok(plan_region_with_output_dims(req)?.outcome)
 }
 
-/// Plans lowering of one `stablehlo.composite` request and returns `OUTPUT_DIMS` provenance
-/// derived directly from its planned `FormalKernelAbi::ret_specs`.
+/// Plans lowering of one `stablehlo.composite` request for XLA:GPU and returns `OUTPUT_DIMS`
+/// provenance derived directly from its planned `FormalKernelAbi::ret_specs`.
 pub fn plan_region_with_output_dims(req: &RegionPlanRequest) -> Result<PlanResult, XlaError> {
-    dispatch_plan(req, false)
+    dispatch_plan(req, false, true)
+}
+
+/// Plans lowering of one `stablehlo.composite` request for standalone Rime runtimes (`rime-pjrt`)
+/// without deferring plain dense BF16 products to an external XLA reference.
+pub fn plan_region_standalone(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
+    Ok(plan_region_standalone_with_output_dims(req)?.outcome)
+}
+
+/// Standalone equivalent of [`plan_region_with_output_dims`] for `rime-pjrt`.
+pub fn plan_region_standalone_with_output_dims(
+    req: &RegionPlanRequest,
+) -> Result<PlanResult, XlaError> {
+    dispatch_plan(req, false, false)
 }
 
 /// Emission-free trace-time query deriving `OUTPUT_DIMS` provenance directly from the composite's
-/// own Stage 4 planner (`FormalKernelAbi::ret_specs`). When `req.results` is empty, validates
+/// own Stage 4 planner (`FormalKernelAbi::ret_specs`). Admits plain dense products so trace-time
+/// emission keeps `rime.gemm` composites eligible for post-emission XLA/Rime fusion; deferral of
+/// unfused plain dense products happens in [`plan_region`]. When `req.results` is empty, validates
 /// operands, attributes, and hardware legality without requiring concrete result descriptors;
 /// returns `Ok(None)` when declined and `Err` on contract violations.
 pub fn plan_composite_output_dims(req: &RegionPlanRequest) -> Result<Option<OutputDims>, XlaError> {
-    Ok(dispatch_plan(req, req.results.is_empty())?.output_dims)
+    Ok(dispatch_plan(req, req.results.is_empty(), false)?.output_dims)
 }
 
 /// Checks whether the reported driver PTX ISA meets `target`'s minimum requirement.
@@ -235,9 +292,18 @@ mod tests {
             plan_region(&base_req((8, 5), 128, Vec::new())).unwrap(),
             PlanOutcome::Declined(_)
         ));
-        // Unspecified driver (0, 0) for AOT compile succeeds.
+        // Unspecified driver (0, 0) for AOT compile succeeds on fused epilogues and standalone plans,
+        // while plain unhooked dense BF16 on sm_103a defers to XLA's reference under `plan_region`.
+        assert!(matches!(
+            plan_region(&base_req((0, 0), 128, vec![("epilogue".into(), AttrValue::Str("relu_sq".into()))])).unwrap(),
+            PlanOutcome::Accepted(_)
+        ));
         assert!(matches!(
             plan_region(&base_req((0, 0), 128, Vec::new())).unwrap(),
+            PlanOutcome::Reference(_)
+        ));
+        assert!(matches!(
+            plan_region_standalone(&base_req((0, 0), 128, Vec::new())).unwrap(),
             PlanOutcome::Accepted(_)
         ));
         // Duplicate attribute rejected as contract violation.
@@ -440,13 +506,16 @@ mod tests {
         );
 
         // 6. Dense GEMM (nk and kn layouts) & staged recurrence (last_only false vs true).
+        //    Trace-time composite metadata (`plan_composite_output_dims`) admits plain BF16 dense
+        //    GEMMs so downstream fusion passes can join them, while post-fusion `plan_region`
+        //    defers unfused plain BF16 dense GEMMs unless `explicit=true`.
         let gemm_nk = plan_composite_output_dims(&req_no_res(
             "rime.gemm",
             vec![td(Dtype::Bf16, &[128, 256]), td(Dtype::Bf16, &[512, 256])],
             vec![],
         ))
         .unwrap()
-        .expect("gemm nk admitted");
+        .expect("gemm nk admitted at trace-time composite planning");
         assert_eq!(gemm_nk, vec![Some(vec![Some(vec![(0, 0)]), Some(vec![(1, 0)])])]);
 
         let gemm_kn = plan_composite_output_dims(&req_no_res(
@@ -455,7 +524,7 @@ mod tests {
             vec![("b_layout", AttrValue::Str("kn".into()))],
         ))
         .unwrap()
-        .expect("gemm kn admitted");
+        .expect("gemm kn admitted at trace-time composite planning");
         assert_eq!(gemm_kn, vec![Some(vec![Some(vec![(0, 0)]), Some(vec![(1, 1)])])]);
 
         let staged_last = plan_composite_output_dims(&req_no_res(

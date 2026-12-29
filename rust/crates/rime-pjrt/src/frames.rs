@@ -13,11 +13,11 @@ use rime_xla::loops::{Loops, Phases, Sort};
 use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
 use crate::compile::Target;
-use crate::kernel::{Found, Kernel, Kernels};
+use crate::kernel::{Found, Kernel, KernelCost, Kernels};
 use crate::flat::{constants, definition, turns};
 use crate::number::{Element, Number};
 use crate::partition::Local;
-use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Program, Shape, Value};
+use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Origin, Program, Shape, Value};
 
 /// Work in order, done once or in each turn of a loop.
 #[derive(Clone, Debug, Default)]
@@ -33,6 +33,8 @@ pub(crate) struct Work {
     pub(crate) reads: Vec<Value>,
     pub(crate) writes: Vec<Value>,
     pub(crate) doing: Doing,
+    /// Per-dot FLOP accounting for `Op::Dot`s folded into `Doing::Loops`/`Doing::Phases`.
+    pub(crate) folded: KernelCost,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +78,10 @@ pub(crate) enum Turns {
 }
 
 impl Work {
+    pub(crate) fn new(reads: Vec<Value>, writes: Vec<Value>, doing: Doing) -> Self {
+        Self { reads, writes, doing, folded: KernelCost::default() }
+    }
+
     /// A host transfer is observable through every level of control flow enclosing it.
     fn transfers(&self, program: &Program) -> bool {
         match &self.doing {
@@ -90,7 +96,7 @@ impl Work {
 
     /// An operation that has no bodies.
     fn of(node: Node) -> Self {
-        Self { reads: node.operands.clone(), writes: node.results.clone(), doing: Doing::Node(node) }
+        Self::new(node.operands.clone(), node.results.clone(), Doing::Node(node))
     }
 
     /// Each of what it writes that takes the memory of something it reads.
@@ -100,6 +106,7 @@ impl Work {
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Phases(phases) => phases.in_place(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
+            Doing::Exchange(what) if what.kind == Kind::RaggedAllToAll => vec![(0, 1)],
             Doing::Node(_)
             | Doing::Sort(_)
             | Doing::Exchange(_)
@@ -451,16 +458,16 @@ impl Writer<'_> {
                         continue;
                     }
                     if let Some(narrow_out) = reshaped_converts.remove(&res) {
-                        work.push(Work {
-                            reads: vec![narrow_out],
-                            writes: vec![res],
-                            doing: Doing::Node(Node {
+                        work.push(Work::new(
+                            vec![narrow_out],
+                            vec![res],
+                            Doing::Node(Node {
                                 op: Op::Reshape,
                                 operands: vec![narrow_out],
                                 results: vec![res],
                                 captures: Vec::new(),
                             }),
-                        });
+                        ));
                         continue;
                     }
                 }
@@ -479,22 +486,39 @@ impl Writer<'_> {
                     )?
                 {
                     skipped_mids.extend(&target.mids);
+                    let prod_origin = self.program.origins.get(&out).cloned();
+                    let conv_origin = self.program.origins.get(&target.convert_dst).cloned();
+                    let extra = prod_origin.as_ref().map(|o| o.names.clone()).unwrap_or_default();
+                    match Origin::resolve_products([prod_origin], conv_origin, extra) {
+                        Some(merged) => {
+                            self.program.origins.insert(target.narrow_out, merged);
+                        }
+                        None => {
+                            self.program.origins.remove(&target.narrow_out);
+                        }
+                    }
                     if target.narrow_out != target.convert_dst {
                         reshaped_converts.insert(target.convert_dst, target.narrow_out);
                     } else {
                         skipped_converts.insert(target.convert_dst);
                     }
-                    work.push(Work {
-                        reads: node.operands,
-                        writes: vec![target.narrow_out],
-                        doing: Doing::Kernel(kernel),
-                    });
+                    let reads = if matches!(node.op, Op::Dot(_)) && kernel.name == rime_xla::schema::COMPOSITE_SYRK {
+                        node.operands[..1].to_vec()
+                    } else {
+                        node.operands
+                    };
+                    work.push(Work::new(reads, vec![target.narrow_out], Doing::Kernel(kernel)));
                     continue;
                 }
                 match Kernel::for_node(self.program, &node, (device, self.deterministic), self.kernels)? {
                     Found::Kernel(kernel) => {
-                        let Node { operands: reads, results: writes, .. } = node;
-                        work.push(Work { reads, writes, doing: Doing::Kernel(kernel) });
+                        let Node { op, operands, results: writes, .. } = node;
+                        let reads = if matches!(op, Op::Dot(_)) && kernel.name == rime_xla::schema::COMPOSITE_SYRK {
+                            operands[..1].to_vec()
+                        } else {
+                            operands
+                        };
+                        work.push(Work::new(reads, writes, Doing::Kernel(kernel)));
                         continue;
                     }
                     // A composite of Rime's own that its kernels decline is refused, with why, and not computed by its
@@ -550,7 +574,7 @@ impl Writer<'_> {
                     };
                     let body = self.frame(body)?;
                     let reads = [node.operands, captured].concat();
-                    work.push(Work { reads, writes: node.results, doing: Doing::Loop { turns, body } });
+                    work.push(Work::new(reads, node.results, Doing::Loop { turns, body }));
                 }
                 Op::Case { bodies } if self.device.is_some() => {
                     let among: Vec<Vec<Vec<u32>>> = bodies.iter().map(|body| self.partners(&[*body])).collect();
@@ -582,16 +606,16 @@ impl Writer<'_> {
                         frames.push(frame);
                     }
                     let reads = [flags.clone(), captured].concat();
-                    work.push(Work { reads, writes: node.results, doing: Doing::Choose { flags, frames } });
+                    work.push(Work::new(reads, node.results, Doing::Choose { flags, frames }));
                 }
                 Op::Send { channel } | Op::Recv { channel } => {
                     let doing = Doing::Transfer { channel, to_host: matches!(node.op, Op::Send { .. }) };
-                    work.push(Work { reads: node.operands, writes: node.results, doing });
+                    work.push(Work::new(node.operands, node.results, doing));
                 }
-                Op::After => work.push(Work { reads: node.operands, writes: node.results, doing: Doing::Zero }),
+                Op::After => work.push(Work::new(node.operands, node.results, Doing::Zero)),
                 _ => {
                     let reads = [&node.operands[..], &captured].concat();
-                    work.push(Work { reads, writes: node.results.clone(), doing: Doing::Node(node) });
+                    work.push(Work::new(reads, node.results.clone(), Doing::Node(node)));
                 }
             }
         }
@@ -659,7 +683,7 @@ impl Writer<'_> {
         }
         let result = self.another(flag);
         let what = Exchange { kind: Kind::AllReduce(Binary::Maximum), groups: among.to_vec() };
-        work.push(Work { reads: vec![flag], writes: vec![result], doing: Doing::Agreed { what, shared } });
+        work.push(Work::new(vec![flag], vec![result], Doing::Agreed { what, shared }));
         result
     }
 }
@@ -700,7 +724,7 @@ impl Writer<'_> {
     fn exchange(&mut self, what: &Exchange, operands: &[Value], results: Vec<Value>, work: &mut Vec<Work>) {
         // Rows, wherever they start, into an output: in the form they have, a device alone too.
         if what.kind == Kind::RaggedAllToAll {
-            work.push(Work { reads: operands.to_vec(), writes: results, doing: Doing::Exchange(what.clone()) });
+            work.push(Work::new(operands.to_vec(), results, Doing::Exchange(what.clone())));
             return;
         }
         let count = what.groups.first().map_or(1, |group| group.len() as u64);
@@ -763,7 +787,7 @@ impl Writer<'_> {
             Kind::Permute(pairs) => Kind::Permute(pairs.clone()),
             Kind::RaggedAllToAll => Kind::RaggedAllToAll,
         };
-        work.push(Work { reads: given, writes: got, doing: Doing::Exchange(Exchange { kind, groups: what.groups.clone() }) });
+        work.push(Work::new(given, got, Doing::Exchange(Exchange { kind, groups: what.groups.clone() })));
         work.append(&mut after);
     }
 }

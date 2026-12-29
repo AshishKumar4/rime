@@ -141,9 +141,9 @@ See [rust/docs/architecture.md](rust/docs/architecture.md) for crate boundaries 
 | `rime-fs` | Root-anchored, handle-relative no-follow filesystem I/O, bounded framed reads, atomic temp-file writes |
 | `rime-py` | PyO3 `abi3-py312` bridge exposing `_rime` to Python |
 | `rime-pjrt`, `rime-pjrt-host` | A PJRT plugin: JAX compiles and runs StableHLO programs on it, on the host, as a reference |
-| `rime-pjrt-cuda` | The PJRT plugin for CUDA devices: Rime's kernels, loops made for the rest of a program, control flow in the CUDA graph, and programs split over devices by their shardings, over NCCL; a workspace of its own, as `rime-runtime` |
+| `rime-pjrt-cuda` | The PJRT plugin for CUDA devices: Rime's kernels, loops made for the rest of a program, control flow in the CUDA graph, and programs split over devices by their shardings, over NCCL; built only where it is named, as `rime-runtime` |
 | `rime-pjrt-client` | A PJRT client in C that checks the plugins |
-| `rime-runtime` | Loads and launches Rime kernels on a CUDA device, one at a time or a whole step in one CUDA graph, NCCL collectives included; a workspace of its own, since building it needs CUDA 13 headers |
+| `rime-runtime` | Loads and launches Rime kernels on a CUDA device, one at a time or a whole step in one CUDA graph, NCCL collectives included; built only where it is named, since it needs CUDA 13 headers |
 
 ## Building and checking
 
@@ -151,7 +151,7 @@ The Rust workspace builds on Linux, x86-64 and aarch64, with the toolchain pinne
 
 ```bash
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path rust/Cargo.toml --workspace --release
+cargo test --manifest-path rust/Cargo.toml --release
 ```
 
 The safe compiler crates also have machine-checked proofs in Lean 4 (extracted from Rust via Charon and Aeneas); the unsafe FFI, solver, and filesystem boundaries and the remat memory evaluator have Verus proofs, Miri runs the boundaries' tests, and Kani checks bounded invariants of the compiler crates and `rime-ffi`. CI runs all four. The Spock protocol models (`rust/spock/`) are run by hand:
@@ -174,6 +174,8 @@ Build release artifacts from the version in `rust/Cargo.toml`:
 # Standalone cp312-abi3 Python wheel + PEP 658 metadata + sha256
 python3 rust/packaging/release.py wheel --out-dir dist
 ```
+
+Linux wheels (`x86_64` and `aarch64`) bundle `librime_xla.so` and the opt-in `rime_cuda` JAX PJRT plugin (`librime_pjrt_cuda.so`, registered via `[jax_plugins]`). Ordinary CPU and XLA CUDA processes never load `librime_pjrt_cuda.so`; deviceless `jax.experimental.topologies.get_topology_desc(..., platform="rime_cuda")` works with no GPU driver installed. Live `JAX_PLATFORMS=rime_cuda` execution requires NVIDIA driver 570 or later (CUDA 12.8+) and adapts child-graph ownership and target PTX ISA at run time across CUDA 12.8 through CUDA 13.x drivers.
 
 ## Status and roadmap
 

@@ -282,16 +282,29 @@ def wideLimit (dtype : codegen.ir.MmaDType) : Std.U32 :=
   | .Tf32 => 32#u32
   | _ => 128#u32
 
-/-- The shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`). -/
+/-- Whether Hopper backward reduces `dQ` via TMA (`hopper_reduces_dq`): `4 * local_q * hd ≤ q_slot + do_slot`. -/
+def hopperReducesDq (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (split : Bool) (local_q hd dv : Nat) : Bool :=
+  match family with
+  | .HopperWgmmaTma =>
+    decide (local_q * hd * 4 ≤ alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat (gradDt dtype split) (local_q * dv))
+  | _ => false
+
+/-- The shared memory of Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`). -/
 def hopperDqBufBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
     (walks_keys adds_dq split ordered : Bool) (local_q hd dv : Nat) : Nat :=
   match family with
   | .HopperWgmmaTma =>
-    if walks_keys = false ∧ adds_dq = true ∧ split = false ∧ ordered = false ∧
-       hd ≤ (wideLimit dtype).val ∧ dv ≤ (wideLimit dtype).val ∧ hd ≤ dv
+    if walks_keys = false ∧ adds_dq = true ∧ ordered = false ∧
+       hd ≤ (wideLimit dtype).val ∧ dv ≤ (wideLimit dtype).val ∧
+       hopperReducesDq family dtype split local_q hd dv = true
     then alignedTileBytesNat .Tf32 (local_q * hd)
     else 0
   | _ => 0
+
+/-- Fitted Hopper dedicated `dQ` bytes (`hopper_fitted_dq_buf_bytes`): `dq_buf` when `base + dq_buf ≤ max_smem`, else `0`. -/
+def hopperFittedDqBufBytes (base dq_buf max_smem : Nat) : Nat :=
+  if dq_buf > 0 ∧ base + dq_buf ≤ max_smem then dq_buf else 0
 
 /-- Exact family-specific tile legality enforced by `validate_prefill_tiles`, of heads `head_dim` wide (a backward's at
 most 256, a forward's as wide as shared memory holds its tiles) and values `value_dim` wide, a part of which
@@ -1898,7 +1911,100 @@ private theorem wide_heads_spec (dtype : codegen.ir.MmaDType) (head_dim value_di
   unfold codegen.attention.plan.wide_heads
   cases dtype <;> simp only [bind_ok] <;> exact wide_heads_past _ head_dim value_dim
 
-/-- Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`), as `hopperDqBufBytes` has it. -/
+/-- Query/dO stage slot bytes (`query_slot_bytes`), exact against `alignedTileBytesNat`. -/
+@[step]
+private theorem query_slot_bytes_spec
+    (dtype : codegen.ir.MmaDType) (block_q head_dim value_dim : Std.U32) (split_grads : Bool) :
+    codegen.attention.plan.query_slot_bytes dtype block_q head_dim value_dim split_grads ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p =>
+        p.1.val = alignedTileBytesNat dtype (block_q.val * head_dim.val) ∧
+        p.2.val = alignedTileBytesNat (gradDt dtype split_grads) (block_q.val * value_dim.val) ⦄ := by
+  unfold codegen.attention.plan.query_slot_bytes
+  simp only [lift, bind_ok]
+  cases hm1 : U32.checked_mul block_q head_dim with
+  | none => simp only [WP.spec_ok]
+  | some q_elems =>
+    have hq := attn_u32_checked_mul_some hm1
+    dsimp only
+    cases hm2 : U32.checked_mul block_q value_dim with
+    | none => simp only [WP.spec_ok]
+    | some do_elems =>
+      have hdo := attn_u32_checked_mul_some hm2
+      dsimp only
+      step as ⟨rq, hrq⟩
+      cases rq with
+      | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+      | Ok q_slot =>
+        simp only [attn_try_branch_ok, bind_ok]
+        step as ⟨gdt, hgdt⟩
+        step as ⟨rdo, hrdo⟩
+        cases rdo with
+        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+        | Ok do_slot =>
+          simp only [attn_try_branch_ok, bind_ok, WP.spec_ok]
+          exact ⟨by rw [hrq, hq], by rw [hrdo, hgdt, hdo]⟩
+
+/-- Hopper TMA `dQ` reduction eligibility (`hopper_reduces_dq`), exact against `hopperReducesDq`. -/
+@[step]
+private theorem hopper_reduces_dq_spec
+    (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (block_q head_dim value_dim : Std.U32) (split_grads : Bool) :
+    codegen.attention.plan.hopper_reduces_dq family dtype block_q head_dim value_dim split_grads ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok b => b = hopperReducesDq family dtype split_grads block_q.val head_dim.val value_dim.val ⦄ := by
+  unfold codegen.attention.plan.hopper_reduces_dq
+  cases family
+  · simp [hopperReducesDq, bind_ok]
+  · simp only [bind_ok, ↓reduceIte]
+    step as ⟨rs, hrs⟩
+    cases rs with
+    | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+    | Ok slots =>
+      rcases slots with ⟨q_slot, do_slot⟩
+      simp only [attn_try_branch_ok, bind_ok, lift]
+      dsimp only at hrs
+      change
+        (match U32.checked_mul block_q head_dim with
+        | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+        | some v =>
+          match U32.checked_mul v 4#u32 with
+          | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+          | some v1 =>
+            match U32.checked_add q_slot do_slot with
+            | none => ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
+            | some v2 => if v1 ≤ v2 then ok (core.result.Result.Ok true) else ok (core.result.Result.Ok false)) ⦃ _ ⦄
+      cases hm1 : U32.checked_mul block_q head_dim with
+      | none => simp only [WP.spec_ok]
+      | some dq_elems =>
+        have h1 := attn_u32_checked_mul_some hm1
+        dsimp only
+        have h4 : (4#u32 : U32).val = 4 := by decide
+        cases hm2 : U32.checked_mul dq_elems 4#u32 with
+        | none => simp only [WP.spec_ok]
+        | some dq_bytes =>
+          have h2 := attn_u32_checked_mul_some hm2
+          rw [h4, h1] at h2
+          dsimp only
+          cases ha : U32.checked_add q_slot do_slot with
+          | none => simp only [WP.spec_ok]
+          | some stage_bytes =>
+            have h3 := attn_u32_checked_add_some ha
+            rw [hrs.1, hrs.2] at h3
+            dsimp only
+            by_cases hle : dq_bytes ≤ stage_bytes
+            · have hlt : dq_bytes.val ≤ stage_bytes.val := by scalar_tac
+              simp only [hle, ↓reduceIte, WP.spec_ok, hopperReducesDq]
+              exact (decide_eq_true (by omega)).symm
+            · have hgt : stage_bytes.val < dq_bytes.val := by scalar_tac
+              simp only [hle, ↓reduceIte, WP.spec_ok, hopperReducesDq]
+              exact (decide_eq_false (by omega)).symm
+  · simp [hopperReducesDq, bind_ok]
+  · simp [hopperReducesDq, bind_ok]
+
+/-- Hopper backward's optional dedicated fp32 `dQ` TMA reduction buffer (`hopper_dq_buf_bytes`), as `hopperDqBufBytes` has it. -/
 @[step]
 private theorem hopper_dq_buf_bytes_spec
     (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -1915,24 +2021,25 @@ private theorem hopper_dq_buf_bytes_spec
   · cases walks_keys
     · cases adds_dq
       · simp [hopperDqBufBytes, bind_ok]
-      · cases split
-        · cases ordered
-          · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
-            step as ⟨w, hw⟩
-            cases w
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              have hnw : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
-                have h : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
-                  intro hc; exact Bool.false_ne_true (hw.mpr hc)
-                omega
-              have h0 : (0#u32 : U32).val = 0 := by decide
-              by_cases hgt : head_dim > value_dim
-              · simp only [hgt, ↓reduceIte, WP.spec_ok]
-                have hle_not : ¬ head_dim.val ≤ value_dim.val := by scalar_tac
-                simp only [hopperDqBufBytes]
-                split_ifs <;> omega
-              · simp only [hgt, ↓reduceIte, lift, bind_ok]
-                have hle : head_dim.val ≤ value_dim.val := by scalar_tac
+      · cases ordered
+        · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+          step as ⟨w, hw⟩
+          cases w
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            have hnw : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
+              have h : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
+                intro hc; exact Bool.false_ne_true (hw.mpr hc)
+              omega
+            have h0 : (0#u32 : U32).val = 0 := by decide
+            step as ⟨rred, hrred⟩
+            cases rred with
+            | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+            | Ok red =>
+              simp only [attn_try_branch_ok, bind_ok]
+              cases red
+              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                simp only [hopperDqBufBytes, ← hrred, Bool.false_eq_true, and_false, ↓reduceIte, h0]
+              · simp only [↓reduceIte, lift, bind_ok]
                 cases hm : U32.checked_mul local_q head_dim with
                 | none => simp only [WP.spec_ok]
                 | some elems =>
@@ -1941,17 +2048,41 @@ private theorem hopper_dq_buf_bytes_spec
                   cases r with
                   | Err _ => trivial
                   | Ok b =>
-                    simp [hopperDqBufBytes, hr, helems, hnw.1, hnw.2, hle]
-            · simp only [↓reduceIte, WP.spec_ok]
-              have h0 : (0#u32 : U32).val = 0 := by decide
-              have hgt := hw.mp rfl
-              simp only [hopperDqBufBytes]
-              split_ifs <;> omega
-          · simp [hopperDqBufBytes, bind_ok]
+                    simp [hopperDqBufBytes, hr, helems, hnw.1, hnw.2, ← hrred]
+          · simp only [↓reduceIte, WP.spec_ok]
+            have h0 : (0#u32 : U32).val = 0 := by decide
+            have hgt := hw.mp rfl
+            simp only [hopperDqBufBytes]
+            split_ifs <;> omega
         · simp [hopperDqBufBytes, bind_ok]
     · simp [hopperDqBufBytes, bind_ok]
   · simp [hopperDqBufBytes, bind_ok]
   · simp [hopperDqBufBytes, bind_ok]
+
+/-- Fitted Hopper dedicated `dQ` bytes (`hopper_fitted_dq_buf_bytes`), exact against `hopperFittedDqBufBytes`. -/
+@[step]
+private theorem hopper_fitted_dq_buf_bytes_spec (base_bytes dq_buf max_smem_bytes : Std.U32) :
+    codegen.attention.plan.hopper_fitted_dq_buf_bytes base_bytes dq_buf max_smem_bytes ⦃ r =>
+      r.val = hopperFittedDqBufBytes base_bytes.val dq_buf.val max_smem_bytes.val ⦄ := by
+  unfold codegen.attention.plan.hopper_fitted_dq_buf_bytes hopperFittedDqBufBytes
+  have h0 : (0#u32 : U32).val = 0 := by decide
+  by_cases hz : dq_buf = 0#u32
+  · simp only [hz, ↓reduceIte, WP.spec_ok, h0]; split_ifs <;> omega
+  · simp only [hz, ↓reduceIte]
+    by_cases hgt : base_bytes > max_smem_bytes
+    · simp only [hgt, ↓reduceIte, WP.spec_ok, h0]
+      have : max_smem_bytes.val < base_bytes.val := by scalar_tac
+      split_ifs <;> omega
+    · simp only [hgt, ↓reduceIte]
+      have hle : base_bytes.val ≤ max_smem_bytes.val := by scalar_tac
+      step as ⟨rem, hrem⟩
+      by_cases hfit : dq_buf ≤ rem
+      · simp only [hfit, ↓reduceIte, WP.spec_ok]
+        have : dq_buf.val ≤ rem.val := by scalar_tac
+        split_ifs <;> omega
+      · simp only [hfit, ↓reduceIte, WP.spec_ok, h0]
+        have : rem.val < dq_buf.val := by scalar_tac
+        split_ifs <;> omega
 
 @[step]
 private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
@@ -2821,6 +2952,56 @@ private theorem bwd_split_smem_spec (base : rime_ptx.rime_cute.storage.SmemStora
               exact ⟨hr5.1, Nat.max_le.mpr ⟨by omega, by omega⟩⟩
 
 @[step]
+private theorem bwd_tail_extra_spec
+    (smem : rime_ptx.rime_cute.storage.SmemStorage)
+    (cfg : codegen.attention.plan.PrefillTileConfig) (local_q : Std.U32)
+    (hsmem : PtxSmemStorageOk smem 1024) :
+    codegen.attention.plan.bwd_tail_extra smem cfg local_q ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok bytes =>
+        let afterBand := smem.end.val + alignUp1024 (bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val)
+        smem.end.val + bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val ≤ afterBand ∧
+        afterBand +
+          hopperFittedDqBufBytes afterBand
+            (hopperDqBufBytes cfg.family cfg.dtype cfg.walks_keys cfg.adds_query_grads cfg.split_grads
+              cfg.ordered_band local_q.val cfg.head_dim.val cfg.value_dim.val)
+            cfg.max_smem_bytes.val ≤ bytes.val ⦄ := by
+  unfold codegen.attention.plan.bwd_tail_extra
+  have h1 : (1#u32 : U32).val = 1 := rfl
+  step as ⟨rb, hrb⟩
+  cases rb with
+  | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+  | Ok bb =>
+    simp only [attn_try_branch_ok, bind_ok]
+    apply WP.spec_bind (smem_reserve_spec smem 1#u32 bb hsmem)
+    intro rs1 hrs1
+    cases rs1 with
+    | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+    | Ok s1 =>
+      simp only [attn_try_branch_ok, bind_ok]
+      step as ⟨rd, hrd⟩
+      cases rd with
+      | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+      | Ok dw =>
+        simp only [attn_try_branch_ok, bind_ok]
+        step as ⟨base, hbase⟩
+        step as ⟨db, hdb⟩
+        apply WP.spec_bind (smem_reserve_spec s1 1#u32 db hrs1.1)
+        intro rs2 hrs2
+        cases rs2 with
+        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+        | Ok s2 =>
+          simp only [attn_try_branch_ok, bind_ok]
+          step as ⟨bytes, hbytes⟩
+          have h1e := hrs1.2.1; rw [h1, Nat.one_mul, hrb] at h1e
+          have h1a := hrs1.2.2; rw [h1, Nat.one_mul, hrb] at h1a
+          have h2a := hrs2.2.2; rw [h1, Nat.one_mul] at h2a
+          rw [hbase, h1e, hrd] at hdb
+          rw [hbytes]
+          exact ⟨by omega, by omega⟩
+
+@[step]
 private theorem bwd_tail_smem_spec
     (smem dq_wb : rime_ptx.rime_cute.storage.SmemStorage)
     (cfg : codegen.attention.plan.PrefillTileConfig) (local_q p_bytes : Std.U32)
@@ -2834,68 +3015,13 @@ private theorem bwd_tail_smem_spec
         else smem.end.val) +
         (if ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities = true
           then p_bytes.val else 0) +
-        bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val +
-        hopperDqBufBytes cfg.family cfg.dtype cfg.walks_keys cfg.adds_query_grads cfg.split_grads
-          cfg.ordered_band local_q.val cfg.head_dim.val cfg.value_dim.val ≤ bytes.val ⦄ := by
+        bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val ≤ bytes.val ⦄ := by
   let goalBase :=
     (if cfg.walks_keys = true then
       max smem.end.val (dq_wb.end.val + local_q.val * (cfg.head_dim.val * 4 + 32))
     else smem.end.val) +
     (if ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities = true
       then p_bytes.val else 0)
-  have hband : ∀ (cur : rime_ptx.rime_cute.storage.SmemStorage), PtxSmemStorageOk cur 1024 → goalBase ≤ cur.end.val →
-      (do
-        let r3 ← codegen.attention.plan.band_scratch_bytes cfg.ordered_band cfg.walks_keys local_q cfg.block_kv
-        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-        match cf3 with
-        | core.ops.control_flow.ControlFlow.Continue val3 =>
-          let r4 ← codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype cfg.walks_keys
-            cfg.adds_query_grads cfg.split_grads cfg.ordered_band local_q cfg.head_dim cfg.value_dim
-          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-          match cf4 with
-          | core.ops.control_flow.ControlFlow.Continue val4 =>
-            let r5 ← codegen.attention.plan.smem_reserve_pair cur val3 val4
-            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-            match cf5 with
-            | core.ops.control_flow.ControlFlow.Continue val5 =>
-              let i ← rime_ptx.rime_cute.storage.SmemStorage.bytes val5
-              ok (core.result.Result.Ok i)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
-        match r with
-        | .Err _ => True
-        | .Ok bytes =>
-          goalBase +
-          bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val +
-          hopperDqBufBytes cfg.family cfg.dtype cfg.walks_keys cfg.adds_query_grads cfg.split_grads
-            cfg.ordered_band local_q.val cfg.head_dim.val cfg.value_dim.val ≤ bytes.val ⦄ := by
-    intro cur hcur hge
-    step as ⟨rb, hrb⟩
-    cases rb with
-    | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-    | Ok bb =>
-      simp only [attn_try_branch_ok, bind_ok]
-      step as ⟨rd, hrd⟩
-      cases rd with
-      | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-      | Ok db =>
-        simp only [attn_try_branch_ok, bind_ok]
-        apply WP.spec_bind (smem_reserve_pair_spec cur bb db hcur)
-        intro rp hrp
-        cases rp with
-        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-        | Ok out =>
-          simp only [attn_try_branch_ok, bind_ok]
-          step as ⟨bytes, hbytes⟩
-          rw [hbytes]
-          omega
   have howns : ∀ (cur : rime_ptx.rime_cute.storage.SmemStorage), PtxSmemStorageOk cur 1024 →
       (if cfg.walks_keys = true then
         max smem.end.val (dq_wb.end.val + local_q.val * (cfg.head_dim.val * 4 + 32))
@@ -2908,76 +3034,29 @@ private theorem bwd_tail_smem_spec
           let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
           match cf2 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let r3 ← codegen.attention.plan.band_scratch_bytes cfg.ordered_band cfg.walks_keys local_q cfg.block_kv
-            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-            match cf3 with
-            | core.ops.control_flow.ControlFlow.Continue val3 =>
-              let r4 ← codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype cfg.walks_keys
-                cfg.adds_query_grads cfg.split_grads cfg.ordered_band local_q cfg.head_dim cfg.value_dim
-              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val4 =>
-                let r5 ← codegen.attention.plan.smem_reserve_pair val2 val3 val4
-                let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-                match cf5 with
-                | core.ops.control_flow.ControlFlow.Continue val5 =>
-                  let i ← rime_ptx.rime_cute.storage.SmemStorage.bytes val5
-                  ok (core.result.Result.Ok i)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
+            codegen.attention.plan.bwd_tail_extra val2 cfg local_q
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
         else
-          let r3 ← codegen.attention.plan.band_scratch_bytes cfg.ordered_band cfg.walks_keys local_q cfg.block_kv
-          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-          match cf3 with
-          | core.ops.control_flow.ControlFlow.Continue val3 =>
-            let r4 ← codegen.attention.plan.hopper_dq_buf_bytes cfg.family cfg.dtype cfg.walks_keys
-              cfg.adds_query_grads cfg.split_grads cfg.ordered_band local_q cfg.head_dim cfg.value_dim
-            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-            match cf4 with
-            | core.ops.control_flow.ControlFlow.Continue val4 =>
-              let r5 ← codegen.attention.plan.smem_reserve_pair cur val3 val4
-              let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-              match cf5 with
-              | core.ops.control_flow.ControlFlow.Continue val5 =>
-                let i ← rime_ptx.rime_cute.storage.SmemStorage.bytes val5
-                ok (core.result.Result.Ok i)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              Std.U32 (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
+          codegen.attention.plan.bwd_tail_extra cur cfg local_q) ⦃ r =>
         match r with
         | .Err _ => True
         | .Ok bytes =>
-          goalBase +
-          bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val +
-          hopperDqBufBytes cfg.family cfg.dtype cfg.walks_keys cfg.adds_query_grads cfg.split_grads
-            cfg.ordered_band local_q.val cfg.head_dim.val cfg.value_dim.val ≤ bytes.val ⦄ := by
+          goalBase + bandBytes cfg.ordered_band cfg.walks_keys local_q.val cfg.block_kv.val ≤ bytes.val ⦄ := by
     intro cur hcur hge
     apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim cfg.value_dim
       cfg.key_grads cfg.keeps_probabilities)
     intro owns howns_eq
     cases owns
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      apply hband cur hcur
-      dsimp only [goalBase]
-      rw [← howns_eq]
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      omega
+      apply WP.spec_mono (bwd_tail_extra_spec cur cfg local_q hcur)
+      intro r hr; cases r with
+      | Err _ => trivial
+      | Ok bytes =>
+        obtain ⟨hband_le, hfit_le⟩ := hr
+        dsimp only [goalBase] at *
+        rw [← howns_eq]; simp only [Bool.false_eq_true, ↓reduceIte]; omega
     · simp only [↓reduceIte]
       apply WP.spec_bind (smem_reserve_spec cur 1#u32 p_bytes hcur)
       intro rp hrp
@@ -2985,13 +3064,15 @@ private theorem bwd_tail_smem_spec
       | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
       | Ok cur1 =>
         simp only [attn_try_branch_ok, bind_ok]
-        apply hband cur1 hrp.1
-        have h1 : (1#u32 : U32).val = 1 := rfl
-        have hle := hrp.2.2; rw [h1, Nat.one_mul] at hle
-        dsimp only [goalBase]
-        rw [← howns_eq]
-        simp only [↓reduceIte]
-        omega
+        apply WP.spec_mono (bwd_tail_extra_spec cur1 cfg local_q hrp.1)
+        intro r hr; cases r with
+        | Err _ => trivial
+        | Ok bytes =>
+          obtain ⟨hband_le, hfit_le⟩ := hr
+          have h1 : (1#u32 : U32).val = 1 := rfl
+          have hle := hrp.2.2; rw [h1, Nat.one_mul] at hle
+          dsimp only [goalBase] at *
+          rw [← howns_eq]; simp only [↓reduceIte]; omega
   unfold codegen.attention.plan.bwd_tail_smem
   split
   · rename_i hwk
@@ -3814,6 +3895,127 @@ private theorem makes_take_spec (is_bwd : Bool) (makes : codegen.attention.plan.
     · rw [← hmg]; simp [WP.spec_ok]
 
 @[step]
+private theorem blackwell_fwd_fits_2cta_spec
+    (facts : codegen.legalize.NvidiaTargetFacts)
+    (cta_div block_kv tmem_columns smem_bytes : Std.U32) :
+    codegen.attention.plan.blackwell_fwd_fits_2cta
+      facts cta_div block_kv tmem_columns smem_bytes ⦃ b =>
+      b = true ↔
+        (facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
+         tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
+         (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val) ⦄ := by
+  unfold codegen.attention.plan.blackwell_fwd_fits_2cta
+  cases facts.family
+  · simp [WP.spec_ok]
+  · simp [WP.spec_ok]
+  · simp only [bind_ok, ↓reduceIte]
+    by_cases h1 : cta_div = 1#u32
+    · simp only [h1, ↓reduceIte]
+      by_cases hkv : block_kv ≤ 64#u32
+      · simp only [hkv, ↓reduceIte, lift, bind_ok]
+        have htu : (UScalar.cast .U64 tmem_columns).val ≤ U32.max := by scalar_tac
+        have htm2 : (UScalar.cast .U64 tmem_columns).val * (2#u64).val ≤ U64.max := by
+          rw [U32.max_eq] at htu; rw [U64.max_eq]; scalar_tac
+        step as ⟨it2, hit2⟩
+        by_cases h3 : it2 ≤ UScalar.cast .U64 facts.max_tmem_columns
+        · simp only [h3, ↓reduceIte]
+          have h1u : (UScalar.cast .U64 smem_bytes).val ≤ U32.max := by scalar_tac
+          have h2u : (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U32.max := by scalar_tac
+          have hadd : (UScalar.cast .U64 smem_bytes).val + (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U64.max := by
+            rw [U32.max_eq] at h1u h2u; rw [U64.max_eq]; omega
+          step as ⟨i2, hi2⟩
+          have hmul : i2.val * (2#u64).val ≤ U64.max := by
+            rw [U32.max_eq] at h1u h2u; rw [U64.max_eq]; scalar_tac
+          step as ⟨i3, hi3⟩
+          have hval : i3.val = (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 := by scalar_tac
+          have hsm : (UScalar.cast .U64 facts.smem_per_sm).val = facts.smem_per_sm.val := by scalar_tac
+          have hkv_le : block_kv.val ≤ 64 := by scalar_tac
+          have htmem : tmem_columns.val * 2 ≤ facts.max_tmem_columns.val := by
+            have : it2.val ≤ (UScalar.cast .U64 facts.max_tmem_columns).val := by scalar_tac
+            scalar_tac
+          by_cases h4 : i3 ≤ UScalar.cast .U64 facts.smem_per_sm
+          · have hle : (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val := by
+              have : i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val := by scalar_tac
+              omega
+            simp [h4, hkv_le, htmem, hle]
+          · have hgt : ¬((smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val) := by
+              have : ¬(i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val) := by scalar_tac
+              omega
+            simp [h4, hgt]
+        · have hnt : ¬(tmem_columns.val * 2 ≤ facts.max_tmem_columns.val) := by
+            have : ¬(it2.val ≤ (UScalar.cast .U64 facts.max_tmem_columns).val) := by scalar_tac
+            scalar_tac
+          simp [h3, hnt, WP.spec_ok]
+      · have hnkv : ¬(block_kv.val ≤ 64) := by scalar_tac
+        simp [hkv, hnkv, WP.spec_ok]
+    · simp [h1, WP.spec_ok]
+  · simp [WP.spec_ok]
+
+@[step]
+private theorem blackwell_fwd_promote_2cta_threads_spec
+    (facts : codegen.legalize.NvidiaTargetFacts)
+    (cta_div block_kv threads_per_block tmem_columns smem_bytes : Std.U32) :
+    codegen.attention.plan.blackwell_fwd_promote_2cta_threads
+      facts cta_div block_kv threads_per_block tmem_columns smem_bytes ⦃ t =>
+      (facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
+       threads_per_block = 192#u32 ∧ tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
+       (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val ∧
+       ¬(tmem_columns.val * 3 ≤ facts.max_tmem_columns.val ∧
+         (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val) →
+       t = 256#u32) ∧
+      (¬(facts.family = .BlackwellTcgen05Tmem ∧ cta_div = 1#u32 ∧ block_kv.val ≤ 64 ∧
+         threads_per_block = 192#u32 ∧ tmem_columns.val * 2 ≤ facts.max_tmem_columns.val ∧
+         (smem_bytes.val + facts.reserved_smem_per_cta.val) * 2 ≤ facts.smem_per_sm.val ∧
+         ¬(tmem_columns.val * 3 ≤ facts.max_tmem_columns.val ∧
+           (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val)) →
+       t = threads_per_block) ∧
+      (t = threads_per_block ∨ t = 256#u32) ⦄ := by
+  unfold codegen.attention.plan.blackwell_fwd_promote_2cta_threads
+  by_cases h2 : threads_per_block = 192#u32
+  · simp only [h2, ↓reduceIte]
+    step as ⟨b2, hb2⟩
+    cases b2
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      refine ⟨fun h => ?_, by simp, by simp⟩
+      have := hb2.mpr
+      simp_all
+    · have hf2 := hb2.mp rfl
+      simp only [↓reduceIte, lift, bind_ok]
+      have htu : (UScalar.cast .U64 tmem_columns).val ≤ U32.max := by scalar_tac
+      have htm3 : (UScalar.cast .U64 tmem_columns).val * (3#u64).val ≤ U64.max := by
+        rw [U32.max_eq] at htu; rw [U64.max_eq]; scalar_tac
+      step as ⟨it3, hit3⟩
+      by_cases h3 : it3 ≤ UScalar.cast .U64 facts.max_tmem_columns
+      · simp only [h3, ↓reduceIte]
+        have h1u : (UScalar.cast .U64 smem_bytes).val ≤ U32.max := by scalar_tac
+        have h2u : (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U32.max := by scalar_tac
+        have hadd : (UScalar.cast .U64 smem_bytes).val + (UScalar.cast .U64 facts.reserved_smem_per_cta).val ≤ U64.max := by
+          rw [U32.max_eq] at h1u h2u; rw [U64.max_eq]; omega
+        step as ⟨i2, hi2⟩
+        have hmul : i2.val * (3#u64).val ≤ U64.max := by
+          rw [U32.max_eq] at h1u h2u; rw [U64.max_eq]; scalar_tac
+        step as ⟨i3, hi3⟩
+        have hval : i3.val = (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 := by scalar_tac
+        have hsm : (UScalar.cast .U64 facts.smem_per_sm).val = facts.smem_per_sm.val := by scalar_tac
+        have ht3 : tmem_columns.val * 3 ≤ facts.max_tmem_columns.val := by
+          have : it3.val ≤ (UScalar.cast .U64 facts.max_tmem_columns).val := by scalar_tac
+          scalar_tac
+        by_cases h4 : i3 ≤ UScalar.cast .U64 facts.smem_per_sm
+        · have hle3 : (smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val := by
+            have : i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val := by scalar_tac
+            omega
+          simp [h4, ht3, hle3, WP.spec_ok]
+        · have hgt3 : ¬((smem_bytes.val + facts.reserved_smem_per_cta.val) * 3 ≤ facts.smem_per_sm.val) := by
+            have : ¬(i3.val ≤ (UScalar.cast .U64 facts.smem_per_sm).val) := by scalar_tac
+            omega
+          simp [h4, hgt3, hf2.1, hf2.2.1, hf2.2.2.1, hf2.2.2.2.1, hf2.2.2.2.2, WP.spec_ok]
+      · have hnt3 : ¬(tmem_columns.val * 3 ≤ facts.max_tmem_columns.val) := by
+          have : ¬(it3.val ≤ (UScalar.cast .U64 facts.max_tmem_columns).val) := by scalar_tac
+          scalar_tac
+        simp [h3, hnt3, hf2.1, hf2.2.1, hf2.2.2.1, hf2.2.2.2.1, hf2.2.2.2.2, WP.spec_ok]
+  · simp [h2, WP.spec_ok]
+
+@[step]
 private theorem try_prefill_candidate_spec
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask)
@@ -3886,13 +4088,23 @@ private theorem try_prefill_candidate_spec
             { family := facts.family, is_bwd := false, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
               one_tile, walks_keys := false, key_grads := true, query_grads := true, adds_query_grads := false,
               keeps_probabilities := keeps, staged_key_bytes := staged, values_in_key, split_grads := split,
-              ordered_band := false } rfl)
+              ordered_band := false, max_smem_bytes := facts.max_smem_bytes } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
         | Ok res =>
           simp only [attn_try_branch_ok, bind_ok]
-          apply hchecks res (by simpa [deltaOfOutput, backwardWalksKeys] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
+          step as ⟨t2, _, _, ht2⟩
+          have ht128 : 128 ≤ t2.val := by
+            rcases ht2 with rfl | rfl
+            · exact hrr.2.1
+            · decide
+          have ht1024 : t2.val ≤ 1024 := by
+            rcases ht2 with rfl | rfl
+            · exact hrr.2.2.1
+            · decide
+          apply hchecks { res with threads_per_block := t2 }
+            (by simpa [deltaOfOutput, backwardWalksKeys] using hrr.1) ht128 ht1024 hrr.2.2.2.1
           intro hbw
           obtain ⟨h32, _, hf⟩ := hrr.2.2.2.2 hbw
           exact ⟨fun _ => h32, fun h => absurd h (by decide), fun _ => hone ▸ hf rfl⟩
@@ -3907,7 +4119,8 @@ private theorem try_prefill_candidate_spec
               one_tile, walks_keys := wk, key_grads := makes.key_grads,
               query_grads := makesGradients makes,
               adds_query_grads := makes.adds_query_grads, keeps_probabilities := keeps, staged_key_bytes := staged,
-              values_in_key, split_grads := split, ordered_band := makes.ordered_band } rfl)
+              values_in_key, split_grads := split, ordered_band := makes.ordered_band,
+              max_smem_bytes := facts.max_smem_bytes } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]

@@ -12,7 +12,7 @@ use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
 use rime_xla::plan::{
     OutputDims as XlaOutputDims, PlanOutcome, plan_composite_output_dims,
-    plan_region_with_output_dims,
+    plan_region_standalone_with_output_dims,
 };
 use rime_xla::schema::{
     AttrDefault as XlaAttrDefault, COMPOSITE_SCHEMAS, COMPOSITE_VERSION, IO_DTYPE_TAGS,
@@ -43,7 +43,8 @@ use rime_ptx::codegen::gemm::{
     derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_ptx, emit_grouped_gmm_ptx,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx,
     emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
-    emit_stage4_gemm_ptx_with_facts, plan_stage4_gemm_with_facts, validate_gemm_round_pre_act,
+    emit_stage4_gemm_ptx_with_facts, plan_grouped_gmm_with_facts, plan_grouped_tgmm_with_facts,
+    plan_stage4_gemm_with_facts, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{
@@ -65,7 +66,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec,
+    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec,
     RecurrenceKernelKind, RecurrencePlanRequest,
     RecurrenceStepSpec, select_recurrence_tile, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,
@@ -1187,16 +1188,10 @@ fn codegen_plan_row_launch<'py>(
         d.set_item("persistent_ctas", py.None())?;
         Ok(d)
     };
-    let mut facts = match NvidiaTargetFacts::for_sm(sm) {
+    let facts = match rime_xla::device_facts(sm, smem_per_block_optin, sm_count) {
         Ok(facts) => facts,
-        Err(e) => return declined(format!("target {target_sm} unavailable: {e:?}")),
+        Err(reason) => return declined(reason),
     };
-    if sm_count > 0 {
-        facts.multiprocessors = sm_count;
-    }
-    if smem_per_block_optin > 0 {
-        facts.max_smem_bytes = smem_per_block_optin;
-    }
     let plan = match derive_row_launch_plan(
         dt,
         width_hint,
@@ -2273,25 +2268,45 @@ fn codegen_plan_gemm_launch<'py>(
     {
         return Err(val_err("grouped_tgmm spec unsupported on target"));
     }
-    let plan = if matches!(req.kind, GemmKernelKind::Dense) {
-        let spec = Stage4GemmSpec {
-            target_sm: sm,
-            req,
-            b_kn,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales,
-            round_pre_act,
-        };
-        let planned = plan_stage4_gemm_with_facts(spec, facts)
+    let plan = match req.kind {
+        GemmKernelKind::Dense => {
+            let spec = Stage4GemmSpec {
+                target_sm: sm,
+                req,
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales,
+                round_pre_act,
+            };
+            plan_stage4_gemm_with_facts(spec, facts)
+                .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?
+                .launch_plan
+                .ok_or_else(|| val_err("dense gemm planner returned no launch plan"))?
+        }
+        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+            let spec = GroupedGemmSpec {
+                target_sm: sm,
+                req,
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales,
+                round_pre_act,
+            };
+            let planned = if matches!(req.kind, GemmKernelKind::GroupedGmm) {
+                plan_grouped_gmm_with_facts(spec, facts)
+            } else {
+                plan_grouped_tgmm_with_facts(spec, facts)
+            }
             .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
-        planned
-            .launch_plan
-            .ok_or_else(|| val_err("dense gemm planner returned no launch plan"))?
-    } else {
-        derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE)
+            planned
+                .launch_plan
+                .ok_or_else(|| val_err("grouped gemm planner returned no launch plan"))?
+        }
+        _ => derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE)
             .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?
-            .0
+            .0,
     };
     let d = PyDict::new(py);
     d.set_item("admitted", true)?;
@@ -2855,6 +2870,8 @@ fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionM
     values_in_key=false,
     dq_only=false,
     delta_form=None,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_attention_launch<'py>(
@@ -2885,9 +2902,11 @@ fn codegen_plan_attention_launch<'py>(
     values_in_key: bool,
     dq_only: bool,
     delta_form: Option<&str>,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     // What a backward makes (`BackwardMakes`): a delta call's `D` alone where it names its form, else the queries'
     // gradient alone or every gradient.
     let makes = match delta_form {
@@ -3227,6 +3246,8 @@ fn parse_decay_kind_str(s: &str) -> PyResult<DecayKind> {
     uses_pdl=false,
     requested_chunk_size=0,
     requested_value_block=0,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_recurrence_launch<'py>(
@@ -3251,9 +3272,11 @@ fn codegen_plan_recurrence_launch<'py>(
     uses_pdl: bool,
     requested_chunk_size: u32,
     requested_value_block: u32,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     let parsed_kind = parse_recurrence_kind(kind)?;
     let is_conv = matches!(
         parsed_kind,
@@ -3594,6 +3617,8 @@ fn build_recurrence_step_staged_spec(
     gate_limit_hi=None,
     write_step=false,
     gate_dtype=None,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_recurrence_step_staged<'py>(
@@ -3642,6 +3667,8 @@ fn codegen_plan_recurrence_step_staged<'py>(
     gate_limit_hi: Option<f32>,
     write_step: bool,
     gate_dtype: Option<&str>,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_recurrence_step_staged_spec(
         target_sm,
@@ -3689,7 +3716,7 @@ fn codegen_plan_recurrence_step_staged<'py>(
         write_step,
         gate_dtype,
     )?;
-    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(spec.target_sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     let d = PyDict::new(py);
     match plan_recurrence_step_staged_with_facts(spec, facts) {
         Ok(_) => {
@@ -4257,6 +4284,7 @@ fn codegen_emit_selective_scan_ptx<'py>(
     uses_pdl=false,
     span_tokens=0,
     sm_count=0,
+    smem_per_block_optin=0,
     slots_given=0,
     slots_held=0,
 ))]
@@ -4279,6 +4307,7 @@ fn codegen_plan_channel_walk<'py>(
     uses_pdl: bool,
     span_tokens: u32,
     sm_count: u32,
+    smem_per_block_optin: u32,
     slots_given: u32,
     slots_held: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -4294,7 +4323,7 @@ fn codegen_plan_channel_walk<'py>(
         WalkShape::Selective { states, rows_dtype, biased, slots_given, slots_held }
     };
     let spec = walk.spec(shape)?;
-    let facts = rime_xla::device_facts(spec.target_sm, 0, sm_count).map_err(val_err)?;
+    let facts = rime_xla::device_facts(spec.target_sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     // The planner's verdict, a refusal its reason, as the launch planners give theirs: no exception for a
     // call it declines.
     match plan_channel_walk_with_facts(spec, facts, backward) {
@@ -4423,6 +4452,8 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
     slots_entries=0,
     slots_turns=0,
     score_tape=false,
+    key_tape=false,
+    query_tape=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
@@ -4449,6 +4480,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     slots_entries: u32,
     slots_turns: u32,
     score_tape: bool,
+    key_tape: bool,
+    query_tape: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let is_wy_key = match stage {
@@ -4457,43 +4490,41 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         other => return Err(val_err(format!("unknown chunk_bwd stage {other:?}"))),
     };
     let spec = ChunkRecurrenceBwdSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
-        reads: false,
         slots: ChunkSlots { entries: slots_entries, turns: slots_turns, ..ChunkSlots::of(slots_given, slots_held) },
-        gated: false,
-        readout: ChunkReadout::After,
-        token_tape: false,
         score_tape,
-        wide: false,
-        own: false,
-        req: RecurrencePlanRequest {
-            kind: if is_wy_key {
-                RecurrenceKernelKind::ChunkBwdWyKey
-            } else {
-                RecurrenceKernelKind::ChunkBwdDqDh
+        key_tape,
+        query_tape,
+        ..ChunkRecurrenceBwdSpec::plain(
+            parse_target_sm(target_sm)?,
+            io,
+            RecurrencePlanRequest {
+                kind: if is_wy_key {
+                    RecurrenceKernelKind::ChunkBwdWyKey
+                } else {
+                    RecurrenceKernelKind::ChunkBwdDqDh
+                },
+                dtype: io.to_mma_dtype(),
+                decay: parse_decay_kind_str(decay)?,
+                delta_rule,
+                batch,
+                seq_len,
+                num_heads,
+                key_dim,
+                value_dim,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out,
+                has_silu: false,
+                has_bias: false,
+                accurate,
+                uses_pdl,
+                requested_chunk_size,
+                requested_value_block,
             },
-            dtype: io.to_mma_dtype(),
-            decay: parse_decay_kind_str(decay)?,
-            delta_rule,
-            batch,
-            seq_len,
-            num_heads,
-            key_dim,
-            value_dim,
-            conv_width: 0,
-            has_skip: false,
-            has_state_in: false,
-            has_state_out,
-            has_silu: false,
-            has_bias: false,
-            accurate,
-            uses_pdl,
-            requested_chunk_size,
-            requested_value_block,
-        },
+        )
     };
     let generated = if is_wy_key {
         emit_recurrence_chunk_bwd_wy_key_ptx(spec)
@@ -4538,6 +4569,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     independent=false,
     token_tape=false,
     score_tape=false,
+    key_tape=false,
+    query_tape=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -4567,6 +4600,8 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     independent: bool,
     token_tape: bool,
     score_tape: bool,
+    key_tape: bool,
+    query_tape: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -4576,39 +4611,39 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         other => return Err(val_err(format!("unknown chunked forward stage {other:?}"))),
     };
     let spec = ChunkRecurrenceBwdSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
         reads,
         slots: ChunkSlots { given: slots_given, held: slots_held, entries: slots_entries, turns: slots_turns, independent },
         token_tape,
         score_tape,
-        gated: false,
-        readout: ChunkReadout::After,
-        wide: false,
-        own: false,
-        req: RecurrencePlanRequest {
-            kind,
-            dtype: io.to_mma_dtype(),
-            decay: parse_decay_kind_str(decay)?,
-            delta_rule: true,
-            batch,
-            seq_len,
-            num_heads,
-            key_dim,
-            value_dim,
-            conv_width: 0,
-            has_skip: false,
-            has_state_in,
-            has_state_out,
-            has_silu: false,
-            has_bias: false,
-            accurate,
-            uses_pdl,
-            requested_chunk_size,
-            requested_value_block,
-        },
+        key_tape,
+        query_tape,
+        ..ChunkRecurrenceBwdSpec::plain(
+            parse_target_sm(target_sm)?,
+            io,
+            RecurrencePlanRequest {
+                kind,
+                dtype: io.to_mma_dtype(),
+                decay: parse_decay_kind_str(decay)?,
+                delta_rule: true,
+                batch,
+                seq_len,
+                num_heads,
+                key_dim,
+                value_dim,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in,
+                has_state_out,
+                has_silu: false,
+                has_bias: false,
+                accurate,
+                uses_pdl,
+                requested_chunk_size,
+                requested_value_block,
+            },
+        )
     };
     let generated = match stage {
         "h" => emit_recurrence_chunk_fwd_h_ptx(spec),
@@ -5193,9 +5228,12 @@ fn xla_composite_output_dims<'py>(
     }
 }
 
-/// Emission-free XLA composite admission query backed directly by `rime_xla::plan::plan_region`
-/// (the exact single source of truth called by XLA's `RimeCompositeRewriter`, validating target
-/// hardware, composite contract, and launch ABI without emitting PTX on Stage 4 families).
+/// Emission-free XLA composite admission query backed by `rime_xla::plan::plan_region_standalone_with_output_dims`.
+///
+/// Admits plain dense products at trace time so emitted `rime.gemm` composites remain eligible for
+/// post-emission fusion (`rms_split_fusion`, `boundary_fusion`, `b_parts=2`, saved RMS stats);
+/// unfused plain dense products on reference-deferred targets are handed back to XLA in
+/// `rime_xla::plan::plan_region` unless explicitly requested (`explicit=true`).
 ///
 /// Accepts concrete shape descriptors either as `(dtype, dims)` tuples or objects with `.dtype`
 /// and `.shape` attributes (such as `jax.ShapeDtypeStruct` or array values). Returns
@@ -5246,7 +5284,7 @@ fn codegen_plan_xla_composite<'py>(
         driver_ptx_minor,
     )?;
     let out = PyDict::new(py);
-    let res = plan_region_with_output_dims(&req).map_err(map_xla_plan_error)?;
+    let res = plan_region_standalone_with_output_dims(&req).map_err(map_xla_plan_error)?;
     out.set_item("seconds", res.gemm_seconds().map_err(map_xla_plan_error)?)?;
     match res.outcome {
         PlanOutcome::Accepted(resp) => {
@@ -5268,7 +5306,7 @@ fn codegen_plan_xla_composite<'py>(
             }
             out.set_item("splits", res.splits)?;
         }
-        PlanOutcome::Declined(reason) => {
+        PlanOutcome::Declined(reason) | PlanOutcome::Reference(reason) => {
             out.set_item("admitted", false)?;
             out.set_item("reason", reason)?;
             out.set_item("plan_digest", py.None())?;

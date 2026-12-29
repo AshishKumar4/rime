@@ -1234,6 +1234,7 @@ pub fn read_schedule_launch(
         warps,
         live_regs: 0.0,
         shared_bytes_cta: budget.smem_bytes,
+        wave_slots: None,
     };
     Some(reading(&sku, family, &[launch], analytic))
 }

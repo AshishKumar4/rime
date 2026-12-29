@@ -256,11 +256,55 @@ fn emit_block_address(
     body.push(format!("add.u64 {dst}, {dst}, {voff_bytes};"));
 }
 
-/// The address of (%r_lr, %r_lc) in a state block or a chunk's tape.
+/// Byte offset `(row * value_dim + col) * bytes` in 64-bit arithmetic into `dst`, using `tmp` as
+/// scratch so large `value_dim` strides never overflow `u32`.
+pub(super) fn emit_block_offset(
+    body: &mut Vec<String>,
+    dst: &str,
+    tmp: &str,
+    row: &str,
+    value_dim: u32,
+    col: &str,
+    bytes: u32,
+) {
+    if let Ok(row_bytes) = u32::try_from(u64::from(value_dim) * u64::from(bytes)) {
+        body.push(format!("mul.wide.u32 {dst}, {row}, {row_bytes};"));
+        body.push(format!("mul.wide.u32 {tmp}, {col}, {bytes};"));
+        body.push(format!("add.u64 {dst}, {dst}, {tmp};"));
+    } else {
+        body.push(format!("mul.wide.u32 {dst}, {row}, {value_dim};"));
+        body.push(format!("cvt.u64.u32 {tmp}, {col};"));
+        body.push(format!("add.u64 {dst}, {dst}, {tmp};"));
+        if bytes > 1 {
+            if bytes.is_power_of_two() {
+                body.push(format!("shl.b64 {dst}, {dst}, {};", bytes.trailing_zeros()));
+            } else {
+                body.push(format!("mul.lo.u64 {dst}, {dst}, {bytes};"));
+            }
+        }
+    }
+}
+
+/// The address of (%r_lr, %r_lc) in a state block or a chunk's tape, using 64-bit
+/// offset arithmetic so large `value_dim` strides cannot overflow `u32`.
 pub(super) fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32, bytes: u32) {
-    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
-    body.push(format!("mul.wide.u32 %rd_off, %r_idx, {bytes};"));
+    emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", value_dim, "%r_lc", bytes);
     body.push(format!("add.u64 %rd_ptr, {block}, %rd_off;"));
+}
+
+/// Byte stride of one `[key_dim, value_dim]` state or tape slab in 64-bit arithmetic.
+pub(super) const fn state_head_bytes(key_dim: u32, value_dim: u32, elem_bytes: u32) -> u64 {
+    (key_dim as u64) * (value_dim as u64) * (elem_bytes as u64)
+}
+
+/// Multiplies a `u32` index (`idx_reg`) by a 64-bit byte stride (`count * bytes`) into `dst`.
+pub(super) fn emit_wide_index_bytes(body: &mut Vec<String>, dst: &str, idx_reg: &str, stride_bytes: u64) {
+    if let Ok(s32) = u32::try_from(stride_bytes) {
+        body.push(format!("mul.wide.u32 {dst}, {idx_reg}, {s32};"));
+    } else {
+        body.push(format!("cvt.u64.u32 {dst}, {idx_reg};"));
+        body.push(format!("mul.lo.u64 {dst}, {dst}, {stride_bytes};"));
+    }
 }
 
 /// Every element `(%r_lr, %r_lc)` of a `[rows, cols]` tile by the CTA's `threads` in turn (`%r_i` its index),
@@ -506,19 +550,6 @@ pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str
     body.push(format!("popc.b64 {dst}, %rd_sd1;"));
 }
 
-/// Scan the keys of `row`'s document in `%r_j`. Its first key and exclusive end bound both sides of
-/// the backward's relative decays. Across a reset even a zero product times the ratio can be NaN.
-pub(super) fn emit_key_range(body: &mut Vec<String>, documents: bool, row: &str) -> String {
-    if documents {
-        emit_document_first_row(body, "%r_j", row);
-        emit_document_end_row(body, "%r_dend", row);
-        "%r_dend".into()
-    } else {
-        body.push("mov.u32 %r_j, 0;".into());
-        CHUNK.to_string()
-    }
-}
-
 /// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last`, its
 /// first's row in `%rd_row` and the documents starting past its first row in `%rd_cstarts` (`emit_chunk_starts`);
 /// a CTA of a table's chunk past the row's last, of no tokens, exits (before any barrier or tensor memory its
@@ -628,14 +659,14 @@ pub(super) fn emit_batch_rows(body: &mut Vec<String>, heads: u32) {
 
 /// A launch's CTA among the batch's value heads, once bound (`%r_bh` below `%r_BH`): its batch row `%r_b`, value head
 /// `%r_h` and the key head it reads, `%r_hk` (a key head `Hv / Hk` value heads'); and each of `columns`, a `[B, T,
-/// H, D]` operand's pointer, the head it reads (`%r_h` or `%r_hk`) and a head's bytes a token, advanced to its head.
-pub(super) fn emit_heads(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, columns: &[(&str, &str, u32)]) {
+/// H, D]` operand's pointer, the head it reads (`%r_h` or `%r_hk`) and a head's bytes a token (64-bit), advanced to its head.
+pub(super) fn emit_heads(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, columns: &[(&str, &str, u64)]) {
     let heads = spec.req.num_heads;
     body.push(format!("div.u32 %r_b, %r_bh, {heads};"));
     body.push(format!("rem.u32 %r_h, %r_bh, {heads};"));
     body.push(format!("div.u32 %r_hk, %r_h, {};", heads / spec.key_heads()));
-    for (pointer, head, bytes) in columns {
-        body.push(format!("mul.wide.u32 %rd_tmp, {head}, {bytes};"));
+    for &(pointer, head, bytes) in columns {
+        emit_wide_index_bytes(body, "%rd_tmp", head, bytes);
         body.push(format!("add.u64 {pointer}, {pointer}, %rd_tmp;"));
     }
 }

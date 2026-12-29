@@ -17,11 +17,17 @@ use rime_xla::loops::{
 };
 
 use crate::frames::{Doing, Frame, Turns, Work};
+use crate::kernel::KernelCost;
 use crate::number::Element;
-use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Space, Unary, Value};
+use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, RematState, Scatter, Shape, Space, Unary, Value};
 
-/// Turns of a fold that cost about as much as launching one more kernel.
+/// Turns of a per-thread fold that cost about as much as launching one more kernel.
 const FOLD: u64 = 1024;
+
+/// Turns per thread of a warp-shared fold (`lanes == WARP`, so `WARP_FOLD * WARP == 4096` elements
+/// per warp) above which an under-occupied fold splits to fill idle SMs (e.g. `[16, 32768]` vocab
+/// reductions on a 132-SM GPU instead of leaving 98% of SMs idle).
+const WARP_FOLD: u64 = 128;
 
 /// Threads of a warp, which can share a fold.
 const WARP: u64 = 32;
@@ -70,6 +76,8 @@ struct Group {
     updates: Option<Value>,
     /// The values its parts ask for, but for those they compute.
     asks: BTreeSet<Value>,
+    /// FLOP accounting for `Op::Dot`s folded into this loop group.
+    folded: KernelCost,
 }
 
 /// A loop that others may still join.
@@ -338,6 +346,12 @@ const fn is_cheap(op: &Op, element: Element) -> bool {
         Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma | Op::Pad { .. } => true,
         _ => false,
     }
+}
+
+/// Whether `op` is a 0-D scalar SFU/transcendental op whose broadcast repetition across a
+/// full-GPU consumer loop (`steps > parallel.resident`) should materialize once in a 1-thread launch.
+const fn is_scalar_sfu(op: &Op) -> bool {
+    matches!(op, Op::Binary(Binary::Divide) | Op::Unary(Unary::Sqrt | Unary::Rsqrt | Unary::Exp))
 }
 
 /// Whether `op` is only ever where a loop starts.
@@ -719,7 +733,7 @@ impl Fuser<'_> {
             stores: vec![Store::new(0, Index::dim(0), 0)],
         };
         let loops = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new(), scalars: Vec::new() };
-        Work { reads: vec![value], writes: vec![copy], doing: Doing::Loops(Box::new(loops)) }
+        Work::new(vec![value], vec![copy], Doing::Loops(Box::new(loops)))
     }
 
     /// Whether a loop can compute `node`.
@@ -804,6 +818,11 @@ impl Fuser<'_> {
                         separate.insert(input);
                     }
                 }
+                Doing::Exchange(what) if what.kind == crate::exchange::Kind::RaggedAllToAll => {
+                    if let Some(&input) = work.reads.get(1) {
+                        separate.insert(input);
+                    }
+                }
                 _ => {}
             }
         }
@@ -826,7 +845,7 @@ impl Fuser<'_> {
                     if let Doing::Node(node) = &mut next.doing {
                         node.operands[input] = initial;
                     }
-                    work.push(Work { reads: vec![], writes: vec![initial], doing: Doing::Zero });
+                    work.push(Work::new(vec![], vec![initial], Doing::Zero));
                 }
             }
             work.push(next);
@@ -876,13 +895,19 @@ impl Fuser<'_> {
             asked: HashMap::new(),
             groups: Vec::new(),
             makes: HashMap::new(),
+            scalar_sfu: HashSet::new(),
             fuser: self,
         };
         let nodes = work.iter().filter_map(|work| if let Doing::Node(node) = &work.doing { Some(node) } else { None });
+        let mut scalar_sfu = HashSet::new();
         let makes: Vec<(Value, Making)> = nodes
             .flat_map(|node| node.results.iter().map(move |value| (node, *value)))
             .map(|(node, value)| {
-                let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op, pass.shape(value).element);
+                let shape = pass.shape(value);
+                if shape.count() == 1 && is_scalar_sfu(&node.op) {
+                    scalar_sfu.insert(value);
+                }
+                let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op, shape.element);
                 let making = if light {
                     Making::Light(node.operands.clone())
                 } else if is_root(&node.op) {
@@ -894,6 +919,7 @@ impl Fuser<'_> {
             })
             .collect();
         pass.makes.extend(makes);
+        pass.scalar_sfu = scalar_sfu;
         // A view of an offloaded bank is a base and indices. Preserve all
         // those dependencies at a barrier without copying a slice into a
         // second host allocation just to bring it back to the device.
@@ -946,11 +972,85 @@ impl Fuser<'_> {
             }
         }
         let mut groups: Vec<Option<Group>> = pass.groups.into_iter().map(Some).collect();
-        let mut work = Vec::with_capacity(found.len());
-        for found in found.into_iter().rev() {
-            match found {
+        let items: Vec<Result<Work, usize>> = found.into_iter().rev().collect();
+        let mut frame_defined: HashSet<Value> = HashSet::new();
+        let mut mutated_in_frame: HashSet<Value> = HashSet::new();
+        let mut reads_by_value: HashMap<Value, Vec<usize>> = HashMap::new();
+        let mut fence_prefix: Vec<usize> = Vec::with_capacity(items.len() + 1);
+        fence_prefix.push(0);
+        for (idx, item) in items.iter().enumerate() {
+            let mut fences = *fence_prefix.last().unwrap();
+            match item {
+                Ok(own) => {
+                    if is_fence(own) {
+                        fences += 1;
+                    }
+                    if !matches!(own.doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
+                        for &w in &own.writes {
+                            frame_defined.insert(self.views.viewed(w).0);
+                        }
+                    }
+                    for (_, input) in own.updates() {
+                        mutated_in_frame.insert(self.views.viewed(own.reads[input]).0);
+                    }
+                    for &r in &own.reads {
+                        reads_by_value.entry(self.views.viewed(r).0).or_default().push(idx);
+                    }
+                }
+                Err(group_idx) => {
+                    let g = groups[*group_idx].as_ref().expect("group present before finish");
+                    for &w in &g.results {
+                        frame_defined.insert(self.views.viewed(w).0);
+                    }
+                    if let Some(into) = g.updates {
+                        let root = self.views.viewed(into).0;
+                        mutated_in_frame.insert(root);
+                        reads_by_value.entry(root).or_default().push(idx);
+                    }
+                    for &r in &g.asks {
+                        reads_by_value.entry(self.views.viewed(r).0).or_default().push(idx);
+                    }
+                }
+            }
+            fence_prefix.push(fences);
+        }
+        // Propagate in-frame mutations backward through potential zero-copy `views.same` groups
+        // (1-input equal-byte reshapes/bitcasts) so an earlier slice cannot alias a tensor whose
+        // later alias is mutated in place.
+        for item in items.iter().rev() {
+            if let Err(group_idx) = item
+                && let Some(g) = groups[*group_idx].as_ref()
+                && g.updates.is_none()
+                && g.results.len() == 1
+                && g.asks.len() == 1
+            {
+                let res = self.views.viewed(g.results[0]).0;
+                let src = self.views.viewed(*g.asks.iter().next().unwrap()).0;
+                if mutated_in_frame.contains(&res)
+                    && self.shape(res).bytes() == self.shape(src).bytes()
+                {
+                    mutated_in_frame.insert(src);
+                }
+            }
+        }
+        for &r in &results {
+            reads_by_value.entry(self.views.viewed(r).0).or_default().push(usize::MAX);
+        }
+        let mut work = Vec::with_capacity(items.len());
+        for (idx, item) in items.into_iter().enumerate() {
+            match item {
                 Ok(own) => work.push(own),
-                Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
+                Err(group) => {
+                    let g = groups[group].take().expect("each group finished once");
+                    work.extend(self.finish(
+                        g,
+                        idx,
+                        &frame_defined,
+                        &mut mutated_in_frame,
+                        &mut reads_by_value,
+                        &fence_prefix,
+                    ));
+                }
             }
         }
         let device = self.parallel;
@@ -1006,7 +1106,15 @@ impl Fuser<'_> {
     }
 
     /// The work that `group` is; none where its result has the bytes of something else.
-    fn finish(&mut self, group: Group) -> Option<Work> {
+    fn finish(
+        &mut self,
+        group: Group,
+        idx: usize,
+        frame_defined: &HashSet<Value>,
+        mutated_in_frame: &mut HashSet<Value>,
+        reads_by_value: &mut HashMap<Value, Vec<usize>>,
+        fence_prefix: &[usize],
+    ) -> Option<Work> {
         if let Some(into) = group.updates {
             self.updated.insert(group.results[0], into);
         }
@@ -1026,22 +1134,50 @@ impl Fuser<'_> {
             loops.inputs.push(loops.inputs[0]);
             reads.push(into);
         }
-        // Bytes side by side of what nothing writes, as a layer of a stack of weights, are read where they are, from a
-        // place where any tensor may start.
+        // Bytes side by side of what nothing writes, as a layer of a stack of weights or an
+        // immutable workspace bank, are read where they are, from a place where any tensor may start.
         if let Some(offset) = copied_from(&loops) {
             let (source, result) = (reads[0], group.results[0]);
             let (host, to_host) = (self.hosted.contains(&source), self.hosted.contains(&result));
+            let (from, at) = self.views.viewed(source);
+            let merge_uses = |reads_by_value: &mut HashMap<Value, Vec<usize>>, from: Value, result: Value, idx: usize| {
+                let moved = reads_by_value.remove(&result).unwrap_or_default();
+                let entry = reads_by_value.entry(from).or_default();
+                entry.retain(|&u| u != idx);
+                entry.extend(moved);
+            };
             if host == to_host && loops.inputs[0].count == loops.outputs[0].count {
                 self.views.same.insert(result, source);
+                if mutated_in_frame.contains(&result) {
+                    mutated_in_frame.insert(from);
+                }
+                merge_uses(reads_by_value, from, result, idx);
                 return None;
             }
-            let (from, at) = self.views.viewed(source);
-            if !host && !to_host && self.may_view(from) {
+            let workspace_view = !host
+                && !to_host
+                && frame_defined.contains(&from)
+                && !mutated_in_frame.contains(&from)
+                && !mutated_in_frame.contains(&result)
+                && !self.updated.contains_key(&from)
+                && !self.hosted.contains(&from)
+                && {
+                    let result_last = reads_by_value.get(&result).and_then(|v| v.iter().copied().max()).unwrap_or(idx);
+                    let from_other_last = reads_by_value
+                        .get(&from)
+                        .and_then(|v| v.iter().copied().filter(|&u| u != idx).max());
+                    result_last < usize::MAX
+                        && (from_other_last.is_some_and(|other| result_last <= other)
+                            || (fence_prefix[result_last + 1] == fence_prefix[idx]
+                                && self.shape(result).bytes().saturating_mul(8) >= self.shape(from).bytes()))
+                };
+            if !host && !to_host && (self.may_view(from) || workspace_view) {
                 self.views.within.insert(result, (from, at + offset));
+                merge_uses(reads_by_value, from, result, idx);
                 return None;
             }
         }
-        Some(Work { reads, writes: group.results, doing: Doing::Loops(Box::new(loops)) })
+        Some(Work { reads, writes: group.results, doing: Doing::Loops(Box::new(loops)), folded: group.folded })
     }
 }
 
@@ -1479,7 +1615,12 @@ fn phase_after(before: Work, next: Work, fresh: &mut HashMap<Value, Value>) -> W
     writes.extend(own);
     phases.phases.push(*loops);
     phases.bound.push(bound);
-    Work { reads, writes, doing: Doing::Phases(Box::new(phases)) }
+    Work {
+        reads,
+        writes,
+        doing: Doing::Phases(Box::new(phases)),
+        folded: before.folded.merge_folded(next.folded),
+    }
 }
 
 /// Whether loops of `before` and `next` together have no more buffers than one kernel may.
@@ -1511,7 +1652,12 @@ fn join(before: Work, next: Work) -> Work {
         inputs.push(at);
     }
     let writes = [before.writes, next.writes].concat();
-    Work { reads, writes, doing: Doing::Loops(Box::new(mine.beside(*theirs, &inputs))) }
+    Work {
+        reads,
+        writes,
+        doing: Doing::Loops(Box::new(mine.beside(*theirs, &inputs))),
+        folded: before.folded.merge_folded(next.folded),
+    }
 }
 
 impl Fuser<'_> {
@@ -1568,23 +1714,10 @@ pub(crate) fn view_bytes(elements: u64, bytes: u64) -> Option<u64> {
     elements.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
 }
 
-/// Source and destination of a part that only moves bytes. A bitcast changes neither the
-/// layout nor the element size. The indices below decide which side is contiguous.
-fn copy_indices<'a>(loops: &Loops, part: &'a Part) -> Option<(usize, &'a Index, &'a Index)> {
-    let [Store { output, at, of, when: None, by: None, .. }] = &part.stores[..] else { return None };
-    let from = match &part.nodes[*of] {
-        loops::Node::Bitcast(_, of) => &part.nodes[*of],
-        node => node,
-    };
-    let loops::Node::Load { input, at: from } = from else { return None };
-    let same_width = loops.inputs[*input].ty.bytes() == loops.outputs[*output].ty.bytes();
-    (same_width && part.fold.is_none()).then_some((*input, from, at))
-}
-
 /// The byte offset of a contiguous copy. Sources of views already start on a tensor boundary.
 fn copied_from(loops: &Loops) -> Option<u64> {
     let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else { return None };
-    let (_, from, at) = copy_indices(loops, part)?;
+    let (_, from, at) = loops.copy_indices(part)?;
     let bytes = input.ty.bytes();
     let offset = view_offset(from, at, &part.dims, bytes)?;
     let fits = offset / bytes <= input.count.checked_sub(output.count)?;
@@ -1606,7 +1739,7 @@ pub(crate) fn assembled(loops: &Loops, output: usize, prior: Option<usize>) -> O
     let mut pieces = Vec::new();
     let mut end = 0;
     for part in loops.parts.iter().filter(writes) {
-        let (input, from, at) = copy_indices(loops, part)?;
+        let (input, from, at) = loops.copy_indices(part)?;
         let buffer = loops.inputs[input];
         let offset = view_offset(at, from, &part.dims, buffer.ty.bytes())?;
         let entire = Index::ravel(&counters(part.dims.len()), &part.dims);
@@ -1686,6 +1819,8 @@ struct Pass<'f, 'p> {
     groups: Vec<Group>,
     /// How each value that a node of the frame computes is made: see [`Making`].
     makes: HashMap<Value, Making>,
+    /// 0-D scalar values computed by SFU ops (`Divide`/`Sqrt`/`Rsqrt`/`Exp`), kept out of huge consumer grids.
+    scalar_sfu: HashSet<Value>,
 }
 
 /// How a node of a frame makes its results, for what computing one again at several places costs.
@@ -1803,6 +1938,15 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// Whether `open` walks `of` bijectively in linear element order (identical shapes or
+    /// pure reshape), with no fold, broadcast expansion, or transposition.
+    fn is_linear_grid(open: &Open, at: &[Index], of: &Shape) -> bool {
+        let linear = Index::ravel(&counters(open.dims.len()), &open.dims).over(&open.dims);
+        open.fold.is_none()
+            && open.steps() == of.count() as u64
+            && Index::ravel(at, &of.dims).over(&open.dims) == linear
+    }
+
     /// Whether `node`'s result, of shape `of`, which none but the frame's results need in memory, is asked for at each of
     /// its elements once, where each is, by one loop that folds nothing: that loop can make it and store it too. Only
     /// what is more than a block's steps, which would be a launch of its own: loops of fewer are a phase of their
@@ -1811,13 +1955,52 @@ impl Pass<'_, '_> {
         let ([(group, part, at)], [result]) = (asked, &node.results[..]) else {
             return false;
         };
-        let Group { parts, results, updates, asks } = &self.groups[*group];
+        let Group { parts, results, updates, asks, .. } = &self.groups[*group];
         let open = &parts[*part];
         let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
         let few = asks.len() + more + results.len() <= MOST_BUFFERS;
-        let whole = open.fold.is_none() && open.dims == of.dims && *at == counters(of.dims.len());
+        let whole = Self::is_linear_grid(open, at, of);
         let large = of.count() as u64 > BLOCK;
         large && few && whole && updates.is_none() && !self.read_elsewhere.contains(result) && stored(of.element).is_some()
+    }
+
+    /// Whether `asked` is a single pure linear copy (e.g. `Reshape(Concatenate)` feeding a GEMM)
+    /// that `copied_from` turns into a zero-copy `views.same` alias when `node` stays a 2-part root,
+    /// avoiding `Select` + `Start::Padded` index clamping and 2x redundant branch reads.
+    fn is_pure_linear_copy(&self, node: &Node, asked: &[(usize, usize, Vec<Index>)], of: &Shape) -> bool {
+        let ([(group, part, at)], [result]) = (asked, &node.results[..]) else {
+            return false;
+        };
+        let Group { parts, results, updates, .. } = &self.groups[*group];
+        if parts.len() != 1
+            || results.len() != 1
+            || updates.is_some()
+            || self.fuser.hosted.contains(result) != self.fuser.hosted.contains(&results[0])
+        {
+            return false;
+        }
+        let open = &parts[*part];
+        if open.stores.len() != 1 || !Self::is_linear_grid(open, at, of) {
+            return false;
+        }
+        let put = &open.stores[0];
+        let linear = Index::ravel(&counters(open.dims.len()), &open.dims).over(&open.dims);
+        if !put.inside.is_empty() || put.by.is_some() || put.at.over(&open.dims) != linear {
+            return false;
+        }
+        let mut cur = &put.of;
+        while let Some(Made::Same(next)) = open.known.get(cur) {
+            cur = next;
+        }
+        cur.0 == *result && cur.1 == *at
+    }
+
+    /// Whether `node` (a 0-D scalar) executes or depends on a heavy or SFU scalar op whose
+    /// broadcast repetition across a full-GPU consumer loop should materialize in a 1-thread launch.
+    fn scalar_expensive(&self, node: &Node, element: Element) -> bool {
+        !is_cheap(&node.op, element)
+            || is_scalar_sfu(&node.op)
+            || !self.light_with(&node.operands, false)
     }
 
     /// Whether the loops that ask for elements of `node`'s result, of shape `of`, are to compute them.
@@ -1831,8 +2014,21 @@ impl Pass<'_, '_> {
             let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
             asks.len() - 1 + more + results.len() <= MOST_BUFFERS
         });
-        if is_free(&node.op) || self.side_by_side(node) {
+        if is_free(&node.op) {
             return few;
+        }
+        if self.side_by_side(node) {
+            return few && !self.is_pure_linear_copy(node, asked, of);
+        }
+        let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
+        let (first, _, _) = asked[0];
+        let single_group = asked.iter().all(|(group, _, _)| *group == first);
+        if of.count() == 1
+            && !single_group
+            && all > self.fuser.parallel.resident
+            && self.scalar_expensive(node, of.element)
+        {
+            return false;
         }
         // Each in a part of its own, so that a part only ever grows by the operations there are.
         let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
@@ -1844,27 +2040,56 @@ impl Pass<'_, '_> {
         // So all it is made of, down to what is in memory, costs as little: one that costs more would be asked for at
         // several places, and stored, a launch of its own for each.
         if is_cheap(&node.op, of.element) {
-            let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
             let again = all <= FOLD && self.light(&node.operands);
             return few && (once_each || again);
+        }
+        // Short SFU activations (`Logistic`, `Exp2`, `Tanh` in f32/f16/bf16) and bf16 SFU ops
+        // (`Divide`, `Sqrt`, `Rsqrt`, `Exp`) fuse across sibling elementwise outputs (e.g. SwiGLU
+        // backward `d_gate`/`d_up`, where `Part::together` CSEs them to one evaluation) strictly
+        // on matching 1:1 non-folding linear grids — never into broadcasts or folds that would
+        // multiply evaluations per element.
+        let bounded_sfu = matches!(
+            (&node.op, of.element),
+            (
+                Op::Unary(Unary::Exp2 | Unary::Logistic | Unary::Tanh),
+                Element::F32 | Element::F16 | Element::Bf16,
+            ) | (
+                Op::Binary(Binary::Divide) | Op::Unary(Unary::Sqrt | Unary::Rsqrt | Unary::Exp),
+                Element::Bf16,
+            )
+        );
+        if bounded_sfu
+            && few
+            && once_each
+            && asked
+                .iter()
+                .all(|(group, part, at)| Self::is_linear_grid(&self.groups[*group].parts[*part], at, of))
+        {
+            return true;
         }
         // A number of its own, made of numbers of their own or of memory, each step makes again in the few instructions
         // that make it, which is less than a launch of its own and a load of it in each.
         if of.count() == 1 {
             return few && once_each;
         }
-        let (first, _, _) = asked[0];
-        let alone = once_each && asked.iter().all(|(group, _, _)| *group == first);
+        let alone = once_each && single_group;
         let steps = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps());
         few && alone && steps.sum::<u64>() <= of.count() as u64
     }
 
     /// Whether what `values` are made of, down to what is in memory, is all made in a few instructions.
     fn light(&self, values: &[Value]) -> bool {
+        self.light_with(values, true)
+    }
+
+    fn light_with(&self, values: &[Value], allow_scalar_sfu: bool) -> bool {
         let (mut left, mut seen) = (values.to_vec(), HashSet::new());
         while let Some(value) = left.pop() {
             if self.needed.contains(&value) || !seen.insert(value) {
                 continue;
+            }
+            if !allow_scalar_sfu && self.scalar_sfu.contains(&value) {
+                return false;
             }
             match self.makes.get(&value) {
                 Some(Making::Light(operands)) => left.extend(operands),
@@ -1883,7 +2108,13 @@ impl Pass<'_, '_> {
 
     /// A group of `parts` for `results`, which are all it has.
     fn group(&mut self, parts: Vec<Open>, results: &[Value]) -> usize {
-        self.groups.push(Group { parts, results: results.to_vec(), updates: None, asks: BTreeSet::new() });
+        self.groups.push(Group {
+            parts,
+            results: results.to_vec(),
+            updates: None,
+            asks: BTreeSet::new(),
+            folded: KernelCost::default(),
+        });
         self.groups.len() - 1
     }
 
@@ -1891,10 +2122,19 @@ impl Pass<'_, '_> {
     fn root(&mut self, node: &Node, results: &[Shape]) {
         match &node.op {
             Op::Reduce { .. } | Op::Dot(_) => {
+                let first_group = self.groups.len();
                 let Some(Folds { folding, inputs, inits, over, place, zero }) = self.folds(node) else {
                     unreachable!("reductions and products fold")
                 };
                 self.fold(&folding, (&inputs, &inits), (&results[0].dims, &over), &*place, &node.results);
+                if let Op::Dot(dot) = &node.op && self.groups.len() > first_group {
+                    let mac = self.shape(node.operands[0]).element.mac_flops().max(results[0].element.mac_flops());
+                    if mac > 0.0 {
+                        let flops = mac * dot.products(self.shape(node.operands[0]), &results[0]);
+                        let cost = self.folded_dot_cost(node.results[0], flops);
+                        self.groups[first_group].folded = self.groups[first_group].folded.merge_folded(cost);
+                    }
+                }
                 zero.iter().for_each(|zero| self.node(zero));
             }
             Op::Concatenate { dim } => self.concatenate(*dim, node, &results[0]),
@@ -2166,7 +2406,7 @@ impl Pass<'_, '_> {
             place: Box::new(there),
             zero: None,
         };
-        if !matches!(results, [result] if self.folded_within(*result, second)) {
+        if !matches!(results, [result] if self.folded_within(*result, second, 0.0)) {
             self.fold(&last, (&between, inits), (dims, &[pieces]), &there, results);
         }
 
@@ -2227,7 +2467,7 @@ impl Pass<'_, '_> {
         let shared = self.shared((count, steps), across);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
-        let limit = alone.max(FOLD) * lanes;
+        let limit = alone.max(if shared { WARP_FOLD } else { FOLD }) * lanes;
         let stream = row.and_then(|(shape, columns)| {
             let matrix = Buffer { ty: stored(shape.element)?, count: shape.count() as u64 };
             parallel.stream_pieces(matrix, count, steps, columns)
@@ -2257,6 +2497,22 @@ impl Pass<'_, '_> {
     /// Where the place it asks at moves with only the part's first counters, as a row's norm is asked for at each of
     /// its columns, those go round the fold, and each of their steps goes over the others after it: the threads of a
     /// warp share both, each column by one of them, as they would in a loop of their own.
+    fn folded_dot_cost(&self, result: Value, flops: f64) -> KernelCost {
+        let (model_flops, known) = match self.fuser.program.remat_state([result]) {
+            RematState::Recomputed => (0.0, true),
+            RematState::Original => (flops, true),
+            RematState::Missing => (flops, false),
+        };
+        KernelCost {
+            hardware_flops: flops,
+            model_flops,
+            bounded: false,
+            exact_group: None,
+            unknown_work: false,
+            folded_provenance: Some(known),
+        }
+    }
+
     fn within(&mut self, node: &Node) -> bool {
         let (Op::Reduce { .. } | Op::Dot(_), [result]) = (&node.op, &node.results[..]) else {
             return false;
@@ -2264,7 +2520,11 @@ impl Pass<'_, '_> {
         if self.asked_apart(*result).is_none() {
             return false;
         }
-        self.folds(node).is_some_and(|folds| self.folded_within(*result, folds))
+        let dot_mac = match node.op {
+            Op::Dot(_) => self.shape(node.operands[0]).element.mac_flops().max(self.shape(*result).element.mac_flops()),
+            _ => 0.0,
+        };
+        self.folds(node).is_some_and(|folds| self.folded_within(*result, folds, dot_mac))
     }
 
     /// What parts ask for `result` at, where each asks for elements of its own, as the queries' heads and the keys' do
@@ -2276,8 +2536,14 @@ impl Pass<'_, '_> {
     }
 
     /// Has `folds`, which make `result`, folded in the steps of the parts that ask for it, as [`Self::within`] has a
-    /// node's; whether they are.
-    fn folded_within(&mut self, result: Value, Folds { folding, inputs, inits, over, place, zero }: Folds) -> bool {
+    /// node's; whether they are. When `dot_mac > 0.0` (original `Op::Dot` folded directly into consumer parts, never
+    /// partial-sum combines), records each consumer part's actual `dot_mac * steps * count` FLOPs on its group.
+    fn folded_within(
+        &mut self,
+        result: Value,
+        Folds { folding, inputs, inits, over, place, zero }: Folds,
+        dot_mac: f64,
+    ) -> bool {
         let Some(asked) = self.asked_apart(result) else {
             return false;
         };
@@ -2310,7 +2576,7 @@ impl Pass<'_, '_> {
             return false;
         }
         self.asked.remove(&result);
-        for ((group, part, at), (rows, own, then), (_, shared)) in within {
+        for ((group, part, at), (rows, own, then), (part_steps, shared)) in within {
             self.groups[group].asks.remove(&result);
             if !then.is_empty() {
                 self.later((group, part), rows, over.len());
@@ -2321,6 +2587,11 @@ impl Pass<'_, '_> {
             open.fold = folded.fold.map(|fold| OpenFold { then, ..fold });
             open.known.extend(folded.known);
             open.known.insert((result, at.clone()), Made::Same((folding.out[0], Vec::new())));
+            if dot_mac > 0.0 {
+                let flops = dot_mac * (part_steps as f64) * (count as f64);
+                let cost = self.folded_dot_cost(result, flops);
+                self.groups[group].folded = self.groups[group].folded.merge_folded(cost);
+            }
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
             self.ask_all((group, part), (&inputs, &inits), &folding, place(&at, &turn));
         }

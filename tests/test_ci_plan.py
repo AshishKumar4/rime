@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
@@ -12,13 +13,16 @@ from pathlib import Path
 from unittest import TestCase
 
 from tools.ci.plan import (
+    ALGEBRA_KANI_SHARES,
+    JOB_NAME_TO_CELL,
     RUST_SHARD_COUNT,
     compute_ci_plan,
-    creditable_branch_parent,
+    credit,
     extract_passed_cells,
-    merge_evidence,
+    seeds,
 )
-from tools.ci.setup_env import build_env_and_path
+from tools.ci import kani_share, source_times
+from tools.ci.setup_env import build_env_and_path, stage_cuda_headers
 from tools.ci.test_bundle import (
     pack_bundle,
     parse_cargo_messages,
@@ -58,97 +62,93 @@ def _init_repo(root: Path, files: dict[str, str], *, renames: str = "true") -> s
     return _git(root, "rev-parse", "HEAD")
 
 
-class DisjointMergeCreditTests(TestCase):
-    def _long_module(self, header: str = "// walk module\n") -> str:
-        body = "".join(f"pub fn step_{i}(x: u32) -> u32 {{ x + {i} }}\n" for i in range(40))
-        return header + body
+class MergeCreditTests(TestCase):
+    CELLS = frozenset(JOB_NAME_TO_CELL.values())
 
-    def test_rename_plus_edit_on_old_path_blocks_branch_credit(self):
-        # Reproduce a topic rename (`walk.rs` -> `walk/mod.rs`) merged cleanly with a main-side
-        # edit to `walk.rs`: git propagates the edit into `walk/mod.rs`, so branch CI never tested
-        # the merged contents and must NOT be credited.
-        for renames_cfg in ("true", "copies"):
+    def credited(self, repo: Path, *, topic: dict[str, str], main: dict[str, str], amend: dict[str, str] | None = None) -> set[str]:
+        """The cells a branch's run is credited for once main, itself changed, merges it. A file of "" is removed."""
+        def write(files: dict[str, str]) -> None:
+            for rel, text in files.items():
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_text(text) if text else (repo / rel).unlink()
+            _git(repo, "add", "-A")
+
+        _git(repo, "checkout", "-q", "-b", "topic")
+        write(topic)
+        _git(repo, "commit", "-qm", "topic")
+        branch = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "-q", "main")
+        write(main)
+        _git(repo, "commit", "-qm", "main")
+        _git(repo, "merge", "-q", "--no-ff", "--no-edit", "topic")
+        if amend:
+            write(amend)
+            _git(repo, "commit", "-q", "--amend", "--no-edit")
+        return credit(repo, "HEAD", [("1", branch), ("2", "0" * 40)], lambda _: JOB_NAME_TO_CELL)
+
+    def test_a_branchs_run_is_credited_for_the_cells_that_read_nothing_main_changed(self):
+        # In the first, main changes a method and the branch calls it from a file of another crate: each compiles alone and
+        # the merge, which is clean, does not.
+        for changed, readers in (
+            ("rust/crates/rime-pjrt/src/client.rs", self.CELLS - {"proofs"}),
+            ("tools/unknown.sh", self.CELLS),
+            ("docs/index.md", set()),
+            ("rust/lean/Rime/Ptx/Tma.lean", {"proofs"}),
+            ("rust/lean/Generated/RimePtx/Funs.lean", {"extraction", "proofs"}),
+            ("rust/verus/rime_fs_abi.rs", {"verus", "packages-x86_64", "packages-aarch64"}),
+            ("tools/kani.shared.py", self.CELLS),
+            (".github/workflows/runtime.yml", {"runtime", "emulated-1", "emulated-2"}),
+            ("tools/miri_checks.sh", {"miri-pjrt", "miri-boundaries"}),
+            ("tests/test_calibrator.py", {"packages-x86_64", "packages-aarch64"}),
+        ):
             with tempfile.TemporaryDirectory() as tmp:
                 repo = Path(tmp)
-                _init_repo(repo, {"walk.rs": self._long_module(), "other.rs": "pub fn o() {}\n"}, renames=renames_cfg)
-                _git(repo, "checkout", "-b", "topic")
-                _git(repo, "mv", "walk.rs", "walk_mod.rs")
-                (repo / "walk").mkdir()
-                _git(repo, "mv", "walk_mod.rs", "walk/mod.rs")
-                _git(repo, "commit", "-m", "rename walk.rs -> walk/mod.rs")
+                _init_repo(repo, {changed: "old\n"})
+                credited = self.credited(repo, topic={"rust/crates/rime-pjrt-client/tests/plugin.rs": "call\n"}, main={changed: "new\n"})
+                self.assertEqual(credited, self.CELLS - readers, changed)
 
-                _git(repo, "checkout", "main")
-                (repo / "walk.rs").write_text(self._long_module("// edited on main\n"), encoding="utf-8")
-                _git(repo, "commit", "-am", "edit walk.rs on main")
-                before_sha = _git(repo, "rev-parse", "HEAD")
+    def test_an_edit_that_follows_a_rename_or_is_made_in_the_merge_is_credited_for_nothing(self):
+        module = "".join(f"pub fn step_{i}(x: u32) -> u32 {{ x + {i} }}\n" for i in range(40))
+        old, new = "rust/crates/rime-ptx/src/walk.rs", "rust/crates/rime-ptx/src/walk/mod.rs"
+        renamed, edited = {old: "", new: module}, {old: "// edited\n" + module}
+        for topic, main, amend in ((renamed, edited, None), (edited, renamed, None), (renamed, {"docs/a.md": "a"}, {"rust/b.rs": "b"})):
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _init_repo(repo, {old: module})
+                self.assertEqual(self.credited(repo, topic=topic, main=main, amend=amend) & {"rust-1", "rust-clippy"}, set())
 
-                _git(repo, "merge", "--no-ff", "--no-edit", "topic")
-                head_sha = _git(repo, "rev-parse", "HEAD")
-
-                # Confirm git itself propagated the main edit into the renamed path cleanly.
-                self.assertIn("// edited on main", (repo / "walk/mod.rs").read_text(encoding="utf-8"))
-                self.assertIsNone(creditable_branch_parent(repo, head_sha, before_sha))
-
-    def test_main_rename_plus_branch_edit_on_old_path_blocks_branch_credit(self):
+    def test_a_branch_runs_again_only_the_cells_that_read_what_it_changed_since_each_passed(self):
+        jobs = {"1": ["Miri UB checks (rime-pjrt)", "Verus SMT verification", "Build, test & package (linux-x86_64, packages)"],
+                "2": ["Lean 4 proofs & audit"]}
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            _init_repo(repo, {"walk.rs": self._long_module()})
-            _git(repo, "checkout", "-b", "topic")
-            (repo / "walk.rs").write_text(self._long_module("// edited on topic\n"), encoding="utf-8")
-            _git(repo, "commit", "-am", "edit walk.rs on topic")
+            first = _init_repo(repo, {"rust/lib.rs": "a\n", "rust/lean/Rime.lean": "a\n", "tests/test_calibrator.py": "a\n"})
+            for path in ("rust/lean/Rime.lean", "tests/test_calibrator.py"):
+                (repo / path).write_text("b\n")
+                _git(repo, "commit", "-qam", path)
+            second = _git(repo, "rev-parse", "HEAD~1")
+            runs = [("2", second), ("1", first)]
+            self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), {"proofs", "miri-pjrt", "verus"})
+            (repo / "rust/lib.rs").write_text("b\n")
+            _git(repo, "commit", "-qam", "lib")
+            self.assertEqual(credit(repo, "HEAD", runs, jobs.__getitem__), set())
 
-            _git(repo, "checkout", "main")
-            (repo / "walk").mkdir()
-            _git(repo, "mv", "walk.rs", "walk/mod.rs")
-            _git(repo, "commit", "-m", "rename on main")
-            before_sha = _git(repo, "rev-parse", "HEAD")
-
-            _git(repo, "merge", "--no-ff", "--no-edit", "topic")
-            head_sha = _git(repo, "rev-parse", "HEAD")
-            self.assertIsNone(creditable_branch_parent(repo, head_sha, before_sha))
-
-    def test_disjoint_merge_including_unrelated_rename_credits_branch_parent(self):
+    def test_a_crates_kani_shares_check_each_of_its_harnesses_once(self):
+        names = [f"m{i % 3}::proof_{i:02}" for i in range(7)]
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            _init_repo(repo, {"walk.rs": self._long_module(), "other.rs": "pub fn a() -> u32 { 1 }\n"})
-            _git(repo, "checkout", "-b", "topic")
-            (repo / "walk").mkdir()
-            _git(repo, "mv", "walk.rs", "walk/mod.rs")
-            _git(repo, "commit", "-m", "rename walk.rs -> walk/mod.rs")
-            branch_sha = _git(repo, "rev-parse", "HEAD")
+            target = Path(tmp)
+            for crate, held in (("rime_algebra", names), ("rime_facts", ["other"])):
+                built = target / "x86_64-unknown-linux-gnu/debug/deps" / f"{crate}.kani-metadata.json"
+                built.parent.mkdir(parents=True, exist_ok=True)
+                built.write_text(json.dumps({"crate_name": crate, "proof_harnesses": [{"pretty_name": name} for name in held]}))
+            found = kani_share.harnesses(target, "rime-algebra")
+        shares = [kani_share.share(found, f"{i}/3") for i in (1, 2, 3)]
+        self.assertEqual(sorted(sum(shares, [])), sorted(names))
 
-            _git(repo, "checkout", "main")
-            (repo / "other.rs").write_text("pub fn a() -> u32 { 2 }\n", encoding="utf-8")
-            _git(repo, "commit", "-am", "unrelated edit on main")
-            before_sha = _git(repo, "rev-parse", "HEAD")
-
-            _git(repo, "merge", "--no-ff", "--no-edit", "topic")
-            head_sha = _git(repo, "rev-parse", "HEAD")
-
-            self.assertEqual(creditable_branch_parent(repo, head_sha, before_sha), branch_sha)
-
-            # An extra merge-commit edit invalidates the clean merge-tree check.
-            (repo / "smuggled.rs").write_text("pub fn bad() {}\n", encoding="utf-8")
-            _git(repo, "add", "smuggled.rs")
-            _git(repo, "commit", "--amend", "--no-edit")
-            tampered_sha = _git(repo, "rev-parse", "HEAD")
-            self.assertIsNone(creditable_branch_parent(repo, tampered_sha, before_sha))
-
-    def test_empty_branch_diff_is_not_credited(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            _init_repo(repo, {"a.rs": "pub fn a() {}\n"})
-            _git(repo, "checkout", "-b", "topic")
-            _git(repo, "commit", "--allow-empty", "-m", "empty topic commit")
-
-            _git(repo, "checkout", "main")
-            (repo / "a.rs").write_text("pub fn a() { let _ = 1; }\n", encoding="utf-8")
-            _git(repo, "commit", "-am", "main edit")
-            before_sha = _git(repo, "rev-parse", "HEAD")
-
-            _git(repo, "merge", "--no-ff", "--no-edit", "topic")
-            head_sha = _git(repo, "rev-parse", "HEAD")
-            self.assertIsNone(creditable_branch_parent(repo, head_sha, before_sha))
+    def test_a_push_that_moves_no_kept_key_runs_nothing_a_branch_passed(self):
+        self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "rust/lean/Rime.lean", "docs/a.md"}), set())
+        self.assertEqual(seeds({"rust/lean/lake-manifest.json"}), {"proofs"})
+        self.assertEqual(seeds(None), self.CELLS - {"packages-x86_64", "packages-aarch64"})
 
 
 class CiMatrixDerivationTests(TestCase):
@@ -166,6 +166,7 @@ class CiMatrixDerivationTests(TestCase):
             job_input="",
             upload_artifacts=False,
             packages_only=False,
+            candidate=False,
             run_number=7,
             passed_cells=passed,
         )
@@ -178,8 +179,8 @@ class CiMatrixDerivationTests(TestCase):
         self.assertTrue(plan["run_verus"])
         self.assertTrue(plan["run_miri"])
         self.assertTrue(plan["run_kani"])
-        self.assertEqual(len(plan["kani_matrix"]), 2)
-        self.assertTrue(plan["run_lean"])
+        self.assertEqual(len(plan["kani_matrix"]), ALGEBRA_KANI_SHARES + 2)
+        self.assertTrue(plan["run_extraction"] and plan["run_proofs"])
         self.assertTrue(plan["run_runtime"])
 
     def test_partial_credit_schedules_only_missing_test_and_kani_cells(self):
@@ -191,16 +192,21 @@ class CiMatrixDerivationTests(TestCase):
             "rust-4",
             "packages-x86_64",
             "verus",
-            "miri",
-            "algebra-proofs",
-            "lean",
+            "miri-pjrt",
+            "miri-boundaries",
+            *(f"algebra-proofs-{i}" for i in range(1, ALGEBRA_KANI_SHARES + 1)),
+            "ptx-proofs",
+            "extraction",
+            "proofs",
             "runtime",
+            "emulated-2",
         }
         plan = compute_ci_plan(
             ref="refs/heads/main",
             job_input="",
             upload_artifacts=False,
             packages_only=False,
+            candidate=False,
             run_number=11,
             passed_cells=passed,
         )
@@ -212,8 +218,10 @@ class CiMatrixDerivationTests(TestCase):
         self.assertFalse(plan["run_miri"])
         self.assertTrue(plan["run_kani"])
         self.assertEqual([e["part"] for e in plan["kani_matrix"]], ["the other crates"])
-        self.assertFalse(plan["run_lean"])
-        self.assertFalse(plan["run_runtime"])
+        self.assertFalse(plan["run_extraction"] or plan["run_proofs"])
+        self.assertTrue(plan["run_runtime"])
+        self.assertFalse(plan["runtime_tests"])
+        self.assertEqual(plan["emulated_shares"], ["1/2"])
 
     def test_release_keeps_both_linux_arches_and_clippy_isolated(self):
         rc_plan = compute_ci_plan(
@@ -221,6 +229,7 @@ class CiMatrixDerivationTests(TestCase):
             job_input="",
             upload_artifacts=True,
             packages_only=True,
+            candidate=False,
             run_number=3,
             passed_cells={"packages-x86_64", "packages-aarch64"},
         )
@@ -238,6 +247,7 @@ class CiMatrixDerivationTests(TestCase):
             job_input="",
             upload_artifacts=True,
             packages_only=False,
+            candidate=False,
             run_number=3,
             passed_cells=set(),
         )
@@ -250,12 +260,30 @@ class CiMatrixDerivationTests(TestCase):
         )
         self.assertFalse(full_rel["run_runtime"])
 
+    def test_a_candidate_runs_every_cell_and_builds_both_architectures(self):
+        plans = [
+            compute_ci_plan(
+                ref="refs/heads/work/rc15-candidate",
+                job_input="all",
+                upload_artifacts=False,
+                packages_only=False,
+                candidate=candidate,
+                run_number=3,
+                passed_cells=set(),
+            )
+            for candidate in (True, False)
+        ]
+        candidate, branch = plans
+        self.assertEqual([e["name"] for e in candidate["packages_matrix"]], ["linux-x86_64", "linux-aarch64"])
+        self.assertEqual({key for key in candidate if candidate[key] != branch[key]}, {"packages_matrix", "lane"})
+
     def test_branch_dispatch_modes_and_full_credit_skip(self):
         rust_only = compute_ci_plan(
             ref="refs/heads/work/example",
             job_input="rust",
             upload_artifacts=False,
             packages_only=False,
+            candidate=False,
             run_number=4,
             passed_cells=set(),
         )
@@ -270,17 +298,23 @@ class CiMatrixDerivationTests(TestCase):
             *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1)),
             "packages-x86_64",
             "verus",
-            "miri",
-            "algebra-proofs",
+            "miri-pjrt",
+            "miri-boundaries",
+            *(f"algebra-proofs-{i}" for i in range(1, ALGEBRA_KANI_SHARES + 1)),
+            "ptx-proofs",
             "crate-proofs",
-            "lean",
+            "extraction",
+            "proofs",
             "runtime",
+            "emulated-1",
+            "emulated-2",
         }
         fully_credited = compute_ci_plan(
             ref="refs/heads/main",
             job_input="",
             upload_artifacts=False,
             packages_only=False,
+            candidate=False,
             run_number=4,
             passed_cells=all_passed,
         )
@@ -291,60 +325,14 @@ class CiMatrixDerivationTests(TestCase):
             "run_verus",
             "run_miri",
             "run_kani",
-            "run_lean",
+            "run_extraction",
+            "run_proofs",
             "run_runtime",
         ):
             self.assertFalse(fully_credited[flag], flag)
         self.assertEqual(fully_credited["rust_tests_matrix"], [])
         self.assertEqual(fully_credited["packages_matrix"], [])
         self.assertEqual(fully_credited["kani_matrix"], [])
-
-    def test_partial_branch_rust_shards_not_credited_on_shifted_suite(self):
-        # Topic branch passed shards 1, 3, 4, 5 and failed shard 2 (plus passed non-shard cells).
-        branch_partial = {
-            "rust-1",
-            "rust-3",
-            "rust-4",
-            "rust-5",
-            "rust-clippy",
-            "packages-x86_64",
-            "verus",
-        }
-        # Merging a disjoint main commit must drop partial branch Rust shards so a shifted failure
-        # cannot be skipped, while preserving non-shard branch credit.
-        merged = merge_evidence(head_cells=set(), branch_cells=branch_partial)
-        self.assertEqual(merged, {"rust-clippy", "packages-x86_64", "verus"})
-        plan = compute_ci_plan(
-            ref="refs/heads/main",
-            job_input="",
-            upload_artifacts=False,
-            packages_only=False,
-            run_number=5,
-            passed_cells=merged,
-        )
-        self.assertEqual(len(plan["rust_tests_matrix"]), RUST_SHARD_COUNT)
-        self.assertFalse(plan["run_clippy"])
-        self.assertFalse(plan["run_packages"])
-
-        # Complete 5/5 branch Rust shards ARE credited as a whole set.
-        branch_full = branch_partial | {"rust-2"}
-        self.assertTrue(
-            {f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1)}.issubset(
-                merge_evidence(head_cells=set(), branch_cells=branch_full)
-            )
-        )
-
-        # Partial same-SHA HEAD shards remain reusable on HEAD itself (identical suite/partition).
-        head_partial = {"rust-1", "rust-3", "rust-4", "rust-5"}
-        same_sha_plan = compute_ci_plan(
-            ref="refs/heads/main",
-            job_input="",
-            upload_artifacts=False,
-            packages_only=False,
-            run_number=5,
-            passed_cells=merge_evidence(head_cells=head_partial, branch_cells=set()),
-        )
-        self.assertEqual(same_sha_plan["rust_tests_matrix"], [{"part": "tests 2/5", "share": "2/5"}])
 
     def test_setup_env_preserves_venv_symlink_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -360,13 +348,27 @@ class CiMatrixDerivationTests(TestCase):
             venv_py.symlink_to(base_py)
 
             zig_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "ziglang"
+            site = root / "ci-venv" / "lib" / "python3.12" / "site-packages"
+            for sub, hdr in (("cuda_runtime", "cuda.h"), ("cuda_nvcc", "crt/host_defines.h"), ("curand", "curand.h")):
+                target = site / "nvidia" / sub / "include" / hdr
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("#define CUDA_VERSION 12080\n", encoding="utf-8")
+            cuda_dir = stage_cuda_headers(site, root / "cuda-12.8")
+            self.assertTrue((cuda_dir / "include" / "cuda.h").is_file())
+            self.assertTrue((cuda_dir / "include" / "curand.h").is_file())
+            self.assertTrue((cuda_dir / "include" / "crt" / "host_defines.h").is_file())
+            clang_dir = site / "clang" / "native"
             env_lines, path_entries = build_env_and_path(
                 mode="packages",
                 venv_python=venv_py,
                 rust_home=root / "rust-home",
                 zig_dir=zig_dir,
+                cuda_toolkit=cuda_dir,
+                libclang_dir=clang_dir,
             )
             self.assertIn(f"PYO3_PYTHON={venv_py}", env_lines)
+            self.assertIn(f"CUDA_TOOLKIT_PATH={cuda_dir}", env_lines)
+            self.assertIn(f"LIBCLANG_PATH={clang_dir}", env_lines)
             self.assertNotIn(str(base_py), "\n".join(env_lines))
             self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
             self.assertNotIn(str(base_bin), path_entries)
@@ -404,8 +406,9 @@ assert pathlib.Path(os.getcwd()).resolve() == pathlib.Path(os.environ["CARGO_MAN
 assert pathlib.Path(os.environ["CARGO_TARGET_TMPDIR"]).is_dir()
 helper_rel = {expected_helper_rel!r}
 if helper_rel is not None:
-    helper = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / helper_rel
-    assert helper.is_file() and os.access(helper, os.X_OK), helper
+    helper = pathlib.Path(os.environ["RIME_HIGHS_BUILD_SCRIPT"])
+    assert helper == pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / helper_rel, helper
+    assert os.access(helper, os.X_OK), helper
 with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
     for t in selected:
         fh.write(json.dumps({{"pkg": os.environ["CARGO_PKG_NAME"], "test": t}}) + "\\n")
@@ -473,16 +476,16 @@ raise SystemExit(1 if failed else 0)
                     )
                 )
 
-            binaries, extra_files = parse_cargo_messages(
+            binaries, helpers = parse_cargo_messages(
                 cargo_lines, workspace_root=ws, target_dir=build_target, package_info=pkg_info
             )
-            self.assertEqual(extra_files, [helper_rel])
+            self.assertEqual(helpers, {"RIME_HIGHS_BUILD_SCRIPT": helper_rel})
             bundle = root / "rust-tests.tar.zst"
             manifest = pack_bundle(
                 workspace_root=ws,
                 target_dir=build_target,
                 binaries=binaries,
-                extra_files=extra_files,
+                helpers=helpers,
                 out_path=bundle,
             )
 
@@ -564,7 +567,7 @@ raise SystemExit(1 if failed else 0)
                             "rel_exe": "release/deps/bad-1",
                         }
                     ],
-                    extra_files=[],
+                    helpers={},
                     out_path=root / "bad.tar.zst",
                 )
 
@@ -605,7 +608,7 @@ raise SystemExit(1 if failed else 0)
                         "rel_exe": "release/deps/crate_b-1",
                     },
                 ],
-                extra_files=[],
+                helpers={},
                 out_path=bundle,
             )
             rc = run_bundle(
@@ -617,7 +620,7 @@ raise SystemExit(1 if failed else 0)
             )
             self.assertEqual(rc, 1)
             executed = [json.loads(line)["test"] for line in log_path.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(executed, ["boom", "still_runs"])
+            self.assertEqual(sorted(executed), ["boom", "still_runs"])
 
     def test_rejects_malformed_cargo_json_unrecognized_list_and_empty_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -649,7 +652,7 @@ raise SystemExit(1 if failed else 0)
                             "rel_exe": "release/deps/weird-1",
                         }
                     ],
-                    extra_files=[],
+                    helpers={},
                     out_path=root / "weird.tar.zst",
                 )
 
@@ -670,6 +673,29 @@ raise SystemExit(1 if failed else 0)
                             "rel_exe": "release/deps/empty-1",
                         }
                     ],
-                    extra_files=[],
+                    helpers={},
                     out_path=root / "empty.tar.zst",
                 )
+
+
+class SourceTimesTests(TestCase):
+    def test_a_checkout_gets_back_the_times_of_the_files_it_did_not_change_and_the_others_are_newer_than_any_build(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            subprocess.run(["git", "init", "-q"], check=True)
+            for name in ("same.rs", "changed.rs"):
+                Path(name).write_text(name)
+                os.utime(name, (1_000, 1_000))
+            subprocess.run(["git", "add", "."], check=True)
+            source_times.keep(Path("record.json"))
+
+            # The checkout wrote its files before another run built and kept the directory this one restores.
+            built = Path("target")
+            built.write_text("")
+            for name, text in (("same.rs", "same.rs"), ("changed.rs", "other"), ("new.rs", "new")):
+                Path(name).write_text(text)
+                os.utime(name, (2_000, 2_000))
+            subprocess.run(["git", "add", "new.rs"], check=True)
+            source_times.restore(Path("record.json"))
+            self.assertEqual(os.stat("same.rs").st_mtime, 1_000)
+            for name in ("changed.rs", "new.rs"):
+                self.assertGreaterEqual(os.stat(name).st_mtime_ns, os.stat(built).st_mtime_ns, name)

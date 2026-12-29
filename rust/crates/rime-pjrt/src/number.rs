@@ -142,6 +142,16 @@ impl Element {
         matches!(self.class(), Class::Signed | Class::Unsigned)
     }
 
+    /// Real floating-point operations per multiply-accumulate of this element: 2 for real floats
+    /// (1 mul + 1 add), 8 for complex floats (4 real FMAs), 0 for integers and predicates.
+    pub(crate) const fn mac_flops(self) -> f64 {
+        match self.class() {
+            Class::Float => 2.0,
+            Class::Complex => 8.0,
+            _ => 0.0,
+        }
+    }
+
     /// Whether it is an integer with a sign.
     pub const fn is_signed(self) -> bool {
         matches!(self.class(), Class::Signed)
@@ -236,6 +246,23 @@ impl Element {
     /// Whether this crate can calculate with it.
     pub(crate) const fn is_number(self) -> bool {
         !matches!(self.class(), Class::Float) || matches!(self, F64) || self.layout().is_some()
+    }
+
+    /// Raw little-endian bytes of the least (`negative == true`) or greatest (`negative == false`)
+    /// non-NaN value of a calculable float element: `±inf` for IEEE formats and `Format::largest`
+    /// for finite-only formats (`F8E4M3FN`, `F4E2M1FN`).
+    pub(crate) fn float_extremum_bytes(self, negative: bool) -> Option<Vec<u8>> {
+        let bits = match self {
+            F64 => (if negative { f64::NEG_INFINITY } else { f64::INFINITY }).to_bits(),
+            _ => {
+                let Layout(format) = self.layout()?;
+                match format.top {
+                    Top::Ieee => format.infinity(negative),
+                    Top::OneNan | Top::Numbers => format.largest(negative),
+                }
+            }
+        };
+        Some(bits.to_le_bytes()[..self.bytes()].to_vec())
     }
 }
 

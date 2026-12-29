@@ -115,17 +115,24 @@ pub struct ChannelWalkSpec {
 }
 
 impl ChannelWalkSpec {
-    /// A channel's states, the cells its thread walks of each channel it holds: one, or a selective scan's.
+    /// A channel's states, the cells its thread walks of each channel it holds: one, four for a
+    /// normalized walk (`wkv4::CARRY`), or a selective scan's `states`.
     pub fn width(&self) -> u32 {
         match self.kind {
             WalkKind::Diagonal => 1,
-            WalkKind::Wkv4 => 3,
+            WalkKind::Wkv4 => wkv4::CARRY.len() as u32,
             WalkKind::Selective { states, .. } => states,
         }
     }
 
     fn selective(&self) -> bool {
         matches!(self.kind, WalkKind::Selective { .. })
+    }
+
+    /// The cells a turn's checkpoint holds of a channel (`entering [B, turns, cells, C]` of a normalized
+    /// walk's): identical to `width()`.
+    pub fn checkpoint_cells(&self) -> u32 {
+        self.width()
     }
 
     /// A forked selective scan's table (`WalkSlots`), None elsewhere.
@@ -611,9 +618,12 @@ impl Part {
             Part::State | Part::FinalBar | Part::Row if spec.kind == WalkKind::Wkv4 => {
                 shaped(BufferDType::F32, &[rows, cells, channels])
             }
-            Part::Entering if spec.kind == WalkKind::Wkv4 => {
-                shaped(BufferDType::F32, &[rows, DimConstraint::Fixed(layout.turns.into()), cells, channels])
-            }
+            Part::Entering if spec.kind == WalkKind::Wkv4 => shaped(BufferDType::F32, &[
+                rows,
+                DimConstraint::Fixed(layout.turns.into()),
+                DimConstraint::Fixed(spec.checkpoint_cells().into()),
+                channels,
+            ]),
             Part::SkipBar | Part::BiasBar if spec.kind == WalkKind::Wkv4 => shaped(BufferDType::F32, &[rows, channels]),
             Part::State | Part::FinalBar | Part::Row => celled(&[rows]),
             Part::Entering | Part::RatesBar => celled(&[rows, spans]),
@@ -1632,7 +1642,7 @@ impl WalkBody<'_> {
             self.group_registers(&mut pred_names, &mut u32_names, &mut f32_names);
         }
         if self.spec.kind == WalkKind::Wkv4 {
-            self.wkv_registers(&mut pred_names, &mut f32_names);
+            self.wkv_registers(&mut pred_names, &mut u32_names, &mut f32_names);
         } else if self.spec.selective() {
             self.selective_registers(&mut pred_names, &mut u32_names, &mut u64_names, &mut f32_names);
         } else {

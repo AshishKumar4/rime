@@ -613,6 +613,11 @@ impl<'a> AttrMap<'a> {
         self.schema.is_some_and(|schema| schema.attr(key).is_some())
     }
 
+    /// Whether `key` was explicitly supplied in the request's attribute map (before consuming it).
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
     fn debug_assert_declared(&self, key: &str, static_default: Option<AttrDefault>) {
         if let Some(schema) = self.schema {
             let spec = schema.attr(key);
@@ -2170,15 +2175,6 @@ pub(crate) fn finalize_stage4_compile_launches(
             .iter()
             .map(|&local_idx| input.result_indices[usize::from(local_idx)])
             .collect();
-        let scalars: Vec<u32> = input
-            .free_scalars
-            .iter()
-            .filter_map(|b| match *b {
-                KernelParamBinding::ScalarF32Bits(bits) => Some(bits),
-                _ => None,
-            })
-            .collect();
-
         launches.push(KernelLaunchSpec {
             entry_symbol: emitted.symbol.clone(),
             payload,
@@ -2197,7 +2193,7 @@ pub(crate) fn finalize_stage4_compile_launches(
             kernel: emitted,
             args: evaluated.args,
             rets: evaluated.rets,
-            scalars,
+            scalars: input.free_scalars,
             operands: input.operand_indices,
             results: input.result_indices,
             scratch: input.scratch_bindings,

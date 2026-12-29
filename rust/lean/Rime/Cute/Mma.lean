@@ -89,6 +89,20 @@ theorem mma_atom_mma_sync_spec (op : mma.MmaOperandType) :
   · apply WP.spec_bind (U32.div_spec 256#u32 h4); intro k hk; rw [WP.spec_ok]; refine ⟨rfl, rfl, rfl, rfl, ?_⟩; rw [hk]; rfl
   · apply WP.spec_bind (U32.div_spec 256#u32 h4); intro k hk; rw [WP.spec_ok]; refine ⟨rfl, rfl, rfl, rfl, ?_⟩; rw [hk]; rfl
 
+/-- `MmaAtom::wgmma` produces a `Wgmma` atom with `m = 64` and exact `(operand_type, n, k)`. -/
+theorem mma_atom_wgmma_spec (op : mma.MmaOperandType) (n k : U32) :
+    mma.MmaAtom.wgmma op n k ⦃ a =>
+      a.kind = .Wgmma ∧ a.operand_type = op ∧ a.m.val = 64 ∧ a.n = n ∧ a.k = k ⦄ := by
+  simp [mma.MmaAtom.wgmma, WP.spec_ok]
+
+/-- `MmaAtom::tcgen05` produces a `Tcgen05` atom with exact `(cta_group, block_scaled, operand_type, m, n, k)`. -/
+theorem mma_atom_tcgen05_spec (op : mma.MmaOperandType) (cta_group : U8)
+    (m n k : U32) (block_scaled : Bool) :
+    mma.MmaAtom.tcgen05 op cta_group m n k block_scaled ⦃ a =>
+      a.kind = .Tcgen05 cta_group block_scaled ∧ a.operand_type = op ∧
+      a.m = m ∧ a.n = n ∧ a.k = k ⦄ := by
+  simp [mma.MmaAtom.tcgen05, WP.spec_ok]
+
 /-- `MmaAtom::threads` returns `32` for `MmaSync` and `128` for `Wgmma`/`Tcgen05`. -/
 @[step]
 theorem mma_atom_threads_spec (a : mma.MmaAtom) :
@@ -479,5 +493,17 @@ theorem tiled_mma_tmem_columns_spec (self : mma.TiledMma) (accum_buffers : U32) 
               right
               have htot := u32_checked_mul_some hm5
               exact ⟨hcpos, hrv_le, hc1_le, hc2_le, hc3_le, hc4_le, by rw [htot, hc4_eq]⟩
+
+/-- `MmaOperandType::elem_bits` maps each hardware MMA operand type to its exact bit width. -/
+theorem mma_operand_type_elem_bits_spec (op : mma.MmaOperandType) :
+    mma.MmaOperandType.elem_bits op ⦃ e =>
+      elemBitsNat e = mmaOperandBitsNat op ⦄ := by
+  cases op <;> simp [mma.MmaOperandType.elem_bits, elemBitsNat, mmaOperandBitsNat, WP.spec_ok]
+
+/-- `MmaOperandType::is_block_scaled_fp4` is `true` iff `op` is `NvFp4` or `MxFp4`. -/
+theorem mma_operand_type_is_block_scaled_fp4_spec (op : mma.MmaOperandType) :
+    mma.MmaOperandType.is_block_scaled_fp4 op ⦃ b =>
+      b = true ↔ (op = .NvFp4 ∨ op = .MxFp4) ⦄ := by
+  cases op <;> simp [mma.MmaOperandType.is_block_scaled_fp4, WP.spec_ok]
 
 end Rime.Cute

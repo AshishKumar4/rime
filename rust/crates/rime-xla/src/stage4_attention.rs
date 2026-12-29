@@ -464,6 +464,7 @@ fn build_attention_plan(
             let (softcap, scale_log2e_bits, softcap_val_bits) =
                 parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
             let page_size = attrs.take_u32("page_size", 0)?;
+            let explicit_heads = attrs.take_u32("heads", 0)?;
             let kv_head_major_pages = attrs.take_bool("kv_head_major_pages", false)?;
             if kv_head_major_pages && page_size == 0 {
                 return Ok(Err("kv_head_major_pages requires page_size > 0".into()));
@@ -550,6 +551,15 @@ fn build_attention_plan(
                         req.composite_name
                     ),
                 });
+            }
+            if let Err(reason) = crate::stage4_families::validate_bshd_head_contract(
+                &req.composite_name,
+                u64::from(explicit_heads),
+                0,
+                &req.operands[0].dims,
+                None,
+            ) {
+                return Ok(Err(reason));
             }
             let Some(io_dtype) = wire_dtype_to_io_dtype(req.operands[0].dtype) else {
                 return Ok(Err(format!(
@@ -846,7 +856,7 @@ pub fn compile_stage4_attention_kernel(
     )
 }
 
-// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test --workspace`;
+// Pure-safe (`#![forbid(unsafe_code)]`) PTX emission unit tests run in `cargo test`;
 // skip under Miri so `rime-xla` Miri UB checks stay within CI budget.
 #[cfg(all(test, not(miri)))]
 mod tests {

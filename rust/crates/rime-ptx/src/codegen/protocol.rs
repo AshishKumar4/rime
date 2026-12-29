@@ -519,6 +519,10 @@ enum Integers {
     /// (e.g. `page_table` after `span_start`, `span_end`, `kv_lens`) so valid-page loops execute alongside `Raised`'s
     /// out-of-bounds skip coverage.
     RaisedIndexed,
+    /// `i32::MAX` in the single integer operand at index `idx` and `0` in every other integer operand:
+    /// covers kernels whose limit precedes an offset (`(live, offset)` or `(table, live, offset)`), where
+    /// `Raised` and `RaisedIndexed` set `offset >= live` and skip the active path on single-row launches.
+    OnlyRaised(usize),
 }
 
 impl Integers {
@@ -539,6 +543,7 @@ impl Integers {
             }),
             Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
             Self::RaisedIndexed => Pattern::Constant(if before == 1 || before == 2 { i32::MAX as u32 } else { 0 }),
+            Self::OnlyRaised(idx) => Pattern::Constant(if before == idx { i32::MAX as u32 } else { 0 }),
         }
     }
 }
@@ -2260,6 +2265,7 @@ impl Audit<'_> {
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
         let raised = (integer_operands > 1).then_some(Integers::Raised);
         let raised_indexed = (integer_operands > 2).then_some(Integers::RaisedIndexed);
+        let limit_before_offset = (integer_operands > 1).then(|| Integers::OnlyRaised(integer_operands - 2));
         let contents = match (steered, values) {
             (false, _) => vec![Integers::ZERO],
             (true, Values::Walk(walk)) => vec![Integers::Walk(walk)],
@@ -2277,6 +2283,7 @@ impl Audit<'_> {
             .into_iter()
             .chain(raised)
             .chain(raised_indexed)
+            .chain(limit_before_offset)
             .chain(ends.iter().map(|end| split(*end)))
             .collect(),
         };
@@ -3234,24 +3241,18 @@ mod tests {
                 }),
                 ("the commit names a CTA outside the cluster", |s| commit_to(s, 0b111)),
                 ("the commit leaves out the peer", |s| commit_to(s, 0b01)),
-                ("the peer's loads are not passed on", |s| {
-                    drop_first(s, |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. }));
+                ("the peer's TMA load does not signal the leader's barrier", |s| {
+                    drop_first(s, |i| matches!(i, PtxInst::MapaCluster { bits64: false, .. }));
                 }),
-                ("products do not wait for the peer's loads", |s| {
+                ("products do not wait for the cluster's loads", |s| {
                     let first_mma = all(s, |i| matches!(i, PtxInst::Tcgen05Mma { .. }))[0];
-                    let local_full = all(s, |i| {
-                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cta, .. })
-                    })
-                    .into_iter()
-                    .rfind(|&i| i < first_mma)
-                    .expect("expected local CTA full-stage wait before first tcgen05.mma");
-                    let peer_full = all(s, |i| {
+                    let full_wait = all(s, |i| {
                         matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
                     })
                     .into_iter()
-                    .find(|&i| i > local_full && i < first_mma)
-                    .expect("expected peer-full cluster wait between local full wait and first tcgen05.mma");
-                    s.drain(peer_full..peer_full + 2);
+                    .rfind(|&i| i < first_mma)
+                    .expect("expected cluster full-stage wait before first tcgen05.mma");
+                    s.drain(full_wait..full_wait + 2);
                 }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
             ],
@@ -6063,6 +6064,72 @@ mod tests {
         assert_eq!(kernel(160, STORE, &both(NOINC)), Ok(()));
     }
 
+    /// The audit of a block whose first thread writes two words of its shared memory, and of which each thread then has
+    /// `pick` make an address of the tensor data in `%r2`, runs `access`, and `after` past a barrier.
+    fn picked(pick: &str, access: &str, after: &str) -> Result<(), String> {
+        handwritten(1, format!(
+            "ld.param.u64 %rd0, [in];
+             ld.param.u64 %rd1, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @%p0 st.shared.u32 [%r1], %r1;
+             @%p0 st.shared.u32 [%r1+4], %r1;
+             bar.sync 0;
+             mul.wide.u32 %rd2, %r0, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.u32 %r2, [%rd3];
+             {pick}
+             {access}
+             bar.sync 0;
+             {after}
+             add.u64 %rd4, %rd1, %rd2;
+             st.global.f32 [%rd4], %f0;
+             ret;"
+        ))
+    }
+
+    /// Which of two counters a thread adds to is the data's to say, so what either holds then is not known, the last one's
+    /// count no more than the first's: a store at an address made of it is refused.
+    #[test]
+    fn a_counter_the_data_picks_holds_no_known_count() {
+        let kernel = |after: &str| picked("and.b32 %r2, %r2, 4;", "@%p0 atom.shared.add.u32 %r3, [%r2], 1;", after);
+        assert_eq!(kernel("ld.shared.u32 %r4, [%r1+4];"), Ok(()));
+        for counter in ["%r1", "%r1+4"] {
+            let stored = format!("ld.shared.u32 %r4, [{counter}]; shl.b32 %r5, %r4, 2; bar.sync 0; @%p0 st.shared.u32 [%r5], %r1;");
+            let unknown = kernel(&stored).expect_err("the data picks the counter");
+            assert!(unknown.contains("a shared-memory address depends on"), "{counter}: {unknown}");
+        }
+    }
+
+    /// Each address that data may pick has to be a whole word of the block's shared memory. A mask up to the last word of 32
+    /// bits reaches past its end, as a multiple of 4 that nothing bounds does, an offset of -4 moves a range from 0 to before
+    /// its start, and the least of a number and 4 may be 1.
+    #[test]
+    fn an_address_the_data_picks_is_a_word_of_shared_memory_wherever_it_falls() {
+        let words = "and.b32 %r2, %r2, 4;";
+        for access in ["@%p0 atom.shared.add.u32 %r3, [AT], 1;", "@%p0 st.shared.u32 [AT], %r1;", "ld.shared.u32 %r3, [AT];"] {
+            let kernel = |pick: &str, at: &str| picked(pick, &access.replace("AT", at), "");
+            for pick in [words, "and.b32 %r2, %r2, 1; shl.b32 %r2, %r2, 2;", "min.u32 %r2, %r2, 1; mad.lo.u32 %r2, %r2, 4, 0;"] {
+                assert_eq!(kernel(pick, "%r2"), Ok(()), "{access} of {pick}");
+            }
+            for (pick, at, why) in [
+                ("and.b32 %r2, %r2, 4294967292;", "%r2", "exceed the"),
+                (words, "%r2+-4", "a shared-memory address depends on"),
+                ("shl.b32 %r2, %r2, 2;", "%r2", "a shared-memory address depends on"),
+                ("min.u32 %r2, %r2, 4;", "%r2", "not 4-byte aligned"),
+                ("@%p0 and.b32 %r2, %r2, 4; min.u32 %r2, %r2, 4;", "%r2", "not 4-byte aligned"),
+            ] {
+                let refused = kernel(pick, at).expect_err(access);
+                assert!(refused.contains(why), "{access} at {at} of {pick}: {refused}");
+            }
+        }
+        // Whether data has a thread store does not change where.
+        let guarded = picked("setp.eq.u32 %p1, %r2, 0;", "@%p1 st.shared.u32 [%r1+1], %r1;", "");
+        assert!(guarded.is_err_and(|why| why.contains("shared byte 1 is not 4-byte aligned")));
+    }
+
     /// An arrival that products bring about when they are done says nothing of what their thread stored by itself.
     #[test]
     fn a_commit_publishes_no_store() {
@@ -6604,6 +6671,8 @@ mod tests {
             m: 128,
             n: 64,
             k: 128,
+            a_km: false,
+            b_kn: false,
             accumulate: false,
             uses_pdl: false,
             accurate: false,

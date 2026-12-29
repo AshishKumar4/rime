@@ -25,8 +25,11 @@
 //! backward the given states' gradient in `dstate`'s place and the held ones' last.
 //!
 //! `rime.wkv4` reads keys and values in their own dtypes, a decay and bonus
-//! per channel, and a normalized fp32 state [B, 3, C]. It checkpoints this
-//! state every turn. The reverse returns parameter gradients per row.
+//! per channel, and a normalized fp32 state `[B, 4, C]` (`[num, den, origin, age_bits]`
+//! with `age_bits` the exact `u32` token count bitcast into `f32`). It returns the same
+//! `[B, 4, C]` final carry and checkpoints it every turn (`[B, turns, 4, C]`,
+//! `ChannelWalkSpec::checkpoint_cells`). The reverse takes `[B, 4, C]` `dfinal` and
+//! returns parameter gradients per row and `[B, 4, C]` `dstate` (zero in cell 3).
 
 #![forbid(unsafe_code)]
 
@@ -148,6 +151,12 @@ impl WalkPlan {
             uses_pdl,
             span_tokens,
         };
+        if states != spec.width() {
+            return Err(XlaError::Wire(format!(
+                "noncanonical walk state width {states} (expected {})",
+                spec.width()
+            )));
+        }
         Ok(Self { spec, backward, max_smem_bytes, sm_count })
     }
 }
@@ -375,8 +384,9 @@ mod tests {
         let v = tensor(Dtype::F32, &[rows, length, channels]);
         let param = tensor(Dtype::F32, &[channels]);
         let row = tensor(Dtype::F32, &[rows, channels]);
-        let state = tensor(Dtype::F32, &[rows, 3, channels]);
-        let entering = tensor(Dtype::F32, &[rows, u64::from(layout.turns), 3, channels]);
+        let state = tensor(Dtype::F32, &[rows, u64::from(spec.width()), channels]);
+        let entering =
+            tensor(Dtype::F32, &[rows, u64::from(layout.turns), u64::from(spec.checkpoint_cells()), channels]);
         let starts = tensor(Dtype::S32, &[rows, length]);
         let forward = RegionPlanRequest {
             composite_name: COMPOSITE_WKV4.into(),
@@ -394,6 +404,12 @@ mod tests {
             ..forward.clone()
         };
         planned_and_compiled(&forward, &backward, rows, [1, 1]);
+        // Reject legacy 3-cell WKV4 backend plans at decode instead of silently misinterpreting width.
+        let mut stale = accepted(&forward);
+        let width_off = 4 + 4 + 2 + 5 + 3 + 5 * 4;
+        assert_eq!(u32::from_le_bytes(stale[width_off..width_off + 4].try_into().unwrap()), 4);
+        stale[width_off..width_off + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(WalkPlan::decode(&stale), Err(XlaError::Wire(_))));
     }
 
     #[test]

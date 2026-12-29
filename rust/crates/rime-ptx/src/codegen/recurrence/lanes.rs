@@ -47,39 +47,72 @@ pub(super) fn emit_inverse_norm(body: &mut Vec<String>, total: &str, eps_bits: u
     }
 }
 
-/// Loads `dsts.len()` (1, 2 or 4) adjacent `dtype` elements at `%rd_ptr` into fp32 `dsts` where `pred` holds,
-/// zero where it does not, in one transfer (the caller's elements aligned to their bytes).
+/// The words a load's 16-bit elements land in before they widen (`emit_lanes_load`): two elements a word.
+pub(super) const TRANSFER: [&str; 4] = ["%b_v0", "%b_v1", "%b_v2", "%b_v3"];
+
+/// Loads `dsts.len()` (1, 2, 4 or 8) adjacent `dtype` elements at `%rd_ptr` into fp32 `dsts` where `pred` holds,
+/// zero where it does not, in one transfer (or two 16-byte transfers for 8 fp32 elements).
 pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: ReductionIoDType, pred: &str) {
-    for dst in dsts {
-        body.push(format!("mov.f32 {dst}, 0f00000000;"));
+    emit_lanes_fetch(body, &TRANSFER, dsts, dtype, pred);
+    emit_lanes_widen(body, &TRANSFER, dsts, dtype);
+}
+
+/// Issues `emit_lanes_load`'s transfer without waiting on it: fp32 elements straight into `dsts`, 16-bit ones into
+/// `words` (two a word, zero where `pred` does not hold), which `emit_lanes_widen` turns into `dsts` where they are
+/// first read. Work issued between the two hides the transfer's latency; the words stay untouched until then.
+pub(super) fn emit_lanes_fetch(
+    body: &mut Vec<String>,
+    words: &[&str],
+    dsts: &[String],
+    dtype: ReductionIoDType,
+    pred: &str,
+) {
+    if dtype == ReductionIoDType::F32 {
+        for dst in dsts {
+            body.push(format!("mov.f32 {dst}, 0f00000000;"));
+        }
+        match dsts.len() {
+            1 => body.push(format!("@{pred} ld.global.f32 {}, [%rd_ptr];", dsts[0])),
+            2 => body.push(format!("@{pred} ld.global.v2.f32 {{{}, {}}}, [%rd_ptr];", dsts[0], dsts[1])),
+            4 => body.push(format!(
+                "@{pred} ld.global.v4.f32 {{{}, {}, {}, {}}}, [%rd_ptr];",
+                dsts[0], dsts[1], dsts[2], dsts[3]
+            )),
+            _ => {
+                body.push(format!(
+                    "@{pred} ld.global.v4.f32 {{{}, {}, {}, {}}}, [%rd_ptr];",
+                    dsts[0], dsts[1], dsts[2], dsts[3]
+                ));
+                body.push(format!(
+                    "@{pred} ld.global.v4.f32 {{{}, {}, {}, {}}}, [%rd_ptr + 16];",
+                    dsts[4], dsts[5], dsts[6], dsts[7]
+                ));
+            }
+        }
+        return;
     }
-    match (dtype, dsts.len()) {
-        (ReductionIoDType::F32, 1) => body.push(format!("@{pred} ld.global.f32 {}, [%rd_ptr];", dsts[0])),
-        (ReductionIoDType::F32, 2) => {
-            body.push(format!("@{pred} ld.global.v2.f32 {{{}, {}}}, [%rd_ptr];", dsts[0], dsts[1]));
-        }
-        (ReductionIoDType::F32, _) => body.push(format!(
-            "@{pred} ld.global.v4.f32 {{{}, {}, {}, {}}}, [%rd_ptr];",
-            dsts[0], dsts[1], dsts[2], dsts[3]
-        )),
-        (_, 1) => {
-            body.push("mov.b32 %b_v0, 0;".into());
+    let held = &words[..dsts.len().div_ceil(2)];
+    for word in held {
+        body.push(format!("mov.b32 {word}, 0;"));
+    }
+    match held {
+        [word] if dsts.len() == 1 => {
             body.push(format!("@{pred} ld.global.b16 %h0, [%rd_ptr];"));
-            body.push(format!("@{pred} mov.b32 %b_v0, {{%h0, %h0}};"));
-            emit_widened(body, "%b_v0", &dsts[0], None, dtype);
+            body.push(format!("@{pred} mov.b32 {word}, {{%h0, %h0}};"));
         }
-        (_, 2) => {
-            body.push("mov.b32 %b_v0, 0;".into());
-            body.push(format!("@{pred} ld.global.b32 %b_v0, [%rd_ptr];"));
-            emit_widened(body, "%b_v0", &dsts[0], Some(&dsts[1]), dtype);
-        }
-        _ => {
-            body.push("mov.b32 %b_v0, 0;".into());
-            body.push("mov.b32 %b_v1, 0;".into());
-            body.push(format!("@{pred} ld.global.v2.b32 {{%b_v0, %b_v1}}, [%rd_ptr];"));
-            emit_widened(body, "%b_v0", &dsts[0], Some(&dsts[1]), dtype);
-            emit_widened(body, "%b_v1", &dsts[2], Some(&dsts[3]), dtype);
-        }
+        [word] => body.push(format!("@{pred} ld.global.b32 {word}, [%rd_ptr];")),
+        _ => body.push(format!("@{pred} ld.global.v{}.b32 {{{}}}, [%rd_ptr];", held.len(), held.join(", "))),
+    }
+}
+
+/// `dsts`, the fp32 values of the elements `emit_lanes_fetch` moved into `words`: a 16-bit word's two widened, an
+/// fp32 transfer's already in place.
+pub(super) fn emit_lanes_widen(body: &mut Vec<String>, words: &[&str], dsts: &[String], dtype: ReductionIoDType) {
+    if dtype == ReductionIoDType::F32 {
+        return;
+    }
+    for (word, pair) in words.iter().zip(dsts.chunks(2)) {
+        emit_widened(body, word, &pair[0], pair.get(1), dtype);
     }
 }
 
@@ -102,18 +135,28 @@ pub(super) fn emit_widened(body: &mut Vec<String>, word: &str, low: &str, high: 
     }
 }
 
-/// Stores fp32 `srcs` (1, 2 or 4) as adjacent `dtype` elements at `%rd_ptr` where `pred` holds, in one
-/// transfer, each rounded once to nearest.
+/// Stores fp32 `srcs` (1, 2, 4 or 8) as adjacent `dtype` elements at `%rd_ptr` where `pred` holds, in one
+/// transfer (or two 16-byte transfers for 8 fp32 elements), each rounded once to nearest.
 pub(super) fn emit_lanes_store(body: &mut Vec<String>, srcs: &[String], dtype: ReductionIoDType, pred: &str) {
     let (narrow, pair) = match dtype {
         ReductionIoDType::F32 => {
             match srcs.len() {
                 1 => body.push(format!("@{pred} st.global.f32 [%rd_ptr], {};", srcs[0])),
                 2 => body.push(format!("@{pred} st.global.v2.f32 [%rd_ptr], {{{}, {}}};", srcs[0], srcs[1])),
-                _ => body.push(format!(
+                4 => body.push(format!(
                     "@{pred} st.global.v4.f32 [%rd_ptr], {{{}, {}, {}, {}}};",
                     srcs[0], srcs[1], srcs[2], srcs[3]
                 )),
+                _ => {
+                    body.push(format!(
+                        "@{pred} st.global.v4.f32 [%rd_ptr], {{{}, {}, {}, {}}};",
+                        srcs[0], srcs[1], srcs[2], srcs[3]
+                    ));
+                    body.push(format!(
+                        "@{pred} st.global.v4.f32 [%rd_ptr + 16], {{{}, {}, {}, {}}};",
+                        srcs[4], srcs[5], srcs[6], srcs[7]
+                    ));
+                }
             }
             return;
         }
@@ -129,10 +172,17 @@ pub(super) fn emit_lanes_store(body: &mut Vec<String>, srcs: &[String], dtype: R
             body.push(format!("cvt.rn.{pair}.f32 %b_v0, {}, {};", srcs[1], srcs[0]));
             body.push(format!("@{pred} st.global.b32 [%rd_ptr], %b_v0;"));
         }
-        _ => {
+        4 => {
             body.push(format!("cvt.rn.{pair}.f32 %b_v0, {}, {};", srcs[1], srcs[0]));
             body.push(format!("cvt.rn.{pair}.f32 %b_v1, {}, {};", srcs[3], srcs[2]));
             body.push(format!("@{pred} st.global.v2.b32 [%rd_ptr], {{%b_v0, %b_v1}};"));
+        }
+        _ => {
+            body.push(format!("cvt.rn.{pair}.f32 %b_v0, {}, {};", srcs[1], srcs[0]));
+            body.push(format!("cvt.rn.{pair}.f32 %b_v1, {}, {};", srcs[3], srcs[2]));
+            body.push(format!("cvt.rn.{pair}.f32 %b_v2, {}, {};", srcs[5], srcs[4]));
+            body.push(format!("cvt.rn.{pair}.f32 %b_v3, {}, {};", srcs[7], srcs[6]));
+            body.push(format!("@{pred} st.global.v4.b32 [%rd_ptr], {{%b_v0, %b_v1, %b_v2, %b_v3}};"));
         }
     }
 }
@@ -169,7 +219,7 @@ pub(super) fn lane_registers(pred: Vec<String>, u32_: Vec<String>, u64_: Vec<Str
         PtxRegDecl::Named { ty: PtxType::Pred, names: pred },
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_v0", "%b_v1", "%b_t", "%b_shfl_in", "%b_shfl_out"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_v0", "%b_v1", "%b_v2", "%b_v3", "%b_t", "%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::Named { ty: PtxType::U32, names: u32_ },
         PtxRegDecl::Named { ty: PtxType::U64, names: u64_ },
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_ },

@@ -3,7 +3,13 @@ name: Runtime
 # CI's full runs call it beside their other jobs, on main and on a branch.
 on:
   workflow_call:
+    inputs:
+      tests: {type: boolean, default: true}
+      emulated: {type: string, default: '["1/2", "2/2"]'}
   workflow_dispatch:
+    inputs:
+      tests: {type: boolean, default: true}
+      emulated: {type: string, default: '["1/2", "2/2"]'}
 
 permissions:
   contents: read
@@ -16,34 +22,67 @@ concurrency:
 jobs:
   runtime:
     name: Build and test rime-runtime and rime-pjrt-cuda against CUDA 13.4
+    if: inputs.tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
+    env: &env
       RIME_AUDIT: "1"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
     steps:
       - &checkout
         uses: actions/checkout@v4
 
-      - &cache
-        uses: actions/cache@v4
+      - &uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - &lock
+        id: lock
+        name: Name the crates it downloads
+        run: |
+          digest=$(python3 tools/rust_inputs.py lock-digest rust/Cargo.lock)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # Main's (ci.yml keeps it there for every branch, of the same lock).
+      - &toolchain
+        name: Restore the shared Rust toolchain, registry, and HiGHS
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/dew/rust/rustup
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-          key: runtime-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-runtime/Cargo.lock', 'rust/crates/rime-pjrt-cuda/Cargo.lock') }}
+            ~/.cache/dew/rust/highs
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ steps.lock.outputs.digest }}
+          restore-keys: rime-rust-base-
+
+      - name: Restore the runtime's Cargo target
+        id: runtime-target
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/rust/target-runtime
+          key: runtime-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: runtime-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
+
+      - &times
+        name: Give unchanged sources the times they were built with
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target-runtime/source-times.json
 
       # The wheels share one directory, nvidia/cu13, laid out as a toolkit.
       - &cuda
         name: Install CUDA 13.4 headers, ptxas, NCCL and libclang
         run: |
-          python3 -m venv "$RUNNER_TEMP/cuda"
-          "$RUNNER_TEMP/cuda/bin/pip" install --quiet --no-deps \
+          uv venv -p 3.12 "$RUNNER_TEMP/cuda"
+          uv pip install --python "$RUNNER_TEMP/cuda/bin/python" --no-deps \
             nvidia-cuda-runtime==13.4.92 nvidia-cuda-crt==13.4.92 nvidia-curand==10.4.4.72 \
             nvidia-cuda-nvcc==13.4.92 nvidia-nccl-cu13==2.32.7 libclang==18.1.1
           site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
           {
+            echo "CARGO_TARGET_DIR=$HOME/.cache/dew/rust/target-runtime"
             echo "CUDA_TOOLKIT_PATH=$site/nvidia/cu13"
             echo "DEW_PTXAS=$site/nvidia/cu13/bin/ptxas"
             echo "LIBCLANG_PATH=$site/clang/native"
@@ -54,12 +93,62 @@ jobs:
         run: |
           sh tools/rust_toolchain.sh rustup component add clippy
           CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-runtime/Cargo.toml --all-targets --locked --keep-going
+          CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --all-targets --locked --keep-going
 
       - name: Test
         run: sh tools/rust_toolchain.sh sh rust/crates/rime-runtime/test.sh
 
-      - &emulator
-        name: Install the emulated GPUs
+      - &keep-times
+        name: Keep the times of the sources this target was built of
+        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target-runtime/source-times.json
+
+      - name: Keep main's runtime target for every branch
+        if: github.ref == 'refs/heads/main' && steps.runtime-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/rust/target-runtime
+          key: ${{ steps.runtime-target.outputs.cache-primary-key }}
+
+  # What needs the plugin whole: JAX's programs on it, each check in one of the shares, and its own tests of several devices.
+  emulated:
+    name: JAX on the emulated B200 (${{ matrix.share }})
+    if: inputs.emulated != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ${{ fromJSON(inputs.emulated) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: *env
+    steps:
+      - *checkout
+      - *uv
+      - *lock
+      - *toolchain
+
+      - name: Restore the plugin's Cargo target
+        id: runtime-target
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/rust/target-runtime
+          key: runtime-plugin-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: runtime-plugin-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml') }}-
+
+      - *times
+
+      # What nvgpu-lean simulated before: a launch found here, by all its result depends on, is not simulated again.
+      - name: Restore the emulated GPUs' recorded launches
+        id: launch-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/nvgpu-launch-cache
+          key: runtime-nvgpu-launches-${{ matrix.share }}-5ef18eff0357-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            runtime-nvgpu-launches-${{ matrix.share }}-5ef18eff0357-
+
+      - *cuda
+
+      - name: Install the emulated GPUs
         env:
           BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-5ef18eff0357/nvgpu-lean-bundle.tar.gz
           SHA256: b17db43c369e298ac64f2682d127c9680baa6d10acea245ff14531e4893364a5
@@ -69,26 +158,55 @@ jobs:
           echo "$SHA256  bundle.tar.gz" | sha256sum -c -
           tar xzf bundle.tar.gz
 
-      - name: Run JAX on the PJRT plugin for CUDA, on the emulated B200
+      - id: jax-cuda
+        name: Run JAX on the PJRT plugin for CUDA, on the emulated B200
+        env:
+          SHARE: ${{ matrix.share }}
         run: |
           set -euo pipefail
-          CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --all-targets --locked --keep-going
           sh tools/rust_toolchain.sh cargo build --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked
-          python3 -m venv "$RUNNER_TEMP/jax"
+          uv venv -p 3.12 "$RUNNER_TEMP/jax"
           # Dew's JAX, which donates buffers on rime_cuda as it does on CUDA.
-          "$RUNNER_TEMP/jax/bin/pip" install --quiet --extra-index-url https://pypi.dewml.dev/simple \
+          uv pip install --python "$RUNNER_TEMP/jax/bin/python" --extra-index-url https://pypi.dewml.dev/simple \
             -r tools/jax_pin.txt
           target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
           export NVGPU_LEAN_GPU=b200
           . "$RUNNER_TEMP/nvgpu-lean/env.sh"
-          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --lib
-          # What needs four devices that run kernels and wait for each other, as nvgpu-lean's do, one test at a time.
-          # An interrupted rank may never enter the first barrier. Let its peers
-          # execute the cancellation path even when no fourth launch arrives.
-          NVGPU_LEAN_GPU=b200x4 NVGPU_LEAN_GANG_MS=5000 sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml \
-            --release --locked --lib -- --ignored running:: --test-threads=1
-          PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
-            "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py
+          if [ "$SHARE" = 1/2 ]; then
+            sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --lib
+            # What needs four devices that run kernels and wait for each other, as nvgpu-lean's do, one test at a time.
+            # An interrupted rank may never enter the first barrier. Let its peers
+            # execute the cancellation path even when no fourth launch arrives.
+            NVGPU_LEAN_GPU=b200x4 NVGPU_LEAN_GANG_MS=5000 sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml \
+              --release --locked --lib -- --ignored running:: --test-threads=1
+          fi
+          launches="$HOME/.cache/dew/nvgpu-launch-cache"
+          mkdir -p "$launches"
+          touch "$RUNNER_TEMP/began"
+          NVGPU_LEAN_LAUNCH_CACHE="$launches" PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
+            "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py --share "$SHARE"
+          # A launch recorded a week ago is simulated again where it is still asked for, so the cache keeps no kernel's
+          # every past.
+          find "$launches" -name '*.nvlc' -mtime +7 -delete
+          du -sh "$launches"
+          echo "recorded=$(find "$launches" -name '*.nvlc' -newer "$RUNNER_TEMP/began" | wc -l)" >> "$GITHUB_OUTPUT"
+
+      - *keep-times
+
+      - name: Keep main's plugin target for every branch
+        if: github.ref == 'refs/heads/main' && matrix.share == '1/2' && steps.runtime-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/rust/target-runtime
+          key: ${{ steps.runtime-target.outputs.cache-primary-key }}
+
+      # Some 30 MB, and most of what a branch's next run has to do again.
+      - name: Keep the emulated GPUs' recorded launches
+        if: steps.jax-cuda.outputs.recorded != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/nvgpu-launch-cache
+          key: ${{ steps.launch-cache.outputs.cache-primary-key }}
 
   # The numerics of whole kernels on the emulated GPUs (`b200`, `h100`, `a100-80`; tests/numerics.rs) take a runner 30
   # to 45 minutes a GPU, so they run apart from GitHub's shared jobs, with the wheels and the bundle pinned above.

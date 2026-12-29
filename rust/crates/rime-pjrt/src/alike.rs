@@ -51,7 +51,7 @@ pub(crate) fn check(
 
 /// Adds the conditions that devices have to agree on in `frame`, and all they are computed from by single operations.
 fn want(frame: &Frame, wanted: &mut HashSet<Value>) {
-    for Work { reads, writes, doing } in frame.work.iter().rev() {
+    for Work { reads, writes, doing, .. } in frame.work.iter().rev() {
         match doing {
             Doing::Agreed { shared, .. } if !shared => wanted.extend(reads),
             Doing::Node(_) if writes.iter().any(|value| wanted.contains(value)) => wanted.extend(reads),
@@ -92,7 +92,7 @@ impl Alike<'_> {
     /// when what is known of a loop's state no longer changes.
     fn frame(&mut self, frame: &Frame, args: Vec<Groups>, last: bool) -> Vec<Groups> {
         self.groups.extend(frame.args.iter().copied().zip(args));
-        for Work { reads, writes, doing } in &frame.work {
+        for Work { reads, writes, doing, .. } in &frame.work {
             let found = match doing {
                 Doing::Node(node) => self.node(node, reads),
                 Doing::Loops(_) | Doing::Phases(_) | Doing::Sort(_) | Doing::Zero => vec![self.of(reads); writes.len()],

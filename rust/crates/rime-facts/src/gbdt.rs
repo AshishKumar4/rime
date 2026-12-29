@@ -120,6 +120,52 @@ pub struct LaunchFeatureInput {
     pub warps: f64,
     pub live_regs: f64,
     pub shared_bytes_cta: u64,
+    /// Optional explicit chip-wide simultaneous CTA slots (e.g. `33 * 4 = 132` for GPC-limited
+    /// 4-CTA Blackwell clusters on 148 SMs). `None` uses `rates.sms * resident`.
+    pub wave_slots: Option<u64>,
+}
+
+/// Borrowed per-launch workload summary avoiding `Work` clones across pricing calls.
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchFeatureRef<'a> {
+    pub work: &'a Work,
+    pub programs: u64,
+    pub resident: u64,
+    pub warps: f64,
+    pub live_regs: f64,
+    pub shared_bytes_cta: u64,
+    pub wave_slots: Option<u64>,
+}
+
+/// Zero-allocation slice view over any per-launch workload representation.
+pub trait LaunchFeatureView {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_>;
+}
+
+impl LaunchFeatureInput {
+    pub fn as_ref(&self) -> LaunchFeatureRef<'_> {
+        LaunchFeatureRef {
+            work: &self.work,
+            programs: self.programs,
+            resident: self.resident,
+            warps: self.warps,
+            live_regs: self.live_regs,
+            shared_bytes_cta: self.shared_bytes_cta,
+            wave_slots: self.wave_slots,
+        }
+    }
+}
+
+impl LaunchFeatureView for LaunchFeatureInput {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_> {
+        self.as_ref()
+    }
+}
+
+impl LaunchFeatureView for LaunchFeatureRef<'_> {
+    fn as_feature_ref(&self) -> LaunchFeatureRef<'_> {
+        *self
+    }
 }
 
 /// Computes the `nvgpu-lean` physics runtime bound (seconds) and the canonical 23 dimensionless
@@ -291,6 +337,16 @@ pub(crate) fn launch_features(
     sm_clock_mhz: Option<f64>,
     compulsory_l2: impl Fn(&Work) -> f64,
 ) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
+    launch_features_from(facts, launches, rime_seconds, sm_clock_mhz, compulsory_l2)
+}
+
+pub(crate) fn launch_features_from<T: LaunchFeatureView>(
+    facts: &NvgpuLeanFacts,
+    launches: &[T],
+    rime_seconds: Option<f64>,
+    sm_clock_mhz: Option<f64>,
+    compulsory_l2: impl Fn(&Work) -> f64,
+) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
     if launches.is_empty() {
         return Err(BoundsError::InvalidModel(
             "extract_residual_features requires at least one launch".into(),
@@ -336,8 +392,9 @@ pub(crate) fn launch_features(
     let mut max_regs_per_thread = 0.0f64;
     let mut max_smem_pressure = 0.0f64;
 
-    for launch in launches {
-        let w = &launch.work;
+    for entry in launches {
+        let launch = entry.as_feature_ref();
+        let w = launch.work;
         let t_dram = demand_time(w.device_bytes, Some(rates.dram_per_s), "device_bytes")?;
         let t_l2 = demand_time(w.l2_bytes, rates.l2_per_s, "l2_bytes")?;
         let t_shared = demand_time(w.shared_bytes, rates.shared_per_s, "shared_bytes")?;
@@ -375,7 +432,10 @@ pub(crate) fn launch_features(
 
         let programs = launch.programs.max(1) as f64;
         let resident = launch.resident.max(1);
-        let slots = rates.sms * (resident as f64);
+        let slots = launch
+            .wave_slots
+            .filter(|&s| s > 0)
+            .map_or(rates.sms * (resident as f64), |s| s as f64);
         let waves = programs / slots;
         let tail = if waves > 0.0 {
             waves.ceil() / waves
@@ -1488,6 +1548,7 @@ mod tests {
             warps: 8.0,
             live_regs: 128.0,
             shared_bytes_cta: 65_536,
+            wave_slots: None,
         };
         for sku in ["a100-40", "a100-80", "h100", "h200", "gh200", "b200", "b300"] {
             let mut launch = base_launch.clone();
@@ -1556,6 +1617,7 @@ mod tests {
             warps: 8.0,
             live_regs: 64.0,
             shared_bytes_cta: 0,
+            wave_slots: None,
         };
         let (tf32_s, tf32_f) = extract_residual_features("b300", &[pure_tf32], None, None).unwrap();
         let tf32_rate =
@@ -1580,6 +1642,7 @@ mod tests {
             warps: 8.0,
             live_regs: 64.0,
             shared_bytes_cta: 0,
+            wave_slots: None,
         };
         let (mixed_s, mixed_f) =
             extract_residual_features("b300", &[mixed_bf16_tf32], None, None).unwrap();
@@ -1604,6 +1667,7 @@ mod tests {
                 warps: 8.0,
                 live_regs: 64.0,
                 shared_bytes_cta: 0,
+                wave_slots: None,
             };
             let (s, f) = extract_residual_features("b300", &[inp], None, None).unwrap();
             let exp_s = amt / rate + b300_gap;
@@ -1624,6 +1688,7 @@ mod tests {
             warps: 4.0,
             live_regs: 32.0,
             shared_bytes_cta: 0,
+            wave_slots: None,
         };
         assert!(extract_residual_features("a100-80", &[fp8_work], None, None).is_err());
         let fp4_work = LaunchFeatureInput {
@@ -1633,6 +1698,7 @@ mod tests {
             warps: 4.0,
             live_regs: 32.0,
             shared_bytes_cta: 0,
+            wave_slots: None,
         };
         assert!(extract_residual_features("h100", &[fp4_work], None, None).is_err());
         let k96_work = LaunchFeatureInput {
@@ -1642,6 +1708,7 @@ mod tests {
             warps: 4.0,
             live_regs: 32.0,
             shared_bytes_cta: 0,
+            wave_slots: None,
         };
         assert!(extract_residual_features("b200", &[k96_work], None, None).is_err());
 
@@ -1654,6 +1721,7 @@ mod tests {
             warps: 4.0,
             live_regs: 32.0,
             shared_bytes_cta: 0,
+            wave_slots: None,
         };
         let (b300_exp_s, _) =
             extract_residual_features("b300", std::slice::from_ref(&exp_launch), None, None).unwrap();
@@ -1684,6 +1752,7 @@ mod tests {
             warps: 4.0,
             live_regs: 32.0,
             shared_bytes_cta: 0,
+            wave_slots: None,
         };
         let (issue_s, issue_f) =
             extract_residual_features("b300", &[issue_launch], None, None).unwrap();
@@ -1701,6 +1770,7 @@ mod tests {
             warps: 32.0,       // 1024 threads * 1 resident = 1024/2048 = 0.5 occupancy
             live_regs: 64.0,   // 64 * 1024 * 1 / 65536 = 1.0 reg pressure
             shared_bytes_cta: 100_000, // 100_000 * 1 / smem_per_sm
+            wave_slots: None,
         };
         let narrow_high_res = LaunchFeatureInput {
             work: Work { device_bytes: 1.0e8, ..Work::default() },
@@ -1709,6 +1779,7 @@ mod tests {
             warps: 4.0,        // 128 threads * 8 resident = 1024/2048 = 0.5 occupancy
             live_regs: 32.0,   // 32 * 128 * 8 / 65536 = 0.5 reg pressure
             shared_bytes_cta: 8_000, // 8_000 * 8 = 64_000 / smem_per_sm
+            wave_slots: None,
         };
         let (_, het_f) = extract_residual_features(
             "b300",
