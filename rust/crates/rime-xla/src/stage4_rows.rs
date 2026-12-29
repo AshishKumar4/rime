@@ -1373,6 +1373,7 @@ impl Stage4RowsPlan {
                         matches!(opts.group_score, RouterGroupScore::Max),
                         opts.excluded_group_score_bits.is_some(),
                         opts.atomic_counts,
+                        opts.single_cta_experts > 0,
                     ]));
                     write_wire(&mut out, &opts.expert_groups)?;
                     write_wire(&mut out, &opts.groups_per_token)?;
@@ -1381,6 +1382,9 @@ impl Stage4RowsPlan {
                     }
                     write_wire(&mut out, &opts.weight_sum_epsilon_bits)?;
                     write_wire(&mut out, &opts.weight_sum_min_bits)?;
+                    if opts.single_cta_experts > 0 {
+                        write_wire(&mut out, &opts.single_cta_experts)?;
+                    }
                 }
             }
             Self::GatherRow { spec } => {
@@ -1935,7 +1939,7 @@ impl Stage4RowsPlan {
                 let threads_per_block = cur.read_u32()?;
                 let opts = if (flags & (1 << 4)) != 0 {
                     let score_function: RouterScore = cur.read_wire()?;
-                    let opt_flags = cur.read_flags_u8(5, "Router opt_flags")?;
+                    let opt_flags = cur.read_flags_u8(6, "Router opt_flags")?;
                     let expert_groups = cur.read_u32()?;
                     let groups_per_token = cur.read_u32()?;
                     let excluded_group_score_bits = if (opt_flags & (1 << 3)) != 0 {
@@ -1945,6 +1949,17 @@ impl Stage4RowsPlan {
                     };
                     let weight_sum_epsilon_bits = cur.read_u32()?;
                     let weight_sum_min_bits = cur.read_u32()?;
+                    let single_cta_experts = if (opt_flags & (1 << 5)) != 0 {
+                        let e = cur.read_u32()?;
+                        if e == 0 {
+                            return Err(XlaError::Wire(
+                                "non-canonical Router single_cta_experts == 0 with flag set".into(),
+                            ));
+                        }
+                        e
+                    } else {
+                        0
+                    };
                     let decoded = RouterOptions {
                         score_function,
                         has_bias: (opt_flags & 1) != 0,
@@ -1960,6 +1975,7 @@ impl Stage4RowsPlan {
                         weight_sum_epsilon_bits,
                         weight_sum_min_bits,
                         atomic_counts: (opt_flags & (1 << 4)) != 0,
+                        single_cta_experts,
                     };
                     if decoded.is_default() {
                         return Err(XlaError::Wire(
@@ -3370,31 +3386,68 @@ fn build_rows_plan(
                     }
                 }
             }
-            let atomic_counts = emit_counts
-                && req.operands.first().is_some_and(|op0| op0.dims.first().copied().unwrap_or(1) > 1);
-            Stage4RowsPlan::Router {
-                spec: RouterSpec {
-                    target_sm,
-                    top_k,
-                    renormalize,
-                    emit_counts,
-                    accurate,
-                    uses_pdl,
-                    threads_per_block: threads,
-                },
-                opts: RouterOptions {
-                    score_function,
-                    has_bias,
-                    bias_in_weights,
-                    expert_groups,
-                    groups_per_token,
-                    group_score,
-                    excluded_group_score_bits,
-                    weight_sum_epsilon_bits: weps.to_bits(),
-                    weight_sum_min_bits: wmin.to_bits(),
-                    atomic_counts,
-                },
+            let (rows, experts) = req
+                .operands
+                .first()
+                .filter(|op0| op0.dims.len() == 2)
+                .map_or((1u64, 0u64), |op0| (op0.dims[0], op0.dims[1]));
+            let spec = RouterSpec {
+                target_sm,
+                top_k,
+                renormalize,
+                emit_counts,
+                accurate,
+                uses_pdl,
+                threads_per_block: threads,
+            };
+            let mut opts = RouterOptions {
+                score_function,
+                has_bias,
+                bias_in_weights,
+                expert_groups,
+                groups_per_token,
+                group_score,
+                excluded_group_score_bits,
+                weight_sum_epsilon_bits: weps.to_bits(),
+                weight_sum_min_bits: wmin.to_bits(),
+                atomic_counts: emit_counts && rows > 1,
+                single_cta_experts: 0,
+            };
+            // Price single-CTA zero-memset router against multi-CTA + global memset so small-M
+            // serving decode computes counts locally in SMEM and overwrites global `p_counts`
+            // directly without a separate memset launch.
+            if emit_counts
+                && rows > 1
+                && let (Ok(rows_u32), Ok(exp_u32)) = (u32::try_from(rows), u32::try_from(experts))
+                && let Ok(facts) =
+                    device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
+            {
+                let single_opts = RouterOptions {
+                    atomic_counts: false,
+                    single_cta_experts: exp_u32,
+                    ..opts
+                };
+                if rime_ptx::codegen::rows::router_single_cta_eligible(spec, single_opts, facts) {
+                    let single_s = rime_ptx::codegen::cost::row_plan_seconds(
+                        RowPriceSpec::Router(spec, single_opts),
+                        rows_u32,
+                        exp_u32,
+                        &facts,
+                    )
+                    .ok();
+                    let atomic_s = rime_ptx::codegen::cost::row_plan_seconds(
+                        RowPriceSpec::Router(spec, opts),
+                        rows_u32,
+                        exp_u32,
+                        &facts,
+                    )
+                    .ok();
+                    if matches!((single_s, atomic_s), (Some(s), Some(a)) if s <= a) {
+                        opts = single_opts;
+                    }
+                }
             }
+            Stage4RowsPlan::Router { spec, opts }
         }
         COMPOSITE_GATHER_ROW => {
             let Some(io_dtype) = first_io else {
@@ -4217,6 +4270,29 @@ mod tests {
         assert!(ds_router.arg_bindings.contains(&KernelArgBinding::Operand(1)));
         assert!(ds_router.arg_bindings.contains(&KernelArgBinding::ScalarU32(32)));
         assert!(ds_router.arg_bindings.contains(&KernelArgBinding::ScalarU32(256)));
+
+        // 4c. Small-M serving decode router (`M=64, E=128, top_k=8, emit_counts=true`) selects
+        //     the single-CTA zero-memset path (`grid = [1, 1, 1]`, zero `zeroed_output_indices`).
+        let dec_router = plan_and_compile(
+            COMPOSITE_ROUTER,
+            vec![tensor(Dtype::F32, &[64, 128], false)],
+            vec![
+                tensor(Dtype::F32, &[64, 8], false),
+                tensor(Dtype::S32, &[64, 8], false),
+                tensor(Dtype::F32, &[64, 128], false),
+                tensor(Dtype::S32, &[128], false),
+            ],
+            vec![
+                ("top_k", AttrValue::I64(8)),
+                ("renormalize", AttrValue::Bool(true)),
+                ("emit_counts", AttrValue::Bool(true)),
+            ],
+        );
+        assert_eq!(dec_router.grid_dims, [1, 1, 1]);
+        assert!(
+            dec_router.zeroed_output_indices.is_empty(),
+            "small-M serving router must not request a pre-launch memset"
+        );
 
         // 5. CompileKernelResponse wire roundtrip preserves mixed buffer + scalar bindings!
         let norm_resp = CompileKernelResponse {

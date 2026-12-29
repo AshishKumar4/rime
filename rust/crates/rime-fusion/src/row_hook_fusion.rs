@@ -491,6 +491,7 @@ fn compile_forward_norm_epilogue(
         target,
         y_val,
         &compiled.sides,
+        &compiled.outputs,
         &region.region_set,
     );
     if options.use_cost_gate && saved_s <= 0.0 {

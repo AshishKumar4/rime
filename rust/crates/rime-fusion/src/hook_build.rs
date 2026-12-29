@@ -601,7 +601,7 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
         }
         return None;
     }
-    if grid.matches_element_grid(shape) || grid.matches_total_elements(shape) {
+    if grid.matches_element_grid(shape) {
         return Some((Index::ELEMENT, vec![grid.rows, grid.cols]));
     }
     // Check `[..., H]` where leading axes multiply to `rows` and `cols % H == 0` -> column-blocked

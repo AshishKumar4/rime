@@ -2595,6 +2595,32 @@ mod tests {
             }
         }
 
+        // 2d. Skinny `[4096, 3, 2] @ [4096, 2, 2304]` BF16 cross-pass depth mixture fuses cleanly
+        //     into `rime.batched_gemm(b_layout="kn")` via the vectorized SIMT small-contraction plan.
+        {
+            let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4096, 3, 2])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4096, 2, 2304])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0],
+                    rhs_batch: vec![0],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![1],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [4096, 3, 2304])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, b300, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("kn".into())));
+            assert_eq!(rep.results[0].composite_dims, vec![4096, 3, 2304]);
+        }
+
         // A private A prologue can save the input pass or cost more
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.

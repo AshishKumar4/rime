@@ -77,6 +77,7 @@ pub use quantize::{
     emit_gather_row_ptx_with_facts, emit_router_ptx, emit_router_ptx_with_facts,
     emit_router_ptx_with_options, plan_block_quantize_with_facts, plan_block_quantize_with_options,
     plan_gather_row_with_facts, plan_router_with_facts, plan_router_with_options,
+    router_single_cta_eligible,
 };
 pub use row_map::{
     RowMapOut, RowMapSpec, emit_row_map_ptx_with_facts, plan_row_map_with_facts,
@@ -4587,6 +4588,7 @@ mod tests {
                     weight_sum_epsilon_bits: 1e-20f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
                     atomic_counts: false,
+                    single_cta_experts: 0,
                 },
             ),
             // DeepSeek-V3 uncached (E > 8 * stride): tests global fallback with bias + groups + linear renorm
@@ -4608,6 +4610,7 @@ mod tests {
                     weight_sum_epsilon_bits: 1e-20f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
                     atomic_counts: false,
+                    single_cta_experts: 0,
                 },
             ),
             // DeepSeek-V4.1 sqrt(softplus) + bias_in_weights + max group score + weight_sum_min + top_k > 32
@@ -4629,6 +4632,7 @@ mod tests {
                     weight_sum_epsilon_bits: 1e-6f32.to_bits(),
                     weight_sum_min_bits: 0.25f32.to_bits(),
                     atomic_counts: false,
+                    single_cta_experts: 0,
                 },
             ),
             // Softmax + bias (not in weights) + unrenormalized
@@ -4650,6 +4654,7 @@ mod tests {
                     weight_sum_epsilon_bits: 0.0f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
                     atomic_counts: false,
+                    single_cta_experts: 0,
                 },
             ),
         ];
@@ -4847,6 +4852,7 @@ mod tests {
                 weight_sum_epsilon_bits: eps_val.to_bits(),
                 weight_sum_min_bits: 0.0f32.to_bits(),
                 atomic_counts: true,
+                single_cta_experts: 0,
             };
             let spec = RouterSpec {
                 target_sm: sm,
@@ -8465,6 +8471,261 @@ mod tests {
         }
         for i in 0..period * cols {
             assert!((got_dw[i] as f64 - ref_dw[i]).abs() <= 1e-3, "two-chunk dw[{i}] got={} ref={}", got_dw[i], ref_dw[i]);
+        }
+    }
+
+    /// Behavioral float64 witness for the single-CTA zero-memset warp-per-token router path:
+    /// verifies `zeroed_ret_indices.is_empty()`, `grid == [1, 1, 1]`, SMEM histogram accumulation
+    /// with direct global overwrite on poisoned `0xCD` `p_counts` across register-cached `E=128`,
+    /// grouped `E=256 (G=8, Top2)`, and global-strided `E=300` (> 256), plus B300 cost ranking.
+    #[test]
+    fn single_cta_zero_memset_small_m_router_behavioral_ptx_eval() {
+        use crate::codegen::cost::{RowPriceSpec, row_plan_seconds};
+
+        let sm = TargetSm::Sm103a;
+        let b300 = NvidiaTargetFacts::for_sm(sm).unwrap();
+
+        // 1. B300 pricing: single-CTA zero-memset beats multi-CTA + memset on serving decode
+        //    (`M=64, E=128`), while multi-CTA wins on large prefill (`M=4096, E=128`).
+        let base_spec = RouterSpec {
+            target_sm: sm,
+            top_k: 8,
+            renormalize: true,
+            emit_counts: true,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+        };
+        let single_opts = RouterOptions {
+            atomic_counts: false,
+            single_cta_experts: 128,
+            ..RouterOptions::default()
+        };
+        let atomic_opts = RouterOptions {
+            atomic_counts: true,
+            single_cta_experts: 0,
+            ..RouterOptions::default()
+        };
+        assert!(router_single_cta_eligible(base_spec, single_opts, b300));
+        let s_dec = row_plan_seconds(RowPriceSpec::Router(base_spec, single_opts), 64, 128, &b300).unwrap();
+        let a_dec = row_plan_seconds(RowPriceSpec::Router(base_spec, atomic_opts), 64, 128, &b300).unwrap();
+        assert!(
+            s_dec < a_dec,
+            "single-CTA zero-memset router ({s_dec:.3e}s) must beat atomic+memset ({a_dec:.3e}s) at M=64 E=128"
+        );
+        let s_pre = row_plan_seconds(RowPriceSpec::Router(base_spec, single_opts), 4096, 128, &b300).unwrap();
+        let a_pre = row_plan_seconds(RowPriceSpec::Router(base_spec, atomic_opts), 4096, 128, &b300).unwrap();
+        assert!(
+            a_pre < s_pre,
+            "multi-CTA router ({a_pre:.3e}s) must beat single-CTA ({s_pre:.3e}s) at M=4096 E=128"
+        );
+
+        let order_key_f64 = |v: f64| -> u64 {
+            let n = v + 0.0f64;
+            if n.is_nan() {
+                return u64::MAX;
+            }
+            let b = n.to_bits();
+            if b >= 0x8000_0000_0000_0000 { b ^ u64::MAX } else { b ^ 0x8000_0000_0000_0000 }
+        };
+
+        // 2. Behavioral PTX execution on poisoned `0xCD` `p_counts` across:
+        //    (a) Register-cached `M=19, E=128, top_k=8` Softmax renorm (partial warp tail)
+        //    (b) Grouped `M=11, E=256, G=8 -> 4, Top2, Sigmoid + bias, top_k=8`
+        //    (c) Global-strided `M=5, E=300, top_k=4` Softmax renorm (`E > 256`)
+        for (label, rows, experts, top_k, opts) in [
+            (
+                "cached_128_softmax",
+                19usize,
+                128usize,
+                8u32,
+                RouterOptions {
+                    atomic_counts: false,
+                    single_cta_experts: 128,
+                    ..RouterOptions::default()
+                },
+            ),
+            (
+                "grouped_256_sigmoid_bias",
+                11usize,
+                256usize,
+                8u32,
+                RouterOptions {
+                    score_function: RouterScore::Sigmoid,
+                    has_bias: true,
+                    bias_in_weights: false,
+                    expert_groups: 8,
+                    groups_per_token: 4,
+                    group_score: RouterGroupScore::Top2,
+                    excluded_group_score_bits: Some(0.0f32.to_bits()),
+                    weight_sum_epsilon_bits: 1e-6f32.to_bits(),
+                    weight_sum_min_bits: 0.0f32.to_bits(),
+                    atomic_counts: false,
+                    single_cta_experts: 256,
+                },
+            ),
+            (
+                "uncached_300_softmax",
+                5usize,
+                300usize,
+                4u32,
+                RouterOptions {
+                    atomic_counts: false,
+                    single_cta_experts: 300,
+                    ..RouterOptions::default()
+                },
+            ),
+        ] {
+            let spec = RouterSpec {
+                target_sm: sm,
+                top_k,
+                renormalize: true,
+                emit_counts: true,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 128,
+            };
+            let planned = plan_router_with_options(spec, opts, b300).unwrap();
+            let kern = emit_router_ptx_with_options(spec, opts, b300).unwrap();
+            assert!(
+                planned.formal_abi.zeroed_ret_indices.is_empty()
+                    && kern.formal_abi.zeroed_ret_indices.is_empty(),
+                "{label}: single-CTA router must require zero pre-zeroing memset"
+            );
+            assert_eq!(
+                kern.formal_abi.grid_rules,
+                [
+                    crate::codegen::abi::GridDimRule::Fixed(1),
+                    crate::codegen::abi::GridDimRule::Fixed(1),
+                    crate::codegen::abi::GridDimRule::Fixed(1),
+                ],
+                "{label}: single-CTA router must launch [1, 1, 1]"
+            );
+            assert!(kern.ptx_text.contains("atom.shared.add.u32"));
+            assert!(!kern.ptx_text.contains("red.global.add.u32"));
+
+            let logits: Vec<f32> = (0..rows * experts)
+                .map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.0625)
+                .collect();
+            let bias: Vec<f32> = (0..experts)
+                .map(|e| (((e * 17 + 3) % 31) as f32 - 15.0) * 0.03125)
+                .collect();
+            // Poison `p_counts` with `0xCD` to prove zero memset is required.
+            let poisoned_counts = vec![0xCDu8; experts * 4];
+            let mut params = vec![("p_logits", ParamVal::Buf(0))];
+            let mut buffers = vec![f32_bytes(&logits)];
+            if opts.has_bias {
+                params.push(("p_bias", ParamVal::Buf(buffers.len())));
+                buffers.push(f32_bytes(&bias));
+            }
+            let w_idx = buffers.len();
+            params.push(("p_weights", ParamVal::Buf(w_idx)));
+            buffers.push(vec![0u8; rows * (top_k as usize) * 4]);
+            let i_idx = buffers.len();
+            params.push(("p_indices", ParamVal::Buf(i_idx)));
+            buffers.push(vec![0u8; rows * (top_k as usize) * 4]);
+            let s_idx = buffers.len();
+            params.push(("p_scores", ParamVal::Buf(s_idx)));
+            buffers.push(vec![0u8; rows * experts * 4]);
+            let c_idx = buffers.len();
+            params.push(("p_counts", ParamVal::Buf(c_idx)));
+            buffers.push(poisoned_counts);
+            params.push(("p_rows", ParamVal::U32(rows as u32)));
+            params.push(("p_experts", ParamVal::U32(experts as u32)));
+
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [1, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                buffers,
+            );
+            let got_w = read_f32s(&res.buffers[w_idx]);
+            let got_i = read_u32s(&res.buffers[i_idx]);
+            let got_s = read_f32s(&res.buffers[s_idx]);
+            let got_c = read_u32s(&res.buffers[c_idx]);
+
+            let mut ref_counts = vec![0u32; experts];
+            for r in 0..rows {
+                let row_logits = &logits[r * experts..(r + 1) * experts];
+                let scores: Vec<f64> = match opts.score_function {
+                    RouterScore::Softmax => {
+                        let max_l = row_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                        let exps: Vec<f64> = row_logits.iter().map(|&x| (f64::from(x) - max_l).exp()).collect();
+                        let sum: f64 = exps.iter().sum();
+                        exps.into_iter().map(|e| e / sum).collect()
+                    }
+                    RouterScore::Sigmoid => {
+                        row_logits.iter().map(|&x| 1.0 / (1.0 + (-f64::from(x)).exp())).collect()
+                    }
+                    RouterScore::SqrtSoftplus => unreachable!(),
+                };
+                for e in 0..experts {
+                    assert!(
+                        (f64::from(got_s[r * experts + e]) - scores[e]).abs() < 1e-4,
+                        "{label} score[{r},{e}] got={} ref={}",
+                        got_s[r * experts + e],
+                        scores[e]
+                    );
+                }
+                let mut sel: Vec<f64> = (0..experts)
+                    .map(|e| scores[e] + if opts.has_bias { f64::from(bias[e]) } else { 0.0 })
+                    .collect();
+                if opts.expert_groups > 1 {
+                    let g_cnt = opts.expert_groups as usize;
+                    let pg = experts / g_cnt;
+                    let mut gscores: Vec<(u64, usize)> = (0..g_cnt)
+                        .map(|g| {
+                            let mut vals: Vec<(u64, f64)> = (0..pg)
+                                .map(|j| {
+                                    let v = sel[g * pg + j];
+                                    (order_key_f64(v), v)
+                                })
+                                .collect();
+                            vals.sort_by(|a, b| b.0.cmp(&a.0));
+                            let gs = vals[0].1 + vals[1].1;
+                            (order_key_f64(gs), g)
+                        })
+                        .collect();
+                    gscores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let mut keep = vec![false; g_cnt];
+                    for &(_, g) in gscores.iter().take(opts.groups_per_token as usize) {
+                        keep[g] = true;
+                    }
+                    for g in 0..g_cnt {
+                        if !keep[g] {
+                            for j in 0..pg {
+                                sel[g * pg + j] = 0.0;
+                            }
+                        }
+                    }
+                }
+                let mut order: Vec<(u64, usize)> = (0..experts)
+                    .map(|e| (order_key_f64(sel[e]), e))
+                    .collect();
+                order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let chosen: Vec<usize> = order.iter().take(top_k as usize).map(|&(_, e)| e).collect();
+                for (k_i, &e) in chosen.iter().enumerate() {
+                    assert_eq!(got_i[r * (top_k as usize) + k_i], e as u32, "{label} idx[{r},{k_i}]");
+                    ref_counts[e] += 1;
+                }
+                let ref_w: Vec<f64> = if matches!(opts.score_function, RouterScore::Softmax) {
+                    let max_l = chosen.iter().map(|&e| f64::from(row_logits[e])).fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = chosen.iter().map(|&e| (f64::from(row_logits[e]) - max_l).exp()).collect();
+                    let sum: f64 = exps.iter().sum();
+                    exps.into_iter().map(|v| v / sum).collect()
+                } else {
+                    let eps = f64::from(f32::from_bits(opts.weight_sum_epsilon_bits));
+                    let sum: f64 = chosen.iter().map(|&e| scores[e]).sum::<f64>() + eps;
+                    chosen.iter().map(|&e| scores[e] / sum).collect()
+                };
+                for (k_i, &want) in ref_w.iter().enumerate() {
+                    let got = f64::from(got_w[r * (top_k as usize) + k_i]);
+                    assert!((got - want).abs() < 1e-4, "{label} w[{r},{k_i}] got={got} want={want}");
+                }
+            }
+            assert_eq!(got_c, ref_counts, "{label} expert counts mismatch");
         }
     }
 }

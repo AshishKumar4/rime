@@ -1511,15 +1511,19 @@ fn emit_scaled_e2m1_codes(
         && !outs.iter().any(|o| o == &codes[0].0);
     if scaled.hw {
         debug_assert!(contiguous_8);
-        body.push(format!("mov.b32 {{%b8_sg0, %b8_sg1, %b8_sg2, %b8_sg3}}, {};", codes[0].0));
-        for (j, out) in outs.iter().enumerate() {
-            body.push(format!("cvt.rn.f16x2.e2m1x2 %r_sg_pa, %b8_sg{j};"));
-            body.push("and.b32 %r_sg_pb, %r_sg_pa, 0x80008000;".into());
-            body.push("and.b32 %r_sg_pa, %r_sg_pa, 0x7FFF7FFF;".into());
-            body.push("shr.u32 %r_sg_pa, %r_sg_pa, 3;".into());
-            body.push("or.b32 %r_sg_pa, %r_sg_pa, %r_sg_pb;".into());
-            emit_scaled_e2m1_fma(body, out, "%r_sg_pa", scaled);
-        }
+        super::weight_only::emit_nvfp4_hw_bf16x2_word(
+            body,
+            &codes[0].0,
+            ["%b8_sg0", "%b8_sg1", "%b8_sg2", "%b8_sg3"],
+            [outs[0].as_str(), outs[1].as_str(), outs[2].as_str(), outs[3].as_str()],
+            super::weight_only::Nvfp4HwRegs {
+                tmp_a: "%r_sg_pa",
+                tmp_b: "%r_sg_pb",
+                ps: "%r_sg_ps",
+                pz: "%r_sg_pz",
+                lift_pk: (!scaled.raised).then_some("%r_sg_pk"),
+            },
+        );
         return;
     }
     if contiguous_8 {

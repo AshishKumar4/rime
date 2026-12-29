@@ -372,8 +372,13 @@ fn a_product_of_few_rows_is_exact_whole_and_in_parts() {
         let mut step = Step::new();
         let args = [step.tensor(&pops[0]), step.tensor(&pops[1])];
         let out_v = step.tensor(&out);
-        let scratch = step.workspace(BufferDType::F32, &[pm, pn]).unwrap();
-        step.zero(scratch).unwrap();
+        let scratch = if pair.partial_splits > 1 {
+            step.workspace(BufferDType::F32, &[u64::from(pair.partial_splits), pm, pn]).unwrap()
+        } else {
+            let s = step.workspace(BufferDType::F32, &[pm, pn]).unwrap();
+            step.zero(s).unwrap();
+            s
+        };
         step.launch_with_scratch(&sums_k, &args, &[], &[(scratch, 0)], &[]).unwrap();
         step.launch_with_scratch(&finish_k, &args, &[out_v], &[(scratch, 0)], &[]).unwrap();
         let mut graph = gpu.compile(&mut stream, step).unwrap();

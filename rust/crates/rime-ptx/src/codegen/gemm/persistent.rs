@@ -410,14 +410,14 @@ const fn uses_dense_split_k(
 }
 
 /// Which of a dense product's launches a kernel is: the whole product, or one of the two a split depth takes where the
-/// product's own kernel cannot add its parts (`split_sums`): the parts' FP32 sums added into a scratch buffer of zeros,
-/// `[M, N]` (`Sums`), then their finish, the epilogue taken from them (`Finish`, `build_dense_finish`).
-/// A finish's block (`build_dense_finish`) has `threads` threads, which walk a row's columns side by side.
+/// product's own kernel cannot add its parts (`split_sums`): the parts' FP32 sums either atomically added into a
+/// zeroed `[M, N]` scratch (`Sums { partials: false }`) or overwritten into independent unzeroed `[splits, M, N]`
+/// planes (`Sums { partials: true }`), then their finish (`Finish`, `build_dense_finish`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Launch {
     Whole,
-    Sums,
-    Finish { threads: u32, col_blocks: u32 },
+    Sums { partials: bool },
+    Finish { threads: u32, col_blocks: u32, partial_splits: u32 },
 }
 
 impl Launch {
@@ -430,6 +430,35 @@ impl Launch {
     fn finishes(self) -> bool {
         matches!(self, Self::Finish { .. })
     }
+
+    fn is_sums(self) -> bool {
+        matches!(self, Self::Sums { .. })
+    }
+
+    fn is_partial_sums(self) -> bool {
+        matches!(self, Self::Sums { partials: true })
+    }
+}
+
+/// Whether a Blackwell `tcgen05` split-K sums launch can overwrite independent `[splits, M, N]`
+/// unzeroed FP32 partial planes (zero memset, zero global atomics), with every byte provably
+/// covered by an exact 2D affine tile grid `[tiles_n, tiles_m, splits]`.
+fn split_partials_eligible(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+) -> bool {
+    matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && plan.splits > 1
+        && plan.cluster_ctas == 1
+        && !plan.uses_cta_group_2
+        && !plan.uses_clc
+        && !req.dtype.is_block_scaled_fp4()
+        && !req.scale_mode.is_per_step()
+        && req.k.div_ceil(plan.tile_k) >= plan.splits
+        && (req.m <= plan.tile_m || req.m.is_multiple_of(plan.tile_m))
+        && req.n.is_multiple_of(plan.tile_n)
+        && req.n.is_multiple_of(4)
 }
 
 /// The threads of a single-block finish row (`grouped.rs` TGMM split-finish and `finish_geometry` fallback).
@@ -456,7 +485,7 @@ fn finish_vectorized_v4(spec: Stage4GemmSpec, hooks: Hooks<'_>) -> bool {
 /// `(threads, col_blocks)` of a finish block (`Launch::Finish`): jointly prices warp-multiple CTA widths
 /// (`32, 64, 128, 256`) and exact `grid.y` column partitions (`work_cols % (threads * col_blocks) == 0`)
 /// to saturate the GPU's SMs when `m < multiprocessors`, preferring wider blocks once SMs are filled.
-fn finish_geometry(m: u32, work_cols: u32, facts: NvidiaTargetFacts) -> (u32, u32) {
+pub(crate) fn finish_geometry(m: u32, work_cols: u32, facts: NvidiaTargetFacts) -> (u32, u32) {
     let single = (finish_threads(work_cols, facts), 1);
     if m >= facts.multiprocessors || work_cols <= 32 {
         return single;
@@ -501,10 +530,12 @@ fn finish_geometry(m: u32, work_cols: u32, facts: NvidiaTargetFacts) -> (u32, u3
     best
 }
 
-/// The bytes of a dense product's FP32 sums, `[M, N]`, which a split depth's parts add into (`Launch::Sums`).
-fn sums_bytes(req: GemmPlanRequest) -> Result<u64, GemmPlanError> {
-    u64::from(req.m)
-        .checked_mul(u64::from(req.n))
+/// The bytes of a dense product's FP32 sums (`[partial_splits, M, N]`), which a split depth's parts
+/// write (`Launch::Sums`): `partial_splits == 1` for atomic `[M, N]`, `splits` for independent partials.
+fn sums_bytes(req: GemmPlanRequest, partial_splits: u32) -> Result<u64, GemmPlanError> {
+    u64::from(partial_splits.max(1))
+        .checked_mul(u64::from(req.m))
+        .and_then(|elements| elements.checked_mul(u64::from(req.n)))
         .and_then(|elements| elements.checked_mul(4))
         .ok_or(GemmPlanError::InvalidDimensions)
 }
@@ -1078,11 +1109,23 @@ fn build_stage4_gemm_abi_and_params(
             same_dtype_as_arg: b_same_as_a,
         },
     ];
-    if launch.finishes() {
-        // A finish of the planned product's shape, its extents fixed, as the sums it reads were planned at
-        // (`Stage4GemmPlan`): its addresses of the sums, rows of N, affine in its blocks.
+    if launch.finishes() || launch.is_partial_sums() {
+        // Fix M and N to the planned product's shape so both `[splits, M, N]` partial stores and
+        // finish reads have exact affine strides in `protocol.rs` / `machine/affine.rs`.
         arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
         arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(req.n.into());
+    }
+    if launch.is_partial_sums() {
+        // Guarantee every split `0..splits` executes >= 1 K-tile so all `[splits, M, N]` bytes are written.
+        let mul = match arg_specs[0].dims[1] {
+            DimConstraint::MultipleOf(m) | DimConstraint::LogicalMultipleOf(m) => m.max(1),
+            DimConstraint::AtLeastMultipleOf { mul, .. } => mul.max(1),
+            _ => 1,
+        };
+        let min_k = (plan.splits.saturating_sub(1))
+            .saturating_mul(plan.tile_k)
+            .saturating_add(1);
+        arg_specs[0].dims[1] = DimConstraint::AtLeastMultipleOf { min: min_k, mul };
     }
     if tma_box_m < tile_box_m {
         // A's box holds its rows, and no more of them.
@@ -1221,18 +1264,24 @@ fn build_stage4_gemm_abi_and_params(
             required: false,
         });
     }
-    // The product's FP32 sums, `[M, N]` (A's rows, B's), in scratch: a split depth's parts add into them
-    // (`Launch::Sums`, into zeros the call lays), its finish reads them.
+    // The product's FP32 sums in scratch: either `[M, N]` zeroed for atomic `red.global.add`
+    // (`Launch::Sums { partials: false }`), or `[splits, M, N]` unzeroed overwrite
+    // (`Launch::Sums { partials: true }`, zero memset, zero atomics), read by `Launch::Finish`.
+    let partial_planes = match launch {
+        Launch::Sums { partials: true } => plan.splits.max(1),
+        Launch::Finish { partial_splits, .. } => partial_splits.max(1),
+        _ => 1,
+    };
     let sums = || FormalScratchSpec {
         min_align: 16,
         size_factors: [
             ScratchFactor::ArgDim { arg: 0, dim: 0 },
             ScratchFactor::ArgDim { arg: 1, dim: b_n_dim },
-            ScratchFactor::Fixed(4),
+            ScratchFactor::Fixed(4u64.saturating_mul(u64::from(partial_planes))),
             ScratchFactor::One,
         ],
-        needs_initialized: true,
-        writes_output: launch == Launch::Sums,
+        needs_initialized: !launch.is_partial_sums(),
+        writes_output: launch.is_sums(),
     };
     let mut scratch_specs = Vec::new();
     if launch.finishes() {
@@ -1242,7 +1291,7 @@ fn build_stage4_gemm_abi_and_params(
         scratch_specs.push(sums());
     }
     let mut ret_specs = Vec::new();
-    if launch == Launch::Sums {
+    if launch.is_sums() {
         params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::Scratch(0));
         scratch_specs.push(sums());
@@ -1299,6 +1348,12 @@ fn build_stage4_gemm_abi_and_params(
     ]);
     if launch.finishes() {
         scalar_rules.extend([req.m, req.n, req.k].map(ScalarParamRule::Fixed));
+    } else if launch.is_partial_sums() {
+        scalar_rules.extend([
+            ScalarParamRule::Fixed(req.m),
+            ScalarParamRule::Fixed(req.n),
+            ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
+        ]);
     } else {
         scalar_rules.extend([
             ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
@@ -1353,6 +1408,14 @@ fn build_stage4_gemm_abi_and_params(
     let grid_rules = if let Launch::Finish { col_blocks, .. } = launch {
         // `col_blocks` column tiles per row (`build_dense_finish`).
         [GridDimRule::Fixed(req.m), GridDimRule::Fixed(col_blocks), GridDimRule::Fixed(1)]
+    } else if launch.is_partial_sums() {
+        // Fixed 3D `[tiles_n, tiles_m, splits]` grid matching `Fixed(M)`/`Fixed(N)` so
+        // `protocol.rs` proves exact disjoint `[splits, M, N]` coverage across all grid axes.
+        [
+            GridDimRule::Fixed(req.n.div_ceil(plan.tile_n)),
+            GridDimRule::Fixed(req.m.div_ceil(plan.tile_m)),
+            GridDimRule::Fixed(plan.splits.max(1)),
+        ]
     } else if plan.persistent && !plan.uses_clc {
         [
             GridDimRule::Fixed(plan.active_ctas),
@@ -1385,7 +1448,7 @@ fn build_stage4_gemm_abi_and_params(
     };
     let (block, cluster, smem_bytes) = match launch {
         Launch::Finish { threads, .. } => (threads, 1, 0),
-        Launch::Whole | Launch::Sums => (plan.threads_per_block, plan.cluster_ctas, plan.smem_bytes),
+        Launch::Whole | Launch::Sums { .. } => (plan.threads_per_block, plan.cluster_ctas, plan.smem_bytes),
     };
     let abi = FormalKernelAbi {
         param_roles,
@@ -1436,6 +1499,7 @@ fn build_stage4_blackwell_tcgen05(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
+    split_partials: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
@@ -1447,7 +1511,7 @@ fn build_stage4_blackwell_tcgen05(
         None
     };
     build_ws_tcgen05_dense_kernel(
-        spec, plan, b_kn_swz, dense_split_k, false, bw_tma_ep, kernel_name, params, hooks,
+        spec, plan, b_kn_swz, dense_split_k, split_partials, false, bw_tma_ep, kernel_name, params, hooks,
     )
 }
 
@@ -3724,7 +3788,21 @@ fn plan_dense(
     hooks: Hooks<'_>,
     finish: Option<(GemmPlanRequest, bool)>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
-    let launch = if finish.is_some() { Launch::Sums } else { Launch::Whole };
+    plan_dense_launch(spec, facts, hooks, finish, false)
+}
+
+fn plan_dense_launch(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    finish: Option<(GemmPlanRequest, bool)>,
+    split_partials: bool,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    let launch = if finish.is_some() {
+        Launch::Sums { partials: split_partials }
+    } else {
+        Launch::Whole
+    };
     let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
         // An unsplit tile may stand for the direct implementation
         // only if one was admitted. Otherwise keep searching for an
@@ -3775,13 +3853,20 @@ fn plan_dense(
     };
     let hook_tag = hooks.tag();
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let sums_tag = match launch {
+        Launch::Sums { partials: true } => {
+            format!("part_sp{}_m{}_n{}_", plan.splits, spec.req.m, spec.req.n)
+        }
+        Launch::Sums { partials: false } => "sums_".to_string(),
+        Launch::Whole | Launch::Finish { .. } => String::new(),
+    };
     let spec_key = format!(
         "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
         spec.req.scale_mode.tag(),
-        if launch == Launch::Sums { "sums_" } else { "" },
+        sums_tag,
         if plan.uses_clc {
             "clc"
         } else if plan.pingpong {
@@ -3868,14 +3953,25 @@ fn emit_dense(
     hooks: Hooks<'_>,
     planned: PlannedGemmKernel,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let split_partials = planned
+        .formal_abi
+        .scratch_specs
+        .first()
+        .is_some_and(|s| s.writes_output && !s.needs_initialized);
     let plan = planned
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
     let mut kernel = match planned.exec_family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params, hooks)
-        }
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => build_stage4_blackwell_tcgen05(
+            spec,
+            plan,
+            b_kn_swz,
+            split_partials,
+            kernel_name,
+            params,
+            hooks,
+        ),
         NvidiaIsaFamily::HopperWgmmaTma => {
             build_stage4_hopper_wgmma(spec, plan, b_kn_swz, false, kernel_name, params, hooks)
         }
@@ -3998,7 +4094,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
     };
     match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => build_ws_tcgen05_dense_kernel(
-            stage4, launch_plan, None, false, true, None, spec.symbol.clone(), params, Hooks::default(),
+            stage4, launch_plan, None, false, false, true, None, spec.symbol.clone(), params, Hooks::default(),
         ),
         NvidiaIsaFamily::HopperWgmmaTma => build_stage4_hopper_wgmma(
             stage4, launch_plan, None, true, spec.symbol.clone(), params, Hooks::default(),
@@ -4023,6 +4119,9 @@ pub struct SplitPair<K> {
     pub sums_operands: Vec<u32>,
     pub finish_operands: Vec<u32>,
     pub scratch_bytes: u64,
+    /// Number of independent `[partial_splits, M, N]` FP32 partial planes written without
+    /// pre-zeroing (`1` = zeroed `[M, N]` atomic reduction, `> 1` = zero-memset overwrite planes).
+    pub partial_splits: u32,
 }
 
 /// The FP32 sums, without an epilogue, of a dense product `spec` running `hooks` whose depth splits only through
@@ -4075,13 +4174,72 @@ fn plan_pair<'a>(
     } else {
         None
     };
-    let sums = match plan_dense(sums_spec, facts, sums_hooks, Some((spec.req, direct.is_some()))) {
+    let mut sums = match plan_dense(sums_spec, facts, sums_hooks, Some((spec.req, direct.is_some()))) {
         Err(EmitError::Plan(_)) if automatic => return Ok(None),
         other => other?,
     };
-    let Some(plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
+    let Some(mut plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
         return Ok(None);
     };
+    let mut sums_spec = sums_spec;
+    let mut partial_splits = 1u32;
+    let seconds = |tile, pair, split_kind| {
+        crate::codegen::cost::gemm_product_seconds_for_split(
+            &spec.req,
+            tile,
+            &facts,
+            spec.b_kn,
+            hooks,
+            spec.epilogue_scales,
+            false,
+            pair,
+            split_kind,
+        )
+    };
+    let atomic_s = seconds(&plan, true, crate::codegen::cost::SplitPriceKind::Atomic)?;
+    let mut best_split_s = atomic_s;
+
+    // Evaluate zero-memset, zero-atomic independent `[splits, M, N]` partials on a 3D non-persistent
+    // grid whenever legal and prefer it over atomic+memset whenever profitable.
+    if split_partials_eligible(spec.req, plan, sums.exec_family) {
+        let cand_sums_spec = Stage4GemmSpec {
+            req: GemmPlanRequest {
+                persistent: false,
+                requested_tile_m: plan.tile_m,
+                requested_tile_n: plan.tile_n,
+                requested_tile_k: plan.tile_k,
+                requested_stages: plan.stages,
+                requested_splits: plan.splits,
+                ..sums_spec.req
+            },
+            ..sums_spec
+        };
+        if let Ok(cand_sums) = plan_dense_launch(
+            cand_sums_spec,
+            facts,
+            sums_hooks,
+            Some((spec.req, direct.is_some())),
+            true,
+        ) && let Some(cand_plan) = cand_sums.launch_plan.filter(|p| p.splits > 1)
+            && split_partials_eligible(spec.req, cand_plan, cand_sums.exec_family)
+        {
+            let partials_s =
+                seconds(&cand_plan, true, crate::codegen::cost::SplitPriceKind::Partials)?;
+            let prefer_partials = match (partials_s, atomic_s) {
+                (Some(ps), Some(as_)) => ps <= as_,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if prefer_partials {
+                sums = cand_sums;
+                plan = cand_plan;
+                sums_spec = cand_sums_spec;
+                partial_splits = cand_plan.splits;
+                best_split_s = partials_s;
+            }
+        }
+    }
+
     if let Some(whole) = direct {
         // Shallow (`< 8` K-tiles and `K < 512`) dense products with a valid direct kernel stay
         // single-launch instead of paying a second `Finish` launch + FP32 scratch round-trip.
@@ -4091,11 +4249,8 @@ fn plan_pair<'a>(
         // The sums and the direct result can use different tile shapes.
         // Compare their actual launches plus materialization, instead of
         // a per-tile count that assumes both use the sums' tile.
-        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds_for(
-            &spec.req, tile, &facts, spec.b_kn, hooks, spec.epilogue_scales, false, pair,
-        );
-        let times = (seconds(&whole, false)?, seconds(&plan, true)?);
-        let reject = match times {
+        let single_s = seconds(&whole, false, crate::codegen::cost::SplitPriceKind::Atomic)?;
+        let reject = match (single_s, best_split_s) {
             (Some(single), Some(split)) => split >= single,
             _ => !finished_splits(sums_spec.req, plan, facts),
         };
@@ -4138,10 +4293,15 @@ fn plan_pair<'a>(
         sums.exec_family,
         sums.b_kn_swz,
         hooks,
-        Launch::Finish { threads, col_blocks },
+        Launch::Finish { threads, col_blocks, partial_splits },
     )?;
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
+    } else {
+        String::new()
+    };
+    let ps_tag = if partial_splits > 1 {
+        format!("_ps{partial_splits}")
     } else {
         String::new()
     };
@@ -4156,11 +4316,12 @@ fn plan_pair<'a>(
         String::new()
     };
     let spec_key = format!(
-        "rime_gemm_s4_finish_{}_{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_finish_{}_{}{}{}{}{}{}{}{}_{}",
         req.output_dtype.tag(),
         req.epilogue.tag(),
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
+        ps_tag,
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_accurate" } else { "" },
         geom_tag,
@@ -4194,7 +4355,8 @@ fn plan_pair<'a>(
         finish,
         sums_operands,
         finish_operands: (0..finish_args).collect(),
-        scratch_bytes: sums_bytes(req)?,
+        scratch_bytes: sums_bytes(req, partial_splits)?,
+        partial_splits,
     };
     Ok(Some((pair, sums_spec, sums_hooks)))
 }
@@ -4219,26 +4381,37 @@ pub fn emit_stage4_gemm_pair(
     let Some((pair, sums_spec, sums_hooks)) = plan_pair(spec, facts, hooks)? else {
         return Ok(None);
     };
-    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes } = pair;
+    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, partial_splits } = pair;
     let sums = emit_dense(sums_spec, facts, sums_hooks, sums)?;
     let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
     let col_blocks = match formal_abi.grid_rules[1] {
         GridDimRule::Fixed(n) => n.max(1),
         _ => 1,
     };
-    let kernel = build_dense_finish(spec, hooks, threads_per_block, col_blocks, kernel_name, params);
+    let kernel = build_dense_finish(
+        spec,
+        hooks,
+        threads_per_block,
+        col_blocks,
+        partial_splits,
+        kernel_name,
+        params,
+    );
     let finish = certify_kernel(Emitter::PersistentGemm, facts, isa_plan, 0, kernel, formal_abi)?;
-    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes }))
+    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, partial_splits }))
 }
 
 /// The finish of a dense product's split sums (`SplitPair`): `col_blocks` blocks per output row,
 /// each with `threads` threads (`finish_geometry`) walking columns side by side (4 elements per
 /// thread on plain aligned BF16/F16/F32 via `ld.global.v4.f32` + `st.global.v2.b32`/`v4.f32`).
+/// When `partial_splits > 1`, deterministically reduces `0..partial_splits` independent `[M, N]`
+/// planes in ascending split order (zero memset, zero global atomics).
 fn build_dense_finish(
     spec: Stage4GemmSpec,
     hooks: Hooks<'_>,
     threads: u32,
     col_blocks: u32,
+    partial_splits: u32,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
@@ -4269,6 +4442,10 @@ fn build_dense_finish(
     }
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
+    if partial_splits > 1 {
+        body.push("mul.wide.u32 %rd_plane, %r_M, %r_N;".into());
+        body.push("shl.b64 %rd_plane, %rd_plane, 2;".into());
+    }
     emit_gated_rows(&mut body, gated, spec.b_parts);
     let quantized = req.output_dtype.is_block_quant();
     let out_tscale = matches!(req.output_dtype, GemmOutputDType::NvFp4).then_some("%f_otscale");
@@ -4322,6 +4499,35 @@ fn build_dense_finish(
             "add.u64 %rd_ptr, %rd_sums, %rd_ptr;".into(),
             "ld.global.v4.f32 {%f_g, %f_u, %f_ep_tmp, %f_ep_tmp2}, [%rd_ptr];".into(),
         ]);
+        if partial_splits > 1 {
+            if partial_splits <= 16 {
+                for sp in 1..partial_splits {
+                    body.push(format!("mul.lo.u64 %rd_ep_off, %rd_plane, {sp};"));
+                    body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_ep_off;".into());
+                    body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ep_ptr];".into());
+                    body.push("add.f32 %f_g, %f_g, %f_v0;".into());
+                    body.push("add.f32 %f_u, %f_u, %f_v1;".into());
+                    body.push("add.f32 %f_ep_tmp, %f_ep_tmp, %f_v2;".into());
+                    body.push("add.f32 %f_ep_tmp2, %f_ep_tmp2, %f_v3;".into());
+                }
+            } else {
+                body.push("mov.u32 %r_sp, 1;".into());
+                body.push("L_SP_V4:".into());
+                body.push(format!("setp.ge.u32 %p_qfin, %r_sp, {partial_splits};"));
+                body.push("@%p_qfin bra L_SP_V4_END;".into());
+                body.push("cvt.u64.u32 %rd_ep_off, %r_sp;".into());
+                body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_plane;".into());
+                body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_ep_off;".into());
+                body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ep_ptr];".into());
+                body.push("add.f32 %f_g, %f_g, %f_v0;".into());
+                body.push("add.f32 %f_u, %f_u, %f_v1;".into());
+                body.push("add.f32 %f_ep_tmp, %f_ep_tmp, %f_v2;".into());
+                body.push("add.f32 %f_ep_tmp2, %f_ep_tmp2, %f_v3;".into());
+                body.push("add.u32 %r_sp, %r_sp, 1;".into());
+                body.push("bra L_SP_V4;".into());
+                body.push("L_SP_V4_END:".into());
+            }
+        }
         match req.output_dtype {
             GemmOutputDType::F32 => {
                 body.extend([
@@ -4416,11 +4622,63 @@ fn build_dense_finish(
         let b_col_ptr = scales.has_b_column_scales.then_some("%rd_b_col_s");
         let lanes: &[&str] = if gated {
             body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
-            body.push("ld.global.f32 %f_u, [%rd_ptr];".into());
+            body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_off;".into());
+            body.push("ld.global.f32 %f_u, [%rd_ep_ptr];".into());
+            if partial_splits > 1 {
+                if partial_splits <= 16 {
+                    for sp in 1..partial_splits {
+                        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_plane, {sp};"));
+                        body.push("add.u64 %rd_st_tmp, %rd_ptr, %rd_ep_off;".into());
+                        body.push("ld.global.f32 %f_v0, [%rd_st_tmp];".into());
+                        body.push("add.f32 %f_g, %f_g, %f_v0;".into());
+                        body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
+                        body.push("ld.global.f32 %f_v1, [%rd_st_tmp];".into());
+                        body.push("add.f32 %f_u, %f_u, %f_v1;".into());
+                    }
+                } else {
+                    body.push("mov.u32 %r_sp, 1;".into());
+                    body.push("L_SP_G:".into());
+                    body.push(format!("setp.ge.u32 %p_qfin, %r_sp, {partial_splits};"));
+                    body.push("@%p_qfin bra L_SP_G_END;".into());
+                    body.push("cvt.u64.u32 %rd_ep_off, %r_sp;".into());
+                    body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_plane;".into());
+                    body.push("add.u64 %rd_st_tmp, %rd_ptr, %rd_ep_off;".into());
+                    body.push("ld.global.f32 %f_v0, [%rd_st_tmp];".into());
+                    body.push("add.f32 %f_g, %f_g, %f_v0;".into());
+                    body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
+                    body.push("ld.global.f32 %f_v1, [%rd_st_tmp];".into());
+                    body.push("add.f32 %f_u, %f_u, %f_v1;".into());
+                    body.push("add.u32 %r_sp, %r_sp, 1;".into());
+                    body.push("bra L_SP_G;".into());
+                    body.push("L_SP_G_END:".into());
+                }
+            }
             emit_apply_gated_input_scales_f32(&mut body, "%f_g", "%f_u", "%r_col", "%r_ldo", scales, b_col_ptr);
             &["%f_g", "%f_u"]
         } else {
+            if partial_splits > 1 {
+                if partial_splits <= 16 {
+                    for sp in 1..partial_splits {
+                        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_plane, {sp};"));
+                        body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_ep_off;".into());
+                        body.push("ld.global.f32 %f_v0, [%rd_ep_ptr];".into());
+                        body.push("add.f32 %f_g, %f_g, %f_v0;".into());
+                    }
+                } else {
+                    body.push("mov.u32 %r_sp, 1;".into());
+                    body.push("L_SP_S:".into());
+                    body.push(format!("setp.ge.u32 %p_qfin, %r_sp, {partial_splits};"));
+                    body.push("@%p_qfin bra L_SP_S_END;".into());
+                    body.push("cvt.u64.u32 %rd_ep_off, %r_sp;".into());
+                    body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_plane;".into());
+                    body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_ep_off;".into());
+                    body.push("ld.global.f32 %f_v0, [%rd_ep_ptr];".into());
+                    body.push("add.f32 %f_g, %f_g, %f_v0;".into());
+                    body.push("add.u32 %r_sp, %r_sp, 1;".into());
+                    body.push("bra L_SP_S;".into());
+                    body.push("L_SP_S_END:".into());
+                }
+            }
             emit_apply_epilogue_input_scales_f32(&mut body, "%f_g", "%r_col", scales, b_col_ptr);
             &["%f_g"]
         };
@@ -4493,16 +4751,16 @@ fn build_dense_finish(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_col_stride", "%r_wcol", "%r_cvt",
-                "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk",
+                "%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_col_stride", "%r_wcol", "%r_sp",
+                "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk",
                 "%r_qnblks", "%r_st0", "%r_st1",
             ],
         ),
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_sums", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_b_col_s", "%rd_off",
-                "%rd_ptr", "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
+                "%rd_sums", "%rd_plane", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os",
+                "%rd_b_col_s", "%rd_off", "%rd_ptr", "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::named(

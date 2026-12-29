@@ -168,23 +168,72 @@ impl WeightOnlyCuteLayout {
     }
 }
 
+/// Register bindings for the shared Blackwell/SM120 hardware NVFP4 (`e2m1x2`) -> `bf16x2` emitter.
+/// When `lift_pk` is `None`, `ps` already holds `bf16x2(scale * 2^112)`; when `Some(pk)`, an extra
+/// `fma.rn.bf16x2` applies `pk = bf16x2(2^112)` before scaling by `ps = bf16x2(scale)` so scales
+/// without 112-bit exponent headroom stay bit-exact (`staging.rs` `!scaled.raised`).
+#[derive(Clone, Copy)]
+pub(crate) struct Nvfp4HwRegs<'a> {
+    pub tmp_a: &'a str,
+    pub tmp_b: &'a str,
+    pub ps: &'a str,
+    pub pz: &'a str,
+    pub lift_pk: Option<&'a str>,
+}
+
 /// Bit-exact Blackwell/SM120 hardware NVFP4 (`e2m1x2`) -> `bf16x2` decode in 4 SASS instructions:
 /// `cvt.rn.f16x2.e2m1x2` yields exact FP16 `{±0, ±0.5..±6.0}` (low 9 mantissa bits always 0);
 /// `(h & 0x80008000) | ((h & 0x7FFF7FFF) >> 3)` yields exact `e2m1 * 2^-112` in BF16x2;
-/// `fma.rn.bf16x2 dst, %b_t, ps_reg, %b_pz` with pre-hoisted `bf16x2(scale * 2^112)` yields
-/// bit-exact `e2m1 * scale` across every finite E4M3FN scale (`2^-9..448`) and preserves NaN / ±0.
+/// `fma.rn.bf16x2` with `2^112`-lifted scale (or explicit `lift_pk` + `ps`) yields bit-exact
+/// `e2m1 * scale` across every finite E4M3FN scale (`2^-9..448`) and preserves NaN / ±0.
+pub(crate) fn emit_nvfp4_hw_bf16x2_pair_with(
+    body: &mut Vec<String>,
+    byte_reg: &str,
+    dst_reg: &str,
+    regs: Nvfp4HwRegs<'_>,
+) {
+    let Nvfp4HwRegs { tmp_a, tmp_b, ps, pz, lift_pk } = regs;
+    body.push(format!("cvt.rn.f16x2.e2m1x2 {tmp_a}, {byte_reg};"));
+    body.push(format!("and.b32 {tmp_b}, {tmp_a}, 0x80008000;"));
+    body.push(format!("and.b32 {tmp_a}, {tmp_a}, 0x7FFF7FFF;"));
+    body.push(format!("shr.u32 {tmp_a}, {tmp_a}, 3;"));
+    body.push(format!("or.b32 {tmp_a}, {tmp_a}, {tmp_b};"));
+    if let Some(pk) = lift_pk {
+        body.push(format!("fma.rn.bf16x2 {tmp_a}, {tmp_a}, {pk}, {pz};"));
+    }
+    body.push(format!("fma.rn.bf16x2 {dst_reg}, {tmp_a}, {ps}, {pz};"));
+}
+
+/// Shared 32-bit NVFP4 word (8 contiguous E2M1 nibbles) -> 4 `bf16x2` output registers emitter.
+pub(crate) fn emit_nvfp4_hw_bf16x2_word(
+    body: &mut Vec<String>,
+    code_reg: &str,
+    byte_regs: [&str; 4],
+    out_regs: [&str; 4],
+    regs: Nvfp4HwRegs<'_>,
+) {
+    body.push(format!(
+        "mov.b32 {{{}, {}, {}, {}}}, {code_reg};",
+        byte_regs[0], byte_regs[1], byte_regs[2], byte_regs[3]
+    ));
+    for (b_reg, out_reg) in byte_regs.into_iter().zip(out_regs) {
+        emit_nvfp4_hw_bf16x2_pair_with(body, b_reg, out_reg, regs);
+    }
+}
+
+/// Weight-only convenience wrapper using `%b_h`, `%b_sgn`, and `%b_pz` (`lift_pk = None`).
 pub(crate) fn emit_nvfp4_hw_bf16x2_pair(
     body: &mut Vec<String>,
     byte_reg: &str,
     ps_reg: &str,
     dst_reg: &str,
 ) {
-    body.push(format!("cvt.rn.f16x2.e2m1x2 %b_h, {byte_reg};"));
-    body.push("and.b32 %b_sgn, %b_h, 0x80008000;".into());
-    body.push("and.b32 %b_mag, %b_h, 0x7FFF7FFF;".into());
-    body.push("shr.u32 %b_mag, %b_mag, 3;".into());
-    body.push("or.b32 %b_t, %b_sgn, %b_mag;".into());
-    body.push(format!("fma.rn.bf16x2 {dst_reg}, %b_t, {ps_reg}, %b_pz;"));
+    emit_nvfp4_hw_bf16x2_pair_with(
+        body,
+        byte_reg,
+        dst_reg,
+        Nvfp4HwRegs { tmp_a: "%b_h", tmp_b: "%b_sgn", ps: ps_reg, pz: "%b_pz", lift_pk: None },
+    );
 }
 
 /// Loads and clamps `[gstart, gend]` for expert `grp_reg` from `%rd_off` into `(%r_gstart, %r_gend)`.
@@ -753,12 +802,9 @@ pub(crate) fn build_tcgen05_weight_only(
     let rows_per_pass = w_warps * 8; // 32 for 4 W warps, 64 for 8 W warps
     let row_passes = tile_n / rows_per_pass; // 2 for both (64, 4w) and (128, 8w)
     let fast_nvfp4_k128 = is_nvfp4 && tile_k == 128 && req.k.is_multiple_of(32) && row_passes == 2;
-    let async_packed_ring_k64 = layout.packed_stages >= 2
-        && is_nvfp4
-        && tile_n == 128
-        && tile_k == 64
-        && req.k.is_multiple_of(64)
-        && w_warps == 8;
+    let packed_ring = super::plan::weight_only_tcgen05_uses_packed_ring(req, plan, facts);
+    let async_packed_ring_k64 = packed_ring && tile_k == 64;
+    let async_packed_ring_k128 = packed_ring && tile_k == 128;
     if async_packed_ring_k64 {
         // K=64 (`64×128×64`, 2 CTAs/SM): 2 threads/row (`wsub ∈ 0..1`) each own 32 contiguous NVFP4
         // elements (16 B codes + 2 B scales), covering all 128 rows in 1 pass at 8 W-warps.
@@ -791,9 +837,11 @@ pub(crate) fn build_tcgen05_weight_only(
     }
     body.push("mov.u32 %r_stage, 0;".into());
     body.push("mov.u32 %r_par, 0;".into());
-    emit_role_tile_enter(
-        &mut body, "W", "L_REJOIN", req.groups, tile_m, out_tile_n, true, true, false, first, parted, false, false,
-    );
+    if !packed_ring {
+        emit_role_tile_enter(
+            &mut body, "W", "L_REJOIN", req.groups, tile_m, out_tile_n, true, true, false, first, parted, false, false,
+        );
+    }
 
     let elems_per_sub = atom_elems / 4; // 16 for B128, 8 for B64
     let chunks_per_sub = elems_per_sub / 8; // 2 for B128, 1 for B64
@@ -812,21 +860,21 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
         body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
     };
-    let async_packed_ring_k128 = layout.packed_stages >= 2
-        && is_nvfp4
-        && tile_n == 128
-        && tile_k == 128
-        && req.k.is_multiple_of(64)
-        && row_passes == 2;
     // Shared NVFP4 hardware-decode helper: converts 1 packed 32-bit word (8 E2M1 codes) into
-    // `%b_out0..%b_out3` (BF16x2 via `%b_ps`, or F16x2 via `sc_reg`).
+    // `%b_out0..%b_out3` (BF16x2 via unified `emit_nvfp4_hw_bf16x2_word`, or F16x2 via `sc_reg`).
     let emit_nvfp4_decode_word = |body: &mut Vec<String>, code_reg: &str, sc_reg: &str| {
-        body.push(format!("mov.b32 {{%b8_0, %b8_1, %b8_2, %b8_3}}, {code_reg};"));
-        for j in 0..4u32 {
-            let out_reg = format!("%b_out{j}");
-            if is_bf16 {
-                emit_nvfp4_hw_bf16x2_pair(body, &format!("%b8_{j}"), "%b_ps", &out_reg);
-            } else {
+        if is_bf16 {
+            emit_nvfp4_hw_bf16x2_word(
+                body,
+                code_reg,
+                ["%b8_0", "%b8_1", "%b8_2", "%b8_3"],
+                ["%b_out0", "%b_out1", "%b_out2", "%b_out3"],
+                Nvfp4HwRegs { tmp_a: "%b_h", tmp_b: "%b_sgn", ps: "%b_ps", pz: "%b_pz", lift_pk: None },
+            );
+        } else {
+            body.push(format!("mov.b32 {{%b8_0, %b8_1, %b8_2, %b8_3}}, {code_reg};"));
+            for j in 0..4u32 {
+                let out_reg = format!("%b_out{j}");
                 body.push(format!("cvt.rn.f16x2.e2m1x2 %b_h, %b8_{j};"));
                 body.push("mov.b32 {%h0, %h1}, %b_h;".into());
                 body.push("cvt.f32.f16 %f_w0, %h0;".into());
@@ -884,8 +932,25 @@ pub(crate) fn build_tcgen05_weight_only(
             }
         }
     };
-    // Shared row-pointer & swizzled-SMEM-offset hoist for 1-pass K=64 and 2-pass K=128 NVFP4 paths.
-    let emit_hoist_nvfp4_k128 = |body: &mut Vec<String>| {
+    // Tile-invariant swizzled SMEM store offsets for 2-pass K=128 NVFP4 paths.
+    let emit_hoist_nvfp4_k128_wst = |body: &mut Vec<String>| {
+        for pass in 0..2u32 {
+            let lrow_off = pass * rows_per_pass;
+            if lrow_off == 0 {
+                body.push("mov.u32 %r_lr, %r_wr0;".into());
+            } else {
+                body.push(format!("add.u32 %r_lr, %r_wr0, {lrow_off};"));
+            }
+            let wst0 = format!("%r_wst{}", pass * 2);
+            let wst1 = format!("%r_wst{}", pass * 2 + 1);
+            body.push(format!("mad.lo.u32 {wst0}, %r_lr, {atom_bytes}, %r_wcol0;"));
+            emit_tma_swizzle(body, &wst0, "%r_tmp", layout.swizzle);
+            body.push(format!("mad.lo.u32 {wst1}, %r_lr, {atom_bytes}, %r_wcol1;"));
+            emit_tma_swizzle(body, &wst1, "%r_tmp", layout.swizzle);
+        }
+    };
+    // Per-tile global row-pointer hoist for 2-pass K=128 NVFP4 paths (`%rd_wptr*`, `%rd_sfptr*`, `%p_wr_in*`).
+    let emit_hoist_nvfp4_k128_ptrs = |body: &mut Vec<String>| {
         for pass in 0..2u32 {
             let lrow_off = pass * rows_per_pass;
             let use_part1 = is_gated && parted && pass == 1;
@@ -926,17 +991,13 @@ pub(crate) fn build_tcgen05_weight_only(
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_tmp;".into());
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push(format!("add.u64 %rd_sfptr{pass}, {sf_base}, %rd_ep_off;"));
-            let wst0 = format!("%r_wst{}", pass * 2);
-            let wst1 = format!("%r_wst{}", pass * 2 + 1);
-            body.push(format!("mad.lo.u32 {wst0}, %r_lr, {atom_bytes}, %r_wcol0;"));
-            emit_tma_swizzle(body, &wst0, "%r_tmp", layout.swizzle);
-            body.push(format!("mad.lo.u32 {wst1}, %r_lr, {atom_bytes}, %r_wcol1;"));
-            emit_tma_swizzle(body, &wst1, "%r_tmp", layout.swizzle);
         }
     };
     if async_packed_ring_k64 || async_packed_ring_k128 {
-        // Unified asynchronous multi-stage `cp.async` packed-W + scale SMEM ring (8 W-warps,
-        // `passes = 1` for K=64 / `2` for K=128, 0 live prefetch regs, 0 bank conflicts).
+        // Cross-tile pipelined asynchronous multi-stage `cp.async` packed-W + scale SMEM ring
+        // (8 W-warps, `passes = 1` for K=64 / `2` for K=128, 0 live prefetch regs, 0 bank conflicts).
+        // Prefetches seamlessly across expert tile boundaries without per-tile `cp.async.wait_group 0`
+        // drains, keeping `p_stages - 1` K-steps in flight across the entire persistent tile stream.
         let is_k64 = async_packed_ring_k64;
         let passes = if is_k64 { 1u32 } else { 2u32 };
         let p_stages = layout.packed_stages;
@@ -947,10 +1008,77 @@ pub(crate) fn build_tcgen05_weight_only(
         let w_step_bytes = tile_k / 2;
         let sf_step_bytes = tile_k / 16;
         let scale_off = passes * pass_c_bytes;
+        let gw = bank_group(first);
+
+        // 1. Tile-invariant SMEM addressing (`%r_wst*`, `%p_watom1`, `%p_wsc_even`, packed ring offsets).
         if is_k64 {
             if is_gated {
                 let half = tile_n / 2;
                 body.push(format!("setp.ge.u32 %p_watom1, %r_wr0, {half};"));
+            }
+            body.push(format!("mad.lo.u32 %r_wst0, %r_wr0, {atom_bytes}, %r_wcol0;"));
+            emit_tma_swizzle(&mut body, "%r_wst0", "%r_tmp", layout.swizzle);
+            body.push(format!("mad.lo.u32 %r_wst1, %r_wr0, {atom_bytes}, %r_wcol1;"));
+            emit_tma_swizzle(&mut body, "%r_wst1", "%r_tmp", layout.swizzle);
+            body.push("setp.eq.u32 %p_wsc_even, %r_wsub, 0;".into());
+        } else {
+            emit_hoist_nvfp4_k128_wst(&mut body);
+            body.push("and.b32 %r_tmp, %r_wsub, 1;".into());
+            body.push("setp.eq.u32 %p_wsc_even, %r_tmp, 0;".into());
+        }
+        body.push(format!("add.u32 %r_pbase, %r_smem, {};", layout.packed_off));
+        body.push("shl.b32 %r_pc_toff, %r_wtid, 4;".into());
+        body.push(format!("shl.b32 %r_ps_toff, %r_wr0, {};", sf_step_bytes.trailing_zeros()));
+        body.push("shl.b32 %r_tmp, %r_wsub, 1;".into());
+        body.push("add.u32 %r_ps_toff, %r_ps_toff, %r_tmp;".into());
+        body.push(format!("add.u32 %r_ps_toff, %r_ps_toff, {scale_off};"));
+
+        // 2. Exit immediately if this CTA owns 0 tiles; otherwise flatten all assigned tiles into
+        //    one continuous `%r_w_total_k = cta_tiles * %r_kt` stream (`%r_my_tile` is producer cursor).
+        body.push("mov.u32 %r_my_tile, %r_cx;".into());
+        body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_total_tiles;".into());
+        body.push("@%p_tdone bra L_REJOIN;".into());
+        body.push("sub.u32 %r_tmp, %r_total_tiles, 1;".into());
+        body.push("sub.u32 %r_tmp, %r_tmp, %r_cx;".into());
+        body.push(format!("div.u32 %r_tmp, %r_tmp, {};", plan.active_ctas));
+        body.push("add.u32 %r_tmp, %r_tmp, 1;".into());
+        body.push("mul.lo.u32 %r_w_total_k, %r_tmp, %r_kt;".into());
+        body.push(format!("add.u32 %r_w_end_k, %r_w_total_k, {};", p_stages - 1));
+        body.push("mov.u32 %r_pk, %r_kt;".into());
+        body.push("mov.u32 %r_pslot_w, 0;".into());
+        body.push("mov.u32 %r_pslot_r, 0;".into());
+        body.push("mov.u32 %r_kidx, 0;".into());
+
+        body.push("L_W_K:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_w_end_k;".into());
+        body.push("@%p_kdone bra L_W_K_END;".into());
+
+        // Producer: issue next packed K-step, seamlessly advancing to the next expert tile when
+        // `%r_pk == %r_kt`; tail steps (`%r_kidx >= %r_w_total_k`) commit empty groups to drain.
+        body.push("setp.lt.u32 %p_v, %r_kidx, %r_w_total_k;".into());
+        body.push("@!%p_v bra L_W_ISS_SKIP;".into());
+        body.push("setp.lt.u32 %p_v, %r_pk, %r_kt;".into());
+        body.push("@%p_v bra L_W_HOIST_DONE;".into());
+        emit_expert_bsearch_smem(&mut body, req.groups);
+        emit_bank_group(&mut body, first);
+        body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
+        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
+        body.push("add.u64 %rd_wg, %rd_w, %rd_ep_off;".into());
+        if parted {
+            body.push("add.u64 %rd_wg1, %rd_w1, %rd_ep_off;".into());
+        }
+        body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
+        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_sf_stride;".into());
+        body.push("add.u64 %rd_sfb, %rd_sfb_all, %rd_ep_off;".into());
+        if parted {
+            body.push("add.u64 %rd_sfb1, %rd_sfb1_all, %rd_ep_off;".into());
+        }
+        body.push("sub.u32 %r_ltile, %r_my_tile, %r_gtile_base;".into());
+        body.push("rem.u32 %r_nt, %r_ltile, %r_tn;".into());
+        body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
+        if is_k64 {
+            if is_gated {
+                let half = tile_n / 2;
                 body.push(format!("sub.u32 %r_tmp, %r_wr0, {half};"));
                 body.push("selp.u32 %r_lr, %r_tmp, %r_wr0, %p_watom1;".into());
                 body.push("add.u32 %r_tmp, %r_bcol, %r_lr;".into());
@@ -982,75 +1110,54 @@ pub(crate) fn build_tcgen05_weight_only(
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_tmp;".into());
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push("add.u64 %rd_sfptr0, %rd_sfbase0, %rd_ep_off;".into());
-            body.push(format!("mad.lo.u32 %r_wst0, %r_wr0, {atom_bytes}, %r_wcol0;"));
-            emit_tma_swizzle(&mut body, "%r_wst0", "%r_tmp", layout.swizzle);
-            body.push(format!("mad.lo.u32 %r_wst1, %r_wr0, {atom_bytes}, %r_wcol1;"));
-            emit_tma_swizzle(&mut body, "%r_wst1", "%r_tmp", layout.swizzle);
-            body.push("setp.eq.u32 %p_wsc_even, %r_wsub, 0;".into());
         } else {
-            emit_hoist_nvfp4_k128(&mut body);
-            body.push("and.b32 %r_tmp, %r_wsub, 1;".into());
-            body.push("setp.eq.u32 %p_wsc_even, %r_tmp, 0;".into());
+            emit_hoist_nvfp4_k128_ptrs(&mut body);
         }
-        body.push(format!("add.u32 %r_pbase, %r_smem, {};", layout.packed_off));
-        body.push("shl.b32 %r_pc_toff, %r_wtid, 4;".into());
-        body.push(format!("shl.b32 %r_ps_toff, %r_wr0, {};", sf_step_bytes.trailing_zeros()));
-        body.push("shl.b32 %r_tmp, %r_wsub, 1;".into());
-        body.push("add.u32 %r_ps_toff, %r_ps_toff, %r_tmp;".into());
-        body.push(format!("add.u32 %r_ps_toff, %r_ps_toff, {scale_off};"));
-
-        let emit_async_issue_and_advance = |body: &mut Vec<String>, skip_lbl: &str| {
-            body.push("setp.lt.u32 %p_v, %r_pk, %r_kt;".into());
-            body.push(format!("@!%p_v bra {skip_lbl};"));
-            body.push(format!("mad.lo.u32 %r_pslot_base, %r_pslot_w, {p_slot_bytes}, %r_pbase;"));
-            body.push(format!("shl.b32 %r_kbase, %r_pk, {k_shift};"));
-            body.push("mad.lo.u32 %r_kcol, %r_wsub, 32, %r_kbase;".into());
-            body.push("setp.lt.u32 %p_k_in, %r_kcol, %r_K;".into());
-            for pass in 0..passes {
-                let (w_base, sf_base) = if is_k64 {
-                    ("%rd_wbase0", "%rd_sfbase0")
-                } else if is_gated && parted && pass == 1 {
-                    ("%rd_wg1", "%rd_sfb1")
-                } else {
-                    ("%rd_wg", "%rd_sfb")
-                };
-                body.push(format!("and.pred %p_r_in, %p_wr_in{pass}, %p_k_in;"));
-                body.push(format!("selp.b64 %rd_ep_ptr, %rd_wptr{pass}, {w_base}, %p_r_in;"));
-                body.push("add.u32 %r_dst, %r_pslot_base, %r_pc_toff;".into());
-                if pass > 0 {
-                    body.push(format!("add.u32 %r_dst, %r_dst, {};", pass * pass_c_bytes));
-                }
-                body.push("selp.u32 %r_zbytes, 16, 0, %p_r_in;".into());
-                body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_zbytes;".into());
-                body.push(format!("add.u64 %rd_wptr{pass}, %rd_wptr{pass}, {w_step_bytes};"));
-                body.push(format!("selp.b64 %rd_ep_ptr, %rd_sfptr{pass}, {sf_base}, %p_r_in;"));
-                body.push("add.u32 %r_dst, %r_pslot_base, %r_ps_toff;".into());
-                if pass > 0 {
-                    body.push(format!("add.u32 %r_dst, %r_dst, {};", pass * pass_s_bytes));
-                }
-                body.push("selp.u32 %r_zbytes, 4, 0, %p_r_in;".into());
-                body.push("@%p_wsc_even cp.async.ca.shared.global [%r_dst], [%rd_ep_ptr], 4, %r_zbytes;".into());
-                body.push(format!("add.u64 %rd_sfptr{pass}, %rd_sfptr{pass}, {sf_step_bytes};"));
-            }
-            body.push("add.u32 %r_pslot_w, %r_pslot_w, 1;".into());
-            body.push(format!("setp.eq.u32 %p_wrap, %r_pslot_w, {p_stages};"));
-            body.push("@%p_wrap mov.u32 %r_pslot_w, 0;".into());
-            body.push("add.u32 %r_pk, %r_pk, 1;".into());
-            body.push(format!("{skip_lbl}:"));
-            body.push("cp.async.commit_group;".into());
-        };
-
+        body.push(format!("add.u32 %r_my_tile, %r_my_tile, {};", plan.active_ctas));
         body.push("mov.u32 %r_pk, 0;".into());
-        body.push("mov.u32 %r_pslot_w, 0;".into());
-        for pre in 0..(p_stages - 1) {
-            emit_async_issue_and_advance(&mut body, &format!("L_WP_SKIP_{pre}"));
+        body.push("L_W_HOIST_DONE:".into());
+
+        body.push(format!("mad.lo.u32 %r_pslot_base, %r_pslot_w, {p_slot_bytes}, %r_pbase;"));
+        body.push(format!("shl.b32 %r_kbase, %r_pk, {k_shift};"));
+        body.push("mad.lo.u32 %r_kcol, %r_wsub, 32, %r_kbase;".into());
+        body.push("setp.lt.u32 %p_k_in, %r_kcol, %r_K;".into());
+        for pass in 0..passes {
+            let (w_base, sf_base) = if is_k64 {
+                ("%rd_wbase0", "%rd_sfbase0")
+            } else if is_gated && parted && pass == 1 {
+                ("%rd_wg1", "%rd_sfb1")
+            } else {
+                ("%rd_wg", "%rd_sfb")
+            };
+            body.push(format!("and.pred %p_r_in, %p_wr_in{pass}, %p_k_in;"));
+            body.push(format!("selp.b64 %rd_ep_ptr, %rd_wptr{pass}, {w_base}, %p_r_in;"));
+            body.push("add.u32 %r_dst, %r_pslot_base, %r_pc_toff;".into());
+            if pass > 0 {
+                body.push(format!("add.u32 %r_dst, %r_dst, {};", pass * pass_c_bytes));
+            }
+            body.push("selp.u32 %r_zbytes, 16, 0, %p_r_in;".into());
+            body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_zbytes;".into());
+            body.push(format!("add.u64 %rd_wptr{pass}, %rd_wptr{pass}, {w_step_bytes};"));
+            body.push(format!("selp.b64 %rd_ep_ptr, %rd_sfptr{pass}, {sf_base}, %p_r_in;"));
+            body.push("add.u32 %r_dst, %r_pslot_base, %r_ps_toff;".into());
+            if pass > 0 {
+                body.push(format!("add.u32 %r_dst, %r_dst, {};", pass * pass_s_bytes));
+            }
+            body.push("selp.u32 %r_zbytes, 4, 0, %p_r_in;".into());
+            body.push("@%p_wsc_even cp.async.ca.shared.global [%r_dst], [%rd_ep_ptr], 4, %r_zbytes;".into());
+            body.push(format!("add.u64 %rd_sfptr{pass}, %rd_sfptr{pass}, {sf_step_bytes};"));
         }
-        body.push("mov.u32 %r_kidx, 0;".into());
-        body.push("mov.u32 %r_pslot_r, 0;".into());
-        body.push("L_W_K:".into());
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-        body.push("@%p_kdone bra L_W_K_END;".into());
-        emit_async_issue_and_advance(&mut body, "L_W_ISS_SKIP");
+        body.push("add.u32 %r_pslot_w, %r_pslot_w, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_pslot_w, {p_stages};"));
+        body.push("@%p_wrap mov.u32 %r_pslot_w, 0;".into());
+        body.push("add.u32 %r_pk, %r_pk, 1;".into());
+        body.push("L_W_ISS_SKIP:".into());
+        body.push("cp.async.commit_group;".into());
+
+        // Consumer: once `p_stages - 1` prefill steps are in flight, wait on the oldest slot,
+        // decode into mainloop SMEM, and advance full/empty stage barrier parity across all tiles.
+        body.push(format!("setp.lt.u32 %p_v, %r_kidx, {};", p_stages - 1));
+        body.push("@%p_v bra L_W_STEP_NEXT;".into());
         body.push(format!("cp.async.wait_group {};", p_stages - 1));
         body.push("bar.warp.sync 0xffffffff;".into());
 
@@ -1095,14 +1202,18 @@ pub(crate) fn build_tcgen05_weight_only(
         body.push("add.u32 %r_pslot_r, %r_pslot_r, 1;".into());
         body.push(format!("setp.eq.u32 %p_wrap, %r_pslot_r, {p_stages};"));
         body.push("@%p_wrap mov.u32 %r_pslot_r, 0;".into());
+
+        body.push("L_W_STEP_NEXT:".into());
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push("bra L_W_K;".into());
         body.push("L_W_K_END:".into());
         body.push("cp.async.wait_group 0;".into());
         body.push("bar.warp.sync 0xffffffff;".into());
+        body.push("bra L_REJOIN;".into());
     } else if fast_nvfp4_k128 {
         // Cross-K-step double-buffered 128-bit W loader + hoisted dual-scale hardware NVFP4 K=128 decoder.
-        emit_hoist_nvfp4_k128(&mut body);
+        emit_hoist_nvfp4_k128_wst(&mut body);
+        emit_hoist_nvfp4_k128_ptrs(&mut body);
         let emit_load_slot = |body: &mut Vec<String>, slot: u32, kbase_reg: &str| {
             let reg_off = slot * 2;
             let xl_off = slot * 8;
@@ -1352,7 +1463,9 @@ pub(crate) fn build_tcgen05_weight_only(
         emit_wo_stage_advance(&mut body, stages, "L_W_K", true);
         body.push("L_W_K_END:".into());
     }
-    emit_role_tile_exit(&mut body, "W", plan.active_ctas);
+    if !packed_ring {
+        emit_role_tile_exit(&mut body, "W", plan.active_ctas);
+    }
 
     // ============================================================================================
     // ROLE 3: Warp 5 (threads 160..191, lane 0) — tcgen05.mma.cta_group::1 Issuer + TMEM Drain
@@ -1498,7 +1611,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 "%b_wc0", "%b_wc1", "%b_wc2", "%b_wc3", "%b_out0", "%b_out1", "%b_out2", "%b_out3",
                 "%b_xl0", "%b_xl1", "%b_xl2", "%b_xl3", "%b_xl4", "%b_xl5", "%b_xl6", "%b_xl7",
                 "%b_xl8", "%b_xl9", "%b_xl10", "%b_xl11", "%b_xl12", "%b_xl13", "%b_xl14", "%b_xl15",
-                "%b_qf", "%b_h", "%b_sgn", "%b_mag", "%b_t", "%b_ps", "%b_pz",
+                "%b_qf", "%b_h", "%b_sgn", "%b_ps", "%b_pz",
                 "%r_idesc", "%r_tmem_cur",
             ],
         ),
@@ -1523,6 +1636,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 "%r_nbits", "%r_watom_off", "%r_wcol0", "%r_wcol1", "%r_kbase_next",
                 "%r_pbase", "%r_pc_toff", "%r_ps_toff", "%r_pslot_base", "%r_pk",
                 "%r_pslot_w", "%r_pslot_r", "%r_zbytes", "%r_arow_cur",
+                "%r_w_total_k", "%r_w_end_k",
                 "%r_wst0", "%r_wst1", "%r_wst2", "%r_wst3",
             ],
         ),

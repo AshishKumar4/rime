@@ -494,7 +494,107 @@ fn eval_sym_scalar(op: ScalarOp, srcs: &[u32], regs: &[Sym], max_idx: [i128; 4])
                 _ => Sym::Unknown,
             }
         }
+        ScalarOp::SetpLtU32
+        | ScalarOp::SetpGeU32
+        | ScalarOp::SetpGtU32
+        | ScalarOp::SetpLeU32
+        | ScalarOp::SetpEqU32
+        | ScalarOp::SetpNeU32 => {
+            let (
+                Sym::Affine { buf: None, base: ab, coeff: ac },
+                Sym::Affine { buf: None, base: bb, coeff: bc },
+            ) = (a, b)
+            else {
+                return Sym::Unknown;
+            };
+            let (Some((alo, ahi)), Some((blo, bhi))) =
+                (affine_bounds4(ab, ac, max_idx), affine_bounds4(bb, bc, max_idx))
+            else {
+                return Sym::Unknown;
+            };
+            if alo < 0 || ahi > u32_max || blo < 0 || bhi > u32_max {
+                return Sym::Unknown;
+            }
+            let res = match op {
+                ScalarOp::SetpLtU32 => {
+                    if ahi < blo {
+                        Some(1)
+                    } else if alo >= bhi {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+                ScalarOp::SetpGeU32 => {
+                    if alo >= bhi {
+                        Some(1)
+                    } else if ahi < blo {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+                ScalarOp::SetpGtU32 => {
+                    if alo > bhi {
+                        Some(1)
+                    } else if ahi <= blo {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+                ScalarOp::SetpLeU32 => {
+                    if ahi <= blo {
+                        Some(1)
+                    } else if alo > bhi {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+                ScalarOp::SetpEqU32 => {
+                    if alo == ahi && blo == bhi && alo == blo {
+                        Some(1)
+                    } else if ahi < blo || bhi < alo {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+                ScalarOp::SetpNeU32 => {
+                    if ahi < blo || bhi < alo {
+                        Some(1)
+                    } else if alo == ahi && blo == bhi && alo == blo {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
+                _ => unreachable!(),
+            };
+            res.map_or(Sym::Unknown, Sym::const_u64)
+        }
+        ScalarOp::AndPred => match (a.is_const_int(), b.is_const_int()) {
+            (Some(0), _) | (_, Some(0)) => Sym::const_u64(0),
+            (Some(x), Some(y)) => Sym::const_u64(u64::from(x != 0 && y != 0)),
+            _ => Sym::Unknown,
+        },
+        ScalarOp::OrPred => match (a.is_const_int(), b.is_const_int()) {
+            (Some(x), _) if x != 0 => Sym::const_u64(1),
+            (_, Some(y)) if y != 0 => Sym::const_u64(1),
+            (Some(0), Some(0)) => Sym::const_u64(0),
+            _ => Sym::Unknown,
+        },
         ScalarOp::AndB32 | ScalarOp::OrB32 | ScalarOp::XorB32 => {
+            if matches!(op, ScalarOp::AndB32)
+                && let (Sym::Affine { buf: None, base, coeff }, Some(bv)) = (a, b.is_const_int())
+                && bv <= u64::from(u32::MAX)
+                && fits_range(base, coeff, max_idx, 0, u32_max)
+                && bv.wrapping_add(1).is_power_of_two()
+                && coeff.iter().all(|&c| (c & i128::from(bv)) == 0)
+            {
+                return Sym::const_u64((base as u64) & bv);
+            }
             let (Some(av), Some(bv)) = (a.is_const_int(), b.is_const_int()) else {
                 return Sym::Unknown;
             };
@@ -2462,6 +2562,29 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
                             diamond_batch.merge_into(&mut ctx, &mut must_writes, &mut thread_written);
                             pc = op.target;
                         }
+                        PtxInst::Bra { .. }
+                            if op.target < pc
+                                && op.guard.as_ref().is_some_and(|g| {
+                                    let mut has_try_wait = false;
+                                    let ok = (op.target..pc).all(|at| {
+                                        let inner = &program.ops[at];
+                                        if matches!(inner.inst, PtxInst::MbarTryWait { pred, .. } if pred == g.pred) {
+                                            has_try_wait = true;
+                                        }
+                                        !matches!(inner.inst, PtxInst::Bra { .. } | PtxInst::Ret)
+                                            && inst_global_base(&inner.inst).is_none()
+                                            && inner.defs.iter().all(|&d| d == g.pred)
+                                    });
+                                    has_try_wait && ok
+                                }) =>
+                        {
+                            // Pure `mbarrier.try_wait` spin-wait (deadlock-freedom certified by
+                            // `sync_check`): modifies only the wait predicate and exits once set.
+                            if let Some(g) = &op.guard {
+                                regs[g.pred as usize] = Sym::const_u64(u64::from(g.negated));
+                            }
+                            pc += 1;
+                        }
                         PtxInst::Bra { .. } => {
                             reject_reachable_scratch_accesses(
                                 program,
@@ -2532,7 +2655,7 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
     for target in scratches {
         let (s, buf, must_cover) = (target.scratch, target.buffer, target.must_cover);
         let total_bytes = i128::from(launch.buffers[buf].bytes);
-        let mut cluster_write_slab: Option<([i128; 3], i128, i128)> = None;
+        let mut cluster_write_slab: Option<([i128; 3], Vec<(i128, i128)>)> = None;
         if must_cover {
             let Some(raw_list) = must_writes.get(&buf) else {
                 return Err(AffineError::Defect(format!(
@@ -2550,20 +2673,40 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
                     continue;
                 }
                 intervals.sort_unstable_by_key(|&(start, _)| start);
-                let a0 = intervals[0].0;
-                let mut end0 = intervals[0].1;
-                let mut contiguous = true;
-                for (start, end) in intervals.into_iter().skip(1) {
-                    if start > end0 {
-                        contiguous = false;
-                        break;
+                let mut merged: Vec<(i128, i128)> = Vec::new();
+                for (start, end) in intervals {
+                    if let Some(last) = merged.last_mut()
+                        && start <= last.1
+                    {
+                        last.1 = last.1.max(end);
+                    } else if end > start {
+                        merged.push((start, end));
                     }
-                    end0 = end0.max(end);
                 }
-                if !contiguous || end0 <= a0 {
+                if merged.is_empty() {
                     continue;
                 }
-                let width = end0 - a0;
+                let a0 = merged[0].0;
+                let end0 = merged.last().unwrap().1;
+                let width = merged[0].1 - a0;
+                if width <= 0 {
+                    continue;
+                }
+                // Check either a single contiguous 1D slab (`merged.len() == 1`) or a uniform 2D
+                // row-strided tile (`merged[i] == [a0 + i * row_stride, a0 + i * row_stride + width)`).
+                let row_stride = if merged.len() == 1 {
+                    width
+                } else {
+                    let rs = merged[1].0 - a0;
+                    if rs <= width
+                        || !merged.iter().enumerate().all(|(i, &(lo, hi))| {
+                            lo == a0 + (i as i128) * rs && hi - lo == width
+                        })
+                    {
+                        continue;
+                    }
+                    rs
+                };
                 let mut axis_ok = true;
                 let mut min_start = a0;
                 let mut max_end = end0;
@@ -2591,6 +2734,8 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
                 }
                 active.sort_unstable_by_key(|&(_, abs_s)| abs_s);
                 let mut covered = width as u128;
+                let mut rows_left = merged.len() as u128;
+                let row_str = row_stride as u128;
                 let mut disjoint_exact = true;
                 for (count, abs_s) in active {
                     if abs_s != covered {
@@ -2602,13 +2747,21 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
                         break;
                     };
                     covered = next;
+                    if rows_left > 1 && covered == row_str {
+                        let Some(slab) = rows_left.checked_mul(row_str) else {
+                            disjoint_exact = false;
+                            break;
+                        };
+                        covered = slab;
+                        rows_left = 1;
+                    }
                 }
-                if disjoint_exact && covered == total_bytes as u128 {
-                    cluster_write_slab = Some((coeff, a0, end0));
+                if disjoint_exact && rows_left == 1 && covered == total_bytes as u128 {
+                    cluster_write_slab = Some((coeff, merged));
                     break;
                 }
             }
-            let Some((win_coeff, a0, end0)) = cluster_write_slab else {
+            let Some((win_coeff, win_intervals)) = cluster_write_slab else {
                 return Err(AffineError::Defect(format!(
                     "uninitialized producer scratch {s} lacks a disjoint, wrap-free, common-stride affine tiling of all {total_bytes} B on grid {:?}",
                     launch.grid
@@ -2616,10 +2769,14 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
             };
             if multi_cluster && let Some(all_w) = ctx.may_writes.get(&buf) {
                 for w in all_w {
-                    if w.coeff != win_coeff || w.base < a0 || w.base + w.width > end0 {
+                    let inside = w.coeff == win_coeff
+                        && win_intervals
+                            .iter()
+                            .any(|&(lo, hi)| w.base >= lo && w.base + w.width <= hi);
+                    if !inside {
                         return Err(AffineError::Defect(format!(
-                            "scratch {s} write [{}, +{}) with stride {:?} conflicts with cluster tile [{a0}, {end0}) stride {:?}",
-                            w.base, w.width, w.coeff, win_coeff
+                            "scratch {s} write [{}, +{}) with stride {:?} conflicts with cluster tile {:?} stride {:?}",
+                            w.base, w.width, w.coeff, win_intervals, win_coeff
                         )));
                     }
                 }

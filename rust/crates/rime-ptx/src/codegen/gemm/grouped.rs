@@ -4092,7 +4092,7 @@ fn build_gmm_weight_only(
             PtxType::B32,
             &[
                 "%r_fb0", "%r_fb1", "%b_qf16x2",
-                "%b_pa", "%b_pb", "%b_ps", "%b_pz", "%b_h", "%b_sgn", "%b_mag", "%b_t",
+                "%b_pa", "%b_pb", "%b_ps", "%b_pz", "%b_h", "%b_sgn",
             ],
         ),
         PtxRegDecl::bank(PtxType::U32, "%r_ws_pack", n_atoms),
@@ -7467,6 +7467,7 @@ fn plan_tgmm_pair<'a>(
         sums_operands,
         finish_operands,
         scratch_bytes: tgmm_sums_bytes(req)?,
+        partial_splits: 1,
     };
     Ok(Some((pair, sums_spec, sums_hooks)))
 }
@@ -7490,12 +7491,12 @@ pub fn emit_grouped_tgmm_pair(
     let Some((pair, sums_spec, sums_hooks)) = plan_tgmm_pair(spec, facts, hooks)? else {
         return Ok(None);
     };
-    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes } = pair;
+    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, partial_splits } = pair;
     let sums = emit_tgmm_from_planned(sums_spec, facts, sums_hooks, sums)?;
     let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
     let kernel = build_tgmm_finish(spec, hooks, threads_per_block, kernel_name, params);
     let finish = certify_kernel(Emitter::GroupedTgmm, facts, isa_plan, 0, kernel, formal_abi)?;
-    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes }))
+    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes, partial_splits }))
 }
 
 fn build_tgmm_finish(

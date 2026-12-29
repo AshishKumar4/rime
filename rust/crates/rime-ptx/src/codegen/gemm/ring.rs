@@ -891,6 +891,35 @@ pub(crate) fn emit_coalesced_row_stores(
     ldo_reg: &str,
     tag: &str,
 ) {
+    emit_coalesced_row_stores_opt(
+        body,
+        regs,
+        out_dtype,
+        dense_split_k,
+        vec_red,
+        false,
+        out_ptr,
+        row_reg,
+        col_base_reg,
+        ldo_reg,
+        tag,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_coalesced_row_stores_opt(
+    body: &mut Vec<String>,
+    regs: &[String],
+    out_dtype: GemmOutputDType,
+    dense_split_k: bool,
+    vec_red: bool,
+    guaranteed_aligned_16: bool,
+    out_ptr: &str,
+    row_reg: &str,
+    col_base_reg: &str,
+    ldo_reg: &str,
+    tag: &str,
+) {
     let n = regs.len() as u32;
     let vec_bytes = blackwell_coalesced_vec_bytes(out_dtype, n, dense_split_k, vec_red);
     if vec_bytes > 0 {
@@ -1005,6 +1034,26 @@ pub(crate) fn emit_coalesced_row_stores(
             body.push(format!("setp.eq.u32 %p_store, {al_reg}, 0;"));
             body.push(format!("@!%p_store bra {fail_label};"));
         };
+
+        if guaranteed_aligned_16 && !dense_split_k {
+            // ABI-certified aligned full-tile overwrite (`[splits, M, N]` FP32 partials): zero
+            // runtime alignment/tail branches so every store is unconditional and provably affine.
+            body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
+            body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
+            body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_reg};"));
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            if elem_bytes == 4 {
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+            } else if elem_bytes == 2 {
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
+            }
+            body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
+            for v in 0..n_vec {
+                emit_vec_group(body, v);
+            }
+            body.push(format!("L_V4D_{tag}:"));
+            return;
+        }
 
         body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
         body.push(format!("setp.lt.u32 %p_col_ok, {col_base_reg}, {ldo_reg};"));
@@ -1876,6 +1925,49 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     is_scattered: bool,
     tag: &str,
 ) {
+    emit_blackwell_smem_coalesced_stores_opt(
+        body,
+        smem_ep,
+        local_m,
+        layout_b,
+        regs,
+        out_dtype,
+        dense_split_k,
+        vec_red,
+        false,
+        out_ptr,
+        add_in,
+        row_reg,
+        arow_base_reg,
+        col_base_reg,
+        ldo_reg,
+        row_lim_reg,
+        is_scattered,
+        tag,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_blackwell_smem_coalesced_stores_opt(
+    body: &mut Vec<String>,
+    smem_ep: Option<BlackwellWarpSmem>,
+    local_m: u32,
+    layout_b: bool,
+    regs: &[String],
+    out_dtype: GemmOutputDType,
+    dense_split_k: bool,
+    vec_red: bool,
+    guaranteed_aligned_16: bool,
+    out_ptr: &str,
+    add_in: Option<CoalescedAdd<'_>>,
+    row_reg: &str,
+    arow_base_reg: &str,
+    col_base_reg: &str,
+    ldo_reg: &str,
+    row_lim_reg: &str,
+    is_scattered: bool,
+    tag: &str,
+) {
     let elem_bytes: u32 = match out_dtype {
         GemmOutputDType::F32 => 4,
         GemmOutputDType::Bf16 | GemmOutputDType::F16 => 2,
@@ -1940,8 +2032,8 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                 body.push(format!("L_BWA_NO_{tag}_{i}:"));
             }
         }
-        emit_coalesced_row_stores(
-            body, regs, out_dtype, dense_split_k, vec_red, out_ptr, row_reg, col_base_reg, ldo_reg, tag,
+        emit_coalesced_row_stores_opt(
+            body, regs, out_dtype, dense_split_k, vec_red, guaranteed_aligned_16, out_ptr, row_reg, col_base_reg, ldo_reg, tag,
         );
         return;
     };
@@ -1987,24 +2079,27 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
         } else {
             body.push(format!("add.u32 %r_dst, {col_base_reg}, {sub_off};"));
         }
-        // Warp-uniform alignment & wrap-free full-column bounds guard.
-        body.push(format!("setp.lt.u32 %p_col_ok, %r_dst, {ldo_reg};"));
-        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-        body.push(format!("sub.u32 %r_tmp, {ldo_reg}, %r_dst;"));
-        body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {sub_elems};"));
-        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-        body.push(format!("mul.lo.u32 %r_tmp, {ldo_reg}, {elem_bytes};"));
-        body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
-        body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
-        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-        body.push(format!("mul.lo.u32 %r_tmp, %r_dst, {elem_bytes};"));
-        body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
-        body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
-        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-        body.push(format!("cvt.u32.u64 {al_reg}, {out_ptr};"));
-        body.push(format!("and.b32 {al_reg}, {al_reg}, {align_mask};"));
-        body.push(format!("setp.eq.u32 %p_col_ok, {al_reg}, 0;"));
-        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+        let skip_fall = guaranteed_aligned_16 && !dense_split_k && add_in.is_none() && !is_scattered;
+        if !skip_fall {
+            // Warp-uniform alignment & wrap-free full-column bounds guard.
+            body.push(format!("setp.lt.u32 %p_col_ok, %r_dst, {ldo_reg};"));
+            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+            body.push(format!("sub.u32 %r_tmp, {ldo_reg}, %r_dst;"));
+            body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {sub_elems};"));
+            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+            body.push(format!("mul.lo.u32 %r_tmp, {ldo_reg}, {elem_bytes};"));
+            body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
+            body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+            body.push(format!("mul.lo.u32 %r_tmp, %r_dst, {elem_bytes};"));
+            body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
+            body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+            body.push(format!("cvt.u32.u64 {al_reg}, {out_ptr};"));
+            body.push(format!("and.b32 {al_reg}, {al_reg}, {align_mask};"));
+            body.push(format!("setp.eq.u32 %p_col_ok, {al_reg}, 0;"));
+            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+        }
         if let Some(add) = add_in {
             let side_eb = add.side_dtype(out_dtype).element_bytes();
             if side_eb != elem_bytes {
@@ -2540,6 +2635,9 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
             }
         }
         body.push("bar.warp.sync 0xffffffff;".into());
+        if skip_fall {
+            continue;
+        }
         body.push(format!("bra L_BWS_DONE_{tag}_{sub};"));
         body.push(format!("L_BWS_FALL_{tag}_{sub}:"));
         if let Some(add) = add_in {
@@ -2585,6 +2683,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     local_m: u32,
     local_n: u32,
     dense_split_k: bool,
+    guaranteed_aligned_16: bool,
     from_step_acc: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     smem_ep: Option<BlackwellWarpSmem>,
@@ -2631,7 +2730,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 layout_b.then_some(out_tile_n / 2), "%r_arow", "%r_gcol", tag,
             );
         } else {
-            emit_blackwell_smem_coalesced_stores(
+            emit_blackwell_smem_coalesced_stores_opt(
                 body,
                 smem_ep,
                 local_m,
@@ -2640,6 +2739,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 req.output_dtype,
                 dense_split_k,
                 vec_red,
+                guaranteed_aligned_16,
                 "%rd_out",
                 add_in,
                 element.stored,
@@ -3568,6 +3668,7 @@ struct WsTcgen05Config {
     b_kn_swz: Option<SwizzleMode>,
     is_gmm: bool,
     dense_split_k: bool,
+    split_partials: bool,
     legacy_params: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
 }
@@ -3887,6 +3988,9 @@ fn build_ws_tcgen05_kernel(
         let out_param = if cfg.legacy_params { "out_ptr" } else { "p_out" };
         body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
         body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+        if cfg.split_partials {
+            body.push("mov.u64 %rd_out_base, %rd_out;".into());
+        }
     }
     hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
@@ -4279,8 +4383,10 @@ fn build_ws_tcgen05_kernel(
                 body.push("selp.u32 %r_kend, 1, 0, %p_kempty;".into());
                 body.push("add.u32 %r_kend, %r_kend, %r_kper;".into());
                 body.push("add.u32 %r_kend, %r_kend, %r_kstart;".into());
-                body.push("setp.ge.u32 %p_kempty, %r_kstart, %r_kend;".into());
-                body.push(format!("@%p_kempty bra L_{role}_NEXT;"));
+                if !cfg.split_partials {
+                    body.push("setp.ge.u32 %p_kempty, %r_kstart, %r_kend;".into());
+                    body.push(format!("@%p_kempty bra L_{role}_NEXT;"));
+                }
             } else {
                 body.push("mov.u32 %r_kstart, 0;".into());
                 body.push("mov.u32 %r_kend, %r_kt;".into());
@@ -4943,6 +5049,14 @@ fn build_ws_tcgen05_kernel(
     emit_role_init(&mut body);
     // The epilogue reads each group's step scales of its matrix (`StepScales1x128`), so it sets their pointer.
     emit_role_begin(&mut body, "EP", ep_done_lbl, true, true, has_step_scales);
+    if cfg.split_partials {
+        // Disjoint `[splits, M, N]` FP32 partial plane for this split `%r_sp` (zero memset, zero atomics).
+        body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_N;".into());
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_sp;".into());
+        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push("add.u64 %rd_out, %rd_out_base, %rd_ep_off;".into());
+    }
     if layout_b {
         body.push("shr.u32 %r_tmp, %r_warp, 1;".into());
         body.push(format!("mad.lo.u32 %r_dcol, %r_tmp, {}, %r_dcol;", out_tile_n / 2));
@@ -5116,7 +5230,8 @@ fn build_ws_tcgen05_kernel(
             cta_group,
             local_m,
             local_n,
-            cfg.dense_split_k,
+            cfg.dense_split_k && !cfg.split_partials,
+            cfg.split_partials && req.n.is_multiple_of(4),
             true,
             None,
             smem_ep,
@@ -5156,7 +5271,8 @@ fn build_ws_tcgen05_kernel(
             cta_group,
             local_m,
             local_n,
-            cfg.dense_split_k,
+            cfg.dense_split_k && !cfg.split_partials,
+            cfg.split_partials && req.n.is_multiple_of(4),
             false,
             cfg.tma_ep,
             smem_ep,
@@ -5269,7 +5385,7 @@ fn build_ws_tcgen05_kernel(
                 "%rd_tmap_b1", "%rd_tmap_w1", "%rd_b1", "%rd_w1", "%rd_wg1",
                 "%rd_w_stride", "%rd_off", "%rd_gath", "%rd_sfa", "%rd_sfb", "%rd_sfb_all",
                 "%rd_bias", "%rd_bias_all", "%rd_res", "%rd_acc_in", "%rd_b_col_s",
-                "%rd_b_col_all", "%rd_out", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
+                "%rd_b_col_all", "%rd_out", "%rd_out_base", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
                 "%rd_ep_ptr", "%rd_ep_ptr0", "%rd_ep_ptr1", "%rd_ep_ptr2", "%rd_ep_ptr3",
                 "%rd_acc_ptr0", "%rd_acc_ptr1", "%rd_acc_ptr2", "%rd_acc_ptr3", "%rd_red_ptr", "%rd_st_tmp",
             ],
@@ -5348,6 +5464,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
     dense_split_k: bool,
+    split_partials: bool,
     legacy_params: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
     kernel_name: String,
@@ -5366,6 +5483,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
             b_kn_swz,
             is_gmm: false,
             dense_split_k,
+            split_partials,
             legacy_params,
             tma_ep,
         },
@@ -5469,6 +5587,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
             b_kn_swz,
             is_gmm: true,
             dense_split_k: false,
+            split_partials: false,
             legacy_params: false,
             tma_ep: None,
         },

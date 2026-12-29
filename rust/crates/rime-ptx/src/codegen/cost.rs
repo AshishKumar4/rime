@@ -34,9 +34,14 @@ use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout_cluster;
 use crate::codegen::gemm::grouped::{TgmmLoads, tgmm_mn_copy_vectorizes};
 use crate::codegen::gemm::hooked::{Hooked, Hooks, Read, Role, Stored};
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
-    RawOperand, gemm_stage_trailer_bytes, hopper_epilogue_tma_box, stages_rows,
-    gemv_registers, gemv_resident, weight_only_codes, weight_only_warps, weight_only_cta_occupancy,
+    BatchedSmallContractionPlan, GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
+    GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode, RawOperand,
+    derive_batched_small_contraction_plan, gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
+    stages_rows, gemv_registers, gemv_resident, weight_only_codes, weight_only_warps,
+    weight_only_cta_occupancy,
+};
+use crate::codegen::gemm::specialized::{
+    BatchedGemmSpec, SyrkSpec, plan_batched_gemm_with_facts, plan_syrk_with_facts,
 };
 use crate::codegen::gemm::staging::{
     fragment_read_group_hoist, fragment_read_is_fixed, fragment_read_scaled_e2m1,
@@ -73,7 +78,7 @@ use crate::codegen::rows::pointwise::{
     validate_mixed_sources_layout,
 };
 use crate::codegen::rows::quantize::{
-    RouterGroupScore, RouterOptions, RouterScore, router_warp_grouped,
+    RouterGroupScore, RouterOptions, RouterScore, is_single_cta_router, router_warp_grouped,
     validate_router_plan_with_options,
 };
 use crate::codegen::rows::row_map::RowMapSpec;
@@ -565,6 +570,18 @@ fn gemm_chains(
     drain: DrainMode,
     store_priced: bool,
 ) -> Option<Vec<Chain>> {
+    gemm_chains_inner(req, plan, family, reads, drain, store_priced, false)
+}
+
+fn gemm_chains_inner(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    family: NvidiaIsaFamily,
+    reads: GemmReads,
+    drain: DrainMode,
+    store_priced: bool,
+    wo_packed_ring: bool,
+) -> Option<Vec<Chain>> {
     let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
     // Catalog MMA chain latencies (`Clocked.product`, `Clocked.mma`) are calibrated at one 128-byte
@@ -753,23 +770,60 @@ fn gemm_chains(
             } else {
                 stage_settle(local_a_rows, plan.tile_n / cta_div)?
             };
-            if fenced > 0.0 || settles {
-                // Direct weight-only `tcgen05` decodes global loads straight into swizzled SMEM
-                // with one release `fence.proxy.async.shared::cta` per step; raw-slot staging
-                // issues both an acquire fence (after `cp.async`) and a release fence (after settle).
-                let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
-                let direct_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
-                let fences_per_step = if direct_wo || direct_wasa { 1.0 } else { 2.0 };
-                let prod_copy_bytes = if direct_wo {
+            let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
+            let direct_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
+            if direct_wo {
+                // `weight_only::build_tcgen05_weight_only` runs Role 1 (Warp 4 X loader:
+                // `ld.global.v4` + `st.shared.v4`, zero `cp.async`) and Role 2 (W loader+decoder:
+                // `cp.async` only when `wo_packed_ring`, else `ld.global` + `st.shared`) concurrently,
+                // each issuing acquire+release `fence.proxy.async.shared::cta` (`2` per step).
+                let x_fenced = steps * f64::from(local_a_rows) * placed;
+                let w_fenced = steps * f64::from(plan.tile_n) * placed;
+                let w_copy = if wo_packed_ring {
                     steps * f64::from(plan.tile_n) * weight_bytes(req.scale_mode, plan.tile_k)
                 } else {
-                    staged
+                    0.0
                 };
                 producers.push(Chain {
-                    fences: if fenced > 0.0 { fences_per_step * steps } else { 0.0 },
+                    fences: 2.0 * steps,
+                    fence_bytes: x_fenced,
+                    barriers: steps,
+                    ..Chain::default()
+                });
+                producers.push(Chain {
+                    fences: 2.0 * steps,
+                    fence_bytes: w_fenced,
+                    barriers: steps,
+                    copy_bytes: w_copy,
+                    ..Chain::default()
+                });
+            } else if direct_wasa {
+                // `weight_only::build_tcgen05_block_scaled_was_a` runs Role 1 (X+sfb) and Role 2
+                // (W+sfa) via `ld.global.v4` + `st.shared.v4` (zero `cp.async`, 2 proxy fences/step).
+                let sf_half = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
+                    req.dtype,
+                    plan.tile_k,
+                )) * 512.0;
+                producers.push(Chain {
+                    fences: 2.0 * steps,
+                    fence_bytes: steps * (f64::from(local_a_rows) * placed + sf_half),
+                    barriers: steps,
+                    ..Chain::default()
+                });
+                producers.push(Chain {
+                    fences: 2.0 * steps,
+                    fence_bytes: steps * (f64::from(plan.tile_n) * placed + sf_half),
+                    barriers: steps,
+                    ..Chain::default()
+                });
+            } else if fenced > 0.0 || settles {
+                // Raw-slot staging issues an acquire fence (after `cp.async`) and a release fence
+                // (after settle) per K-step.
+                producers.push(Chain {
+                    fences: if fenced > 0.0 { 2.0 * steps } else { 0.0 },
                     fence_bytes: fenced,
                     barriers: if settles { steps } else { 0.0 },
-                    copy_bytes: prod_copy_bytes,
+                    copy_bytes: staged,
                     ..Chain::default()
                 });
             }
@@ -895,14 +949,25 @@ fn gemm_chains(
     } else {
         plan.stages.min(k_steps)
     };
+    let direct_lsu_ring = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && (crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan)
+            || crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan));
     if let Some(stages) = NonZeroU32::new(ring_depth).filter(|s| s.get() > 1) {
         // A wait and both fences of the zeroing warp are in series.
         // Each producer overlaps the others and the consumer.
         for path in &mut producers {
-            path.copies = steps;
+            if path.copy_bytes > 0.0 {
+                path.copies = steps;
+            }
             path.stages = stages;
         }
-        producers.push(Chain { copies: steps, copy_bytes: staged, stages, ..waited });
+        let waited_copy = if direct_lsu_ring { 0.0 } else { staged };
+        producers.push(Chain {
+            copies: if waited_copy > 0.0 { steps } else { 0.0 },
+            copy_bytes: waited_copy,
+            stages,
+            ..waited
+        });
     } else if producers.is_empty() {
         producers.push(Chain {
             whole_copies: steps,
@@ -915,7 +980,7 @@ fn gemm_chains(
         // barriers/fences in series.
         for path in &mut producers {
             *path = Chain {
-                whole_copies: steps,
+                whole_copies: if path.copy_bytes > 0.0 { steps } else { 0.0 },
                 whole_copy_bytes: path.copy_bytes,
                 barriers: waited.barriers + path.barriers + steps,
                 fences: waited.fences + path.fences,
@@ -1877,10 +1942,18 @@ fn gemm_work(
     };
 
     let mut extra_prod_chains: Vec<Chain> = Vec::new();
+    let wo_packed_ring = crate::codegen::gemm::plan::weight_only_tcgen05_uses_packed_ring(
+        *req, *plan, *facts,
+    );
     if tcgen05_weights {
-        // `weight_only::build_tcgen05_weight_only`: `(threads_per_block - 192)`-thread W loader+decoder
-        // decodes directly from global into swizzled BF16/F16 SMEM (no raw-slot round-trip).
+        // `weight_only::build_tcgen05_weight_only`:
+        // - Role 2 (`threads_per_block - 192` threads) loads packed W + scales (either via the
+        //   multi-stage `cp.async` packed SMEM ring paying write+reread SMEM traffic, or via
+        //   direct `ld.global` crossing L1) and decodes into swizzled BF16/F16 SMEM.
+        // - Role 1 (Warp 4, 32 threads) concurrently loads X via `ld.global.v4.b32` +
+        //   `st.shared.v4.b32` into swizzled SMEM.
         let w_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
+        let x_bytes = steps * f64::from(plan.tile_m) * f64::from(plan.tile_k) * element;
         copier_threads = plan.threads_per_block.saturating_sub(192);
         if matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) {
             if req.dtype == MmaDType::Bf16 {
@@ -1898,12 +1971,40 @@ fn gemm_work(
             producer_work.operations = 1.0 * w_elems;
             producer_work.conversions = 2.0 * w_elems;
         }
-        let (_, packed_stages) = crate::codegen::gemm::plan::weight_only_tcgen05_plan_ep_and_packed(
-            *req, *plan, *facts,
-        );
-        let packed_ring_smem = if packed_stages >= 2 { 2.0 * b_lying } else { 0.0 };
+        let packed_ring_smem = if wo_packed_ring {
+            2.0 * steps * f64::from(plan.tile_n) * weight_bytes(req.scale_mode, plan.tile_k)
+        } else {
+            0.0
+        };
+        extra_l1_bytes += packed_ring_smem;
         producer_work.shared_bytes = w_elems * element + packed_ring_smem;
         producer_work.l2_bytes = b_lying;
+        let x_work = Work {
+            integer_operations: (x_bytes / 16.0) * 6.0,
+            shared_bytes: x_bytes,
+            l2_bytes: a_lying,
+            ..Work::default()
+        };
+        if let Some(ch) = staged_producer_chain(
+            facts,
+            programs,
+            resident,
+            &x_work,
+            StagedProducerParams {
+                cta_threads: plan.threads_per_block,
+                copier_threads: 32,
+                copier_ilp,
+                l1_stall_ops: 0.0,
+                l2_stall_ops: 0.0,
+                inline_consumer: false,
+            },
+        ) {
+            extra_prod_chains.push(ch);
+        }
+        // Direct `ld.global` X loads (and non-ring `ld.global` W loads) cross the unified L1/SMEM
+        // crossbar once (`0.5 * load` -> `2.0 * moved = load`); `cp.async` packed-ring W transfers
+        // are already priced in `extra_l1_bytes` via `packed_ring_smem`.
+        moved = 0.5 * (a_lying + if wo_packed_ring { 0.0 } else { b_lying });
     } else if tcgen05_wasa {
         // `weight_only::build_tcgen05_block_scaled_was_a`: Role 0 (64 threads) loads W+sfa and
         // Role 1 (32 threads) loads X+sfb concurrently into swizzled SMEM with zero decode ALU.
@@ -2443,7 +2544,8 @@ fn gemm_work(
     let store_priced = priced_target(facts)
         .ok()
         .is_some_and(|t| t.spec().store_latency().is_some());
-    let mut chains = gemm_chains(req, plan, family, reads, drain, store_priced)?;
+    let mut chains =
+        gemm_chains_inner(req, plan, family, reads, drain, store_priced, wo_packed_ring)?;
     // On Blackwell `tcgen05`:
     // 1. Both coalesced Phase-B and noncoalesced fallback residual adds (`!reduced`) issue
     //    blocking global `ld.global` batches per tile (`ring::blackwell_residual_load_batches`);
@@ -2535,17 +2637,9 @@ fn gemm_work(
             0.0
         };
         // At 1 CTA/SM (`resident == 1`) on a DRAM-streaming kernel (`operands > l2_bytes`),
-        // non-TMA, single-stage, or software-staged (`a_copied` / block-scaled) tiles expose
-        // cold-start DRAM latency on tile switches without a peer CTA or continuous TMA ring
-        // prefetch to overlap it.
-        let continuous_tma_ring = plan.persistent
-            && plan.uses_tma
-            && !a_copied
-            && !req.scale_mode.is_block_scaled()
-            && plan.stages >= 2;
+        // each tile switch exposes cold-start DRAM latency without a peer CTA to overlap it.
         let cold_dram = if resident == 1
             && !reduced
-            && !continuous_tma_ring
             && let (Some(l2_cyc), Some(dram_cyc), Some(l2_b)) = (
                 pf.l2_near_hit_latency,
                 pf.dram_latency,
@@ -3068,6 +3162,16 @@ pub fn gemm_product_seconds(
     gemm_product_seconds_for(req, plan, facts, b_kn, hooks, Default::default(), false, pair)
 }
 
+/// How a dense Split-K `SplitPair` accumulates partials across K splits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitPriceKind {
+    /// Legacy single `[M, N]` pre-zeroed FP32 scratch updated via global atomic `red.global.add`.
+    Atomic,
+    /// Zero-memset, zero-atomic `[splits, M, N]` FP32 partial planes overwritten independently by
+    /// each split and reduced deterministically in `build_dense_finish`.
+    Partials,
+}
+
 /// [`gemm_product_seconds`] carrying full `epilogue_scales` and `is_scattered` so scaled or
 /// scattered residual quotes match emission and planner ranking.
 #[allow(clippy::too_many_arguments)]
@@ -3081,18 +3185,45 @@ pub fn gemm_product_seconds_for(
     is_scattered: bool,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
+    gemm_product_seconds_for_split(
+        req,
+        plan,
+        facts,
+        b_kn,
+        hooks,
+        epilogue_scales,
+        is_scattered,
+        pair,
+        SplitPriceKind::Atomic,
+    )
+}
+
+/// [`gemm_product_seconds_for`] parameterized by [`SplitPriceKind`] so `plan_pair` prices both
+/// zero-memset independent `[splits, M, N]` partials and atomic+memset split pairs on equal terms.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_product_seconds_for_split(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    epilogue_scales: crate::codegen::gemm::epilogue::GemmEpilogueScales,
+    is_scattered: bool,
+    pair: bool,
+    split_kind: SplitPriceKind,
+) -> Result<Option<f64>, GemmPlanError> {
     let ep_info = if pair {
         EpiloguePriceInfo::default()
     } else {
         EpiloguePriceInfo::of(*req, epilogue_scales, hooks.epilogue, is_scattered)
     };
-    product_price(
+    product_price_with_split(
         req,
         plan,
         facts,
         b_kn,
         (hooks.reads(), hooks),
-        (ep_info, pair),
+        (ep_info, pair, split_kind),
         rime_facts::quote::quote_tiled,
     )
 }
@@ -3104,6 +3235,54 @@ fn product_price<E>(
     b_kn: bool,
     (reads, hooks): (GemmReads, Hooks<'_>),
     (ep_info, pair): (EpiloguePriceInfo, bool),
+    scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
+) -> Result<Option<f64>, GemmPlanError> {
+    product_price_with_split(
+        req,
+        plan,
+        facts,
+        b_kn,
+        (reads, hooks),
+        (ep_info, pair, SplitPriceKind::Atomic),
+        scorer,
+    )
+}
+
+fn dense_finish_seconds(
+    rows: u32,
+    out_cols: u32,
+    read_bytes: f64,
+    write_bytes: f64,
+    facts: &NvidiaTargetFacts,
+    target: &PricedTarget,
+    fixed: f64,
+    launch: f64,
+    handoff: f64,
+    rate: f64,
+) -> f64 {
+    let work_cols = if out_cols.is_multiple_of(4) { out_cols / 4 } else { out_cols };
+    let (threads, col_blocks) =
+        crate::codegen::gemm::persistent::finish_geometry(rows, work_cols, *facts);
+    let programs = i64::from(rows.saturating_mul(col_blocks).max(1));
+    let resident = i64::from((facts.resident_threads / threads.max(1)).max(1));
+    let total_bytes = read_bytes + write_bytes;
+    let work = Work {
+        device_bytes: total_bytes,
+        l2_bytes: total_bytes,
+        kernels: 1.0,
+        ..Work::default()
+    };
+    let fin_exec = launch_seconds(&work, programs, target, resident, f64::from(threads) / 32.0, None);
+    fin_exec.max(fixed.max(launch) + total_bytes / rate) + handoff
+}
+
+fn product_price_with_split<E>(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    (reads, hooks): (GemmReads, Hooks<'_>),
+    (ep_info, pair, split_kind): (EpiloguePriceInfo, bool, SplitPriceKind),
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let product = if pair { req.fp32_sums() } else { *req };
@@ -3176,7 +3355,42 @@ fn product_price<E>(
         work.l2_bytes += extra;
     }
     let mut auxiliary = 0.0;
-    if reduced {
+    let is_partials = reduced && pair && matches!(split_kind, SplitPriceKind::Partials);
+    if is_partials {
+        // Independent `[splits, M, N]` FP32 partial planes overwritten via coalesced stores:
+        // zero pre-zeroing memset and zero global atomic reductions; only extra `(splits - 1)`
+        // write traffic in `sums` and full `splits * M * N * 4` read traffic in deterministic `finish`.
+        let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
+        let spec = target.spec();
+        let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
+        let pinned_gap = sku_of(facts.target_sm)
+            .and_then(rime_facts::catalog::pinned_facts_for)
+            .and_then(|p| p.launch_kernel_gap_ps)
+            .map_or(0.0, |ps| (ps as f64) * 1e-12);
+        let launch = spec.launch_seconds().unwrap_or(pinned_gap);
+        let fixed = spec
+            .fixed_seconds()
+            .or_else(|| spec.step_seconds())
+            .unwrap_or(launch);
+        let handoff = spec.handoff_seconds().unwrap_or_default();
+        let scratch = elements * 4.0;
+        let partials_bytes = scratch * f64::from(plan.splits);
+        let extra_write = partials_bytes - scratch;
+        work.device_bytes += extra_write;
+        work.l2_bytes += extra_write;
+        auxiliary += dense_finish_seconds(
+            rows,
+            out_cols,
+            partials_bytes,
+            output + extra,
+            facts,
+            &target,
+            fixed,
+            launch,
+            handoff,
+            rate,
+        );
+    } else if reduced {
         let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
         let spec = target.spec();
         let has_store_reduce = spec.store_reduce_latency().is_some();
@@ -3290,12 +3504,15 @@ fn product_price<E>(
             chain.barriers += extra_barriers;
         }
         let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
-        let pinned_gap = sku_of(facts.target_sm)
-            .and_then(rime_facts::catalog::pinned_facts_for)
+        let pinned_facts = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for);
+        let pinned_gap = pinned_facts
             .and_then(|p| p.launch_kernel_gap_ps)
             .map_or(0.0, |ps| (ps as f64) * 1e-12);
         let launch = spec.launch_seconds().unwrap_or(pinned_gap);
-        let fixed = spec.fixed_seconds().unwrap_or(launch);
+        let fixed = spec
+            .fixed_seconds()
+            .or_else(|| spec.step_seconds())
+            .unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
         if !product.accumulate {
             let zero = spec
@@ -3303,10 +3520,33 @@ fn product_price<E>(
                 .and_then(|_| spec.step_seconds())
                 .unwrap_or(fixed)
                 .max(launch);
-            auxiliary += zero + handoff + scratch / rate;
+            let zero_exec = zero_fill_seconds(scratch as u64, facts, &target);
+            auxiliary += zero_exec.max(zero + scratch / rate) + handoff;
+        }
+        // Small-M dense split-K (`rows <= tile_m`) concentrates all `splits` CTAs onto the same
+        // L2 output sectors via atomic `red.global.add`; price the measured GPU reduction latency
+        // serialization from `pinned_facts.sync_red_release_gpu`.
+        if req.kind.is_dense()
+            && rows <= plan.tile_m
+            && plan.splits > 1
+            && let Some(red_cyc) = pinned_facts.and_then(|p| p.sync_red_release_gpu)
+            && let Some(clock_hz) = spec.loaded_clock_hz().filter(|&c| c > 0.0)
+        {
+            auxiliary += f64::from(plan.splits - 1) * (f64::from(red_cyc) / clock_hz);
         }
         if pair {
-            auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
+            auxiliary += dense_finish_seconds(
+                rows,
+                out_cols,
+                scratch,
+                output + extra,
+                facts,
+                &target,
+                fixed,
+                launch,
+                handoff,
+                rate,
+            );
         }
     }
     let zero_a_bytes = crate::codegen::gemm::ring::blackwell_dense_a_zero_bytes_per_cta(&product, plan);
@@ -3458,6 +3698,318 @@ pub fn gemm_plan_rank_key(
     reads: GemmReads,
 ) -> Result<Option<f64>, GemmPlanError> {
     gemm_plan_rank_key_hooked(req, plan, facts, false, reads, OperandReadHooks::NONE)
+}
+
+fn batched_gemm_io_bytes(spec: BatchedGemmSpec) -> (f64, f64, f64, f64) {
+    let b = f64::from(spec.batch);
+    let in_eb = f64::from(spec.dtype.element_bits()) / 8.0;
+    let out_eb = f64::from(spec.output_dtype.element_bytes());
+    let a_bytes = b * f64::from(spec.m) * f64::from(spec.k) * in_eb;
+    let b_bytes = b * f64::from(spec.n) * f64::from(spec.k) * in_eb;
+    let out_bytes = b * f64::from(spec.m) * f64::from(spec.n) * out_eb;
+    let mut extra = 0.0;
+    if spec.epilogue.has_bias() {
+        extra += b * f64::from(spec.n) * 4.0;
+    }
+    if spec.epilogue.has_residual() {
+        extra += out_bytes;
+    }
+    if spec.accumulate {
+        extra += out_bytes;
+    }
+    (a_bytes, b_bytes, out_bytes, extra)
+}
+
+/// Hardware-grounded launch time in seconds for the Tensor Core 3D batched GEMM plan,
+/// pricing actual padded `(tile_m, tile_n, tile_k)` Tensor Core MACs, SMEM staging traffic,
+/// per-CTA TMEM/barrier setup, and exact `(batch, M, N, K)` operand/output traffic.
+pub fn batched_gemm_tc_seconds(
+    spec: BatchedGemmSpec,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+) -> Result<f64, GemmPlanError> {
+    let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
+    let (a_bytes, b_bytes, out_bytes, extra) = batched_gemm_io_bytes(spec);
+    let tiles_m = u64::from(spec.m.div_ceil(plan.tile_m));
+    let tiles_n = u64::from(spec.n.div_ceil(plan.tile_n));
+    let k_tiles = u64::from(spec.k.div_ceil(plan.tile_k));
+    let programs = i64::try_from(
+        tiles_m
+            .saturating_mul(tiles_n)
+            .saturating_mul(u64::from(spec.batch)),
+    )
+    .unwrap_or(i64::MAX);
+    let b = f64::from(spec.batch);
+    let padded_m = (tiles_m.saturating_mul(u64::from(plan.tile_m))) as f64;
+    let padded_n = (tiles_n.saturating_mul(u64::from(plan.tile_n))) as f64;
+    let padded_k = (k_tiles.saturating_mul(u64::from(plan.tile_k))) as f64;
+    let flops = 2.0 * b * padded_m * padded_n * padded_k;
+    let mut work = products_of(spec.dtype, flops).unwrap_or_default();
+    let in_eb = f64::from(spec.dtype.element_bits()) / 8.0;
+    let stage_bytes =
+        (f64::from(plan.tile_m) + f64::from(plan.tile_n)) * f64::from(plan.tile_k) * in_eb;
+    work.device_bytes = a_bytes + b_bytes + out_bytes + extra;
+    work.l2_bytes = (tiles_n as f64) * a_bytes + (tiles_m as f64) * b_bytes + out_bytes + extra;
+    work.shared_bytes = (programs as f64) * (k_tiles as f64) * stage_bytes * 2.0;
+    work.kernels = 1.0;
+    let steps = k_tiles as f64;
+    let is_bw = matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let mma_cols = steps
+        * f64::from(plan.tile_n.max(32))
+        * (f64::from(plan.tile_m.clamp(64, 128)) / 128.0);
+    work.chains.push(Chain {
+        products: if is_bw { 1.0 } else { steps },
+        columns: mma_cols,
+        barriers: steps,
+        ..Chain::default()
+    });
+    let by_thr = facts.resident_threads / plan.threads_per_block.max(1);
+    let cta_smem = u64::from(plan.smem_bytes).saturating_add(u64::from(facts.reserved_smem_per_cta));
+    let by_smem = u64::from(facts.smem_per_sm)
+        .checked_div(cta_smem)
+        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
+    let by_tmem = if plan.tmem_columns > 0 {
+        facts.max_tmem_columns / plan.tmem_columns
+    } else {
+        u32::MAX
+    };
+    let resident = i64::from(by_thr.min(by_smem).min(by_tmem).max(1));
+    Ok(launch_seconds(
+        &work,
+        programs,
+        &target,
+        resident,
+        f64::from(plan.threads_per_block) / 32.0,
+        None,
+    ))
+}
+
+/// Hardware-grounded launch time in seconds for the vectorized SIMT small-contraction batched
+/// GEMM plan (`M <= 8, K <= 8`), with zero SMEM/TMEM/barrier overhead and exact unpadded FMAs.
+pub fn batched_gemm_simt_seconds(
+    spec: BatchedGemmSpec,
+    simt: &BatchedSmallContractionPlan,
+    facts: &NvidiaTargetFacts,
+) -> Result<f64, GemmPlanError> {
+    let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
+    let (a_bytes, b_bytes, out_bytes, extra) = batched_gemm_io_bytes(spec);
+    let b = f64::from(spec.batch);
+    let useful_fmas = b * f64::from(spec.m) * f64::from(spec.n) * f64::from(spec.k);
+    let ep_ops = if matches!(spec.epilogue, GemmEpilogue::Plain) && !spec.accumulate {
+        0.0
+    } else {
+        b * f64::from(spec.m) * f64::from(spec.n) * 4.0
+    };
+    let in_convs = if matches!(spec.dtype, MmaDType::Tf32) {
+        0.0
+    } else {
+        b * f64::from(spec.k) * f64::from(spec.n)
+    };
+    let out_convs = if matches!(spec.output_dtype, GemmOutputDType::F32) {
+        0.0
+    } else {
+        b * f64::from(spec.m) * f64::from(spec.n) * 0.5
+    };
+    // Non-contiguous `!b_kn` (`B[B, N, K]`) loads `vec_n` scalar elements per K-step instead of
+    // one coalesced vector load; price the extra address/issue instructions cleanly.
+    let scalar_b_int = if spec.b_kn {
+        0.0
+    } else {
+        b * f64::from(spec.k) * f64::from(spec.n) * 4.0
+    };
+    let work = Work {
+        device_bytes: a_bytes + b_bytes + out_bytes + extra,
+        l2_bytes: (simt.grid[0] as f64) * a_bytes + b_bytes + out_bytes + extra,
+        operations: 2.0 * useful_fmas + ep_ops,
+        conversions: in_convs + out_convs,
+        integer_operations: scalar_b_int,
+        kernels: 1.0,
+        ..Work::default()
+    };
+    let est_regs = (spec.m.saturating_mul(simt.vec_n) + simt.vec_n + 24).min(128);
+    let by_thr = facts.resident_threads / simt.threads_per_block.max(1);
+    let by_regs = facts.block_registers / (simt.threads_per_block.saturating_mul(est_regs)).max(1);
+    let resident = i64::from(by_thr.min(by_regs).max(1));
+    Ok(launch_seconds(
+        &work,
+        i64::from(simt.active_ctas.max(1)),
+        &target,
+        resident,
+        f64::from(simt.threads_per_block) / 32.0,
+        None,
+    ))
+}
+
+/// Returns whether the vectorized SIMT small-contraction plan beats the Tensor Core plan for
+/// `spec` on `facts` from actual `(batch, M, N, K)` hardware work.
+pub fn batched_gemm_simt_beats_tc(
+    spec: BatchedGemmSpec,
+    tc: &GemmLaunchPlan,
+    simt: &BatchedSmallContractionPlan,
+    facts: &NvidiaTargetFacts,
+) -> bool {
+    match (
+        batched_gemm_simt_seconds(spec, simt, facts),
+        batched_gemm_tc_seconds(spec, tc, facts),
+    ) {
+        (Ok(simt_s), Ok(tc_s)) => simt_s < tc_s,
+        _ => false,
+    }
+}
+
+/// Unpadded SIMT reference runtime in seconds for an unfused batched contraction of `(B, M, N, K)`
+/// on `facts`, used by `rime-fusion` to avoid admitting wildly padded Tensor Core batched GEMMs
+/// when an unpadded SIMT loop is faster.
+pub fn batched_gemm_unfused_simt_seconds(
+    spec: BatchedGemmSpec,
+    facts: &NvidiaTargetFacts,
+) -> Result<f64, GemmPlanError> {
+    let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
+    let (a_bytes, b_bytes, out_bytes, extra) = batched_gemm_io_bytes(spec);
+    let b = f64::from(spec.batch);
+    let useful_fmas = b * f64::from(spec.m) * f64::from(spec.n) * f64::from(spec.k);
+    let tile_n = 256u32;
+    let gx = spec.n.div_ceil(tile_n).max(1);
+    let bpc = if u64::from(gx).saturating_mul(u64::from(spec.batch))
+        >= u64::from(facts.multiprocessors).saturating_mul(4)
+    {
+        4u32.min(spec.batch.next_power_of_two())
+    } else {
+        1
+    };
+    let programs = i64::from(gx.saturating_mul(spec.batch.div_ceil(bpc)).max(1));
+    let threads = 32u32.saturating_mul(bpc).max(32);
+    let work = Work {
+        device_bytes: a_bytes + b_bytes + out_bytes + extra,
+        l2_bytes: f64::from(gx) * a_bytes + b_bytes + out_bytes + extra,
+        operations: 2.0 * useful_fmas,
+        kernels: 1.0,
+        ..Work::default()
+    };
+    let by_thr = facts.resident_threads / threads;
+    let by_regs = facts.block_registers / (threads.saturating_mul(48)).max(1);
+    let resident = i64::from(by_thr.min(by_regs).max(1));
+    Ok(launch_seconds(
+        &work,
+        programs,
+        &target,
+        resident,
+        f64::from(threads) / 32.0,
+        None,
+    ))
+}
+
+/// Hardware-grounded launch time in seconds for `spec` on `facts`, pricing whichever plan
+/// (vectorized SIMT small-contraction or Tensor Core) `plan_batched_gemm_with_facts` selects.
+pub fn batched_gemm_seconds(
+    spec: BatchedGemmSpec,
+    facts: &NvidiaTargetFacts,
+) -> Result<f64, GemmPlanError> {
+    let planned = plan_batched_gemm_with_facts(spec, *facts).map_err(|e| match e {
+        EmitError::Plan(p) => p,
+        EmitError::Internal(_) => GemmPlanError::TileUnsupportedOnFamily,
+    })?;
+    if let Some(plan) = planned.launch_plan {
+        batched_gemm_tc_seconds(spec, &plan, facts)
+    } else {
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: spec.dtype,
+            output_dtype: spec.output_dtype,
+            epilogue: spec.epilogue,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: crate::codegen::gemm::plan::GemmGatherMode::None,
+            m: spec.m,
+            n: spec.n,
+            k: spec.k,
+            groups: 1,
+            accumulate: spec.accumulate,
+            tiled_scales: false,
+            persistent: false,
+            uses_pdl: spec.uses_pdl,
+            uses_clc: false,
+            accurate: spec.accurate,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let simt = derive_batched_small_contraction_plan(
+            req,
+            *facts,
+            spec.batch,
+            (spec.a_km, spec.b_kn),
+        )
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+        batched_gemm_simt_seconds(spec, &simt, facts)
+    }
+}
+
+/// Hardware-grounded launch time in seconds for `rime.syrk` (symmetric upper-triangle batched/2D
+/// self-dot, halving tiles and operand reads relative to full `batched_gemm`).
+pub fn syrk_seconds(spec: SyrkSpec, facts: &NvidiaTargetFacts) -> Result<f64, GemmPlanError> {
+    let planned = plan_syrk_with_facts(spec, *facts).map_err(|e| match e {
+        EmitError::Plan(p) => p,
+        EmitError::Internal(_) => GemmPlanError::TileUnsupportedOnFamily,
+    })?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
+    let batch = spec.batch.unwrap_or(1);
+    let b = f64::from(batch);
+    let in_eb = f64::from(spec.dtype.element_bits()) / 8.0;
+    let out_eb = f64::from(spec.output_dtype.element_bytes());
+    let tiles_m = u64::from(spec.m.div_ceil(plan.tile_m));
+    let k_tiles = u64::from(spec.k.div_ceil(plan.tile_k));
+    // Upper-triangle tiles: `tiles_m * (tiles_m + 1) / 2` per batch slice.
+    let active_tri = tiles_m.saturating_mul(tiles_m + 1) / 2;
+    let programs = i64::try_from(active_tri.saturating_mul(u64::from(batch))).unwrap_or(i64::MAX);
+    let a_bytes = b * f64::from(spec.m) * f64::from(spec.k) * in_eb;
+    let out_bytes = b * f64::from(spec.m) * f64::from(spec.m) * out_eb;
+    let extra = if spec.accumulate { out_bytes } else { 0.0 };
+    let padded_tri_area =
+        (active_tri as f64) * f64::from(plan.tile_m) * f64::from(plan.tile_n);
+    let padded_k = (k_tiles.saturating_mul(u64::from(plan.tile_k))) as f64;
+    let flops = 2.0 * b * padded_tri_area * padded_k;
+    let mut work = products_of(spec.dtype, flops).unwrap_or_default();
+    let stage_bytes =
+        (f64::from(plan.tile_m) + f64::from(plan.tile_n)) * f64::from(plan.tile_k) * in_eb;
+    work.device_bytes = a_bytes + out_bytes + extra;
+    work.l2_bytes = (tiles_m as f64) * a_bytes + out_bytes + extra;
+    work.shared_bytes = (programs as f64) * (k_tiles as f64) * stage_bytes * 2.0;
+    work.kernels = 1.0;
+    let steps = k_tiles as f64;
+    let is_bw = matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let mma_cols = steps
+        * f64::from(plan.tile_n.max(32))
+        * (f64::from(plan.tile_m.clamp(64, 128)) / 128.0);
+    work.chains.push(Chain {
+        products: if is_bw { 1.0 } else { steps },
+        columns: mma_cols,
+        barriers: steps,
+        ..Chain::default()
+    });
+    let by_thr = facts.resident_threads / plan.threads_per_block.max(1);
+    let cta_smem = u64::from(plan.smem_bytes).saturating_add(u64::from(facts.reserved_smem_per_cta));
+    let by_smem = u64::from(facts.smem_per_sm)
+        .checked_div(cta_smem)
+        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
+    let by_tmem = if plan.tmem_columns > 0 {
+        facts.max_tmem_columns / plan.tmem_columns
+    } else {
+        u32::MAX
+    };
+    let resident = i64::from(by_thr.min(by_smem).min(by_tmem).max(1));
+    Ok(launch_seconds(
+        &work,
+        programs,
+        &target,
+        resident,
+        f64::from(plan.threads_per_block) / 32.0,
+        None,
+    ))
 }
 
 type DenseGemmCacheKey = (
@@ -3821,9 +4373,7 @@ fn rank_dense_gemm_tiles_pass(
                 && plan.tile_m > tile_rows)
             || (req.requested_stages == 0 && bw_c1_ring_starved(plan))
             || (req.requested_tile_n == 0
-                && ((out_n >= 64 && !req.scale_mode.is_weight_only() && plan.tile_n < 64)
-                    || (out_n >= 32 && plan.tile_n < 32)
-                    || (out_n >= 16 && plan.tile_n < 16)))
+                && ((out_n >= 32 && plan.tile_n < 32) || (out_n >= 16 && plan.tile_n < 16)))
             || plan.tile_n > n_fit_cap
             || plan.tile_k > k_fit_cap
         {
@@ -3922,22 +4472,11 @@ fn rank_dense_gemm_tiles_pass(
         if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             // Blackwell `tcgen05` weight-only runs native `tcgen05.mma` at `tile_n ∈ {64, 128}`
             // (falling off `tcgen05` to `mma.sync` at `tile_n == 32`) with 32-column minimum TMEM
-            // width; cap `tile_m` at the smallest power-of-two covering `m_per_g` so sparse
-            // decode never pads 2x-8x zero rows without reducing tile count.
+            // width; rank every legal `tile_m ∈ {16, 32, 64, 128}` honestly from wave, padding,
+            // residency, and repeated-weight-read physics instead of a mean-based cap.
             let n_step = if req.n >= 64 || req.epilogue.is_gated_packed() { 64 } else { 32 };
             let n_cap = if req.n <= 64 && !req.epilogue.is_gated_packed() { 64 } else { 128 };
-            let active_g = req.groups.min(req.m).max(1);
-            let m_per_g = req.m.div_ceil(active_g);
-            let ms = if m_per_g <= 8 {
-                vec![16]
-            } else if m_per_g <= 16 {
-                vec![16, 32]
-            } else if m_per_g <= 64 {
-                vec![32, 64]
-            } else {
-                vec![32, 64, 128]
-            };
-            (ms, n_step, n_cap, 128 * 128, 8)
+            (vec![16, 32, 64, 128], n_step, n_cap, 128 * 128, 8)
         } else {
             (vec![16, 32, 64], 32, 128, 128 * 128, 8)
         }
@@ -4107,9 +4646,11 @@ fn rank_dense_gemm_tiles_pass(
                     if req.requested_tile_k > 0 {
                         vec![req.requested_tile_k]
                     } else if req.k >= 128 {
-                        vec![64, 128]
+                        vec![32, 64, 128]
+                    } else if req.k >= 64 {
+                        vec![32, 64]
                     } else {
-                        vec![0]
+                        vec![32]
                     }
                 } else if crate::codegen::gemm::plan::block_scaled_was_a_eligible(
                     req, *facts, b_layout.0, b_layout.1,
@@ -7415,17 +7956,24 @@ fn row_launch_work(
         RowPriceSpec::Router(spec, opts) => {
             let (plan, base_total_smem) = validate_router_plan_with_options(spec, opts, *facts)?;
             let k = f64::from(spec.top_k);
+            let single_cta = is_single_cta_router(spec, opts);
             let has_groups = opts.expert_groups > 1;
-            let warp_grp = router_warp_grouped(spec, opts, plan.warps_per_block, cols);
+            let warp_grp = if single_cta {
+                has_groups
+            } else {
+                router_warp_grouped(spec, opts, plan.warps_per_block, cols)
+            };
             let group_smem = plan.total_smem_bytes.saturating_sub(base_total_smem);
             // Reads `p_logits` (`elems * 4`) + optional bias (`c * 4`), writes `p_scores` (`elems * 4`),
             // `p_weights` & `p_indices` (`r * k * 8`), and optionally updates `p_counts` (atomic multi-row
-            // updates read+write `r * k * 8` after a separate `zeroed_ret_indices[3]` clear launch; non-atomic
-            // single-row writes `c * 4` in place plus `r * k * 4`).
+            // updates read+write `r * k * 8` after a separate `zeroed_ret_indices[3]` clear launch;
+            // single-CTA writes `c * 4` once from local SMEM histogram; single-row writes `c * 4 + r * k * 4`).
             let counts_bytes = if !spec.emit_counts {
                 0.0
             } else if opts.atomic_counts {
                 r * k * 8.0
+            } else if single_cta {
+                c * 4.0
             } else {
                 c * 4.0 + r * k * 4.0
             };
@@ -7433,7 +7981,11 @@ fn row_launch_work(
                 + if opts.has_bias { c * 4.0 } else { 0.0 }
                 + r * k * 8.0
                 + counts_bytes;
-            let cached = warp_grp || u64::from(cols) <= u64::from(plan.threads_per_block) * 8;
+            let cached = if single_cta {
+                warp_grp || u64::from(cols) <= 256
+            } else {
+                warp_grp || u64::from(cols) <= u64::from(plan.threads_per_block) * 8
+            };
             let l2_reread = if cached {
                 0.0
             } else {
@@ -7450,18 +8002,23 @@ fn row_launch_work(
                     RouterGroupScore::Max => 1.0,
                 };
                 let g_shfl = f64::from(opts.expert_groups) * g_shfl_words * 5.0 * 32.0 * r;
-                warp_reduce_shuffles(r, plan.threads_per_block, k + score_passes) + g_shfl
+                warp_reduce_shuffles(r, if single_cta { 32 } else { plan.threads_per_block }, k + score_passes) + g_shfl
+            } else if single_cta {
+                warp_reduce_shuffles(r, 32, passes)
             } else {
                 warp_reduce_shuffles(r, plan.threads_per_block, passes)
             };
-            let shared_bytes = if warp_grp {
+            let shared_bytes = if single_cta {
+                // SMEM zeroing + per-route `atom.shared.add.u32` (read+write) + final flush read.
+                c * 8.0 + r * k * 8.0
+            } else if warp_grp {
                 0.0
             } else {
                 warp_reduce_smem(r, plan.warps_per_block, passes)
                     + r * k * 8.0
                     + r * f64::from(group_smem) * 2.0
             };
-            let work = Work {
+            let mut work = Work {
                 device_bytes,
                 l2_bytes: device_bytes + l2_reread,
                 shared_bytes,
@@ -7472,6 +8029,25 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
+            // Multi-CTA `red.global.add.u32` onto `p_counts[0..E]` serializes concurrent SMs
+            // hitting the same L2 sectors (`sync_red_release_gpu` from pinned SKU facts).
+            if spec.emit_counts
+                && opts.atomic_counts
+                && !single_cta
+                && rows > 1
+                && let Ok(t) = priced_target(facts)
+                && let Some(pf) =
+                    sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
+                && let Some(red_cyc) = pf.sync_red_release_gpu
+                && let Some(clock_hz) = t.spec().loaded_clock_hz().filter(|&c| c > 0.0)
+            {
+                let concurrent_ctas = f64::from(rows.min(facts.multiprocessors.max(1)));
+                let hits_per_expert = (concurrent_ctas * k / c.max(1.0)).max(1.0);
+                work.chains.push(Chain {
+                    exposed: hits_per_expert * (f64::from(red_cyc) / clock_hz),
+                    ..Chain::default()
+                });
+            }
             let live_regs = if warp_grp {
                 opts.expert_groups * 2 + 40
             } else if cached {
@@ -7479,9 +8055,10 @@ fn row_launch_work(
             } else {
                 48
             };
+            let programs = if single_cta { 1i64 } else { i64::from(rows) };
             // Occupancy uses the kernel's actual reserved SMEM (`plan.total_smem_bytes`), keeping
             // dynamic SMEM traffic (`shared_bytes = 0.0` on `warp_grp`) separate.
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
@@ -7701,7 +8278,19 @@ pub fn row_plan_seconds(
         && router_spec.emit_counts
         && router_opts.atomic_counts
     {
-        let clear = zero_fill_launch(f64::from(cols) * 4.0, facts);
+        let mut clear = zero_fill_launch(f64::from(cols) * 4.0, facts);
+        // Charge the real separate memset kernel step + stream handoff overhead on targets whose
+        // `TargetSpec` provides `fixed_seconds` or `step_seconds` without a separate `launch_seconds`.
+        if let Ok(t) = priced_target(facts) {
+            let sp = t.spec();
+            let clear_fixed = sp.fixed_seconds().or_else(|| sp.step_seconds()).unwrap_or(0.0);
+            let clear_handoff = sp.handoff_seconds().unwrap_or(0.0);
+            let clear_launch = sp.launch_seconds().unwrap_or(0.0);
+            let extra = (clear_fixed - clear_launch).max(0.0) + clear_handoff;
+            if extra > 0.0 {
+                clear.0.chains.push(Chain { exposed: extra, ..Chain::default() });
+            }
+        }
         score_launches(facts, "rows", &[clear, main], quote).map_err(RowSpecError::Legalize)
     } else {
         score_launches(facts, "rows", &[main], quote).map_err(RowSpecError::Legalize)
@@ -7865,6 +8454,9 @@ fn row_candidate_warps(
                 }
             }
             all
+        }
+        RowPriceSpec::Router(spec, opts) if is_single_cta_router(spec, opts) => {
+            pow2(rows.min(16).max(1))
         }
         RowPriceSpec::Router(..)
         | RowPriceSpec::RowChain(_)

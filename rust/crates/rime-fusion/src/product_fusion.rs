@@ -13,7 +13,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::{gemm_product_seconds, gemm_product_seconds_for};
+use rime_ptx::codegen::cost::{
+    batched_gemm_seconds, batched_gemm_unfused_simt_seconds, gemm_product_seconds,
+    gemm_product_seconds_for, syrk_seconds,
+};
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called, plan_grouped_tgmm_called,
@@ -38,7 +41,7 @@ use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
 use crate::hook_build::{
-    CompiledHook, TileGrid, collect_forward_elementwise_region_matching, compile_hook_subgraph,
+    CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
 };
 use crate::ir::{
     AttrVal, BinaryOp, DotDims, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
@@ -896,6 +899,31 @@ fn try_fuse_batched_matmul(
         saved_s: 0.0,
     });
 
+    // Price the bare unfused batched dot as the cost baseline so layout, epilogue, SYRK, and
+    // SIMT-vs-TC candidates rank by actual net launch + memory savings instead of removed copies alone.
+    let base_out_dtype = wire_to_gemm_out_dtype(graph.value_shape(bm.out_val).dtype)
+        .unwrap_or(GemmOutputDType::F32);
+    let base_spec = BatchedGemmSpec {
+        target_sm: target.target_sm,
+        dtype: bm.mma_dtype,
+        output_dtype: base_out_dtype,
+        epilogue: GemmEpilogue::Plain,
+        batch,
+        m,
+        n,
+        k,
+        a_km: bm.a_km,
+        b_kn: bm.b_kn,
+        accumulate: false,
+        uses_pdl: false,
+        accurate: options.accurate,
+    };
+    let unfused_simt_s = batched_gemm_unfused_simt_seconds(base_spec, &target).ok();
+    let baseline_launch_s = batched_gemm_seconds(base_spec, &target)
+        .ok()
+        .or(unfused_simt_s)
+        .unwrap_or(0.0);
+
     let mut candidates: Vec<(f64, usize, usize, Replacement)> = Vec::new();
     for layout in &layouts {
         let (a_val, b_val, a_km, b_kn) = (layout.a_val, layout.b_val, layout.a_km, layout.b_kn);
@@ -940,35 +968,34 @@ fn try_fuse_batched_matmul(
 
             // Symmetric `rime.syrk` halves FLOPs & TMA reads on `X @ X^T` / `X^T @ X` (including
             // trailing narrow `Convert(F32 -> Bf16/F16)` and unwrapped self-transpose!).
+            let syrk_spec = SyrkSpec {
+                target_sm: target.target_sm,
+                dtype: bm.mma_dtype,
+                output_dtype,
+                batch: Some(batch),
+                m,
+                k,
+                a_km,
+                accumulate: false,
+                uses_pdl: false,
+                requested_tile: 0,
+            };
             if matches!(epilogue, GemmEpilogue::Plain)
                 && a_val == b_val
                 && a_km == b_kn
                 && m == n
                 && !options.accurate
-                && plan_syrk_with_facts(
-                    SyrkSpec {
-                        target_sm: target.target_sm,
-                        dtype: bm.mma_dtype,
-                        output_dtype,
-                        batch: Some(batch),
-                        m,
-                        k,
-                        a_km,
-                        accumulate: false,
-                        uses_pdl: false,
-                        requested_tile: 0,
-                    },
-                    target,
-                )
-                .is_ok()
+                && plan_syrk_with_facts(syrk_spec, target).is_ok()
             {
+                let cand_s = syrk_seconds(syrk_spec, &target).unwrap_or(baseline_launch_s);
+                let net_saved_s = saved_s + (baseline_launch_s - cand_s);
                 let mut attrs = vec![("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned()))];
                 if a_km {
                     attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
                 }
                 let ord = candidates.len();
                 candidates.push((
-                    saved_s,
+                    net_saved_s,
                     rep_nodes.len(),
                     ord,
                     Replacement::new(
@@ -978,7 +1005,7 @@ fn try_fuse_batched_matmul(
                         attrs,
                         vec![SlotShape::bound(a_val, graph.value_shape(a_val).dtype, a_dims.clone())],
                         vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.m])],
-                        saved_s,
+                        net_saved_s.max(saved_s),
                     ),
                 ));
             }
@@ -1001,19 +1028,17 @@ fn try_fuse_batched_matmul(
             let Ok(planned) = plan_batched_gemm_with_facts(spec, target) else {
                 continue;
             };
-            // Reject batched contractions whose Tensor Core tile utilization is < 1/32
-            // (e.g. `[3, 2] x [2, 2304]` depth mixes padded onto 64x128x16 = 171x waste).
-            if let Some(lp) = planned.launch_plan {
-                let useful = u64::from(m.min(lp.tile_m))
-                    .saturating_mul(u64::from(n.min(lp.tile_n)))
-                    .saturating_mul(u64::from(k.min(lp.tile_k)));
-                let tile_vol = u64::from(lp.tile_m)
-                    .saturating_mul(u64::from(lp.tile_n))
-                    .saturating_mul(u64::from(lp.tile_k));
-                if tile_vol > 0 && useful.saturating_mul(32) < tile_vol {
-                    continue;
-                }
+            let cand_s = batched_gemm_seconds(spec, &target).unwrap_or(baseline_launch_s);
+            // When the Tensor Core path is selected (`launch_plan.is_some()`), verify that its
+            // actual launch cost does not lose to an unpadded SIMT contraction after crediting
+            // eliminated epilogue/transpose copies (`saved_s`).
+            if planned.launch_plan.is_some()
+                && let Some(ref_simt_s) = unfused_simt_s
+                && cand_s > ref_simt_s + saved_s
+            {
+                continue;
             }
+            let net_saved_s = saved_s + (baseline_launch_s - cand_s);
             let mut operands = vec![
                 SlotShape::bound(a_val, graph.value_shape(a_val).dtype, a_dims),
                 SlotShape::bound(b_val, graph.value_shape(b_val).dtype, b_dims),
@@ -1037,7 +1062,7 @@ fn try_fuse_batched_matmul(
             }
             let ord = candidates.len();
             candidates.push((
-                saved_s,
+                net_saved_s,
                 rep_nodes.len(),
                 ord,
                 Replacement::new(
@@ -1047,7 +1072,7 @@ fn try_fuse_batched_matmul(
                     attrs,
                     operands,
                     vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.n])],
-                    saved_s,
+                    net_saved_s.max(saved_s),
                 ),
             ));
         }
@@ -2047,7 +2072,7 @@ fn capture_epilogue(
     dot_out: ValueId,
     grid: &TileGrid,
 ) -> Option<EpilogueCapture> {
-    let region = collect_forward_elementwise_region_matching(
+    let region = collect_forward_elementwise_region(
         graph,
         index,
         claimed,
@@ -3071,7 +3096,8 @@ fn try_fuse_existing_product(
                         &target,
                         launch_opts.b_kn,
                         q_hooks,
-                        launch_opts.epilogue_scales.has_b_column_scales,
+                        launch_opts.epilogue_scales,
+                        launch_opts.scatter,
                         q_split,
                     )
                     .ok()

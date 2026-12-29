@@ -3056,10 +3056,17 @@ mod tests {
         // which emit `inplace_side=0` + `output_alias 0 -> 2`) and `TmaOutput(0)` (`sm103a`
         // `[256, 256]`, which upgrades to 2D TMA store and cleanly omits `inplace_side`).
         let a100 = a100_target();
+        let h100 = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            sm_count: 132,
+            ..target
+        };
         for (label, dev, n_cols, expect_alias) in [
             ("sm80_raw", a100, 256u64, true),
             ("sm103a_raw_unaligned", target, 260u64, true),
-            ("sm103a_tma", target, 256u64, false),
+            ("sm103a_coalesced", target, 256u64, true),
+            ("sm90a_tma", h100, 256u64, false),
         ] {
             for accurate in [false, true] {
                 let mut gb = Graph::default();
@@ -3287,7 +3294,10 @@ mod tests {
             sm_count: 132,
             ..target
         };
-        for (tag, dev) in [("sm103a", target), ("sm90a", h100)] {
+        for (tag, dev, op) in [
+            ("sm103a", target, BinaryOp::Mul),
+            ("sm90a", h100, BinaryOp::Add),
+        ] {
             let mut gt = Graph::default();
             let (_, ta) = gt.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 1024])]);
             let (_, tb) = gt.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 1024])]);
@@ -3298,7 +3308,7 @@ mod tests {
                 vec![Shape::new(FusionDtype::Bf16, [4096, 4096])],
             );
             let (_, tsum) = gt.push_node(
-                Op::Binary(BinaryOp::Add),
+                Op::Binary(op),
                 vec![tdot[0], tres[0]],
                 vec![Shape::new(FusionDtype::Bf16, [4096, 4096])],
             );

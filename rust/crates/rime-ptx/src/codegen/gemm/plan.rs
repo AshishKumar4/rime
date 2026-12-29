@@ -4580,6 +4580,27 @@ pub const fn weight_only_tcgen05_plan_ep_and_packed(
     }
 }
 
+/// Single-owner predicate for whether a planned Blackwell `tcgen05` weight-only launch emits the
+/// asynchronous multi-stage `cp.async` packed-W + scale SMEM ring (shared by `weight_only.rs`
+/// and `cost.rs` so pricing and emission never drift).
+pub(crate) const fn weight_only_tcgen05_uses_packed_ring(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
+) -> bool {
+    if !is_weight_only_tcgen05(req, plan) {
+        return false;
+    }
+    let w_warps = plan.threads_per_block.saturating_sub(192) / 32;
+    let (_, packed_stages) = weight_only_tcgen05_plan_ep_and_packed(req, plan, facts);
+    packed_stages >= 2
+        && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
+        && plan.tile_n == 128
+        && (plan.tile_k == 64 || plan.tile_k == 128)
+        && req.k.is_multiple_of(64)
+        && w_warps == 8
+}
+
 const fn weight_only_tile_k_ok(tile_k: u32, tcgen05: bool) -> bool {
     tile_k == 32 || tile_k == 64 || (tcgen05 && tile_k == 128)
 }
@@ -5280,6 +5301,118 @@ pub(super) fn batched_mn_swizzles(
         .then(|| gemm_n_minor_swizzle(exec_family, dtype, tile_n, swizzle))
         .flatten();
     (a_km_swz, b_kn_swz)
+}
+
+/// Hardware-derived vectorized SIMT small-contraction plan for skinny 3D batched GEMM
+/// (`Y[B, M, N] = A[B, M, K] @ B[B, N, K]^T` or transposed `a_km`/`b_kn`) when small
+/// `(M, K)` (`M <= 8, K <= 8`) makes 64×N×16 Tensor Core padding wasteful.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchedSmallContractionPlan {
+    /// Total threads per CTA (`n_threads * batch_per_cta`, multiple of 32).
+    pub threads_per_block: u32,
+    /// Power-of-two threads tiled along `N` per batch slice (`>= 32`).
+    pub n_threads: u32,
+    /// Vector width (elements along `N` per thread): `1`, `2`, `4`, or `8`.
+    pub vec_n: u32,
+    /// Output columns covered per CTA (`n_threads * vec_n`).
+    pub tile_n: u32,
+    /// Independent batch slices processed by one CTA (`grid.z = ceil(batch / batch_per_cta)`).
+    pub batch_per_cta: u32,
+    /// Exact CTA grid `[ceil(N / tile_n), 1, ceil(batch / batch_per_cta)]`.
+    pub grid: [u32; 3],
+    /// Total launched CTAs (`grid[0] * grid[2]`).
+    pub active_ctas: u32,
+}
+
+/// Derives a vectorized SIMT small-contraction plan for 3D batched GEMM with `M <= 8, K <= 8`
+/// (`Bf16`/`F16`/`Tf32` inputs, `F32`/`Bf16`/`F16` outputs), tiling `N` across lanes with
+/// alignment-certified vector loads/stores and packing `batch_per_cta` independent batch slices
+/// per CTA. Returns `None` when the shape/dtype/epilogue is outside the small-contraction domain.
+pub fn derive_batched_small_contraction_plan(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    batch: u32,
+    (_a_m_minor, b_n_minor): (bool, bool),
+) -> Option<BatchedSmallContractionPlan> {
+    if batch == 0
+        || req.m == 0
+        || req.n == 0
+        || req.k == 0
+        || req.m > 8
+        || req.k > 8
+        || req.epilogue.is_gated_packed()
+        || (req.uses_pdl && !facts.supports_pdl)
+        || !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
+        || !matches!(
+            req.output_dtype,
+            GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
+        )
+    {
+        return None;
+    }
+    // Keep per-thread FP32 accumulators `M * vec_n <= 32` (0 register spills) while saturating
+    // 128-bit coalesced vector loads/stores (`vec_n = 8` for BF16/F16 `M <= 4`, `4` for F32/wider M).
+    let max_vec = if req.m <= 4
+        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+        && b_n_minor
+    {
+        8u32
+    } else {
+        4u32
+    };
+    let vec_n = if max_vec >= 8 && req.n.is_multiple_of(8) {
+        8
+    } else if max_vec >= 4 && req.n.is_multiple_of(4) {
+        4
+    } else if req.n.is_multiple_of(2) {
+        2
+    } else {
+        1
+    };
+    let n_vecs = req.n.div_ceil(vec_n);
+    let min_bpc_raw = batch.div_ceil(CUDA_MAX_GRID_Z).max(1);
+    let min_bpc = min_bpc_raw.checked_next_power_of_two()?;
+    let mut n_threads = 32u32;
+    let max_bpc_hw = facts.max_threads_per_block / n_threads;
+    if min_bpc > max_bpc_hw {
+        return None;
+    }
+    let batch_pow2 = batch.checked_next_power_of_two().unwrap_or(1u32 << 31);
+    let mut bpc = 4u32.min(batch_pow2).max(min_bpc).min(max_bpc_hw);
+    let target_ctas = (facts.multiprocessors as u64).saturating_mul(4);
+    let base_nx = req.n.div_ceil(n_threads * vec_n) as u64;
+    while bpc > min_bpc && base_nx.saturating_mul(batch.div_ceil(bpc) as u64) < target_ctas {
+        bpc /= 2;
+    }
+    while n_threads * 2 * bpc <= 128
+        && n_threads * 2 <= facts.max_threads_per_block
+        && n_vecs >= n_threads * 2
+    {
+        let next_nx = req.n.div_ceil(n_threads * 2 * vec_n) as u64;
+        let next_ctas = next_nx.saturating_mul(batch.div_ceil(bpc) as u64);
+        if batch == 1 || next_ctas >= facts.multiprocessors as u64 {
+            n_threads *= 2;
+        } else {
+            break;
+        }
+    }
+    let tile_n = n_threads.checked_mul(vec_n)?;
+    let gx = req.n.div_ceil(tile_n);
+    let gz = batch.div_ceil(bpc);
+    if !can_launch(gx as u64, 1, gz) {
+        return None;
+    }
+    let threads_per_block = n_threads.checked_mul(bpc)?;
+    let active_ctas = gx.saturating_mul(gz);
+    Some(BatchedSmallContractionPlan {
+        threads_per_block,
+        n_threads,
+        vec_n,
+        tile_n,
+        batch_per_cta: bpc,
+        grid: [gx, 1, gz],
+        active_ctas,
+    })
 }
 
 /// Derives a complete single-CTA `GemmLaunchPlan` and MN-major SMEM swizzles `(a_km_swz, b_kn_swz)`

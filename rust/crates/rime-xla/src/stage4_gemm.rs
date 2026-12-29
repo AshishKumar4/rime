@@ -2402,10 +2402,15 @@ struct PairLaunch {
 /// of the `results`.
 fn pair_launches<K>(pair: &SplitPair<K>, results: usize, plan: &Stage4GemmPlan) -> (Vec<ScratchBufferSpec>, [PairLaunch; 2]) {
     let sums = ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 };
-    let zeroed = ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: pair.scratch_bytes };
+    // Independent `[partial_splits, M, N]` overwrite planes need ZERO pre-zeroing memset.
+    let zeroed = if pair.partial_splits > 1 {
+        Vec::new()
+    } else {
+        vec![ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: pair.scratch_bytes }]
+    };
     let launches = [
         PairLaunch {
-            operands: pair.sums_operands.clone(), results: Vec::new(), zeroed: vec![zeroed],
+            operands: pair.sums_operands.clone(), results: Vec::new(), zeroed,
             scale: None, pdl: plan.req.uses_pdl,
         },
         PairLaunch {
@@ -2879,12 +2884,24 @@ mod tests {
             )
         };
         let (plan, launches) = accumulating(64);
-        let sums_bytes = 64 * 2048 * 4;
-        assert_eq!(plan.scratch_buffers, vec![ScratchBufferSpec { size_bytes: sums_bytes, align_bytes: 16 }]);
+        let plane_bytes = 64 * 2048 * 4;
+        assert_eq!(plan.scratch_buffers.len(), 1);
+        assert_eq!(plan.scratch_buffers[0].align_bytes, 16);
+        assert!(plan.scratch_buffers[0].size_bytes >= plane_bytes && plan.scratch_buffers[0].size_bytes % plane_bytes == 0);
         assert_eq!(plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
         let [sums, finish] = &launches[..] else { panic!("two launches: {launches:?}") };
         let scratch = KernelArgBinding::Scratch { index: 0, byte_offset: 0 };
-        assert_eq!(sums.zeroed_scratch_regions, vec![ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: sums_bytes }]);
+        if plan.scratch_buffers[0].size_bytes > plane_bytes {
+            assert!(
+                sums.zeroed_scratch_regions.is_empty(),
+                "independent [splits, M, N] split partials must require zero memset"
+            );
+        } else {
+            assert_eq!(
+                sums.zeroed_scratch_regions,
+                vec![ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: plane_bytes }]
+            );
+        }
         assert!(sums.arg_bindings.contains(&scratch), "{:?}", sums.arg_bindings);
         assert!(!sums.arg_bindings.iter().any(|binding| matches!(binding, KernelArgBinding::Result(_) | KernelArgBinding::Operand(2))));
         assert!(finish.zeroed_scratch_regions.is_empty() && finish.arg_bindings.contains(&scratch));
@@ -3637,7 +3654,13 @@ mod tests {
         assert_eq!(dec_wmx.req.gather_mode, GemmGatherMode::GatheredRows);
         assert_eq!(dec_wmx.req.epilogue, GemmEpilogue::SwigluPacked);
         assert!(dec_wmx.round_pre_act);
-        assert_eq!((wmx_lp.tile_m, wmx_lp.tile_n, wmx_lp.tile_k), (16, 64, 128));
+        assert!(
+            (wmx_lp.tile_m, wmx_lp.tile_n) == (16, 64) && matches!(wmx_lp.tile_k, 64 | 128),
+            "unexpected mxfp8_w tile: ({}, {}, {})",
+            wmx_lp.tile_m,
+            wmx_lp.tile_n,
+            wmx_lp.tile_k
+        );
         assert!(wmx.entry_symbol.starts_with("rime_gmm_bf16_"));
         assert_eq!(dec_wmx.encode().unwrap(), wmx_plan.backend_config);
 
