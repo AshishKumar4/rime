@@ -428,6 +428,23 @@ fn blackwell_drain_kind(
     }
 }
 
+/// Exposed fraction of one Hopper tile's epilogue drain on a CTA's critical chain:
+/// 2-WG ping-pong overlaps WG 0's drain with WG 1's next tile (`1 / tiles_per_cta`),
+/// while 1-WG and cooperative 2-WG stall on every tile's drain (`1.0`).
+fn hopper_pingpong_drain_share(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<f64> {
+    if !plan.pingpong {
+        return Some(1.0);
+    }
+    let total_tiles = gemm_tiles(req, plan)?;
+    let a_m_mult = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
+        plan.cluster_ctas
+    } else {
+        1
+    };
+    let active_clusters = (plan.active_ctas / a_m_mult).max(1);
+    Some(1.0 / (total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64))
+}
+
 /// Execution chains for one tile launch of `req` under `plan`.
 fn gemm_chains(
     req: &GemmPlanRequest,
@@ -493,14 +510,13 @@ fn gemm_chains(
                 } else {
                     let subtiles = f64::from(ep.subtiles.max(1));
                     if req.kind.is_dense() {
-                        // Wide swizzled Hopper TMA epilogues (`atom >= 64 B`) overlap across subtiles,
-                        // leaving one exposed drain amortized by ping-pong; narrow unswizzled boxes
-                        // (`atom < 64 B`, e.g. `tile_n = 72` -> 9× 16 B boxes) serialize per subtile.
-                        let total_tiles = gemm_tiles(req, plan)?;
-                        let active_clusters = (plan.active_ctas / a_m_mult).max(1);
-                        let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
-                        let drain_share = if plan.pingpong { 1.0 / tiles_per_cta } else { 1.0 };
-                        if ep.atom_bytes < 64 {
+                        // Wide double-buffered swizzled Hopper TMA epilogues (`atom >= 64 B` and
+                        // `bufs >= 2`) overlap across subtiles, leaving one exposed drain amortized
+                        // by ping-pong; narrow unswizzled boxes (`atom < 64 B`, e.g. `tile_n = 72`)
+                        // and single-buffered multi-subtile epilogues (`bufs == 1 && subtiles > 1`,
+                        // `persistent.rs:2278-2296` `wait_group.read 0` + PRE/POST) serialize per subtile.
+                        let drain_share = hopper_pingpong_drain_share(req, plan)?;
+                        if ep.atom_bytes < 64 || (ep.bufs == 1 && ep.subtiles > 1) {
                             (
                                 0.0,
                                 0.0,
@@ -1664,9 +1680,23 @@ fn gemm_work(
     let mut l2_stall_ops = 0.0;
     let l1_cap_bytes = remaining_sm_l1_bytes(facts, plan, resident);
     let groups = product_groups(req);
+    let [a_full, b_full] = if req.kind.is_tgmm() {
+        [[req.m, req.n], [req.m, req.k]]
+    } else {
+        [[req.m, req.k], [req.n, req.k]]
+    };
+    let aggregate_side_bytes = read_hooks
+        .a
+        .map_or(0u64, |r| side_footprint_bytes(r.program, a_full, groups))
+        .saturating_add(
+            read_hooks
+                .b
+                .map_or(0u64, |r| side_footprint_bytes(r.program, b_full, groups)),
+        );
     let splits = plan.splits.max(1);
     let active_clusters = u64::from((plan.active_ctas / plan.cluster_ctas.max(1)).max(1));
-    let total_tiles = u64::try_from(tiles_m.saturating_mul(tiles_n / bw_a_peers)).unwrap_or(1)
+    let total_tiles = u64::try_from(tiles_m.saturating_mul(tiles_n / bw_a_peers))
+        .unwrap_or(1)
         .saturating_mul(u64::from(splits));
     let sm_tiles = u32::try_from(
         total_tiles
@@ -1675,10 +1705,12 @@ fn gemm_work(
             .saturating_mul(u64::try_from(resident.max(1)).unwrap_or(1)),
     )
     .unwrap_or(u32::MAX);
-    // Partitioned axes with no cross-tile reuse (`splits` along the reduction axis, and single
-    // peer-tile strips `tiles_n == 1` for A or `tiles_m == 1` for B) touch only one SM's slice
-    // in L1; reused multi-tile axes keep their full operand extent across waves.
-    let [a_tot, b_tot] = if req.kind.is_tgmm() {
+    // Partitioned axes with no cross-tile reuse (`splits` along the reduction axis, using the
+    // longest tile-aligned K partition matching `ring.rs:3292-3300`, and single peer-tile strips
+    // `tiles_n == 1` for A or `tiles_m == 1` for B) touch only one SM's slice in L1; reused
+    // multi-tile axes keep their full operand extent across waves. Full-launch `device_bytes`
+    // always bills `aggregate_side_bytes` over the whole operand domain.
+    let [a_sm, b_sm] = if req.kind.is_tgmm() {
         let m_split = req.m.div_ceil(splits);
         let a_cols = if tiles_n == 1 {
             sm_tiles.saturating_mul(plan.tile_m / cta_div).min(req.n)
@@ -1692,7 +1724,9 @@ fn gemm_work(
         };
         [[m_split, a_cols], [m_split, b_cols]]
     } else {
-        let k_split = req.k.div_ceil(splits);
+        let k_split = gemm_cta_k_steps(req, plan)
+            .saturating_mul(plan.tile_k)
+            .min(req.k);
         let a_rows_sm = if tiles_n == 1 {
             sm_tiles
                 .saturating_mul(crate::codegen::gemm::persistent::dense_a_box_rows(req, plan))
@@ -1707,22 +1741,22 @@ fn gemm_work(
         };
         [[a_rows_sm, k_split], [b_rows_sm, k_split]]
     };
-    let aggregate_side_bytes = read_hooks
+    let sm_side_bytes = read_hooks
         .a
-        .map_or(0u64, |r| side_footprint_bytes(r.program, a_tot, groups))
+        .map_or(0u64, |r| side_footprint_bytes(r.program, a_sm, groups))
         .saturating_add(
             read_hooks
                 .b
-                .map_or(0u64, |r| side_footprint_bytes(r.program, b_tot, groups)),
+                .map_or(0u64, |r| side_footprint_bytes(r.program, b_sm, groups)),
         );
-    // Shared LRU capacity-miss fraction across BOTH operands' side vectors against the SM's actual
-    // remaining L1 SRAM (`None` when pinned facts are unavailable -> no fabricated L2 stall).
+    // Shared LRU capacity-miss fraction across BOTH operands' per-SM side working set against the
+    // SM's actual remaining L1 SRAM (`None` when pinned facts are unavailable -> no fabricated stall).
     let l2_miss_frac = match l1_cap_bytes {
-        Some(cap) if aggregate_side_bytes > cap => {
+        Some(cap) if sm_side_bytes > cap => {
             if cap == 0 {
                 1.0
             } else {
-                1.0 - (cap as f64 / aggregate_side_bytes as f64)
+                1.0 - (cap as f64 / sm_side_bytes as f64)
             }
         }
         _ => 0.0,
@@ -2269,8 +2303,8 @@ fn gemm_work(
     })
 }
 
-/// Whether a Blackwell 2-CTA `GroupedGmm`/`GroupedTgmm` launch relays each K-step through peer
-/// `pfull_bars` (`L_MMA_PEER` -> `mapa.shared::cluster` -> leader `mbarrier.try_wait.cluster`).
+/// Whether a Blackwell 2-CTA `Dense`/`GroupedGmm`/`GroupedTgmm` launch relays each K-step through
+/// peer `pfull_bars` (`L_MMA_PEER` -> `mapa.shared::cluster` -> leader `mbarrier.try_wait.cluster`).
 fn blackwell_relays_2cta_peer(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -2278,7 +2312,7 @@ fn blackwell_relays_2cta_peer(
 ) -> bool {
     plan.uses_cta_group_2
         && match req.kind {
-            GemmKernelKind::GroupedGmm => {
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
                 !crate::codegen::gemm::plan::blackwell_direct_2cta_tma(*req, *plan)
             }
             GemmKernelKind::GroupedTgmm => {
@@ -2441,14 +2475,7 @@ fn tma_ring_service(
         _ => 0,
     };
     let load_busy_cycles = l2_busy.max(tma_busy);
-    let cluster_relay_cycles = if blackwell_relays_2cta_peer(req, plan, reads) {
-        u64::from(pinned.and_then(|p| p.sync_cluster_mbarrier_latency).unwrap_or(0))
-    } else {
-        0
-    };
-    let load_done_cycles = load_busy_cycles
-        .saturating_add(u64::from(ring.copy_latency_cycles))
-        .saturating_add(cluster_relay_cycles);
+    let load_done_cycles = load_busy_cycles.saturating_add(u64::from(ring.copy_latency_cycles));
     let mut load_busy_s = (load_busy_cycles as f64) / boost_clock_hz;
     let mut load_done_s = (load_done_cycles as f64) / boost_clock_hz;
     let gather4_insts: u64 = match req.kind {
@@ -2482,6 +2509,12 @@ fn tma_ring_service(
             load_busy_s = g4_busy;
         }
         load_done_s = load_done_s.max(g4_fixed + g4_busy);
+    }
+    if blackwell_relays_2cta_peer(req, plan, reads)
+        && let Some(relay_cyc) = pinned.and_then(|p| p.sync_cluster_mbarrier_latency)
+    {
+        // Peer CTA waits for full stage completion (TMA or gather4) before signaling leader `pfull_bars`.
+        load_done_s += f64::from(relay_cyc) / boost_clock_hz;
     }
 
     let local_m = u64::from(plan.tile_m / cta_div);
@@ -2854,12 +2887,13 @@ fn product_price_inner<E>(
             }
             (bytes / (128.0 * if vector { 16.0 } else { 4.0 }), 0.0)
         };
+        let drain_share = hopper_pingpong_drain_share(&product, plan).unwrap_or(1.0);
         for chain in work.chains.iter_mut().filter(|c| c.products > 0.0 || c.mma_products > 0.0) {
             chain.stores = 0.0;
             chain.store_bytes = 0.0;
-            chain.reduced_stores = reduced_stores;
-            chain.reduced_store_bytes = bytes;
-            chain.barriers += extra_barriers;
+            chain.reduced_stores = reduced_stores * drain_share;
+            chain.reduced_store_bytes = bytes * drain_share;
+            chain.barriers += extra_barriers * drain_share;
         }
         let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
         let pinned_gap = sku_of(facts.target_sm)
@@ -3234,14 +3268,14 @@ fn rank_dense_gemm_tiles_pass(
         if out_n < 64 {
             narrow_n_fit_cap(&req)
         } else {
-            out_n.next_multiple_of(row_k)
+            out_n.checked_next_multiple_of(row_k).unwrap_or(u32::MAX)
         }
     } else {
         u32::MAX
     };
     let k_fit_cap = if req.requested_tile_k == 0 && red_k > 0 {
         let min_k = if is_mn_tgmm || red_k < row_k { step_k } else { row_k };
-        red_k.next_multiple_of(step_k).max(min_k)
+        red_k.checked_next_multiple_of(step_k).unwrap_or(u32::MAX).max(min_k)
     } else {
         u32::MAX
     };
@@ -3476,7 +3510,11 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             32
         };
-        let n_cap = if req.n <= 64 && !req.epilogue.is_gated_packed() { 64 } else { 128 };
+        let n_cap = if req.requested_tile_n == 0 && req.n <= 64 && !req.epilogue.is_gated_packed() {
+            64
+        } else {
+            128
+        };
         if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             // Blackwell `tcgen05` weight-only runs native `tcgen05.mma` at `tile_n ∈ {64, 128}`
             // (falling off `tcgen05` to `mma.sync` at `tile_n == 32`) with 32-column minimum TMEM
@@ -10202,11 +10240,23 @@ mod tests {
         let p_st3 = crate::codegen::gemm::plan::derive_gemm_plan(h_st3, h100).unwrap();
         let p_st2 = crate::codegen::gemm::plan::derive_gemm_plan(h_st2, h100).unwrap();
         let p_mc = crate::codegen::gemm::plan::derive_gemm_plan(h_mc, h100).unwrap();
-        let ch_st3 = gemm_chains(&h_st3, &p_st3, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let ch_st3_k = gemm_chains(&h_st3, &p_st3, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let ch_st2_k = gemm_chains(&h_st2, &p_st2, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let ch_mc_k = gemm_chains(&h_mc, &p_mc, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        assert_eq!((ch_st2_k.barriers - ch_st3_k.barriers).round(), 64.0);
+        assert!(ch_mc_k.barriers - ch_st3_k.barriers >= 64.0);
+        // With `store_priced = true`, single-buffered multi-subtile Hopper TMA epilogues (`bufs == 1`:
+        // `h_st2` 11 KiB slack -> `atom=64, subtiles=4` = 64+8 barriers / 4 fences; `h_st3` 17 KiB
+        // slack -> `atom=128, subtiles=2` = 4 barriers / 2 fences) serialize per subtile, whereas
+        // `h_st4` (99 KiB slack -> `atom=128, bufs=2`) overlaps double-buffered (1 barrier / 1 fence).
+        let h_st4 = GemmPlanRequest { requested_stages: 4, ..h_st3 };
+        let p_st4 = crate::codegen::gemm::plan::derive_gemm_plan(h_st4, h100).unwrap();
         let ch_st2 = gemm_chains(&h_st2, &p_st2, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
-        let ch_mc = gemm_chains(&h_mc, &p_mc, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
-        assert_eq!((ch_st2.barriers - ch_st3.barriers).round(), 64.0);
-        assert!(ch_mc.barriers - ch_st3.barriers >= 64.0);
+        let ch_st3 = gemm_chains(&h_st3, &p_st3, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let ch_st4 = gemm_chains(&h_st4, &p_st4, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        assert_eq!((ch_st2.barriers.round(), ch_st2.fences.round()), (72.0, 4.0));
+        assert_eq!((ch_st3.barriers.round(), ch_st3.fences.round()), (4.0, 2.0));
+        assert_eq!((ch_st4.barriers.round(), ch_st4.fences.round()), (1.0, 1.0));
         let fp8_plain = GemmPlanRequest {
             dtype: MmaDType::F8E4M3, persistent: true, uses_pdl: false,
             requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 128, requested_stages: 3,
@@ -12111,6 +12161,24 @@ mod tests {
         .unwrap();
         assert_eq!((narrow_wo_plan.tile_m, narrow_wo_plan.tile_n, narrow_wo_plan.tile_k, narrow_wo_plan.stages), (64, 32, 64, 8));
 
+        let pinned_wide_wo = plan_grouped_gmm_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm86,
+                req: GemmPlanRequest { requested_tile_n: 128, requested_tile_k: 0, ..narrow_wo_req },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            a10,
+            GroupedCall::default(),
+        )
+        .expect("Sm86 weight-only pinned tile_n=128 on N=64 must still admit legal tk=32")
+        .launch_plan
+        .unwrap();
+        assert_eq!((pinned_wide_wo.tile_m, pinned_wide_wo.tile_n, pinned_wide_wo.tile_k, pinned_wide_wo.stages), (64, 128, 32, 8));
+
         let rem_req = GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 128, ..request(8193, 64, 64) };
         assert_eq!(grouped_m_tiles(&rem_req, 64), 129);
 
@@ -12189,7 +12257,114 @@ mod tests {
                 2,
             ),
             Err(GemmPlanError::TileUnsupportedOnFamily),
-            "1-SM Blackwell target must reject 2-CTA cluster",
+            "1-SM Blackwell target must reject requested_cluster=2",
         );
+        let sm1_pinned_256 = GemmPlanRequest {
+            requested_tile_m: 256,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            persistent: true,
+            uses_pdl: false,
+            ..request(256, 128, 64)
+        };
+        assert_eq!(
+            crate::codegen::gemm::plan::derive_gemm_plan(sm1_pinned_256, sm100_1sm),
+            Err(GemmPlanError::TileUnsupportedOnFamily),
+            "1-SM Blackwell target must reject pinned tm=256 (resolved 2-CTA cluster)",
+        );
+        let sm1_auto = crate::codegen::gemm::plan::derive_gemm_plan(
+            GemmPlanRequest { persistent: true, uses_pdl: false, ..request(512, 512, 256) },
+            sm100_1sm,
+        )
+        .expect("1-SM Blackwell unpinned auto plan must select a legal single-CTA tile");
+        assert_eq!((sm1_auto.cluster_ctas, sm1_auto.uses_cta_group_2, sm1_auto.active_ctas), (1, false, 1));
+
+        // 6. Full-domain side DRAM accounting vs per-SM tile-aligned L1 slice: a dense K=8192 FP32
+        //    column side at splits=4 still bills all 32768 B to `work.device_bytes`, while a
+        //    non-divisible K=144, tk=64, splits=2 launch touches 128 columns (2 tiles), not 72.
+        let col_side_prog = {
+            use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let s = b.side(HookDtype::F32, Index { group: false, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
+            let y = b.binary(Binary::Mul, x, s).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let col_read = Read { stored: Stored::Elements(MmaDType::Bf16), program: &col_side_prog };
+        let col_hooks = Hooks { a: Some(col_read), b: None, epilogue: None };
+        let split_dram_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_splits: 4,
+            ..request(256, 256, 8192)
+        };
+        let (split_dram_plan, _) =
+            derive_gemm_plan_for_layout(split_dram_req, b300, (false, 1), col_hooks.reads()).unwrap();
+        let w_bare_dram = gemm_work(
+            &split_dram_req,
+            &split_dram_plan,
+            &b300,
+            (GemmReads::NONE, OperandReadHooks::default()),
+            false,
+            DrainMode::default(),
+            [16, 1],
+        )
+        .unwrap();
+        let w_side_dram = gemm_work(
+            &split_dram_req,
+            &split_dram_plan,
+            &b300,
+            (col_hooks.reads(), OperandReadHooks::from_hooks(col_hooks)),
+            false,
+            DrainMode::default(),
+            [16, 1],
+        )
+        .unwrap();
+        assert_eq!(
+            w_side_dram.device_bytes - w_bare_dram.device_bytes,
+            8192.0 * 4.0,
+            "splits=4 dense K=8192 FP32 column side must bill full 32768 B to device_bytes",
+        );
+        let k144_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_splits: 2,
+            ..request(128, 128, 144)
+        };
+        let (k144_plan, _) =
+            derive_gemm_plan_for_layout(k144_req, b300, (false, 1), GemmReads::NONE).unwrap();
+        assert_eq!(
+            gemm_cta_k_steps(&k144_req, &k144_plan).saturating_mul(k144_plan.tile_k).min(k144_req.k),
+            128,
+            "K=144 tk=64 splits=2 longest tile partition must cover 128 columns, not ceil(144/2)=72",
+        );
+
+        // 7. Paired block-scaled Dense relays via `pfull_bars` (`blackwell_relays_2cta_peer == true`),
+        //    and `n_fit_cap` never overflows for near-`u32::MAX` `N`.
+        let bs_dense_req = GemmPlanRequest {
+            dtype: MmaDType::F8E4M3,
+            scale_mode: GemmScaleMode::BlockScaledMxFp8,
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 256,
+            requested_tile_n: 128,
+            requested_tile_k: 128,
+            ..request(512, 512, 512)
+        };
+        let bs_dense_plan = crate::codegen::gemm::plan::derive_gemm_plan(bs_dense_req, b300).unwrap();
+        assert!(bs_dense_plan.uses_cta_group_2);
+        assert!(blackwell_relays_2cta_peer(&bs_dense_req, &bs_dense_plan, GemmReads::NONE));
+        let bs_chains = gemm_chains(&bs_dense_req, &bs_dense_plan, bs_dense_plan.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+        assert!(bs_chains[0].barriers >= f64::from(gemm_cta_k_steps(&bs_dense_req, &bs_dense_plan)));
     }
 }

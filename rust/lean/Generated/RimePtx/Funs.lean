@@ -17976,6 +17976,25 @@ def codegen.gemm.plan.is_unscaled_plain
     else ok false
   else ok false
 
+/-- [rime_ptx::codegen::gemm::plan::blackwell_max_active_clusters]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
+    Visibility: public -/
+def codegen.gemm.plan.blackwell_max_active_clusters
+  (sms : Std.U32) (cluster_ctas : Std.U32) : Result Std.U32 := do
+  if cluster_ctas = 0#u32
+  then ok 0#u32
+  else
+    if sms < cluster_ctas
+    then ok 0#u32
+    else
+      if sms = 148#u32
+      then
+        match cluster_ctas with
+        | 4#uscalar => ok 33#u32
+        | 8#uscalar => ok 15#u32
+        | _ => sms / cluster_ctas
+      else sms / cluster_ctas
+
 /-- [rime_ptx::codegen::gemm::plan::is_dense_2cta_256n]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.is_dense_2cta_256n
@@ -18004,73 +18023,12 @@ def codegen.gemm.plan.is_dense_2cta_256n
   then
     if facts.supports_cta_group_2
     then
-      let (gsm, is_step) ←
-        match req.scale_mode with
-        | codegen.gemm.plan.GemmScaleMode.None =>
-          ok (codegen.gemm.plan.GemmScaleMode.None, false)
-        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
-          ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, true)
-        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
-          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
-        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
-          ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
-        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
-          ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
-        | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 =>
-          ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4, false)
-      if is_step
+      let i ←
+        codegen.gemm.plan.blackwell_max_active_clusters facts.multiprocessors
+          2#u32
+      if i = 0#u32
       then ok false
       else
-        let b ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
-        if b
-        then ok false
-        else
-          if min_1cta_tn != 0#u32
-          then ok false
-          else
-            if eff_m < 256#u32
-            then ok false
-            else
-              if eff_n < 256#u32
-              then ok false
-              else
-                let b1 ←
-                  codegen.gemm.plan.is_block_scaled_dense_pairable
-                    { req with kind := gkk, scale_mode := gsm }
-                if b1
-                then ok true
-                else
-                  if eff_n < 512#u32
-                  then ok false
-                  else
-                    let b2 ←
-                      codegen.gemm.plan.is_odd_64_dense_m
-                        { req with kind := gkk, scale_mode := gsm }
-                    if b2
-                    then ok false
-                    else
-                      let i ← eff_m - 1#u32
-                      let i1 ← i / 256#u32
-                      let i2 ← i1 + 1#u32
-                      let tm ← lift (UScalar.cast .U64 i2)
-                      let i3 ← eff_n - 1#u32
-                      let i4 ← i3 / 256#u32
-                      let i5 ← i4 + 1#u32
-                      let tn ← lift (UScalar.cast .U64 i5)
-                      let i6 ← facts.multiprocessors / 2#u32
-                      let clusters ← lift (UScalar.cast .U64 i6)
-                      if clusters = 0#u64
-                      then ok false
-                      else let i7 ← tm * tn
-                           ok (i7 >= clusters)
-    else ok false
-  else
-    let b ←
-      codegen.gemm.plan.is_block_scaled_dense_pairable { req with kind := gkk }
-    if b
-    then
-      if facts.supports_cta_group_2
-      then
         let (gsm, is_step) ←
           match req.scale_mode with
           | codegen.gemm.plan.GemmScaleMode.None =>
@@ -18088,9 +18046,8 @@ def codegen.gemm.plan.is_dense_2cta_256n
         if is_step
         then ok false
         else
-          let b1 ←
-            codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
-          if b1
+          let b ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+          if b
           then ok false
           else
             if min_1cta_tn != 0#u32
@@ -18102,35 +18059,109 @@ def codegen.gemm.plan.is_dense_2cta_256n
                 if eff_n < 256#u32
                 then ok false
                 else
-                  let b2 ←
+                  let b1 ←
                     codegen.gemm.plan.is_block_scaled_dense_pairable
                       { req with kind := gkk, scale_mode := gsm }
-                  if b2
+                  if b1
                   then ok true
                   else
                     if eff_n < 512#u32
                     then ok false
                     else
-                      let b3 ←
+                      let b2 ←
                         codegen.gemm.plan.is_odd_64_dense_m
                           { req with kind := gkk, scale_mode := gsm }
-                      if b3
+                      if b2
                       then ok false
                       else
-                        let i ← eff_m - 1#u32
-                        let i1 ← i / 256#u32
-                        let i2 ← i1 + 1#u32
-                        let tm ← lift (UScalar.cast .U64 i2)
-                        let i3 ← eff_n - 1#u32
-                        let i4 ← i3 / 256#u32
-                        let i5 ← i4 + 1#u32
-                        let tn ← lift (UScalar.cast .U64 i5)
-                        let i6 ← facts.multiprocessors / 2#u32
-                        let clusters ← lift (UScalar.cast .U64 i6)
+                        let i1 ← eff_m - 1#u32
+                        let i2 ← i1 / 256#u32
+                        let i3 ← i2 + 1#u32
+                        let tm ← lift (UScalar.cast .U64 i3)
+                        let i4 ← eff_n - 1#u32
+                        let i5 ← i4 / 256#u32
+                        let i6 ← i5 + 1#u32
+                        let tn ← lift (UScalar.cast .U64 i6)
+                        let i7 ← facts.multiprocessors / 2#u32
+                        let clusters ← lift (UScalar.cast .U64 i7)
                         if clusters = 0#u64
                         then ok false
-                        else let i7 ← tm * tn
-                             ok (i7 >= clusters)
+                        else let i8 ← tm * tn
+                             ok (i8 >= clusters)
+    else ok false
+  else
+    let b ←
+      codegen.gemm.plan.is_block_scaled_dense_pairable { req with kind := gkk }
+    if b
+    then
+      if facts.supports_cta_group_2
+      then
+        let i ←
+          codegen.gemm.plan.blackwell_max_active_clusters facts.multiprocessors
+            2#u32
+        if i = 0#u32
+        then ok false
+        else
+          let (gsm, is_step) ←
+            match req.scale_mode with
+            | codegen.gemm.plan.GemmScaleMode.None =>
+              ok (codegen.gemm.plan.GemmScaleMode.None, false)
+            | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+              ok (codegen.gemm.plan.GemmScaleMode.StepScales1x128, true)
+            | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+              ok (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8, false)
+            | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+              ok (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4, false)
+            | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+              ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8, false)
+            | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 =>
+              ok (codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4, false)
+          if is_step
+          then ok false
+          else
+            let b1 ←
+              codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+            if b1
+            then ok false
+            else
+              if min_1cta_tn != 0#u32
+              then ok false
+              else
+                if eff_m < 256#u32
+                then ok false
+                else
+                  if eff_n < 256#u32
+                  then ok false
+                  else
+                    let b2 ←
+                      codegen.gemm.plan.is_block_scaled_dense_pairable
+                        { req with kind := gkk, scale_mode := gsm }
+                    if b2
+                    then ok true
+                    else
+                      if eff_n < 512#u32
+                      then ok false
+                      else
+                        let b3 ←
+                          codegen.gemm.plan.is_odd_64_dense_m
+                            { req with kind := gkk, scale_mode := gsm }
+                        if b3
+                        then ok false
+                        else
+                          let i1 ← eff_m - 1#u32
+                          let i2 ← i1 / 256#u32
+                          let i3 ← i2 + 1#u32
+                          let tm ← lift (UScalar.cast .U64 i3)
+                          let i4 ← eff_n - 1#u32
+                          let i5 ← i4 / 256#u32
+                          let i6 ← i5 + 1#u32
+                          let tn ← lift (UScalar.cast .U64 i6)
+                          let i7 ← facts.multiprocessors / 2#u32
+                          let clusters ← lift (UScalar.cast .U64 i7)
+                          if clusters = 0#u64
+                          then ok false
+                          else let i8 ← tm * tn
+                               ok (i8 >= clusters)
       else ok false
     else ok false
 
@@ -18254,44 +18285,87 @@ def codegen.gemm.plan.blackwell_can_pair
   then
     if facts.supports_cta_group_2
     then
-      let (gkk1, clc_blocked) ←
-        if req.uses_clc
-        then
-          do
-          let b1 ←
-            match gkk with
-            | codegen.gemm.plan.GemmKernelKind.Dense => ok true
-            | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
-            | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-            | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-          ok (gkk, ¬ b1)
-        else ok (gkk, false)
-      if clc_blocked
+      let i ←
+        codegen.gemm.plan.blackwell_max_active_clusters facts.multiprocessors
+          2#u32
+      if i = 0#u32
       then ok false
       else
-        let b1 ←
-          codegen.gemm.plan.blackwell_scale_and_m_pairable
-            { req with kind := gkk1 } tile_n
-        if b1
-        then
-          if tile_n < 32#u32
-          then ok false
-          else
-            let b2 ← core.num.U32.is_multiple_of tile_n 16#u32
-            if b2
-            then
-              let min_2cta_tn ←
-                codegen.gemm.plan.bq_min_tile_n req.epilogue req.output_dtype
-                  false true
-              if min_2cta_tn > 0#u32
+        let (gkk1, clc_blocked) ←
+          if req.uses_clc
+          then
+            do
+            let b1 ←
+              match gkk with
+              | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+            ok (gkk, ¬ b1)
+          else ok (gkk, false)
+        if clc_blocked
+        then ok false
+        else
+          let b1 ←
+            codegen.gemm.plan.blackwell_scale_and_m_pairable
+              { req with kind := gkk1 } tile_n
+          if b1
+          then
+            if tile_n < 32#u32
+            then ok false
+            else
+              let b2 ← core.num.U32.is_multiple_of tile_n 16#u32
+              if b2
               then
-                let b3 ← core.num.U32.is_multiple_of tile_n min_2cta_tn
-                if b3
+                let min_2cta_tn ←
+                  codegen.gemm.plan.bq_min_tile_n req.epilogue req.output_dtype
+                    false true
+                if min_2cta_tn > 0#u32
                 then
-                  let b4 ←
+                  let b3 ← core.num.U32.is_multiple_of tile_n min_2cta_tn
+                  if b3
+                  then
+                    let b4 ←
+                      match gkk1 with
+                      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+                      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+                      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                        ok false
+                      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                        ok false
+                    if b4
+                    then ok (req.n >= 129#u32)
+                    else
+                      let b5 ←
+                        match gkk1 with
+                        | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+                        | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                          ok true
+                        | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                          ok false
+                        | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                        | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                          ok false
+                      if b5
+                      then
+                        if req.groups > 0#u32
+                        then let i1 ← req.m / req.groups
+                             ok (i1 >= 129#u32)
+                        else ok false
+                      else ok (req.m >= 129#u32)
+                  else ok false
+                else
+                  let b3 ←
                     match gkk1 with
                     | codegen.gemm.plan.GemmKernelKind.Dense => ok false
                     | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
@@ -18302,10 +18376,10 @@ def codegen.gemm.plan.blackwell_can_pair
                     | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
                     | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
                       ok false
-                  if b4
+                  if b3
                   then ok (req.n >= 129#u32)
                   else
-                    let b5 ←
+                    let b4 ←
                       match gkk1 with
                       | codegen.gemm.plan.GemmKernelKind.Dense => ok false
                       | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
@@ -18317,48 +18391,15 @@ def codegen.gemm.plan.blackwell_can_pair
                       | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
                       | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
                         ok false
-                    if b5
+                    if b4
                     then
                       if req.groups > 0#u32
-                      then let i ← req.m / req.groups
-                           ok (i >= 129#u32)
+                      then let i1 ← req.m / req.groups
+                           ok (i1 >= 129#u32)
                       else ok false
                     else ok (req.m >= 129#u32)
-                else ok false
-              else
-                let b3 ←
-                  match gkk1 with
-                  | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                  | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-                  | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-                  | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-                  | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
-                    ok false
-                  | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-                  | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-                if b3
-                then ok (req.n >= 129#u32)
-                else
-                  let b4 ←
-                    match gkk1 with
-                    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-                    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
-                    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
-                    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-                    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
-                      ok false
-                    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-                    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
-                      ok false
-                  if b4
-                  then
-                    if req.groups > 0#u32
-                    then let i ← req.m / req.groups
-                         ok (i >= 129#u32)
-                    else ok false
-                  else ok (req.m >= 129#u32)
-            else ok false
-        else ok false
+              else ok false
+          else ok false
     else ok false
   else ok false
 
@@ -18969,25 +19010,6 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                       then ok (64#u32, 128#u32, 1#u32)
                       else ok (64#u32, 64#u32, 1#u32)
 
-/-- [rime_ptx::codegen::gemm::plan::blackwell_max_active_clusters]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
-    Visibility: public -/
-def codegen.gemm.plan.blackwell_max_active_clusters
-  (sms : Std.U32) (cluster_ctas : Std.U32) : Result Std.U32 := do
-  if cluster_ctas = 0#u32
-  then ok 0#u32
-  else
-    if sms < cluster_ctas
-    then ok 0#u32
-    else
-      if sms = 148#u32
-      then
-        match cluster_ctas with
-        | 4#uscalar => ok 33#u32
-        | 8#uscalar => ok 15#u32
-        | _ => sms / cluster_ctas
-      else sms / cluster_ctas
-
 /-- [rime_ptx::codegen::gemm::plan::blackwell_a_mcast_peers_of]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
     Visibility: public -/
@@ -19161,16 +19183,16 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
       if requested_cluster = 4#u32
       then
         let b2 ← codegen.gemm.plan.GemmKernelKind.is_dense gkk
-        let mcast_4_ok ←
+        let (facts1, mcast_4_ok) ←
           if b2
           then
             if req.persistent
             then
               if req.uses_clc
-              then ok false
+              then ok (facts, false)
               else
                 if needs_m128
-                then ok false
+                then ok (facts, false)
                 else
                   do
                   let b3 ←
@@ -19187,7 +19209,7 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
                     | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 =>
                       ok false
                   if b3
-                  then ok false
+                  then ok (facts, false)
                   else
                     if raw_cg = 2#u32
                     then
@@ -19196,15 +19218,18 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
                         let i ← core.num.U32.div_ceil req.n tn
                         if i >= 2#u32
                         then
-                          if facts.portable_cluster_ctas >= 4#u32
-                          then
-                            let i1 ←
-                              codegen.gemm.plan.blackwell_max_active_clusters
-                                facts.multiprocessors 4#u32
-                            ok (i1 >= 1#u32)
-                          else ok false
-                        else ok false
-                      else ok false
+                          let b4 ←
+                            if facts.portable_cluster_ctas >= 4#u32
+                            then
+                              do
+                              let i1 ←
+                                codegen.gemm.plan.blackwell_max_active_clusters
+                                  facts.multiprocessors 4#u32
+                              ok (i1 >= 1#u32)
+                            else ok false
+                          ok (facts, b4)
+                        else ok (facts, false)
+                      else ok (facts, false)
                     else
                       if layout_b_ok
                       then
@@ -19213,55 +19238,122 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
                           let i ← core.num.U32.div_ceil req.n tn
                           if i >= 2#u32
                           then
-                            if facts.portable_cluster_ctas >= 4#u32
-                            then
-                              let i1 ←
-                                codegen.gemm.plan.blackwell_max_active_clusters
-                                  facts.multiprocessors 4#u32
-                              ok (i1 >= 1#u32)
-                            else ok false
-                          else ok false
-                        else ok false
-                      else ok false
-            else ok false
-          else ok false
+                            let b4 ←
+                              if facts.portable_cluster_ctas >= 4#u32
+                              then
+                                do
+                                let i1 ←
+                                  codegen.gemm.plan.blackwell_max_active_clusters
+                                    facts.multiprocessors 4#u32
+                                ok (i1 >= 1#u32)
+                              else ok false
+                            ok (facts, b4)
+                          else ok (facts, false)
+                        else ok (facts, false)
+                      else ok (facts, false)
+            else ok (facts, false)
+          else ok (facts, false)
         if mcast_4_ok
         then
-          let local_m ← tm / 2#u32
-          let valid_lm ←
-            if local_m = 128#u32
-            then ok true
-            else if local_m = 64#u32
-                 then ok (¬ needs_m128)
-                 else ok false
-          let n_align ← if 2#u32 = 2#u32
-                          then ok 16#u32
-                          else ok 8#u32
-          if valid_lm
+          if 4#u32 > 1#u32
           then
-            let b3 ← core.num.U32.is_multiple_of tn n_align
-            if b3
+            let i ←
+              codegen.gemm.plan.blackwell_max_active_clusters
+                facts1.multiprocessors 4#u32
+            if i = 0#u32
             then
-              ok (core.result.Result.Ok (tm, tn, 2#u32, 4#u32, 1#u32, false))
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let local_m ← tm / 2#u32
+              let valid_lm ←
+                if local_m = 128#u32
+                then ok true
+                else if local_m = 64#u32
+                     then ok (¬ needs_m128)
+                     else ok false
+              let n_align ← if 2#u32 = 2#u32
+                              then ok 16#u32
+                              else ok 8#u32
+              if valid_lm
+              then
+                let b3 ← core.num.U32.is_multiple_of tn n_align
+                if b3
+                then
+                  ok (core.result.Result.Ok (tm, tn, 2#u32, 4#u32, 1#u32,
+                    false))
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+          else
+            let local_m ← tm / 2#u32
+            let valid_lm ←
+              if local_m = 128#u32
+              then ok true
+              else if local_m = 64#u32
+                   then ok (¬ needs_m128)
+                   else ok false
+            let n_align ← if 2#u32 = 2#u32
+                            then ok 16#u32
+                            else ok 8#u32
+            if valid_lm
+            then
+              let b3 ← core.num.U32.is_multiple_of tn n_align
+              if b3
+              then
+                ok (core.result.Result.Ok (tm, tn, 2#u32, 4#u32, 1#u32, false))
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
             else
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-          else
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
         else
           ok (core.result.Result.Err
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
       else
         if requested_cluster = 2#u32
         then
-          if facts.multiprocessors < 2#u32
+          if raw_cg = 2#u32
           then
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-          else
-            if raw_cg = 2#u32
+            if 2#u32 > 1#u32
             then
+              let i ←
+                codegen.gemm.plan.blackwell_max_active_clusters
+                  facts.multiprocessors 2#u32
+              if i = 0#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let local_m ← tm / 2#u32
+                let valid_lm ←
+                  if local_m = 128#u32
+                  then ok true
+                  else
+                    if local_m = 64#u32
+                    then ok (¬ needs_m128)
+                    else ok false
+                let n_align ← if 2#u32 = 2#u32
+                                then ok 16#u32
+                                else ok 8#u32
+                if valid_lm
+                then
+                  let b2 ← core.num.U32.is_multiple_of tn n_align
+                  if b2
+                  then
+                    ok (core.result.Result.Ok (tm, tn, 2#u32, 2#u32, 1#u32,
+                      false))
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
               let local_m ← tm / 2#u32
               let valid_lm ←
                 if local_m = 128#u32
@@ -19285,16 +19377,52 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
               else
                 ok (core.result.Result.Err
                   codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else
-              if layout_b_ok
+          else
+            if layout_b_ok
+            then
+              if 2#u32 > 1#u32
               then
+                let i ←
+                  codegen.gemm.plan.blackwell_max_active_clusters
+                    facts.multiprocessors 2#u32
+                if i = 0#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  let local_m ← tm / 2#u32
+                  let valid_lm ←
+                    if local_m = 128#u32
+                    then ok true
+                    else
+                      if local_m = 64#u32
+                      then ok (¬ needs_m128)
+                      else ok false
+                  let n_align ← if 2#u32 = 2#u32
+                                  then ok 16#u32
+                                  else ok 8#u32
+                  if valid_lm
+                  then
+                    let b2 ← core.num.U32.is_multiple_of tn n_align
+                    if b2
+                    then
+                      ok (core.result.Result.Ok (tm, tn, 2#u32, 2#u32, 1#u32,
+                        false))
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
                 let local_m ← tm / 2#u32
                 let valid_lm ←
                   if local_m = 128#u32
                   then ok true
-                  else if local_m = 64#u32
-                       then ok (¬ needs_m128)
-                       else ok false
+                  else
+                    if local_m = 64#u32
+                    then ok (¬ needs_m128)
+                    else ok false
                 let n_align ← if 2#u32 = 2#u32
                                 then ok 16#u32
                                 else ok 8#u32
@@ -19311,37 +19439,73 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
                 else
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
         else
           if requested_cluster = 1#u32
           then
             if raw_cg = 1#u32
             then
-              let local_m ← tm / 1#u32
-              let valid_lm ←
-                if local_m = 128#u32
-                then ok true
-                else if local_m = 64#u32
-                     then ok (¬ needs_m128)
-                     else ok false
-              let n_align ← if 1#u32 = 2#u32
-                              then ok 16#u32
-                              else ok 8#u32
-              if valid_lm
+              if 1#u32 > 1#u32
               then
-                let b2 ← core.num.U32.is_multiple_of tn n_align
-                if b2
+                let i ←
+                  codegen.gemm.plan.blackwell_max_active_clusters
+                    facts.multiprocessors 1#u32
+                if i = 0#u32
                 then
-                  ok (core.result.Result.Ok (tm, tn, 1#u32, 1#u32, 1#u32,
-                    false))
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  let local_m ← tm / 1#u32
+                  let valid_lm ←
+                    if local_m = 128#u32
+                    then ok true
+                    else
+                      if local_m = 64#u32
+                      then ok (¬ needs_m128)
+                      else ok false
+                  let n_align ← if 1#u32 = 2#u32
+                                  then ok 16#u32
+                                  else ok 8#u32
+                  if valid_lm
+                  then
+                    let b2 ← core.num.U32.is_multiple_of tn n_align
+                    if b2
+                    then
+                      ok (core.result.Result.Ok (tm, tn, 1#u32, 1#u32, 1#u32,
+                        false))
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let local_m ← tm / 1#u32
+                let valid_lm ←
+                  if local_m = 128#u32
+                  then ok true
+                  else
+                    if local_m = 64#u32
+                    then ok (¬ needs_m128)
+                    else ok false
+                let n_align ← if 1#u32 = 2#u32
+                                then ok 16#u32
+                                else ok 8#u32
+                if valid_lm
+                then
+                  let b2 ← core.num.U32.is_multiple_of tn n_align
+                  if b2
+                  then
+                    ok (core.result.Result.Ok (tm, tn, 1#u32, 1#u32, 1#u32,
+                      false))
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
             else
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
@@ -19351,29 +19515,66 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
             else
-              let local_m ← tm / raw_cg
-              let valid_lm ←
-                if local_m = 128#u32
-                then ok true
-                else if local_m = 64#u32
-                     then ok (¬ needs_m128)
-                     else ok false
-              let n_align ← if raw_cg = 2#u32
-                              then ok 16#u32
-                              else ok 8#u32
-              if valid_lm
+              if raw_cg > 1#u32
               then
-                let b2 ← core.num.U32.is_multiple_of tn n_align
-                if b2
+                let i ←
+                  codegen.gemm.plan.blackwell_max_active_clusters
+                    facts.multiprocessors raw_cg
+                if i = 0#u32
                 then
-                  ok (core.result.Result.Ok (tm, tn, raw_cg, raw_cg, 1#u32,
-                    false))
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  let local_m ← tm / raw_cg
+                  let valid_lm ←
+                    if local_m = 128#u32
+                    then ok true
+                    else
+                      if local_m = 64#u32
+                      then ok (¬ needs_m128)
+                      else ok false
+                  let n_align ←
+                    if raw_cg = 2#u32
+                    then ok 16#u32
+                    else ok 8#u32
+                  if valid_lm
+                  then
+                    let b2 ← core.num.U32.is_multiple_of tn n_align
+                    if b2
+                    then
+                      ok (core.result.Result.Ok (tm, tn, raw_cg, raw_cg, 1#u32,
+                        false))
+                    else
+                      ok (core.result.Result.Err
+                        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let local_m ← tm / raw_cg
+                let valid_lm ←
+                  if local_m = 128#u32
+                  then ok true
+                  else
+                    if local_m = 64#u32
+                    then ok (¬ needs_m128)
+                    else ok false
+                let n_align ← if raw_cg = 2#u32
+                                then ok 16#u32
+                                else ok 8#u32
+                if valid_lm
+                then
+                  let b2 ← core.num.U32.is_multiple_of tn n_align
+                  if b2
+                  then
+                    ok (core.result.Result.Ok (tm, tn, raw_cg, raw_cg, 1#u32,
+                      false))
+                  else
+                    ok (core.result.Result.Err
+                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_select_raw_tile]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
