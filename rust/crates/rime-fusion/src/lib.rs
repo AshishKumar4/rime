@@ -2411,7 +2411,7 @@ mod tests {
             // Outer `admit` rejecting combined `formed + epilogue_hook` must fall back to
             // single-arm `formed` without calling `admit` more than once per unique candidate.
             let seen_calls = std::cell::RefCell::new(Vec::<(bool, bool)>::new());
-            let fallback_plan = rewrite_graph_with_admit(&g, facts, &RewriteOptions::default(), &|cand| {
+            let fallback_plan = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
                 let f = cand.attrs.iter().any(|(k, _)| k == "formed");
                 let e = cand.attrs.iter().any(|(k, _)| k == "epilogue_hook");
                 seen_calls.borrow_mut().push((f, e));

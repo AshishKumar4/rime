@@ -7838,6 +7838,25 @@ mod tests {
             assert_eq!(rb_both.buffers[5], rb_raw.buffers[6], "bwd formed+cot dpre bits mismatch (cols={cols})");
             assert_eq!(rb_both.buffers[6], rb_raw.buffers[7], "bwd formed+cot dw bits mismatch (cols={cols})");
             assert_eq!(rb_both.buffers[7], rb_raw.buffers[5], "bwd formed+cot parted dstreams bits mismatch (cols={cols})");
+            let raw_dstreams_u16: Vec<u16> = rb_raw.buffers[5]
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            let got_rowsums = read_f32s(&rb_both.buffers[8]);
+            assert_eq!(got_rowsums.len(), rows * streams);
+            for r in 0..rows {
+                for s in 0..streams {
+                    let mut exp = 0.0f32;
+                    for c in 0..cols {
+                        exp += bf16_to_f32(raw_dstreams_u16[(r * streams + s) * cols + c]);
+                    }
+                    let got = got_rowsums[r * streams + s];
+                    assert!(
+                        (got - exp).abs() <= 1e-4,
+                        "bwd formed+cot RowSums mismatch at (r={r}, s={s}, cols={cols}): {got} vs {exp}"
+                    );
+                }
+            }
         }
     }
 }
