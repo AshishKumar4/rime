@@ -457,14 +457,14 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     driver.hold(handle);
     source.write(&mut stream, &values).unwrap();
     let pulled = remote.from_peer(&mut dest, &mut stream, &source, false).unwrap();
-    // The first upload reuses the download's lease. The direct peer
-    // handoff needs no further staging, even with that lease still busy.
+    // Both held small uploads pack into the reused 64 KiB pinned slab with zero new pins,
+    // and the direct peer handoff needs no further staging even while that slab is busy.
     assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
     source.write(&mut stream, &[-1.0f32; 16]).unwrap();
     driver.finish(handle);
     stream.synchronize().unwrap();
     assert_eq!(pulled.to_host::<f32>(&mut dest).unwrap(), values);
-    assert_eq!(driver.journal().iter().filter(|line| line.starts_with("pin ")).count(), 1);
+    assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
     driver.assert_no_misuse();
 }
 
@@ -2547,6 +2547,45 @@ fn small_inflight_uploads_pack_into_one_pinned_slab_and_recycle() {
     assert_eq!(big.to_host::<u8>(&mut stream).unwrap(), big_data);
     run_wave(&mut driver, &mut stream, &small_bufs, 123, 7, &[]);
 
-    drop((big, med_bufs, small_bufs, stream, gpu));
+    // 5. Bidirectional reuse: an idle upload slab lends itself to D2H `transfer_staging` even
+    //    when new `cuMemHostAlloc` calls are refused, and an exact-size D2H buffer on a fresh
+    //    GPU is reused by the first small H2D upload without pinning a second buffer.
+    let fresh_d2h = Gpu::open(1).unwrap();
+    let mut s_d2h = fresh_d2h.stream().unwrap();
+    let t_d2h = fresh_d2h.uninitialized(&mut s_d2h, BufferDType::U8, &[64]).unwrap();
+    t_d2h.write(&mut s_d2h, &[7u8; 64]).unwrap();
+    s_d2h.synchronize().unwrap();
+    // Idle 64 KiB upload slab lends cleanly to D2H under `cuMemHostAlloc` OOM (mask 2).
+    driver.set(b"stand_in_refuse_allocs", 2);
+    let lent = fresh_d2h.transfer_staging(64).expect("idle upload slab must lend to D2H under OOM");
+    lent.copy_from(&mut s_d2h, &t_d2h, 0, 64).unwrap();
+    s_d2h.synchronize().unwrap();
+    // SAFETY: stream has finished the 64-byte D2H copy into `lent`.
+    assert_eq!(unsafe { lent.bytes(64) }, &[7u8; 64]);
+    drop(lent);
+    // Exact-size D2H -> H2D reuse on a brand-new GPU with no prior upload slab.
+    driver.set(b"stand_in_refuse_allocs", 0);
+    let fresh_pair = Gpu::open(1).unwrap();
+    let mut s_pair = fresh_pair.stream().unwrap();
+    let t_pair = fresh_pair.zeros(&mut s_pair, BufferDType::U8, &[64]).unwrap();
+    s_pair.synchronize().unwrap();
+    let before_pair = driver.journal().len();
+    let st_pair = fresh_pair.transfer_staging(64).unwrap();
+    st_pair.copy_from(&mut s_pair, &t_pair, 0, 64).unwrap();
+    s_pair.synchronize().unwrap();
+    drop(st_pair);
+    driver.set(b"stand_in_refuse_allocs", 2);
+    t_pair.write(&mut s_pair, &[9u8; 64]).expect("first H2D upload must reuse exact-size D2H buffer");
+    driver.set(b"stand_in_refuse_allocs", 0);
+    s_pair.synchronize().unwrap();
+    let pair_pins: Vec<&str> = driver.journal()[before_pair..]
+        .iter()
+        .filter(|l| l.starts_with("pin "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(pair_pins, ["pin 64"]);
+    assert_eq!(t_pair.to_host::<u8>(&mut s_pair).unwrap(), [9u8; 64]);
+
+    drop((t_pair, s_pair, fresh_pair, t_d2h, s_d2h, fresh_d2h, big, med_bufs, small_bufs, stream, gpu));
     driver.assert_no_misuse();
 }

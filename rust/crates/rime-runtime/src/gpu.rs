@@ -550,7 +550,7 @@ impl Gpu {
         zero: bool,
     ) -> Result<Arc<PinnedMemory>, RuntimeError> {
         if let Some(cache) = pool.upgrade()
-            && let Some(cached) = cache.take_cached_in(bytes..=usize::MAX, pool.clone())
+            && let Some(cached) = cache.take_cached_or_idle_slab(bytes..=usize::MAX, context, pool.clone())
         {
             return Ok(cached);
         }
@@ -900,6 +900,27 @@ impl Transfers {
         let mut buffer = buffers.pop().expect("a nonempty size class");
         buffer.pool = pool;
         Some(Arc::new(buffer))
+    }
+
+    /// Reuses a cached buffer from `self.free`, or lends an idle uniquely owned active upload
+    /// slab (`Arc::strong_count == 1`) so D2H transfers never pin a duplicate buffer or OOM
+    /// while an idle slab sits unused.
+    fn take_cached_or_idle_slab(
+        &self,
+        range: std::ops::RangeInclusive<usize>,
+        context: &Arc<Context>,
+        pool: Weak<Transfers>,
+    ) -> Option<Arc<PinnedMemory>> {
+        if let Some(cached) = self.take_cached_in(range.clone(), pool) {
+            return Some(cached);
+        }
+        let mut guard = self.slab.lock().unwrap_or_else(PoisonError::into_inner);
+        let can_lend = guard.as_ref().is_some_and(|active| {
+            range.contains(&active.memory.bytes)
+                && Arc::ptr_eq(&active.memory.context, context)
+                && Arc::strong_count(&active.memory) == 1
+        });
+        can_lend.then(|| guard.take().expect("checked").memory)
     }
 
     pub(crate) fn take(self: &Arc<Self>, context: &Arc<Context>, bytes: usize) -> Result<Staging, RuntimeError> {
