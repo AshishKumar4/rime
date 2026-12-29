@@ -399,10 +399,16 @@ impl Writer {
             Unary::Exp2 if half => self.v("ex2.approx.f32", &[a]),
             Unary::Exp2 => self.exp2(a),
             Unary::Logistic => {
-                let minus = self.v("neg.f32", &[a]);
+                // Compute `e = exp(-|a|) <= 1` so `exp` never overflows on negative inputs
+                // (preserving subnormal outputs like `sigmoid(-90) ≈ 8.194e-40` in F32 and BF16).
+                let abs = self.v("abs.f32", &[a]);
+                let minus = self.v("neg.f32", &[&abs]);
                 let exp = self.exp_for(ty, &minus);
                 let sum = self.v("add.f32", &[&exp, &f32_bits(1.0)]);
-                self.v("rcp.approx.f32", &[&sum])
+                let rcp = self.v("rcp.approx.f32", &[&sum]);
+                let neg_val = self.v("mul.f32", &[&exp, &rcp]);
+                let is_neg = self.p("setp.lt.f32", &[a, &f32_bits(0.0)]);
+                self.v("selp.b32", &[&neg_val, &rcp, &is_neg])
             }
             Unary::Tanh if ty == Ty::Bf16 => self.v("tanh.approx.f32", &[a]),
             Unary::Tanh => self.tanh(a),

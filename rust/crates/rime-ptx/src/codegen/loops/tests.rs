@@ -792,7 +792,7 @@ fn functions_are_as_near_as_their_numbers_allow() {
     near(Unary::Log, 3, f64::ln);
     near(Unary::Log2, 4, f64::log2);
     near(Unary::Tanh, 4, f64::tanh);
-    near(Unary::Logistic, 4, |x| if x < -87.0 { 0.0 } else { 1.0 / (1.0 + (-x).exp()) });
+    near(Unary::Logistic, 4, |x| 1.0 / (1.0 + (-x).exp()));
     near(Unary::Cbrt, 1, f64::cbrt);
     near(Unary::ExpMinusOne, 1, f64::exp_m1);
     near(Unary::LogPlusOne, 1, f64::ln_1p);
@@ -2851,29 +2851,15 @@ fn single_sfu_exp_and_half_float_transcendentals_are_accurate() {
         0.0f32, -0.0, 1.0, -1.0, 88.7228, 89.0, 127.5, -87.3365, -90.0, -100.0, -103.5, -110.0,
         -126.5, -140.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
     ];
-    let f32_bytes = floats(&f32_edges);
     for (op, tol, want_fn) in [
         (Unary::Exp, 3u32, f64::exp as fn(f64) -> f64),
         (Unary::Exp2, 3u32, f64::exp2 as fn(f64) -> f64),
-        (Unary::Logistic, 4u32, (|x: f64| if x < -88.7228 { 0.0 } else { 1.0 / (1.0 + (-x).exp()) }) as fn(f64) -> f64),
+        (Unary::Logistic, 4u32, (|x: f64| 1.0 / (1.0 + (-x).exp())) as fn(f64) -> f64),
     ] {
-        let count = f32_edges.len() as u64;
-        let loops = one(
-            vec![buffer(Ty::F32, count)],
-            buffer(Ty::F32, count),
-            each(&[count], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]),
-        );
-        let got = read(&run(&loops, std::slice::from_ref(&f32_bytes), 0)[0]);
+        let got = mapped(vec![load(0, Index::dim(0)), Node::Unary(op, 0)], &[&f32_edges]);
         for (&x, y) in f32_edges.iter().zip(got) {
             let want = want_fn(f64::from(x));
-            let err = if y.is_nan() && want.is_nan() {
-                0
-            } else if y == want as f32 && y.is_sign_positive() == (want as f32).is_sign_positive() {
-                0
-            } else {
-                let place = |v: f32| if v < 0.0 { -((v.to_bits() & 0x7fff_ffff) as i64) } else { i64::from(v.to_bits()) };
-                place(y).abs_diff(place(want as f32)) as u32
-            };
+            let err = off(y, want);
             assert!(err <= tol, "F32 {op:?}({x}): got {y:e}, want {want:e} (ulp={err})");
         }
     }
@@ -2890,6 +2876,7 @@ fn single_sfu_exp_and_half_float_transcendentals_are_accurate() {
         assert_eq!(count_op(ty, Unary::Sqrt, ScalarOp::SqrtApproxF32), 1, "{ty:?} Sqrt -> 1 sqrt.approx");
 
         // Sample normals, subnormals, near-1, overflow/underflow, and IEEE specials.
+        let nan_bits = if ty == Ty::F16 { 0x7e00u16 } else { 0x7fc0u16 };
         let mut raw_bits: Vec<u16> = Vec::new();
         let vals = [
             0.0f64, -0.0, 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, 1.0 + 2f64.powi(-7), 1.0 - 2f64.powi(-8),
@@ -2897,7 +2884,7 @@ fn single_sfu_exp_and_half_float_transcendentals_are_accurate() {
             2f64.powi(-20), 2f64.powi(-14), 2f64.powi(-130), 65504.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
         ];
         for v in vals {
-            raw_bits.push(if v.is_nan() { 0x7e00 } else { half(ty, v) });
+            raw_bits.push(if v.is_nan() { nan_bits } else { half(ty, v) });
         }
         let decode = |b: u16| -> f64 {
             if ty == Ty::F16 {
@@ -2906,12 +2893,13 @@ fn single_sfu_exp_and_half_float_transcendentals_are_accurate() {
                 f64::from(f32::from_bits(u32::from(b) << 16))
             }
         };
+        assert!(decode(nan_bits).is_nan(), "{ty:?} NaN bit pattern must decode as NaN");
         let in_bytes: Vec<u8> = raw_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
         let count = raw_bits.len() as u64;
         for (op, want_fn) in [
             (Unary::Exp, f64::exp as fn(f64) -> f64),
             (Unary::Exp2, f64::exp2 as fn(f64) -> f64),
-            (Unary::Logistic, (|x: f64| if x < -88.7228 { 0.0 } else { 1.0 / (1.0 + (-x).exp()) }) as fn(f64) -> f64),
+            (Unary::Logistic, (|x: f64| 1.0 / (1.0 + (-x).exp())) as fn(f64) -> f64),
             (Unary::Log, f64::ln as fn(f64) -> f64),
             (Unary::Log2, f64::log2 as fn(f64) -> f64),
             (Unary::Sqrt, f64::sqrt as fn(f64) -> f64),
