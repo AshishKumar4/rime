@@ -223,11 +223,12 @@ def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) 
         prefetchedBytes reuse do_b do_b
 
 /-- Whether a `ChunkBwdWyKey` launch copies its queries, keys and output adjoint ahead (`wy_copies_ahead`):
-on warp tensor cores over one value block. -/
-def copiesAhead (facts : codegen.legalize.NvidiaTargetFacts) (vb dv : Nat) : Bool :=
+on warp tensor cores over one value block with 16-bit elements. -/
+def copiesAhead (facts : codegen.legalize.NvidiaTargetFacts) (vb dv : Nat)
+    (dtype : codegen.ir.MmaDType := .Bf16) : Bool :=
   (match facts.family with
     | .HopperWgmmaTma => false
-    | _ => true) && vb == dv
+    | _ => true) && vb == dv && chunkElemBytes dtype == 2
 
 /-- A WY/key launch over its head's whole value width (`single`): it stores `dW` from its registers. -/
 def wySingle (wy : Bool) (vb dv : Nat) : Bool := wy && vb == dv
@@ -246,7 +247,7 @@ def reuseInputs (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (dtype 
   decide (facts.max_smem_bytes.val < chunkBwdSmemBytes wy decay delta false 0 c dk vb
     (wyOverlay wy vb dv striped) (wySingle wy vb dv) (usesTmem facts)
     (wyAlign1024 facts dtype) (chunkElemBytes dtype) striped) ||
-    (wy && !copiesAhead facts vb dv)
+    (wy && !copiesAhead facts vb dv dtype)
 
 /-- Two registers per fp32 carry component for the current and arriving values of
 the accumulator. The block still allocates registers for all four warps. -/
@@ -3261,11 +3262,24 @@ theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTargetFacts)
       split <;> scalar_tac
 
 @[step]
-private theorem wy_copies_ahead_spec (facts : codegen.legalize.NvidiaTargetFacts) (vb dv : Std.U32) :
-    codegen.recurrence.plan.wy_copies_ahead facts vb dv ⦃ b => b = copiesAhead facts vb.val dv.val ⦄ := by
-  unfold codegen.recurrence.plan.wy_copies_ahead copiesAhead
-  cases facts.family <;> simp only [Bool.false_and, Bool.true_and] <;> by_cases e : vb.val = dv.val <;>
-    simp [e] <;> scalar_tac
+private theorem wy_copies_ahead_spec (facts : codegen.legalize.NvidiaTargetFacts)
+    (vb dv elem_bytes : Std.U32) :
+    codegen.recurrence.plan.wy_copies_ahead facts vb dv elem_bytes ⦃ b =>
+      b = ((match facts.family with | .HopperWgmmaTma => false | _ => true) &&
+        (vb.val == dv.val) && (elem_bytes.val == 2)) ⦄ := by
+  unfold codegen.recurrence.plan.wy_copies_ahead
+  cases facts.family <;>
+    simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, Bool.false_and, Bool.true_and, WP.spec_ok]
+  all_goals
+    by_cases e : vb.val = dv.val
+    · have he : vb = dv := by rw [UScalar.eq_equiv_bv_eq]; exact BitVec.eq_of_toNat_eq e
+      by_cases h2 : elem_bytes.val = 2
+      · have h2e : elem_bytes = 2#u32 := by rw [UScalar.eq_equiv_bv_eq]; exact BitVec.eq_of_toNat_eq h2
+        simp [he, h2e]
+      · have h2e : elem_bytes ≠ 2#u32 := fun h => h2 (by rw [h]; rfl)
+        simp [he, h2, h2e]
+    · have he : vb ≠ dv := fun h => e (by rw [h])
+      simp [e, he]
 
 @[step]
 private theorem resident_backward_tiles_mode_spec
@@ -3383,6 +3397,8 @@ private theorem resident_backward_tiles_mode_spec
     have size := hr.1
     rw [heb, h0] at size
     step as ⟨ahead, hahead⟩
+    have hahead' : ahead = copiesAhead facts vb.val req.value_dim.val req.dtype := by
+      rw [hahead, heb]; rfl
     by_cases big : lay.total_bytes > facts.max_smem_bytes
     · have h : facts.max_smem_bytes.val < lay.total_bytes.val := by scalar_tac
       rw [size] at h
@@ -3393,16 +3409,16 @@ private theorem resident_backward_tiles_mode_spec
     · have h : ¬ facts.max_smem_bytes.val < lay.total_bytes.val := by scalar_tac
       rw [size] at h
       cases wy
-      · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, heb] using
+      · simpa [big, reuseInputs, h, residentRegisters, havail, hahead', heb] using
           backward_tiles_spec false req.decay req.delta_rule chunk req.key_dim vb false avail
             (wyOverlay false vb.val req.value_dim.val striped) (wySingle false vb.val req.value_dim.val)
             (usesTmem facts) (wyAlign1024 facts req.dtype) elem_bytes striped
-      · cases hc : copiesAhead facts vb.val req.value_dim.val
-        · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, hc, heb] using
+      · cases hc : copiesAhead facts vb.val req.value_dim.val req.dtype
+        · simpa [big, reuseInputs, h, residentRegisters, havail, hahead', hc, heb] using
             backward_tiles_spec true req.decay req.delta_rule chunk req.key_dim vb true avail
               (wyOverlay true vb.val req.value_dim.val striped) (wySingle true vb.val req.value_dim.val)
               (usesTmem facts) (wyAlign1024 facts req.dtype) elem_bytes striped
-        · simpa [big, reuseInputs, h, residentRegisters, havail, hahead, hc, heb] using
+        · simpa [big, reuseInputs, h, residentRegisters, havail, hahead', hc, heb] using
             backward_tiles_spec true req.decay req.delta_rule chunk req.key_dim vb false avail
               (wyOverlay true vb.val req.value_dim.val striped) (wySingle true vb.val req.value_dim.val)
               (usesTmem facts) (wyAlign1024 facts req.dtype) elem_bytes striped

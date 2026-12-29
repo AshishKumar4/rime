@@ -548,7 +548,7 @@ fn emit_exit(body: &mut Vec<String>, uses_pdl: bool) {
 /// An operand replacing one of them is loaded in independent register
 /// vectors. It cannot overwrite the shared bytes until the first read.
 fn stage_tokens(
-    body: &mut Vec<String>, core: bool, dtype: MmaDType, src: &str, dst: &str, (cols, pitch): (u32, u32), stride: u64, tag: &str,
+    body: &mut Vec<String>, core: bool, dtype: MmaDType, (src, dst): (&str, &str), (cols, pitch): (u32, u32), stride: u64, tag: &str,
 ) {
     let eb = chunk_elem_bytes(dtype);
     chunk_start(body, src, stride * u64::from(eb));
@@ -556,7 +556,9 @@ fn stage_tokens(
                    Tail::Zeros("%r_valid"), THREADS, tag);
 }
 
-fn replace_tokens(body: &mut Vec<String>, core: bool, dtype: MmaDType, src: &str, dst: &str, cols: u32, stride: u64, tag: &str) {
+fn replace_tokens(
+    body: &mut Vec<String>, core: bool, dtype: MmaDType, (src, dst): (&str, &str), cols: u32, stride: u64, tag: &str,
+) {
     let eb = chunk_elem_bytes(dtype);
     chunk_start(body, src, stride * u64::from(eb));
     emit_stage_tile(body, Staged::tokens(dtype), "%rd_src", dst, (CHUNK, "%r_valid"), (cols, cols), stride, core, THREADS, tag);
@@ -996,11 +998,11 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
             }
         });
     } else {
-        stage_tokens(&mut body, core_matrix, dtype, "%rd_k", "%r_k_addr", (dk, dk_pad), token_stride(hk, dk), "K");
+        stage_tokens(&mut body, core_matrix, dtype, ("%rd_k", "%r_k_addr"), (dk, dk_pad), token_stride(hk, dk), "K");
         if spec.reads {
-            stage_tokens(&mut body, core_matrix, dtype, "%rd_r", "%r_r_addr", (dk, dk_pad), token_stride(hk, dk), "R");
+            stage_tokens(&mut body, core_matrix, dtype, ("%rd_r", "%r_r_addr"), (dk, dk_pad), token_stride(hk, dk), "R");
         }
-        stage_tokens(&mut body, core_matrix, dtype, "%rd_v", "%r_v_addr", (dv, dv), token_stride(hv, dv), "V");
+        stage_tokens(&mut body, core_matrix, dtype, ("%rd_v", "%r_v_addr"), (dv, dv), token_stride(hv, dv), "V");
         if by_key {
             stage_exponents(&mut body, dk, hv);
         }
@@ -1437,12 +1439,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout) = plan_chunk_fwd_h_internal(spec, facts)?;
     let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let req = spec.req;
-    let family = plan.family;
+    let (req, family) = (spec.req, plan.family);
     let dtype = req.dtype;
-    let eb = chunk_elem_bytes(dtype);
-    let eb_shift = eb.trailing_zeros();
-    let core_matrix = matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2;
+    let (eb, eb_shift, core_matrix) = super::chunk_bwd::chunk_layout_elem(family, dtype);
     let (c, dk, dv, bv) = (CHUNK, req.key_dim, req.value_dim, plan.value_block);
     let (hv, hk) = (req.num_heads, spec.key_heads());
     // The bytes between a value head's tokens' rows of `V_new`, every value head's between them.
@@ -2285,12 +2284,9 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout, dk_tile) = plan_chunk_fwd_o_internal(spec, facts)?;
     let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let req = spec.req;
-    let family = plan.family;
+    let (req, family) = (spec.req, plan.family);
     let dtype = req.dtype;
-    let eb = chunk_elem_bytes(dtype);
-    let eb_shift = eb.trailing_zeros();
-    let core_matrix = matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2;
+    let (eb, eb_shift, core_matrix) = super::chunk_bwd::chunk_layout_elem(family, dtype);
     let (c, dk, dv, bv) = (CHUNK, req.key_dim, req.value_dim, plan.value_block);
     let (hv, hk) = (req.num_heads, spec.key_heads());
     let dk_pad = align_up(dk, 64);
@@ -2387,8 +2383,8 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             }
         });
     } else if !streamed_dk {
-        stage_tokens(&mut body, core_matrix, dtype, "%rd_q", "%r_q_addr", (dk, dk_pad), token_stride(hk, dk), "Q");
-        stage_tokens(&mut body, core_matrix, dtype, "%rd_k", "%r_k_addr", (dk, dk_pad), token_stride(hk, dk), "K");
+        stage_tokens(&mut body, core_matrix, dtype, ("%rd_q", "%r_q_addr"), (dk, dk_pad), token_stride(hk, dk), "Q");
+        stage_tokens(&mut body, core_matrix, dtype, ("%rd_k", "%r_k_addr"), (dk, dk_pad), token_stride(hk, dk), "K");
         if by_key {
             stage_exponents(&mut body, dk, hv);
         }
@@ -2536,7 +2532,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         // Streamed keys (`Dk = 256` on 99 KiB GPUs): load `V_new`, compute `S @ V_new`, then stream
         // `(Q_tile * 2^g) @ H_tile` across `d0 = 0, dk_tile, ...` into `%f_c` before storing `O`.
         body.push("bar.sync 0;".into());
-        replace_tokens(&mut body, core_matrix, dtype, "%rd_vn_v", "%r_vn_addr", bv, token_stride(hv, dv), "VN");
+        replace_tokens(&mut body, core_matrix, dtype, ("%rd_vn_v", "%r_vn_addr"), bv, token_stride(hv, dv), "VN");
         body.push("mul.wide.u32 %rd_tmp, %r_bh, %r_NC;".into());
         body.push("cvt.u64.u32 %rd_off, %r_cidx;".into());
         body.push("add.u64 %rd_tmp, %rd_tmp, %rd_off;".into());
@@ -2598,7 +2594,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 emit_tma_4d_load(body, dtype, bv, "%r_vn_addr", "p_v_new", Some("%r_voff"), "%r_h", "%r_tma_row0", "%r_b", "%r_fbar");
             });
         } else {
-            replace_tokens(&mut body, core_matrix, dtype, "%rd_vn_v", "%r_vn_addr", bv, token_stride(hv, dv), "VN");
+            replace_tokens(&mut body, core_matrix, dtype, ("%rd_vn_v", "%r_vn_addr"), bv, token_stride(hv, dv), "VN");
         }
         body.push("mul.wide.u32 %rd_tmp, %r_bh, %r_NC;".into());
         body.push("cvt.u64.u32 %rd_off, %r_cidx;".into());
@@ -2995,7 +2991,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // gates leave it free to begin loading both value operands immediately.
     let values = [("%rd_v", "%r_v_addr", "V"), ("%rd_du", "%r_du_addr", "DU")];
     let keys = |body: &mut Vec<String>| {
-        stage_tokens(body, core_matrix, dtype, "%rd_k", "%r_k_addr", (dk, dk_pad), token_stride(hk, dk), "K");
+        stage_tokens(body, core_matrix, dtype, ("%rd_k", "%r_k_addr"), (dk, dk_pad), token_stride(hk, dk), "K");
     };
     let keys_after_du = layout.k_off == layout.du_off;
     let early_t = layout.t_off >= layout.kg_off + c * dk_pad * 2;
@@ -3041,14 +3037,14 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             keys(&mut body);
         }
         if spec.reads {
-            stage_tokens(&mut body, core_matrix, dtype, "%rd_r", "%r_r_addr", (dk, dk_pad), token_stride(hk, dk), "R");
+            stage_tokens(&mut body, core_matrix, dtype, ("%rd_r", "%r_r_addr"), (dk, dk_pad), token_stride(hk, dk), "R");
         }
-        stage_tokens(&mut body, core_matrix, dtype, "%rd_dw", "%r_dw_addr", (dk, dk_pad), token_stride(hv, dk), "DW");
+        stage_tokens(&mut body, core_matrix, dtype, ("%rd_dw", "%r_dw_addr"), (dk, dk_pad), token_stride(hv, dk), "DW");
         if by_key {
             stage_exponents(&mut body, dk, hv);
         } else {
             for (src, dst, tag) in values {
-                stage_tokens(&mut body, core_matrix, dtype, src, dst, (dv, dv), token_stride(hv, dv), tag);
+                stage_tokens(&mut body, core_matrix, dtype, (src, dst), (dv, dv), token_stride(hv, dv), tag);
             }
         }
     }
@@ -3116,7 +3112,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_VDU");
         } else {
             for (src, dst, tag) in values {
-                replace_tokens(&mut body, core_matrix, dtype, src, dst, dv, token_stride(hv, dv), tag);
+                replace_tokens(&mut body, core_matrix, dtype, (src, dst), dv, token_stride(hv, dv), tag);
             }
         }
     }
@@ -3225,7 +3221,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             emit_mbar_wait(body, "%r_fbar", "0", "L_WUB_TMAW_T");
         } else {
             body.push("bar.sync 0;".into());
-            replace_tokens(body, core_matrix, dtype, "%rd_a", "%r_t_addr", c, token_stride(hv, c), "T");
+            replace_tokens(body, core_matrix, dtype, ("%rd_a", "%r_t_addr"), c, token_stride(hv, c), "T");
             body.push("bar.sync 0;".into());
         }
     };
@@ -5829,44 +5825,27 @@ mod tests {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             for (dv, dk, hk, hv) in shapes {
                 for (packed, wide) in [(false, false), (true, true)] {
-                    let req = |kind| RecurrencePlanRequest {
-                        kind,
-                        dtype: MmaDType::Tf32,
-                        decay: DecayKind::PerHead,
-                        delta_rule: false,
-                        batch: 2,
-                        seq_len: 100,
-                        num_heads: hv,
-                        key_dim: dk,
-                        value_dim: dv,
-                        conv_width: 0,
-                        has_silu: false,
-                        has_bias: false,
-                        has_skip: false,
-                        has_state_in: matches!(kind, RecurrenceKernelKind::ChunkState),
-                        has_state_out: matches!(
+                    let mk = |kind| {
+                        let mut s = wu_spec(sm, DecayKind::PerHead, 100, dk, dv);
+                        s.io_dtype = ReductionIoDType::F32;
+                        s.requested_key_heads = hk;
+                        s.requested_chunks = if packed { 2 } else { 0 };
+                        s.gated = matches!(kind, RecurrenceKernelKind::ChunkState);
+                        s.wide = matches!(kind, RecurrenceKernelKind::ChunkOutput) && wide;
+                        s.req = RecurrencePlanRequest {
                             kind,
-                            RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh
-                        ),
-                        accurate: false,
-                        uses_pdl: false,
-                        requested_chunk_size: 0,
-                        requested_value_block: 0,
-                    };
-                    let mk = |kind| ChunkRecurrenceBwdSpec {
-                        target_sm: sm,
-                        io_dtype: ReductionIoDType::F32,
-                        requested_key_heads: hk,
-                        requested_chunks: if packed { 2 } else { 0 },
-                        reads: false,
-                        slots: ChunkSlots::NONE,
-                        gated: matches!(kind, RecurrenceKernelKind::ChunkState),
-                        readout: ChunkReadout::After,
-                        token_tape: false,
-                        score_tape: false,
-                        wide: matches!(kind, RecurrenceKernelKind::ChunkOutput) && wide,
-                        own: false,
-                        req: req(kind),
+                            dtype: MmaDType::Tf32,
+                            delta_rule: false,
+                            batch: 2,
+                            num_heads: hv,
+                            has_state_in: matches!(kind, RecurrenceKernelKind::ChunkState),
+                            has_state_out: matches!(
+                                kind,
+                                RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh
+                            ),
+                            ..s.req
+                        };
+                        s
                     };
                     plan_recurrence_chunk_fwd_h_with_facts(mk(RecurrenceKernelKind::ChunkState), facts)
                         .unwrap_or_else(|e| panic!("H declined {sm:?} dk={dk} dv={dv} packed={packed}: {e:?}"));
@@ -5889,23 +5868,11 @@ mod tests {
             let base_req = |kind, dtype, decay, dk, dv, vb| RecurrencePlanRequest {
                 kind,
                 dtype,
-                decay,
                 delta_rule: false,
                 batch: 1,
-                seq_len: 128,
                 num_heads: 4,
-                key_dim: dk,
-                value_dim: dv,
-                conv_width: 0,
-                has_skip: false,
-                has_state_in: false,
-                has_state_out: false,
-                has_silu: false,
-                has_bias: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_chunk_size: 0,
                 requested_value_block: vb,
+                ..wu_spec(TargetSm::Sm90a, decay, 128, dk, dv).req
             };
             let whole_wy = super::super::select_recurrence_tile(
                 base_req(RecurrenceKernelKind::ChunkBwdWyKey, MmaDType::Tf32, DecayKind::PerHead, 128, 32, 0),
@@ -5975,43 +5942,25 @@ mod tests {
             let laid_do = f32_bytes(&tokens(&dout, HEADS, t, dv));
             let laid_g = f32_bytes(&tokens(&g, HEADS, t, 1));
             let laid_beta = f32_bytes(&tokens(&beta, HEADS, t, 1));
-            let mk_spec = |kind: RecurrenceKernelKind| ChunkRecurrenceBwdSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::F32,
-                requested_key_heads: KEY_HEADS as u32,
-                requested_chunks: if packed { chunks as u32 } else { 0 },
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: matches!(kind, RecurrenceKernelKind::ChunkState) && gated,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                req: RecurrencePlanRequest {
+            let mk_spec = |kind: RecurrenceKernelKind| {
+                let mut s = wu_spec(sm, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
+                s.io_dtype = ReductionIoDType::F32;
+                s.requested_key_heads = KEY_HEADS as u32;
+                s.requested_chunks = if packed { chunks as u32 } else { 0 };
+                s.gated = matches!(kind, RecurrenceKernelKind::ChunkState) && gated;
+                s.req = RecurrencePlanRequest {
                     kind,
                     dtype: MmaDType::Tf32,
-                    decay: DecayKind::PerHead,
                     delta_rule: false,
-                    batch: BATCH as u32,
-                    seq_len: t as u32,
-                    num_heads: HEADS as u32,
-                    key_dim: dk as u32,
-                    value_dim: dv as u32,
-                    conv_width: 0,
-                    has_silu: false,
-                    has_bias: false,
-                    has_skip: false,
                     has_state_in: matches!(kind, RecurrenceKernelKind::ChunkState),
                     has_state_out: matches!(
                         kind,
                         RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh
                     ),
-                    accurate: false,
-                    uses_pdl: false,
-                    requested_chunk_size: 0,
                     requested_value_block: if matches!(kind, RecurrenceKernelKind::ChunkBwdDqDh) { bwd_vb } else { 0 },
-                },
+                    ..s.req
+                };
+                s
             };
             let tabled = |names: &[&'static str], mut buffers: Vec<Vec<u8>>| {
                 let mut names = names.to_vec();
@@ -6288,8 +6237,8 @@ mod tests {
                     for d in 0..dk {
                         for e in 0..dv {
                             let mut acc = exit[d * dv + e] * end.exp2() * carried;
-                            for a in 0..n {
-                                if document[a] == 0 {
+                            for (a, &doc) in document.iter().enumerate().take(n) {
+                                if doc == 0 {
                                     let i = start + a;
                                     acc += f64::from(q[(h * t + i) * dk + d]) * f64::from(g[h * t + i]).exp2()
                                         * f64::from(dout[(h * t + i) * dv + e]);

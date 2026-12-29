@@ -35156,7 +35156,7 @@ def codegen.recurrence.plan.carry_register_bytes
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
 def codegen.recurrence.plan.wy_copies_ahead
   (facts : codegen.legalize.NvidiaTargetFacts) (value_block : Std.U32)
-  (value_dim : Std.U32) :
+  (value_dim : Std.U32) (elem_bytes : Std.U32) :
   Result Bool
   := do
   let b ←
@@ -35167,7 +35167,9 @@ def codegen.recurrence.plan.wy_copies_ahead
     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
   if b
   then ok false
-  else ok (value_block = value_dim)
+  else if value_block = value_dim
+       then ok (elem_bytes = 2#u32)
+       else ok false
 
 /-- [rime_ptx::codegen::recurrence::plan::resident_backward_tiles_mode]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
@@ -35220,7 +35222,7 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
         req.decay i extra_fixed
     let ahead ←
       codegen.recurrence.plan.wy_copies_ahead { facts with family := nif } vb
-        req.value_dim
+        req.value_dim elem_bytes
     let reuse ←
       if val.total_bytes > facts.max_smem_bytes
       then ok true

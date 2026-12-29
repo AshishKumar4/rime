@@ -1159,6 +1159,11 @@ pub(super) fn emit_copy_rows(
 }
 
 
+pub(super) fn chunk_layout_elem(family: NvidiaIsaFamily, dtype: MmaDType) -> (u32, u32, bool) {
+    let eb = chunk_elem_bytes(dtype);
+    (eb, eb.trailing_zeros(), matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2)
+}
+
 /// The score and slice can be live together in different accumulator
 /// fragments. A carried value starts from a prior state, rather than an
 /// outstanding tensor-core operation.
@@ -1358,54 +1363,44 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                     ));
                 }
             } else {
+                let load_b_addr = |body: &mut Vec<String>, row_reg: &str, g: u32| {
+                    body.push(format!("add.u32 %r_br, {row_reg}, {};", g * 8));
+                    body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
+                    body.push("shl.b32 %r_tmp, %r_i, 2;".into());
+                    body.push("add.u32 %r_ld, %r_ld, %r_tmp;".into());
+                    if b_slice_off != 0 {
+                        body.push(format!("add.u32 %r_ld, %r_ld, {b_slice_off};"));
+                    }
+                    body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
+                    emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
+                };
+                let emit_mma = |body: &mut Vec<String>, g: u32, b_pair: &str| {
+                    let r0 = g * 4;
+                    let acc: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
+                    body.push(format!(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{{b_pair}}}, {{{acc}}};"
+                    ));
+                };
                 let mut g = 0u32;
                 while g < n_groups {
                     if g + 1 < n_groups {
-                        body.push(format!("add.u32 %r_br, %r_lm_atrow, {};", g * 8));
-                        body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
-                        body.push("shl.b32 %r_tmp, %r_i, 2;".into());
-                        body.push("add.u32 %r_ld, %r_ld, %r_tmp;".into());
-                        if b_slice_off != 0 {
-                            body.push(format!("add.u32 %r_ld, %r_ld, {b_slice_off};"));
-                        }
-                        body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
-                        emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
+                        load_b_addr(body, "%r_lm_atrow", g);
                         body.push(
                             "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_b0, %r_b1, %r_b2, %r_b3}, [%r_ld];"
                                 .into(),
                         );
                         crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1", "%r_b2", "%r_b3"]);
-                        let r0 = g * 4;
-                        let acc0: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
-                        body.push(format!(
-                            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc0}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc0}}};"
-                        ));
-                        let r1 = (g + 1) * 4;
-                        let acc1: String = (r1..r1 + 4).map(register).collect::<Vec<_>>().join(", ");
-                        body.push(format!(
-                            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc1}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b2, %r_b3}}, {{{acc1}}};"
-                        ));
+                        emit_mma(body, g, "%r_b0, %r_b1");
+                        emit_mma(body, g + 1, "%r_b2, %r_b3");
                         g += 2;
                     } else {
-                        body.push(format!("add.u32 %r_br, %r_lm_brow, {};", g * 8));
-                        body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
-                        body.push("shl.b32 %r_tmp, %r_i, 2;".into());
-                        body.push("add.u32 %r_ld, %r_ld, %r_tmp;".into());
-                        if b_slice_off != 0 {
-                            body.push(format!("add.u32 %r_ld, %r_ld, {b_slice_off};"));
-                        }
-                        body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
-                        emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
+                        load_b_addr(body, "%r_lm_brow", g);
                         body.push(
                             "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld];"
                                 .into(),
                         );
                         crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
-                        let r0 = g * 4;
-                        let acc: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
-                        body.push(format!(
-                            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc}}};"
-                        ));
+                        emit_mma(body, g, "%r_b0, %r_b1");
                         g += 1;
                     }
                 }
@@ -2327,21 +2322,13 @@ pub fn emit_scaled_query_adjoint(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }
     let (planned, layout, extra) = plan_chunk_bwd_dq_dh_internal(spec, facts)?;
-    let plan = planned
-        .launch_plan
-        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let req = spec.req;
+    let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+    let (req, family) = (spec.req, plan.family);
     let (hv, hk) = (req.num_heads, spec.key_heads());
-    let family = plan.family;
-    let eb = chunk_elem_bytes(req.dtype);
-    let eb_shift = eb.trailing_zeros();
-    let core_matrix = matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2;
+    let (eb, eb_shift, core_matrix) = chunk_layout_elem(family, req.dtype);
     let striped_dk = extra.striped;
-    let c = plan.chunk_size; // 64
-    let dk = req.key_dim;
+    let (c, dk, dv, bv) = (plan.chunk_size, req.key_dim, req.value_dim, plan.value_block);
     let dk_pad = align_up(dk, 64);
-    let dv = req.value_dim;
-    let bv = plan.value_block;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     // The blocked keywise contraction writes its scores to a tile of its own.
     let by_threads = matches!(req.decay, DecayKind::PerKeyDim);
@@ -3439,6 +3426,21 @@ struct StatePairs {
     registers: u32,
 }
 
+#[derive(Clone, Copy)]
+enum WyAdjointTile {
+    Exponents(u32),
+    Output(u32),
+}
+
+impl WyAdjointTile {
+    const fn smem_reg_and_keys(self) -> (&'static str, u32) {
+        match self {
+            Self::Exponents(keys) => ("%r_g_addr", keys),
+            Self::Output(keys) => ("%r_dk_addr", keys),
+        }
+    }
+}
+
 impl StatePairs {
     fn new(
         keys: u32, values: u32, eb: u32, threads: u32, core: bool, adjoint: Option<(&'static str, u32)>,
@@ -3481,7 +3483,7 @@ impl StatePairs {
         dk: u32,
         vq: u32,
         striped: bool,
-    ) -> Option<(&'static str, u32)> {
+    ) -> Option<WyAdjointTile> {
         let eb = chunk_elem_bytes(req.dtype);
         let single = vq == req.value_dim;
         let first_keys = product_columns(family, req.dtype, dk);
@@ -3491,9 +3493,9 @@ impl StatePairs {
             DecayKind::PerKeyDim => dk,
         } * 4;
         if dk * vq * eb <= gate_bytes {
-            Some(("%r_g_addr", dk))
+            Some(WyAdjointTile::Exponents(dk))
         } else if single && first_keys * vq * eb <= CHUNK * dk * 4 {
-            Some(("%r_dk_addr", first_keys))
+            Some(WyAdjointTile::Output(first_keys))
         } else {
             None
         }
@@ -3684,12 +3686,14 @@ pub(super) fn wy_key_fits_registers(
     vq: u32,
     striped: bool,
 ) -> bool {
-    let eb = chunk_elem_bytes(req.dtype);
-    let core_matrix = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2;
-    let adjoint_tile = StatePairs::wy_adjoint_tile(facts.family, req, dk, vq, striped);
+    let (eb, _, core_matrix) = chunk_layout_elem(facts.family, req.dtype);
+    let adjoint_tile = StatePairs::wy_adjoint_tile(facts.family, req, dk, vq, striped)
+        .map(WyAdjointTile::smem_reg_and_keys);
     let pairs = StatePairs::new(dk, vq, eb, 128, core_matrix, adjoint_tile, facts);
-    // WY body holds 32 fp32 product accumulators plus staging/pointer/loop state, `%f_state`
-    // (`pairs.groups()`), `%f_end` (`4 * ceil(dk / 128)`), stripe loop state, and `%b_adj`.
+    // Measured `ptxas` WY-key fixed body baseline across `sm_80..sm_120a`: 188 regs for packed
+    // 16-bit (keeps `Dk=256, Dv=64` whole at 252 <= 255) and 212 regs for TF32 `m16n8k8` (`251`
+    // regs at `Dk=128, words=32` on `sm_100a`; `24B` spill at `Dk=256, words=32, end=8`), plus
+    // `%f_state` (`pairs.groups()`), `%f_end` (`4 * ceil(dk / 128)`), stripe state, and `%b_adj`.
     let base = if eb == 4 { 212 } else { 188 };
     let stripe_regs = if striped { 4 } else { 0 };
     base + stripe_regs + pairs.words() + pairs.groups() + 4 * dk.div_ceil(KEYS_PER_WARP) <= pairs.registers
@@ -3837,21 +3841,12 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, Vec<PtxRegDecl>, Vec<String>), RecurrencePlanError> {
     let (planned, layout) = plan_chunk_bwd_wy_key_internal(spec, facts)?;
-    let plan = planned
-        .launch_plan
-        .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let req = spec.req;
+    let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
+    let (req, family) = (spec.req, plan.family);
     let (hv, hk) = (req.num_heads, spec.key_heads());
-    let family = plan.family;
-    let eb = chunk_elem_bytes(req.dtype);
-    let eb_shift = eb.trailing_zeros();
-    let core_matrix = matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && eb == 2;
-    let c = plan.chunk_size; // 64
-    let width = req.key_dim;
-    let dk = plan.key_dim;
+    let (eb, eb_shift, core_matrix) = chunk_layout_elem(family, req.dtype);
+    let (c, width, dk, dv, vq) = (plan.chunk_size, req.key_dim, plan.key_dim, req.value_dim, plan.value_block);
     let striped = dk < width;
-    let dv = req.value_dim;
-    let vq = plan.value_block; // held-sum width (128 on B300/H100 when Dv >= 128!)
     let decays = !matches!(req.decay, DecayKind::None);
     let documents = documents_within(spec);
     let g_off = layout.g_off;
@@ -3960,9 +3955,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // elsewhere, since the first store can overwrite any row of dK.
     let single = vq == dv;
     let swizzled_f32 = !matches!(req.decay, DecayKind::PerKeyDim);
-    let adjoint_tile = StatePairs::wy_adjoint_tile(family, req, dk, vq, striped);
-    let in_output = matches!(adjoint_tile, Some(("%r_dk_addr", _)));
-    let pairs = StatePairs::new(dk, vq, eb, threads, core_matrix, adjoint_tile, facts);
+    let wy_tile = StatePairs::wy_adjoint_tile(family, req, dk, vq, striped);
+    let in_output = matches!(wy_tile, Some(WyAdjointTile::Output(_)));
+    let pairs = StatePairs::new(dk, vq, eb, threads, core_matrix, wy_tile.map(WyAdjointTile::smem_reg_and_keys), facts);
     // Derive each token stream's base from the stripe when the stream
     // becomes live. The decay and its gradient need no loop-carried
     // 64-bit pointers across the state products.

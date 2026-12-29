@@ -1041,8 +1041,15 @@ pub(super) fn carry_register_bytes(
 /// of its state's products: on warp tensor cores over one value block (`value_block` the value width), so each
 /// is copied once a key stripe. A warpgroup's products (Hopper's) hold their accumulators in the registers the
 /// copies' addressing would take, and a streamed value block would copy the output's adjoint once a block.
-pub(super) fn wy_copies_ahead(facts: NvidiaTargetFacts, value_block: u32, value_dim: u32) -> bool {
-    !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && value_block == value_dim
+pub(super) fn wy_copies_ahead(
+    facts: NvidiaTargetFacts,
+    value_block: u32,
+    value_dim: u32,
+    elem_bytes: u32,
+) -> bool {
+    !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
+        && value_block == value_dim
+        && elem_bytes == 2
 }
 
 /// Keep all loads in flight when they fit. Only a walk whose inputs and carry exceed the
@@ -1065,7 +1072,7 @@ pub(super) fn resident_backward_tiles_mode(
     // operand regs beside the carry (+72 fixed regs vs packed 16-bit).
     let extra_fixed = if elem_bytes == 4 { 72 } else { 0 };
     let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off, extra_fixed);
-    let ahead = wy_copies_ahead(facts, vb, req.value_dim);
+    let ahead = wy_copies_ahead(facts, vb, req.value_dim, elem_bytes);
     let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && !ahead);
     backward_tiles(
         is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem, align_1024, elem_bytes, striped,
