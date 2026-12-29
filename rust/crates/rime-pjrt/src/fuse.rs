@@ -2465,7 +2465,7 @@ impl Pass<'_, '_> {
 
     /// Whether `node` is one that only ever starts a loop of its own.
     fn roots(&self, node: &Node) -> bool {
-        is_root(&node.op) && !self.side_by_side(node)
+        is_root(&node.op) && !matches!(node.op, Op::Concatenate { .. })
     }
 
     /// Whether `node` puts two tensors side by side, which a loop that asks for it computes as it goes: the second's
@@ -2538,6 +2538,7 @@ impl Pass<'_, '_> {
         // A returned view of a parameter is already in memory. Emitting it as a second
         // output of its compute cast would copy the entire parameter bank at each step.
         if needed && crate::apart::renamed(node, &self.fuser.program.values).is_none()
+            && (!matches!(node.op, Op::Concatenate { .. }) || self.side_by_side(node))
             && self.stores_where_asked(node, &asked, &results[0])
         {
             let (group, part, at) = asked.into_iter().next().expect("the one loop that asks for it");
@@ -2631,6 +2632,61 @@ impl Pass<'_, '_> {
             entries.truncate(write);
             entries.extend(extra.into_iter().filter(|item| seen.insert(item.clone())));
         }
+    }
+
+    /// If `at[dim]` stays strictly inside one nonempty operand of `Op::Concatenate { dim }`,
+    /// returns that operand's index in `operands`.
+    fn concat_direct_operand(
+        &self,
+        group: usize,
+        part: usize,
+        dim: usize,
+        at: &[Index],
+        operands: &[Value],
+    ) -> Option<usize> {
+        let extents = self.groups[group].parts[part].extents();
+        let (lo, hi) = at.get(dim)?.bounds(&extents);
+        let mut first = 0u64;
+        for (nth, &op_val) in operands.iter().enumerate() {
+            let sh = self.shape(op_val);
+            if sh.count() == 0 {
+                continue;
+            }
+            let size = sh.dims[dim];
+            let end = first.checked_add(size)?;
+            if lo >= i128::from(first) && hi < i128::from(end) {
+                return Some(nth);
+            }
+            first = end;
+        }
+        None
+    }
+
+    /// Whether an `Op::Concatenate { dim }` with any number of nonempty operands can join `asked`
+    /// without emitting any `Select`: every ask either stays inside a single operand (e.g.
+    /// `Scatter`/`Gather` constant-axis `starts = Concat([layer, page, slot])`) or splits cleanly
+    /// along the innermost vector axis with at most one splitting ask per `(group, part)`.
+    fn direct_or_splittable_concat(
+        &self,
+        node: &Node,
+        asked: &[(usize, usize, Vec<Index>)],
+    ) -> bool {
+        let Op::Concatenate { dim } = node.op else {
+            return false;
+        };
+        let mut split_parts: HashSet<(usize, usize)> = HashSet::new();
+        for (group, part, at) in asked {
+            if self.concat_direct_operand(*group, *part, dim, at, &node.operands).is_some() {
+                continue;
+            }
+            if self.concat_split_pieces(*group, *part, dim, at, &node.operands).is_some()
+                && split_parts.insert((*group, *part))
+            {
+                continue;
+            }
+            return false;
+        }
+        !asked.is_empty()
     }
 
     /// When a non-folding `Open` part asks for an `Op::Concatenate { dim }` along its innermost
@@ -2920,8 +2976,13 @@ impl Pass<'_, '_> {
         if is_free(&node.op) {
             return few;
         }
-        if self.side_by_side(node) {
-            return few && !self.is_pure_linear_copy(node, asked, of);
+        if matches!(node.op, Op::Concatenate { .. }) {
+            // `nonempty > 2` only joins when every ask resolves directly to one operand (or splits
+            // cleanly into direct innermost sub-parts), so `Open::compute`'s 2-way `Select` branch
+            // is reachable only for `side_by_side` (`nonempty == 2`).
+            return (self.side_by_side(node) || self.direct_or_splittable_concat(node, asked))
+                && few
+                && !self.is_pure_linear_copy(node, asked, of);
         }
         let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
         let (first, _, _) = asked[0];

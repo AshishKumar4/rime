@@ -30,6 +30,14 @@ pub trait Backend: Send + Sync {
     fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
     /// `bytes` bytes of `device`'s memory `space`, holding anything.
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
+    /// Allocates memory on `device` in `space` initialized with `bytes`, returning both memory
+    /// and its readiness event. Backends may fuse allocation and upload under one stream lock or
+    /// write directly into freshly allocated mapped host memory.
+    fn from_host(&self, device: i64, space: Space, bytes: &[u8]) -> Result<(Arc<dyn Memory>, Event), Error> {
+        let memory = self.allocate(device, space, bytes.len())?;
+        let ready = memory.write(bytes)?;
+        Ok((memory, ready))
+    }
     /// Memory of `device`'s `space` holding what `memory` holds once `after` is over, and the event that is over once it
     /// does. Work started after this changes neither before the copy is made.
     fn duplicate(
@@ -61,9 +69,7 @@ pub fn through_host<B: Backend + ?Sized>(
     after.wait()?;
     let mut bytes = crate::eval::zeroed(memory.len())?;
     memory.read(0, &mut bytes)?;
-    let copy = backend.allocate(device, space, bytes.len())?;
-    let ready = copy.write(&bytes)?;
-    Ok((copy, ready))
+    backend.from_host(device, space, &bytes)
 }
 
 /// How much of a device's memory this process's tensors hold, in bytes: now and the most they have, the most they can,
@@ -491,8 +497,7 @@ impl Buffer {
             let (given, wanted) = (bytes.len(), shape.bytes());
             return Err(Error::invalid(format!("{given} bytes are given for a tensor of {wanted}")));
         }
-        let memory = backend.allocate(device, space, bytes.len())?;
-        let ready = memory.write(bytes)?;
+        let (memory, ready) = backend.from_host(device, space, bytes)?;
         Ok(Self::new(backend, shape, (device, space), memory, ready))
     }
 

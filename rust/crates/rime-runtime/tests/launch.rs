@@ -976,13 +976,15 @@ fn a_dropped_graph_is_destroyed_and_hides_no_error() {
 /// Work that nothing could show to be done is not started, and its buffers are not held for it.
 #[test]
 fn work_is_not_started_without_an_event() {
-    let driver = Driver::take();
+    let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
-    let mut stream = gpu.stream().unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    driver.hold(handle);
     let tensor = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
     driver.refuse_events(true);
     let refused = tensor.write(&mut stream, &[1.0f32; 4]);
     driver.refuse_events(false);
+    driver.finish(handle);
     assert_driver_error(refused, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
     assert_eq!(tensor.to_host::<f32>(&mut stream).unwrap(), [0.0; 4]);
     let (at, bytes) = (address(&tensor), tensor.storage().len_bytes());
@@ -1780,10 +1782,12 @@ fn a_mark_is_waited_for_on_another_thread() {
         .unwrap();
     stream.release_finished().unwrap();
     sum.to_host::<f32>(&mut other).unwrap();
-    // Without an event there is nothing to wait at.
+    // Without an event (fresh GPU with an empty event pool) there is nothing to wait at.
+    let fresh_gpu = Gpu::open(0).unwrap();
+    let mut fresh_stream = fresh_gpu.stream().unwrap();
     driver.refuse_events(true);
     let refused = sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY;
-    assert_driver_error(stream.mark().map(drop), refused);
+    assert_driver_error(fresh_stream.mark().map(drop), refused);
     driver.refuse_events(false);
     driver.assert_no_misuse();
 }
@@ -2277,19 +2281,33 @@ fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let (mut stream, handle) = driver.stream(&gpu);
-    let mut other = gpu.stream().unwrap();
+    let (mut other, other_handle) = driver.stream(&gpu);
     let buf = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
     stream.synchronize().unwrap();
 
+    // Drain any pooled completed events onto a held stream so `refuse_events(true)` probes
+    // strictly whether `mark()` reused the in-flight tail event versus taking a new event.
+    let drain_pool = |driver: &Driver, s: &mut Stream| -> Vec<rime_runtime::Marker> {
+        driver.refuse_events(true);
+        let mut held = Vec::new();
+        while let Ok(m) = s.mark() {
+            held.push(m);
+        }
+        driver.refuse_events(false);
+        held
+    };
+
     // Immediately after a submission, `stream.mark()` reuses the submission's tail event without
-    // allocating a second CUDA event, even while event creation is refused.
+    // allocating a second CUDA event, even while event creation is refused and the pool is empty.
+    driver.hold(other_handle);
+    let drained = drain_pool(&driver, &mut other);
     driver.hold(handle);
     buf.write(&mut stream, &[7u8; 16]).unwrap();
     driver.refuse_events(true);
     let reused = stream.mark().expect("mark right after submission must reuse tail event");
     driver.refuse_events(false);
 
-    // Enqueueing a stream wait (`after`) invalidates tail reuse so `mark()` allocates a fresh event.
+    // Enqueueing a stream wait (`after`) invalidates tail reuse so `mark()` needs a fresh event.
     let other_mark = other.mark().unwrap();
     stream.after(&other_mark).unwrap();
     let refused = sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY;
@@ -2298,10 +2316,14 @@ fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
     driver.refuse_events(false);
 
     reused.wait().unwrap();
+    driver.finish(other_handle);
+    drop((other_mark, drained));
     let got: Vec<u8> = buf.to_host(&mut stream).unwrap();
     assert_eq!(got, [7u8; 16]);
 
     // A stream-ordered pool allocation also invalidates tail reuse so `mark()` never precedes it.
+    driver.hold(other_handle);
+    let drained = drain_pool(&driver, &mut other);
     driver.hold(handle);
     buf.write(&mut stream, &[9u8; 16]).unwrap();
     let fresh = gpu.uninitialized(&mut stream, BufferDType::U8, &[256]).unwrap();
@@ -2309,6 +2331,8 @@ fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
     assert_driver_error(stream.mark().map(drop), refused);
     driver.refuse_events(false);
     driver.finish(handle);
+    driver.finish(other_handle);
+    drop(drained);
     stream.synchronize().unwrap();
     let got2: Vec<u8> = buf.to_host(&mut stream).unwrap();
     assert_eq!(got2, [9u8; 16]);
@@ -2324,6 +2348,8 @@ fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
     step.transfer(2, Some(target_slot), true).unwrap();
     let mut hosted_graph = gpu.compile(&mut stream, step).unwrap();
     stream.synchronize().unwrap();
+    driver.hold(other_handle);
+    let drained = drain_pool(&driver, &mut other);
     let queue = Mutex::new(stream);
     struct Reentrant<'a> {
         driver: &'a Driver,
@@ -2368,10 +2394,75 @@ fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
         driver.refuse_events(false);
     }
     assert!(host.saw_second.load(Ordering::SeqCst));
+    driver.finish(other_handle);
+    drop(drained);
     let mut stream = queue.into_inner().unwrap();
     assert_eq!(side.to_host::<u8>(&mut stream).unwrap(), [3u8; 16]);
     assert_eq!(target.to_host::<u8>(&mut stream).unwrap(), [0u8; 16]);
 
     drop((hosted_graph, target, side, fresh, buf));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn event_pool_recycles_completed_events_skips_inflight_and_pinned_from_host_skips_dma() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let buf = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    stream.synchronize().unwrap();
+
+    // 1. After 1 warmup submission completes, `EventPool` recycles completed events across
+    //    repeated writes, marks, and synchronizations with zero new `cuEventCreate` calls.
+    driver.refuse_events(true);
+    for step_i in 0u8..12 {
+        let payload = [step_i; 16];
+        buf.write(&mut stream, &payload).unwrap();
+        let mark = stream.mark().unwrap();
+        stream.synchronize().unwrap();
+        mark.wait().unwrap();
+    }
+    driver.refuse_events(false);
+    assert_eq!(buf.to_host::<u8>(&mut stream).unwrap(), [11u8; 16]);
+
+    // 2. Dropping a standalone uncompleted marker while its stream is held must NOT recycle the
+    //    event back into `EventPool` (preventing any in-flight handle hijack), while synchronizing
+    //    later returns the completed submission's event to the pool.
+    let fresh_gpu = Gpu::open(0).unwrap();
+    let (mut fs, fh) = driver.stream(&fresh_gpu);
+    let mut fresh_other = fresh_gpu.stream().unwrap();
+    let fbuf = fresh_gpu.uninitialized(&mut fs, BufferDType::U8, &[16]).unwrap();
+    driver.hold(fh);
+    fbuf.write(&mut fs, &[42u8; 16]).unwrap();
+    // Pool allocation invalidates `tail_marked` without creating an event so `fs.mark()` creates
+    // a standalone refcount-1 `PooledEvent` that stays NOT_READY while `fh` is held.
+    let _invalidate = fresh_gpu.uninitialized(&mut fs, BufferDType::U8, &[32]).unwrap();
+    let inflight = fs.mark().unwrap();
+    drop(inflight);
+    driver.refuse_events(true);
+    assert_driver_error(
+        fresh_other.mark().map(drop),
+        sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY,
+    );
+    driver.refuse_events(false);
+    driver.finish(fh);
+    fs.synchronize().unwrap();
+    driver.refuse_events(true);
+    fresh_other.mark().expect("completed submission event must recycle into EventPool");
+    driver.refuse_events(false);
+    assert_eq!(fbuf.to_host::<u8>(&mut fs).unwrap(), [42u8; 16]);
+    drop((_invalidate, fbuf, fresh_other, fs, fresh_gpu));
+
+    // 3. `Gpu::pinned_from_host` allocates once and copies directly on CPU (no staging pin or DMA).
+    driver.seen.clear();
+    let want: Vec<u32> = (0..16).map(|i| i * 3 + 7).collect();
+    let pinned = gpu.pinned_from_host(BufferDType::U32, &[16], &want).unwrap();
+    assert_eq!(
+        driver.journal(),
+        vec!["pin 64".to_string()],
+        "pinned_from_host must do only one cuMemHostAlloc with zero staging alloc or DMA copy"
+    );
+    assert_eq!(pinned.to_host::<u32>(&mut stream).unwrap(), want);
+    drop((pinned, buf, stream));
     driver.assert_no_misuse();
 }
