@@ -21,7 +21,7 @@ use rime_ptx::codegen::gemm::grouped::{
 };
 use rime_ptx::codegen::gemm::hooked::{Hooks, Packing, Read, Stored, multiplied_as};
 use rime_ptx::codegen::gemm::persistent::{
-    Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
+    SplitPair, Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
 };
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -36,6 +36,7 @@ use rime_ptx::codegen::hooks::{
 };
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::tma::BufferContract;
 
 use crate::hook_build::{
     CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
@@ -1010,14 +1011,12 @@ fn validated_group_count(
     Some(groups)
 }
 
-/// Parses common unhooked composite controls shared across `rime.gemm`, `rime.grouped_gmm`, and
-/// `rime.grouped_tgmm`. When `allow_grouped_extras` is true (for `rime.grouped_gmm` SwiGLU fusion),
-/// also admits weight-only scale modes, `gather_mode="gathered_rows"`, `first`, and `b_parts=1`.
+/// Parses common unhooked composite controls shared across `rime.gemm` and `rime.grouped_gmm`.
+/// When `allow_grouped_extras` is true (for `rime.grouped_gmm` SwiGLU fusion), also admits
+/// weight-only scale modes, `gather_mode="gathered_rows"`, `first`, and `b_parts=1`.
 fn parse_plain_product_attrs(
     attrs: &[(String, AttrVal)],
     allow_splits: bool,
-    allow_b_kn: bool,
-    allow_tgmm_gather: bool,
     allow_grouped_extras: bool,
 ) -> Option<PlainProductAttrs> {
     if has_duplicate_attrs(attrs) {
@@ -1030,16 +1029,13 @@ fn parse_plain_product_attrs(
     let mut explicit_output_dtype: Option<GemmOutputDType> = None;
     let mut controls = GemmControls::default();
     for (k, v) in attrs {
-        if controls.parse_attr(k.as_str(), v, allow_splits, allow_splits && allow_b_kn)? {
+        if controls.parse_attr(k.as_str(), v, allow_splits, allow_splits)? {
             continue;
         }
         match k.as_str() {
             "b_layout" => {
                 let AttrVal::Str(s) = v else { return None };
                 b_kn = parse_b_layout_str(s)?;
-                if b_kn && !allow_b_kn {
-                    return None;
-                }
             }
             "output_dtype" => {
                 let AttrVal::Str(s) = v else { return None };
@@ -1063,7 +1059,6 @@ fn parse_plain_product_attrs(
                 let AttrVal::Str(s) = v else { return None };
                 gather_mode = GemmGatherMode::from_str_name(s).ok()?;
                 let gather_ok = gather_mode == GemmGatherMode::None
-                    || allow_tgmm_gather
                     || (allow_grouped_extras && gather_mode == GemmGatherMode::GatheredRows);
                 if !gather_ok {
                     return None;
@@ -1240,7 +1235,7 @@ fn match_gemm_composite_inner(
         first,
         explicit_output_dtype,
         controls,
-    } = parse_plain_product_attrs(attrs, !grouped, true, false, allow_grouped_extras)?;
+    } = parse_plain_product_attrs(attrs, !grouped, allow_grouped_extras)?;
     let a_val = node.operands[0];
     let b_val = node.operands[1];
     let out_val = node.results[0];
@@ -2609,29 +2604,37 @@ fn owned_prologue_reads<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn score_existing_unfused_extra_seconds(
+fn score_existing_saved_seconds(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
-    a_val: ValueId,
-    b_val: ValueId,
-    out_val: ValueId,
+    opts: GemmLaunchOptions,
+    io: (ValueId, ValueId, ValueId),
     cand: &ExistingHookCandidate<'_>,
+    bare: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, bool),
+    fused: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, bool),
 ) -> Option<f64> {
-    score_hooked_unfused_extra_seconds(
+    let unfused_extra_s = score_hooked_unfused_extra_seconds(
         graph,
         index,
         target,
         options,
         false,
-        out_val,
+        io.2,
         cand.ce,
-        [(true, cand.ca, a_val), (false, cand.cb, b_val)],
+        [(true, cand.ca, io.0), (false, cand.cb, io.1)],
         None,
         &cand.keep,
         &cand.replaced_set,
-    )
+    )?;
+    if !options.use_cost_gate {
+        return Some(0.0);
+    }
+    let fused_s = quote_existing_gemm(fused.0, fused.1, &target, opts, fused.2, fused.3)?;
+    let bare_s = quote_existing_gemm(bare.0, bare.1, &target, opts, bare.2, bare.3)?;
+    let saved = unfused_extra_s - (fused_s - bare_s);
+    (saved > 0.0).then_some(saved)
 }
 
 /// Validates block-scaled `(sfa, sfb)` operands at `operands[idx..idx+2]`, returning
@@ -2856,6 +2859,116 @@ fn record_existing_candidate(
         saved_seconds,
     );
     candidates.push((saved_seconds, n_rep, hook_count, variant_ord, candidate));
+}
+
+fn quote_existing_gemm(
+    req: &GemmPlanRequest,
+    planned: &PlannedGemmKernel,
+    target: &NvidiaTargetFacts,
+    opts: GemmLaunchOptions,
+    hooks: Hooks<'_>,
+    pair: bool,
+) -> Option<f64> {
+    gemm_product_seconds_for(
+        req,
+        planned.launch_plan.as_ref()?,
+        target,
+        opts.b_kn,
+        hooks,
+        opts.epilogue_scales.has_b_column_scales,
+        pair,
+    )
+    .ok()?
+}
+
+fn plan_and_validate_existing_gemm(
+    graph: &Graph,
+    node: &crate::ir::Node,
+    target: NvidiaTargetFacts,
+    req: GemmPlanRequest,
+    opts: GemmLaunchOptions,
+    hooks: Hooks<'_>,
+) -> Option<(PlannedGemmKernel, bool)> {
+    let planned = plan_gemm_launch_full(target, req, opts, hooks)?;
+    planned.validate_node(graph, node, target).then(|| planned.into_launch())
+}
+
+fn shape_to_buffer_contract(shape: &crate::ir::Shape) -> Option<BufferContract> {
+    if shape.dims.is_empty() || shape.dims.len() > 5 {
+        return None;
+    }
+    let dtype = shape.dtype.to_buffer_dtype()?;
+    let mut dims = [0u64; 5];
+    for (i, &d) in shape.dims.iter().enumerate() {
+        if d == 0 {
+            return None;
+        }
+        dims[i] = d;
+    }
+    Some(BufferContract { dtype, rank: shape.dims.len() as u8, dims })
+}
+
+enum PlannedGemm {
+    Single(PlannedGemmKernel),
+    Pair(Box<SplitPair<PlannedGemmKernel>>),
+}
+
+impl PlannedGemm {
+    fn into_launch(self) -> (PlannedGemmKernel, bool) {
+        match self {
+            Self::Single(k) => (k, false),
+            Self::Pair(pair) => (pair.sums, true),
+        }
+    }
+
+    /// Validates an existing composite `node`'s operands and results directly against the planned
+    /// [`FormalKernelAbi`] (`eval_launch`), checking exact buffer dtypes/shapes, scale and hook
+    /// side contracts, full operand coverage across split-K pairs, launch grid, and TMA specs.
+    fn validate_node(&self, graph: &Graph, node: &crate::ir::Node, target: NvidiaTargetFacts) -> bool {
+        let Some(args) = node
+            .operands
+            .iter()
+            .map(|&v| shape_to_buffer_contract(graph.value_shape(v)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let Some(rets) = node
+            .results
+            .iter()
+            .map(|&v| shape_to_buffer_contract(graph.value_shape(v)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let sm = target.target_sm;
+        match self {
+            Self::Single(k) => k.formal_abi.eval_launch(sm, &args, &rets, &[], Some(&[])).is_ok(),
+            Self::Pair(pair) => {
+                let mut covered = vec![false; args.len()];
+                let mut select = |indices: &[u32]| -> Option<Vec<BufferContract>> {
+                    indices
+                        .iter()
+                        .map(|&i| {
+                            let slot = usize::try_from(i).ok()?;
+                            let buf = *args.get(slot)?;
+                            covered[slot] = true;
+                            Some(buf)
+                        })
+                        .collect()
+                };
+                let Some(sums_args) = select(&pair.sums_operands) else {
+                    return false;
+                };
+                let Some(finish_args) = select(&pair.finish_operands) else {
+                    return false;
+                };
+                covered.into_iter().all(|c| c)
+                    && pair.sums.formal_abi.eval_launch(sm, &sums_args, &[], &[], Some(&[])).is_ok()
+                    && pair.finish.formal_abi.eval_launch(sm, &finish_args, &rets, &[], Some(&[])).is_ok()
+            }
+        }
+    }
 }
 
 fn pick_best_existing_candidate(
@@ -3139,6 +3252,8 @@ fn try_fuse_existing_product(
         options.accurate || controls.accurate,
         if grouped { 0 } else { controls.requested_splits },
     );
+    let (bare_planned, bare_is_split) =
+        plan_and_validate_existing_gemm(graph, node, target, bare_req, launch_opts, bare_hooks)?;
 
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
     for (variant_ord, use_flags) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
@@ -3178,47 +3293,14 @@ fn try_fuse_existing_product(
             continue;
         };
 
-        let Some(unfused_extra_s) = score_existing_unfused_extra_seconds(
-            graph, index, target, options, node.operands[0], node.operands[1], out_val, &cand,
+        let Some(saved_seconds) = score_existing_saved_seconds(
+            graph, index, target, options, launch_opts,
+            (node.operands[0], node.operands[1], out_val), &cand,
+            (&bare_req, &bare_planned, bare_hooks, bare_is_split),
+            (&fused_req, &fused_planned, fused_hooks, fused_is_split),
         ) else {
             continue;
         };
-        let mut saved_seconds = 0.0;
-        if options.use_cost_gate {
-            let Some((bare_planned, bare_is_split)) =
-                plan_gemm_launch(target, bare_req, launch_opts, bare_hooks)
-            else {
-                continue;
-            };
-            let quote = |q_req: &GemmPlanRequest,
-                         q_planned: &PlannedGemmKernel,
-                         q_hooks: Hooks<'_>,
-                         q_split: bool| {
-                q_planned.launch_plan.as_ref().and_then(|lp| {
-                    gemm_product_seconds_for(
-                        q_req,
-                        lp,
-                        &target,
-                        launch_opts.b_kn,
-                        q_hooks,
-                        launch_opts.epilogue_scales.has_b_column_scales,
-                        q_split,
-                    )
-                    .ok()
-                    .flatten()
-                })
-            };
-            let Some(fused_s) = quote(&fused_req, &fused_planned, fused_hooks, fused_is_split) else {
-                continue;
-            };
-            let Some(bare_s) = quote(&bare_req, &bare_planned, bare_hooks, bare_is_split) else {
-                continue;
-            };
-            saved_seconds = unfused_extra_s - (fused_s - bare_s);
-            if saved_seconds <= 0.0 {
-                continue;
-            }
-        }
 
         let operands = splice_existing_epilogue_operands(
             cand.base_operands, epilogue_insert_at, cand.inplace_acc_slot, use_inplace_acc, cand.ce,
@@ -3487,6 +3569,11 @@ fn try_fuse_grouped_tgmm(
             requested_splits,
         )
     };
+    let launch_opts = GemmLaunchOptions {
+        epilogue_scales,
+        input_tiled_scales,
+        ..GemmLaunchOptions::plain(false)
+    };
     let make_spec = |req| GroupedGemmSpec {
         target_sm: target.target_sm,
         req,
@@ -3497,20 +3584,9 @@ fn try_fuse_grouped_tgmm(
         round_pre_act: false,
     };
     let bare_req = make_req(bare_out_dtype, false, controls.requested_splits);
-    let bare_planned = plan_grouped_tgmm_called(make_spec(bare_req), target, bare_hooks).ok()?;
+    let (bare_planned, bare_is_split) =
+        plan_and_validate_existing_gemm(graph, node, target, bare_req, launch_opts, bare_hooks)?;
     let bare_splits = bare_planned.launch_plan.as_ref()?.splits;
-    let quote_plan = |q_req: &GemmPlanRequest, q_planned: &PlannedGemmKernel, q_hooks: Hooks<'_>, pair: bool| {
-        gemm_product_seconds_for(
-            q_req,
-            q_planned.launch_plan.as_ref()?,
-            &target,
-            false,
-            q_hooks,
-            epilogue_scales.has_b_column_scales,
-            pair,
-        )
-        .ok()?
-    };
     let elem_idx = if groups_u64 > 1 {
         HookIndex { group: true, row: HookAxis::EACH, col: HookAxis::EACH }
     } else {
@@ -3535,14 +3611,15 @@ fn try_fuse_grouped_tgmm(
             continue;
         };
 
+        let acc_chosen = cand.inplace_acc_slot.as_ref().and_then(|_| {
+            let acc_req = make_req(cand.primary_out_dtype, true, controls.requested_splits);
+            let acc_hooks = Hooks { epilogue: None, a: cand.read_a, b: cand.read_b };
+            plan_gemm_launch(target, acc_req, launch_opts, acc_hooks)
+                .map(|(planned, is_split)| (acc_req, planned, acc_hooks, is_split, true, false))
+        });
         let (fused_req, fused_planned, fused_hooks, fused_is_split, use_inplace_acc, pin_single_split) =
-            if cand.inplace_acc_slot.is_some() {
-                let acc_req = make_req(cand.primary_out_dtype, true, controls.requested_splits);
-                let acc_hooks = Hooks { epilogue: None, a: cand.read_a, b: cand.read_b };
-                let Ok(acc_planned) = plan_grouped_tgmm_called(make_spec(acc_req), target, acc_hooks) else {
-                    continue;
-                };
-                (acc_req, acc_planned, acc_hooks, false, true, false)
+            if let Some(chosen) = acc_chosen {
+                chosen
             } else if let Some(e) = cand.ce {
                 let hooks = Hooks { epilogue: Some(&e.hook.program), a: cand.read_a, b: cand.read_b };
                 let single_cand = if controls.requested_splits <= 1 && (bare_splits == 1 || options.use_cost_gate) {
@@ -3568,7 +3645,10 @@ fn try_fuse_grouped_tgmm(
                 };
                 let Some(chosen) = (match (single_cand, pair_cand) {
                     (Some(s), Some(p)) => {
-                        match (quote_plan(&s.0, &s.1, hooks, false), quote_plan(&p.0, &p.1, hooks, true)) {
+                        match (
+                            quote_existing_gemm(&s.0, &s.1, &target, launch_opts, hooks, false),
+                            quote_existing_gemm(&p.0, &p.1, &target, launch_opts, hooks, true),
+                        ) {
                             (Some(ss), Some(ps)) if ps < ss => Some(p),
                             (None, Some(_)) => Some(p),
                             _ => Some(s),
@@ -3584,30 +3664,22 @@ fn try_fuse_grouped_tgmm(
             } else {
                 let pro_req = make_req(cand.primary_out_dtype, false, controls.requested_splits);
                 let pro_hooks = Hooks { epilogue: None, a: cand.read_a, b: cand.read_b };
-                let Ok(pro_planned) = plan_grouped_tgmm_called(make_spec(pro_req), target, pro_hooks) else {
+                let Some((pro_planned, pro_is_split)) =
+                    plan_gemm_launch(target, pro_req, launch_opts, pro_hooks)
+                else {
                     continue;
                 };
-                (pro_req, pro_planned, pro_hooks, false, false, false)
+                (pro_req, pro_planned, pro_hooks, pro_is_split, false, false)
             };
 
-        let Some(unfused_extra_s) = score_existing_unfused_extra_seconds(
-            graph, index, target, options, a_val, b_val, out_val, &cand,
+        let Some(saved_seconds) = score_existing_saved_seconds(
+            graph, index, target, options, launch_opts,
+            (a_val, b_val, out_val), &cand,
+            (&bare_req, &bare_planned, bare_hooks, bare_is_split),
+            (&fused_req, &fused_planned, fused_hooks, fused_is_split),
         ) else {
             continue;
         };
-        let mut saved_seconds = 0.0;
-        if options.use_cost_gate {
-            let Some(fused_s) = quote_plan(&fused_req, &fused_planned, fused_hooks, fused_is_split) else {
-                continue;
-            };
-            let Some(bare_s) = quote_plan(&bare_req, &bare_planned, bare_hooks, false) else {
-                continue;
-            };
-            saved_seconds = unfused_extra_s - (fused_s - bare_s);
-            if saved_seconds <= 0.0 {
-                continue;
-            }
-        }
 
         let operands = splice_existing_epilogue_operands(
             cand.base_operands, epilogue_insert_at, cand.inplace_acc_slot, use_inplace_acc, cand.ce,
@@ -3621,7 +3693,7 @@ fn try_fuse_grouped_tgmm(
         let mut out_attrs = filter_existing_base_attrs(
             orig_attrs,
             cand.ce.is_some(),
-            graph.value_shape(cand.primary_out_val).dtype.wire_tag(),
+            cand.primary_out_dtype.tag(),
             options.accurate || controls.accurate,
             eff_splits,
         );
@@ -3688,14 +3760,14 @@ impl GemmLaunchOptions {
 }
 
 /// Plans a `Dense` (`rime.gemm`), `GroupedGmm` (`rime.grouped_gmm`), or `GroupedTgmm`
-/// (`rime.grouped_tgmm`) launch (including split-K pairs) against `target`, returning
-/// `(planned_kernel, is_split_pair)` when admitted.
-pub(crate) fn plan_gemm_launch(
+/// (`rime.grouped_tgmm`) launch (including split-K pairs) against `target`, returning the full
+/// single launch or `SplitPair` so callers can both price and validate against `FormalKernelAbi`.
+fn plan_gemm_launch_full(
     target: NvidiaTargetFacts,
     req: GemmPlanRequest,
     opts: GemmLaunchOptions,
     hooks: Hooks<'_>,
-) -> Option<(PlannedGemmKernel, bool)> {
+) -> Option<PlannedGemm> {
     if hooks.lies(opts.b_kn).is_err() {
         return None;
     }
@@ -3710,7 +3782,7 @@ pub(crate) fn plan_gemm_launch(
                 gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
             )
             .ok()
-            .map(|p| (p, false))
+            .map(PlannedGemm::Single)
         }
         GemmKernelKind::GroupedTgmm => {
             let gspec = GroupedGemmSpec {
@@ -3719,8 +3791,8 @@ pub(crate) fn plan_gemm_launch(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_grouped_tgmm_pair(gspec, target, hooks) {
-                Ok(Some(pair)) => Some((pair.sums, true)),
-                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(|p| (p, false)),
+                Ok(Some(pair)) => Some(PlannedGemm::Pair(Box::new(pair))),
+                Ok(None) => plan_grouped_tgmm_called(gspec, target, hooks).ok().map(PlannedGemm::Single),
                 Err(_) => None,
             }
         }
@@ -3731,13 +3803,25 @@ pub(crate) fn plan_gemm_launch(
                 round_pre_act: opts.round_pre_act,
             };
             match plan_stage4_gemm_pair(dense_spec, target, hooks) {
-                Ok(Some(pair)) => Some((pair.sums, true)),
-                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(|p| (p, false)),
+                Ok(Some(pair)) => Some(PlannedGemm::Pair(Box::new(pair))),
+                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(PlannedGemm::Single),
                 Err(_) => None,
             }
         }
         _ => None,
     }
+}
+
+/// Plans a `Dense` (`rime.gemm`), `GroupedGmm` (`rime.grouped_gmm`), or `GroupedTgmm`
+/// (`rime.grouped_tgmm`) launch (including split-K pairs) against `target`, returning
+/// `(planned_kernel, is_split_pair)` when admitted.
+pub(crate) fn plan_gemm_launch(
+    target: NvidiaTargetFacts,
+    req: GemmPlanRequest,
+    opts: GemmLaunchOptions,
+    hooks: Hooks<'_>,
+) -> Option<(PlannedGemmKernel, bool)> {
+    plan_gemm_launch_full(target, req, opts, hooks).map(PlannedGemm::into_launch)
 }
 
 pub(crate) const fn wire_to_gemm_out_dtype(dt: Dtype) -> Option<GemmOutputDType> {
