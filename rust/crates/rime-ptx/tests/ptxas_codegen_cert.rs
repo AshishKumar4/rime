@@ -239,12 +239,10 @@ fn check_clean_cubin(
         return None;
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
-        let msg = format!(
+        report.failures.push(format!(
             "{label} ({sm}): register spill frame_bytes={} min_stack_bytes={} (regs={}) notes={:?}",
             entry.frame_bytes, entry.min_stack_bytes, entry.registers, assembled.notes
-        );
-        eprintln!("[PTXAS SPILL] {msg}");
-        report.failures.push(msg);
+        ));
         return None;
     }
     let bad_notes: Vec<_> = assembled
@@ -876,6 +874,11 @@ ptxas: &Path, version: Version) -> Report {
                 1,
             ),
             (
+                "decode_pages128",
+                AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 128, head_major: true }), sources: false, partials: true, codes: None }), ..decoding },
+                2,
+            ),
+            (
                 "decode_pages1_in_key",
                 AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true, codes: None }), values_in_key: true, ..decoding },
                 2,
@@ -1136,6 +1139,37 @@ ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+    }
+
+    // Paged/sourced pre-wait prefetch and register-budget-partitioned multi-page (>8 pages, including 16-page
+    // and 32-page tiles on 40-reg `setmaxnreg` producers) across Hopper and Blackwell.
+    for (ptag, sm, dtype, swz, bkv, hd, dv, stages, pages, sources, persistent_ctas) in [
+        ("attn_fwd_persistent_pg128_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 64u32, 128u32, 128u32, 3u32, Some(Pages { size: 128, head_major: true }), false, 2u32),
+        ("attn_fwd_persistent_pg16_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 64, 128, 128, 3, Some(Pages { size: 16, head_major: true }), false, 2),
+        ("attn_fwd_persistent_pg8_bkv128_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 128, 128, 128, 3, Some(Pages { size: 8, head_major: true }), false, 2),
+        ("attn_fwd_persistent_pg8_bkv256_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 256, 64, 64, 3, Some(Pages { size: 8, head_major: true }), false, 2),
+        ("attn_fwd_nonpersist_pg8_bkv128_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 128, 128, 128, 3, Some(Pages { size: 8, head_major: true }), false, 0),
+        ("attn_fwd_persistent_sourced_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 64, 128, 128, 3, None, true, 2),
+        ("attn_fwd_pg8_bkv128_sm90a", TargetSm::Sm90a, MmaDType::Bf16, SwizzleMode::B128, 128, 128, 128, 2, Some(Pages { size: 8, head_major: true }), false, 0),
+        ("attn_fwd_pg8_bkv256_32pg_sm90a", TargetSm::Sm90a, MmaDType::Bf16, SwizzleMode::B128, 256, 64, 64, 2, Some(Pages { size: 8, head_major: true }), false, 0),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let pspec = AttentionCodegenSpec {
+            symbol: format!("rime_{ptag}"), target_sm: sm, direction: AttentionDirection::Forward,
+            dtype, block_q: 64, block_kv: bkv, head_dim: hd, value_dim: dv, stages,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::Full, softcap: false, gqa_ratio: 4, swizzle: swz,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: 32,
+                cache: Some(KeyCache { pages, sources, partials: false, codes: None }),
+                persistent_batch_ctas: persistent_ctas, ..AttentionSurface::default()
+            },
+            kv_splits: 1, packed_heads: 4,
+        };
+        let pgen = emit_attention_ptx(&pspec).unwrap_or_else(|e| panic!("emit {ptag}: {e}"));
+        check_clean_cubin(ptag, &pgen, sm, &pspec.symbol, ptxas, &scratch, &mut report);
     }
 
     let bwd_cases = [
