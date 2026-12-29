@@ -1576,7 +1576,7 @@ impl<'a> Body<'a> {
         self.known.pop().unwrap_or_default()
     }
 
-    /// Runs `ats` turns either with all eligible loads pre-issued ahead of the turns (`preissue`)
+    /// Runs `ats` turns either with all eligible loads pre-issued ahead of the turns (`loads`)
     /// or turn-by-turn, updating `fold_cache.turn` at each turn.
     fn unrolled_turns<S, E>(
         &mut self,
@@ -1585,7 +1585,7 @@ impl<'a> Body<'a> {
         mut set_turn: S,
         mut emit_turn: E,
     ) where
-        S: FnMut(&mut Self, &str),
+        S: FnMut(&mut Self, &String),
         E: FnMut(&mut Self),
     {
         if let Some((loads, count)) = loads {
@@ -1642,6 +1642,25 @@ impl<'a> Body<'a> {
         );
     }
 
+    /// Shared [`AHEAD`]-unrolled streaming loop driver for both [`Self::then_ahead`] and [`Self::turns_ahead`].
+    fn ahead_loop(&mut self, at: &str, stride: u64, end: u64, mut body: impl FnMut(&mut Self, &[String])) {
+        let Some(limit) = end.checked_sub(stride * (AHEAD - 1)).filter(|limit| *limit > 0) else {
+            return;
+        };
+        let (again, past) = (self.out.label(), self.out.label());
+        self.leave_unless_below(at, limit, &past);
+        self.out.put(format!("{again}:"));
+        let ats: Vec<String> = (0..AHEAD)
+            .map(|nth| if nth == 0 { at.to_owned() } else { self.index_op("add", &[at, &(nth * stride).to_string()]) })
+            .collect();
+        body(self, &ats);
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.put(format!("add.u{bits} {at}, {at}, {};", AHEAD * stride));
+        let more = self.below(at, limit);
+        self.out.put(format!("@{more} bra {again};"));
+        self.out.put(format!("{past}:"));
+    }
+
     /// Turns after the fold [`AHEAD`] at a time, while that many are left before `all`, from the counter `at` on by
     /// `by`, for `count` steps each: the loads of all of them first, so that they are in flight together, then the
     /// stores of `turns` of each in order. Its turns are each a load's wait otherwise, as a fold's are
@@ -1654,21 +1673,9 @@ impl<'a> Body<'a> {
         (then, first): (&[u64], usize),
         (at, by, all): (&str, u64, u64),
     ) {
-        let Some(limit) = all.checked_sub(by * (AHEAD - 1)).filter(|limit| *limit > 0) else {
-            return;
-        };
-        let (again, past) = (self.out.label(), self.out.label());
-        self.leave_unless_below(at, limit, &past);
-        self.out.put(format!("{again}:"));
-        let ats: Vec<String> = (0..AHEAD)
-            .map(|nth| if nth == 0 { at.to_owned() } else { self.index_op("add", &[at, &(nth * by).to_string()]) })
-            .collect();
-        self.then_unrolled_turns(turns, (roots, count), (then, first), &ats, true);
-        let bits = if self.wide { 64 } else { 32 };
-        self.out.put(format!("add.u{bits} {at}, {at}, {};", AHEAD * by));
-        let more = self.below(at, limit);
-        self.out.put(format!("@{more} bra {again};"));
-        self.out.put(format!("{past}:"));
+        self.ahead_loop(at, by, all, |this, ats| {
+            this.then_unrolled_turns(turns, (roots, count), (then, first), ats, true);
+        });
     }
 
     /// The turns of the fold, into `sums`, for `count` steps along the part's own dimensions, in vectors of `lanes`
@@ -1831,21 +1838,9 @@ impl<'a> Body<'a> {
         (stride, end): (u64, u64),
         steps: u64,
     ) {
-        let Some(limit) = end.checked_sub(stride * (AHEAD - 1)).filter(|limit| *limit > 0) else {
-            return;
-        };
-        let (again, past) = (self.out.label(), self.out.label());
-        self.leave_unless_below(at, limit, &past);
-        self.out.put(format!("{again}:"));
-        let ats: Vec<String> = (0..AHEAD)
-            .map(|nth| if nth == 0 { at.to_owned() } else { self.index_op("add", &[at, &(nth * stride).to_string()]) })
-            .collect();
-        self.fold_unrolled_turns(fold, (banks, sums), axis, &ats, steps, true);
-        let bits = if self.wide { 64 } else { 32 };
-        self.out.put(format!("add.u{bits} {at}, {at}, {};", AHEAD * stride));
-        let more = self.below(at, limit);
-        self.out.put(format!("@{more} bra {again};"));
-        self.out.put(format!("{past}:"));
+        self.ahead_loop(at, stride, end, |this, ats| {
+            this.fold_unrolled_turns(fold, (banks, sums), axis, ats, steps, true);
+        });
     }
 
     /// Joins what the threads of the warp have folded, each with the one `1 << k` from it for each `k` down from 4,
