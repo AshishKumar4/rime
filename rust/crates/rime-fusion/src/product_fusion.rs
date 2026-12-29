@@ -1028,7 +1028,12 @@ fn try_fuse_batched_matmul(
             let Ok(planned) = plan_batched_gemm_with_facts(spec, target) else {
                 continue;
             };
-            let cand_s = batched_gemm_seconds(spec, &target).unwrap_or(baseline_launch_s);
+            // Price the contraction launch on equal epilogue footing (`Plain`) against
+            // `baseline_launch_s` (`Plain`): `saved_s` already accounts for the eliminated
+            // downstream epilogue/cast/transpose kernels, avoiding double-charging `ResidualAdd`'s
+            // residual read against a baseline that omits the unfused `Add` kernel.
+            let plain_spec = BatchedGemmSpec { epilogue: GemmEpilogue::Plain, ..spec };
+            let cand_s = batched_gemm_seconds(plain_spec, &target).unwrap_or(baseline_launch_s);
             // When the Tensor Core path is selected (`launch_plan.is_some()`), verify that its
             // actual launch cost does not lose to an unpadded SIMT contraction after crediting
             // eliminated epilogue/transpose copies (`saved_s`).
