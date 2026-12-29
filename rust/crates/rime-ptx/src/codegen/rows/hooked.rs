@@ -427,12 +427,9 @@ pub(crate) const fn hook_out_io_dtype(dt: Dtype) -> Option<ReductionIoDType> {
 /// Hardware-derived per-thread register budget targeting 2 CTAs/SM when `threads <= 512`.
 pub(crate) const fn target_thread_reg_budget(threads: u32, facts: NvidiaTargetFacts) -> u32 {
     let target_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
-    let denom = threads.saturating_mul(target_cta);
-    if denom > 0 {
-        let by_block = facts.block_registers / denom;
-        if by_block < facts.thread_registers { by_block } else { facts.thread_registers }
-    } else {
-        facts.thread_registers
+    match facts.block_registers.checked_div(threads.saturating_mul(target_cta)) {
+        Some(by_block) if by_block < facts.thread_registers => by_block,
+        _ => facts.thread_registers,
     }
 }
 
@@ -485,29 +482,11 @@ pub(crate) fn emit_vec_store_b32(
 /// (or predicate) register name.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_program_at(
-    body: &mut Vec<String>,
-    program: &Program,
-    role: RowHookRole,
-    lanes: &[&str],
-    row: &str,
-    col: &str,
-    rows: &str,
-    cols: &str,
-    accurate: bool,
+    body: &mut Vec<String>, program: &Program, role: RowHookRole, lanes: &[&str],
+    row: &str, col: &str, rows: &str, cols: &str, accurate: bool,
 ) -> Vec<String> {
     emit_program_where_preloaded(
-        body,
-        program,
-        role,
-        lanes,
-        row,
-        col,
-        rows,
-        cols,
-        accurate,
-        |_| true,
-        &[],
-        0,
+        body, program, role, lanes, row, col, rows, cols, accurate, |_| true, &[], 0,
     )
 }
 
