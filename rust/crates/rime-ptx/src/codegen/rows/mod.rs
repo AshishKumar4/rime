@@ -9436,12 +9436,18 @@ mod tests {
             assert_eq!(got_s, ref_s, "NVFP4 tiled transpose {threads}t gy={gy} scales mismatch");
         }
 
-        // 2. Transposed NVFP4 multi-slice (`&[0, 1, 0]`) matches 32t non-tiled bit-for-bit.
+        // 2. Transposed NVFP4 multi-slice (`&[0, 1, 0]` and 16-copy `&[0; 16]`) matches 32t non-tiled bit-for-bit.
         let (_, _, sl_ref_c, sl_ref_s) = run_nv(32, [cols as u32, rows.div_ceil(32) as u32], &[0, 1, 0]);
         let (_, sl_smem, sl_got_c, sl_got_s) = run_nv(128, [cols.div_ceil(32) as u32, 1], &[0, 1, 0]);
         assert_eq!(sl_smem, BLOCK_QUANT_DUAL_SMEM_BYTES);
         assert_eq!(sl_got_c, sl_ref_c, "NVFP4 multi-slice tiled transpose codes mismatch");
         assert_eq!(sl_got_s, sl_ref_s, "NVFP4 multi-slice tiled transpose scales mismatch");
+        let sl16 = [0u8; 16];
+        let (_, _, sl16_ref_c, sl16_ref_s) = run_nv(32, [cols as u32, rows.div_ceil(32) as u32], &sl16);
+        let (_, sl16_smem, sl16_got_c, sl16_got_s) = run_nv(128, [cols.div_ceil(32) as u32, 1], &sl16);
+        assert_eq!(sl16_smem, BLOCK_QUANT_DUAL_SMEM_BYTES);
+        assert_eq!(sl16_got_c, sl16_ref_c, "NVFP4 16-slice tiled transpose codes mismatch");
+        assert_eq!(sl16_got_s, sl16_ref_s, "NVFP4 16-slice tiled transpose scales mismatch");
 
         // 3. Transposed MXFP8 with 2-part prologue + `kept_dtype=F32` + `has_live=true` (64x40):
         //    tiled transpose (128t) matches 32t non-tiled across codes, scales, AND kept buffer.
@@ -9450,7 +9456,7 @@ mod tests {
             let l0 = b.lane(0).unwrap();
             let l1 = b.lane(1).unwrap();
             let y = b.binary(Binary::Add, l0, l1).unwrap();
-            let c1 = b.constant(0.25f32.to_bits());
+            let c1 = b.constant(0.25).unwrap();
             let out = b.binary(Binary::Add, y, c1).unwrap();
             b.output(out, HookDtype::F32).unwrap();
             b.finish().unwrap()

@@ -915,7 +915,7 @@ pub fn row_norm_price_opts(ops: RowNormOperands<'_>, rows: u32, cols: u32) -> Ro
     opts
 }
 
-/// Per-element and side-traffic prologue pricing summary for [`RowPriceSpec::BlockQuantize`],
+/// Per-element, batch, slice, and side-traffic pricing summary for [`RowPriceSpec::BlockQuantize`],
 /// derived from the hook `Program` via [`block_quantize_price_opts`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BlockQuantizePriceOpts {
@@ -924,6 +924,23 @@ pub struct BlockQuantizePriceOpts {
     pub prologue_special_ops: u32,
     pub prologue_int_ops: u32,
     pub prologue_convs: u32,
+    /// Batch plane count for `spec.batched` (`0` or `1` means single unbatched plane).
+    pub batch: u32,
+    /// Multi-slice NVFP4 output copies (`0` or `1` means single output copy).
+    pub slice_copies: u32,
+    /// Multi-slice NVFP4 quantization passes `max(slices) + 1` (`0` or `1` means single pass).
+    pub slice_terms: u32,
+}
+
+impl BlockQuantizePriceOpts {
+    pub fn with_batch_and_slices(mut self, batch: u32, slices: &[u8]) -> Self {
+        self.batch = batch;
+        if !slices.is_empty() {
+            self.slice_copies = slices.len() as u32;
+            self.slice_terms = slices.iter().copied().max().map_or(1, |m| u32::from(m) + 1);
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6637,63 +6654,90 @@ fn row_launch_work(
             if group_blocks == 4 && (threads < 128 || !threads.is_multiple_of(128)) {
                 return Err(RowSpecError::InvalidThreadsPerBlock);
             }
+            let batch = if spec.batched { prologue.batch.max(1) } else { 1 };
+            let total_elems = f64::from(batch) * elems;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let (code_bytes_per_elem, block_sz) = match spec.format {
                 BlockQuantFormat::MxFp8 => (1.0, 32.0),
                 BlockQuantFormat::NvFp4 => (0.5, 16.0),
             };
-            let copies = if spec.dual_orientation { 2.0 } else { 1.0 };
+            let multi_slice = matches!(spec.format, BlockQuantFormat::NvFp4)
+                && !spec.dual_orientation
+                && !spec.fused_gated_swiglu
+                && decoded_dtype.is_none();
+            let slice_copies = if multi_slice { prologue.slice_copies.max(1) } else { 1 };
+            let slice_terms = if multi_slice { prologue.slice_terms.max(1) } else { 1 };
+            let copies = if spec.dual_orientation { 2.0 } else { f64::from(slice_copies) };
+            let work_copies = if spec.dual_orientation { 2.0 } else { f64::from(slice_terms) };
             let parts = f64::from(if spec.fused_gated_swiglu {
                 2
             } else {
                 input_parts.max(1)
             });
             let kept_bytes = if spec.keep_activation || kept_dtype.is_some() {
-                elems * f64::from(kept_dtype.unwrap_or(spec.io_dtype).element_bytes())
+                total_elems * f64::from(kept_dtype.unwrap_or(spec.io_dtype).element_bytes())
             } else {
                 0.0
             };
             let out_bytes = if let Some(dec_dt) = decoded_dtype {
-                elems * f64::from(dec_dt.element_bytes())
+                total_elems * f64::from(dec_dt.element_bytes())
             } else {
-                copies * (elems * code_bytes_per_elem + elems / block_sz)
+                copies * (total_elems * code_bytes_per_elem + total_elems / block_sz)
             };
-            let device_bytes =
-                parts * elems * elem + out_bytes + kept_bytes + prologue.prologue_side_bytes as f64;
+            let device_bytes = parts * total_elems * elem
+                + out_bytes
+                + kept_bytes
+                + prologue.prologue_side_bytes as f64;
             let tiled_tr = block_quantize_uses_tiled_transpose_params(
                 spec,
                 group_blocks,
                 decoded_dtype.is_some(),
-                1,
                 threads,
             );
+            let grid_b = i64::from(batch.min(65_535));
             let (programs, shared, shared_traffic) = if spec.dual_orientation || tiled_tr {
-                let p = i64::from(rows.div_ceil(32)) * i64::from(cols.div_ceil(32));
-                (p, BLOCK_QUANT_DUAL_SMEM_BYTES, elems * 8.0)
+                let tr = i64::from(rows.div_ceil(32));
+                let tc = i64::from(cols.div_ceil(32));
+                let tiles = f64::from(batch) * (tr as f64) * (tc as f64);
+                let programs = if spec.dual_orientation {
+                    grid_b * tr * tc.min(65_535)
+                } else {
+                    grid_b * tc * tr.min(65_535)
+                };
+                // Each [32x32] tile writes 4 KiB and reads 4 KiB through padded SMEM.
+                (programs, BLOCK_QUANT_DUAL_SMEM_BYTES, tiles * 8192.0)
             } else if spec.transpose {
                 let sh = if group_blocks > 1 { (threads / 32) * 4 } else { 0 };
-                (i64::from(cols) * i64::from(rows.div_ceil(threads)), sh, if group_blocks > 1 { elems / 8.0 } else { 0.0 })
+                (
+                    grid_b * i64::from(cols) * i64::from(rows.div_ceil(threads)),
+                    sh,
+                    if group_blocks > 1 { total_elems / 8.0 } else { 0.0 },
+                )
             } else {
                 let sh = if group_blocks > 1 { (threads / 32) * 4 } else { 0 };
-                (i64::from(rows) * i64::from(cols.div_ceil(threads)), sh, if group_blocks > 1 { elems / 8.0 } else { 0.0 })
+                (
+                    grid_b * i64::from(rows) * i64::from(cols.div_ceil(threads)),
+                    sh,
+                    if group_blocks > 1 { total_elems / 8.0 } else { 0.0 },
+                )
             };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes: shared_traffic,
-                operations: elems
-                    * (5.0 * copies
+                operations: total_elems
+                    * (5.0 * work_copies
                         + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 } else { 0.0 }
                         + f64::from(prologue.prologue_fp_ops)),
-                exponentials: elems
+                exponentials: total_elems
                     * (if spec.fused_gated_swiglu { 1.0 } else { 0.0 }
                         + f64::from(prologue.prologue_special_ops)),
-                integer_operations: elems * f64::from(prologue.prologue_int_ops),
-                conversions: elems
-                    * (2.0 * copies
+                integer_operations: total_elems * f64::from(prologue.prologue_int_ops),
+                conversions: total_elems
+                    * (2.0 * work_copies
                         + if elem < 4.0 { parts } else { 0.0 }
                         + f64::from(prologue.prologue_convs)),
-                shuffles: elems * 4.0 * copies,
+                shuffles: total_elems * 4.0 * work_copies,
                 kernels: 1.0,
                 ..Work::default()
             };
@@ -8390,25 +8434,26 @@ mod tests {
         )
         .unwrap();
         assert!(bq_g4.requested_threads() >= 128 && bq_g4.requested_threads().is_multiple_of(128));
+        let bq_tr_spec = BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::NvFp4,
+            transpose: true,
+            tiled_scales: false,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+        };
         let bq_tr_narrow = RowPriceSpec::BlockQuantize {
-            spec: BlockQuantizeSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: ReductionIoDType::Bf16,
-                format: BlockQuantFormat::NvFp4,
-                transpose: true,
-                tiled_scales: false,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: false,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
-                fused_gated_swiglu: false,
-                keep_activation: false,
-                accurate: false,
-                uses_pdl: false,
-                threads_per_block: 0,
-            },
+            spec: bq_tr_spec,
             input_parts: 1,
             decoded_dtype: None,
             kept_dtype: None,
@@ -8417,9 +8462,35 @@ mod tests {
         };
         let chosen_tr = cheapest_row_spec(bq_tr_narrow, 64, 16, &sm103).unwrap();
         assert!(chosen_tr.requested_threads() >= 64, "tiled transpose must not fall back to 32t");
-        let (_, tr_progs, _, tr_smem, _) = row_launch_work(chosen_tr, 64, 16, &sm103).unwrap();
+        let (tr_w, tr_progs, _, tr_smem, _) = row_launch_work(chosen_tr, 64, 16, &sm103).unwrap();
         assert_eq!(tr_progs, 2, "64x16 tiled transpose launches 2x1 [32x32] CTAs");
         assert_eq!(tr_smem, BLOCK_QUANT_DUAL_SMEM_BYTES);
+        assert_eq!(tr_w.shared_bytes, 2.0 * 8192.0);
+        // Batched [2, 16, 32] NVFP4 transpose launches 2 CTAs (1 tile per batch plane), not 1.
+        let bq_tr_batched = RowPriceSpec::BlockQuantize {
+            spec: BlockQuantizeSpec { batched: true, ..bq_tr_spec },
+            input_parts: 1,
+            decoded_dtype: None,
+            kept_dtype: None,
+            scale_group_blocks: 1,
+            prologue: BlockQuantizePriceOpts::default().with_batch_and_slices(2, &[]),
+        };
+        let (b_w, b_progs, _, _, _) = row_launch_work(bq_tr_batched, 16, 32, &sm103).unwrap();
+        assert_eq!(b_progs, 2, "batched [2, 16, 32] must price 2 CTAs");
+        assert_eq!(b_w.shared_bytes, 2.0 * 8192.0);
+        // [48, 40] NVFP4 multi-slice [0, 1, 0] prices 3 output copies and 4 * 8192 B SMEM traffic.
+        let bq_tr_sl = RowPriceSpec::BlockQuantize {
+            spec: bq_tr_spec,
+            input_parts: 1,
+            decoded_dtype: None,
+            kept_dtype: None,
+            scale_group_blocks: 1,
+            prologue: BlockQuantizePriceOpts::default().with_batch_and_slices(1, &[0, 1, 0]),
+        };
+        let (sl_w, sl_progs, _, _, _) = row_launch_work(bq_tr_sl, 48, 40, &sm103).unwrap();
+        assert_eq!(sl_progs, 4, "[48, 40] tiled transpose launches 2x2 = 4 CTAs");
+        assert_eq!(sl_w.shared_bytes, 4.0 * 8192.0);
+        assert_eq!(sl_w.device_bytes, 48.0 * 40.0 * 2.0 + 3.0 * (48.0 * 40.0 * 0.5 + 48.0 * 40.0 / 16.0));
         // Direct witness that `block_quantize_price_opts` bills side bytes, per-element hook work
         // (`rsqrt`, 2x `mul`), narrow side loads, and final narrow BF16 output rounding.
         {

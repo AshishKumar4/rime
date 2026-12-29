@@ -134,15 +134,9 @@ pub(crate) const fn block_quantize_uses_tiled_transpose_params(
     spec: BlockQuantizeSpec,
     group_blocks: u32,
     has_decoded: bool,
-    slice_copies: u32,
     threads: u32,
 ) -> bool {
-    spec.transpose
-        && !spec.dual_orientation
-        && group_blocks <= 1
-        && !has_decoded
-        && slice_copies < 16
-        && threads >= 64
+    spec.transpose && !spec.dual_orientation && group_blocks <= 1 && !has_decoded && threads >= 64
 }
 
 const fn block_quantize_uses_tiled_transpose(
@@ -154,7 +148,6 @@ const fn block_quantize_uses_tiled_transpose(
         spec,
         opts.effective_scale_group_blocks(),
         opts.decoded_dtype.is_some(),
-        opts.slice_copies(),
         threads,
     )
 }
@@ -1080,8 +1073,7 @@ pub fn emit_block_quantize_ptx_with_options(
             body.push(format!("shr.u32 %r_hlen, {along_len}, 1; mul.lo.u32 %r_hlen, %r_hlen, {copies};"));
             body.push(format!("mul.lo.u32 %r_nblks_out, %r_nblks, {copies};"));
             body.push("and.b32 %r_tmp, %r_blane, 1; setp.eq.u32 %p_even, %r_tmp, 0;".into());
-            body.push("setp.eq.u32 %p_l0, %r_blane, 0;".into());
-            body.push("and.pred %p_even, %p_even, %p_in; and.pred %p_l0, %p_l0, %p_in;".into());
+            body.push("and.pred %p_even, %p_even, %p_in;".into());
             body.push("shr.u32 %r_hidx, %r_blane, 1;".into());
             for term in 0..=max_term {
                 emit_nvfp4_term(body, val_reg);
@@ -1101,6 +1093,11 @@ pub fn emit_block_quantize_ptx_with_options(
                     body.push(format!("mul.wide.u32 %rd_co, {across}, %r_hlen; cvt.u64.u32 %rd_tmp, %r_tmp; add.u64 %rd_co, %rd_co, %rd_tmp;"));
                     body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
                     body.push(format!("L_{lbl_pfx}_sl_c_{term}_{copy}:"));
+                    // Distribute slice scale writes across the 16 lanes of the NVFP4 half-warp
+                    // (all 16 lanes hold the same `%r_stored` and uniform `%p_in`), keeping
+                    // stores coalesced and preventing 16-byte single-lane runs for any copy count.
+                    let scale_lane = copy % 16;
+                    body.push(format!("setp.eq.u32 %p_l0, %r_blane, {scale_lane}; and.pred %p_l0, %p_l0, %p_in;"));
                     body.push(format!("@!%p_l0 bra L_{lbl_pfx}_sl_s_{term}_{copy};"));
                     if spec.tiled_scales {
                         emit_place(body, "%rd_soff", (across, "%r_st2", "%r_nblks_out"), ["%r_st0", "%r_st1"], "%rd_st_tmp");

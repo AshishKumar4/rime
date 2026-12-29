@@ -645,15 +645,13 @@ impl Stage4RowsPlan {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                slices,
                 ..
             } => {
-                let (rows, raw_cols) = if spec.batched {
-                    let b = *op0?.dims.first()?;
-                    let m = *op0?.dims.get(1)?;
-                    let k = *op0?.dims.get(2)?;
-                    (u32::try_from(b.checked_mul(m)?).ok()?, k)
+                let (batch, rows, raw_cols) = if spec.batched {
+                    (dim_u32(op0, 0)?, dim_u32(op0, 1)?, *op0?.dims.get(2)?)
                 } else {
-                    (dim_u32(op0, 0)?, *op0?.dims.get(1)?)
+                    (1, dim_u32(op0, 0)?, *op0?.dims.get(1)?)
                 };
                 let parts = if spec.fused_gated_swiglu { 2u64 } else { u64::from((*input_parts).max(1)) };
                 if raw_cols == 0 || !raw_cols.is_multiple_of(parts) {
@@ -667,7 +665,8 @@ impl Stage4RowsPlan {
                         decoded_dtype: *decoded_dtype,
                         kept_dtype: *kept_dtype,
                         scale_group_blocks: *scale_group_blocks,
-                        prologue: block_quantize_price_opts(prologue.as_ref(), rows, cols),
+                        prologue: block_quantize_price_opts(prologue.as_ref(), rows, cols)
+                            .with_batch_and_slices(batch, slices),
                     },
                     rows,
                     cols,
