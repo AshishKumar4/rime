@@ -39,7 +39,8 @@ use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major,
-    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, hopper_setmaxnreg_budgets_with_prod,
+    swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::prefetch::{
     Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
@@ -8854,11 +8855,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         && !spec.surface.fill
         && !spec.softcap;
     // Derive Hopper `setmaxnreg` budgets strictly within the CTA's allocated entry pool
-    // (`3 * 168 = 504` WG-regs -> `(40, 232)` for 2 consumer WGs; exceeding `504` such as `(32, 240) = 512`
-    // causes CUDA 12.x `ptxas` inside XLA to ignore `setmaxnreg.inc` and spill 232-240 B at 168 regs!).
+    // (`3 * 168 = 504` WG-regs -> `(40, 232)` default, or `(24, 240)` = `24 + 2 * 240 = 504` exact for
+    // simple `!skip_bits` split-grad `kv_split` producers, giving consumers `+8` regs with zero overlap loss).
     // When derived consumer live registers (`dK`+`dV`+`S`+`dP` + surface) exceed `cons_inc_regs`, split into
     // `dV` then `dK+dQ` walks with disjoint live ranges (`%f_dv` dead before `%f_dk` starts) -> -64 physical regs.
-    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
+    let prod_target_regs = if consumer_wgs == 2 && kv_split && split && !skip_bits { 24 } else { 40 };
+    let (prod_dec_regs, cons_inc_regs) =
+        hopper_setmaxnreg_budgets_with_prod(1 + consumer_wgs, 1, prod_target_regs);
     let two_walk_wide = hopper_bwd_two_walk_wide(
         spec.dtype,
         keys_walk,
@@ -9295,6 +9298,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
         format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
     ]);
+    if dedicated_dq {
+        body.push(format!("add.u32 %r_dq_buf, %r_smem32, {dq_buf_off};"));
+    }
     let f16_ds = uses_f16_ds_scale(spec);
     emit_softcap_constants(&mut body, spec);
     emit_f16_ds_init(&mut body, spec);
@@ -9461,8 +9467,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             convert_halves(body, tag);
         }
     };
-    // Fold constant SMEM offsets into `%r_smem32` (when `!kv_split`) or into `%r_q_addr`/`%r_k_addr`/`%r_p_addr`
-    // (when `kv_split`), keeping up to 7 base-address registers dead across all WGMMA stages.
+    // Fold constant SMEM offsets into `%r_smem32` for WGMMA descriptors when `!kv_split` (and ring bases when
+    // `stages == 1`), keeping up to 7 base-address registers dead across all WGMMA stages.
     let wgmma_q_base: (&str, u32) = if !kv_split && keys_walk {
         ("%r_smem32", held_off)
     } else if !kv_split && spec.stages == 1 {
@@ -9474,8 +9480,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ("%r_smem32", held_off + held_a)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a)
-    } else if !keys_walk {
-        ("%r_q_addr", ring_a)
     } else {
         (grad_addr, 0)
     };
@@ -9483,8 +9487,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ("%r_smem32", held_off + held_a + half_tile)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a + half_tile)
-    } else if !keys_walk {
-        ("%r_q_addr", ring_a + half_tile)
     } else {
         (LO_HALF, 0)
     };
@@ -9499,13 +9501,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ("%r_smem32", held_off + held_a)
     } else if !kv_split && spec.stages == 1 {
         ("%r_smem32", q_off + ring_a)
-    } else if !keys_walk && raw_k_half == raw_v_half {
-        ("%r_k_addr", held_a)
     } else {
         ("%r_v_addr", 0)
     };
     let wgmma_p_base: (&str, u32) = if !kv_split { ("%r_smem32", p_off) } else { ("%r_p_addr", 0) };
-    let wgmma_ds_base: (&str, u32) = if !kv_split { ("%r_smem32", ds_off) } else { ("%r_p_addr", ds_off - p_off) };
+    let wgmma_ds_base: (&str, u32) = if !kv_split { ("%r_smem32", ds_off) } else { ("%r_ds_addr", 0) };
     let emit_issue_s_dp = |body: &mut Vec<String>, tag: &str, with_dp: bool| {
         body.push("wgmma.fence.sync.aligned;".into());
         emit_hopper_wgmma_ss_parts(
@@ -9649,12 +9649,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     };
     let emit_stage_and_reduce_dq = |body: &mut Vec<String>, tag: &str, wait_now: bool| {
         if dedicated_dq {
-            // Caller already ran `emit_tma_dq_wait` (ending in `consumer_bar`); fence async->generic before staging
-            // and materialize `%r_dq_buf` locally so it stays dead across all WGMMA stages.
-            body.extend([
-                "fence.proxy.async.shared::cta;".into(),
-                format!("add.u32 %r_dq_buf, %r_smem32, {dq_buf_off};"),
-            ]);
+            // Caller already ran `emit_tma_dq_wait` (ending in `consumer_bar`); fence async->generic before staging.
+            body.push("fence.proxy.async.shared::cta;".into());
         } else {
             body.extend(["fence.proxy.async.shared::cta;".into(), consumer_bar.clone()]);
         }
@@ -9799,11 +9795,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             );
         }
     };
-    // On split-grad `kv_split` `D=128` (`dedicated_dq && split && makes_keys`), draining `dQ` into its dedicated
-    // SMEM buffer and launching async TMA bulk-reduce BEFORE issuing `dV_lo`+`dV_hi`+`dK` frees all 64 `%f_dq`
-    // registers across the 3-group `dV`+`dK` WGMMA pipeline (preventing 16-24B spills) while keeping TMA reduce
-    // fully overlapped with `dV`+`dK` and next-tile `S`+`dP`.
-    let flush_dq_before_kv = dedicated_dq && split && makes_keys && !keys_walk && !col_split;
     let emit_issue_dq_dv_dk = |body: &mut Vec<String>, tag: &str| {
         // When `!reduces`, issue `dQ` FIRST so `wgmma.wait_group 2` lets `dQ` global adds overlap with `dV` + `dK`.
         // When `col_split && reduces`, defer chunked `dQ` until `dV`+`dK` finish so `%r_q_addr` can stage `dQ` at 0 extra regs.
@@ -9879,11 +9870,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                         emit_hp_dq_chunk(body, first + off, last_len, &format!("L_HP_DQ_{tag}_{first}"));
                     }
                 });
-            }
-            if flush_dq_before_kv {
-                body.push("wgmma.wait_group.sync.aligned 0;".into());
-                emit_tma_dq_wait(body, &format!("REUSE_{tag}"));
-                emit_stage_and_reduce_dq(body, tag, false);
             }
         }
         if makes_keys {
@@ -10082,13 +10068,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 "@!%p_kdone bra L_H_OV_STEP;".into(),
             ]);
         } else {
-            if dedicated_dq && !flush_dq_before_kv {
+            if dedicated_dq {
                 // Wait ONLY for `dQ_t`, keeping `dV_t` + `dK_t` running in Tensor Cores while
                 // staging combined `dQ_t` into dedicated `%r_dq_buf` and firing async TMA bulk reduce.
                 body.push(format!("wgmma.wait_group.sync.aligned {kv_groups};"));
                 emit_tma_dq_wait(&mut body, "REUSE");
                 emit_stage_and_reduce_dq(&mut body, "OV", false);
-            } else if !dedicated_dq && !keys_walk && adds_dq && !col_split {
+            } else if !keys_walk && adds_dq && !col_split {
                 // Wait ONLY for `dQ_t` while `dV_t` and `dK_t` still execute in Tensor Cores.
                 body.push(format!("wgmma.wait_group.sync.aligned {kv_groups};"));
                 emit_dq_adds(&mut body, "OV");
@@ -10170,9 +10156,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         emit_softmax_and_sync(&mut body, "STEP", if two_walk_wide { Pass::Keys } else { Pass::Whole });
         if !spec.surface.delta {
             emit_issue_dq_dv_dk(&mut body, "STEP");
-            if flush_dq_before_kv {
-                body.push("wgmma.wait_group.sync.aligned 0;".into());
-            } else if dedicated_dq {
+            if dedicated_dq {
                 if makes_keys {
                     let pending_kv = if split { 3 } else { 2 };
                     body.push(format!("wgmma.wait_group.sync.aligned {pending_kv};"));
