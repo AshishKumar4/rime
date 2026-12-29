@@ -1349,6 +1349,16 @@ def facts_quote_emitted(
     by_kernel: Literal[False],
     per_kernel: Literal[False] = False,
 ) -> QuoteEmittedBaseDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: bool = True,
+    per_kernel: bool = False,
+) -> QuoteEmittedDict: ...
 def facts_rank_key(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
 def facts_operation_prim_names() -> list[str]: ...
