@@ -8392,13 +8392,26 @@ mod tests {
             },
             backward: false,
             fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let sr_hooked = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                threads_per_block: 256,
+                row_width_hint: 2048,
+                ..rms_norm_spec(TargetSm::Sm103a, 2048)
+            },
+            backward: false,
+            fixed_ctas: None,
             opts: RowNormPriceOpts { has_epilogue_hook: true, ..Default::default() },
         };
         let (w_sr, _, _, smem_sr, _) = row_launch_work(sr_2048, 64, 2048, &sm103).unwrap();
-        let (w_sr_stream, _, _, smem_sr_stream, _) = row_launch_work(sr_stream, 64, 2048, &sm103).unwrap();
+        let (w_sr_stream, _, _, smem_sr_stream, _) = row_launch_work(sr_stream, 64, 2052, &sm103).unwrap();
+        let (w_sr_hooked, _, _, smem_sr_hooked, _) = row_launch_work(sr_hooked, 64, 2048, &sm103).unwrap();
         assert_eq!(smem_sr, 128);
         assert_eq!(smem_sr, smem_sr_stream);
+        assert_eq!(smem_sr, smem_sr_hooked);
         assert_eq!(w_sr.shared_bytes, w_sr_stream.shared_bytes);
+        assert_eq!(w_sr.l2_bytes, w_sr_hooked.l2_bytes);
         assert!(w_sr.l2_bytes < w_sr_stream.l2_bytes);
         let ln_384_spec = RowNormSpec {
             kind: RowNormKind::LayerNorm,
@@ -8440,12 +8453,65 @@ mod tests {
         let d_opts = RowNormPriceOpts::default();
         let w_ln520_fast = fwd_work(RowNormSpec { accurate: false, row_width_hint: 0, ..ln_384_spec }, d_opts, 520);
         assert_eq!(w_ln520_stream.l2_bytes - w_ln520_fast.l2_bytes, 16.0 * 520.0 * 2.0);
-        let w_ln384_fast_st = fwd_work(
-            RowNormSpec { accurate: false, ..ln_384_spec },
-            RowNormPriceOpts { has_epilogue_hook: true, ..d_opts },
-            384,
+        // Same 64-thread geometry at unaligned width 386 (`386 % 8 != 0`): both accurate and fast
+        // LayerNorm stay SMEM-staged, isolating the 1 centered-variance SMEM reread.
+        let ln_386_acc = RowNormSpec { row_width_hint: 386, ..ln_384_spec };
+        let w_ln386_acc = fwd_work(ln_386_acc, d_opts, 386);
+        let w_ln386_fast = fwd_work(RowNormSpec { accurate: false, ..ln_386_acc }, d_opts, 386);
+        assert_eq!(w_ln386_acc.shared_bytes - w_ln386_fast.shared_bytes, 16.0 * 386.0 * 2.0);
+        // Hooked backward (`cotangent_vec_outs = 1`, `omit_dx = true`) stays register-resident
+        // with zero Pass-2 `x`/`dy`/`w` L2 reread and zero partial SMEM RMW (keeping only the
+        // 8-warp reduction scratch shared with unhooked single-reg at the same thread geometry).
+        let bwd_sr_spec = RowNormSpec {
+            threads_per_block: 256,
+            row_width_hint: 2048,
+            ..rms_norm_spec(TargetSm::Sm103a, 2048)
+        };
+        let bwd_hk_opts = RowNormPriceOpts {
+            has_cotangent_hook: true,
+            omit_dx: true,
+            cotangent_vec_outs: 1,
+            cotangent_out_bytes_per_elem: 2,
+            cotangent_side_bytes: 64 * 2048 * 2,
+            cotangent_narrow_convs_per_elem: 2,
+            ..d_opts
+        };
+        let (w_bwd_hk, ..) = row_launch_work(
+            RowPriceSpec::RowNorm { spec: bwd_sr_spec, backward: true, fixed_ctas: Some(64), opts: bwd_hk_opts },
+            64,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        let (w_bwd_plain_sr, ..) = row_launch_work(
+            RowPriceSpec::RowNorm { spec: bwd_sr_spec, backward: true, fixed_ctas: Some(64), opts: d_opts },
+            64,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        let (w_bwd_hk_unvec, ..) = row_launch_work(
+            RowPriceSpec::RowNorm {
+                spec: bwd_sr_spec,
+                backward: true,
+                fixed_ctas: Some(64),
+                opts: RowNormPriceOpts { cotangent_vec_outs: 0, ..bwd_hk_opts },
+            },
+            64,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        assert_eq!(w_bwd_hk.l2_bytes, w_bwd_hk.device_bytes, "hooked bwd single-reg must skip Pass-2 L2 reread");
+        assert_eq!(
+            w_bwd_hk.shared_bytes,
+            w_bwd_plain_sr.shared_bytes,
+            "hooked bwd single-reg must match unhooked single-reg reduction-only SMEM"
         );
-        assert_eq!(w_ln384.shared_bytes - w_ln384_fast_st.shared_bytes, 16.0 * 384.0 * 2.0);
+        assert!(
+            w_bwd_hk_unvec.shared_bytes > w_bwd_hk.shared_bytes,
+            "non-vectorized hooked bwd must pay partial SMEM RMW"
+        );
         let stream_64 = RowNormSpec { threads_per_block: 64, row_width_hint: 0, ..rms_norm_spec(TargetSm::Sm103a, 0) };
         let fp8_64 = RowNormSpec { epilogue: RowNormEpilogue::RowQuantizeFp8E4M3, ..stream_64 };
         let w_fp8_st = fwd_work(fp8_64, d_opts, 520);
@@ -8578,8 +8644,9 @@ mod tests {
         };
         let bias_opts = RowNormPriceOpts { weight_dtype: Some(ReductionIoDType::Bf16), ..Default::default() };
         let bias_fwd = derive_row_norm_fwd_plan(bias_only_ln, bias_opts, sm103).unwrap();
-        assert_eq!(bias_fwd.single_reg_col_align, 8);
-        assert!(!bias_fwd.single_reg_at_cols(132));
+        assert_eq!(bias_fwd.single_reg_col_align, 4);
+        assert!(bias_fwd.single_reg_at_cols(132));
+        assert!(!bias_fwd.single_reg_at_cols(130));
         let gr_spec = GatedReadSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
