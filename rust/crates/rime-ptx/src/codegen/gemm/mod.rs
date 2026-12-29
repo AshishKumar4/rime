@@ -13306,7 +13306,7 @@ mod tests {
                 db[c * dk + k] = if c < 64 { 0.5 } else { 1.5 } * if k % 2 == 0 { 1.0 } else { -0.5 };
             }
         }
-        let tma2d = |buf: usize, rows: usize, cols: usize, exp: &crate::codegen::abi::ExpectedTmaSpec| {
+        let tma2d = |buf: usize, rows: usize, cols: usize, exp: &crate::codegen::abi::FormalTmaExpectation| {
             ParamVal::Swizzled(
                 Box::new(ParamVal::Tma2d {
                     buf,
@@ -16614,7 +16614,8 @@ mod tests {
     /// F32/BF16, LoRA `base + scale * acc` BF16/F16, and non-16B-aligned odd-N fallback).
     #[test]
     fn blackwell_coalesced_residual_behavioral_ptx_eval() {
-        use crate::codegen::hooks::{Binary, Dtype, Index, Node, Output, Program, Side};
+        use crate::codegen::gemm::hooked::{Hooked, Hooks};
+        use crate::codegen::hooks::{Binary, Builder, Dtype, Index, Program};
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
             run_ptx_grid,
@@ -16630,27 +16631,19 @@ mod tests {
 
         // Build pure residual-add hooks: plain `Lane(0) + Side(0)` (`_add_base`) and scaled LoRA `Side(0) + 0.25 * Round(Lane(0))`.
         let make_hook = |dt: Dtype, scale: Option<f32>, round_lane: bool| -> Program {
-            let mut nodes = vec![Node::Lane(0), Node::Side(0)];
-            let mut cur = crate::codegen::hooks::Value::new(0);
+            let mut b = Builder::new(1);
+            let mut cur = b.lane(0).unwrap();
+            let side = b.side(dt, Index::ELEMENT).unwrap();
             if round_lane {
-                nodes.push(Node::Round(dt, cur));
-                cur = crate::codegen::hooks::Value::new(nodes.len() - 1);
+                cur = b.round(dt, cur).unwrap();
             }
             if let Some(s) = scale {
-                nodes.push(Node::Constant(s.to_bits()));
-                let sc = crate::codegen::hooks::Value::new(nodes.len() - 1);
-                nodes.push(Node::Binary(Binary::Mul, cur, sc));
-                cur = crate::codegen::hooks::Value::new(nodes.len() - 1);
+                let sc = b.constant(s).unwrap();
+                cur = b.binary(Binary::Mul, cur, sc).unwrap();
             }
-            nodes.push(Node::Binary(Binary::Add, cur, crate::codegen::hooks::Value::new(1)));
-            let add_v = crate::codegen::hooks::Value::new(nodes.len() - 1);
-            Program::new(
-                1,
-                vec![Side { dtype: dt, index: Index::ELEMENT }],
-                nodes,
-                vec![Output { value: add_v, dtype: dt, summed: None }],
-            )
-            .unwrap()
+            let sum = b.binary(Binary::Add, cur, side).unwrap();
+            b.output(sum, dt).unwrap();
+            b.finish().unwrap()
         };
 
         let hook_add_bf16 = make_hook(Dtype::Bf16, None, false);
@@ -16667,36 +16660,19 @@ mod tests {
             ("hook_add_f32_128x128", 128, 128, 64, GemmOutputDType::F32, GemmEpilogue::Plain, Some(&hook_add_f32), 1.0),
             ("hook_odd_n130_bf16", 128, 130, 64, GemmOutputDType::Bf16, GemmEpilogue::Plain, Some(&hook_add_bf16), 1.0),
         ] {
-            let req = GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::Bf16,
-                output_dtype: out_dt,
-                epilogue: ep,
-                m: m as u32,
-                n: n as u32,
-                k: k as u32,
-                requested_tile_m: 128,
-                requested_tile_n: 128,
-                requested_tile_k: 64,
-                requested_stages: 2,
-                requested_splits: 1,
-                persistent: true,
-                ..GemmPlanRequest::default()
-            };
-            let spec = PersistentGemmSpec {
-                symbol: format!("rime_test_{label}"),
-                target_sm: TargetSm::Sm103a,
-                req,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: EpilogueScales::default(),
-            };
-            let hooks = Hooks { epilogue: hook_opt, ..Hooks::NONE };
-            let plan = derive_gemm_plan_with_facts(req, facts).unwrap();
+            let mut spec = mcast_stage4_spec(
+                TargetSm::Sm103a,
+                (m as u32, n as u32, k as u32),
+                (128, 128, 1),
+                (out_dt, ep, false),
+            );
+            spec.req.requested_stages = 2;
+            let hooks = Hooks { epilogue: hook_opt, ..Hooks::default() };
+            let plan = plan_stage4_gemm_hooked(spec, facts, hooks).unwrap().launch_plan.unwrap();
             assert!(ring::blackwell_uses_coalesced_residual(
-                req, plan, plan.exec_family(), hooks.epilogue, false, false, false
+                spec.req, plan, plan.exec_family(), hooks.epilogue, false, false, false
             ));
-            let kernel = emit_persistent_gemm_ptx_with_facts_and_hooks(&spec, facts, hooks).unwrap();
+            let kernel = emit_stage4_gemm_ptx_hooked(spec, facts, hooks).unwrap();
             assert!(
                 !kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out"),
                 "{label}: coalesced residual must disable TMA store epilogue"
@@ -16716,7 +16692,13 @@ mod tests {
             };
             let out_eb = out_dt.element_bytes() as usize;
             let res_bytes = if out_dt == GemmOutputDType::F32 { f32_bytes(&res_in) } else { bf16_bytes(&res_in) };
-            let res_param_name = if hook_opt.is_some() { "p_ep_side_0" } else { "p_residual" };
+            let res_param_name = kernel.module.kernels[0]
+                .params
+                .iter()
+                .find(|p| p.name == "p_residual" || p.name.starts_with("p_hk"))
+                .expect("residual or hook side param")
+                .name
+                .clone();
             let run = run_ptx_grid(
                 &kernel.ptx_text,
                 [plan.active_ctas, 1],
@@ -16726,7 +16708,7 @@ mod tests {
                     ("tmap_a", make_tma(0, m as u32, k as u32, "tmap_a")),
                     ("tmap_b", make_tma(1, n as u32, k as u32, "tmap_b")),
                     ("p_out", ParamVal::Buf(2)),
-                    (res_param_name, ParamVal::Buf(3)),
+                    (res_param_name.as_str(), ParamVal::Buf(3)),
                     ("p_m", ParamVal::U32(m as u32)),
                     ("p_n", ParamVal::U32(n as u32)),
                     ("p_k", ParamVal::U32(k as u32)),

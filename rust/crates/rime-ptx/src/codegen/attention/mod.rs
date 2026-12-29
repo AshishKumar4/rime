@@ -438,7 +438,7 @@ impl AttentionCodegenSpec {
         !self.uses_cta_group_2
             && unified_dkv_128_bwd(
                 family,
-                self.is_backward(),
+                self.backward(),
                 self.walks_keys(),
                 self.dtype,
                 self.block_q,
@@ -12399,7 +12399,7 @@ pub(crate) mod tests {
                     separate_dq: true,
                     gqa_splits,
                     rope_pullback: Some(surface::RopePullback {
-                        rope: surface::Rope { rotary_dim, interleaved, trailing, per_head: false },
+                        rope: surface::Rope { rotary_dim, interleaved, trailing, rows: false },
                         query: false,
                         key: true,
                     }),

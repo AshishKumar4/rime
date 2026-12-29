@@ -459,35 +459,7 @@ fn gemm_chains(
             && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
             && !req.output_dtype.is_block_quant()
         {
-            if drain.coalesced_res {
-        let local_m = plan.tile_m / cta_div;
-        let layout_b = crate::codegen::gemm::plan::blackwell_is_layout_b(family, plan.tile_m, cta_div);
-        let ep_rows = if layout_b { 128 } else { local_m };
-        let ep_tile_n = if layout_b { plan.tile_n / 2 } else { plan.tile_n };
-        let base_off = plan
-            .stage_stride_bytes
-            .saturating_mul(plan.stages)
-            .saturating_add(gemm_stage_trailer_bytes(plan.stages));
-        let ep_slack = plan.smem_bytes.saturating_sub(base_off);
-        let avail = if matches!(req.kind, GemmKernelKind::GroupedGmm)
-            && crate::codegen::gemm::plan::blackwell_gmm_uses_prefix(*req, *plan)
-        {
-            crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
-                *req, family, plan.tile_m, plan.tile_n, cta_div, plan.splits, ep_slack, false,
-            )
-            .2
-        } else {
-            ep_slack
-        };
-        let res_rb = crate::codegen::gemm::ring::blackwell_coalesced_residual_row_bytes(
-            avail, ep_rows, ep_tile_n,
-        );
-        if res_rb > 0 {
-            let sub_bytes = (res_rb / 4).saturating_mul(req.output_dtype.element_bytes());
-            return Some(BlackwellDrainKind::SmemCoalesced(sub_bytes));
-        }
-    }
-    let base_off = plan
+            let base_off = plan
                 .stage_stride_bytes
                 .saturating_mul(plan.stages)
                 .saturating_add(gemm_stage_trailer_bytes(plan.stages));
@@ -3035,6 +3007,9 @@ fn rank_dense_gemm_tiles_pass(
         u32::MAX
     };
     let tile_rows = crate::codegen::gemm::plan::hopper_tile_rows(req);
+    let underfilled_bw_2cta = req.requested_tile_m == 0
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
+        && tile_rows <= 128;
     // A single-CTA 2-stage TMA ring buffers only 1 stage ahead of the executing MMA once the
     // K loop wraps (`k_steps > stages`). Defer unpinned single-CTA 2-stage plans into `part_rows`
     // so small prologue deltas never displace pipelined `>= 3`-stage rings, while paired 2-CTA
