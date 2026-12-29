@@ -2520,20 +2520,21 @@ fn gemm_work(
         {
             extra_exposed += 2.0 * f64::from(cl_cyc - cta_cyc) / clock_hz;
         }
-        // `ring.rs:4596`: gathered-A TMA (`a_copied`) caches `local_m` gather indices per tile
-        // with a blocking L2 load + barrier on `L_AUX_K`.
+        // `ring.rs:4596` (`epilogue.rs:2180,2212`): gathered-A TMA (`a_copied`) caches `local_m`
+        // gather indices per tile with a blocking L2 load and two named barriers on `L_AUX_K`.
         let a_copied = matches!(req.kind, GemmKernelKind::GroupedGmm)
             && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
             && plan.uses_tma
             && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(*req, *plan);
-        let mut aux_exposed = 0.0;
-        if a_copied && let Some(l2_cyc) = pf.l2_near_hit_latency {
+        let gather_exposed = if a_copied && let Some(l2_cyc) = pf.l2_near_hit_latency {
             let sync_cyc = pf.sync_named_barrier_latency.unwrap_or(30);
-            aux_exposed += f64::from(l2_cyc + sync_cyc) / clock_hz;
-        }
+            f64::from(l2_cyc + 2 * sync_cyc) / clock_hz
+        } else {
+            0.0
+        };
         // At 1 CTA/SM (`resident == 1`) on a DRAM-streaming kernel (`operands > l2_bytes`),
         // each tile switch exposes cold-start DRAM latency without a peer CTA to overlap it.
-        if resident == 1
+        let cold_dram = if resident == 1
             && !reduced
             && let (Some(l2_cyc), Some(dram_cyc), Some(l2_b)) = (
                 pf.l2_near_hit_latency,
@@ -2544,14 +2545,20 @@ fn gemm_work(
             && operands > l2_b as f64
         {
             let miss_frac = 1.0 - (l2_b as f64) / operands;
-            let cold_dram = miss_frac * f64::from(dram_cyc - l2_cyc) / clock_hz;
-            extra_exposed += cold_dram;
-            aux_exposed += cold_dram;
-        }
-        if aux_exposed > 0.0 {
+            miss_frac * f64::from(dram_cyc - l2_cyc) / clock_hz
+        } else {
+            0.0
+        };
+        extra_exposed += cold_dram;
+        if gather_exposed > 0.0 || cold_dram > 0.0 {
             for chain in &mut chains {
-                if chain.fences > 0.0 && chain.products == 0.0 && chain.mma_products == 0.0 {
-                    chain.exposed += aux_exposed;
+                if chain.fences > 0.0 {
+                    // Applies to both the separate `L_AUX_K` chain and the merged single-stage
+                    // chain (`gemm_chains:912-923`), without double-charging `cold_dram`.
+                    chain.exposed += gather_exposed;
+                    if chain.products == 0.0 && chain.mma_products == 0.0 {
+                        chain.exposed += cold_dram;
+                    }
                 }
             }
         }
@@ -3314,7 +3321,7 @@ fn product_price<E>(
     )
     .map_err(GemmPlanError::Legalize)?;
     // Partial-N tile busiest-SM HBM skew: `streamed_busiest` divides `device_bytes` uniformly across
-    // all `tiles_n` tiles, understating full-width B tiles on the busiest SM when `N % tile_n != 0`.
+    // all launched tile splits, understating full-width B tiles on the busiest SM when `N % tile_n != 0`.
     // Bound `seconds` from below by the busiest SM's actual HBM time (zero impact when compute-bound).
     if !product.kind.is_tgmm()
         && plan.tile_n > 0
@@ -3325,31 +3332,48 @@ fn product_price<E>(
         let full_n_tiles = u64::from(product.n / plan.tile_n);
         let tiles_n = full_n_tiles + 1;
         let rem_n = u64::from(product.n % plan.tile_n);
+        let splits = u64::from(if product.kind.is_dense() { plan.splits.max(1) } else { 1 });
         let m_tiles = u64::from(grouped_m_tiles(&product, plan.tile_m));
-        let total_full = m_tiles.saturating_mul(full_n_tiles);
-        let total_tiles = m_tiles.saturating_mul(tiles_n);
-        let sms = u64::from(facts.multiprocessors.max(1));
+        let total_full = m_tiles.saturating_mul(full_n_tiles).saturating_mul(splits);
+        let total_clusters = m_tiles.saturating_mul(tiles_n).saturating_mul(splits).max(1);
         let cta_div = if plan.uses_cta_group_2 { 2u64 } else { 1u64 };
-        let eff_sms = (sms / cta_div).max(1);
-        let busiest_total = total_tiles.div_ceil(eff_sms);
-        let busiest_full = total_full.div_ceil(eff_sms).min(busiest_total);
+        let resident = u64::try_from(geometry.1.max(1)).unwrap_or(1);
+        let sms = u64::from(facts.multiprocessors.max(1));
+        let (eff_clusters, cluster_wave) = match wave_slots.filter(|&s| s > 0) {
+            Some(slots) => {
+                let s_u64 = slots as u64;
+                let ec = s_u64.div_ceil(resident.saturating_mul(cta_div)).max(1);
+                let cw = s_u64.div_ceil(cta_div).max(1);
+                (ec, cw)
+            }
+            None => {
+                let ec = (sms / cta_div).max(1);
+                (ec, ec.saturating_mul(resident).max(1))
+            }
+        };
+        let first_wave = total_clusters.min(cluster_wave);
+        let busiest_total = total_clusters
+            .div_ceil(cluster_wave)
+            .saturating_mul(first_wave.div_ceil(eff_clusters));
+        let busiest_full = total_full.div_ceil(eff_clusters).min(busiest_total);
         let busiest_rem = busiest_total.saturating_sub(busiest_full);
         let mean_cols = f64::from(product.n) / (tiles_n as f64);
         let busiest_cols =
             (busiest_full * u64::from(plan.tile_n) + busiest_rem * rem_n) as f64;
         let extra_cols = (busiest_cols - (busiest_total as f64) * mean_cols).max(0.0);
         if extra_cols > 0.0 {
+            let split_k = product.k.div_ceil(splits as u32);
             let b_row_b = if product.scale_mode.is_weight_only() {
-                weight_bytes(product.scale_mode, product.k)
+                weight_bytes(product.scale_mode, split_k)
             } else {
                 let code_b = reads
                     .b
                     .unwrap_or(RawOperand::Elements(product.dtype))
-                    .row_bytes(product.k)
+                    .row_bytes(split_k)
                     .map_or(0.0, f64::from);
                 let sf_b = if product.scale_mode.is_block_scaled() {
                     let blk = if matches!(product.dtype, MmaDType::NvFp4) { 16u32 } else { 32u32 };
-                    f64::from(product.k.div_ceil(blk))
+                    f64::from(split_k.div_ceil(blk))
                 } else {
                     0.0
                 };
@@ -3358,9 +3382,9 @@ fn product_price<E>(
             let b_hbm_factor =
                 (f64::from(product_groups(&product)) / (m_tiles.max(1) as f64)).min(1.0);
             let mean_hbm = hbm_rate.per(
-                (busiest_total as f64) * (eff_sms as f64) * (work.device_bytes / (total_tiles.max(1) as f64)),
+                (busiest_total as f64) * (eff_clusters as f64) * (work.device_bytes / (total_clusters as f64)),
             );
-            let skew_hbm = hbm_rate.per(extra_cols * b_hbm_factor * (eff_sms as f64) * b_row_b);
+            let skew_hbm = hbm_rate.per(extra_cols * b_hbm_factor * (eff_clusters as f64) * b_row_b);
             seconds = seconds.max(mean_hbm + skew_hbm);
         }
     }
