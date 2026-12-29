@@ -342,15 +342,23 @@ mod tests {
                 tensor(Dtype::S32, &[rows, queries]),
                 tensor(Dtype::S32, &[rows, 1024]),
             ],
-            results: Vec::new(),
+            results: vec![tensor(Dtype::S32, &[rows, 1024u64.div_ceil(32), queries])],
             ..req.clone()
         };
         let short_secs = plan_region_standalone_with_output_dims(&short_req)
             .unwrap()
             .plan_seconds()
             .unwrap()
-            .expect("results-optional packed_slot_bits must quote seconds");
+            .expect("packed_slot_bits must quote seconds");
         assert!(secs > short_secs, "more keys ({secs}) must price higher than fewer ({short_secs})");
+        let mut short_no_res = short_req;
+        short_no_res.results.clear();
+        let opt_secs = plan_stage4_bits_composite_detailed(&short_no_res, true)
+            .unwrap()
+            .plan_seconds()
+            .unwrap()
+            .expect("results-optional packed_slot_bits must quote seconds");
+        assert_eq!(opt_secs, short_secs);
         assert_eq!(BitsPlan::decode(&plan.backend_config).unwrap().encode(), plan.backend_config);
         let compiled = compile_kernel(&CompileKernelRequest {
             backend_config: plan.backend_config.clone(),

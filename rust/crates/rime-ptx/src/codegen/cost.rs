@@ -4593,6 +4593,11 @@ pub enum RowPriceSpec {
     },
     TopKMask(TopKMaskSpec),
     ChunkedPrefixScan(ChunkedPrefixScanSpec),
+    ChannelScan {
+        spec: ChunkedPrefixScanSpec,
+        terms: crate::codegen::rows::scan::ScanTerms,
+        channels: u32,
+    },
 }
 
 impl RowPriceSpec {
@@ -4612,7 +4617,7 @@ impl RowPriceSpec {
             Self::RowChain(spec) => spec.threads_per_block,
             Self::RowMap { spec, .. } => spec.threads_per_block,
             Self::TopKMask(spec) => spec.threads_per_block,
-            Self::ChunkedPrefixScan(spec) => spec.threads_per_block,
+            Self::ChunkedPrefixScan(spec) | Self::ChannelScan { spec, .. } => spec.threads_per_block,
         }
     }
 
@@ -4669,6 +4674,11 @@ impl RowPriceSpec {
             Self::ChunkedPrefixScan(spec) => {
                 Self::ChunkedPrefixScan(ChunkedPrefixScanSpec { threads_per_block: threads, ..spec })
             }
+            Self::ChannelScan { spec, terms, channels } => Self::ChannelScan {
+                spec: ChunkedPrefixScanSpec { threads_per_block: threads, ..spec },
+                terms,
+                channels,
+            },
         }
     }
 }
@@ -5578,14 +5588,26 @@ fn row_launch_work(
             let plan = validate_top_k_mask_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let out_elem = if spec.mask_output { 1.0 } else { elem };
+            let keep_elem = if spec.has_keep { 1.0 } else { 0.0 };
             let k = f64::from(spec.top_k);
             let radix = !spec.emit_indices && !spec.emit_values;
             let passes = if radix { 4.0 } else { k + 1.0 };
-            let device_bytes = elems * (elem + out_elem + if spec.has_keep { 1.0 } else { 0.0 })
-                + r * k * (if spec.emit_indices { 4.0 } else { 0.0 } + if spec.emit_values { 4.0 } else { 0.0 });
+            let in_read = elems * (elem + keep_elem);
+            let device_bytes = in_read
+                + elems * out_elem
+                + r * k * (if spec.emit_indices { 4.0 } else { 0.0 } + if spec.emit_values { elem } else { 0.0 });
+            // Selection caches `in`/`keep` in registers when `cols <= 8 * threads` (`scan.rs:212-216`),
+            // reading once; wider rows scan global memory across all `k` rounds plus Pass 2 (`k + 1` reads).
+            let extra_l2_reads = if radix {
+                3.0 * elems * elem
+            } else if cols <= 8 * plan.threads_per_block {
+                0.0
+            } else {
+                k * in_read
+            };
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes + if radix { 3.0 * elems * elem } else { elems * elem * k.min(4.0) },
+                l2_bytes: device_bytes + extra_l2_reads,
                 shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes)
                     + if radix {
                         r * f64::from(crate::codegen::rows::TOPK_RADIX_WORKSPACE_BYTES) * 3.0
@@ -5609,7 +5631,7 @@ fn row_launch_work(
             } else {
                 1.0
             };
-            let tile_elems = plan.threads_per_block * 4;
+            let tile_elems = plan.threads_per_block * crate::codegen::rows::scan::SCAN_ITEMS_PER_THREAD;
             let chunks = cols.div_ceil(tile_elems).min(65_535);
             let programs = i64::from(rows) * i64::from(chunks);
             let device_bytes = elems * 4.0 * elem_words * 2.0
@@ -5627,6 +5649,40 @@ fn row_launch_work(
             };
             let live_regs = if matches!(spec.op, crate::codegen::rows::plan::PrefixScanOp::Affine) { 56 } else { 44 };
             Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
+        }
+        RowPriceSpec::ChannelScan { spec, terms, channels } => {
+            let warps = crate::codegen::rows::plan::derive_row_warps(0, false, spec.threads_per_block, *facts)?;
+            let threads = warps * 32;
+            let lanes = u32::from(terms.vec_lanes());
+            let tile_elems = threads * crate::codegen::rows::scan::SCAN_ITEMS_PER_THREAD;
+            let gx = channels.div_ceil(threads * lanes).max(1);
+            let gy = cols.div_ceil(tile_elems).clamp(1, 65_535);
+            let gz = rows.clamp(1, 65_535);
+            let programs = i64::from(gx) * i64::from(gy) * i64::from(gz);
+            let affine = matches!(spec.op, crate::codegen::rows::plan::PrefixScanOp::Affine);
+            let elem_words = if affine { 2.0 } else { 1.0 };
+            let c = f64::from(channels);
+            let total_elems = elems * c;
+            let chunks_l = f64::from(cols.div_ceil(tile_elems));
+            let boundary_bytes = f64::from(rows) * chunks_l * c * 4.0 * elem_words;
+            let mask_bytes = if terms.masked { elems * 4.0 } else { 0.0 };
+            let device_bytes = total_elems * 4.0 * elem_words * 2.0
+                + if terms.addend { total_elems * 4.0 } else { 0.0 }
+                + mask_bytes
+                + if spec.emit_chunk_totals { boundary_bytes } else { 0.0 }
+                + if spec.has_carry_in { boundary_bytes } else { 0.0 };
+            let work = Work {
+                device_bytes,
+                l2_bytes: device_bytes + mask_bytes * f64::from(gx - 1),
+                operations: total_elems
+                    * (3.0 * elem_words
+                        + if terms.addend { 1.0 } else { 0.0 }
+                        + if terms.masked { 1.0 } else { 0.0 }),
+                kernels: 1.0,
+                ..Work::default()
+            };
+            let live_regs = if affine { 56 } else { 44 };
+            Ok((work, programs, threads, 0, live_regs))
         }
     }
 }
@@ -5704,7 +5760,7 @@ fn row_candidate_warps(
             .collect(),
         // `ChunkedPrefixScan` restarts its prefix every `4 * threads_per_block`, so changing
         // `threads_per_block` alters the mathematical chunk boundaries; keep its planned tile.
-        RowPriceSpec::ChunkedPrefixScan(_) => Vec::new(),
+        RowPriceSpec::ChunkedPrefixScan(_) | RowPriceSpec::ChannelScan { .. } => Vec::new(),
         RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
             if row_norm_fwd_warp_per_row(rn, opts) =>
         {
@@ -7132,8 +7188,9 @@ mod tests {
         assert_eq!(w_cached.l2_bytes, w_cached.device_bytes);
         assert!(w_uncached.l2_bytes > w_uncached.device_bytes * 4.0);
 
-        // 4. ChunkedPrefixScan preserves its default 256-thread (1024-elem) chunk boundary on cols=2048.
-        let scan = RowPriceSpec::ChunkedPrefixScan(ChunkedPrefixScanSpec {
+        // 4. ChunkedPrefixScan preserves its default 256-thread (1024-elem) chunk boundary on cols=2048,
+        //    and ChannelScan models its 3D `(channels, chunks, rows)` grid with 0 SMEM/shuffles + addend/mask.
+        let scan_spec = ChunkedPrefixScanSpec {
             target_sm: TargetSm::Sm103a,
             op: crate::codegen::rows::plan::PrefixScanOp::Add,
             exclusive: false,
@@ -7142,8 +7199,45 @@ mod tests {
             has_carry_in: false,
             uses_pdl: false,
             threads_per_block: 0,
-        });
+        };
+        let scan = RowPriceSpec::ChunkedPrefixScan(scan_spec);
         assert_eq!(cheapest_row_spec(scan, 16, 2048, &sm103).unwrap().requested_threads(), 256);
+        let ch_terms = crate::codegen::rows::scan::ScanTerms::new(1.0, true, true).unwrap().for_channels(3072);
+        let (ch_work, ch_programs, ch_threads, ch_smem, _) = row_launch_work(
+            RowPriceSpec::ChannelScan {
+                spec: ChunkedPrefixScanSpec { threads_per_block: 256, ..scan_spec },
+                terms: ch_terms,
+                channels: 3072,
+            },
+            64,
+            1024,
+            &sm103,
+        )
+        .unwrap();
+        assert_eq!((ch_programs, ch_threads, ch_smem), (192, 256, 0));
+        assert_eq!((ch_work.shared_bytes, ch_work.shuffles, ch_work.whole_reductions), (0.0, 0.0, 0.0));
+        let mask_b = 64.0 * 1024.0 * 4.0;
+        assert_eq!(ch_work.device_bytes, 64.0 * 1024.0 * 3072.0 * 12.0 + mask_b);
+        assert_eq!(ch_work.l2_bytes, ch_work.device_bytes + 2.0 * mask_b);
+
+        // 4b. TopKMask selection: narrow `emit_values` uses `io_dtype` bytes, register cache reads once when
+        //     `cols <= 8 * threads`, and wider rows read `k + 1` passes (uncapped).
+        let topk_sel = RowPriceSpec::TopKMask(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            top_k: 8,
+            emit_indices: true,
+            emit_values: true,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 256,
+        });
+        let (w_tk_cached, ..) = row_launch_work(topk_sel, 4, 2048, &sm103).unwrap();
+        let (w_tk_wide, ..) = row_launch_work(topk_sel, 4, 2049, &sm103).unwrap();
+        assert_eq!(w_tk_cached.device_bytes, 4.0 * 2048.0 * 4.0 + 4.0 * 8.0 * 6.0);
+        assert_eq!(w_tk_cached.l2_bytes, w_tk_cached.device_bytes);
+        assert_eq!(w_tk_wide.l2_bytes - w_tk_wide.device_bytes, 8.0 * (4.0 * 2049.0 * 3.0));
 
         // 5. Register-bounded residency: SM103 H12 fwd Sinkhorn t=256 (192 regs -> 1 CTA/SM),
         //    TopK radix (80 regs), and backward RowNorm honors explicit fixed_ctas.

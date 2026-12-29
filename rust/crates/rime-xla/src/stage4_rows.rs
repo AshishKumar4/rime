@@ -681,12 +681,16 @@ impl Stage4RowsPlan {
                 Some((RowPriceSpec::TopKMask(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
             }
             Self::ChunkedPrefixScan { spec, channels } => {
-                let (rows, cols) = if channels.is_some() {
-                    (dim_u32(op0, 0)?.checked_mul(dim_u32(op0, 2)?)?, dim_u32(op0, 1)?)
-                } else {
-                    (dim_u32(op0, 0)?, dim_u32(op0, 1)?)
-                };
-                Some((RowPriceSpec::ChunkedPrefixScan(*spec), rows, cols))
+                let rows = dim_u32(op0, 0)?;
+                let cols = dim_u32(op0, 1)?;
+                match *channels {
+                    Some(terms) => Some((
+                        RowPriceSpec::ChannelScan { spec: *spec, terms, channels: dim_u32(op0, 2)? },
+                        rows,
+                        cols,
+                    )),
+                    None => Some((RowPriceSpec::ChunkedPrefixScan(*spec), rows, cols)),
+                }
             }
             Self::RowChain { spec, .. } => {
                 Some((RowPriceSpec::RowChain(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
@@ -778,14 +782,28 @@ impl Stage4RowsPlan {
         results: &[TensorDesc],
         facts: &NvidiaTargetFacts,
         emitted_threads: u32,
-    ) -> Option<f64> {
-        let (mut price_spec, rows, cols) = self.price_spec(operands, results)?;
-        if let RowPriceSpec::ChunkedPrefixScan(spec) = &mut price_spec
-            && spec.threads_per_block == 0
-        {
-            spec.threads_per_block = emitted_threads;
+    ) -> Result<Option<f64>, XlaError> {
+        let Some((mut price_spec, rows, cols)) = self.price_spec(operands, results) else {
+            return Ok(None);
+        };
+        match &mut price_spec {
+            RowPriceSpec::ChunkedPrefixScan(spec) | RowPriceSpec::ChannelScan { spec, .. }
+                if spec.threads_per_block == 0 =>
+            {
+                spec.threads_per_block = emitted_threads;
+            }
+            _ => {}
         }
-        row_plan_seconds(price_spec, rows, cols, facts).ok()
+        match row_plan_seconds(price_spec, rows, cols, facts) {
+            Ok(secs) => Ok(Some(secs)),
+            Err(RowSpecError::Legalize(rime_ptx::codegen::legalize::IsaLegalityError::CatalogFactUnavailable)) => {
+                Ok(None)
+            }
+            Err(err) => Err(XlaError::Verification(format!(
+                "Stage 4 {} cost quote failed: {err:?}",
+                self.composite_name()
+            ))),
+        }
     }
 
     fn plan_kernel_with_facts(
@@ -3579,7 +3597,7 @@ pub(crate) fn plan_rows_composite_detailed(
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
     };
-    let seconds = plan.quote_seconds(&req.operands, &req.results, &facts, planned.formal_abi.required_block[0]);
+    let seconds = plan.quote_seconds(&req.operands, &req.results, &facts, planned.formal_abi.required_block[0])?;
     let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
     Ok(finalize_stage4_plan_abi(
         req,
@@ -5102,15 +5120,23 @@ mod tests {
                 tensor(Dtype::F32, &[2, 8192], false),
                 tensor(Dtype::U8, &[2, 8192], false),
             ],
-            results: Vec::new(),
+            results: vec![tensor(Dtype::U8, &[2, 8192], false)],
             ..radix_req.clone()
         };
         let wide_secs = crate::plan::plan_region_standalone_with_output_dims(&wide_radix)
             .unwrap()
             .plan_seconds()
             .unwrap()
-            .expect("results-optional top_k_mask must quote seconds");
+            .expect("top_k_mask must quote seconds");
         assert!(wide_secs > radix_secs, "wider top_k_mask ({wide_secs}) must price higher than narrower ({radix_secs})");
+        let mut wide_no_res = wide_radix;
+        wide_no_res.results.clear();
+        let opt_secs = plan_rows_composite_detailed(&wide_no_res, true)
+            .unwrap()
+            .plan_seconds()
+            .unwrap()
+            .expect("results-optional top_k_mask must quote seconds");
+        assert_eq!(opt_secs, wide_secs);
         let (dec_rad, smem_rd, sms_rd) = Stage4RowsPlan::decode(&radix_plan.backend_config).unwrap();
         assert_eq!(dec_rad.encode(smem_rd, sms_rd).unwrap(), radix_plan.backend_config);
 

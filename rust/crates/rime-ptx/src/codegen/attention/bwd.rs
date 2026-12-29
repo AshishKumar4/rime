@@ -8309,20 +8309,15 @@ fn emit_two_row_gradient_writes_bar(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_two_row_gradient_writes_bar_on(
+fn emit_two_row_dv_write_bar_on(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     grid: WarpGrid,
     wcol: &str,
-    (dk, dv): (&ColumnParts, &ColumnParts),
+    dv: &ColumnParts,
     tag: &str,
-    bar: &str,
     split_by_width: bool,
 ) {
-    if !spec.makes_key_grads() {
-        return;
-    }
-    emit_two_row_dk_write_bar_on(body, spec, grid, wcol, dk, tag, bar, split_by_width);
     let label = format!("{tag}_DV");
     let atomic_dkv = spec.bwd_gqa_splits() > 1;
     grid.emit_parts_on(body, wcol, dv, &label, |body, first, len| {
@@ -8340,6 +8335,24 @@ fn emit_two_row_gradient_writes_bar_on(
             &format!("{label}_{first}"),
         );
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_two_row_gradient_writes_bar_on(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    grid: WarpGrid,
+    wcol: &str,
+    (dk, dv): (&ColumnParts, &ColumnParts),
+    tag: &str,
+    bar: &str,
+    split_by_width: bool,
+) {
+    if !spec.makes_key_grads() {
+        return;
+    }
+    emit_two_row_dk_write_bar_on(body, spec, grid, wcol, dk, tag, bar, split_by_width);
+    emit_two_row_dv_write_bar_on(body, spec, grid, wcol, dv, tag, split_by_width);
 }
 
 /// Turns `dK` back by its rotations once the CTA's writes of `dK` are done (one row per thread `0..block_kv`).
@@ -9760,6 +9773,25 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             emit_f16_ds_scale_regs(body, len / 2, |i| format!("{bank}{i}"), "%f_ds_scale", t);
         }
     };
+    let emit_dv_wgmma = |body: &mut Vec<String>, tag: &str| {
+        let halves: &[(&str, u32)] = if split { &[wgmma_dlo_base, wgmma_do_base] } else { &[wgmma_do_base] };
+        for (hi, &half) in halves.iter().enumerate() {
+            emit_hopper_wgmma_ss_parts(
+                body,
+                wg_grid,
+                &v_parts,
+                &format!("HP_DV_{tag}_{hi}"),
+                spec.dtype,
+                (wg_kv, value_cols, spec.block_q),
+                (true, true),
+                (p_swizzle, v_swizzle),
+                (wgmma_p_base, half),
+                |len| list(&dv_bank(len), len),
+                true,
+                false,
+            );
+        }
+    };
     let emit_issue_dq_dv_dk = |body: &mut Vec<String>, tag: &str| {
         // When `!reduces`, issue `dQ` FIRST so `wgmma.wait_group 2` lets `dQ` global adds overlap with `dV` + `dK`.
         // When `col_split && reduces`, defer chunked `dQ` until `dV`+`dK` finish so `%r_q_addr` can stage `dQ` at 0 extra regs.
@@ -9842,24 +9874,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             // `v_parts` slice is empty on asymmetric `D > Dv`, e.g. `D=256, Dv=64`) fences any prior
             // register update (such as F16 `dS` scale growth on `%f_dk`) before entering `dV`/`dK` WGMMA.
             body.push("wgmma.fence.sync.aligned;".into());
-            let halves: &[(&str, u32)] = if split { &[wgmma_dlo_base, wgmma_do_base] } else { &[wgmma_do_base] };
             if !two_walk_wide {
-                for (hi, &half) in halves.iter().enumerate() {
-                    emit_hopper_wgmma_ss_parts(
-                        body,
-                        wg_grid,
-                        &v_parts,
-                        &format!("HP_DV_{tag}_{hi}"),
-                        spec.dtype,
-                        (wg_kv, value_cols, spec.block_q),
-                        (true, true),
-                        (p_swizzle, v_swizzle),
-                        (wgmma_p_base, half),
-                        |len| list(&dv_bank(len), len),
-                        true,
-                        false,
-                    );
-                }
+                emit_dv_wgmma(body, tag);
             }
             emit_hopper_wgmma_ss_parts(
                 body,
@@ -10096,24 +10112,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             emit_acquire_stage(&mut body, "VAL", "L_H_BWD_VAL_DONE");
             emit_issue_s_dp(&mut body, "VAL", false);
             emit_softmax_and_sync(&mut body, "VAL", Pass::Values);
-            let halves: &[(&str, u32)] = if split { &[wgmma_dlo_base, wgmma_do_base] } else { &[wgmma_do_base] };
             body.push("wgmma.fence.sync.aligned;".into());
-            for (hi, &half) in halves.iter().enumerate() {
-                emit_hopper_wgmma_ss_parts(
-                    &mut body,
-                    wg_grid,
-                    &v_parts,
-                    &format!("HP_DV_VAL_{hi}"),
-                    spec.dtype,
-                    (wg_kv, value_cols, spec.block_q),
-                    (true, true),
-                    (p_swizzle, v_swizzle),
-                    (wgmma_p_base, half),
-                    |len| list(&dv_bank(len), len),
-                    true,
-                    false,
-                );
-            }
+            emit_dv_wgmma(&mut body, "VAL");
             body.extend([
                 "wgmma.wait_group.sync.aligned 0;".into(),
                 "fence.proxy.async.shared::cta;".into(),
@@ -10135,22 +10135,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 "ld.param.u64 %rd_dv_base, [ptr_dv];".into(),
                 "cvta.to.global.u64 %rd_dv_base, %rd_dv_base;".into(),
             ]);
-            let atomic_dkv = spec.bwd_gqa_splits() > 1;
-            wg_grid.emit_parts(&mut body, &v_parts, "L_HP_DV", |body, first, len| {
-                let bank = dv_bank(len);
-                emit_two_row_matrix_write(
-                    body,
-                    spec,
-                    Side::Key,
-                    (spec.value_dim, first, len / 8),
-                    "%rd_dv_base",
-                    ("%r_bid_kv", "%r_kv_head"),
-                    ("%r_seq_kv", "%r_kv_row0"),
-                    &bank,
-                    atomic_dkv,
-                    &format!("L_HP_DV_{first}"),
-                );
-            });
+            emit_two_row_dv_write_bar_on(&mut body, spec, wg_grid, "%r_wcol", &v_parts, "L_HP", true);
             for &w in &d_widths {
                 zero(&mut body, &dk_bank(w), w / 2);
             }

@@ -1890,106 +1890,72 @@ pub(crate) fn finalize_stage4_plan_abi(
     )
 }
 
-fn dtype_bit_width(dtype: Dtype) -> u64 {
-    match dtype {
-        Dtype::F4E2M1Fn => 4,
-        Dtype::F8E4M3Fn | Dtype::F8E5M2 | Dtype::Pred | Dtype::U8 | Dtype::S8 | Dtype::F8E8M0Fnu => 8,
-        Dtype::Bf16 | Dtype::F16 => 16,
-        Dtype::F32 | Dtype::S32 | Dtype::U32 => 32,
-        Dtype::F64 | Dtype::S64 | Dtype::U64 => 64,
+fn clear_region_seconds(
+    size_bytes: u64,
+    facts: &NvidiaTargetFacts,
+    priced: &rime_facts::work::PricedTarget,
+) -> f64 {
+    if size_bytes == 0 {
+        return 0.0;
     }
-}
-
-fn tensor_byte_size(dtype: Dtype, dims: &[u64]) -> u64 {
-    dims.iter()
-        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-        .unwrap_or(u64::MAX)
-        .saturating_mul(dtype_bit_width(dtype))
-        .div_ceil(8)
-}
-
-fn eval_grid_rule(
-    rule: rime_ptx::codegen::abi::GridDimRule,
-    launch: &Stage4LaunchPlan<'_>,
-    operands: &[TensorDesc],
-    results: &[TensorDesc],
-) -> Option<u64> {
-    use rime_ptx::codegen::abi::GridDimRule;
-    let arg_dim = |arg: u8, dim: u8| -> Option<u64> {
-        let op_idx = *launch.operand_indices.get(usize::from(arg))? as usize;
-        operands.get(op_idx)?.dims.get(usize::from(dim)).copied()
+    let threads = 256u32.min(facts.max_threads_per_block).max(32);
+    let resident = i64::from((facts.resident_threads / threads).max(1));
+    let bytes = size_bytes as f64;
+    let programs = (bytes / f64::from(threads * 16)).ceil().max(1.0) as i64;
+    let work = rime_facts::work::Work {
+        device_bytes: bytes,
+        l2_bytes: bytes,
+        kernels: 1.0,
+        ..rime_facts::work::Work::default()
     };
-    let ret_dim = |ret: u8, dim: u8| -> Option<u64> {
-        let res_idx = *launch.result_indices.get(usize::from(ret))? as usize;
-        results.get(res_idx)?.dims.get(usize::from(dim)).copied()
-    };
-    match rule {
-        GridDimRule::Fixed(n) => Some(u64::from(n)),
-        GridDimRule::EqArgDim { arg, dim } => arg_dim(arg, dim),
-        GridDimRule::CeilDivArgDim { arg, dim, div, mul } => {
-            Some(arg_dim(arg, dim)?.div_ceil(u64::from(div.max(1))).saturating_mul(u64::from(mul)))
-        }
-        GridDimRule::EqRetDim { ret, dim } => ret_dim(ret, dim),
-        GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
-            Some(arg_dim(arg, dim)?.div_ceil(u64::from(div.max(1))).saturating_mul(u64::from(mul)).min(u64::from(max)))
-        }
-    }
+    rime_facts::work::launch_seconds(&work, programs, priced, resident, f64::from(threads) / 32.0, None)
 }
 
-fn abi_launches_seconds(
+fn evaluated_launches_seconds(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
     launch_plans: &[Stage4LaunchPlan<'_>],
-    output_dims: &OutputDims,
+    evaluated: &[XlaLaunch],
+    overrides: &[Option<f64>],
 ) -> Option<u64> {
     let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok()?;
     let priced = rime_ptx::codegen::cost::priced_target(&facts).ok()?;
-    let op_bytes: u64 = req.operands.iter().fold(0u64, |acc, t| acc.saturating_add(tensor_byte_size(t.dtype, &t.dims)));
-    let res_bytes: u64 = if !req.results.is_empty() {
-        req.results.iter().fold(0u64, |acc, t| acc.saturating_add(tensor_byte_size(t.dtype, &t.dims)))
-    } else {
-        output_dims.iter().fold(0u64, |acc, out| {
-            let elems = out.as_ref().map_or(0u64, |axes| {
-                axes.iter().fold(1u64, |prod, axis| {
-                    let dim = axis
-                        .as_ref()
-                        .and_then(|refs| refs.first())
-                        .and_then(|&(op, ax)| req.operands.get(op)?.dims.get(ax).copied())
-                        .unwrap_or(1);
-                    prod.saturating_mul(dim)
-                })
-            });
-            acc.saturating_add(elems.saturating_mul(4))
-        })
-    };
-    let io_bytes = op_bytes.saturating_add(res_bytes);
-    let per_launch_io = io_bytes as f64 / launch_plans.len().max(1) as f64;
     let mut total = 0.0f64;
-    for launch in launch_plans {
-        let threads = launch
+    for (idx, (stage, ev)) in launch_plans.iter().zip(evaluated).enumerate() {
+        for zr in stage.zeroed_scratch_regions {
+            total += clear_region_seconds(zr.size_bytes, &facts, &priced);
+        }
+        if let Some(secs) = overrides.get(idx).copied().flatten().filter(|s| s.is_finite() && *s >= 0.0) {
+            total += secs;
+            continue;
+        }
+        let mut io_bytes = 0u64;
+        for buf in ev.args.iter().chain(&ev.rets) {
+            io_bytes = io_bytes.saturating_add(buf.checked_byte_len()?);
+        }
+        for span in &ev.scratch_spans {
+            let touches = u64::from(span.needs_initialized) + u64::from(span.writes_output);
+            io_bytes = io_bytes.saturating_add(span.size_bytes.saturating_mul(touches.max(1)));
+        }
+        let threads = stage
             .formal_abi
             .required_block
             .iter()
             .copied()
             .fold(1u32, u32::saturating_mul)
             .clamp(32, facts.max_threads_per_block);
-        let smem = launch.formal_abi.smem_bytes;
-        let programs_u64 = launch
-            .formal_abi
-            .grid_rules
+        let smem = stage.formal_abi.smem_bytes;
+        let programs = ev
+            .grid_dims
             .iter()
-            .try_fold(1u64, |acc, &rule| {
-                eval_grid_rule(rule, launch, &req.operands, &req.results).map(|d| acc.saturating_mul(d.max(1)))
-            })
-            .unwrap_or_else(|| io_bytes.div_ceil(u64::from(threads) * 16).max(1))
-            .max(1);
-        let programs = programs_u64.min(i64::MAX as u64) as i64;
+            .fold(1i64, |acc, &d| acc.saturating_mul(i64::from(d.max(1))));
         let resident = rime_ptx::codegen::cost::attention_cta_resident(threads, smem, 0, &facts)
             .min(facts.resident_blocks)
             .max(1);
+        let bytes_f = io_bytes as f64;
         let work = rime_facts::work::Work {
-            device_bytes: per_launch_io,
-            l2_bytes: per_launch_io,
+            device_bytes: bytes_f,
+            l2_bytes: bytes_f,
             shared_bytes: (programs as f64) * f64::from(smem),
             kernels: 1.0,
             ..rime_facts::work::Work::default()
@@ -2020,6 +1986,36 @@ pub(crate) fn finalize_stage4_plan_launches(
     composite_name: &str,
     results_optional: bool,
 ) -> Result<PlanResult, XlaError> {
+    finalize_stage4_plan_launches_with_prices(
+        req,
+        target_sm,
+        output_aliases,
+        scratch_buffers,
+        launch_plans,
+        &[],
+        backend_config,
+        digest_domain,
+        composite_name,
+        results_optional,
+    )
+}
+
+/// [`finalize_stage4_plan_launches`] with optional per-launch cost-model overrides: launches with
+/// `Some(seconds)` contribute their specialized quote (plus any `zeroed_scratch_regions` clear),
+/// while `None` launches price directly from `validate_stage4_launch_sequence`'s certified [`XlaLaunch`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_stage4_plan_launches_with_prices(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    output_aliases: Vec<OutputAlias>,
+    scratch_buffers: Vec<ScratchBufferSpec>,
+    launch_plans: &[Stage4LaunchPlan<'_>],
+    launch_price_overrides: &[Option<f64>],
+    backend_config: Vec<u8>,
+    digest_domain: &[u8],
+    composite_name: &str,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     if results_optional && req.results.is_empty() {
         if let Err(err) = validate_stage4_operands_only(
             req.target.smem_per_block_optin,
@@ -2039,7 +2035,28 @@ pub(crate) fn finalize_stage4_plan_launches(
             .map_or(0, |m| m as usize + 1);
         let output_dims =
             derive_output_dims_from_launches(launch_plans, num_results, &req.operands);
-        let seconds_bits = abi_launches_seconds(req, target_sm, launch_plans, &output_dims);
+        // When results are omitted, never invent unknown output extents: price only if every launch
+        // supplies its own operand-determined quote (plus any declared scratch clear).
+        let seconds_bits = if launch_price_overrides.len() == launch_plans.len()
+            && launch_price_overrides.iter().all(|p| p.is_some_and(|s| s.is_finite() && s >= 0.0))
+        {
+            let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok();
+            let priced = facts.as_ref().and_then(|f| rime_ptx::codegen::cost::priced_target(f).ok());
+            let mut total = 0.0f64;
+            let mut ok = true;
+            for (stage, secs) in launch_plans.iter().zip(launch_price_overrides) {
+                for zr in stage.zeroed_scratch_regions {
+                    match (&facts, &priced) {
+                        (Some(f), Some(p)) => total += clear_region_seconds(zr.size_bytes, f, p),
+                        _ => ok = false,
+                    }
+                }
+                total += secs.unwrap_or(0.0);
+            }
+            ok.then(|| crate::plan::canonical_seconds_bits(total)).flatten()
+        } else {
+            None
+        };
         let output_dims_json = Some(crate::plan::output_dims_to_json(&output_dims));
         return Ok(PlanResult {
             outcome: PlanOutcome::Accepted(RegionPlanResponse {
@@ -2060,7 +2077,7 @@ pub(crate) fn finalize_stage4_plan_launches(
         });
     }
 
-    if let Err(err) = validate_stage4_launch_sequence(
+    let evaluated = match validate_stage4_launch_sequence(
         target_sm,
         req.target.smem_per_block_optin,
         Some((req.target.driver_ptx_major, req.target.driver_ptx_minor)),
@@ -2072,14 +2089,17 @@ pub(crate) fn finalize_stage4_plan_launches(
         false,
         composite_name,
     ) {
-        return Ok(PlanResult::declined(format!(
-            "Stage 4 {composite_name} plan check declined: {err}"
-        )));
-    }
+        Ok(evaluated) => evaluated,
+        Err(err) => {
+            return Ok(PlanResult::declined(format!(
+                "Stage 4 {composite_name} plan check declined: {err}"
+            )));
+        }
+    };
 
     let output_dims =
         derive_output_dims_from_launches(launch_plans, req.results.len(), &req.operands);
-    let seconds_bits = abi_launches_seconds(req, target_sm, launch_plans, &output_dims);
+    let seconds_bits = evaluated_launches_seconds(req, target_sm, launch_plans, &evaluated, launch_price_overrides);
 
     let backend_config = if scratch_buffers.is_empty() {
         backend_config

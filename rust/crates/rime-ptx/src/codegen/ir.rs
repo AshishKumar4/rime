@@ -482,6 +482,22 @@ pub const fn decode_tcgen05_idesc(idesc: u32, scaled: bool) -> Tcgen05Shape {
     }
 }
 
+fn emit_smem_desc_from(
+    body: &mut Vec<String>,
+    desc_reg: &str,
+    desc_base_expr: &str,
+    src_reg: &str,
+    step_reg: &str,
+    tmp64_reg: &str,
+) {
+    body.extend([
+        format!("shr.u32 {step_reg}, {src_reg}, 4;"),
+        format!("and.b32 {step_reg}, {step_reg}, 0x3FFF;"),
+        format!("cvt.u64.u32 {tmp64_reg}, {step_reg};"),
+        format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
+    ]);
+}
+
 /// Emits a 14-bit masked SMEM matrix descriptor (`((addr >> 4) & 0x3FFF) | desc_base`) per PTX ISA
 /// §9.7.14.5.11 so high generic/shared address bits never bleed into LBO bits `[29:16]`.
 pub(crate) fn emit_smem_desc_addr(
@@ -491,17 +507,12 @@ pub(crate) fn emit_smem_desc_addr(
     step_reg: &str,
     tmp64_reg: &str,
 ) {
-    body.extend([
-        format!("shr.u32 {step_reg}, {step_reg}, 4;"),
-        format!("and.b32 {step_reg}, {step_reg}, 0x3FFF;"),
-        format!("cvt.u64.u32 {tmp64_reg}, {step_reg};"),
-        format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
-    ]);
+    emit_smem_desc_from(body, desc_reg, desc_base_expr, step_reg, step_reg, tmp64_reg);
 }
 
 /// Emits one step of an SMEM matrix descriptor sequence whose offsets are 16-byte aligned and
 /// non-decreasing within the CTA's `< 256 KiB` shared-memory space. Step 0 forms the full 14-bit
-/// masked descriptor via [`emit_smem_desc_addr`]; subsequent steps advance bits `[13:0]` in place
+/// masked descriptor via [`emit_smem_desc_from`]; subsequent steps advance bits `[13:0]` in place
 /// via `add.u64 {desc_reg}, {desc_reg}, {(off - prev) >> 4};` with zero carry into LBO bits
 /// `[29:16]`, keeping descriptors uniform across unrolled `tcgen05` / `wgmma` K-loops.
 pub(crate) fn emit_smem_desc_step(
@@ -513,17 +524,13 @@ pub(crate) fn emit_smem_desc_step(
     debug_assert!(off.is_multiple_of(16), "SMEM descriptor offset {off} must be 16-byte aligned");
     match prev_off {
         None => {
-            if off == 0 {
-                body.extend([
-                    format!("shr.u32 {step_reg}, {base_reg}, 4;"),
-                    format!("and.b32 {step_reg}, {step_reg}, 0x3FFF;"),
-                    format!("cvt.u64.u32 {tmp64_reg}, {step_reg};"),
-                    format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
-                ]);
+            let src_reg = if off == 0 {
+                base_reg
             } else {
                 body.push(format!("add.u32 {step_reg}, {base_reg}, {off};"));
-                emit_smem_desc_addr(body, desc_reg, desc_base_expr, step_reg, tmp64_reg);
-            }
+                step_reg
+            };
+            emit_smem_desc_from(body, desc_reg, desc_base_expr, src_reg, step_reg, tmp64_reg);
         }
         Some(prev) => {
             debug_assert!(off >= prev, "SMEM descriptor offset must be non-decreasing ({off} < {prev})");

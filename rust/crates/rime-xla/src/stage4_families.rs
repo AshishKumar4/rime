@@ -38,7 +38,7 @@ use crate::stage4_bridge::{
     AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, WireTag, attention_mask_from_wire,
     attention_mask_to_wire, check_compile_target, check_plan_target, device_facts,
     emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_compile_launches,
-    finalize_stage4_plan_abi, finalize_stage4_plan_launches, pack_flags_u8,
+    finalize_stage4_plan_abi, finalize_stage4_plan_launches_with_prices, pack_flags_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_swizzle_str,
     required_output_aliases,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
@@ -1110,6 +1110,12 @@ pub enum Stage4FamilyPlan {
     },
 }
 
+struct PlannedFamilyAbi {
+    formal_abi: FormalKernelAbi,
+    ptx_version: (u32, u32),
+    attention_launch: Option<AttentionLaunchPlan>,
+}
+
 enum Stage4FamilySpec {
     Reduction(ReductionSpec),
     Attention(Box<AttentionCodegenSpec>),
@@ -1253,19 +1259,27 @@ impl Stage4FamilyPlan {
         &self,
         encoded_plan: &[u8],
         device: &DeviceTarget,
-    ) -> Result<(FormalKernelAbi, (u32, u32), Option<AttentionLaunchPlan>), EmitError<String>> {
+    ) -> Result<PlannedFamilyAbi, EmitError<String>> {
         let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
             .map_err(EmitError::Plan)?;
         match self.spec(encoded_plan) {
             Stage4FamilySpec::Reduction(s) => {
                 let planned = plan_reduction_kernel_with_facts(s, facts)
                     .map_err(|reason| EmitError::Plan(format!("{reason:?}")))?;
-                Ok((planned.formal_abi, planned.isa_plan.ptx_version, None))
+                Ok(PlannedFamilyAbi {
+                    formal_abi: planned.formal_abi,
+                    ptx_version: planned.isa_plan.ptx_version,
+                    attention_launch: None,
+                })
             }
             Stage4FamilySpec::Attention(s) => {
                 let planned = plan_attention_with_facts(&s, facts).map_err(emit_reason)?;
                 let launch = planned.to_launch_plan();
-                Ok((planned.formal_abi, planned.isa_plan.ptx_version, Some(launch)))
+                Ok(PlannedFamilyAbi {
+                    formal_abi: planned.formal_abi,
+                    ptx_version: planned.isa_plan.ptx_version,
+                    attention_launch: Some(launch),
+                })
             }
         }
     }
@@ -2899,9 +2913,13 @@ fn decode_on_forward(
         Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
         Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
     };
-    let quoted_seconds = attention_analytic_seconds_with_grid(&plan_req, &plan, (1, 1), cost_surface, &facts)
-        .ok()
-        .flatten();
+    let quoted_seconds = unwrap_attention_quote(attention_analytic_seconds_with_grid(
+        &plan_req,
+        &plan,
+        (1, 1),
+        cost_surface,
+        &facts,
+    ))?;
     let p_ctas = persistent_decode_batch_ctas(&plan_req, &plan, persistent_surface, &facts);
     if p_ctas > 0 {
         surface.batch_on_x = false;
@@ -3229,36 +3247,49 @@ fn prefill_attention_plan_req(
     }
 }
 
+fn unwrap_attention_quote(res: Result<Option<f64>, AttentionPlanError>) -> Result<Option<f64>, XlaError> {
+    match res {
+        Ok(secs) => Ok(secs),
+        Err(AttentionPlanError::Legalize(rime_ptx::codegen::legalize::IsaLegalityError::CatalogFactUnavailable)) => {
+            Ok(None)
+        }
+        Err(err) => Err(XlaError::Verification(format!("Stage 4 attention cost quote failed: {err:?}"))),
+    }
+}
+
 fn quote_prefill_attention_pass_seconds(
     spec: &AttentionCodegenSpec,
     launch_plan: &AttentionLaunchPlan,
     operands: &[TensorDesc],
     facts: NvidiaTargetFacts,
-) -> Option<f64> {
+) -> Result<Option<f64>, XlaError> {
     if spec.surface.cache.is_some() {
-        return None;
+        return Ok(None);
     }
-    let q = operands.first()?;
-    let k = operands.get(1)?;
+    let (Some(q), Some(k)) = (operands.first(), operands.get(1)) else {
+        return Ok(None);
+    };
     let (plan_batch, plan_q_heads, seq_q, seq_kv, grid_z) = match spec.surface.layout {
-        AttentionLayout::Bhsd if q.dims.len() == 3 && k.dims.len() == 3 => (
-            u32::try_from(k.dims[0]).ok()?,
-            spec.gqa_ratio,
-            u32::try_from(q.dims[1]).ok()?,
-            u32::try_from(k.dims[1]).ok()?,
-            (1u32, 1u32),
-        ),
-        AttentionLayout::Bshd if q.dims.len() == 4 && k.dims.len() == 4 => {
-            let heads = u32::try_from(q.dims[2]).ok()?;
-            (
-                u32::try_from(q.dims[0]).ok()?,
-                1u32,
-                u32::try_from(q.dims[1]).ok()?,
-                u32::try_from(k.dims[1]).ok()?,
-                (heads, heads / spec.gqa_ratio.max(1)),
-            )
+        AttentionLayout::Bhsd if q.dims.len() == 3 && k.dims.len() == 3 => {
+            let (Ok(bh_kv), Ok(sq), Ok(skv)) =
+                (u32::try_from(k.dims[0]), u32::try_from(q.dims[1]), u32::try_from(k.dims[1]))
+            else {
+                return Ok(None);
+            };
+            (bh_kv, spec.gqa_ratio, sq, skv, (1u32, 1u32))
         }
-        _ => return None,
+        AttentionLayout::Bshd if q.dims.len() == 4 && k.dims.len() == 4 => {
+            let (Ok(b), Ok(sq), Ok(heads), Ok(skv)) = (
+                u32::try_from(q.dims[0]),
+                u32::try_from(q.dims[1]),
+                u32::try_from(q.dims[2]),
+                u32::try_from(k.dims[1]),
+            ) else {
+                return Ok(None);
+            };
+            (b, 1u32, sq, skv, (heads, heads / spec.gqa_ratio.max(1)))
+        }
+        _ => return Ok(None),
     };
     let makes = match spec.direction {
         AttentionDirection::Forward => GRADIENTS_MADE,
@@ -3293,15 +3324,12 @@ fn quote_prefill_attention_pass_seconds(
         makes,
     );
     let cost_surface = AttentionCostSurface::from_surface(&spec.surface, spec.dtype, spec.bwd_gqa_splits());
-    if spec.direction == AttentionDirection::Forward && spec.uses_cta_group_2 {
+    let res = if spec.direction == AttentionDirection::Forward && spec.uses_cta_group_2 {
         attention_analytic_seconds_with_grid(&req, launch_plan, grid_z, cost_surface, &facts)
-            .ok()
-            .flatten()
     } else {
         attention_plan_seconds_with_surface(&req, launch_plan, grid_z, cost_surface, &facts)
-            .ok()
-            .flatten()
-    }
+    };
+    unwrap_attention_quote(res)
 }
 
 fn plan_stage4_family_composite_inner(
@@ -3429,32 +3457,41 @@ fn plan_stage4_family_composite_inner(
         if let Some(support) = &support {
             scratch_buffers.push(support.scratch());
         }
-        let passes_seconds = quoted_seconds.or_else(|| {
-            let mut sum = 0.0f64;
-            for (pass_spec, kernel, _) in &planned {
-                sum += quote_prefill_attention_pass_seconds(
+        let mut launch_prices: Vec<Option<f64>> = Vec::with_capacity(launch_plans.len());
+        if support.is_some() {
+            // Priced directly from certified `XlaLaunch` (grid, operands, scratch, and clear).
+            launch_prices.push(None);
+        }
+        for (pass_spec, kernel, _) in &planned {
+            let pass_sec = match quoted_seconds.filter(|_| planned.len() == 1) {
+                Some(secs) => Some(secs),
+                None => quote_prefill_attention_pass_seconds(
                     pass_spec,
                     &kernel.to_launch_plan(),
                     &req.operands,
                     facts,
-                )?;
-            }
-            Some(sum)
-        });
-        return Ok(finalize_stage4_plan_launches(
+                )?,
+            };
+            launch_prices.push(pass_sec);
+        }
+        if gathered.is_some() {
+            // Priced directly from certified `XlaLaunch` (grid, scratch read, and bias operands/results).
+            launch_prices.push(None);
+        }
+        return finalize_stage4_plan_launches_with_prices(
             req,
             target_sm,
             aliases,
             scratch_buffers,
             &launch_plans,
+            &launch_prices,
             backend_config,
             b"rime.xla.plan.stage4_families.v1",
             plan.composite_name(),
             results_optional,
-        )?
-        .with_seconds(passes_seconds));
+        );
     }
-    let (formal_abi, ptx_version, attn_launch) = match plan.plan_abi(&backend_config, &req.target) {
+    let PlannedFamilyAbi { formal_abi, ptx_version, attention_launch } = match plan.plan_abi(&backend_config, &req.target) {
         Ok(planned) => planned,
         Err(EmitError::Plan(reason)) => {
             return Ok(PlanResult::declined(format!(
@@ -3464,12 +3501,17 @@ fn plan_stage4_family_composite_inner(
         }
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let seconds = quoted_seconds.or_else(|| {
-        let launch = attn_launch.as_ref()?;
-        let spec = plan.attention_spec(&backend_config)?;
-        let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok()?;
-        quote_prefill_attention_pass_seconds(&spec, launch, &req.operands, facts)
-    });
+    let seconds = match quoted_seconds {
+        Some(secs) => Some(secs),
+        None => match (attention_launch.as_ref(), plan.attention_spec(&backend_config)) {
+            (Some(launch), Some(spec)) => {
+                let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
+                    .map_err(|reason| emission_failure(plan.composite_name(), EmitError::Plan(reason)))?;
+                quote_prefill_attention_pass_seconds(&spec, launch, &req.operands, facts)?
+            }
+            _ => None,
+        },
+    };
     Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
