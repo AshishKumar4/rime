@@ -1253,18 +1253,19 @@ impl Stage4FamilyPlan {
         &self,
         encoded_plan: &[u8],
         device: &DeviceTarget,
-    ) -> Result<(FormalKernelAbi, (u32, u32)), EmitError<String>> {
+    ) -> Result<(FormalKernelAbi, (u32, u32), Option<AttentionLaunchPlan>), EmitError<String>> {
         let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
             .map_err(EmitError::Plan)?;
         match self.spec(encoded_plan) {
             Stage4FamilySpec::Reduction(s) => {
                 let planned = plan_reduction_kernel_with_facts(s, facts)
                     .map_err(|reason| EmitError::Plan(format!("{reason:?}")))?;
-                Ok((planned.formal_abi, planned.isa_plan.ptx_version))
+                Ok((planned.formal_abi, planned.isa_plan.ptx_version, None))
             }
             Stage4FamilySpec::Attention(s) => {
                 let planned = plan_attention_with_facts(&s, facts).map_err(emit_reason)?;
-                Ok((planned.formal_abi, planned.isa_plan.ptx_version))
+                let launch = planned.to_launch_plan();
+                Ok((planned.formal_abi, planned.isa_plan.ptx_version, Some(launch)))
             }
         }
     }
@@ -1741,7 +1742,7 @@ impl Stage4FamilyPlan {
 fn build_family_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
-) -> Result<Result<Stage4FamilyPlan, String>, XlaError> {
+) -> Result<Result<(Stage4FamilyPlan, Option<f64>), String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let plan = match req.composite_name.as_str() {
@@ -1996,38 +1997,13 @@ fn build_family_plan(
                         return Ok(Err(format!("rime.attention {heads} heads exceed the grid's {CUDA_MAX_GRID_YZ}")));
                     }
                     let make_plan_req = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
-                        AttentionPlanRequest {
-                            kind: match pass_dir {
-                                AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
-                                AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => {
-                                    AttentionScheduleKind::PrefillBackward
-                                }
-                            },
-                            dtype,
-                            batch: plan_batch,
-                            seq_q,
-                            seq_kv,
-                            num_q_heads: plan_q_heads,
-                            num_kv_heads: 1,
-                            head_dim,
-                            value_dim,
-                            page_size: 0,
-                            mask: walk_mask,
-                            softcap,
-                            has_sinks: false,
-                            has_doc_ids: false,
-                            accurate: pass_surface.accurate,
-                            uses_pdl,
-                            requested_block_q: if pinned { req_block_q } else { 0 },
-                            requested_block_kv: if pinned { req_block_kv } else { 0 },
-                            requested_stages: if pinned { req_stages } else { 0 },
-                            requested_splits: 1,
-                            keeps_probabilities: pass_surface.keeps_probabilities(),
-                            staged_key_bytes: pass_surface.staged_key_bytes(head_dim, value_dim),
-                            values_in_key: pass_surface.values_in_key,
-                            makes: pass_makes,
-                            split_grads: pass_surface.split_grads,
-                        }
+                        prefill_attention_plan_req(
+                            (pass_dir, dtype, walk_mask, softcap, uses_pdl),
+                            (plan_batch, plan_q_heads, seq_q, seq_kv, head_dim, value_dim),
+                            if pinned { (req_block_q, req_block_kv, req_stages) } else { (0, 0, 0) },
+                            pass_surface,
+                            pass_makes,
+                        )
                     };
                     let bwd_split_cands = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool, pass_req: &AttentionPlanRequest| {
                         let mut split_cands = vec![1u32];
@@ -2764,31 +2740,34 @@ fn build_family_plan(
                     surface = packed_surface;
                 }
             }
-            return Ok(Ok(Stage4FamilyPlan::Attention {
-                target_sm,
-                direction,
-                dtype,
-                block_q,
-                block_kv,
-                head_dim,
-                value_dim,
-                surface,
-                stages,
-                cluster_ctas,
-                allow_nonportable_cluster,
-                uses_cta_group_2,
-                uses_pdl,
-                mask,
-                softcap,
-                gqa_ratio,
-                swizzle,
-                scale_log2e_bits,
-                softcap_val_bits,
-                fill_bits,
-                kv_splits: 1,
-                packed_heads,
-                dq_tile,
-            }));
+            return Ok(Ok((
+                Stage4FamilyPlan::Attention {
+                    target_sm,
+                    direction,
+                    dtype,
+                    block_q,
+                    block_kv,
+                    head_dim,
+                    value_dim,
+                    surface,
+                    stages,
+                    cluster_ctas,
+                    allow_nonportable_cluster,
+                    uses_cta_group_2,
+                    uses_pdl,
+                    mask,
+                    softcap,
+                    gqa_ratio,
+                    swizzle,
+                    scale_log2e_bits,
+                    softcap_val_bits,
+                    fill_bits,
+                    kv_splits: 1,
+                    packed_heads,
+                    dq_tile,
+                },
+                None,
+            )));
         }
         name @ (crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT
         | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV) => {
@@ -2799,7 +2778,7 @@ fn build_family_plan(
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    Ok(Ok(plan))
+    Ok(Ok((plan, None)))
 }
 
 /// Whether a decode composite should try the FP32-accumulating vector decode planner (`RXA4`,
@@ -2901,7 +2880,7 @@ fn decode_on_forward(
     target_sm: TargetSm,
     attrs: &mut AttrMap<'_>,
     (direct, uses_pdl): (bool, bool),
-) -> Result<Result<Stage4FamilyPlan, String>, XlaError> {
+) -> Result<Result<(Stage4FamilyPlan, Option<f64>), String>, XlaError> {
     let name = req.composite_name.as_str();
     let call = match decode_forward_call(req, target_sm, attrs, (direct, uses_pdl))? {
         Ok(call) => call,
@@ -2920,36 +2899,42 @@ fn decode_on_forward(
         Ok(_) => return Ok(Err(format!("{name}: the planner put it on the vector kernels"))),
         Err(err) => return Ok(Err(format!("{name} planner declined: {err:?}"))),
     };
+    let quoted_seconds = attention_analytic_seconds_with_grid(&plan_req, &plan, (1, 1), cost_surface, &facts)
+        .ok()
+        .flatten();
     let p_ctas = persistent_decode_batch_ctas(&plan_req, &plan, persistent_surface, &facts);
     if p_ctas > 0 {
         surface.batch_on_x = false;
         surface.persistent_batch_ctas = p_ctas;
     }
-    Ok(Ok(Stage4FamilyPlan::Attention {
-        target_sm,
-        direction: AttentionDirection::Forward,
-        dtype: plan_req.dtype,
-        block_q: plan.block_q,
-        block_kv: plan.block_kv,
-        head_dim: plan_req.head_dim,
-        value_dim: plan_req.value_dim,
-        surface,
-        stages: plan.stages,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_cta_group_2: false,
-        uses_pdl: plan_req.uses_pdl,
-        mask,
-        softcap,
-        gqa_ratio: plan.gqa_ratio,
-        swizzle: plan.swizzle,
-        scale_log2e_bits,
-        softcap_val_bits,
-        fill_bits: None,
-        kv_splits: plan.kv_splits,
-        packed_heads: plan.gqa_group_tile,
-        dq_tile: None,
-    }))
+    Ok(Ok((
+        Stage4FamilyPlan::Attention {
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: plan_req.dtype,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: plan_req.head_dim,
+            value_dim: plan_req.value_dim,
+            surface,
+            stages: plan.stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: plan_req.uses_pdl,
+            mask,
+            softcap,
+            gqa_ratio: plan.gqa_ratio,
+            swizzle: plan.swizzle,
+            scale_log2e_bits,
+            softcap_val_bits,
+            fill_bits: None,
+            kv_splits: plan.kv_splits,
+            packed_heads: plan.gqa_group_tile,
+            dq_tile: None,
+        },
+        quoted_seconds,
+    )))
 }
 
 /// A decode composite's call on the prefill forward (`decode_forward_call`): its plan's request and target, and what its
@@ -3203,6 +3188,122 @@ pub(crate) fn plan_stage4_family_composite_detailed(
     plan_stage4_family_composite_inner(req, results_optional)
 }
 
+fn prefill_attention_plan_req(
+    (direction, dtype, mask, softcap, uses_pdl): (AttentionDirection, MmaDType, AttentionMask, bool, bool),
+    (batch, num_q_heads, seq_q, seq_kv, head_dim, value_dim): (u32, u32, u32, u32, u32, u32),
+    (requested_block_q, requested_block_kv, requested_stages): (u32, u32, u32),
+    surface: AttentionSurface,
+    makes: BackwardMakes,
+) -> AttentionPlanRequest {
+    AttentionPlanRequest {
+        kind: match direction {
+            AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
+            AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => {
+                AttentionScheduleKind::PrefillBackward
+            }
+        },
+        dtype,
+        batch,
+        seq_q,
+        seq_kv,
+        num_q_heads,
+        num_kv_heads: 1,
+        head_dim,
+        value_dim,
+        page_size: 0,
+        mask,
+        softcap,
+        has_sinks: false,
+        has_doc_ids: false,
+        accurate: surface.accurate,
+        uses_pdl,
+        requested_block_q,
+        requested_block_kv,
+        requested_stages,
+        requested_splits: 1,
+        keeps_probabilities: surface.keeps_probabilities(),
+        staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
+        values_in_key: surface.values_in_key,
+        makes,
+        split_grads: surface.split_grads,
+    }
+}
+
+fn quote_prefill_attention_pass_seconds(
+    spec: &AttentionCodegenSpec,
+    launch_plan: &AttentionLaunchPlan,
+    operands: &[TensorDesc],
+    facts: NvidiaTargetFacts,
+) -> Option<f64> {
+    if spec.surface.cache.is_some() {
+        return None;
+    }
+    let q = operands.first()?;
+    let k = operands.get(1)?;
+    let (plan_batch, plan_q_heads, seq_q, seq_kv, grid_z) = match spec.surface.layout {
+        AttentionLayout::Bhsd if q.dims.len() == 3 && k.dims.len() == 3 => (
+            u32::try_from(k.dims[0]).ok()?,
+            spec.gqa_ratio,
+            u32::try_from(q.dims[1]).ok()?,
+            u32::try_from(k.dims[1]).ok()?,
+            (1u32, 1u32),
+        ),
+        AttentionLayout::Bshd if q.dims.len() == 4 && k.dims.len() == 4 => {
+            let heads = u32::try_from(q.dims[2]).ok()?;
+            (
+                u32::try_from(q.dims[0]).ok()?,
+                1u32,
+                u32::try_from(q.dims[1]).ok()?,
+                u32::try_from(k.dims[1]).ok()?,
+                (heads, heads / spec.gqa_ratio.max(1)),
+            )
+        }
+        _ => return None,
+    };
+    let makes = match spec.direction {
+        AttentionDirection::Forward => GRADIENTS_MADE,
+        AttentionDirection::BackwardDq => BackwardMakes {
+            key_grads: false,
+            query_grads: true,
+            bias_grads: spec.surface.bias_grads,
+            delta_of_output: false,
+            adds_query_grads: false,
+            ordered_band: false,
+        },
+        AttentionDirection::BackwardDkvDq => BackwardMakes {
+            key_grads: !spec.surface.dq_only,
+            query_grads: !spec.surface.delta && !two_passes(&spec.surface),
+            bias_grads: spec.surface.bias_grads,
+            delta_of_output: spec.surface.delta && !spec.surface.delta_products,
+            adds_query_grads: !spec.surface.delta && !two_passes(&spec.surface),
+            ordered_band: spec.surface.orders_band_grads(),
+        },
+    };
+    let req = prefill_attention_plan_req(
+        (
+            spec.direction,
+            spec.dtype,
+            if spec.surface.fill { AttentionMask::Full } else { spec.mask },
+            spec.softcap,
+            spec.uses_pdl,
+        ),
+        (plan_batch, plan_q_heads, seq_q, seq_kv, spec.head_dim, spec.value_dim),
+        (launch_plan.block_q, launch_plan.block_kv, launch_plan.stages),
+        spec.surface,
+        makes,
+    );
+    let cost_surface = AttentionCostSurface::from_surface(&spec.surface, spec.dtype, spec.bwd_gqa_splits());
+    if spec.direction == AttentionDirection::Forward && spec.uses_cta_group_2 {
+        attention_analytic_seconds_with_grid(&req, launch_plan, grid_z, cost_surface, &facts)
+            .ok()
+            .flatten()
+    } else {
+        attention_plan_seconds_with_surface(&req, launch_plan, grid_z, cost_surface, &facts)
+            .ok()
+            .flatten()
+    }
+}
+
 fn plan_stage4_family_composite_inner(
     req: &RegionPlanRequest,
     results_optional: bool,
@@ -3222,7 +3323,7 @@ fn plan_stage4_family_composite_inner(
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let plan = match build_family_plan(req, target_sm)? {
+    let (plan, quoted_seconds) = match build_family_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
@@ -3328,7 +3429,19 @@ fn plan_stage4_family_composite_inner(
         if let Some(support) = &support {
             scratch_buffers.push(support.scratch());
         }
-        return finalize_stage4_plan_launches(
+        let passes_seconds = quoted_seconds.or_else(|| {
+            let mut sum = 0.0f64;
+            for (pass_spec, kernel, _) in &planned {
+                sum += quote_prefill_attention_pass_seconds(
+                    pass_spec,
+                    &kernel.to_launch_plan(),
+                    &req.operands,
+                    facts,
+                )?;
+            }
+            Some(sum)
+        });
+        return Ok(finalize_stage4_plan_launches(
             req,
             target_sm,
             aliases,
@@ -3338,9 +3451,10 @@ fn plan_stage4_family_composite_inner(
             b"rime.xla.plan.stage4_families.v1",
             plan.composite_name(),
             results_optional,
-        );
+        )?
+        .with_seconds(passes_seconds));
     }
-    let (formal_abi, ptx_version) = match plan.plan_abi(&backend_config, &req.target) {
+    let (formal_abi, ptx_version, attn_launch) = match plan.plan_abi(&backend_config, &req.target) {
         Ok(planned) => planned,
         Err(EmitError::Plan(reason)) => {
             return Ok(PlanResult::declined(format!(
@@ -3350,7 +3464,13 @@ fn plan_stage4_family_composite_inner(
         }
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    finalize_stage4_plan_abi(
+    let seconds = quoted_seconds.or_else(|| {
+        let launch = attn_launch.as_ref()?;
+        let spec = plan.attention_spec(&backend_config)?;
+        let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok()?;
+        quote_prefill_attention_pass_seconds(&spec, launch, &req.operands, facts)
+    });
+    Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
         &formal_abi,
@@ -3361,7 +3481,8 @@ fn plan_stage4_family_composite_inner(
         b"rime.xla.plan.stage4_families.v1",
         plan.composite_name(),
         results_optional,
-    )
+    )?
+    .with_seconds(seconds))
 }
 
 /// Compiles a planned Stage 4 `reduction` / `attention` / `recurrence` `"__rime$kernel"` custom call

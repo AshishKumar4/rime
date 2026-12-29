@@ -95,6 +95,12 @@ pub struct PlanResult {
     /// The admitted GEMM plan and whether it launches as a split-K sums+finish pair,
     /// retained directly at planning time so `gemm_seconds` never re-decodes `backend_config`.
     pub(crate) gemm_price: Option<Box<(crate::stage4_gemm::Stage4GemmPlan, bool)>>,
+    /// Hardware cost-model runtime quote in canonical `f64::to_bits` form for admitted non-GEMM plans.
+    pub(crate) seconds_bits: Option<u64>,
+}
+
+pub(crate) fn canonical_seconds_bits(secs: f64) -> Option<u64> {
+    (secs.is_finite() && secs >= 0.0).then(|| if secs == 0.0 { 0.0f64 } else { secs }.to_bits())
 }
 
 impl PlanResult {
@@ -117,6 +123,24 @@ impl PlanResult {
         self
     }
 
+    pub(crate) fn with_seconds(mut self, seconds: Option<f64>) -> Self {
+        if matches!(self.outcome, PlanOutcome::Accepted(_))
+            && let Some(bits) = seconds.and_then(canonical_seconds_bits)
+        {
+            self.seconds_bits = Some(bits);
+        }
+        self
+    }
+
+    /// Predicted runtime in seconds for an admitted composite from Rime's hardware cost model,
+    /// or `None` when declined/reference (or when the target has no catalog pricing).
+    pub fn plan_seconds(&self) -> Result<Option<f64>, XlaError> {
+        if self.gemm_price.is_some() {
+            return self.gemm_seconds();
+        }
+        Ok(self.seconds_bits.map(f64::from_bits))
+    }
+
     fn unlaunched(outcome: PlanOutcome) -> Self {
         Self {
             outcome,
@@ -124,6 +148,7 @@ impl PlanResult {
             splits: None,
             gemm_launch: None,
             gemm_price: None,
+            seconds_bits: None,
         }
     }
 }

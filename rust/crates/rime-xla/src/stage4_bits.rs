@@ -15,7 +15,7 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::bits::{
     PackedBitsSpec, PackedSlotBitsSpec, emit_packed_bits_ptx_with_facts, emit_packed_slot_bits_ptx_with_facts,
-    plan_packed_bits_with_facts, plan_packed_slot_bits_with_facts,
+    packed_bits_seconds, packed_slot_bits_seconds, plan_packed_bits_with_facts, plan_packed_slot_bits_with_facts,
 };
 use rime_ptx::codegen::certify::EmitError;
 
@@ -191,15 +191,15 @@ pub(crate) fn plan_stage4_bits_composite_detailed(
         Ok(facts) => facts,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let planned = match plan.packing {
-        Packing::Selection(spec) => plan_packed_bits_with_facts(spec, facts),
-        Packing::Slots(spec) => plan_packed_slot_bits_with_facts(spec, facts),
+    let (planned, seconds) = match plan.packing {
+        Packing::Selection(spec) => (plan_packed_bits_with_facts(spec, facts), packed_bits_seconds(spec, facts)),
+        Packing::Slots(spec) => (plan_packed_slot_bits_with_facts(spec, facts), packed_slot_bits_seconds(spec, facts)),
     };
     let planned = match planned {
         Ok(planned) => planned,
         Err(reason) => return Ok(PlanResult::declined(format!("Stage 4 {} rejected: {reason:?}", plan.composite_name()))),
     };
-    finalize_stage4_plan_abi(
+    Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
         &planned.formal_abi,
@@ -210,7 +210,8 @@ pub(crate) fn plan_stage4_bits_composite_detailed(
         b"rime.xla.plan.stage4_bits.v1",
         plan.composite_name(),
         results_optional,
-    )
+    )?
+    .with_seconds(seconds))
 }
 
 /// Compiles a planned packing's `"__rime$kernel"` custom call: its kernel, emitted and certified.
@@ -232,7 +233,7 @@ pub fn compile_stage4_bits_kernel(req: &CompileKernelRequest) -> Result<Compiled
 mod tests {
     use super::*;
     use crate::compile::compile_kernel;
-    use crate::plan::{PlanOutcome, plan_region};
+    use crate::plan::{PlanOutcome, plan_region, plan_region_standalone_with_output_dims};
     use crate::wire::{DeviceTarget, TensorDesc};
 
     fn b300() -> DeviceTarget {
@@ -274,7 +275,9 @@ mod tests {
                 attrs: Vec::new(),
                 has_inplace_accumulator: false,
             };
-            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+            let res = plan_region_standalone_with_output_dims(&req).unwrap();
+            assert!(res.plan_seconds().unwrap().is_some_and(|s| s.is_finite() && s > 0.0));
+            let PlanOutcome::Accepted(plan) = res.outcome else {
                 panic!("{} operands must be accepted", req.operands.len());
             };
             assert_eq!(BitsPlan::decode(&plan.backend_config).unwrap().encode(), plan.backend_config);
@@ -326,9 +329,28 @@ mod tests {
             attrs: Vec::new(),
             has_inplace_accumulator: false,
         };
-        let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+        let res = plan_region_standalone_with_output_dims(&req).unwrap();
+        let secs = res.plan_seconds().unwrap().expect("packed_slot_bits must quote seconds");
+        assert!(secs.is_finite() && secs > 0.0);
+        let PlanOutcome::Accepted(plan) = res.outcome else {
             panic!("kept slots must be accepted");
         };
+        let short_req = RegionPlanRequest {
+            operands: vec![
+                tensor(Dtype::S32, &[rows, queries, kept]),
+                tensor(Dtype::S32, &[rows, queries]),
+                tensor(Dtype::S32, &[rows, queries]),
+                tensor(Dtype::S32, &[rows, 1024]),
+            ],
+            results: Vec::new(),
+            ..req.clone()
+        };
+        let short_secs = plan_region_standalone_with_output_dims(&short_req)
+            .unwrap()
+            .plan_seconds()
+            .unwrap()
+            .expect("results-optional packed_slot_bits must quote seconds");
+        assert!(secs > short_secs, "more keys ({secs}) must price higher than fewer ({short_secs})");
         assert_eq!(BitsPlan::decode(&plan.backend_config).unwrap().encode(), plan.backend_config);
         let compiled = compile_kernel(&CompileKernelRequest {
             backend_config: plan.backend_config.clone(),

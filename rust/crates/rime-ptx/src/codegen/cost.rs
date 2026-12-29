@@ -73,7 +73,7 @@ use crate::codegen::rows::row_map::RowMapSpec;
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count,
 /// cached per `(target_sm, multiprocessors)` so tile ranking never rebuilds `PricedTarget` per candidate.
 #[cfg(not(miri))]
-pub(crate) fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
+pub fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
     static TARGETS: std::sync::LazyLock<
         crate::codegen::cache::Cache<(rime_facts::TargetSm, u32), std::sync::Arc<PricedTarget>, ()>,
     > = std::sync::LazyLock::new(crate::codegen::cache::Cache::default);
@@ -86,7 +86,7 @@ pub(crate) fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<
 }
 
 #[cfg(miri)]
-pub(crate) fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
+pub fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
     let unavailable = |_| IsaLegalityError::CatalogFactUnavailable;
     let mut spec = target_for_sm(facts.target_sm).map_err(unavailable)?;
     spec.multiprocessors = NonZeroU32::new(facts.multiprocessors);

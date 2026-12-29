@@ -499,6 +499,42 @@ pub(crate) fn emit_smem_desc_addr(
     ]);
 }
 
+/// Emits one step of an SMEM matrix descriptor sequence whose offsets are 16-byte aligned and
+/// non-decreasing within the CTA's `< 256 KiB` shared-memory space. Step 0 forms the full 14-bit
+/// masked descriptor via [`emit_smem_desc_addr`]; subsequent steps advance bits `[13:0]` in place
+/// via `add.u64 {desc_reg}, {desc_reg}, {(off - prev) >> 4};` with zero carry into LBO bits
+/// `[29:16]`, keeping descriptors uniform across unrolled `tcgen05` / `wgmma` K-loops.
+pub(crate) fn emit_smem_desc_step(
+    body: &mut Vec<String>,
+    (desc_reg, desc_base_expr): (&str, &str),
+    (base_reg, off, prev_off): (&str, u32, Option<u32>),
+    (step_reg, tmp64_reg): (&str, &str),
+) {
+    debug_assert!(off.is_multiple_of(16), "SMEM descriptor offset {off} must be 16-byte aligned");
+    match prev_off {
+        None => {
+            if off == 0 {
+                body.extend([
+                    format!("shr.u32 {step_reg}, {base_reg}, 4;"),
+                    format!("and.b32 {step_reg}, {step_reg}, 0x3FFF;"),
+                    format!("cvt.u64.u32 {tmp64_reg}, {step_reg};"),
+                    format!("or.b64 {desc_reg}, {tmp64_reg}, {desc_base_expr};"),
+                ]);
+            } else {
+                body.push(format!("add.u32 {step_reg}, {base_reg}, {off};"));
+                emit_smem_desc_addr(body, desc_reg, desc_base_expr, step_reg, tmp64_reg);
+            }
+        }
+        Some(prev) => {
+            debug_assert!(off >= prev, "SMEM descriptor offset must be non-decreasing ({off} < {prev})");
+            let delta = (off - prev) >> 4;
+            if delta != 0 {
+                body.push(format!("add.u64 {desc_reg}, {desc_reg}, {delta};"));
+            }
+        }
+    }
+}
+
 /// Encodes the 32-bit Blackwell `tcgen05.mma` instruction descriptor (`idesc`) for `f32`
 /// accumulation across:
 /// - unscaled `kind::f16` (`f16=0`, `bf16=1`), `kind::tf32` (`tf32=2`), `kind::f8f6f4` (`e4m3=0`, `e5m2=1`)
