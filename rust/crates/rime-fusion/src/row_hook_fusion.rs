@@ -31,7 +31,7 @@ use crate::hook_build::{
 };
 use crate::ir::{
     AttrVal, BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement,
-    RowLaunchAttrs, Shape, SlotShape, ValueId, has_duplicate_attrs, set_attr,
+    RowLaunchAttrs, Shape, SlotShape, ValueId, has_duplicate_attrs, set_attr, validate_abi_slots,
 };
 
 #[derive(Clone, Copy)]
@@ -570,16 +570,7 @@ fn validate_row_abi(
     target: NvidiaTargetFacts,
     abi: &FormalKernelAbi,
 ) -> bool {
-    let to_buf = |slot: &SlotShape| {
-        Shape::new(slot.dtype, slot.composite_dims.clone()).to_buffer_contract()
-    };
-    let Some(args) = operands.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
-        return false;
-    };
-    let Some(rets) = results.iter().map(to_buf).collect::<Option<Vec<_>>>() else {
-        return false;
-    };
-    abi.eval_launch(target.target_sm, &args, &rets, &[], Some(&[])).is_ok()
+    validate_abi_slots(abi, operands, results, target)
 }
 
 /// Walks forward from `seed_val` across zero or more private dtype-preserving `Reshape`/`Bitcast`

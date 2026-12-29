@@ -40,10 +40,11 @@ use rime_ptx::codegen::tma::BufferContract;
 
 use crate::hook_build::{
     CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
+    is_region_cycle_free,
 };
 use crate::ir::{
     AttrVal, BinaryOp, DotDims, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape,
-    ValueId, has_duplicate_attrs,
+    UnaryOp, ValueId, has_duplicate_attrs, validate_abi_slots,
 };
 use crate::{RewriteOptions, deterministic_splits};
 
@@ -711,10 +712,442 @@ struct BatchedLayout {
 
 struct BatchedOutcome {
     epilogue: GemmEpilogue,
-    extra_ops: Vec<SlotShape>,
+    bias_op: Option<SlotShape>,
+    res_op: Option<SlotShape>,
+    acc_op: Option<SlotShape>,
     out_val: ValueId,
     nodes: Vec<NodeId>,
+    helpers: Vec<NodeId>,
     saved_s: f64,
+}
+
+const fn batched_epilogue_wire_name(ep: GemmEpilogue) -> &'static str {
+    match ep {
+        GemmEpilogue::Plain => "plain",
+        GemmEpilogue::Bias => "bias",
+        GemmEpilogue::ResidualAdd => "residual",
+        GemmEpilogue::BiasResidualAdd => "bias_residual",
+        GemmEpilogue::Silu => "silu",
+        GemmEpilogue::Gelu => "gelu",
+        GemmEpilogue::ReluSq => "relu_sq",
+        GemmEpilogue::SwigluPacked => "swiglu",
+        GemmEpilogue::GegluPacked => "geglu",
+    }
+}
+
+/// Matches an unclaimed F32 broadcast `[...batch_dims, N] -> [...batch_dims, M, N]` (or `[N]`
+/// when `batch == 1`), optionally preceded by an unclaimed `Reshape`, returning `(bias_val, helpers)`.
+fn match_batched_bias(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    val: ValueId,
+    bm: &BatchedMatmul,
+) -> Option<(ValueId, Vec<NodeId>)> {
+    let out_dims = &graph.value_shape(bm.out_val).dims;
+    let (bc_id, _) = index.producer_of(val)?;
+    if claimed.contains(&bc_id) {
+        return None;
+    }
+    let bc_node = graph.node(bc_id);
+    let Op::Broadcast { dims } = &bc_node.op else {
+        return None;
+    };
+    if bc_node.operands.len() != 1 {
+        return None;
+    }
+    let src = bc_node.operands[0];
+    let src_sh = graph.value_shape(src);
+    if src_sh.dtype != Dtype::F32 {
+        return None;
+    }
+    let col_axis = bm.b_rank + 1;
+    let full_batch_bias = dims.len() == bm.b_rank + 1
+        && dims[..bm.b_rank].iter().enumerate().all(|(i, &ax)| ax == i)
+        && dims[bm.b_rank] == col_axis
+        && src_sh.dims.len() == bm.b_rank + 1
+        && src_sh.dims[..bm.b_rank] == out_dims[..bm.b_rank]
+        && src_sh.dims[bm.b_rank] == bm.n;
+    let unit_batch_bias = bm.batch == 1
+        && dims.as_slice() == [col_axis]
+        && src_sh.dims.as_slice() == [bm.n];
+    if !full_batch_bias && !unit_batch_bias {
+        return None;
+    }
+    let mut helpers = vec![bc_id];
+    let mut bias_val = src;
+    if let Some((rs_id, _)) = index.producer_of(src)
+        && !claimed.contains(&rs_id)
+        && matches!(graph.node(rs_id).op, Op::Reshape | Op::Bitcast)
+        && graph.node(rs_id).operands.len() == 1
+    {
+        let inner = graph.node(rs_id).operands[0];
+        let inner_sh = graph.value_shape(inner);
+        if inner_sh.dtype == Dtype::F32 && inner_sh.num_elements() == bm.batch.checked_mul(bm.n) {
+            bias_val = inner;
+            helpers.push(rs_id);
+        }
+    }
+    Some((bias_val, helpers))
+}
+
+/// Matches a fusible FP32 batched activation (`Silu`, expanded `x * Sigmoid(x)`, `GeluTanh`, or
+/// `ReluSq` = `Max(x, 0)^2`) consuming `cur_val` exclusively.
+fn match_batched_activation(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    cur_val: ValueId,
+) -> Option<(GemmEpilogue, ValueId, Vec<NodeId>, Vec<NodeId>)> {
+    if index.is_graph_output(cur_val) || graph.value_shape(cur_val).dtype != Dtype::F32 {
+        return None;
+    }
+    let cur_numel = graph.value_shape(cur_val).num_elements()?;
+    let users = index.users_of(cur_val);
+    if users.len() == 1 {
+        let uid = users[0];
+        if claimed.contains(&uid) {
+            return None;
+        }
+        let u = graph.node(uid);
+        if u.results.len() != 1 {
+            return None;
+        }
+        let uout = u.results[0];
+        let ush = graph.value_shape(uout);
+        if ush.dtype != Dtype::F32 || ush.num_elements() != Some(cur_numel) {
+            return None;
+        }
+        match u.op {
+            Op::Unary(UnaryOp::Silu) if u.operands.as_slice() == [cur_val] => {
+                return Some((GemmEpilogue::Silu, uout, vec![uid], Vec::new()));
+            }
+            Op::Unary(UnaryOp::GeluTanh) if u.operands.as_slice() == [cur_val] => {
+                return Some((GemmEpilogue::Gelu, uout, vec![uid], Vec::new()));
+            }
+            Op::Binary(BinaryOp::Max) if u.operands.len() == 2 => {
+                let z = if u.operands[0] == cur_val {
+                    u.operands[1]
+                } else if u.operands[1] == cur_val {
+                    u.operands[0]
+                } else {
+                    return None;
+                };
+                if graph.value_shape(z).dtype != Dtype::F32
+                    || index.scalar_const(graph, z).and_then(|c| c.as_f32_bits())
+                        != Some(0.0f32.to_bits())
+                {
+                    return None;
+                }
+                if index.is_graph_output(uout) {
+                    return None;
+                }
+                let &[sq_id] = index.users_of(uout) else {
+                    return None;
+                };
+                if claimed.contains(&sq_id) {
+                    return None;
+                }
+                let sq = graph.node(sq_id);
+                if matches!(sq.op, Op::Binary(BinaryOp::Mul))
+                    && sq.operands.as_slice() == [uout, uout]
+                    && sq.results.len() == 1
+                {
+                    let mut helpers = Vec::new();
+                    let mut cur_z = z;
+                    let mut seen = HashSet::new();
+                    while seen.insert(cur_z)
+                        && let Some((zid, _)) = index.producer_of(cur_z)
+                        && !claimed.contains(&zid)
+                    {
+                        let zn = graph.node(zid);
+                        match zn.op {
+                            Op::Constant(_) => {
+                                helpers.push(zid);
+                                break;
+                            }
+                            Op::Broadcast { .. } | Op::Reshape | Op::Bitcast | Op::Convert => {
+                                helpers.push(zid);
+                                let Some(&next) = zn.operands.first() else {
+                                    break;
+                                };
+                                cur_z = next;
+                            }
+                            _ => break,
+                        }
+                    }
+                    return Some((GemmEpilogue::ReluSq, sq.results[0], vec![uid, sq_id], helpers));
+                }
+            }
+            _ => {}
+        }
+    } else if users.len() == 2 && !claimed.contains(&users[0]) && !claimed.contains(&users[1]) {
+        // Expanded SiLU: `x * sigmoid(x)`.
+        for (sig_id, mul_id) in [(users[0], users[1]), (users[1], users[0])] {
+            let sig = graph.node(sig_id);
+            let mul = graph.node(mul_id);
+            if matches!(sig.op, Op::Unary(UnaryOp::Sigmoid))
+                && sig.operands.as_slice() == [cur_val]
+                && sig.results.len() == 1
+                && matches!(mul.op, Op::Binary(BinaryOp::Mul))
+                && mul.operands.len() == 2
+                && mul.results.len() == 1
+            {
+                let sig_out = sig.results[0];
+                if !index.is_graph_output(sig_out)
+                    && index.users_of(sig_out) == [mul_id]
+                    && ((mul.operands[0] == cur_val && mul.operands[1] == sig_out)
+                        || (mul.operands[1] == cur_val && mul.operands[0] == sig_out))
+                {
+                    let mul_out = mul.results[0];
+                    let msh = graph.value_shape(mul_out);
+                    if msh.dtype == Dtype::F32 && msh.num_elements() == Some(cur_numel) {
+                        return Some((GemmEpilogue::Silu, mul_out, vec![sig_id, mul_id], Vec::new()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Appends downstream narrow-cast and trailing-add (`ResidualAdd`, `BiasResidualAdd`, or
+/// `accumulate=true`) outcomes from an intermediate FP32 stage `cur_val`.
+struct BatchedStage<'a> {
+    epilogue: GemmEpilogue,
+    cur_val: ValueId,
+    bias_op: Option<SlotShape>,
+    nodes: Vec<NodeId>,
+    helpers: Vec<NodeId>,
+    saved_s: f64,
+    bm: &'a BatchedMatmul,
+}
+
+fn collect_batched_trailing_outcomes(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    target: NvidiaTargetFacts,
+    stage: BatchedStage<'_>,
+    outcomes: &mut Vec<BatchedOutcome>,
+) {
+    let bw = crate::dram_bytes_per_sec(target);
+    let launch_s = crate::kernel_launch_seconds(target);
+    let cur_bytes = graph.value_shape(stage.cur_val).byte_size().unwrap_or(0);
+    let out_numel = graph.value_shape(stage.bm.out_val).num_elements();
+    let res_dims = vec![stage.bm.batch, stage.bm.m, stage.bm.n];
+
+    // Push the FP32 stage itself (for bare `Plain`, `saved_s = 0.0`).
+    outcomes.push(BatchedOutcome {
+        epilogue: stage.epilogue,
+        bias_op: stage.bias_op.clone(),
+        res_op: None,
+        acc_op: None,
+        out_val: stage.cur_val,
+        nodes: stage.nodes.clone(),
+        helpers: stage.helpers.clone(),
+        saved_s: stage.saved_s,
+    });
+
+    if index.is_graph_output(stage.cur_val) || graph.value_shape(stage.cur_val).dtype != Dtype::F32 {
+        return;
+    }
+    let &[user_id] = index.users_of(stage.cur_val) else {
+        return;
+    };
+    if claimed.contains(&user_id) || stage.nodes.contains(&user_id) {
+        return;
+    }
+    let user = graph.node(user_id);
+
+    // A. Trailing narrowing cast `Convert(F32 -> Bf16/F16)` directly from FP32 accumulators.
+    if matches!(user.op, Op::Convert)
+        && user.operands.as_slice() == [stage.cur_val]
+        && user.results.len() == 1
+    {
+        let conv_out = user.results[0];
+        let conv_sh = graph.value_shape(conv_out);
+        if matches!(conv_sh.dtype, Dtype::Bf16 | Dtype::F16) && conv_sh.num_elements() == out_numel {
+            let mut nodes = stage.nodes.clone();
+            nodes.push(user_id);
+            outcomes.push(BatchedOutcome {
+                epilogue: stage.epilogue,
+                bias_op: stage.bias_op.clone(),
+                res_op: None,
+                acc_op: None,
+                out_val: conv_out,
+                nodes,
+                helpers: stage.helpers.clone(),
+                saved_s: stage.saved_s + launch_s + cur_bytes.saturating_mul(2) as f64 / bw,
+            });
+        }
+        return;
+    }
+
+    // B. Trailing `Add(cur_val, other_f32)` + optional single-rounding narrow cast
+    //    `Convert(Bf16/F16, cur_val + Convert(F32, res_narrow))`.
+    if !matches!(user.op, Op::Binary(BinaryOp::Add))
+        || user.operands.len() != 2
+        || user.results.len() != 1
+    {
+        return;
+    }
+    let other = if user.operands[0] == stage.cur_val {
+        user.operands[1]
+    } else if user.operands[1] == stage.cur_val {
+        user.operands[0]
+    } else {
+        return;
+    };
+    let add_out = user.results[0];
+    let add_shape = graph.value_shape(add_out);
+    let other_shape = graph.value_shape(other);
+    if other_shape.dtype != Dtype::F32
+        || add_shape.dtype != Dtype::F32
+        || other_shape.num_elements() != out_numel
+        || add_shape.num_elements() != out_numel
+    {
+        return;
+    }
+
+    let mut add_forms: Vec<(ValueId, Dtype, ValueId, Vec<NodeId>, Vec<NodeId>, f64)> = Vec::new();
+    // Narrowed form: `Convert(Bf16/F16, cur_val + Convert(F32, res_narrow))`.
+    if !index.is_graph_output(add_out)
+        && let &[conv_id] = index.users_of(add_out)
+        && !claimed.contains(&conv_id)
+        && !stage.nodes.contains(&conv_id)
+        && matches!(graph.node(conv_id).op, Op::Convert)
+        && graph.node(conv_id).operands.as_slice() == [add_out]
+        && graph.node(conv_id).results.len() == 1
+        && let Some((widen_id, _)) = index.producer_of(other)
+        && !claimed.contains(&widen_id)
+        && !stage.nodes.contains(&widen_id)
+        && matches!(graph.node(widen_id).op, Op::Convert)
+        && graph.node(widen_id).operands.len() == 1
+    {
+        let conv_out = graph.node(conv_id).results[0];
+        let conv_sh = graph.value_shape(conv_out);
+        let res_narrow = graph.node(widen_id).operands[0];
+        let res_sh = graph.value_shape(res_narrow);
+        if matches!(conv_sh.dtype, Dtype::Bf16 | Dtype::F16)
+            && res_sh.dtype == conv_sh.dtype
+            && res_sh.num_elements() == out_numel
+        {
+            let mut nodes = stage.nodes.clone();
+            nodes.extend([user_id, conv_id]);
+            let mut helpers = stage.helpers.clone();
+            helpers.push(widen_id);
+            let extra_s = 2.0 * launch_s + cur_bytes.saturating_mul(4) as f64 / bw;
+            add_forms.push((res_narrow, res_sh.dtype, conv_out, nodes, helpers, stage.saved_s + extra_s));
+        }
+    }
+    // FP32 form: `cur_val + other_f32`.
+    {
+        let mut nodes = stage.nodes.clone();
+        nodes.push(user_id);
+        let extra_s = launch_s + cur_bytes.saturating_mul(2) as f64 / bw;
+        add_forms.push((other, Dtype::F32, add_out, nodes, stage.helpers.clone(), stage.saved_s + extra_s));
+    }
+
+    for (res_val, res_dt, out_val, nodes, helpers, saved_s) in add_forms {
+        let slot = SlotShape::bound(res_val, res_dt, res_dims.clone());
+        match stage.epilogue {
+            GemmEpilogue::Plain | GemmEpilogue::Bias => {
+                // Emit both `accumulate=true` (syrk + dead in-place batched_gemm) and out-of-place
+                // `ResidualAdd` / `BiasResidualAdd`.
+                let res_ep = if matches!(stage.epilogue, GemmEpilogue::Bias) {
+                    GemmEpilogue::BiasResidualAdd
+                } else {
+                    GemmEpilogue::ResidualAdd
+                };
+                outcomes.push(BatchedOutcome {
+                    epilogue: stage.epilogue,
+                    bias_op: stage.bias_op.clone(),
+                    res_op: None,
+                    acc_op: Some(slot.clone()),
+                    out_val,
+                    nodes: nodes.clone(),
+                    helpers: helpers.clone(),
+                    saved_s,
+                });
+                outcomes.push(BatchedOutcome {
+                    epilogue: res_ep,
+                    bias_op: stage.bias_op.clone(),
+                    res_op: Some(slot),
+                    acc_op: None,
+                    out_val,
+                    nodes,
+                    helpers,
+                    saved_s,
+                });
+            }
+            GemmEpilogue::Silu | GemmEpilogue::Gelu | GemmEpilogue::ReluSq => {
+                // `emit_epilogue_elem_f32` applies `emit_accumulated` AFTER activation (`act(dot) + acc`).
+                outcomes.push(BatchedOutcome {
+                    epilogue: stage.epilogue,
+                    bias_op: None,
+                    res_op: None,
+                    acc_op: Some(slot),
+                    out_val,
+                    nodes,
+                    helpers,
+                    saved_s,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Strips zero-copy `Reshape`/`Bitcast` views to find the underlying storage root of `val`.
+fn storage_root_of(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> ValueId {
+    let mut seen = HashSet::new();
+    while seen.insert(val)
+        && let Some((pid, _)) = index.producer_of(val)
+        && matches!(graph.node(pid).op, Op::Reshape | Op::Bitcast)
+        && graph.node(pid).operands.len() == 1
+    {
+        val = graph.node(pid).operands[0];
+    }
+    val
+}
+
+/// True iff `val` (tracing through zero-copy `Reshape`/`Bitcast` views) is backed by a dead
+/// in-graph intermediate (never an undonated `Op::Parameter` or `Op::Constant`) whose storage does
+/// not escape `rep_set` and does not alias any other operand of the replacement.
+fn is_dead_non_param_acc(
+    graph: &Graph,
+    index: &GraphIndex,
+    val: ValueId,
+    rep_set: &HashSet<NodeId>,
+    other_operands: &[SlotShape],
+) -> bool {
+    let other_roots: HashSet<ValueId> = other_operands
+        .iter()
+        .filter_map(|s| s.value)
+        .map(|v| storage_root_of(graph, index, v))
+        .collect();
+    let mut dead_nodes = rep_set.clone();
+    let mut cur = val;
+    let mut seen = HashSet::new();
+    while seen.insert(cur) {
+        if index.escapes(cur, &dead_nodes) {
+            return false;
+        }
+        let Some((pid, _)) = index.producer_of(cur) else {
+            return false;
+        };
+        let node = graph.node(pid);
+        match node.op {
+            Op::Parameter(_) | Op::Constant(_) => return false,
+            Op::Reshape | Op::Bitcast if node.operands.len() == 1 => {
+                dead_nodes.insert(pid);
+                cur = node.operands[0];
+            }
+            _ => return !other_roots.contains(&cur),
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,146 +1197,157 @@ fn try_fuse_batched_matmul(
     }
     push_layout(bm.a_val, bm.b_val, bm.a_km, bm.b_kn, Vec::new());
 
-    // Downstream epilogue forms preserving exact FP32 accumulator semantics.
+    // Downstream epilogue forms preserving exact `emit_epilogue_elem_f32` FP32 semantics:
+    // 1. Plain (+ optional narrow cast / residual add / accumulate)
+    // 2. Bias (`dot_f32 + broadcast(bias_f32[B, N])`, + optional narrow cast / residual add / accumulate)
+    // 3. Activation (`Silu` / `x*sigmoid(x)` / `Gelu` / `ReluSq`, + optional narrow cast / accumulate)
     let mut outcomes: Vec<BatchedOutcome> = Vec::new();
-    let dot_users = index.users_of(bm.out_val);
     let dot_bytes = graph.value_shape(bm.out_val).byte_size().unwrap_or(0);
-    if graph.value_shape(bm.out_val).dtype == Dtype::F32
-        && dot_users.len() == 1
-        && !index.is_graph_output(bm.out_val)
-    {
-        let user_id = dot_users[0];
-        if !claimed.contains(&user_id) {
-            let user = graph.node(user_id);
-            // 1a. Trailing narrowing cast `Convert(F32 -> Bf16/F16)` directly from FP32 accumulators.
-            if matches!(user.op, Op::Convert) && user.operands.as_slice() == [bm.out_val] && user.results.len() == 1 {
-                let conv_out = user.results[0];
-                let conv_sh = graph.value_shape(conv_out);
-                if matches!(conv_sh.dtype, Dtype::Bf16 | Dtype::F16)
-                    && conv_sh.num_elements() == graph.value_shape(bm.out_val).num_elements()
-                {
-                    let saved_s = launch_s + dot_bytes.saturating_mul(2) as f64 / bw;
-                    outcomes.push(BatchedOutcome {
-                        epilogue: GemmEpilogue::Plain,
-                        extra_ops: Vec::new(),
-                        out_val: conv_out,
-                        nodes: vec![dot_id, user_id],
-                        saved_s,
-                    });
-                }
-            }
-            // 1b. Residual add `dot_f32 + other_f32`, plus optional narrowing
-            //     `Convert_bf16/f16(dot_f32 + Convert_f32(res_bf16/f16))` (bit-identical to
-            //     `emit_epilogue_elem_f32`'s widen + `add.f32` + narrow store).
-            if matches!(user.op, Op::Binary(BinaryOp::Add)) && user.operands.len() == 2 && user.results.len() == 1 {
-                let other = if user.operands[0] == bm.out_val { user.operands[1] } else { user.operands[0] };
-                let add_out = user.results[0];
-                let add_shape = graph.value_shape(add_out);
-                let other_shape = graph.value_shape(other);
-                let no_cycle = |val: ValueId| {
-                    index
-                        .producer_of(val)
-                        .is_none_or(|(pid, _)| !index.reaches_any(graph, &[dot_id], &HashSet::from([pid])))
-                };
-                if other_shape.dtype == Dtype::F32
-                    && add_shape.dtype == Dtype::F32
-                    && other_shape.num_elements() == add_shape.num_elements()
-                {
-                    let add_users = index.users_of(add_out);
-                    if add_users.len() == 1
-                        && !index.is_graph_output(add_out)
-                        && !claimed.contains(&add_users[0])
-                        && matches!(graph.node(add_users[0]).op, Op::Convert)
-                        && graph.node(add_users[0]).operands.as_slice() == [add_out]
-                        && graph.node(add_users[0]).results.len() == 1
-                        && let Some((widen_id, _)) = index.producer_of(other)
-                        && !claimed.contains(&widen_id)
-                        && matches!(graph.node(widen_id).op, Op::Convert)
-                        && graph.node(widen_id).operands.len() == 1
-                    {
-                        let conv_id = add_users[0];
-                        let conv_out = graph.node(conv_id).results[0];
-                        let conv_sh = graph.value_shape(conv_out);
-                        let res_narrow = graph.node(widen_id).operands[0];
-                        let res_sh = graph.value_shape(res_narrow);
-                        if matches!(conv_sh.dtype, Dtype::Bf16 | Dtype::F16)
-                            && res_sh.dtype == conv_sh.dtype
-                            && res_sh.num_elements() == conv_sh.num_elements()
-                            && no_cycle(res_narrow)
-                        {
-                            let mut rep_nodes = vec![dot_id, user_id, conv_id];
-                            let mut saved_s = 2.0 * launch_s + dot_bytes.saturating_mul(4) as f64 / bw;
-                            let mut check_set: HashSet<NodeId> = rep_nodes.iter().copied().collect();
-                            check_set.insert(widen_id);
-                            if !index.escapes(other, &check_set) {
-                                rep_nodes.push(widen_id);
-                                let res_b = res_sh.byte_size().unwrap_or(0);
-                                let wide_b = other_shape.byte_size().unwrap_or(0);
-                                saved_s += launch_s + res_b.saturating_add(wide_b) as f64 / bw;
-                            }
-                            outcomes.push(BatchedOutcome {
-                                epilogue: GemmEpilogue::ResidualAdd,
-                                extra_ops: vec![SlotShape::bound(res_narrow, res_sh.dtype, vec![bm.batch, bm.m, bm.n])],
-                                out_val: conv_out,
-                                nodes: rep_nodes,
-                                saved_s,
-                            });
-                        }
-                    }
-                    if no_cycle(other) {
-                        let saved_s = launch_s + dot_bytes.saturating_mul(2) as f64 / bw;
-                        outcomes.push(BatchedOutcome {
-                            epilogue: GemmEpilogue::ResidualAdd,
-                            extra_ops: vec![SlotShape::bound(other, other_shape.dtype, vec![bm.batch, bm.m, bm.n])],
-                            out_val: add_out,
-                            nodes: vec![dot_id, user_id],
-                            saved_s,
-                        });
-                    }
-                }
+    collect_batched_trailing_outcomes(
+        graph,
+        index,
+        claimed,
+        target,
+        BatchedStage {
+            epilogue: GemmEpilogue::Plain,
+            cur_val: bm.out_val,
+            bias_op: None,
+            nodes: vec![dot_id],
+            helpers: Vec::new(),
+            saved_s: 0.0,
+            bm,
+        },
+        &mut outcomes,
+    );
+
+    if graph.value_shape(bm.out_val).dtype == Dtype::F32 && !index.is_graph_output(bm.out_val) {
+        // Stage 2: Bias `Add(dot_f32, Broadcast(bias_f32[B, N]))`.
+        if let &[uid] = index.users_of(bm.out_val)
+            && !claimed.contains(&uid)
+            && matches!(graph.node(uid).op, Op::Binary(BinaryOp::Add))
+            && graph.node(uid).operands.len() == 2
+            && graph.node(uid).results.len() == 1
+        {
+            let add = graph.node(uid);
+            let other = if add.operands[0] == bm.out_val { add.operands[1] } else { add.operands[0] };
+            let add_out = add.results[0];
+            if graph.value_shape(add_out).dtype == Dtype::F32
+                && graph.value_shape(add_out).num_elements() == graph.value_shape(bm.out_val).num_elements()
+                && let Some((bias_val, bias_helpers)) = match_batched_bias(graph, index, claimed, other, bm)
+            {
+                let bias_slot = SlotShape::bound(bias_val, Dtype::F32, vec![bm.batch, bm.n]);
+                collect_batched_trailing_outcomes(
+                    graph,
+                    index,
+                    claimed,
+                    target,
+                    BatchedStage {
+                        epilogue: GemmEpilogue::Bias,
+                        cur_val: add_out,
+                        bias_op: Some(bias_slot),
+                        nodes: vec![dot_id, uid],
+                        helpers: bias_helpers,
+                        saved_s: launch_s + dot_bytes.saturating_mul(2) as f64 / bw,
+                        bm,
+                    },
+                    &mut outcomes,
+                );
             }
         }
-    }
-    // Bare `rime.batched_gemm` / `rime.syrk`.
-    outcomes.push(BatchedOutcome {
-        epilogue: GemmEpilogue::Plain,
-        extra_ops: Vec::new(),
-        out_val: bm.out_val,
-        nodes: vec![dot_id],
-        saved_s: 0.0,
-    });
 
-    let mut candidates: Vec<(f64, usize, usize, Replacement)> = Vec::new();
+        // Stage 3: Activation (`Silu` / `x*sigmoid(x)` / `Gelu` / `ReluSq`).
+        if let Some((act_ep, act_out, act_nodes, act_helpers)) =
+            match_batched_activation(graph, index, claimed, bm.out_val)
+        {
+            let mut nodes = vec![dot_id];
+            nodes.extend(&act_nodes);
+            let act_saved_s = (act_nodes.len() as f64) * launch_s
+                + dot_bytes.saturating_mul((act_nodes.len() as u64).saturating_mul(2)) as f64 / bw;
+            collect_batched_trailing_outcomes(
+                graph,
+                index,
+                claimed,
+                target,
+                BatchedStage {
+                    epilogue: act_ep,
+                    cur_val: act_out,
+                    bias_op: None,
+                    nodes,
+                    helpers: act_helpers,
+                    saved_s: act_saved_s,
+                    bm,
+                },
+                &mut outcomes,
+            );
+        }
+    }
+
+    // Rank key: `(saved_s, rep_nodes.len(), is_syrk, ord)`.
+    let mut candidates: Vec<(f64, usize, bool, usize, Replacement)> = Vec::new();
     for layout in &layouts {
         let (a_val, b_val, a_km, b_kn) = (layout.a_val, layout.b_val, layout.a_km, layout.b_kn);
         for outcome in &outcomes {
             let (epilogue, out_val) = (outcome.epilogue, outcome.out_val);
-            let extra_ops = &outcome.extra_ops;
-            let mut rep_nodes = outcome.nodes.clone();
+            let mut rep_set: HashSet<NodeId> = outcome.nodes.iter().copied().collect();
             let mut saved_s = outcome.saved_s;
+
+            let extra_slots: Vec<SlotShape> = outcome
+                .bias_op
+                .iter()
+                .chain(outcome.res_op.iter())
+                .chain(outcome.acc_op.iter())
+                .cloned()
+                .collect();
+
+            // Absorb private helpers (bias broadcast/reshape, narrow-res widen, ReluSq zero const)
+            // in dependency order only when their results neither feed an operand of this
+            // replacement nor escape `rep_set`.
+            for &hid in &outcome.helpers {
+                if rep_set.contains(&hid) {
+                    continue;
+                }
+                let hres = graph.node(hid).results[0];
+                if hres == a_val
+                    || hres == b_val
+                    || extra_slots.iter().any(|s| s.value == Some(hres))
+                {
+                    continue;
+                }
+                let mut probe = rep_set.clone();
+                probe.insert(hid);
+                if !index.escapes(hres, &probe) {
+                    rep_set.insert(hid);
+                    if is_materialized_op(&graph.node(hid).op) {
+                        let hb = graph.value_shape(hres).byte_size().unwrap_or(0);
+                        saved_s += launch_s + hb.saturating_mul(2) as f64 / bw;
+                    }
+                }
+            }
+
             if !layout.trs.is_empty() {
-                let mut check_set: HashSet<NodeId> = rep_nodes.iter().copied().collect();
+                let mut check_set = rep_set.clone();
                 for &(tid, _, _) in &layout.trs {
                     check_set.insert(tid);
                 }
                 // Only unwrap a batched transpose when every unwrapped transpose in this layout
-                // variant is actually eliminated (neither read by `a_val`/`b_val`/`extra_ops` nor escaping).
+                // variant is actually eliminated (neither read by `a_val`/`b_val`/`extra_slots` nor escaping).
                 let all_dead = layout.trs.iter().all(|&(_, tv, _)| {
                     tv != a_val
                         && tv != b_val
-                        && !extra_ops.iter().any(|s| s.value == Some(tv))
+                        && !extra_slots.iter().any(|s| s.value == Some(tv))
                         && !index.escapes(tv, &check_set)
                 });
                 if !all_dead {
                     continue;
                 }
                 for &(tid, _, tbytes) in &layout.trs {
-                    rep_nodes.push(tid);
+                    rep_set.insert(tid);
                     saved_s += launch_s + tbytes.saturating_mul(2) as f64 / bw;
                 }
             }
+
+            let mut rep_nodes: Vec<NodeId> = rep_set.iter().copied().collect();
             rep_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-            rep_nodes.dedup();
 
             let out_shape = graph.value_shape(out_val);
             let Some(output_dtype) = wire_to_gemm_out_dtype(out_shape.dtype) else {
@@ -914,52 +1358,104 @@ fn try_fuse_batched_matmul(
             }
             let a_dims = if a_km { vec![bm.batch, bm.k, bm.m] } else { vec![bm.batch, bm.m, bm.k] };
             let b_dims = if b_kn { vec![bm.batch, bm.k, bm.n] } else { vec![bm.batch, bm.n, bm.k] };
+            let a_slot = SlotShape::bound(a_val, graph.value_shape(a_val).dtype, a_dims);
+            let b_slot = SlotShape::bound(b_val, graph.value_shape(b_val).dtype, b_dims);
+            let out_bytes = out_shape.byte_size().unwrap_or(0);
 
             // Symmetric `rime.syrk` halves FLOPs & TMA reads on `X @ X^T` / `X^T @ X` (including
-            // trailing narrow `Convert(F32 -> Bf16/F16)` and unwrapped self-transpose!).
+            // trailing narrow cast, unwrapped self-transpose, and exact per-element `accumulate=true`!).
             if matches!(epilogue, GemmEpilogue::Plain)
+                && outcome.bias_op.is_none()
+                && outcome.res_op.is_none()
                 && a_val == b_val
                 && a_km == b_kn
                 && m == n
                 && !options.accurate
-                && plan_syrk_with_facts(
-                    SyrkSpec {
-                        target_sm: target.target_sm,
-                        dtype: bm.mma_dtype,
-                        output_dtype,
-                        batch: Some(batch),
-                        m,
-                        k,
-                        a_km,
-                        accumulate: false,
-                        uses_pdl: false,
-                        requested_tile: 0,
-                    },
-                    target,
-                )
-                .is_ok()
             {
-                let mut attrs = vec![("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned()))];
-                if a_km {
-                    attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
+                let syrk_acc = outcome.acc_op.is_some();
+                let mut syrk_ops = vec![a_slot.clone()];
+                let syrk_inplace = outcome.acc_op.as_ref().is_some_and(|acc| {
+                    acc.value.is_some_and(|av| is_dead_non_param_acc(graph, index, av, &rep_set, &syrk_ops))
+                });
+                if let Some(ref acc) = outcome.acc_op {
+                    syrk_ops.push(acc.clone());
                 }
-                let ord = candidates.len();
-                candidates.push((
-                    saved_s,
-                    rep_nodes.len(),
-                    ord,
-                    Replacement::new(
-                        dot_id,
-                        rep_nodes.clone(),
-                        "rime.syrk",
-                        attrs,
-                        vec![SlotShape::bound(a_val, graph.value_shape(a_val).dtype, a_dims.clone())],
-                        vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.m])],
-                        saved_s,
-                    ),
-                ));
+                let syrk_rets = vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.m])];
+                if is_region_cycle_free(graph, index, &rep_nodes, syrk_ops.iter().filter_map(|s| s.value))
+                    && let Ok(planned) = plan_syrk_with_facts(
+                        SyrkSpec {
+                            target_sm: target.target_sm,
+                            dtype: bm.mma_dtype,
+                            output_dtype,
+                            batch: Some(batch),
+                            m,
+                            k,
+                            a_km,
+                            accumulate: syrk_acc,
+                            uses_pdl: false,
+                            requested_tile: 0,
+                        },
+                        target,
+                    )
+                    && validate_abi_slots(&planned.formal_abi, &syrk_ops, &syrk_rets, target)
+                {
+                    let mut attrs = vec![("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned()))];
+                    if a_km {
+                        attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
+                    }
+                    if syrk_acc {
+                        attrs.push(("accumulate".to_owned(), AttrVal::Bool(true)));
+                        if syrk_inplace {
+                            attrs.push(("inplace".to_owned(), AttrVal::Bool(true)));
+                        }
+                    }
+                    let syrk_saved = saved_s + if syrk_inplace { out_bytes as f64 / bw } else { 0.0 };
+                    let ord = candidates.len();
+                    candidates.push((
+                        syrk_saved,
+                        rep_nodes.len(),
+                        true,
+                        ord,
+                        Replacement::new(
+                            dot_id,
+                            rep_nodes.clone(),
+                            "rime.syrk",
+                            attrs,
+                            syrk_ops,
+                            syrk_rets,
+                            syrk_saved,
+                        ),
+                    ));
+                }
             }
 
+            let accumulate = outcome.acc_op.is_some();
+            let mut base_ops = vec![a_slot, b_slot];
+            if let Some(ref bias) = outcome.bias_op {
+                base_ops.push(bias.clone());
+            }
+            if let Some(ref res) = outcome.res_op {
+                base_ops.push(res.clone());
+            }
+            let bgemm_inplace = outcome.acc_op.as_ref().is_some_and(|acc| {
+                acc.value.is_some_and(|av| is_dead_non_param_acc(graph, index, av, &rep_set, &base_ops))
+            });
+            // For `Plain` / `Bias`, prefer `ResidualAdd` / `BiasResidualAdd` when `acc` is live or an
+            // undonated parameter; reserve `accumulate=true, inplace=true` for dead intermediates.
+            if accumulate
+                && matches!(epilogue, GemmEpilogue::Plain | GemmEpilogue::Bias)
+                && !bgemm_inplace
+            {
+                continue;
+            }
+            let mut operands = base_ops;
+            if let Some(ref acc) = outcome.acc_op {
+                operands.push(acc.clone());
+            }
+            let results = vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.n])];
+            if !is_region_cycle_free(graph, index, &rep_nodes, operands.iter().filter_map(|s| s.value)) {
+                continue;
+            }
             let spec = BatchedGemmSpec {
                 target_sm: target.target_sm,
                 dtype: bm.mma_dtype,
@@ -971,25 +1467,18 @@ fn try_fuse_batched_matmul(
                 k,
                 a_km,
                 b_kn,
-                accumulate: false,
+                accumulate,
                 uses_pdl: false,
                 accurate: options.accurate,
             };
-            if plan_batched_gemm_with_facts(spec, target).is_err() {
+            let Ok(planned) = plan_batched_gemm_with_facts(spec, target) else {
+                continue;
+            };
+            if !validate_abi_slots(&planned.formal_abi, &operands, &results, target) {
                 continue;
             }
-            let mut operands = vec![
-                SlotShape::bound(a_val, graph.value_shape(a_val).dtype, a_dims),
-                SlotShape::bound(b_val, graph.value_shape(b_val).dtype, b_dims),
-            ];
-            operands.extend(extra_ops.iter().cloned());
-            let ep_attr = match epilogue {
-                GemmEpilogue::Plain => "plain",
-                GemmEpilogue::ResidualAdd => "residual",
-                _ => epilogue.tag(),
-            };
             let mut attrs = vec![
-                ("epilogue".to_owned(), AttrVal::Str(ep_attr.to_owned())),
+                ("epilogue".to_owned(), AttrVal::Str(batched_epilogue_wire_name(epilogue).to_owned())),
                 ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
                 ("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned())),
             ];
@@ -999,10 +1488,18 @@ fn try_fuse_batched_matmul(
             if b_kn {
                 attrs.push(("b_layout".to_owned(), AttrVal::Str("kn".to_owned())));
             }
+            if accumulate {
+                attrs.push(("accumulate".to_owned(), AttrVal::Bool(true)));
+                if bgemm_inplace {
+                    attrs.push(("inplace".to_owned(), AttrVal::Bool(true)));
+                }
+            }
+            let bgemm_saved = saved_s + if bgemm_inplace { out_bytes as f64 / bw } else { 0.0 };
             let ord = candidates.len();
             candidates.push((
-                saved_s,
+                bgemm_saved,
                 rep_nodes.len(),
+                false,
                 ord,
                 Replacement::new(
                     dot_id,
@@ -1010,8 +1507,8 @@ fn try_fuse_batched_matmul(
                     "rime.batched_gemm",
                     attrs,
                     operands,
-                    vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.n])],
-                    saved_s,
+                    results,
+                    bgemm_saved,
                 ),
             ));
         }
@@ -1019,9 +1516,10 @@ fn try_fuse_batched_matmul(
     candidates.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    candidates.into_iter().map(|(_, _, _, rep)| rep).find(|rep| admit(rep))
+    candidates.into_iter().map(|(_, _, _, _, rep)| rep).find(|rep| admit(rep))
 }
 
 /// Schema default for `b_layout` on `rime.gemm` / `rime.grouped_gmm` (`schema.rs`: `"nk"` -> `false`).
