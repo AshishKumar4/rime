@@ -9174,7 +9174,7 @@ mod tests {
         let (rows, cols, streams) = (2usize, 4usize, 2usize);
         let mix_spec = MhcStreamMixSpec {
             target_sm: TargetSm::Sm103a,
-            kind: StreamMixKind::MhcMix,
+            kind: StreamMixKind::MhcResidualMix,
             io_dtype: ReductionIoDType::F32,
             branch_dtype: ReductionIoDType::F32,
             streams: streams as u32,

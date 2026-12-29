@@ -2540,7 +2540,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             ("rows_memblend_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false),
             ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, false),
             ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, true, false),
-            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcMix, ReductionIoDType::Bf16, false, true),
+            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, false, true),
         ] {
             let g = emit_mhc_stream_mix_ptx_with_options(
                 MhcStreamMixSpec {
