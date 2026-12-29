@@ -7634,11 +7634,6 @@ fn build_blackwell_tcgen05_attn_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
         "L_SM_EMPTY:".into(),
     ]);
-    if !double_buf_o && persistent && !skip_dead_warps {
-        body.push("@!%p_first_kv bra L_SM_HAVE_O;".into());
-        body.extend((0..16).map(|i| format!("mov.f32 %f_o{i}, 0f00000000;")));
-        body.push("L_SM_HAVE_O:".into());
-    }
     body.extend([
         "setp.eq.f32 %p_zero_l, %f_l, 0f00000000;".into(),
         "selp.f32 %f_l_safe, 0f3f800000, %f_l, %p_zero_l;".into(),
@@ -7762,7 +7757,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         let gate_mutates = spec.surface.gate.is_some() && !spec.writes_partials();
         for chunk in 0..o_chunks {
             let need_zero_skip = (!carried || skip_dead_warps)
-                && ((gate_mutates && chunk > 0) || (persistent && skip_dead_warps && chunk == 0));
+                && ((gate_mutates && chunk > 0) || (persistent && chunk == 0));
             let skip_lbl = if need_zero_skip {
                 format!("L_SM_ZERO_O_{chunk}")
             } else {

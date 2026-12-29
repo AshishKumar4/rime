@@ -10775,7 +10775,7 @@ fn emit_mma_sync_gemm_on(
         return;
     }
     for ks in 0..k_steps {
-        if ks > 0 && !double_b && n_groups >= 16 {
+        if ks > 0 && !double_b && !use_x4_b && n_groups >= 16 {
             body.push("bar.warp.sync 0xffffffff;".into());
         }
         let k_elem_off = ks * mk;
