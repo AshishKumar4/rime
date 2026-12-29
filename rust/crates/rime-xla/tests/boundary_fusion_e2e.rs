@@ -2446,4 +2446,128 @@ fn rows_gated_read_gather_row_and_channel_scan_e2e() {
         assert!(rep.attrs.iter().any(|(k, v)| k == "input_scale" && matches!(v, AttrVal::F64(x) if (*x as f32).to_bits() == 0.5f32.to_bits())));
         compile_admitted_replacement(target, rep);
     }
+
+    // 4. `rime.mhc_collapsed_norm` `formed=` fusion E2E: forward parted elementwise + mixed F32
+    //    weight, forward `jnp.stack`/`Concatenate` + `epilogue_hook=`, weightless forward `formed=`,
+    //    and backward `formed=` + parted `hook=`/`hook_outs=` all admit and compile through Stage 4.
+    {
+        // 4a. Forward parted elementwise `formed=` + mixed F32 weight (`io_dtype="bf16"` pinned).
+        let mut g = Graph::default();
+        let prev = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [64, 4 * 256]));
+        let delta = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [64, 4 * 256]));
+        let pre = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [64, 4]));
+        let w = add_param(&mut g, 3, Shape::new(FusionDtype::F32, [256]));
+        let st = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![prev, delta], vec![Shape::new(FusionDtype::Bf16, [64, 4 * 256])])[0];
+        let mhc = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![st, pre, w],
+            vec![
+                Shape::new(FusionDtype::Bf16, [64, 256]),
+                Shape::new(FusionDtype::Bf16, [64, 256]),
+                Shape::new(FusionDtype::F32, [64]),
+            ],
+        );
+        g.outputs = mhc;
+        let plan = rewrite_graph_admitted(&g, target, &cm02).expect("mhc fwd formed + mixed w");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, _)| k == "formed"));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "io_dtype" && *v == AttrVal::Str("bf16".into())));
+        compile_admitted_replacement(target, rep);
+
+        // 4b. Forward `jnp.stack`/`Concatenate` `formed=` + `epilogue_hook=` (both weighted and weightless).
+        for has_weight in [true, false] {
+            let mut g2 = Graph::default();
+            let s0 = add_param(&mut g2, 0, Shape::new(FusionDtype::Bf16, [64, 256]));
+            let s1 = add_param(&mut g2, 1, Shape::new(FusionDtype::Bf16, [64, 256]));
+            let pre2 = add_param(&mut g2, 2, Shape::new(FusionDtype::F32, [64, 2]));
+            let ep_s = add_param(&mut g2, 3, Shape::new(FusionDtype::Bf16, [64, 256]));
+            let r0 = add_node(&mut g2, Op::Reshape, vec![s0], vec![Shape::new(FusionDtype::Bf16, [64, 1, 256])])[0];
+            let r1 = add_node(&mut g2, Op::Reshape, vec![s1], vec![Shape::new(FusionDtype::Bf16, [64, 1, 256])])[0];
+            let cat = add_node(&mut g2, Op::Concatenate { dim: 1 }, vec![r0, r1], vec![Shape::new(FusionDtype::Bf16, [64, 2, 256])])[0];
+            let flat = add_node(&mut g2, Op::Reshape, vec![cat], vec![Shape::new(FusionDtype::Bf16, [64, 2 * 256])])[0];
+            let mut ops = vec![flat, pre2];
+            if has_weight {
+                ops.push(add_param(&mut g2, 4, Shape::new(FusionDtype::Bf16, [256])));
+            }
+            let mhc2 = add_node(
+                &mut g2,
+                Op::Composite {
+                    name: "rime.mhc_collapsed_norm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("streams".into(), AttrVal::I64(2)),
+                        ("backward".into(), AttrVal::Bool(false)),
+                        ("has_weight".into(), AttrVal::Bool(has_weight)),
+                    ],
+                },
+                ops,
+                vec![
+                    Shape::new(FusionDtype::Bf16, [64, 256]),
+                    Shape::new(FusionDtype::Bf16, [64, 256]),
+                    Shape::new(FusionDtype::F32, [64]),
+                ],
+            );
+            let out2 = add_node(&mut g2, Op::Binary(BinaryOp::Add), vec![mhc2[0], ep_s], vec![Shape::new(FusionDtype::Bf16, [64, 256])])[0];
+            g2.outputs = vec![out2, mhc2[1], mhc2[2]];
+            let plan2 = rewrite_graph_admitted(&g2, target, &cm02).expect("mhc concat formed + epilogue");
+            let [rep2] = &plan2.replacements[..] else { panic!("expected 1 replacement: {plan2:?}") };
+            assert!(rep2.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(rep2.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+            compile_admitted_replacement(target, rep2);
+        }
+
+        // 4c. Backward `formed=` + parted `hook=`/`hook_outs=` composed in exact ABI order.
+        let mut gb = Graph::default();
+        let s0 = add_param(&mut gb, 0, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let s1 = add_param(&mut gb, 1, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let pre_b = add_param(&mut gb, 2, Shape::new(FusionDtype::F32, [64, 2]));
+        let dy_b = add_param(&mut gb, 3, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let msq_b = add_param(&mut gb, 4, Shape::new(FusionDtype::F32, [64]));
+        let w_b = add_param(&mut gb, 5, Shape::new(FusionDtype::Bf16, [256]));
+        let cot_res = add_param(&mut gb, 6, Shape::new(FusionDtype::Bf16, [64, 2 * 256]));
+        let cat_b = add_node(&mut gb, Op::Concatenate { dim: 1 }, vec![s0, s1], vec![Shape::new(FusionDtype::Bf16, [64, 2 * 256])])[0];
+        let mhc_b = add_node(
+            &mut gb,
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(2)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![cat_b, pre_b, dy_b, msq_b, w_b],
+            vec![
+                Shape::new(FusionDtype::Bf16, [64, 2 * 256]),
+                Shape::new(FusionDtype::F32, [64, 2]),
+                Shape::new(FusionDtype::F32, [16, 256]),
+            ],
+        );
+        let d_sum = add_node(&mut gb, Op::Binary(BinaryOp::Add), vec![mhc_b[0], cot_res], vec![Shape::new(FusionDtype::Bf16, [64, 2 * 256])])[0];
+        gb.outputs = vec![d_sum, mhc_b[1], mhc_b[2]];
+        let plan_b = rewrite_graph_admitted(&gb, target, &cm02).expect("mhc bwd formed + cotangent");
+        let [rep_b] = &plan_b.replacements[..] else { panic!("expected 1 replacement: {plan_b:?}") };
+        assert!(rep_b.attrs.iter().any(|(k, _)| k == "formed"));
+        assert!(rep_b.attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(rep_b.attrs.iter().any(|(k, v)| k == "hook_outs" && *v == AttrVal::Str("parted".into())));
+        assert_eq!(
+            rep_b.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![
+                Some(pre_b), Some(dy_b), Some(msq_b), Some(w_b),
+                Some(s0), Some(s1),
+                Some(cot_res), Some(cot_res),
+            ]
+        );
+        compile_admitted_replacement(target, rep_b);
+    }
 }
