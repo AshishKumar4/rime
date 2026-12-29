@@ -52,7 +52,17 @@ pub(super) fn with_waits(program: &Program, waits: Vec<Vec<usize>>) -> Result<Pl
     place_users(program, users(program)?, waits)
 }
 
-fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
+/// Packs workspace offsets with precomputed `waits` without solving Dinic's lower bound, for
+/// candidate comparison where only `(offsets, bytes)` are used.
+pub(super) fn pack_with_waits(program: &Program, waits: &[Vec<usize>]) -> Result<(Vec<u64>, u64), PlanError> {
+    let users = users(program)?;
+    let tensors = workspace_tensors(program, &users)?;
+    let sizes: Vec<(usize, u64)> = tensors.iter().map(|&(t, (bytes, _))| (t, bytes)).collect();
+    let after = lifetimes(waits, &users, &sizes);
+    pack(program.tensors.len(), sizes, &after)
+}
+
+fn workspace_tensors(program: &Program, users: &[Vec<usize>]) -> Result<Vec<(usize, (u64, u64))>, PlanError> {
     let mut tensors = Vec::new();
     for (tensor, memory) in program.tensors.iter().enumerate() {
         let Memory::Workspace { bytes, least } = *memory else {
@@ -70,6 +80,11 @@ fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>
     }
     // As they come into use.
     tensors.sort_by_key(|&(tensor, _)| users[tensor][0]);
+    Ok(tensors)
+}
+
+fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
+    let tensors = workspace_tensors(program, &users)?;
     let least: Vec<(usize, u64)> = tensors.iter().map(|&(t, (_, least))| (t, least)).collect();
     let sizes: Vec<(usize, u64)> = tensors.iter().map(|&(t, (bytes, _))| (t, bytes)).collect();
     let after = lifetimes(&waits, &users, &sizes);
@@ -200,26 +215,35 @@ fn lifetimes(waits: &[Vec<usize>], users: &[Vec<usize>], tensors: &[(usize, u64)
             first -= 1;
         }
         let (earlier, rest) = later.split_at_mut(op);
+        let start_word = end / 64;
         for &prior in predecessors {
             let row = &mut earlier[prior];
             for nth in first..end {
                 row[nth / 64] |= 1 << (nth % 64);
             }
-            for (into, &from) in row.iter_mut().zip(&rest[0]) {
-                *into |= from;
+            if start_word < words {
+                for (into, &from) in row[start_word..].iter_mut().zip(&rest[0][start_word..]) {
+                    *into |= from;
+                }
             }
         }
     }
-    tensors.iter().map(|&(tensor, _)| {
-        let at = &users[tensor];
-        let mut all = later[at[0]].clone();
-        for &op in &at[1..] {
-            for (into, &from) in all.iter_mut().zip(&later[op]) {
-                *into &= from;
+    tensors
+        .iter()
+        .enumerate()
+        .map(|(idx, &(tensor, _))| {
+            let at = &users[tensor];
+            let start_word = idx / 64;
+            let mut all = vec![0u64; words];
+            all[start_word..].copy_from_slice(&later[at[0]][start_word..]);
+            for &op in &at[1..] {
+                for (into, &from) in all[start_word..].iter_mut().zip(&later[op][start_word..]) {
+                    *into &= from;
+                }
             }
-        }
-        all
-    }).collect()
+            all
+        })
+        .collect()
 }
 
 /// Next set bit in a row of the lifetime relation or its complement.
