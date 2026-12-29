@@ -910,6 +910,9 @@ jobs:
   proofs:
     name: Lean 4 proofs & audit
     needs: passed
+    permissions:
+      actions: read
+      contents: read
     if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_proofs == 'true' }}
     concurrency:
       group: proofs-${{ needs.passed.outputs.lane || github.run_id }}
@@ -923,12 +926,10 @@ jobs:
 
       - name: Restore Lean and Mathlib
         id: toolchains
-        uses: actions/cache/restore@v4
-        with:
-          path: &lean-toolchains |
-            ~/.cache/dew/verify/elan
-            ~/.cache/dew/verify/lake-packages
-          key: rime-lean-${{ hashFiles('rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEPT: &lean-kept rime-lean-${{ hashFiles('rust/lean/lakefile.toml', 'rust/lean/lake-manifest.json', 'rust/lean/lean-toolchain') }}
+        run: bash tools/ci/lean_toolchain.sh restore "$KEPT"
 
       # Saved on main only, so branch runs never duplicate 175 MB copies against the repo's 10 GB cache cap.
       - name: Restore the proofs built
@@ -940,14 +941,23 @@ jobs:
           restore-keys: rime-lean-built-
 
       - name: Build every proof and Rime.Audit
-        run: sh tools/aeneas_lean.sh --proofs ${{ steps.toolchains.outputs.cache-hit == 'true' && '--check' || '' }}
+        run: sh tools/aeneas_lean.sh --proofs ${{ steps.toolchains.outputs.hit == 'true' && '--check' || '' }}
+
+      - name: Pack Lean and Mathlib
+        if: github.ref == 'refs/heads/main' && steps.toolchains.outputs.hit != 'true'
+        env:
+          KEPT: *lean-kept
+        run: bash tools/ci/lean_toolchain.sh save "$KEPT"
 
       - name: Keep Lean and Mathlib
-        if: github.ref == 'refs/heads/main' && steps.toolchains.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.toolchains.outputs.hit != 'true'
+        uses: actions/upload-artifact@v4
         with:
-          path: *lean-toolchains
-          key: ${{ steps.toolchains.outputs.cache-primary-key }}
+          name: *lean-kept
+          path: ${{ runner.temp }}/lean-toolchain.tar.zst
+          compression-level: 0
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Keep the proofs built on main
         if: github.ref == 'refs/heads/main' && steps.lean-built.outputs.cache-hit != 'true'
