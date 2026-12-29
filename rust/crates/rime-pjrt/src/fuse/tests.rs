@@ -8101,8 +8101,8 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
         let got_dev = run(&dev, &inputs);
         let got_host = run(&host, &inputs);
         assert_eq!(got_dev, got_host, "reverse={is_reverse}");
-        let out: Vec<i32> = got_host[0][0].chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
-        let carry: Vec<i32> = got_host[0][1].chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+        let out: Vec<i32> = got_host[0][0].as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
+        let carry: Vec<i32> = got_host[0][1].as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
         // Row 0 (`xs = [1, 2, 3, 4, 5]`, `init = 10`):
         if is_reverse {
             assert_eq!(&out[0..5], &[25, 24, 22, 19, 15]);
@@ -8327,7 +8327,7 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
         let got_host = run(&host, &inputs);
         assert_eq!(got_dev, got_host, "multi-carry reverse={is_reverse}");
         let read_i32s = |bytes: &[u8]| -> Vec<i32> {
-            bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect()
+            bytes.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect()
         };
         let out0 = read_i32s(&got_host[0][0]);
         let out1 = read_i32s(&got_host[0][1]);

@@ -1132,6 +1132,18 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
     assert_eq!(err.code, crate::Code::InvalidArgument);
 }
 
+fn int_opt(name: &'static str, value: i64) -> PJRT_NamedValue {
+    PJRT_NamedValue {
+        struct_size: size_of::<PJRT_NamedValue>(),
+        extension_start: null_mut(),
+        name: name.as_ptr().cast(),
+        name_size: name.len(),
+        type_: PJRT_NamedValue_kInt64,
+        value: PJRT_NamedValue_Value { int64_value: value },
+        value_size: 1,
+    }
+}
+
 #[test]
 fn multi_process_c_abi_guards_callbacks_and_process_info_struct_size() {
     let client = open();
@@ -1181,15 +1193,6 @@ fn multi_process_c_abi_guards_callbacks_and_process_info_struct_size() {
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 
     // Multi-process client creation without KV callbacks fails cleanly with InvalidArgument.
-    let int_opt = |name: &'static str, value: i64| PJRT_NamedValue {
-        struct_size: size_of::<PJRT_NamedValue>(),
-        extension_start: null_mut(),
-        name: name.as_ptr().cast(),
-        name_size: name.len(),
-        type_: PJRT_NamedValue_kInt64,
-        value: PJRT_NamedValue_Value { int64_value: value },
-        value_size: 1,
-    };
     let numbers = [3i64, 1];
     let opts = [
         PJRT_NamedValue {
@@ -1334,15 +1337,6 @@ fn multi_process_c_abi_exposes_process_indices_addressable_ranks_and_zero_kv_on_
             let kv_ref = &kv;
             let barrier = &created;
             scope.spawn(move || unsafe {
-                let int_opt = |name: &'static str, value: i64| PJRT_NamedValue {
-                    struct_size: size_of::<PJRT_NamedValue>(),
-                    extension_start: null_mut(),
-                    name: name.as_ptr().cast(),
-                    name_size: name.len(),
-                    type_: PJRT_NamedValue_kInt64,
-                    value: PJRT_NamedValue_Value { int64_value: value },
-                    value_size: 1,
-                };
                 let opts = [int_opt("node_id", i64::from(process)), int_opt("num_nodes", 2)];
                 let kv_ptr = std::ptr::from_ref(kv_ref).cast_mut().cast::<c_void>();
                 let mut create: PJRT_Client_Create_Args = std::mem::zeroed();
