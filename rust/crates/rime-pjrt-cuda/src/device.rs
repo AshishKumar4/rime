@@ -571,17 +571,16 @@ impl Memory for CudaMemory {
         let (staging, mut work) = if tensor.is_pinned_host() && after.is_ok() {
             let mut work = lock(&self.device.work);
             work.release_finished().map_err(failed)?;
-            let mut bytes = vec![0u8; len];
             let direct = {
                 let mut reads = lock(&self.device.reads);
-                tensor.copy_pinned_to_host(&mut reads, at, &mut bytes)
+                tensor.read_pinned_to_host(&mut reads, at, len)
             };
             match direct {
-                Ok(true) => {
+                Ok(Some(bytes)) => {
                     drop(work);
                     return Ok(self.device.ends.delivery(after, move |then| then(&bytes)));
                 }
-                Ok(false)
+                Ok(None)
                 | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {
                     (self.device.gpu.transfer_staging(len).map_err(failed)?, work)
                 }
@@ -2402,6 +2401,8 @@ mod tests {
             let mut pin_got = [0; 6];
             pinned.read(1, &mut pin_got).unwrap();
             assert_eq!(pin_got, [device as u8; 6]);
+            // Oversized length on a tiny pinned tensor must fail range validation before allocating.
+            assert!(pinned.start_read(0, usize::MAX, &Event::over(Ok(()))).is_err());
             let (pin_tell, pin_told) = channel();
             let pin_delivery = pinned.start_read(2, 4, &offload).unwrap();
             let pin_overwrite = pinned.write(&[0x55; 8]).unwrap();

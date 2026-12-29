@@ -77,7 +77,7 @@ impl Tensor {
         stream: &mut Stream,
         at: usize,
         len: usize,
-        read: impl FnOnce(&[u8]),
+        read: impl FnOnce(&[u8]) -> Result<(), RuntimeError>,
     ) -> Result<bool, RuntimeError> {
         let bytes = self.storage.len_bytes();
         if at.checked_add(len).is_none_or(|end| end > bytes) {
@@ -99,8 +99,9 @@ impl Tensor {
         // prior GPU write on `stream`, `ptr.0` owns `bytes` pinned bytes for the lifetime of
         // `self.storage`, and `at + len <= bytes`.
         let src = unsafe { std::slice::from_raw_parts(ptr.0.add(at), len) };
-        read(src);
+        let res = read(src);
         drop(lease);
+        res?;
         Ok(true)
     }
 
@@ -114,7 +115,32 @@ impl Tensor {
         at: usize,
         into: &mut [u8],
     ) -> Result<bool, RuntimeError> {
-        self.with_pinned_host_slice(stream, at, into.len(), |src| into.copy_from_slice(src))
+        self.with_pinned_host_slice(stream, at, into.len(), |src| {
+            into.copy_from_slice(src);
+            Ok(())
+        })
+    }
+
+    /// Snapshots `[at..at + len)` directly from host RAM when this tensor resides in
+    /// device-mapped pinned host memory, validating bounds and acquiring the read lease before
+    /// fallibly reserving host memory (`RuntimeError::OutOfMemory { host: true, .. }` on OOM).
+    pub fn read_pinned_to_host(
+        &self,
+        stream: &mut Stream,
+        at: usize,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, RuntimeError> {
+        let mut out = Vec::<u8>::new();
+        let copied = self.with_pinned_host_slice(stream, at, len, |src| {
+            out.try_reserve_exact(len).map_err(|_| RuntimeError::OutOfMemory {
+                device: self.storage.context().cu_device(),
+                bytes: len as u64,
+                host: true,
+            })?;
+            out.extend_from_slice(src);
+            Ok(())
+        })?;
+        Ok(copied.then_some(out))
     }
 
     pub fn contract(&self) -> BufferContract {
@@ -173,13 +199,18 @@ impl Tensor {
         let elements = bytes / size_of::<T>();
         let mut out = Vec::<T>::new();
         if self.with_pinned_host_slice(stream, 0, bytes, |src| {
-            out.reserve_exact(elements);
+            out.try_reserve_exact(elements).map_err(|_| RuntimeError::OutOfMemory {
+                device: self.storage.context().cu_device(),
+                bytes: bytes as u64,
+                host: true,
+            })?;
             // SAFETY: `out` has capacity for `elements` items (`bytes` bytes), `src` is disjoint
             // pinned host memory, and `T: AnyBitPattern` is valid for every bit pattern.
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes);
                 out.set_len(elements);
             }
+            Ok(())
         })? {
             return Ok(out);
         }
