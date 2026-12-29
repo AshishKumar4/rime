@@ -1216,7 +1216,7 @@ fn plan_chunked_prefix_scan_inner(
         RowLaunchPlan {
             threads_per_block: threads,
             warps_per_block: warps,
-            vec_elems: 1,
+            vec_elems: 4,
             reduce_scratch_bytes: 0,
             stage_smem_bytes: 0,
             total_smem_bytes: 0,
@@ -1278,26 +1278,32 @@ fn plan_chunked_prefix_scan_inner(
         scalar_rules.push(ScalarParamRule::Any);
     }
     let sizes = ["p_rows", "p_len", "p_channels"];
-    for dim in u8::from(channels_last)..rank {
+    for dim in 0..rank {
         let name = sizes[usize::from(dim)];
         params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
         param_roles.push(FormalParamRole::ScalarU32);
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim });
     }
 
-    let grid2 = if channels_last {
-        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 2, div: threads, mul: 1, max: 65_535 }
+    let grid_rules = if channels_last {
+        // Place adjacent channels on `grid.x` (4 floats/thread) so concurrent CTAs sweep across
+        // all HBM/L2 slices rather than camping on one channel stride across rows.
+        [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: 2, div: threads * 4, mul: 1 },
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 1, div: tile_elems, mul: 1, max: 65_535 },
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 65_535 },
+        ]
     } else {
-        GridDimRule::Fixed(1)
+        [
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 1, div: tile_elems, mul: 1, max: 65_535 },
+            GridDimRule::Fixed(1),
+        ]
     };
     let formal_abi = plain_row_abi(PlainRowAbi {
         param_roles, scalar_rules, arg_specs, ret_specs,
         threads_per_block: threads,
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 1, div: tile_elems, mul: 1, max: 65_535 },
-            grid2,
-        ],
+        grid_rules,
         smem_bytes: plan.total_smem_bytes,
     });
     let planned = plan_row_kernel(
@@ -1358,6 +1364,228 @@ pub fn emit_channel_prefix_scan(
     emit_channel_scan_with_terms(spec, facts, ScanTerms::default())
 }
 
+fn channel_reg_operand(prefix: &str, base: u32, lanes: u32) -> String {
+    if lanes == 4 {
+        format!(
+            "{{{}{}, {}{}, {}{}, {}{}}}",
+            prefix,
+            base,
+            prefix,
+            base + 1,
+            prefix,
+            base + 2,
+            prefix,
+            base + 3,
+        )
+    } else {
+        format!("{prefix}{base}")
+    }
+}
+
+/// Emits the `(row, tile, token)` scan loops for one channel vector (`lanes == 4` with `v4.f32`
+/// or `lanes == 1` scalar fallback for non-multiple-of-4 trailing widths).
+#[allow(clippy::too_many_arguments)]
+fn emit_channel_scan_rows(
+    body: &mut Vec<String>,
+    spec: ChunkedPrefixScanSpec,
+    terms: ScanTerms,
+    fields: &[&str],
+    id_a: &str,
+    id_b: &str,
+    tag: &str,
+    tile: u32,
+    lanes: u32,
+    loads: u32,
+) {
+    let ld = if lanes == 4 { "ld.global.v4.f32" } else { "ld.global.f32" };
+    let st = if lanes == 4 { "st.global.v4.f32" } else { "st.global.f32" };
+    let advance = if spec.reverse { "sub" } else { "add" };
+    body.extend([
+        "shl.b64 %rd_c, %rd_c_idx, 2;".into(),
+        "mov.u32 %r_row, %ctaid.z;".into(),
+        format!("L_{tag}_ROW:"),
+        "setp.ge.u32 %p_done, %r_row, %r_rows;".into(),
+        format!("@%p_done bra L_{tag}_ROW_DONE;"),
+        "mul.wide.u32 %rd_row, %r_row, %r_len;".into(),
+        "mul.wide.u32 %rd_tot, %r_row, %r_ntiles;".into(),
+        "mov.u32 %r_tile, %ctaid.y;".into(),
+        format!("L_{tag}_TILE:"),
+        "setp.ge.u32 %p_done, %r_tile, %r_ntiles;".into(),
+        format!("@%p_done bra L_{tag}_TILE_DONE;"),
+        format!("mul.lo.u32 %r_first, %r_tile, {tile};"),
+        "sub.u32 %r_count, %r_len, %r_first;".into(),
+        format!("min.u32 %r_count, %r_count, {tile};"),
+    ]);
+    if spec.has_carry_in || spec.emit_chunk_totals {
+        body.push("cvt.u64.u32 %rd_index, %r_tile;".into());
+        body.push("add.u64 %rd_index, %rd_tot, %rd_index;".into());
+        body.push("mad.lo.u64 %rd_slot, %rd_index, %rd_step, %rd_c;".into());
+    }
+    for field in fields {
+        if spec.has_carry_in {
+            body.push(format!("add.u64 %rd_ptr, %rd_carry_{field}, %rd_slot;"));
+            let dst = channel_reg_operand(&format!("%f_carry_{field}"), 0, lanes);
+            body.push(format!("{ld} {dst}, [%rd_ptr];"));
+        } else {
+            let id = if *field == "a" { id_a } else { id_b };
+            for lane in 0..lanes {
+                body.push(format!("mov.f32 %f_carry_{field}{lane}, {id};"));
+            }
+        }
+    }
+    if spec.reverse {
+        body.push("sub.u32 %r_first, %r_len, %r_first;".into());
+        body.push("sub.u32 %r_first, %r_first, 1;".into());
+    }
+    body.push("cvt.u64.u32 %rd_index, %r_first;".into());
+    body.push("add.u64 %rd_index, %rd_row, %rd_index;".into());
+    body.push("mad.lo.u64 %rd_pos, %rd_index, %rd_step, %rd_c;".into());
+    if terms.masked {
+        body.push("mad.lo.u64 %rd_zero, %rd_index, 4, %rd_mask;".into());
+    }
+    body.push(format!("L_{tag}_TOKENS:"));
+    body.push("mov.u64 %rd_out_pos, %rd_pos;".into());
+    for i in 0..loads {
+        body.push(format!("setp.gt.u32 %p_in{i}, %r_count, {i};"));
+        for field in fields {
+            body.push(format!("add.u64 %rd_ptr, %rd_{field}, %rd_pos;"));
+            let dst = channel_reg_operand(&format!("%f_{field}"), i * 4, lanes);
+            body.push(format!("@%p_in{i} {ld} {dst}, [%rd_ptr];"));
+        }
+        if terms.addend {
+            body.push("add.u64 %rd_ptr, %rd_addend, %rd_pos;".into());
+            let dst = channel_reg_operand("%f_add", i * 4, lanes);
+            body.push(format!("@%p_in{i} {ld} {dst}, [%rd_ptr];"));
+        }
+        if terms.masked {
+            body.push(format!("@%p_in{i} ld.global.f32 %f_mask{i}, [%rd_zero];"));
+            body.push(format!("{advance}.u64 %rd_zero, %rd_zero, 4;"));
+        }
+        body.push(format!("{advance}.u64 %rd_pos, %rd_pos, %rd_step;"));
+    }
+    for i in 0..loads {
+        body.push(format!("@!%p_in{i} bra L_{tag}_TOTAL;"));
+        if terms.masked {
+            body.push(format!("setp.ne.f32 %p_zero, %f_mask{i}, 0f00000000;"));
+        }
+        for lane in 0..lanes {
+            let idx = i * 4 + lane;
+            if terms.addend {
+                body.push(format!("add.f32 %f_b{idx}, %f_b{idx}, %f_add{idx};"));
+            }
+            if terms.scale_bits != 1.0f32.to_bits() {
+                body.push(format!("mul.f32 %f_b{idx}, %f_b{idx}, 0f{:08X};", terms.scale_bits));
+            }
+            if terms.masked && !spec.reverse {
+                body.push(format!("@%p_zero mov.f32 %f_b{idx}, 0f00000000;"));
+            }
+        }
+        let store = |body: &mut Vec<String>| {
+            for field in fields {
+                body.push(format!("add.u64 %rd_ptr, %rd_out_{field}, %rd_out_pos;"));
+                if terms.masked && spec.reverse && *field == "b" {
+                    for lane in 0..lanes {
+                        body.push(format!(
+                            "selp.f32 %f_proj{lane}, 0f00000000, %f_carry_b{lane}, %p_zero;"
+                        ));
+                    }
+                    let src = channel_reg_operand("%f_proj", 0, lanes);
+                    body.push(format!("{st} [%rd_ptr], {src};"));
+                } else {
+                    let src = channel_reg_operand(&format!("%f_carry_{field}"), 0, lanes);
+                    body.push(format!("{st} [%rd_ptr], {src};"));
+                }
+            }
+        };
+        if spec.exclusive {
+            store(body);
+        }
+        for lane in 0..lanes {
+            let idx = i * 4 + lane;
+            let (ca, cb) = (format!("%f_carry_a{lane}"), format!("%f_carry_b{lane}"));
+            let (ra, rb) = (format!("%f_a{idx}"), format!("%f_b{idx}"));
+            emit_scan_combine(body, spec.op, (&ca, &cb), (&ra, &rb), (&ca, &cb));
+        }
+        if !spec.exclusive {
+            store(body);
+        }
+        body.push(format!("{advance}.u64 %rd_out_pos, %rd_out_pos, %rd_step;"));
+    }
+    body.push(format!("sub.u32 %r_count, %r_count, {loads};"));
+    body.push("setp.ne.u32 %p_done, %r_count, 0;".into());
+    body.push(format!("@%p_done bra L_{tag}_TOKENS;"));
+    body.push(format!("L_{tag}_TOTAL:"));
+    if spec.emit_chunk_totals {
+        for field in fields {
+            body.push(format!("add.u64 %rd_ptr, %rd_tot_{field}, %rd_slot;"));
+            let src = channel_reg_operand(&format!("%f_carry_{field}"), 0, lanes);
+            body.push(format!("{st} [%rd_ptr], {src};"));
+        }
+    }
+    body.extend([
+        "sub.u32 %r_rem, %r_ntiles, %r_tile;".into(),
+        "add.u32 %r_tile, %r_tile, %r_gy;".into(),
+        "setp.gt.u32 %p_done, %r_rem, %r_gy;".into(),
+        format!("@%p_done bra L_{tag}_TILE;"),
+        format!("L_{tag}_TILE_DONE:"),
+        "sub.u32 %r_rem, %r_rows, %r_row;".into(),
+        "add.u32 %r_row, %r_row, %r_gz;".into(),
+        "setp.gt.u32 %p_done, %r_rem, %r_gz;".into(),
+        format!("@%p_done bra L_{tag}_ROW;"),
+        format!("L_{tag}_ROW_DONE:"),
+    ]);
+}
+
+/// Walks `grid.x` in contiguous 64-bit lane units (`cx * threads + tid`, stride `gx * threads`),
+/// invoking `emit_body(body, 4)` when `channels % 4 == 0` (`%rd_c_idx = lane * 4 < channels`) and
+/// `emit_body(body, 1)` otherwise (`%rd_c_idx = lane < channels`).
+fn emit_channel_grid_walk(
+    body: &mut Vec<String>,
+    threads: u32,
+    cx_src: &str,
+    gx_src: &str,
+    mut emit_body: impl FnMut(&mut Vec<String>, u32),
+) {
+    body.extend([
+        format!("mov.u32 %r_gx, {gx_src};"),
+        "mov.u32 %r_tid, %tid.x;".into(),
+        format!("mov.u32 %r_cx, {cx_src};"),
+        "cvt.u64.u32 %rd_channels, %r_channels;".into(),
+        format!("mul.wide.u32 %rd_c0, %r_cx, {threads};"),
+        "cvt.u64.u32 %rd_c, %r_tid;".into(),
+        "add.u64 %rd_c0, %rd_c0, %rd_c;".into(),
+        format!("mul.wide.u32 %rd_stride, %r_gx, {threads};"),
+        "shl.b64 %rd_step, %rd_channels, 2;".into(),
+        "and.b32 %r_rem, %r_channels, 3;".into(),
+        "setp.ne.u32 %p_done, %r_rem, 0;".into(),
+        "@%p_done bra L_SC_ENTRY;".into(),
+        "shr.u64 %rd_limit, %rd_channels, 2;".into(),
+        "setp.ge.u64 %p_done, %rd_c0, %rd_limit;".into(),
+        "@%p_done bra L_exit;".into(),
+        "L_V4_CHANNEL:".into(),
+        "shl.b64 %rd_c_idx, %rd_c0, 2;".into(),
+    ]);
+    emit_body(body, 4);
+    body.extend([
+        "add.u64 %rd_c0, %rd_c0, %rd_stride;".into(),
+        "setp.lt.u64 %p_done, %rd_c0, %rd_limit;".into(),
+        "@%p_done bra L_V4_CHANNEL;".into(),
+        "bra L_exit;".into(),
+        "L_SC_ENTRY:".into(),
+        "setp.ge.u64 %p_done, %rd_c0, %rd_channels;".into(),
+        "@%p_done bra L_exit;".into(),
+        "L_SC_CHANNEL:".into(),
+        "mov.u64 %rd_c_idx, %rd_c0;".into(),
+    ]);
+    emit_body(body, 1);
+    body.extend([
+        "add.u64 %rd_c0, %rd_c0, %rd_stride;".into(),
+        "setp.lt.u64 %p_done, %rd_c0, %rd_channels;".into(),
+        "@%p_done bra L_SC_CHANNEL;".into(),
+        "L_exit:".into(),
+    ]);
+}
+
 /// Load and scale the terms before advancing the channel carries.
 pub fn emit_channel_scan_with_terms(
     spec: ChunkedPrefixScanSpec,
@@ -1369,6 +1597,7 @@ pub fn emit_channel_scan_with_terms(
     let tile = threads * 4;
     let affine = spec.op == PrefixScanOp::Affine;
     let fields = if affine { &["a", "b"][..] } else { &["b"][..] };
+    let loads: u32 = if affine { 2 } else { 4 };
     let (id_a, id_b) = scan_identity(spec.op);
     let mut body = Vec::new();
     if spec.uses_pdl {
@@ -1393,132 +1622,19 @@ pub fn emit_channel_scan_with_terms(
         }
     }
     body.extend([
+        "ld.param.u32 %r_rows, [p_rows];".into(),
         "ld.param.u32 %r_len, [p_len];".into(),
         "ld.param.u32 %r_channels, [p_channels];".into(),
-        "mov.u32 %r_row, %ctaid.x;".into(),
         "mov.u32 %r_gy, %nctaid.y;".into(),
-        "mov.u32 %r_c, %ctaid.z;".into(),
-        "mov.u32 %r_stride, %nctaid.z;".into(),
-        "mov.u32 %r_tid, %tid.x;".into(),
-        format!("mad.lo.u32 %r_c, %r_c, {threads}, %r_tid;"),
-        format!("mul.lo.u32 %r_stride, %r_stride, {threads};"),
+        "mov.u32 %r_gz, %nctaid.z;".into(),
         "sub.u32 %r_ntiles, %r_len, 1;".into(),
         format!("div.u32 %r_ntiles, %r_ntiles, {tile};"),
         "add.u32 %r_ntiles, %r_ntiles, 1;".into(),
-        "setp.ge.u32 %p_done, %r_c, %r_channels;".into(),
-        "@%p_done bra L_exit;".into(),
-        "mul.wide.u32 %rd_row, %r_row, %r_len;".into(),
-        "mul.wide.u32 %rd_tot, %r_row, %r_ntiles;".into(),
-        "cvt.u64.u32 %rd_step, %r_channels;".into(),
-        "shl.b64 %rd_step, %rd_step, 2;".into(),
-        "L_CHANNEL:".into(),
-        "cvt.u64.u32 %rd_c, %r_c;".into(),
-        "shl.b64 %rd_c, %rd_c, 2;".into(),
-        "mov.u32 %r_tile, %ctaid.y;".into(),
-        "L_TILE:".into(),
-        format!("mul.lo.u32 %r_first, %r_tile, {tile};"),
-        "sub.u32 %r_count, %r_len, %r_first;".into(),
-        format!("min.u32 %r_count, %r_count, {tile};"),
     ]);
-    if spec.has_carry_in || spec.emit_chunk_totals {
-        body.push("cvt.u64.u32 %rd_index, %r_tile;".into());
-        body.push("add.u64 %rd_index, %rd_tot, %rd_index;".into());
-        body.push("mad.lo.u64 %rd_slot, %rd_index, %rd_step, %rd_c;".into());
-    }
-    for field in fields {
-        if spec.has_carry_in {
-            body.push(format!("add.u64 %rd_ptr, %rd_carry_{field}, %rd_slot;"));
-            body.push(format!("ld.global.f32 %f_carry_{field}, [%rd_ptr];"));
-        } else {
-            let id = if *field == "a" { id_a } else { id_b };
-            body.push(format!("mov.f32 %f_carry_{field}, {id};"));
-        }
-    }
-    if spec.reverse {
-        body.push("sub.u32 %r_first, %r_len, %r_first;".into());
-        body.push("sub.u32 %r_first, %r_first, 1;".into());
-    }
-    body.push("cvt.u64.u32 %rd_index, %r_first;".into());
-    body.push("add.u64 %rd_index, %rd_row, %rd_index;".into());
-    body.push("mad.lo.u64 %rd_pos, %rd_index, %rd_step, %rd_c;".into());
-    if terms.masked {
-        body.push("mad.lo.u64 %rd_zero, %rd_index, 4, %rd_mask;".into());
-    }
-    body.push("L_TOKENS:".into());
-    let advance = if spec.reverse { "sub" } else { "add" };
-    const LOADS: u32 = 8;
-    for i in 0..LOADS {
-        body.push(format!("setp.gt.u32 %p_in{i}, %r_count, {i};"));
-        body.push(format!("mov.u64 %rd_at{i}, %rd_pos;"));
-        for field in fields {
-            body.push(format!("add.u64 %rd_ptr, %rd_{field}, %rd_pos;"));
-            body.push(format!("@%p_in{i} ld.global.f32 %f_{field}{i}, [%rd_ptr];"));
-        }
-        if terms.addend {
-            body.push("add.u64 %rd_ptr, %rd_addend, %rd_pos;".into());
-            body.push(format!("@%p_in{i} ld.global.f32 %f_add{i}, [%rd_ptr];"));
-        }
-        if terms.masked {
-            body.push(format!("@%p_in{i} ld.global.f32 %f_mask{i}, [%rd_zero];"));
-            body.push(format!("{advance}.u64 %rd_zero, %rd_zero, 4;"));
-        }
-        body.push(format!("{advance}.u64 %rd_pos, %rd_pos, %rd_step;"));
-    }
-    for i in 0..LOADS {
-        body.push(format!("@!%p_in{i} bra L_TOTAL;"));
-        if terms.addend {
-            body.push(format!("add.f32 %f_b{i}, %f_b{i}, %f_add{i};"));
-        }
-        if terms.scale_bits != 1.0f32.to_bits() {
-            body.push(format!("mul.f32 %f_b{i}, %f_b{i}, 0f{:08X};", terms.scale_bits));
-        }
-        if terms.masked {
-            body.push(format!("setp.ne.f32 %p_zero, %f_mask{i}, 0f00000000;"));
-            if !spec.reverse {
-                body.push(format!("@%p_zero mov.f32 %f_b{i}, 0f00000000;"));
-            }
-        }
-        let store = |body: &mut Vec<String>| {
-            for field in fields {
-                body.push(format!("add.u64 %rd_ptr, %rd_out_{field}, %rd_at{i};"));
-                if terms.masked && spec.reverse && *field == "b" {
-                    body.push("selp.f32 %f_projected, 0f00000000, %f_carry_b, %p_zero;".into());
-                    body.push("st.global.f32 [%rd_ptr], %f_projected;".into());
-                } else {
-                    body.push(format!("st.global.f32 [%rd_ptr], %f_carry_{field};"));
-                }
-            }
-        };
-        if spec.exclusive {
-            store(&mut body);
-        }
-        emit_scan_combine(
-            &mut body, spec.op, ("%f_carry_a", "%f_carry_b"), (&format!("%f_a{i}"), &format!("%f_b{i}")), ("%f_carry_a", "%f_carry_b"),
-        );
-        if !spec.exclusive {
-            store(&mut body);
-        }
-    }
-    body.push(format!("sub.u32 %r_count, %r_count, {LOADS};"));
-    body.push("setp.ne.u32 %p_done, %r_count, 0;".into());
-    body.push("@%p_done bra L_TOKENS;".into());
-    body.push("L_TOTAL:".into());
-    if spec.emit_chunk_totals {
-        for field in fields {
-            body.push(format!("add.u64 %rd_ptr, %rd_tot_{field}, %rd_slot;"));
-            body.push(format!("st.global.f32 [%rd_ptr], %f_carry_{field};"));
-        }
-    }
-    body.extend([
-        "add.u32 %r_tile, %r_tile, %r_gy;".into(),
-        "setp.lt.u32 %p_done, %r_tile, %r_ntiles;".into(),
-        "@%p_done bra L_TILE;".into(),
-        "sub.u32 %r_count, %r_channels, %r_c;".into(),
-        "add.u32 %r_c, %r_c, %r_stride;".into(),
-        "setp.gt.u32 %p_done, %r_count, %r_stride;".into(),
-        "@%p_done bra L_CHANNEL;".into(),
-        "L_exit:".into(),
-    ]);
+    emit_channel_grid_walk(&mut body, threads, "%ctaid.x", "%nctaid.x", |body, lanes| {
+        let tag = if lanes == 4 { "V4" } else { "SC" };
+        emit_channel_scan_rows(body, spec, terms, fields, id_a, id_b, tag, tile, lanes, loads);
+    });
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
         body.push("griddepcontrol.launch_dependents;".into());
@@ -1527,27 +1643,38 @@ pub fn emit_channel_scan_with_terms(
     let mut regs = vec![
         PtxRegDecl::Named { ty: PtxType::U64, names: pointers },
         PtxRegDecl::named(PtxType::U32, &[
-            "%r_len", "%r_channels", "%r_row", "%r_c", "%r_stride", "%r_tid", "%r_tile", "%r_gy", "%r_first",
-            "%r_ntiles", "%r_count",
+            "%r_rows", "%r_len", "%r_channels", "%r_row", "%r_cx", "%r_tid",
+            "%r_tile", "%r_gx", "%r_gy", "%r_gz", "%r_first", "%r_ntiles", "%r_count", "%r_rem",
         ]),
         PtxRegDecl::named(PtxType::U64, &[
+            "%rd_channels", "%rd_limit", "%rd_c0", "%rd_c_idx", "%rd_stride",
             "%rd_row", "%rd_tot", "%rd_step", "%rd_c", "%rd_index", "%rd_slot", "%rd_ptr", "%rd_pos",
+            "%rd_out_pos",
         ]),
-        PtxRegDecl::named(PtxType::F32, &["%f_carry_a", "%f_carry_b", "%f_mx", "%f_mn", "%f_df", "%f_nb"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_done", "%p_ninf"]),
-        PtxRegDecl::bank(PtxType::U64, "%rd_at", LOADS),
-        PtxRegDecl::bank(PtxType::Pred, "%p_in", LOADS),
-        PtxRegDecl::bank(PtxType::F32, "%f_a", LOADS),
-        PtxRegDecl::bank(PtxType::F32, "%f_b", LOADS),
+        PtxRegDecl::named(PtxType::Pred, &["%p_done"]),
+        PtxRegDecl::bank(PtxType::Pred, "%p_in", loads),
+        PtxRegDecl::bank(PtxType::F32, "%f_carry_b", 4),
+        PtxRegDecl::bank(PtxType::F32, "%f_b", loads * 4),
     ];
+    if affine {
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_carry_a", 4));
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_a", loads * 4));
+        regs.push(PtxRegDecl::named(PtxType::F32, &["%f_nb"]));
+    }
+    if spec.op == PrefixScanOp::LogSumExp {
+        regs.push(PtxRegDecl::named(PtxType::F32, &["%f_mx", "%f_mn", "%f_df"]));
+        regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_ninf"]));
+    }
     if terms.addend {
-        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_add", LOADS));
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_add", loads * 4));
     }
     if terms.masked {
-        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_mask", LOADS));
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_mask", loads));
         regs.push(PtxRegDecl::named(PtxType::U64, &["%rd_zero"]));
         regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_zero"]));
-        regs.push(PtxRegDecl::named(PtxType::F32, &["%f_projected"]));
+        if spec.reverse {
+            regs.push(PtxRegDecl::bank(PtxType::F32, "%f_proj", 4));
+        }
     }
     let mut extra = String::new();
     if terms != ScanTerms::default() {
@@ -1558,7 +1685,7 @@ pub fn emit_channel_scan_with_terms(
             if terms.masked { "_masked" } else { "" }
         );
     }
-    let symbol = scan_symbol(spec, tile, &format!("_channels{extra}"));
+    let symbol = scan_symbol(spec, tile, &format!("_channels_v4{extra}"));
     finalize_planned_row_kernel(Emitter::PrefixScan, facts, planned, symbol, None, regs, body)
 }
 
@@ -1965,59 +2092,173 @@ mod tests {
     fn channel_scans_keep_each_tiles_carry_across_resets_and_partial_warps() {
         let sm = TargetSm::Sm86;
         let facts = NvidiaTargetFacts { max_smem_bytes: 128, ..NvidiaTargetFacts::for_sm(sm).unwrap() };
-        let (rows, len, channels) = (2usize, 137usize, 35usize);
         let tile = 128usize;
-        let tiles = len.div_ceil(tile);
-        let n = rows * len * channels;
-        let slots = rows * tiles * channels;
-        let a: Vec<_> = (0..n).map(|i| if i % 47 == 0 { 0.0 } else { 1.0 }).collect();
-        let b: Vec<_> = (0..n).map(|i| (i % 13) as f32 - 6.0).collect();
-        let ca = vec![1.0; slots];
-        let cb: Vec<_> = (0..slots).map(|i| i as f32).collect();
-        let add: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
-        let mask: Vec<_> = (0..rows * len).map(|t| if t % 19 == 0 { 1.0 } else { 0.0 }).collect();
         let paired = ScanTerms::new(0.5, true, true).unwrap();
-        for (reverse, exclusive, terms) in [
-            (false, false, ScanTerms::default()),
-            (false, true, paired),
-            (true, false, ScanTerms::new(1.0, false, true).unwrap()),
-            (true, true, paired),
+        // Exercise both the aligned `v4.f32` path (`channels = 132`, multiple of 4 across >1 CTA)
+        // and the scalar fallback (`channels = 35`), across Affine and Add ops + grid-stride clamping.
+        for (rows, len, channels, op) in [
+            (2usize, 137usize, 35usize, PrefixScanOp::Affine),
+            (2usize, 137usize, 132usize, PrefixScanOp::Affine),
+            (2usize, 64usize, 256usize, PrefixScanOp::Add),
         ] {
-            let kernel = emit_channel_scan_with_terms(ChunkedPrefixScanSpec {
-                target_sm: sm, op: PrefixScanOp::Affine, exclusive, reverse,
-                emit_chunk_totals: true, has_carry_in: true, uses_pdl: false, threads_per_block: 32,
-            }, facts, terms).unwrap();
-            // On the reverse pass let one block walk both grid strides.
-            let grid = if reverse { [rows as u32, 1, 1] } else { [rows as u32, tiles as u32, channels.div_ceil(32) as u32] };
-            let mut buffers = vec![f32_bytes(&a), f32_bytes(&b), f32_bytes(&ca), f32_bytes(&cb)];
-            if terms.addend {
-                buffers.push(f32_bytes(&add));
-            }
-            if terms.masked {
-                buffers.push(f32_bytes(&mask));
-            }
-            let outputs = buffers.len();
-            buffers.extend([n, n, slots, slots].map(|words| vec![0xff; words * 4]));
-            let mut args: Vec<_> = kernel.module.kernels[0].params.iter().take(buffers.len())
-                .enumerate().map(|(i, p)| (p.name.as_str(), ParamVal::Buf(i))).collect();
-            args.extend([("p_len", ParamVal::U32(len as u32)), ("p_channels", ParamVal::U32(channels as u32))]);
-            let actual = run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &args, buffers);
-            let [oa, ob, ta, tb] = [0, 1, 2, 3].map(|i| read_f32s(&actual.buffers[outputs + i]));
-            for s in 0..slots {
-                let (r, t, col) = (s / channels / tiles, s / channels % tiles, s % channels);
-                let mut carry = (ca[s], cb[s]);
-                for k in t * tile..((t + 1) * tile).min(len) {
-                    let token = if reverse { len - 1 - k } else { k };
-                    let i = (r * len + token) * channels + col;
-                    let prior = carry;
-                    let masked = terms.masked && mask[r * len + token] != 0.0;
-                    let offset = if terms.addend { b[i] + add[i] } else { b[i] };
-                    let term = if !reverse && masked { 0.0 } else { offset * f32::from_bits(terms.scale_bits()) };
-                    carry = (carry.0 * a[i], a[i] * carry.1 + term);
-                    let (slope, value) = if exclusive { prior } else { carry };
-                    assert_eq!((oa[i], ob[i]), (slope, if reverse && masked { 0.0 } else { value }));
+            let tiles = len.div_ceil(tile);
+            let n = rows * len * channels;
+            let slots = rows * tiles * channels;
+            let a: Vec<_> = (0..n).map(|i| if i % 47 == 0 { 0.0 } else { 1.0 }).collect();
+            let b: Vec<_> = (0..n).map(|i| (i % 13) as f32 - 6.0).collect();
+            let ca = vec![1.0; slots];
+            let cb: Vec<_> = (0..slots).map(|i| i as f32).collect();
+            let add: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
+            let mask: Vec<_> = (0..rows * len).map(|t| if t % 19 == 0 { 1.0 } else { 0.0 }).collect();
+            let affine = op == PrefixScanOp::Affine;
+            for (reverse, exclusive, terms) in [
+                (false, false, ScanTerms::default()),
+                (false, true, paired),
+                (true, false, ScanTerms::new(1.0, false, true).unwrap()),
+                (true, true, paired),
+            ] {
+                let kernel = emit_channel_scan_with_terms(ChunkedPrefixScanSpec {
+                    target_sm: sm, op, exclusive, reverse,
+                    emit_chunk_totals: true, has_carry_in: true, uses_pdl: false, threads_per_block: 32,
+                }, facts, terms).unwrap();
+                // On the reverse pass let one block walk all three grid strides (channels, tiles, rows).
+                let grid = if reverse { [1, 1, 1] } else { [channels.div_ceil(128) as u32, tiles as u32, rows as u32] };
+                let mut buffers = if affine {
+                    vec![f32_bytes(&a), f32_bytes(&b), f32_bytes(&ca), f32_bytes(&cb)]
+                } else {
+                    vec![f32_bytes(&b), f32_bytes(&cb)]
+                };
+                if terms.addend {
+                    buffers.push(f32_bytes(&add));
                 }
-                assert_eq!((ta[s], tb[s]), carry);
+                if terms.masked {
+                    buffers.push(f32_bytes(&mask));
+                }
+                let outputs = buffers.len();
+                let out_sizes: &[usize] = if affine { &[n, n, slots, slots] } else { &[n, slots] };
+                buffers.extend(out_sizes.iter().map(|&words| vec![0xff; words * 4]));
+                let mut args: Vec<_> = kernel.module.kernels[0].params.iter().take(buffers.len())
+                    .enumerate().map(|(i, p)| (p.name.as_str(), ParamVal::Buf(i))).collect();
+                args.extend([
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_len", ParamVal::U32(len as u32)),
+                    ("p_channels", ParamVal::U32(channels as u32)),
+                ]);
+                let actual = run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &args, buffers);
+                let (oa, ob, ta, tb) = if affine {
+                    (
+                        Some(read_f32s(&actual.buffers[outputs])),
+                        read_f32s(&actual.buffers[outputs + 1]),
+                        Some(read_f32s(&actual.buffers[outputs + 2])),
+                        read_f32s(&actual.buffers[outputs + 3]),
+                    )
+                } else {
+                    (None, read_f32s(&actual.buffers[outputs]), None, read_f32s(&actual.buffers[outputs + 1]))
+                };
+                for s in 0..slots {
+                    let (r, t, col) = (s / channels / tiles, s / channels % tiles, s % channels);
+                    let mut carry = (if affine { ca[s] } else { 1.0 }, cb[s]);
+                    for k in t * tile..((t + 1) * tile).min(len) {
+                        let token = if reverse { len - 1 - k } else { k };
+                        let i = (r * len + token) * channels + col;
+                        let prior = carry;
+                        let masked = terms.masked && mask[r * len + token] != 0.0;
+                        let offset = if terms.addend { b[i] + add[i] } else { b[i] };
+                        let term = if !reverse && masked { 0.0 } else { offset * f32::from_bits(terms.scale_bits()) };
+                        carry = if affine { (carry.0 * a[i], a[i] * carry.1 + term) } else { (1.0, carry.1 + term) };
+                        let (slope, value) = if exclusive { prior } else { carry };
+                        assert_eq!(ob[i], if reverse && masked { 0.0 } else { value });
+                        if let Some(ref oa) = oa {
+                            assert_eq!(oa[i], slope);
+                        }
+                    }
+                    assert_eq!(tb[s], carry.1);
+                    if let Some(ref ta) = ta {
+                        assert_eq!(ta[s], carry.0);
+                    }
+                }
+            }
+        }
+
+        // Near-`u32::MAX` channel counts (`u32::MAX - 3` at 128 threads -> `grid.x * threads * 4 == 2^32`,
+        // and `u32::MAX` at non-power-of-two 96 threads crossing `u32::MAX` mid-warp on `gx - 2`)
+        // drive the shared `emit_channel_grid_walk` emitter directly with supplied `(cx, gx)` inputs
+        // and a lane counter body (no text surgery or 16 GiB allocation).
+        for (threads, channels, cta_from_end) in [
+            (128u32, u32::MAX - 3, 1u32),
+            (96u32, u32::MAX, 2u32),
+        ] {
+            let gx = u64::from(channels).div_ceil(u64::from(threads) * 4) as u32;
+            let probe_cx = gx - cta_from_end;
+            let mut body = vec![
+                "ld.param.u64 %rd_v, [p_visits];".into(),
+                "ld.param.u64 %rd_l, [p_last];".into(),
+                "ld.param.u32 %r_channels, [p_channels];".into(),
+                "ld.param.u32 %r_in_cx, [p_cx];".into(),
+                "ld.param.u32 %r_in_gx, [p_gx];".into(),
+            ];
+            emit_channel_grid_walk(&mut body, threads, "%r_in_cx", "%r_in_gx", |body, lanes| {
+                body.extend([
+                    "cvt.u64.u32 %rd_ptr, %r_tid;".into(),
+                    "shl.b64 %rd_ptr, %rd_ptr, 2;".into(),
+                    "add.u64 %rd_ptr, %rd_v, %rd_ptr;".into(),
+                    "ld.global.u32 %r_rem, [%rd_ptr];".into(),
+                    format!("add.u32 %r_rem, %r_rem, {lanes};"),
+                    "st.global.u32 [%rd_ptr], %r_rem;".into(),
+                    "cvt.u64.u32 %rd_ptr, %r_tid;".into(),
+                    "shl.b64 %rd_ptr, %rd_ptr, 3;".into(),
+                    "add.u64 %rd_ptr, %rd_l, %rd_ptr;".into(),
+                    "st.global.u64 [%rd_ptr], %rd_c_idx;".into(),
+                ]);
+            });
+            body.push("ret;".into());
+            let stmts = crate::codegen::inst::parse_ptx_body(&body).expect("parse channel walk probe");
+            let args = [
+                ("p_visits", ParamVal::Buf(0)),
+                ("p_last", ParamVal::Buf(1)),
+                ("p_channels", ParamVal::U32(channels)),
+                ("p_cx", ParamVal::U32(probe_cx)),
+                ("p_gx", ParamVal::U32(gx)),
+            ];
+            let res = crate::codegen::machine::launch::try_run_ptx_stmts(
+                &stmts,
+                None,
+                [1, 1, 1],
+                [1, 1, 1],
+                threads,
+                0,
+                &args,
+                vec![vec![0u8; threads as usize * 4], vec![0xffu8; threads as usize * 8]],
+            )
+            .expect("channel walk probe must terminate without wrap");
+            let covered: Vec<u32> = res.buffers[0]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+            let last_idx: Vec<u64> = res.buffers[1]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| u64::from_le_bytes(c))
+                .collect();
+            let v4 = channels.is_multiple_of(4);
+            let lanes = if v4 { 4u32 } else { 1u32 };
+            let limit = if v4 { u64::from(channels) / 4 } else { u64::from(channels) };
+            let stride = u64::from(gx) * u64::from(threads);
+            let base = u64::from(probe_cx) * u64::from(threads);
+            for (tid, (&got_covered, &got_last)) in covered.iter().zip(&last_idx).enumerate() {
+                let start = base + tid as u64;
+                if start < limit {
+                    let want_visits = ((limit - 1 - start) / stride + 1) as u32;
+                    let want_lane = start + u64::from(want_visits - 1) * stride;
+                    let want_last = if v4 { want_lane * 4 } else { want_lane };
+                    assert_eq!(got_covered, want_visits * lanes, "threads={threads} channels={channels} tid={tid}");
+                    assert_eq!(got_last, want_last, "threads={threads} channels={channels} tid={tid} last_idx");
+                } else {
+                    assert_eq!(got_covered, 0, "OOB lane {tid} must not wrap into valid channels");
+                }
             }
         }
     }
