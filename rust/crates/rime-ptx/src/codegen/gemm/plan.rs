@@ -4138,7 +4138,7 @@ pub fn block_scaled_was_a_tmem_cols(
 }
 
 /// Reservation-, TMEM-, register-, and thread-aware resident CTA occupancy for Blackwell
-/// transposed `W`-as-`A` block-scaled grouped GEMM (256 threads/CTA, >=128 regs/thread budget).
+/// transposed `W`-as-`A` block-scaled grouped GEMM (224 threads/CTA, >=96 regs/thread budget).
 pub const fn block_scaled_was_a_occupancy(
     facts: NvidiaTargetFacts,
     smem_bytes: u32,
@@ -4150,8 +4150,8 @@ pub const fn block_scaled_was_a_occupancy(
     let cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta);
     let by_smem = if cta_smem > 0 { facts.smem_per_sm / cta_smem } else { 1 };
     let by_tmem = facts.max_tmem_columns / tmem_columns;
-    let by_thr = facts.resident_threads / 256;
-    let by_regs = facts.block_registers / (256 * 128);
+    let by_thr = facts.resident_threads / 224;
+    let by_regs = facts.block_registers / (224 * 96);
     let by_blks = facts.resident_blocks;
     let mut occ = by_smem;
     if by_tmem < occ { occ = by_tmem; }
@@ -4222,7 +4222,7 @@ fn plan_block_scaled_was_a_gmm(
     let tile_k = if req.requested_tile_k > 0 {
         req.requested_tile_k
     } else if is_fp4 {
-        if req.k >= 256 && req.k.is_multiple_of(256) { 256 } else { 128 }
+        if req.k > 128 { 256 } else { 128 }
     } else {
         128
     };
@@ -4240,6 +4240,11 @@ fn plan_block_scaled_was_a_gmm(
     if tmem_columns > facts.max_tmem_columns {
         return Err(GemmPlanError::TmemBudgetExceeded);
     }
+    let n_tiles = req.n.div_ceil(tile_n);
+    let active_g = req.groups.min(req.m).max(1);
+    let est_m_tiles = req.m.div_ceil(tile_m).max(active_g);
+    let total_tiles = (est_m_tiles as u64).saturating_mul(n_tiles as u64);
+    let single_wave = total_tiles <= facts.multiprocessors as u64;
     let k_steps = req.k.div_ceil(tile_k).max(1);
     let max_fit_stages = (facts.max_smem_bytes / stage_stride_bytes).max(1);
     let max_auto = k_steps.min(max_fit_stages).max(2);
@@ -4258,20 +4263,23 @@ fn plan_block_scaled_was_a_gmm(
         (req.requested_stages, smem)
     } else {
         let mut chosen = None;
-        let mut occ = max_occ;
-        while occ >= 2 && chosen.is_none() {
-            let cap = weight_only_cta_smem_cap(facts, occ);
-            if cap > 0 {
-                let mut s = max_auto;
-                while s >= 2 {
-                    if let Some(smem) = try_stages(s, cap) {
-                        chosen = Some((s, smem));
-                        break;
+        if !single_wave {
+            let mut occ = max_occ;
+            while occ >= 2 && chosen.is_none() {
+                let cap = weight_only_cta_smem_cap(facts, occ);
+                let min_s = if occ >= 3 { 3u32.min(max_auto) } else { 2u32 };
+                if cap > 0 {
+                    let mut s = max_auto;
+                    while s >= min_s {
+                        if let Some(smem) = try_stages(s, cap) {
+                            chosen = Some((s, smem));
+                            break;
+                        }
+                        s -= 1;
                     }
-                    s -= 1;
                 }
+                occ -= 1;
             }
-            occ -= 1;
         }
         if chosen.is_none() {
             let mut s = max_auto;
@@ -4289,10 +4297,6 @@ fn plan_block_scaled_was_a_gmm(
         pair
     };
     let occ = block_scaled_was_a_occupancy(facts, smem_bytes, tmem_columns);
-    let n_tiles = req.n.div_ceil(tile_n);
-    let active_g = req.groups.min(req.m).max(1);
-    let est_m_tiles = req.m.div_ceil(tile_m).max(active_g);
-    let total_tiles = (est_m_tiles as u64).saturating_mul(n_tiles as u64);
     let sm_cap = (facts.multiprocessors as u64).saturating_mul(occ as u64).max(1);
     let active_ctas = total_tiles.min(sm_cap).max(1).min(u32::MAX as u64) as u32;
     let swizzle = if is_fp4 && tile_k == 128 { SwizzleMode::B64 } else { SwizzleMode::B128 };
@@ -4305,7 +4309,7 @@ fn plan_block_scaled_was_a_gmm(
         cluster_ctas: 1,
         uses_cta_group_2: false,
         warpgroups: 1,
-        threads_per_block: 256,
+        threads_per_block: 224,
         stage_stride_bytes,
         smem_bytes,
         tmem_columns,
@@ -4315,7 +4319,7 @@ fn plan_block_scaled_was_a_gmm(
         persistent: true,
         uses_clc: false,
         uses_tma: false,
-        b_uses_tma: false,
+        b_uses_tma: true,
         splits: 1,
         swizzle,
         active_ctas,

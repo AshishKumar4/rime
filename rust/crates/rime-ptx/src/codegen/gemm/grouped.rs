@@ -4325,9 +4325,9 @@ pub fn plan_grouped_gmm_called(
         )
         .map_or(plan.tile_m, |v| v.0);
         if ep_rows < plan.tile_m {
-            format!("_wasa_g{}_ep{ep_rows}", req.groups)
+            format!("_wasa_g{}_s{}_ep{ep_rows}", req.groups, plan.stages)
         } else {
-            format!("_wasa_g{}", req.groups)
+            format!("_wasa_g{}_s{}", req.groups, plan.stages)
         }
     } else if fixed_groups {
         format!("_g{}", req.groups)

@@ -828,21 +828,16 @@ fn gemm_chains_inner(
                     ..Chain::default()
                 });
             } else if direct_wasa {
-                // `weight_only::build_tcgen05_block_scaled_was_a` runs Role 1 (X+sfb) and Role 2
-                // (W+sfa) via `ld.global.v4` + `st.shared.v4` (zero `cp.async`, 2 proxy fences/step).
-                let sf_half = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
+                // `weight_only::build_tcgen05_block_scaled_was_a` runs Role 1 (32 threads: X + sfb
+                // + sfa via `ld.global.v4` + `st.shared`, 2 proxy fences/step) concurrently with
+                // Role 2 (hardware 3D TMA `W`, zero generic proxy fences).
+                let sf_both = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
                     req.dtype,
                     plan.tile_k,
-                )) * 512.0;
+                )) * 1024.0;
                 producers.push(Chain {
                     fences: 2.0 * steps,
-                    fence_bytes: steps * (f64::from(local_a_rows) * placed + sf_half),
-                    barriers: steps,
-                    ..Chain::default()
-                });
-                producers.push(Chain {
-                    fences: 2.0 * steps,
-                    fence_bytes: steps * (f64::from(plan.tile_n) * placed + sf_half),
+                    fence_bytes: steps * (f64::from(local_a_rows) * placed + sf_both),
                     barriers: steps,
                     ..Chain::default()
                 });
@@ -2089,38 +2084,32 @@ fn gemm_work(
         // are already priced in `extra_l1_bytes` via `packed_ring_smem`.
         moved = 0.5 * (a_lying + if wo_packed_ring { 0.0 } else { b_lying });
     } else if tcgen05_wasa {
-        // `weight_only::build_tcgen05_block_scaled_was_a`: Role 0 (64 threads) loads W+sfa and
-        // Role 1 (32 threads) loads X+sfb concurrently into swizzled SMEM with zero decode ALU.
-        // Scale-plane global/L2 traffic is already folded into `a_lying`/`b_lying` via `a_row`/`b_row`,
-        // and the FP32 SMEM transpose epilogue is accounted once by `blackwell_drain_kind`.
-        let sf_half = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
-            * 512.0;
+        // `weight_only::build_tcgen05_block_scaled_was_a`: Role 1 (32 threads) loads X + sfb +
+        // sfa via vectorized `v4`/`v2` loads while Role 2 issues hardware 3D TMA `W` (`tma_ring_service`).
+        let sf_both = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
+            * 1024.0;
         let row_b = f64::from(plan.tile_k) * element;
-        for (threads, smem_b, l2_b) in [
-            (64u32, steps * (f64::from(plan.tile_n) * row_b + sf_half), b_lying),
-            (32u32, steps * (f64::from(plan.tile_m) * row_b + sf_half), a_lying),
-        ] {
-            let op_work = Work {
-                shared_bytes: smem_b,
-                l2_bytes: l2_b,
-                ..Work::default()
-            };
-            if let Some(ch) = staged_producer_chain(
-                facts,
-                programs,
-                resident,
-                &op_work,
-                StagedProducerParams {
-                    cta_threads: plan.threads_per_block,
-                    copier_threads: threads,
-                    copier_ilp,
-                    l1_stall_ops: 0.0,
-                    l2_stall_ops: 0.0,
-                    inline_consumer: false,
-                },
-            ) {
-                extra_prod_chains.push(ch);
-            }
+        let w_sf_l2 = steps * f64::from(plan.tile_n) * sf_row(plan.tile_k);
+        let op_work = Work {
+            shared_bytes: steps * (f64::from(plan.tile_m) * row_b + sf_both),
+            l2_bytes: a_lying + w_sf_l2,
+            ..Work::default()
+        };
+        if let Some(ch) = staged_producer_chain(
+            facts,
+            programs,
+            resident,
+            &op_work,
+            StagedProducerParams {
+                cta_threads: plan.threads_per_block,
+                copier_threads: 32,
+                copier_ilp,
+                l1_stall_ops: 0.0,
+                l2_stall_ops: 0.0,
+                inline_consumer: false,
+            },
+        ) {
+            extra_prod_chains.push(ch);
         }
     } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
@@ -3007,15 +2996,22 @@ fn tma_ring_service(
             tma_bytes = tma_bytes.saturating_add(bytes);
         }
     }
-    let scale_bytes = u64::from(
-        crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
-            *req,
-            exec_family,
-            plan.uses_tma,
-            plan.tile_n,
+    let scale_bytes = if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan) {
+        u64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(
+            req.dtype,
             plan.tile_k,
-        ),
-    );
+        )) * 1024
+    } else {
+        u64::from(
+            crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
+                *req,
+                exec_family,
+                plan.uses_tma,
+                plan.tile_n,
+                plan.tile_k,
+            ),
+        )
+    };
     raw_l2_bytes = raw_l2_bytes.saturating_add(scale_bytes);
     if raw_l2_bytes == 0 {
         return None;
@@ -3121,6 +3117,7 @@ fn tma_ring_service(
         return None;
     }
     let is_k96 = matches!(req.dtype, MmaDType::NvFp4 | MmaDType::MxFp4)
+        && !crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan)
         && crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
     let triple_steps = if is_k96 { (k_steps / 3) * 3 } else { 0 };
     let rem_steps = k_steps - triple_steps;

@@ -2992,10 +2992,11 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         );
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-            for (label, dt, sc, gm, tm, tk) in [
-                ("gmm_wasa_nvfp4_32x128x256_gath", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 32u32, 256u32),
-                ("gmm_wasa_nvfp4_16x128x128_seq", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 16u32, 128u32),
-                ("gmm_wasa_mxfp8_32x128x128_gath", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, GemmGatherMode::GatheredRows, 32u32, 128u32),
+            for (label, dt, sc, gm, m_val, k_val, tm, tk, its) in [
+                ("gmm_wasa_nvfp4_32x128x256_gath", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 32u32, 256u32, false),
+                ("gmm_wasa_nvfp4_16x128x256_c1_tiled", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 8u32, 1152u32, 16u32, 256u32, true),
+                ("gmm_wasa_nvfp4_16x128x128_seq", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 4096u32, 2304u32, 16u32, 128u32, false),
+                ("gmm_wasa_mxfp8_32x128x128_gath", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 32u32, 128u32, false),
             ] {
                 let k = emit_grouped_gmm_ptx_with_facts(
                     GroupedGemmSpec {
@@ -3007,9 +3008,9 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                             epilogue: GemmEpilogue::Plain,
                             scale_mode: sc,
                             gather_mode: gm,
-                            m: 4096,
+                            m: m_val,
                             n: 2304,
-                            k: 2304,
+                            k: k_val,
                             groups: 128,
                             persistent: true,
                             uses_pdl: pdl,
@@ -3026,7 +3027,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         b_kn: false,
                         b_parts: 1,
                         epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
+                        input_tiled_scales: its,
                         round_pre_act: false,
                     },
                     facts,
