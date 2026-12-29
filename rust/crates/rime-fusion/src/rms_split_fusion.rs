@@ -1945,20 +1945,33 @@ fn estimate_row_norm_split_saved_seconds(
         emit_msq: true,
         ..Default::default()
     };
+    // When `row_hook_fusion` is enabled, declining a split with an absorbed pre-norm residual `Add`
+    // still fuses that `Add` into `rime.row_norm_fwd(residual="add", epilogue="plain")` in pass 7
+    // without hooking downstream GEMMs. Price the un-split baseline honestly against that fused
+    // `Plain`+`Add` norm rather than crediting the split with a phantom standalone `Add` launch.
+    let baseline_absorbs_add = upstream_add.is_some() && options.fuse_row_hooks;
+    let baseline_spec = RowNormSpec {
+        residual: if baseline_absorbs_add { ResidualMode::Add } else { plain_spec.residual },
+        ..plain_spec
+    };
+    let baseline_opts = RowNormPriceOpts {
+        branch_dtype: if baseline_absorbs_add { stats_br_dt } else { br_dt },
+        ..plain_opts
+    };
     // On warp-per-row (`row_bytes <= 512`), every warp independently reduces one 32-lane row, so
     // `StatsOnly` can pick its own optimal warps-per-CTA without changing any row's reduction
-    // order. On CTA-per-row, pin `StatsOnly` to `Plain`'s chosen thread count so `vstride_bytes`
+    // order. On CTA-per-row, pin `StatsOnly` to the baseline's chosen thread count so `vstride_bytes`
     // and warp reduction tree produce bit-exact `msq`.
     let plain_price = RowPriceSpec::RowNorm {
-        spec: plain_spec,
+        spec: baseline_spec,
         backward: false,
         fixed_ctas: None,
-        opts: plain_opts,
+        opts: baseline_opts,
     };
     let (plain_chosen, plain_s) = resolve_row_plan_seconds(plain_price, rows, cols, &target).ok()?;
     let stats_threads_per_block = if norm.threads_per_block > 0 {
         norm.threads_per_block
-    } else if row_norm_fwd_warp_per_row(plain_spec, plain_opts) {
+    } else if row_norm_fwd_warp_per_row(baseline_spec, baseline_opts) {
         0
     } else {
         plain_chosen.requested_threads()
@@ -1982,13 +1995,17 @@ fn estimate_row_norm_split_saved_seconds(
         opts: stats_opts,
     };
     let (_, stats_s) = resolve_row_plan_seconds(stats_price, rows, cols, &target).ok()?;
-    let standalone_add_s = upstream_add.map_or(0.0, |add| {
-        let x_b = graph.value_shape(add.x_val).byte_size().unwrap_or(0);
-        let br_b = graph.value_shape(add.branch_val).byte_size().unwrap_or(0);
-        let add_bytes = x_b.saturating_add(br_b).saturating_add(add.sum_bytes);
-        let bw = crate::dram_bytes_per_sec(target);
-        let launch_s = if add.severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
-        launch_s + (add_bytes as f64 - add.severed_bytes as f64) / bw
-    });
+    let standalone_add_s = if baseline_absorbs_add {
+        0.0
+    } else {
+        upstream_add.map_or(0.0, |add| {
+            let x_b = graph.value_shape(add.x_val).byte_size().unwrap_or(0);
+            let br_b = graph.value_shape(add.branch_val).byte_size().unwrap_or(0);
+            let add_bytes = x_b.saturating_add(br_b).saturating_add(add.sum_bytes);
+            let bw = crate::dram_bytes_per_sec(target);
+            let launch_s = if add.severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
+            launch_s + (add_bytes as f64 - add.severed_bytes as f64) / bw
+        })
+    };
     Some(((plain_s + standalone_add_s) - stats_s, stats_threads_per_block))
 }

@@ -10876,3 +10876,496 @@ fn warp_fold_loops_deduplicate_deterministically_across_identical_layers() {
     assert_eq!(hashes_b.len(), 1, "all {layers} identical paired warp-fold layers must share 1 PTX hash");
     assert_eq!(ptrs_b.len(), 1, "all {layers} identical paired warp-fold layers must reuse 1 Arc<Code>");
 }
+
+/// Non-folding `Op::Concatenate` consumers (RoPE `Convert(Concat(lo, hi))`, KV-cache
+/// `Scatter(Concat(lo, hi))`, and donated in-place residual `Add(x, Concat(lo, hi))`) split into
+/// aligned vector parts with zero `Start::Padded` / `Select` dead reads, preserve odd-width
+/// vectorization by not splitting misaligned inner concats, fold in-bounds `Pad` slices, and
+/// match both Host and emulated B300 PTX execution bit-for-bit.
+#[test]
+fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_host_parity() {
+    use crate::program::{Along, Scatter};
+
+    let (t, hq, hk, d, half) = (8u64, 4u64, 2u64, 128u64, 64u64);
+    let mut m = Maker::new(42100);
+    let q_in = m.param(Element::Bf16, &[t, hq, d]);
+    let k_in = m.param(Element::Bf16, &[t, hk, d]);
+    let cos = m.param(Element::F32, &[t, 1, half]);
+    let sin = m.param(Element::F32, &[t, 1, half]);
+    let kv_in = m.param(Element::Bf16, &[2, hk, 4, 8, d]);
+    let kv_idx = m.param(Element::S32, &[t, 3]);
+    let res_in = m.param(Element::Bf16, &[t, hq, d]);
+    let odd_a = m.param(Element::Bf16, &[t, 3]);
+    let odd_b = m.param(Element::Bf16, &[t, 125]);
+    let pad_src = m.param(Element::F32, &[t, 16]);
+    let pad_val = m.splat(0, Element::F32, &[], 0);
+    // Donate `kv_in` (param 4 -> result 1) and `res_in` (param 6 -> result 2) to verify zero-copy
+    // in-place multi-part updates.
+    m.program.functions[0].params[4].alias = Some(1);
+    m.program.functions[0].params[6].alias = Some(2);
+
+    let rope = |m: &mut Maker, x: Value, heads: u64| -> Value {
+        let lo = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[x],
+            (Element::Bf16, &[t, heads, half]),
+        );
+        let hi = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] },
+            &[x],
+            (Element::Bf16, &[t, heads, half]),
+        );
+        let lo_f = m.op(0, Op::Convert, &[lo], (Element::F32, &[t, heads, half]));
+        let hi_f = m.op(0, Op::Convert, &[hi], (Element::F32, &[t, heads, half]));
+        let cb = m.op(0, Op::Broadcast { dims: vec![0, 1, 2] }, &[cos], (Element::F32, &[t, heads, half]));
+        let sb = m.op(0, Op::Broadcast { dims: vec![0, 1, 2] }, &[sin], (Element::F32, &[t, heads, half]));
+        let lc = m.op(0, Op::Binary(Binary::Multiply), &[lo_f, cb], (Element::F32, &[t, heads, half]));
+        let hs = m.op(0, Op::Binary(Binary::Multiply), &[hi_f, sb], (Element::F32, &[t, heads, half]));
+        let out_lo = m.op(0, Op::Binary(Binary::Subtract), &[lc, hs], (Element::F32, &[t, heads, half]));
+        let hc = m.op(0, Op::Binary(Binary::Multiply), &[hi_f, cb], (Element::F32, &[t, heads, half]));
+        let ls = m.op(0, Op::Binary(Binary::Multiply), &[lo_f, sb], (Element::F32, &[t, heads, half]));
+        let out_hi = m.op(0, Op::Binary(Binary::Add), &[hc, ls], (Element::F32, &[t, heads, half]));
+        let cat = m.op(0, Op::Concatenate { dim: 2 }, &[out_lo, out_hi], (Element::F32, &[t, heads, d]));
+        m.op(0, Op::Convert, &[cat], (Element::Bf16, &[t, heads, d]))
+    };
+
+    // 1. Q RoPE -> Convert(Concat(q_lo, q_hi))
+    let q_rot = rope(&mut m, q_in, hq);
+
+    // 2. K RoPE -> Scatter into paged KV cache `[layers=2, hk=2, pages=4, page_size=8, d=128]`
+    let k_rot = rope(&mut m, k_in, hk);
+    let scatter_op = Op::Scatter(Scatter {
+        to: vec![
+            Along { size: 1, at: None, start: Some(0) },
+            Along { size: hk, at: Some(1), start: None },
+            Along { size: 1, at: None, start: Some(1) },
+            Along { size: 1, at: None, start: Some(2) },
+            Along { size: d, at: Some(2), start: None },
+        ],
+        starts: vec![Some(0), None],
+        by: None,
+        unique: true,
+    });
+    let kv_out = m.op(0, scatter_op.clone(), &[kv_in, kv_idx, k_rot], (Element::Bf16, &[2, hk, 4, 8, d]));
+
+    // 3. Donated in-place residual add `res_in + Concat(q_hi, q_lo)` (tests disjoint 2-part `can_update`).
+    let r_lo = m.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[q_in], (Element::Bf16, &[t, hq, half]));
+    let r_hi = m.op(0, Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] }, &[q_in], (Element::Bf16, &[t, hq, half]));
+    let r_cat = m.op(0, Op::Concatenate { dim: 2 }, &[r_hi, r_lo], (Element::Bf16, &[t, hq, d]));
+    let res_out = m.op(0, Op::Binary(Binary::Add), &[res_in, r_cat], (Element::Bf16, &[t, hq, d]));
+
+    // 4. Odd-width innermost concat `(3 + 125 = 128)` stays unsplit so 16B store alignment holds.
+    let odd_cat = m.op(0, Op::Concatenate { dim: 1 }, &[odd_a, odd_b], (Element::Bf16, &[t, d]));
+    let odd_out = m.op(0, Op::Unary(Unary::Negate), &[odd_cat], (Element::Bf16, &[t, d]));
+
+    // 5. Sliced interior of a padded tensor skips `Start::Padded` / `Select`.
+    let padded = m.op(
+        0,
+        Op::Pad { low: vec![0, 4], interior: vec![0, 0] },
+        &[pad_src, pad_val],
+        (Element::F32, &[t, 24]),
+    );
+    let pad_inside = m.op(
+        0,
+        Op::Slice { start: vec![0, 4], stride: vec![1, 1] },
+        &[padded],
+        (Element::F32, &[t, 16]),
+    );
+    let pad_out = m.op(0, Op::Unary(Unary::Negate), &[pad_inside], (Element::F32, &[t, 16]));
+
+    let prog = m.returns(&[q_rot, kv_out, res_out, odd_out, pad_out]);
+
+    // Compile on B300 offline target and verify in-place multi-part donation on both KV cache and residual.
+    let b300 = Target::cuda_offline("b300:1", &[]).expect("b300 target");
+    let opts = Options::default();
+    let compiled = compile(prog.clone(), &opts, &b300).expect("compile b300");
+    compiled.program.clone().checked().expect("b300 checked");
+    assert_eq!(
+        compiled.outputs[1], compiled.inputs[4],
+        "split K-RoPE scatter must still update donated kv_cache in place"
+    );
+    assert_eq!(
+        compiled.outputs[2], compiled.inputs[6],
+        "disjoint 2-part residual add must still update donated res_in in place"
+    );
+
+    // Inspect fused `Loops` structure directly via `Fuser::frame`:
+    // - Q RoPE, K scatter, and residual add split into >= 6 select-free 64-wide parts;
+    // - `pad_out` folds away `Select`/`Start::Padded`;
+    // - `odd_out` keeps 1 unsplit `Select` part because 3 is not 16-byte aligned.
+    let loop_target = rime_xla::loops::LoopTarget::new(
+        b300.device.as_ref().expect("b300 device"),
+        b300.sku().as_deref(),
+    )
+    .expect("loop target");
+    let fuse_frame = |program: &Program, donated: &[(usize, usize)]| -> crate::frames::Frame {
+        let mut local = crate::partition::partition(program, &opts, &b300, true).expect("partition b300");
+        crate::simplify::simplify(&mut local.program).expect("simplify");
+        let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+        let mut fresh = HashMap::new();
+        let main = crate::frames::frames(&mut local, (&b300, false), &mut without, &mut declined, &mut refused)
+            .expect("frames");
+        let viewable: HashSet<Value> = main.args.iter().copied().collect();
+        let constants = crate::flat::constants(&local.program);
+        let aliases: Vec<(Value, Value)> = donated
+            .iter()
+            .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
+            .collect();
+        let mut fuser = Fuser {
+            program: &mut local.program,
+            parallel: loop_target.parallelism(),
+            views: Views::default(),
+            constants,
+            viewable: &viewable,
+            updated: HashMap::new(),
+            refused: BTreeSet::new(),
+            hosted: &hosted,
+            fresh: &mut fresh,
+        };
+        fuser.frame(main, &aliases)
+    };
+    let fused_frame = fuse_frame(&prog, &[(1, 4), (2, 6)]);
+    let mut split_64_parts = 0usize;
+    let mut select_parts_128 = 0usize;
+    let mut pad_selects = 0usize;
+    for work in &fused_frame.work {
+        if let crate::frames::Doing::Loops(loops) = &work.doing {
+            for part in &loops.parts {
+                let has_select = part.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Select(..)));
+                if part.dims.last() == Some(&64) && !has_select {
+                    split_64_parts += 1;
+                }
+                if part.dims.as_slice() == [t, d] && has_select {
+                    select_parts_128 += 1;
+                }
+                if part.dims.as_slice() == [t, 16] && has_select {
+                    pad_selects += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        split_64_parts >= 6,
+        "Q RoPE (2), K RoPE scatter (2), and residual add (2) must split into >=6 select-free 64-wide parts; got {split_64_parts}"
+    );
+    assert_eq!(select_parts_128, 1, "only odd (3+125) concat should remain a single Select part");
+    assert_eq!(pad_selects, 0, "in-bounds sliced Pad must fold away Select/Start::Padded");
+
+    // End-to-end execution parity on BOTH emulated B300 PTX and Host against independent oracle.
+    let to_bf16 = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+    };
+    let from_bf16 = |b: u16| -> f32 { f32::from_bits(u32::from(b) << 16) };
+    let pack_bf16 = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|&v| to_bf16(v).to_le_bytes()).collect() };
+    let unpack_bf16 = |bs: &[u8]| -> Vec<u16> {
+        bs.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
+    };
+
+    let q_f: Vec<f32> = (0..(t * hq * d) as usize).map(|i| ((i % 31) as f32 - 15.0) * 0.125).collect();
+    let k_f: Vec<f32> = (0..(t * hk * d) as usize).map(|i| ((i % 23) as f32 - 11.0) * 0.25).collect();
+    let cos_f: Vec<f32> = (0..(t * half) as usize).map(|i| (i as f32 * 0.03).cos()).collect();
+    let sin_f: Vec<f32> = (0..(t * half) as usize).map(|i| (i as f32 * 0.03).sin()).collect();
+    let kv_f: Vec<f32> = vec![0.0; (2 * hk * 4 * 8 * d) as usize];
+    let idx_vals: Vec<i32> = (0..t as i32).flat_map(|i| [i % 2, (i / 2) % 4, i]).collect();
+    let res_f: Vec<f32> = (0..(t * hq * d) as usize).map(|i| ((i % 19) as f32 - 9.0) * 0.5).collect();
+    let odd_a_f: Vec<f32> = (0..(t * 3) as usize).map(|i| (i as f32) * 0.5 + 1.0).collect();
+    let odd_b_f: Vec<f32> = (0..(t * 125) as usize).map(|i| -((i % 17) as f32) * 0.25).collect();
+    let pad_f: Vec<f32> = (0..(t * 16) as usize).map(|i| (i as f32) * 0.75 - 3.0).collect();
+
+    let inputs: Vec<Vec<u8>> = vec![
+        pack_bf16(&q_f),
+        pack_bf16(&k_f),
+        cos_f.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        sin_f.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        pack_bf16(&kv_f),
+        idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        pack_bf16(&res_f),
+        pack_bf16(&odd_a_f),
+        pack_bf16(&odd_b_f),
+        pad_f.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    ];
+    let host_compiled = compile(prog, &opts, &Target::default()).expect("compile host");
+    let ptx_outs = run(&compiled, &vec![inputs.clone()]);
+    let host_outs = run(&host_compiled, &vec![inputs]);
+    assert_eq!(ptx_outs, host_outs, "B300 emulated PTX must match Host bit-for-bit");
+    let outs = &ptx_outs[0];
+
+    // Oracle check: Q RoPE
+    let mut want_q = vec![0u16; (t * hq * d) as usize];
+    for ti in 0..t as usize {
+        for hi in 0..hq as usize {
+            for di in 0..half as usize {
+                let base = (ti * hq as usize + hi) * d as usize;
+                let lo = from_bf16(to_bf16(q_f[base + di]));
+                let hi_v = from_bf16(to_bf16(q_f[base + half as usize + di]));
+                let c = cos_f[ti * half as usize + di];
+                let s = sin_f[ti * half as usize + di];
+                want_q[base + di] = to_bf16(lo * c - hi_v * s);
+                want_q[base + half as usize + di] = to_bf16(hi_v * c + lo * s);
+            }
+        }
+    }
+    assert_eq!(unpack_bf16(&outs[0]), want_q, "split Q RoPE must match exact oracle");
+
+    // Oracle check: K RoPE scattered into paged KV cache
+    let mut want_kv = vec![0u16; (2 * hk * 4 * 8 * d) as usize];
+    for ti in 0..t as usize {
+        let (layer, page, slot) = (idx_vals[ti * 3] as usize, idx_vals[ti * 3 + 1] as usize, idx_vals[ti * 3 + 2] as usize);
+        for hi in 0..hk as usize {
+            let k_base = (ti * hk as usize + hi) * d as usize;
+            let dst_base = ((((layer * hk as usize + hi) * 4 + page) * 8) + slot) * d as usize;
+            for di in 0..half as usize {
+                let lo = from_bf16(to_bf16(k_f[k_base + di]));
+                let hi_v = from_bf16(to_bf16(k_f[k_base + half as usize + di]));
+                let c = cos_f[ti * half as usize + di];
+                let s = sin_f[ti * half as usize + di];
+                want_kv[dst_base + di] = to_bf16(lo * c - hi_v * s);
+                want_kv[dst_base + half as usize + di] = to_bf16(hi_v * c + lo * s);
+            }
+        }
+    }
+    assert_eq!(unpack_bf16(&outs[1]), want_kv, "split K RoPE scatter must match exact oracle");
+
+    // Oracle check: donated in-place residual add `res_in + Concat(q_hi, q_lo)`
+    let mut want_res = vec![0u16; (t * hq * d) as usize];
+    for ti in 0..t as usize {
+        for hi in 0..hq as usize {
+            let base = (ti * hq as usize + hi) * d as usize;
+            for di in 0..d as usize {
+                let swapped = if di < half as usize { di + half as usize } else { di - half as usize };
+                let a = from_bf16(to_bf16(res_f[base + di]));
+                let b = from_bf16(to_bf16(q_f[base + swapped]));
+                want_res[base + di] = to_bf16(a + b);
+            }
+        }
+    }
+    assert_eq!(unpack_bf16(&outs[2]), want_res, "split in-place residual add must match exact oracle");
+
+    // Oracle check: odd (3+125) concat negate
+    let mut want_odd = vec![0u16; (t * d) as usize];
+    for ti in 0..t as usize {
+        for di in 0..d as usize {
+            let raw = if di < 3 { odd_a_f[ti * 3 + di] } else { odd_b_f[ti * 125 + (di - 3)] };
+            want_odd[ti * d as usize + di] = to_bf16(-from_bf16(to_bf16(raw)));
+        }
+    }
+    assert_eq!(unpack_bf16(&outs[3]), want_odd, "odd unsplit concat must match exact oracle");
+
+    // Oracle check: in-bounds sliced Pad negate
+    let got_pad: Vec<f32> = outs[4].as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+    let want_pad: Vec<f32> = pad_f.iter().map(|&v| -v).collect();
+    assert_eq!(got_pad, want_pad, "folded in-bounds sliced Pad must match exact oracle");
+
+    // 6. Orthogonal outer concats (`12` distinct size-2 outer axes on `[2, ..., 2, 8]`) must
+    //    fuse into `1` part (zero Cartesian `2^12` explosion), while `18` distinct aligned
+    //    innermost BF16 pieces (`18 * 8 = 144`) split into all 18 select-free parts (no static cap).
+    let mut ms = Maker::new(42101);
+    let shape_12d = [2u64, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 8];
+    let mut outer_sum: Option<Value> = None;
+    for ax in 0..12usize {
+        let outer_a = ms.param(Element::Bf16, &[1, 8]);
+        let outer_b = ms.param(Element::Bf16, &[1, 8]);
+        let pair = ms.op(0, Op::Concatenate { dim: 0 }, &[outer_a, outer_b], (Element::Bf16, &[2, 8]));
+        let bcast = ms.op(0, Op::Broadcast { dims: vec![ax, 12] }, &[pair], (Element::Bf16, &shape_12d));
+        outer_sum = Some(match outer_sum {
+            None => bcast,
+            Some(prev) => ms.op(0, Op::Binary(Binary::Add), &[prev, bcast], (Element::Bf16, &shape_12d)),
+        });
+    }
+    let outer_out = outer_sum.expect("12 outer concats");
+
+    let inner_pieces = 18usize;
+    let inner_srcs: Vec<Value> = (0..inner_pieces).map(|_| ms.param(Element::Bf16, &[4, 8])).collect();
+    let mut inner_chain = ms.op(
+        0,
+        Op::Concatenate { dim: 1 },
+        &[inner_srcs[0], inner_srcs[1]],
+        (Element::Bf16, &[4, 16]),
+    );
+    for (idx, &piece) in inner_srcs.iter().enumerate().skip(2) {
+        let neg = ms.op(
+            0,
+            Op::Unary(Unary::Negate),
+            &[inner_chain],
+            (Element::Bf16, &[4, (idx as u64) * 8]),
+        );
+        inner_chain = ms.op(
+            0,
+            Op::Concatenate { dim: 1 },
+            &[neg, piece],
+            (Element::Bf16, &[4, ((idx + 1) as u64) * 8]),
+        );
+    }
+    let inner_out = ms.op(0, Op::Convert, &[inner_chain], (Element::F32, &[4, (inner_pieces as u64) * 8]));
+
+    let scale_prog = ms.returns(&[outer_out, inner_out]);
+    let scale_compiled = compile(scale_prog.clone(), &opts, &b300).expect("compile scale prog");
+    scale_compiled.program.clone().checked().expect("scale prog checked");
+    let sfused = fuse_frame(&scale_prog, &[]);
+    let mut total_parts = 0usize;
+    let mut outer_parts = 0usize;
+    let mut outer_selects = 0usize;
+    let mut inner_split_f32_parts = 0usize;
+    for work in &sfused.work {
+        if let crate::frames::Doing::Loops(loops) = &work.doing {
+            for part in &loops.parts {
+                total_parts += 1;
+                let selects = part
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n, rime_xla::loops::Node::Select(..)))
+                    .count();
+                if part.dims.as_slice() == shape_12d {
+                    outer_parts += 1;
+                    outer_selects += selects;
+                }
+                if part.dims.as_slice() == [4, 8]
+                    && selects == 0
+                    && part.stores.iter().any(|s| loops.outputs[s.output].ty == rime_xla::loops::Ty::F32)
+                {
+                    inner_split_f32_parts += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(outer_parts, 1, "12 orthogonal outer concats must stay 1 part (no 2^12 blowup)");
+    assert_eq!(
+        outer_selects, 12,
+        "all 12 distinct outer concats must fuse into the single outer loop"
+    );
+    assert_eq!(
+        inner_split_f32_parts, inner_pieces,
+        "all {inner_pieces} aligned innermost concat pieces must split cleanly without any static cap"
+    );
+    assert_eq!(
+        total_parts,
+        1 + inner_pieces,
+        "zero intermediate concats should materialize outside the 1 outer + {inner_pieces} split inner parts"
+    );
+
+    // 7. Serving decode pattern: 3-operand `Op::Concatenate([layer_const, page, slot])` (`[t, 3]`)
+    //    feeding paged KV-cache `Op::Scatter` alongside an independent `Q RoPE` loop must inline
+    //    all 3 index axes directly (zero `[t, 3]` HBM materialization) and pack Q RoPE + KV scatter
+    //    into ONE `Doing::Loops` launch with bit-exact Host parity; 5-operand aligned innermost
+    //    `Concat -> Convert` splits directly into 5 select-free parts, while 3-operand unaligned
+    //    `Concat([3, 5, 120]) -> Negate` materializes cleanly as a 3-part root (zero multi-way Select).
+    let mut md = Maker::new(42102);
+    let dq = md.param(Element::Bf16, &[t, hq, d]);
+    let dk = md.param(Element::Bf16, &[t, hk, d]);
+    let dkv = md.param(Element::Bf16, &[2, hk, 4, 8, d]);
+    let dpage = md.param(Element::S32, &[t, 1]);
+    let dslot = md.param(Element::S32, &[t, 1]);
+    md.program.functions[0].params[2].alias = Some(1);
+    let dlayer = md.splat(0, Element::S32, &[t, 1], 1);
+    let dstarts = md.op(0, Op::Concatenate { dim: 1 }, &[dlayer, dpage, dslot], (Element::S32, &[t, 3]));
+    let dq_lo = md.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dq], (Element::Bf16, &[t, hq, half]));
+    let dq_hi = md.op(0, Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] }, &[dq], (Element::Bf16, &[t, hq, half]));
+    let dq_neg = md.op(0, Op::Unary(Unary::Negate), &[dq_hi], (Element::Bf16, &[t, hq, half]));
+    let dq_cat = md.op(0, Op::Concatenate { dim: 2 }, &[dq_neg, dq_lo], (Element::Bf16, &[t, hq, d]));
+    let dq_out = md.op(0, Op::Convert, &[dq_cat], (Element::F32, &[t, hq, d]));
+    let dk_lo = md.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dk], (Element::Bf16, &[t, hk, half]));
+    let dk_hi = md.op(0, Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] }, &[dk], (Element::Bf16, &[t, hk, half]));
+    let dk_neg = md.op(0, Op::Unary(Unary::Negate), &[dk_hi], (Element::Bf16, &[t, hk, half]));
+    let dk_cat = md.op(0, Op::Concatenate { dim: 2 }, &[dk_neg, dk_lo], (Element::Bf16, &[t, hk, d]));
+    let dkv_out = md.op(0, scatter_op, &[dkv, dstarts, dk_cat], (Element::Bf16, &[2, hk, 4, 8, d]));
+    let dprog = md.returns(&[dq_out, dkv_out]);
+    let dcompiled = compile(dprog.clone(), &opts, &b300).expect("compile decode 3-way concat scatter");
+    dcompiled.program.clone().checked().expect("decode prog checked");
+    assert_eq!(dcompiled.outputs[1], dcompiled.inputs[2], "donated kv_cache must stay in place");
+    let dfused = fuse_frame(&dprog, &[(1, 2)]);
+    let loop_works: Vec<_> = dfused
+        .work
+        .iter()
+        .filter_map(|w| match &w.doing {
+            crate::frames::Doing::Loops(loops) => Some(loops),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        loop_works.len(),
+        1,
+        "3-way index Concat must inline into Scatter so Q RoPE and KV scatter pack into 1 launch"
+    );
+    assert!(
+        loop_works[0]
+            .parts
+            .iter()
+            .all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Select(..)))),
+        "packed Q RoPE + KV scatter parts must be 100% select-free"
+    );
+    let dpage_vals: Vec<i32> = (0..t as i32).map(|i| i % 4).collect();
+    let dslot_vals: Vec<i32> = (0..t as i32).collect();
+    let dinputs: Vec<Vec<u8>> = vec![
+        pack_bf16(&q_f),
+        pack_bf16(&k_f),
+        pack_bf16(&kv_f),
+        dpage_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        dslot_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    ];
+    let dhost = compile(dprog, &opts, &Target::default()).expect("compile decode host");
+    assert_eq!(
+        run(&dcompiled, &vec![dinputs.clone()]),
+        run(&dhost, &vec![dinputs]),
+        "3-way inlined Scatter starts + packed Q RoPE must match Host bit-for-bit"
+    );
+
+    // 5-operand aligned innermost Concat -> Convert splits directly into 5 select-free parts,
+    // whereas 3-operand unaligned Concat([3, 5, 120]) -> Negate stays a 3-part root + consumer.
+    // Use `64` / `32` rows so vectorized step counts exceed `BLOCK` (256) and stay `Doing::Loops`.
+    let mut mn = Maker::new(42103);
+    let p5: Vec<Value> = (0..5).map(|_| mn.param(Element::Bf16, &[64, 8])).collect();
+    let c5 = mn.op(0, Op::Concatenate { dim: 1 }, &p5, (Element::Bf16, &[64, 40]));
+    let o5 = mn.op(0, Op::Convert, &[c5], (Element::F32, &[64, 40]));
+    let u0 = mn.param(Element::Bf16, &[32, 3]);
+    let u1 = mn.param(Element::Bf16, &[32, 5]);
+    let u2 = mn.param(Element::Bf16, &[32, 120]);
+    let c3_unaligned = mn.op(0, Op::Concatenate { dim: 1 }, &[u0, u1, u2], (Element::Bf16, &[32, 128]));
+    let o3_unaligned = mn.op(0, Op::Unary(Unary::Negate), &[c3_unaligned], (Element::Bf16, &[32, 128]));
+    let nprog = mn.returns(&[o5, o3_unaligned]);
+    let ncompiled = compile(nprog.clone(), &opts, &b300).expect("compile n-way concat prog");
+    ncompiled.program.clone().checked().expect("n-way prog checked");
+    let nfused = fuse_frame(&nprog, &[]);
+    let mut split5_f32_parts = 0usize;
+    let mut unaligned_root_parts = 0usize;
+    for work in &nfused.work {
+        if let crate::frames::Doing::Loops(loops) = &work.doing {
+            for part in &loops.parts {
+                let selects = part
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n, rime_xla::loops::Node::Select(..)))
+                    .count();
+                assert_eq!(selects, 0, "neither aligned 5-way split nor unaligned 3-way root may emit Select");
+                if part.dims.as_slice() == [64, 8]
+                    && part.stores.iter().any(|s| loops.outputs[s.output].ty == rime_xla::loops::Ty::F32)
+                {
+                    split5_f32_parts += 1;
+                }
+                if matches!(part.dims.as_slice(), [32, 3] | [32, 5] | [32, 120]) {
+                    unaligned_root_parts += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(split5_f32_parts, 5, "5-operand aligned innermost Concat must split into 5 select-free F32 parts");
+    assert_eq!(unaligned_root_parts, 3, "3-operand unaligned Concat must materialize cleanly as a 3-part root");
+    let ninputs: Vec<Vec<u8>> = (0..5)
+        .map(|k| pack_bf16(&(0..512).map(|i| ((k * 512 + i) % 37) as f32 * 0.25).collect::<Vec<_>>()))
+        .chain([
+            pack_bf16(&(0..96).map(|i| (i % 17) as f32 + 1.0).collect::<Vec<_>>()),
+            pack_bf16(&(0..160).map(|i| -((i % 23) as f32) * 0.5).collect::<Vec<_>>()),
+            pack_bf16(&(0..3840).map(|i| ((i % 19) as f32) * 0.125).collect::<Vec<_>>()),
+        ])
+        .collect();
+    let nhost = compile(nprog, &opts, &Target::default()).expect("compile n-way host");
+    assert_eq!(
+        run(&ncompiled, &vec![ninputs.clone()]),
+        run(&nhost, &vec![ninputs]),
+        "5-way split and 3-way unaligned root must match Host bit-for-bit"
+    );
+}
