@@ -1006,7 +1006,7 @@ impl Fuser<'_> {
             let mut fences = *fence_prefix.last().unwrap();
             match item {
                 Ok(own) => {
-                    if is_fence(own) {
+                    if own.is_fence() {
                         fences += 1;
                     }
                     if !matches!(own.doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
@@ -1267,70 +1267,278 @@ pub(crate) fn try_update_work(
     }
 }
 
-/// Side-effecting, collective, host-transfer, control-flow, token-ordering, or barrier work that
-/// loops must not reorder across.
-fn is_fence(work: &Work) -> bool {
-    matches!(
-        work.doing,
-        Doing::Exchange(_)
-            | Doing::Agreed { .. }
-            | Doing::Loop { .. }
-            | Doing::Choose { .. }
-            | Doing::Transfer { .. }
-            | Doing::Node(Node { op: Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. }, .. })
-    ) || (matches!(work.doing, Doing::Zero) && !work.reads.is_empty())
+#[derive(Clone, Copy)]
+struct Span {
+    base: Value,
+    value: Value,
+    start: u64,
+    len: u64,
+}
+
+impl Span {
+    fn of(value: Value, views: &Views, program: &Program) -> Self {
+        let (base, start) = views.viewed(value);
+        let len = program.values[value].bytes() as u64;
+        Self { base, value, start, len }
+    }
+
+    #[inline]
+    fn overlaps(self, other: Self) -> bool {
+        self.base == other.base
+            && (self.value == other.value
+                || rime_graph::overlap(self.start, self.len, other.start, other.len))
+    }
+}
+
+/// Pre-resolved byte intervals for a single `Work` item (`reads`, `writes` including in-place
+/// updated inputs, and donated `alias_targets`), eliminating repeated `views.viewed` traversals
+/// and temporary `Vec` allocations across `copack_alias_siblings`, `defer_alias_writers`, and `beside`.
+struct WorkSpans {
+    reads: Vec<Span>,
+    writes: Vec<Span>,
+    targets: Vec<Span>,
+}
+
+impl WorkSpans {
+    fn of(work: &Work, alias_of: &HashMap<Value, Value>, views: &Views, program: &Program) -> Self {
+        let reads = work.reads.iter().map(|&v| Span::of(v, views, program)).collect();
+        let writes = work
+            .writes
+            .iter()
+            .copied()
+            .chain(work.updates().into_iter().map(|(_, input)| work.reads[input]))
+            .map(|v| Span::of(v, views, program))
+            .collect();
+        let targets = work
+            .writes
+            .iter()
+            .filter_map(|&w| alias_of.get(&views.is(w)).copied())
+            .map(|v| Span::of(v, views, program))
+            .collect();
+        Self { reads, writes, targets }
+    }
+}
+
+fn spans_overlap(a: &[Span], b: &[Span]) -> bool {
+    a.iter().any(|&x| b.iter().any(|&y| x.overlaps(y)))
 }
 
 /// True data/in-place hazard between `before` and `next` (without alias targets).
-fn data_waits(before: &Work, next: &Work, views: &Views, program: &Program) -> bool {
-    let overlaps_any = |a: &[Value], b: &[Value]| {
-        a.iter().any(|&x| b.iter().any(|&y| views.overlaps(program, x, y)))
-    };
-    let written = |w: &Work| -> Vec<Value> {
-        let mut out = w.writes.clone();
-        out.extend(w.updates().into_iter().map(|(_, input)| w.reads[input]));
-        out
-    };
-    let (bw, nw) = (written(before), written(next));
-    overlaps_any(&bw, &next.reads) || overlaps_any(&nw, &before.reads) || overlaps_any(&bw, &nw)
+fn data_waits_spans(before: &WorkSpans, next: &WorkSpans) -> bool {
+    spans_overlap(&before.writes, &next.reads)
+        || spans_overlap(&next.writes, &before.reads)
+        || spans_overlap(&before.writes, &next.writes)
 }
 
-/// Donated input roots that `work` intends to overwrite in place via its alias-bound outputs.
-fn alias_targets<'a>(
-    work: &'a Work,
-    alias_of: &'a HashMap<Value, Value>,
-    views: &'a Views,
-) -> impl Iterator<Item = Value> + 'a {
-    work.writes.iter().filter_map(|&w| alias_of.get(&views.is(w)).copied())
+fn reads_alias_spans(reader: &WorkSpans, writer: &WorkSpans) -> bool {
+    !writer.targets.is_empty() && spans_overlap(&reader.reads, &writer.targets)
 }
 
-/// Last work after `index` (before the next fence) that reads any donated root targeted by
-/// `work[index]`, including overlapping views.
-fn last_alias_reader(
-    work: &[Work],
-    index: usize,
-    alias_of: &HashMap<Value, Value>,
-    views: &Views,
-    program: &Program,
-) -> Option<usize> {
-    let targets: Vec<Value> = alias_targets(&work[index], alias_of, views).collect();
-    if targets.is_empty() {
-        return None;
-    }
-    let mut last = None;
-    for (j, later) in work.iter().enumerate().skip(index + 1) {
-        if is_fence(later) {
-            break;
+/// Per-segment inverted index of `reads`, `writes`, and `targets` keyed by `Span::base`.
+#[derive(Default)]
+struct SpanIndex {
+    reads: HashMap<Value, BTreeSet<usize>>,
+    writes: HashMap<Value, BTreeSet<usize>>,
+    targets: HashMap<Value, BTreeSet<usize>>,
+}
+
+impl SpanIndex {
+    fn insert(&mut self, idx: usize, spans: &WorkSpans) {
+        for &r in &spans.reads {
+            self.reads.entry(r.base).or_default().insert(idx);
         }
-        if later
-            .reads
-            .iter()
-            .any(|&read| targets.iter().any(|&old| views.overlaps(program, read, old)))
-        {
-            last = Some(j);
+        for &w in &spans.writes {
+            self.writes.entry(w.base).or_default().insert(idx);
+        }
+        for &t in &spans.targets {
+            self.targets.entry(t.base).or_default().insert(idx);
         }
     }
-    last
+
+    fn remove(&mut self, idx: usize, spans: &WorkSpans) {
+        for &r in &spans.reads {
+            if let Some(set) = self.reads.get_mut(&r.base) {
+                set.remove(&idx);
+            }
+        }
+        for &w in &spans.writes {
+            if let Some(set) = self.writes.get_mut(&w.base) {
+                set.remove(&idx);
+            }
+        }
+        for &t in &spans.targets {
+            if let Some(set) = self.targets.get_mut(&t.base) {
+                set.remove(&idx);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.reads.clear();
+        self.writes.clear();
+        self.targets.clear();
+    }
+
+    fn last_reader_of_targets(
+        &self,
+        targets: &[Span],
+        range: impl std::ops::RangeBounds<usize> + Clone,
+        spans: &[WorkSpans],
+        active: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let mut last = None;
+        for &target in targets {
+            let Some(readers) = self.reads.get(&target.base) else {
+                continue;
+            };
+            for &idx in readers.range(range.clone()).rev() {
+                if last.is_some_and(|best| idx <= best) {
+                    break;
+                }
+                if active(idx) && spans[idx].reads.iter().any(|&r| r.overlaps(target)) {
+                    last = Some(idx);
+                    break;
+                }
+            }
+        }
+        last
+    }
+
+    fn has_data_wait_in(
+        &self,
+        item: &WorkSpans,
+        range: impl std::ops::RangeBounds<usize> + Clone,
+        spans: &[WorkSpans],
+        active: impl Fn(usize) -> bool,
+    ) -> bool {
+        let check_map = |map: &HashMap<Value, BTreeSet<usize>>, queries: &[Span], want_writes: bool| {
+            queries.iter().any(|&q| {
+                map.get(&q.base).is_some_and(|set| {
+                    set.range(range.clone()).any(|&idx| {
+                        active(idx) && {
+                            let other = if want_writes { &spans[idx].writes } else { &spans[idx].reads };
+                            other.iter().any(|&s| s.overlaps(q))
+                        }
+                    })
+                })
+            })
+        };
+        check_map(&self.writes, &item.reads, true)
+            || check_map(&self.reads, &item.writes, false)
+            || check_map(&self.writes, &item.writes, true)
+    }
+
+    fn has_target_read_in(
+        &self,
+        reader: &WorkSpans,
+        range: impl std::ops::RangeBounds<usize> + Clone,
+        spans: &[WorkSpans],
+        active: impl Fn(usize) -> bool,
+    ) -> bool {
+        reader.reads.iter().any(|&r| {
+            self.targets.get(&r.base).is_some_and(|set| {
+                set.range(range.clone()).any(|&idx| {
+                    active(idx) && spans[idx].targets.iter().any(|&t| r.overlaps(t))
+                })
+            })
+        })
+    }
+
+    fn has_reader_of_targets_in(
+        &self,
+        writer: &WorkSpans,
+        range: impl std::ops::RangeBounds<usize> + Clone,
+        spans: &[WorkSpans],
+        active: impl Fn(usize) -> bool,
+    ) -> bool {
+        writer.targets.iter().any(|&t| {
+            self.reads.get(&t.base).is_some_and(|set| {
+                set.range(range.clone()).any(|&idx| {
+                    active(idx) && spans[idx].reads.iter().any(|&r| r.overlaps(t))
+                })
+            })
+        })
+    }
+}
+
+/// Stably partitions `slice` in place so `!move_last` elements precede `move_last` elements,
+/// touching only `slice` (`O(slice.len())`, zero suffix shifting).
+fn stable_partition_in_place<T>(slice: &mut [T], move_last: &[bool]) {
+    let n = slice.len();
+    debug_assert_eq!(n, move_last.len());
+    let mut order = Vec::with_capacity(n);
+    order.extend((0..n).filter(|&k| !move_last[k]));
+    order.extend((0..n).filter(|&k| move_last[k]));
+    let mut placed = vec![false; n];
+    for start in 0..n {
+        if placed[start] || order[start] == start {
+            placed[start] = true;
+            continue;
+        }
+        let mut cur = start;
+        while !placed[order[cur]] {
+            let next = order[cur];
+            placed[cur] = true;
+            slice.swap(cur, next);
+            cur = next;
+        }
+        placed[cur] = true;
+    }
+}
+
+/// Lazy descending k-way merge over a small set of `BTreeSet<usize>` ranges (avoids materializing
+/// all prior entries when a conflict or match stops early).
+struct RevMerge<'a> {
+    iters: Vec<(usize, std::collections::btree_set::Range<'a, usize>)>,
+}
+
+impl<'a> RevMerge<'a> {
+    fn new() -> Self {
+        Self { iters: Vec::new() }
+    }
+
+    fn push_range(&mut self, set: Option<&'a BTreeSet<usize>>, min_at: usize) {
+        if let Some(set) = set {
+            let mut iter = set.range(min_at..);
+            if let Some(&last) = iter.next_back() {
+                self.iters.push((last, iter));
+            }
+        }
+    }
+
+    fn next_max(&mut self) -> Option<usize> {
+        let best_i = (0..self.iters.len()).max_by_key(|&i| self.iters[i].0)?;
+        let val = self.iters[best_i].0;
+        if let Some(&prev) = self.iters[best_i].1.next_back() {
+            self.iters[best_i].0 = prev;
+        } else {
+            let _ = self.iters.swap_remove(best_i);
+        }
+        Some(val)
+    }
+}
+
+/// Applies `transform` independently to each contiguous fence-free segment of `work`.
+fn transform_fence_free_segments(
+    work: Vec<Work>,
+    mut transform: impl FnMut(Vec<Work>) -> Vec<Work>,
+) -> Vec<Work> {
+    let mut out = Vec::with_capacity(work.len());
+    let mut seg = Vec::new();
+    for item in work {
+        if item.is_fence() {
+            if !seg.is_empty() {
+                out.extend(transform(std::mem::take(&mut seg)));
+            }
+            out.push(item);
+        } else {
+            seg.push(item);
+        }
+    }
+    if !seg.is_empty() {
+        out.extend(transform(seg));
+    }
+    out
 }
 
 /// Verifies that every alias-bound output in `work` still satisfies `try_update_work` together
@@ -1355,21 +1563,21 @@ fn can_alias_all(
 
 /// Whether moving `moving_later` past `staying_earlier` would place a read of some donated root
 /// (or overlapping view) after an earlier work that aliases that donated root.
-fn creates_reverse_alias_hazard(
-    moving_later: &[&Work],
-    staying_earlier: &[&Work],
-    alias_of: &HashMap<Value, Value>,
-    views: &Views,
-    program: &Program,
-) -> bool {
-    staying_earlier.iter().any(|earlier| {
-        alias_targets(earlier, alias_of, views).any(|old| {
-            moving_later.iter().any(|moved| {
-                moved
-                    .reads
-                    .iter()
-                    .any(|&read| views.overlaps(program, read, old))
-            })
+fn creates_reverse_alias_hazard_spans(moving_later: &[&WorkSpans], staying_earlier: &[&WorkSpans]) -> bool {
+    let mut targets_by_base: HashMap<Value, Vec<Span>> = HashMap::new();
+    for earlier in staying_earlier {
+        for &t in &earlier.targets {
+            targets_by_base.entry(t.base).or_default().push(t);
+        }
+    }
+    if targets_by_base.is_empty() {
+        return false;
+    }
+    moving_later.iter().any(|moved| {
+        moved.reads.iter().any(|&r| {
+            targets_by_base
+                .get(&r.base)
+                .is_some_and(|ts| ts.iter().any(|&t| r.overlaps(t)))
         })
     })
 }
@@ -1380,7 +1588,7 @@ fn creates_reverse_alias_hazard(
 /// update fused with a late bf16 cast) lets `Loops::try_update` merge both into one part via
 /// `Part::together`, preserving in-place aliasing and deduplicating shared arithmetic.
 fn copack_alias_siblings(
-    mut work: Vec<Work>,
+    work: Vec<Work>,
     alias_of: &HashMap<Value, Value>,
     views: &Views,
     program: &Program,
@@ -1388,74 +1596,68 @@ fn copack_alias_siblings(
     if alias_of.is_empty() {
         return work;
     }
-    let mut i = 0;
-    while i < work.len() {
-        if !matches!(work[i].doing, Doing::Loops(_)) {
-            i += 1;
-            continue;
+    transform_fence_free_segments(work, |seg| {
+        let n = seg.len();
+        let mut spans: Vec<WorkSpans> = seg
+            .iter()
+            .map(|w| WorkSpans::of(w, alias_of, views, program))
+            .collect();
+        let mut index = SpanIndex::default();
+        for (idx, sp) in spans.iter().enumerate() {
+            index.insert(idx, sp);
         }
-        if let Some(j) = last_alias_reader(&work, i, alias_of, views, program) {
-            let intervening: Vec<&Work> = work[i + 1..j].iter().collect();
-            let legal_move = matches!(work[j].doing, Doing::Loops(_))
-                && fit_beside(&work[j], &work[i])
-                && (i + 1..=j).all(|k| !data_waits(&work[i], &work[k], views, program))
-                && !creates_reverse_alias_hazard(&[&work[i]], &intervening, alias_of, views, program);
-            if legal_move {
-                let candidate = join(work[j].clone(), work[i].clone());
+        let mut slots: Vec<Option<Work>> = seg.into_iter().map(Some).collect();
+        for i in 0..n {
+            if !matches!(slots[i].as_ref().map(|w| &w.doing), Some(Doing::Loops(_)))
+                || spans[i].targets.is_empty()
+            {
+                continue;
+            }
+            let target = if let Some(j) =
+                index.last_reader_of_targets(&spans[i].targets, (i + 1).., &spans, |k| slots[k].is_some())
+            {
+                let legal = matches!(slots[j].as_ref().map(|w| &w.doing), Some(Doing::Loops(_)))
+                    && fit_beside(slots[j].as_ref().unwrap(), slots[i].as_ref().unwrap())
+                    && !index.has_data_wait_in(&spans[i], (i + 1)..=j, &spans, |k| slots[k].is_some())
+                    && !index.has_target_read_in(&spans[i], (i + 1)..j, &spans, |k| slots[k].is_some());
+                legal.then_some(j)
+            } else if let Some(p) =
+                index.last_reader_of_targets(&spans[i].targets, ..i, &spans, |k| slots[k].is_some())
+            {
+                // No later reader: check the latest earlier compatible `Doing::Loops` reader of our
+                // donated root (closing cyclic permutations like `A=a-b, B=b-c, C=c-a` even past
+                // unrelated banks before `beside` saturates `MOST_BUFFERS`).
+                let legal = matches!(slots[p].as_ref().map(|w| &w.doing), Some(Doing::Loops(_)))
+                    && fit_beside(slots[p].as_ref().unwrap(), slots[i].as_ref().unwrap())
+                    && !index.has_data_wait_in(&spans[i], p..i, &spans, |k| slots[k].is_some())
+                    && !index.has_reader_of_targets_in(&spans[i], (p + 1)..i, &spans, |k| slots[k].is_some());
+                legal.then_some(p)
+            } else {
+                None
+            };
+            if let Some(dest) = target {
+                let candidate = join(
+                    slots[dest].as_ref().unwrap().clone(),
+                    slots[i].as_ref().unwrap().clone(),
+                );
                 if can_alias_all(&candidate, alias_of, views, program) {
-                    work[j] = candidate;
-                    work.remove(i);
-                    continue;
-                }
-            }
-        } else {
-            // No later reader: check for an earlier compatible `Doing::Loops` reader of our
-            // donated root (closing cyclic permutations like `A=a-b, B=b-c, C=c-a` even past
-            // unrelated banks before `beside` saturates `MOST_BUFFERS`).
-            let targets: Vec<Value> = alias_targets(&work[i], alias_of, views).collect();
-            if !targets.is_empty() {
-                let mut merged = false;
-                for p in (0..i).rev() {
-                    if is_fence(&work[p]) {
-                        break;
-                    }
-                    let reads_target = work[p]
-                        .reads
-                        .iter()
-                        .any(|&read| targets.iter().any(|&old| views.overlaps(program, read, old)));
-                    if !reads_target {
-                        continue;
-                    }
-                    let intervening: Vec<&Work> = work[p + 1..i].iter().collect();
-                    let legal_move = matches!(work[p].doing, Doing::Loops(_))
-                        && fit_beside(&work[p], &work[i])
-                        && (p..i).all(|k| !data_waits(&work[k], &work[i], views, program))
-                        && !creates_reverse_alias_hazard(&intervening, &[&work[i]], alias_of, views, program);
-                    if legal_move {
-                        let candidate = join(work[p].clone(), work[i].clone());
-                        if can_alias_all(&candidate, alias_of, views, program) {
-                            work[p] = candidate;
-                            work.remove(i);
-                            merged = true;
-                            break;
-                        }
-                    }
-                    break;
-                }
-                if merged {
-                    continue;
+                    index.remove(i, &spans[i]);
+                    index.remove(dest, &spans[dest]);
+                    slots[i] = None;
+                    spans[dest] = WorkSpans::of(&candidate, alias_of, views, program);
+                    slots[dest] = Some(candidate);
+                    index.insert(dest, &spans[dest]);
                 }
             }
         }
-        i += 1;
-    }
-    work
+        slots.into_iter().flatten().collect()
+    })
 }
 
 /// Topologically defers any remaining alias writer past later independent readers of its donated
 /// input (including view overlaps) within each fence-free segment so `Placer::is_over` holds.
 fn defer_alias_writers(
-    mut work: Vec<Work>,
+    work: Vec<Work>,
     alias_of: &HashMap<Value, Value>,
     views: &Views,
     program: &Program,
@@ -1463,62 +1665,129 @@ fn defer_alias_writers(
     if alias_of.is_empty() {
         return work;
     }
-    let max_moves = work.len();
-    for _ in 0..max_moves {
-        let mut moved_any = false;
-        for i in (0..work.len()).rev() {
-            if is_fence(&work[i]) {
-                continue;
-            }
-            let Some(j) = last_alias_reader(&work, i, alias_of, views, program) else {
-                continue;
-            };
-            // Closure of works in `i..=j` that transitively depend on `work[i]`.
-            let span = j - i + 1;
-            let mut in_closure = vec![false; span];
-            in_closure[0] = true;
-            for rel in 1..span {
-                let k = i + rel;
-                if (0..rel).any(|p| in_closure[p] && data_waits(&work[i + p], &work[k], views, program)) {
-                    in_closure[rel] = true;
-                }
-            }
-            if in_closure[span - 1] {
-                continue;
-            }
-            // Only defer when moving `in_closure` past `!in_closure` does not introduce a reverse
-            // alias hazard (where an alias writer moving earlier has its donated input read by
-            // `in_closure`).
-            let moving_later: Vec<&Work> = (0..span)
-                .filter(|&rel| in_closure[rel])
-                .map(|rel| &work[i + rel])
-                .collect();
-            let staying_earlier: Vec<&Work> = (1..span)
-                .filter(|&rel| !in_closure[rel])
-                .map(|rel| &work[i + rel])
-                .collect();
-            if creates_reverse_alias_hazard(&moving_later, &staying_earlier, alias_of, views, program) {
-                continue;
-            }
-            let mut before_part = Vec::with_capacity(span);
-            let mut after_part = Vec::with_capacity(span);
-            for (rel, item) in work.drain(i..=j).enumerate() {
-                if in_closure[rel] {
-                    after_part.push(item);
-                } else {
-                    before_part.push(item);
-                }
-            }
-            before_part.append(&mut after_part);
-            work.splice(i..i, before_part);
-            moved_any = true;
-            break;
+    transform_fence_free_segments(work, |mut seg| {
+        let mut spans: Vec<WorkSpans> = seg
+            .iter()
+            .map(|w| WorkSpans::of(w, alias_of, views, program))
+            .collect();
+        let mut index = SpanIndex::default();
+        for (idx, sp) in spans.iter().enumerate() {
+            index.insert(idx, sp);
         }
-        if !moved_any {
-            break;
+        let max_moves = seg.len();
+        let mut scan_hi = seg.len();
+        for _ in 0..max_moves {
+            let mut moved_hi = None;
+            for i in (0..scan_hi).rev() {
+                if spans[i].targets.is_empty() {
+                    continue;
+                }
+                let Some(j) = index.last_reader_of_targets(&spans[i].targets, (i + 1).., &spans, |_| true) else {
+                    continue;
+                };
+                // Closure of works in `i..=j` that transitively depend on `seg[i]`, in O(span).
+                let span = j - i + 1;
+                let mut in_closure = vec![false; span];
+                in_closure[0] = true;
+                let mut cl_reads: HashMap<Value, Vec<Span>> = HashMap::new();
+                let mut cl_writes: HashMap<Value, Vec<Span>> = HashMap::new();
+                let record = |sp: &WorkSpans,
+                              cl_reads: &mut HashMap<Value, Vec<Span>>,
+                              cl_writes: &mut HashMap<Value, Vec<Span>>| {
+                    for &r in &sp.reads {
+                        cl_reads.entry(r.base).or_default().push(r);
+                    }
+                    for &w in &sp.writes {
+                        cl_writes.entry(w.base).or_default().push(w);
+                    }
+                };
+                record(&spans[i], &mut cl_reads, &mut cl_writes);
+                let hits = |map: &HashMap<Value, Vec<Span>>, list: &[Span]| {
+                    list.iter().any(|&s| map.get(&s.base).is_some_and(|vs| vs.iter().any(|&v| s.overlaps(v))))
+                };
+                for rel in 1..span {
+                    let sp = &spans[i + rel];
+                    if hits(&cl_writes, &sp.reads) || hits(&cl_reads, &sp.writes) || hits(&cl_writes, &sp.writes) {
+                        in_closure[rel] = true;
+                        record(sp, &mut cl_reads, &mut cl_writes);
+                    }
+                }
+                if in_closure[span - 1] {
+                    continue;
+                }
+                let moving_later: Vec<&WorkSpans> = (0..span)
+                    .filter(|&rel| in_closure[rel])
+                    .map(|rel| &spans[i + rel])
+                    .collect();
+                let staying_earlier: Vec<&WorkSpans> = (1..span)
+                    .filter(|&rel| !in_closure[rel])
+                    .map(|rel| &spans[i + rel])
+                    .collect();
+                if creates_reverse_alias_hazard_spans(&moving_later, &staying_earlier) {
+                    continue;
+                }
+                for (k, sp) in spans.iter().enumerate().take(j + 1).skip(i) {
+                    index.remove(k, sp);
+                }
+                stable_partition_in_place(&mut seg[i..=j], &in_closure);
+                stable_partition_in_place(&mut spans[i..=j], &in_closure);
+                for (k, sp) in spans.iter().enumerate().take(j + 1).skip(i) {
+                    index.insert(k, sp);
+                }
+                moved_hi = Some(j + 1);
+                break;
+            }
+            let Some(next_hi) = moved_hi else {
+                break;
+            };
+            scan_hi = next_hi;
+        }
+        seg
+    })
+}
+
+#[derive(Default)]
+struct EpochReads {
+    whole: Option<usize>,
+    slice_all: Option<usize>,
+    slices: std::collections::BTreeMap<(u64, u64), usize>,
+    max_slice_len: u64,
+}
+
+impl EpochReads {
+    fn record(&mut self, start: u64, len: u64, base_bytes: u64, ep: usize) {
+        if start == 0 && len >= base_bytes {
+            self.whole = Some(self.whole.map_or(ep, |cur| cur.min(ep)));
+        } else {
+            self.slice_all = Some(self.slice_all.map_or(ep, |cur| cur.min(ep)));
+            self.max_slice_len = self.max_slice_len.max(len);
+            self.slices
+                .entry((start, start + len))
+                .and_modify(|cur| *cur = (*cur).min(ep))
+                .or_insert(ep);
         }
     }
-    work
+
+    fn min_overlapping(&self, start: u64, len: u64, base_bytes: u64) -> Option<usize> {
+        let mut best = self.whole;
+        if start == 0 && len >= base_bytes {
+            if let Some(s) = self.slice_all {
+                best = Some(best.map_or(s, |cur| cur.min(s)));
+            }
+            return best;
+        }
+        if self.slices.is_empty() {
+            return best;
+        }
+        let end = start.saturating_add(len);
+        let min_off = start.saturating_sub(self.max_slice_len.saturating_sub(1));
+        for (&(off, s_end), &ep) in self.slices.range((min_off, 0)..(end, 0)) {
+            if s_end > start && off < end {
+                best = Some(best.map_or(ep, |cur| cur.min(ep)));
+            }
+        }
+        best
+    }
 }
 
 /// Earliest fence index (`0..=total_fences`) reachable from each work's consumers.
@@ -1527,6 +1796,7 @@ fn defer_alias_writers(
 /// kernel (and conversely prevents large future-layer loops from stalling early collectives).
 fn consumer_fence_epoch(
     work: &[Work],
+    spans: &[WorkSpans],
     results: &[Value],
     views: &Views,
     program: &Program,
@@ -1536,51 +1806,115 @@ fn consumer_fence_epoch(
     let mut fences = 0usize;
     for w in work {
         fence_before.push(fences);
-        if is_fence(w) {
+        if w.is_fence() {
             fences += 1;
         }
     }
     let total_fences = fences;
-    let mut readers_of: HashMap<Value, Vec<usize>> = HashMap::new();
-    for (idx, w) in work.iter().enumerate() {
-        for &r in &w.reads {
-            let root = views.viewed(r).0;
-            let list = readers_of.entry(root).or_default();
-            if list.last() != Some(&idx) {
-                list.push(idx);
+    let result_roots: HashSet<Value> = results.iter().map(|&r| views.viewed(r).0).collect();
+    let mut read_epochs: HashMap<Value, EpochReads> = HashMap::new();
+    let mut zero_epochs: HashMap<Value, usize> = HashMap::new();
+    let mut epoch = vec![total_fences; n];
+    for idx in (0..n).rev() {
+        let ep = if work[idx].is_fence() {
+            fence_before[idx]
+        } else {
+            let mut earliest = usize::MAX;
+            for &w in &spans[idx].writes {
+                if result_roots.contains(&w.base) {
+                    earliest = earliest.min(total_fences);
+                }
+                if w.len == 0 {
+                    if let Some(&e) = zero_epochs.get(&w.value) {
+                        earliest = earliest.min(e);
+                    }
+                } else if let Some(re) = read_epochs.get(&w.base) {
+                    let base_bytes = program.values[w.base].bytes() as u64;
+                    if let Some(e) = re.min_overlapping(w.start, w.len, base_bytes) {
+                        earliest = earliest.min(e);
+                    }
+                }
+            }
+            if earliest == usize::MAX { fence_before[idx] } else { earliest }
+        };
+        epoch[idx] = ep;
+        for &r in &spans[idx].reads {
+            if r.len == 0 {
+                zero_epochs
+                    .entry(r.value)
+                    .and_modify(|cur| *cur = (*cur).min(ep))
+                    .or_insert(ep);
+            } else {
+                let base_bytes = program.values[r.base].bytes() as u64;
+                read_epochs.entry(r.base).or_default().record(r.start, r.len, base_bytes, ep);
             }
         }
     }
-    let result_roots: HashSet<Value> = results.iter().map(|&r| views.viewed(r).0).collect();
-    let mut epoch = vec![total_fences; n];
-    for idx in (0..n).rev() {
-        if is_fence(&work[idx]) {
-            epoch[idx] = fence_before[idx];
-            continue;
-        }
-        let mut earliest = usize::MAX;
-        let written_vals = work[idx]
-            .writes
-            .iter()
-            .copied()
-            .chain(work[idx].updates().into_iter().map(|(_, input)| work[idx].reads[input]));
-        for v in written_vals {
-            let root = views.viewed(v).0;
-            if result_roots.contains(&root) {
-                earliest = earliest.min(total_fences);
+    epoch
+}
+
+type FreeBuckets = std::collections::BTreeMap<usize, BTreeSet<usize>>;
+
+#[derive(Default)]
+struct BesideIndex {
+    spans: SpanIndex,
+    /// Open `Doing::Loops` indices in the current fence-free segment indexed by `epoch -> free_slots`,
+    /// where `free_slots = MOST_BUFFERS - (reads.len() + writes.len()) > 0`. Empty sets are pruned.
+    open_by_free: HashMap<usize, FreeBuckets>,
+    /// Open `Doing::Loops` indices indexed by `(epoch, exact_read_value) -> free_slots` so loops
+    /// with residual capacity `< next.writes + next.reads` are only visited when sharing inputs.
+    shared_by_free: HashMap<(usize, Value), FreeBuckets>,
+}
+
+impl BesideIndex {
+    fn insert_bucket(map: &mut FreeBuckets, free: usize, idx: usize) {
+        map.entry(free).or_default().insert(idx);
+    }
+
+    fn remove_bucket(map: &mut FreeBuckets, free: usize, idx: usize) {
+        if let Some(set) = map.get_mut(&free) {
+            set.remove(&idx);
+            if set.is_empty() {
+                map.remove(&free);
             }
-            if let Some(readers) = readers_of.get(&root) {
-                let first = readers.partition_point(|&r| r <= idx);
-                for &r in &readers[first..] {
-                    if work[r].reads.iter().any(|&in_v| views.overlaps(program, v, in_v)) {
-                        earliest = earliest.min(epoch[r]);
+        }
+    }
+
+    fn insert(&mut self, idx: usize, work: &Work, epoch: usize, sp: &WorkSpans) {
+        self.spans.insert(idx, sp);
+        if matches!(work.doing, Doing::Loops(_)) {
+            let free = MOST_BUFFERS.saturating_sub(work.reads.len() + work.writes.len());
+            if free > 0 {
+                Self::insert_bucket(self.open_by_free.entry(epoch).or_default(), free, idx);
+                for &r in &work.reads {
+                    Self::insert_bucket(self.shared_by_free.entry((epoch, r)).or_default(), free, idx);
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, idx: usize, work: &Work, epoch: usize, sp: &WorkSpans) {
+        self.spans.remove(idx, sp);
+        if matches!(work.doing, Doing::Loops(_)) {
+            let free = MOST_BUFFERS.saturating_sub(work.reads.len() + work.writes.len());
+            if free > 0 {
+                if let Some(buckets) = self.open_by_free.get_mut(&epoch) {
+                    Self::remove_bucket(buckets, free, idx);
+                }
+                for &r in &work.reads {
+                    if let Some(buckets) = self.shared_by_free.get_mut(&(epoch, r)) {
+                        Self::remove_bucket(buckets, free, idx);
                     }
                 }
             }
         }
-        epoch[idx] = if earliest == usize::MAX { fence_before[idx] } else { earliest };
     }
-    epoch
+
+    fn clear(&mut self) {
+        self.spans.clear();
+        self.open_by_free.clear();
+        self.shared_by_free.clear();
+    }
 }
 
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins the latest loops before it
@@ -1595,70 +1929,184 @@ fn beside(
     views: &Views,
     program: &Program,
 ) -> Vec<Work> {
-    let epochs = consumer_fence_epoch(&work, results, views, program);
-    let reads_alias_of = |reader: &Work, writer: &Work| {
-        alias_targets(writer, alias_of, views)
-            .any(|old| reader.reads.iter().any(|&input| views.overlaps(program, old, input)))
-    };
+    let initial_spans: Vec<WorkSpans> = work
+        .iter()
+        .map(|w| WorkSpans::of(w, alias_of, views, program))
+        .collect();
+    let epochs = consumer_fence_epoch(&work, &initial_spans, results, views, program);
     let mut joined: Vec<(Work, usize)> = Vec::with_capacity(work.len());
-    'next: for (next, next_epoch) in work.into_iter().zip(epochs) {
-        if matches!(&next.doing, Doing::Loops(_)) {
+    let mut joined_spans: Vec<WorkSpans> = Vec::with_capacity(work.len());
+    let mut index = BesideIndex::default();
+    let mut seg_start = 0usize;
+
+    'next: for ((next, next_span), next_epoch) in work.into_iter().zip(initial_spans).zip(epochs) {
+        if next.is_fence() {
+            joined.push((next, next_epoch));
+            joined_spans.push(next_span);
+            index.clear();
+            seg_start = joined.len();
+            continue;
+        }
+        if matches!(&next.doing, Doing::Loops(_)) && !next.writes.is_empty() && seg_start < joined.len() {
+            let mut conflicts = RevMerge::new();
+            for &r in &next_span.reads {
+                conflicts.push_range(index.spans.writes.get(&r.base), seg_start);
+                conflicts.push_range(index.spans.targets.get(&r.base), seg_start);
+            }
+            for &w in &next_span.writes {
+                conflicts.push_range(index.spans.reads.get(&w.base), seg_start);
+                conflicts.push_range(index.spans.writes.get(&w.base), seg_start);
+            }
+            for &t in &next_span.targets {
+                conflicts.push_range(index.spans.reads.get(&t.base), seg_start);
+            }
+
+            let mut stop_strict = seg_start;
+            let mut stop_inclusive = seg_start;
             let mut hoist_zeros: Vec<usize> = Vec::new();
-            for at in (0..joined.len()).rev() {
-                let (before, before_epoch) = (&joined[at].0, joined[at].1);
-                if is_fence(before)
-                    || hoist_zeros.iter().any(|&z| data_waits(before, &joined[z].0, views, program))
-                {
+            let mut last_c = None;
+            while let Some(c) = conflicts.next_max() {
+                if last_c == Some(c) {
+                    continue;
+                }
+                last_c = Some(c);
+                if c < stop_strict || c < stop_inclusive {
                     break;
                 }
-                // A pure zero fill (`Doing::Zero`, no reads) that `next` depends on has no prior
-                // dependencies of its own; hoisting it before an earlier co-packed loop keeps
-                // adjacent DUS launches fused into one kernel before `Assembly::elide` runs.
-                if matches!(before.doing, Doing::Zero) && before.reads.is_empty() {
-                    if data_waits(before, &next, views, program) {
-                        hoist_zeros.push(at);
+                if matches!(joined[c].0.doing, Doing::Zero) && joined[c].0.reads.is_empty() {
+                    if data_waits_spans(&joined_spans[c], &next_span) {
+                        hoist_zeros.push(c);
+                        // Stop before anything earlier in the segment that conflicts with this zero.
+                        for &w in &joined_spans[c].writes {
+                            for map in [&index.spans.reads, &index.spans.writes] {
+                                if let Some(set) = map.get(&w.base) {
+                                    for &prev in set.range(..c).rev() {
+                                        if prev < stop_strict {
+                                            break;
+                                        }
+                                        if data_waits_spans(&joined_spans[prev], &joined_spans[c]) {
+                                            stop_strict = stop_strict.max(prev + 1);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
-                if data_waits(before, &next, views, program) {
+                if data_waits_spans(&joined_spans[c], &next_span) {
+                    stop_strict = stop_strict.max(c + 1);
                     break;
                 }
-                let alias_hazard = reads_alias_of(before, &next) || reads_alias_of(&next, before);
-                if before_epoch == next_epoch
-                    && matches!(&before.doing, Doing::Loops(_))
-                    && fit_beside(before, &next)
+                if reads_alias_spans(&joined_spans[c], &next_span)
+                    || reads_alias_spans(&next_span, &joined_spans[c])
                 {
-                    let place = |joined: &mut Vec<(Work, usize)>,
-                                 at: usize,
-                                 merged: (Work, usize),
-                                 hoist_zeros: &mut Vec<usize>| {
-                        joined.insert(at, merged);
-                        hoist_zeros.sort_unstable();
-                        let mut moved = Vec::with_capacity(hoist_zeros.len());
-                        for &z in hoist_zeros.iter().rev() {
-                            moved.push(joined.remove(z));
-                        }
-                        moved.reverse();
-                        joined.splice(at..at, moved);
-                    };
-                    if !alias_hazard {
-                        let (before, epoch) = joined.remove(at);
-                        place(&mut joined, at, (join(before, next), epoch), &mut hoist_zeros);
-                        continue 'next;
-                    }
-                    let candidate = join(before.clone(), next.clone());
-                    if can_alias_all(&candidate, alias_of, views, program) {
-                        let (_, epoch) = joined.remove(at);
-                        place(&mut joined, at, (candidate, epoch), &mut hoist_zeros);
-                        continue 'next;
-                    }
-                }
-                if alias_hazard {
+                    stop_inclusive = stop_inclusive.max(c);
                     break;
                 }
             }
+
+            let min_at = stop_strict.max(stop_inclusive);
+            let mut open_merge = RevMerge::new();
+            let need_writes = next.writes.len();
+            let mut unique_reads: Vec<Value> = next.reads.clone();
+            unique_reads.sort_unstable();
+            unique_reads.dedup();
+            let disjoint_free = need_writes + unique_reads.len();
+            if let Some(buckets) = index.open_by_free.get(&next_epoch) {
+                for (_, set) in buckets.range(disjoint_free..) {
+                    open_merge.push_range(Some(set), min_at);
+                }
+            }
+            // Any loop with `need_writes <= free < disjoint_free` must share at least
+            // `need_shared = disjoint_free - free` reads with `next`; by pigeonhole it must appear
+            // in at least one of the `unique_reads.len() - need_shared + 1` smallest read buckets.
+            if !unique_reads.is_empty() {
+                for free in need_writes..disjoint_free {
+                    let need_shared = disjoint_free - free;
+                    let mut by_len: Vec<(usize, &BTreeSet<usize>)> = unique_reads
+                        .iter()
+                        .filter_map(|&r| {
+                            index
+                                .shared_by_free
+                                .get(&(next_epoch, r))
+                                .and_then(|b| b.get(&free))
+                                .map(|s| (s.len(), s))
+                        })
+                        .collect();
+                    if by_len.len() < need_shared {
+                        continue;
+                    }
+                    by_len.sort_unstable_by_key(|&(len, _)| len);
+                    let take_k = by_len.len() - need_shared + 1;
+                    for &(_, set) in &by_len[..take_k] {
+                        open_merge.push_range(Some(set), min_at);
+                    }
+                }
+            }
+
+            let mut chosen: Option<(usize, Option<Work>)> = None;
+            let mut last_at = None;
+            while let Some(at) = open_merge.next_max() {
+                if last_at == Some(at) {
+                    continue;
+                }
+                last_at = Some(at);
+                if !fit_beside(&joined[at].0, &next) {
+                    continue;
+                }
+                let alias_hazard = reads_alias_spans(&joined_spans[at], &next_span)
+                    || reads_alias_spans(&next_span, &joined_spans[at]);
+                if !alias_hazard {
+                    chosen = Some((at, None));
+                    break;
+                }
+                let candidate = join(joined[at].0.clone(), next.clone());
+                if can_alias_all(&candidate, alias_of, views, program) {
+                    chosen = Some((at, Some(candidate)));
+                    break;
+                }
+            }
+
+            if let Some((at, prebuilt)) = chosen {
+                hoist_zeros.retain(|&z| z > at);
+                let max_z = hoist_zeros.iter().copied().max().unwrap_or(at);
+                for k in at..=max_z {
+                    index.remove(k, &joined[k].0, joined[k].1, &joined_spans[k]);
+                }
+                let merged = match prebuilt {
+                    Some(cand) => cand,
+                    None => {
+                        let before = std::mem::replace(&mut joined[at].0, Work {
+                            reads: Vec::new(),
+                            writes: Vec::new(),
+                            doing: Doing::Zero,
+                            folded: KernelCost::default(),
+                        });
+                        join(before, next)
+                    }
+                };
+                joined_spans[at] = WorkSpans::of(&merged, alias_of, views, program);
+                joined[at].0 = merged;
+                if !hoist_zeros.is_empty() {
+                    let mut move_last = vec![true; max_z - at + 1];
+                    for &z in &hoist_zeros {
+                        move_last[z - at] = false;
+                    }
+                    stable_partition_in_place(&mut joined[at..=max_z], &move_last);
+                    stable_partition_in_place(&mut joined_spans[at..=max_z], &move_last);
+                }
+                for k in at..=max_z {
+                    index.insert(k, &joined[k].0, joined[k].1, &joined_spans[k]);
+                }
+                continue 'next;
+            }
         }
+        let idx = joined.len();
+        index.insert(idx, &next, next_epoch, &next_span);
         joined.push((next, next_epoch));
+        joined_spans.push(next_span);
     }
     joined.into_iter().map(|(w, _)| w).collect()
 }
@@ -1791,10 +2239,7 @@ impl Views {
     }
 
     pub(crate) fn overlaps(&self, program: &Program, left: Value, right: Value) -> bool {
-        let ((a, start), (b, at)) = (self.viewed(left), self.viewed(right));
-        a == b && (left == right || rime_graph::overlap(
-            start, program.values[left].bytes() as u64, at, program.values[right].bytes() as u64,
-        ))
+        Span::of(left, self, program).overlaps(Span::of(right, self, program))
     }
 }
 

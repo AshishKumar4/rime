@@ -48,7 +48,7 @@ pub(crate) fn hosted(program: &Program) -> Result<HashSet<Value>, Error> {
 }
 
 /// Adds to `hosted` what `node` makes in the host's memory, of what is there already.
-fn spread(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
+pub(crate) fn spread(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
     let is = |hosted: &HashSet<Value>, value: &Value| hosted.contains(value);
     match &node.op {
         Op::Place(Space::PinnedHost) => {

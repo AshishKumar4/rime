@@ -68,16 +68,163 @@ impl ApartState {
                 }
             }
         };
-        for n in nodes {
+        let all_nodes = || {
+            nodes
+                .iter()
+                .chain(new_bodies.clone().flat_map(|b| program.bodies[b].nodes.iter()))
+        };
+        for n in all_nodes() {
             scan_node(n);
         }
-        for b in new_bodies {
-            for n in &program.bodies[b].nodes {
-                scan_node(n);
+        if !self.hosted.is_empty() {
+            loop {
+                let before = self.hosted.len();
+                for n in all_nodes() {
+                    crate::spaces::spread(program, n, &mut self.hosted);
+                }
+                if self.hosted.len() == before {
+                    break;
+                }
             }
         }
-        if !self.hosted.is_empty() {
-            self.hosted = crate::spaces::pinned(program);
+    }
+}
+
+enum StackUse {
+    Slices(BTreeSet<u64>),
+    Other,
+}
+
+/// Tracks remaining users and body results for a single body during `write_out` so
+/// `builds_sliced_stacks` queries stay `O(1)` per stack loop even across lazy `same` merges.
+struct BodyUses {
+    results: HashSet<Value>,
+    uses: HashMap<Value, StackUse>,
+}
+
+impl BodyUses {
+    fn build(body: &Body, values: &[Shape]) -> Self {
+        let mut this = Self {
+            results: body.results.iter().copied().collect(),
+            uses: HashMap::new(),
+        };
+        for node in &body.nodes {
+            this.record_node(node, values);
+        }
+        this
+    }
+
+    fn record_node(&mut self, node: &Node, values: &[Shape]) {
+        for &v in &node.captures {
+            self.uses.insert(v, StackUse::Other);
+        }
+        if let (Op::Slice { start, stride }, [src]) = (&node.op, node.operands.as_slice()) {
+            let src_dims = &values[*src].dims;
+            let out_dims = &values[node.results[0]].dims;
+            let valid = !src_dims.is_empty()
+                && stride.iter().all(|&s| s == 1)
+                && (1..src_dims.len()).all(|d| start[d] == 0 && out_dims[d] == src_dims[d]);
+            if valid {
+                match self.uses.entry(*src) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if let StackUse::Slices(set) = e.get_mut() {
+                            set.insert(start[0]);
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(StackUse::Slices(BTreeSet::from([start[0]])));
+                    }
+                }
+                return;
+            }
+        }
+        for &v in &node.operands {
+            self.uses.insert(v, StackUse::Other);
+        }
+    }
+
+    fn merge_same(&mut self, new_same: &[(Value, Value)]) {
+        for &(old, new) in new_same {
+            if old == new {
+                continue;
+            }
+            if self.results.remove(&old) {
+                self.results.insert(new);
+            }
+            let Some(moved) = self.uses.remove(&old) else {
+                continue;
+            };
+            match (self.uses.get_mut(&new), moved) {
+                (Some(StackUse::Other), _) => {}
+                (Some(StackUse::Slices(dst)), StackUse::Slices(src)) => dst.extend(src),
+                (Some(slot), StackUse::Other) => *slot = StackUse::Other,
+                (None, moved) => {
+                    self.uses.insert(new, moved);
+                }
+            }
+        }
+    }
+
+    fn unpacked_by_at_least(&self, value: Value, turns: u64) -> bool {
+        if self.results.contains(&value) {
+            return false;
+        }
+        matches!(self.uses.get(&value), Some(StackUse::Slices(distinct)) if distinct.len() as u64 >= turns)
+    }
+}
+
+struct Unrolled {
+    nodes: Vec<Node>,
+    same: Vec<(Value, Value)>,
+}
+
+fn resolve_same(same: &HashMap<Value, Value>, mut value: Value) -> Value {
+    while let Some(&other) = same.get(&value) {
+        value = other;
+    }
+    value
+}
+
+fn apply_same(node: &mut Node, same: &HashMap<Value, Value>) {
+    for v in node.operands.iter_mut().chain(&mut node.captures) {
+        *v = resolve_same(same, *v);
+    }
+}
+
+fn recompute_node_hosted(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
+    for &r in &node.results {
+        hosted.remove(&r);
+    }
+    let sub = node.op.bodies();
+    if sub.is_empty() {
+        crate::spaces::spread(program, node, hosted);
+        return;
+    }
+    let mut stack = sub;
+    let mut bodies = Vec::new();
+    while let Some(b) = stack.pop() {
+        bodies.push(b);
+        let body = &program.bodies[b];
+        for &a in &body.args {
+            hosted.remove(&a);
+        }
+        for n in &body.nodes {
+            for &r in &n.results {
+                hosted.remove(&r);
+            }
+            stack.extend(n.op.bodies());
+        }
+    }
+    loop {
+        let before = hosted.len();
+        crate::spaces::spread(program, node, hosted);
+        for &b in &bodies {
+            for n in &program.bodies[b].nodes {
+                crate::spaces::spread(program, n, hosted);
+            }
+        }
+        if hosted.len() == before {
+            break;
         }
     }
 }
@@ -87,17 +234,82 @@ impl ApartState {
 /// written out turn by turn.
 pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<(), Error> {
     let viewable = &named(&local.program, viewable);
-    let mut tried = BTreeSet::new();
     let mut copier = Copier::new(&local.program);
     let mut state = ApartState::new(&local.program);
-    while let Some((at, nth)) = local.program.untried_loop(&tried) {
-        let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
-            return Err(Error::internal("an untried loop is no loop"));
-        };
-        tried.insert(body);
-        if written(local, (at, nth), viewable, &mut copier, &mut state) {
-            local.program.check_in_place()?;
+    let mut open = vec![local.program.main().body];
+    let mut seen = HashSet::new();
+    let mut any_written = false;
+
+    while let Some(at) = open.pop() {
+        if !seen.insert(at) {
+            continue;
         }
+        let mut body_uses = BodyUses::build(&local.program.bodies[at], &local.program.values);
+        let mut todo: Vec<(Node, usize)> = std::mem::take(&mut local.program.bodies[at].nodes)
+            .into_iter()
+            .rev()
+            .map(|n| (n, 0usize))
+            .collect();
+        let mut out = Vec::with_capacity(todo.len());
+        let mut same: HashMap<Value, Value> = HashMap::new();
+        let mut demote_epoch = 0usize;
+
+        while let Some((mut node, epoch)) = todo.pop() {
+            if epoch < same.len() {
+                apply_same(&mut node, &same);
+                let sub = node.op.bodies();
+                if !sub.is_empty() {
+                    rename(&mut local.program, &sub, &same);
+                }
+            }
+            if epoch < demote_epoch {
+                recompute_node_hosted(&local.program, &node, &mut state.hosted);
+            }
+            if matches!(node.op, Op::While { .. })
+                && let Some(Unrolled { nodes: written, same: new_same }) =
+                    unroll(local, &body_uses, &node, viewable, &mut copier, &mut state)
+            {
+                let mut demoted = false;
+                for &(old, new) in &new_same {
+                    if state.hosted.contains(&old) && !state.hosted.contains(&new) {
+                        state.hosted.remove(&old);
+                        demoted = true;
+                    }
+                }
+                body_uses.merge_same(&new_same);
+                for n in &written {
+                    body_uses.record_node(n, &local.program.values);
+                }
+                same.extend(new_same);
+                let cur_epoch = same.len();
+                if demoted {
+                    demote_epoch = cur_epoch;
+                }
+                todo.extend(written.into_iter().rev().map(|n| (n, cur_epoch)));
+                any_written = true;
+                continue;
+            }
+            out.push(node);
+        }
+
+        if !same.is_empty() {
+            for r in &mut local.program.bodies[at].results {
+                *r = resolve_same(&same, *r);
+            }
+        }
+        for node in &out {
+            open.extend(node.op.bodies());
+            if let Op::Composite(composite) = &node.op
+                && !composite.name.starts_with("rime.")
+            {
+                open.push(local.program.functions[composite.function].body);
+            }
+        }
+        local.program.bodies[at].nodes = out;
+    }
+
+    if any_written {
+        local.program.check_in_place()?;
     }
     Ok(())
 }
@@ -287,7 +499,7 @@ fn viewed_slice(of: &Shape, sizes: &[u64]) -> bool {
 /// each slice directly to its turn's producer and eliminates the entire intermediate stack buffer.
 fn builds_sliced_stacks(
     program: &Program,
-    parent_idx: usize,
+    uses: &BodyUses,
     node: &Node,
     turn: &Body,
     counter: usize,
@@ -304,7 +516,6 @@ fn builds_sliced_stacks(
     }
     let made: HashMap<Value, &Node> =
         turn.nodes.iter().flat_map(|n| n.results.iter().map(move |&at| (at, n))).collect();
-    let parent = &program.bodies[parent_idx];
     for (slot, (&arg, &res_in_turn)) in turn.args.iter().zip(&turn.results).enumerate() {
         let res = node.results[slot];
         let res_shape = &program.values[res];
@@ -322,88 +533,59 @@ fn builds_sliced_stacks(
         {
             continue;
         }
-        if parent.results.contains(&res) {
-            continue;
-        }
-        let mut distinct = BTreeSet::new();
-        let mut all_slices = true;
-        for user in &parent.nodes {
-            if user.captures.contains(&res) {
-                all_slices = false;
-                break;
-            }
-            if !user.operands.contains(&res) {
-                continue;
-            }
-            let (Op::Slice { start, stride }, [src]) = (&user.op, user.operands.as_slice()) else {
-                all_slices = false;
-                break;
-            };
-            let out_dims = &program.values[user.results[0]].dims;
-            let full_inner = (1..res_shape.dims.len())
-                .all(|d| start[d] == 0 && out_dims[d] == res_shape.dims[d]);
-            if *src != res || !stride.iter().all(|&s| s == 1) || !full_inner {
-                all_slices = false;
-                break;
-            }
-            distinct.insert(start[0]);
-        }
-        if all_slices && distinct.len() as u64 >= turns {
+        if uses.unpacked_by_at_least(res, turns) {
             return true;
         }
     }
     false
 }
 
-/// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`
-/// or build stacks that the parent unpacks statically; and says whether it did. The bodies within copies of its
-/// turn are as those they are copies of in whether all devices agree on them.
-fn written(
+/// Writes out `node` (an `Op::While`), turn by turn, if its turns take layers of one of `viewable`
+/// or build stacks that the parent unpacks statically, returning the unrolled nodes and
+/// `(old_result, final_state_val)` renamings. The bodies within copies of its turn are as those
+/// they are copies of in whether all devices agree on them.
+fn unroll(
     local: &mut Local,
-    (at, nth): (usize, usize),
+    uses: &BodyUses,
+    node: &Node,
     viewable: &HashSet<Value>,
     copier: &mut Copier,
     state: &mut ApartState,
-) -> bool {
+) -> Option<Unrolled> {
     let program = &local.program;
-    let node = program.bodies[at].nodes[nth].clone();
     let Op::While { condition, body } = node.op else {
-        return false;
+        return None;
     };
-    let Some(Counted { nth: slot, first, step, turns }) = counted(program, (condition, body), &node.operands, &state.fixed)
-    else {
-        return false;
-    };
+    let Counted { nth: slot, first, step, turns } = counted(program, (condition, body), &node.operands, &state.fixed)?;
     let turn = &program.bodies[body];
     if turns != 1
-        && !takes_layers(program, &node, turn, slot, viewable, state)
-        && !builds_sliced_stacks(program, at, &node, turn, slot, u64::from(turns))
+        && !takes_layers(program, node, turn, slot, viewable, state)
+        && !builds_sliced_stacks(program, uses, node, turn, slot, u64::from(turns))
     {
-        return false;
+        return None;
     }
-    let (args, nodes, results) = (turn.args.clone(), turn.nodes.clone(), turn.results.clone());
+    let (args, turn_nodes, results) = (turn.args.clone(), turn.nodes.clone(), turn.results.clone());
     let program = &mut local.program;
     let prev_bodies = program.bodies.len();
     let mut shared = Vec::new();
     let mut written = Vec::new();
     let mut state_vals = node.operands.clone();
-    for nth in 0..turns {
-        let (count, made) = constant(program, args[slot], first + i128::from(nth) * step);
+    for turn_idx in 0..turns {
+        let (count, made) = constant(program, args[slot], first + i128::from(turn_idx) * step);
         written.push(made);
         let mut names: HashMap<Value, Value> = args.iter().copied().zip(state_vals.iter().copied()).collect();
         names.insert(args[slot], count);
-        let Copied { nodes: copied, names, bodies } = copier.copy(program, &nodes, names);
+        let Copied { mut nodes, names, bodies } = copier.copy(program, &turn_nodes, names);
+        if !bodies.is_empty() {
+            crate::program::populate_captures(program, &mut nodes, &bodies);
+        }
         shared.extend(bodies.into_iter().filter(|(of, _)| local.shared.contains(of)).map(|(_, new)| new));
-        written.extend(copied);
+        written.extend(nodes);
         state_vals = results.iter().map(|of| names.get(of).copied().unwrap_or(*of)).collect();
     }
-    let same: HashMap<Value, Value> = node.results.iter().copied().zip(state_vals).collect();
-    let added_len = written.len();
-    program.bodies[at].nodes.splice(nth..=nth, written).for_each(drop);
-    rename(program, &[at], &same);
+    let new_same: Vec<(Value, Value)> = node.results.iter().copied().zip(state_vals).collect();
     let new_bodies = prev_bodies..program.bodies.len();
-    let spliced: Vec<Node> = program.bodies[at].nodes[nth..nth + added_len].to_vec();
-    state.ingest(program, &spliced, new_bodies);
+    state.ingest(program, &written, new_bodies);
     local.shared.extend(shared);
-    true
+    Some(Unrolled { nodes: written, same: new_same })
 }
