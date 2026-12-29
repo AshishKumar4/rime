@@ -2724,3 +2724,266 @@ fn composite_while_copy_in_preserves_origins_and_decode_heads_contract() {
         assert_eq!(err.code, crate::Code::InvalidArgument);
     }
 }
+
+/// Multi-operand `Op::Barrier` carries each operand's sharding and unreduced shares independently
+/// (both top-level and inside a retained `Op::Composite`), `ahead::share` orders collectives EDF
+/// so future-layer prefetches do not head-of-line block urgent small collectives while data-ready
+/// collectives fire ASAP, and loop-carried / zero-seeded `RaggedAllToAll` updates in place.
+#[test]
+fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
+    let dev2 = Target {
+        device: Some(rime_xla::wire::DeviceTarget { sm_count: 148, ..B200 }),
+        devices: vec![0, 1],
+        peers: [(0, 1), (1, 0)].into_iter().collect(),
+        ..Target::default()
+    };
+    let dp = Axis { stride: 1, size: 2 };
+    let over2 = |dims: Vec<Dim>| Sharding { devices: vec![0, 1], dims, ..Sharding::default() };
+    let unreduced2 = |dims: Vec<Dim>| Sharding {
+        devices: vec![0, 1],
+        dims,
+        unreduced: vec![dp],
+        ..Sharding::default()
+    };
+    let sh0 = over2(vec![along(&[dp]), along(&[])]);
+    let sh1 = over2(vec![along(&[]), along(&[dp])]);
+    let rep = over2(vec![along(&[]), along(&[])]);
+
+    // 1. Multi-operand `Op::Barrier` over 3 independently sharded tensors + 1 unreduced partial
+    //    sum from a folded dot must keep all 4 operands sharded/unreduced with 0 AllGathers and
+    //    0 premature AllReduces across the barrier, matching single-device semantics bit-exactly.
+    {
+        let mut m = Maker::new(207320);
+        let x0 = m.param(Element::S32, &[8, 16]);
+        let x1 = m.param(Element::S32, &[8, 16]);
+        let x2 = m.param(Element::S32, &[16, 8]);
+        let a = m.param(Element::S32, &[4, 8]);
+        let b = m.param(Element::S32, &[8, 4]);
+        let part_sum = m.op(
+            0,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[a, b],
+            (Element::S32, &[4, 4]),
+        );
+        let b0 = m.value(Element::S32, &[8, 16]);
+        let b1 = m.value(Element::S32, &[8, 16]);
+        let b2 = m.value(Element::S32, &[16, 8]);
+        let b3 = m.value(Element::S32, &[4, 4]);
+        m.node(0, Op::Barrier, &[x0, x1, x2, part_sum], vec![b0, b1, b2, b3]);
+        let y0 = m.op(0, Op::Binary(Binary::Add), &[b0, b1], (Element::S32, &[8, 16]));
+        let y2 = m.op(0, Op::Unary(Unary::Negate), &[b2], (Element::S32, &[16, 8]));
+        let mut prog = m.returns(&[y0, y2, b3]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(sh0.clone());
+        prog.functions[0].params[1].sharding = Some(sh0.clone());
+        prog.functions[0].params[2].sharding = Some(sh1.clone());
+        prog.functions[0].params[3].sharding = Some(sh1.clone());
+        prog.functions[0].params[4].sharding = Some(sh0.clone());
+        prog.functions[0].results[0] = Some(sh0.clone());
+        prog.functions[0].results[1] = Some(sh1.clone());
+        prog.functions[0].results[2] = Some(unreduced2(vec![along(&[]), along(&[])]));
+
+        let opts = Options { partitions: 2, ..Options::default() };
+        let dev = compile(prog.clone(), &opts, &dev2).expect("compile multi-operand barrier");
+        assert!(
+            exchanges(&dev.steps).is_empty(),
+            "multi-operand barrier must preserve independent shardings + unreduced shares with 0 exchanges, got {:?}",
+            exchanges(&dev.steps)
+        );
+        // Verify bit-exact 1-device vs 2-device parity on the 3 sharded outputs (and reduced sum).
+        let mut prog_checked = prog.clone();
+        prog_checked.functions[0].results[2] = Some(rep.clone());
+        let reduced_dev = check(&prog_checked, &opts, &mut m, "multi_operand_barrier");
+        assert_eq!(
+            exchanges(&reduced_dev.steps),
+            vec![Kind::AllReduce(Binary::Add)],
+            "only the final AllReduce for replicated output 2 may remain; 0 AllGathers across barrier"
+        );
+    }
+
+    // 2. Multi-operand `Op::Barrier` inside a retained `Op::Composite` keeps both operands sharded
+    //    without forcing `take_apart`.
+    {
+        let mut m = Maker::new(207321);
+        let x0 = m.param(Element::F32, &[8, 16]);
+        let x1 = m.param(Element::F32, &[8, 16]);
+        let cbody = m.body(&[x0, x1]);
+        let [cx0, cx1] = m.program.bodies[cbody].args[..] else { unreachable!() };
+        let cb0 = m.value(Element::F32, &[8, 16]);
+        let cb1 = m.value(Element::F32, &[8, 16]);
+        m.node(cbody, Op::Barrier, &[cx0, cx1], vec![cb0, cb1]);
+        let csum = m.op(cbody, Op::Binary(Binary::Add), &[cb0, cb1], (Element::F32, &[8, 16]));
+        m.program.bodies[cbody].results = vec![csum];
+        let func = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "test.barrier_pair".into(),
+            body: cbody,
+            params: vec![Param::default(); 2],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let out = m.op(
+            0,
+            Op::Composite(Composite {
+                name: "test.barrier_pair".into(),
+                version: 1,
+                attrs: Vec::new(),
+                function: func,
+            }),
+            &[x0, x1],
+            (Element::F32, &[8, 16]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(sh0.clone());
+        prog.functions[0].params[1].sharding = Some(sh0.clone());
+        prog.functions[0].results[0] = Some(sh0.clone());
+        let local = partition(&prog, &Options { partitions: 2, ..Options::default() }, &dev2, false)
+            .expect("composite with multi-operand barrier");
+        assert!(
+            local.program.bodies[local.program.main().body]
+                .nodes
+                .iter()
+                .any(|n| matches!(&n.op, Op::Composite(c) if c.name == "test.barrier_pair")),
+            "multi-operand barrier inside composite must stay whole without take_apart"
+        );
+    }
+
+    // 3. EDF collective ordering (`ahead::share`): a huge independent AllGather (needed late after
+    //    several heavy GEMMs) declared BEFORE an urgent tiny AllGather (needed immediately) must
+    //    yield the link to the urgent tiny AllGather and overlap behind the intervening GEMMs.
+    {
+        let mut m = Maker::new(207322);
+        let huge_w = m.param(Element::Bf16, &[4096, 2048]);
+        let tiny_w = m.param(Element::Bf16, &[256, 256]);
+        let x = m.param(Element::Bf16, &[2048, 256]);
+        let h_work = m.param(Element::Bf16, &[2048, 2048]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+        // Declare `huge_w` AllGather constraint BEFORE `tiny_w` AllGather constraint.
+        let huge_rep = m.op(0, Op::Constrain(rep.clone()), &[huge_w], (Element::Bf16, &[4096, 2048]));
+        let tiny_rep = m.op(0, Op::Constrain(rep.clone()), &[tiny_w], (Element::Bf16, &[256, 256]));
+        // Urgent consumer uses `tiny_rep` immediately, then runs 3 heavy GEMMs (`h_work`) before
+        // finally consuming `huge_rep`.
+        let mut cur = m.op(0, Op::Dot(dot.clone()), &[x, tiny_rep], (Element::Bf16, &[2048, 256]));
+        let mut mid = m.op(0, Op::Dot(dot.clone()), &[h_work, h_work], (Element::Bf16, &[2048, 2048]));
+        for _ in 0..3 {
+            mid = m.op(0, Op::Dot(dot.clone()), &[mid, h_work], (Element::Bf16, &[2048, 2048]));
+        }
+        cur = m.op(0, Op::Dot(dot.clone()), &[mid, cur], (Element::Bf16, &[2048, 256]));
+        let final_out = m.op(0, Op::Dot(dot), &[huge_rep, mid], (Element::Bf16, &[4096, 2048]));
+        let mut prog = m.returns(&[cur, final_out]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(sh0.clone());
+        prog.functions[0].params[1].sharding = Some(sh0.clone());
+        prog.functions[0].params[2].sharding = Some(rep.clone());
+        prog.functions[0].params[3].sharding = Some(rep.clone());
+        prog.functions[0].results[0] = Some(rep.clone());
+        prog.functions[0].results[1] = Some(rep.clone());
+
+        let compiled = compile(prog, &Options { partitions: 2, ..Options::default() }, &dev2)
+            .expect("compile EDF collective test");
+        let speeds = Speeds::of(&dev2, &[]);
+        let (waits, longest) = exposed(&compiled.steps, &compiled.tensors, &speeds);
+        assert!(
+            waits < 0.25 * longest,
+            "urgent tiny AllGather must not be head-of-line blocked by late huge AllGather: exposed={waits:.6}s vs longest={longest:.6}s"
+        );
+    }
+
+    // 4. Loop-carried `RaggedAllToAll` accumulator + zero-seeded `RaggedAllToAll` update in place
+    //    with 0 `Action::Copy` steps on the accumulator buffer.
+    {
+        let mut m = Maker::new(207323);
+        let rows = 8u64;
+        let cols = 64u64;
+        let x = m.param(Element::Bf16, &[2 * rows, cols]);
+        let starts = m.param(Element::S32, &[4]);
+        let sizes = m.param(Element::S32, &[4]);
+        let lands = m.param(Element::S32, &[4]);
+        let recvs = m.param(Element::S32, &[4]);
+        let parts: Vec<Value> = [
+            (Element::Bf16, vec![rows, cols]),
+            (Element::S32, vec![2]),
+            (Element::S32, vec![2]),
+            (Element::S32, vec![2]),
+            (Element::S32, vec![2]),
+        ]
+        .into_iter()
+        .map(|(el, d)| m.value(el, &d))
+        .collect();
+        let manual = m.body(&parts);
+        let [mx, ms, msz, ml, mr] = m.program.bodies[manual].args[..] else { unreachable!() };
+        let z0 = m.splat(manual, Element::S32, &[], 0);
+        let init_acc = m.splat(manual, Element::Bf16, &[rows, cols], 0);
+        let cond = m.body(&[z0, init_acc]);
+        let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = m.splat(cond, Element::S32, &[], 3);
+        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        m.program.bodies[cond].results = vec![more];
+
+        let turn = m.body(&[z0, init_acc]);
+        let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
+        let ragged = Exchange { kind: Kind::RaggedAllToAll, groups: vec![vec![0, 1]] };
+        let zero_tmp = m.splat(turn, Element::Bf16, &[rows, cols], 0);
+        let staged = m.op(
+            turn,
+            Op::Exchange(ragged.clone()),
+            &[mx, zero_tmp, ms, msz, ml, mr],
+            (Element::Bf16, &[rows, cols]),
+        );
+        let next_acc = m.op(
+            turn,
+            Op::Exchange(ragged),
+            &[staged, tacc, ms, msz, ml, mr],
+            (Element::Bf16, &[rows, cols]),
+        );
+        let one = m.splat(turn, Element::S32, &[], 1);
+        let next_i = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        m.program.bodies[turn].results = vec![next_i, next_acc];
+
+        let wi = m.value(Element::S32, &[]);
+        let wacc = m.value(Element::Bf16, &[rows, cols]);
+        m.node(manual, Op::While { condition: cond, body: turn }, &[z0, init_acc], vec![wi, wacc]);
+        // Consume `wacc` after the loop so it stays a workspace loop accumulator (not a caller-given output).
+        let final_out = m.op(manual, Op::Unary(Unary::Negate), &[wacc], (Element::Bf16, &[rows, cols]));
+        m.program.bodies[manual].results = vec![final_out];
+
+        let dp_slice = [dp];
+        let split = |rank: usize| Sharding {
+            devices: Vec::new(),
+            dims: (0..rank).map(|d| along(if d == 0 { &dp_slice[..] } else { &[][..] })).collect(),
+            ..Sharding::default()
+        };
+        let out = m.op(
+            0,
+            Op::Manual {
+                body: manual,
+                inputs: [2, 1, 1, 1, 1].map(split).to_vec(),
+                outputs: vec![split(2)],
+                manual: vec![dp],
+            },
+            &[x, starts, sizes, lands, recvs],
+            (Element::Bf16, &[2 * rows, cols]),
+        );
+        let mut prog = m.returns(&[out]);
+        prog.partitions = 2;
+        for (p, r) in prog.functions[0].params.iter_mut().zip([2, 1, 1, 1, 1]) {
+            p.sharding = Some(split(r));
+        }
+        prog.functions[0].results[0] = Some(split(2));
+        let dev = compile(prog, &Options { partitions: 2, ..Options::default() }, &dev2)
+            .expect("compile in-place RaggedAllToAll loop");
+        let loop_steps = dev
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Loop { steps, .. } => Some(steps),
+                _ => None,
+            })
+            .expect("counted RaggedAllToAll loop");
+        let copies = loop_steps.iter().filter(|s| matches!(s.action, Action::Copy)).count();
+        let zeros = loop_steps.iter().filter(|s| matches!(s.action, Action::Zero)).count();
+        assert_eq!(copies, 0, "in-place RaggedAllToAll loop must emit 0 Action::Copy steps, got {loop_steps:#?}");
+        assert_eq!(zeros, 1, "single-use zero-seeded RaggedAllToAll must lower to 1 direct Action::Zero");
+    }
+}

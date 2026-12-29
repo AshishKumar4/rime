@@ -825,8 +825,10 @@ impl Placer<'_> {
         let mut placed = HashSet::new();
         for (nth, work) in frame.work.iter().enumerate() {
             let updates = work.updates();
-            for &(output, input) in &updates {
-                producers.insert(work.writes[output], (nth, input));
+            if !matches!(work.doing, Doing::Exchange(_) | Doing::Agreed { .. }) {
+                for &(output, input) in &updates {
+                    producers.insert(work.writes[output], (nth, input));
+                }
             }
             let Doing::Loops(loops) = &work.doing else { continue };
             for (output, &result) in work.writes.iter().enumerate() {

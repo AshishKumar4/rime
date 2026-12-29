@@ -18,7 +18,8 @@ use crate::partition::Local;
 use crate::program::{Body, Node, Op, Program, Shape, Value};
 
 /// Has each loop of `local` that takes its products' operands from slices, at its count, of one of `viewable` (the
-/// arguments in the device's memory) written out turn by turn.
+/// arguments in the device's memory) or a loop-invariant device tensor feeding a tensor-core/composite product
+/// written out turn by turn.
 pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<(), Error> {
     let viewable = &named(&local.program, viewable);
     let mut tried = BTreeSet::new();
@@ -69,15 +70,31 @@ fn named(program: &Program, viewable: &HashSet<Value>) -> HashSet<Value> {
 }
 
 /// Whether a product of `turn`, whose counter is its argument `counter`, takes an operand that is a slice, at a place
-/// that depends on the count, of one of `viewable`, where nothing of the turn exchanges what depends on the count
-/// alone: a product of its own, or a composite, as a frontend's `rime.gemm` is, which a kernel takes whole operands of.
-fn takes_layers(turn: &Body, counter: usize, (viewable, values): (&HashSet<Value>, &[Shape])) -> bool {
+/// that depends on the count, of one of `viewable` (or a loop-invariant device workspace tensor feeding a hardware
+/// tensor-core/composite product), where nothing of the turn exchanges what depends on the count alone.
+fn takes_layers(
+    program: &Program,
+    node: &Node,
+    turn: &Body,
+    counter: usize,
+    viewable: &HashSet<Value>,
+) -> bool {
+    let values = &program.values;
     let counted_on = counted_on(turn, counter);
     let gathers = |node: &Node| matches!(node.op, Op::Exchange(_)) && node.results.iter().all(|at| counted_on.contains(at));
     if turn.nodes.iter().any(gathers) {
         return false;
     }
     let made: HashMap<Value, &Node> = turn.nodes.iter().flat_map(|node| node.results.iter().map(move |at| (*at, node))).collect();
+    let hosted = crate::spaces::pinned(program);
+    let constants: HashSet<Value> = program
+        .bodies
+        .iter()
+        .flat_map(|b| &b.nodes)
+        .filter(|n| matches!(n.op, Op::Constant(_) | Op::PartitionId))
+        .flat_map(|n| n.results.iter().copied())
+        .collect();
+    let constants = named(program, &constants);
     // What a value is the bytes of, through what only names them otherwise (including `Op::Barrier`
     // for provenance only; the barrier node and its ordering stay intact).
     let source = |mut value: Value| {
@@ -95,15 +112,49 @@ fn takes_layers(turn: &Body, counter: usize, (viewable, values): (&HashSet<Value
         }
         value
     };
-    let layer = |value: Value| match made.get(&source(value)) {
-        Some(Node { op: Op::DynamicSlice, operands, results, .. }) => {
-            let (of, starts) = (operands[0], &operands[1..]);
-            let viewed = viewed_slice(&values[of], &values[results[0]].dims);
-            viewable.contains(&of) && viewed && starts.iter().any(|start| counted_on.contains(start))
+    let outer_invariant = |of: Value| -> Option<Value> {
+        let base = source(of);
+        if made.contains_key(&base) {
+            return None;
+        }
+        if let Some(pos) = turn.args.iter().position(|&a| a == base) {
+            (turn.results[pos] == base).then_some(node.operands[pos])
+        } else {
+            Some(base)
+        }
+    };
+    let hardware_product = |n: &Node| match &n.op {
+        Op::Grouped(_) | Op::Composite(_) => crate::kernel::product(&n.op),
+        Op::Dot(dot) => {
+            crate::kernel::on_tensor_cores(dot, &values[n.operands[0]], &values[n.operands[1]], &values[n.results[0]])
         }
         _ => false,
     };
-    turn.nodes.iter().any(|node| crate::kernel::product(&node.op) && node.operands.iter().any(|operand| layer(*operand)))
+    let layer = |value: Value, hw_prod: bool| match made.get(&source(value)) {
+        Some(Node { op: Op::DynamicSlice, operands, results, .. }) => {
+            let (of, starts) = (operands[0], &operands[1..]);
+            if !viewed_slice(&values[of], &values[results[0]].dims)
+                || !starts.iter().any(|start| counted_on.contains(start))
+            {
+                return false;
+            }
+            if viewable.contains(&of) {
+                return true;
+            }
+            hw_prod
+                && outer_invariant(of)
+                    .is_some_and(|outer| !hosted.contains(&outer) && !constants.contains(&outer))
+        }
+        _ => false,
+    };
+    turn.nodes.iter().any(|n| {
+        let is_prod = crate::kernel::product(&n.op);
+        if !is_prod {
+            return false;
+        }
+        let hw = hardware_product(n);
+        n.operands.iter().any(|operand| layer(*operand, hw))
+    })
 }
 
 /// Whether a slice of `of` of extents `sizes`, wherever it starts, is bytes side by side of it from a place where any
@@ -213,7 +264,7 @@ fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Valu
     };
     let turn = &program.bodies[body];
     if turns != 1
-        && !takes_layers(turn, slot, (viewable, &program.values))
+        && !takes_layers(program, &node, turn, slot, viewable)
         && !builds_sliced_stacks(program, at, &node, turn, slot, u64::from(turns))
     {
         return false;
