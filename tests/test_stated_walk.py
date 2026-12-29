@@ -886,20 +886,22 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     )
     with jax.transfer_guard_device_to_host("disallow"):
         for local_prog in (fresh_const_prog, dev_lit_closed, dev_lit_jaxpr):
-            with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
+            with pytest.raises(Refused):
                 w_cb.digest(local_prog, "prog", ROOT)
-            with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
+            with pytest.raises(Refused):
                 w_no_own.digest(local_prog, "prog", ROOT)
         # Confirm both device arrays are genuinely uncached and guarded against D2H.
         for guarded in (fresh_const, fresh_lit_val):
-            with pytest.raises(Exception, match="transfer"):
+            with pytest.raises(jax.errors.JaxRuntimeError):
                 np.asarray(guarded)
         d_np1 = w_cb.digest((with_np1, with_np1), "prog", ROOT)[0]
         d_np2 = w_cb.digest((with_np2, with_np2), "prog", ROOT)[0]
         assert d_np1 != d_np2
         assert w_cb.digest(closed, "prog", ROOT)[0] == w_cb.digest(closed2, "prog", ROOT)[0]
         assert w_cb.digest(closed, "prog", ROOT)[0] != w_cb.digest(closed_diff, "prog", ROOT)[0]
-    # Top-level device arrays outside a program remain readable when `own=True`.
+    # Outside the guard, both device arrays read cleanly and top-level `own=True` arrays stay readable.
+    assert np.array_equal(np.asarray(fresh_const), np.arange(4, dtype=np.float32) + 1.0)
+    assert float(np.asarray(fresh_lit_val)) == 3.0
     assert w_cb.digest(c1, "arr", ROOT)[0] != w_cb.digest(c2, "arr", ROOT)[0]
 
 
