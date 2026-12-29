@@ -149,7 +149,17 @@ pub(crate) fn gated_read_launch_plan(
         plan.warps_per_block
     };
     let threads = warps * 32;
-    let reg_budget = if !has_hooks && spec.ways <= 4 && !spec.accurate { 48 } else { 64 };
+    let reg_budget = if spec.backward {
+        if spec.has_other || has_hooks || spec.ways > 4 || spec.accurate {
+            96
+        } else {
+            64
+        }
+    } else if !has_hooks && spec.ways <= 4 && !spec.accurate {
+        48
+    } else {
+        64
+    };
     let max_by_regs = facts.block_registers / (reg_budget * threads);
     let max_by_thr = facts.resident_threads / threads;
     let target_min_cta = max_by_regs
