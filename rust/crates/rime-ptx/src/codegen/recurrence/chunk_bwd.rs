@@ -346,6 +346,17 @@ impl ChunkRecurrenceBwdSpec {
         chunk_uses_tensor_cores(self.req.dtype, self.req.accurate)
     }
 
+    /// Whether `ChunkBwdDqDh` places value stripes along `grid.x` (`B * Hv <= CUDA_MAX_GRID_YZ`)
+    /// rather than `grid.y` (shared between `derive_dq_dh_layout` and PJRT work accounting).
+    pub const fn dq_dh_v_fastest_req(req: RecurrencePlanRequest) -> bool {
+        (req.batch as u64) * (req.num_heads as u64) <= CUDA_MAX_GRID_YZ as u64
+    }
+
+    /// Whether this `ChunkBwdDqDh` spec places value stripes along `grid.x` rather than `grid.y`.
+    pub const fn dq_dh_v_fastest(&self) -> bool {
+        Self::dq_dh_v_fastest_req(self.req)
+    }
+
     /// Whether this walk consumes pre-scaled keywise operands (`key_tape` for forward, or
     /// `score_tape && key_tape && query_tape` for backward) and therefore stages only the single
     /// terminal exponent row `g[last, 0..dk]` (`<= 1 KiB`) per chunk instead of `[64, dk]` (`32 KiB`).
@@ -2293,7 +2304,7 @@ pub(super) fn derive_dq_dh_layout(
             split_tiles = Some((hi_off, lo_off));
         }
     }
-    let v_fastest = u64::from(req.batch) * u64::from(req.num_heads) <= u64::from(CUDA_MAX_GRID_YZ);
+    let v_fastest = ChunkRecurrenceBwdSpec::dq_dh_v_fastest_req(req);
     Ok((layout, DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped }))
 }
 
