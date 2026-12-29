@@ -12777,7 +12777,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 "neg.f32 %f_neg_lse1, %f_lse1;".into(),
             ]);
         };
-        let emit_q2f_p_addr = |body: &mut Vec<String>, base_reg: &str, g: u32| {
+        let emit_q2f_p_addr = |body: &mut Vec<String>, g: u32| {
             if g == 0 {
                 body.push("xor.b32 %r_off, %r_fs_col, %r_fs_atom;".into());
             } else {
@@ -12788,7 +12788,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             }
             body.extend([
                 "add.u32 %r_p_off, %r_or_row, %r_off;".into(),
-                format!("add.u32 %r_p_off, {base_reg}, %r_p_off;"),
+                "add.u32 %r_p_off, %r_p_addr, %r_p_off;".into(),
             ]);
         };
         let emit_q2f_store_bf16_pair = |body: &mut Vec<String>, r0: u32, p_row_off: u32| {
@@ -12817,7 +12817,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                         body.push(format!("{ex2} %f_s{idx}, %f_s{idx};"));
                     }
                 }
-                emit_q2f_p_addr(&mut body, "%r_p_addr", g);
+                emit_q2f_p_addr(&mut body, g);
                 emit_q2f_store_bf16_pair(&mut body, r0, p_row_off);
             }
         }
@@ -12875,7 +12875,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                         body.push(format!("selp.f32 %f_s{idx}, %f_p_val, 0f00000000, %p_mask;"));
                     }
                 }
-                emit_q2f_p_addr(&mut body, "%r_p_addr", g);
+                emit_q2f_p_addr(&mut body, g);
                 emit_q2f_store_bf16_pair(&mut body, r0, p_row_off);
                 if s_g_count >= 8 && (g & 3) == 3 && (g + 1 < s_g_count || frag == 0) {
                     body.push("bar.warp.sync 0xffffffff;".into());
@@ -12916,41 +12916,33 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             "%f_s",
         );
 
-        // 4. dS = P * (dP - D) * scale_ln -> batched `LDS P` then batched `STS dS` to `%r_ds_addr` + `bar.sync 0`.
+        // 4. dS = P * (dP - D) * scale_ln -> fused per-group `4 × LDS P` + `4 × STS dS` reusing `%r_p_off + q2f_ds_delta`.
+        let q2f_ds_delta = ds_off - p_off;
         if q2f_prefetch_d {
             body.extend([
                 "shl.b32 %r_off, %r_local_q, 2;".into(),
                 "add.u32 %r_sptr, %r_smem32, %r_off;".into(),
+                format!("ld.shared.f32 %f_drow0, [%r_sptr + {q2f_d_off}];"),
+                format!("ld.shared.f32 %f_drow1, [%r_sptr + {}];", q2f_d_off + 32),
+                format!("ld.shared.f32 %f_sc_z, [%r_sptr + {}];", q2f_d_off + 64),
+                format!("ld.shared.f32 %f_sc_e, [%r_sptr + {}];", q2f_d_off + 96),
             ]);
         }
-        for frag in 0..2u32 {
-            let p_row_off = frag * 4096;
-            let base_r = frag * s_half;
-            let (d0_reg, d1_reg) = if q2f_prefetch_d {
-                let d_off = q2f_d_off + frag * 64;
-                body.extend([
-                    format!("ld.shared.f32 %f_drow0, [%r_sptr + {d_off}];"),
-                    format!("ld.shared.f32 %f_drow1, [%r_sptr + {}];", d_off + 32),
-                ]);
-                ("%f_drow0", "%f_drow1")
-            } else if frag == 0 {
-                ("%f_drow0", "%f_drow1")
-            } else {
-                ("%f_sc_z", "%f_sc_e")
-            };
-            for g in 0..s_g_count {
-                let r0 = base_r + g * 4;
-                emit_q2f_p_addr(&mut body, "%r_p_addr", g);
-                body.extend([
-                    if p_row_off == 0 {
-                        "ld.shared.b32 %r_a0, [%r_p_off];".into()
-                    } else {
-                        format!("ld.shared.b32 %r_a0, [%r_p_off + {p_row_off}];")
-                    },
-                    format!("ld.shared.b32 %r_a1, [%r_p_off + {}];", p_row_off + 2048),
-                ]);
+        for g in 0..s_g_count {
+            emit_q2f_p_addr(&mut body, g);
+            body.extend([
+                "ld.shared.b32 %r_a0, [%r_p_off];".into(),
+                "ld.shared.b32 %r_a1, [%r_p_off + 2048];".into(),
+                "ld.shared.b32 %r_a2, [%r_p_off + 4096];".into(),
+                "ld.shared.b32 %r_a3, [%r_p_off + 6144];".into(),
+            ]);
+            for (frag, p_w0, p_w1, d0_reg, d1_reg) in [
+                (0u32, "%r_a0", "%r_a1", "%f_drow0", "%f_drow1"),
+                (1u32, "%r_a2", "%r_a3", "%f_sc_z", "%f_sc_e"),
+            ] {
+                let r0 = frag * s_half + g * 4;
                 for (col_delta, top_r, bot_r) in [(0u32, r0, r0 + 2), (1u32, r0 + 1, r0 + 3)] {
-                    for (idx, p_word, drow_reg) in [(top_r, "%r_a0", d0_reg), (bot_r, "%r_a1", d1_reg)] {
+                    for (idx, p_word, drow_reg) in [(top_r, p_w0, d0_reg), (bot_r, p_w1, d1_reg)] {
                         emit_unpack_bf16_pair_elem(&mut body, p_word, col_delta, "%f_p_val");
                         body.extend([
                             format!("sub.f32 %f_ds_val, %f_s{idx}, {drow_reg};"),
@@ -12959,12 +12951,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                         ]);
                     }
                 }
-            }
-        }
-        for g in 0..s_g_count {
-            emit_q2f_p_addr(&mut body, "%r_ds_addr", g);
-            for frag in 0..2u32 {
-                emit_q2f_store_bf16_pair(&mut body, frag * s_half + g * 4, frag * 4096);
+                emit_q2f_store_bf16_pair(&mut body, r0, q2f_ds_delta + frag * 4096);
             }
         }
         body.push("bar.sync 0;".into());

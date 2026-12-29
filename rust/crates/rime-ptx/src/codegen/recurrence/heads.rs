@@ -588,6 +588,17 @@ pub(super) fn token_operand(io: u16, heads: u32, width: u32) -> FormalBufferSpec
     FormalBufferSpec { dtype_mask: io, rank: Some(4), dims, same_dtype_as_arg: Some(0) }
 }
 
+/// A result `[B, T, heads, width]` in the tokens' dtype, or `F32` whatever theirs when `wide` is set
+/// (`ChunkRecurrenceBwdSpec::wide`).
+pub(super) fn token_output(io: u16, heads: u32, width: u32, wide: bool) -> FormalBufferSpec {
+    let narrow = token_operand(io, heads, width);
+    if wide {
+        FormalBufferSpec { dtype_mask: dtype_bit(BufferDType::F32), same_dtype_as_arg: None, ..narrow }
+    } else {
+        narrow
+    }
+}
+
 /// A value head's fp32 scalar a token, `F32 [B, T, Hv]`: write gates, a head's cumulative exponents and their
 /// gradients.
 pub(super) fn token_vector(heads: u32) -> FormalBufferSpec {
