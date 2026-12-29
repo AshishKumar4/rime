@@ -1750,22 +1750,12 @@ impl Builder<'_> {
                     } else { &waits[..] };
                     let mut sent = Vec::with_capacity(pieces.len());
                     for piece in pieces {
-                        let (table, local_dst) = if among.is_some() {
+                        let table = among.as_ref().map(|_| {
                             let t = self.tables[self.at.table];
                             self.at.table += 1;
-                            (t, None)
-                        } else {
-                            (self.layout.addresses[piece.received], Some(piece.received))
-                        };
-                        let (work, slots) = kernels.send(
-                            self.layout,
-                            piece.operand,
-                            local_dst,
-                            piece.route,
-                            table,
-                            skip,
-                            [own, ranks],
-                        );
+                            t
+                        });
+                        let (work, slots) = kernels.send(self.layout, piece, table, skip, [own, ranks]);
                         let moves = given && slots.iter().any(|&slot| Slot::argument_root(&self.layout.slots, slot).is_some());
                         let patch = moves.then(|| Patch::Send { work: work.clone(), slots });
                         let added = self.launch(graph, waits, work)?;
@@ -2038,15 +2028,13 @@ impl PeerKernels {
     fn send(
         &self,
         layout: &Layout,
-        operand: usize,
-        local_dst: Option<usize>,
-        route: Route,
-        table: u64,
+        piece: &Piece,
+        table: Option<u64>,
         skip: u64,
         [own, ranks]: [u32; 2],
     ) -> (Work, Vec<usize>) {
-        let mut slots = vec![operand];
-        let (kinds, per_peer, row_bytes, rows, grid, source_stride) = match route {
+        let mut slots = vec![piece.operand];
+        let (kinds, per_peer, row_bytes, rows, grid, source_stride) = match piece.route {
             Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows, source_stride } => {
                 slots.extend(offsets);
                 (kinds, per_peer, row_bytes, rows, [updates, 1, 1], source_stride)
@@ -2061,10 +2049,14 @@ impl PeerKernels {
         };
         let mut params: Vec<_> = slots.iter().map(|&slot| Param::U64(layout.addresses[slot])).collect();
         params.resize(4, Param::U64(0));
-        if let Some(dst) = local_dst {
-            debug_assert_eq!(slots.len(), 4, "local direct destination applies only to 4-input indexed sends");
-            slots.push(dst);
-        }
+        let table = match table {
+            Some(ptr) => ptr,
+            None => {
+                debug_assert_eq!(slots.len(), 4, "local direct destination applies only to 4-input indexed sends");
+                slots.push(piece.received);
+                layout.addresses[piece.received]
+            }
+        };
         params.extend([
             Param::U64(table), Param::U64(skip), Param::U32(kinds), Param::U32(per_peer),
             Param::U64(row_bytes), Param::U64(rows[0]), Param::U64(rows[1]), Param::U32(own),
