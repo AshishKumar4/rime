@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::Error;
 use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
-use crate::number::Number;
+use crate::number::{Element, Number};
 use crate::program::{Along, Gather, Literal, Node, Op, Program, Shape, Unary, Value};
 
 /// What makes two nodes of one body alike: what they do, their bodies by what those compute, of what, and what they
