@@ -9739,7 +9739,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let mut m = Maker::new(207430 + u64::from(keep_bf16_live));
         let x_in = m.param(Element::Bf16, &[128, 128]);
         let w_f32 = m.param(Element::F32, &[128, 128]);
-        let x_bf16 = m.op(0, Op::Unary(Unary::Sin), &[x_in], (Element::Bf16, &[128, 128]));
+        let x_bf16 = m.op(0, Op::Unary(Unary::Sine), &[x_in], (Element::Bf16, &[128, 128]));
         let x_bar = m.value(Element::Bf16, &[128, 128]);
         m.node(0, Op::Barrier, &[x_bf16], vec![x_bar]);
         let x_f32 = m.op(0, Op::Convert, &[x_bar], (Element::F32, &[128, 128]));
