@@ -463,7 +463,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         };
                         let (sa, sb, sd) = (&program.values[new_a], &program.values[new_b], &program.values[dst]);
                         if crate::kernel::on_tensor_cores(&new_dot, sa, sb, sd)
-                            && crate::kernel::kernel_order(&new_dot, sa.dims.len(), sb.dims.len()).is_some()
+                            && (crate::kernel::kernel_order(&new_dot, sa.dims.len(), sb.dims.len()).is_some()
+                                || crate::kernel::symmetric_dot_layout(&new_dot, new_a, new_b, sa.dims.len()).is_some())
                         {
                             node.op = Op::Dot(new_dot);
                             node.operands = vec![new_a, new_b];

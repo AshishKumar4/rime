@@ -1,0 +1,35 @@
+name: Caches
+
+# Main keeps the newest entry of each cache it rolls forward, a key a commit or a run (tools/ci/kept_newest.sh). Apart from
+# CI, which release.yml calls: GitHub starts no run a job of which asks for more than its caller grants, one it would skip
+# included, and rc.16's release did not start for this one's right to delete.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  kept:
+    name: Main's newest rolled caches kept
+    if: github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci
+
+      - name: Let main's older rolled caches go
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          bash tools/ci/kept_newest.sh rime-clippy-target- rime-x86_64-tests-target- runtime-tests-target-
+          runtime-plugin-target- runtime-nvgpu-launches-1/2- runtime-nvgpu-launches-2/2- rime-lean-extracted- rime-lean-built-

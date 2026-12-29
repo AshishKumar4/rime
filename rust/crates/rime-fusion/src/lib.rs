@@ -2228,6 +2228,39 @@ mod tests {
             assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("kn".into())));
         }
 
+        // 2c. Symmetric batched self-dots (`X^T @ X` and `X @ X^T`) map to 1-operand `rime.syrk`,
+        //     while non-symmetric `X @ X` stays `rime.batched_gemm`.
+        for (dims, contract, expect_name, expect_km) in [
+            ([2u64, 3, 128, 64], (2usize, 2usize), "rime.syrk", true),
+            ([2, 3, 64, 128], (3, 3), "rime.syrk", false),
+            ([2, 3, 64, 64], (3, 2), "rime.batched_gemm", false),
+        ] {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, dims)]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0, 1],
+                    rhs_batch: vec![0, 1],
+                    lhs_contract: vec![contract.0],
+                    rhs_contract: vec![contract.1],
+                }),
+                vec![x[0], x[0]],
+                vec![Shape::new(Dtype::F32, [2, 3, 64, 64])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, expect_name);
+            if expect_name == "rime.syrk" {
+                assert_eq!(rep.operands.len(), 1);
+                assert_eq!(
+                    rep.attrs.iter().any(|(k, v)| k == "a_layout" && *v == AttrVal::Str("km".into())),
+                    expect_km
+                );
+            }
+        }
+
         // A private A prologue can save the input pass or cost more
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.

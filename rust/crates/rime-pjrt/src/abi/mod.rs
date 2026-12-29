@@ -101,7 +101,7 @@ static ERROR_FUNCTIONS: Constant<PJRT_Error_FunctionTable> = Constant(PJRT_Error
     destroy: Some(destroy_error),
     message: Some(error_message),
     get_code: Some(error_code),
-    for_each_payload: Some(no_payloads),
+    for_each_payload: Some(error_payloads),
 });
 
 fn give_error(error: Error) -> *mut PJRT_Error {
@@ -227,7 +227,33 @@ unsafe extern "C" fn error_code(error: *const PJRT_Error) -> PJRT_Error_Code {
     unsafe { (*error.cast::<ErrorHandle>()).error.code as c_int }
 }
 
-unsafe extern "C" fn no_payloads(_: *const PJRT_Error, _: PJRT_Error_PayloadVisitor, _: *mut c_void) {}
+unsafe fn visit_payloads(
+    error: &Error,
+    visitor: unsafe extern "C" fn(*const c_char, usize, *const c_char, usize, *mut c_void),
+    user_arg: *mut c_void,
+) {
+    for (key, value) in &error.payloads {
+        // SAFETY: key and value slices live for the duration of the visitor call.
+        unsafe {
+            visitor(key.as_ptr().cast(), key.len(), value.as_ptr().cast(), value.len(), user_arg);
+        }
+    }
+}
+
+unsafe extern "C" fn error_payloads(
+    error: *const PJRT_Error,
+    visitor: PJRT_Error_PayloadVisitor,
+    user_arg: *mut c_void,
+) {
+    let Some(visitor) = visitor else {
+        return;
+    };
+    if error.is_null() {
+        return;
+    }
+    // SAFETY: non-null errors are `ErrorHandle`s.
+    unsafe { visit_payloads(&(*error.cast::<ErrorHandle>()).error, visitor, user_arg) };
+}
 
 unsafe extern "C" fn api_error_destroy(args: *mut PJRT_Error_Destroy_Args) {
     // SAFETY: the arguments are there, and hold an error or null.
@@ -250,8 +276,17 @@ unsafe extern "C" fn api_error_code(args: *mut PJRT_Error_GetCode_Args) -> *mut 
 }
 
 unsafe extern "C" fn api_error_payloads(args: *mut PJRT_Error_ForEachPayload_Args) -> *mut PJRT_Error {
-    // SAFETY: arguments are as the module says. Errors have no payloads to visit.
-    unsafe { call(args, |_| Ok(())) }
+    // SAFETY: arguments and handles are as the module says.
+    unsafe {
+        call(args, |args| {
+            let error = behind::<_, ErrorHandle>((*args).error)?;
+            let Some(visitor) = (*args).visitor else {
+                return Err(Error::invalid("missing error payload visitor"));
+            };
+            visit_payloads(&error.error, visitor, (*args).user_arg);
+            Ok(())
+        })
+    }
 }
 
 /// A function this plugin does not have.
@@ -760,7 +795,7 @@ unsafe extern "C" fn callback_error(code_of: PJRT_Error_Code, message: *const c_
     // SAFETY: the callback gives a message of `size` bytes.
     let message = unsafe { text(message, size) }.unwrap_or_default();
     let code = code(code_of).unwrap_or(Code::Unknown);
-    give_error(Error { code, message })
+    give_error(Error::with_code(code, message))
 }
 
 /// What a callback returned: nothing, or an error it made through `callback_error`, taken back.
@@ -815,7 +850,7 @@ impl Received {
         if held.0.len() < self.total {
             let (had, total) = (held.0.len(), self.total);
             let message = format!("the host let go of a receive of {total} bytes after {had}");
-            return Err(Error { code: Code::Aborted, message });
+            return Err(Error::with_code(Code::Aborted, message));
         }
         into.copy_from_slice(&held.0);
         Ok(())
@@ -1528,7 +1563,7 @@ functions! {
             Ok(())
         } else {
             let message = text((*args).error_message, (*args).error_message_size)?;
-            Err(Error { code: code((*args).error_code)?, message })
+            Err(Error::with_code(code((*args).error_code)?, message))
         };
         if !event.set(outcome) {
             return Err(Error::precondition("the event was over already"));

@@ -99,6 +99,12 @@ pub struct ChunkRecurrenceBwdSpec {
     /// Store the masked scores before any own-write term in the output
     /// launch, or reuse them instead of repeating QK for each value stripe.
     pub score_tape: bool,
+    /// Emit pre-scaled keys `K * 2^(g_last - g)` (masked to the chunk's last document) from
+    /// `ChunkFwdWu`, or consume them in `ChunkFwdH`/`ChunkBwdDqDh` with only terminal `g_last`.
+    pub key_tape: bool,
+    /// Emit pre-scaled queries `Q * 2^g_q` (masked to the chunk's first document) from
+    /// `ChunkFwdO`, or consume them in `ChunkBwdDqDh` alongside `score_tape` and `key_tape`.
+    pub query_tape: bool,
     /// Whether the output's launch weighs each token's own write (`F32 [Hv, Dk]` after the decays, `p_own`;
     /// RWKV6's bonus `u`): its scores' diagonal `S[i, i] = sum_d Q[i, d] own[d] K[i, d]`, undecayed, the place a
     /// readout before the update leaves empty, so `o_i = q_i^T S_{i-1} + (q_i^T diag(own) k_i) v_i`; none
@@ -286,6 +292,27 @@ impl ChunkSlots {
 }
 
 impl ChunkRecurrenceBwdSpec {
+    /// Default options for a chunked recurrence launch on `target_sm`.
+    pub const fn plain(target_sm: TargetSm, io_dtype: ReductionIoDType, req: RecurrencePlanRequest) -> Self {
+        Self {
+            target_sm,
+            io_dtype,
+            requested_key_heads: 0,
+            requested_chunks: 0,
+            reads: false,
+            slots: ChunkSlots::NONE,
+            gated: false,
+            readout: ChunkReadout::After,
+            wide: false,
+            token_tape: false,
+            score_tape: false,
+            key_tape: false,
+            query_tape: false,
+            own: false,
+            req,
+        }
+    }
+
     /// The keys' heads (`requested_key_heads`, else the value heads').
     pub const fn key_heads(&self) -> u32 {
         if self.requested_key_heads == 0 { self.req.num_heads } else { self.requested_key_heads }
@@ -312,6 +339,18 @@ impl ChunkRecurrenceBwdSpec {
         Self::split_head_gate_req(self.req)
     }
 
+    /// Whether this walk consumes pre-scaled keywise operands (`key_tape` for forward, or
+    /// `score_tape && key_tape && query_tape` for backward) and therefore stages only the single
+    /// terminal exponent row `g[last, 0..dk]` (`<= 1 KiB`) per chunk instead of `[64, dk]` (`32 KiB`).
+    pub const fn terminal_gate(&self) -> bool {
+        matches!(self.req.decay, DecayKind::PerKeyDim)
+            && match self.req.kind {
+                RecurrenceKernelKind::ChunkState => self.key_tape,
+                RecurrenceKernelKind::ChunkBwdDqDh => self.score_tape && self.key_tape && self.query_tape,
+                _ => false,
+            }
+    }
+
     /// A stage accepts exactly the options it implements: a tape in the tokens' dtype is a launch's that stores
     /// or reads one, never the WY launch's or its backward's.
     pub const fn options_taken(&self) -> bool {
@@ -320,6 +359,19 @@ impl ChunkRecurrenceBwdSpec {
             && (!self.wide || matches!(self.req.kind, RecurrenceKernelKind::ChunkOutput))
             && (!self.score_tape || matches!(self.req.kind,
                 RecurrenceKernelKind::ChunkOutput | RecurrenceKernelKind::ChunkBwdDqDh))
+            && (!self.key_tape || (matches!(self.req.decay, DecayKind::PerKeyDim)
+                && match self.req.kind {
+                    RecurrenceKernelKind::ChunkIntra => true,
+                    RecurrenceKernelKind::ChunkState => !self.gated,
+                    RecurrenceKernelKind::ChunkBwdDqDh => self.score_tape && self.query_tape,
+                    _ => false,
+                }))
+            && (!self.query_tape || (matches!(self.req.decay, DecayKind::PerKeyDim)
+                && match self.req.kind {
+                    RecurrenceKernelKind::ChunkOutput => true,
+                    RecurrenceKernelKind::ChunkBwdDqDh => self.score_tape && self.key_tape,
+                    _ => false,
+                }))
             && (!self.token_tape || matches!(self.req.kind,
                 RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkOutput
                     | RecurrenceKernelKind::ChunkBwdDqDh | RecurrenceKernelKind::ChunkBwdWyKey))
@@ -788,11 +840,39 @@ pub(super) fn emit_pack_quad(body: &mut Vec<String>, src: [&str; 4], dtype: MmaD
     body.push(format!("{pack} %r_pk1, {}, {};", src[3], src[2]));
 }
 
+/// Loads only the single terminal exponent row `p_g[row_last, 0..dk]` (`dk * 4 <= 1024 B`) into
+/// `%r_load_dst` using coalesced 16-byte accesses across `dk / 4` threads (`<= 64 <= THREADS`).
+pub(super) fn emit_terminal_g_row(
+    body: &mut Vec<String>,
+    dk: u32,
+    hv: u32,
+    async_copy: bool,
+    suffix: &str,
+) {
+    body.push(format!("setp.lt.u32 %p_in, %r_tid, {};", dk / 4));
+    body.push(format!("@!%p_in bra L_GTERM_{suffix};"));
+    body.push("cvt.u64.u32 %rd_tmp, %r_last_ld;".into());
+    body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
+    body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", token_stride(hv, dk) * 4));
+    body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
+    body.push("shl.b32 %r_idx, %r_tid, 4;".into());
+    body.push("cvt.u64.u32 %rd_tmp, %r_idx;".into());
+    body.push("add.u64 %rd_load_src, %rd_load_src, %rd_tmp;".into());
+    body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
+    if async_copy {
+        body.push("cp.async.cg.shared.global [%r_saddr], [%rd_load_src], 16;".into());
+    } else {
+        body.push("ld.global.v4.f32 {%f_sg0, %f_sg1, %f_sg2, %f_sg3}, [%rd_load_src];".into());
+        body.push("st.shared.v4.f32 [%r_saddr], {%f_sg0, %f_sg1, %f_sg2, %f_sg3};".into());
+    }
+    body.push(format!("L_GTERM_{suffix}:"));
+}
+
 /// Strictly intra-row XOR-32B bank-conflict-free swizzle for row-major FP32 tiles `[R, cols]`
 /// (`cols % 8 == 0`, 128-byte aligned `base`): `groups = 1 << (cols/8).trailing_zeros().min(2)`
 /// gives full 4-way 32-byte XOR so `mma.sync` `st.shared.v2.f32` (8 rows × 8 F32 = 32 B/row) and
 /// `ld.shared.v4.f32` gradient reads are both 100% bank-conflict-free with exact intra-row bijection.
-fn emit_f32_swizzle_off(
+pub(super) fn emit_f32_swizzle_off(
     body: &mut Vec<String>,
     dst: &str,
     base: &str,
@@ -1985,7 +2065,9 @@ pub(super) fn derive_dq_dh_layout(
     if let Some(s) = spec {
         plan.stages = s.stages(plan.stages);
     }
-    let mut layout = resident_backward_tiles_mode(req, facts, false, c, bv, striped)?;
+    let terminal_g = spec.is_some_and(|s| s.terminal_gate());
+    let layout_req = if terminal_g { RecurrencePlanRequest { decay: DecayKind::PerHead, ..req } } else { req };
+    let mut layout = resident_backward_tiles_mode(layout_req, facts, false, c, bv, striped)?;
     if plan.stages == 1 {
         plan.smem_bytes = layout.total_bytes;
     }
@@ -1997,7 +2079,7 @@ pub(super) fn derive_dq_dh_layout(
     // Keywise decay: pull `W` (and `S` when `score_tape=true`) into each async ring stage
     // whenever two full stages plus persistent `dH` fit in SMEM, eliminating synchronous
     // `delayed()` stalls per chunk (185/193 KiB at bv=32, 201/209 KiB at bv=64 on H100/B300).
-    if matches!(req.decay, DecayKind::PerKeyDim) && (req.delta_rule || score_tape) && !staged_w {
+    if !terminal_g && matches!(req.decay, DecayKind::PerKeyDim) && (req.delta_rule || score_tape) && !staged_w {
         let w_bytes = if req.delta_rule { align_up(c * dk_pad * eb, 1024) } else { 0 };
         let s_bytes = align_up(c * c * eb, 1024);
         let dh_bytes = layout.total_bytes - layout.dh_f32_off;
@@ -2024,9 +2106,9 @@ pub(super) fn derive_dq_dh_layout(
             staged_w = req.delta_rule;
             staged_s = score_tape;
         }
-    } else if score_tape && !staged_s && uses_tma {
-        // Head/no-decay TMA walks with `score_tape`: stage `S` (`8 KiB`) inside each ring stage
-        // so `p_scores` overlaps via 4D TMA instead of issuing a mid-step synchronous TMA into `q_off`.
+    } else if score_tape && !staged_s && (uses_tma || terminal_g) {
+        // Head/no-decay TMA walks and pre-scaled keywise walks with `score_tape`: stage `S`
+        // (`8 KiB`) inside each ring stage so `p_scores` overlaps asynchronously.
         let s_bytes = align_up(c * c * eb, 1024);
         let dh_bytes = layout.total_bytes - layout.dh_f32_off;
         let new_s_off = layout.s_off;
@@ -2068,9 +2150,11 @@ pub(super) fn select_dq_dh_tile(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<(RecurrenceLaunchPlan, ChunkBwdSmemLayout, DqDhExtra), RecurrencePlanError> {
+    let terminal_g = spec.is_some_and(|s| s.terminal_gate());
     let pick_mode = |striped: bool| -> Result<(RecurrenceLaunchPlan, ChunkBwdSmemLayout, DqDhExtra), RecurrencePlanError> {
         let build = |cand_req: RecurrencePlanRequest| -> Result<(RecurrenceLaunchPlan, ChunkBwdSmemLayout, DqDhExtra), RecurrencePlanError> {
-            let mut plan = plan_chunk_bwd_dq_dh(cand_req, facts, striped)?;
+            let plan_req = if terminal_g { RecurrencePlanRequest { decay: DecayKind::PerHead, ..cand_req } } else { cand_req };
+            let mut plan = plan_chunk_bwd_dq_dh(plan_req, facts, striped)?;
             let (layout, extra) = derive_dq_dh_layout(spec, cand_req, facts, &mut plan, striped)?;
             Ok((plan, layout, extra))
         };
@@ -2141,7 +2225,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     let DqDhExtra { staged_w, staged_s, split_tiles, v_fastest, striped } = extra;
 
     let spec_key = format!(
-        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}_{}",
+        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -2154,6 +2238,8 @@ fn plan_chunk_bwd_dq_dh_internal(
         spec.readout.tag(),
         spec.tape_tag(),
         if spec.score_tape { "_scores" } else { "" },
+        if spec.key_tape { "_kg" } else { "" },
+        if spec.query_tape { "_qg" } else { "" },
         if req.has_state_out { "_dhf" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
@@ -2189,10 +2275,11 @@ fn plan_chunk_bwd_dq_dh_internal(
     }
 
     let mut dhf_arg_idx: Option<u8> = None;
+    let terminal_g = spec.terminal_gate();
     let optional = [
         req.delta_rule.then(|| ("p_w", token_operand(io_mask, hv, dk), Some((dk_pad, tok_tma_dt, 2u32)))),
         decay_operand(req.decay, hv, dk).map(|g| {
-            let tma = matches!(req.decay, DecayKind::PerKeyDim).then_some((dk, TmaDataType::Float32, 4u32));
+            let tma = (matches!(req.decay, DecayKind::PerKeyDim) && !terminal_g).then_some((dk, TmaDataType::Float32, 4u32));
             ("p_g", g, tma)
         }),
         req.has_state_out.then(|| ("p_dh_final", head_state(hv, dk, dv), None)),
@@ -2329,8 +2416,9 @@ pub fn emit_scaled_query_adjoint(
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     // The blocked keywise contraction writes its scores to a tile of its own.
     let by_threads = matches!(req.decay, DecayKind::PerKeyDim);
+    let terminal_g = spec.terminal_gate();
     let scores = MatrixResult::Carry(query_scale);
-    let gram = if by_threads || extra.staged_s { "%r_s_addr" } else { "%r_q_addr" };
+    let gram = if (by_threads && !terminal_g) || extra.staged_s { "%r_s_addr" } else { "%r_q_addr" };
     let late_do = layout.do_off == layout.w_off;
     let staged_w = extra.staged_w;
     let staged_s = extra.staged_s;
@@ -2371,7 +2459,7 @@ pub fn emit_scaled_query_adjoint(
             emit_load_global_ptr(&mut body, "%rd_scores", "p_scores");
         }
     }
-    if matches!(req.decay, DecayKind::PerHead) || (!uses_tma && by_threads) {
+    if matches!(req.decay, DecayKind::PerHead) || (!uses_tma && by_threads) || terminal_g {
         emit_load_global_ptr(&mut body, "%rd_g", "p_g");
     }
     if req.has_state_out {
@@ -2425,7 +2513,7 @@ pub fn emit_scaled_query_adjoint(
     match req.decay {
         DecayKind::None => {}
         DecayKind::PerHead => columns.push(("%rd_g", "%r_h", 4)),
-        DecayKind::PerKeyDim if !uses_tma => columns.push(("%rd_g", "%r_h", u64::from(dk) * 4)),
+        DecayKind::PerKeyDim if !uses_tma || terminal_g => columns.push(("%rd_g", "%r_h", u64::from(dk) * 4)),
         DecayKind::PerKeyDim => {}
     }
     columns.push(("%rd_dvn", "%r_h", dv_b));
@@ -2542,20 +2630,26 @@ pub fn emit_scaled_query_adjoint(
             }
             body.push(format!("L_GPH_{suffix}:"));
         };
+        let scalar_g = matches!(req.decay, DecayKind::PerHead) || terminal_g;
         if uses_tma {
-            if matches!(req.decay, DecayKind::PerHead) {
+            if scalar_g {
                 emit_load_chunk(body, spec, c, "%r_load", "%rd_load");
-                load_per_head_g(body, false);
+                if terminal_g {
+                    body.push("mov.u32 %r_load_dst, %r_sbase;".into());
+                    emit_terminal_g_row(body, dk, hv, false, suffix);
+                } else {
+                    load_per_head_g(body, false);
+                }
             }
             let issue_tma = |body: &mut Vec<String>| {
                 body.push("shl.b32 %r_tma_row0, %r_load, 6;".into());
-                let tx_bytes = c * (if by_threads { dk * 4 } else { 0 }
+                let tx_bytes = c * (if by_threads && !terminal_g { dk * 4 } else { 0 }
                     + 2 * dk_pad * 2
                     + if !late_do { bv * 2 } else { 0 }
                     + if staged_w { dk_pad * 2 } else { 0 }
                     + if staged_s { c * 2 } else { 0 });
                 emit_mbar_expect_tx(body, "%r_fbar", tx_bytes);
-                if by_threads {
+                if by_threads && !terminal_g {
                     emit_tma_4d_load(body, MmaDType::Tf32, dk, "%r_sbase", "p_g", None, "%r_h", "%r_tma_row0", "%r_b", "%r_fbar");
                 }
                 for (off, param, cols, col_base, head) in [
@@ -2578,7 +2672,7 @@ pub fn emit_scaled_query_adjoint(
                     emit_tma_4d_load(body, req.dtype, c, "%r_load_dst", "p_scores", None, "%r_h", "%r_tma_row0", "%r_b", "%r_fbar");
                 }
             };
-            if matches!(req.decay, DecayKind::PerHead) {
+            if scalar_g {
                 emit_elected_tma_issue(body, "%p_tma", &format!("L_TMA_LD_{suffix}"), false, issue_tma);
             } else {
                 issue_tma(body);
@@ -2586,7 +2680,10 @@ pub fn emit_scaled_query_adjoint(
             return;
         }
         emit_load_chunk(body, spec, c, "%r_load", "%rd_load");
-        if matches!(req.decay, DecayKind::PerHead) {
+        if terminal_g {
+            body.push("mov.u32 %r_load_dst, %r_sbase;".into());
+            emit_terminal_g_row(body, dk, hv, true, suffix);
+        } else if matches!(req.decay, DecayKind::PerHead) {
             load_per_head_g(body, true);
         }
         // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
@@ -2601,7 +2698,7 @@ pub fn emit_scaled_query_adjoint(
                 plan.threads_per_block, &format!("{tag}_{suffix}"),
             );
         };
-        if matches!(req.decay, DecayKind::PerKeyDim) {
+        if matches!(req.decay, DecayKind::PerKeyDim) && !terminal_g {
             copy("%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4),
                  false, Tail::Last("%r_last_ld"), "G");
         }
@@ -2640,7 +2737,7 @@ pub fn emit_scaled_query_adjoint(
         // The chunk's tokens: a tail's rows past them store nothing; a table's chunk of none (past its row's last)
         // leaves the state's gradient as it is, its slice of the tape zero (step 1).
         emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", "%rd_cidx");
-        if uses_tma && by_threads {
+        if uses_tma && by_threads && !terminal_g {
             emit_g_tma_tail_fixup(body, dk, threads, "CBD");
         }
         body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
@@ -2895,14 +2992,74 @@ pub fn emit_scaled_query_adjoint(
             // used Q and K unscaled, so only now can they change in place. A head's decay of a key's write is its row's,
             // which scales the rows of `K dH` (step 6) in place of the keys; the scales are read while the exponents
             // are (a one-stage walk's `dO` takes their bytes next).
-            let keys_scaled = scaled && by_threads;
-            let queries_scaled = scaled && !split_query;
+            let keys_scaled = scaled && by_threads && !spec.key_tape;
+            let queries_scaled = scaled && !split_query && !spec.query_tape;
             if scaled && !by_threads {
                 emit_write_scales(body, spec, ex2);
             }
             if keys_scaled || queries_scaled {
                 if !keys_scaled && queries_scaled && !matches!(req.decay, DecayKind::PerKeyDim) && dk.is_multiple_of(16) && threads == 128 && c == 64 {
                     scale_q_tile(body, dk, dk_pad * eb);
+                } else if keys_scaled && queries_scaled && by_threads && matches!(spec.readout, ChunkReadout::After) {
+                    // Fuse keywise `K` and `Q` scaling: hoist `g[last]` once per thread when columns
+                    // divide `threads` and load `g[lr]` once per quad instead of 3× per quad.
+                    let tma_g = core_matrix && spec.requested_chunks == 0;
+                    let hoist_end = threads.is_multiple_of(dk / 4);
+                    let ends = &STAGE_F32[8..12];
+                    let gates = &STAGE_F32[4..8];
+                    let quad = [STAGE_F32[0], STAGE_F32[1], STAGE_F32[2], STAGE_F32[3]];
+                    let scales = &STAGE_F32[12..16];
+                    if hoist_end {
+                        body.push(format!("rem.u32 %r_lc, %r_tid, {};", dk / 4));
+                        body.push("shl.b32 %r_lc, %r_lc, 2;".into());
+                        emit_query_exponent(
+                            body, ChunkReadout::After, &(c - 1).to_string(),
+                            Some(("%r_lc", dk, tma_g)), ends, "%r_saddr",
+                        );
+                    }
+                    emit_each_quad(body, c, dk, threads, "QKDEC", |body| {
+                        if !hoist_end {
+                            emit_query_exponent(
+                                body, ChunkReadout::After, &(c - 1).to_string(),
+                                Some(("%r_lc", dk, tma_g)), ends, "%r_saddr",
+                            );
+                        }
+                        emit_query_exponent(
+                            body, ChunkReadout::After, "%r_lr",
+                            Some(("%r_lc", dk, tma_g)), gates, "%r_saddr",
+                        );
+                        body.push(format!("shl.b32 %r_lcb, %r_lc, {eb_shift};"));
+                        for (is_q, base) in [(false, "%r_k_addr"), (true, "%r_q_addr")] {
+                            if documents {
+                                if is_q {
+                                    emit_first_document(body, "%p_doc", "%r_lr");
+                                } else {
+                                    emit_last_document(body, "%p_doc", "%r_lr");
+                                }
+                            }
+                            for idx in 0..4 {
+                                if is_q {
+                                    body.push(format!("mov.f32 {}, {};", scales[idx], gates[idx]));
+                                } else {
+                                    body.push(format!("sub.f32 {}, {}, {};", scales[idx], ends[idx], gates[idx]));
+                                }
+                                if documents {
+                                    body.push(format!("@!%p_doc mov.f32 {}, 0f00000000;", scales[idx]));
+                                }
+                                body.push(format!("{ex2} {}, {};", scales[idx], scales[idx]));
+                            }
+                            emit_tile_addr(body, core_matrix, base, "%r_lr", "%r_lcb", c, dk_pad * eb);
+                            gram::load_quad(body, quad, req.dtype);
+                            for (value, scale) in quad.iter().zip(scales) {
+                                body.push(format!("mul.f32 {value}, {value}, {scale};"));
+                                if documents {
+                                    body.push(format!("@!%p_doc mov.f32 {value}, 0f00000000;"));
+                                }
+                            }
+                            emit_pack_quad(body, quad, req.dtype);
+                            body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
+                        }
+                    });
                 } else {
                     emit_each_quad(body, c, dk, threads, "QKDEC", |body| {
                         if keys_scaled {
@@ -2931,7 +3088,7 @@ pub fn emit_scaled_query_adjoint(
                     .map(|d0| (d0, ("%r_q_addr", slice_byte_offset(d0, CHUNK, dk_pad * eb, true, core_matrix, eb), dk_pad * eb), "%r_do_addr"))
                     .collect();
                 carry.update(body, spec, &stripes, Contribution::Query);
-                if carry.direct() {
+                if carry.direct() && !staged_s {
                     // The scores replace the queries every warp's products read.
                     body.push("bar.sync 0;".into());
                 }
@@ -3012,13 +3169,13 @@ pub fn emit_scaled_query_adjoint(
                     body.push("fence.proxy.async.shared::cta;".into());
                 }
                 body.push("bar.sync 0;".into());
-                if !by_threads && !staged_w {
+                if (!by_threads || terminal_g) && !staged_w {
                     // The last dV product also retired the packed state, large enough
                     // for all of W when the value block spans at least one chunk.
                     body.push("mov.u32 %r_w_addr, %r_dh16_addr;".into());
                     delayed(body, "%rd_w", "p_w", "%r_w_addr", hv, dk, (dk, dk_pad), 0, None, "W");
                 }
-                if by_threads && !staged_w {
+                if by_threads && !terminal_g && !staged_w {
                     for d_stripe in 0..(dk_pad / 64) {
                         let d0 = d_stripe * 64;
                         if d_stripe > 0 && carry.direct() {
@@ -3106,7 +3263,7 @@ pub fn emit_scaled_query_adjoint(
     }
     let copies = if !uses_tma {
         Copies::CpAsync { tensor_cores: core_matrix }
-    } else if matches!(req.decay, DecayKind::PerHead) {
+    } else if matches!(req.decay, DecayKind::PerHead) || terminal_g {
         Copies::TmaWithScalar { bars: "%r_bars", bar: "%r_fbar" }
     } else {
         Copies::Tma { bars: "%r_bars", bar: "%r_fbar" }
@@ -3761,16 +3918,8 @@ fn scale_inter(
             emit_tile_addr(body, core, "%r_sb_addr", "%r_lr", "%r_lcb", rows, dk * chunk_elem_bytes(req.dtype));
             gram::load_quad(body, keys, req.dtype);
         }
-        let swizzled_f32 = !per_key;
-        if !swizzled_f32 {
-            body.push(format!("mad.lo.u32 %r_i, %r_lr, {dk}, %r_lc;"));
-        }
         for (query, address) in [(true, "%r_dq_addr"), (false, "%r_dk_addr")] {
-            if swizzled_f32 {
-                emit_f32_swizzle_off(body, "%r_saddr", address, "%r_lr", "%r_lc", dk);
-            } else {
-                body.push(format!("mad.lo.u32 %r_saddr, %r_i, 4, {address};"));
-            }
+            emit_f32_swizzle_off(body, "%r_saddr", address, "%r_lr", "%r_lc", dk);
             body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", grad.join(", ")));
             if documents {
                 if query {
@@ -3951,7 +4100,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // the space it will write. Later products must keep their keys
     // elsewhere, since the first store can overwrite any row of dK.
     let single = vq == dv;
-    let swizzled_f32 = !matches!(req.decay, DecayKind::PerKeyDim);
+    let swizzled_f32 = true;
     let wy_tile = StatePairs::wy_adjoint_tile(family, req, dk, vq, striped);
     let in_output = matches!(wy_tile, Some(WyAdjointTile::Output(_)));
     let pairs = StatePairs::new(dk, vq, eb, threads, core_matrix, wy_tile.map(WyAdjointTile::smem_reg_and_keys), facts);
@@ -4220,7 +4369,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     //    - `PerKeyDim` (KDA): exact FP32 relative-exponent accumulation with zero `exp2(-g)` overflow!
     if matches!(req.decay, DecayKind::PerKeyDim) {
         let keys = gram::Gradient::Readout { width: dk };
-        gram::pull(&mut body, spec, core_matrix, false, plan.threads_per_block, keys);
+        gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys);
         body.push("bar.sync 0;".into());
     } else {
         if striped {
@@ -4441,13 +4590,8 @@ fn emit_gradient_rows(
     let key = ["%f_c16", "%f_c17", "%f_c18", "%f_c19"];
     let end = ["%f_c20", "%f_c21", "%f_c22", "%f_c23"];
     let dg = ["%f_c24", "%f_c25", "%f_c26", "%f_c27"];
-    let swizzled_f32 = !matches!(req.decay, DecayKind::PerKeyDim);
-    let floats = |body: &mut Vec<String>, base: &str, row: &str, offset: &str, regs: [&str; 4]| {
-        if swizzled_f32 {
-            emit_f32_swizzle_off(body, "%r_saddr", base, row, "%r_lc", dk);
-        } else {
-            body.push(format!("add.u32 %r_saddr, {base}, {offset};"));
-        }
+    let floats = |body: &mut Vec<String>, base: &str, row: &str, regs: [&str; 4]| {
+        emit_f32_swizzle_off(body, "%r_saddr", base, row, "%r_lc", dk);
         body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", regs.join(", ")));
     };
     body.push("mov.u32 %r_lr, %r_warp;".into());
@@ -4475,16 +4619,12 @@ fn emit_gradient_rows(
             body.push(format!("setp.ge.u32 %p_oob, %r_lc, {dk};"));
             body.push(format!("@%p_oob bra L_GRAD_JOIN_{base};"));
         }
-        if !swizzled_f32 {
-            body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_lc;"));
-            body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-        }
         body.push(format!("mul.wide.u32 %rd_off, %r_lc, {eb};"));
         body.push("add.u64 %rd_off, %rd_off, %rd_tmp;".into());
-        floats(body, "%r_dq_addr", "%r_lr", "%r_soff", dq);
-        floats(body, "%r_dk_addr", "%r_lr", "%r_soff", dk_bar);
+        floats(body, "%r_dq_addr", "%r_lr", dq);
+        floats(body, "%r_dk_addr", "%r_lr", dk_bar);
         if held_dw {
-            floats(body, "%r_dw_addr", "%r_lr", "%r_soff", dw);
+            floats(body, "%r_dw_addr", "%r_lr", dw);
         }
         for (ptr, values) in [("%rd_dq_c", dq), ("%rd_dk_c", dk_bar)].into_iter()
             .chain(held_dw.then_some(("%rd_dw_c", dw)))
@@ -4504,11 +4644,7 @@ fn emit_gradient_rows(
             emit_tile_addr(body, core, "%r_sa_addr", query_row, "%r_lcb", CHUNK, dk * eb);
             gram::load_quad(body, query, req.dtype);
             if before {
-                if !swizzled_f32 {
-                    body.push(format!("mad.lo.u32 %r_idx, {query_row}, {dk}, %r_lc;"));
-                    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                }
-                floats(body, "%r_dq_addr", query_row, "%r_soff", dq);
+                floats(body, "%r_dq_addr", query_row, dq);
             }
             emit_tile_addr(body, core, "%r_sb_addr", "%r_lr", "%r_lcb", CHUNK, dk * eb);
             gram::load_quad(body, key, req.dtype);

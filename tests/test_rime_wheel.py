@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import hashlib
 import importlib
 import importlib.util
@@ -17,6 +18,8 @@ import sys
 import tomllib
 import zipfile
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_SCRIPT = ROOT / "rust" / "packaging" / "release.py"
@@ -475,7 +478,7 @@ def test_a_wheel_of_a_bad_version_or_library_is_refused(tmp_path: Path) -> None:
         subprocess.run([sys.executable, "-I", "-S", "-c", probe_ver, str(unp)], check=True)
 
 
-def test_a_wheel_is_held_to_its_manylinux_tag(tmp_path: Path) -> None:
+def test_a_wheel_is_held_to_its_manylinux_tag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ext_path = _live_extension_path(tmp_path)
     xla_args = _host_xla_cdylib_args(tmp_path)
     rc_no_xla, _, err_no_xla = _run_release(
@@ -534,13 +537,15 @@ def test_a_wheel_is_held_to_its_manylinux_tag(tmp_path: Path) -> None:
     )
     assert rc_pkg_ok == 0 and len(list((tmp_path / "pkg_aw_ok").glob("*.whl"))) == 1
 
-    # CLI `auditwheel show --json` near-boundary matrix (2_28 vs 2_17, 2_35 vs 2_34, linux vs 2_39).
+    # `auditwheel show --json` on PATH, near its boundaries: the check alone, as a whole wheel takes 4 s to compress.
+    monkeypatch.syspath_prepend(str(ROOT / "rust" / "packaging"))
+    release = importlib.import_module("release")
     for overall, claim, expect_ok in (
-        (f"manylinux_2_28_{arch}", "2.17", False),
-        (f"manylinux_2_35_{arch}", "2.34", False),
-        (f"linux_{arch}", "2.39", False),
-        (f"manylinux_2_28_{arch}", "2.28", True),
-        (f"manylinux_2_28_{arch}", "2.31", True),
+        (f"manylinux_2_28_{arch}", "2_17", False),
+        (f"manylinux_2_35_{arch}", "2_34", False),
+        (f"linux_{arch}", "2_39", False),
+        (f"manylinux_2_28_{arch}", "2_28", True),
+        (f"manylinux_2_28_{arch}", "2_31", True),
     ):
         shim_dir = tmp_path / f"aw_{overall}_{claim}"
         shim_dir.mkdir()
@@ -550,16 +555,9 @@ def test_a_wheel_is_held_to_its_manylinux_tag(tmp_path: Path) -> None:
             encoding="utf-8",
         )
         aw_shim.chmod(0o755)
-        out_dir = tmp_path / f"aw_out_{overall}_{claim}"
-        rc_aw, _, _ = _run_release(
-            "wheel", "--repo-root", str(ROOT), "--out-dir", str(out_dir),
-            "--prebuilt-ext", str(ext_path), *xla_args, "--glibc", claim,
-            check=False, env={**os.environ, "PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"},
-        )
-        if expect_ok:
-            assert rc_aw == 0 and len(list(out_dir.glob("*.whl"))) == 1
-        else:
-            assert rc_aw != 0 and not list(out_dir.glob("*.whl"))
+        monkeypatch.setenv("PATH", str(shim_dir), prepend=":")
+        with contextlib.nullcontext() if expect_ok else pytest.raises(ValueError):
+            release.verify_manylinux_wheel(tmp_path / "staged.whl", f"manylinux_{claim}_{arch}")
 
 
 def test_standalone_rime_wheel_is_deterministic_pep427_valid_and_imports_without_dew(
