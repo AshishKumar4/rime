@@ -654,11 +654,15 @@ fn plan_request(
 ) -> Result<Result<RegionPlanRequest, String>, Error> {
     if deterministic {
         if name == COMPOSITE_STAGE4_GEMM {
-            let det = ("deterministic".to_owned(), AttrValue::Bool(true));
             if let Some(at) = attrs.iter().position(|(attr, _)| attr == "deterministic") {
-                attrs[at] = det;
+                match &attrs[at].1 {
+                    AttrValue::Bool(_) => attrs[at].1 = AttrValue::Bool(true),
+                    bad => {
+                        return Err(Error::invalid(format!("{name}: deterministic of {bad:?}")));
+                    }
+                }
             } else {
-                attrs.push(det);
+                attrs.push(("deterministic".to_owned(), AttrValue::Bool(true)));
             }
         } else if SUMMED_IN_PARTS.contains(&name.as_str()) {
             in_one_part(&name, &mut attrs)?;

@@ -98,15 +98,7 @@ struct ExistingProductConsumer {
     scatter: bool,
     accumulate: bool,
     tiled_scales: bool,
-    persistent: bool,
-    uses_pdl: bool,
-    uses_clc: bool,
-    accurate: bool,
-    requested_tile_m: u32,
-    requested_tile_n: u32,
-    requested_tile_k: u32,
-    requested_stages: u32,
-    requested_splits: u32,
+    controls: crate::product_fusion::GemmControls,
     m: u32,
     n: u32,
     k: u32,
@@ -699,16 +691,18 @@ fn try_split_row_norm(
                     norm, prod.cons_rows, prod.cons_cols,
                     out_dtype, out_hdt, weight_dtype, weight_hdt,
                 )?;
-                let fused_accurate = options.accurate || norm.accurate || prod.accurate;
+                let fused_accurate = options.accurate || norm.accurate || prod.controls.accurate;
                 // Under determinism, clamp `GroupedTgmm` (which has only atomic split-K) while
                 // letting `Dense` keep its pin for ordered partial-plane split-K.
                 let requested_splits = if matches!(prod.kind, GemmKernelKind::GroupedGmm) {
                     0
                 } else if options.deterministic && matches!(prod.kind, GemmKernelKind::GroupedTgmm) {
-                    crate::deterministic_splits(prod.requested_splits)?
+                    crate::deterministic_splits(prod.controls.requested_splits)?
                 } else {
-                    prod.requested_splits
+                    prod.controls.requested_splits
                 };
+                let effective_det = matches!(prod.kind, GemmKernelKind::Dense)
+                    && (options.deterministic || prod.controls.deterministic);
                 let bare_req = GemmPlanRequest {
                     kind: prod.kind,
                     dtype: out_mma,
@@ -722,14 +716,14 @@ fn try_split_row_norm(
                     groups: prod.groups,
                     accumulate: prod.accumulate,
                     tiled_scales: prod.tiled_scales,
-                    persistent: prod.persistent,
-                    uses_pdl: prod.uses_pdl,
-                    uses_clc: prod.uses_clc,
-                    accurate: options.accurate || prod.accurate,
-                    requested_tile_m: prod.requested_tile_m,
-                    requested_tile_n: prod.requested_tile_n,
-                    requested_tile_k: prod.requested_tile_k,
-                    requested_stages: prod.requested_stages,
+                    persistent: prod.controls.persistent,
+                    uses_pdl: prod.controls.uses_pdl,
+                    uses_clc: prod.controls.uses_clc,
+                    accurate: options.accurate || prod.controls.accurate,
+                    requested_tile_m: prod.controls.requested_tile_m,
+                    requested_tile_n: prod.controls.requested_tile_n,
+                    requested_tile_k: prod.controls.requested_tile_k,
+                    requested_stages: prod.controls.requested_stages,
                     requested_splits,
                 };
                 let fused_req = GemmPlanRequest { accurate: fused_accurate, ..bare_req };
@@ -772,7 +766,7 @@ fn try_split_row_norm(
                     round_pre_act: prod.round_pre_act,
                     first: prod.first,
                     scatter: prod.scatter,
-                    deterministic: options.deterministic,
+                    deterministic: effective_det,
                 };
                 let fused_opts = GemmLaunchOptions { b_kn: eff_b_kn, ..bare_opts };
                 let read = Read { stored: Stored::Elements(source_mma), program: &hook.program };
@@ -846,7 +840,7 @@ fn try_split_row_norm(
                     ));
                 }
                 attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
-                if options.deterministic && matches!(prod.kind, GemmKernelKind::Dense) {
+                if effective_det {
                     attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
                 }
                 if !matches!(prod.kind, GemmKernelKind::GroupedGmm) && fused_req.requested_splits > 0 {
@@ -1313,22 +1307,18 @@ fn match_existing_product(
     let mut inplace = false;
     let mut inplace_side: Option<u32> = None;
     let mut tiled_scales = false;
-    let mut persistent = true;
-    let mut uses_pdl = false;
-    let mut uses_clc = false;
-    let mut accurate = false;
-    let mut requested_tile_m = 0u32;
-    let mut requested_tile_n = 0u32;
-    let mut requested_tile_k = 0u32;
-    let mut requested_stages = 0u32;
-    let mut requested_splits = 0u32;
+    let mut controls = crate::product_fusion::GemmControls::default();
+    let allow_splits = !matches!(kind, GemmKernelKind::GroupedGmm);
+    let allow_dense_only = matches!(kind, GemmKernelKind::Dense);
 
     let req_u32 = |v: &AttrVal| -> Option<u32> {
         let AttrVal::I64(x) = v else { return None };
         u32::try_from(*x).ok()
     };
     for (k, v) in attrs {
-        if crate::product_fusion::parse_epilogue_scale_attr(&mut epilogue_scales, k.as_str(), v)? {
+        if controls.parse_attr(k.as_str(), v, allow_splits, allow_dense_only)?
+            || crate::product_fusion::parse_epilogue_scale_attr(&mut epilogue_scales, k.as_str(), v)?
+        {
             continue;
         }
         match k.as_str() {
@@ -1440,30 +1430,6 @@ fn match_existing_product(
                 let AttrVal::Bool(b) = v else { return None };
                 tiled_scales = *b;
             }
-            "persistent" => {
-                let AttrVal::Bool(b) = v else { return None };
-                persistent = *b;
-            }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
-            }
-            "uses_clc" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_clc = *b;
-            }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
-            }
-            "requested_tile_m" => requested_tile_m = req_u32(v)?,
-            "requested_tile_n" => requested_tile_n = req_u32(v)?,
-            "requested_tile_k" => requested_tile_k = req_u32(v)?,
-            "requested_stages" => requested_stages = req_u32(v)?,
-            "requested_splits" => requested_splits = req_u32(v)?,
-            "explicit" if matches!(kind, GemmKernelKind::Dense) => {
-                let AttrVal::Bool(_) = v else { return None };
-            }
             _ => return None,
         }
     }
@@ -1476,9 +1442,6 @@ fn match_existing_product(
             || scatter
             || epilogue_hook.as_ref().is_none_or(|p| (side as usize) >= p.sides().len()))
     {
-        return None;
-    }
-    if matches!(kind, GemmKernelKind::GroupedGmm) && requested_splits != 0 {
         return None;
     }
     let consumed_mma = graph.value_shape(consumed_val).dtype.to_mma_dtype()?;
@@ -1625,15 +1588,7 @@ fn match_existing_product(
         scatter,
         accumulate,
         tiled_scales,
-        persistent,
-        uses_pdl,
-        uses_clc,
-        accurate,
-        requested_tile_m,
-        requested_tile_n,
-        requested_tile_k,
-        requested_stages,
-        requested_splits,
+        controls,
         m,
         n,
         k,

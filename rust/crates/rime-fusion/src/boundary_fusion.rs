@@ -622,7 +622,7 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
             "requested_splits" if !grouped => {
                 let AttrVal::I64(_) = v else { return None };
             }
-            "explicit" if !grouped => {
+            "explicit" | "deterministic" if !grouped => {
                 let AttrVal::Bool(_) = v else { return None };
             }
             "out_tensor_scale" if !grouped => {
@@ -1042,7 +1042,7 @@ impl SwigluQuantFusion {
         let quote_one = |b_kn: bool| -> Option<f64> {
             let opts = GemmLaunchOptions {
                 first,
-                deterministic: options.deterministic,
+                deterministic: self.deterministic,
                 ..GemmLaunchOptions::plain(b_kn)
             };
             let (planned, mode) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
@@ -1266,9 +1266,9 @@ fn finalize_gemm_swiglu_and_quant(
     if b_parts.len() == 2 {
         attrs.push(("b_parts".to_owned(), AttrVal::I64(2)));
     }
-    if options.deterministic && mm_fused.grouped.is_none() {
-        attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
-    }
+    let effective_det = mm_fused.grouped.is_none()
+        && (options.deterministic || mm_fused.controls.deterministic);
+    mm_fused.controls.deterministic = effective_det;
     extras.push_attrs(&mut attrs);
     mm_fused.controls.push_attrs(&mut attrs, mm_fused.grouped.is_some());
     let mut round_pre_act = false;
@@ -1322,7 +1322,7 @@ fn finalize_gemm_swiglu_and_quant(
         fused_accurate,
         has_out_tensor_scale_buf,
         tiled_scales,
-        deterministic: options.deterministic,
+        deterministic: effective_det,
         standalone_extra_seconds,
     })
 }

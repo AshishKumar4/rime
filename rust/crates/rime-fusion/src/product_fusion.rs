@@ -59,6 +59,7 @@ pub(crate) struct GemmControls {
     pub(crate) requested_stages: u32,
     pub(crate) requested_splits: u32,
     pub(crate) explicit: bool,
+    pub(crate) deterministic: bool,
 }
 
 impl GemmControls {
@@ -69,7 +70,7 @@ impl GemmControls {
         key: &str,
         val: &AttrVal,
         allow_splits: bool,
-        allow_explicit: bool,
+        allow_dense_only: bool,
     ) -> Option<bool> {
         let req_u32 = |v: &AttrVal| -> Option<u32> {
             let AttrVal::I64(x) = v else { return None };
@@ -97,9 +98,13 @@ impl GemmControls {
             "requested_tile_k" => self.requested_tile_k = req_u32(val)?,
             "requested_stages" => self.requested_stages = req_u32(val)?,
             "requested_splits" if allow_splits => self.requested_splits = req_u32(val)?,
-            "explicit" if allow_explicit => {
+            "explicit" if allow_dense_only => {
                 let AttrVal::Bool(b) = val else { return None };
                 self.explicit = *b;
+            }
+            "deterministic" if allow_dense_only => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.deterministic = *b;
             }
             _ => return Some(false),
         }
@@ -153,6 +158,9 @@ impl GemmControls {
         if !grouped && self.explicit {
             attrs.push(("explicit".to_owned(), AttrVal::Bool(true)));
         }
+        if !grouped && self.deterministic {
+            attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+        }
         if self.uses_pdl {
             attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
         }
@@ -190,6 +198,7 @@ impl Default for GemmControls {
             requested_stages: 0,
             requested_splits: 0,
             explicit: false,
+            deterministic: false,
         }
     }
 }
@@ -1697,9 +1706,10 @@ fn try_fuse_matmul_inner(
         };
 
         let first = mm.grouped_extras.first_val.is_some();
+        let effective_det = mm.grouped.is_none() && (options.deterministic || mm.controls.deterministic);
         let launch_opts = |plan_b_kn: bool| GemmLaunchOptions {
             first,
-            deterministic: options.deterministic,
+            deterministic: effective_det,
             ..GemmLaunchOptions::plain(plan_b_kn)
         };
         let try_plan = |plan_req: GemmPlanRequest, plan_b_kn: bool, plan_hooks: Hooks<'_>| {
@@ -1858,11 +1868,9 @@ fn try_fuse_matmul_inner(
             ("b_layout".to_owned(), AttrVal::Str(if eff_b_kn { "kn" } else { "nk" }.to_owned())),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
         ];
-        if options.deterministic && mm.grouped.is_none() {
-            attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
-        }
         mm.grouped_extras.push_attrs(&mut attrs);
-        mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
+        GemmControls { deterministic: effective_det, ..mm.controls }
+            .push_attrs(&mut attrs, mm.grouped.is_some());
         push_product_hook_attrs(
             &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,
             &[mm.m, mm.n], req.output_dtype, &fused_planned, fused_mode.is_pair(), &operands, &replaced_set,
@@ -2224,7 +2232,7 @@ fn reuse_add_operand(
 
     let mut kept = Vec::with_capacity(attrs.len() + 2);
     let mut trailing = 0;
-    let deterministic = name == "rime.gemm" && options.deterministic;
+    let mut det_in = false;
     for (key, value) in attrs {
         match (key.as_str(), value) {
             ("hook", _)
@@ -2238,12 +2246,17 @@ fn reuse_add_operand(
             ("prologue_a" | "prologue_b", AttrVal::Str(text)) => {
                 trailing += HookProgram::parse(text).ok()?.sides().len();
             }
-            ("deterministic", _) if deterministic => continue,
+            ("deterministic", AttrVal::Bool(b)) if name == "rime.gemm" => {
+                det_in |= *b;
+                continue;
+            }
+            ("deterministic", _) => return None,
             ("accurate", _) if options.accurate => continue,
             _ => {}
         }
         kept.push((key.clone(), value.clone()));
     }
+    let deterministic = name == "rime.gemm" && (options.deterministic || det_in);
     let side_at = node.operands.len().checked_sub(1 + trailing)?;
     let acc = node.operands[side_at];
     if graph.value_shape(acc) != shape || index.is_graph_output(acc)
@@ -2662,13 +2675,6 @@ fn try_fuse_existing_product(
                 let AttrVal::Bool(b) = v else { return None };
                 tiled_scales_attr = *b;
             }
-            "deterministic" => {
-                let AttrVal::Bool(b) = v else { return None };
-                if *b && grouped {
-                    return None;
-                }
-                launch_opts.deterministic = *b;
-            }
             _ => return None,
         }
     }
@@ -2683,9 +2689,7 @@ fn try_fuse_existing_product(
     if launch_opts.b_parts == 2 && graph.value_shape(node.operands[2]) != graph.value_shape(node.operands[1]) {
         return None;
     }
-    if !grouped {
-        launch_opts.deterministic |= options.deterministic;
-    }
+    launch_opts.deterministic = !grouped && (options.deterministic || controls.deterministic);
 
     let a_sh = graph.value_shape(node.operands[0]);
     let b_sh = graph.value_shape(node.operands[1]);

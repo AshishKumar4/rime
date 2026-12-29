@@ -2655,6 +2655,16 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
         .expect_err("deterministic grouped_tgmm requested_splits=4 must refuse");
     assert_eq!(parts.code, crate::Code::InvalidArgument, "{}", parts.message);
     assert!(parts.message.contains("in 4 parts"), "{}", parts.message);
+
+    // Non-bool `deterministic` on `rime.gemm` must be rejected even under global `deterministic=true`.
+    let bad_det = compile(
+        Program::read(module_gemm("b_layout = \"kn\", deterministic = 1 : i64").as_bytes())
+            .expect("bad det program"),
+        &det_opts,
+        &on,
+    )
+    .expect_err("non-bool deterministic attr must fail instead of being overwritten");
+    assert_eq!(bad_det.code, crate::Code::InvalidArgument, "{}", bad_det.message);
 }
 
 /// Updates of a scatter that go to one place, as an embedding's gradient's rows do, are added as their threads come to
