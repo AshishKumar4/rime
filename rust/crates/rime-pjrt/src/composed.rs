@@ -1845,6 +1845,19 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
     }
 
     for body in 0..program.bodies.len() {
+        let has_candidate = program.bodies[body].nodes.iter().any(|node| {
+            matches!(
+                (&node.op, &node.operands[..], &node.results[..]),
+                (Op::Dot(dot), &[a, b], &[out])
+                    if program.values[a].element == Element::F32
+                        && program.values[b].element == Element::F32
+                        && matches!(dot.accumulator, None | Some(Element::F32))
+                        && matches!(program.values[out].element, Element::F32 | Element::Bf16 | Element::F16)
+            )
+        });
+        if !has_candidate {
+            continue;
+        }
         let old = std::mem::take(&mut program.bodies[body].nodes);
         let defs: HashMap<Value, &Node> = old
             .iter()
@@ -1926,9 +1939,10 @@ pub(crate) fn promote_tgmm_dots(
     device: &DeviceTarget,
     deterministic: bool,
 ) -> Result<(), Error> {
-    try_rewrite(
+    try_rewrite_if(
         program,
-        |_| (),
+        |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
+        |_, _| (),
         |maker, (), origins, node| {
             let promoted = maker
                 .off_order_dot(&node)
@@ -1945,78 +1959,128 @@ pub(crate) fn promote_tgmm_dots(
 
 pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
     // A device has no complex numbers: what they are of is computed of their parts.
-    rewrite(program, &mut |maker, _, _, node| {
-        if !maker.complex_sums(&node) {
-            maker.nodes.push(node);
-        }
-    });
-    rewrite(program, &mut |maker, _, origins, node| {
-        if !maker.complex(&node, origins) {
-            maker.nodes.push(node);
-        }
-    });
+    if program.values.iter().any(|shape| shape.element.class() == Class::Complex) {
+        let has_complex_reduce = |body: &Body, values: &[Shape]| {
+            body.nodes.iter().any(|node| {
+                matches!(
+                    (&node.op, &node.operands[..], &node.results[..]),
+                    (Op::Reduce { .. }, [value, _], [_]) if values[*value].element.class() == Class::Complex
+                )
+            })
+        };
+        try_rewrite_if(program, has_complex_reduce, |_, _| (), |maker, (), _, node| {
+            if !maker.complex_sums(&node) {
+                maker.nodes.push(node);
+            }
+            Ok(())
+        })?;
+        let has_complex = |body: &Body, values: &[Shape]| {
+            body.nodes.iter().any(|node| {
+                node.operands
+                    .iter()
+                    .chain(&node.results)
+                    .any(|&v| values[v].element.class() == Class::Complex)
+            })
+        };
+        try_rewrite_if(program, has_complex, |_, _| (), |maker, (), origins, node| {
+            if !maker.complex(&node, origins) {
+                maker.nodes.push(node);
+            }
+            Ok(())
+        })?;
+    }
     // Convert byte floats through their bit fields.
-    rewrite(program, &mut |maker, _, _, node| {
+    let has_small_float = |body: &Body, values: &[Shape]| {
+        body.nodes.iter().any(|node| match (&node.op, &node.operands[..], &node.results[..]) {
+            (Op::Dot(dot), [a, b], [result]) => {
+                let types = [*a, *b, *result].map(|v| values[v].element);
+                device_dot_types(dot, types) != types
+            }
+            (Op::Convert, [value], [result]) => {
+                let (from, into) = (values[*value].element, values[*result].element);
+                from != into && (is_small_float(from) || is_small_float(into))
+            }
+            _ => false,
+        })
+    };
+    try_rewrite_if(program, has_small_float, |_, _| (), |maker, (), _, node| {
         if !maker.small_floats(&node) {
-            maker.nodes.push(node);
-        }
-    });
-    // A product that tensor cores compute reads its operands in the order their kernels do.
-    try_rewrite(program, sole_transpose_consumers, |maker, sole_transpose, origins, node| {
-        if !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
             maker.nodes.push(node);
         }
         Ok(())
     })?;
+    // A product that tensor cores compute reads its operands in the order their kernels do.
+    try_rewrite_if(
+        program,
+        |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
+        |body, _| sole_transpose_consumers(body),
+        |maker, sole_transpose, origins, node| {
+            if !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
+                maker.nodes.push(node);
+            }
+            Ok(())
+        },
+    )?;
     // Rewrite sparse `Add(x, Scatter_Add(0, idx, upd))` (e.g. tied-embedding gradients) using
     // compact O(T*D + V) bucketed reduction + unique replace into `x + 0`, preserving bit-exact
     // semantics (including colliding updates, -0.0, and deterministic `orderly` lowering).
     compact_zero_scatter_adds(program);
     if deterministic {
-        let mut failed = None;
-        rewrite(program, &mut |maker, _, _, node| {
+        try_rewrite_if(
+            program,
+            |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Scatter(_))),
+            |_, _| (),
+            |maker, (), _, node| {
+                let is_made = match &node.op {
+                    Op::Scatter(scatter) => maker.orderly(scatter, &node)?,
+                    _ => false,
+                };
+                if !is_made {
+                    maker.nodes.push(node);
+                }
+                Ok(())
+            },
+        )?;
+    }
+    // What a sort compares by becomes a part of it, and so comes first.
+    try_rewrite_if(
+        program,
+        |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Order(_))),
+        |_, _| (),
+        |maker, (), _, node| {
+            match node.op {
+                Op::Order(op) => {
+                    let keys = [node.operands[0], node.operands[1]].map(|value| maker.key(value));
+                    let found = maker.compare(op, keys[0], keys[1]);
+                    maker.becomes(found, node.results[0]);
+                }
+                _ => maker.nodes.push(node),
+            }
+            Ok(())
+        },
+    )?;
+    try_rewrite_if(
+        program,
+        |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Sort { .. } | Op::Scatter(_))),
+        |body, values| {
+            if body.nodes.iter().any(|node| matches!(node.op, Op::Sort { .. })) {
+                read_to(body, values)
+            } else {
+                Ends::new()
+            }
+        },
+        |maker, read, _, node| {
             let is_made = match &node.op {
-                Op::Scatter(scatter) => maker.orderly(scatter, &node).unwrap_or_else(|why| {
-                    failed = Some(why);
-                    false
-                }),
+                Op::Sort { dim, body } => maker.sort(*dim, *body, &node, read, device)?,
+                Op::Scatter(scatter) => maker.scatter(scatter, &node).is_some(),
                 _ => false,
             };
             if !is_made {
                 maker.nodes.push(node);
             }
-        });
-        if let Some(why) = failed {
-            return Err(why);
-        }
-    }
-    // What a sort compares by becomes a part of it, and so comes first.
-    rewrite(program, &mut |maker, _, _, node| match node.op {
-        Op::Order(op) => {
-            let keys = [node.operands[0], node.operands[1]].map(|value| maker.key(value));
-            let found = maker.compare(op, keys[0], keys[1]);
-            maker.becomes(found, node.results[0]);
-        }
-        _ => maker.nodes.push(node),
-    });
-    let mut failed = None;
-    rewrite(program, &mut |maker, read, _, node| {
-        let is_made = match &node.op {
-            Op::Sort { dim, body } => match maker.sort(*dim, *body, &node, read, device) {
-                Ok(is_made) => is_made,
-                Err(why) => {
-                    failed = Some(why);
-                    true
-                }
-            },
-            Op::Scatter(scatter) => maker.scatter(scatter, &node).is_some(),
-            _ => false,
-        };
-        if !is_made {
-            maker.nodes.push(node);
-        }
-    });
-    failed.map_or(Ok(()), Err)
+            Ok(())
+        },
+    )
 }
 
 /// Compact-bucket single-axis whole-slice geometry for a non-unique zero-seeded `Scatter(Add)`.
@@ -2125,6 +2189,13 @@ fn compact_row_geometry(
 /// so sparse scatters (such as tied-embedding gradients) never materialize a full `[V, D]` zero
 /// buffer or add pass, while preserving exact IEEE-754 semantics and `deterministic` ordering.
 fn compact_zero_scatter_adds(program: &mut Program) {
+    if !program
+        .bodies
+        .iter()
+        .any(|body| body.nodes.iter().any(|n| matches!(&n.op, Op::Scatter(s) if s.by == Some(Binary::Add))))
+    {
+        return;
+    }
     let hosted = crate::spaces::pinned(program);
     let mut uses: HashMap<Value, usize> = HashMap::new();
     for body in &program.bodies {
@@ -2403,14 +2474,19 @@ type Ends = HashMap<Value, Vec<u64>>;
 
 type Origins = BTreeMap<Value, Origin>;
 
-/// Fallible body-by-body rewrite sharing the `Maker` setup across passes that can fail.
-fn try_rewrite<C>(
+/// Fallible body-by-body rewrite that skips bodies failing `matches` before preparing context or
+/// taking/reallocating `body.nodes`.
+fn try_rewrite_if<C>(
     program: &mut Program,
-    mut prepare: impl FnMut(&Body) -> C,
+    matches: impl Fn(&Body, &[Shape]) -> bool,
+    mut prepare: impl FnMut(&Body, &[Shape]) -> C,
     mut each: impl FnMut(&mut Maker<'_>, &C, &mut Origins, Node) -> Result<(), Error>,
 ) -> Result<(), Error> {
     for body in 0..program.bodies.len() {
-        let ctx = prepare(&program.bodies[body]);
+        if !matches(&program.bodies[body], &program.values) {
+            continue;
+        }
+        let ctx = prepare(&program.bodies[body], &program.values);
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         let mut maker = Maker {
             values: &mut program.values,
@@ -2423,18 +2499,6 @@ fn try_rewrite<C>(
         program.bodies[body].nodes = maker.nodes;
     }
     Ok(())
-}
-
-/// Has `each` write what stands for every node of `program`. It is given the ends of what the same body reads.
-fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, &mut Origins, Node)) {
-    for body in 0..program.bodies.len() {
-        let read = read_to(&program.bodies[body], &program.values);
-        let nodes = std::mem::take(&mut program.bodies[body].nodes);
-        let mut maker = Maker { values: &mut program.values, bodies: &mut program.bodies, nodes: Vec::with_capacity(nodes.len()) };
-        nodes.into_iter().for_each(|node| each(&mut maker, &read, &mut program.origins, node));
-        let written = maker.nodes;
-        program.bodies[body].nodes = written;
-    }
 }
 
 /// Values in `body` that do not escape as results or captures and have a single consumer that is

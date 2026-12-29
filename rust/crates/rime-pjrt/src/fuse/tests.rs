@@ -9270,7 +9270,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         push_gemm_fn(m, fbody)
     };
 
-    // 9. `Program::untried_loop` and `flat::Copier` skip `rime.*` composite portable fallback
+    // 9. `apart::write_out`, `next::ahead`, and `flat::Copier` skip `rime.*` composite portable fallback
     //    bodies: an outer counted `While(3)` slicing a parameter into `rime.gemm` unrolls cleanly
     //    without unrolling a 128-turn `While` inside `rime.gemm`'s fallback function or cloning
     //    that fallback function per turn.

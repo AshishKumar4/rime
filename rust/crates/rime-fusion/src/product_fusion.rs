@@ -217,6 +217,23 @@ impl Default for GroupedMatmulExtras {
     }
 }
 
+impl GroupedMatmulExtras {
+    pub(crate) fn push_attrs(&self, attrs: &mut Vec<(String, AttrVal)>) {
+        if self.scale_mode != GemmScaleMode::None {
+            attrs.push(("scale_mode".to_owned(), AttrVal::Str(self.scale_mode.tag().to_owned())));
+        }
+        if self.gather_mode != GemmGatherMode::None {
+            attrs.push((
+                "gather_mode".to_owned(),
+                AttrVal::Str(gather_mode_wire_name(self.gather_mode).to_owned()),
+            ));
+        }
+        if self.first_val.is_some() {
+            attrs.push(("first".to_owned(), AttrVal::Bool(true)));
+        }
+    }
+}
+
 /// Parsed 2D dense or ragged grouped matrix multiplication geometry extracted from `Op::Dot`,
 /// plain `rime.gemm`, or plain / weight-only / gathered `rime.grouped_gmm`.
 #[derive(Clone)]
@@ -1192,7 +1209,7 @@ fn parse_plain_product_attrs(
     })
 }
 
-pub(crate) const fn gather_mode_wire_name(mode: GemmGatherMode) -> &'static str {
+const fn gather_mode_wire_name(mode: GemmGatherMode) -> &'static str {
     match mode {
         GemmGatherMode::None => "none",
         GemmGatherMode::GatheredRows => "gathered_rows",
@@ -1569,16 +1586,17 @@ fn try_fuse_matmul_inner(
     synthetic_a: Option<PrologueCapture>,
 ) -> Option<SyntheticGemmCandidate> {
     let a_rows = mm.a_rows(graph);
-    let a_grid = if mm.grouped_extras.gather_mode == GemmGatherMode::GatheredRows {
-        TileGrid::from_2d(a_rows, mm.k)
-    } else {
-        TileGrid { groups: None, rows: mm.m, cols: mm.k, row_dims: mm.row_dims.clone() }
-    };
     let out_grid = TileGrid { groups: None, rows: mm.m, cols: mm.n, row_dims: mm.row_dims.clone() };
 
     let has_synthetic_a = synthetic_a.is_some();
-    let pro_a = synthetic_a
-        .or_else(|| capture_prologue(graph, index, claimed, dot_id, mm.a_val, &a_grid, mm.mma_dtype));
+    let pro_a = synthetic_a.or_else(|| {
+        let a_grid = if mm.grouped_extras.gather_mode == GemmGatherMode::GatheredRows {
+            TileGrid::from_2d(a_rows, mm.k)
+        } else {
+            TileGrid { groups: None, rows: mm.m, cols: mm.k, row_dims: mm.row_dims.clone() }
+        };
+        capture_prologue(graph, index, claimed, dot_id, mm.a_val, &a_grid, mm.mma_dtype)
+    });
     let pro_b = capture_b_prologue(
         graph, index, claimed, dot_id, mm.b_val,
         mm.grouped.map(|_| graph.value_shape(mm.b_val).dims[0]), mm.n, mm.k, mm.b_kn, mm.mma_dtype,
@@ -1861,15 +1879,7 @@ fn try_fuse_matmul_inner(
             ("b_layout".to_owned(), AttrVal::Str(if eff_b_kn { "kn" } else { "nk" }.to_owned())),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
         ];
-        if mm.grouped_extras.gather_mode != GemmGatherMode::None {
-            attrs.push((
-                "gather_mode".to_owned(),
-                AttrVal::Str(gather_mode_wire_name(mm.grouped_extras.gather_mode).to_owned()),
-            ));
-        }
-        if first {
-            attrs.push(("first".to_owned(), AttrVal::Bool(true)));
-        }
+        mm.grouped_extras.push_attrs(&mut attrs);
         mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
         push_product_hook_attrs(
             &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,

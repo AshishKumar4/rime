@@ -239,47 +239,10 @@ fn check_clean_cubin(
         return None;
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
-        let mut diag = String::new();
-        let nvdisasm = ptxas.with_file_name("nvdisasm");
-        if nvdisasm.is_file()
-            && let Ok(li) = assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &["-lineinfo".into()])
-        {
-            let cubin_path = scratch.join(format!("{expected_symbol}_spill.cubin"));
-            if std::fs::write(&cubin_path, &li.cubin).is_ok()
-                && let Ok(out) = std::process::Command::new(&nvdisasm)
-                    .args(["-gp", "-lrm", "count"])
-                    .arg(&cubin_path)
-                    .output()
-            {
-                let sass = String::from_utf8_lossy(&out.stdout);
-                let ptx_lines: Vec<&str> = kernel.ptx_text.lines().collect();
-                let mut hits = Vec::new();
-                let mut last_ptx = String::new();
-                for l in sass.lines() {
-                    if let Some(pos) = l.find(", line ")
-                        && let Ok(ln) = l[pos + 7..].trim().parse::<usize>()
-                        && let Some(src) = ln.checked_sub(1).and_then(|i| ptx_lines.get(i))
-                    {
-                        last_ptx = format!("L{ln}: {}", src.trim());
-                    } else if l.contains("SETMAXNREG") || l.contains("STL") || l.contains("LDL") {
-                        hits.push(format!("{}  [{}]", l.trim(), last_ptx));
-                        if hits.len() >= 32 {
-                            break;
-                        }
-                    }
-                }
-                if !hits.is_empty() {
-                    diag = format!("\n  {}", hits.join("\n  "));
-                }
-            }
-            let _ = std::fs::remove_file(&cubin_path);
-        }
-        let msg = format!(
+        report.failures.push(format!(
             "{label} ({sm}): register spill frame_bytes={} min_stack_bytes={} (regs={}) notes={:?}",
             entry.frame_bytes, entry.min_stack_bytes, entry.registers, assembled.notes
-        );
-        eprintln!("[PTXAS SPILL] {msg}{diag}");
-        report.failures.push(msg);
+        ));
         return None;
     }
     let bad_notes: Vec<_> = assembled
