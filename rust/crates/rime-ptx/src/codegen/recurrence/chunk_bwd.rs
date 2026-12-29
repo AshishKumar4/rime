@@ -1281,6 +1281,11 @@ pub(super) fn product_columns(family: NvidiaIsaFamily, dtype: MmaDType, width: u
     }
 }
 
+fn disjoint_slice_bank_prefix(family: NvidiaIsaFamily, dtype: MmaDType, n: u32) -> Option<String> {
+    (family == NvidiaIsaFamily::HopperWgmmaTma && dtype != MmaDType::Tf32 && n != CHUNK && n > 0)
+        .then(|| format!("%f_cw{n}_"))
+}
+
 /// Virtual fp32 accumulator prefix for a `SLICE` contraction of `n` columns.
 ///
 /// On Hopper 16-bit `wgmma`, `ptxas` emits `C7511` and serializes every `HGMMA` 1:1 with
@@ -1293,10 +1298,9 @@ pub(super) fn slice_acc_prefix(
     dtype: MmaDType,
     n: u32,
 ) -> std::borrow::Cow<'static, str> {
-    if family == NvidiaIsaFamily::HopperWgmmaTma && dtype != MmaDType::Tf32 && n != CHUNK {
-        std::borrow::Cow::Owned(format!("%f_cw{n}_"))
-    } else {
-        std::borrow::Cow::Borrowed("%f_c")
+    match disjoint_slice_bank_prefix(family, dtype, n) {
+        Some(prefix) => std::borrow::Cow::Owned(prefix),
+        None => std::borrow::Cow::Borrowed("%f_c"),
     }
 }
 
@@ -1307,14 +1311,13 @@ pub(super) fn slice_acc_bank_decls(
     dtype: MmaDType,
     widths: impl IntoIterator<Item = u32>,
 ) -> Vec<PtxRegDecl> {
-    if family != NvidiaIsaFamily::HopperWgmmaTma || dtype == MmaDType::Tf32 {
-        return Vec::new();
-    }
-    let extra: std::collections::BTreeSet<u32> =
-        widths.into_iter().filter(|&n| n != CHUNK && n > 0).collect();
-    extra
+    let widths: std::collections::BTreeSet<u32> = widths.into_iter().collect();
+    widths
         .into_iter()
-        .map(|n| PtxRegDecl::bank(PtxType::F32, format!("%f_cw{n}_"), n / 2))
+        .filter_map(|n| {
+            disjoint_slice_bank_prefix(family, dtype, n)
+                .map(|prefix| PtxRegDecl::bank(PtxType::F32, prefix, n / 2))
+        })
         .collect()
 }
 

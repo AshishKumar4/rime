@@ -29,6 +29,7 @@ use rime_ptx::codegen::gemm::{
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::ratchet::Emitter;
 use rime_ptx::codegen::loops::{
     self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Sort, Store, Ty, Unary, has_binary, has_reduction,
     has_unary,
@@ -85,9 +86,6 @@ type Version = (u32, u32, u32);
 #[derive(Default)]
 struct Report {
     failures: Vec<String>,
-    /// Temporary opt-out for Hopper attention backward kernels whose multi-width `wgmma`
-    /// accumulator banks are being separated separately; every other family enforces zero `C7511`.
-    allow_c7511: bool,
 }
 
 impl Report {
@@ -231,12 +229,15 @@ fn check_clean_cubin(
         report.failures.push(msg);
         return None;
     }
+    // Temporary opt-out strictly for Hopper `AttentionBackward` until its multi-width `wgmma`
+    // accumulator banks are separated; every other SM and emitter enforces zero `C7511`.
+    let allow_c7511 = sm == TargetSm::Sm90a && kernel.emitter == Emitter::AttentionBackward;
     let bad_notes: Vec<_> = assembled
         .notes
         .iter()
         .filter(|n| {
             matches!(n.code.as_str(), "C7507" | "C7508")
-                || (!report.allow_c7511 && n.code == "C7511")
+                || (!allow_c7511 && n.code == "C7511")
         })
         .collect();
     if !bad_notes.is_empty() {
@@ -1109,9 +1110,8 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_sm103a", TargetSm::Sm103a, 128, 64, 128, SwizzleMode::B128),
         ("attn_bwd_sm120a", TargetSm::Sm120a, 64, 64, 64, SwizzleMode::B128),
     ];
-    report.allow_c7511 = true;
     report.each(&bwd_cases, |&(label, sm, bq, bkv, hd, swz)| {
-        let mut report = Report { allow_c7511: true, ..Report::default() };
+        let mut report = Report::default();
         if !ptxas_supports_target(version, sm) {
             return report;
         }
