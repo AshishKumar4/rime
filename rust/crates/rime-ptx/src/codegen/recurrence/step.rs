@@ -1365,6 +1365,230 @@ pub fn plan_recurrence_bwd_with_facts(
     })
 }
 
+/// Emits a 4-wide `f32` shared-memory load when `base_off` is 16-byte aligned (since
+/// `smem_rbwd` is `.align 128` and 4-wide cursors step by 16 bytes), falling back to 4 scalar
+/// immediate-offset loads otherwise (e.g. odd `key_dim` before `do_off`/`v_off`/`u_off`).
+fn emit_smem_load_v4_f32(body: &mut Vec<String>, saddr: &str, base_off: u32, regs: [&str; 4]) {
+    if base_off.is_multiple_of(16) {
+        body.push(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{}];",
+            regs[0],
+            regs[1],
+            regs[2],
+            regs[3],
+            offset_expr(saddr, base_off as i32),
+        ));
+    } else {
+        for (lane, reg) in regs.iter().enumerate() {
+            body.push(format!(
+                "ld.shared.f32 {reg}, [{}];",
+                offset_expr(saddr, (base_off + (lane as u32) * 4) as i32),
+            ));
+        }
+    }
+}
+
+/// Shared key-axis (`0..dk`) column-dot loop for backward Pass 0 (`L_P0I`: `k^T (d * H)`) and
+/// Pass 2 (`L_DVI`: `k^T dH`, plus linear decay store) using hoisted running cursors and 4×
+/// unrolled coalesced loads when `dk % 4 == 0` and 3-row displacement fits in signed `i32`.
+#[allow(clippy::too_many_arguments)]
+fn emit_bwd_col_dot_loop(
+    body: &mut Vec<String>,
+    label: &str,
+    base_ptr: &str,
+    val_prefix: &str,
+    acc: &str,
+    dk: u32,
+    dv: u32,
+    decay: DecayKind,
+    layout: StepSmemLayout,
+    apply_decay_to_load: bool,
+    write_decayed: bool,
+) {
+    let row_bytes = u64::from(dv) * 4;
+    let need_g_smem = matches!(decay, DecayKind::PerKeyDim) && (apply_decay_to_load || write_decayed);
+    let unroll4 = dk.is_multiple_of(4) && i32::try_from(row_bytes * 3).is_ok();
+    body.push("mul.wide.u32 %rd_off, %r_j, 4;".into());
+    body.push(format!("add.u64 %rd_ptr, {base_ptr}, %rd_off;"));
+    body.push("mov.u32 %r_saddr, %r_smem_base;".into());
+    body.push(format!("mov.f32 {acc}, 0f00000000;"));
+    body.push("mov.u32 %r_i, 0;".into());
+    body.push(format!("{label}:"));
+    body.push(".pragma \"nounroll\";".into());
+    body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
+    body.push(format!("@%p_idone bra {label}E;"));
+    if unroll4 {
+        for lane in 0..4u32 {
+            let addr = offset_expr("%rd_ptr", (row_bytes * u64::from(lane)) as i32);
+            body.push(format!("ld.global.f32 {val_prefix}{lane}, [{addr}];"));
+        }
+        emit_smem_load_v4_f32(body, "%r_saddr", layout.k_off, ["%f_vv0", "%f_vv1", "%f_vv2", "%f_vv3"]);
+        if need_g_smem {
+            emit_smem_load_v4_f32(body, "%r_saddr", layout.g_off, ["%f_dov0", "%f_dov1", "%f_dov2", "%f_dov3"]);
+        }
+        for lane in 0..4u32 {
+            let v = format!("{val_prefix}{lane}");
+            let k = format!("%f_vv{lane}");
+            let dec = if matches!(decay, DecayKind::PerKeyDim) {
+                format!("%f_dov{lane}")
+            } else {
+                "%f_g_head".to_owned()
+            };
+            if apply_decay_to_load {
+                if !matches!(decay, DecayKind::None) {
+                    body.push(format!("mul.f32 {v}, {v}, {dec};"));
+                }
+                body.push(format!("fma.rn.f32 {acc}, {k}, {v}, {acc};"));
+            } else {
+                body.push(format!("fma.rn.f32 {acc}, {k}, {v}, {acc};"));
+                if write_decayed {
+                    body.push(format!("mul.f32 {v}, {v}, {dec};"));
+                    if dv > 1 {
+                        let addr = offset_expr("%rd_ptr", (row_bytes * u64::from(lane)) as i32);
+                        body.push(format!("st.global.f32 [{addr}], {v};"));
+                    }
+                }
+            }
+        }
+        if write_decayed && dv == 1 {
+            let r = [
+                format!("{val_prefix}0"),
+                format!("{val_prefix}1"),
+                format!("{val_prefix}2"),
+                format!("{val_prefix}3"),
+            ];
+            emit_guarded_v4_store_f32(
+                body,
+                "%rd_ptr",
+                [&r[0], &r[1], &r[2], &r[3]],
+                &format!("{label}_ST"),
+            );
+        }
+        body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", row_bytes * 4));
+        body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
+        body.push("add.u32 %r_i, %r_i, 4;".into());
+    } else {
+        body.push(format!("ld.global.f32 {val_prefix}, [%rd_ptr];"));
+        body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_saddr", layout.k_off as i32)));
+        if need_g_smem {
+            body.push(format!("ld.shared.f32 %f_dec, [{}];", offset_expr("%r_saddr", layout.g_off as i32)));
+        }
+        let dec = if matches!(decay, DecayKind::PerKeyDim) { "%f_dec" } else { "%f_g_head" };
+        if apply_decay_to_load {
+            if !matches!(decay, DecayKind::None) {
+                body.push(format!("mul.f32 {val_prefix}, {val_prefix}, {dec};"));
+            }
+            body.push(format!("fma.rn.f32 {acc}, %f_kv, {val_prefix}, {acc};"));
+        } else {
+            body.push(format!("fma.rn.f32 {acc}, %f_kv, {val_prefix}, {acc};"));
+            if write_decayed {
+                body.push(format!("mul.f32 {val_prefix}, {val_prefix}, {dec};"));
+                body.push(format!("st.global.f32 [%rd_ptr], {val_prefix};"));
+            }
+        }
+        body.push(format!("add.u64 %rd_ptr, %rd_ptr, {row_bytes};"));
+        body.push("add.u32 %r_saddr, %r_saddr, 4;".into());
+        body.push("add.u32 %r_i, %r_i, 1;".into());
+    }
+    body.push(format!("bra {label};"));
+    body.push(format!("{label}E:"));
+}
+
+/// Shared value-axis (`0..dv`) row sweep for backward Pass 1 (`L_RJ`) and Pass 3 (`L_P3J`) using
+/// hoisted running global/SMEM cursors and CTA-uniform `%p_v4` branching for branch-free
+/// `ld.global.v4.f32` / `st.global.v4.f32` + `ld.shared.v4.f32` inner loops.
+fn emit_bwd_row_sweep(
+    body: &mut Vec<String>,
+    label: &str,
+    dv: u32,
+    smem_a_off: u32,
+    smem_b_off: u32,
+    mut emit_lane: impl FnMut(&mut Vec<String>, &str),
+) {
+    body.push(format!("mul.wide.u32 %rd_off, %r_i, {};", dv * 4));
+    body.push("add.u64 %rd_hcur, %rd_hrow, %rd_off;".into());
+    body.push("add.u64 %rd_dhcur, %rd_dh_h, %rd_off;".into());
+    body.push("mov.u32 %r_saddr, %r_smem_base;".into());
+    body.push("mov.u32 %r_j, 0;".into());
+    if dv.is_multiple_of(4) {
+        body.push(format!("@!%p_v4 bra {label}_SC;"));
+        for aligned in [true, false] {
+            let loop_lbl = if aligned { format!("{label}_V4") } else { format!("{label}_SC") };
+            body.push(format!("{loop_lbl}:"));
+            body.push(".pragma \"nounroll\";".into());
+            body.push(format!("setp.ge.u32 %p_jdone, %r_j, {dv};"));
+            body.push(format!("@%p_jdone bra {label}E;"));
+            emit_smem_load_v4_f32(body, "%r_saddr", smem_a_off, ["%f_dov0", "%f_dov1", "%f_dov2", "%f_dov3"]);
+            emit_smem_load_v4_f32(body, "%r_saddr", smem_b_off, ["%f_vv0", "%f_vv1", "%f_vv2", "%f_vv3"]);
+            if aligned {
+                body.push("ld.global.v4.f32 {%f_h0, %f_h1, %f_h2, %f_h3}, [%rd_hcur];".into());
+                body.push("ld.global.v4.f32 {%f_dh0, %f_dh1, %f_dh2, %f_dh3}, [%rd_dhcur];".into());
+            } else {
+                for lane in 0..4i32 {
+                    body.push(format!("ld.global.f32 %f_h{lane}, [{}];", offset_expr("%rd_hcur", lane * 4)));
+                }
+                for lane in 0..4i32 {
+                    body.push(format!("ld.global.f32 %f_dh{lane}, [{}];", offset_expr("%rd_dhcur", lane * 4)));
+                }
+            }
+            for lane in ["0", "1", "2", "3"] {
+                emit_lane(body, lane);
+            }
+            if aligned {
+                body.push("st.global.v4.f32 [%rd_dhcur], {%f_dh0, %f_dh1, %f_dh2, %f_dh3};".into());
+            } else {
+                for lane in 0..4i32 {
+                    body.push(format!("st.global.f32 [{}], %f_dh{lane};", offset_expr("%rd_dhcur", lane * 4)));
+                }
+            }
+            body.push("add.u64 %rd_hcur, %rd_hcur, 16;".into());
+            body.push("add.u64 %rd_dhcur, %rd_dhcur, 16;".into());
+            body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
+            body.push("add.u32 %r_j, %r_j, 4;".into());
+            body.push(format!("bra {loop_lbl};"));
+        }
+    } else {
+        body.push(format!("{label}:"));
+        body.push(".pragma \"nounroll\";".into());
+        body.push(format!("setp.ge.u32 %p_jdone, %r_j, {dv};"));
+        body.push(format!("@%p_jdone bra {label}E;"));
+        body.push(format!("ld.shared.f32 %f_dov, [{}];", offset_expr("%r_saddr", smem_a_off as i32)));
+        body.push(format!("ld.shared.f32 %f_vv, [{}];", offset_expr("%r_saddr", smem_b_off as i32)));
+        body.push("ld.global.f32 %f_h, [%rd_hcur];".into());
+        body.push("ld.global.f32 %f_dh, [%rd_dhcur];".into());
+        emit_lane(body, "");
+        body.push("st.global.f32 [%rd_dhcur], %f_dh;".into());
+        body.push("add.u64 %rd_hcur, %rd_hcur, 4;".into());
+        body.push("add.u64 %rd_dhcur, %rd_dhcur, 4;".into());
+        body.push("add.u32 %r_saddr, %r_saddr, 4;".into());
+        body.push("add.u32 %r_j, %r_j, 1;".into());
+        body.push(format!("bra {label};"));
+    }
+    body.push(format!("{label}E:"));
+}
+
+fn emit_bwd_store_dk_dg(body: &mut Vec<String>, io_dtype: ReductionIoDType, decay: DecayKind) {
+    body.push("add.u64 %rd_ptr, %rd_dkrow, %rd_off;".into());
+    emit_scalar_store_from_f32(body, "%rd_ptr", "%f_dk", io_dtype);
+    if matches!(decay, DecayKind::PerKeyDim) {
+        body.push("mul.f32 %f_dgi, %f_dgi, 0f3f317218;".into()); // * ln(2)
+        body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_dgrow, %rd_off;".into());
+        body.push("st.global.f32 [%rd_ptr], %f_dgi;".into());
+    } else if matches!(decay, DecayKind::PerHead) {
+        body.push("add.f32 %f_dg_acc, %f_dg_acc, %f_dgi;".into());
+    }
+}
+
+fn emit_bwd_per_head_dg_reduce(body: &mut Vec<String>, warps: u32, tag: &str, skip_lbl: &str) {
+    emit_block_reduce_f32(body, "%f_dg_acc", "%f_tmp", ReduceOp::Sum, warps, 0, tag);
+    body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra {skip_lbl};"));
+    body.push("mul.f32 %f_tmp, %f_tmp, 0f3f317218;".into());
+    body.push("shl.b64 %rd_off, %rd_bht, 2; add.u64 %rd_ptr, %rd_dg, %rd_off;".into());
+    body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
+    body.push(format!("{skip_lbl}:"));
+}
+
 /// Emits reverse state-carry recurrence backward kernel against explicit hardware `facts`
 /// (validating `facts.target_sm == spec.target_sm` so custom SMEM/SM limits are honored).
 pub fn emit_recurrence_bwd_ptx_with_facts(
@@ -1386,6 +1610,8 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     let StepSmemLayout { q_off, k_off, g_off, do_off, v_off, u_off, .. } = bwd_layout;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let state_elems = dk * dv;
+    let vec4_bwd = dv.is_multiple_of(4);
+    let vec4_state = state_elems.is_multiple_of(4);
 
     let mut body = Vec::with_capacity(416);
     body.push("// Stage 4 reverse state-carry recurrence backward (exact linear & delta-rule + dG + dBeta + dSkip + dH_final)".into());
@@ -1437,37 +1663,66 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
 
     body.push("mov.u64 %rd_smem, smem_rbwd;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
-    body.push(format!("add.u32 %r_q_base, %r_smem_base, {q_off};"));
-    body.push(format!("add.u32 %r_k_base, %r_smem_base, {k_off};"));
-    if matches!(req.decay, DecayKind::PerKeyDim) {
-        body.push(format!("add.u32 %r_g_base, %r_smem_base, {g_off};"));
-    }
-    body.push(format!("add.u32 %r_do_base, %r_smem_base, {do_off};"));
-    body.push(format!("add.u32 %r_v_base, %r_smem_base, {v_off};"));
-    if req.delta_rule {
-        body.push(format!("add.u32 %r_u_base, %r_smem_base, {u_off};"));
+    // When `dv % 4 == 0`, every row (`dv * 4`) and state (`dk * dv * 4`) stride is a multiple of
+    // 16 bytes, so checking `(p_h_states | p_dh) & 15 == 0` once per CTA proves 16B alignment for
+    // every `v4.f32` global load/store across Pass 1 and Pass 3.
+    if vec4_bwd {
+        body.push("or.b64 %rd_off, %rd_hs, %rd_dh;".into());
+        body.push("cvt.u32.u64 %r_al, %rd_off; and.b32 %r_al, %r_al, 15; setp.eq.u32 %p_v4, %r_al, 0;".into());
     }
 
     // Initialize running adjoint state `dH[bh, 0..dk*dv]` from `p_dh_final` (or 0.0).
-    body.push(format!("mul.wide.u32 %rd_dh_off, %r_bh, {};", state_elems * 4));
-    body.push("add.u64 %rd_dh_h, %rd_dh, %rd_dh_off;".into());
+    body.push(format!("mul.wide.u32 %rd_off, %r_bh, {};", state_elems * 4));
+    body.push("add.u64 %rd_dh_h, %rd_dh, %rd_off;".into());
     if req.has_state_out {
-        body.push("add.u64 %rd_dhf_h, %rd_dhf, %rd_dh_off;".into());
+        body.push("add.u64 %rd_dhf_h, %rd_dhf, %rd_off;".into());
     }
-    body.push("mov.u32 %r_i, %r_tid;".into());
+    if vec4_state {
+        if req.has_state_out {
+            body.push("or.b64 %rd_off, %rd_dh, %rd_dhf;".into());
+        } else {
+            body.push("mov.u64 %rd_off, %rd_dh;".into());
+        }
+        body.push("cvt.u32.u64 %r_al, %rd_off; and.b32 %r_al, %r_al, 15; setp.eq.u32 %p_al, %r_al, 0;".into());
+        body.push("@!%p_al bra L_ZDH_SC;".into());
+        body.push("shl.b32 %r_i, %r_tid, 2; mul.wide.u32 %rd_off, %r_i, 4;".into());
+        body.push("add.u64 %rd_dhcur, %rd_dh_h, %rd_off;".into());
+        if req.has_state_out {
+            body.push("add.u64 %rd_hcur, %rd_dhf_h, %rd_off;".into());
+        } else {
+            body.push("mov.f32 %f_dh0, 0f00000000;".into());
+        }
+        body.push("L_ZDH_V4:".into());
+        body.push(format!("setp.ge.u32 %p_done, %r_i, {state_elems};"));
+        body.push("@%p_done bra L_ZDHE;".into());
+        if req.has_state_out {
+            body.push("ld.global.v4.f32 {%f_dh0, %f_dh1, %f_dh2, %f_dh3}, [%rd_hcur];".into());
+            body.push("st.global.v4.f32 [%rd_dhcur], {%f_dh0, %f_dh1, %f_dh2, %f_dh3};".into());
+            body.push(format!("add.u64 %rd_hcur, %rd_hcur, {};", u64::from(threads) * 16));
+        } else {
+            body.push("st.global.v4.f32 [%rd_dhcur], {%f_dh0, %f_dh0, %f_dh0, %f_dh0};".into());
+        }
+        body.push(format!("add.u64 %rd_dhcur, %rd_dhcur, {};", u64::from(threads) * 16));
+        body.push(format!("add.u32 %r_i, %r_i, {};", threads * 4));
+        body.push("bra L_ZDH_V4;".into());
+        body.push("L_ZDH_SC:".into());
+    }
+    body.push("mov.u32 %r_i, %r_tid; mul.wide.u32 %rd_off, %r_i, 4;".into());
+    body.push("add.u64 %rd_dhcur, %rd_dh_h, %rd_off;".into());
+    if req.has_state_out {
+        body.push("add.u64 %rd_hcur, %rd_dhf_h, %rd_off;".into());
+    }
     body.push("L_ZDH:".into());
     body.push(format!("setp.ge.u32 %p_done, %r_i, {state_elems};"));
     body.push("@%p_done bra L_ZDHE;".into());
-    body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
     if req.has_state_out {
-        body.push("add.u64 %rd_ptr, %rd_dhf_h, %rd_off;".into());
-        body.push("ld.global.f32 %f_dh, [%rd_ptr];".into());
-        body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-        body.push("st.global.f32 [%rd_ptr], %f_dh;".into());
+        body.push("ld.global.f32 %f_dh, [%rd_hcur];".into());
+        body.push("st.global.f32 [%rd_dhcur], %f_dh;".into());
+        body.push(format!("add.u64 %rd_hcur, %rd_hcur, {};", u64::from(threads) * 4));
     } else {
-        body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-        body.push("st.global.f32 [%rd_ptr], 0f00000000;".into());
+        body.push("st.global.f32 [%rd_dhcur], 0f00000000;".into());
     }
+    body.push(format!("add.u64 %rd_dhcur, %rd_dhcur, {};", u64::from(threads) * 4));
     body.push(format!("add.u32 %r_i, %r_i, {threads};"));
     body.push("bra L_ZDH;".into());
     body.push("L_ZDHE:".into());
@@ -1483,17 +1738,17 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_off, %r_t;".into());
     body.push("add.u64 %rd_bht, %rd_bht, %rd_off;".into());
 
-    body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", dk * elem_bytes));
-    body.push("add.u64 %rd_qrow, %rd_q, %rd_qk_off;".into());
-    body.push("add.u64 %rd_krow, %rd_k, %rd_qk_off;".into());
-    body.push("add.u64 %rd_dqrow, %rd_dq, %rd_qk_off;".into());
-    body.push("add.u64 %rd_dkrow, %rd_dk, %rd_qk_off;".into());
-    body.push(format!("mul.lo.u64 %rd_v_off, %rd_bht, {};", dv * elem_bytes));
-    body.push("add.u64 %rd_vrow, %rd_v, %rd_v_off;".into());
-    body.push("add.u64 %rd_dorow, %rd_do, %rd_v_off;".into());
-    body.push("add.u64 %rd_dvrow, %rd_dv, %rd_v_off;".into());
-    body.push(format!("mul.lo.u64 %rd_h_off, %rd_bht, {};", state_elems * 4));
-    body.push("add.u64 %rd_hrow, %rd_hs, %rd_h_off;".into());
+    body.push(format!("mul.lo.u64 %rd_off, %rd_bht, {};", u64::from(dk) * u64::from(elem_bytes)));
+    body.push("add.u64 %rd_qrow, %rd_q, %rd_off;".into());
+    body.push("add.u64 %rd_krow, %rd_k, %rd_off;".into());
+    body.push("add.u64 %rd_dqrow, %rd_dq, %rd_off;".into());
+    body.push("add.u64 %rd_dkrow, %rd_dk, %rd_off;".into());
+    body.push(format!("mul.lo.u64 %rd_off, %rd_bht, {};", u64::from(dv) * u64::from(elem_bytes)));
+    body.push("add.u64 %rd_vrow, %rd_v, %rd_off;".into());
+    body.push("add.u64 %rd_dorow, %rd_do, %rd_off;".into());
+    body.push("add.u64 %rd_dvrow, %rd_dv, %rd_off;".into());
+    body.push(format!("mul.lo.u64 %rd_off, %rd_bht, {};", u64::from(state_elems) * 4));
+    body.push("add.u64 %rd_hrow, %rd_hs, %rd_off;".into());
 
     body.push("mov.f32 %f_g_head, 0f3f800000;".into());
     if matches!(req.decay, DecayKind::PerHead) {
@@ -1503,7 +1758,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         body.push(format!("{ex2} %f_g_head, %f_tmp;"));
     }
     if matches!(req.decay, DecayKind::PerKeyDim) {
-        body.push(format!("mul.lo.u64 %rd_grow, %rd_bht, {};", dk * 4));
+        body.push(format!("mul.lo.u64 %rd_grow, %rd_bht, {};", u64::from(dk) * 4));
         body.push("add.u64 %rd_dgrow, %rd_dg, %rd_grow;".into());
         body.push("add.u64 %rd_grow, %rd_g, %rd_grow;".into());
     }
@@ -1529,55 +1784,30 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     if req.has_skip {
         body.push("fma.rn.f32 %f_dskip_acc, %f_dov, %f_vv, %f_dskip_acc;".into());
     }
-    body.push("shl.b32 %r_soff, %r_j, 2;".into());
-    body.push("add.u32 %r_saddr, %r_do_base, %r_soff;".into());
-    body.push("st.shared.f32 [%r_saddr], %f_dov;".into());
-    body.push("add.u32 %r_saddr, %r_v_base, %r_soff;".into());
-    body.push("st.shared.f32 [%r_saddr], %f_vv;".into());
+    body.push("shl.b32 %r_soff, %r_j, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+    body.push(format!("st.shared.f32 [{}], %f_dov;", offset_expr("%r_saddr", do_off as i32)));
+    body.push(format!("st.shared.f32 [{}], %f_vv;", offset_expr("%r_saddr", v_off as i32)));
     body.push(format!("add.u32 %r_j, %r_j, {threads};"));
     body.push("bra L_SDO;".into());
     body.push("L_SDOE:".into());
     body.push("bar.sync 0;".into());
 
     if req.delta_rule {
-        // Pass 0 (delta-rule): reconstruct `err[j] = v[j] - k^T (d * H_{t-1})[:, j]` in `v_base`
-        // and `u[j] = beta * err[j]` in `u_base`.
+        // Pass 0 (delta-rule): reconstruct `err[j] = v[j] - k^T (d * H_{t-1})[:, j]` in `v_off`
+        // and `u[j] = beta * err[j]` in `u_off`.
         body.push("mov.u32 %r_j, %r_tid;".into());
         body.push("L_P0:".into());
         body.push(format!("setp.ge.u32 %p_done, %r_j, {dv};"));
         body.push("@%p_done bra L_P0E;".into());
-        body.push("mov.f32 %f_vhat, 0f00000000;".into());
-        body.push("mov.u32 %r_i, 0;".into());
-        body.push("L_P0I:".into());
-        body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
-        body.push("@%p_idone bra L_P0IE;".into());
-        body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-        body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_hrow, %rd_off;".into());
-        body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
-        body.push("shl.b32 %r_soff, %r_i, 2;".into());
-        if matches!(req.decay, DecayKind::PerKeyDim) {
-            body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-            body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
-            body.push("mul.f32 %f_h, %f_h, %f_dec;".into());
-        } else if matches!(req.decay, DecayKind::PerHead) {
-            body.push("mul.f32 %f_h, %f_h, %f_g_head;".into());
-        }
-        body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-        body.push("fma.rn.f32 %f_vhat, %f_kv, %f_h, %f_vhat;".into());
-        body.push("add.u32 %r_i, %r_i, 1;".into());
-        body.push("bra L_P0I;".into());
-        body.push("L_P0IE:".into());
-        body.push("shl.b32 %r_joff, %r_j, 2;".into());
-        body.push("add.u32 %r_saddr, %r_v_base, %r_joff;".into());
-        body.push("ld.shared.f32 %f_vv, [%r_saddr];".into());
+        emit_bwd_col_dot_loop(
+            &mut body, "L_P0I", "%rd_hrow", "%f_h", "%f_vhat", dk, dv, req.decay, bwd_layout, true, false,
+        );
+        body.push("shl.b32 %r_soff, %r_j, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.push(format!("ld.shared.f32 %f_vv, [{}];", offset_expr("%r_saddr", v_off as i32)));
         body.push("sub.f32 %f_vv, %f_vv, %f_vhat;".into()); // err[j]
-        body.push("st.shared.f32 [%r_saddr], %f_vv;".into());
+        body.push(format!("st.shared.f32 [{}], %f_vv;", offset_expr("%r_saddr", v_off as i32)));
         body.push("mul.f32 %f_tmp, %f_vv, %f_beta;".into()); // u[j]
-        body.push("add.u32 %r_saddr, %r_u_base, %r_joff;".into());
-        body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+        body.push(format!("st.shared.f32 [{}], %f_tmp;", offset_expr("%r_saddr", u_off as i32)));
         body.push(format!("add.u32 %r_j, %r_j, {threads};"));
         body.push("bra L_P0;".into());
         body.push("L_P0E:".into());
@@ -1591,14 +1821,11 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     body.push("L_RI:".into());
     body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
     body.push("@%p_done bra L_RIE;".into());
-    body.push("shl.b32 %r_soff, %r_i, 2;".into());
-    body.push("add.u32 %r_saddr, %r_q_base, %r_soff;".into());
-    body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
-    body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
-    body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
+    body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+    body.push(format!("ld.shared.f32 %f_qv, [{}];", offset_expr("%r_saddr", q_off as i32)));
+    body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_saddr", k_off as i32)));
     if matches!(req.decay, DecayKind::PerKeyDim) {
-        body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
+        body.push(format!("ld.shared.f32 %f_dec, [{}];", offset_expr("%r_saddr", g_off as i32)));
     } else if matches!(req.decay, DecayKind::PerHead) {
         body.push("mov.f32 %f_dec, %f_g_head;".into());
     } else {
@@ -1607,105 +1834,30 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     body.push("mov.f32 %f_dq, 0f00000000;".into());
     body.push("mov.f32 %f_dk, 0f00000000;".into());
     body.push("mov.f32 %f_dgi, 0f00000000;".into());
-    let u_base_reg = if req.delta_rule { "%r_u_base" } else { "%r_v_base" };
-    let vec4_bwd = dv.is_multiple_of(4);
-    body.push("mov.u32 %r_j, 0;".into());
-    body.push("L_RJ:".into());
-    body.push(".pragma \"nounroll\";".into());
-    body.push(format!("setp.ge.u32 %p_jdone, %r_j, {dv};"));
-    body.push("@%p_jdone bra L_RJE;".into());
-    if vec4_bwd {
-        body.push("shl.b32 %r_joff, %r_j, 2;".into());
-        body.push("add.u32 %r_saddr, %r_do_base, %r_joff;".into());
-        for lane in 0..4u32 {
-            let off = lane * 4;
-            if off == 0 {
-                body.push("ld.shared.f32 %f_dov0, [%r_saddr];".into());
-            } else {
-                body.push(format!("ld.shared.f32 %f_dov{lane}, [%r_saddr + {off}];"));
-            }
-        }
-        body.push(format!("add.u32 %r_saddr, {u_base_reg}, %r_joff;"));
-        for lane in 0..4u32 {
-            let off = lane * 4;
-            if off == 0 {
-                body.push("ld.shared.f32 %f_vv0, [%r_saddr];".into());
-            } else {
-                body.push(format!("ld.shared.f32 %f_vv{lane}, [%r_saddr + {off}];"));
-            }
-        }
-        body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-        body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_hrow, %rd_off;".into());
-        emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "B1_H");
-        body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-        emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_dh0", "%f_dh1", "%f_dh2", "%f_dh3"], "B1_DH");
-        for lane in 0..4u32 {
-            body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_dec;"));
-            body.push(format!("fma.rn.f32 %f_tmp, %f_kv, %f_vv{lane}, %f_h{lane};"));
-            body.push(format!("fma.rn.f32 %f_dq, %f_tmp, %f_dov{lane}, %f_dq;"));
-            body.push(format!("fma.rn.f32 %f_dh{lane}, %f_qv, %f_dov{lane}, %f_dh{lane};"));
-            if !req.delta_rule {
-                body.push(format!("fma.rn.f32 %f_dk, %f_dh{lane}, %f_vv{lane}, %f_dk;"));
-                if !matches!(req.decay, DecayKind::None) {
-                    body.push(format!("fma.rn.f32 %f_dgi, %f_h{lane}, %f_dh{lane}, %f_dgi;"));
-                }
-            }
-        }
-        emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_dh0", "%f_dh1", "%f_dh2", "%f_dh3"], "B1_ST");
-        body.push("add.u32 %r_j, %r_j, 4;".into());
-    } else {
-        body.push("shl.b32 %r_joff, %r_j, 2;".into());
-        body.push("add.u32 %r_saddr, %r_do_base, %r_joff;".into());
-        body.push("ld.shared.f32 %f_dov, [%r_saddr];".into());
-        body.push(format!("add.u32 %r_saddr, {u_base_reg}, %r_joff;"));
-        body.push("ld.shared.f32 %f_vv, [%r_saddr];".into()); // u[j] (delta) or v[j] (linear)
-        body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-        body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_hrow, %rd_off;".into());
-        body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
-        body.push("mul.f32 %f_h, %f_h, %f_dec;".into()); // H_dec[i, j]
-        body.push("fma.rn.f32 %f_tmp, %f_kv, %f_vv, %f_h;".into()); // H_t[i, j]
-        body.push("fma.rn.f32 %f_dq, %f_tmp, %f_dov, %f_dq;".into());
-        body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-        body.push("ld.global.f32 %f_dh, [%rd_ptr];".into());
-        body.push("fma.rn.f32 %f_dh, %f_qv, %f_dov, %f_dh;".into());
-        body.push("st.global.f32 [%rd_ptr], %f_dh;".into());
+    let u_or_v_off = if req.delta_rule { u_off } else { v_off };
+    emit_bwd_row_sweep(&mut body, "L_RJ", dv, do_off, u_or_v_off, |body, s| {
+        body.push(format!("mul.f32 %f_h{s}, %f_h{s}, %f_dec;"));
+        body.push(format!("fma.rn.f32 %f_tmp, %f_kv, %f_vv{s}, %f_h{s};"));
+        body.push(format!("fma.rn.f32 %f_dq, %f_tmp, %f_dov{s}, %f_dq;"));
+        body.push(format!("fma.rn.f32 %f_dh{s}, %f_qv, %f_dov{s}, %f_dh{s};"));
         if !req.delta_rule {
-            body.push("fma.rn.f32 %f_dk, %f_dh, %f_vv, %f_dk;".into());
+            body.push(format!("fma.rn.f32 %f_dk, %f_dh{s}, %f_vv{s}, %f_dk;"));
             if !matches!(req.decay, DecayKind::None) {
-                body.push("fma.rn.f32 %f_dgi, %f_h, %f_dh, %f_dgi;".into());
+                body.push(format!("fma.rn.f32 %f_dgi, %f_h{s}, %f_dh{s}, %f_dgi;"));
             }
         }
-        body.push("add.u32 %r_j, %r_j, 1;".into());
-    }
-    body.push("bra L_RJ;".into());
-    body.push("L_RJE:".into());
+    });
     body.push(format!("mul.wide.u32 %rd_off, %r_i, {elem_bytes};"));
     body.push("add.u64 %rd_ptr, %rd_dqrow, %rd_off;".into());
     emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_dq", spec.io_dtype);
     if !req.delta_rule {
-        body.push("add.u64 %rd_ptr, %rd_dkrow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_dk", spec.io_dtype);
-        if matches!(req.decay, DecayKind::PerKeyDim) {
-            body.push("mul.f32 %f_dgi, %f_dgi, 0f3f317218;".into()); // * ln(2)
-            body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_dgrow, %rd_off;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_dgi;".into());
-        } else if matches!(req.decay, DecayKind::PerHead) {
-            body.push("add.f32 %f_dg_acc, %f_dg_acc, %f_dgi;".into());
-        }
+        emit_bwd_store_dk_dg(&mut body, spec.io_dtype, req.decay);
     }
     body.push(format!("add.u32 %r_i, %r_i, {threads};"));
     body.push("bra L_RI;".into());
     body.push("L_RIE:".into());
     if !req.delta_rule && matches!(req.decay, DecayKind::PerHead) {
-        emit_block_reduce_f32(&mut body, "%f_dg_acc", "%f_tmp", ReduceOp::Sum, warps, 0, "rb_dgl");
-        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_SKIP_DGL;".into());
-        body.push("mul.f32 %f_tmp, %f_tmp, 0f3f317218;".into());
-        body.push("shl.b64 %rd_off, %rd_bht, 2; add.u64 %rd_ptr, %rd_dg, %rd_off;".into());
-        body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
-        body.push("L_SKIP_DGL:".into());
+        emit_bwd_per_head_dg_reduce(&mut body, warps, "rb_dgl", "L_SKIP_DGL");
     }
     body.push("bar.sync 0;".into());
 
@@ -1715,48 +1867,24 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     body.push("L_DV:".into());
     body.push(format!("setp.ge.u32 %p_done, %r_j, {dv};"));
     body.push("@%p_done bra L_DVE;".into());
-    body.push("mov.f32 %f_dv, 0f00000000;".into());
-    body.push("mov.u32 %r_i, 0;".into());
-    body.push("L_DVI:".into());
-    body.push(".pragma \"nounroll\";".into());
-    body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
-    body.push("@%p_idone bra L_DVIE;".into());
-    body.push("shl.b32 %r_soff, %r_i, 2;".into());
-    body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
-    body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-    body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-    body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-    body.push("ld.global.f32 %f_dh, [%rd_ptr];".into());
-    body.push("fma.rn.f32 %f_dv, %f_kv, %f_dh, %f_dv;".into());
-    if !req.delta_rule {
-        if matches!(req.decay, DecayKind::PerKeyDim) {
-            body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-            body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
-            body.push("mul.f32 %f_dh, %f_dh, %f_dec;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_dh;".into());
-        } else if matches!(req.decay, DecayKind::PerHead) {
-            body.push("mul.f32 %f_dh, %f_dh, %f_g_head;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_dh;".into());
-        }
+    let dvi_writes = !req.delta_rule && !matches!(req.decay, DecayKind::None);
+    emit_bwd_col_dot_loop(
+        &mut body, "L_DVI", "%rd_dh_h", "%f_dh", "%f_dv", dk, dv, req.decay, bwd_layout, false, dvi_writes,
+    );
+    if req.delta_rule || req.has_skip {
+        body.push("shl.b32 %r_soff, %r_j, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
     }
-    body.push("add.u32 %r_i, %r_i, 1;".into());
-    body.push("bra L_DVI;".into());
-    body.push("L_DVIE:".into());
-    body.push("shl.b32 %r_joff, %r_j, 2;".into());
     if req.delta_rule {
         // `%f_dv` holds `d_u[j]`: accumulate `d_beta += err[j] * d_u[j]`,
-        // then save state-path `dV_state[j] = beta * d_u[j]` into `v_base[j]` for Pass 3
+        // then save state-path `dV_state[j] = beta * d_u[j]` into `v_off[j]` for Pass 3
         // BEFORE adding the residual skip contribution `skip[h] * dO[j]` to stored `p_dv`!
-        body.push("add.u32 %r_saddr, %r_v_base, %r_joff;".into());
-        body.push("ld.shared.f32 %f_vv, [%r_saddr];".into()); // err[j]
+        body.push(format!("ld.shared.f32 %f_vv, [{}];", offset_expr("%r_saddr", v_off as i32))); // err[j]
         body.push("fma.rn.f32 %f_db_acc, %f_vv, %f_dv, %f_db_acc;".into());
         body.push("mul.f32 %f_dv, %f_dv, %f_beta;".into());
-        body.push("st.shared.f32 [%r_saddr], %f_dv;".into()); // store dV_state[j] for Pass 3
+        body.push(format!("st.shared.f32 [{}], %f_dv;", offset_expr("%r_saddr", v_off as i32))); // store dV_state[j] for Pass 3
     }
     if req.has_skip {
-        body.push("add.u32 %r_saddr, %r_do_base, %r_joff;".into());
-        body.push("ld.shared.f32 %f_dov, [%r_saddr];".into());
+        body.push(format!("ld.shared.f32 %f_dov, [{}];", offset_expr("%r_saddr", do_off as i32)));
         body.push("fma.rn.f32 %f_dv, %f_skip, %f_dov, %f_dv;".into());
     }
     body.push(format!("mul.wide.u32 %rd_off, %r_j, {elem_bytes};"));
@@ -1781,12 +1909,10 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         body.push("L_P3I:".into());
         body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
         body.push("@%p_done bra L_P3IE;".into());
-        body.push("shl.b32 %r_soff, %r_i, 2;".into());
-        body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
+        body.push("shl.b32 %r_soff, %r_i, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.push(format!("ld.shared.f32 %f_kv, [{}];", offset_expr("%r_saddr", k_off as i32)));
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-            body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
+            body.push(format!("ld.shared.f32 %f_dec, [{}];", offset_expr("%r_saddr", g_off as i32)));
         } else if matches!(req.decay, DecayKind::PerHead) {
             body.push("mov.f32 %f_dec, %f_g_head;".into());
         } else {
@@ -1794,97 +1920,24 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
         }
         body.push("mov.f32 %f_dk, 0f00000000;".into());
         body.push("mov.f32 %f_dgi, 0f00000000;".into());
-        body.push("mov.u32 %r_j, 0;".into());
-        body.push("L_P3J:".into());
-        body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_jdone, %r_j, {dv};"));
-        body.push("@%p_jdone bra L_P3JE;".into());
-        if vec4_bwd {
-            body.push("shl.b32 %r_joff, %r_j, 2;".into());
-            body.push("add.u32 %r_saddr, %r_u_base, %r_joff;".into());
-            for lane in 0..4u32 {
-                let off = lane * 4;
-                if off == 0 {
-                    body.push("ld.shared.f32 %f_vv0, [%r_saddr];".into());
-                } else {
-                    body.push(format!("ld.shared.f32 %f_vv{lane}, [%r_saddr + {off}];"));
-                }
-            }
-            body.push("add.u32 %r_saddr, %r_v_base, %r_joff;".into());
-            for lane in 0..4u32 {
-                let off = lane * 4;
-                if off == 0 {
-                    body.push("ld.shared.f32 %f_dov0, [%r_saddr];".into());
-                } else {
-                    body.push(format!("ld.shared.f32 %f_dov{lane}, [%r_saddr + {off}];"));
-                }
-            }
-            body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-            body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_hrow, %rd_off;".into());
-            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "B3_H");
-            body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_dh0", "%f_dh1", "%f_dh2", "%f_dh3"], "B3_DH");
-            for lane in 0..4u32 {
-                body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_dec;"));
-                body.push(format!("fma.rn.f32 %f_dk, %f_dh{lane}, %f_vv{lane}, %f_dk;"));
-                body.push(format!("neg.f32 %f_tmp, %f_dov{lane};"));
-                body.push(format!("fma.rn.f32 %f_dk, %f_h{lane}, %f_tmp, %f_dk;"));
-                body.push(format!("fma.rn.f32 %f_dh{lane}, %f_kv, %f_tmp, %f_dh{lane};"));
-                if !matches!(req.decay, DecayKind::None) {
-                    body.push(format!("fma.rn.f32 %f_dgi, %f_h{lane}, %f_dh{lane}, %f_dgi;"));
-                }
-                body.push(format!("mul.f32 %f_dh{lane}, %f_dh{lane}, %f_dec;"));
-            }
-            emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_dh0", "%f_dh1", "%f_dh2", "%f_dh3"], "B3_ST");
-            body.push("add.u32 %r_j, %r_j, 4;".into());
-        } else {
-            body.push("shl.b32 %r_joff, %r_j, 2;".into());
-            body.push("add.u32 %r_saddr, %r_u_base, %r_joff;".into());
-            body.push("ld.shared.f32 %f_vv, [%r_saddr];".into()); // u[j]
-            body.push("add.u32 %r_saddr, %r_v_base, %r_joff;".into());
-            body.push("ld.shared.f32 %f_dv, [%r_saddr];".into()); // dV_state[j]
-            body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-            body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_hrow, %rd_off;".into());
-            body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
-            body.push("mul.f32 %f_h, %f_h, %f_dec;".into()); // H_dec[i, j]
-            body.push("add.u64 %rd_ptr, %rd_dh_h, %rd_off;".into());
-            body.push("ld.global.f32 %f_dh, [%rd_ptr];".into()); // dH_t[i, j]
-            body.push("fma.rn.f32 %f_dk, %f_dh, %f_vv, %f_dk;".into());
-            body.push("neg.f32 %f_tmp, %f_dv;".into());
-            body.push("fma.rn.f32 %f_dk, %f_h, %f_tmp, %f_dk;".into()); // - H_dec * dV_state[j]
-            body.push("fma.rn.f32 %f_dh, %f_kv, %f_tmp, %f_dh;".into()); // dH_dec = dH_t - k[i] * dV_state[j]
+        emit_bwd_row_sweep(&mut body, "L_P3J", dv, v_off, u_off, |body, s| {
+            body.push(format!("mul.f32 %f_h{s}, %f_h{s}, %f_dec;"));
+            body.push(format!("fma.rn.f32 %f_dk, %f_dh{s}, %f_vv{s}, %f_dk;"));
+            body.push(format!("neg.f32 %f_tmp, %f_dov{s};"));
+            body.push(format!("fma.rn.f32 %f_dk, %f_h{s}, %f_tmp, %f_dk;"));
+            body.push(format!("fma.rn.f32 %f_dh{s}, %f_kv, %f_tmp, %f_dh{s};"));
             if !matches!(req.decay, DecayKind::None) {
-                body.push("fma.rn.f32 %f_dgi, %f_h, %f_dh, %f_dgi;".into());
+                body.push(format!("fma.rn.f32 %f_dgi, %f_h{s}, %f_dh{s}, %f_dgi;"));
             }
-            body.push("mul.f32 %f_dh, %f_dh, %f_dec;".into()); // dH_next = d[i] * dH_dec
-            body.push("st.global.f32 [%rd_ptr], %f_dh;".into());
-            body.push("add.u32 %r_j, %r_j, 1;".into());
-        }
-        body.push("bra L_P3J;".into());
-        body.push("L_P3JE:".into());
+            body.push(format!("mul.f32 %f_dh{s}, %f_dh{s}, %f_dec;"));
+        });
         body.push(format!("mul.wide.u32 %rd_off, %r_i, {elem_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_dkrow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_dk", spec.io_dtype);
-        if matches!(req.decay, DecayKind::PerKeyDim) {
-            body.push("mul.f32 %f_dgi, %f_dgi, 0f3f317218;".into());
-            body.push("mul.wide.u32 %rd_off, %r_i, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_dgrow, %rd_off;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_dgi;".into());
-        } else if matches!(req.decay, DecayKind::PerHead) {
-            body.push("add.f32 %f_dg_acc, %f_dg_acc, %f_dgi;".into());
-        }
+        emit_bwd_store_dk_dg(&mut body, spec.io_dtype, req.decay);
         body.push(format!("add.u32 %r_i, %r_i, {threads};"));
         body.push("bra L_P3I;".into());
         body.push("L_P3IE:".into());
         if matches!(req.decay, DecayKind::PerHead) {
-            emit_block_reduce_f32(&mut body, "%f_dg_acc", "%f_tmp", ReduceOp::Sum, warps, 0, "rb_dgd");
-            body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_SKIP_DGD;".into());
-            body.push("mul.f32 %f_tmp, %f_tmp, 0f3f317218;".into());
-            body.push("shl.b64 %rd_off, %rd_bht, 2; add.u64 %rd_ptr, %rd_dg, %rd_off;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
-            body.push("L_SKIP_DGD:".into());
+            emit_bwd_per_head_dg_reduce(&mut body, warps, "rb_dgd", "L_SKIP_DGD");
         }
     }
     body.push("bar.sync 0;".into());
@@ -1911,7 +1964,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_oob", "%p_done", "%p_idone", "%p_jdone", "%p_t0", "%p_lane0", "%p_w0", "%p_inw",
-                "%p_al",
+                "%p_al", "%p_v4",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
@@ -1921,9 +1974,7 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
             PtxType::U32,
             &[
                 "%r_BH", "%r_T", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_h", "%r_smem_base",
-                "%r_q_base", "%r_k_base", "%r_g_base", "%r_do_base", "%r_v_base", "%r_u_base",
-                "%r_i", "%r_j", "%r_rem", "%r_t", "%r_soff", "%r_joff", "%r_saddr", "%r_idx",
-                "%r_cvt", "%r_al",
+                "%r_i", "%r_j", "%r_rem", "%r_t", "%r_soff", "%r_saddr", "%r_cvt", "%r_al",
             ],
         ),
         PtxRegDecl::named(
@@ -1931,10 +1982,9 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
             &[
                 "%rd_q", "%rd_k", "%rd_v", "%rd_do", "%rd_hs", "%rd_dhf", "%rd_dhf_h", "%rd_g",
                 "%rd_dg", "%rd_beta", "%rd_dbeta", "%rd_skip", "%rd_dskip", "%rd_dq", "%rd_dk",
-                "%rd_dv", "%rd_dh", "%rd_smem", "%rd_dh_off", "%rd_dh_h", "%rd_bht", "%rd_qk_off",
-                "%rd_qrow", "%rd_krow", "%rd_dqrow", "%rd_dkrow", "%rd_v_off", "%rd_vrow",
-                "%rd_dorow", "%rd_dvrow", "%rd_h_off", "%rd_hrow", "%rd_grow", "%rd_dgrow",
-                "%rd_off", "%rd_ptr",
+                "%rd_dv", "%rd_dh", "%rd_smem", "%rd_dh_h", "%rd_bht", "%rd_qrow", "%rd_krow",
+                "%rd_dqrow", "%rd_dkrow", "%rd_vrow", "%rd_dorow", "%rd_dvrow", "%rd_hrow",
+                "%rd_grow", "%rd_dgrow", "%rd_off", "%rd_ptr", "%rd_hcur", "%rd_dhcur",
             ],
         ),
         PtxRegDecl::named(
