@@ -2950,7 +2950,7 @@ mod tests {
             COMPOSITE_STAGE4_GEMM, b300, mx_ops.clone(), vec![tensor(Dtype::Bf16, &[256, 256], false)],
             mx_attrs.clone(), false,
         );
-        assert_eq!(mx_auto.tma_descriptors.len(), 2);
+        assert_eq!(mx_auto.tma_descriptors.len(), 3);
         let mut mx_tma_attrs = mx_attrs;
         mx_tma_attrs.extend([("requested_tile_m".into(), AttrValue::I64(128)), ("requested_tile_n".into(), AttrValue::I64(64))]);
         let (_, mx_tma) = plan_and_compile(

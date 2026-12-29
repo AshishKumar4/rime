@@ -1222,12 +1222,21 @@ mod tests {
             128, 256, true, box_n, plan.tile_k, MmaDType::NvFp4, TargetSm::Sm100a, plan.swizzle,
         )
         .unwrap();
+        let out_bind = if let Some(exp) = k.formal_abi.tma_expectations.iter().find(|t| t.param_index == 4) {
+            let tma_out = derive_tma_2d_descriptor(
+                128, 128, true, exp.box_dim[1], exp.box_dim[0], MmaDType::Bf16, TargetSm::Sm100a, exp.swizzle,
+            )
+            .unwrap();
+            Kpb::TmaOutput { ret_index: 0, spec: tma_out }
+        } else {
+            Kpb::DeviceRet(0)
+        };
         let binds = vec![
             Kpb::TmaInput { arg_index: 0, spec: tma_a },
             Kpb::TmaInput { arg_index: 1, spec: tma_b },
             Kpb::DeviceArg(2),
             Kpb::DeviceArg(3),
-            Kpb::DeviceRet(0),
+            out_bind,
             Kpb::ScalarU32(128),
             Kpb::ScalarU32(128),
             Kpb::ScalarU32(256),
@@ -11803,15 +11812,31 @@ mod tests {
         //     planners (`Sm90a` MXFP8 and `Sm103a` pinned `tile_n=32`) preserve `AmpereAdaMmaSync` `exec_family`.
         let (tg, tm, tn, tk) = (2usize, 16usize, 128usize, 192usize);
         let toff = [0i32, 7, 16];
+        // Exact dyadic inputs (`1/4 * 1/2 * 1/4 = 1/32` grid, <= 24/term, 192 terms -> exact in FP32)
+        // varying across expert, column, and 64-element K slice so any missed pointer advance fails.
         let ta: Vec<f32> = (0..tm * tk)
-            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.1)))
+            .map(|i| {
+                let (r, p) = (i / tk, i % tk);
+                (((r * 5 + p * 3 + (p / 64) * 7 + 1) % 9) as f32 - 4.0) * 0.25
+            })
             .collect();
-        let tw_codes: Vec<u8> = (0..tg * tn * (tk / 2))
-            .map(|i| (((i * 3 + 1) % 16) as u8) | ((((i * 7 + 5) % 16) as u8) << 4))
-            .collect();
-        let tw_scales: Vec<u8> = (0..tg * tn * (tk / 16))
-            .map(|i| [0x38u8, 0x3Cu8, 0x34u8, 0x40u8][i % 4])
-            .collect();
+        let mut tw_codes = vec![0u8; tg * tn * (tk / 2)];
+        let mut tw_scales = vec![0u8; tg * tn * (tk / 16)];
+        let t_scale_palette = [0x38u8, 0x40, 0x30, 0x48, 0x3C, 0x28, 0x44];
+        for eg in 0..tg {
+            for col in 0..tn {
+                for p in 0..(tk / 2) {
+                    let ks = p / 32;
+                    let lo = ((eg * 3 + col * 5 + ks * 7 + p * 3 + 1) % 16) as u8;
+                    let hi = ((eg * 5 + col * 3 + ks * 11 + p * 5 + 2) % 16) as u8;
+                    tw_codes[(eg * tn + col) * (tk / 2) + p] = lo | (hi << 4);
+                }
+                for kb in 0..(tk / 16) {
+                    tw_scales[(eg * tn + col) * (tk / 16) + kb] =
+                        t_scale_palette[(eg * 3 + col * 5 + kb) % t_scale_palette.len()];
+                }
+            }
+        }
         let tail_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm,
             dtype: MmaDType::Bf16,
@@ -11840,9 +11865,9 @@ mod tests {
             "K=192 tile_k=128 st2 must derive 2 packed-ring stages via div_ceil"
         );
         let tgot = read_f32s(&tbufs[4]);
-        for row in [0usize, 3, 6, 7, 11, 15] {
+        for row in 0..tm {
             let eg = (0..tg).find(|&e| (row as i32) >= toff[e] && (row as i32) < toff[e + 1]).unwrap();
-            for col in [0usize, 31, 63, 64, 95, 127] {
+            for col in 0..tn {
                 let mut want = 0.0f32;
                 for p in 0..tk {
                     let byte = tw_codes[(eg * tn + col) * (tk / 2) + p / 2];
@@ -11851,11 +11876,10 @@ mod tests {
                     let wq = bf16_to_f32(f32_to_bf16(e2m1(nib) * sc));
                     want += ta[row * tk + p] * wq;
                 }
-                let tol = 1e-2f32.max(want.abs() * 1e-3);
-                assert!(
-                    (tgot[row * tn + col] - want).abs() <= tol,
-                    "tcgen05 nvfp4_w packed-ring K=192 tail mismatch at ({row},{col}): got {} want {want}",
-                    tgot[row * tn + col]
+                assert_eq!(
+                    tgot[row * tn + col],
+                    want,
+                    "tcgen05 nvfp4_w packed-ring K=192 tail mismatch at ({row},{col})"
                 );
             }
         }

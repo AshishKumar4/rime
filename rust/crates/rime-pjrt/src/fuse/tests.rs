@@ -6773,14 +6773,25 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
 
         let prog = m.returns(&[router, moe_out, msq_out]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host rms+gathered moe");
-        let dev = compile(prog, &Options::default(), &full_b200).expect("dev rms+gathered moe");
+        let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
+        let dev = compile(prog.clone(), &Options::default(), &h100).expect("h100 rms+gathered moe");
         assert_eq!(
             launch_names(&dev),
             vec!["rime.row_norm_fwd", "rime.gemm", "rime.grouped_gmm"],
-            "RMSNorm -> [router, gathered b_parts=2 SwiGLU grouped_gmm] must split cleanly, got {:?}",
+            "H100 RMSNorm -> [router, gathered b_parts=2 SwiGLU grouped_gmm] must split cleanly, got {:?}",
             launch_names(&dev)
         );
         assert!(dev.workspace <= 1024, "fused RMSNorm + gathered MoE must avoid [256,256]/[512,256] intermediates, got {}", dev.workspace);
+        // On B200, bare `gathered_rows` grouped_gmm uses hardware `TMA gather4` + 2-CTA direct TMA
+        // (and bare router uses `TmaStore`), so CM02 keeps the hardware TMA gather4 path instead of
+        // downgrading 512 gathered rows to software `StagedRows` for a 128 KiB L2 norm write.
+        let dev_b200 = compile(prog, &Options::default(), &full_b200).expect("b200 rms+gathered moe");
+        assert_eq!(
+            launch_names(&dev_b200),
+            vec!["rime.row_norm_fwd", "loops", "rime.grouped_gmm"],
+            "B200 must retain hardware TMA gather4 on gathered MoE rather than splitting 128 KiB norm, got {:?}",
+            launch_names(&dev_b200)
+        );
         let offsets_512: Vec<u8> = [0i32, 256, 512].into_iter().flat_map(i32::to_le_bytes).collect();
         let gather_bytes: Vec<u8> = (0..512i32)
             .map(|r| (r * 7 + 3) % 256)
@@ -6803,10 +6814,13 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             offsets_512,
             gather_bytes,
         ]];
-        let found = run(&dev, &inputs);
         let want = run(&host, &inputs);
-        assert_bf16_1ulp(&found[0][0], &want[0][0], "RMSNorm+router");
-        assert_bf16_1ulp(&found[0][1], &want[0][1], "RMSNorm+gathered MoE SwiGLU");
+        let found = run(&dev, &inputs);
+        assert_bf16_1ulp(&found[0][0], &want[0][0], "H100 RMSNorm+router");
+        assert_bf16_1ulp(&found[0][1], &want[0][1], "H100 RMSNorm+gathered MoE SwiGLU");
+        let found_b200 = run(&dev_b200, &inputs);
+        assert_bf16_1ulp(&found_b200[0][0], &want[0][0], "B200 RMSNorm+router");
+        assert_bf16_1ulp(&found_b200[0][1], &want[0][1], "B200 RMSNorm+gathered MoE SwiGLU");
     }
 
     let widened_swiglu = |m: &mut Maker, gate: Value, up: Value| {

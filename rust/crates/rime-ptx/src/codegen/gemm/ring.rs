@@ -1166,8 +1166,7 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
             plan.b_uses_tma,
             plan.splits,
         );
-    let max_row_bytes = if !has_elem_ops
-        && let Some(slack) = plan
+    let max_row_bytes = if let Some(slack) = plan
             .stage_stride_bytes
             .checked_mul(plan.stages)
             .and_then(|s| s.checked_add(super::plan::gemm_stage_trailer_bytes(plan.stages)))
@@ -1207,6 +1206,10 @@ pub(crate) fn blackwell_tcgen05_drain_chunk(
             && max_row_bytes >= 128
         {
             64
+        } else if max_row_bytes > 0 {
+            // Fill the full planned SMEM epilogue box (`128 B` F32, `64 B` BF16/F16, `32 B` F8E4M3)
+            // so coalesced SMEM stores utilize all allocated epilogue bytes without dead slack.
+            32
         } else if needs_elem_ops {
             16
         } else {
@@ -1253,7 +1256,8 @@ pub(crate) fn blackwell_tcgen05_lsu_drain_chunk(
             && matches!(req.output_dtype, GemmOutputDType::F32)
             && !has_elem_ops;
         let needs_elem = has_elem_ops || (req.accumulate && !dense_split_k && !coalesced_acc);
-        return (derive_drain_chunk_cols_capped(plan.tile_n, if needs_elem { 16 } else { 32 }), coalesced_acc);
+        let max_cols = if has_smem_ep || !needs_elem { 32 } else { 16 };
+        return (derive_drain_chunk_cols_capped(plan.tile_n, max_cols), coalesced_acc);
     }
     if req.epilogue.is_gated_packed() {
         let chunk = if req.scale_mode.is_per_step() {
