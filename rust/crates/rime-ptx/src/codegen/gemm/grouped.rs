@@ -1592,11 +1592,27 @@ fn build_gmm_hopper(
             || (!is_gated
                 && (!matches!(req.epilogue, GemmEpilogue::Plain)
                     || spec.epilogue_scales.has_input_scales()));
+        let plain_acc_pair = crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+            req,
+            is_gated,
+            hooked.is_some(),
+            spec.epilogue_scales,
+        );
         let ep_groups = ep.cols / 8;
         body.push("mad.lo.u32 %r_ep_row, %r_cwg, 64, %r_arow;".into());
         for s in 0..ep.subtiles {
             let g_start = s * ep_groups;
-            if needs_elem_ep {
+            if plain_acc_pair {
+                crate::codegen::gemm::epilogue::emit_hopper_plain_acc_subtile(
+                    &mut body,
+                    g_start,
+                    ep_groups,
+                    req.output_dtype,
+                    acc_in_ptr.expect("accumulate requires acc_in_ptr"),
+                    (s0, s1),
+                    "HGPA",
+                );
+            } else if needs_elem_ep {
                 for g in g_start..g_start + ep_groups {
                     let br = g * 4;
                     for (rreg, sreg, rok, reg_i, coff, tag) in [
