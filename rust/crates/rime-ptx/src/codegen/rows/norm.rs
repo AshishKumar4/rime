@@ -3289,7 +3289,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     if can_two_chunk_reg {
         let max_two_cols = stride * (vlen as u32) * 2;
         let col_align = bwd.single_reg_col_align;
-        emit_bwd_or_base_ptrs(&mut body);
+        emit_bwd_or_base_ptrs(&mut body, vlen as u32);
         body.push("cvt.u32.u64 %r_align, %rd_or_ptrs; and.b32 %r_align, %r_align, 15;".into());
         body.push("setp.eq.u32 %p_two, %r_align, 0;".into());
         body.push(format!("setp.le.u32 %p_done, %r_cols, {max_two_cols}; and.pred %p_two, %p_two, %p_done;"));

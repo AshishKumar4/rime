@@ -20057,7 +20057,7 @@ mod tests {
                 },
                 ..pair_spec
             };
-            let res_pair = emit_stage4_gemm_pair_ptx(res_spec, b300, Hooks::default())
+            let res_pair = emit_stage4_gemm_pair(res_spec, b300, Hooks::default())
                 .unwrap()
                 .expect("residual partial pair");
             assert!(
@@ -20074,8 +20074,9 @@ mod tests {
                     crate::codegen::abi::GridDimRule::Fixed(c) => c,
                     _ => 1,
                 },
+                1,
             ];
-            let fin_res = run_ptx_grid(
+            let fin_res = run_ptx_grid_3d(
                 &res_pair.finish.ptx_text,
                 fin_grid,
                 res_pair.finish.threads_per_block,
@@ -20086,9 +20087,10 @@ mod tests {
                     ("p_out", ParamVal::Buf(2)),
                     ("p_m", ParamVal::U32(m as u32)),
                     ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
                 ],
                 vec![
-                    sums_res.buffers[2].clone(),
+                    summed.buffers[2].clone(),
                     bf16_bytes(&res_in),
                     vec![0x77u8; m * n * 2],
                 ],
