@@ -126,14 +126,8 @@ vstd::prelude::verus! {
     }
 
     pub open spec fn status_code_spec(s: RimeXlaStatus) -> i32 {
-        match s {
-            RimeXlaStatus::Ok => 0i32,
-            RimeXlaStatus::Declined => 1i32,
-            RimeXlaStatus::InvalidInput => 2i32,
-            RimeXlaStatus::CompileFailed => 3i32,
-            RimeXlaStatus::InternalPanic => 4i32,
-            RimeXlaStatus::Reference => 5i32,
-        }
+        if s is Ok { 0i32 } else if s is Declined { 1i32 } else if s is InvalidInput { 2i32 }
+        else if s is CompileFailed { 3i32 } else if s is InternalPanic { 4i32 } else { 5i32 }
     }
 
     pub open spec fn outcome_status_spec(caught: Result<DispatchOutcome, UnwindCaught>) -> RimeXlaStatus {

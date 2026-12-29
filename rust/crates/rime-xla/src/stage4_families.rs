@@ -4344,7 +4344,7 @@ mod tests {
             };
             let plan = match plan_region(&req).unwrap() {
                 PlanOutcome::Accepted(plan) => plan,
-                PlanOutcome::Declined(reason) => panic!("fp32 attention ({precision}) on sm_{}{} declined: {reason}", device.sm_major, device.sm_minor),
+                other => panic!("fp32 attention ({precision}) on sm_{}{} declined: {other:?}", device.sm_major, device.sm_minor),
             };
             let compiled = compile_kernel(&CompileKernelRequest {
                 backend_config: plan.backend_config,
@@ -4615,7 +4615,7 @@ mod tests {
         };
         let d88_plan = match plan_region(&d88_req).unwrap() {
             PlanOutcome::Accepted(plan) => plan,
-            PlanOutcome::Declined(reason) => panic!("a 2-CTA forward of heads 88 wide declined: {reason}"),
+            other => panic!("a 2-CTA forward of heads 88 wide declined: {other:?}"),
         };
         let Stage4FamilyPlan::Attention { head_dim: 88, value_dim: 88, .. } = Stage4FamilyPlan::decode(&d88_plan.backend_config).unwrap() else {
             panic!("expected an attention plan of heads 88 wide");
@@ -6356,7 +6356,7 @@ mod tests {
         };
         let narrow_plan = match plan_region(&narrow_req).expect("narrow fwd plan") {
             PlanOutcome::Accepted(p) => p,
-            PlanOutcome::Declined(reason) => panic!("narrow BF16 prefill forward declined: {reason}"),
+            other => panic!("narrow BF16 prefill forward declined: {other:?}"),
         };
         let Stage4FamilyPlan::Attention { surface: narrow_surf, .. } =
             Stage4FamilyPlan::decode(&narrow_plan.backend_config).unwrap()
@@ -6408,7 +6408,7 @@ mod tests {
             };
             let delta_plan = match plan_region(&delta_req).expect("narrow delta plan") {
                 PlanOutcome::Accepted(p) => p,
-                PlanOutcome::Declined(reason) => panic!("narrow BF16 delta accurate={accurate} declined: {reason}"),
+                other => panic!("narrow BF16 delta accurate={accurate} declined: {other:?}"),
             };
             let Stage4FamilyPlan::Attention { surface: delta_surf, .. } =
                 Stage4FamilyPlan::decode(&delta_plan.backend_config).unwrap()
