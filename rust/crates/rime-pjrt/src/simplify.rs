@@ -422,6 +422,56 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 node.op = Op::transpose(composed, &program.values[orig].dims);
                 node.operands[0] = orig;
             }
+            // Fold explicit operand `Op::Transpose` directly into tensor-core `Op::Dot` when the
+            // resulting contraction preserves output free-dimension order and lands natively in
+            // `kernel_order` (avoiding materialized transpose loops before `rime.gemm` / `rime.batched_gemm`).
+            if let (Op::Dot(dot), &[a, b], &[dst]) = (&node.op, &node.operands[..], &node.results[..]) {
+                let (free_a, free_b) = dot.free(program.values[a].dims.len(), program.values[b].dims.len());
+                let preserves_free = |free: &[usize], perm: &[usize]| {
+                    free.windows(2).all(|w| perm[w[0]] < perm[w[1]])
+                };
+                let ta = transposes
+                    .get(&a)
+                    .filter(|(orig, perm)| {
+                        !hosted.contains(&a) && !hosted.contains(orig) && preserves_free(&free_a, perm)
+                    })
+                    .cloned();
+                let tb = transposes
+                    .get(&b)
+                    .filter(|(orig, perm)| {
+                        !hosted.contains(&b) && !hosted.contains(orig) && preserves_free(&free_b, perm)
+                    })
+                    .cloned();
+                if ta.is_some() || tb.is_some() {
+                    let candidates = [
+                        (ta.as_ref(), tb.as_ref()),
+                        (ta.as_ref(), None),
+                        (None, tb.as_ref()),
+                    ];
+                    for (ca, cb) in candidates {
+                        if ca.is_none() && cb.is_none() {
+                            continue;
+                        }
+                        let new_a = ca.map_or(a, |(orig, _)| *orig);
+                        let new_b = cb.map_or(b, |(orig, _)| *orig);
+                        let map_a = |d: usize| ca.map_or(d, |(_, perm)| perm[d]);
+                        let map_b = |d: usize| cb.map_or(d, |(_, perm)| perm[d]);
+                        let new_dot = crate::program::Dot {
+                            batch: dot.batch.iter().map(|&(i, j)| (map_a(i), map_b(j))).collect(),
+                            contract: dot.contract.iter().map(|&(i, j)| (map_a(i), map_b(j))).collect(),
+                            ..dot.clone()
+                        };
+                        let (sa, sb, sd) = (&program.values[new_a], &program.values[new_b], &program.values[dst]);
+                        if crate::kernel::on_tensor_cores(&new_dot, sa, sb, sd)
+                            && crate::kernel::kernel_order(&new_dot, sa.dims.len(), sb.dims.len()).is_some()
+                        {
+                            node.op = Op::Dot(new_dot);
+                            node.operands = vec![new_a, new_b];
+                            break;
+                        }
+                    }
+                }
+            }
             // An optimizer may select a whole parameter bank against its old value. A
             // uniform predicate or identical alternatives need no data from the other arm.
             // Resolve the name here, before donation and before the last-use analysis.
