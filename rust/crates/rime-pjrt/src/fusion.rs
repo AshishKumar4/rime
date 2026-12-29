@@ -687,6 +687,8 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
         Op::DynamicUpdateSlice => Some(opaque("dynamic-update-slice")),
         Op::DynamicSlice => Some(opaque("dynamic-slice")),
         Op::Pad { .. } => Some(opaque("pad")),
+        Op::Gather(_) => Some(opaque("gather")),
+        Op::Reverse { .. } => Some(opaque("reverse")),
         _ => None,
     };
     found.unwrap_or_else(|| opaque("opaque"))
