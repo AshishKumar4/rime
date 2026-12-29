@@ -2430,18 +2430,15 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             };
             let gr_cot = {
                 let mut b = HookBuilder::new(4);
-                for s in 0..4u8 {
-                    let ls = b.lane(s).unwrap();
-                    let rs = b
-                        .side(
-                            HookDtype::Bf16,
-                            HookIndex {
-                                group: false,
-                                row: HookAxis::EACH,
-                                col: HookAxis::Part { at: s, count: 4 },
-                            },
-                        )
-                        .unwrap();
+                let side = b
+                    .declare(
+                        HookDtype::Bf16,
+                        HookIndex { group: false, row: HookAxis::EACH, col: HookAxis::Parts(4) },
+                    )
+                    .unwrap();
+                for s in 0..4u16 {
+                    let ls = b.lane(s as u8).unwrap();
+                    let rs = b.entry(side, s).unwrap();
                     let sum = b.binary(HookBinary::Add, ls, rs).unwrap();
                     b.output(sum, HookDtype::Bf16).unwrap();
                 }

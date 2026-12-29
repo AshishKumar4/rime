@@ -7778,14 +7778,15 @@ mod tests {
             };
             let cot_parted = {
                 let mut b = Builder::new(ways as u8);
-                for s in 0..ways as u8 {
-                    let ls = b.lane(s).unwrap();
-                    let rs = b
-                        .side(
-                            HookDtype::Bf16,
-                            Index { group: false, row: Axis::EACH, col: Axis::Part { at: s, count: ways as u8 } },
-                        )
-                        .unwrap();
+                let side = b
+                    .declare(
+                        HookDtype::Bf16,
+                        Index { group: false, row: Axis::EACH, col: Axis::Parts(ways as u16) },
+                    )
+                    .unwrap();
+                for s in 0..ways as u16 {
+                    let ls = b.lane(s as u8).unwrap();
+                    let rs = b.entry(side, s).unwrap();
                     let sum = b.binary(Binary::Add, ls, rs).unwrap();
                     b.output(sum, HookDtype::Bf16).unwrap();
                 }
@@ -7831,6 +7832,34 @@ mod tests {
                     .clone()
             };
             assert_eq!(run_fwd_pro(0), run_fwd_pro(2), "hooked fwd streams_prologue vector vs scalar drift");
+
+            // (a2) `ways == 1` forward BF16 + `streams_prologue` verifies `!%p_vnxt` early exit
+            //      never reads unwritten prefetch registers.
+            let w1_spec = mk_gr(ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16, 1, 32, cols as u32);
+            let w1_pro = emit_gated_read_ptx_with_facts(
+                w1_spec,
+                GatedReadHooks { streams_prologue: Some(&pro_prog), cotangent: None },
+                facts,
+            )
+            .unwrap();
+            let run_w1 = |shift_st: usize| {
+                let w1_up = encode(ReductionIoDType::Bf16, &up_v[..rows * cols]);
+                let w1_st = encode(ReductionIoDType::Bf16, &st_v[..rows * cols]);
+                let w1_sc = encode(ReductionIoDType::F32, &sc_v[..cols]);
+                let bufs = vec![w1_up, prepend(shift_st, &w1_st), w1_sc, vec![0u8; rows * cols * 2]];
+                let params = [
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", if shift_st > 0 { ParamVal::BufFrom(1, shift_st) } else { ParamVal::Buf(1) }),
+                    ("p_hook_a0", ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ];
+                run_ptx_grid(&w1_pro.ptx_text, [rows as u32, 1], w1_pro.threads_per_block, w1_pro.smem_bytes, &params, bufs)
+                    .buffers[3]
+                    .clone()
+            };
+            assert_eq!(run_w1(0), run_w1(2), "ways=1 hooked fwd streams_prologue vector vs scalar drift");
 
             // (b) Backward BF16 + `streams_prologue` + `has_other` + `Parted(Bf16)` cotangent:
             //     aligned v4 vs ONLY `p_hook_o0` shifted by 2 bytes.

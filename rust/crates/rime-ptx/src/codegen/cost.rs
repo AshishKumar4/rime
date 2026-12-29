@@ -48,7 +48,8 @@ use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
-    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan, gated_read_vec_elems,
+    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan,
+    gated_read_runtime_vec_elems,
 };
 use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
@@ -6626,15 +6627,17 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let cot_packed = if plan.vec_elems > 1
+            let runtime_v =
+                gated_read_runtime_vec_elems(spec, opts, plan.threads_per_block, cols, *facts);
+            let cot_packed = if runtime_v > 1
                 && let Some(cot_bpe) = opts.cotangent_out_bytes_per_elem
             {
-                (spec.ways * spec.io_dtype.element_bytes() + cot_bpe) * plan.vec_elems / 4
+                (spec.ways * spec.io_dtype.element_bytes() + cot_bpe) * runtime_v / 4
             } else {
                 0
             };
             let live_regs = if cot_packed > 0 {
-                (48 + cot_packed).min(128)
+                (48 + opts.cotangent_narrow_out_slots + cot_packed).min(facts.thread_registers)
             } else {
                 (spec.ways * 4 + 32).min(128)
             };
@@ -7158,11 +7161,13 @@ fn row_candidate_warps(
         RowPriceSpec::MhcStreamMix(sm, _) => {
             pow2(cols.div_ceil(mhc_stream_mix_vec_elems(sm) * 32))
         }
-        RowPriceSpec::GatedRead(gr, opts) => {
-            let vlen = gated_read_vec_elems(gr, opts);
-            let width = if cols.is_multiple_of(vlen) { vlen } else { 1 };
-            pow2(cols.div_ceil(width * 32))
-        }
+        RowPriceSpec::GatedRead(gr, opts) => [1u32, 2, 4, 8, 16, 32]
+            .into_iter()
+            .filter(|&w| {
+                let width = gated_read_runtime_vec_elems(gr, opts, w * 32, cols, *facts);
+                w <= max_warps && w <= cols.div_ceil(width * 32).max(1)
+            })
+            .collect(),
         RowPriceSpec::BlockQuantize { spec: bq, .. } => {
             pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
         }
@@ -9067,6 +9072,14 @@ mod tests {
             gr_unvec_s,
             "unpinned scalar hooked GatedRead quote must match its resolved geometry ({gr_unvec_chosen:?})"
         );
+        // Non-divisible `cols = 255` takes scalar fallback (`runtime_vec = 1`) and must NOT charge
+        // packed cotangent registers, whereas divisible `cols = 256` charges packed registers.
+        let (_, _, _, _, regs_256) =
+            row_launch_work(RowPriceSpec::GatedRead(gr_spec, gr_f32_cot_opts), 512, 256, &sm103).unwrap();
+        let (_, _, _, _, regs_255) =
+            row_launch_work(RowPriceSpec::GatedRead(gr_spec, gr_f32_cot_opts), 512, 255, &sm103).unwrap();
+        assert!(regs_256 > regs_255, "divisible cols must bill packed cotangent regs while scalar fallback does not ({regs_256} vs {regs_255})");
+        assert_eq!(regs_255, 48);
         // Independent byte-traffic witness: backward BF16 `[512, 256]` (4 streams) replacing the
         // `[512, 1024]` `d_streams` store with a `[512, 256]` BF16 `Row` cotangent output saves
         // exactly `512 * 256 * (4 - 1) * 2 = 786,432 B`, while adding a `[512, 4, 256]` `Parted`

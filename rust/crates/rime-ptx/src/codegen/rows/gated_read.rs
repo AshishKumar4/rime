@@ -88,6 +88,8 @@ pub struct GatedReadPriceOpts {
     pub cotangent_out_bytes_per_elem: Option<u32>,
     /// Max element byte width across vectorizable (`Bf16`/`F16`/`F32`) cotangent outputs (`0` when none).
     pub cotangent_vec_max_bytes: u32,
+    /// Number of narrow (16-bit) cotangent output lanes needing an even-element staging float.
+    pub cotangent_narrow_out_slots: u32,
     /// True when any cotangent output has a non-vectorizable dtype (outside `Bf16`/`F16`/`F32`).
     pub cotangent_unvectorizable: bool,
     /// Total distinct bytes read by cotangent hook side operands across `[rows, cols]`.
@@ -119,6 +121,7 @@ impl GatedReadHooks<'_> {
         if let Some((_, outs)) = self.cotangent {
             let mut out_bytes = 0u32;
             let mut max_elem = 0u32;
+            let mut narrow_slots = 0u32;
             let mut unvec = false;
             for &out in outs {
                 let (lanes, dt) = match out {
@@ -128,22 +131,52 @@ impl GatedReadHooks<'_> {
                 };
                 out_bytes = out_bytes.saturating_add(lanes.saturating_mul(dt.bytes()));
                 match hook_out_io_dtype(dt) {
-                    Some(io) => max_elem = max_elem.max(io.element_bytes()),
+                    Some(io) => {
+                        let eb = io.element_bytes();
+                        max_elem = max_elem.max(eb);
+                        if eb < 4 {
+                            narrow_slots = narrow_slots.saturating_add(lanes);
+                        }
+                    }
                     None => unvec = true,
                 }
             }
             opts.cotangent_out_bytes_per_elem = Some(out_bytes);
             opts.cotangent_vec_max_bytes = max_elem;
+            opts.cotangent_narrow_out_slots = narrow_slots;
             opts.cotangent_unvectorizable = unvec;
         }
         opts
     }
 }
 
-/// Vector width (`4` or `8` for contiguous BF16/F16/F32 forward/backward, including hooked
-/// `streams_prologue` and register-bounded `cotangent` outputs; `1` otherwise) shared between
-/// [`emit_gated_read_ptx_with_facts`], [`gated_read_launch_plan`], and cost-model warp selection.
-pub(crate) const fn gated_read_vec_elems(spec: GatedReadSpec, opts: GatedReadPriceOpts) -> u32 {
+/// Hardware-derived packed-register budget for vectorized `cotangent` outputs at `threads`
+/// targeting 2 CTAs/SM for `threads <= 512` (`block_registers / (threads * target_cta)`).
+const fn gated_read_packed_reg_budget(
+    opts: GatedReadPriceOpts,
+    threads: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    let target_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
+    let denom = threads.saturating_mul(target_cta);
+    let per_thread = if denom > 0 {
+        let by_block = facts.block_registers / denom;
+        if by_block < facts.thread_registers { by_block } else { facts.thread_registers }
+    } else {
+        facts.thread_registers
+    };
+    per_thread.saturating_sub(48u32.saturating_add(opts.cotangent_narrow_out_slots))
+}
+
+/// Compile-time vector width (`4` or `8` for contiguous BF16/F16/F32 forward/backward, including
+/// hooked `streams_prologue` and hardware-register-bounded `cotangent` outputs; `1` otherwise)
+/// shared between [`emit_gated_read_ptx_with_facts`], [`gated_read_launch_plan`], and `cost.rs`.
+pub(crate) const fn gated_read_vec_elems(
+    spec: GatedReadSpec,
+    opts: GatedReadPriceOpts,
+    threads: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
     if spec.run_cols > 0 || opts.cotangent_unvectorizable {
         return 1;
     }
@@ -161,15 +194,29 @@ pub(crate) const fn gated_read_vec_elems(spec: GatedReadSpec, opts: GatedReadPri
     let Some(cot_bpe) = opts.cotangent_out_bytes_per_elem else {
         return base_v;
     };
+    let budget = gated_read_packed_reg_budget(opts, threads, facts);
     let per_col_bytes = spec.ways * io_b + cot_bpe;
     let mut v = base_v;
     while v >= 4 {
-        if (per_col_bytes * v) / 4 <= 64 {
+        if (per_col_bytes * v) / 4 <= budget {
             return v;
         }
         v /= 2;
     }
     1
+}
+
+/// Runtime effective vector width for `cols` columns (`v` when `cols % v == 0`, else scalar `1`),
+/// shared across launch warp derivation, `cost.rs` register pricing, and warp candidate filtering.
+pub(crate) const fn gated_read_runtime_vec_elems(
+    spec: GatedReadSpec,
+    opts: GatedReadPriceOpts,
+    threads: u32,
+    cols: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    let v = gated_read_vec_elems(spec, opts, threads, facts);
+    if cols > 0 && cols.is_multiple_of(v) { v } else { 1 }
 }
 
 /// Validates static `GatedReadSpec` parameters and derives the launch plan for `opts`
@@ -196,13 +243,14 @@ pub(crate) fn gated_read_launch_plan(
         spec.threads_per_block,
         facts,
     )?;
-    let vlen = gated_read_vec_elems(spec, opts);
-    let warps = if spec.threads_per_block == 0 && spec.row_width_hint > 0 {
-        let width = if spec.row_width_hint.is_multiple_of(vlen) { vlen } else { 1 };
-        plan.warps_per_block.min(spec.row_width_hint.div_ceil(width * 32).max(1))
-    } else {
-        plan.warps_per_block
-    };
+    let mut warps = plan.warps_per_block;
+    if spec.threads_per_block == 0 && spec.row_width_hint > 0 {
+        for _ in 0..2 {
+            let width = gated_read_runtime_vec_elems(spec, opts, warps * 32, spec.row_width_hint, facts);
+            warps = plan.warps_per_block.min(spec.row_width_hint.div_ceil(width * 32).max(1));
+        }
+    }
+    let vlen = gated_read_vec_elems(spec, opts, warps * 32, facts);
     Ok(RowLaunchPlan {
         threads_per_block: warps * 32,
         warps_per_block: warps,
@@ -917,6 +965,7 @@ pub fn emit_gated_read_ptx_with_facts(
             emit_prefetch_pair(&mut body, "%r_pu", "%r_ps");
             body.push("L_vnopf:".into());
             emit_stream_body(&mut body, "%r_vu", "%r_vs", true, None, None);
+            body.push("@!%p_vnxt bra L_vse;".into());
             for w in 0..up_words {
                 body.push(format!("mov.b32 %r_vu{w}, %r_pu{w};"));
             }
