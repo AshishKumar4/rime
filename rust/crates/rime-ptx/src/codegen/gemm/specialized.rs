@@ -3024,7 +3024,7 @@ fn build_batched_small_simt(
                 "%rd_tmp", "%rd_ptr", "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),
-        PtxRegDecl { ty: PtxType::F32, names: f32_regs },
+        PtxRegDecl::Named { ty: PtxType::F32, names: f32_regs },
     ];
     PtxKernel {
         name: kernel_name,

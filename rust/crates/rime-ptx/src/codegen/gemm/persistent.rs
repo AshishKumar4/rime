@@ -4183,7 +4183,7 @@ fn plan_pair<'a>(
     };
     let mut sums_spec = sums_spec;
     let mut partial_splits = 1u32;
-    let seconds = |tile, pair, split_kind| {
+    let seconds = |tile: &GemmLaunchPlan, pair: bool, split_kind: crate::codegen::cost::SplitPriceKind| {
         crate::codegen::cost::gemm_product_seconds_for_split(
             &spec.req,
             tile,

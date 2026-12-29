@@ -2761,7 +2761,7 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
                     break;
                 }
             }
-            let Some((win_coeff, win_intervals)) = cluster_write_slab else {
+            let Some((win_coeff, ref win_intervals)) = cluster_write_slab else {
                 return Err(AffineError::Defect(format!(
                     "uninitialized producer scratch {s} lacks a disjoint, wrap-free, common-stride affine tiling of all {total_bytes} B on grid {:?}",
                     launch.grid
@@ -2821,14 +2821,20 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
                 };
                 span = next;
             }
-            cluster_write_slab = Some((stride, min_b, max_e));
+            cluster_write_slab = Some((stride, vec![(min_b, max_e)]));
         }
 
         if multi_cluster
-            && let Some((write_stride, slab_lo, slab_hi)) = cluster_write_slab
+            && let Some((write_stride, ref win_intervals)) = cluster_write_slab
             && let Some(reads) = ctx.may_reads.get(&buf)
         {
-            check_reads_race_free(s, reads, write_stride, slab_lo, slab_hi, fixed_axes, concrete_idx)?;
+            if let &[(slab_lo, slab_hi)] = win_intervals.as_slice() {
+                check_reads_race_free(s, reads, write_stride, slab_lo, slab_hi, fixed_axes, concrete_idx)?;
+            } else {
+                return Err(AffineError::Defect(format!(
+                    "scratch {s} has multi-interval strided writes and concurrent reads across clusters"
+                )));
+            }
         }
     }
 
