@@ -483,6 +483,7 @@ impl AttentionCodegenSpec {
             family,
             dtype: self.dtype,
             block_q: self.block_q,
+            tile_tokens: self.tile_tokens(),
             block_kv: self.block_kv,
             head_cols: self.head_cols(),
             value_cols: self.value_cols(),
@@ -4630,6 +4631,7 @@ struct BlackwellFwdSmem {
     stage_kv_off: u32,
     s_kv_off: u32,
     v_bits_off: u32,
+    v_bits_shift: u32,
     v_kids_off: u32,
     v_uni_off: u32,
     q_off: u32,
@@ -4679,6 +4681,7 @@ pub(crate) struct BlackwellFwdLayoutInput {
     pub family: NvidiaIsaFamily,
     pub dtype: MmaDType,
     pub block_q: u32,
+    pub tile_tokens: u32,
     pub block_kv: u32,
     pub head_cols: u32,
     pub value_cols: u32,
@@ -4719,7 +4722,6 @@ fn split_kv_d256_for_input(input: BlackwellFwdLayoutInput) -> bool {
         && !input.has_rounds
         && !input.shares
         && !input.has_codes
-        && !input.has_prologue
         && input.head_cols == 256
         && value_part(false, input.value_cols) == 256
         && input.dtype.element_bits() == 16
@@ -4875,8 +4877,10 @@ impl BlackwellFwdSmem {
         let s_kv_off = stage_kv_off.checked_add(if skip_bits { 4u32.checked_mul(k_stages)? } else { 0 })?;
         let after_kv = s_kv_off.checked_add(if skip_bits { 4u32.checked_mul(slots)? } else { 0 })?;
         let has_ids = fwd_sparse_meta && input.has_key_ids;
+        let v_bits_stage = input.tile_tokens.max(1).div_ceil(32).next_power_of_two() * 256;
+        let v_bits_shift = v_bits_stage.trailing_zeros();
         let v_bits_off = align_up(after_kv, 16);
-        let v_kids_off = v_bits_off.checked_add(if fwd_sparse_meta { v_stages.checked_mul(1024)? } else { 0 })?;
+        let v_kids_off = v_bits_off.checked_add(if fwd_sparse_meta { v_stages.checked_mul(v_bits_stage)? } else { 0 })?;
         let v_uni_off = align_up(v_kids_off.checked_add(if has_ids { v_stages.checked_mul(256)? } else { 0 })?, 8);
         let header_end = v_uni_off.checked_add(if has_ids { v_stages.checked_mul(8)? } else { 0 })?;
 
@@ -4924,6 +4928,7 @@ impl BlackwellFwdSmem {
             stage_kv_off,
             s_kv_off,
             v_bits_off,
+            v_bits_shift,
             v_kids_off,
             v_uni_off,
             q_off,
@@ -5026,7 +5031,7 @@ fn emit_publish_fwd_sparse_meta(
 ) {
     let q_iters = spec.tile_tokens().div_ceil(32);
     body.extend([
-        format!("shl.b32 %r_bt_t, {stage_reg}, 10;"),
+        format!("shl.b32 %r_bt_t, {stage_reg}, {};", smem.v_bits_shift),
         "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
         "shl.b32 %r_bt_v, %r_lane, 3;".into(),
         "add.u32 %r_bt_t, %r_bt_t, %r_bt_v;".into(),
@@ -6859,7 +6864,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             ]);
         }
         body.extend([
-            "shl.b32 %r_bt_t, %r_sm_stage, 10;".into(),
+            format!("shl.b32 %r_bt_t, %r_sm_stage, {};", smem_cfg.v_bits_shift),
             "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
         ]);
         if spec.packed_heads > 1 {

@@ -4120,16 +4120,29 @@ pub fn plan_grouped_gmm_called(
         legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
         Ok(())
     };
-    let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
-        req,
-        &facts,
-        (spec.b_kn, spec.b_parts),
-        hooks.reads(),
-        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        spec.epilogue_scales.has_b_column_scales || hooks.epilogue().is_some(),
-        None,
-        admit_plan,
-    )?;
+    let (plan, b_kn_swz) = if is_weight_only
+        && let Ok((own_plan, own_swz)) = crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout(
+            req,
+            facts,
+            (spec.b_kn, spec.b_parts),
+            hooks.reads(),
+        )
+        && admit_plan(&own_plan, own_swz).is_ok()
+    {
+        (own_plan, own_swz)
+    } else {
+        let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
+            req,
+            &facts,
+            (spec.b_kn, spec.b_parts),
+            hooks.reads(),
+            crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+            spec.epilogue_scales.has_b_column_scales || hooks.epilogue().is_some(),
+            None,
+            admit_plan,
+        )?;
+        (plan, b_kn_swz)
+    };
     let exec_family = if is_weight_only && plan.tmem_columns == 0 {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {

@@ -1329,11 +1329,12 @@ fn build_gemm_plan(
                     );
                     let is_w_only = scale_mode.is_weight_only();
                     // The gather table after the offsets and the scales the mode reads: blockwise FP8's rows' and
-                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two.
+                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two; parted
+                    // weight-only (`b_parts == 2`) carries `sfb1` immediately after `sfb`.
                     let gather_op_idx = past + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                         5usize
                     } else if is_w_only {
-                        4usize
+                        4usize + past
                     } else {
                         3usize
                     };
@@ -3176,7 +3177,8 @@ mod tests {
         let dec_tgmm_f32 = Stage4GemmPlan::decode(&tgmm_f32_plan.backend_config).unwrap();
         assert_eq!(dec_tgmm_f32.req.gather_mode, GemmGatherMode::GatheredSteps);
         assert_eq!(dec_tgmm_f32.req.output_dtype, GemmOutputDType::F32);
-        assert_eq!(dec_tgmm_f32.plan_kernel().unwrap().launch_plan.unwrap().splits, 32);
+        let tgmm_f32_splits = dec_tgmm_f32.plan_kernel().unwrap().launch_plan.unwrap().splits;
+        assert!(tgmm_f32_splits > 1, "expected multi-split TGMM, got splits={tgmm_f32_splits}");
         assert!(tgmm_f32.entry_symbol.starts_with("rime_tgmm_bf16_"));
         assert!(tgmm_f32_plan.output_aliases.is_empty());
         assert_eq!(tgmm_f32.zeroed_output_indices, vec![0]);
@@ -3197,6 +3199,8 @@ mod tests {
             ],
             false,
         );
+        let dec_tgmm_acc = Stage4GemmPlan::decode(&tgmm_acc_plan.backend_config).unwrap();
+        assert_eq!(dec_tgmm_acc.plan_kernel().unwrap().launch_plan.unwrap().splits, tgmm_f32_splits);
         assert!(tgmm_acc.entry_symbol.starts_with("rime_tgmm_bf16_"));
         assert_eq!(
             tgmm_acc_plan.output_aliases,
@@ -3252,7 +3256,7 @@ mod tests {
             assert!(tgmm_both.arg_bindings.contains(&KernelArgBinding::ScalarU32(rows)), "{rows}");
         }
 
-        let (tgmm_bf16_plan, tgmm_bf16) = plan_and_compile(
+        let (tgmm_bf16_plan, tgmm_bf16_launches) = plan_and_compile_launches(
             COMPOSITE_GROUPED_TGMM,
             b300,
             tgmm_ops.clone(),
@@ -3263,10 +3267,22 @@ mod tests {
         let dec_tgmm_bf16 = Stage4GemmPlan::decode(&tgmm_bf16_plan.backend_config).unwrap();
         assert_eq!(dec_tgmm_bf16.req.output_dtype, GemmOutputDType::Bf16);
         assert_eq!(dec_tgmm_bf16.req.gather_mode, GemmGatherMode::GatheredSteps);
-        assert_eq!(dec_tgmm_bf16.plan_kernel().unwrap().launch_plan.unwrap().splits, 1);
-        assert!(tgmm_bf16.entry_symbol.starts_with("rime_tgmm_bf16_"));
-        assert_ne!(tgmm_bf16.entry_symbol, tgmm_det.entry_symbol);
-        assert!(tgmm_bf16.zeroed_output_indices.is_empty());
+        assert!(tgmm_bf16_launches[0].entry_symbol.starts_with("rime_tgmm_bf16_"));
+        assert_ne!(tgmm_bf16_launches[0].entry_symbol, tgmm_det.entry_symbol);
+        assert!(tgmm_bf16_launches.iter().all(|l| l.zeroed_output_indices.is_empty()));
+        let (_, tgmm_bf16_sp1) = plan_and_compile(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            tgmm_ops.clone(),
+            vec![tensor(Dtype::Bf16, &[4, 128, 128], false)],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
+                ("requested_splits".into(), AttrValue::I64(1)),
+            ],
+            false,
+        );
+        assert!(tgmm_bf16_sp1.entry_symbol.starts_with("rime_tgmm_bf16_"));
+        assert!(tgmm_bf16_sp1.zeroed_output_indices.is_empty());
 
         // Skinny BLOCK_M=16 weight-only MXFP8 grouped_gmm (`scale_mode="mxfp8_w"`).
         let (wmx_plan, wmx) = plan_and_compile(

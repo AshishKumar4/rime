@@ -2927,18 +2927,64 @@ pub fn emit_gather_row_ptx_with_facts(
                     body.push(format!("mov.f32 %f_ga{e}, 0f00000000;"));
                 }
             }
-            for k in 0..routes {
-                body.push(format!("@%p_inv{k} bra L_gcv_sk_{k};"));
-                body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_coff;"));
-                emit_vec_load_to(&mut body, spec.io_dtype, "%f_gv", sum_vlen);
-                for e in 0..sum_vlen {
-                    if spec.has_weights {
-                        body.push(format!("fma.rn.f32 %f_ga{e}, %f_gv{e}, %f_rw{k}, %f_ga{e};"));
-                    } else {
-                        body.push(format!("add.f32 %f_ga{e}, %f_ga{e}, %f_gv{e};"));
+            let batch_16 = routes >= 2 && spec.io_dtype != ReductionIoDType::F32;
+            let batch_routes = if batch_16 { routes.min(4) } else { 0 };
+            let words_per_route = sum_vlen / 2;
+            if batch_16 {
+                let cvt_op = if spec.io_dtype == ReductionIoDType::Bf16 { "cvt.f32.bf16" } else { "cvt.f32.f16" };
+                for kb in (0..routes).step_by(batch_routes as usize) {
+                    let kend = (kb + batch_routes).min(routes);
+                    // Issue up to 4 independent route vector loads in flight before unpacking/accumulating.
+                    for k in kb..kend {
+                        let b = k - kb;
+                        let w0 = b * words_per_route;
+                        body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_coff;"));
+                        if words_per_route == 4 {
+                            body.push(format!(
+                                "@!%p_inv{k} ld.global.v4.b32 {{%b_gp{}, %b_gp{}, %b_gp{}, %b_gp{}}}, [%rd_ptr];",
+                                w0, w0 + 1, w0 + 2, w0 + 3
+                            ));
+                        } else {
+                            body.push(format!(
+                                "@!%p_inv{k} ld.global.v2.b32 {{%b_gp{}, %b_gp{}}}, [%rd_ptr];",
+                                w0, w0 + 1
+                            ));
+                        }
+                    }
+                    for k in kb..kend {
+                        let b = k - kb;
+                        let w0 = b * words_per_route;
+                        body.push(format!("@%p_inv{k} bra L_gcv_sk_{k};"));
+                        for p in 0..words_per_route {
+                            body.push(format!(
+                                "mov.b32 {{%h0, %h1}}, %b_gp{}; {cvt_op} %f_gv{}, %h0; {cvt_op} %f_gv{}, %h1;",
+                                w0 + p, 2 * p, 2 * p + 1
+                            ));
+                        }
+                        for e in 0..sum_vlen {
+                            if spec.has_weights {
+                                body.push(format!("fma.rn.f32 %f_ga{e}, %f_gv{e}, %f_rw{k}, %f_ga{e};"));
+                            } else {
+                                body.push(format!("add.f32 %f_ga{e}, %f_ga{e}, %f_gv{e};"));
+                            }
+                        }
+                        body.push(format!("L_gcv_sk_{k}:"));
                     }
                 }
-                body.push(format!("L_gcv_sk_{k}:"));
+            } else {
+                for k in 0..routes {
+                    body.push(format!("@%p_inv{k} bra L_gcv_sk_{k};"));
+                    body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_coff;"));
+                    emit_vec_load_to(&mut body, spec.io_dtype, "%f_gv", sum_vlen);
+                    for e in 0..sum_vlen {
+                        if spec.has_weights {
+                            body.push(format!("fma.rn.f32 %f_ga{e}, %f_gv{e}, %f_rw{k}, %f_ga{e};"));
+                        } else {
+                            body.push(format!("add.f32 %f_ga{e}, %f_ga{e}, %f_gv{e};"));
+                        }
+                    }
+                    body.push(format!("L_gcv_sk_{k}:"));
+                }
             }
             body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
             match (spec.out_dtype, sum_vlen) {
@@ -3128,6 +3174,9 @@ pub fn emit_gather_row_ptx_with_facts(
     if hoisted_sum {
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_vchk", "%r_vtmp", "%r_vcols"]));
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_gv0", "%b_gv1", "%b_gv2", "%b_gv3"]));
+        if routes >= 2 && spec.io_dtype != ReductionIoDType::F32 {
+            reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_gp", routes.min(4) * (sum_vlen / 2)));
+        }
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_ga", sum_vlen));
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_gv", sum_vlen));
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_src", routes));

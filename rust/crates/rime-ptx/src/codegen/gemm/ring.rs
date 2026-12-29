@@ -4536,11 +4536,18 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         .collect(),
         None => Vec::new(),
     };
-    let full_arrivals = 2 + 31 * copied.len() as u32;
-    let copies_land_async = copied.iter().any(|(copy, _)| copy.cp_async_bytes().is_some());
     let mn_atoms = mn_major.map(|(a, b)| {
         (stage_atom_bytes(req.dtype, a.swizzle, local_m), stage_atom_bytes(req.dtype, b.swizzle, local_n))
     });
+    // Complete interior MN-major TMA steps (`%r_send - %r_t >= tile_k`) need no AUX zeroing; TMA
+    // arrives directly on `full_bars` (count 1) while ragged final steps still relay through AUX.
+    let mn_direct_interior = uses_tma && !is_block_scaled_in && mn_atoms.is_some() && copied.is_empty();
+    let full_arrivals = if mn_direct_interior {
+        1
+    } else {
+        2 + 31 * copied.len() as u32
+    };
+    let copies_land_async = copied.iter().any(|(copy, _)| copy.cp_async_bytes().is_some());
     let desc_sf_template = encode_tcgen05_smem_desc(0, 128, 128, 0, SwizzleMode::None);
     let k_unit = req.dtype.tcgen05_k();
     let k_subtiles = (tile_k / k_unit).max(1);
@@ -4745,7 +4752,14 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
 
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
+        if mn_direct_interior {
+            body.push("sub.u32 %r_tmp, %r_send, %r_t;".into());
+            body.push(format!("setp.ge.u32 %p_v, %r_tmp, {tile_k};"));
+            body.push("selp.u32 %r_bar, %r_full_bars, %r_tmad_bars, %p_v;".into());
+            body.push("add.u32 %r_bar, %r_bar, %r_boff;".into());
+        } else {
+            body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
+        }
         body.push(format!(
             "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"
         ));
@@ -4905,6 +4919,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     } else {
         body.push("sub.u32 %r_tid, %r_tid, 192;".into());
         body.push("mov.u32 %r_gstep, 0;".into());
+        if mn_direct_interior {
+            body.push("mov.u32 %r_tstep, 0;".into());
+        }
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_par, 0;".into());
         emit_tgmm_init(&mut body);
@@ -4916,7 +4933,21 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
         body.push("@%p_kdone bra L_AUX_NEXT;".into());
 
-        if uses_tma {
+        if mn_direct_interior {
+            body.push("sub.u32 %r_tmp, %r_send, %r_t;".into());
+            body.push(format!("setp.ge.u32 %p_v, %r_tmp, {tile_k};"));
+            body.push("@%p_v bra L_AUX_STEP_NEXT;".into());
+            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+            body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
+            body.push("shr.u32 %r_epar, %r_tstep, %r_stage;".into());
+            body.push("and.b32 %r_epar, %r_epar, 1;".into());
+            body.push("L_AUX_SPIN_TMA:".into());
+            body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_epar;".into());
+            body.push("@!%p_wait bra L_AUX_SPIN_TMA;".into());
+            body.push("mov.u32 %r_tmp, 1;".into());
+            body.push("shl.b32 %r_tmp, %r_tmp, %r_stage;".into());
+            body.push("xor.b32 %r_tstep, %r_tstep, %r_tmp;".into());
+        } else if uses_tma {
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
             body.push("L_AUX_SPIN_TMA:".into());
@@ -5021,12 +5052,22 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         }
 
         body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.warp.sync 0xffffffff;".into());
-        body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-        body.push("L_AUX_ARR_DONE:".into());
+        if mn_direct_interior {
+            body.push("bar.sync 2, 64;".into());
+            body.push("setp.eq.u32 %p_v, %r_tid, 0;".into());
+            body.push("@!%p_v bra L_AUX_STEP_NEXT;".into());
+            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+            body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
+            body.push("L_AUX_STEP_NEXT:".into());
+        } else {
+            body.push("bar.warp.sync 0xffffffff;".into());
+            body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
+            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+            body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
+            body.push("L_AUX_ARR_DONE:".into());
+        }
 
         body.push("add.u32 %r_gstep, %r_gstep, 1;".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());

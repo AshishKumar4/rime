@@ -718,6 +718,26 @@ pub(super) enum ProductOutput {
 /// 16-bit slice (`n <= 64`, 8-element aligned), stages through shared memory and streams 128-bit coalesced
 /// `st.global.v4.b32` stores (100% L2 sectors instead of scattered 4-byte fragment stores).
 #[allow(clippy::too_many_arguments)]
+/// Derives a safe `.minnctapersm` target for 128-thread `mma.sync` chunked recurrence kernels
+/// (`fwd_wu`, `fwd_o`, `fwd_h`, `cwu_bwd`) bounded simultaneously by SMEM residency, register
+/// budget (`reg_floor` regs/thread), and resident thread capacity.
+fn chunk_min_cta_per_sm(
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    smem_bytes: u32,
+    reg_floor: u32,
+    max_ctas: u32,
+) -> u32 {
+    if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return 1;
+    }
+    let cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
+    let by_smem = facts.smem_per_sm / cta_smem;
+    let by_regs = facts.block_registers / (THREADS * reg_floor).max(1);
+    let by_thr = facts.resident_threads / THREADS;
+    by_smem.min(by_regs).min(by_thr).min(max_ctas).max(1)
+}
+
 pub(super) fn emit_store_product_staged(
     body: &mut Vec<String>,
     core_matrix: bool,
@@ -729,39 +749,82 @@ pub(super) fn emit_store_product_staged(
     output: ProductOutput,
     scratch: Option<(&str, u32, &str)>,
 ) {
+    emit_store_product_staged_strip(
+        body,
+        core_matrix,
+        dtype,
+        n,
+        n,
+        col_off,
+        width,
+        stride,
+        output,
+        scratch,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_store_product_staged_strip(
+    body: &mut Vec<String>,
+    core_matrix: bool,
+    dtype: MmaDType,
+    n: u32,
+    strip_cols: u32,
+    col_off: u32,
+    width: u32,
+    stride: u64,
+    output: ProductOutput,
+    scratch: Option<(&str, u32, &str)>,
+) {
+    let strip = strip_cols.min(n);
     if let Some((scratch_reg, threads, tag)) = scratch
         && output != ProductOutput::Wide
         && n > 0
         && n <= CHUNK
-        && n.is_multiple_of(8)
+        && strip > 0
+        && strip.is_multiple_of(8)
+        && n.is_multiple_of(strip)
         && col_off.is_multiple_of(8)
         && stride.is_multiple_of(8)
         && col_off + n <= width
     {
         let pack = gram::pack_instruction(dtype);
-        for g in 0..(n / 8) {
-            for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
-                let f = g * 4 + ri * 2;
-                body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
-                if output == ProductOutput::Negated {
-                    body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
-                }
-                body.push(format!("add.u32 %r_dc, %r_c2, {};", g * 8));
-                body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
-                emit_tile_addr(body, core_matrix, scratch_reg, row, "%r_lcb", n * 2);
-                body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+        let groups_per_strip = strip / 8;
+        for (pass, sub) in (0..n).step_by(strip as usize).enumerate() {
+            if pass > 0 {
+                body.push("bar.sync 0;".into());
             }
+            let g0 = sub / 8;
+            for lg in 0..groups_per_strip {
+                let g = g0 + lg;
+                for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
+                    let f = g * 4 + ri * 2;
+                    body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                    if output == ProductOutput::Negated {
+                        body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
+                    }
+                    body.push(format!("add.u32 %r_dc, %r_c2, {};", lg * 8));
+                    body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                    emit_tile_addr(body, core_matrix, scratch_reg, row, "%r_lcb", strip * 2);
+                    body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+                }
+            }
+            body.push("bar.sync 0;".into());
+            let pass_tag = if strip == n {
+                tag.to_string()
+            } else {
+                format!("{tag}_S{pass}")
+            };
+            emit_each_element(body, CHUNK, groups_per_strip, threads, &pass_tag, |body| {
+                body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
+                emit_tile_addr(body, core_matrix, scratch_reg, "%r_lr", "%r_lcb", strip * 2);
+                body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
+                body.push(format!("add.u32 %r_dc, %r_lc, {};", (col_off + sub) / 8));
+                emit_row_address(body, "%rd_dst", "%r_lr", stride * 2, "%r_dc", 16);
+                body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
+                body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+            });
         }
-        body.push("bar.sync 0;".into());
-        emit_each_element(body, CHUNK, n / 8, threads, tag, |body| {
-            body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
-            emit_tile_addr(body, core_matrix, scratch_reg, "%r_lr", "%r_lcb", n * 2);
-            body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
-            body.push(format!("add.u32 %r_dc, %r_lc, {};", col_off / 8));
-            emit_row_address(body, "%rd_dst", "%r_lr", stride * 2, "%r_dc", 16);
-            body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
-            body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-        });
         return;
     }
     emit_store_product(body, dtype, n, col_off, width, stride, output);
@@ -1094,11 +1157,12 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         reg_decls.extend(gram::registers());
     }
     reg_decls.extend(inverse::registers(c));
+    let min_cta = chunk_min_cta_per_sm(family, facts, layout.total_bytes, 160, 3);
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardWeighted,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cfwd".into()),
         reg_decls,
         body,
@@ -1172,11 +1236,15 @@ fn plan_chunk_fwd_h_internal(
         .filter_map(|bv| {
             let (stages, layout) = (1..=buffers).rev().find_map(|stages| {
                 let mut layout = derive_chunk_fwd_h_layout(req.decay, req.delta_rule, spec.gated, dk, bv, stages).ok()?;
-                // Keep coalesced quads if the whole layout fits. Otherwise
-                // the product's registers can hold the live state, making
-                // room for a wider value slice or a second operand stage.
-                if layout.total_bytes > facts.max_smem_bytes {
-                    let bytes = carry_register_bytes(facts, req.decay, layout.h16_off - layout.h32_off);
+                // Keep small delta-rule carries (`<= 16 KiB`, `<= 32` FP32 regs/thread) directly in
+                // tensor-core accumulator registers to eliminate unswizzled FP32 SMEM carry
+                // read-modify-writes; larger carries (or forked/linear walks) move to registers only
+                // when the full SMEM layout exceeds device limits.
+                let carry_bytes = layout.h16_off - layout.h32_off;
+                if layout.total_bytes > facts.max_smem_bytes
+                    || (req.delta_rule && !spec.slots.forked() && carry_bytes <= 16 * 1024)
+                {
+                    let bytes = carry_register_bytes(facts, req.decay, carry_bytes);
                     layout.h16_off -= bytes;
                     layout.ring_off -= bytes;
                     layout.total_bytes -= bytes;
@@ -1754,6 +1822,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             let keys = slice_byte_offset(row, dk_pad * 2, true, core_matrix);
             carry.update(body, spec, row, ("%r_k_addr", keys, dk_pad * 2), Contribution::Write);
         }
+        if carry.direct() {
+            body.push("bar.sync 0;".into());
+        }
         if held > 0 {
             // 5. A storing document's last chunk leaves its final in its held slot (`%r_fstore`, read at the chunk's
             //    start), which a later document of the row enters.
@@ -1817,11 +1888,12 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     if carry.registers {
         reg_decls.push(PtxRegDecl::Named { ty: PtxType::F32, names: carry.names().collect() });
     }
+    let min_cta = chunk_min_cta_per_sm(family, facts, layout.total_bytes, if carry.registers { 184 } else { 144 }, 2);
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardState,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cfwd".into()),
         reg_decls,
         body,
@@ -1841,6 +1913,9 @@ pub struct ChunkFwdOLayout {
     pub h_off: u32,
     pub s_off: u32,
     pub store_off: Option<u32>,
+    /// Columns staged per pass into `store_off` (`CHUNK` when reusing retired `q_off`, `16` when
+    /// using the compact `2,048 B` trailing strip for `value_block > CHUNK`).
+    pub store_strip_cols: u32,
     pub total_bytes: u32,
 }
 
@@ -1850,16 +1925,18 @@ pub fn derive_chunk_fwd_o_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
-    derive_chunk_fwd_o_layout_for(decay, key_dim, value_block, false)
+    derive_chunk_fwd_o_layout_for(decay, key_dim, value_block, false, u32::MAX)
 }
 
 /// Derives `ChunkFwdOLayout`, reusing the retired `Q` tile as coalesced store-staging scratch when
-/// `!wide && value_block <= CHUNK` (`0` extra SMEM).
+/// `!wide && value_block <= CHUNK` (`0` extra SMEM), or appending a compact `64 × 16 × 2 = 2,048 B`
+/// strip when `!wide && value_block > CHUNK` fits within `max_smem` (preserving 3 CTAs/SM on B300).
 fn derive_chunk_fwd_o_layout_for(
     decay: DecayKind,
     key_dim: u32,
     value_block: u32,
     wide: bool,
+    max_smem: u32,
 ) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
     let (mut tiles, dk) = chunk_storage(key_dim)?;
     let q_off = tiles.tile(CHUNK, dk, 2)?;
@@ -1872,13 +1949,23 @@ fn derive_chunk_fwd_o_layout_for(
     let vn_off = output.tile(CHUNK, value_block, 2)?;
     let h_off = output.tile(dk, value_block, 2)?;
     tiles.overlay(output)?;
-    let store_off = if !wide && value_block <= CHUNK {
-        Some(q_off)
+    let (store_off, store_strip_cols) = if !wide && value_block <= CHUNK {
+        (Some(q_off), CHUNK)
+    } else if !wide && value_block > CHUNK {
+        let mut with_strip = tiles;
+        if let Ok(st_off) = with_strip.tile(CHUNK, 16, 2)
+            && with_strip.bytes() <= max_smem
+        {
+            tiles = with_strip;
+            (Some(st_off), 16)
+        } else {
+            (None, 0)
+        }
     } else {
-        None
+        (None, 0)
     };
     let total_bytes = tiles.bytes();
-    Ok(ChunkFwdOLayout { g_off, q_off, k_off, vn_off, h_off, s_off, store_off, total_bytes })
+    Ok(ChunkFwdOLayout { g_off, q_off, k_off, vn_off, h_off, s_off, store_off, store_strip_cols, total_bytes })
 }
 
 /// Plans a chunk's output launch of `spec` (`ChunkStage::O`) against `facts`: a CTA a chunk of a head's block of
@@ -1892,7 +1979,9 @@ fn plan_chunk_fwd_o_internal(
     let req = spec.req;
     let (bv, layout) = value_blocks(req)
         .find_map(|bv| {
-            let layout = derive_chunk_fwd_o_layout_for(req.decay, req.key_dim, bv, spec.wide).ok()?;
+            let layout = derive_chunk_fwd_o_layout_for(
+                req.decay, req.key_dim, bv, spec.wide, facts.max_smem_bytes,
+            ).ok()?;
             (layout.total_bytes <= facts.max_smem_bytes).then_some((bv, layout))
         })
         .ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
@@ -2204,14 +2293,24 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         let values = slice_byte_offset(off, bv * 2, true, core_matrix);
         emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, dk_pad, "%r_q_addr", 0, dk_pad * 2, false, "%r_h16_addr", values, bv * 2, true, false, true);
         emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, "%r_s_addr", 0, c * 2, false, "%r_vn_addr", values, bv * 2, true, true, false);
-        if layout.store_off == Some(layout.q_off) {
+        let is_last_slice = off + n >= bv;
+        let (scratch_reg, strip_cols) = if !spec.wide && is_last_slice {
+            // On the last slice `Q` is retired after `Q @ H_c`, so all `n <= 64` cols stage in 1 pass.
             body.push("bar.sync 0;".into());
-        }
+            (Some("%r_q_addr"), n)
+        } else if layout.store_off.is_some() {
+            if layout.store_off == Some(layout.q_off) {
+                body.push("bar.sync 0;".into());
+            }
+            (Some("%r_st_addr"), layout.store_strip_cols)
+        } else {
+            (None, 0)
+        };
         let tag = format!("OUT_V4_{off}");
-        emit_store_product_staged(
-            &mut body, core_matrix, dtype, n, off, dv, token_stride(hv, dv),
+        emit_store_product_staged_strip(
+            &mut body, core_matrix, dtype, n, strip_cols, off, dv, token_stride(hv, dv),
             if spec.wide { ProductOutput::Wide } else { ProductOutput::Narrow },
-            layout.store_off.map(|_| ("%r_st_addr", THREADS, tag.as_str())),
+            scratch_reg.map(|reg| (reg, THREADS, tag.as_str())),
         );
         body.push("bar.sync 0;".into());
         off += n;
@@ -2243,11 +2342,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     } else if spec.own {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
+    let min_cta = chunk_min_cta_per_sm(family, facts, layout.total_bytes, 160, 3);
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardOutput,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cfwd".into()),
         reg_decls,
         body,
@@ -2962,11 +3062,12 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     } else {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
+    let min_cta = chunk_min_cta_per_sm(family, facts, layout.total_bytes, 144, 2);
     finalize_planned_recurrence_kernel(
         Emitter::ChunkBackwardWeighted,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cfwd".into()),
         reg_decls,
         body,

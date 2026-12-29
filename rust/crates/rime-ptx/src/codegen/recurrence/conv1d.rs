@@ -116,6 +116,21 @@ struct HeadSum {
     lanes: u32,
 }
 
+/// Per-thread 4-stage `cp.async` SMEM ring geometry for 16-bit `conv1d` (`vec` in `{4, 8}`, `K in 2..=8`).
+/// Each stage holds one token's `x` (and in backward, interleaved `dy` in the same stage) per thread,
+/// while the `K - 1` history taps stay in packed `b32` registers (`(K - 1) * vec / 2` regs).
+/// Zero `bar.sync` is needed for the ring, and issuing stage `t + 3` before `wait_group 3` keeps 3 tokens
+/// in flight with exact 4-stage ring turnover (`i + 4 <= j + 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConvCpRing {
+    stages: u32,
+    cp_bytes: u32,
+    ring_off: u32,
+    stage_stride: u32,
+    dy_off_in_stage: Option<u32>,
+    total_smem_bytes: u32,
+}
+
 /// A conv's program layout (`derive_conv1d_layout`): `threads` a program, `vec` adjacent channels a thread,
 /// each piece's channels in programs of `threads * vec` from its first, every row's tokens in `spans` spans of
 /// `tokens`.
@@ -136,8 +151,43 @@ pub struct ConvLayout {
     /// Each piece's first block, then `blocks`.
     first_blocks: Vec<u32>,
     sums: Vec<Option<HeadSum>>,
-    /// Two buffers of one partial per subgroup where more than one subgroup holds a head.
+    /// Per-thread `cp.async` SMEM ring geometry when active (`sm_80+`, 16-bit `vec` 4 or 8).
+    cp_ring: Option<ConvCpRing>,
+    /// Total dynamic shared memory bytes (head-sum partials + optional `cp.async` SMEM ring).
     pub smem_bytes: u32,
+}
+
+fn derive_conv_cp_ring(
+    spec: &DepthwiseConv1dSpec,
+    facts: NvidiaTargetFacts,
+    backward: bool,
+    streamed: bool,
+    taps: u32,
+    threads: u32,
+    vec: u32,
+    partials_bytes: u32,
+) -> Option<ConvCpRing> {
+    if streamed
+        || facts.target_sm.compute_capability().is_none_or(|(maj, _)| maj < 8)
+        || spec.io_dtype.element_bytes() != 2
+        || !(vec == 4 || vec == 8)
+        || !(2..=8).contains(&taps)
+    {
+        return None;
+    }
+    let stages = 4u32;
+    let cp_bytes = vec * 2;
+    let one_token_bytes = threads.checked_mul(cp_bytes)?;
+    let all_dy_16 = backward && spec.pieces.iter().all(|p| p.out_dtype.element_bytes() == 2);
+    let dy_off_in_stage = all_dy_16.then_some(one_token_bytes);
+    let stage_stride = if all_dy_16 { one_token_bytes.checked_mul(2)? } else { one_token_bytes };
+    let ring_off = (partials_bytes.checked_add(15)?) & !15;
+    let total_smem_bytes = ring_off.checked_add(stages.checked_mul(stage_stride)?)?;
+    // Require at least 2 resident CTAs/SM in SMEM so latency hiding never sacrifices occupancy.
+    if total_smem_bytes.saturating_add(1024).saturating_mul(2) > facts.max_smem_bytes {
+        return None;
+    }
+    Some(ConvCpRing { stages, cp_bytes, ring_off, stage_stride, dy_off_in_stage, total_smem_bytes })
 }
 
 /// A streamed walk's registers a channel (`ConvLayout::streamed`): the forward's pre-activation, an input, a
@@ -344,9 +394,29 @@ pub fn derive_conv1d_layout(
         blocks += piece.width.div_ceil(block_channels);
     }
     first_blocks.push(blocks);
-    let registers = thread_registers(spec, per_channel, vec, scalars, backward, streamed).max(1);
+    let partials = sums.iter().flatten().map(|sum| sum.shared_slots(threads)).max().unwrap_or(0);
+    let mut scratch = SmemStorage::new(4)?;
+    scratch.tile(2, partials, 4)?;
+    let partials_bytes = scratch.bytes();
+    let cp_ring = derive_conv_cp_ring(spec, facts, backward, streamed, taps, threads, vec, partials_bytes);
+    let smem_bytes = cp_ring.map_or(partials_bytes, |r| r.total_smem_bytes);
+    // When the `cp.async` SMEM ring is active, the `K`-tap window is stored as packed 16-bit pairs
+    // (`K * vec / 2` regs instead of `K * vec` FP32 regs), cutting window registers in half.
+    let eff_per_channel = if cp_ring.is_some() {
+        per_channel.saturating_sub(u64::from(taps) / 2)
+    } else {
+        per_channel
+    };
+    let registers = thread_registers(spec, eff_per_channel, vec, scalars, backward, streamed).max(1);
     let most = (facts.resident_threads / threads).max(1);
-    let held = (u64::from(facts.block_registers) / (u64::from(threads) * registers)).min(u64::from(most));
+    let smem_cap = if smem_bytes > 0 {
+        facts.max_smem_bytes / (smem_bytes.saturating_add(1024))
+    } else {
+        most
+    };
+    let held = (u64::from(facts.block_registers) / (u64::from(threads) * registers))
+        .min(u64::from(most))
+        .min(u64::from(smem_cap.max(1)));
     let resident = u32::try_from(held).map_err(|_| RecurrencePlanError::InvalidDimensions)?.max(1);
     let wanted = facts.multiprocessors.max(1) * resident;
     let spans_wanted = wanted.div_ceil(blocks.saturating_mul(req.batch).max(1)).max(1);
@@ -375,11 +445,7 @@ pub fn derive_conv1d_layout(
     if furthest > u64::from(u32::MAX) {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
-    let partials = sums.iter().flatten().map(|sum| sum.shared_slots(threads)).max().unwrap_or(0);
-    let mut scratch = SmemStorage::new(4)?;
-    scratch.tile(2, partials, 4)?;
-    let smem_bytes = scratch.bytes();
-    Ok(ConvLayout { threads, vec, tokens, spans, blocks, streamed, starts, first_blocks, sums, smem_bytes })
+    Ok(ConvLayout { threads, vec, tokens, spans, blocks, streamed, starts, first_blocks, sums, cp_ring, smem_bytes })
 }
 
 fn lcm(a: u32, b: u32) -> Option<u32> {
@@ -561,6 +627,125 @@ fn emit_window_fetch(
         body.push(format!("mov.u32 {doc}, %r_dfirst;"));
         emit_mask_ptr(body, "%rd_docs", "%r_pos");
         body.push(format!("@%p_in ld.global.u32 {doc}, [%rd_ptr];"));
+    }
+}
+
+/// Issues one unpredicated `cp.async` copy of `%r_pos` (from `p_x`, or `p_state_in` when before
+/// token 0) into `ring`'s `slot_reg` slot, zero-filling via `src_size = 0` when OOB or gated off.
+/// Clamps `%r_pos` and `%rd_csafe` so the global address always stays in-bounds even when `src_size == 0`.
+fn emit_cp_window(
+    body: &mut Vec<String>,
+    spec: &DepthwiseConv1dSpec,
+    ring: ConvCpRing,
+    slot_reg: &str,
+    gate: Option<&str>,
+) {
+    let req = spec.req;
+    let (channels, eb, hist) = (req.value_dim, spec.io_dtype.element_bytes(), req.conv_width - 1);
+    body.push("setp.lt.u32 %p_in, %r_pos, %r_T;".into());
+    if let Some(gate) = gate {
+        body.push(format!("and.pred %p_in, %p_in, {gate};"));
+    }
+    body.push("selp.u32 %r_cpos, %r_pos, 0, %p_in;".into());
+    if req.has_state_in {
+        body.push(format!("add.u32 %r_slot, %r_pos, {hist};"));
+        body.push(format!("setp.lt.u32 %p_held, %r_slot, {hist};"));
+        if let Some(gate) = gate {
+            body.push(format!("and.pred %p_held, %p_held, {gate};"));
+        }
+        body.push("selp.u32 %r_cslot, %r_slot, 0, %p_held;".into());
+        body.push("cvt.u64.u32 %rd_slot, %r_cslot;".into());
+        emit_slot_ptr(body, "%rd_sin", "%rd_slot", channels, "%rd_csafe", eb);
+        body.push("mov.u64 %rd_held, %rd_ptr;".into());
+        emit_token_ptr(body, "%rd_x", "%r_cpos", channels, "%rd_csafe", eb);
+        body.push("@!%p_in mov.u64 %rd_ptr, %rd_held;".into());
+        body.push("or.pred %p_ld, %p_in, %p_held;".into());
+        body.push("and.pred %p_ld, %p_ld, %p_live;".into());
+    } else {
+        body.push("and.pred %p_ld, %p_in, %p_live;".into());
+        emit_token_ptr(body, "%rd_x", "%r_cpos", channels, "%rd_csafe", eb);
+    }
+    body.push(format!("selp.u32 %r_cpsz, {}, 0, %p_ld;", ring.cp_bytes));
+    body.push(format!("mad.lo.u32 %r_xsa, {slot_reg}, {}, %r_xbase;", ring.stage_stride));
+    let cp_op = if ring.cp_bytes == 16 { "cp.async.cg.shared.global" } else { "cp.async.ca.shared.global" };
+    body.push(format!("{cp_op} [%r_xsa], [%rd_ptr], {}, %r_cpsz;", ring.cp_bytes));
+}
+
+/// Issues one unpredicated `cp.async` copy of `dy[%r_pos]` for the CTA's piece into `ring`'s `dy` sub-slot.
+fn emit_cp_dy(
+    body: &mut Vec<String>,
+    spec: &DepthwiseConv1dSpec,
+    ring: ConvCpRing,
+    dys: &[String],
+    slot_reg: &str,
+    gate: Option<&str>,
+    tag: &str,
+) {
+    body.push("setp.lt.u32 %p_in, %r_pos, %r_T;".into());
+    if let Some(gate) = gate {
+        body.push(format!("and.pred %p_in, %p_in, {gate};"));
+    }
+    body.push("and.pred %p_ld, %p_in, %p_live;".into());
+    body.push("selp.u32 %r_cpos, %r_pos, 0, %p_in;".into());
+    body.push(format!("selp.u32 %r_cpsz, {}, 0, %p_ld;", ring.cp_bytes));
+    body.push(format!("mad.lo.u32 %r_xsa, {slot_reg}, {}, %r_dybase;", ring.stage_stride));
+    let cp_op = if ring.cp_bytes == 16 { "cp.async.cg.shared.global" } else { "cp.async.ca.shared.global" };
+    let branched = spec.pieces.len() > 1;
+    for (index, (dy_reg, piece)) in dys.iter().zip(&spec.pieces).enumerate() {
+        if branched {
+            body.push(format!("@!%p_g{index} bra L_{tag}_CPDY{index};"));
+        }
+        emit_token_ptr(body, dy_reg, "%r_cpos", piece.width, "%rd_clsafe", piece.out_dtype.element_bytes());
+        body.push(format!("{cp_op} [%r_xsa], [%rd_ptr], {}, %r_cpsz;", ring.cp_bytes));
+        if branched {
+            body.push(format!("L_{tag}_CPDY{index}:"));
+        }
+    }
+}
+
+/// Loads `ring.cp_bytes` (8 or 16 B) of packed 16-bit elements from `base_reg` at `slot_reg` into `words`.
+fn emit_ring_load_words(body: &mut Vec<String>, ring: ConvCpRing, base_reg: &str, slot_reg: &str, words: &[&str]) {
+    body.push(format!("mad.lo.u32 %r_xsa, {slot_reg}, {}, {base_reg};", ring.stage_stride));
+    if ring.cp_bytes == 16 {
+        body.push(format!("ld.shared.v4.b32 {{{}, {}, {}, {}}}, [%r_xsa];", words[0], words[1], words[2], words[3]));
+    } else {
+        body.push(format!("ld.shared.v2.b32 {{{}, {}}}, [%r_xsa];", words[0], words[1]));
+    }
+}
+
+/// Computes `pre[0..vec]` from packed 16-bit window registers `packed_window[0..=hist][0..vec/2]`.
+fn emit_packed_preactivation(
+    body: &mut Vec<String>,
+    spec: &DepthwiseConv1dSpec,
+    packed_window: &[Vec<String>],
+    taps: &[Vec<String>],
+    bias: &[String],
+    pre: &[String],
+) {
+    let hist = (spec.req.conv_width - 1) as usize;
+    let pairs = pre.len() / 2;
+    for j in 0..=hist {
+        for p in 0..pairs {
+            let v0 = 2 * p;
+            let v1 = v0 + 1;
+            emit_widened(body, &packed_window[j][p], "%f_wx0", Some(&"%f_wx1".to_string()), spec.io_dtype);
+            if spec.has_documents && j < hist {
+                body.push(format!("selp.f32 %f_wx0, %f_wx0, 0f00000000, %p_m{j};"));
+                body.push(format!("selp.f32 %f_wx1, %f_wx1, 0f00000000, %p_m{j};"));
+            }
+            if j == 0 {
+                body.push(format!("mul.f32 {}, %f_wx0, {};", pre[v0], taps[v0][0]));
+                body.push(format!("mul.f32 {}, %f_wx1, {};", pre[v1], taps[v1][0]));
+            } else {
+                body.push(format!("fma.rn.f32 {}, %f_wx0, {}, {};", pre[v0], taps[v0][j], pre[v0]));
+                body.push(format!("fma.rn.f32 {}, %f_wx1, {}, {};", pre[v1], taps[v1][j], pre[v1]));
+            }
+        }
+    }
+    if spec.req.has_bias {
+        for (out, b) in pre.iter().zip(bias) {
+            body.push(format!("add.f32 {out}, {out}, {b};"));
+        }
     }
 }
 
@@ -833,10 +1018,19 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     let hist = count - 1;
     let (threads, vec) = (layout.threads, layout.vec);
 
-    // A streamed walk holds no taps and no window, an input a channel at a time (`streamed`) in their place.
+    // A streamed walk holds no taps and no window; a `cp.async` ring walk holds taps in registers and
+    // keeps the `K`-tap input window in per-thread SMEM slots (`0` window registers).
     let held = if layout.streamed { 0 } else { count };
+    let held_window = if layout.streamed || layout.cp_ring.is_some() { 0 } else { count };
     let taps = lane_names("%f_w", vec, held);
-    let window = lane_names("%f_x", vec, held);
+    let window = lane_names("%f_x", vec, held_window);
+    let packed_window: Vec<Vec<String>> = if layout.cp_ring.is_some() {
+        (0..count as usize)
+            .map(|j| (0..(vec / 2) as usize).map(|p| format!("%b_pw{j}_{p}")).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let streamed = lane_names("%f_xs", vec, 1);
     let bias: Vec<String> = (0..vec).map(|v| format!("%f_b{v}")).collect();
     let pre: Vec<String> = (0..vec).map(|v| format!("%f_a{v}")).collect();
@@ -881,6 +1075,14 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         body.push("mov.u32 %r_phase, 0;".into());
     }
     emit_block_channels(&mut body, &spec, &layout);
+    if let Some(ring) = layout.cp_ring {
+        body.push("selp.u32 %r_csafe, %r_c, 0, %p_live;".into());
+        body.push("cvt.u64.u32 %rd_csafe, %r_csafe;".into());
+        body.push(format!("mad.lo.u32 %r_xbase, %r_tid, {}, %r_smem;", ring.cp_bytes));
+        if ring.ring_off != 0 {
+            body.push(format!("add.u32 %r_xbase, %r_xbase, {};", ring.ring_off));
+        }
+    }
     emit_piece_dispatch(&mut body, &layout, spec.pieces.len());
 
     for (index, piece) in spec.pieces.iter().enumerate() {
@@ -889,6 +1091,24 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         if layout.streamed {
             emit_taps(&mut body, &spec, &vec![Vec::new(); vec as usize], req.has_bias.then_some(&bias[..]));
             emit_taps_row(&mut body, &spec);
+        } else if let Some(ring) = layout.cp_ring {
+            emit_taps(&mut body, &spec, &taps, req.has_bias.then_some(&bias[..]));
+            let prefill = ring.stages - 1;
+            // Load initial `hist` history taps directly into packed `b32` registers (never enters the 4-stage `cp.async` ring).
+            for j in 0..hist as usize {
+                body.push(format!("sub.u32 %r_pos, %r_t0, {};", hist as usize - j));
+                let pw_refs: Vec<&str> = packed_window[j].iter().map(String::as_str).collect();
+                emit_window_fetch(&mut body, &spec, &pw_refs, &pre, &docs[j], None);
+            }
+            // Prefill `stages - 1 = 3` tokens (`t0, t0+1, t0+2`) into ring slots `0, 1, 2`.
+            for p in 0..prefill {
+                body.push(format!("add.u32 %r_pos, %r_t0, {p};"));
+                body.push("setp.lt.u32 %p_pf, %r_pos, %r_t1;".into());
+                body.push(format!("mov.u32 %r_xs, {p};"));
+                emit_cp_window(&mut body, &spec, ring, "%r_xs", Some("%p_pf"));
+                body.push("cp.async.commit_group;".into());
+            }
+            body.push("mov.u32 %r_rslot, 0;".into());
         } else {
             emit_taps(&mut body, &spec, &taps, req.has_bias.then_some(&bias[..]));
             for j in 0..hist as usize {
@@ -902,6 +1122,24 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         body.push(format!("@!%p_tok bra L_{tag}_TE;"));
         if layout.streamed {
             emit_streamed_preactivation(&mut body, &spec, &streamed, &bias, &pre, &tag);
+        } else if let Some(ring) = layout.cp_ring {
+            let mask = ring.stages - 1;
+            let prefill = ring.stages - 1;
+            // Issue `t + 3` into `(rslot + 3) & 3` BEFORE waiting on `t`, keeping 3 groups in flight
+            // and satisfying exact 4-stage turnover (`i + 4 <= j + 1`).
+            body.push(format!("add.u32 %r_pos, %r_t, {prefill};"));
+            body.push("setp.lt.u32 %p_pf, %r_pos, %r_t1;".into());
+            body.push(format!("add.u32 %r_xs, %r_rslot, {prefill};"));
+            body.push(format!("and.b32 %r_xs, %r_xs, {mask};"));
+            emit_cp_window(&mut body, &spec, ring, "%r_xs", Some("%p_pf"));
+            body.push("cp.async.commit_group;".into());
+            body.push(format!("cp.async.wait_group {prefill};"));
+            let cur_refs: Vec<&str> = packed_window[hist as usize].iter().map(String::as_str).collect();
+            emit_ring_load_words(&mut body, ring, "%r_xbase", "%r_rslot", &cur_refs);
+            if spec.has_documents {
+                emit_document_masks(&mut body, &docs);
+            }
+            emit_packed_preactivation(&mut body, &spec, &packed_window, &taps, &bias, &pre);
         } else {
             emit_token_ptr(&mut body, "%rd_x", "%r_t", channels, "%rd_c", eb);
             emit_lanes_load(&mut body, &at(&window, hist as usize), spec.io_dtype, "%p_live");
@@ -937,17 +1175,34 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         }
         emit_token_ptr(&mut body, &outs[index], "%r_t", piece.width, "%rd_cl", piece.out_dtype.element_bytes());
         emit_lanes_store(&mut body, &pre, piece.out_dtype, "%p_live");
-        for j in 0..if layout.streamed { 0 } else { hist as usize } {
-            for lane in &window {
-                body.push(format!("mov.f32 {}, {};", lane[j], lane[j + 1]));
+        if let Some(ring) = layout.cp_ring {
+            let mask = ring.stages - 1;
+            for j in 0..hist as usize {
+                for p in 0..(vec / 2) as usize {
+                    body.push(format!("mov.b32 {}, {};", packed_window[j][p], packed_window[j + 1][p]));
+                }
+                if spec.has_documents {
+                    body.push(format!("mov.u32 {}, {};", docs[j], docs[j + 1]));
+                }
             }
-            if spec.has_documents {
-                body.push(format!("mov.u32 {}, {};", docs[j], docs[j + 1]));
+            body.push("add.u32 %r_rslot, %r_rslot, 1;".into());
+            body.push(format!("and.b32 %r_rslot, %r_rslot, {mask};"));
+        } else {
+            for j in 0..if layout.streamed { 0 } else { hist as usize } {
+                for lane in &window {
+                    body.push(format!("mov.f32 {}, {};", lane[j], lane[j + 1]));
+                }
+                if spec.has_documents {
+                    body.push(format!("mov.u32 {}, {};", docs[j], docs[j + 1]));
+                }
             }
         }
         body.push("add.u32 %r_t, %r_t, 1;".into());
         body.push(format!("bra L_{tag}_T;"));
         body.push(format!("L_{tag}_TE:"));
+        if layout.cp_ring.is_some() {
+            body.push("cp.async.wait_group 0;".into());
+        }
         if req.has_state_out {
             // The window after the row's last token, the last span's alone: held, or read again where streamed.
             body.push("setp.eq.u32 %p_last, %r_t1, %r_T;".into());
@@ -966,6 +1221,17 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
                 body.push(format!("setp.lt.u32 %p_more, %r_j, {hist};"));
                 body.push(format!("@%p_more bra L_{tag}_S;"));
                 body.push(format!("L_{tag}_SE:"));
+            } else if let Some(ring) = layout.cp_ring {
+                body.push("and.pred %p_ld, %p_last, %p_live;".into());
+                for j in 0..hist as usize {
+                    emit_slot_ptr(&mut body, "%rd_sout", &j.to_string(), channels, "%rd_c", eb);
+                    let pw = &packed_window[j];
+                    if ring.cp_bytes == 16 {
+                        body.push(format!("@%p_ld st.global.v4.b32 [%rd_ptr], {{{}, {}, {}, {}}};", pw[0], pw[1], pw[2], pw[3]));
+                    } else {
+                        body.push(format!("@%p_ld st.global.v2.b32 [%rd_ptr], {{{}, {}}};", pw[0], pw[1]));
+                    }
+                }
             } else {
                 body.push("and.pred %p_ld, %p_last, %p_live;".into());
                 for j in 0..hist as usize {
@@ -987,28 +1253,42 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
         f32_names.extend(bias.iter().cloned());
     }
     f32_names.extend(
-        ["%f_xm", "%f_tw", "%f_ss", "%f_tot", "%f_inv", "%f_shfl", "%f_sig_tmp", "%f_one_m_sig"].map(String::from),
+        ["%f_xm", "%f_tw", "%f_ss", "%f_tot", "%f_inv", "%f_shfl", "%f_sig_tmp", "%f_one_m_sig", "%f_wx0", "%f_wx1"].map(String::from),
     );
     let mut u32_names: Vec<String> = [
         "%r_B", "%r_T", "%r_C", "%r_tid", "%r_x", "%r_blk", "%r_span", "%r_b", "%r_t0", "%r_t1", "%r_t",
         "%r_pos", "%r_slot", "%r_fb", "%r_st", "%r_w", "%r_lb", "%r_cl", "%r_c", "%r_cvt", "%r_dfirst", "%r_val",
         "%r_smem", "%r_phase", "%r_soff", "%r_saddr", "%r_gi", "%r_j", "%r_dcur", "%r_dpos",
+        "%r_csafe", "%r_cpos", "%r_cslot", "%r_cpsz", "%r_xbase", "%r_xsa", "%r_xs", "%r_rslot",
     ]
     .map(String::from)
     .to_vec();
     u32_names.extend(docs.iter().cloned());
     let mut pred_names: Vec<String> = ["%p_lead", "%p_oob", "%p_tok", "%p_sig_zero", "%p_live", "%p_in", "%p_held", "%p_ld",
-        "%p_sel", "%p_val", "%p_last", "%p_more"].map(String::from).to_vec();
+        "%p_sel", "%p_val", "%p_last", "%p_more", "%p_pf"].map(String::from).to_vec();
     pred_names.extend((0..hist.max(1)).map(|j| format!("%p_m{j}")));
     let mut u64_names: Vec<String> = [
         "%rd_x", "%rd_w", "%rd_bias", "%rd_sin", "%rd_sout", "%rd_valid", "%rd_docs", "%rd_row", "%rd_srow",
-        "%rd_c", "%rd_cl", "%rd_el", "%rd_ptr", "%rd_slot", "%rd_held", "%rd_wrow", "%rd_j",
+        "%rd_c", "%rd_cl", "%rd_csafe", "%rd_el", "%rd_ptr", "%rd_slot", "%rd_held", "%rd_wrow", "%rd_j",
     ]
     .map(String::from)
     .to_vec();
     u64_names.extend(outs.iter().cloned());
-    let reg_decls = lane_registers(pred_names, u32_names, u64_names, f32_names);
-    finalize_planned_recurrence_kernel(Emitter::Conv1d, facts, planned, 1,
+    let mut reg_decls = lane_registers(pred_names, u32_names, u64_names, f32_names);
+    if !packed_window.is_empty() {
+        let pw_names: Vec<String> = packed_window.concat();
+        reg_decls.push(PtxRegDecl::Named { ty: PtxType::B32, names: pw_names });
+    }
+    let min_cta = if layout.cp_ring.is_some() {
+        let smem_cap = facts.max_smem_bytes / (layout.smem_bytes.saturating_add(1024));
+        let thr_cap = facts.resident_threads / threads;
+        let est_regs = if !req.has_bias && !spec.has_documents && vec <= 8 && count <= 4 { 80 } else { 96 };
+        let reg_cap = facts.block_registers / (threads * est_regs);
+        smem_cap.min(thr_cap).min(reg_cap).min(3).max(1)
+    } else {
+        1
+    };
+    finalize_planned_recurrence_kernel(Emitter::Conv1d, facts, planned, min_cta,
                                        (layout.smem_bytes != 0).then(|| "smem_conv".into()), reg_decls, body)
 }
 
@@ -1702,11 +1982,19 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     let slots = conv1d_sum_slots(req);
     let row_bytes = block_row_bytes(&layout);
 
-    // A streamed walk holds no taps, window, later tokens' gradients or tap sums, a channel's input and tap sum
-    // at a time in their place (`emit_streamed_backward`).
+    // A streamed walk holds no taps, window, later tokens' gradients or tap sums; a `cp.async` ring walk
+    // holds taps/carry/tap_sums in registers and keeps the `K`-tap input window (and 16-bit `dy`) in SMEM.
     let (held, carried) = if layout.streamed { (0, 0) } else { (count, hist) };
+    let held_window = if layout.streamed || layout.cp_ring.is_some() { 0 } else { count };
     let taps = lane_names("%f_w", vec, held);
-    let window = lane_names("%f_x", vec, held);
+    let window = lane_names("%f_x", vec, held_window);
+    let packed_window: Vec<Vec<String>> = if layout.cp_ring.is_some() {
+        (0..count as usize)
+            .map(|j| (0..(vec / 2) as usize).map(|p| format!("%b_pw{j}_{p}")).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let carry = lane_names("%f_g", vec, carried);
     let tap_sums = lane_names("%f_dw", vec, held);
     let tap_comps = lane_names("%f_dc", vec, held);
@@ -1760,6 +2048,19 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
         body.push("cvt.u32.u64 %r_smem, %rd_el;".into());
         body.push("mov.u32 %r_phase, 0;".into());
     }
+    if let Some(ring) = layout.cp_ring {
+        body.push("selp.u32 %r_csafe, %r_c, 0, %p_live;".into());
+        body.push("cvt.u64.u32 %rd_csafe, %r_csafe;".into());
+        body.push("selp.u32 %r_clsafe, %r_cl, 0, %p_live;".into());
+        body.push("cvt.u64.u32 %rd_clsafe, %r_clsafe;".into());
+        body.push(format!("mad.lo.u32 %r_xbase, %r_tid, {}, %r_smem;", ring.cp_bytes));
+        if ring.ring_off != 0 {
+            body.push(format!("add.u32 %r_xbase, %r_xbase, {};", ring.ring_off));
+        }
+        if let Some(dy_off) = ring.dy_off_in_stage {
+            body.push(format!("add.u32 %r_dybase, %r_xbase, {dy_off};"));
+        }
+    }
     let token = TokenLanes { act: &act, slope: &slope, dy: &dy, dpre: &dpre };
     if layout.streamed {
         let walk = StreamedLanes {
@@ -1767,6 +2068,236 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
             sums: &sums, sum_comps: &sum_comps,
         };
         emit_streamed_backward(&mut body, &spec, &layout, &dys, token, &walk);
+    } else if let Some(ring) = layout.cp_ring {
+        let mask = ring.stages - 1;
+        let prefill = ring.stages - 1;
+        emit_taps(&mut body, &spec, &taps, req.has_bias.then_some(&bias[..]));
+        // Load the `hist` newest initial positions (`t_start .. t_start - hist + 1`) into packed `b32` registers
+        // `packed_window[1..=hist]`; the 4-stage `cp.async` ring streams `x[t - hist]` + `dy[t]` with 3 tokens in flight.
+        for j in 1..=hist as usize {
+            body.push(format!("add.u32 %r_pos, %r_t0, {};", tokens - 1 + j as u32));
+            let pw_refs: Vec<&str> = packed_window[j].iter().map(String::as_str).collect();
+            emit_window_fetch(&mut body, &spec, &pw_refs, &pre, &docs[j], None);
+        }
+        if spec.has_documents {
+            body.push(format!("add.u32 %r_pos, %r_t0, {};", tokens - 1));
+            body.push("setp.lt.u32 %p_in, %r_pos, %r_T;".into());
+            body.push(format!("mov.u32 {}, %r_dfirst;", docs[0]));
+            emit_mask_ptr(&mut body, "%rd_docs", "%r_pos");
+            body.push(format!("@%p_in ld.global.u32 {}, [%rd_ptr];", docs[0]));
+        }
+        // Prefill `stages - 1 = 3` stages (`p = 0, 1, 2`) into slots `0, 1, 2`.
+        for p in 0..prefill {
+            body.push(format!("mov.u32 %r_xs, {p};"));
+            if p < walked {
+                body.push(format!("add.u32 %r_pos, %r_t0, {};", walked - 1 - p));
+                body.push(format!("sub.u32 %r_pos, %r_pos, {hist};"));
+                emit_cp_window(&mut body, &spec, ring, "%r_xs", None);
+                if ring.dy_off_in_stage.is_some() {
+                    body.push(format!("add.u32 %r_pos, %r_t0, {};", walked - 1 - p));
+                    emit_cp_dy(&mut body, &spec, ring, &dys, "%r_xs", None, &format!("PF{p}"));
+                }
+            } else {
+                body.push("setp.lt.u32 %p_pf, %r_tid, 0;".into());
+                body.push("mov.u32 %r_pos, 0;".into());
+                emit_cp_window(&mut body, &spec, ring, "%r_xs", Some("%p_pf"));
+                if ring.dy_off_in_stage.is_some() {
+                    emit_cp_dy(&mut body, &spec, ring, &dys, "%r_xs", Some("%p_pf"), &format!("PF{p}"));
+                }
+            }
+            body.push("cp.async.commit_group;".into());
+        }
+        for v in 0..vec as usize {
+            for name in carry[v].iter().chain(&tap_sums[v]).chain(req.accurate.then_some(&tap_comps[v]).into_iter().flatten()) {
+                body.push(format!("mov.f32 {name}, 0f00000000;"));
+            }
+            for name in [&bias_sums[v], &bias_comps[v]] {
+                body.push(format!("mov.f32 {name}, 0f00000000;"));
+            }
+        }
+        for doc in &carry_docs {
+            body.push(format!("mov.u32 {doc}, 0;"));
+        }
+        body.push("mov.u32 %r_rslot, 0;".into());
+        body.push(format!("mov.u32 %r_r, {};", walked - 1));
+        body.push("L_T:".into());
+        body.push("add.u32 %r_t, %r_t0, %r_r;".into());
+        body.push("setp.lt.u32 %p_tok, %r_t, %r_T;".into());
+        body.push("and.pred %p_dy, %p_tok, %p_live;".into());
+        // Issue `r - 3` into `(rslot + 3) & 3` BEFORE waiting on `r`, preserving exact 4-stage turnover.
+        body.push(format!("setp.ge.u32 %p_pf, %r_r, {prefill};"));
+        body.push(format!("add.u32 %r_xs, %r_rslot, {prefill};"));
+        body.push(format!("and.b32 %r_xs, %r_xs, {mask};"));
+        body.push(format!("sub.u32 %r_pos, %r_t, {};", hist + prefill));
+        emit_cp_window(&mut body, &spec, ring, "%r_xs", Some("%p_pf"));
+        if ring.dy_off_in_stage.is_some() {
+            body.push(format!("sub.u32 %r_pos, %r_t, {prefill};"));
+            emit_cp_dy(&mut body, &spec, ring, &dys, "%r_xs", Some("%p_pf"), "T");
+            if spec.has_valid {
+                emit_mask_ptr(&mut body, "%rd_valid", "%r_t");
+                body.push("mov.u32 %r_val, 0;".into());
+                body.push("@%p_tok ld.global.u32 %r_val, [%rd_ptr];".into());
+            }
+        } else {
+            emit_dy_fetch(&mut body, &spec, &dys, &dy, "T");
+        }
+        body.push("cp.async.commit_group;".into());
+        body.push(format!("cp.async.wait_group {prefill};"));
+        let oldest_refs: Vec<&str> = packed_window[0].iter().map(String::as_str).collect();
+        emit_ring_load_words(&mut body, ring, "%r_xbase", "%r_rslot", &oldest_refs);
+        if spec.has_documents {
+            for (j, doc) in docs.iter().enumerate().take(hist as usize) {
+                body.push(format!("setp.eq.u32 %p_m{j}, {doc}, {};", docs[hist as usize]));
+            }
+        }
+        emit_packed_preactivation(&mut body, &spec, &packed_window, &taps, &bias, &pre);
+        for v in 0..vec as usize {
+            if req.has_silu {
+                emit_gate_act_f32(&mut body, &pre[v], &act[v], Some(&slope[v]), GateActivation::Silu, req.accurate);
+            } else {
+                body.push(format!("mov.f32 {}, {};", act[v], pre[v]));
+            }
+        }
+        if ring.dy_off_in_stage.is_some() {
+            emit_ring_load_words(&mut body, ring, "%r_dybase", "%r_rslot", &DY_WORDS);
+        }
+        emit_piece_gradients(&mut body, &spec, &layout, token, "T");
+        body.push(format!("setp.lt.u32 %p_own, %r_r, {tokens};"));
+        body.push("@!%p_own bra L_PAST;".into());
+        for v in 0..vec as usize {
+            emit_accumulate(&mut body, &bias_sums[v], req.accurate.then_some(bias_comps[v].as_str()), &dpre[v]);
+        }
+        let pairs = (vec / 2) as usize;
+        for j in 0..=hist as usize {
+            for p in 0..pairs {
+                let v0 = 2 * p;
+                let v1 = v0 + 1;
+                emit_widened(&mut body, &packed_window[j][p], "%f_wx0", Some(&"%f_wx1".to_string()), spec.io_dtype);
+                if spec.has_documents && j < hist as usize {
+                    body.push(format!("selp.f32 %f_wx0, %f_wx0, 0f00000000, %p_m{j};"));
+                    body.push(format!("selp.f32 %f_wx1, %f_wx1, 0f00000000, %p_m{j};"));
+                }
+                body.push(format!("mul.f32 %f_term, {}, %f_wx0;", dpre[v0]));
+                emit_accumulate(&mut body, &tap_sums[v0][j], comp(&tap_comps, v0, j).as_deref(), "%f_term");
+                body.push(format!("mul.f32 %f_term, {}, %f_wx1;", dpre[v1]));
+                emit_accumulate(&mut body, &tap_sums[v1][j], comp(&tap_comps, v1, j).as_deref(), "%f_term");
+            }
+        }
+        for v in 0..vec as usize {
+            body.push(format!("mul.f32 {}, {}, {};", dx[v], dpre[v], taps[v][hist as usize]));
+            for i in 0..hist as usize {
+                let mut later = carry[v][i].clone();
+                if spec.has_documents {
+                    body.push(format!("setp.eq.u32 %p_e, {}, {};", carry_docs[i], docs[hist as usize]));
+                    body.push(format!("selp.f32 %f_xm, {later}, 0f00000000, %p_e;"));
+                    later = "%f_xm".into();
+                }
+                body.push(format!("fma.rn.f32 {}, {later}, {}, {};", dx[v], taps[v][hist as usize - 1 - i], dx[v]));
+            }
+        }
+        if req.has_state_out {
+            body.push(format!("add.u32 %r_slot, %r_t, {hist};"));
+            body.push("setp.ge.u32 %p_in, %r_slot, %r_T;".into());
+            body.push("and.pred %p_ld, %p_in, %p_dy;".into());
+            body.push("sub.u32 %r_slot, %r_slot, %r_T;".into());
+            body.push("cvt.u64.u32 %rd_slot, %r_slot;".into());
+            emit_slot_ptr(&mut body, "%rd_dsout", "%rd_slot", channels, "%rd_c", eb);
+            emit_lanes_load(&mut body, &dy, spec.io_dtype, "%p_ld");
+            for (d, c) in dx.iter().zip(&dy) {
+                body.push(format!("add.f32 {d}, {d}, {c};"));
+            }
+        }
+        emit_token_ptr(&mut body, "%rd_dx", "%r_t", channels, "%rd_c", eb);
+        emit_lanes_store(&mut body, &dx, spec.io_dtype, "%p_dy");
+        body.push("L_PAST:".into());
+        for v in 0..vec as usize {
+            for i in (1..hist as usize).rev() {
+                body.push(format!("mov.f32 {}, {};", carry[v][i], carry[v][i - 1]));
+            }
+            if hist > 0 {
+                body.push(format!("mov.f32 {}, {};", carry[v][0], dpre[v]));
+            }
+        }
+        for j in (1..=hist as usize).rev() {
+            for p in 0..pairs {
+                body.push(format!("mov.b32 {}, {};", packed_window[j][p], packed_window[j - 1][p]));
+            }
+        }
+        if spec.has_documents {
+            for i in (1..hist as usize).rev() {
+                body.push(format!("mov.u32 {}, {};", carry_docs[i], carry_docs[i - 1]));
+            }
+            if hist > 0 {
+                body.push(format!("mov.u32 {}, {};", carry_docs[0], docs[hist as usize]));
+            }
+            for j in (1..=hist as usize).rev() {
+                body.push(format!("mov.u32 {}, {};", docs[j], docs[j - 1]));
+            }
+        }
+        body.push("setp.eq.u32 %p_done, %r_r, 0;".into());
+        body.push("@%p_done bra L_TE;".into());
+        body.push("sub.u32 %r_r, %r_r, 1;".into());
+        body.push("add.u32 %r_rslot, %r_rslot, 1;".into());
+        body.push(format!("and.b32 %r_rslot, %r_rslot, {mask};"));
+        if spec.has_documents {
+            body.push(format!("sub.u32 %r_pos, %r_t, {};", hist + 1));
+            body.push("setp.lt.u32 %p_in, %r_pos, %r_T;".into());
+            body.push(format!("mov.u32 {}, %r_dfirst;", docs[0]));
+            emit_mask_ptr(&mut body, "%rd_docs", "%r_pos");
+            body.push(format!("@%p_in ld.global.u32 {}, [%rd_ptr];", docs[0]));
+        }
+        body.push("bra L_T;".into());
+        body.push("L_TE:".into());
+        body.push("cp.async.wait_group 0;".into());
+        if req.has_state_in {
+            body.push("setp.eq.u32 %p_first, %r_span, 0;".into());
+            body.push("and.pred %p_st, %p_first, %p_live;".into());
+            for i in 0..hist as usize {
+                for v in 0..vec as usize {
+                    body.push(format!("mov.f32 {}, 0f00000000;", dx[v]));
+                    for t in 0..=i {
+                        let mut later = carry[v][t].clone();
+                        if spec.has_documents {
+                            body.push(format!("setp.eq.u32 %p_e, {}, %r_dfirst;", carry_docs[t]));
+                            body.push(format!("selp.f32 %f_xm, {later}, 0f00000000, %p_e;"));
+                            later = "%f_xm".into();
+                        }
+                        body.push(format!("fma.rn.f32 {}, {later}, {}, {};", dx[v], taps[v][i - t], dx[v]));
+                    }
+                }
+                if req.has_state_out {
+                    body.push(format!("setp.le.u32 %p_in, %r_T, {i};"));
+                    body.push("and.pred %p_ld, %p_in, %p_st;".into());
+                    body.push(format!("mov.u32 %r_slot, {i};"));
+                    body.push("sub.u32 %r_slot, %r_slot, %r_T;".into());
+                    body.push("cvt.u64.u32 %rd_slot, %r_slot;".into());
+                    emit_slot_ptr(&mut body, "%rd_dsout", "%rd_slot", channels, "%rd_c", eb);
+                    emit_lanes_load(&mut body, &dy, spec.io_dtype, "%p_ld");
+                    for (d, c) in dx.iter().zip(&dy) {
+                        body.push(format!("add.f32 {d}, {d}, {c};"));
+                    }
+                }
+                emit_slot_ptr(&mut body, "%rd_dsin", &i.to_string(), channels, "%rd_c", eb);
+                emit_lanes_store(&mut body, &dx, spec.io_dtype, "%p_st");
+            }
+        }
+        for slot in 0..slots {
+            let totals: Vec<String> = (0..vec as usize)
+                .map(|v| {
+                    let (sum, comp) = if slot < count {
+                        (&tap_sums[v][slot as usize], &tap_comps[v][slot as usize])
+                    } else {
+                        (&bias_sums[v], &bias_comps[v])
+                    };
+                    if req.accurate {
+                        body.push(format!("sub.f32 {sum}, {sum}, {comp};"));
+                    }
+                    sum.clone()
+                })
+                .collect();
+            body.push(format!("add.u64 %rd_sptr, %rd_sums, {};", u64::from(slot) * row_bytes));
+            emit_scratch_lanes(&mut body, true, "%rd_sptr", &totals);
+        }
     } else {
         emit_taps(&mut body, &spec, &taps, req.has_bias.then_some(&bias[..]));
         // The window at the walk's first token, `t0 + tokens + K - 2`: positions `t0 + tokens - 1 + j`.
@@ -1972,35 +2503,50 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     }
     f32_names.extend(
         ["%f_xm", "%f_term", "%f_ky", "%f_kt", "%f_tmp", "%f_ss", "%f_tot", "%f_inv", "%f_shfl", "%f_sig_tmp",
-            "%f_one_m_sig", "%f_tw"]
+            "%f_one_m_sig", "%f_tw", "%f_wx0", "%f_wx1"]
             .map(String::from),
     );
     let mut u32_names: Vec<String> = [
         "%r_B", "%r_T", "%r_C", "%r_tid", "%r_blk", "%r_span", "%r_b", "%r_t0", "%r_t", "%r_r", "%r_pos",
         "%r_slot", "%r_fb", "%r_st", "%r_w", "%r_lb", "%r_cl", "%r_c", "%r_dfirst", "%r_val", "%r_smem",
         "%r_phase", "%r_soff", "%r_saddr", "%r_gi", "%r_j", "%r_k", "%r_i", "%r_dcur", "%r_dpos", "%r_dnext",
+        "%r_csafe", "%r_clsafe", "%r_cpos", "%r_cslot", "%r_cpsz", "%r_xbase", "%r_dybase", "%r_xsa", "%r_xs",
+        "%r_rslot",
     ]
     .map(String::from)
     .to_vec();
     u32_names.extend(docs.iter().cloned());
     u32_names.extend(carry_docs.iter().cloned());
     let mut pred_names: Vec<String> = ["%p_lead", "%p_done", "%p_sig_zero", "%p_live", "%p_tok", "%p_dy", "%p_in", "%p_held",
-        "%p_ld", "%p_sel", "%p_val", "%p_own", "%p_e", "%p_more", "%p_first", "%p_st"].map(String::from).to_vec();
+        "%p_ld", "%p_sel", "%p_val", "%p_own", "%p_e", "%p_more", "%p_first", "%p_st", "%p_pf"].map(String::from).to_vec();
     pred_names.extend((0..hist.max(1)).map(|j| format!("%p_m{j}")));
     if spec.pieces.len() > 1 {
         pred_names.extend((0..spec.pieces.len()).map(|index| format!("%p_g{index}")));
     }
     let mut u64_names: Vec<String> = [
         "%rd_x", "%rd_w", "%rd_bias", "%rd_sin", "%rd_dsin", "%rd_dsout", "%rd_valid", "%rd_docs", "%rd_dx",
-        "%rd_scratch", "%rd_slabs", "%rd_row", "%rd_srow", "%rd_c", "%rd_cl", "%rd_el", "%rd_ptr", "%rd_slot",
-        "%rd_held", "%rd_wrow", "%rd_k", "%rd_prog", "%rd_lane", "%rd_sums", "%rd_sptr", "%rd_slab", "%rd_sl",
+        "%rd_scratch", "%rd_slabs", "%rd_row", "%rd_srow", "%rd_c", "%rd_cl", "%rd_csafe", "%rd_clsafe",
+        "%rd_el", "%rd_ptr", "%rd_slot", "%rd_held", "%rd_wrow", "%rd_k", "%rd_prog", "%rd_lane", "%rd_sums",
+        "%rd_sptr", "%rd_slab", "%rd_sl",
     ]
     .map(String::from)
     .to_vec();
     u64_names.extend(dys.iter().cloned());
     let mut reg_decls = lane_registers(pred_names, u32_names, u64_names, f32_names);
     reg_decls.push(PtxRegDecl::named(PtxType::B32, &[DY_WORDS, NEXT_WORDS].concat()));
-    finalize_planned_recurrence_kernel(Emitter::Conv1dBackward, facts, planned, 1,
+    if !packed_window.is_empty() {
+        let pw_names: Vec<String> = packed_window.concat();
+        reg_decls.push(PtxRegDecl::Named { ty: PtxType::B32, names: pw_names });
+    }
+    let min_cta = if layout.cp_ring.is_some() && !req.accurate && vec <= 4 && count <= 4 {
+        let smem_cap = facts.max_smem_bytes / (layout.smem_bytes.saturating_add(1024));
+        let thr_cap = facts.resident_threads / layout.threads;
+        let reg_cap = facts.block_registers / (layout.threads * 96);
+        smem_cap.min(thr_cap).min(reg_cap).min(2).max(1)
+    } else {
+        1
+    };
+    finalize_planned_recurrence_kernel(Emitter::Conv1dBackward, facts, planned, min_cta,
                                        (layout.smem_bytes != 0).then(|| "smem_conv".into()), reg_decls, body)
 }
 
@@ -2762,7 +3308,10 @@ mod tests {
             assert_eq!(layout.streamed, taps == 48, "{layout:?}");
             assert!(layout.spans > 1 || layout.streamed || length < taps, "the walk crosses spans: {layout:?}");
             if head == 128 {
-                assert_eq!(layout.smem_bytes, 0, "warps can normalize these heads independently");
+                assert!(
+                    layout.sums.iter().flatten().all(|sum| sum.shared_slots(layout.threads) == 0),
+                    "warps can normalize these heads independently"
+                );
                 let programs = req.batch * layout.spans;
                 let streams = sum_streams(b300, layout.threads, layout.vec, accurate);
                 assert!(programs / streams > 1 && !programs.is_multiple_of(streams));

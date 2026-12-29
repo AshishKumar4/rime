@@ -2341,15 +2341,47 @@ fn rank_dense_gemm_tiles_pass(
     // 4096 at 128 x 208 (416-byte rows) at 0.66 of the rate of 128 x 200 with B K-minor, and 192- and 320-row products of
     // 6144 columns at 64 x 144 and 128 x 144 at 0.52 and 0.70 of the price's rate, where rows of 64 bytes ran at it.
     let row_k = 1024 / req.dtype.element_bits();
+    let red_k = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
+        req.m.div_ceil(req.groups.max(1))
+    } else {
+        req.k
+    };
+    let is_mn_tgmm = matches!(req.kind, GemmKernelKind::GroupedTgmm) && !req.scale_mode.is_block_scaled();
     let hopper_or_blackwell = matches!(
         facts.family,
         NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
     );
+    let eff_m = match req.kind {
+        GemmKernelKind::GroupedTgmm => req.n,
+        GemmKernelKind::GroupedGmm if req.groups > 1 => req.m.div_ceil(req.groups),
+        _ => req.m,
+    };
+    let raw_out_n = if req.kind.is_tgmm() { req.k } else { req.n };
     let n_fit_cap = narrow_n_fit_cap(&req);
     let tile_rows = crate::codegen::gemm::plan::hopper_tile_rows(req);
     let underfilled_bw_2cta = req.requested_tile_m == 0
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
         && tile_rows <= 128;
+    let bw_ep_full_n = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
+        && !req.scale_mode.is_weight_only()
+        && !req.output_dtype.is_block_quant()
+        && raw_out_n >= 64;
+    // Allow 32-col tiles on underfilled small-output shapes so SMs stay saturated (`32*4 = 128 B` F32).
+    let bw_underfilled_n64 = u64::from(eff_m.div_ceil(64))
+        .saturating_mul(u64::from(raw_out_n.div_ceil(64)))
+        .saturating_mul(u64::from(req.groups.max(1)))
+        < u64::from(facts.multiprocessors);
+    let bw_ep_bad_n = |tile_n: u32| -> bool {
+        bw_ep_full_n
+            && !bw_underfilled_n64
+            && if raw_out_n.is_multiple_of(128) {
+                !tile_n.is_multiple_of(64) || !raw_out_n.is_multiple_of(tile_n)
+            } else {
+                !tile_n.is_multiple_of(64)
+                    && !(tile_n.is_multiple_of(32) && raw_out_n.is_multiple_of(tile_n))
+            }
+    };
     // A single-CTA 2-stage TMA ring buffers only 1 stage ahead of the executing MMA once the
     // K loop wraps (`k_steps > stages`). Defer unpinned single-CTA 2-stage plans into `part_rows`
     // so small prologue deltas never displace pipelined `>= 3`-stage rings, while paired 2-CTA
@@ -2362,9 +2394,37 @@ fn rank_dense_gemm_tiles_pass(
             && gemm_cta_k_steps(&req, plan) > plan.stages
     };
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
-        hopper_or_blackwell
-            && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
-                || (req.k >= row_k
+        if !hopper_or_blackwell {
+            return false;
+        }
+        if is_mn_tgmm {
+            let mn_bad = match TgmmLoads::planned(req, *plan, reads) {
+                TgmmLoads::MnMajor { a, b } => {
+                    (req.n >= row_k && a.swizzle.bytes() < SwizzleMode::B64.bytes())
+                        || (req.k >= row_k && b.swizzle.bytes() < SwizzleMode::B64.bytes())
+                }
+                _ => false,
+            };
+            mn_bad
+                || plan.tile_n > n_fit_cap
+                || (underfilled_bw_2cta && plan.uses_cta_group_2)
+                || (req.requested_stages == 0 && bw_c1_ring_starved(plan))
+                || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && red_k >= row_k
+                    && (!plan.tile_k.is_multiple_of(row_k)
+                        || bw_ep_bad_n(plan.tile_n)
+                        || (req.requested_stages == 0
+                            && plan.stages <= 2
+                            && gemm_cta_k_steps(&req, plan) > plan.stages
+                            && plan.tile_k
+                                > if plan.uses_tma && plan.b_uses_tma {
+                                    row_k
+                                } else {
+                                    row_k.saturating_mul(2)
+                                })))
+        } else {
+            (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
+                || (red_k >= row_k
                     && (plan.uses_tma || plan.b_uses_tma)
                     && tile_rows > 64
                     && plan.swizzle.bytes() < SwizzleMode::B64.bytes())
@@ -2373,7 +2433,18 @@ fn rank_dense_gemm_tiles_pass(
                     && crate::codegen::gemm::plan::hopper_mcast_2x1(plan))
                 || (underfilled_bw_2cta && plan.uses_cta_group_2)
                 || (req.requested_stages == 0 && bw_c1_ring_starved(plan))
-                || plan.tile_n > n_fit_cap)
+                || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && !req.scale_mode.is_weight_only()
+                    && req.requested_stages == 0
+                    && plan.stages <= 2
+                    && gemm_cta_k_steps(&req, plan) > plan.stages
+                    && plan.tile_k > if plan.uses_tma && plan.b_uses_tma { row_k } else { row_k.saturating_mul(2) })
+                || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && plan.uses_cta_group_2
+                    && eff_m <= 128)
+                || plan.tile_n > n_fit_cap
+                || bw_ep_bad_n(plan.tile_n)
+        }
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
@@ -2495,7 +2566,12 @@ fn rank_dense_gemm_tiles_pass(
         let max_k = (u128::from(facts.max_smem_bytes) * u128::from(smem_scale) * den) / bits_num;
         u64::try_from(max_k).unwrap_or(u64::MAX)
     };
-    let k_step = if !part_rows_only && hopper_or_blackwell && req.requested_tile_k == 0 && req.k >= row_k {
+    let k_step = if !part_rows_only
+        && hopper_or_blackwell
+        && req.requested_tile_k == 0
+        && !is_mn_tgmm
+        && red_k >= row_k
+    {
         has_part_rows = true;
         row_k
     } else {
@@ -2512,8 +2588,13 @@ fn rank_dense_gemm_tiles_pass(
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
+        let k_fit_cap = if req.requested_tile_k == 0 && red_k > 0 && red_k < row_k {
+            u64::from(red_k.next_multiple_of(k_step).max(k_step))
+        } else {
+            u64::MAX
+        };
         for tile_n in sides(req.requested_tile_n, n_step, max_n) {
-            for tile_k in sides(req.requested_tile_k, k_step, deepest(local_m, tile_n)) {
+            for tile_k in sides(req.requested_tile_k, k_step, deepest(local_m, tile_n).min(k_fit_cap)) {
                 let asked = GemmPlanRequest {
                     requested_tile_m: tile_m,
                     requested_tile_n: tile_n,
@@ -2936,6 +3017,7 @@ fn blackwell_fwd_choice_for_plan(
         family: plan.family,
         dtype: req.dtype,
         block_q: plan.block_q,
+        tile_tokens: plan.block_q / plan.gqa_group_tile.max(1),
         block_kv: plan.block_kv,
         head_cols: plan.head_dim,
         value_cols: plan.value_dim,

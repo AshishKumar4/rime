@@ -5477,7 +5477,7 @@ mod tests {
             };
             assert_eq!((block_q, block_kv, stages), (128, 64, 2));
             let compiled = compile_b200(plan, make_ops(true), make_rets(true));
-            assert_eq!(compiled.launches[0].shared_memory_bytes, 227 * 1024);
+            assert_eq!(compiled.launches[0].shared_memory_bytes, 226 * 1024);
         }
 
         // Sparse `output_only=true` backward prepends warp-parallel `row_support` scratch launch and reads

@@ -1007,6 +1007,7 @@ pub(super) const BWD_Q_CHUNK: u32 = 32;
 /// aligned up to 1024 for `k_off` so skip tables, cached `key_ids`, and column sums never overlap).
 #[derive(Clone, Copy)]
 pub(super) struct BwdSkipSmem {
+    pub(super) threads: u32,
     pub(super) warp_or_off: u32,
     pub(super) active_q_off: u32,
     pub(super) stage_meta_off: u32,
@@ -1100,6 +1101,7 @@ impl BwdSkipSmem {
         let columns_off = align_up(after_key_ids, 4);
         let end = columns_off.saturating_add(if needs_columns { 4u32.saturating_mul(spec.block_kv) } else { 0 });
         Self {
+            threads,
             warp_or_off,
             active_q_off,
             stage_meta_off,
@@ -1118,114 +1120,254 @@ impl BwdSkipSmem {
 pub(super) fn emit_scan_active_q_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, smem: BwdSkipSmem, tag: &str) {
     let walks_keys = !spec.backward() || spec.walks_keys();
     let tokens = spec.tile_tokens();
-    let scan_warps = tokens.div_ceil(32);
     let words = spec.block_kv / 32;
     let q_base_reg = if spec.backward() { "%r_q" } else { "%r_q_row_base" };
     let start_reg = if spec.backward() { "%r_q0" } else { "%r_kv0" };
+    let cta_warps = smem.threads / 32;
     body.extend([
         "sub.u32 %r_bt_len, %r_q_tiles_tot, %r_qchunk;".into(),
         format!("min.u32 %r_bt_len, %r_bt_len, {BWD_Q_CHUNK};"),
         "mov.u32 %r_bt_mask, 0;".into(),
-        // Keep full 32-lane warps converged across `vote.sync.ballot.b32`; per-lane `%p_bt_qok` masks `tid >= tokens`.
-        format!("setp.lt.u32 %p_bt_w, %r_tid, {};", scan_warps * 32),
-        format!("@!%p_bt_w bra L_SCAN_SYNC_{tag};"),
-        "mul.wide.u32 %rd_bt_wstride, %r_seq_q, 4;".into(),
     ]);
-    if walks_keys {
-        // The chunk's first key tile's first word, of the thread's row.
-        body.extend([
-            format!("mad.lo.u32 %r_bt_w0, %r_qchunk, {}, {start_reg};", spec.block_kv),
-            "shr.u32 %r_bt_w0, %r_bt_w0, 5;".into(),
-            format!("add.u32 %r_bt_q, {q_base_reg}, %r_tid;"),
-            "setp.lt.u32 %p_bt_qok, %r_bt_q, %r_seq_q;".into(),
-        ]);
-        if tokens < scan_warps * 32 {
-            body.extend([
-                format!("setp.lt.u32 %p_bt, %r_tid, {tokens};"),
-                "and.pred %p_bt_qok, %p_bt_qok, %p_bt;".into(),
-            ]);
-        }
+
+    // When a single tile's query rows fit in one warp (`<= 32`) or half-warp (`<= 16`) and the CTA
+    // has multiple warps, partition the 32 candidate tiles across parallel groups (up to 8 half-warps
+    // across 4 warps = 4 iterations instead of 32 for `packed_heads=8`) using the 32 B `warp_or_off` slab.
+    let parallel_groups = if tokens <= 16 && cta_warps >= 2 {
+        let use_warps = if cta_warps >= 4 { 4 } else { 2 };
+        Some((16u32, use_warps, use_warps * 2))
+    } else if tokens <= 32 && cta_warps >= 2 {
+        let use_warps = if cta_warps >= 8 { 8 } else if cta_warps >= 4 { 4 } else { 2 };
+        Some((32u32, use_warps, use_warps))
     } else {
+        None
+    };
+
+    if let Some((sub_lanes, use_warps, groups)) = parallel_groups {
+        let grp_shift = sub_lanes.trailing_zeros();
+        let step_mask = !(groups - 1);
         body.extend([
-            "shr.u32 %r_bt_w0, %r_kv_base, 5;".into(),
-            format!("mad.lo.u32 %r_bt_q, %r_qchunk, {tokens}, %r_q0;"),
-            "add.u32 %r_bt_q, %r_bt_q, %r_tid;".into(),
+            format!("setp.lt.u32 %p_bt_w, %r_tid, {};", use_warps * 32),
+            format!("@!%p_bt_w bra L_SCAN_SYNC_{tag};"),
+            "mul.wide.u32 %rd_bt_wstride, %r_seq_q, 4;".into(),
+            format!("and.b32 %r_bt_slot, %r_tid, {};", sub_lanes - 1),
+            format!("shr.u32 %r_bt_i, %r_tid, {grp_shift};"),
+            "add.u32 %r_bt_t, %r_qchunk, %r_bt_i;".into(),
         ]);
-    }
-    body.extend([
-        "mul.wide.u32 %rd_bt_ptr, %r_bt_w0, %r_seq_q;".into(),
-        "cvt.u64.u32 %rd_bt_tmp, %r_bt_q;".into(),
-        "add.u64 %rd_bt_ptr, %rd_bt_ptr, %rd_bt_tmp;".into(),
-        "shl.b64 %rd_bt_ptr, %rd_bt_ptr, 2;".into(),
-        "add.u64 %rd_bt_ptr, %rd_sf_bits, %rd_bt_ptr;".into(),
-        "mov.u32 %r_bt_i, 0;".into(),
-        format!("L_SCAN_I_{tag}:"),
-        "setp.ge.u32 %p_bt, %r_bt_i, %r_bt_len;".into(),
-        format!("@%p_bt bra L_SCAN_STORE_{tag};"),
-        "mov.u32 %r_bt_any, 0;".into(),
-    ]);
-    if !walks_keys {
-        body.push("setp.lt.u32 %p_bt_qok, %r_bt_q, %r_seq_q;".into());
-        if tokens < scan_warps * 32 {
+        if walks_keys {
             body.extend([
-                format!("setp.lt.u32 %p_bt, %r_tid, {tokens};"),
-                "and.pred %p_bt_qok, %p_bt_qok, %p_bt;".into(),
+                format!("mad.lo.u32 %r_bt_w0, %r_bt_t, {}, {start_reg};", spec.block_kv),
+                "shr.u32 %r_bt_w0, %r_bt_w0, 5;".into(),
+                format!("add.u32 %r_bt_q, {q_base_reg}, %r_bt_slot;"),
+                "setp.lt.u32 %p_bt_qok, %r_bt_q, %r_seq_q;".into(),
             ]);
-        }
-    }
-    body.push("mov.u64 %rd_bt_cur, %rd_bt_ptr;".into());
-    for w in 0..words {
-        if w == 0 {
-            body.push("mov.u32 %r_bt_t, %r_bt_w0;".into());
+            if tokens < sub_lanes {
+                body.extend([
+                    format!("setp.lt.u32 %p_bt, %r_bt_slot, {tokens};"),
+                    "and.pred %p_bt_qok, %p_bt_qok, %p_bt;".into(),
+                ]);
+            }
         } else {
-            body.push(format!("add.u32 %r_bt_t, %r_bt_w0, {w};"));
+            body.extend([
+                "shr.u32 %r_bt_w0, %r_kv_base, 5;".into(),
+                format!("mad.lo.u32 %r_bt_q, %r_bt_t, {tokens}, %r_q0;"),
+                "add.u32 %r_bt_q, %r_bt_q, %r_bt_slot;".into(),
+            ]);
         }
         body.extend([
-            "setp.lt.u32 %p_bt_ld, %r_bt_t, %r_sf_words;".into(),
-            "and.pred %p_bt_ld, %p_bt_ld, %p_bt_qok;".into(),
-            "mov.u32 %r_bt_v, 0;".into(),
-            "@%p_bt_ld ld.global.u32 %r_bt_v, [%rd_bt_cur];".into(),
-            "or.b32 %r_bt_any, %r_bt_any, %r_bt_v;".into(),
+            "mul.wide.u32 %rd_bt_ptr, %r_bt_w0, %r_seq_q;".into(),
+            "cvt.u64.u32 %rd_bt_tmp, %r_bt_q;".into(),
+            "add.u64 %rd_bt_ptr, %rd_bt_ptr, %rd_bt_tmp;".into(),
+            "shl.b64 %rd_bt_ptr, %rd_bt_ptr, 2;".into(),
+            "add.u64 %rd_bt_ptr, %rd_sf_bits, %rd_bt_ptr;".into(),
+            format!("L_SCAN_I_{tag}:"),
+            // Uniform across every lane of every active warp so `vote.sync.ballot.b32` stays converged.
+            format!("and.b32 %r_bt_t, %r_bt_i, 0x{step_mask:08x};"),
+            "setp.ge.u32 %p_bt, %r_bt_t, %r_bt_len;".into(),
+            format!("@%p_bt bra L_SCAN_STORE_{tag};"),
+            "mov.u32 %r_bt_any, 0;".into(),
         ]);
-        if w + 1 < words || walks_keys {
-            body.push("add.u64 %rd_bt_cur, %rd_bt_cur, %rd_bt_wstride;".into());
+        if !walks_keys {
+            body.push("setp.lt.u32 %p_bt_qok, %r_bt_q, %r_seq_q;".into());
+            if tokens < sub_lanes {
+                body.extend([
+                    format!("setp.lt.u32 %p_bt, %r_bt_slot, {tokens};"),
+                    "and.pred %p_bt_qok, %p_bt_qok, %p_bt;".into(),
+                ]);
+            }
         }
-    }
-    body.extend([
-        "setp.ne.u32 %p_bt, %r_bt_any, 0;".into(),
-        "vote.sync.ballot.b32 %r_bt_bal, %p_bt, 0xffffffff;".into(),
-        "setp.ne.u32 %p_bt, %r_bt_bal, 0;".into(),
-        "shl.b32 %r_bt_bit, 1, %r_bt_i;".into(),
-        "@%p_bt or.b32 %r_bt_mask, %r_bt_mask, %r_bt_bit;".into(),
-    ]);
-    // The next tile: of keys, the row's words past these; of queries, the rows a tile on.
-    if walks_keys {
-        body.extend([format!("add.u32 %r_bt_w0, %r_bt_w0, {words};"), "mov.u64 %rd_bt_ptr, %rd_bt_cur;".into()]);
+        body.push("mov.u64 %rd_bt_cur, %rd_bt_ptr;".into());
+        for w in 0..words {
+            if w == 0 {
+                body.push("mov.u32 %r_bt_t, %r_bt_w0;".into());
+            } else {
+                body.push(format!("add.u32 %r_bt_t, %r_bt_w0, {w};"));
+            }
+            body.extend([
+                "setp.lt.u32 %p_bt_ld, %r_bt_t, %r_sf_words;".into(),
+                "and.pred %p_bt_ld, %p_bt_ld, %p_bt_qok;".into(),
+                "setp.lt.u32 %p_bt, %r_bt_i, %r_bt_len;".into(),
+                "and.pred %p_bt_ld, %p_bt_ld, %p_bt;".into(),
+                "mov.u32 %r_bt_v, 0;".into(),
+                "@%p_bt_ld ld.global.u32 %r_bt_v, [%rd_bt_cur];".into(),
+                "or.b32 %r_bt_any, %r_bt_any, %r_bt_v;".into(),
+            ]);
+            if w + 1 < words {
+                body.push("add.u64 %rd_bt_cur, %rd_bt_cur, %rd_bt_wstride;".into());
+            }
+        }
+        body.extend([
+            "setp.ne.u32 %p_bt, %r_bt_any, 0;".into(),
+            "vote.sync.ballot.b32 %r_bt_bal, %p_bt, 0xffffffff;".into(),
+        ]);
+        if sub_lanes == 16 {
+            body.extend([
+                "and.b32 %r_bt_t, %r_tid, 16;".into(),
+                "setp.eq.u32 %p_bt, %r_bt_t, 0;".into(),
+                "selp.u32 %r_bt_t, 0x0000ffff, 0xffff0000, %p_bt;".into(),
+                "and.b32 %r_bt_bal, %r_bt_bal, %r_bt_t;".into(),
+            ]);
+        }
+        body.extend([
+            "setp.ne.u32 %p_bt, %r_bt_bal, 0;".into(),
+            "shl.b32 %r_bt_bit, 1, %r_bt_i;".into(),
+            "@%p_bt or.b32 %r_bt_mask, %r_bt_mask, %r_bt_bit;".into(),
+        ]);
+        if walks_keys {
+            body.extend([
+                format!("add.u32 %r_bt_w0, %r_bt_w0, {};", groups * words),
+                format!("mul.wide.u32 %rd_bt_tmp, %r_seq_q, {};", 4 * groups * words),
+                "add.u64 %rd_bt_ptr, %rd_bt_ptr, %rd_bt_tmp;".into(),
+            ]);
+        } else {
+            body.extend([
+                format!("add.u32 %r_bt_q, %r_bt_q, {};", groups * tokens),
+                format!("add.u64 %rd_bt_ptr, %rd_bt_ptr, {};", 4 * groups * tokens),
+            ]);
+        }
+        body.extend([
+            format!("add.u32 %r_bt_i, %r_bt_i, {groups};"),
+            format!("bra L_SCAN_I_{tag};"),
+            format!("L_SCAN_STORE_{tag}:"),
+            "setp.eq.u32 %p_bt, %r_bt_slot, 0;".into(),
+            format!("shr.u32 %r_bt_i, %r_tid, {grp_shift};"),
+            "shl.b32 %r_bt_i, %r_bt_i, 2;".into(),
+            "add.u32 %r_bt_i, %r_bt_i, %r_smem32;".into(),
+            format!("@%p_bt st.shared.u32 [%r_bt_i + {}], %r_bt_mask;", smem.warp_or_off),
+            format!("L_SCAN_SYNC_{tag}:"),
+            "bar.sync 0;".into(),
+            "mov.u32 %r_bt_mask, 0;".into(),
+        ]);
+        for g in 0..groups {
+            body.extend([
+                format!("ld.shared.u32 %r_bt_t, [%r_smem32 + {}];", smem.warp_or_off + 4 * g),
+                "or.b32 %r_bt_mask, %r_bt_mask, %r_bt_t;".into(),
+            ]);
+        }
     } else {
+        let scan_warps = tokens.div_ceil(32);
         body.extend([
-            format!("add.u32 %r_bt_q, %r_bt_q, {tokens};"),
-            format!("add.u64 %rd_bt_ptr, %rd_bt_ptr, {};", 4 * tokens),
+            // Keep full 32-lane warps converged across `vote.sync.ballot.b32`; per-lane `%p_bt_qok` masks `tid >= tokens`.
+            format!("setp.lt.u32 %p_bt_w, %r_tid, {};", scan_warps * 32),
+            format!("@!%p_bt_w bra L_SCAN_SYNC_{tag};"),
+            "mul.wide.u32 %rd_bt_wstride, %r_seq_q, 4;".into(),
         ]);
-    }
-    body.extend([
-        "add.u32 %r_bt_i, %r_bt_i, 1;".into(),
-        format!("bra L_SCAN_I_{tag};"),
-        format!("L_SCAN_STORE_{tag}:"),
-        "and.b32 %r_bt_t, %r_tid, 31;".into(),
-        "setp.eq.u32 %p_bt, %r_bt_t, 0;".into(),
-        "shr.u32 %r_bt_i, %r_tid, 5;".into(),
-        "shl.b32 %r_bt_i, %r_bt_i, 2;".into(),
-        "add.u32 %r_bt_i, %r_bt_i, %r_smem32;".into(),
-        format!("@%p_bt st.shared.u32 [%r_bt_i + {}], %r_bt_mask;", smem.warp_or_off),
-        format!("L_SCAN_SYNC_{tag}:"),
-        "bar.sync 0;".into(),
-        "mov.u32 %r_bt_mask, 0;".into(),
-    ]);
-    for w in 0..scan_warps {
+        if walks_keys {
+            // The chunk's first key tile's first word, of the thread's row.
+            body.extend([
+                format!("mad.lo.u32 %r_bt_w0, %r_qchunk, {}, {start_reg};", spec.block_kv),
+                "shr.u32 %r_bt_w0, %r_bt_w0, 5;".into(),
+                format!("add.u32 %r_bt_q, {q_base_reg}, %r_tid;"),
+                "setp.lt.u32 %p_bt_qok, %r_bt_q, %r_seq_q;".into(),
+            ]);
+            if tokens < scan_warps * 32 {
+                body.extend([
+                    format!("setp.lt.u32 %p_bt, %r_tid, {tokens};"),
+                    "and.pred %p_bt_qok, %p_bt_qok, %p_bt;".into(),
+                ]);
+            }
+        } else {
+            body.extend([
+                "shr.u32 %r_bt_w0, %r_kv_base, 5;".into(),
+                format!("mad.lo.u32 %r_bt_q, %r_qchunk, {tokens}, %r_q0;"),
+                "add.u32 %r_bt_q, %r_bt_q, %r_tid;".into(),
+            ]);
+        }
         body.extend([
-            format!("ld.shared.u32 %r_bt_t, [%r_smem32 + {}];", smem.warp_or_off + 4 * w),
-            "or.b32 %r_bt_mask, %r_bt_mask, %r_bt_t;".into(),
+            "mul.wide.u32 %rd_bt_ptr, %r_bt_w0, %r_seq_q;".into(),
+            "cvt.u64.u32 %rd_bt_tmp, %r_bt_q;".into(),
+            "add.u64 %rd_bt_ptr, %rd_bt_ptr, %rd_bt_tmp;".into(),
+            "shl.b64 %rd_bt_ptr, %rd_bt_ptr, 2;".into(),
+            "add.u64 %rd_bt_ptr, %rd_sf_bits, %rd_bt_ptr;".into(),
+            "mov.u32 %r_bt_i, 0;".into(),
+            format!("L_SCAN_I_{tag}:"),
+            "setp.ge.u32 %p_bt, %r_bt_i, %r_bt_len;".into(),
+            format!("@%p_bt bra L_SCAN_STORE_{tag};"),
+            "mov.u32 %r_bt_any, 0;".into(),
         ]);
+        if !walks_keys {
+            body.push("setp.lt.u32 %p_bt_qok, %r_bt_q, %r_seq_q;".into());
+            if tokens < scan_warps * 32 {
+                body.extend([
+                    format!("setp.lt.u32 %p_bt, %r_tid, {tokens};"),
+                    "and.pred %p_bt_qok, %p_bt_qok, %p_bt;".into(),
+                ]);
+            }
+        }
+        body.push("mov.u64 %rd_bt_cur, %rd_bt_ptr;".into());
+        for w in 0..words {
+            if w == 0 {
+                body.push("mov.u32 %r_bt_t, %r_bt_w0;".into());
+            } else {
+                body.push(format!("add.u32 %r_bt_t, %r_bt_w0, {w};"));
+            }
+            body.extend([
+                "setp.lt.u32 %p_bt_ld, %r_bt_t, %r_sf_words;".into(),
+                "and.pred %p_bt_ld, %p_bt_ld, %p_bt_qok;".into(),
+                "mov.u32 %r_bt_v, 0;".into(),
+                "@%p_bt_ld ld.global.u32 %r_bt_v, [%rd_bt_cur];".into(),
+                "or.b32 %r_bt_any, %r_bt_any, %r_bt_v;".into(),
+            ]);
+            if w + 1 < words || walks_keys {
+                body.push("add.u64 %rd_bt_cur, %rd_bt_cur, %rd_bt_wstride;".into());
+            }
+        }
+        body.extend([
+            "setp.ne.u32 %p_bt, %r_bt_any, 0;".into(),
+            "vote.sync.ballot.b32 %r_bt_bal, %p_bt, 0xffffffff;".into(),
+            "setp.ne.u32 %p_bt, %r_bt_bal, 0;".into(),
+            "shl.b32 %r_bt_bit, 1, %r_bt_i;".into(),
+            "@%p_bt or.b32 %r_bt_mask, %r_bt_mask, %r_bt_bit;".into(),
+        ]);
+        // The next tile: of keys, the row's words past these; of queries, the rows a tile on.
+        if walks_keys {
+            body.extend([format!("add.u32 %r_bt_w0, %r_bt_w0, {words};"), "mov.u64 %rd_bt_ptr, %rd_bt_cur;".into()]);
+        } else {
+            body.extend([
+                format!("add.u32 %r_bt_q, %r_bt_q, {tokens};"),
+                format!("add.u64 %rd_bt_ptr, %rd_bt_ptr, {};", 4 * tokens),
+            ]);
+        }
+        body.extend([
+            "add.u32 %r_bt_i, %r_bt_i, 1;".into(),
+            format!("bra L_SCAN_I_{tag};"),
+            format!("L_SCAN_STORE_{tag}:"),
+            "and.b32 %r_bt_t, %r_tid, 31;".into(),
+            "setp.eq.u32 %p_bt, %r_bt_t, 0;".into(),
+            "shr.u32 %r_bt_i, %r_tid, 5;".into(),
+            "shl.b32 %r_bt_i, %r_bt_i, 2;".into(),
+            "add.u32 %r_bt_i, %r_bt_i, %r_smem32;".into(),
+            format!("@%p_bt st.shared.u32 [%r_bt_i + {}], %r_bt_mask;", smem.warp_or_off),
+            format!("L_SCAN_SYNC_{tag}:"),
+            "bar.sync 0;".into(),
+            "mov.u32 %r_bt_mask, 0;".into(),
+        ]);
+        for w in 0..scan_warps {
+            body.extend([
+                format!("ld.shared.u32 %r_bt_t, [%r_smem32 + {}];", smem.warp_or_off + 4 * w),
+                "or.b32 %r_bt_mask, %r_bt_mask, %r_bt_t;".into(),
+            ]);
+        }
     }
     body.extend([
         "popc.b32 %r_n_active, %r_bt_mask;".into(),

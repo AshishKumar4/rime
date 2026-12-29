@@ -3734,6 +3734,11 @@ fn plan_pair<'a>(
         return Ok(None);
     };
     if let Some(whole) = direct {
+        // Shallow (`< 8` K-tiles and `K < 512`) dense products with a valid direct kernel stay
+        // single-launch instead of paying a second `Finish` launch + FP32 scratch round-trip.
+        if spec.req.k.div_ceil(plan.tile_k) < 8 && spec.req.k < 512 {
+            return Ok(None);
+        }
         // The sums and the direct result can use different tile shapes.
         // Compare their actual launches plus materialization, instead of
         // a per-tile count that assumes both use the sums' tile.

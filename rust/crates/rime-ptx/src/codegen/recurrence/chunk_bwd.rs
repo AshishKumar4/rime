@@ -1216,7 +1216,7 @@ impl Carry {
         }
     }
 
-    fn direct(&self) -> bool {
+    pub(super) fn direct(&self) -> bool {
         self.registers
     }
 
@@ -1244,8 +1244,8 @@ impl Carry {
             emit_rec_bwd_tc_mma_ss(body, self.family, into, spec.req.dtype, n, CHUNK, base, offset, pitch, true, right, tile, self.values * 2, true, false, false);
             if !self.direct() {
                 self.drain(body, n, (row, col), mode);
+                body.push("bar.sync 0;".into());
             }
-            body.push("bar.sync 0;".into());
         }
     }
 
@@ -1332,6 +1332,9 @@ fn emit_gated_adjoint(
                 let offset = slice_byte_offset(row, stride, true, matrix);
                 let product = if pass == 0 { Contribution::Query } else { Contribution::QueryLow };
                 carry.update(body, spec, row, ("%r_q_addr", offset, stride), product);
+            }
+            if carry.direct() {
+                body.push("bar.sync 0;".into());
             }
         }
     }
@@ -2047,6 +2050,9 @@ pub fn emit_scaled_query_adjoint(
                 let q_sl = slice_byte_offset(d0, dk_pad * 2, true, core_matrix);
                 carry.update(body, spec, d0, ("%r_q_addr", q_sl, dk_pad * 2), Contribution::Query);
             }
+            if carry.direct() {
+                body.push("bar.sync 0;".into());
+            }
         }
 
         // `S` replaces `Q_c`, whose last product is done, once its rows are decayed and cut off at the diagonal.
@@ -2160,6 +2166,12 @@ pub fn emit_scaled_query_adjoint(
                     ("%r_w_addr", slice_byte_offset(d0, dk_pad * 2, true, core_matrix), dk_pad * 2)
                 };
                 carry.update(body, spec, d0, (w, w_sl, pitch), Contribution::Erase);
+                if by_threads && carry.direct() {
+                    body.push("bar.sync 0;".into());
+                }
+            }
+            if !by_threads && carry.direct() {
+                body.push("bar.sync 0;".into());
             }
         }
         if forked {
