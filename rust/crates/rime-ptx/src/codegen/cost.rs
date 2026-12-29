@@ -1514,7 +1514,21 @@ fn gemm_work(
     drain: DrainMode,
     launch_ctas: [i64; 2],
 ) -> Option<Work> {
+    gemm_work_slices(req, plan, facts, (reads, read_hooks), (b_kn, 1), drain, launch_ctas)
+}
+
+fn gemm_work_slices(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    (reads, read_hooks): (GemmReads, OperandReadHooks<'_>),
+    (b_kn, residual_slices): (bool, u8),
+    drain: DrainMode,
+    launch_ctas: [i64; 2],
+) -> Option<Work> {
     let [programs, resident] = launch_ctas;
+    let slice_ops_mult = f64::from(residual_slices.max(1));
+    let slice_mma_mult: i64 = if residual_slices == 2 { 3 } else { 1 };
     let weights = req.scale_mode.is_weight_only();
     let tcgen05_weights = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
     let family = if weights && !tcgen05_weights { NvidiaIsaFamily::AmpereAdaMmaSync } else { plan.exec_family() };
@@ -1576,7 +1590,7 @@ fn gemm_work(
                 let triples = (splits - more) * (base / 3) + more * ((base + 1) / 3);
                 triples * 3 * i64::from(plan.tile_k)
             } else { 0 };
-            nvfp4_product_depths(area, depth, extended)
+            nvfp4_product_depths(area.checked_mul(slice_mma_mult)?, depth, extended)
         }
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
@@ -1625,7 +1639,10 @@ fn gemm_work(
             steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?,
         ),
     };
-    let staged = steps * stage_payload(req, plan, a_rows);
+    let operands = operands * slice_ops_mult;
+    let a_lying = a_lying * slice_ops_mult;
+    let b_lying = b_lying * slice_ops_mult;
+    let staged = steps * stage_payload(req, plan, a_rows) * slice_ops_mult;
     let per_piece_prod = 128 / req.dtype.element_bits();
     let narrow_conv = if matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) { 0.5 } else { 1.0 };
     let mut moved = 0.0;
@@ -2166,7 +2183,9 @@ fn gemm_work(
         }
     }
     chains.extend(extra_prod_chains);
-    if let Some(ring_svc) = tma_ring_service(req, plan, facts, reads, b_kn, programs, resident) {
+    if let Some(ring_svc) =
+        tma_ring_service_slices(req, plan, facts, reads, (b_kn, residual_slices), [programs, resident])
+    {
         chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
     }
     if let Some(prod_chain) = staged_producer_chain(
@@ -2270,6 +2289,19 @@ fn tma_ring_service(
     programs: i64,
     resident: i64,
 ) -> Option<TmaRingService> {
+    tma_ring_service_slices(req, plan, facts, reads, (b_kn, 1), [programs, resident])
+}
+
+fn tma_ring_service_slices(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    reads: GemmReads,
+    (b_kn, residual_slices): (bool, u8),
+    [programs, resident]: [i64; 2],
+) -> Option<TmaRingService> {
+    let slice_ops_u64 = u64::from(residual_slices.max(1));
+    let slice_mma_u64: u64 = if residual_slices == 2 { 3 } else { 1 };
     let exec_family = plan.exec_family();
     if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         || !matches!(
@@ -2320,8 +2352,11 @@ fn tma_ring_service(
     });
 
     let cta_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-    let local_a_rows =
-        crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) / plan.blackwell_a_mcast_peers();
+    let local_a_rows = if residual_slices == 2 {
+        (plan.tile_m / cta_div) / plan.blackwell_a_mcast_peers()
+    } else {
+        crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) / plan.blackwell_a_mcast_peers()
+    };
     let local_b_rows = plan.tile_n / cta_div;
     let placed_row = u64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
     let raw_row = |raw: Option<RawOperand>| -> Option<u64> {
@@ -2356,7 +2391,8 @@ fn tma_ring_service(
             plan.tile_k,
         ),
     );
-    raw_l2_bytes = raw_l2_bytes.saturating_add(scale_bytes);
+    tma_bytes = tma_bytes.saturating_mul(slice_ops_u64);
+    raw_l2_bytes = raw_l2_bytes.saturating_add(scale_bytes).saturating_mul(slice_ops_u64);
     if raw_l2_bytes == 0 {
         return None;
     }
@@ -2409,12 +2445,12 @@ fn tma_ring_service(
     }
 
     let local_m = u64::from(plan.tile_m / cta_div);
-    let base_macs = local_m * u64::from(plan.tile_n) * u64::from(plan.tile_k);
+    let base_macs = local_m * u64::from(plan.tile_n) * u64::from(plan.tile_k) * slice_mma_u64;
     let bits = u64::from(req.dtype.element_bits());
     let eff_macs_16 = (u64::from(ring.macs_per_cycle_16) / ctas_per_sm).max(1);
     let per_cycle_slots = eff_macs_16 * 16;
     let k_unit = req.dtype.tcgen05_k();
-    let k_insts = u64::from((plan.tile_k / k_unit).max(1));
+    let k_insts = u64::from((plan.tile_k / k_unit).max(1)) * slice_mma_u64;
     let min_inst_cyc = u64::from(
         pinned.and_then(|p| p.tensor_tcgen05_min_cycles).unwrap_or(0),
     );
@@ -2529,6 +2565,17 @@ fn gemm_launch_geometry_with_hooks(
     b_kn: bool,
     drain: DrainMode,
 ) -> Option<(Work, (i64, i64, u32, u32))> {
+    gemm_launch_geometry_slices(req, plan, facts, (reads, read_hooks), (b_kn, 1), drain)
+}
+
+fn gemm_launch_geometry_slices(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    (reads, read_hooks): (GemmReads, OperandReadHooks<'_>),
+    (b_kn, residual_slices): (bool, u8),
+    drain: DrainMode,
+) -> Option<(Work, (i64, i64, u32, u32))> {
     if req.kind.is_gemv() {
         let work = gemv_work(req, plan, facts, reads, read_hooks)?;
         let threads = plan.threads_per_block;
@@ -2542,7 +2589,9 @@ fn gemm_launch_geometry_with_hooks(
     let clusters = gemm_tiles(req, plan)?;
     let programs = i64::try_from(clusters * u64::from(plan.cluster_ctas)).ok()?;
     let resident = gemm_resident_ctas(req, plan, facts, reads);
-    let work = gemm_work(req, plan, facts, (reads, read_hooks), b_kn, drain, [programs, resident])?;
+    let work = gemm_work_slices(
+        req, plan, facts, (reads, read_hooks), (b_kn, residual_slices), drain, [programs, resident],
+    )?;
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
@@ -2610,6 +2659,31 @@ pub fn gemm_product_seconds_for(
     )
 }
 
+/// Prices a single-kernel fused 2-slice residual NVFP4 Blackwell launch (`A0@B0 + A0@B1 + A1@B0`,
+/// `2×` operand+scale reads, `3×` NVFP4 K=64/K=96 tensor ops, `1×` output drain) through CM02.
+pub fn gemm_residual2_seconds(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    has_b_column_scales: bool,
+) -> Result<Option<f64>, GemmPlanError> {
+    let drain = DrainMode {
+        elem_ops: has_b_column_scales || hooks.epilogue.is_some(),
+        scratch: false,
+        inline_stores: hooks.epilogue_has_inline_stores(),
+    };
+    product_price_slices(
+        req,
+        plan,
+        facts,
+        (false, 2),
+        (hooks.reads(), hooks),
+        drain,
+        rime_facts::quote::quote_tiled,
+    )
+}
+
 fn product_price<E>(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -2619,14 +2693,26 @@ fn product_price<E>(
     drain: DrainMode,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
+    product_price_slices(req, plan, facts, (b_kn, 1), (reads, hooks), drain, scorer)
+}
+
+fn product_price_slices<E>(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    (b_kn, residual_slices): (bool, u8),
+    (reads, hooks): (GemmReads, Hooks<'_>),
+    drain: DrainMode,
+    scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
+) -> Result<Option<f64>, GemmPlanError> {
     let pair = drain.scratch;
     let product = if pair { req.fp32_sums() } else { *req };
-    let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(
+    let Some((mut work, geometry)) = gemm_launch_geometry_slices(
         &product,
         plan,
         facts,
         (reads, OperandReadHooks::from_hooks(hooks)),
-        b_kn,
+        (b_kn, residual_slices),
         drain,
     ) else {
         return Ok(None);

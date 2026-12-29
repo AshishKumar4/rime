@@ -51,7 +51,10 @@ pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKerne
 ///   scale `ceil_pow2(max(amax, 1e-4) / 448)` replicated across 4 adjacent MXFP8 blocks),
 /// - `slices`: optional ordered residual NVFP4 term indices (e.g. `&[0, 1]` or `&[0, 1, 0]`):
 ///   reads each tile once, iteratively encodes + decodes + Dekker-subtracts up to `max(slices)`,
-///   and interleaves all `slices.len()` requested copies per 16-element block in `(codes, scales)`.
+///   and writes all `slices.len()` copies either interleaved per 16-element block along K
+///   (`slice_planes = false`) or stacked as contiguous row planes `[copies * across, along/2]`
+///   and `[copies * across, along/16]` / `[copies * (across/128), along/64, 32, 16]` (`slice_planes = true`)
+///   for single-kernel fused multi-slice Blackwell `tcgen05` residual GEMM.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BlockQuantizeOptions<'a> {
     pub prologue: Option<&'a Program>,
@@ -60,6 +63,7 @@ pub struct BlockQuantizeOptions<'a> {
     pub kept_dtype: Option<ReductionIoDType>,
     pub scale_group_blocks: u32,
     pub slices: &'a [u8],
+    pub slice_planes: bool,
 }
 
 impl<'a> BlockQuantizeOptions<'a> {
@@ -123,6 +127,7 @@ impl<'a> BlockQuantizeOptions<'a> {
             && self.kept_dtype.is_none()
             && self.scale_group_blocks <= 1
             && !self.has_slices()
+            && !self.slice_planes
     }
 }
 
@@ -134,6 +139,9 @@ fn validate_block_quant_with_options(
     let parts = opts.effective_parts(spec);
     let group_blocks = opts.effective_scale_group_blocks();
     let is_mx = matches!(spec.format, BlockQuantFormat::MxFp8);
+    if opts.slice_planes && !opts.has_slices() {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
     if opts.has_slices()
         && (is_mx
             || spec.dual_orientation
@@ -220,7 +228,11 @@ fn plan_block_quantize_single_inner(
     let copies_u16 = copies as u16;
     let group_blocks = opts.effective_scale_group_blocks();
     let along_unit = block_sz * group_blocks;
-    let tiled_blks_mult = 4 / match copies % 4 { 0 => 4, 2 => 2, _ => 1 };
+    let tiled_blks_mult = if opts.slice_planes {
+        4
+    } else {
+        4 / match copies % 4 { 0 => 4, 2 => 2, _ => 1 }
+    };
     let tiled_along_unit = (tiled_blks_mult * block_sz).max(along_unit);
     let keep_act = opts.keeps_activation(spec);
     let kept_dt = opts.effective_kept_dtype(spec);
@@ -324,16 +336,27 @@ fn plan_block_quantize_single_inner(
             same_dtype_as_arg: dec_same,
         });
     } else {
-        let scaled_dim = |dim: u8, div: u16| -> DimConstraint {
-            if copies > 1 {
-                DimConstraint::MulDivArgDim { arg: 0, dim, mul: copies_u16, div }
-            } else if div == 1 {
+        let plain_dim = |dim: u8, div: u16| -> DimConstraint {
+            if div == 1 {
                 DimConstraint::EqArgDim { arg: 0, dim }
             } else {
                 DimConstraint::DivArgDim { arg: 0, dim, div }
             }
         };
-        let (code_across, code_along) = if spec.transpose {
+        let scaled_dim = |dim: u8, div: u16| -> DimConstraint {
+            if copies > 1 {
+                DimConstraint::MulDivArgDim { arg: 0, dim, mul: copies_u16, div }
+            } else {
+                plain_dim(dim, div)
+            }
+        };
+        let (code_across, code_along) = if opts.slice_planes {
+            if spec.transpose {
+                (scaled_dim(col_dim, parts_u16), plain_dim(row_dim, pack as u16))
+            } else {
+                (scaled_dim(row_dim, 1), plain_dim(col_dim, (parts * pack) as u16))
+            }
+        } else if spec.transpose {
             (eq_c, scaled_dim(row_dim, pack as u16))
         } else {
             (eq_r, scaled_dim(col_dim, (parts * pack) as u16))
@@ -356,19 +379,28 @@ fn plan_block_quantize_single_inner(
             } else {
                 (row_dim, 128u16, col_dim, (parts * 4 * block_sz) as u16)
             };
-            let sb = scaled_dim(sb_dim, sb_div);
-            if spec.batched {
-                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, sb, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            let (sa, sb) = if opts.slice_planes {
+                (scaled_dim(sa_dim, sa_div), plain_dim(sb_dim, sb_div))
             } else {
-                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, sb, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+                (DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, scaled_dim(sb_dim, sb_div))
+            };
+            if spec.batched {
+                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [eq_b, sa, sb, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            } else {
+                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [sa, sb, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
             }
         } else {
-            let (sa, sb_dim, sdiv) = if spec.transpose {
-                (eq_c, row_dim, block_sz as u16)
+            let (sa, sb) = if opts.slice_planes {
+                if spec.transpose {
+                    (scaled_dim(col_dim, parts_u16), plain_dim(row_dim, block_sz as u16))
+                } else {
+                    (scaled_dim(row_dim, 1), plain_dim(col_dim, (parts * block_sz) as u16))
+                }
+            } else if spec.transpose {
+                (eq_c, scaled_dim(row_dim, block_sz as u16))
             } else {
-                (eq_r, col_dim, (parts * block_sz) as u16)
+                (eq_r, scaled_dim(col_dim, (parts * block_sz) as u16))
             };
-            let sb = scaled_dim(sb_dim, sdiv);
             FormalBufferSpec {
                 dtype_mask: scale_mask,
                 rank: Some(if spec.batched { 3 } else { 2 }),
@@ -684,7 +716,7 @@ pub fn emit_block_quantize_ptx_with_options(
         opt_tag.push_str(&format!("_p{parts}"));
     }
     if multi_slice {
-        opt_tag.push_str("_sl");
+        opt_tag.push_str(if opts.slice_planes { "_slp" } else { "_sl" });
         for &s in slices {
             opt_tag.push_str(&format!("_{s}"));
         }
@@ -997,13 +1029,19 @@ pub fn emit_block_quantize_ptx_with_options(
     if multi_slice {
         // Single-pass multi-term residual NVFP4 (`bits.nvfp4_slices`): reads `x` once, iterates
         // terms `0..=max_term` with Dekker-split residual subtraction in registers, and writes all
-        // requested slice copies interleaved per 16-element block (`blk_out = blk * copies + copy`).
-        body.push(format!("shr.u32 %r_hlen, %r_along_len, 1; mul.lo.u32 %r_hlen, %r_hlen, {copies};"));
-        body.push(format!("mul.lo.u32 %r_nblks_out, %r_nblks, {copies};"));
+        // requested slice copies either interleaved per 16-element block (`!slice_planes`) or
+        // stacked as contiguous row planes (`slice_planes`: `[copies * across, along/2]`).
+        if opts.slice_planes {
+            body.push("shr.u32 %r_hlen, %r_along_len, 1;".into());
+            body.push("shr.u32 %r_hidx, %r_along, 1;".into());
+        } else {
+            body.push(format!("shr.u32 %r_hlen, %r_along_len, 1; mul.lo.u32 %r_hlen, %r_hlen, {copies};"));
+            body.push(format!("mul.lo.u32 %r_nblks_out, %r_nblks, {copies};"));
+            body.push("shr.u32 %r_hidx, %r_blane, 1;".into());
+        }
         body.push("and.b32 %r_tmp, %r_blane, 1; setp.eq.u32 %p_even, %r_tmp, 0;".into());
         body.push("setp.eq.u32 %p_l0, %r_blane, 0;".into());
         body.push("and.pred %p_even, %p_even, %p_in; and.pred %p_l0, %p_l0, %p_in;".into());
-        body.push("shr.u32 %r_hidx, %r_blane, 1;".into());
         for term in 0..=max_term {
             emit_nvfp4_term(&mut body);
             let mut wrote_any = false;
@@ -1016,20 +1054,36 @@ pub fn emit_block_quantize_ptx_with_options(
                     body.push("mov.b32 %b_pair, {%b8_p, %b8_p, %b8_p, %b8_p}; mov.b32 %r_cvt, %b_pair;".into());
                     wrote_any = true;
                 }
-                body.push(format!("mad.lo.u32 %r_st2, %r_blk, {copies}, {copy};"));
-                body.push(format!("@!%p_even bra L_sl_c_{term}_{copy};"));
-                body.push("shl.b32 %r_tmp, %r_st2, 3; add.u32 %r_tmp, %r_tmp, %r_hidx;".into());
-                body.push("mul.wide.u32 %rd_co, %r_across, %r_hlen; cvt.u64.u32 %rd_tmp, %r_tmp; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
-                body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
-                body.push(format!("L_sl_c_{term}_{copy}:"));
-                body.push(format!("@!%p_l0 bra L_sl_s_{term}_{copy};"));
-                if spec.tiled_scales {
-                    emit_place(&mut body, "%rd_soff", ("%r_across", "%r_st2", "%r_nblks_out"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+                if opts.slice_planes {
+                    body.push(format!("mad.lo.u32 %r_st2, {copy}, %r_across_len, %r_across;"));
+                    body.push(format!("@!%p_even bra L_sl_c_{term}_{copy};"));
+                    body.push("mul.wide.u32 %rd_co, %r_st2, %r_hlen; cvt.u64.u32 %rd_tmp, %r_hidx; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
+                    body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
+                    body.push(format!("L_sl_c_{term}_{copy}:"));
+                    body.push(format!("@!%p_l0 bra L_sl_s_{term}_{copy};"));
+                    if spec.tiled_scales {
+                        emit_place(&mut body, "%rd_soff", ("%r_st2", "%r_blk", "%r_nblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+                    } else {
+                        body.push("mul.wide.u32 %rd_soff, %r_st2, %r_nblks; cvt.u64.u32 %rd_tmp, %r_blk; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
+                    }
+                    body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
+                    body.push(format!("L_sl_s_{term}_{copy}:"));
                 } else {
-                    body.push("mul.wide.u32 %rd_soff, %r_across, %r_nblks_out; cvt.u64.u32 %rd_tmp, %r_st2; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
+                    body.push(format!("mad.lo.u32 %r_st2, %r_blk, {copies}, {copy};"));
+                    body.push(format!("@!%p_even bra L_sl_c_{term}_{copy};"));
+                    body.push("shl.b32 %r_tmp, %r_st2, 3; add.u32 %r_tmp, %r_tmp, %r_hidx;".into());
+                    body.push("mul.wide.u32 %rd_co, %r_across, %r_hlen; cvt.u64.u32 %rd_tmp, %r_tmp; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
+                    body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
+                    body.push(format!("L_sl_c_{term}_{copy}:"));
+                    body.push(format!("@!%p_l0 bra L_sl_s_{term}_{copy};"));
+                    if spec.tiled_scales {
+                        emit_place(&mut body, "%rd_soff", ("%r_across", "%r_st2", "%r_nblks_out"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+                    } else {
+                        body.push("mul.wide.u32 %rd_soff, %r_across, %r_nblks_out; cvt.u64.u32 %rd_tmp, %r_st2; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
+                    }
+                    body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
+                    body.push(format!("L_sl_s_{term}_{copy}:"));
                 }
-                body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
-                body.push(format!("L_sl_s_{term}_{copy}:"));
             }
             if term < max_term {
                 body.push("cvt.rn.satfinite.e2m1x2.f32 %b8_p, %f_sc, %f_sc;".into());
