@@ -149,12 +149,7 @@ const fn warp_balanced_lanes(width: u64, total: u64) -> u64 {
     if total < WARP || total >= WARP * width {
         return width;
     }
-    let cap = max_pow2_at_most(total / WARP);
-    if cap < width {
-        if cap == 0 { 1 } else { cap }
-    } else {
-        width
-    }
+    max_pow2_at_most(total / WARP)
 }
 
 /// Largest power-of-two aligned vector width `<= min(VECTOR / bytes, cap)` (at least 4 bytes)
@@ -187,12 +182,7 @@ fn aligned_vector_width<'a>(
     (extents, needs): (&[u64], &[Needs]),
 ) -> u64 {
     let cap = max_pow2_at_most(extent);
-    let load_lanes = loads.filter_map(|(at, bytes)| {
-        best_vector_lanes(at, axis, bytes, cap, extents, needs).or_else(|| {
-            let per = (VECTOR / bytes).min(cap);
-            (per > 1 && per * bytes >= 4 && factor(at, axis, needs) == Some(1)).then_some(per)
-        })
-    });
+    let load_lanes = loads.filter_map(|(at, bytes)| best_vector_lanes(at, axis, bytes, cap, extents, needs));
     let mut store_cap = u64::MAX;
     let store_lanes = stores.filter_map(|(at, bytes)| {
         let per = best_vector_lanes(at, axis, bytes, cap, extents, needs)?;
@@ -876,7 +866,8 @@ impl<'a> Body<'a> {
                     Some(previous) => self.out.op(Bank::B32, "or.b32", &[&previous, &low]),
                 });
             }
-            self.out.put(format!("setp.ne.u32 {predicate}, {}, 0;", bits.as_deref().unwrap_or("0")));
+            let bits = bits.unwrap_or_else(|| self.out.op(Bank::B32, "mov.b32", &["0"]));
+            self.out.put(format!("setp.ne.u32 {predicate}, {bits}, 0;"));
             let size = self.out.text.len() - start;
             self.out.text[first..].rotate_right(size);
         }
@@ -1781,10 +1772,14 @@ impl<'a> Body<'a> {
         }
         let ty = self.types[node];
         let base = self.inputs[input].clone();
-        let per = (VECTOR / ty.bytes()).min(self.lanes).min(self.stream_lanes.unwrap_or(VECTOR));
-        if !(self.vectors && per > 1 && per * ty.bytes() >= 4
-            && self.axis.is_some_and(|axis| is_vector(at, axis, per, &self.extents, &self.needs)))
-        {
+        let max_per = self.lanes.min(self.stream_lanes.unwrap_or(VECTOR));
+        let vec_per = if self.vectors {
+            self.axis
+                .and_then(|axis| best_vector_lanes(at, axis, ty.bytes(), max_per, &self.extents, &self.needs))
+        } else {
+            None
+        };
+        let Some(per) = vec_per else {
             let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), step);
             let reg = self.load_element(ty, &place(&address, offset));
             if let Some(cache) = &mut self.fold_cache
@@ -1794,7 +1789,7 @@ impl<'a> Body<'a> {
                 cache.regs.insert(key, reg.clone());
             }
             return reg;
-        }
+        };
         let first = step / per * per;
         let known = |step: u64| if is_half(ty) { Known::Raw(node, step) } else { Known::Node(node, step) };
         let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), first);
@@ -1871,18 +1866,22 @@ impl<'a> Body<'a> {
         let base = self.outputs[*output].clone();
         let exclusive = by.filter(|_| *unique);
         let atomic = by.filter(|_| !unique);
-        let per = (VECTOR / ty.bytes()).min(count);
-        let atomic_ok = atomic.is_none() || (per == 4 && ty == Ty::F32);
         // Emit 4-, 8-, or 16-byte vectorized stores (`b32`/`v2.b32`/`v4.b32`/`v2.b64`) whenever
         // `per` aligns cleanly; atomic reductions stay 4-wide F32 (`red.global.add.v4.f32`).
-        let vectors = self.vectors
-            && !self.folds
-            && atomic_ok
-            && per > 1
-            && per * ty.bytes() >= 4
-            && (per * ty.bytes()).is_power_of_two()
-            && self.axis.is_some_and(|axis| is_vector(at, axis, per, &self.extents, &self.needs));
-        if vectors { self.require_alignment(&base, per * ty.bytes()); }
+        let vec_per = if self.vectors && !self.folds {
+            self.axis
+                .and_then(|axis| best_vector_lanes(at, axis, ty.bytes(), count, &self.extents, &self.needs))
+                .filter(|&per| atomic.is_none() || (per == 4 && ty == Ty::F32))
+        } else {
+            None
+        };
+        let (vectors, per) = match vec_per {
+            Some(per) => {
+                self.require_alignment(&base, per * ty.bytes());
+                (true, per)
+            }
+            None => (false, 1),
+        };
         let tried = atomic.filter(|by| reduction(*by, ty).is_none());
         let mut step = 0;
         while step < count {

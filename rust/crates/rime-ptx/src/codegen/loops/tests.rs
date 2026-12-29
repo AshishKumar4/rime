@@ -2467,4 +2467,62 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
         let out = run_shifted(&rms260, &[x260_b.clone(), w260_b.clone()], &shifts);
         assert_eq!(out, base260, "[16, 260] BF16 RMSNorm must match bit-for-bit at shifts={shifts:?}");
     }
+
+    // 4. Mixed-dtype fold with stride 10 (`F32` aligned at 2 -> 8B `v2.b32` alongside unaligned
+    //    `Pred` mask `10 % 4 != 0`): must pick aligned width 2 (not inflate to 8 from unaligned
+    //    `Pred`), emit a valid `v2.b32` load with zero illegal `setp` on immediates, and match
+    //    bit-for-bit across aligned and 4-byte misaligned shifts.
+    let mixed_at = Index::ravel(&[Index::dim(0), Index::dim(1), Index::dim(2)], &[2, 10, 10]);
+    let mixed_fold_part = Part {
+        dims: vec![2, 10],
+        nodes: vec![
+            Node::Const(Ty::F32, (-1e9f32).to_bits().into()),
+            Node::Held(0),
+            load(0, mixed_at.clone()),
+            load(1, mixed_at.clone()),
+            load(2, mixed_at),
+            Node::Select(4, 2, 3),
+            Node::Binary(Binary::Maximum, 1, 5),
+        ],
+        fold: Some(Fold {
+            dims: vec![10],
+            inits: vec![0],
+            next: vec![6],
+            joined: Vec::new(),
+            then: Vec::new(),
+        }),
+        stores: vec![Store::new(0, Index::ravel(&[Index::dim(0), Index::dim(1)], &[2, 10]), 1)],
+    };
+    let mixed_fold = Loops {
+        inputs: vec![buffer(Ty::F32, 200), buffer(Ty::F32, 200), buffer(Ty::Pred, 200)],
+        outputs: vec![buffer(Ty::F32, 20)],
+        parts: vec![mixed_fold_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let (loads, _) = count_global_mem(&mixed_fold, target);
+        assert!(
+            loads.iter().filter(|&&w| w == 2).count() >= 2 && !loads.contains(&4),
+            "{target:?}: stride-10 F32+Pred fold must emit 8B v2.b32 loads (and no v4.b32), got {loads:?}"
+        );
+    }
+    let a10: Vec<f32> = (0..200).map(|i| ((i % 19) as f32) - 9.0).collect();
+    let b10: Vec<f32> = (0..200).map(|i| ((i % 13) as f32) - 6.0).collect();
+    let mask10: Vec<u8> = (0..200).map(|i| u8::from(i % 3 == 0)).collect();
+    let (a10_b, b10_b) = (floats(&a10), floats(&b10));
+    let mut want10 = vec![-1e9f32; 20];
+    for r in 0..20 {
+        for c in 0..10 {
+            let i = r * 10 + c;
+            let v = if mask10[i] != 0 { a10[i] } else { b10[i] };
+            want10[r] = want10[r].max(v);
+        }
+    }
+    let base10 = run_shifted(&mixed_fold, &[a10_b.clone(), b10_b.clone(), mask10.clone()], &[0, 0, 0, 0]);
+    for shifts in [[4u64, 0, 0, 0], [0, 4, 0, 0], [4, 4, 1, 4]] {
+        let out = run_shifted(&mixed_fold, &[a10_b.clone(), b10_b.clone(), mask10.clone()], &shifts);
+        assert_eq!(out, base10, "stride-10 F32+Pred fold parity at shifts={shifts:?}");
+    }
+    assert_eq!(read(&base10[0]), want10);
 }
