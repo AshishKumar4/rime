@@ -8733,6 +8733,15 @@ mod tests {
                 near(squares[run * m + r], columns.iter().map(|v| v * v).sum(), &format!("dense squares ({run}, {r})"));
             }
         }
+        // Auto-staged Blackwell dense inline-store epilogue (`bufs = 2` slack trimmed to `bufs = 1`
+        // warp-local SMEM): must certify (`ReleaseBeforeStore` + `LiveBuffers`) with `p_out`.
+        let auto_req = GemmPlanRequest { requested_stages: 0, n: 128, ..req };
+        let auto_spec = Stage4GemmSpec { req: auto_req, ..dense_spec(TargetSm::Sm100a) };
+        let auto_kern = emit_stage4_gemm_ptx_hooked(auto_spec, facts_1sm, dense_hooks).unwrap();
+        assert!(
+            auto_kern.module.kernels[0].params.iter().any(|p| p.name == "p_out")
+                && !auto_kern.module.kernels[0].params.iter().any(|p| p.name == "tmap_out")
+        );
 
         // Forced Blackwell Layout B (`tile_m=128, tile_n=128, cta_group::2`) splits columns across
         // warp halves (64 cols/thread plain, 32 cols/thread gated). `sums_on` must refuse spans

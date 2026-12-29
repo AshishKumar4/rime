@@ -2491,7 +2491,10 @@ fn product_price<E>(
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let product = if pair { req.fp32_sums() } else { *req };
-    let drain = DrainMode { elem_ops: !pair && (ep_elem_ops || hooks.epilogue.is_some()), scratch: pair };
+    let drain = DrainMode {
+        elem_ops: !pair && (ep_elem_ops || hooks.epilogue.is_some()),
+        scratch: pair || hooks.epilogue_has_inline_stores(),
+    };
     let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(
         &product,
         plan,

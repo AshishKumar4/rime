@@ -335,6 +335,12 @@ impl<'a> Hooks<'a> {
             .map(|program| Hooked::of(program, Role::Epilogue))
     }
 
+    /// Whether the epilogue program writes any further output directly to global memory inside
+    /// the per-element column loop (row-summed runs or non-row-stored types like masks/E5M2).
+    pub fn epilogue_has_inline_stores(&self) -> bool {
+        self.epilogue().is_some_and(|h| h.has_inline_stores())
+    }
+
     /// Its programs' identity in a kernel's name: their canonical texts' digest (`Program::canonical`).
     pub fn tag(&self) -> String {
         let texts = [
@@ -850,18 +856,23 @@ impl<'a> Hooked<'a> {
         outputs[0].clone()
     }
 
+    /// Whether any further output of this epilogue stores directly to global memory inside the
+    /// per-element column loop (row-summed runs or non-row-stored types like masks/E5M2) rather
+    /// than being buffered in kept registers and written after the main store.
+    pub fn has_inline_stores(&self) -> bool {
+        self.program
+            .outputs()
+            .iter()
+            .skip(1)
+            .any(|o| o.summed.is_some() || row_stored(o.dtype).is_none())
+    }
+
     /// Whether this epilogue program performs pure register ALU (zero side memory loads) and
     /// routes all extra outputs into kept registers (no inline global stores or row sums).
     /// Such hooks need no per-element bounds branch because `store_kept` and the main store
     /// guard all global memory writes.
     pub fn is_pure_kept(&self) -> bool {
-        self.program.sides().is_empty()
-            && self
-                .program
-                .outputs()
-                .iter()
-                .skip(1)
-                .all(|o| o.summed.is_none() && row_stored(o.dtype).is_some())
+        self.program.sides().is_empty() && !self.has_inline_stores()
     }
 
     /// Each further output kept over a row of `width` columns (`element_kept`), stored by `stores`, the
