@@ -870,6 +870,57 @@ fn build_gmm_abi_and_params(
 }
 
 
+/// Shared branch-free Hopper Phase A hook evaluator for pure single-output epilogues (`sides`
+/// empty, single primary output) across `build_gmm_hopper` and `build_tgmm_hopper`.
+#[allow(clippy::too_many_arguments)]
+fn emit_hopper_pure_single_subtile(
+    body: &mut Vec<String>,
+    hook: &Hooked<'_>,
+    g_start: u32,
+    ep_groups: u32,
+    gated_stride: Option<u32>,
+    (stored0, stored1): (&str, &str),
+    col_base: &str,
+    (rows_extent, cols_extent): (&str, &str),
+    accurate: bool,
+) {
+    let needs_coords = hook.reads_row_or_col();
+    for g in g_start..g_start + ep_groups {
+        let br = g * 4;
+        for (rreg, sreg, reg_i, coff) in [
+            ("%r_gr0", stored0, br, g * 8),
+            ("%r_gr0", stored0, br + 1, g * 8 + 1),
+            ("%r_gr1", stored1, br + 2, g * 8),
+            ("%r_gr1", stored1, br + 3, g * 8 + 1),
+        ] {
+            let reg = format!("%f{reg_i}");
+            let up = gated_stride.map(|stride| format!("%f{}", reg_i + stride));
+            let col = if needs_coords {
+                body.push(format!("add.u32 %r_gcol, {col_base}, {coff};"));
+                "%r_gcol"
+            } else {
+                col_base
+            };
+            let lanes = match up.as_deref() {
+                Some(u) => vec![reg.as_str(), u],
+                None => vec![reg.as_str()],
+            };
+            let element = Element {
+                row: rreg,
+                col,
+                stored: sreg,
+                group: Some("%r_g"),
+                rows: rows_extent,
+                cols: cols_extent,
+            };
+            let out = hook.element(body, &lanes, element, accurate);
+            if out != reg {
+                body.push(format!("mov.f32 {reg}, {out};"));
+            }
+        }
+    }
+}
+
 /// Shared Hopper SMEM coalesced 16-byte epilogue drain for both `build_gmm_hopper` and
 /// `build_tgmm_hopper`: stores one `ep.cols`-column subtile from WGMMA Table 139 registers into
 /// XOR-swizzled SMEM (`stmatrix.m8n8.x{2,4}` for BF16/F16, `st.shared.v2.f32` for F32), syncs
@@ -1628,43 +1679,17 @@ fn build_gmm_hopper(
         for s in 0..ep.subtiles {
             let g_start = s * ep_groups;
             if pure_single_only {
-                let hook = hooked.as_ref().unwrap();
-                let needs_coords = hook.reads_row_or_col();
-                for g in g_start..g_start + ep_groups {
-                    let br = g * 4;
-                    for (rreg, sreg, reg_i, coff) in [
-                        ("%r_gr0", s0, br, g * 8),
-                        ("%r_gr0", s0, br + 1, g * 8 + 1),
-                        ("%r_gr1", s1, br + 2, g * 8),
-                        ("%r_gr1", s1, br + 3, g * 8 + 1),
-                    ] {
-                        let reg = format!("%f{reg_i}");
-                        let up = format!("%f{}", reg_i + eff_groups * 4);
-                        let col = if needs_coords {
-                            body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                            "%r_gcol"
-                        } else {
-                            "%r_gc0"
-                        };
-                        let lanes = if is_gated {
-                            vec![reg.as_str(), up.as_str()]
-                        } else {
-                            vec![reg.as_str()]
-                        };
-                        let element = Element {
-                            row: rreg,
-                            col,
-                            stored: sreg,
-                            group: Some("%r_g"),
-                            rows: "%r_M_out",
-                            cols: "%r_ldo",
-                        };
-                        let out = hook.element(&mut body, &lanes, element, req.accurate);
-                        if out != reg {
-                            body.push(format!("mov.f32 {reg}, {out};"));
-                        }
-                    }
-                }
+                emit_hopper_pure_single_subtile(
+                    &mut body,
+                    hooked.as_ref().unwrap(),
+                    g_start,
+                    ep_groups,
+                    is_gated.then_some(eff_groups * 4),
+                    (s0, s1),
+                    "%r_gc0",
+                    ("%r_M_out", "%r_ldo"),
+                    req.accurate,
+                );
             } else if needs_elem_ep {
                 for g in g_start..g_start + ep_groups {
                     let br = g * 4;
@@ -5863,28 +5888,17 @@ fn build_tgmm_hopper(
             for s in 0..ep.subtiles {
                 let g_start = s * ep_groups;
                 if pure_single_only {
-                    let needs_coords = hooked.as_ref().unwrap().reads_row_or_col();
-                    for g in g_start..g_start + ep_groups {
-                        let br = g * 4;
-                        for (rreg, ri, coff) in [
-                            ("%r_gr0", br, g * 8),
-                            ("%r_gr0", br + 1, g * 8 + 1),
-                            ("%r_gr1", br + 2, g * 8),
-                            ("%r_gr1", br + 3, g * 8 + 1),
-                        ] {
-                            let reg = format!("%f{ri}");
-                            let col = if needs_coords {
-                                body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
-                                "%r_gcol"
-                            } else {
-                                "%r_cbase"
-                            };
-                            let out = tgmm_element(body, hooked.as_ref(), &reg, rreg, col, req.accurate);
-                            if out != reg {
-                                body.push(format!("mov.f32 {reg}, {out};"));
-                            }
-                        }
-                    }
+                    emit_hopper_pure_single_subtile(
+                        body,
+                        hooked.as_ref().unwrap(),
+                        g_start,
+                        ep_groups,
+                        None,
+                        ("%r_gr0", "%r_gr1"),
+                        "%r_cbase",
+                        ("%r_N", "%r_K"),
+                        req.accurate,
+                    );
                 } else if needs_elem_ep {
                     for g in g_start..g_start + ep_groups {
                         let br = g * 4;

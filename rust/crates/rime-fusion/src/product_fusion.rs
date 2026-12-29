@@ -201,7 +201,7 @@ fn downstream_absorbs_cast(graph: &Graph, index: &GraphIndex, val: ValueId) -> b
         for &u in users {
             let node = graph.node(u);
             match &node.op {
-                Op::Reshape | Op::Bitcast => {
+                Op::Reshape | Op::Bitcast | Op::Broadcast { .. } => {
                     for &res in &node.results {
                         stack.push(res);
                     }
@@ -210,6 +210,13 @@ fn downstream_absorbs_cast(graph: &Graph, index: &GraphIndex, val: ValueId) -> b
                 | Op::Transpose { .. }
                 | Op::Concatenate { .. }
                 | Op::Slice { .. } => {
+                    saw_consumer = true;
+                }
+                // XLA `PriorityFusion` absorbs bare casts directly into dynamic-update-slice /
+                // dynamic-slice / pad loop fusions (e.g., scanned layer gradient stacks).
+                Op::Opaque { opcode }
+                    if matches!(opcode.as_str(), "dynamic-update-slice" | "dynamic-slice" | "pad") =>
+                {
                     saw_consumer = true;
                 }
                 op if op.is_elementwise() => {
@@ -2434,12 +2441,14 @@ mod tests {
         );
         assert!(nrep.replaced_nodes.contains(&ntgmm) && nrep.replaced_nodes.contains(&ncvt));
 
-        // 4. Widening `rime.grouped_tgmm(bf16) -> Convert(f32) -> Reduce` is declined under CM02
-        //    because the downstream reduction already absorbs the cast without doubling HBM bytes,
-        //    whereas narrowing `f32 -> bf16 -> Reduce` saves boundary traffic and fuses.
-        for (bare_dt, cast_dt, expect_fused) in [
-            (Dtype::Bf16, Dtype::F32, false),
-            (Dtype::F32, Dtype::Bf16, true),
+        // 4. Widening `rime.grouped_tgmm(bf16) -> Convert(f32)` feeding a fusible consumer
+        //    (`Reduce` or scanned `dynamic-update-slice`) is declined under CM02 because the
+        //    consumer absorbs the cast without doubling HBM traffic, whereas narrowing
+        //    `f32 -> bf16` saves boundary traffic and fuses.
+        for (bare_dt, cast_dt, dus, expect_fused) in [
+            (Dtype::Bf16, Dtype::F32, false, false),
+            (Dtype::Bf16, Dtype::F32, true, false),
+            (Dtype::F32, Dtype::Bf16, false, true),
         ] {
             let mut cg = Graph::default();
             let (_, cdy) = cg.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
@@ -2456,17 +2465,31 @@ mod tests {
             );
             let (_, crsh) = cg.push_node(Op::Reshape, vec![cdw[0]], vec![Shape::new(bare_dt, [1024, 2816])]);
             let (_, ccast) = cg.push_node(Op::Convert, vec![crsh[0]], vec![Shape::new(cast_dt, [1024, 2816])]);
-            let (_, cred) = cg.push_node(
-                Op::Reduce { dims: vec![1], kind: ReduceKind::Sum },
-                vec![ccast[0]],
-                vec![Shape::new(cast_dt, [1024])],
-            );
-            cg.outputs = vec![cred[0]];
+            let out = if dus {
+                let (_, stack) = cg.push_node(Op::Parameter(3), vec![], vec![Shape::new(cast_dt, [24, 1024, 2816])]);
+                let (_, idx) = cg.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::S32, [])]);
+                let (_, zero) = cg.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::S32, [])]);
+                let (_, c3d) = cg.push_node(Op::Reshape, vec![ccast[0]], vec![Shape::new(cast_dt, [1, 1024, 2816])]);
+                let (_, cdus) = cg.push_node(
+                    Op::Opaque { opcode: "dynamic-update-slice".into() },
+                    vec![stack[0], c3d[0], idx[0], zero[0], zero[0]],
+                    vec![Shape::new(cast_dt, [24, 1024, 2816])],
+                );
+                cdus[0]
+            } else {
+                let (_, cred) = cg.push_node(
+                    Op::Reduce { dims: vec![1], kind: ReduceKind::Sum },
+                    vec![ccast[0]],
+                    vec![Shape::new(cast_dt, [1024])],
+                );
+                cred[0]
+            };
+            cg.outputs = vec![out];
             let cplan = crate::rewrite_graph(&cg, h100, &RewriteOptions::default());
             assert_eq!(
                 !cplan.replacements.is_empty(),
                 expect_fused,
-                "bare={bare_dt:?} -> cast={cast_dt:?} -> Reduce: unexpected fusion decision {:?}",
+                "bare={bare_dt:?} -> cast={cast_dt:?} dus={dus}: unexpected fusion decision {:?}",
                 cplan.replacements
             );
         }
