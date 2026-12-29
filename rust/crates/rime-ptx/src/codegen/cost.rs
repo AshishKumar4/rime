@@ -7112,9 +7112,22 @@ fn row_candidate_warps(
         RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
             if row_norm_fwd_warp_per_row(rn, opts) =>
         {
-            [1u32, 2, 4, 8]
+            // Below `min_occ_warps` per CTA, `resident_blocks` caps SM thread occupancy below 100%
+            // (1-warp CTAs cap at 50% on sm80/90/100/103 and 33% on sm86/89/120). Order
+            // largest-first so equal-price WPR ties minimize CTA count (0 SMEM, 0 barriers).
+            let min_occ_warps = (facts.resident_threads / 32)
+                .div_ceil(facts.resident_blocks.max(1))
+                .min(16)
+                .min(max_warps);
+            let full_gpu = u64::from(rows)
+                >= u64::from(facts.sm_count).saturating_mul(u64::from(min_occ_warps));
+            [16u32, 8, 4, 2, 1]
                 .into_iter()
-                .filter(|&w| w <= max_warps && (w == 1 || rows >= w))
+                .filter(|&w| {
+                    w <= max_warps
+                        && (w == 1 || rows >= w)
+                        && (!full_gpu || w >= min_occ_warps)
+                })
                 .collect()
         }
         RowPriceSpec::RowNorm { spec: rn, backward: true, fixed_ctas, opts }
@@ -9346,9 +9359,9 @@ mod tests {
             row_launch_work(RowPriceSpec::Sinkhorn(sink_h4_spec), 1024, 16, &b200_opt64).unwrap();
         assert_eq!(rows_resident(&b200_opt64, opt64_threads, opt64_smem, opt64_regs).unwrap(), 3);
 
-        // Narrow head-dim gated RMSNorm (H100 [133120, 128] BF16) must use zero-SMEM multi-row
-        // warp-per-row (<= 256 threads, NEVER 1024 threads with 1008 idle lanes), and narrow
-        // backward must cap to 1 active warp (32 threads).
+        // Narrow head-dim gated RMSNorm (H100 [133120, 128] BF16) must use multi-warp zero-SMEM
+        // warp-per-row (2..16 warps/CTA, never 1-warp 50%-occ CTAs or 1024t), and narrow backward
+        // must pick multi-warp WPR (2..8 warps/CTA).
         let narrow_gated = RowNormSpec {
             gate_form: crate::codegen::rows::plan::GateForm::GateAfter,
             row_width_hint: 128,
@@ -9368,14 +9381,38 @@ mod tests {
         .unwrap();
         let fwd_threads = fwd_narrow.requested_threads();
         assert!(
-            (32..=256).contains(&fwd_threads),
-            "narrow 128-col gated RMSNorm must stay within 1..8 warps/CTA, got {fwd_threads}"
+            (64..=512).contains(&fwd_threads),
+            "narrow 128-col gated RMSNorm must pick multi-warp WPR (2..16 warps/CTA), got {fwd_threads}"
         );
         let (_, fwd_progs, _, fwd_smem, fwd_regs) =
             row_launch_work(fwd_narrow, 133_120, 128, &h100).unwrap();
         assert_eq!(fwd_smem, 0);
         assert!(fwd_regs > 0);
         assert_eq!(fwd_progs, i64::from(133_120u32.div_ceil(fwd_threads / 32)));
+
+        // High-row QK-norm (`q [270336, 128]`, `k [67584, 128]` BF16) must pack 16 warps/CTA
+        // (512t, 100% occupancy) on B300/H100/A10 instead of launching 50%-occ 32-thread CTAs,
+        // while tiny decode grids (`[32, 128]`) keep 1 warp/CTA to spread across SMs.
+        for sm in [TargetSm::Sm103a, TargetSm::Sm90a, TargetSm::Sm86] {
+            let sm_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let qk_spec = RowPriceSpec::RowNorm {
+                spec: rms_norm_spec(sm, 128),
+                backward: false,
+                fixed_ctas: None,
+                opts: RowNormPriceOpts::default(),
+            };
+            for rows in [270_336u32, 67_584] {
+                let chosen = cheapest_row_spec(qk_spec, rows, 128, &sm_facts).unwrap();
+                let tpb = chosen.requested_threads();
+                assert_eq!(tpb, 512, "{sm:?} rows={rows} QK-norm must pack 16 warps/CTA, got {tpb}");
+                let (_, progs, _, smem, regs) = row_launch_work(chosen, rows, 128, &sm_facts).unwrap();
+                let occ = rows_resident(&sm_facts, tpb, smem, regs).unwrap() * i64::from(tpb);
+                assert_eq!(occ, i64::from(sm_facts.resident_threads), "{sm:?} rows={rows} must hit 100% occ");
+                assert_eq!(progs, i64::from(rows.div_ceil(16)));
+            }
+            let decode = cheapest_row_spec(qk_spec, 32, 128, &sm_facts).unwrap();
+            assert_eq!(decode.requested_threads(), 32, "{sm:?} 32-row decode must keep 1 warp/CTA");
+        }
 
         let bwd_narrow = cheapest_row_spec(
             RowPriceSpec::RowNorm {

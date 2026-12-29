@@ -1997,9 +1997,17 @@ pub fn launch_seconds_with_slots(
         } else {
             0.0
         };
+    // Hardware GigaThread CTA dispatch ceiling (~1 CTA per SM clock chip-wide) dominates tiny
+    // high-grid launches (e.g. hundreds of thousands of 1-warp CTAs) while staying negligible on
+    // normal grids.
+    let cta_dispatch = match target.loaded_clock_hz().filter(|&hz| hz.is_finite() && hz > 0.0) {
+        Some(hz) if !target.is_tpu() => (count as f64) / hz,
+        _ => 0.0,
+    };
     let wave_secs = busiest
         .larger((waves as f64) * walked)
-        .larger(streamed_busiest(&per_program, count, resident, priced, wave_slots));
+        .larger(streamed_busiest(&per_program, count, resident, priced, wave_slots))
+        .larger(cta_dispatch);
     (wave_secs + target.launch_seconds().unwrap_or(0.0)).larger(seconds(work, priced))
 }
 
@@ -2632,6 +2640,23 @@ mod tests {
         let s_4w = launch_seconds(&lone_w, 132, &priced_h100, 1, 4.0, None);
         let s_8w = launch_seconds(&lone_w, 132, &priced_h100, 1, 8.0, None);
         assert!(s_4w > s_8w);
+
+        // GigaThread CTA dispatch rate (~1 CTA/clock) separates huge 1-warp grids from packed
+        // multi-warp grids on the exact same byte volume while leaving small grids unaffected.
+        let b300 = PricedTarget::new(target_by_generation("sm103").unwrap()).unwrap();
+        let narrow_w = Work {
+            device_bytes: 270_336.0 * 516.0,
+            l2_bytes: 270_336.0 * 516.0,
+            operations: 270_336.0 * 128.0 * 4.0,
+            kernels: 1.0,
+            ..Work::default()
+        };
+        let s_1w = launch_seconds(&narrow_w, 270_336, &b300, 32, 1.0, None);
+        let s_16w = launch_seconds(&narrow_w, 16_896, &b300, 4, 16.0, None);
+        assert!(
+            s_1w > s_16w * 4.0,
+            "270k 1-warp CTAs ({s_1w:.3e}s) must reflect CTA dispatch overhead vs 16.9k 16-warp CTAs ({s_16w:.3e}s)"
+        );
     }
 
     #[test]

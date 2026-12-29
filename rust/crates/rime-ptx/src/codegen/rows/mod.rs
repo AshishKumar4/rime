@@ -798,91 +798,94 @@ mod tests {
         let y_mean: f32 = ln_y.iter().sum::<f32>() / (cols as f32);
         assert!(y_mean.abs() < 1e-2, "1-warp LayerNorm mean should be ~0, got {y_mean}");
 
-        // 1b. Multi-row-per-CTA warp-resident gated RMSNorm (D=128 BF16, F32 weight, non-multiple rows=19, 4 rows/CTA)
-        //     and runtime wider fallback (cols=192 on row_width_hint=128).
+        // 1b. Multi-row-per-CTA warp-resident gated RMSNorm (D=128 BF16, F32 weight, non-multiple
+        //     rows=19 at 4 and 16 rows/CTA) and runtime wider/OOB fallback (rows=5, cols=192).
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-        let wpr_spec = RowNormSpec {
-            gate_form: GateForm::GateAfter,
-            threads_per_block: 128,
-            row_width_hint: 128,
-            ..base_rms_spec(TargetSm::Sm90a, ReductionIoDType::Bf16)
-        };
         let wpr_ops = RowNormOperands {
             weight_dtype: Some(ReductionIoDType::F32),
             ..Default::default()
         };
-        let wpr = emit_row_norm_fwd_ptx_with_operands(wpr_spec, wpr_ops, h100).unwrap();
-        assert_eq!(wpr.smem_bytes, 0);
-        assert_no_cta_barriers(&wpr.ptx_text, "multi-row warp-per-row path must emit zero CTA barriers");
-        assert_eq!(
-            wpr.formal_abi.grid_rules[0],
-            crate::codegen::abi::GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 4, mul: 1 }
-        );
-        for &(nrows, ncols) in &[(19usize, 128usize), (5usize, 192usize)] {
-            let x_vals: Vec<f32> = (0..nrows * ncols)
-                .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.125)
-                .collect();
-            let g_vals: Vec<f32> = (0..nrows * ncols)
-                .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.125)
-                .collect();
-            let w_vals: Vec<f32> = (0..ncols)
-                .map(|j| 0.75 + ((j % 9) as f32) * 0.0625)
-                .collect();
-            let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let grid_x = nrows.div_ceil(4) as u32;
-            let res = run_ptx_grid(
-                &wpr.ptx_text,
-                [grid_x, 1],
-                wpr.threads_per_block,
-                wpr.smem_bytes,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_y", ParamVal::Buf(1)),
-                    ("p_stat0", ParamVal::Buf(2)),
-                    ("p_w", ParamVal::Buf(3)),
-                    ("p_gate", ParamVal::Buf(4)),
-                    ("p_rows", ParamVal::U32(nrows as u32)),
-                    ("p_cols", ParamVal::U32(ncols as u32)),
-                    ("p_eps", ParamVal::F32(1e-6)),
-                ],
-                vec![
-                    bf16_bytes(&x_vals),
-                    vec![0u8; nrows * ncols * 2],
-                    vec![0u8; nrows * 4],
-                    w_bytes,
-                    bf16_bytes(&g_vals),
-                ],
+        for tpb in [128u32, 512u32] {
+            let warps = tpb / 32;
+            let wpr_spec = RowNormSpec {
+                gate_form: GateForm::GateAfter,
+                threads_per_block: tpb,
+                row_width_hint: 128,
+                ..base_rms_spec(TargetSm::Sm90a, ReductionIoDType::Bf16)
+            };
+            let wpr = emit_row_norm_fwd_ptx_with_operands(wpr_spec, wpr_ops, h100).unwrap();
+            assert_eq!(wpr.smem_bytes, 0);
+            assert_no_cta_barriers(&wpr.ptx_text, "multi-row warp-per-row path must emit zero CTA barriers");
+            assert_eq!(
+                wpr.formal_abi.grid_rules[0],
+                crate::codegen::abi::GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: warps, mul: 1 }
             );
-            let got_y = read_bf16s(&res.buffers[1]);
-            let got_msq: Vec<f32> = res.buffers[2]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect();
-            let x_q = read_bf16s(&bf16_bytes(&x_vals));
-            let g_q = read_bf16s(&bf16_bytes(&g_vals));
-            for r in 0..nrows {
-                let row_x = &x_q[r * ncols..(r + 1) * ncols];
-                let row_g = &g_q[r * ncols..(r + 1) * ncols];
-                let msq: f64 = row_x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
-                    / (ncols as f64)
-                    + 1e-6;
-                assert!(
-                    (f64::from(got_msq[r]) - msq).abs() <= 1e-4 * msq.max(1.0),
-                    "row {r} cols={ncols} msq mismatch: got {} want {msq}",
-                    got_msq[r]
+            for &(nrows, ncols) in &[(19usize, 128usize), (5usize, 192usize)] {
+                let x_vals: Vec<f32> = (0..nrows * ncols)
+                    .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.125)
+                    .collect();
+                let g_vals: Vec<f32> = (0..nrows * ncols)
+                    .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.125)
+                    .collect();
+                let w_vals: Vec<f32> = (0..ncols)
+                    .map(|j| 0.75 + ((j % 9) as f32) * 0.0625)
+                    .collect();
+                let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let grid_x = nrows.div_ceil(warps as usize) as u32;
+                let res = run_ptx_grid(
+                    &wpr.ptx_text,
+                    [grid_x, 1],
+                    wpr.threads_per_block,
+                    wpr.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_y", ParamVal::Buf(1)),
+                        ("p_stat0", ParamVal::Buf(2)),
+                        ("p_w", ParamVal::Buf(3)),
+                        ("p_gate", ParamVal::Buf(4)),
+                        ("p_rows", ParamVal::U32(nrows as u32)),
+                        ("p_cols", ParamVal::U32(ncols as u32)),
+                        ("p_eps", ParamVal::F32(1e-6)),
+                    ],
+                    vec![
+                        bf16_bytes(&x_vals),
+                        vec![0u8; nrows * ncols * 2],
+                        vec![0u8; nrows * 4],
+                        w_bytes,
+                        bf16_bytes(&g_vals),
+                    ],
                 );
-                let inv = 1.0 / msq.sqrt();
-                for c in 0..ncols {
-                    let g = f64::from(row_g[c]);
-                    let silu = g / (1.0 + (-g).exp());
-                    let want = f64::from(row_x[c]) * inv * f64::from(w_vals[c]) * silu;
-                    let got = f64::from(got_y[r * ncols + c]);
+                let got_y = read_bf16s(&res.buffers[1]);
+                let got_msq: Vec<f32> = res.buffers[2]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
+                    .collect();
+                let x_q = read_bf16s(&bf16_bytes(&x_vals));
+                let g_q = read_bf16s(&bf16_bytes(&g_vals));
+                for r in 0..nrows {
+                    let row_x = &x_q[r * ncols..(r + 1) * ncols];
+                    let row_g = &g_q[r * ncols..(r + 1) * ncols];
+                    let msq: f64 = row_x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+                        / (ncols as f64)
+                        + 1e-6;
                     assert!(
-                        (got - want).abs() <= 2e-2 * want.abs().max(1.0),
-                        "row {r} col {c} cols={ncols}: got {got} want {want}"
+                        (f64::from(got_msq[r]) - msq).abs() <= 1e-4 * msq.max(1.0),
+                        "tpb={tpb} row {r} cols={ncols} msq mismatch: got {} want {msq}",
+                        got_msq[r]
                     );
+                    let inv = 1.0 / msq.sqrt();
+                    for c in 0..ncols {
+                        let g = f64::from(row_g[c]);
+                        let silu = g / (1.0 + (-g).exp());
+                        let want = f64::from(row_x[c]) * inv * f64::from(w_vals[c]) * silu;
+                        let got = f64::from(got_y[r * ncols + c]);
+                        assert!(
+                            (got - want).abs() <= 2e-2 * want.abs().max(1.0),
+                            "tpb={tpb} row {r} col {c} cols={ncols}: got {got} want {want}"
+                        );
+                    }
                 }
             }
         }

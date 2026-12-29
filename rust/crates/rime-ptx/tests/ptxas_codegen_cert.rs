@@ -2325,6 +2325,14 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             ("rows_single_reg_rmsnorm_fwd_2048", emit_row_norm_fwd_ptx(single_reg_rms).unwrap()),
             ("rows_wpr2_ungated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_ungated_rms).unwrap()),
             ("rows_wpr2_gated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_gated_rms).unwrap()),
+            (
+                "rows_wpr16_ungated_rmsnorm_fwd_128",
+                emit_row_norm_fwd_ptx(RowNormSpec { threads_per_block: 512, ..wpr2_ungated_rms }).unwrap(),
+            ),
+            (
+                "rows_wpr16_gated_rmsnorm_fwd_128",
+                emit_row_norm_fwd_ptx(RowNormSpec { threads_per_block: 512, ..wpr2_gated_rms }).unwrap(),
+            ),
         ] {
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
@@ -2375,6 +2383,15 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         };
         for (tag, g) in [
             ("rows_hooked_rmsnorm_fwd_wpr128", emit_row_norm_fwd_ptx_with_operands(wpr2_ungated_rms, hooked_fwd_ops, row_facts).unwrap()),
+            (
+                "rows_hooked_rmsnorm_fwd_wpr512",
+                emit_row_norm_fwd_ptx_with_operands(
+                    RowNormSpec { threads_per_block: 512, ..wpr2_ungated_rms },
+                    hooked_fwd_ops,
+                    row_facts,
+                )
+                .unwrap(),
+            ),
             ("rows_hooked_rmsnorm_fwd_sr2048", emit_row_norm_fwd_ptx_with_operands(single_reg_rms, hooked_fwd_ops, row_facts).unwrap()),
             ("rows_hooked_rmsnorm_bwd_wpr128", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_wpr128, hooked_bwd_1out, row_facts).unwrap()),
             ("rows_hooked_rmsnorm_bwd_sr2048", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_sr2048, hooked_bwd_1out, row_facts).unwrap()),
