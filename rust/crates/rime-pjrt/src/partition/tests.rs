@@ -2888,72 +2888,50 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
             waits < 0.25 * longest,
             "urgent tiny AllGather must not be head-of-line blocked by late huge AllGather: exposed={waits:.6}s vs longest={longest:.6}s"
         );
+        // `serial_compute` must keep collectives concurrent with compute: the two initial
+        // AllGathers wait only on each other (network link), never on unrelated compute GEMMs.
+        let root_plan = compiled.schedule.for_rank(0).unwrap().last().unwrap();
+        let exch_ops: Vec<usize> = compiled
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s.action, Action::Exchange(..) | Action::Peer(..)).then_some(i))
+            .collect();
+        assert_eq!(exch_ops.len(), 2, "expected both AllGathers in EDF test");
+        assert!(
+            root_plan.local.waits[exch_ops[0]].is_empty(),
+            "first AllGather must not wait on compute under serial_compute: {:?}",
+            root_plan.local.waits[exch_ops[0]]
+        );
+        assert_eq!(
+            root_plan.local.waits[exch_ops[1]],
+            vec![exch_ops[0]],
+            "second AllGather must wait only on the first AllGather, not on intervening compute GEMMs"
+        );
     }
 
-    // 4. Loop-carried `RaggedAllToAll` accumulator + zero-seeded `RaggedAllToAll` update in place:
-    //    verify 0 `Action::Copy` steps, 1 direct `Action::Zero`, exact `reads[1] == writes[0]`
-    //    aliasing on both `RaggedAllToAll` steps, and bit-exact 2-device execution on a partial
-    //    landing where untouched rows preserve their prior non-zero values across turns.
-    {
-        let mut m = Maker::new(207323);
-        let rows = 8usize;
-        let cols = 4usize;
+    let build_ragged_manual = |seed_rng: u64,
+                               rows: usize,
+                               cols: usize,
+                               alias_seed: bool,
+                               body_fn: &dyn Fn(&mut Maker, usize, [Value; 6]) -> Value|
+     -> Program {
+        let mut m = Maker::new(seed_rng);
         let x = m.param(Element::S32, &[2 * rows as u64, cols as u64]);
-        let seed_acc = m.param(Element::S32, &[2 * rows as u64, cols as u64]);
-        let starts = m.param(Element::S32, &[4]);
-        let sizes = m.param(Element::S32, &[4]);
-        let lands = m.param(Element::S32, &[4]);
-        let recvs = m.param(Element::S32, &[4]);
-        let parts: Vec<Value> = [
-            (Element::S32, vec![rows as u64, cols as u64]),
-            (Element::S32, vec![rows as u64, cols as u64]),
-            (Element::S32, vec![2]),
-            (Element::S32, vec![2]),
-            (Element::S32, vec![2]),
-            (Element::S32, vec![2]),
-        ]
-        .into_iter()
-        .map(|(el, d)| m.value(el, &d))
-        .collect();
+        let seed_in = m.param(Element::S32, &[2 * rows as u64, cols as u64]);
+        let [starts, sizes, lands, recvs] = [0; 4].map(|_| m.param(Element::S32, &[4]));
+        let parts = [
+            m.value(Element::S32, &[rows as u64, cols as u64]),
+            m.value(Element::S32, &[rows as u64, cols as u64]),
+            m.value(Element::S32, &[2]),
+            m.value(Element::S32, &[2]),
+            m.value(Element::S32, &[2]),
+            m.value(Element::S32, &[2]),
+        ];
         let manual = m.body(&parts);
-        let [mx, mseed, ms, msz, ml, mr] = m.program.bodies[manual].args[..] else { unreachable!() };
-        let z0 = m.splat(manual, Element::S32, &[], 0);
-        // Copy `mseed` into a private workspace accumulator (`mseed + 0`) so it is not caller-given.
-        let zero_seed = m.splat(manual, Element::S32, &[rows as u64, cols as u64], 0);
-        let init_acc = m.op(manual, Op::Binary(Binary::Add), &[mseed, zero_seed], (Element::S32, &[rows as u64, cols as u64]));
-        let cond = m.body(&[z0, init_acc]);
-        let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
-        let lim = m.splat(cond, Element::S32, &[], 2);
-        let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
-        m.program.bodies[cond].results = vec![more];
-
-        let turn = m.body(&[z0, init_acc]);
-        let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
-        let ragged = Exchange { kind: Kind::RaggedAllToAll, groups: vec![vec![0, 1]] };
-        let zero_tmp = m.splat(turn, Element::S32, &[rows as u64, cols as u64], 0);
-        let staged = m.op(
-            turn,
-            Op::Exchange(ragged.clone()),
-            &[mx, zero_tmp, ms, msz, ml, mr],
-            (Element::S32, &[rows as u64, cols as u64]),
-        );
-        let next_acc = m.op(
-            turn,
-            Op::Exchange(ragged),
-            &[staged, tacc, ms, msz, ml, mr],
-            (Element::S32, &[rows as u64, cols as u64]),
-        );
-        let one = m.splat(turn, Element::S32, &[], 1);
-        let next_i = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
-        m.program.bodies[turn].results = vec![next_i, next_acc];
-
-        let wi = m.value(Element::S32, &[]);
-        let wacc = m.value(Element::S32, &[rows as u64, cols as u64]);
-        m.node(manual, Op::While { condition: cond, body: turn }, &[z0, init_acc], vec![wi, wacc]);
-        // Consume `wacc` after the loop so it stays a workspace loop accumulator (not caller-given).
-        let final_out = m.op(manual, Op::Unary(Unary::Negate), &[wacc], (Element::S32, &[rows as u64, cols as u64]));
-        m.program.bodies[manual].results = vec![final_out];
-
+        let args: [Value; 6] = m.program.bodies[manual].args.clone().try_into().unwrap();
+        let res = body_fn(&mut m, manual, args);
+        m.program.bodies[manual].results = vec![res];
         let dp_slice = [dp];
         let split = |rank: usize| Sharding {
             devices: Vec::new(),
@@ -2968,7 +2946,7 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
                 outputs: vec![split(2)],
                 manual: vec![dp],
             },
-            &[x, seed_acc, starts, sizes, lands, recvs],
+            &[x, seed_in, starts, sizes, lands, recvs],
             (Element::S32, &[2 * rows as u64, cols as u64]),
         );
         let mut prog = m.returns(&[out]);
@@ -2976,7 +2954,56 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         for (p, r) in prog.functions[0].params.iter_mut().zip([2, 2, 1, 1, 1, 1]) {
             p.sharding = Some(split(r));
         }
+        if alias_seed {
+            prog.functions[0].params[1].alias = Some(0);
+        }
         prog.functions[0].results[0] = Some(split(2));
+        prog
+    };
+
+    // 4. Loop-carried `RaggedAllToAll` accumulator + zero-seeded `RaggedAllToAll` update in place:
+    //    verify 0 `Action::Copy` steps, 1 direct `Action::Zero`, exact `reads[1] == writes[0]`
+    //    aliasing on both `RaggedAllToAll` steps, and bit-exact 2-device execution on a partial
+    //    landing where untouched rows preserve their prior non-zero values across turns.
+    {
+        let (rows, cols) = (8usize, 4usize);
+        let prog = build_ragged_manual(207323, rows, cols, false, &|m, manual, [mx, mseed, ms, msz, ml, mr]| {
+            let z0 = m.splat(manual, Element::S32, &[], 0);
+            // Copy `mseed` into a private workspace accumulator (`mseed + 0`) so it is not caller-given.
+            let zero_seed = m.splat(manual, Element::S32, &[rows as u64, cols as u64], 0);
+            let init_acc = m.op(manual, Op::Binary(Binary::Add), &[mseed, zero_seed], (Element::S32, &[rows as u64, cols as u64]));
+            let cond = m.body(&[z0, init_acc]);
+            let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+            let lim = m.splat(cond, Element::S32, &[], 2);
+            let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+            m.program.bodies[cond].results = vec![more];
+
+            let turn = m.body(&[z0, init_acc]);
+            let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
+            let ragged = Exchange { kind: Kind::RaggedAllToAll, groups: vec![vec![0, 1]] };
+            let zero_tmp = m.splat(turn, Element::S32, &[rows as u64, cols as u64], 0);
+            let staged = m.op(
+                turn,
+                Op::Exchange(ragged.clone()),
+                &[mx, zero_tmp, ms, msz, ml, mr],
+                (Element::S32, &[rows as u64, cols as u64]),
+            );
+            let next_acc = m.op(
+                turn,
+                Op::Exchange(ragged),
+                &[staged, tacc, ms, msz, ml, mr],
+                (Element::S32, &[rows as u64, cols as u64]),
+            );
+            let one = m.splat(turn, Element::S32, &[], 1);
+            let next_i = m.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+            m.program.bodies[turn].results = vec![next_i, next_acc];
+
+            let wi = m.value(Element::S32, &[]);
+            let wacc = m.value(Element::S32, &[rows as u64, cols as u64]);
+            m.node(manual, Op::While { condition: cond, body: turn }, &[z0, init_acc], vec![wi, wacc]);
+            // Consume `wacc` after the loop so it stays a workspace loop accumulator (not caller-given).
+            m.op(manual, Op::Unary(Unary::Negate), &[wacc], (Element::S32, &[rows as u64, cols as u64]))
+        });
         let opts = Options { partitions: 2, ..Options::default() };
         let dev = compile(prog.clone(), &opts, &dev2)
             .expect("compile in-place RaggedAllToAll loop");
@@ -3047,5 +3074,245 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
             assert_eq!(r0[c], -seed_vals[c], "untouched row 0 col {c} must preserve negated seed_acc");
             assert_ne!(r0[5 * cols + c], -seed_vals[5 * cols + c], "landed row 5 col {c} must update");
         }
+    }
+
+    // 5. Row 21153: `Op::Barrier` must fence incoming local values/shares BEFORE emitting any
+    //    resharding collective for fenced outputs, both straight-line and inside a loop (never
+    //    hoisting an AllGather into an operand's defining scope ahead of the barrier).
+    {
+        let mut m = Maker::new(21153);
+        let w = m.param(Element::F32, &[8, 4]);
+        let x = m.param(Element::F32, &[8, 4]);
+        let y = m.op(0, Op::Unary(Unary::Exp), &[x], (Element::F32, &[8, 4]));
+        let wb = m.value(Element::F32, &[8, 4]);
+        let yb = m.value(Element::F32, &[8, 4]);
+        m.node(0, Op::Barrier, &[w, y], vec![wb, yb]);
+        let w_rep = m.op(0, Op::Constrain(rep.clone()), &[wb], (Element::F32, &[8, 4]));
+        let mut prog = m.returns(&[w_rep, yb]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(sh0.clone());
+        prog.functions[0].params[1].sharding = Some(sh0.clone());
+        prog.functions[0].results[0] = Some(rep.clone());
+        prog.functions[0].results[1] = Some(sh0.clone());
+
+        let opts = Options { partitions: 2, ..Options::default() };
+        let dev = compile(prog.clone(), &opts, &dev2).expect("compile fenced reshard");
+        let host = compile(prog, &opts, &Target::default()).expect("compile host reference");
+        let nodes = &dev.program.body_of(dev.program.main).nodes;
+        let bar_idx = nodes
+            .iter()
+            .position(|n| matches!(n.op, Op::Barrier))
+            .expect("lowered main must retain Op::Barrier");
+        let ag_idx = nodes
+            .iter()
+            .position(|n| matches!(&n.op, Op::Exchange(e) if matches!(e.kind, Kind::AllGather { .. })))
+            .expect("lowered main must AllGather fenced w");
+        assert!(
+            bar_idx < ag_idx,
+            "AllGather ({ag_idx}) must run strictly after Op::Barrier ({bar_idx})"
+        );
+        assert!(
+            nodes[bar_idx].results.contains(&nodes[ag_idx].operands[0]),
+            "AllGather must consume the fenced Op::Barrier result rather than pre-barrier w"
+        );
+        let step_bar = dev
+            .steps
+            .iter()
+            .position(|s| matches!(s.action, Action::Barrier))
+            .expect("steps must contain Action::Barrier");
+        let step_ag = dev
+            .steps
+            .iter()
+            .position(|s| {
+                matches!(
+                    &s.action,
+                    Action::Exchange(e, _) | Action::Peer(e, _) if matches!(e.kind, Kind::AllGather { .. })
+                )
+            })
+            .expect("steps must contain AllGather");
+        assert!(step_bar < step_ag, "AllGather step ({step_ag}) must follow Barrier step ({step_bar})");
+
+        let bytes = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs = vec![
+            vec![bytes(&[1.0; 16]), bytes(&[0.25; 16])],
+            vec![bytes(&[2.0; 16]), bytes(&[0.5; 16])],
+        ];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs), "fenced AllGather must match Host");
+
+        // Loop variant: `w` defined outside `While(2)` and fenced inside with `exp(cur_x)`.
+        // No AllGather may be hoisted into the outer scope ahead of the loop's barrier.
+        let mut ml = Maker::new(211530);
+        let lw = ml.param(Element::F32, &[8, 4]);
+        let lx = ml.param(Element::F32, &[8, 4]);
+        let z0 = ml.splat(0, Element::S32, &[], 0);
+        let acc0 = ml.splat(0, Element::F32, &[8, 4], 0);
+        let cond = ml.body(&[z0, lx, acc0]);
+        let [ci, _, _] = ml.program.bodies[cond].args[..] else { unreachable!() };
+        let lim = ml.splat(cond, Element::S32, &[], 2);
+        let more = ml.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+        ml.program.bodies[cond].results = vec![more];
+        let turn = ml.body(&[z0, lx, acc0]);
+        let [ti, tx, tacc] = ml.program.bodies[turn].args[..] else { unreachable!() };
+        let ty = ml.op(turn, Op::Unary(Unary::Exp), &[tx], (Element::F32, &[8, 4]));
+        let twb = ml.value(Element::F32, &[8, 4]);
+        let tyb = ml.value(Element::F32, &[8, 4]);
+        ml.node(turn, Op::Barrier, &[lw, ty], vec![twb, tyb]);
+        let tw_rep = ml.op(turn, Op::Constrain(rep.clone()), &[twb], (Element::F32, &[8, 4]));
+        let next_acc = ml.op(turn, Op::Binary(Binary::Add), &[tacc, tw_rep], (Element::F32, &[8, 4]));
+        let one = ml.splat(turn, Element::S32, &[], 1);
+        let ni = ml.op(turn, Op::Binary(Binary::Add), &[ti, one], (Element::S32, &[]));
+        ml.program.bodies[turn].results = vec![ni, tyb, next_acc];
+        let wi = ml.value(Element::S32, &[]);
+        let wx = ml.value(Element::F32, &[8, 4]);
+        let wacc = ml.value(Element::F32, &[8, 4]);
+        ml.node(0, Op::While { condition: cond, body: turn }, &[z0, lx, acc0], vec![wi, wx, wacc]);
+        let mut lprog = ml.returns(&[wacc, wx]);
+        lprog.partitions = 2;
+        lprog.functions[0].params[0].sharding = Some(sh0.clone());
+        lprog.functions[0].params[1].sharding = Some(sh0.clone());
+        lprog.functions[0].results[0] = Some(rep.clone());
+        lprog.functions[0].results[1] = Some(sh0.clone());
+
+        let ldev = compile(lprog.clone(), &opts, &dev2).expect("compile looped fenced reshard");
+        let lhost = compile(lprog, &opts, &Target::default()).expect("compile looped host reference");
+        assert!(
+            !ldev
+                .program
+                .body_of(ldev.program.main)
+                .nodes
+                .iter()
+                .any(|n| matches!(&n.op, Op::Exchange(e) if matches!(e.kind, Kind::AllGather { .. }))),
+            "AllGather of outer w fenced inside loop must not hoist outside the loop"
+        );
+        assert_eq!(run(&ldev, &inputs), run(&lhost, &inputs), "looped fenced AllGather must match Host");
+    }
+
+    // 6. Row 21155: cross-host `RaggedAllToAll` lowered to local `Action::Land` settles directly
+    //    into the caller-given output tensor with zero workspace staging or trailing copy.
+    {
+        let (rows, cols) = (6usize, 4usize);
+        let prog = build_ragged_manual(21155, rows, cols, true, &|m, manual, [mx, ms, mst, msz, mln, mrc]| {
+            let ragged = Exchange { kind: Kind::RaggedAllToAll, groups: vec![vec![0, 1]] };
+            m.op(
+                manual,
+                Op::Exchange(ragged),
+                &[mx, ms, mst, msz, mln, mrc],
+                (Element::S32, &[rows as u64, cols as u64]),
+            )
+        });
+
+        let dev2_remote = Target {
+            device: Some(rime_xla::wire::DeviceTarget { sm_count: 148, ..B200 }),
+            devices: vec![0, 1],
+            ..Target::default()
+        };
+        let opts = Options { partitions: 2, ..Options::default() };
+        let dev = compile(prog.clone(), &opts, &dev2_remote).expect("compile cross-host Action::Land");
+        let host = compile(prog, &opts, &Target::default()).expect("compile host reference");
+        let out_tensor = dev.outputs[0];
+        let land_step = dev
+            .steps
+            .iter()
+            .find(|s| matches!(s.action, Action::Land { sources: 2, .. }))
+            .expect("cross-host RaggedAllToAll must lower to Action::Land");
+        assert_eq!(
+            land_step.writes[0], out_tensor,
+            "Action::Land must settle directly into caller-given output tensor"
+        );
+        assert!(
+            !dev.tensors[out_tensor].in_workspace,
+            "caller-given output settled by Action::Land must stay outside workspace"
+        );
+        assert!(
+            !dev.steps.iter().any(|s| matches!(s.action, Action::Copy) && s.writes.contains(&out_tensor)),
+            "in-place donated Action::Land must emit zero copies into output"
+        );
+
+        let words = |v: Vec<i32>| -> Vec<u8> { v.into_iter().flat_map(i32::to_le_bytes).collect() };
+        let inputs = vec![
+            vec![
+                words((0..rows * cols).map(|i| 10 + i as i32).collect()),
+                words((0..rows * cols).map(|i| -(i as i32) - 1).collect()),
+                words(vec![0, 2]),
+                words(vec![1, 2]),
+                words(vec![1, 3]),
+                words(vec![1, 2]),
+            ],
+            vec![
+                words((0..rows * cols).map(|i| 100 + i as i32).collect()),
+                words((0..rows * cols).map(|i| -(i as i32) - 50).collect()),
+                words(vec![1, 3]),
+                words(vec![2, 1]),
+                words(vec![3, 0]),
+                words(vec![2, 1]),
+            ],
+        ];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs), "cross-host Action::Land must match Host");
+    }
+
+    // 7. Cross-epoch `beside` separation + `order_for_memory` + `serial_compute`:
+    //    Two large (`1 MiB`) 4-operand `Concatenate` roots (`big0` for epoch 1, `big1` for epoch 2;
+    //    nonempty=4 bypasses 2-way `side_by_side` so both materialize as 1 MiB `Doing::Loops` roots)
+    //    are declared before two tiny `s32` scalars that coalesce into an early `AllReduce(Max)`
+    //    (epoch 0). `consumer_fence_epoch` keeps `big1` out of epoch 0, `order_for_memory` delays
+    //    `big1` until after `big0` dies at `y0_bar`, and `serial_compute` reuses the 1 MiB buffer
+    //    across both epochs while preserving bit-exact 2-device execution against Host.
+    {
+        let mut m = Maker::new(207332);
+        let x = m.param(Element::S32, &[128, 512]);
+        let s0_in = m.param(Element::S32, &[2, 1]);
+        let s1_in = m.param(Element::S32, &[2, 1]);
+        let c1 = m.splat(0, Element::S32, &[128, 512], 1);
+        let c2 = m.splat(0, Element::S32, &[128, 512], 2);
+        let c3 = m.splat(0, Element::S32, &[128, 512], 3);
+        let c4 = m.splat(0, Element::S32, &[128, 512], 4);
+        let x1 = m.op(0, Op::Binary(Binary::Add), &[x, c1], (Element::S32, &[128, 512]));
+        let x2 = m.op(0, Op::Binary(Binary::Add), &[x, c2], (Element::S32, &[128, 512]));
+        let x3 = m.op(0, Op::Binary(Binary::Add), &[x, c3], (Element::S32, &[128, 512]));
+        let x4 = m.op(0, Op::Binary(Binary::Add), &[x, c4], (Element::S32, &[128, 512]));
+        let big0 = m.op(0, Op::Concatenate { dim: 0 }, &[x1, x2, x1, x2], (Element::S32, &[512, 512]));
+        let big1 = m.op(0, Op::Concatenate { dim: 0 }, &[x3, x4, x3, x4], (Element::S32, &[512, 512]));
+        // Two 4-byte scalar reductions over sharded inputs -> two small AllReduce(Max) coalesced early.
+        let scalar_rep = over2(vec![]);
+        let sc0 = m.reduce(0, s0_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+        let sc1 = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+        let sc0_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc0], (Element::S32, &[]));
+        let sc1_r = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc1], (Element::S32, &[]));
+        // Epoch 1 consumes `big0` and collapses it to a scalar, then fences via `Op::Barrier`.
+        let red0 = m.reduce(0, big0, &[0, 1], Binary::Add, 0);
+        let y0 = m.op(0, Op::Binary(Binary::Add), &[red0, sc0_r], (Element::S32, &[]));
+        let y0_bar = m.value(Element::S32, &[]);
+        m.node(0, Op::Barrier, &[y0], vec![y0_bar]);
+        // Epoch 2 consumes `big1` only AFTER the `y0_bar` fence (reusing `big0`'s 1 MiB buffer).
+        let b_y0 = m.op(0, Op::Broadcast { dims: Vec::new() }, &[y0_bar], (Element::S32, &[512, 512]));
+        let mix1 = m.op(0, Op::Binary(Binary::Add), &[big1, b_y0], (Element::S32, &[512, 512]));
+        let red1 = m.reduce(0, mix1, &[0, 1], Binary::Add, 0);
+        let y1 = m.op(0, Op::Binary(Binary::Add), &[red1, sc1_r], (Element::S32, &[]));
+
+        let mut prog = m.returns(&[y0_bar, y1]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(rep.clone());
+        prog.functions[0].params[1].sharding = Some(sh0.clone());
+        prog.functions[0].params[2].sharding = Some(sh0.clone());
+        prog.functions[0].results[0] = Some(scalar_rep.clone());
+        prog.functions[0].results[1] = Some(scalar_rep);
+
+        let opts = Options { partitions: 2, ..Options::default() };
+        let dev = compile(prog.clone(), &opts, &dev2).expect("compile cross-epoch peak-memory test");
+        let host = compile(prog, &opts, &Target::default()).expect("compile host reference");
+        let one_mib = 512u64 * 512 * 4;
+        assert!(
+            dev.workspace >= one_mib && dev.workspace < 2 * one_mib,
+            "expected big0 and big1 (1 MiB each) to materialize and share workspace across fence epochs, got ws={} B",
+            dev.workspace
+        );
+
+        let words = |v: Vec<i32>| -> Vec<u8> { v.into_iter().flat_map(i32::to_le_bytes).collect() };
+        let x_bytes = words((0i32..128 * 512).map(|i| i % 7).collect());
+        let inputs = vec![
+            vec![x_bytes.clone(), words(vec![3]), words(vec![5])],
+            vec![x_bytes, words(vec![9]), words(vec![1])],
+        ];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs), "cross-epoch scheduled execution must match host");
     }
 }

@@ -393,6 +393,37 @@ pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<(bool, bool)
     ((a_mk || a_km) && (b_nk || b_kn)).then_some((a_km, b_kn))
 }
 
+/// Whether `dot` is an unbatched K-major `[K, M] × [K, N]` contraction that `composed.rs`
+/// promotes directly to 1-group `Grouped::Weight` (`rime.grouped_tgmm`) without transposing `A`.
+pub(crate) fn unbatched_k_major_dot(dot: &Dot, a: &Shape, b: &Shape) -> bool {
+    if !dot.batch.is_empty() {
+        return false;
+    }
+    let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
+    let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
+    let a_order = [&over[..], &rows].concat();
+    let b_order = [&by[..], &columns].concat();
+    !matches!(Op::transpose(a_order, &a.dims), Op::Transpose { .. })
+        && !matches!(Op::transpose(b_order, &b.dims), Op::Transpose { .. })
+}
+
+/// Whether `dot` on `(a, b) -> to` maps directly to a tensor-core kernel (`rime.gemm`,
+/// `rime.batched_gemm`, `rime.syrk`, or 1-group `rime.grouped_tgmm`) without materializing
+/// operand transposes.
+pub(crate) fn direct_dot_order(
+    dot: &Dot,
+    a_val: Value,
+    b_val: Value,
+    a: &Shape,
+    b: &Shape,
+    to: &Shape,
+) -> bool {
+    on_tensor_cores(dot, a, b, to)
+        && (kernel_order(dot, a.dims.len(), b.dims.len()).is_some()
+            || symmetric_dot_layout(dot, a_val, b_val, a.dims.len()).is_some()
+            || unbatched_k_major_dot(dot, a, b))
+}
+
 /// The matrices that product `dot` of `a` and `b` into `to` is of, where tensor cores compute it and its operands are in
 /// the order their kernels read them, as the operands and the result, each with its batch first where it has one; and
 /// `(a_km, b_kn)` indicating whether A is `[..., K, M]` and/or B is `[..., K, N]`.

@@ -5,7 +5,9 @@
 .target sm_80
 .address_size 64
 
-// `table` has the received buffer of each rank of the group, in its order; update `i` is for rank `i / per_peer`.
+// When `skip != 0`, `table` holds the received buffer of each rank of the group, in its order; update `i` is for
+// rank `i / per_peer`. When `skip == 0` (local `land_rows` / single-rank send), `table` is the destination buffer
+// address directly so relocating arguments need no device pointer table.
 // Each of `input_offsets`, `send_sizes` and `output_offsets` holds an integer of each update, of the kind three bits of
 // `kinds` say, from bit 0, 3 and 6: the low two its bytes' logarithm (1, 2, 4 or 8 bytes), the third whether it has no
 // sign. Offsets and sizes are in rows of `row_bytes` bytes. An update that reaches past the operand's `operand_rows`
@@ -167,10 +169,15 @@ INDEXED:
     cvt.u64.u32 %step, %threads;
 ADDRESS:
     ld.param.u64 %array, [table];
+    ld.param.u64 %at, [skip];
+    setp.eq.u64 %p, %at, 0;
+    @%p mov.u64 %base, %array;
+    @%p bra HAVE_BASE;
     cvta.to.global.u64 %array, %array;
     mul.wide.u32 %t, %peer, 8;
     add.u64 %at, %array, %t;
     ld.global.u64 %base, [%at];
+HAVE_BASE:
     ld.param.u64 %rb, [row_bytes];
     mul.lo.u64 %bytes, %size, %rb;
     ld.param.u64 %src, [operand];
