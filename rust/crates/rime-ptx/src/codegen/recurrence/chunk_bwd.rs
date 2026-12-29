@@ -3429,11 +3429,12 @@ pub fn emit_scaled_query_adjoint(
         (0..bv).step_by(64).map(|off| (bv - off).min(64)),
     ));
 
+    let min_cta = super::chunk_fwd::chunk_min_cta_per_sm(family, facts, plan.smem_bytes, 255, 2);
     finalize_planned_recurrence_kernel(
         Emitter::ChunkBackwardDqDh,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cbwd".into()),
         reg_decls,
         body,
@@ -3770,6 +3771,10 @@ impl StatePairs {
     fn stage(&self, body: &mut Vec<String>, req: RecurrencePlanRequest, tape: ReductionIoDType) {
         let pack = gram::pack_instruction(req.dtype);
         let narrow = tape != ReductionIoDType::F32;
+        if self.eb == 2 && narrow && self.shared().is_multiple_of(self.rows) {
+            self.stage_narrow_batched(body, req, tape);
+            return;
+        }
         self.packets(body, 0, self.keys, |body, group, word, pred| {
             emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", req.value_dim, "%r_lc", tape.element_bytes());
             if self.eb == 4 {
@@ -3847,6 +3852,167 @@ impl StatePairs {
                 self.store(body, tile, self.shared(), word, pred);
             }
         });
+    }
+
+    /// Batched-MLP 16-bit tape staging (zero extra registers, bit-exact `%f_state` order):
+    /// 1. Shared prefix (`0..shared`): issues 2 columns (`hc` + `dhc` = 4 concurrent 16B loads)
+    ///    into `%r_pk0..3/%b_adj0..3` and `%r_a0..3/%r_b0..3` before widening/FMA/storing.
+    /// 2. Register-held suffix (`shared..keys`): front-loads ALL suffix `dhc` vectors into their
+    ///    live `%b_adj*` registers back-to-back, then streams `hc` in 3-column batches into
+    ///    `%r_pk0..3/%r_a0..3/%r_b0..3` before widening/FMA/storing.
+    fn stage_narrow_batched(&self, body: &mut Vec<String>, req: RecurrencePlanRequest, tape: ReductionIoDType) {
+        let shift = self.eb.trailing_zeros();
+        let step = self.lanes * 8;
+        let emit_widen_fma_store = |body: &mut Vec<String>,
+                                    group: u32,
+                                    hc_pfx: &str,
+                                    dhc_regs: &[String; 4],
+                                    col_reg: &str,
+                                    pred: &str,
+                                    tile: Option<&str>| {
+            if req.decay != DecayKind::None {
+                for (pair, dh_reg) in dhc_regs.iter().enumerate() {
+                    let held = [(format!("{hc_pfx}{pair}"), 2 * pair), (dh_reg.clone(), 8 + 2 * pair)];
+                    for (source, index) in held {
+                        let high = STAGE_F32[index + 1].to_string();
+                        super::lanes::emit_widened(body, &source, STAGE_F32[index], Some(&high), tape);
+                    }
+                }
+            }
+            body.push(format!("shl.b32 %r_lcb, {col_reg}, {shift};"));
+            emit_tile_addr(body, self.core, "%r_sb_addr", "%r_lr", "%r_lcb", self.keys, self.values * 2);
+            if req.decay != DecayKind::None {
+                for i in 0..8 {
+                    body.push(format!(
+                        "{pred}fma.rn.f32 %f_state{group}, %f_sg{i}, %f_sg{}, %f_state{group};",
+                        i + 8
+                    ));
+                }
+            }
+            body.push(format!(
+                "{pred}st.shared.v4.b32 [%r_saddr], {{{hc_pfx}0, {hc_pfx}1, {hc_pfx}2, {hc_pfx}3}};"
+            ));
+            if let Some(t) = tile {
+                emit_tile_addr(body, self.core, t, "%r_lr", "%r_lcb", self.shared(), self.values * 2);
+                body.push(format!("{pred}st.shared.v4.b32 [%r_saddr], {{{}}};", dhc_regs.join(", ")));
+            }
+        };
+
+        self.start(body);
+        // 1. Shared prefix (`0..self.shared()`): 2-column paired loads (4 concurrent 16B HBM reads).
+        let shared = self.shared().min(self.keys);
+        if shared > 0 {
+            let pair_ok = self.values >= 2 * step && self.values.is_multiple_of(2 * step);
+            let adj0: [String; 4] = std::array::from_fn(|i| format!("%b_adj{i}"));
+            let adj1: [String; 4] = std::array::from_fn(|i| format!("%r_b{i}"));
+            for dr in (0..shared).step_by(self.rows as usize) {
+                let group = dr / self.rows;
+                let tile = self.tile(dr);
+                body.push(format!("add.u32 %r_lr, %r_d, {dr};"));
+                let pred = if dr + self.rows > self.keys {
+                    body.push(format!("setp.lt.u32 %p_in, %r_lr, {};", self.keys));
+                    "@%p_in "
+                } else {
+                    ""
+                };
+                let streamed = self.shared() < self.keys
+                    && self.groups() * self.values * 2 / self.lanes > self.registers;
+                let emit_pair = |body: &mut Vec<String>, c0_reg: &str, c1_reg: &str| {
+                    emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", req.value_dim, c0_reg, tape.element_bytes());
+                    body.push("add.u64 %rd_ptr, %rd_hc_v, %rd_off;".into());
+                    body.push(format!("{pred}ld.global.v4.b32 {{%r_pk0, %r_pk1, %r_pk2, %r_pk3}}, [%rd_ptr];"));
+                    body.push("add.u64 %rd_ptr, %rd_dhc_v, %rd_off;".into());
+                    body.push(format!("{pred}ld.global.v4.b32 {{{}}}, [%rd_ptr];", adj0.join(", ")));
+                    emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", req.value_dim, c1_reg, tape.element_bytes());
+                    body.push("add.u64 %rd_ptr, %rd_hc_v, %rd_off;".into());
+                    body.push(format!("{pred}ld.global.v4.b32 {{%r_a0, %r_a1, %r_a2, %r_a3}}, [%rd_ptr];"));
+                    body.push("add.u64 %rd_ptr, %rd_dhc_v, %rd_off;".into());
+                    body.push(format!("{pred}ld.global.v4.b32 {{{}}}, [%rd_ptr];", adj1.join(", ")));
+                    emit_widen_fma_store(body, group, "%r_pk", &adj0, c0_reg, pred, tile);
+                    emit_widen_fma_store(body, group, "%r_a", &adj1, c1_reg, pred, tile);
+                };
+                if streamed && pair_ok {
+                    body.push("mov.u32 %r_lc, %r_vi;".into());
+                    body.push(format!("L_STATE_PAIR_{group}:"));
+                    body.push(".pragma \"nounroll\";".into());
+                    body.push(format!("add.u32 %r_lc1, %r_lc, {step};"));
+                    emit_pair(body, "%r_lc", "%r_lc1");
+                    body.push(format!("add.u32 %r_lc, %r_lc, {};", 2 * step));
+                    body.push(format!("setp.lt.u32 %p_rowok, %r_lc, {};", self.values));
+                    body.push(format!("@%p_rowok bra L_STATE_PAIR_{group};"));
+                } else if pair_ok {
+                    for col in (0..self.values).step_by((2 * step) as usize) {
+                        body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+                        body.push(format!("add.u32 %r_lc1, %r_vi, {};", col + step));
+                        emit_pair(body, "%r_lc", "%r_lc1");
+                    }
+                } else {
+                    for col in (0..self.values).step_by(step as usize) {
+                        body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+                        emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", req.value_dim, "%r_lc", tape.element_bytes());
+                        body.push("add.u64 %rd_ptr, %rd_hc_v, %rd_off;".into());
+                        body.push(format!("{pred}ld.global.v4.b32 {{%r_pk0, %r_pk1, %r_pk2, %r_pk3}}, [%rd_ptr];"));
+                        body.push("add.u64 %rd_ptr, %rd_dhc_v, %rd_off;".into());
+                        body.push(format!("{pred}ld.global.v4.b32 {{{}}}, [%rd_ptr];", adj0.join(", ")));
+                        emit_widen_fma_store(body, group, "%r_pk", &adj0, "%r_lc", pred, tile);
+                    }
+                }
+            }
+        }
+
+        // 2. Register-held suffix (`shared..self.keys`): front-load ALL `dhc` into `%b_adj*` first,
+        //    then stream `hc` in 3-column batches into `%r_pk0..3 / %r_a0..3 / %r_b0..3`.
+        if shared < self.keys {
+            for dr in (shared..self.keys).step_by(self.rows as usize) {
+                body.push(format!("add.u32 %r_lr, %r_d, {dr};"));
+                let pred = if dr + self.rows > self.keys {
+                    body.push(format!("setp.lt.u32 %p_in, %r_lr, {};", self.keys));
+                    "@%p_in "
+                } else {
+                    ""
+                };
+                let held = (dr - shared) / self.rows;
+                for col in (0..self.values).step_by(step as usize) {
+                    let word = (held * self.values + col) / (2 * self.lanes);
+                    body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+                    emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", req.value_dim, "%r_lc", tape.element_bytes());
+                    body.push("add.u64 %rd_ptr, %rd_dhc_v, %rd_off;".into());
+                    body.push(format!(
+                        "{pred}ld.global.v4.b32 {{%b_adj{word}, %b_adj{}, %b_adj{}, %b_adj{}}}, [%rd_ptr];",
+                        word + 1, word + 2, word + 3
+                    ));
+                }
+            }
+            const HC_BUFS: [&str; 3] = ["%r_pk", "%r_a", "%r_b"];
+            let cols: Vec<u32> = (0..self.values).step_by(step as usize).collect();
+            for dr in (shared..self.keys).step_by(self.rows as usize) {
+                let group = dr / self.rows;
+                let held = (dr - shared) / self.rows;
+                body.push(format!("add.u32 %r_lr, %r_d, {dr};"));
+                let pred = if dr + self.rows > self.keys {
+                    body.push(format!("setp.lt.u32 %p_in, %r_lr, {};", self.keys));
+                    "@%p_in "
+                } else {
+                    ""
+                };
+                for chunk in cols.chunks(HC_BUFS.len()) {
+                    for (ci, &col) in chunk.iter().enumerate() {
+                        let pfx = HC_BUFS[ci];
+                        body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+                        emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", req.value_dim, "%r_lc", tape.element_bytes());
+                        body.push("add.u64 %rd_ptr, %rd_hc_v, %rd_off;".into());
+                        body.push(format!("{pred}ld.global.v4.b32 {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}}, [%rd_ptr];"));
+                    }
+                    for (ci, &col) in chunk.iter().enumerate() {
+                        let pfx = HC_BUFS[ci];
+                        let word = (held * self.values + col) / (2 * self.lanes);
+                        let adj: [String; 4] = std::array::from_fn(|p| format!("%b_adj{}", word + p as u32));
+                        body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+                        emit_widen_fma_store(body, group, pfx, &adj, "%r_lc", pred, None);
+                    }
+                }
+            }
+        }
     }
 
     fn store(&self, body: &mut Vec<String>, tile: &str, phys_rows: u32, word: u32, pred: &str) {
@@ -4026,11 +4192,14 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, reg_decls, body) = build_chunk_bwd_wy_key_body(spec, facts)?;
+    let min_cta = planned.launch_plan.map_or(1, |p| {
+        super::chunk_fwd::chunk_min_cta_per_sm(p.family, facts, p.smem_bytes, 255, 2)
+    });
     finalize_planned_recurrence_kernel(
         Emitter::ChunkBackwardWyKey,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cbwd".into()),
         reg_decls,
         body,

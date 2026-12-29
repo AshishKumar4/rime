@@ -271,6 +271,25 @@ pub const fn derive_row_norm_fwd_plan(
         plan.launch.stage_smem_bytes = 0;
         plan.launch.total_smem_bytes = plan.launch.reduce_scratch_bytes;
         plan.launch.cache_tier = RowCacheTier::Streaming;
+        if single_reg && plan.launch.threads_per_block >= 128 && plan.launch.threads_per_block <= 512 {
+            let smem_cta = plan
+                .launch
+                .total_smem_bytes
+                .saturating_add(facts.reserved_smem_per_cta);
+            let max_by_smem = if smem_cta > 0 { facts.smem_per_sm / smem_cta } else { 32 };
+            let max_by_regs = facts.block_registers / (plan.launch.threads_per_block * 64);
+            let max_by_threads = (facts.resident_threads / 2) / plan.launch.threads_per_block;
+            let mut target = if max_by_regs < max_by_threads { max_by_regs } else { max_by_threads };
+            if max_by_smem < target {
+                target = max_by_smem;
+            }
+            if facts.resident_blocks < target {
+                target = facts.resident_blocks;
+            }
+            if target > plan.launch.min_cta_per_sm {
+                plan.launch.min_cta_per_sm = target;
+            }
+        }
     }
     Ok(plan)
 }
@@ -1549,6 +1568,8 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
 
     // Pass 1: either read caller-supplied per-row sum-of-squares `p_total` or reduce row in Pass 1.
     let slot_b = plan.warps_per_block * 4;
+    let preload_single_w = can_single_reg_fwd && spec.has_weight && !is_stats_only && !is_fp8;
+    let preload_single_b = can_single_reg_fwd && spec.has_bias && !has_stream && !is_stats_only && !is_fp8;
     if ops.has_total {
         body.push("mul.wide.u32 %rd_stat_off, %r_row, 4;".into());
         body.push("add.u64 %rd_ptr, %rd_total, %rd_stat_off;".into());
@@ -1582,6 +1603,13 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
             body.push("setp.lt.u32 %p_active, %r_soff, %r_vbytes;".into());
             body.push("@!%p_active bra L_p1_tail_end;".into());
             emit_p1_vec_step(&mut body, false);
+            // Overlap `w` (and `b`) L2/HBM reads with Pass 1's cross-warp block reduction.
+            if preload_single_w {
+                emit_vec_global_load_matching(&mut body, &W_VEC_REGS[..vlen], "%rd_w_row", "%rd_coff", "%rd_ptr2", spec.io_dtype, weight_dtype);
+            }
+            if preload_single_b {
+                emit_vec_global_load_matching(&mut body, &B_VEC_REGS[..vlen], "%rd_b_row", "%rd_coff", "%rd_ptr2", spec.io_dtype, weight_dtype);
+            }
             body.push("bra L_p1_tail_end;".into());
             body.push("L_p1_general:".into());
         }
@@ -1739,14 +1767,16 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         }
     };
 
-    let emit_vec_apply_norm = |body: &mut Vec<String>| {
+    let emit_vec_apply_norm = |body: &mut Vec<String>, preloaded_wb: bool| {
         if spec.has_weight {
-            emit_vec_global_load_matching(body, &W_VEC_REGS[..vlen], "%rd_w_row", "%rd_coff", "%rd_ptr2", spec.io_dtype, weight_dtype);
+            if !preloaded_wb || !preload_single_w {
+                emit_vec_global_load_matching(body, &W_VEC_REGS[..vlen], "%rd_w_row", "%rd_coff", "%rd_ptr2", spec.io_dtype, weight_dtype);
+            }
             for &wr in &W_VEC_REGS[..vlen] {
                 emit_weight_transform(body, wr, spec, weight_dtype, out_dtype);
             }
         }
-        if spec.has_bias {
+        if spec.has_bias && (!preloaded_wb || !preload_single_b) {
             emit_vec_global_load_matching(body, &B_VEC_REGS[..vlen], "%rd_b_row", "%rd_coff", "%rd_ptr2", spec.io_dtype, weight_dtype);
         }
         if is_gated && !spec.gate_form.is_gate_first() {
@@ -1798,7 +1828,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         if stage_cap > 0 {
             body.push(format!("L_{tag}_loaded:"));
         }
-        emit_vec_apply_norm(body);
+        emit_vec_apply_norm(body, false);
         if let Some(ep) = ops.epilogue_hook {
             body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
             for (i, &xr) in X_VEC_REGS[..vlen].iter().enumerate() {
@@ -1895,7 +1925,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         if can_single_reg_fwd {
             body.push("@!%p_single bra L_p2_general;".into());
             body.push("@!%p_active bra L_exit;".into());
-            emit_vec_apply_norm(&mut body);
+            emit_vec_apply_norm(&mut body, true);
             emit_vec_global_store_matching(&mut body, "%rd_y_row", "%rd_coff", "%rd_optr", &X_VEC_REGS[..vlen], spec.io_dtype, out_dtype);
             body.push("bra L_exit;".into());
             body.push("L_p2_general:".into());

@@ -864,7 +864,7 @@ pub(super) enum ProductOutput {
 /// Derives a safe `.minnctapersm` target for 128-thread `mma.sync` chunked recurrence kernels
 /// (`fwd_wu`, `fwd_o`, `fwd_h`, `cwu_bwd`) bounded simultaneously by SMEM residency, register
 /// budget (`reg_floor` regs/thread), and resident thread capacity.
-fn chunk_min_cta_per_sm(
+pub(super) fn chunk_min_cta_per_sm(
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
     smem_bytes: u32,

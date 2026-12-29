@@ -3791,11 +3791,11 @@ pub(crate) fn validate_mixed_sources_layout(
     } else {
         u32::MAX
     };
-    let bwd_reg_cap = if plan.threads_per_block <= 512 {
-        (facts.block_registers / (plan.threads_per_block * 2)).min(facts.thread_registers)
-    } else {
-        (facts.block_registers / plan.threads_per_block).min(facts.thread_registers)
-    };
+    let bwd_reg_cap = (facts.block_registers / plan.threads_per_block).min(facts.thread_registers);
+    let bwd_fits_two_regs = plan.threads_per_block <= 512
+        && plan.threads_per_block * 2 <= facts.resident_threads
+        && bwd_reg_est
+            <= (facts.block_registers / (plan.threads_per_block * 2)).min(facts.thread_registers);
     let fast_r1_reg_eligible = opts.backward
         && r == 1
         && !opts.want_dweights
@@ -3806,27 +3806,39 @@ pub(crate) fn validate_mixed_sources_layout(
         let total_red_slots = spec.sources * slots + u32::from(opts.stream_norm_bwd);
         let mut cand = smem;
         if let Ok(red_off) = cand.tile(plan.warps_per_block, total_red_slots, 4) {
-            let anchored_ok = if is_anchored {
-                cand.tile(spec.sources, reg_slab_cols, 4)
+            let chosen = if !is_anchored {
+                (cand.bytes() <= facts.max_smem_bytes).then_some((cand, 0u32, 0u32, false, false))
+            } else {
+                let mut cand_both = cand;
+                let both = cand_both
+                    .tile(spec.sources, reg_slab_cols, 4)
                     .ok()
                     .and_then(|bc| {
-                        cand.tile(spec.sources, reg_slab_cols, 4)
+                        cand_both
+                            .tile(spec.sources, reg_slab_cols, 4)
                             .ok()
-                            .map(|db| (bc, db))
-                    })
-            } else {
-                Some((0, 0))
+                            .map(|db| (cand_both, bc, db, true, true))
+                    });
+                let mut cand_db = cand;
+                let db_only = cand_db
+                    .tile(spec.sources, reg_slab_cols, 4)
+                    .ok()
+                    .map(|db| (cand_db, 0u32, db, false, true));
+                // Prefer 2-CTA/SM residency (with `bias_cache` first, else L2-streamed `bias` +
+                // SMEM `db_acc`), then 1-CTA/SM with `bias_cache`, then 1-CTA/SM with `db_acc` only.
+                both.filter(|(c, ..)| bwd_fits_two_regs && c.bytes() <= half_cap)
+                    .or_else(|| db_only.filter(|(c, ..)| bwd_fits_two_regs && c.bytes() <= half_cap))
+                    .or_else(|| both.filter(|(c, ..)| c.bytes() <= facts.max_smem_bytes))
+                    .or_else(|| db_only.filter(|(c, ..)| c.bytes() <= facts.max_smem_bytes))
             };
-            if let Some((bc_off, db_off)) = anchored_ok
-                && cand.bytes() <= half_cap
-            {
-                smem = cand;
+            if let Some((next_smem, bc_off, db_off, bc_ok, db_ok)) = chosen {
+                smem = next_smem;
                 batched_red_off = red_off;
                 batched_red_slots = slots;
                 bias_cache_off = bc_off;
                 db_acc_off = db_off;
-                has_bias_cache = is_anchored;
-                has_db_acc = is_anchored;
+                has_bias_cache = bc_ok;
+                has_db_acc = db_ok;
                 fast_r1_cols = spec.row_width_hint;
                 fast_r1_vlen = reg_vlen;
                 fast_r1_reg = true;
@@ -4657,9 +4669,10 @@ pub fn emit_mixed_sources_ptx_with_options(
             ));
         } else if layout.fast_r1_reg {
             ext.push_str(&format!(
-                "_fr1r{}_v{}_t{}_mc{}",
+                "_fr1r{}_v{}_bc{}_t{}_mc{}",
                 layout.fast_r1_cols,
                 layout.fast_r1_vlen,
+                u8::from(layout.has_bias_cache),
                 stride,
                 plan.min_cta_per_sm
             ));
@@ -4751,8 +4764,10 @@ pub fn emit_mixed_sources_ptx_with_options(
                 }
             } else if opts.backward {
                 if layout.fast_r1_reg {
-                    if is_anchored {
+                    if layout.has_bias_cache {
                         body.push(format!("add.u32 %r_bc_base, %r_smem_base, {};", layout.bias_cache_off));
+                    }
+                    if layout.has_db_acc {
                         body.push(format!("add.u32 %r_dba_base, %r_smem_base, {};", layout.db_acc_off));
                     }
                 } else {
@@ -6793,7 +6808,10 @@ pub fn emit_mixed_sources_ptx_with_options(
             };
             body.push(format!("shl.b32 %r_col, %r_tid, {col_shift}; setp.lt.u32 %p_active, %r_col, %r_cols;"));
             if is_anchored {
-                body.push("shl.b32 %r_off, %r_tid, 4; add.u32 %r_bcol_off, %r_bc_base, %r_off; add.u32 %r_dbcol_off, %r_dba_base, %r_off;".into());
+                body.push("shl.b32 %r_off, %r_tid, 4; add.u32 %r_dbcol_off, %r_dba_base, %r_off;".into());
+                if layout.has_bias_cache {
+                    body.push("add.u32 %r_bcol_off, %r_bc_base, %r_off;".into());
+                }
             }
             for i in 0..vlen {
                 body.push(format!("mov.f32 %f_rq{i}, 0f00000000; mov.f32 %f_rdq{i}, 0f00000000;"));
@@ -6807,23 +6825,30 @@ pub fn emit_mixed_sources_ptx_with_options(
             if is_anchored {
                 body.push("mov.f32 %f_tmp, 0f00000000;".into());
                 for s in 0..n_src {
-                    if s == 0 {
-                        body.push("add.u64 %rd_ptr, %rd_bias, %rd_fcoff;".into());
-                    } else {
-                        body.push(format!("mul.lo.u64 %rd_tmp, %rd_df_bytes, {s}; add.u64 %rd_ptr, %rd_bias, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff;"));
+                    if layout.has_bias_cache {
+                        if s == 0 {
+                            body.push("add.u64 %rd_ptr, %rd_bias, %rd_fcoff;".into());
+                        } else {
+                            body.push(format!("mul.lo.u64 %rd_tmp, %rd_df_bytes, {s}; add.u64 %rd_ptr, %rd_bias, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff;"));
+                        }
                     }
                     for h in 0..n_halves {
-                        if h == 0 {
-                            body.push("ld.global.v4.f32 {%f_t0, %f_t1, %f_t2, %f_t3}, [%rd_ptr];".into());
-                        } else {
-                            body.push("ld.global.v4.f32 {%f_t0, %f_t1, %f_t2, %f_t3}, [%rd_ptr + 16];".into());
-                        }
                         let sb_off = (s * n_halves + h) * slab_bytes;
+                        if layout.has_bias_cache {
+                            if h == 0 {
+                                body.push("ld.global.v4.f32 {%f_t0, %f_t1, %f_t2, %f_t3}, [%rd_ptr];".into());
+                            } else {
+                                body.push("ld.global.v4.f32 {%f_t0, %f_t1, %f_t2, %f_t3}, [%rd_ptr + 16];".into());
+                            }
+                            if sb_off == 0 {
+                                body.push("st.shared.v4.f32 [%r_bcol_off], {%f_t0, %f_t1, %f_t2, %f_t3};".into());
+                            } else {
+                                body.push(format!("st.shared.v4.f32 [%r_bcol_off + {sb_off}], {{%f_t0, %f_t1, %f_t2, %f_t3}};"));
+                            }
+                        }
                         if sb_off == 0 {
-                            body.push("st.shared.v4.f32 [%r_bcol_off], {%f_t0, %f_t1, %f_t2, %f_t3};".into());
                             body.push("st.shared.v4.f32 [%r_dbcol_off], {%f_tmp, %f_tmp, %f_tmp, %f_tmp};".into());
                         } else {
-                            body.push(format!("st.shared.v4.f32 [%r_bcol_off + {sb_off}], {{%f_t0, %f_t1, %f_t2, %f_t3}};"));
                             body.push(format!("st.shared.v4.f32 [%r_dbcol_off + {sb_off}], {{%f_tmp, %f_tmp, %f_tmp, %f_tmp}};"));
                         }
                     }
@@ -7021,11 +7046,24 @@ pub fn emit_mixed_sources_ptx_with_options(
                         }
                     }
                     if need_dsh_red {
-                        let sb_off = (s * n_halves + h) * slab_bytes;
-                        if sb_off == 0 {
-                            body.push("ld.shared.v4.f32 {%f_bs0, %f_bs1, %f_bs2, %f_bs3}, [%r_bcol_off];".into());
+                        if layout.has_bias_cache {
+                            let sb_off = (s * n_halves + h) * slab_bytes;
+                            if sb_off == 0 {
+                                body.push("ld.shared.v4.f32 {%f_bs0, %f_bs1, %f_bs2, %f_bs3}, [%r_bcol_off];".into());
+                            } else {
+                                body.push(format!("ld.shared.v4.f32 {{%f_bs0, %f_bs1, %f_bs2, %f_bs3}}, [%r_bcol_off + {sb_off}];"));
+                            }
                         } else {
-                            body.push(format!("ld.shared.v4.f32 {{%f_bs0, %f_bs1, %f_bs2, %f_bs3}}, [%r_bcol_off + {sb_off}];"));
+                            if s == 0 {
+                                body.push("add.u64 %rd_ptr, %rd_bias, %rd_fcoff;".into());
+                            } else {
+                                body.push(format!("mul.lo.u64 %rd_tmp, %rd_df_bytes, {s}; add.u64 %rd_ptr, %rd_bias, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff;"));
+                            }
+                            if h == 0 {
+                                body.push("ld.global.v4.f32 {%f_bs0, %f_bs1, %f_bs2, %f_bs3}, [%rd_ptr];".into());
+                            } else {
+                                body.push("ld.global.v4.f32 {%f_bs0, %f_bs1, %f_bs2, %f_bs3}, [%rd_ptr + 16];".into());
+                            }
                         }
                         for i in 0..4 {
                             body.push(format!("mul.f32 %f_bs{i}, %f_bs{i}, %f_kw; selp.f32 %f_bs{i}, 0f00000000, %f_bs{i}, %p_nz; add.f32 %f_bs{i}, %f_om, %f_bs{i};"));
@@ -7186,10 +7224,23 @@ pub fn emit_mixed_sources_ptx_with_options(
                     }
                     if is_anchored {
                         let sb_off = (s * n_halves + h) * slab_bytes;
-                        if sb_off == 0 {
-                            body.push("ld.shared.v4.f32 {%f_bs0, %f_bs1, %f_bs2, %f_bs3}, [%r_bcol_off];".into());
+                        if layout.has_bias_cache {
+                            if sb_off == 0 {
+                                body.push("ld.shared.v4.f32 {%f_bs0, %f_bs1, %f_bs2, %f_bs3}, [%r_bcol_off];".into());
+                            } else {
+                                body.push(format!("ld.shared.v4.f32 {{%f_bs0, %f_bs1, %f_bs2, %f_bs3}}, [%r_bcol_off + {sb_off}];"));
+                            }
                         } else {
-                            body.push(format!("ld.shared.v4.f32 {{%f_bs0, %f_bs1, %f_bs2, %f_bs3}}, [%r_bcol_off + {sb_off}];"));
+                            if s == 0 {
+                                body.push("add.u64 %rd_ptr, %rd_bias, %rd_fcoff;".into());
+                            } else {
+                                body.push(format!("mul.lo.u64 %rd_tmp, %rd_df_bytes, {s}; add.u64 %rd_ptr, %rd_bias, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff;"));
+                            }
+                            if h == 0 {
+                                body.push("ld.global.v4.f32 {%f_bs0, %f_bs1, %f_bs2, %f_bs3}, [%rd_ptr];".into());
+                            } else {
+                                body.push("ld.global.v4.f32 {%f_bs0, %f_bs1, %f_bs2, %f_bs3}, [%rd_ptr + 16];".into());
+                            }
                         }
                         for i in 0..4 {
                             let do_reg = if spec.shifted {

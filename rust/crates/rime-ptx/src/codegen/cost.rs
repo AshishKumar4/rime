@@ -6723,7 +6723,13 @@ fn row_launch_work(
                     && cols <= layout.fast_r1_cols
                     && cols.is_multiple_of(layout.fast_r1_vlen.max(4));
                 let reread = if fast_r1_reg {
-                    if !opts.stream_norm_bwd && need_dsd_red { dstr_bytes } else { 0.0 }
+                    let dstr_r = if !opts.stream_norm_bwd && need_dsd_red { dstr_bytes } else { 0.0 };
+                    let bias_r = if is_anchored && !layout.has_bias_cache {
+                        elems * 4.0 * s * (1.0 + f64::from(u8::from(need_dsh_red)))
+                    } else {
+                        0.0
+                    };
+                    dstr_r + bias_r
                 } else if fast_r1 {
                     (if layout.has_v_cache {
                         0.0
@@ -6776,7 +6782,12 @@ fn row_launch_work(
                 let sync_passes = if fast_r1 || fast_r1_reg { 2.0 } else { shuf_passes };
                 let cache_smem = if fast_r1_reg {
                     if is_anchored {
-                        elems * 4.0 * s * (3.0 + f64::from(u8::from(need_dsh_red)))
+                        let bias_s = if layout.has_bias_cache {
+                            1.0 + f64::from(u8::from(need_dsh_red))
+                        } else {
+                            0.0
+                        };
+                        elems * 4.0 * s * (2.0 + bias_s)
                     } else {
                         0.0
                     }
@@ -7411,16 +7422,19 @@ fn row_candidate_warps(
             {
                 let max_vlen = if cols.is_multiple_of(8) { 8 } else { 4 };
                 let reg_w = cols.div_ceil(max_vlen * 32).next_power_of_two();
-                let reg_t = reg_w * 32;
-                if reg_w <= max_warps
-                    && validate_mixed_sources_layout(
-                        MixedSourcesSpec { threads_per_block: reg_t, ..ms },
-                        opts,
-                        *facts,
-                    )
-                    .is_ok_and(|(_, l)| l.fast_r1_reg || l.fast_fwd_reg)
-                {
-                    all.retain(|&w| w >= reg_w);
+                let min_fast_w = [reg_w, reg_w.saturating_mul(2)]
+                    .into_iter()
+                    .find(|&w| {
+                        w <= max_warps
+                            && validate_mixed_sources_layout(
+                                MixedSourcesSpec { threads_per_block: w * 32, ..ms },
+                                opts,
+                                *facts,
+                            )
+                            .is_ok_and(|(_, l)| l.fast_r1_reg || l.fast_fwd_reg)
+                    });
+                if let Some(mw) = min_fast_w {
+                    all.retain(|&w| w >= mw);
                 }
             }
             all
