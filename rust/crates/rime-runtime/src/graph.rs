@@ -2014,73 +2014,78 @@ impl Builder<'_> {
         let mut arg_bound = vec![false; args.len()];
         let mut ret_bound = vec![false; rets.len()];
         let mut updates = Vec::new();
-        let mut push_operand = |param_index: Option<usize>,
-                                op: &Operand,
-                                abi_start: u32,
-                                tma: Option<TmaTiledSpec>,
-                                bound: Option<&mut bool>| {
-            if Slot::argument_root(&layout.slots, op.slot).is_some() {
-                if let Some(flag) = bound {
-                    *flag = true;
-                }
-                updates.push(ParamUpdate {
-                    param_index,
-                    slot: op.slot,
-                    offset: 0,
-                    dtype: op.contract.dtype,
-                    abi_start,
-                    tma,
-                    last_addr: layout.addresses[op.slot],
-                });
+        let make_operand = |param_index: Option<usize>,
+                            op: &Operand,
+                            abi_start: u32,
+                            tma: Option<TmaTiledSpec>,
+                            bound: Option<&mut bool>|
+         -> Option<ParamUpdate> {
+            Slot::argument_root(&layout.slots, op.slot)?;
+            if let Some(flag) = bound {
+                *flag = true;
             }
+            Some(ParamUpdate {
+                param_index,
+                slot: op.slot,
+                offset: 0,
+                dtype: op.contract.dtype,
+                abi_start,
+                tma,
+                last_addr: layout.addresses[op.slot],
+            })
         };
         for (param_idx, binding) in certified.bindings().iter().enumerate() {
-            match *binding {
+            let entry = match *binding {
                 KernelParamBinding::DeviceArg(i) => {
                     let idx = usize::from(i);
-                    push_operand(Some(param_idx), &args[idx], abi.starts.args[idx], None, Some(&mut arg_bound[idx]));
+                    make_operand(Some(param_idx), &args[idx], abi.starts.args[idx], None, Some(&mut arg_bound[idx]))
                 }
                 KernelParamBinding::DeviceRet(i) => {
                     let idx = usize::from(i);
-                    push_operand(Some(param_idx), &rets[idx], abi.starts.rets[idx], None, Some(&mut ret_bound[idx]));
+                    make_operand(Some(param_idx), &rets[idx], abi.starts.rets[idx], None, Some(&mut ret_bound[idx]))
                 }
                 KernelParamBinding::TmaInput { arg_index, spec } => {
                     let idx = usize::from(arg_index);
-                    push_operand(Some(param_idx), &args[idx], abi.starts.args[idx], Some(spec), Some(&mut arg_bound[idx]));
+                    make_operand(Some(param_idx), &args[idx], abi.starts.args[idx], Some(spec), Some(&mut arg_bound[idx]))
                 }
                 KernelParamBinding::TmaOutput { ret_index, spec } => {
                     let idx = usize::from(ret_index);
-                    push_operand(Some(param_idx), &rets[idx], abi.starts.rets[idx], Some(spec), Some(&mut ret_bound[idx]));
+                    make_operand(Some(param_idx), &rets[idx], abi.starts.rets[idx], Some(spec), Some(&mut ret_bound[idx]))
                 }
                 KernelParamBinding::Scratch(i) => {
                     let idx = usize::from(i);
                     let view = &scratch[idx];
-                    if Slot::argument_root(&layout.slots, view.slot).is_some() {
-                        updates.push(ParamUpdate {
-                            param_index: Some(param_idx),
-                            slot: view.slot,
-                            offset: view.first,
-                            dtype: BufferDType::U8,
-                            abi_start: abi.scratch_specs[idx].min_align,
-                            tma: None,
-                            last_addr: layout.addresses[view.slot] + view.first,
-                        });
-                    }
+                    Slot::argument_root(&layout.slots, view.slot).map(|_| ParamUpdate {
+                        param_index: Some(param_idx),
+                        slot: view.slot,
+                        offset: view.first,
+                        dtype: BufferDType::U8,
+                        abi_start: abi.scratch_specs[idx].min_align,
+                        tma: None,
+                        last_addr: layout.addresses[view.slot] + view.first,
+                    })
                 }
                 KernelParamBinding::ScalarU32(_)
                 | KernelParamBinding::ScalarU64(_)
                 | KernelParamBinding::ScalarF32Bits(_)
-                | KernelParamBinding::ScalarF64Bits(_) => {}
+                | KernelParamBinding::ScalarF64Bits(_) => None,
+            };
+            if let Some(update) = entry {
+                updates.push(update);
             }
         }
         for (idx, (op, &bound)) in args.iter().zip(&arg_bound).enumerate() {
-            if !bound {
-                push_operand(None, op, abi.starts.args[idx], None, None);
+            if !bound
+                && let Some(update) = make_operand(None, op, abi.starts.args[idx], None, None)
+            {
+                updates.push(update);
             }
         }
         for (idx, (op, &bound)) in rets.iter().zip(&ret_bound).enumerate() {
-            if !bound {
-                push_operand(None, op, abi.starts.rets[idx], None, None);
+            if !bound
+                && let Some(update) = make_operand(None, op, abi.starts.rets[idx], None, None)
+            {
+                updates.push(update);
             }
         }
         Patch::Launch { work, kernel, updates }

@@ -382,7 +382,7 @@ impl Backend for Cuda {
         Ok(Arc::new(CudaMemory { tensor, device }))
     }
 
-    fn from_host(&self, device: i64, space: Space, bytes: &[u8]) -> Result<(Arc<dyn Memory>, Event), Error> {
+    fn allocate_from_host(&self, device: i64, space: Space, bytes: &[u8]) -> Result<(Arc<dyn Memory>, Event), Error> {
         let device = Arc::clone(self.device(device)?);
         if bytes.is_empty() {
             return Ok((Arc::new(CudaMemory { tensor: None, device }), Event::over(Ok(()))));

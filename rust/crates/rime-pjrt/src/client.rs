@@ -33,7 +33,7 @@ pub trait Backend: Send + Sync {
     /// Allocates memory on `device` in `space` initialized with `bytes`, returning both memory
     /// and its readiness event. Backends may fuse allocation and upload under one stream lock or
     /// write directly into freshly allocated mapped host memory.
-    fn from_host(&self, device: i64, space: Space, bytes: &[u8]) -> Result<(Arc<dyn Memory>, Event), Error> {
+    fn allocate_from_host(&self, device: i64, space: Space, bytes: &[u8]) -> Result<(Arc<dyn Memory>, Event), Error> {
         let memory = self.allocate(device, space, bytes.len())?;
         let ready = memory.write(bytes)?;
         Ok((memory, ready))
@@ -69,7 +69,7 @@ pub fn through_host<B: Backend + ?Sized>(
     after.wait()?;
     let mut bytes = crate::eval::zeroed(memory.len())?;
     memory.read(0, &mut bytes)?;
-    backend.from_host(device, space, &bytes)
+    backend.allocate_from_host(device, space, &bytes)
 }
 
 /// How much of a device's memory this process's tensors hold, in bytes: now and the most they have, the most they can,
@@ -497,7 +497,7 @@ impl Buffer {
             let (given, wanted) = (bytes.len(), shape.bytes());
             return Err(Error::invalid(format!("{given} bytes are given for a tensor of {wanted}")));
         }
-        let (memory, ready) = backend.from_host(device, space, bytes)?;
+        let (memory, ready) = backend.allocate_from_host(device, space, bytes)?;
         Ok(Self::new(backend, shape, (device, space), memory, ready))
     }
 
