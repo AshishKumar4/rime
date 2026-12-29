@@ -1619,12 +1619,7 @@ impl Builder {
             }
             ("custom_call", _, _) if self.text(op, "call_target_name")? == "AllocateBuffer" => {
                 match (ins, outs) {
-                    ([], [out])
-                        if matches!(
-                            self.module.types[self.module.values[self.module.ops[op].results[0]]],
-                            Type::Tensor { .. }
-                        ) =>
-                    {
+                    ([], [out]) if self.is_tensor_value(self.module.ops[op].results[0]) => {
                         let literal = if out.count() == 0 {
                             Literal { bytes: Vec::new(), splat: false }
                         } else {
@@ -1962,27 +1957,61 @@ impl Builder {
         Ok(Op::Manual { body: self.region(op, 0)?, inputs, outputs, manual })
     }
 
-    /// The one operation on two elements in body `nth` of `op`, if that is all it does, and whether it takes them in order.
-    fn on_two(&self, op: OpId, nth: usize) -> Option<(OpId, bool)> {
-        let [block] = &self.module.ops[op].regions.get(nth)?[..] else {
+    /// Matches a 2-argument single-op block `[one, same..., last]` whose `last` returns `repeat`
+    /// copies of the single result (`1` for reduce/scatter, `2` for `chlo.scan` `(out, carry)`).
+    /// `sdy.sharding_constraint` is only elided when `scalar` is true, matching `Op::Same` in `op()`.
+    fn on_two_block(&self, block: BlockId, repeat: usize, scalar: bool) -> Option<(OpId, bool)> {
+        let block = &self.module.blocks[block];
+        if block.args.len() != 2 {
             return None;
-        };
-        let block = &self.module.blocks[*block];
-        // Shardings of scalars, which say nothing, may follow.
+        }
         let [one, ref same @ .., last] = block.ops[..] else {
             return None;
         };
         let mut result = &self.module.ops[one].results;
         for op in same.iter().map(|op| &self.module.ops[*op]) {
-            if !is_nothing(&op.name) || op.operands != *result {
+            let elidable = op.name == "builtin.unrealized_conversion_cast"
+                || (scalar && op.name == "sdy.sharding_constraint");
+            if !elidable
+                || op.operands != *result
+                || op.results.len() != result.len()
+                || op.operands.iter().zip(&op.results).any(|(&a, &b)| self.module.values[a] != self.module.values[b])
+            {
                 return None;
             }
             result = &op.results;
         }
+        let [res] = result[..] else {
+            return None;
+        };
         let mut operands = self.module.ops[one].operands.clone();
         let in_order = operands == block.args;
+        let mut expected = block.args.clone();
         operands.sort_unstable();
-        (operands == block.args && self.module.ops[last].operands == *result).then_some((one, in_order))
+        expected.sort_unstable();
+        let returns_match = self.module.ops[last].operands.len() == repeat
+            && self.module.ops[last].operands.iter().all(|&v| v == res);
+        (operands == expected && returns_match).then_some((one, in_order))
+    }
+
+    /// The one operation on two scalar elements in body `nth` of `op`, if that is all it does, and whether it takes them in order.
+    fn on_two(&self, op: OpId, nth: usize) -> Option<(OpId, bool)> {
+        let [block] = &self.module.ops[op].regions.get(nth)?[..] else {
+            return None;
+        };
+        self.on_two_block(*block, 1, true)
+    }
+
+    fn binary_combiner(&self, one: OpId, in_order: bool, ordered: bool, element: Option<Element>) -> Option<Binary> {
+        let (by, classes) = binary(self.module.ops[one].name.strip_prefix("stablehlo.")?)?;
+        if let Some(el) = element && !classes.contains(&el.class()) {
+            return None;
+        }
+        let commutes = matches!(
+            by,
+            Binary::Add | Binary::And | Binary::Maximum | Binary::Minimum | Binary::Multiply | Binary::Or | Binary::Xor
+        );
+        (commutes || (ordered && in_order)).then_some(by)
     }
 
     /// The operation that combines two elements in body `nth` of `op`, in whatever order, if that is all it does.
@@ -1994,12 +2023,7 @@ impl Builder {
     /// operation also works in the opposite order, or for an unordered reduction.
     fn combiner(&self, op: OpId, nth: usize, ordered: bool) -> Option<Binary> {
         let (one, in_order) = self.on_two(op, nth)?;
-        let (by, _) = binary(self.module.ops[one].name.strip_prefix("stablehlo.")?)?;
-        let commutes = matches!(
-            by,
-            Binary::Add | Binary::And | Binary::Maximum | Binary::Minimum | Binary::Multiply | Binary::Or | Binary::Xor
-        );
-        (commutes || (ordered && in_order)).then_some(by)
+        self.binary_combiner(one, in_order, ordered, None)
     }
 
     /// How body `nth` of `op` compares the first of two elements to the second, if that is all it does.
@@ -2026,10 +2050,17 @@ impl Builder {
         })
     }
 
+    fn is_tensor_value(&self, value: ValueId) -> bool {
+        matches!(self.module.types[self.module.values[value]], Type::Tensor { .. })
+    }
+
     /// Parses and lowers `chlo.scan`: uses `O(log N)` parallel Hillis-Steele doubling when the
     /// body is an associative 1-input/1-carry single binary reduction returning `(y, y)`, and a
     /// general counted `Op::While` loop for arbitrary multi-input/multi-carry or non-associative scans.
     fn chlo_scan(&mut self, op: OpId, operands: &[Value], results: &[Value]) -> Result<Vec<Node>, Error> {
+        if !self.module.ops[op].operands.iter().chain(&self.module.ops[op].results).all(|&v| self.is_tensor_value(v)) {
+            return invalid("chlo.scan operands and results must be tensors");
+        }
         let segments = |name: &str| -> Result<(usize, usize), Error> {
             let raw = self.integers(op, name)?;
             let [a, b] = raw[..] else { return self.unfit(op, name) };
@@ -2061,6 +2092,17 @@ impl Builder {
         let ref_val = inputs.first().or_else(|| outputs.first()).copied().expect("non-empty scan");
         let dim = self.dim(op, "dimension", self.values[ref_val].dims.len())?;
         let n = self.values[ref_val].dims[dim];
+        if let Some(attr) = self.attr(op, "scan_dim_size") {
+            let Attr::Integer { value, .. } = &self.module.attrs[attr] else {
+                return self.unfit(op, "scan_dim_size");
+            };
+            let Ok(want) = u64::try_from(*value) else {
+                return self.unfit(op, "scan_dim_size");
+            };
+            if want != n {
+                return invalid("chlo.scan scan_dim_size does not match tensor extent along dimension");
+            }
+        }
 
         let without_dim = |shape: &Shape| -> Option<Shape> {
             if shape.dims.len() <= dim || shape.dims[dim] != n {
@@ -2094,7 +2136,10 @@ impl Builder {
             expected_rets.push(self.values[carry].clone());
         }
 
-        let Some([block]) = self.module.ops[op].regions.first().map(|blocks| &blocks[..]) else {
+        let [blocks] = self.module.ops[op].regions.as_slice() else {
+            return invalid("chlo.scan must have exactly one region for its body");
+        };
+        let [block] = blocks.as_slice() else {
             return invalid("chlo.scan has no region of one block for its body");
         };
         let block = *block;
@@ -2103,6 +2148,9 @@ impl Builder {
             return invalid("chlo.scan body argument count does not match inputs and inits");
         }
         for (&arg_id, expected) in block_args.iter().zip(&expected_args) {
+            if !self.is_tensor_value(arg_id) {
+                return invalid("chlo.scan body arguments must be tensors");
+            }
             let ty = self.module.values[arg_id];
             if self.shape(ty)?.as_ref() != Some(expected) {
                 return invalid("chlo.scan body argument shape does not match operand");
@@ -2119,6 +2167,9 @@ impl Builder {
             return invalid("chlo.scan body return count does not match outputs and carries");
         }
         for (&ret_id, expected) in ret_ids.iter().zip(&expected_rets) {
+            if !self.is_tensor_value(ret_id) {
+                return invalid("chlo.scan body results must be tensors");
+            }
             let ty = self.module.values[ret_id];
             if self.shape(ty)?.as_ref() != Some(expected) {
                 return invalid("chlo.scan body return shape does not match result");
@@ -2149,7 +2200,8 @@ impl Builder {
             && self.values[*x] == self.values[*out]
             && self.values[*x].element.is_number()
             && let element = self.values[*x].element
-            && let Some(by) = self.scan_combiner(block, element)
+            && let scalar_slice = self.values[*init].dims.is_empty()
+            && let Some(by) = self.scan_combiner(block, element, scalar_slice)
             && let Some(identity) = nothing(element, by)
             && (is_associative
                 || !matches!(element.class(), Class::Float | Class::Complex)
@@ -2242,37 +2294,9 @@ impl Builder {
 
     /// Recognizes a 2-arg `chlo.scan` body that computes one associative commutative binary op
     /// over its two arguments and returns `(y, y)` for both output slice and carry.
-    fn scan_combiner(&self, block: BlockId, element: Element) -> Option<Binary> {
-        let block = &self.module.blocks[block];
-        if block.args.len() != 2 {
-            return None;
-        }
-        let [one, ref same @ .., last] = block.ops[..] else {
-            return None;
-        };
-        let mut result = &self.module.ops[one].results;
-        for op in same.iter().map(|op| &self.module.ops[*op]) {
-            if !is_nothing(&op.name) || op.operands != *result {
-                return None;
-            }
-            result = &op.results;
-        }
-        let [res] = result[..] else {
-            return None;
-        };
-        let mut operands = self.module.ops[one].operands.clone();
-        let mut expected_args = block.args.clone();
-        operands.sort_unstable();
-        expected_args.sort_unstable();
-        if operands != expected_args || self.module.ops[last].operands != [res, res] {
-            return None;
-        }
-        let (by, classes) = binary(self.module.ops[one].name.strip_prefix("stablehlo.")?)?;
-        let commutes = matches!(
-            by,
-            Binary::Add | Binary::And | Binary::Maximum | Binary::Minimum | Binary::Multiply | Binary::Or | Binary::Xor
-        );
-        (commutes && classes.contains(&element.class())).then_some(by)
+    fn scan_combiner(&self, block: BlockId, element: Element, scalar: bool) -> Option<Binary> {
+        let (one, in_order) = self.on_two_block(block, 2, scalar)?;
+        self.binary_combiner(one, in_order, false, Some(element))
     }
 
     /// Whether the one body of `op` returns the second of its two arguments.
@@ -2478,14 +2502,15 @@ fn is_nothing(name: &str) -> bool {
 /// What changes nothing when it is combined with an element by `by`, if there is such a thing. To add zero to its negative
 /// makes it zero, so of floats it is the negative one.
 pub(crate) fn nothing(element: Element, by: Binary) -> Option<Vec<u8>> {
+    if let (Binary::Maximum | Binary::Minimum, Class::Float) = (by, element.class()) {
+        return element.float_extremum_bytes(by == Binary::Maximum);
+    }
     let mut bytes = vec![0; element.bytes()];
     let val = match (by, element.class()) {
         (Binary::Add, Class::Float) => Number::Float(-0.0),
         (Binary::Add, Class::Complex) => Number::Complex(-0.0, -0.0),
         (Binary::Add | Binary::Or | Binary::Xor, _) => Number::Int(0),
         (Binary::Multiply, _) => Number::Int(1),
-        (Binary::Maximum, Class::Float) => Number::Float(f64::NEG_INFINITY),
-        (Binary::Minimum, Class::Float) => Number::Float(f64::INFINITY),
         (Binary::Maximum, Class::Signed | Class::Unsigned) => Number::Int(least(element)),
         (Binary::Minimum, Class::Signed | Class::Unsigned) => Number::Int(element.most()? as i64),
         _ => return None,
@@ -2501,9 +2526,8 @@ pub(crate) fn is_worth_nothing(element: Element, by: Binary, bytes: &[u8]) -> bo
 }
 
 const fn least(element: Element) -> i64 {
-    match (element.class(), element.bytes()) {
-        (Class::Signed, 8) => i64::MIN,
-        (Class::Signed, bytes) => -(1 << (8 * bytes - 1)),
+    match (element.class(), element.most()) {
+        (Class::Signed, Some(max)) => (-max - 1) as i64,
         _ => 0,
     }
 }

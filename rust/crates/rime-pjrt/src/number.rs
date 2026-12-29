@@ -247,6 +247,23 @@ impl Element {
     pub(crate) const fn is_number(self) -> bool {
         !matches!(self.class(), Class::Float) || matches!(self, F64) || self.layout().is_some()
     }
+
+    /// Raw little-endian bytes of the least (`negative == true`) or greatest (`negative == false`)
+    /// non-NaN value of a calculable float element: `±inf` for IEEE formats and `Format::largest`
+    /// for finite-only formats (`F8E4M3FN`, `F4E2M1FN`).
+    pub(crate) fn float_extremum_bytes(self, negative: bool) -> Option<Vec<u8>> {
+        let bits = match self {
+            F64 => (if negative { f64::NEG_INFINITY } else { f64::INFINITY }).to_bits(),
+            _ => {
+                let Layout(format) = self.layout()?;
+                match format.top {
+                    Top::Ieee => format.infinity(negative),
+                    Top::OneNan | Top::Numbers => format.largest(negative),
+                }
+            }
+        };
+        Some(bits.to_le_bytes()[..self.bytes()].to_vec())
+    }
 }
 
 impl fmt::Display for Element {

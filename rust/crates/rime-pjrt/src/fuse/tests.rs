@@ -8142,48 +8142,204 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
         assert_eq!(bits0, 0.0f32.to_bits(), "(-0.0) + (+0.0) must preserve +0.0 sign bit");
     }
 
-    // 3. General multi-input / multi-carry non-associative `chlo.scan` with outer capture (forward
-    //    and reverse) plus `N=0` empty scan.
+    // 2b. Sub-byte signed `i4` Maximum `chlo.scan` uses `least(S4) = -8` (not `-128 -> 0` truncation):
+    //     `x = [-3, -2]`, `init = -8` -> `[-3, -2]` and carry `-2`.
+    {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xi4>, tensor<i4>) -> (tensor<2xi4>, tensor<i4>)}> ({
+          ^bb0(%x: tensor<2xi4>, %init: tensor<i4>):
+            %res:2 = "chlo.scan"(%x, %init) <{
+              dimension = 0 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<i4>, %c0: tensor<i4>):
+              %m = "stablehlo.maximum"(%in0, %c0) : (tensor<i4>, tensor<i4>) -> tensor<i4>
+              "stablehlo.return"(%m, %m) : (tensor<i4>, tensor<i4>) -> ()
+            }) : (tensor<2xi4>, tensor<i4>) -> (tensor<2xi4>, tensor<i4>)
+            "func.return"(%res#0, %res#1) : (tensor<2xi4>, tensor<i4>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let prog = Program::read(mlir.as_bytes()).expect("parse i4 max chlo.scan");
+        let host = compile(prog, &Options::default(), &Target::default()).expect("host i4 max scan");
+        // S4 two's complement low-4-bit encodings: -3 = 0x0d, -2 = 0x0e, -8 = 0x08.
+        let inputs: Held = vec![vec![vec![0x0du8, 0x0e], vec![0x08u8]]];
+        let got_host = run(&host, &inputs);
+        assert_eq!(got_host[0][0], vec![0x0du8, 0x0e], "i4 max scan must yield [-3, -2], not [0, -2]");
+        assert_eq!(got_host[0][1], vec![0x0eu8], "i4 max scan carry must be -2");
+
+        // Finite-only `f8E4M3FN` Maximum `chlo.scan` must pad with `-448.0` (`Format::largest(true)`),
+        // not `-inf` (which encodes as NaN in `OneNan` and poisons the first prefix element).
+        let f8_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>) -> (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>)}> ({
+          ^bb0(%x: tensor<2xf8E4M3FN>, %init: tensor<f8E4M3FN>):
+            %res:2 = "chlo.scan"(%x, %init) <{
+              dimension = 0 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<f8E4M3FN>, %c0: tensor<f8E4M3FN>):
+              %m = "stablehlo.maximum"(%in0, %c0) : (tensor<f8E4M3FN>, tensor<f8E4M3FN>) -> tensor<f8E4M3FN>
+              "stablehlo.return"(%m, %m) : (tensor<f8E4M3FN>, tensor<f8E4M3FN>) -> ()
+            }) : (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>) -> (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>)
+            "func.return"(%res#0, %res#1) : (tensor<2xf8E4M3FN>, tensor<f8E4M3FN>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let f8_prog = Program::read(f8_mlir.as_bytes()).expect("parse f8E4M3FN max chlo.scan");
+        let f8_host = compile(f8_prog, &Options::default(), &Target::default()).expect("host f8 max scan");
+        // f8E4M3FN encodings: 1.0 = 0x38, 2.0 = 0x40, -448.0 = 0xfe.
+        let f8_inputs: Held = vec![vec![vec![0x38u8, 0x40], vec![0xfeu8]]];
+        let f8_got = run(&f8_host, &f8_inputs);
+        assert_eq!(f8_got[0][0], vec![0x38u8, 0x40], "f8E4M3FN max scan must yield [1.0, 2.0], not [NaN, 2.0]");
+        assert_eq!(f8_got[0][1], vec![0x40u8], "f8E4M3FN max scan carry must be 2.0");
+
+        // Token operands/results (whose `Shape::token()` aliases `pred[0]`) are rejected for both
+        // `chlo.scan` and `AllocateBuffer`.
+        let tok_scan = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xi32>, !stablehlo.token) -> (tensor<2xi32>, !stablehlo.token)}> ({
+          ^bb0(%x: tensor<2xi32>, %tok: !stablehlo.token):
+            %res:2 = "chlo.scan"(%x, %tok) <{
+              dimension = 0 : i64, is_associative = false, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<i32>, %t0: !stablehlo.token):
+              "stablehlo.return"(%in0, %t0) : (tensor<i32>, !stablehlo.token) -> ()
+            }) : (tensor<2xi32>, !stablehlo.token) -> (tensor<2xi32>, !stablehlo.token)
+            "func.return"(%res#0, %res#1) : (tensor<2xi32>, !stablehlo.token) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        assert_eq!(Program::read(tok_scan.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+
+        let tok_alloc = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = () -> !stablehlo.token}> ({
+            %t = "stablehlo.custom_call"() <{call_target_name = "AllocateBuffer", has_side_effect = false}> : () -> !stablehlo.token
+            "func.return"(%t) : (!stablehlo.token) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        assert_eq!(Program::read(tok_alloc.as_bytes()).unwrap_err().code, crate::Code::InvalidArgument);
+    }
+
+    // 2c. Non-scalar `sdy.sharding_constraint` inside an otherwise associative `chlo.scan` body
+    //     is retained (must not be silently dropped by the prefix-doubling fast path).
+    {
+        let mlir = r#""builtin.module"() ({
+          "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
+          "func.func"() <{
+            sym_name = "main",
+            arg_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"d"}, {}]>}, {sdy.sharding = #sdy.sharding<@m, [{"d"}]>}],
+            res_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"d"}, {}]>}, {sdy.sharding = #sdy.sharding<@m, [{"d"}]>}],
+            function_type = (tensor<2x4xi32>, tensor<2xi32>) -> (tensor<2x4xi32>, tensor<2xi32>)
+          }> ({
+          ^bb0(%x: tensor<2x4xi32>, %init: tensor<2xi32>):
+            %res:2 = "chlo.scan"(%x, %init) <{
+              dimension = 1 : i64, is_associative = true, is_reverse = false,
+              operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+            }> ({
+            ^bb0(%in0: tensor<2xi32>, %c0: tensor<2xi32>):
+              %s = "stablehlo.add"(%in0, %c0) : (tensor<2xi32>, tensor<2xi32>) -> tensor<2xi32>
+              %constrained = "sdy.sharding_constraint"(%s) <{sharding = #sdy.sharding<@m, [{"d"}]>}> : (tensor<2xi32>) -> tensor<2xi32>
+              "stablehlo.return"(%constrained, %constrained) : (tensor<2xi32>, tensor<2xi32>) -> ()
+            }) : (tensor<2x4xi32>, tensor<2xi32>) -> (tensor<2x4xi32>, tensor<2xi32>)
+            "func.return"(%res#0, %res#1) : (tensor<2x4xi32>, tensor<2xi32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let prog = Program::read(mlir.as_bytes()).expect("parse constrained chlo.scan");
+        let has_constrain = prog
+            .bodies
+            .iter()
+            .flat_map(|b| &b.nodes)
+            .any(|n| matches!(n.op, Op::Constrain(_)));
+        assert!(has_constrain, "non-scalar sdy.sharding_constraint inside chlo.scan must be preserved");
+        let opts = Options { partitions: 2, ..Options::default() };
+        compile(prog, &opts, &b300_2).expect("constrained chlo.scan compiles on b300:2");
+    }
+
+    // 2d. `chlo.scan` validates `scan_dim_size` (accepting matching extent, rejecting mismatch)
+    //     and rejects extra regions.
+    {
+        let with_attrs = |extra_attr: &str, extra_region: &str| {
+            format!(
+                r#""builtin.module"() ({{
+                  "func.func"() <{{sym_name = "main", function_type = (tensor<4xi32>, tensor<i32>) -> (tensor<4xi32>, tensor<i32>)}}> ({{
+                  ^bb0(%x: tensor<4xi32>, %init: tensor<i32>):
+                    %res:2 = "chlo.scan"(%x, %init) <{{
+                      dimension = 0 : i64, is_associative = true, is_reverse = false,
+                      operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>{extra_attr}
+                    }}> ({{
+                    ^bb0(%in0: tensor<i32>, %c0: tensor<i32>):
+                      %s = "stablehlo.add"(%in0, %c0) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                      "stablehlo.return"(%s, %s) : (tensor<i32>, tensor<i32>) -> ()
+                    }}{extra_region}) : (tensor<4xi32>, tensor<i32>) -> (tensor<4xi32>, tensor<i32>)
+                    "func.return"(%res#0, %res#1) : (tensor<4xi32>, tensor<i32>) -> ()
+                  }}) : () -> ()
+                }}) : () -> ()"#
+            )
+        };
+        assert!(Program::read(with_attrs(", scan_dim_size = 4 : i64", "").as_bytes()).is_ok());
+        assert_eq!(
+            Program::read(with_attrs(", scan_dim_size = 3 : i64", "").as_bytes()).unwrap_err().code,
+            crate::Code::InvalidArgument
+        );
+        let extra = ", ({ ^bb0(%a: tensor<i32>): \"stablehlo.return\"(%a) : (tensor<i32>) -> () })";
+        assert_eq!(
+            Program::read(with_attrs("", extra).as_bytes()).unwrap_err().code,
+            crate::Code::InvalidArgument
+        );
+    }
+
+    // 3. General multi-input / multi-carry / distinct multi-output non-associative `chlo.scan`
+    //    with outer capture (forward and reverse) plus `N=0` empty scan.
     for is_reverse in [false, true] {
         let rev = if is_reverse { "true" } else { "false" };
         let mlir = format!(
             r#""builtin.module"() ({{
-              "func.func"() <{{sym_name = "main", function_type = (tensor<4xi32>, tensor<i32>, tensor<i32>) -> (tensor<4xi32>, tensor<i32>)}}> ({{
-              ^bb0(%x: tensor<4xi32>, %init: tensor<i32>, %scale: tensor<i32>):
-                %res:2 = "chlo.scan"(%x, %init) <{{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>, tensor<i32>) -> (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>)}}> ({{
+              ^bb0(%x: tensor<4xi32>, %y: tensor<4xi32>, %init0: tensor<i32>, %init1: tensor<i32>, %scale: tensor<i32>):
+                %res:4 = "chlo.scan"(%x, %y, %init0, %init1) <{{
                   dimension = 0 : i64, is_associative = false, is_reverse = {rev},
-                  operandSegmentSizes = array<i32: 1, 1>, resultSegmentSizes = array<i32: 1, 1>
+                  operandSegmentSizes = array<i32: 2, 2>, resultSegmentSizes = array<i32: 2, 2>
                 }}> ({{
-                ^bb0(%in0: tensor<i32>, %c0: tensor<i32>):
+                ^bb0(%in0: tensor<i32>, %in1: tensor<i32>, %c0: tensor<i32>, %c1: tensor<i32>):
                   %scaled = "stablehlo.multiply"(%c0, %scale) : (tensor<i32>, tensor<i32>) -> tensor<i32>
-                  %next = "stablehlo.add"(%scaled, %in0) : (tensor<i32>, tensor<i32>) -> tensor<i32>
-                  "stablehlo.return"(%next, %next) : (tensor<i32>, tensor<i32>) -> ()
-                }}) : (tensor<4xi32>, tensor<i32>) -> (tensor<4xi32>, tensor<i32>)
-                "func.return"(%res#0, %res#1) : (tensor<4xi32>, tensor<i32>) -> ()
+                  %next0 = "stablehlo.add"(%scaled, %in0) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                  %next1 = "stablehlo.add"(%c1, %in1) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                  %out1 = "stablehlo.subtract"(%next0, %next1) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                  "stablehlo.return"(%next0, %out1, %next0, %next1) : (tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> ()
+                }}) : (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>) -> (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>)
+                "func.return"(%res#0, %res#1, %res#2, %res#3) : (tensor<4xi32>, tensor<4xi32>, tensor<i32>, tensor<i32>) -> ()
               }}) : () -> ()
             }}) : () -> ()"#
         );
-        let prog = Program::read(mlir.as_bytes()).expect("parse general chlo.scan");
-        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host general scan");
-        let dev = compile(prog, &Options::default(), &b300_1).expect("dev general scan");
+        let prog = Program::read(mlir.as_bytes()).expect("parse multi-carry chlo.scan");
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host multi-carry scan");
+        let dev = compile(prog, &Options::default(), &b300_1).expect("dev multi-carry scan");
         let inputs: Held = vec![vec![
             [1i32, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            [10i32, 20, 30, 40].iter().flat_map(|v| v.to_le_bytes()).collect(),
             5i32.to_le_bytes().to_vec(),
+            100i32.to_le_bytes().to_vec(),
             2i32.to_le_bytes().to_vec(),
         ]];
         let got_dev = run(&dev, &inputs);
         let got_host = run(&host, &inputs);
-        assert_eq!(got_dev, got_host, "general reverse={is_reverse}");
-        let out: Vec<i32> = got_host[0][0].chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
-        let carry = i32::from_le_bytes(got_host[0][1][0..4].try_into().unwrap());
+        assert_eq!(got_dev, got_host, "multi-carry reverse={is_reverse}");
+        let read_i32s = |bytes: &[u8]| -> Vec<i32> {
+            bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        let out0 = read_i32s(&got_host[0][0]);
+        let out1 = read_i32s(&got_host[0][1]);
+        let carry0 = read_i32s(&got_host[0][2])[0];
+        let carry1 = read_i32s(&got_host[0][3])[0];
         if is_reverse {
-            // t=0: 5*2+4=14; t=1: 14*2+3=31; t=2: 31*2+2=64; t=3: 64*2+1=129
-            assert_eq!(out, [129, 64, 31, 14]);
-            assert_eq!(carry, 129);
+            // t=0(i=3): next0=14, next1=140, out1=-126; t=1(i=2): next0=31, next1=170, out1=-139;
+            // t=2(i=1): next0=64, next1=190, out1=-126; t=3(i=0): next0=129, next1=200, out1=-71
+            assert_eq!(out0, [129, 64, 31, 14]);
+            assert_eq!(out1, [-71, -126, -139, -126]);
+            assert_eq!((carry0, carry1), (129, 200));
         } else {
-            // t=0: 5*2+1=11; t=1: 11*2+2=24; t=2: 24*2+3=51; t=3: 51*2+4=106
-            assert_eq!(out, [11, 24, 51, 106]);
-            assert_eq!(carry, 106);
+            // t=0: next0=11, next1=110, out1=-99; t=1: next0=24, next1=130, out1=-106;
+            // t=2: next0=51, next1=160, out1=-109; t=3: next0=106, next1=200, out1=-94
+            assert_eq!(out0, [11, 24, 51, 106]);
+            assert_eq!(out1, [-99, -106, -109, -94]);
+            assert_eq!((carry0, carry1), (106, 200));
         }
     }
 
