@@ -12043,7 +12043,26 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         }
     };
     let adds_dq_outer = walk_adds_dq(spec);
-    let dq_bank_outer = if !keys_walk && split_sdp && dq_regs <= s_regs_alloc { "%f_s" } else { "%f_dq" };
+    // On non-`q_2frag` KV-stationary backward where `dK + dV + dQ > 160` accumulators (e.g. `sm_86` `64x64 D=128`
+    // with `64 + 64 + 64 = 192` regs), compute and reduce `dQ` in two `head_cols / 2` halves reusing `%f_s`
+    // (`32` regs instead of a separate `64`-reg `%f_dq` bank, cutting `-32` live regs and clearing spills).
+    let split_dq_halves = !q_2frag
+        && !keys_walk
+        && adds_dq_outer
+        && split_sdp
+        && spec.makes_key_grads()
+        && !spec.surface.delta
+        && grid.cols == 1
+        && head_cols >= 128
+        && (head_cols / 2).is_multiple_of(8)
+        && dq_regs / 2 <= s_regs_alloc
+        && dk_regs + dv_regs + dq_regs > 160
+        && spec.surface.rope_pullback.is_none_or(|b| !b.query || b.rope.interleaved);
+    let dq_bank_outer = if split_dq_halves || (!keys_walk && split_sdp && dq_regs <= s_regs_alloc) {
+        "%f_s"
+    } else {
+        "%f_dq"
+    };
     let dq_row_f32_bytes = head_cols * 4;
     let dq_tile_f32_bytes = spec.block_q * dq_row_f32_bytes;
     // 128B-coalesced SMEM-staged `dQ` reduction reusing the now-free `P + dS` region (`2 * p_bytes`) inside
@@ -12051,6 +12070,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // conflicts via `(row & 3) << 5` XOR swizzle.
     let coalesced_smem_dq = !uses_tma
         && !keys_walk
+        && !split_dq_halves
         && adds_dq_outer
         && spec.makes_key_grads()
         && !spec.surface.delta
@@ -12071,6 +12091,36 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         ([("%r_q_addr", raw_q_tile, "Q"), ("%r_do_addr", raw_do_tile, "DO")], [("%r_k_addr", raw_k_tile, "K"), ("%r_v_addr", raw_v_tile, "V")])
     } else {
         ([("%r_k_addr", raw_k_tile, "K"), ("%r_v_addr", raw_v_tile, "V")], [("%r_q_addr", raw_q_tile, "Q"), ("%r_do_addr", raw_do_tile, "DO")])
+    };
+    let emit_dq_atomic_slice = |body: &mut Vec<String>, first: u32, len: u32| {
+        if let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) {
+            emit_two_row_fused_rope_write(
+                body,
+                spec,
+                Side::Query,
+                rope,
+                (first, len),
+                "%rd_dq_base",
+                ("%r_bid_bh", "%r_q_head"),
+                ("%r_seq_q", "%r_q_tok"),
+                |i| format!("{dq_bank_outer}{i}"),
+                true,
+                &format!("L_MS_DQ_{first}"),
+            );
+        } else {
+            emit_two_row_matrix_write(
+                body,
+                spec,
+                Side::Query,
+                (spec.head_dim, first, len / 8),
+                "%rd_dq_base",
+                ("%r_bid_bh", "%r_q_head"),
+                ("%r_seq_q", "%r_q_tok"),
+                dq_bank_outer,
+                true,
+                &format!("L_MS_DQ_{first}"),
+            );
+        }
     };
     let step = |body: &mut Vec<String>| {
         if staged {
@@ -12320,6 +12370,31 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
             return;
         }
+        if split_dq_halves {
+            let half_cols = head_cols / 2;
+            for half in 0..2u32 {
+                let first = half * half_cols;
+                emit_mma_sync_gemm(
+                    body,
+                    (spec.dtype, splits_products(spec), Halved::Neither),
+                    uses_tma,
+                    (p_swizzle, d_swizzle),
+                    (spec.block_q, (first, half_cols, spec.head_cols()), spec.block_kv),
+                    (false, true),
+                    ("%r_ds_addr", "%r_k_addr"),
+                    dq_bank_outer,
+                    true,
+                    (false, staged),
+                    dq_double_b,
+                );
+                if f16_ds {
+                    emit_f16_ds_scale_bank(body, dq_bank_outer, dq_regs / 2, "%f_ds_scale", &format!("MS_DQ_{half}"));
+                }
+                emit_dq_atomic_slice(body, first, half_cols);
+            }
+            emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
+            return;
+        }
         grid.emit_parts(body, &dq_parts, "MS_DQ", |body, first, len| {
             emit_mma_sync_gemm(
                 body,
@@ -12347,7 +12422,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         }
     };
     let dq_store = |body: &mut Vec<String>| {
-        if spec.surface.delta || keys_walk || !adds_dq_outer {
+        if spec.surface.delta || keys_walk || !adds_dq_outer || split_dq_halves {
             return;
         }
         if coalesced_smem_dq {
@@ -12387,36 +12462,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             body.push("L_MS_DQ_SMEM_DONE:".into());
             return;
         }
-        grid.emit_parts(body, &dq_parts, "MS_DQW", |body, first, len| {
-            if let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) {
-                emit_two_row_fused_rope_write(
-                    body,
-                    spec,
-                    Side::Query,
-                    rope,
-                    (first, len),
-                    "%rd_dq_base",
-                    ("%r_bid_bh", "%r_q_head"),
-                    ("%r_seq_q", "%r_q_tok"),
-                    |i| format!("{dq_bank_outer}{i}"),
-                    true,
-                    &format!("L_MS_DQ_{first}"),
-                );
-            } else {
-                emit_two_row_matrix_write(
-                    body,
-                    spec,
-                    Side::Query,
-                    (spec.head_dim, first, len / 8),
-                    "%rd_dq_base",
-                    ("%r_bid_bh", "%r_q_head"),
-                    ("%r_seq_q", "%r_q_tok"),
-                    dq_bank_outer,
-                    true,
-                    &format!("L_MS_DQ_{first}"),
-                );
-            }
-        });
+        grid.emit_parts(body, &dq_parts, "MS_DQW", &emit_dq_atomic_slice);
     };
     // A stage's copies: a query tile and its output gradient, or where the CTA walks the keys a key tile and its values.
     let (side, seq, copies) = if keys_walk {
@@ -13331,7 +13377,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             PtxRegDecl::bank(PtxType::F32, "%f_dp", if split_sdp { 1 } else { s_regs_alloc }),
             PtxRegDecl::bank(PtxType::F32, "%f_dk", if keys_walk || !spec.makes_key_grads() { 1 } else { dk_regs }),
             PtxRegDecl::bank(PtxType::F32, "%f_dv", if keys_walk || !spec.makes_key_grads() { 1 } else { dv_regs }),
-            PtxRegDecl::bank(PtxType::F32, "%f_dq", if !keys_walk && split_sdp && dq_regs <= s_regs_alloc { 1 } else { dq_regs }),
+            PtxRegDecl::bank(PtxType::F32, "%f_dq", if dq_bank_outer == "%f_s" { 1 } else { dq_regs }),
             PtxRegDecl::named(
                 PtxType::F32,
                 &[
