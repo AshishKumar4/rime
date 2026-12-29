@@ -14,17 +14,36 @@ use crate::compile::{Action, Step, Tensor, Until};
 use crate::partition::Speeds;
 use crate::Error;
 
-struct Cut {
-    producer: usize,
+struct ChainVariant {
     /// Ordered step indices executed at `resume` (ancestors followed by `producer`).
     chain: Vec<usize>,
     /// Subset of `chain` moved from their original positions (zero recompute cost).
     moved: HashSet<usize>,
+    /// Exact `RematUnit` for this chain alternative (last-use chain peak scratch).
+    unit: RematUnit,
+    /// Non-kept workspace spans of steps in `moved` (`anc != producer` or dead producer siblings)
+    /// removed from their original positions when this variant is selected.
+    moved_spans: Vec<usize>,
+}
+
+struct Cut {
+    producer: usize,
+    /// Pareto chain alternatives in ascending length order (`variants[0]` is `[producer]`).
+    variants: Vec<ChainVariant>,
+    /// Active variant currently reflected in `problem.units[cut_idx]`.
+    active_variant: usize,
     resume: usize,
+    replay_at: u32,
     anchor: usize,
     readers: Vec<usize>,
     /// Proposal in which this cut first contributes to a live peak.
     proposal: Option<usize>,
+}
+
+impl Cut {
+    fn active(&self) -> &ChainVariant {
+        &self.variants[self.active_variant]
+    }
 }
 
 pub(crate) struct Releases {
@@ -35,12 +54,6 @@ pub(crate) struct Releases {
 
 fn position(index: usize) -> Result<u32, Error> {
     u32::try_from(index).map_err(|_| Error::exhausted("activation schedule exceeds the rematerializer's index range"))
-}
-
-/// One time for the original operation and one just before it for replay.
-fn at(index: usize) -> Result<u32, Error> {
-    position(index)?.checked_mul(2).and_then(|n| n.checked_add(1))
-        .ok_or_else(|| Error::exhausted("activation schedule exceeds the rematerializer's time range"))
 }
 
 impl Releases {
@@ -54,7 +67,7 @@ impl Releases {
         let uses = Uses::of(steps, tensors);
         let root = |id| Tensor::root(tensors, id);
         let owned = own.map(|slots| slots.iter().copied().collect::<HashSet<_>>());
-        let mut spans = Vec::new();
+        let mut ws_entries: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut by_root = HashMap::new();
         let mut writers: Vec<(usize, &Vec<usize>)> = uses.writers.iter().map(|(&id, w)| (id, w)).collect();
         writers.sort_unstable_by_key(|&(id, _)| id);
@@ -63,22 +76,16 @@ impl Releases {
             let Memory::Workspace { bytes, .. } = memory[id] else { continue };
             if bytes == 0 { continue; }
             let last = writes.last().into_iter().chain(uses.read(id).last()).copied().max().unwrap();
-            let end = at(last + 1)? - 1;
-            by_root.insert(id, spans.len());
-            spans.push(LiveSpan {
-                storage_group: position(id)?, start: at(writes[0])?, end,
-                bytes: bytes.next_multiple_of(ALIGN),
-                remat_unit: None, forward_end: end, recompute_start: end,
-                stack_group: None, is_stack_fill: false,
-            });
+            by_root.insert(id, ws_entries.len());
+            ws_entries.push((id, writes[0], last, bytes.next_multiple_of(ALIGN)));
         }
 
-        // Baseline live-byte curve over `[0, 2 * steps.len() + 2)` so multi-reader producers pick
-        // the gap spanning the highest live memory peak rather than raw step distance alone.
-        let mut diff = vec![0i128; 2 * steps.len() + 2];
-        for span in &spans {
-            diff[span.start as usize] += i128::from(span.bytes);
-            diff[span.end as usize] -= i128::from(span.bytes);
+        // Baseline live-byte curve over `[0, steps.len()]` so multi-reader producers pick the gap
+        // spanning the highest live memory peak rather than raw step distance alone.
+        let mut diff = vec![0i128; steps.len() + 1];
+        for &(_, first, last, bytes) in &ws_entries {
+            diff[first] += i128::from(bytes);
+            diff[last + 1] -= i128::from(bytes);
         }
         let mut baseline_live = Vec::with_capacity(diff.len());
         let mut cur_live = 0i128;
@@ -151,27 +158,23 @@ impl Releases {
             // activation, even if the write is through a nested view.
             let invalidated = inputs.iter().flat_map(|&id| uses.wrote(id)).copied().filter(|&i| i > producer).min();
             let zero_reads = step.reads.is_empty();
-            let find_gap = |left: usize, right: usize, defer: bool| -> Result<Option<Gap>, Error> {
-                if right <= left + 1 || invalidated.is_some_and(|i| i < right) { return Ok(None); }
+            let find_gap = |left: usize, right: usize, defer: bool| -> Option<Gap> {
+                if right <= left + 1 || invalidated.is_some_and(|i| i < right) { return None; }
                 // Gate the moved/replayed execution on the consumer's newest input from inside
                 // the gap. Zero-read launches require a compute-step anchor so device placement's
                 // serial compute token strictly orders them after the anchor's producer.
-                let Some((birth, anchor_is_compute, anchor)) = steps[right].reads.iter().filter_map(|&id| {
+                let (birth, anchor_is_compute, anchor) = steps[right].reads.iter().filter_map(|&id| {
                     let last = *uses.wrote(id).iter().rev().find(|&&i| i < right)?;
                     let comp = is_compute_anchor(last);
                     let compute_ok = !zero_reads || comp;
                     (last > left && compute_ok && tensors[id].shape.bytes() > 0).then_some((last, comp, id))
-                }).max() else {
-                    return Ok(None);
-                };
-                let gap_start = (at(left + 1)? - 1) as usize;
-                let gap_end = (at(right)? - 1) as usize;
-                let peak = baseline_live[gap_start..gap_end].iter().copied().max().unwrap_or(0);
-                Ok(Some(Gap { peak, width: birth - left, defer, resume: right, anchor, anchor_is_compute }))
+                }).max()?;
+                let peak = baseline_live[left + 1..right].iter().copied().max().unwrap_or(0);
+                Some(Gap { peak, width: birth - left, defer, resume: right, anchor, anchor_is_compute })
             };
-            let mut best_gap = find_gap(producer, readers[0], true)?;
+            let mut best_gap = find_gap(producer, readers[0], true);
             for pair in readers.windows(2) {
-                if let Some(gap) = find_gap(pair[0], pair[1], false)?
+                if let Some(gap) = find_gap(pair[0], pair[1], false)
                     && best_gap.is_none_or(|cur| gap > cur)
                 {
                     best_gap = Some(gap);
@@ -183,18 +186,64 @@ impl Releases {
             candidates.push(Candidate { producer, gap, readers });
         }
 
+        // Assign each step a logical tick, reserving one distinct replay tick per cut targeting
+        // `resume` in descending `producer` order (matching `install()` Phase B) so sequential
+        // replays before the same consumer never falsely stack their `recompute_scratch`.
+        let mut at_resume: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (ci, cand) in candidates.iter().enumerate() {
+            at_resume.entry(cand.gap.resume).or_default().push(ci);
+        }
+        for group in at_resume.values_mut() {
+            group.sort_by_key(|&ci| Reverse(candidates[ci].producer));
+        }
+        let mut step_time = Vec::with_capacity(steps.len());
+        let mut cand_replay_at = vec![0u32; candidates.len()];
+        let mut clock = 0u32;
+        let next_tick = |clock: &mut u32| -> Result<u32, Error> {
+            let t = *clock;
+            *clock = t
+                .checked_add(1)
+                .ok_or_else(|| Error::exhausted("activation schedule exceeds the rematerializer's time range"))?;
+            Ok(t)
+        };
+        for s in 0..steps.len() {
+            if let Some(group) = at_resume.get(&s) {
+                for &ci in group {
+                    cand_replay_at[ci] = next_tick(&mut clock)?;
+                }
+            }
+            step_time.push(next_tick(&mut clock)?);
+        }
+
+        let mut spans = Vec::with_capacity(ws_entries.len());
+        for (id, first, last, bytes) in ws_entries {
+            let end = step_time[last] + 1;
+            spans.push(LiveSpan {
+                storage_group: position(id)?,
+                start: step_time[first],
+                end,
+                bytes,
+                remat_unit: None,
+                forward_end: end,
+                recompute_start: end,
+                stack_group: None,
+                is_stack_fill: false,
+            });
+        }
+
         let cut_producers: HashSet<usize> = candidates.iter().map(|c| c.producer).collect();
         let mut units = Vec::new();
         let mut cuts = Vec::new();
-        for cand in candidates {
+        for (cand_idx, cand) in candidates.into_iter().enumerate() {
             let Candidate {
                 producer,
                 gap: Gap { defer, resume, anchor, anchor_is_compute, .. },
                 readers,
             } = cand;
-            let replay_at = at(resume)? - 1;
+            let replay_at = cand_replay_at[cand_idx];
+            let resume_base = step_time[resume - 1] + 1;
 
-            // Expand backward through pure workspace ancestors whose outputs die before `replay_at`
+            // Expand backward through pure workspace ancestors whose outputs die before `resume`
             // whenever replacing an extended boundary input with its ancestor's unextended inputs
             // stays non-increasing and reaches a strictly smaller extended boundary (e.g. a live
             // checkpoint or external parameter).
@@ -210,13 +259,13 @@ impl Releases {
                 let rid = root(r);
                 if !trial_writes.contains(&rid)
                     && let Some(&si) = by_root.get(&rid)
-                    && spans[si].end < replay_at
+                    && spans[si].end < resume_base
                 {
                     trial_ext.insert(rid, spans[si].bytes);
                 }
             }
             let mut best_ext_bytes: u64 = trial_ext.values().copied().fold(0u64, u64::saturating_add);
-            let mut best_chain: BTreeSet<usize> = trial.clone();
+            let mut raw_chains: Vec<Vec<usize>> = vec![vec![producer]];
             let mut visited: HashSet<usize> = HashSet::from([producer]);
 
             while !trial_ext.is_empty() {
@@ -247,7 +296,7 @@ impl Releases {
                             .iter()
                             .filter(|&&inp| !trial_writes.contains(&inp) && !trial_ext.contains_key(&inp))
                             .filter_map(|&inp| by_root.get(&inp).map(|&si| &spans[si]))
-                            .filter(|span| span.end < replay_at)
+                            .filter(|span| span.end < resume_base)
                             .map(|span| span.bytes)
                             .fold(0u64, u64::saturating_add);
                         (added <= freed).then_some((bytes, *anc, anc_inputs))
@@ -267,7 +316,7 @@ impl Releases {
                 for inp in anc_inputs {
                     if !trial_writes.contains(&inp)
                         && let Some(&si) = by_root.get(&inp)
-                        && spans[si].end < replay_at
+                        && spans[si].end < resume_base
                     {
                         trial_ext.insert(inp, spans[si].bytes);
                     }
@@ -275,44 +324,12 @@ impl Releases {
                 let ext_bytes: u64 = trial_ext.values().copied().fold(0u64, u64::saturating_add);
                 if ext_bytes < best_ext_bytes {
                     best_ext_bytes = ext_bytes;
-                    best_chain = trial.clone();
+                    raw_chains.push(trial.iter().copied().collect());
                 }
             }
-
-            let chain: Vec<usize> = best_chain.into_iter().collect();
-            let mut moved = HashSet::new();
-            if defer {
-                moved.insert(producer);
-                // Move single-chain-only ancestors backward from `producer` when they own no cut
-                // of their own (guaranteeing pairwise disjoint `moved` sets across all cuts).
-                for &anc in chain.iter().rev().skip(1) {
-                    if cut_producers.contains(&anc) {
-                        continue;
-                    }
-                    let all_readers_moved = steps[anc]
-                        .writes
-                        .iter()
-                        .flat_map(|&w| uses.read(w))
-                        .all(|r| moved.contains(r));
-                    if all_readers_moved {
-                        moved.insert(anc);
-                    }
-                }
-            }
-
-            let chain_writes: HashSet<usize> = chain
-                .iter()
-                .flat_map(|&s| steps[s].writes.iter().copied())
-                .filter(|&id| tensors[id].shape.bytes() > 0)
-                .collect();
-            let boundary_inputs: BTreeSet<usize> = chain
-                .iter()
-                .flat_map(|&s| steps[s].reads.iter().map(|&r| root(r)))
-                .filter(|rid| !chain_writes.contains(rid))
-                .collect();
 
             let unit = position(units.len())?;
-            let mut scratch = 0u64;
+            let mut kept_producer_writes: HashSet<usize> = HashSet::new();
             for &output in &steps[producer].writes {
                 if tensors[output].shape.bytes() == 0 {
                     continue;
@@ -322,44 +339,142 @@ impl Releases {
                     // A sibling may have had an earlier last use, or
                     // none before the gap except its initial write.
                     let last = uses.read(output).iter().rev().copied().find(|&i| i < resume).unwrap_or(producer);
-                    span.forward_end = at(last + 1)? - 1;
+                    span.forward_end = step_time[last] + 1;
                     span.recompute_start = replay_at;
                     span.remat_unit = Some(unit);
-                } else {
-                    scratch = scratch.saturating_add(span.bytes);
+                    kept_producer_writes.insert(output);
                 }
             }
-            for &anc in &chain {
-                if anc == producer {
-                    continue;
+
+            let build_variant = |chain: Vec<usize>| -> ChainVariant {
+                let mut moved = HashSet::new();
+                if defer {
+                    moved.insert(producer);
+                    // Move single-chain-only ancestors backward from `producer` when they own no
+                    // cut of their own (guaranteeing pairwise disjoint `moved` sets across cuts).
+                    for &anc in chain.iter().rev().skip(1) {
+                        if cut_producers.contains(&anc) {
+                            continue;
+                        }
+                        let all_readers_moved = steps[anc]
+                            .writes
+                            .iter()
+                            .flat_map(|&w| uses.read(w))
+                            .all(|r| moved.contains(r));
+                        if all_readers_moved {
+                            moved.insert(anc);
+                        }
+                    }
                 }
-                for &output in &steps[anc].writes {
-                    if tensors[output].shape.bytes() == 0 {
+
+                // Exact last-use peak memory of executing `chain` step by step, so multi-step
+                // chains reuse intermediate storage instead of summing every ancestor at once.
+                let mut birth_of: HashMap<usize, (usize, u64, usize)> = HashMap::new();
+                for (k, &s) in chain.iter().enumerate() {
+                    for &w in &steps[s].writes {
+                        if tensors[w].shape.bytes() == 0 {
+                            continue;
+                        }
+                        let bytes = spans[by_root[&w]].bytes;
+                        let init_last = if s == producer && kept_producer_writes.contains(&w) {
+                            usize::MAX
+                        } else {
+                            k
+                        };
+                        birth_of.entry(w).or_insert((k, bytes, init_last));
+                    }
+                }
+                for (k, &s) in chain.iter().enumerate() {
+                    for &r in &steps[s].reads {
+                        let rid = root(r);
+                        if let Some((_, _, last_use)) = birth_of.get_mut(&rid)
+                            && *last_use != usize::MAX
+                        {
+                            *last_use = (*last_use).max(k);
+                        }
+                    }
+                }
+                let mut born_at: Vec<u64> = vec![0; chain.len()];
+                let mut died_at: Vec<u64> = vec![0; chain.len()];
+                let mut kept_bytes = 0u64;
+                for &(birth, bytes, last_use) in birth_of.values() {
+                    born_at[birth] = born_at[birth].saturating_add(bytes);
+                    if last_use == usize::MAX {
+                        kept_bytes = kept_bytes.saturating_add(bytes);
+                    } else {
+                        died_at[last_use] = died_at[last_use].saturating_add(bytes);
+                    }
+                }
+                let mut cur_chain_live = 0u64;
+                let mut chain_peak = 0u64;
+                for (&born, &died) in born_at.iter().zip(&died_at) {
+                    cur_chain_live = cur_chain_live.saturating_add(born);
+                    chain_peak = chain_peak.max(cur_chain_live);
+                    cur_chain_live = cur_chain_live.saturating_sub(died);
+                }
+                let scratch = chain_peak.saturating_sub(kept_bytes);
+
+                let boundary_inputs: BTreeSet<usize> = chain
+                    .iter()
+                    .flat_map(|&s| steps[s].reads.iter().map(|&r| root(r)))
+                    .filter(|rid| !birth_of.contains_key(rid))
+                    .collect();
+                let required_when_dropped = boundary_inputs
+                    .into_iter()
+                    .filter_map(|id| {
+                        let span = &spans[*by_root.get(&id)?];
+                        // A dependency which is itself recomputed must keep the
+                        // original version for this replay as well.
+                        Some((span.storage_group, span.start, replay_at + 1, span.bytes))
+                    })
+                    .collect();
+                let recompute_cost: f64 = chain
+                    .iter()
+                    .filter(|s| !moved.contains(s))
+                    .map(|&s| seconds(&steps[s], tensors, speeds))
+                    .sum();
+                let mut moved_spans = Vec::new();
+                let mut seen_moved_spans = HashSet::new();
+                for &s in &chain {
+                    if !moved.contains(&s) {
                         continue;
                     }
-                    scratch = scratch.saturating_add(spans[by_root[&output]].bytes);
+                    for &w in &steps[s].writes {
+                        if tensors[w].shape.bytes() == 0
+                            || (s == producer && kept_producer_writes.contains(&w))
+                        {
+                            continue;
+                        }
+                        let si = by_root[&w];
+                        if seen_moved_spans.insert(si) {
+                            moved_spans.push(si);
+                        }
+                    }
                 }
-            }
-            let required_when_dropped = boundary_inputs
-                .into_iter()
-                .filter_map(|id| {
-                    let span = &spans[*by_root.get(&id)?];
-                    // A dependency which is itself recomputed must keep the
-                    // original version for this replay as well.
-                    Some((span.storage_group, span.start, replay_at + 1, span.bytes))
-                })
-                .collect();
-            let recompute_cost: f64 = chain
-                .iter()
-                .filter(|s| !moved.contains(s))
-                .map(|&s| seconds(&steps[s], tensors, speeds))
-                .sum();
-            units.push(RematUnit {
-                recompute_cost,
-                recompute_scratch: (scratch > 0).then_some((replay_at, replay_at + 1, scratch)),
-                required_when_dropped,
+                ChainVariant {
+                    chain,
+                    moved,
+                    unit: RematUnit {
+                        recompute_cost,
+                        recompute_scratch: (scratch > 0).then_some((replay_at, replay_at + 1, scratch)),
+                        required_when_dropped,
+                    },
+                    moved_spans,
+                }
+            };
+
+            let variants: Vec<ChainVariant> = raw_chains.into_iter().map(build_variant).collect();
+            units.push(variants[0].unit.clone());
+            cuts.push(Cut {
+                producer,
+                variants,
+                active_variant: 0,
+                resume,
+                replay_at,
+                anchor,
+                readers,
+                proposal: None,
             });
-            cuts.push(Cut { producer, chain, moved, resume, anchor, readers, proposal: None });
         }
         let problem = RematProblem { spans, units, dependencies: Vec::new(), memory_budget_bytes: 0 };
         let mut children = Vec::new();
@@ -372,28 +487,39 @@ impl Releases {
         Ok(Self { problem, cuts, children })
     }
 
-    /// At each live peak solve the covering knapsack, retaining the least
-    /// work for each distinct byte total and discarding dominated choices.
-    /// Shared producer-input extensions are charged once by the same
-    /// verified sweep used for the original and the proposed schedule.
+    /// At each live peak solve the covering knapsack over all eligible chain variants, retaining
+    /// the least work for each distinct byte total and discarding variants whose replay-point
+    /// scratch + extensions would create a spike at or above the current peak.
     pub(crate) fn advance(&mut self, short: u64, proposal: usize) -> Result<bool, Error> {
-        let p = &self.problem;
         let mut changed = false;
         if !self.cuts.is_empty() {
             let mut dropped: Vec<_> = self.cuts.iter().map(|cut| cut.proposal.is_some()).collect();
-            let profile = |choices: &[bool]| evaluate_peak(p, choices)
-                .map_err(|why| Error::internal(format!("invalid activation schedule: {why}")));
-            let mut peak = profile(&dropped)?;
+            let mut peak = evaluate_peak(&self.problem, &dropped)
+                .map_err(|why| Error::internal(format!("invalid activation schedule: {why}")))?;
             let target = peak.peak_bytes.saturating_sub(short);
             while peak.peak_bytes > target {
-                let selected = cover(p, &dropped, peak.peak_time, peak.peak_bytes - target);
+                let selected = select_cover_variants(
+                    &self.problem,
+                    &self.cuts,
+                    &dropped,
+                    peak.peak_time,
+                    peak.peak_bytes - target,
+                    peak.peak_bytes,
+                );
                 if selected.is_empty() { break; }
-                for i in selected {
+                for (i, v_idx) in selected {
                     dropped[i] = true;
+                    self.cuts[i].active_variant = v_idx;
                     self.cuts[i].proposal = Some(proposal);
+                    let variant = &self.cuts[i].variants[v_idx];
+                    self.problem.units[i] = variant.unit.clone();
+                    for &si in &variant.moved_spans {
+                        self.problem.spans[si].bytes = 0;
+                    }
                 }
                 changed = true;
-                peak = profile(&dropped)?;
+                peak = evaluate_peak(&self.problem, &dropped)
+                    .map_err(|why| Error::internal(format!("invalid activation schedule: {why}")))?;
             }
         }
         if !changed {
@@ -430,11 +556,12 @@ impl Releases {
         // Phase A: materialize fresh outputs and consumer renamings for every active chain first
         // so moved/deferred steps and anchors observe any upstream replay rebindings.
         for &cut in &active {
+            let variant = cut.active();
             by_resume.entry(cut.resume).or_default().push(cut);
             let mut local_names = HashMap::new();
-            let mut chain_steps = Vec::with_capacity(cut.chain.len());
-            for &orig_idx in &cut.chain {
-                if cut.moved.contains(&orig_idx) {
+            let mut chain_steps = Vec::with_capacity(variant.chain.len());
+            for &orig_idx in &variant.chain {
+                if variant.moved.contains(&orig_idx) {
                     removed.insert(orig_idx);
                     let mut moved_step = steps[orig_idx].clone();
                     rename(&mut moved_step, &mut local_names, tensors, memory);
@@ -444,7 +571,7 @@ impl Releases {
                     chain_steps.push((orig_idx, again));
                 }
             }
-            if !cut.moved.contains(&cut.producer) {
+            if !variant.moved.contains(&cut.producer) {
                 let prod_rebinds: Vec<(usize, usize)> = steps[cut.producer]
                     .writes
                     .iter()
@@ -512,20 +639,185 @@ impl Releases {
 
 /// A pending slot is either freed (false) or required by a replay
 /// (true). Multiple readers of a saved input pay only once to extend it.
-/// Only slots touched by two or more candidate units enter `Pending`, and
+/// Only slots touched by two or more candidate cuts enter `Pending`, and
 /// each leaves the key as soon as its last decision has been processed.
 type Pending = BTreeMap<u32, bool>;
-type Choices = BTreeMap<i128, (f64, Vec<usize>)>;
+type Choices = BTreeMap<i128, (f64, Vec<(usize, usize)>)>;
 type Affected = Vec<(u32, bool)>;
 
-fn order_cover_units(changes: BTreeMap<usize, Affected>, touches: &HashMap<u32, usize>) -> Vec<(usize, Affected)> {
-    let mut indep = Vec::new();
-    let mut shared_units: Vec<(usize, Affected)> = Vec::new();
-    for (unit, affected) in changes {
-        if affected.iter().any(|(id, _)| touches[id] > 1) {
-            shared_units.push((unit, affected));
+struct VariantOption {
+    variant: usize,
+    cost: f64,
+    replay_peak: u64,
+    affected: Affected,
+}
+
+struct CutOptions {
+    cut: usize,
+    variants: Vec<VariantOption>,
+}
+
+struct PreparedChoice {
+    choice: Option<(usize, f64)>,
+    immediate_delta: i128,
+    shared: Vec<(u32, bool)>,
+}
+
+struct CoverPlan {
+    saved: u64,
+    cost: f64,
+    max_replay: u64,
+    selected: Vec<(usize, usize)>,
+}
+
+struct BaseSlots {
+    extended: HashSet<u32>,
+    live: HashSet<u32>,
+    bytes: HashMap<u32, i128>,
+    released: HashSet<u32>,
+    freed: BTreeMap<usize, Vec<u32>>,
+}
+
+fn base_slots_at(problem: &RematProblem, dropped: &[bool], at: u32) -> BaseSlots {
+    let extended: HashSet<u32> = problem
+        .units
+        .iter()
+        .zip(dropped)
+        .filter(|(_, selected)| **selected)
+        .flat_map(|(unit, _)| &unit.required_when_dropped)
+        .filter_map(|&(id, start, end, _)| (start <= at && at < end).then_some(id))
+        .collect();
+    let mut live = HashSet::new();
+    let mut bytes = HashMap::new();
+    let mut released = HashSet::new();
+    let mut freed = BTreeMap::<usize, Vec<u32>>::new();
+    for span in &problem.spans {
+        if span.bytes == 0 {
+            continue;
+        }
+        let id = span.storage_group;
+        if extended.contains(&id) {
+            continue;
+        }
+        bytes
+            .entry(id)
+            .and_modify(|cur: &mut i128| *cur = (*cur).max(i128::from(span.bytes)))
+            .or_insert(i128::from(span.bytes));
+        if span.start > at || at >= span.end {
+            continue;
+        }
+        if let Some(i) = span
+            .remat_unit
+            .filter(|_| span.forward_end <= at && at < span.recompute_start)
+        {
+            if dropped[i as usize] {
+                continue;
+            }
+            freed.entry(i as usize).or_default().push(id);
+            released.insert(id);
+        }
+        live.insert(id);
+    }
+    BaseSlots { extended, live, bytes, released, freed }
+}
+
+fn push_required_affected(base: &BaseSlots, unit: &RematUnit, at: u32, affected: &mut Affected) {
+    for &(id, start, end, _) in &unit.required_when_dropped {
+        if start <= at
+            && at < end
+            && !base.extended.contains(&id)
+            && (!base.live.contains(&id) || base.released.contains(&id))
+        {
+            affected.push((id, true));
+        }
+    }
+}
+
+fn live_moved_group(base: &BaseSlots, span: &LiveSpan, at: u32) -> Option<u32> {
+    (span.bytes > 0
+        && span.start <= at
+        && at < span.end
+        && !base.extended.contains(&span.storage_group))
+    .then_some(span.storage_group)
+}
+
+fn record_required_at(unit: &RematUnit, at: u32, groups: &mut HashMap<u32, u64>) {
+    for &(group, start, end, bytes) in &unit.required_when_dropped {
+        if bytes > 0 && start <= at && at < end {
+            groups
+                .entry(group)
+                .and_modify(|b| *b = (*b).max(bytes))
+                .or_insert(bytes);
+        }
+    }
+}
+
+fn live_state_at(problem: &RematProblem, dropped: &[bool], at: u32) -> (HashMap<u32, u64>, u64) {
+    let mut groups: HashMap<u32, u64> = HashMap::new();
+    let mut scratch = 0u64;
+    for span in &problem.spans {
+        if span.bytes == 0 {
+            continue;
+        }
+        let active = if span.remat_unit.is_some_and(|u| dropped[u as usize]) {
+            (span.start <= at && at < span.forward_end) || (span.recompute_start <= at && at < span.end)
         } else {
-            indep.push((unit, affected));
+            span.start <= at && at < span.end
+        };
+        if active {
+            groups
+                .entry(span.storage_group)
+                .and_modify(|b| *b = (*b).max(span.bytes))
+                .or_insert(span.bytes);
+        }
+    }
+    for (u, unit) in problem.units.iter().enumerate() {
+        if !dropped[u] {
+            continue;
+        }
+        if let Some((start, end, bytes)) = unit.recompute_scratch
+            && start <= at
+            && at < end
+        {
+            scratch = scratch.saturating_add(bytes);
+        }
+        record_required_at(unit, at, &mut groups);
+    }
+    (groups, scratch)
+}
+
+fn variant_replay_peak(
+    groups: &HashMap<u32, u64>,
+    base_total: u64,
+    unit: &RematUnit,
+    at: u32,
+) -> u64 {
+    let mut total = base_total;
+    if let Some((start, end, bytes)) = unit.recompute_scratch
+        && start <= at
+        && at < end
+    {
+        total = total.saturating_add(bytes);
+    }
+    let mut extra: HashMap<u32, u64> = HashMap::new();
+    record_required_at(unit, at, &mut extra);
+    for (group, bytes) in extra {
+        let cur = groups.get(&group).copied().unwrap_or(0);
+        if bytes > cur {
+            total = total.saturating_add(bytes - cur);
+        }
+    }
+    total
+}
+
+fn order_cover_units(cuts: Vec<CutOptions>, touches: &HashMap<u32, usize>) -> Vec<CutOptions> {
+    let mut indep = Vec::new();
+    let mut shared_units: Vec<CutOptions> = Vec::new();
+    for cut in cuts {
+        if cut.variants.iter().any(|v| v.affected.iter().any(|(id, _)| touches[id] > 1)) {
+            shared_units.push(cut);
+        } else {
+            indep.push(cut);
         }
     }
     if shared_units.len() <= 2 {
@@ -533,10 +825,13 @@ fn order_cover_units(changes: BTreeMap<usize, Affected>, touches: &HashMap<u32, 
         return indep;
     }
     let mut by_slot: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (idx, (_, affected)) in shared_units.iter().enumerate() {
-        for &(id, _) in affected {
-            if touches[&id] > 1 {
-                by_slot.entry(id).or_default().push(idx);
+    for (idx, cut) in shared_units.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for var in &cut.variants {
+            for &(id, _) in &var.affected {
+                if touches[&id] > 1 && seen.insert(id) {
+                    by_slot.entry(id).or_default().push(idx);
+                }
             }
         }
     }
@@ -549,99 +844,129 @@ fn order_cover_units(changes: BTreeMap<usize, Affected>, touches: &HashMap<u32, 
         queue.push_back(start);
         while let Some(idx) = queue.pop_front() {
             order.push(idx);
-            for &(id, _) in &shared_units[idx].1 {
-                if let Some(peers) = by_slot.remove(&id) {
-                    for peer in peers {
-                        if !visited[peer] {
-                            visited[peer] = true;
-                            queue.push_back(peer);
+            for var in &shared_units[idx].variants {
+                for &(id, _) in &var.affected {
+                    if let Some(peers) = by_slot.remove(&id) {
+                        for peer in peers {
+                            if !visited[peer] {
+                                visited[peer] = true;
+                                queue.push_back(peer);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    let mut slots: Vec<Option<(usize, Affected)>> = shared_units.into_iter().map(Some).collect();
+    let mut slots: Vec<Option<CutOptions>> = shared_units.into_iter().map(Some).collect();
     indep.extend(order.into_iter().filter_map(|i| slots[i].take()));
     indep
 }
 
-fn cover(problem: &RematProblem, dropped: &[bool], at: u32, short: u64) -> Vec<usize> {
-    let needed = i128::from(short);
-    let extended: HashSet<_> = problem.units.iter().zip(dropped).filter(|(_, selected)| **selected)
-        .flat_map(|(unit, _)| &unit.required_when_dropped)
-        .filter_map(|&(id, start, end, _)| (start <= at && at < end).then_some(id)).collect();
-    let mut live = HashSet::new();
-    let mut bytes = HashMap::new();
-    let mut released = HashSet::new();
-    let mut changes = BTreeMap::<usize, Vec<(u32, bool)>>::new();
-    for span in &problem.spans {
-        let id = span.storage_group;
-        if extended.contains(&id) { continue; }
-        bytes.insert(id, i128::from(span.bytes));
-        if span.start > at || at >= span.end { continue; }
-        if let Some(i) = span.remat_unit.filter(|_| span.forward_end <= at && at < span.recompute_start) {
-            if dropped[i as usize] { continue; }
-            changes.entry(i as usize).or_default().push((id, false));
-            released.insert(id);
+fn solve_cover(
+    live: &HashSet<u32>,
+    bytes: &HashMap<u32, i128>,
+    cuts: &[CutOptions],
+    needed: i128,
+    max_replay_cap: Option<u64>,
+) -> Option<CoverPlan> {
+    let mut active_cuts = Vec::with_capacity(cuts.len());
+    let mut replay_peaks: HashMap<(usize, usize), u64> = HashMap::new();
+    for cut in cuts {
+        let mut filtered = Vec::new();
+        for var in &cut.variants {
+            if max_replay_cap.is_none_or(|cap| var.replay_peak <= cap) {
+                replay_peaks.insert((cut.cut, var.variant), var.replay_peak);
+                filtered.push(VariantOption {
+                    variant: var.variant,
+                    cost: var.cost,
+                    replay_peak: var.replay_peak,
+                    affected: var.affected.clone(),
+                });
+            }
         }
-        live.insert(id);
+        if !filtered.is_empty() {
+            active_cuts.push(CutOptions { cut: cut.cut, variants: filtered });
+        }
     }
+    if active_cuts.is_empty() {
+        return None;
+    }
+
     let mut touches: HashMap<u32, usize> = HashMap::new();
-    for (&unit, affected) in &mut changes {
-        for &(id, start, end, _) in &problem.units[unit].required_when_dropped {
-            if start <= at && at < end && !extended.contains(&id) && (!live.contains(&id) || released.contains(&id)) {
-                affected.push((id, true));
-            }
-        }
-        let mut unit_slots = HashSet::with_capacity(affected.len());
-        for &(id, _) in affected.iter() {
-            if unit_slots.insert(id) {
-                *touches.entry(id).or_default() += 1;
+    for cut in &active_cuts {
+        let mut cut_slots = HashSet::new();
+        for var in &cut.variants {
+            for &(id, _) in &var.affected {
+                if cut_slots.insert(id) {
+                    *touches.entry(id).or_default() += 1;
+                }
             }
         }
     }
-    let ordered = order_cover_units(changes, &touches);
-    let mut last = HashMap::new();
-    for (pos, (_, affected)) in ordered.iter().enumerate() {
-        for &(id, _) in affected {
-            if touches[&id] > 1 {
-                last.insert(id, pos);
+    let ordered = order_cover_units(active_cuts, &touches);
+    let mut last: HashMap<u32, usize> = HashMap::new();
+    for (pos, cut) in ordered.iter().enumerate() {
+        for var in &cut.variants {
+            for &(id, _) in &var.affected {
+                if touches[&id] > 1 {
+                    last.insert(id, pos);
+                }
             }
         }
+    }
+    let mut closing: Vec<Vec<u32>> = vec![Vec::new(); ordered.len()];
+    for (&id, &pos) in &last {
+        closing[pos].push(id);
+    }
+    for slots in &mut closing {
+        slots.sort_unstable();
     }
 
     let mut frontier = BTreeMap::from([(Pending::new(), Choices::from([(0, (0.0, Vec::new()))]))]);
-    for (pos, (unit, affected)) in ordered.into_iter().enumerate() {
-        // Precompute single-unit immediate byte delta and deduplicated shared-slot updates.
-        let mut single_keep: HashMap<u32, bool> = HashMap::new();
-        let mut shared_keep: BTreeMap<u32, bool> = BTreeMap::new();
-        for (id, keep) in affected {
-            if touches[&id] > 1 {
-                *shared_keep.entry(id).or_default() |= keep;
-            } else {
-                *single_keep.entry(id).or_default() |= keep;
+    for (pos, cut) in ordered.into_iter().enumerate() {
+        let mut prepared = Vec::with_capacity(cut.variants.len() + 1);
+        prepared.push(PreparedChoice { choice: None, immediate_delta: 0, shared: Vec::new() });
+        for var in cut.variants {
+            let mut single_keep: HashMap<u32, bool> = HashMap::new();
+            let mut shared_keep: BTreeMap<u32, bool> = BTreeMap::new();
+            for (id, keep) in var.affected {
+                if touches[&id] > 1 {
+                    *shared_keep.entry(id).or_default() |= keep;
+                } else {
+                    *single_keep.entry(id).or_default() |= keep;
+                }
             }
+            let shared: Vec<(u32, bool)> = shared_keep.into_iter().collect();
+            let immediate_delta: i128 = single_keep
+                .into_iter()
+                .map(|(id, kept)| (i128::from(live.contains(&id)) - i128::from(kept)) * bytes[&id])
+                .sum();
+            if immediate_delta <= 0 && shared.is_empty() {
+                continue;
+            }
+            prepared.push(PreparedChoice {
+                choice: Some((var.variant, var.cost)),
+                immediate_delta,
+                shared,
+            });
         }
-        let shared: Vec<(u32, bool)> = shared_keep.into_iter().collect();
-        let immediate_delta: i128 = single_keep
-            .into_iter()
-            .map(|(id, kept)| (i128::from(live.contains(&id)) - i128::from(kept)) * bytes[&id])
-            .sum();
 
         let mut next = BTreeMap::<Pending, Choices>::new();
         for (prior, costs) in frontier {
-            for take in [false, true] {
+            for option in &prepared {
                 let mut state = prior.clone();
-                let mut change = if take { immediate_delta } else { 0 };
-                for &(id, keep) in &shared {
-                    if take { *state.entry(id).or_default() |= keep; }
-                    if last[&id] == pos && let Some(kept) = state.remove(&id) {
+                let mut change = option.immediate_delta;
+                for &(id, keep) in &option.shared {
+                    *state.entry(id).or_default() |= keep;
+                }
+                for &id in &closing[pos] {
+                    if let Some(kept) = state.remove(&id) {
                         change += (i128::from(live.contains(&id)) - i128::from(kept)) * bytes[&id];
                     }
                 }
-                // Any plan reaching `needed + drop_if_none_after` already guarantees `final_saved >= needed`
-                // with zero extra work if all later units are skipped; collapse the tail above that cap.
+                // Any plan reaching `needed + drop_if_none_after` already guarantees
+                // `final_saved >= needed` with zero extra work if all later cuts are skipped.
                 let drop_if_none_after: i128 = state
                     .iter()
                     .filter(|&(&id, &kept)| kept && !live.contains(&id))
@@ -649,12 +974,17 @@ fn cover(problem: &RematProblem, dropped: &[bool], at: u32, short: u64) -> Vec<u
                     .sum();
                 let cap = needed.saturating_add(drop_if_none_after);
                 let choices = next.entry(state).or_default();
+                let add_cost = option.choice.map_or(0.0, |(_, c)| c);
                 for (&saved, (prior_cost, prior_set)) in &costs {
-                    let cost = prior_cost + if take { problem.units[unit].recompute_cost } else { 0.0 };
+                    let cost = prior_cost + add_cost;
                     let total = (saved + change).min(cap);
-                    if choices.get(&total).is_some_and(|(known, _)| *known <= cost) { continue; }
+                    if choices.get(&total).is_some_and(|(known, _)| *known <= cost) {
+                        continue;
+                    }
                     let mut selected = prior_set.clone();
-                    if take { selected.push(unit); }
+                    if let Some((v_idx, _)) = option.choice {
+                        selected.push((cut.cut, v_idx));
+                    }
                     choices.insert(total, (cost, selected));
                 }
             }
@@ -663,16 +993,158 @@ fn cover(problem: &RematProblem, dropped: &[bool], at: u32, short: u64) -> Vec<u
         // as many bytes for no more work dominates its alternatives.
         for choices in next.values_mut() {
             let mut best = f64::INFINITY;
-            let remove: Vec<_> = choices.iter().rev().filter_map(|(&n, (cost, _))| {
-                if *cost >= best { Some(n) } else { best = *cost; None }
-            }).collect();
-            for n in remove { choices.remove(&n); }
+            let remove: Vec<_> = choices
+                .iter()
+                .rev()
+                .filter_map(|(&n, (cost, _))| {
+                    if *cost >= best { Some(n) } else { best = *cost; None }
+                })
+                .collect();
+            for n in remove {
+                choices.remove(&n);
+            }
         }
         frontier = next;
     }
+
     let mut choices = frontier.remove(&Pending::new()).expect("all replay inputs have been priced");
-    let saving = choices.range(needed..).next().or_else(|| choices.last_key_value()).map(|(&n, _)| n);
-    saving.and_then(|n| choices.remove(&n)).map_or_else(Vec::new, |(_, selected)| selected)
+    let saving = choices
+        .range(needed..)
+        .next()
+        .or_else(|| choices.last_key_value())
+        .map(|(&n, _)| n)
+        .filter(|&n| n > 0)?;
+    let (cost, selected) = choices.remove(&saving)?;
+    if selected.is_empty() {
+        return None;
+    }
+    let max_replay = selected
+        .iter()
+        .map(|key| replay_peaks[key])
+        .max()
+        .unwrap_or(0);
+    Some(CoverPlan { saved: saving as u64, cost, max_replay, selected })
+}
+
+fn select_cover_variants(
+    problem: &RematProblem,
+    cuts: &[Cut],
+    dropped: &[bool],
+    at: u32,
+    short: u64,
+    peak_bytes: u64,
+) -> Vec<(usize, usize)> {
+    let mut base = base_slots_at(problem, dropped, at);
+    let mut candidate_cuts: BTreeSet<usize> = base.freed.keys().copied().collect();
+    for (cut_idx, cut) in cuts.iter().enumerate() {
+        if dropped[cut_idx] {
+            continue;
+        }
+        for variant in &cut.variants {
+            for &si in &variant.moved_spans {
+                if let Some(group) = live_moved_group(&base, &problem.spans[si], at) {
+                    base.released.insert(group);
+                    candidate_cuts.insert(cut_idx);
+                }
+            }
+        }
+    }
+
+    let mut replay_cache: HashMap<u32, (HashMap<u32, u64>, u64)> = HashMap::new();
+    let mut cut_options = Vec::with_capacity(candidate_cuts.len());
+    for cut_idx in candidate_cuts {
+        let cut = &cuts[cut_idx];
+        let (groups, base_total) = replay_cache.entry(cut.replay_at).or_insert_with(|| {
+            let (g, scratch) = live_state_at(problem, dropped, cut.replay_at);
+            let total = g.values().copied().fold(scratch, u64::saturating_add);
+            (g, total)
+        });
+        let mut variants = Vec::with_capacity(cut.variants.len());
+        for (v_idx, variant) in cut.variants.iter().enumerate() {
+            let replay_peak = variant_replay_peak(groups, *base_total, &variant.unit, cut.replay_at);
+            if replay_peak >= peak_bytes {
+                continue;
+            }
+            let mut affected: Affected = base
+                .freed
+                .get(&cut_idx)
+                .into_iter()
+                .flatten()
+                .map(|&id| (id, false))
+                .collect();
+            for &si in &variant.moved_spans {
+                if let Some(group) = live_moved_group(&base, &problem.spans[si], at) {
+                    affected.push((group, false));
+                }
+            }
+            if affected.is_empty() {
+                continue;
+            }
+            push_required_affected(&base, &variant.unit, at, &mut affected);
+            variants.push(VariantOption {
+                variant: v_idx,
+                cost: variant.unit.recompute_cost,
+                replay_peak,
+                affected,
+            });
+        }
+        if !variants.is_empty() {
+            cut_options.push(CutOptions { cut: cut_idx, variants });
+        }
+    }
+
+    let target = peak_bytes.saturating_sub(short);
+    let needed = i128::from(short);
+    let mut best = solve_cover(&base.live, &base.bytes, &cut_options, needed, Some(target));
+    let mut best_peak = best
+        .as_ref()
+        .map_or(peak_bytes, |plan| peak_bytes.saturating_sub(plan.saved).max(plan.max_replay));
+    if best_peak > target {
+        let mut replay_cap = best_peak.saturating_sub(1);
+        while replay_cap > target
+            && cut_options
+                .iter()
+                .any(|c| c.variants.iter().any(|v| v.replay_peak > target && v.replay_peak <= replay_cap))
+        {
+            let Some(cand) = solve_cover(&base.live, &base.bytes, &cut_options, needed, Some(replay_cap)) else {
+                break;
+            };
+            let peak_after_cut = peak_bytes.saturating_sub(cand.saved);
+            let cand_peak = peak_after_cut.max(cand.max_replay);
+            if cand_peak < best_peak
+                || (cand_peak == best_peak && best.as_ref().is_none_or(|b| cand.cost < b.cost))
+            {
+                best_peak = cand_peak;
+                best = Some(cand);
+            }
+            if cand.max_replay <= peak_after_cut || cand.max_replay <= target {
+                break;
+            }
+            replay_cap = cand.max_replay.saturating_sub(1);
+        }
+    }
+    best.map_or_else(Vec::new, |plan| plan.selected)
+}
+
+#[cfg(test)]
+fn cover(problem: &RematProblem, dropped: &[bool], at: u32, short: u64) -> Vec<usize> {
+    let base = base_slots_at(problem, dropped, at);
+    let mut cut_options = Vec::with_capacity(base.freed.len());
+    for (&unit, freed_ids) in &base.freed {
+        let mut affected: Affected = freed_ids.iter().map(|&id| (id, false)).collect();
+        push_required_affected(&base, &problem.units[unit], at, &mut affected);
+        cut_options.push(CutOptions {
+            cut: unit,
+            variants: vec![VariantOption {
+                variant: 0,
+                cost: problem.units[unit].recompute_cost,
+                replay_peak: 0,
+                affected,
+            }],
+        });
+    }
+    solve_cover(&base.live, &base.bytes, &cut_options, i128::from(short), None)
+        .map_or_else(Vec::new, |plan| plan.selected.into_iter().map(|(u, _)| u).collect())
 }
 
 #[cfg(test)]
@@ -766,12 +1238,16 @@ mod tests {
         let deferred: Vec<usize> = releases
             .cuts
             .iter()
-            .filter(|c| c.moved.contains(&c.producer))
+            .filter(|c| c.active().moved.contains(&c.producer))
             .map(|c| c.producer)
             .collect();
         assert_eq!(deferred, vec![0, 1], "both single-consumer t1 and zero-read t2 must be deferred");
+        assert!(
+            releases.cuts[1].replay_at < releases.cuts[0].replay_at,
+            "co-resuming cuts must receive distinct replay ticks in descending producer order"
+        );
         for (idx, cut) in releases.cuts.iter().enumerate() {
-            if cut.moved.contains(&cut.producer) {
+            if cut.active().moved.contains(&cut.producer) {
                 assert_eq!(releases.problem.units[idx].recompute_cost, 0.0);
             }
         }
@@ -844,7 +1320,8 @@ mod tests {
         ];
         let mut rel2 = Releases::new(&s2, &t2, &m2, &speeds).expect("build releases 2");
         let p3_cut = rel2.cuts.iter().find(|c| c.producer == 4).expect("p3_defer cut");
-        assert_eq!(p3_cut.chain, vec![4], "p3_defer must not expand through larger unrepeatable t_seed");
+        assert_eq!(p3_cut.variants.len(), 1);
+        assert_eq!(p3_cut.active().chain, vec![4], "p3_defer must not expand through larger unrepeatable t_seed");
         for cut in &mut rel2.cuts {
             cut.proposal = Some(0);
         }
@@ -1011,56 +1488,80 @@ mod tests {
             }
         }
 
-        // 4. Multi-step chained replay through dead-in-gap intermediates back to an already-live
-        //    checkpoint: `t0 (ext) -> p1 (t1, 1 MiB) -> p2 (t2, 1 MiB) -> p3 (t3, 1 MiB)` where
-        //    `t3` is read at `fwd_use` (step 3) and `bwd_use` (step 6) across a 4 MiB peak at
-        //    steps 4..5. Single-step remat of `p3` extends `t2` (+1 MiB, 0 net savings); chained
-        //    remat replays `[p1, p2, p3]` from `t0` and cuts realized peak by 1 MiB.
-        let specs_c = [
-            (4096, false),
-            (1 << 20, true),
-            (1 << 20, true),
-            (1 << 20, true),
-            (64 << 10, true),
-            (4 << 20, true),
-            (64 << 10, true),
-            (4096, false),
-        ];
-        let (mut tc, mut mc): (Vec<_>, Vec<_>) = specs_c.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
-        let mut sc = vec![
-            launch_step("c_p1", vec![0], vec![1]),
-            launch_step("c_p2", vec![1], vec![2]),
-            launch_step("c_p3", vec![2], vec![3]),
-            launch_step("c_fwd", vec![3], vec![4]),
-            launch_step("c_peak_big", vec![4], vec![5]),
-            launch_step("c_peak_anchor", vec![5], vec![6]),
-            launch_step("c_bwd", vec![3, 6], vec![7]),
-        ];
+        // 4. Multi-step chained replay with exact last-use chain scratch across two independent
+        //    6-producer chains: each half runs `t0 -> p1..p6 (six 1 MiB producers) -> fwd (64 KiB)
+        //    -> big (4 MiB) -> anchor (64 KiB) -> bwd(t6, anchor)`. Each peak is 5 MiB + 64 KiB,
+        //    and replaying 6 sequential 1 MiB steps needs at most 2 MiB (1 MiB kept + 1 MiB
+        //    scratch), never 6 MiB, so `advance` cuts BOTH peaks down to 4 MiB + 64 KiB.
+        let mut tc = Vec::new();
+        let mut mc = Vec::new();
+        let (t0, m0) = make_tensor(4096, false);
+        tc.push(t0);
+        mc.push(m0);
+        let mut sc = Vec::new();
+        let mut p6_steps = Vec::new();
+        let push_step = |tc: &mut Vec<Tensor>, mc: &mut Vec<Memory>, sc: &mut Vec<Step>, name: &str, bytes: u64, ws: bool, reads: Vec<usize>| {
+            let id = tc.len();
+            let (t, m) = make_tensor(bytes, ws);
+            tc.push(t);
+            mc.push(m);
+            sc.push(launch_step(name, reads, vec![id]));
+            id
+        };
+        for half in 0..2usize {
+            let mut prev = 0usize;
+            for k in 0..6usize {
+                prev = push_step(&mut tc, &mut mc, &mut sc, &format!("c{half}_p{}", k + 1), 1 << 20, true, vec![prev]);
+            }
+            p6_steps.push(sc.len() - 1);
+            let t_p6 = prev;
+            let tf = push_step(&mut tc, &mut mc, &mut sc, &format!("c{half}_fwd"), 64 << 10, true, vec![t_p6]);
+            let tb = push_step(&mut tc, &mut mc, &mut sc, &format!("c{half}_big"), 4 << 20, true, vec![tf]);
+            let ta = push_step(&mut tc, &mut mc, &mut sc, &format!("c{half}_anc"), 64 << 10, true, vec![tb]);
+            push_step(&mut tc, &mut mc, &mut sc, &format!("c{half}_bwd"), 4096, false, vec![t_p6, ta]);
+        }
         let mut relc = Releases::new(&sc, &tc, &mc, &speeds).expect("chained replay releases");
-        let p3_c = relc.cuts.iter().find(|c| c.producer == 2).expect("p3 cut");
-        assert_eq!(p3_c.chain, vec![0, 1, 2], "p3 must expand backward through p2 and p1 to external t0");
-        assert!(p3_c.moved.is_empty(), "non-deferred chain replays all three steps");
+        for &p6_step in &p6_steps {
+            let p6_cut = relc.cuts.iter().find(|c| c.producer == p6_step).expect("p6 cut");
+            assert_eq!(p6_cut.variants.len(), 2, "must keep both [p6] and [p1..p6] variants");
+            assert_eq!(p6_cut.variants[0].chain, vec![p6_step]);
+            let want_chain: Vec<usize> = (p6_step - 5..=p6_step).collect();
+            assert_eq!(p6_cut.variants[1].chain, want_chain);
+            assert!(p6_cut.variants[1].moved.is_empty());
+            assert_eq!(
+                p6_cut.variants[1].unit.recompute_scratch.map(|(_, _, b)| b),
+                Some(1 << 20),
+                "6-step 1 MiB chain needs only 1 MiB scratch above kept 1 MiB output"
+            );
+        }
         let before_c = evaluate_peak(&relc.problem, &vec![false; relc.cuts.len()]).expect("before chained peak");
         assert_eq!(before_c.peak_bytes, (5 << 20) + (64 << 10));
-        assert!(relc.advance(1 << 20, 0).expect("advance chained replay"));
+        assert!(relc.advance(1 << 20, 0).expect("advance both chained peaks"));
+        for &p6_step in &p6_steps {
+            let p6_cut = relc.cuts.iter().find(|c| c.producer == p6_step).expect("p6 cut");
+            assert_eq!(p6_cut.proposal, Some(0), "both independent peaks must be cut");
+            assert_eq!(p6_cut.active_variant, 1, "both peaks must pick the 6-step chain");
+        }
         relc.install(&mut sc, &mut tc, &mut mc, 0);
         assert_no_use_before_def(&sc, &tc, &[0]);
-        assert_eq!(
-            sc.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "c_p1")).count(),
-            2,
-            "c_p1 must stay for original c_p2 and also replay at c_bwd"
-        );
+        for name in ["c0_p1", "c1_p1"] {
+            assert_eq!(
+                sc.iter().filter(|s| matches!(&s.action, Action::Launch(k) if k.name == name)).count(),
+                2,
+                "{name} must stay for original forward chain and replay before bwd"
+            );
+        }
         assert_eq!(
             sc.iter().filter(|s| s.recomputed).count(),
-            3,
-            "all three replayed chain steps must carry recomputed=true"
+            12,
+            "all 12 replayed chain steps across both halves must carry recomputed=true"
         );
         let after_relc = Releases::new(&sc, &tc, &mc, &speeds).expect("after chained releases");
         let after_c = evaluate_peak(&after_relc.problem, &vec![false; after_relc.cuts.len()]).expect("after chained peak");
         assert_eq!(
             after_c.peak_bytes,
             (4 << 20) + (64 << 10),
-            "chained replay must cut realized peak from 5 MiB + 64 KiB to 4 MiB + 64 KiB"
+            "cutting both 6-step chains must drop realized peak from 5 MiB + 64 KiB to 4 MiB + 64 KiB"
         );
 
         // 5. Zero-cost multi-step deferral: `t0 (ext) -> d_p1 (t1, 1 MiB, sole reader d_p2) ->
@@ -1084,11 +1585,14 @@ mod tests {
         ];
         let mut reld = Releases::new(&sd, &td, &md, &speeds).expect("chained defer releases");
         let d_cut_idx = reld.cuts.iter().position(|c| c.producer == 1).expect("d_p2 cut");
-        assert_eq!(reld.cuts[d_cut_idx].chain, vec![0, 1]);
-        assert_eq!(reld.cuts[d_cut_idx].moved, HashSet::from([0, 1]));
-        assert_eq!(reld.problem.units[d_cut_idx].recompute_cost, 0.0);
+        assert_eq!(reld.cuts[d_cut_idx].variants.len(), 2);
+        assert_eq!(reld.cuts[d_cut_idx].variants[1].chain, vec![0, 1]);
+        assert_eq!(reld.cuts[d_cut_idx].variants[1].moved, HashSet::from([0, 1]));
+        assert_eq!(reld.cuts[d_cut_idx].variants[1].unit.recompute_cost, 0.0);
         let orig_td_len = td.len();
         assert!(reld.advance(1 << 20, 0).expect("advance chained defer"));
+        assert_eq!(reld.cuts[d_cut_idx].active_variant, 1);
+        assert_eq!(reld.problem.units[d_cut_idx].recompute_cost, 0.0);
         reld.install(&mut sd, &mut td, &mut md, 0);
         assert_no_use_before_def(&sd, &td, &[0]);
         assert_eq!(td.len(), orig_td_len, "deferred chain reuses original tensor IDs");
@@ -1140,5 +1644,68 @@ mod tests {
         let after_relg = Releases::new(&sg, &tg, &mg, &speeds).expect("after peak-aware gap releases");
         let after_g = evaluate_peak(&after_relg.problem, &vec![false; after_relg.cuts.len()]).expect("after gap peak");
         assert_eq!(after_g.peak_bytes, (6 << 20) + (64 << 10));
+
+        // 7. Pareto chain alternatives with unused ancestor scratch:
+        //    `A(ext) -> t1 (1 MiB) + t2_unused (4 MiB)`, `P(t1) -> t3 (2 MiB)`,
+        //    `fwd(t3) -> 4 KiB`, `spike(fwd) -> 8 MiB`, `mid(spike) -> 4 KiB`,
+        //    `anc(mid) -> anchor_bytes`, `late(t3, anc) -> out`.
+        //    Baseline peak at `spike` is `10 MiB + 4 KiB`; `[A, P]` has `3 MiB` replay scratch
+        //    (`5 MiB` chain peak - `2 MiB` kept), while `[P]` keeps `t1` (`1 MiB`, `0` scratch).
+        let run_scratch_case = |anchor_bytes: u64, short: u64, want_variant: usize, want_recomputed: usize, want_peak: u64| {
+            let specs = [
+                (4096, false),
+                (1 << 20, true),
+                (4 << 20, true),
+                (2 << 20, true),
+                (4096, true),
+                (8 << 20, true),
+                (4096, true),
+                (anchor_bytes, true),
+                (4096, false),
+            ];
+            let (mut ts, mut ms): (Vec<_>, Vec<_>) = specs.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
+            let mut ss = vec![
+                launch_step("sc_a", vec![0], vec![1, 2]),
+                launch_step("sc_p", vec![1], vec![3]),
+                launch_step("sc_fwd", vec![3], vec![4]),
+                launch_step("sc_spike", vec![4], vec![5]),
+                launch_step("sc_mid", vec![5], vec![6]),
+                launch_step("sc_anc", vec![6], vec![7]),
+                launch_step("sc_late", vec![3, 7], vec![8]),
+            ];
+            let mut rel = Releases::new(&ss, &ts, &ms, &speeds).expect("scratch chain releases");
+            assert_eq!(rel.cuts.len(), 1);
+            assert_eq!(rel.cuts[0].variants.len(), 2);
+            assert_eq!(rel.cuts[0].variants[0].chain, vec![1]);
+            assert_eq!(rel.cuts[0].variants[1].chain, vec![0, 1]);
+            assert_eq!(rel.cuts[0].variants[0].unit.recompute_scratch, None);
+            assert_eq!(rel.cuts[0].variants[1].unit.recompute_scratch.map(|(_, _, b)| b), Some(3 << 20));
+            let before = evaluate_peak(&rel.problem, &[false]).expect("before scratch peak");
+            assert_eq!(before.peak_bytes, (10 << 20) + 4096);
+            assert!(rel.advance(short, 0).expect("advance scratch chain"));
+            assert_eq!(
+                rel.cuts[0].active_variant, want_variant,
+                "anchor={anchor_bytes} short={short}: selected wrong chain variant"
+            );
+            rel.install(&mut ss, &mut ts, &mut ms, 0);
+            assert_no_use_before_def(&ss, &ts, &[0]);
+            assert_eq!(ss.iter().filter(|s| s.recomputed).count(), want_recomputed);
+            let after_rel = Releases::new(&ss, &ts, &ms, &speeds).expect("after scratch releases");
+            let after = evaluate_peak(&after_rel.problem, &vec![false; after_rel.cuts.len()]).expect("after scratch peak");
+            assert_eq!(
+                after.peak_bytes, want_peak,
+                "anchor={anchor_bytes} short={short}: unexpected realized peak"
+            );
+        };
+        // 7a: 6 MiB anchor -> `[A, P]` spikes replay to 11 MiB (> 10 MiB baseline); must keep
+        //     shorter `[P]` at 9 MiB + 4 KiB instead of losing the valid plan.
+        run_scratch_case(6 << 20, 2 << 20, 0, 1, (9 << 20) + 4096);
+        // 7b: 5 MiB anchor -> `[A, P]` spikes replay to 10 MiB (< 10 MiB + 4 KiB, yet worse than
+        //     `[P]`'s 9 MiB + 4 KiB); replay-cap tightening must still pick `[P]`.
+        run_scratch_case(5 << 20, 2 << 20, 0, 1, (9 << 20) + 4096);
+        // 7c: 2 MiB anchor -> ample replay headroom; pick cheaper `[P]` when 1 MiB suffices, and
+        //     full `[A, P]` when 2 MiB is needed to hit 8 MiB + 4 KiB.
+        run_scratch_case(2 << 20, 1 << 20, 0, 1, (9 << 20) + 4096);
+        run_scratch_case(2 << 20, 2 << 20, 1, 2, (8 << 20) + 4096);
     }
 }
