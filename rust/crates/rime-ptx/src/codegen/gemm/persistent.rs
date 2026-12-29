@@ -2220,9 +2220,48 @@ fn build_stage4_hopper_wgmma(
         } else {
             ("", "")
         };
+        let plain_acc_pair = req.accumulate
+            && !is_swiglu
+            && hooked.is_none()
+            && matches!(req.epilogue, GemmEpilogue::Plain)
+            && !spec.epilogue_scales.has_input_scales()
+            && matches!(
+                req.output_dtype,
+                GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+            );
         for s in 0..ep.subtiles {
             let g_start = s * ep_groups;
-            if needs_elem_ep {
+            if plain_acc_pair {
+                let acc_in = acc_in_ptr.expect("accumulate requires acc_in_ptr");
+                for g in g_start..g_start + ep_groups {
+                    let br = g * 4;
+                    body.push(format!("add.u32 %r_gcol, %r_gc0, {};", g * 8));
+                    crate::codegen::gemm::epilogue::emit_accumulated_pair(
+                        &mut body,
+                        (&format!("%f{br}"), &format!("%f{}", br + 1)),
+                        req.output_dtype,
+                        acc_in,
+                        "%r_gr0",
+                        "%p_r0_ok",
+                        "%r_gcol",
+                        "%r_ldo",
+                        "%b_stm0",
+                        &format!("HPA0_{g}"),
+                    );
+                    crate::codegen::gemm::epilogue::emit_accumulated_pair(
+                        &mut body,
+                        (&format!("%f{}", br + 2), &format!("%f{}", br + 3)),
+                        req.output_dtype,
+                        acc_in,
+                        "%r_gr1",
+                        "%p_r1_ok",
+                        "%r_gcol",
+                        "%r_ldo",
+                        "%b_stm0",
+                        &format!("HPA1_{g}"),
+                    );
+                }
+            } else if needs_elem_ep {
                 for g in g_start..g_start + ep_groups {
                     let br = g * 4;
                     for (row_reg, rok, reg_i, coff, tag) in [
@@ -3368,7 +3407,6 @@ fn build_stage4_mma_sync(
         let plain_pair = !is_swiglu
             && hooked.is_none()
             && matches!(req.epilogue, GemmEpilogue::Plain)
-            && !req.accumulate
             && !spec.epilogue_scales.has_input_scales()
             && matches!(
                 req.output_dtype,
@@ -3400,6 +3438,32 @@ fn build_stage4_mma_sync(
                     body.push(format!("and.b32 %r_tmp, %r_tmp, {};", pair_bytes - 1));
                     body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
                     body.push(format!("@!%p_v bra L_{rtag}_SC;"));
+                    if let Some(acc_in) = acc_in_ptr {
+                        body.push(format!("add.u64 %rd_st_tmp, {acc_in}, %rd_ep_off;"));
+                        body.push("cvt.u32.u64 %r_tmp, %rd_st_tmp;".into());
+                        body.push(format!("and.b32 %r_tmp, %r_tmp, {};", pair_bytes - 1));
+                        body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
+                        body.push(format!("@!%p_v bra L_{rtag}_SC;"));
+                        match req.output_dtype {
+                            GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
+                                body.push("ld.global.b32 %b_qpair, [%rd_st_tmp];".into());
+                                crate::codegen::gemm::epilogue::emit_unpack_add_f32_pair(
+                                    &mut body,
+                                    req.output_dtype,
+                                    "",
+                                    "%b_qpair",
+                                    &format!("%f{r0}"),
+                                    &format!("%f{r1}"),
+                                );
+                            }
+                            GemmOutputDType::F32 => {
+                                body.push("ld.global.v2.f32 {%f_ep_tmp, %f_ep_tmp2}, [%rd_st_tmp];".into());
+                                body.push(format!("add.f32 %f{r0}, %f{r0}, %f_ep_tmp;"));
+                                body.push(format!("add.f32 %f{r1}, %f{r1}, %f_ep_tmp2;"));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
                     match req.output_dtype {
                         GemmOutputDType::Bf16 => {
                             body.push(format!("cvt.rn.bf16x2.f32 %b_qpair, %f{r1}, %f{r0};"));
@@ -3426,6 +3490,11 @@ fn build_stage4_mma_sync(
                         body.push("setp.lt.u32 %p_v, %r_tmp, %r_ldo;".into());
                         body.push(format!("and.pred %p_store, {rok}, %p_v;"));
                         body.push(format!("@!%p_store bra L_{rtag}_S{sub};"));
+                        if let Some(acc_in) = acc_in_ptr {
+                            crate::codegen::gemm::epilogue::emit_accumulated(
+                                &mut body, &reg, req.output_dtype, acc_in, rreg, "%r_tmp", "%r_ldo",
+                            );
+                        }
                         emit_epilogue_store_f32(&mut body, &reg, req.output_dtype, "%rd_out", rreg, "%r_tmp", "%r_ldo");
                         body.push(format!("L_{rtag}_S{sub}:"));
                     }

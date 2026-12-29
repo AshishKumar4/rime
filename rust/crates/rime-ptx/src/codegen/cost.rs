@@ -347,11 +347,9 @@ fn blackwell_drain_kind(
         false,
     );
     let elem_bytes = req.output_dtype.element_bytes();
-    let total_bytes = chunk.saturating_mul(elem_bytes);
     let sub_bytes = crate::codegen::gemm::ring::blackwell_smem_coalesced_sub_bytes(
         bw_rb,
-        total_bytes,
-        elem_bytes,
+        chunk,
         plan.tile_m / cta_div,
         req.output_dtype,
         dense_split_k,
@@ -2956,7 +2954,7 @@ fn rank_dense_gemm_tiles_pass(
     };
     let n_fit_cap = narrow_n_fit_cap(&req);
     let k_fit_cap = if req.requested_tile_k == 0 && red_k > 0 {
-        let min_k = if is_mn_tgmm { step_k } else { row_k };
+        let min_k = if is_mn_tgmm || red_k < row_k { step_k } else { row_k };
         red_k.next_multiple_of(step_k).max(min_k)
     } else {
         u32::MAX
@@ -2982,6 +2980,13 @@ fn rank_dense_gemm_tiles_pass(
         && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
         && !req.dtype.is_block_scaled_fp4();
     let out_n = if req.kind.is_tgmm() { req.k } else { req.n };
+    let n_row_bytes = req.dtype.checked_tile_bytes(out_n).unwrap_or(0);
+    let k_row_bytes = req.dtype.checked_tile_bytes(red_k).unwrap_or(0);
+    let min_b_swz = if n_row_bytes >= SwizzleMode::B32.bytes() && k_row_bytes >= SwizzleMode::B32.bytes() {
+        SwizzleMode::B64.bytes().min(n_row_bytes).min(k_row_bytes)
+    } else {
+        0
+    };
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         if !hopper_or_blackwell {
             if ampere_dense_clean && !plan.uses_tma {
@@ -3004,7 +3009,8 @@ fn rank_dense_gemm_tiles_pass(
                 && plan.uses_cta_group_2
                 && plan.tile_m > tile_rows)
             || (req.requested_stages == 0 && bw_c1_ring_starved(plan))
-            || (req.requested_tile_n == 0 && out_n >= 32 && plan.tile_n < 32)
+            || (req.requested_tile_n == 0
+                && ((out_n >= 32 && plan.tile_n < 32) || (out_n >= 16 && plan.tile_n < 16)))
             || plan.tile_n > n_fit_cap
             || plan.tile_k > k_fit_cap
         {
@@ -3024,7 +3030,7 @@ fn rank_dense_gemm_tiles_pass(
                     && (plan.uses_tma || plan.b_uses_tma)
                     && tile_rows > 64
                     && plan.swizzle.bytes() < SwizzleMode::B64.bytes())
-                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes())
+                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < min_b_swz)
         }
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {

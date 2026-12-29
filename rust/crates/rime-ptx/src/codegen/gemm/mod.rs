@@ -13304,7 +13304,7 @@ mod tests {
                 db[c * dk + k] = if c < 64 { 0.5 } else { 1.5 } * if k % 2 == 0 { 1.0 } else { -0.5 };
             }
         }
-        let tma2d = |buf: usize, rows: usize, cols: usize, exp: &crate::codegen::abi::ExpectedTmaSpec| {
+        let tma2d = |buf: usize, rows: usize, cols: usize, exp: &crate::codegen::abi::FormalTmaExpectation| {
             ParamVal::Swizzled(
                 Box::new(ParamVal::Tma2d {
                     buf,
@@ -16603,6 +16603,540 @@ mod tests {
             let bgot = read_bf16s(&bres.buffers[2]);
             for (idx, (&g, &w)) in bgot.iter().zip(&bref).enumerate() {
                 assert!((g - w).abs() <= 0.125, "{label} mismatch at {idx}: got={g} want={w}");
+            }
+        }
+    }
+
+    #[test]
+    fn skinny_lora_tiles_and_bf16_f16_coalesced_accumulate_behavioral() {
+        use crate::codegen::cost::{cheapest_gemm_launch, OperandReadHooks};
+        use crate::codegen::gemm::plan::{derive_gemm_plan_for_b, GemmReads};
+        use crate::codegen::machine::launch::{ParamVal, run_ptx_grid};
+
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+
+        // 1. Skinny-N (r=16, 2r=32) & skinny-K (r=16, 32) tile derivation + CM02 ranking
+        //    across Blackwell sm103 and Hopper sm90 for Dense, GroupedGmm, and GroupedTgmm.
+        for (label, facts) in [("sm103", sm103), ("sm90", sm90)] {
+            for r in [16u32, 32u32] {
+                // Dense A projection: [262144, 2048] @ [2048, r] (b_kn=true)
+                let dense_a = GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    m: 262_144,
+                    n: r,
+                    k: 2048,
+                    persistent: true,
+                    ..base_stage4_req()
+                };
+                let plan_a = derive_gemm_plan_for_b(dense_a, facts, true, GemmReads::NONE)
+                    .unwrap_or_else(|e| panic!("{label} dense A r={r} plan failed: {e:?}"));
+                assert_eq!(plan_a.tile_n, r, "{label} dense A r={r} must not pad tile_n");
+                if r == 16 {
+                    assert_eq!(plan_a.cluster_ctas, 1, "{label} dense A r=16 must stay 1-CTA (B32 swizzle)");
+                }
+                let best_a = cheapest_gemm_launch(
+                    dense_a,
+                    &facts,
+                    (true, 1),
+                    GemmReads::NONE,
+                    OperandReadHooks::NONE,
+                    false,
+                    None,
+                    |_, _| Ok(()),
+                )
+                .unwrap_or_else(|e| panic!("{label} CM02 dense A r={r} failed: {e:?}"));
+                assert_eq!(
+                    best_a.1.tile_n, r,
+                    "{label} CM02 dense A r={r} must keep tile_n={r}, got {}",
+                    best_a.1.tile_n
+                );
+
+                // GroupedGmm A projection: G=256, M=262144, K=2048, N=r (b_kn=true)
+                let grp_a = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    groups: 256,
+                    ..dense_a
+                };
+                let best_ga = cheapest_gemm_launch(
+                    grp_a,
+                    &facts,
+                    (true, 1),
+                    GemmReads::NONE,
+                    OperandReadHooks::NONE,
+                    false,
+                    None,
+                    |_, _| Ok(()),
+                )
+                .unwrap_or_else(|e| panic!("{label} CM02 grouped A r={r} failed: {e:?}"));
+                assert_eq!(best_ga.1.tile_n, r, "{label} CM02 grouped A r={r}");
+
+                // Dense & GroupedGmm B projection: [262144, r] @ [r, 2048] (b_kn=true, accumulate=true)
+                for (klabel, kind, groups) in [
+                    ("dense", GemmKernelKind::Dense, 1u32),
+                    ("grouped", GemmKernelKind::GroupedGmm, 256u32),
+                ] {
+                    let b_req = GemmPlanRequest {
+                        kind,
+                        groups,
+                        m: 262_144,
+                        n: 2048,
+                        k: r,
+                        accumulate: true,
+                        ..dense_a
+                    };
+                    let plan_b = derive_gemm_plan_for_b(b_req, facts, true, GemmReads::NONE)
+                        .unwrap_or_else(|e| panic!("{label} {klabel} B r={r} plan failed: {e:?}"));
+                    assert_eq!(plan_b.tile_k, r, "{label} {klabel} B r={r} must pick tile_k={r}");
+                    let best_b = cheapest_gemm_launch(
+                        b_req,
+                        &facts,
+                        (true, 1),
+                        GemmReads::NONE,
+                        OperandReadHooks::NONE,
+                        false,
+                        None,
+                        |_, _| Ok(()),
+                    )
+                    .unwrap_or_else(|e| panic!("{label} CM02 {klabel} B r={r} failed: {e:?}"));
+                    assert_eq!(
+                        best_b.1.tile_k, r,
+                        "{label} CM02 {klabel} B r={r} must keep tile_k={r}, got {}",
+                        best_b.1.tile_k
+                    );
+                }
+            }
+        }
+        // GroupedTgmm d_A (out_n=16) and d_B (out_m=16, out_n=2048) on Blackwell sm103.
+        let tg_da = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            groups: 256,
+            m: 262_144,
+            n: 2048,
+            k: 16,
+            persistent: true,
+            ..base_stage4_req()
+        };
+        let plan_da = derive_gemm_plan_for_b(tg_da, sm103, false, GemmReads::NONE).unwrap();
+        assert_eq!(plan_da.tile_n, 16, "sm103 TGMM d_A out_n=16 must pick tile_n=16");
+        let tg_db = GemmPlanRequest { n: 16, k: 2048, ..tg_da };
+        let plan_db = derive_gemm_plan_for_b(tg_db, sm103, false, GemmReads::NONE).unwrap();
+        assert_eq!((plan_db.tile_m, plan_db.tile_n), (64, 256), "sm103 TGMM d_B out_m=16 must pick 64x256");
+
+        // Coalesced BF16/F16 accumulate sub-chunk width derives 128 B on Blackwell.
+        assert_eq!(
+            super::ring::blackwell_smem_coalesced_sub_bytes(
+                128, 32, 128, GemmOutputDType::Bf16, false, true, true, false
+            ),
+            128
+        );
+        assert_eq!(
+            super::ring::blackwell_smem_coalesced_sub_bytes(
+                64, 32, 128, GemmOutputDType::F16, false, true, true, false
+            ),
+            64
+        );
+
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        };
+        let read_bf16s = |buf: &[u8]| -> Vec<f32> {
+            buf.chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect()
+        };
+        let f16_bits = |v: f32| -> u16 {
+            let b = v.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+            let frac = (b & 0x007F_FFFF) >> 13;
+            if exp <= 0 {
+                sign
+            } else {
+                sign | ((exp as u16) << 10) | (frac as u16)
+            }
+        };
+        let f16_to_f32 = |h: u16| -> f32 {
+            let sign = u32::from(h & 0x8000) << 16;
+            let exp = u32::from((h >> 10) & 0x1F);
+            let frac = u32::from(h & 0x03FF);
+            if exp == 0 {
+                f32::from_bits(sign)
+            } else {
+                f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
+            }
+        };
+        let f16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|&v| f16_bits(v).to_le_bytes()).collect()
+        };
+        let read_f16s = |buf: &[u8]| -> Vec<f32> {
+            buf.chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect()
+        };
+        let tma_param = |kern: &GeneratedKernel, idx: usize, buf: usize, rows: u32, cols: u32, elem_bytes: u32| {
+            let exp = kern.formal_abi.tma_expectations.iter().find(|t| usize::from(t.param_index) == idx).unwrap();
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows,
+                    cols,
+                    box_rows: exp.box_dim[1],
+                    box_cols: exp.box_dim[0],
+                    elem_bytes,
+                }),
+                exp.swizzle,
+            )
+        };
+        let sm103_4 = NvidiaTargetFacts { multiprocessors: 4, ..sm103 };
+        let sm90_4 = NvidiaTargetFacts { multiprocessors: 4, ..sm90 };
+        let sm80_4 = NvidiaTargetFacts { multiprocessors: 4, ..sm80 };
+
+        // 2. Blackwell sm103 dense BF16 skinny-N (128x16, K=64, b_kn=true) behavioral PTX run.
+        {
+            let (m, n, k) = (128usize, 16usize, 64usize);
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| (((i * 11 + 3) % 7) as f32 - 3.0) * 0.25).collect();
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                persistent: true,
+                requested_stages: 2,
+                requested_splits: 1,
+                ..base_stage4_req()
+            };
+            let plan = derive_gemm_plan_for_b(req, sm103_4, true, GemmReads::NONE).unwrap();
+            assert_eq!((plan.tile_m, plan.tile_n, plan.cluster_ctas), (128, 16, 1));
+            let kern = emit_stage4_gemm_ptx_with_facts(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req,
+                    b_kn: true,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                sm103_4,
+            )
+            .expect("sm103 skinny-N 128x16 b_kn=true must certify");
+            let has_tmap_out = kern.formal_abi.tma_expectations.iter().any(|t| t.param_index == 2);
+            let out_param = if has_tmap_out {
+                ("tmap_out", tma_param(&kern, 2, 2, m as u32, n as u32, 2))
+            } else {
+                ("p_out", ParamVal::Buf(2))
+            };
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [plan.active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("tmap_a", tma_param(&kern, 0, 0, m as u32, k as u32, 2)),
+                    ("tmap_b", tma_param(&kern, 1, 1, k as u32, n as u32, 2)),
+                    out_param,
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
+            );
+            let got = read_bf16s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
+                    assert!(
+                        (got[r * n + c] - want).abs() <= 0.125,
+                        "sm103 skinny-N 128x16 mismatch at ({r},{c}): got={} want={want}",
+                        got[r * n + c]
+                    );
+                }
+            }
+        }
+
+        // 3. Vectorized BF16 & F16 accumulate=true (aliased in-place & disjoint, K=16, b_kn=true
+        //    plus unaligned/odd tail N=34) on Blackwell sm103, Hopper sm90, and Ampere sm80.
+        for (label, target, facts, m, n, k, dtype, out_dtype, b_kn) in [
+            ("sm103_bf16_k16_n64", TargetSm::Sm103a, sm103_4, 128usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, true),
+            ("sm103_f16_k16_n64", TargetSm::Sm103a, sm103_4, 128usize, 64usize, 16usize, MmaDType::F16, GemmOutputDType::F16, true),
+            ("sm103_bf16_k16_odd34", TargetSm::Sm103a, sm103_4, 128usize, 34usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false),
+            ("sm90_bf16_k16_n64", TargetSm::Sm90a, sm90_4, 64usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, true),
+            ("sm80_bf16_k16_n64", TargetSm::Sm80, sm80_4, 64usize, 64usize, 16usize, MmaDType::Bf16, GemmOutputDType::Bf16, false),
+        ] {
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 2) % 9) as f32 - 4.0) * 0.25).collect();
+            let b: Vec<f32> = if b_kn {
+                (0..k * n).map(|i| (((i * 13 + 1) % 9) as f32 - 4.0) * 0.25).collect()
+            } else {
+                (0..n * k).map(|i| (((i * 13 + 1) % 9) as f32 - 4.0) * 0.25).collect()
+            };
+            let init: Vec<f32> = (0..m * n).map(|i| (((i * 3 + 5) % 11) as f32 - 5.0) * 0.5).collect();
+            let mut want = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let prod: f32 = (0..k)
+                        .map(|kk| a[r * k + kk] * if b_kn { b[kk * n + c] } else { b[c * k + kk] })
+                        .sum();
+                    want[r * n + c] = init[r * n + c] + prod;
+                }
+            }
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype,
+                output_dtype: out_dtype,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                accumulate: true,
+                persistent: true,
+                uses_pdl: !matches!(target, TargetSm::Sm80),
+                requested_stages: 2,
+                requested_splits: 1,
+                ..base_stage4_req()
+            };
+            let plan = derive_gemm_plan_for_b(req, facts, b_kn, GemmReads::NONE)
+                .unwrap_or_else(|e| panic!("{label} plan failed: {e:?}"));
+            let kern = emit_stage4_gemm_ptx_with_facts(
+                Stage4GemmSpec {
+                    target_sm: target,
+                    req,
+                    b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+            )
+            .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
+            let is_f16 = matches!(out_dtype, GemmOutputDType::F16);
+            let pack = |v: &[f32]| if is_f16 { f16_bytes(v) } else { bf16_bytes(v) };
+            let unpack = |v: &[u8]| if is_f16 { read_f16s(v) } else { read_bf16s(v) };
+            for aliased in [true, false] {
+                let mut params: Vec<(&str, ParamVal)> = Vec::new();
+                if plan.uses_tma {
+                    params.push(("tmap_a", tma_param(&kern, 0, 0, m as u32, k as u32, 2)));
+                } else {
+                    params.push(("p_a", ParamVal::Buf(0)));
+                }
+                if plan.b_uses_tma {
+                    let b_idx = if plan.uses_tma { 1 } else { 0 };
+                    let (br, bc) = if b_kn { (k as u32, n as u32) } else { (n as u32, k as u32) };
+                    params.push(("tmap_b", tma_param(&kern, b_idx, 1, br, bc, 2)));
+                } else {
+                    params.push(("p_b", ParamVal::Buf(1)));
+                }
+                params.push(("p_acc_in", ParamVal::Buf(2)));
+                params.push(("p_out", ParamVal::Buf(if aliased { 2 } else { 3 })));
+                params.push(("p_m", ParamVal::U32(m as u32)));
+                params.push(("p_n", ParamVal::U32(n as u32)));
+                params.push(("p_k", ParamVal::U32(k as u32)));
+                let mut bufs = vec![pack(&a), pack(&b), pack(&init)];
+                if !aliased {
+                    bufs.push(vec![0u8; m * n * 2]);
+                }
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [plan.active_ctas, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &params,
+                    bufs,
+                );
+                let out_buf = if aliased { &res.buffers[2] } else { &res.buffers[3] };
+                for (idx, (&g, &w)) in unpack(out_buf).iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= 0.25,
+                        "{label} aliased={aliased} mismatch at {idx}: got={g} want={w}"
+                    );
+                }
+            }
+        }
+
+        // 4. GroupedGmm BF16 accumulate=true (K=16, b_kn=true, aliased & disjoint) on sm103 & sm90.
+        let s32_bytes = |vals: &[i32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        for (label, target, facts, m_grp) in [
+            ("sm103_gmm_bf16_k16", TargetSm::Sm103a, sm103_4, 64usize),
+            ("sm90_gmm_bf16_k16", TargetSm::Sm90a, sm90_4, 64usize),
+        ] {
+            let (g, n, k) = (2usize, 64usize, 16usize);
+            let m_tot = g * m_grp;
+            let offsets: [i32; 3] = [0, m_grp as i32, m_tot as i32];
+            let a: Vec<f32> = (0..m_tot * k).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let w: Vec<f32> = (0..g * k * n).map(|i| (((i * 9 + 2) % 7) as f32 - 3.0) * 0.25).collect();
+            let init: Vec<f32> = (0..m_tot * n).map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.5).collect();
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                groups: g as u32,
+                m: m_tot as u32,
+                n: n as u32,
+                k: k as u32,
+                accumulate: true,
+                persistent: true,
+                requested_stages: 2,
+                requested_splits: 1,
+                ..base_stage4_req()
+            };
+            let gspec = GroupedGemmSpec {
+                target_sm: target,
+                req,
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let lp = plan_grouped_gmm_with_facts(gspec, facts)
+                .unwrap_or_else(|e| panic!("{label} plan failed: {e:?}"))
+                .launch_plan
+                .unwrap();
+            let kern = emit_grouped_gmm_ptx_with_facts(gspec, facts)
+                .unwrap_or_else(|e| panic!("{label} emit failed: {e:?}"));
+            let a_exp = kern.formal_abi.tma_expectations[0];
+            let w_exp = kern.formal_abi.tma_expectations[1];
+            for aliased in [true, false] {
+                let mut bufs = vec![bf16_bytes(&a), bf16_bytes(&w), s32_bytes(&offsets), bf16_bytes(&init)];
+                if !aliased {
+                    bufs.push(vec![0u8; m_tot * n * 2]);
+                }
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [lp.active_ctas, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &[
+                        ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: m_tot as u32, cols: k as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle)),
+                        ("tmap_w", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: g as u32, rows: k as u32, cols: n as u32, box_rows: w_exp.box_dim[1], box_cols: w_exp.box_dim[0], elem_bytes: 2 }), w_exp.swizzle)),
+                        ("p_offsets", ParamVal::Buf(2)),
+                        ("p_acc_in", ParamVal::Buf(3)),
+                        ("p_out", ParamVal::Buf(if aliased { 3 } else { 4 })),
+                        ("p_groups", ParamVal::U32(g as u32)),
+                        ("p_n", ParamVal::U32(n as u32)),
+                        ("p_k", ParamVal::U32(k as u32)),
+                        ("p_m_src", ParamVal::U32(m_tot as u32)),
+                        ("p_m_out", ParamVal::U32(m_tot as u32)),
+                    ],
+                    bufs,
+                );
+                let got = read_bf16s(if aliased { &res.buffers[3] } else { &res.buffers[4] });
+                for grp in 0..g {
+                    for r in grp * m_grp..(grp + 1) * m_grp {
+                        for c in 0..n {
+                            let dot: f32 = (0..k).map(|kk| a[r * k + kk] * w[(grp * k + kk) * n + c]).sum();
+                            let want = init[r * n + c] + dot;
+                            assert!(
+                                (got[r * n + c] - want).abs() <= 0.25,
+                                "{label} aliased={aliased} g={grp} ({r},{c}): got={} want={want}",
+                                got[r * n + c]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Blackwell GroupedTgmm BF16 accumulate=true with an empty group + active group
+        //    (aliased in-place empty-group no-op AND out-of-place copy + coalesced add).
+        {
+            let (g, m_tok, n, k) = (2usize, 64usize, 64usize, 64usize);
+            let offsets: [i32; 3] = [0, 0, m_tok as i32]; // group 0 empty, group 1 has 64 tokens
+            let dy: Vec<f32> = (0..m_tok * n).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let x: Vec<f32> = (0..m_tok * k).map(|i| (((i * 5 + 2) % 7) as f32 - 3.0) * 0.25).collect();
+            let init: Vec<f32> = (0..g * n * k).map(|i| (((i * 11 + 3) % 9) as f32 - 4.0) * 0.5).collect();
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                groups: g as u32,
+                m: m_tok as u32,
+                n: n as u32,
+                k: k as u32,
+                accumulate: true,
+                persistent: true,
+                requested_tile_m: 64,
+                requested_tile_n: 64,
+                requested_tile_k: 64,
+                requested_stages: 2,
+                requested_splits: 1,
+                ..base_stage4_req()
+            };
+            let tspec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let lp = plan_grouped_tgmm_with_facts(tspec, sm103_4).unwrap().launch_plan.unwrap();
+            let kern = emit_grouped_tgmm_ptx_with_facts(tspec, sm103_4)
+                .expect("sm103 GroupedTgmm BF16 accumulate must certify");
+            for aliased in [true, false] {
+                let mut bufs = vec![bf16_bytes(&dy), bf16_bytes(&x), s32_bytes(&offsets), bf16_bytes(&init)];
+                if !aliased {
+                    bufs.push(vec![0u8; g * n * k * 2]);
+                }
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [lp.active_ctas, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &[
+                        ("tmap_a", tma_param(&kern, 0, 0, m_tok as u32, n as u32, 2)),
+                        ("tmap_b", tma_param(&kern, 1, 1, m_tok as u32, k as u32, 2)),
+                        ("p_offsets", ParamVal::Buf(2)),
+                        ("p_acc_in", ParamVal::Buf(3)),
+                        ("p_dw", ParamVal::Buf(if aliased { 3 } else { 4 })),
+                        ("p_groups", ParamVal::U32(g as u32)),
+                        ("p_n", ParamVal::U32(n as u32)),
+                        ("p_k", ParamVal::U32(k as u32)),
+                        ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                        ("p_m_src", ParamVal::U32(m_tok as u32)),
+                    ],
+                    bufs,
+                );
+                let got = read_bf16s(if aliased { &res.buffers[3] } else { &res.buffers[4] });
+                for (grp, win) in offsets.windows(2).enumerate() {
+                    for r in (0..n).step_by(7) {
+                        for c in (0..k).step_by(5) {
+                            let dot: f32 = (win[0] as usize..win[1] as usize)
+                                .map(|t| dy[t * n + r] * x[t * k + c])
+                                .sum();
+                            let idx = (grp * n + r) * k + c;
+                            let want = init[idx] + dot;
+                            assert!(
+                                (got[idx] - want).abs() <= 0.25,
+                                "sm103 TGMM BF16 acc aliased={aliased} g={grp} ({r},{c}): got={} want={want}",
+                                got[idx]
+                            );
+                        }
+                    }
+                }
             }
         }
     }
