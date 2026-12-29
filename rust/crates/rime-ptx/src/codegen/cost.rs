@@ -3136,7 +3136,7 @@ fn tma_ring_service(
         0.0
     };
     let step_prod_busy = load_busy_s.max(aux_step_s);
-    let step_prod_done = load_done_s + aux_step_s + aux_bar_s;
+    let step_prod_done = load_done_s.max(aux_step_s + aux_bar_s);
 
     let step_timing = |macs: u64, inst_num: u64, inst_den: u64| -> (f64, bool) {
         let mac_cyc =
@@ -4700,6 +4700,11 @@ fn rank_dense_gemm_tiles_pass(
             || (req.requested_stages == 0 && (bw_c1_ring_starved(plan) || hopper_ring_starved(plan)))
             || (req.requested_tile_n == 0
                 && ((out_n >= 32 && plan.tile_n < 32) || (out_n >= 16 && plan.tile_n < 16)))
+            || (req.requested_tile_k == 0
+                && crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(req, *plan)
+                && req.dtype.is_block_scaled_fp4()
+                && red_k > 128
+                && plan.tile_k < 256)
             || plan.tile_n > n_fit_cap
             || plan.tile_k > k_fit_cap
         {
