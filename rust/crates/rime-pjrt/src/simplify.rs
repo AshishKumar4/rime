@@ -701,7 +701,6 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 seen.clear();
                 transposes.clear();
                 converts.clear();
-                same_bytes.clear();
                 slices.clear();
                 gather_defs.clear();
                 gather_memo.clear();
@@ -739,11 +738,16 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                             })
                         })
                     {
-                        let res_labels: Vec<String> = program
-                            .origins
-                            .get(&res)
-                            .map(|o| o.names.clone())
-                            .unwrap_or_default();
+                        let mut bank_labels: Vec<String> = Vec::new();
+                        for src_val in [op, res] {
+                            if let Some(o) = program.origins.get(&src_val) {
+                                for label in &o.names {
+                                    if !bank_labels.contains(label) {
+                                        bank_labels.push(label.clone());
+                                    }
+                                }
+                            }
+                        }
                         let mut dedup: HashMap<Value, Value> = HashMap::new();
                         let mut pieces_bar = Vec::with_capacity(pieces.len());
                         for (upd, u_start) in pieces {
@@ -751,16 +755,21 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                                 let shape = program.values[upd].clone();
                                 program.values.push(shape);
                                 let v = program.values.len() - 1;
-                                if let Some(mut origin) = program.origins.get(&upd).cloned() {
-                                    for label in &res_labels {
-                                        if !origin.names.contains(label) {
-                                            origin.names.push(label.clone());
+                                if !bank_labels.is_empty() {
+                                    // Merge bank + barrier labels onto the canonical piece root
+                                    // (including any same-bytes reshape root) so `fuse`'s
+                                    // `views.same` barrier aliasing preserves them into `plan::of`.
+                                    let canon_piece = same_bytes.get(&upd).copied().unwrap_or(upd);
+                                    for target in [canon_piece, upd] {
+                                        let entry = program.origins.entry(target).or_default();
+                                        for label in &bank_labels {
+                                            if !entry.names.contains(label) {
+                                                entry.names.push(label.clone());
+                                            }
                                         }
                                     }
-                                    program.origins.insert(v, origin);
-                                } else if !res_labels.is_empty() {
-                                    let mut origin = crate::program::Origin::default();
-                                    origin.names.clone_from(&res_labels);
+                                }
+                                if let Some(origin) = program.origins.get(&upd).cloned() {
                                     program.origins.insert(v, origin);
                                 }
                                 new_operands.push(upd);
@@ -776,6 +785,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     new_operands.push(op);
                     new_results.push(res);
                 }
+                same_bytes.clear();
                 if changed {
                     node.operands = new_operands;
                     node.results = new_results;
