@@ -12173,7 +12173,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         let heavy_surface = spec.surface.dropout.is_some() || spec.surface.bias.is_some() || spec.surface.bias_grads;
         let tight_surface = heavy_surface && (s_regs >= 64 || spec.softcap);
         let s_double_b = (dk_regs + dv_regs + s_regs) < 160 && !tight_surface;
-        let dkv_double_b = (dk_regs + dv_regs) <= 128 && !tight_surface;
+        let dkv_double_b = (dk_regs + dv_regs) < 128 && !tight_surface;
         let dq_double_b = (dk_regs + dv_regs + dq_regs) < 160 && !tight_surface;
         let emit_s_gemm = |body: &mut Vec<String>, first: u32, len: u32| {
             emit_mma_sync_gemm(
