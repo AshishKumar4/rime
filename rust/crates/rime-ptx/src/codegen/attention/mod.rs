@@ -5243,8 +5243,16 @@ fn emit_fwd_check_kv_tile_bits(
     body.extend([
         format!("shr.u32 %r_bt_w0, {kv_reg}, 5;"),
         format!("and.b32 %r_bt_sh, {kv_reg}, 31;"),
+        format!("setp.ne.u32 {out_pred}, %r_bt_sh, 0;"),
         "mov.u32 %r_bt_any, 0;".into(),
         "mul.wide.u32 %rd_bt_wstride, %r_seq_q, 4;".into(),
+        // Compute base pointer for `qi = 0` once and step by `32 * 4 = 128` bytes across `q_iters`.
+        format!("add.u32 %r_bt_q, {q_base_reg}, %r_lane;"),
+        "mul.wide.u32 %rd_bt_tmp, %r_bt_w0, %r_seq_q;".into(),
+        "cvt.u64.u32 %rd_bt_cur, %r_bt_q;".into(),
+        "add.u64 %rd_bt_tmp, %rd_bt_tmp, %rd_bt_cur;".into(),
+        "shl.b64 %rd_bt_tmp, %rd_bt_tmp, 2;".into(),
+        "add.u64 %rd_bt_tmp, %rd_sf_bits, %rd_bt_tmp;".into(),
     ]);
     for qi in 0..q_iters {
         let q_off = qi * 32;
@@ -5264,11 +5272,11 @@ fn emit_fwd_check_kv_tile_bits(
             body.push("setp.lt.u32 %p_bt_qok, %r_bt_q, %r_seq_q;".into());
         }
         body.extend([
-            "mul.wide.u32 %rd_bt_cur, %r_bt_w0, %r_seq_q;".into(),
-            "cvt.u64.u32 %rd_bt_tmp, %r_bt_q;".into(),
-            "add.u64 %rd_bt_cur, %rd_bt_cur, %rd_bt_tmp;".into(),
-            "shl.b64 %rd_bt_cur, %rd_bt_cur, 2;".into(),
-            "add.u64 %rd_bt_cur, %rd_sf_bits, %rd_bt_cur;".into(),
+            if qi == 0 {
+                "mov.u64 %rd_bt_cur, %rd_bt_tmp;".into()
+            } else {
+                format!("add.u64 %rd_bt_cur, %rd_bt_tmp, {};", qi * 128)
+            },
             "setp.lt.u32 %p_bt_ld, %r_bt_w0, %r_sf_words;".into(),
             "and.pred %p_bt_ld, %p_bt_ld, %p_bt_qok;".into(),
             "mov.u32 %r_bt_prev, 0;".into(),
@@ -5280,6 +5288,12 @@ fn emit_fwd_check_kv_tile_bits(
                 format!("add.u32 %r_bt_t, %r_bt_w0, {};", j + 1),
                 "setp.lt.u32 %p_bt_ld, %r_bt_t, %r_sf_words;".into(),
                 "and.pred %p_bt_ld, %p_bt_ld, %p_bt_qok;".into(),
+            ]);
+            if j + 1 == words {
+                // Skip trailing overlap word load when `kv_reg` is 32-aligned (`%r_bt_sh == 0`).
+                body.push(format!("and.pred %p_bt_ld, %p_bt_ld, {out_pred};"));
+            }
+            body.extend([
                 "mov.u32 %r_bt_next, 0;".into(),
                 "@%p_bt_ld ld.global.u32 %r_bt_next, [%rd_bt_cur];".into(),
                 "shf.r.clamp.b32 %r_bt_v, %r_bt_prev, %r_bt_next, %r_bt_sh;".into(),
@@ -14523,11 +14537,11 @@ pub(crate) mod tests {
             }
         }
 
-        // DecodeMerge with an empty split (`partial_lse = -inf`) whose `partial_o` holds NaN must not pollute output.
-        let mut nan_po = vec![0.0f32; batch * hq * sq * splits * dv];
-        for d in 0..dv {
-            nan_po[d] = 2.5 + (d as f32);
-            nan_po[dv + d] = f32::NAN; // split 1 empty
+        // DecodeMerge with an empty split (`partial_lse = -inf`) whose `partial_o` holds NaN must not pollute output,
+        // and a row whose splits are all `-inf` with NaN partials must output zero and `-inf` LSE.
+        let mut nan_po = vec![f32::NAN; batch * hq * sq * splits * dv];
+        for (d, slot) in nan_po.iter_mut().take(dv).enumerate() {
+            *slot = 2.5 + (d as f32);
         }
         let mut nan_plse = vec![f32::NEG_INFINITY; batch * hq * sq * splits];
         nan_plse[0] = 1.0;
@@ -14557,8 +14571,16 @@ pub(crate) mod tests {
             ],
         );
         let nan_out = read_f32s(&nan_mrg.buffers[2]);
+        let nan_lse = read_f32s(&nan_mrg.buffers[3]);
         for (d, &val) in nan_out.iter().enumerate().take(dv) {
             assert!((val - (2.5 + d as f32)).abs() < 1e-5, "NaN leaked from empty split: {val}");
+        }
+        assert!((nan_lse[0] - 1.0).abs() < 1e-5, "active row LSE mismatch: {}", nan_lse[0]);
+        for row in 1..(batch * hq * sq) {
+            assert!(nan_lse[row].is_infinite() && nan_lse[row].is_sign_negative(), "empty row {row} LSE must be -inf, got {}", nan_lse[row]);
+            for d in 0..dv {
+                assert_eq!(nan_out[row * dv + d], 0.0, "empty row {row} col {d} must be 0.0, got {}", nan_out[row * dv + d]);
+            }
         }
     }
 
