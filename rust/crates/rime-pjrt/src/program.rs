@@ -339,7 +339,7 @@ pub enum Op {
 /// Each group takes a consecutive range of rows. A forward product reads
 /// weights in KN order, an input gradient in NK order. A weight gradient
 /// reduces matching token rows of its two operands into one matrix per group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Grouped {
     Forward,
     Input,
@@ -369,7 +369,7 @@ pub struct Gather {
 
 /// Slices put into a tensor, which start where another tensor has it. One that is not inside as a whole is left out as a
 /// whole, as XLA has it and JAX promises; by the text of StableHLO, only its elements outside would be.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Scatter {
     /// StableHLO's guarantee that no two updates write the same result element.
     pub unique: bool,
@@ -393,7 +393,7 @@ pub struct Along {
     pub size: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unary {
     Abs,
     Cbrt,
@@ -446,7 +446,7 @@ pub enum Binary {
     Xor,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Compare {
     Eq,
     Ne,
@@ -457,7 +457,7 @@ pub enum Compare {
 }
 
 /// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Dot {
     pub batch: Vec<(usize, usize)>,
     pub contract: Vec<(usize, usize)>,

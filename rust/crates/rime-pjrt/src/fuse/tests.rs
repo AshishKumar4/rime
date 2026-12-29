@@ -10366,6 +10366,95 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let want = run(&host_flat, &inputs);
         near(&found, &want, &dev_loop);
     }
+
+    // 16. Structured CSE keys in `simplify.rs`: structurally identical composites across distinct
+    //     function IDs deduplicate within a barrier region, do not cross `Op::Barrier`,
+    //     distinguish signed-zero float attributes (`+0.0` vs `-0.0`) and distinct bodies, and
+    //     intern a 20-level diamond composite DAG linearly without exponential re-hashing.
+    {
+        let push_fn = |m: &mut Maker, body: usize, prefix: &str| {
+            m.program.functions.push(crate::program::Function {
+                name: format!("{prefix}_{}", m.program.functions.len()),
+                body,
+                params: vec![crate::program::Param::default()],
+                results: vec![None],
+                spaces: vec![Space::Device],
+            });
+            m.program.functions.len() - 1
+        };
+        let make_unary_fn = |m: &mut Maker, param: Value, dims: &[u64], op: Op| {
+            let body = m.body(&[param]);
+            let arg = m.program.bodies[body].args[0];
+            let res = m.op(body, op, &[arg], (Element::F32, dims));
+            m.program.bodies[body].results = vec![res];
+            push_fn(m, body, "unary_fn")
+        };
+        let call_comp = |m: &mut Maker, body: usize, name: &str, func: usize, arg: Value, dims: &[u64], scale: Option<f64>| {
+            let attrs = scale
+                .map(|s| vec![("scale".into(), crate::program::Setting::Float(s))])
+                .unwrap_or_default();
+            m.op(
+                body,
+                Op::Composite(crate::program::Composite {
+                    name: name.into(),
+                    version: 1,
+                    attrs,
+                    function: func,
+                }),
+                &[arg],
+                (Element::F32, dims),
+            )
+        };
+
+        let mut m = Maker::new(207460);
+        let x = m.param(Element::F32, &[16, 16]);
+        let f_neg1 = make_unary_fn(&mut m, x, &[16, 16], Op::Unary(Unary::Negate));
+        let f_neg2 = make_unary_fn(&mut m, x, &[16, 16], Op::Unary(Unary::Negate));
+        let f_abs = make_unary_fn(&mut m, x, &[16, 16], Op::Unary(Unary::Abs));
+        let c0 = call_comp(&mut m, 0, "custom.unary", f_neg1, x, &[16, 16], Some(0.0));
+        let c1 = call_comp(&mut m, 0, "custom.unary", f_neg2, x, &[16, 16], Some(0.0));
+        let c_neg0 = call_comp(&mut m, 0, "custom.unary", f_neg1, x, &[16, 16], Some(-0.0));
+        let c_abs = call_comp(&mut m, 0, "custom.unary", f_abs, x, &[16, 16], Some(0.0));
+        let bar = m.value(Element::F32, &[16, 16]);
+        m.node(0, Op::Barrier, &[c0], vec![bar]);
+        let c2 = call_comp(&mut m, 0, "custom.unary", f_neg1, x, &[16, 16], Some(0.0));
+        let c3 = call_comp(&mut m, 0, "custom.unary", f_neg2, x, &[16, 16], Some(0.0));
+        let mut prog = m.returns(&[c0, c1, c_neg0, c_abs, bar, c2, c3]);
+        crate::simplify::simplify(&mut prog).expect("structured CSE simplifies");
+        let main = prog.body_of(prog.main);
+        assert_eq!(main.results[0], main.results[1], "identical composite bodies must CSE");
+        assert_ne!(main.results[0], main.results[2], "+0.0 and -0.0 float attrs must not CSE");
+        assert_ne!(main.results[0], main.results[3], "distinct composite bodies must not CSE");
+        assert_ne!(main.results[0], main.results[5], "CSE must not cross Op::Barrier");
+        assert_eq!(main.results[5], main.results[6], "post-barrier identical composites must CSE");
+        let live_comps = main.nodes.iter().filter(|n| matches!(n.op, Op::Composite(_))).count();
+        assert_eq!(live_comps, 4, "expected 4 surviving composites after structured CSE (c0, c_neg0, c_abs, c2)");
+
+        let mut md = Maker::new(207461);
+        let dx = md.param(Element::F32, &[4]);
+        let mut f_a = make_unary_fn(&mut md, dx, &[4], Op::Unary(Unary::Negate));
+        let mut f_b = make_unary_fn(&mut md, dx, &[4], Op::Unary(Unary::Negate));
+        let mut f_c = make_unary_fn(&mut md, dx, &[4], Op::Unary(Unary::Abs));
+        for _ in 0..20 {
+            for func in [&mut f_a, &mut f_b, &mut f_c] {
+                let body = md.body(&[dx]);
+                let a = md.program.bodies[body].args[0];
+                let l = call_comp(&mut md, body, "dag.node", *func, a, &[4], None);
+                let r = call_comp(&mut md, body, "dag.node", *func, a, &[4], None);
+                let s = md.op(body, Op::Binary(Binary::Add), &[l, r], (Element::F32, &[4]));
+                md.program.bodies[body].results = vec![s];
+                *func = push_fn(&mut md, body, "dag_lvl");
+            }
+        }
+        let ra = call_comp(&mut md, 0, "dag.root", f_a, dx, &[4], None);
+        let rb = call_comp(&mut md, 0, "dag.root", f_b, dx, &[4], None);
+        let rc = call_comp(&mut md, 0, "dag.root", f_c, dx, &[4], None);
+        let mut dag_prog = md.returns(&[ra, rb, rc]);
+        crate::simplify::simplify(&mut dag_prog).expect("20-level diamond composite DAG simplifies linearly");
+        let dag_main = dag_prog.body_of(dag_prog.main);
+        assert_eq!(dag_main.results[0], dag_main.results[1], "identical 20-level diamond DAGs must CSE");
+        assert_ne!(dag_main.results[0], dag_main.results[2], "distinct leaf in 20-level DAG must not CSE");
+    }
 }
 
 /// Column-factorized epilogue (`[64, 128] -> [1, 64, 4, 32]` with `[1, 64, 4]` `col: Block(32)`
