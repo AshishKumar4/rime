@@ -3357,9 +3357,22 @@ fn product_price<E>(
         let busiest_total = total_clusters
             .div_ceil(cluster_wave)
             .saturating_mul(first_wave.div_ceil(eff_clusters));
-        // N-tiles repeat periodically every `tiles_n` tiles (1 partial tail per `tiles_n`), so a
-        // CTA stepping `busiest_total` tiles hits at least `busiest_total / tiles_n` partial tiles.
-        let min_rem = busiest_total / tiles_n;
+        // Persistent unswizzled launches step by `stride = active_ctas / cluster_ctas` over
+        // `tiles_n` periodic N-tiles: when `gcd(stride, tiles_n) == 1`, every CTA visits the
+        // partial tail at least once per `tiles_n` steps; otherwise CTAs in full-tile residue
+        // classes (and non-persistent/CLC/swizzled grids) can execute all full tiles (`min_rem = 0`).
+        let min_rem = if plan.persistent && !plan.uses_clc && plan.grid_block_n <= 1 {
+            let mut a = u64::from((plan.active_ctas / plan.cluster_ctas.max(1)).max(1));
+            let mut b = tiles_n;
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            if a == 1 { busiest_total / tiles_n } else { 0 }
+        } else {
+            0
+        };
         let busiest_full = busiest_total.saturating_sub(min_rem).min(total_full);
         let busiest_rem = busiest_total.saturating_sub(busiest_full);
         let mean_cols = f64::from(product.n) / (tiles_n as f64);
