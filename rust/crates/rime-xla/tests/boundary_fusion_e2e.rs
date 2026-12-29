@@ -1334,7 +1334,9 @@ fn weight_only_and_gathered_grouped_gmm_swiglu_bparts2_fusion_e2e() {
 
 #[test]
 fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
-    use rime_ptx::codegen::hooks::{Builder as HookBuilder, Dtype as HookDt};
+    use rime_ptx::codegen::hooks::{
+        Binary as HookBin, Builder as HookBuilder, Dtype as HookDt, Index as HookIdx,
+    };
     let target = DeviceTarget {
         sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
         sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
@@ -1521,7 +1523,6 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
     //     buffer (`scale[512]`), and `first=true` absorbs BOTH `prologue_b` AND epilogue `res` in
     //     exact ABI operand order `[A_f32, W_f32, off, gath, res (ep), scale (pro_a), first]`.
     {
-        use rime_ptx::codegen::hooks::{Axis as HookAxis, Binary as HookBin, Index as HookIdx};
         let mut g = Graph::default();
         let a_f32 = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [64, 512]));
         let w_f32 = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [32, 512, 512]));
@@ -1533,7 +1534,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         let w_bf16 = add_node(&mut g, Op::Convert, vec![w_f32], vec![Shape::new(FusionDtype::Bf16, [32, 512, 512])])[0];
         let mut pb = HookBuilder::new(1);
         let l0 = pb.lane(0).unwrap();
-        let s0 = pb.side(HookDt::Bf16, HookIdx { group: false, row: HookAxis::BROADCAST, col: HookAxis::EACH }).unwrap();
+        let s0 = pb.side(HookDt::Bf16, HookIdx::COL).unwrap();
         let prod = pb.binary(HookBin::Mul, l0, s0).unwrap();
         pb.output(prod, HookDt::Bf16).unwrap();
         let scaled_pro = pb.finish().unwrap().canonical();
@@ -1604,7 +1605,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         let w = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [16, 512, 512]));
         let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [17]));
         let gath = add_param(&mut g, 3, Shape::new(FusionDtype::S32, [64]));
-        let half = add_node(&mut g, Op::Constant(ScalarConst::F32(0.5)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+        let half = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.5)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
         let acc_f = add_node(&mut g, Op::Convert, vec![acc], vec![Shape::new(FusionDtype::F32, [64, 512])])[0];
         let bhalf = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![half], vec![Shape::new(FusionDtype::F32, [64, 512])])[0];
         let scaled = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![acc_f, bhalf], vec![Shape::new(FusionDtype::F32, [64, 512])])[0];
@@ -1687,7 +1688,6 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         }
 
         // Duplicate conflicting `hook` attrs must not be silently normalized by `reuse_add_operand`.
-        use rime_ptx::codegen::hooks::{Binary as HookBin, Index as HookIdx};
         let mut pb = HookBuilder::new(1);
         let l0 = pb.lane(0).unwrap();
         let s0 = pb.side(HookDt::Bf16, HookIdx::ELEMENT).unwrap();
