@@ -874,6 +874,29 @@ impl Executable {
 /// Copies a tensor between row-major order and any other: `strides` are the bytes from each element to the next along
 /// each dimension, from the one at `start`. Calls `copy` with where each run of `count` bytes is in the first and
 /// in the second.
+/// Returns `(outer, run_bytes)` where dimensions `outer..dims.len()` form one contiguous
+/// row-major run of `run_bytes` bytes. Requires `strides.len() == dims.len()` and `!dims.contains(&0)`.
+fn contiguous_suffix(element: Element, dims: &[u64], strides: &[i64]) -> (usize, usize) {
+    let mut run = element.bytes();
+    let mut outer = dims.len();
+    while outer > 0 && (strides[outer - 1] == run as i64 || dims[outer - 1] == 1) {
+        let Some(next) = usize::try_from(dims[outer - 1]).ok().and_then(|d| run.checked_mul(d)) else {
+            break;
+        };
+        outer -= 1;
+        run = next;
+    }
+    (outer, run)
+}
+
+/// Whether `strides` lays out `(element, dims)` as one contiguous row-major byte slice `[0..bytes)`.
+pub(crate) fn is_row_major_contiguous(element: Element, dims: &[u64], strides: &[i64]) -> bool {
+    if strides.len() != dims.len() {
+        return false;
+    }
+    dims.contains(&0) || contiguous_suffix(element, dims, strides).0 == 0
+}
+
 pub(crate) fn strided(
     (element, dims): (Element, &[u64]),
     strides: &[i64],
@@ -886,12 +909,7 @@ pub(crate) fn strided(
         return Ok(());
     }
     // The inner dimensions that are laid out as here are one run.
-    let mut run = element.bytes();
-    let mut outer = dims.len();
-    while outer > 0 && (strides[outer - 1] == run as i64 || dims[outer - 1] == 1) {
-        outer -= 1;
-        run *= dims[outer] as usize;
-    }
+    let (outer, run) = contiguous_suffix(element, dims, strides);
     let mut index = vec![0; outer];
     let mut at = 0;
     loop {
