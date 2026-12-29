@@ -205,7 +205,7 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
         }
     };
     let tensors = sort.of.len();
-    let (body, params) = Body::new(&sort.before, (tensors, tensors), &[], count > i32::MAX as u64, facts.target_sm);
+    let (body, params) = Body::new(&sort.before, (tensors, tensors), &[], count > i32::MAX as u64, facts);
     let offsets = sort.of.iter().scan(0, |next, ty| {
         let own = *next;
         *next += tile * ty.bytes();
