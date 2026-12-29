@@ -2569,5 +2569,50 @@ fn rows_gated_read_gather_row_and_channel_scan_e2e() {
             ]
         );
         compile_admitted_replacement(target, rep_b);
+
+        // 4d. Existing weightless `formed` `mhc_collapsed_norm` (BF16 `y`/`read`, no explicit
+        //     `io_dtype`) + F32 widening `epilogue_hook` must pin `io_dtype="bf16"` so `read`
+        //     remains valid through Stage 4 planning & compilation.
+        let formed_prog_str = {
+            use rime_ptx::codegen::hooks::{Axis, Builder, Dtype as HookDtype, Index};
+            let mut b = Builder::new(0);
+            let s0 = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::EACH }).unwrap();
+            let s1 = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::EACH }).unwrap();
+            b.output(s0, HookDtype::Bf16).unwrap();
+            b.output(s1, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        let mut gw = Graph::default();
+        let pre_w = add_param(&mut gw, 0, Shape::new(FusionDtype::F32, [64, 2]));
+        let fs0 = add_param(&mut gw, 1, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let fs1 = add_param(&mut gw, 2, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let ep_f32 = add_param(&mut gw, 3, Shape::new(FusionDtype::F32, [64, 256]));
+        let mhc_w = add_node(
+            &mut gw,
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(2)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                    ("has_weight".into(), AttrVal::Bool(false)),
+                    ("formed".into(), AttrVal::Str(formed_prog_str)),
+                ],
+            },
+            vec![pre_w, fs0, fs1],
+            vec![
+                Shape::new(FusionDtype::Bf16, [64, 256]),
+                Shape::new(FusionDtype::Bf16, [64, 256]),
+                Shape::new(FusionDtype::F32, [64]),
+            ],
+        );
+        let y32 = add_node(&mut gw, Op::Convert, vec![mhc_w[0]], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let out_f32 = add_node(&mut gw, Op::Binary(BinaryOp::Add), vec![y32, ep_f32], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        gw.outputs = vec![out_f32, mhc_w[1], mhc_w[2]];
+        let plan_w = rewrite_graph_admitted(&gw, target, &cm02).expect("existing weightless formed + f32 epilogue");
+        let [rep_w] = &plan_w.replacements[..] else { panic!("expected 1 replacement: {plan_w:?}") };
+        assert!(rep_w.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+        assert!(rep_w.attrs.iter().any(|(k, v)| k == "io_dtype" && *v == AttrVal::Str("bf16".into())));
+        compile_admitted_replacement(target, rep_w);
     }
 }

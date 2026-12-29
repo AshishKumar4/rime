@@ -7577,4 +7577,267 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn mhc_collapsed_formed_matches_raw_reduction_grouping_bit_for_bit() {
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let make_identity_formed = || {
+            let mut b = Builder::new(0);
+            let s0 = b
+                .side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } })
+                .unwrap();
+            let s1 = b
+                .side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 1, count: 2 } })
+                .unwrap();
+            b.output(s0, HookDtype::Bf16).unwrap();
+            b.output(s1, HookDtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let formed_id = make_identity_formed();
+
+        // Cancellation-sensitive witness: `C = 8` (16B-aligned BF16 vector group) with `pre = [1, 0]`
+        // and `read = [1.0, 2^-12 × 7]` gives `sumsq = 1.0` under 8-wide grouping vs `> 1.0` under
+        // scalar threads; also check unaligned `C = 12` so scalar fallback agrees bit-for-bit too.
+        for &(cols, accurate) in &[(8usize, true), (8, false), (12, true)] {
+            let rows = 2usize;
+            let streams = 2usize;
+            let mut st_f32 = vec![0.0f32; rows * streams * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v0 = if c == 0 {
+                        if r == 0 { 1.0f32 } else { 2.0f32 }
+                    } else {
+                        2.0f32.powi(-12)
+                    };
+                    st_f32[(r * streams) * cols + c] = bf16_to_f32(f32_to_bf16(v0));
+                    st_f32[(r * streams + 1) * cols + c] =
+                        bf16_to_f32(f32_to_bf16(((r + c) % 5) as f32 * 0.25));
+                }
+            }
+            let pre_f32: Vec<f32> = vec![1.0, 0.0, 1.0, 0.0];
+            let w_f32: Vec<f32> = (0..cols).map(|c| bf16_to_f32(f32_to_bf16(1.0 + (c as f32) * 0.0625))).collect();
+            let dy_f32: Vec<f32> = (0..rows * cols)
+                .map(|i| bf16_to_f32(f32_to_bf16(if i % cols == 0 { 1.0 } else { 2.0f32.powi(-12) })))
+                .collect();
+
+            let fwd_spec = MhcCollapsedNormSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::Bf16,
+                streams: streams as u32,
+                has_weight: true,
+                weight_offset: false,
+                after_cast: false,
+                backward: false,
+                has_read_cotangent: false,
+                accurate,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: cols as u32,
+            };
+            let kf_raw = emit_mhc_collapsed_norm_ptx_with_facts(fwd_spec, b200).unwrap();
+            let kf_formed = emit_mhc_collapsed_norm_ptx_hooked(
+                fwd_spec,
+                CollapsedHooks { formed: Some(&formed_id), ..Default::default() },
+                b200,
+            )
+            .unwrap();
+            let st_b = bf16_bytes(&st_f32);
+            let pre_b = f32_bytes(&pre_f32);
+            let w_b = bf16_bytes(&w_f32);
+            let dy_b = bf16_bytes(&dy_f32);
+
+            let rf_raw = run_ptx_grid(
+                &kf_raw.ptx_text,
+                [rows as u32, 1],
+                kf_raw.threads_per_block,
+                kf_raw.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_y", ParamVal::Buf(3)),
+                    ("p_read", ParamVal::Buf(4)),
+                    ("p_msq", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(0.0)),
+                ],
+                vec![
+                    st_b.clone(),
+                    pre_b.clone(),
+                    w_b.clone(),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * 4],
+                ],
+            );
+            let rf_formed = run_ptx_grid(
+                &kf_formed.ptx_text,
+                [rows as u32, 1],
+                kf_formed.threads_per_block,
+                kf_formed.smem_bytes,
+                &[
+                    ("p_pre", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_hook_a0", ParamVal::Buf(2)),
+                    ("p_hook_a1", ParamVal::Buf(2)),
+                    ("p_y", ParamVal::Buf(3)),
+                    ("p_read", ParamVal::Buf(4)),
+                    ("p_msq", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(0.0)),
+                ],
+                vec![
+                    pre_b.clone(),
+                    w_b.clone(),
+                    st_b.clone(),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * 4],
+                ],
+            );
+            assert_eq!(rf_formed.buffers[3], rf_raw.buffers[3], "fwd y bits mismatch (cols={cols}, acc={accurate})");
+            assert_eq!(rf_formed.buffers[4], rf_raw.buffers[4], "fwd read bits mismatch (cols={cols}, acc={accurate})");
+            assert_eq!(rf_formed.buffers[5], rf_raw.buffers[5], "fwd msq bits mismatch (cols={cols}, acc={accurate})");
+            if cols == 8 && accurate {
+                // Under 8-wide grouping, `1 + 7 * 2^-24 == 1.0`, so `msq[0] == 1.0 / 8.0`.
+                assert_eq!(read_f32s(&rf_formed.buffers[5])[0], 0.125f32);
+            }
+
+            // Backward raw vs `formed` bit-for-bit equality (same `vlen_bwd` grouping).
+            let bwd_spec = MhcCollapsedNormSpec { backward: true, ..fwd_spec };
+            let kb_raw = emit_mhc_collapsed_norm_ptx_with_facts(bwd_spec, b200).unwrap();
+            let kb_formed = emit_mhc_collapsed_norm_ptx_hooked(
+                bwd_spec,
+                CollapsedHooks { formed: Some(&formed_id), ..Default::default() },
+                b200,
+            )
+            .unwrap();
+            let msq_b = rf_raw.buffers[5].clone();
+            let rb_raw = run_ptx_grid(
+                &kb_raw.ptx_text,
+                [rows as u32, 1],
+                kb_raw.threads_per_block,
+                kb_raw.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_dy", ParamVal::Buf(2)),
+                    ("p_msq", ParamVal::Buf(3)),
+                    ("p_w", ParamVal::Buf(4)),
+                    ("p_dstreams", ParamVal::Buf(5)),
+                    ("p_dpre", ParamVal::Buf(6)),
+                    ("p_dw", ParamVal::Buf(7)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    st_b.clone(),
+                    pre_b.clone(),
+                    dy_b.clone(),
+                    msq_b.clone(),
+                    w_b.clone(),
+                    vec![0u8; st_b.len()],
+                    vec![0u8; pre_b.len()],
+                    vec![0u8; rows * cols * 4],
+                ],
+            );
+            let rb_formed = run_ptx_grid(
+                &kb_formed.ptx_text,
+                [rows as u32, 1],
+                kb_formed.threads_per_block,
+                kb_formed.smem_bytes,
+                &[
+                    ("p_pre", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_msq", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_hook_a0", ParamVal::Buf(4)),
+                    ("p_hook_a1", ParamVal::Buf(4)),
+                    ("p_dstreams", ParamVal::Buf(5)),
+                    ("p_dpre", ParamVal::Buf(6)),
+                    ("p_dw", ParamVal::Buf(7)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    pre_b.clone(),
+                    dy_b.clone(),
+                    msq_b.clone(),
+                    w_b.clone(),
+                    st_b.clone(),
+                    vec![0u8; st_b.len()],
+                    vec![0u8; pre_b.len()],
+                    vec![0u8; rows * cols * 4],
+                ],
+            );
+            assert_eq!(rb_formed.buffers[5], rb_raw.buffers[5], "bwd dstreams bits mismatch (cols={cols}, acc={accurate})");
+            assert_eq!(rb_formed.buffers[6], rb_raw.buffers[6], "bwd dpre bits mismatch (cols={cols}, acc={accurate})");
+            assert_eq!(rb_formed.buffers[7], rb_raw.buffers[7], "bwd dw bits mismatch (cols={cols}, acc={accurate})");
+
+            // Vectorized backward `formed + cotangent` (`Parted` + `RowSums`) matches raw `dstreams`
+            // and `dpre`/`dw` bit-for-bit.
+            let cot_prog = {
+                let mut b = Builder::new(2);
+                let l0 = b.lane(0).unwrap();
+                let l1 = b.lane(1).unwrap();
+                let sc = b.constant(1.0).unwrap();
+                let p0 = b.binary(Binary::Mul, l0, sc).unwrap();
+                let p1 = b.binary(Binary::Mul, l1, sc).unwrap();
+                b.output(p0, HookDtype::Bf16).unwrap();
+                b.output(p1, HookDtype::Bf16).unwrap();
+                b.output(l0, HookDtype::F32).unwrap();
+                b.output(l1, HookDtype::F32).unwrap();
+                b.finish().unwrap()
+            };
+            let cot_outs = [CollapsedHookOut::Parted(HookDtype::Bf16), CollapsedHookOut::RowSums(HookDtype::F32)];
+            let kb_both = emit_mhc_collapsed_norm_ptx_hooked(
+                bwd_spec,
+                CollapsedHooks {
+                    formed: Some(&formed_id),
+                    cotangent: Some((&cot_prog, &cot_outs)),
+                    epilogue: None,
+                },
+                b200,
+            )
+            .unwrap();
+            let rb_both = run_ptx_grid(
+                &kb_both.ptx_text,
+                [rows as u32, 1],
+                kb_both.threads_per_block,
+                kb_both.smem_bytes,
+                &[
+                    ("p_pre", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_msq", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_hook_a0", ParamVal::Buf(4)),
+                    ("p_hook_a1", ParamVal::Buf(4)),
+                    ("p_dpre", ParamVal::Buf(5)),
+                    ("p_dw", ParamVal::Buf(6)),
+                    ("p_hook_o0", ParamVal::Buf(7)),
+                    ("p_hook_o1", ParamVal::Buf(8)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    pre_b,
+                    dy_b,
+                    msq_b,
+                    w_b,
+                    st_b.clone(),
+                    vec![0u8; rows * streams * 4],
+                    vec![0u8; rows * cols * 4],
+                    vec![0u8; st_b.len()],
+                    vec![0u8; rows * streams * 4],
+                ],
+            );
+            assert_eq!(rb_both.buffers[5], rb_raw.buffers[6], "bwd formed+cot dpre bits mismatch (cols={cols})");
+            assert_eq!(rb_both.buffers[6], rb_raw.buffers[7], "bwd formed+cot dw bits mismatch (cols={cols})");
+            assert_eq!(rb_both.buffers[7], rb_raw.buffers[5], "bwd formed+cot parted dstreams bits mismatch (cols={cols})");
+        }
+    }
 }

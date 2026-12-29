@@ -339,7 +339,17 @@ pub fn fuse_row_hooks(
                 }
             }
             "rime.row_norm_fwd" => try_fuse_row_norm_fwd(ctx, node.id, attrs),
-            "rime.mhc_collapsed_norm" => try_fuse_mhc_collapsed_norm(ctx, node.id, attrs),
+            "rime.mhc_collapsed_norm" => {
+                // Candidates are checked against `admit` inside `try_fuse_mhc_collapsed_norm` so
+                // single-arm fallbacks run if the outer admission rejects a combined fusion.
+                if let Some(rep) = try_fuse_mhc_collapsed_norm(ctx, node.id, attrs, admit) {
+                    for &nid in &rep.replaced_nodes {
+                        claimed.insert(nid);
+                    }
+                    out.push(rep);
+                }
+                continue;
+            }
             "rime.gated_read" => try_fuse_gated_read(ctx, node.id, attrs),
             "rime.mhc_stream_mix" => {
                 TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
@@ -1907,6 +1917,7 @@ fn try_fuse_mhc_collapsed_norm(
     ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
+    admit: &dyn Fn(&Replacement) -> bool,
 ) -> Option<Replacement> {
     let RowHookCtx { graph, index, target, options, claimed } = ctx;
     let parsed = parse_mhc_collapsed_attrs(orig_attrs)?;
@@ -2121,11 +2132,14 @@ fn try_fuse_mhc_collapsed_norm(
             let insert_at = orig_base_len.checked_sub(1)?;
             operands.splice(insert_at..insert_at, pro.compiled.sides.iter().cloned());
             set_attr(&mut attrs, "formed", AttrVal::Str(pro.compiled.program.canonical()));
-            // Pin `io_dtype` explicitly so removing `operands[0]` (`streams`) never shifts inference
-            // when `w` or `dy` carries a distinct dtype.
-            set_attr(&mut attrs, "io_dtype", AttrVal::Str(io_dtype.tag().to_owned()));
             replaced_nodes.extend(&pro.nodes);
             estimated_saved_seconds += *saved;
+        }
+        if formed_arm.is_some() || has_orig_formed {
+            // Pin `io_dtype` explicitly whenever `formed` is present so removing `streams` or
+            // widening `results[0]` on an existing weightless `formed` composite never shifts
+            // `stage4_rows.rs` `io_dtype` inference.
+            set_attr(&mut attrs, "io_dtype", AttrVal::Str(io_dtype.tag().to_owned()));
         }
 
         if let Some((region, compiled, saved)) = fwd_ep_arm {
@@ -2204,9 +2218,22 @@ fn try_fuse_mhc_collapsed_norm(
         ))
     };
 
-    build_candidate(true, true)
-        .or_else(|| build_candidate(true, false))
-        .or_else(|| build_candidate(false, true))
+    let has_formed = new_formed.is_some();
+    let has_downstream = new_fwd_ep.is_some() || new_bwd_cot.is_some();
+    let order: &[(bool, bool)] = match (has_formed, has_downstream) {
+        (true, true) => &[(true, true), (true, false), (false, true)],
+        (true, false) => &[(true, false)],
+        (false, true) => &[(false, true)],
+        (false, false) => &[],
+    };
+    for &(use_formed, use_downstream) in order {
+        if let Some(rep) = build_candidate(use_formed, use_downstream)
+            && admit(&rep)
+        {
+            return Some(rep);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

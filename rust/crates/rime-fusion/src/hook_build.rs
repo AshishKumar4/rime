@@ -740,12 +740,13 @@ fn resolve_parted_side_index(
         && parted_grid.matches_parted_grid(cur_sh, streams)
     {
         let raw_src = graph.node(pid).operands[0];
+        let raw_src_sh = graph.value_shape(raw_src);
         let src = unwrap_unit_shape_and_widen(graph, index, raw_src);
-        let src_sh = graph.value_shape(src);
-        if src_sh.dims.is_empty() || src_sh.dims.iter().all(|&d| d == 1) {
+        if raw_src_sh.dims.is_empty() || raw_src_sh.dims.iter().all(|&d| d == 1) {
             return Some((src, Index::SCALAR, vec![1]));
         }
-        // Check broadcast directly into `[row_dims..., S, C]` (explicit stream & column axes).
+        // Check broadcast directly into `[row_dims..., S, C]` (explicit stream & column axes),
+        // classifying `dims` against the raw broadcast operand shape BEFORE peeling reshapes.
         if cur_sh.rank() >= 2
             && cur_sh.dims[cur_sh.rank() - 1] == cols
             && cur_sh.dims[cur_sh.rank() - 2] == s_u64
@@ -759,7 +760,7 @@ fn resolve_parted_side_index(
             let mut prev_dst: Option<usize> = None;
             let mut ok = true;
             for (src_axis, &dst_axis) in dims.iter().enumerate() {
-                let d = match src_sh.dims.get(src_axis).copied() {
+                let d = match raw_src_sh.dims.get(src_axis).copied() {
                     Some(d) => d,
                     None => {
                         ok = false;
@@ -838,7 +839,7 @@ fn resolve_parted_side_index(
         if cur_sh.rank() == 2
             && cur_sh.dims == [parted_grid.rows, parted_grid.cols]
             && dims.as_slice() == [0]
-            && src_sh.dims.as_slice() == [parted_grid.rows]
+            && raw_src_sh.dims.as_slice() == [parted_grid.rows]
         {
             return Some((src, Index::ROW, vec![parted_grid.rows]));
         }

@@ -2283,6 +2283,87 @@ mod tests {
             assert_eq!(rep.replaced_nodes.len(), 10);
         }
         {
+            // Value-level broadcast classification witness (`R = S = 4`):
+            // `scale[4, 1] -> Reshape([1, 4]) -> Broadcast(dims=[0, 1]) -> [4, 4, 8]` must index
+            // `scale[s]` (`row: Broadcast, col: Slot { at: s, count: 4 }`), NOT `scale[r]` (`ROW`).
+            use rime_ptx::codegen::hooks::{Axis, Binary, Node as HookNode, Program as HookProgram};
+            let (rows, streams, cols) = (4usize, 4usize, 8usize);
+            let mut g = Graph::default();
+            let prev = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let scale = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [4, 1])]).1[0];
+            let pre = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 4])]).1[0];
+            let w = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [8])]).1[0];
+            let sc_14 = g.push_node(Op::Reshape, vec![scale], vec![Shape::new(Dtype::F32, [1, 4])]).1[0];
+            let sc_bc = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![sc_14], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let mul = g.push_node(Op::Binary(BinaryOp::Mul), vec![prev, sc_bc], vec![Shape::new(Dtype::F32, [4, 4, 8])]).1[0];
+            let flat = g.push_node(Op::Reshape, vec![mul], vec![Shape::new(Dtype::F32, [4, 32])]).1[0];
+            let (_, mhc) = g.push_node(
+                Op::Composite {
+                    name: "rime.mhc_collapsed_norm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("streams".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(false)),
+                        ("has_weight".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![flat, pre, w],
+                vec![
+                    Shape::new(Dtype::F32, [4, 8]),
+                    Shape::new(Dtype::F32, [4, 8]),
+                    Shape::new(Dtype::F32, [4]),
+                ],
+            );
+            g.outputs = vec![mhc[0], mhc[1], mhc[2]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 formed replacement") };
+            let formed_str = rep
+                .attrs
+                .iter()
+                .find_map(|(k, v)| match (k.as_str(), v) {
+                    ("formed", AttrVal::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .expect("formed attr");
+            let prog = HookProgram::parse(formed_str).expect("valid formed program");
+            let formed_ops = &rep.operands[2..];
+            assert_eq!(formed_ops.len(), prog.sides().len());
+
+            // Evaluate the emitted `formed` program over concrete `prev` and `scale = [1, 2, 3, 4]`.
+            let prev_vals: Vec<f32> = (0..rows * streams * cols).map(|i| (i + 1) as f32).collect();
+            let scale_vals: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let mut vals: Vec<f32> = Vec::with_capacity(prog.nodes().len());
+                    for node in prog.nodes() {
+                        let v = match *node {
+                            HookNode::Side(si) => {
+                                let side = prog.sides()[usize::from(si)];
+                                let val_id = formed_ops[usize::from(si)].value.unwrap();
+                                match (val_id, side.index.row, side.index.col) {
+                                    (id, Axis::Block(1), Axis::Part { at, count }) if id == prev && count == 4 => {
+                                        prev_vals[(r * streams + usize::from(at)) * cols + c]
+                                    }
+                                    (id, Axis::Broadcast, Axis::Slot { at, count }) if id == scale && count == 4 => {
+                                        scale_vals[usize::from(at)]
+                                    }
+                                    other => panic!("unexpected side indexing (row/stream swap?): {other:?}"),
+                                }
+                            }
+                            HookNode::Binary(Binary::Mul, a, b) => vals[a.index()] * vals[b.index()],
+                            other => panic!("unexpected formed node {other:?}"),
+                        };
+                        vals.push(v);
+                    }
+                    for s in 0..streams {
+                        let got = vals[prog.outputs()[s].value.index()];
+                        let want = prev_vals[(r * streams + s) * cols + c] * scale_vals[s];
+                        assert_eq!(got, want, "value mismatch at (r={r}, s={s}, c={c})");
+                    }
+                }
+            }
+        }
+        {
             // Forward `jnp.stack` (`Concatenate`) `formed=` composed with downstream `epilogue_hook=`.
             let mut g = Graph::default();
             let s0 = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]).1[0];
@@ -2326,6 +2407,22 @@ mod tests {
                 vec![Some(pre), Some(w), Some(s0), Some(s1), Some(s2), Some(s3), Some(ep_s)]
             );
             assert_eq!(rep.replaced_nodes.len(), 8);
+
+            // Outer `admit` rejecting combined `formed + epilogue_hook` must fall back to
+            // single-arm `formed` without calling `admit` more than once per unique candidate.
+            let seen_calls = std::cell::RefCell::new(Vec::<(bool, bool)>::new());
+            let fallback_plan = rewrite_graph_with_admit(&g, facts, &RewriteOptions::default(), &|cand| {
+                let f = cand.attrs.iter().any(|(k, _)| k == "formed");
+                let e = cand.attrs.iter().any(|(k, _)| k == "epilogue_hook");
+                seen_calls.borrow_mut().push((f, e));
+                !(f && e)
+            });
+            let [fb_rep] = &fallback_plan.replacements[..] else {
+                panic!("expected single-arm formed fallback when outer admit rejects combined");
+            };
+            assert!(fb_rep.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(!fb_rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+            assert_eq!(seen_calls.into_inner(), vec![(true, true), (true, false)]);
         }
         {
             // Negative controls: escaping streams, pure-reshape-only streams, duplicate attrs,
