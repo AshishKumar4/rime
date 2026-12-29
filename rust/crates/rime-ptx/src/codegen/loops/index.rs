@@ -128,8 +128,16 @@ impl Index {
         self.terms.iter().map(|(of, by)| atom(of) * by).sum::<i64>() + self.constant
     }
 
+    /// If `self` is `Dim(dim) + constant` (unit stride along one counter), returns `(dim, constant)`.
+    pub fn dim_offset(&self) -> Option<(usize, i64)> {
+        match self.terms.as_slice() {
+            [(Atom::Dim(dim), 1)] => Some((*dim, self.constant)),
+            _ => None,
+        }
+    }
+
     /// The least and the most it can be in a loop of `extents`.
-    pub(super) fn bounds(&self, extents: &[u64]) -> (i128, i128) {
+    pub fn bounds(&self, extents: &[u64]) -> (i128, i128) {
         let mut bounds = (i128::from(self.constant), i128::from(self.constant));
         for (atom, by) in &self.terms {
             let most = match atom {
@@ -234,6 +242,29 @@ impl Index {
         Some(own.map_or(0, |(_, by)| *by))
     }
 
+    /// Width of the warp-shared fold axis selected after `Part::simplify` coalesces every
+    /// adjacent fold group that all `accesses` step through as one, returning `Some(width)` only
+    /// when the chosen (longest, innermost on ties — matching `write::shared_fold_axis`) group
+    /// has unit stride (`factor == Some(1)`) in `self`.
+    pub fn shared_fold_unit_width(&self, offset: usize, dims: &[u64], accesses: &[Self]) -> Option<u64> {
+        let mut groups: Vec<(usize, u64)> = Vec::new();
+        for (i, &extent) in dims.iter().enumerate().filter(|(_, e)| **e > 1) {
+            let dim = offset + i;
+            let joins = groups.last().is_some_and(|&(outer, _)| {
+                accesses.iter().all(|at| at.is_one(outer, dim, extent))
+            });
+            if joins {
+                let last = groups.last_mut().expect("nonempty group");
+                last.0 = dim;
+                last.1 = last.1.checked_mul(extent)?;
+            } else {
+                groups.push((dim, extent));
+            }
+        }
+        let &(inner_dim, width) = groups.iter().max_by_key(|&&(_, extent)| extent)?;
+        (self.factor(inner_dim) == Some(1)).then_some(width)
+    }
+
     /// Width of the unit-stride output run after the neighbouring
     /// dimensions of `dims` that all accesses count together coalesce.
     /// A batch dimension separated by the reduction is not part of a row.
@@ -244,7 +275,7 @@ impl Index {
         let mut width = dims[inner];
         for outer in varying {
             if !accesses.iter().all(|at| at.is_one(outer, inner, dims[inner])) { break; }
-            width *= dims[outer];
+            width = width.checked_mul(dims[outer])?;
             inner = outer;
         }
         Some(width)
@@ -262,7 +293,7 @@ impl Index {
     }
 
     /// Itself with each counter replaced as `to` says, in a loop that then has other `extents`.
-    pub(super) fn with_dims(&self, to: &impl Fn(usize) -> Self, extents: &[u64]) -> Self {
+    pub fn with_dims(&self, to: &impl Fn(usize) -> Self, extents: &[u64]) -> Self {
         let mut found = Self::constant(self.constant);
         for (atom, by) in &self.terms {
             let new = match atom {
@@ -351,6 +382,35 @@ impl Index {
     /// Same affine terms with top-level `constant` cleared, for structural matching.
     pub(super) fn without_constant(&self) -> Self {
         Self { terms: self.terms.clone(), constant: 0 }
+    }
+
+    /// Whether `self` (over `ext_a`) and `other` (over `ext_b`) can never evaluate to the same
+    /// linear element index for any valid counters or starts, proved via range or modular residue
+    /// disjointness (e.g. two halves `[0..64)` and `[64..128)` of a strided `[B, H, 128]` tensor).
+    pub(super) fn disjoint(&self, ext_a: &[u64], other: &Self, ext_b: &[u64]) -> bool {
+        let (lo_a, hi_a) = self.bounds(ext_a);
+        let (lo_b, hi_b) = other.bounds(ext_b);
+        if hi_a < lo_b || hi_b < lo_a {
+            return true;
+        }
+        let remainder = |idx: &Self, m: i64| Self {
+            terms: idx.terms.iter().filter(|(_, by)| by % m != 0).cloned().collect(),
+            constant: idx.constant.rem_euclid(m),
+        };
+        let moduli = self
+            .terms
+            .iter()
+            .chain(&other.terms)
+            .filter_map(|(_, by)| i64::try_from(by.unsigned_abs()).ok().filter(|&m| m > 1));
+        for m in moduli {
+            let (ra_lo, ra_hi) = remainder(self, m).bounds(ext_a);
+            let (rb_lo, rb_hi) = remainder(other, m).bounds(ext_b);
+            let m128 = i128::from(m);
+            if ra_lo >= 0 && ra_hi < m128 && rb_lo >= 0 && rb_hi < m128 && (ra_hi < rb_lo || rb_hi < ra_lo) {
+                return true;
+            }
+        }
+        false
     }
 }
 

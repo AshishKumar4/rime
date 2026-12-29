@@ -2312,13 +2312,10 @@ fn a_rows_norm_and_what_is_divided_by_it_are_one_launch() {
     near(&found, &want, &compiled);
 }
 
-/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
-/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
-#[test]
-fn a_softmax_is_two_launches() {
-    let mut maker = Maker::new(5);
-    let x = maker.param(Element::F32, &[16, 300]);
-    let of = (Element::F32, &[16, 300][..]);
+fn softmax_program(rows: u64, cols: u64, seed: u64) -> (Program, Random) {
+    let mut maker = Maker::new(seed);
+    let x = maker.param(Element::F32, &[rows, cols]);
+    let of = (Element::F32, &[rows, cols][..]);
     let largest = maker.reduce(0, x, &[1], Binary::Maximum, -1_000_000);
     let largest = maker.op(0, Op::Broadcast { dims: vec![0] }, &[largest], of);
     let less = maker.op(0, Op::Binary(Binary::Subtract), &[x, largest], of);
@@ -2326,8 +2323,15 @@ fn a_softmax_is_two_launches() {
     let sums = maker.reduce(0, exps, &[1], Binary::Add, 0);
     let sums = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], of);
     let y = maker.op(0, Op::Binary(Binary::Divide), &[exps, sums], of);
-    let program = maker.returns(&[y]);
-    let (compiled, found, want) = both(&program, &mut maker.random);
+    (maker.returns(&[y]), maker.random)
+}
+
+/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
+/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
+#[test]
+fn a_softmax_is_two_launches() {
+    let (program, mut random) = softmax_program(16, 300, 5);
+    let (compiled, found, want) = both(&program, &mut random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
     assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
     near(&found, &want, &compiled);
@@ -7380,49 +7384,54 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
         let keep_bc = la.beside(lb_bc, &[0]);
         assert_eq!(keep_bc.parts.len(), 2, "Bitcast(Load) pure copy part must stay separate for assembly elision");
 
-        // Alignment-sensitive mixed-width pair: `[1024, 12]` F32 `x + bias[12]` (vectorizes at 4)
-        // beside BF16 `x - bias[12]` (12 % 8 != 0, scalar) must NOT merge and force F32 scalar.
-        let mdims = vec![1024, 12];
-        let mat = rime_xla::loops::Index::ravel(&[rime_xla::loops::Index::dim(0), rime_xla::loops::Index::dim(1)], &mdims);
-        let bias_at = rime_xla::loops::Index::dim(1);
-        let bx = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 1024 * 12 };
-        let bbias = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 12 };
-        let bbf = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::Bf16, count: 1024 * 12 };
-        let lf32 = rime_xla::loops::Loops {
-            inputs: vec![bx, bbias],
-            outputs: vec![bx],
-            parts: vec![rime_xla::loops::Part {
-                dims: mdims.clone(),
-                nodes: vec![
-                    rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
-                    rime_xla::loops::Node::Load { input: 1, at: bias_at.clone() },
-                    rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Add, 0, 1),
-                ],
-                fold: None,
-                stores: vec![rime_xla::loops::Store { output: 0, at: mat.clone(), of: 2, when: None, by: None, unique: false }],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
+        // Alignment-sensitive mixed-width pairs:
+        // - `[1024, 12]` F32 (`lanes = 4`, 16B `v4.b32`) + BF16 (`lanes = 4`, 8B `v2.b32`) NOW
+        //   merge into 1 part without degrading F32 vectorization;
+        // - `[1024, 6]` F32 (`lanes = 2`, 8B `v2.b32`) + U8 (`6 % 4 != 0`, cannot store even 4B
+        //   `b32`) must stay separate so F32 does not drop to scalar.
+        let make_pair = |cols: u64, out_ty: rime_xla::loops::Ty| {
+            let mdims = vec![1024, cols];
+            let mat = rime_xla::loops::Index::ravel(&[rime_xla::loops::Index::dim(0), rime_xla::loops::Index::dim(1)], &mdims);
+            let bias_at = rime_xla::loops::Index::dim(1);
+            let bx = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: 1024 * cols };
+            let bbias = rime_xla::loops::Buffer { ty: rime_xla::loops::Ty::F32, count: cols };
+            let lf32 = rime_xla::loops::Loops {
+                inputs: vec![bx, bbias],
+                outputs: vec![bx],
+                parts: vec![rime_xla::loops::Part {
+                    dims: mdims.clone(),
+                    nodes: vec![
+                        rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
+                        rime_xla::loops::Node::Load { input: 1, at: bias_at.clone() },
+                        rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Add, 0, 1),
+                    ],
+                    fold: None,
+                    stores: vec![rime_xla::loops::Store { output: 0, at: mat.clone(), of: 2, when: None, by: None, unique: false }],
+                }],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            };
+            let lother = rime_xla::loops::Loops {
+                inputs: vec![bx, bbias],
+                outputs: vec![rime_xla::loops::Buffer { ty: out_ty, count: 1024 * cols }],
+                parts: vec![rime_xla::loops::Part {
+                    dims: mdims,
+                    nodes: vec![
+                        rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
+                        rime_xla::loops::Node::Load { input: 1, at: bias_at },
+                        rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Subtract, 0, 1),
+                        rime_xla::loops::Node::Convert(out_ty, 2),
+                    ],
+                    fold: None,
+                    stores: vec![rime_xla::loops::Store { output: 0, at: mat, of: 3, when: None, by: None, unique: false }],
+                }],
+                in_place: Vec::new(),
+                scalars: Vec::new(),
+            };
+            lf32.beside(lother, &[0, 1])
         };
-        let lbf16 = rime_xla::loops::Loops {
-            inputs: vec![bx, bbias],
-            outputs: vec![bbf],
-            parts: vec![rime_xla::loops::Part {
-                dims: mdims,
-                nodes: vec![
-                    rime_xla::loops::Node::Load { input: 0, at: mat.clone() },
-                    rime_xla::loops::Node::Load { input: 1, at: bias_at },
-                    rime_xla::loops::Node::Binary(rime_xla::loops::Binary::Subtract, 0, 1),
-                    rime_xla::loops::Node::Convert(rime_xla::loops::Ty::Bf16, 2),
-                ],
-                fold: None,
-                stores: vec![rime_xla::loops::Store { output: 0, at: mat, of: 3, when: None, by: None, unique: false }],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
-        };
-        let keep_vec = lf32.beside(lbf16, &[0, 1]);
-        assert_eq!(keep_vec.parts.len(), 2, "[1024,12] F32+BF16 with broadcast bias must stay separate to keep F32 vectorization");
+        assert_eq!(make_pair(12, rime_xla::loops::Ty::Bf16).parts.len(), 1, "[1024,12] F32+BF16 both vectorize at lanes=4 (16B+8B) and merge");
+        assert_eq!(make_pair(6, rime_xla::loops::Ty::U8).parts.len(), 2, "[1024,6] F32+U8 with broadcast bias must stay separate to keep F32 lanes=2");
     }
 
     // 1b. Broadcast SFU gates (`F32 Logistic` and `Bf16 Exp` on `[128, 32]` expanded to
@@ -10755,4 +10764,826 @@ fn stage5_col_factorized_shared_transpose_and_prenorm_add_splice_and_match_host(
         let inputs = vec![before.inputs.iter().map(|&i| m.random.tensor(&before.tensors[i].shape)).collect()];
         assert_eq!(run(&after, &inputs), run(&before, &inputs));
     }
+}
+
+/// Canonical warp-fold `Held`/`Beside` ordering in `Writer::part` ensures identical
+/// multi-layer warp reductions (both 2-accumulator tuple folds and `beside`-packed paired
+/// Q/K-norm reductions) deduplicate to one kernel ABI and serialize bit-for-bit identically
+/// across independent compiles.
+#[test]
+fn warp_fold_loops_deduplicate_deterministically_across_identical_layers() {
+    let layers = 12usize;
+    let opts = Options::default();
+    let loop_launches_info = |c: &Compiled| -> (usize, BTreeSet<[u8; 32]>, HashSet<*const Code>) {
+        let mut hashes = BTreeSet::new();
+        let mut ptrs = HashSet::new();
+        let mut count = 0usize;
+        for step in &c.steps {
+            if let Action::Launch(k) = &step.action
+                && k.name == "loops"
+            {
+                for l in &k.launches {
+                    count += 1;
+                    hashes.insert(l.code.abi.ptx_blake3);
+                    ptrs.insert(std::sync::Arc::as_ptr(&l.code));
+                }
+            }
+        }
+        (count, hashes, ptrs)
+    };
+
+    // Case A: 12 identical 2-accumulator `(Add, Maximum)` warp reductions (`Held(0..2)` +
+    // `Beside(0..2)` = 24 random HashMap permutations before canonical sorting).
+    let mut m = Maker::new(42001);
+    let x0 = m.param(Element::F32, &[64, 128]);
+    let y0 = m.param(Element::F32, &[64, 128]);
+    let z = m.splat(0, Element::F32, &[], 0);
+    let ninf = m.op(
+        0,
+        Op::Constant(Literal { bytes: f32::NEG_INFINITY.to_le_bytes().to_vec(), splat: true }),
+        &[],
+        (Element::F32, &[]),
+    );
+    let mut cur_x = x0;
+    let mut cur_y = y0;
+    for _ in 0..layers {
+        let rbody = m.body(&[z; 4]);
+        let rargs = m.program.bodies[rbody].args.clone();
+        let next_s = m.op(rbody, Op::Binary(Binary::Add), &[rargs[0], rargs[2]], (Element::F32, &[]));
+        let next_m = m.op(rbody, Op::Binary(Binary::Maximum), &[rargs[1], rargs[3]], (Element::F32, &[]));
+        m.program.bodies[rbody].results = vec![next_s, next_m];
+
+        let r_sum = m.value(Element::F32, &[64]);
+        let r_max = m.value(Element::F32, &[64]);
+        m.node(0, Op::Reduce { dims: vec![1], body: rbody }, &[cur_x, cur_y, z, ninf], vec![r_sum, r_max]);
+        let sb = m.op(0, Op::Broadcast { dims: vec![0] }, &[r_sum], (Element::F32, &[64, 128]));
+        let mb = m.op(0, Op::Broadcast { dims: vec![0] }, &[r_max], (Element::F32, &[64, 128]));
+        let nx = m.op(0, Op::Binary(Binary::Add), &[cur_x, sb], (Element::F32, &[64, 128]));
+        let ny = m.op(0, Op::Binary(Binary::Add), &[cur_y, mb], (Element::F32, &[64, 128]));
+        let bx = m.value(Element::F32, &[64, 128]);
+        let by = m.value(Element::F32, &[64, 128]);
+        m.node(0, Op::Barrier, &[nx, ny], vec![bx, by]);
+        cur_x = bx;
+        cur_y = by;
+    }
+    let prog_a = m.returns(&[cur_x, cur_y]);
+
+    let t1 = Target::cuda_offline("h100:1", &[]).expect("h100 target 1");
+    let t2 = Target::cuda_offline("h100:1", &[]).expect("h100 target 2");
+    let c1 = compile(prog_a.clone(), &opts, &t1).expect("compile A1");
+    let c2 = compile(prog_a, &opts, &t2).expect("compile A2");
+    c1.program.clone().checked().expect("A1 checked");
+    let (launch_count_a, hashes_a, ptrs_a) = loop_launches_info(&c1);
+    assert_eq!(launch_count_a, layers * 2, "expected 2 launches (reduce + add) per barrier-separated layer");
+    assert_eq!(hashes_a.len(), 2, "all {layers} identical 2-accumulator warp-fold layers must share 1 reduce + 1 add hash");
+    assert_eq!(ptrs_a.len(), 2, "all {layers} identical 2-accumulator warp-fold layers must reuse 2 Arc<Code> objects");
+    let b1 = crate::serial::write(&c1, (&[], &[]), &t1.devices, t1.device.as_ref()).expect("serialize 1");
+    let b2 = crate::serial::write(&c2, (&[], &[]), &t2.devices, t2.device.as_ref()).expect("serialize 2");
+    assert_eq!(b1, b2, "independent offline compiles of identical warp-fold layers must serialize identically");
+    let (reloaded, _) = crate::serial::read(&b1, t1.device.as_ref()).expect("deserialize A1");
+    let (r_count, r_hashes, r_ptrs) = loop_launches_info(&reloaded);
+    assert_eq!((r_count, r_hashes.len(), r_ptrs.len()), (layers * 2, 2, 2));
+
+    // Case B: 12 identical layers of paired `beside`-packed `[64, 32, 128]` + `[64, 8, 128]` BF16
+    // warp-shared `x - max(x)` reductions (4 random permutations before fix -> 1 kernel after).
+    let mut mk = Maker::new(42002);
+    let q0 = mk.param(Element::Bf16, &[64, 32, 128]);
+    let k0 = mk.param(Element::Bf16, &[64, 8, 128]);
+    let ninf_f = mk.op(
+        0,
+        Op::Constant(Literal { bytes: f32::NEG_INFINITY.to_le_bytes().to_vec(), splat: true }),
+        &[],
+        (Element::F32, &[]),
+    );
+    let mut cq = q0;
+    let mut ck = k0;
+    let mut outs_b = Vec::with_capacity(layers * 2);
+    let add_shift_max = |mk: &mut Maker, x: Value, heads: u64| -> Value {
+        let xf = mk.op(0, Op::Convert, &[x], (Element::F32, &[64, heads, 128]));
+        let rb = mk.combine(Element::F32, Binary::Maximum);
+        let mx = mk.op(0, Op::Reduce { dims: vec![2], body: rb }, &[xf, ninf_f], (Element::F32, &[64, heads]));
+        let mxb = mk.op(0, Op::Broadcast { dims: vec![0, 1] }, &[mx], (Element::F32, &[64, heads, 128]));
+        let sub = mk.op(0, Op::Binary(Binary::Subtract), &[xf, mxb], (Element::F32, &[64, heads, 128]));
+        mk.op(0, Op::Convert, &[sub], (Element::Bf16, &[64, heads, 128]))
+    };
+    for _ in 0..layers {
+        let nq = add_shift_max(&mut mk, cq, 32);
+        let nk = add_shift_max(&mut mk, ck, 8);
+        let bq = mk.value(Element::Bf16, &[64, 32, 128]);
+        let bk = mk.value(Element::Bf16, &[64, 8, 128]);
+        mk.node(0, Op::Barrier, &[nq, nk], vec![bq, bk]);
+        outs_b.push(bq);
+        outs_b.push(bk);
+        cq = bq;
+        ck = bk;
+    }
+    let prog_b = mk.returns(&outs_b);
+    let cb = compile(prog_b, &opts, &t1).expect("compile B");
+    cb.program.clone().checked().expect("B checked");
+    let (launch_count_b, hashes_b, ptrs_b) = loop_launches_info(&cb);
+    assert_eq!(launch_count_b, layers, "paired warp-fold layers must pack into 1 launch per layer");
+    assert_eq!(hashes_b.len(), 1, "all {layers} identical paired warp-fold layers must share 1 PTX hash");
+    assert_eq!(ptrs_b.len(), 1, "all {layers} identical paired warp-fold layers must reuse 1 Arc<Code>");
+}
+
+/// Non-folding `Op::Concatenate` consumers (RoPE `Convert(Concat(lo, hi))`, KV-cache
+/// `Scatter(Concat(lo, hi))`, and donated in-place residual `Add(x, Concat(lo, hi))`) split into
+/// aligned vector parts with zero `Start::Padded` / `Select` dead reads, preserve odd-width
+/// vectorization by not splitting misaligned inner concats, fold in-bounds `Pad` slices, and
+/// match both Host and emulated B300 PTX execution bit-for-bit.
+#[test]
+fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_host_parity() {
+    use crate::program::{Along, Scatter};
+
+    let (t, hq, hk, d, half) = (8u64, 4u64, 2u64, 128u64, 64u64);
+    let mut m = Maker::new(42100);
+    let q_in = m.param(Element::Bf16, &[t, hq, d]);
+    let k_in = m.param(Element::Bf16, &[t, hk, d]);
+    let cos = m.param(Element::F32, &[t, 1, half]);
+    let sin = m.param(Element::F32, &[t, 1, half]);
+    let kv_in = m.param(Element::Bf16, &[2, hk, 4, 8, d]);
+    let kv_idx = m.param(Element::S32, &[t, 3]);
+    let res_in = m.param(Element::Bf16, &[t, hq, d]);
+    let odd_a = m.param(Element::Bf16, &[t, 3]);
+    let odd_b = m.param(Element::Bf16, &[t, 125]);
+    let pad_src = m.param(Element::F32, &[t, 16]);
+    let pad_val = m.splat(0, Element::F32, &[], 0);
+    // Donate `kv_in` (param 4 -> result 1) and `res_in` (param 6 -> result 2) to verify zero-copy
+    // in-place multi-part updates.
+    m.program.functions[0].params[4].alias = Some(1);
+    m.program.functions[0].params[6].alias = Some(2);
+
+    let rope = |m: &mut Maker, x: Value, heads: u64| -> Value {
+        let lo = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[x],
+            (Element::Bf16, &[t, heads, half]),
+        );
+        let hi = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] },
+            &[x],
+            (Element::Bf16, &[t, heads, half]),
+        );
+        let lo_f = m.op(0, Op::Convert, &[lo], (Element::F32, &[t, heads, half]));
+        let hi_f = m.op(0, Op::Convert, &[hi], (Element::F32, &[t, heads, half]));
+        let cb = m.op(0, Op::Broadcast { dims: vec![0, 1, 2] }, &[cos], (Element::F32, &[t, heads, half]));
+        let sb = m.op(0, Op::Broadcast { dims: vec![0, 1, 2] }, &[sin], (Element::F32, &[t, heads, half]));
+        let lc = m.op(0, Op::Binary(Binary::Multiply), &[lo_f, cb], (Element::F32, &[t, heads, half]));
+        let hs = m.op(0, Op::Binary(Binary::Multiply), &[hi_f, sb], (Element::F32, &[t, heads, half]));
+        let out_lo = m.op(0, Op::Binary(Binary::Subtract), &[lc, hs], (Element::F32, &[t, heads, half]));
+        let hc = m.op(0, Op::Binary(Binary::Multiply), &[hi_f, cb], (Element::F32, &[t, heads, half]));
+        let ls = m.op(0, Op::Binary(Binary::Multiply), &[lo_f, sb], (Element::F32, &[t, heads, half]));
+        let out_hi = m.op(0, Op::Binary(Binary::Add), &[hc, ls], (Element::F32, &[t, heads, half]));
+        let cat = m.op(0, Op::Concatenate { dim: 2 }, &[out_lo, out_hi], (Element::F32, &[t, heads, d]));
+        m.op(0, Op::Convert, &[cat], (Element::Bf16, &[t, heads, d]))
+    };
+
+    // 1. Q RoPE -> Convert(Concat(q_lo, q_hi))
+    let q_rot = rope(&mut m, q_in, hq);
+
+    // 2. K RoPE -> Scatter into paged KV cache `[layers=2, hk=2, pages=4, page_size=8, d=128]`
+    let k_rot = rope(&mut m, k_in, hk);
+    let scatter_op = Op::Scatter(Scatter {
+        to: vec![
+            Along { size: 1, at: None, start: Some(0) },
+            Along { size: hk, at: Some(1), start: None },
+            Along { size: 1, at: None, start: Some(1) },
+            Along { size: 1, at: None, start: Some(2) },
+            Along { size: d, at: Some(2), start: None },
+        ],
+        starts: vec![Some(0), None],
+        by: None,
+        unique: true,
+    });
+    let kv_out = m.op(0, scatter_op.clone(), &[kv_in, kv_idx, k_rot], (Element::Bf16, &[2, hk, 4, 8, d]));
+
+    // 3. Donated in-place residual add `res_in + Concat(q_hi, q_lo)` (tests disjoint 2-part `can_update`).
+    let r_lo = m.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[q_in], (Element::Bf16, &[t, hq, half]));
+    let r_hi = m.op(0, Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] }, &[q_in], (Element::Bf16, &[t, hq, half]));
+    let r_cat = m.op(0, Op::Concatenate { dim: 2 }, &[r_hi, r_lo], (Element::Bf16, &[t, hq, d]));
+    let res_out = m.op(0, Op::Binary(Binary::Add), &[res_in, r_cat], (Element::Bf16, &[t, hq, d]));
+
+    // 4. Odd-width innermost concat `(3 + 125 = 128)` stays unsplit so 16B store alignment holds.
+    let odd_cat = m.op(0, Op::Concatenate { dim: 1 }, &[odd_a, odd_b], (Element::Bf16, &[t, d]));
+    let odd_out = m.op(0, Op::Unary(Unary::Negate), &[odd_cat], (Element::Bf16, &[t, d]));
+
+    // 5. Sliced interior of a padded tensor skips `Start::Padded` / `Select`.
+    let padded = m.op(
+        0,
+        Op::Pad { low: vec![0, 4], interior: vec![0, 0] },
+        &[pad_src, pad_val],
+        (Element::F32, &[t, 24]),
+    );
+    let pad_inside = m.op(
+        0,
+        Op::Slice { start: vec![0, 4], stride: vec![1, 1] },
+        &[padded],
+        (Element::F32, &[t, 16]),
+    );
+    let pad_out = m.op(0, Op::Unary(Unary::Negate), &[pad_inside], (Element::F32, &[t, 16]));
+
+    let prog = m.returns(&[q_rot, kv_out, res_out, odd_out, pad_out]);
+
+    // Compile on B300 offline target and verify in-place multi-part donation on both KV cache and residual.
+    let b300 = Target::cuda_offline("b300:1", &[]).expect("b300 target");
+    let opts = Options::default();
+    let compiled = compile(prog.clone(), &opts, &b300).expect("compile b300");
+    compiled.program.clone().checked().expect("b300 checked");
+    assert_eq!(
+        compiled.outputs[1], compiled.inputs[4],
+        "split K-RoPE scatter must still update donated kv_cache in place"
+    );
+    assert_eq!(
+        compiled.outputs[2], compiled.inputs[6],
+        "disjoint 2-part residual add must still update donated res_in in place"
+    );
+
+    // Inspect fused `Loops` structure directly via `Fuser::frame`:
+    // - Q RoPE, K scatter, and residual add split into >= 6 select-free 64-wide parts;
+    // - `pad_out` folds away `Select`/`Start::Padded`;
+    // - `odd_out` keeps 1 unsplit `Select` part because 3 is not 16-byte aligned.
+    let loop_target = rime_xla::loops::LoopTarget::new(
+        b300.device.as_ref().expect("b300 device"),
+        b300.sku().as_deref(),
+    )
+    .expect("loop target");
+    let fuse_frame = |program: &Program, donated: &[(usize, usize)]| -> crate::frames::Frame {
+        let mut local = crate::partition::partition(program, &opts, &b300, true).expect("partition b300");
+        crate::simplify::simplify(&mut local.program).expect("simplify");
+        let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+        let mut fresh = HashMap::new();
+        let main = crate::frames::frames(&mut local, (&b300, false), &mut without, &mut declined, &mut refused)
+            .expect("frames");
+        let viewable: HashSet<Value> = main.args.iter().copied().collect();
+        let constants = crate::flat::constants(&local.program);
+        let aliases: Vec<(Value, Value)> = donated
+            .iter()
+            .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
+            .collect();
+        let mut fuser = Fuser {
+            program: &mut local.program,
+            parallel: loop_target.parallelism(),
+            views: Views::default(),
+            constants,
+            viewable: &viewable,
+            updated: HashMap::new(),
+            refused: BTreeSet::new(),
+            hosted: &hosted,
+            fresh: &mut fresh,
+        };
+        fuser.frame(main, &aliases)
+    };
+    let fused_frame = fuse_frame(&prog, &[(1, 4), (2, 6)]);
+    let mut split_64_parts = 0usize;
+    let mut select_parts_128 = 0usize;
+    let mut pad_selects = 0usize;
+    for work in &fused_frame.work {
+        if let crate::frames::Doing::Loops(loops) = &work.doing {
+            for part in &loops.parts {
+                let has_select = part.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Select(..)));
+                if part.dims.last() == Some(&64) && !has_select {
+                    split_64_parts += 1;
+                }
+                if part.dims.as_slice() == [t, d] && has_select {
+                    select_parts_128 += 1;
+                }
+                if part.dims.as_slice() == [t, 16] && has_select {
+                    pad_selects += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        split_64_parts >= 6,
+        "Q RoPE (2), K RoPE scatter (2), and residual add (2) must split into >=6 select-free 64-wide parts; got {split_64_parts}"
+    );
+    assert_eq!(select_parts_128, 1, "only odd (3+125) concat should remain a single Select part");
+    assert_eq!(pad_selects, 0, "in-bounds sliced Pad must fold away Select/Start::Padded");
+
+    // End-to-end execution parity on BOTH emulated B300 PTX and Host against independent oracle.
+    let to_bf16 = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+    };
+    let from_bf16 = |b: u16| -> f32 { f32::from_bits(u32::from(b) << 16) };
+    let pack_bf16 = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|&v| to_bf16(v).to_le_bytes()).collect() };
+    let unpack_bf16 = |bs: &[u8]| -> Vec<u16> {
+        bs.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
+    };
+
+    let q_f: Vec<f32> = (0..(t * hq * d) as usize).map(|i| ((i % 31) as f32 - 15.0) * 0.125).collect();
+    let k_f: Vec<f32> = (0..(t * hk * d) as usize).map(|i| ((i % 23) as f32 - 11.0) * 0.25).collect();
+    let cos_f: Vec<f32> = (0..(t * half) as usize).map(|i| (i as f32 * 0.03).cos()).collect();
+    let sin_f: Vec<f32> = (0..(t * half) as usize).map(|i| (i as f32 * 0.03).sin()).collect();
+    let kv_f: Vec<f32> = vec![0.0; (2 * hk * 4 * 8 * d) as usize];
+    let idx_vals: Vec<i32> = (0..t as i32).flat_map(|i| [i % 2, (i / 2) % 4, i]).collect();
+    let res_f: Vec<f32> = (0..(t * hq * d) as usize).map(|i| ((i % 19) as f32 - 9.0) * 0.5).collect();
+    let odd_a_f: Vec<f32> = (0..(t * 3) as usize).map(|i| (i as f32) * 0.5 + 1.0).collect();
+    let odd_b_f: Vec<f32> = (0..(t * 125) as usize).map(|i| -((i % 17) as f32) * 0.25).collect();
+    let pad_f: Vec<f32> = (0..(t * 16) as usize).map(|i| (i as f32) * 0.75 - 3.0).collect();
+
+    let inputs: Vec<Vec<u8>> = vec![
+        pack_bf16(&q_f),
+        pack_bf16(&k_f),
+        cos_f.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        sin_f.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        pack_bf16(&kv_f),
+        idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        pack_bf16(&res_f),
+        pack_bf16(&odd_a_f),
+        pack_bf16(&odd_b_f),
+        pad_f.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    ];
+    let host_compiled = compile(prog, &opts, &Target::default()).expect("compile host");
+    let ptx_outs = run(&compiled, &vec![inputs.clone()]);
+    let host_outs = run(&host_compiled, &vec![inputs]);
+    assert_eq!(ptx_outs, host_outs, "B300 emulated PTX must match Host bit-for-bit");
+    let outs = &ptx_outs[0];
+
+    // Oracle check: Q RoPE
+    let mut want_q = vec![0u16; (t * hq * d) as usize];
+    for ti in 0..t as usize {
+        for hi in 0..hq as usize {
+            for di in 0..half as usize {
+                let base = (ti * hq as usize + hi) * d as usize;
+                let lo = from_bf16(to_bf16(q_f[base + di]));
+                let hi_v = from_bf16(to_bf16(q_f[base + half as usize + di]));
+                let c = cos_f[ti * half as usize + di];
+                let s = sin_f[ti * half as usize + di];
+                want_q[base + di] = to_bf16(lo * c - hi_v * s);
+                want_q[base + half as usize + di] = to_bf16(hi_v * c + lo * s);
+            }
+        }
+    }
+    assert_eq!(unpack_bf16(&outs[0]), want_q, "split Q RoPE must match exact oracle");
+
+    // Oracle check: K RoPE scattered into paged KV cache
+    let mut want_kv = vec![0u16; (2 * hk * 4 * 8 * d) as usize];
+    for ti in 0..t as usize {
+        let (layer, page, slot) = (idx_vals[ti * 3] as usize, idx_vals[ti * 3 + 1] as usize, idx_vals[ti * 3 + 2] as usize);
+        for hi in 0..hk as usize {
+            let k_base = (ti * hk as usize + hi) * d as usize;
+            let dst_base = ((((layer * hk as usize + hi) * 4 + page) * 8) + slot) * d as usize;
+            for di in 0..half as usize {
+                let lo = from_bf16(to_bf16(k_f[k_base + di]));
+                let hi_v = from_bf16(to_bf16(k_f[k_base + half as usize + di]));
+                let c = cos_f[ti * half as usize + di];
+                let s = sin_f[ti * half as usize + di];
+                want_kv[dst_base + di] = to_bf16(lo * c - hi_v * s);
+                want_kv[dst_base + half as usize + di] = to_bf16(hi_v * c + lo * s);
+            }
+        }
+    }
+    assert_eq!(unpack_bf16(&outs[1]), want_kv, "split K RoPE scatter must match exact oracle");
+
+    // Oracle check: donated in-place residual add `res_in + Concat(q_hi, q_lo)`
+    let mut want_res = vec![0u16; (t * hq * d) as usize];
+    for ti in 0..t as usize {
+        for hi in 0..hq as usize {
+            let base = (ti * hq as usize + hi) * d as usize;
+            for di in 0..d as usize {
+                let swapped = if di < half as usize { di + half as usize } else { di - half as usize };
+                let a = from_bf16(to_bf16(res_f[base + di]));
+                let b = from_bf16(to_bf16(q_f[base + swapped]));
+                want_res[base + di] = to_bf16(a + b);
+            }
+        }
+    }
+    assert_eq!(unpack_bf16(&outs[2]), want_res, "split in-place residual add must match exact oracle");
+
+    // Oracle check: odd (3+125) concat negate
+    let mut want_odd = vec![0u16; (t * d) as usize];
+    for ti in 0..t as usize {
+        for di in 0..d as usize {
+            let raw = if di < 3 { odd_a_f[ti * 3 + di] } else { odd_b_f[ti * 125 + (di - 3)] };
+            want_odd[ti * d as usize + di] = to_bf16(-from_bf16(to_bf16(raw)));
+        }
+    }
+    assert_eq!(unpack_bf16(&outs[3]), want_odd, "odd unsplit concat must match exact oracle");
+
+    // Oracle check: in-bounds sliced Pad negate
+    let got_pad: Vec<f32> = outs[4].as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+    let want_pad: Vec<f32> = pad_f.iter().map(|&v| -v).collect();
+    assert_eq!(got_pad, want_pad, "folded in-bounds sliced Pad must match exact oracle");
+
+    // 6. Orthogonal outer concats (`12` distinct size-2 outer axes on `[2, ..., 2, 8]`) must
+    //    fuse into `1` part (zero Cartesian `2^12` explosion), while `18` distinct aligned
+    //    innermost BF16 pieces (`18 * 8 = 144`) split into all 18 select-free parts (no static cap).
+    let mut ms = Maker::new(42101);
+    let shape_12d = [2u64, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 8];
+    let mut outer_sum: Option<Value> = None;
+    for ax in 0..12usize {
+        let outer_a = ms.param(Element::Bf16, &[1, 8]);
+        let outer_b = ms.param(Element::Bf16, &[1, 8]);
+        let pair = ms.op(0, Op::Concatenate { dim: 0 }, &[outer_a, outer_b], (Element::Bf16, &[2, 8]));
+        let bcast = ms.op(0, Op::Broadcast { dims: vec![ax, 12] }, &[pair], (Element::Bf16, &shape_12d));
+        outer_sum = Some(match outer_sum {
+            None => bcast,
+            Some(prev) => ms.op(0, Op::Binary(Binary::Add), &[prev, bcast], (Element::Bf16, &shape_12d)),
+        });
+    }
+    let outer_out = outer_sum.expect("12 outer concats");
+
+    let inner_pieces = 18usize;
+    let inner_srcs: Vec<Value> = (0..inner_pieces).map(|_| ms.param(Element::Bf16, &[4, 8])).collect();
+    let mut inner_chain = ms.op(
+        0,
+        Op::Concatenate { dim: 1 },
+        &[inner_srcs[0], inner_srcs[1]],
+        (Element::Bf16, &[4, 16]),
+    );
+    for (idx, &piece) in inner_srcs.iter().enumerate().skip(2) {
+        let neg = ms.op(
+            0,
+            Op::Unary(Unary::Negate),
+            &[inner_chain],
+            (Element::Bf16, &[4, (idx as u64) * 8]),
+        );
+        inner_chain = ms.op(
+            0,
+            Op::Concatenate { dim: 1 },
+            &[neg, piece],
+            (Element::Bf16, &[4, ((idx + 1) as u64) * 8]),
+        );
+    }
+    let inner_out = ms.op(0, Op::Convert, &[inner_chain], (Element::F32, &[4, (inner_pieces as u64) * 8]));
+
+    let scale_prog = ms.returns(&[outer_out, inner_out]);
+    let scale_compiled = compile(scale_prog.clone(), &opts, &b300).expect("compile scale prog");
+    scale_compiled.program.clone().checked().expect("scale prog checked");
+    let sfused = fuse_frame(&scale_prog, &[]);
+    let mut total_parts = 0usize;
+    let mut outer_parts = 0usize;
+    let mut outer_selects = 0usize;
+    let mut inner_split_f32_parts = 0usize;
+    for work in &sfused.work {
+        if let crate::frames::Doing::Loops(loops) = &work.doing {
+            for part in &loops.parts {
+                total_parts += 1;
+                let selects = part
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n, rime_xla::loops::Node::Select(..)))
+                    .count();
+                if part.dims.as_slice() == shape_12d {
+                    outer_parts += 1;
+                    outer_selects += selects;
+                }
+                if part.dims.as_slice() == [4, 8]
+                    && selects == 0
+                    && part.stores.iter().any(|s| loops.outputs[s.output].ty == rime_xla::loops::Ty::F32)
+                {
+                    inner_split_f32_parts += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(outer_parts, 1, "12 orthogonal outer concats must stay 1 part (no 2^12 blowup)");
+    assert_eq!(
+        outer_selects, 12,
+        "all 12 distinct outer concats must fuse into the single outer loop"
+    );
+    assert_eq!(
+        inner_split_f32_parts, inner_pieces,
+        "all {inner_pieces} aligned innermost concat pieces must split cleanly without any static cap"
+    );
+    assert_eq!(
+        total_parts,
+        1 + inner_pieces,
+        "zero intermediate concats should materialize outside the 1 outer + {inner_pieces} split inner parts"
+    );
+
+    // 7. Serving decode pattern: 3-operand `Op::Concatenate([layer_const, page, slot])` (`[t, 3]`)
+    //    feeding paged KV-cache `Op::Scatter` alongside an independent `Q RoPE` loop must inline
+    //    all 3 index axes directly (zero `[t, 3]` HBM materialization) and pack Q RoPE + KV scatter
+    //    into ONE `Doing::Loops` launch with bit-exact Host parity; 5-operand aligned innermost
+    //    `Concat -> Convert` splits directly into 5 select-free parts, while 3-operand unaligned
+    //    `Concat([3, 5, 120]) -> Negate` materializes cleanly as a 3-part root (zero multi-way Select).
+    let mut md = Maker::new(42102);
+    let dq = md.param(Element::Bf16, &[t, hq, d]);
+    let dk = md.param(Element::Bf16, &[t, hk, d]);
+    let dkv = md.param(Element::Bf16, &[2, hk, 4, 8, d]);
+    let dpage = md.param(Element::S32, &[t, 1]);
+    let dslot = md.param(Element::S32, &[t, 1]);
+    md.program.functions[0].params[2].alias = Some(1);
+    let dlayer = md.splat(0, Element::S32, &[t, 1], 1);
+    let dstarts = md.op(0, Op::Concatenate { dim: 1 }, &[dlayer, dpage, dslot], (Element::S32, &[t, 3]));
+    let dq_lo = md.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dq], (Element::Bf16, &[t, hq, half]));
+    let dq_hi = md.op(0, Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] }, &[dq], (Element::Bf16, &[t, hq, half]));
+    let dq_neg = md.op(0, Op::Unary(Unary::Negate), &[dq_hi], (Element::Bf16, &[t, hq, half]));
+    let dq_cat = md.op(0, Op::Concatenate { dim: 2 }, &[dq_neg, dq_lo], (Element::Bf16, &[t, hq, d]));
+    let dq_out = md.op(0, Op::Convert, &[dq_cat], (Element::F32, &[t, hq, d]));
+    let dk_lo = md.op(0, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[dk], (Element::Bf16, &[t, hk, half]));
+    let dk_hi = md.op(0, Op::Slice { start: vec![0, 0, half], stride: vec![1, 1, 1] }, &[dk], (Element::Bf16, &[t, hk, half]));
+    let dk_neg = md.op(0, Op::Unary(Unary::Negate), &[dk_hi], (Element::Bf16, &[t, hk, half]));
+    let dk_cat = md.op(0, Op::Concatenate { dim: 2 }, &[dk_neg, dk_lo], (Element::Bf16, &[t, hk, d]));
+    let dkv_out = md.op(0, scatter_op, &[dkv, dstarts, dk_cat], (Element::Bf16, &[2, hk, 4, 8, d]));
+    let dprog = md.returns(&[dq_out, dkv_out]);
+    let dcompiled = compile(dprog.clone(), &opts, &b300).expect("compile decode 3-way concat scatter");
+    dcompiled.program.clone().checked().expect("decode prog checked");
+    assert_eq!(dcompiled.outputs[1], dcompiled.inputs[2], "donated kv_cache must stay in place");
+    let dfused = fuse_frame(&dprog, &[(1, 2)]);
+    let loop_works: Vec<_> = dfused
+        .work
+        .iter()
+        .filter_map(|w| match &w.doing {
+            crate::frames::Doing::Loops(loops) => Some(loops),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        loop_works.len(),
+        1,
+        "3-way index Concat must inline into Scatter so Q RoPE and KV scatter pack into 1 launch"
+    );
+    assert!(
+        loop_works[0]
+            .parts
+            .iter()
+            .all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Select(..)))),
+        "packed Q RoPE + KV scatter parts must be 100% select-free"
+    );
+    let dpage_vals: Vec<i32> = (0..t as i32).map(|i| i % 4).collect();
+    let dslot_vals: Vec<i32> = (0..t as i32).collect();
+    let dinputs: Vec<Vec<u8>> = vec![
+        pack_bf16(&q_f),
+        pack_bf16(&k_f),
+        pack_bf16(&kv_f),
+        dpage_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        dslot_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    ];
+    let dhost = compile(dprog, &opts, &Target::default()).expect("compile decode host");
+    assert_eq!(
+        run(&dcompiled, &vec![dinputs.clone()]),
+        run(&dhost, &vec![dinputs]),
+        "3-way inlined Scatter starts + packed Q RoPE must match Host bit-for-bit"
+    );
+
+    // 5-operand aligned innermost Concat -> Convert splits directly into 5 select-free parts,
+    // whereas 3-operand unaligned Concat([3, 5, 120]) -> Negate stays a 3-part root + consumer.
+    // Use `64` / `32` rows so vectorized step counts exceed `BLOCK` (256) and stay `Doing::Loops`.
+    let mut mn = Maker::new(42103);
+    let p5: Vec<Value> = (0..5).map(|_| mn.param(Element::Bf16, &[64, 8])).collect();
+    let c5 = mn.op(0, Op::Concatenate { dim: 1 }, &p5, (Element::Bf16, &[64, 40]));
+    let o5 = mn.op(0, Op::Convert, &[c5], (Element::F32, &[64, 40]));
+    let u0 = mn.param(Element::Bf16, &[32, 3]);
+    let u1 = mn.param(Element::Bf16, &[32, 5]);
+    let u2 = mn.param(Element::Bf16, &[32, 120]);
+    let c3_unaligned = mn.op(0, Op::Concatenate { dim: 1 }, &[u0, u1, u2], (Element::Bf16, &[32, 128]));
+    let o3_unaligned = mn.op(0, Op::Unary(Unary::Negate), &[c3_unaligned], (Element::Bf16, &[32, 128]));
+    let nprog = mn.returns(&[o5, o3_unaligned]);
+    let ncompiled = compile(nprog.clone(), &opts, &b300).expect("compile n-way concat prog");
+    ncompiled.program.clone().checked().expect("n-way prog checked");
+    let nfused = fuse_frame(&nprog, &[]);
+    let mut split5_f32_parts = 0usize;
+    let mut unaligned_root_parts = 0usize;
+    for work in &nfused.work {
+        if let crate::frames::Doing::Loops(loops) = &work.doing {
+            for part in &loops.parts {
+                let selects = part
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n, rime_xla::loops::Node::Select(..)))
+                    .count();
+                assert_eq!(selects, 0, "neither aligned 5-way split nor unaligned 3-way root may emit Select");
+                if part.dims.as_slice() == [64, 8]
+                    && part.stores.iter().any(|s| loops.outputs[s.output].ty == rime_xla::loops::Ty::F32)
+                {
+                    split5_f32_parts += 1;
+                }
+                if matches!(part.dims.as_slice(), [32, 3] | [32, 5] | [32, 120]) {
+                    unaligned_root_parts += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(split5_f32_parts, 5, "5-operand aligned innermost Concat must split into 5 select-free F32 parts");
+    assert_eq!(unaligned_root_parts, 3, "3-operand unaligned Concat must materialize cleanly as a 3-part root");
+    let ninputs: Vec<Vec<u8>> = (0..5)
+        .map(|k| pack_bf16(&(0..512).map(|i| ((k * 512 + i) % 37) as f32 * 0.25).collect::<Vec<_>>()))
+        .chain([
+            pack_bf16(&(0..96).map(|i| (i % 17) as f32 + 1.0).collect::<Vec<_>>()),
+            pack_bf16(&(0..160).map(|i| -((i % 23) as f32) * 0.5).collect::<Vec<_>>()),
+            pack_bf16(&(0..3840).map(|i| ((i % 19) as f32) * 0.125).collect::<Vec<_>>()),
+        ])
+        .collect();
+    let nhost = compile(nprog, &opts, &Target::default()).expect("compile n-way host");
+    assert_eq!(
+        run(&ncompiled, &vec![ninputs.clone()]),
+        run(&nhost, &vec![ninputs]),
+        "5-way split and 3-way unaligned root must match Host bit-for-bit"
+    );
+}
+
+#[test]
+fn large_grid_coalesced_row_folds_stay_warp_shared_and_fused() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300_target = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
+    let opts = Options::default();
+    let launch_ptxs = |compiled: &Compiled| -> Vec<String> {
+        compiled
+            .steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                Action::Launch(k) => Some(k.launches.iter().map(|l| l.code.ptx.clone()).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+
+    // 1. Strided QKV head norm exceeding `resident / WARP`: on 1-SM B200 (`resident = 2048`,
+    //    `resident / 32 = 64` rows), `[16, 48, 128]` sliced into Q (`512` rows > 64) + K (`128`
+    //    rows > 64) must stay warp-shared (`shfl.sync`) and fuse both norms into ONE single launch.
+    let build_head_norm = |batch: u64, seed: u64| {
+        let mut maker = Maker::new(seed);
+        let qkv = maker.param(Element::F32, &[batch, 48, 128]);
+        let norm_heads = |maker: &mut Maker, first: u64, heads: u64| {
+            let x = maker.op(
+                0,
+                Op::Slice { start: vec![0, first, 0], stride: vec![1, 1, 1] },
+                &[qkv],
+                (Element::F32, &[batch, heads, 128]),
+            );
+            let sq = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], (Element::F32, &[batch, heads, 128]));
+            let sum = maker.reduce(0, sq, &[2], Binary::Add, 0);
+            let eps = maker.splat(0, Element::F32, &[batch, heads], 1);
+            let denom = maker.op(0, Op::Binary(Binary::Add), &[sum, eps], (Element::F32, &[batch, heads]));
+            let inv = maker.op(0, Op::Unary(Unary::Rsqrt), &[denom], (Element::F32, &[batch, heads]));
+            let bcast = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[inv], (Element::F32, &[batch, heads, 128]));
+            maker.op(0, Op::Binary(Binary::Multiply), &[x, bcast], (Element::F32, &[batch, heads, 128]))
+        };
+        let q = norm_heads(&mut maker, 0, 32);
+        let k = norm_heads(&mut maker, 32, 8);
+        (maker.returns(&[q, k]), maker.random)
+    };
+    let (hn_small, mut rng_hn) = build_head_norm(16, 31);
+    let (c_hn, f_hn, w_hn) = both_on(&hn_small, &mut rng_hn, one_sm);
+    let ptx_hn = launch_ptxs(&c_hn);
+    assert_eq!(ptx_hn.len(), 1, "strided Q+K head norm above resident/32 must fuse into 1 launch");
+    assert!(ptx_hn[0].contains("shfl.sync"), "coalesced large-grid head norm must use warp-shared fold");
+    near(&f_hn, &w_hn, &c_hn);
+
+    // Real 148-SM B300 prefill shape: `[4160, 48, 128]` -> `133,120` Q rows + `33,280` K rows
+    // (`>> 303,104 / 32 = 9,472`) must compile to 1 single warp-shared launch.
+    let (hn_b300, _) = build_head_norm(4160, 32);
+    let c_hn_b300 = compile(hn_b300, &opts, &b300_target).expect("compile B300 prefill head norm");
+    let ptx_hn_b300 = launch_ptxs(&c_hn_b300);
+    assert_eq!(ptx_hn_b300.len(), 1, "B300 4160-token Q+K head norm must fuse into 1 launch");
+    assert!(ptx_hn_b300[0].contains("shfl.sync"), "B300 4160-token head norm must be warp-shared");
+
+    // 2. Coalesced 2D trailing fold `[128, 4, 32]` reduced over `[1, 2]` + broadcast shift on
+    //    1-SM B200 (`128 > 64`) must coalesce `[4, 32] -> 128`, stay warp-shared, and fuse to 1 launch.
+    let mut m2d = Maker::new(33);
+    let x2d = m2d.param(Element::S32, &[128, 4, 32]);
+    let s2d = m2d.reduce(0, x2d, &[1, 2], Binary::Add, 0);
+    let b2d = m2d.op(0, Op::Broadcast { dims: vec![0] }, &[s2d], (Element::S32, &[128, 4, 32]));
+    let y2d = m2d.op(0, Op::Binary(Binary::Subtract), &[x2d, b2d], (Element::S32, &[128, 4, 32]));
+    let p2d = m2d.returns(&[y2d]);
+    let (c2d, f2d, w2d) = both_on(&p2d, &mut m2d.random, one_sm);
+    let ptx2d = launch_ptxs(&c2d);
+    assert_eq!(ptx2d.len(), 1, "coalesced 2D trailing fold above resident/32 must fuse into 1 launch");
+    assert!(ptx2d[0].contains("shfl.sync"), "coalesced 2D trailing fold must be warp-shared");
+    assert_eq!(f2d, w2d);
+
+    // 3. Large-row Softmax above `resident / 32` stays 2 warp-shared launches (not 4 uncoalesced):
+    //    verified with Host parity on 1-SM B200 (`[128, 256]`) and offline on 148-SM B300 (`[16384, 256]`).
+    let (sm_1sm, mut rng_sm) = softmax_program(128, 256, 34);
+    let (c_sm, f_sm, w_sm) = both_on(&sm_1sm, &mut rng_sm, one_sm);
+    let ptx_sm = launch_ptxs(&c_sm);
+    assert_eq!(ptx_sm.len(), 2, "1-SM [128, 256] softmax must stay 2 launches (not 4)");
+    assert!(ptx_sm.iter().all(|p| p.contains("shfl.sync")), "both softmax launches must be warp-shared");
+    near(&f_sm, &w_sm, &c_sm);
+
+    let (sm_b300, _) = softmax_program(16_384, 256, 35);
+    let c_sm_b300 = compile(sm_b300, &opts, &b300_target).expect("compile B300 16k softmax");
+    let ptx_sm_b300 = launch_ptxs(&c_sm_b300);
+    assert_eq!(ptx_sm_b300.len(), 2, "B300 [16384, 256] softmax must stay 2 launches (not 4)");
+    assert!(ptx_sm_b300.iter().all(|p| p.contains("shfl.sync")));
+
+    // 4. Negative controls on 1-SM B200 (`steps = 128 > 64`):
+    //    - Column reduction (`[128, 128]` reduced over dim 0, `across == true`) keeps 1 thread/col.
+    //    - Non-contiguous 2D fold (`[33, 128, 32]` reduced over `[0, 2]` so outer fold dim `33`
+    //      has stride `4096` and beats inner `32` in `shared_fold_axis`) stays unshared.
+    let mut m_col = Maker::new(36);
+    let x_col = m_col.param(Element::S32, &[128, 128]);
+    let r_col = m_col.reduce(0, x_col, &[0], Binary::Add, 0);
+    let p_col = m_col.returns(&[r_col]);
+    let (c_col, f_col, w_col) = both_on(&p_col, &mut m_col.random, one_sm);
+    assert!(
+        launch_ptxs(&c_col).iter().all(|p| !p.contains("shfl.sync")),
+        "coalesced column reduction must stay 1 thread/col without warp shuffle"
+    );
+    assert_eq!(f_col, w_col);
+
+    let mut m_str = Maker::new(37);
+    let x_str = m_str.param(Element::S32, &[33, 128, 32]);
+    let r_str = m_str.reduce(0, x_str, &[0, 2], Binary::Add, 0);
+    let p_str = m_str.returns(&[r_str]);
+    let (c_str, f_str, w_str) = both_on(&p_str, &mut m_str.random, one_sm);
+    assert!(
+        launch_ptxs(&c_str).iter().all(|p| !p.contains("shfl.sync")),
+        "non-coalesced outer fold dim > inner dim must stay unshared above resident/32"
+    );
+    assert_eq!(f_str, w_str);
+
+    // Coalesced outer fold group (`[8, 8]` -> `64 > 32`) in `[8, 8, 128, 32]` reduced on
+    // `[0, 1, 3]` would be picked by `shared_fold_axis` with stride `128 * 32`; must stay unshared.
+    let mut m_grp = Maker::new(38);
+    let x_grp = m_grp.param(Element::S32, &[8, 8, 128, 32]);
+    let r_grp = m_grp.reduce(0, x_grp, &[0, 1, 3], Binary::Add, 0);
+    let p_grp = m_grp.returns(&[r_grp]);
+    let (c_grp, f_grp, w_grp) = both_on(&p_grp, &mut m_grp.random, one_sm);
+    assert!(
+        launch_ptxs(&c_grp).iter().all(|p| !p.contains("shfl.sync")),
+        "coalesced outer fold group [8,8]->64 > inner 32 must stay unshared above resident/32"
+    );
+    assert_eq!(f_grp, w_grp);
+
+    // 5. Non-neutral initializers across warp-shared standalone, fused-then, dynamic-init,
+    //    split-stage, and multi-output tuple reductions must apply the initializer exactly once.
+    // 5a. Standalone warp-shared S32 Add(init=3) on [128, 32] (above resident/32 = 64).
+    let mut m_add = Maker::new(39);
+    let x_add = m_add.param(Element::S32, &[128, 32]);
+    let r_add = m_add.reduce(0, x_add, &[1], Binary::Add, 3);
+    let p_add = m_add.returns(&[r_add]);
+    let (c_add, f_add, w_add) = both_on(&p_add, &mut m_add.random, one_sm);
+    let ptx_add = launch_ptxs(&c_add);
+    assert_eq!(ptx_add.len(), 1);
+    assert!(ptx_add[0].contains("shfl.sync"), "[128, 32] S32 Add(init=3) must be warp-shared");
+    assert_eq!(f_add, w_add, "warp-shared Add(init=3) must match Host once-initialized sum");
+
+    // 5b. Fused-then warp-shared S32 Add(init=3), Multiply(init=2 on odd inputs), and Xor(init=7).
+    let mut m_then = Maker::new(40);
+    let x_t = m_then.param(Element::S32, &[128, 32]);
+    let r_t = m_then.reduce(0, x_t, &[1], Binary::Add, 3);
+    let b_t = m_then.op(0, Op::Broadcast { dims: vec![0] }, &[r_t], (Element::S32, &[128, 32]));
+    let y_t = m_then.op(0, Op::Binary(Binary::Add), &[x_t, b_t], (Element::S32, &[128, 32]));
+    let one_s32 = m_then.splat(0, Element::S32, &[128, 32], 1);
+    let x_odd = m_then.op(0, Op::Binary(Binary::Or), &[x_t, one_s32], (Element::S32, &[128, 32]));
+    let r_mul = m_then.reduce(0, x_odd, &[1], Binary::Multiply, 2);
+    let r_xor = m_then.reduce(0, x_t, &[1], Binary::Xor, 7);
+    let p_then = m_then.returns(&[y_t, r_mul, r_xor]);
+    let (c_then, f_then, w_then) = both_on(&p_then, &mut m_then.random, one_sm);
+    let ptx_then = launch_ptxs(&c_then);
+    assert_eq!(ptx_then.len(), 1, "fused-then Add(3) + Multiply(2) + Xor(7) must pack into 1 launch");
+    assert!(ptx_then[0].contains("shfl.sync"));
+    assert_eq!(f_then, w_then, "fused-then Add(3), Multiply(2), and Xor(7) must match Host");
+
+    // 5c. Runtime dynamic scalar initializer fused into a warp-shared F32 row fold + then epilogue.
+    let mut m_dyn = Maker::new(41);
+    let x_dyn = m_dyn.param(Element::F32, &[128, 64]);
+    let init_dyn = m_dyn.param(Element::F32, &[]);
+    let add_f32 = m_dyn.combine(Element::F32, Binary::Add);
+    let r_dyn = m_dyn.op(0, Op::Reduce { dims: vec![1], body: add_f32 }, &[x_dyn, init_dyn], (Element::F32, &[128]));
+    let b_dyn = m_dyn.op(0, Op::Broadcast { dims: vec![0] }, &[r_dyn], (Element::F32, &[128, 64]));
+    let y_dyn = m_dyn.op(0, Op::Binary(Binary::Subtract), &[x_dyn, b_dyn], (Element::F32, &[128, 64]));
+    let p_dyn = m_dyn.returns(&[y_dyn]);
+    let (c_dyn, f_dyn, w_dyn) = both_on(&p_dyn, &mut m_dyn.random, one_sm);
+    let ptx_dyn = launch_ptxs(&c_dyn);
+    assert_eq!(ptx_dyn.len(), 1, "dynamic-init row fold + then must fuse into 1 launch");
+    assert!(ptx_dyn[0].contains("shfl.sync"));
+    near(&f_dyn, &w_dyn, &c_dyn);
+
+    // 5d. Multi-stage split reduction (`count = 66000 > limit = 4096` -> 62 pieces of 1056 +
+    //     1 remainder of 528 on 1-SM B200, exceeding `FOLD = 1024` so Stage 1 stays a separate
+    //     warp-shared launch and Stage 2 folds 63 pieces warp-shared) with non-neutral Add(3)
+    //     standalone and Add(5) fused into a consumer, plus multi-output tuple (Add(3), Max(-100)).
+    let mut m_split = Maker::new(42);
+    let x_sp = m_split.param(Element::S32, &[1, 66_000]);
+    let r_sp = m_split.reduce(0, x_sp, &[1], Binary::Add, 3);
+    let x_sp2 = m_split.param(Element::S32, &[1, 66_000]);
+    let bias = m_split.param(Element::S32, &[1]);
+    let r_sp2 = m_split.reduce(0, x_sp2, &[1], Binary::Add, 5);
+    let y_sp2 = m_split.op(0, Op::Binary(Binary::Add), &[r_sp2, bias], (Element::S32, &[1]));
+    let p_split = m_split.returns(&[r_sp, y_sp2]);
+    let (c_split, f_split, w_split) = both_on(&p_split, &mut m_split.random, one_sm);
+    let ptx_split = launch_ptxs(&c_split);
+    assert!(ptx_split.len() >= 2, "[1, 66000] on 1-SM B200 must execute multi-stage split");
+    assert!(ptx_split.iter().all(|p| p.contains("shfl.sync")), "both split stages must be warp-shared");
+    assert_eq!(f_split, w_split, "split-stage Add(3) standalone & Add(5) fused must apply init once");
+
+    let mut m_tup = Maker::new(43);
+    let xt0 = m_tup.param(Element::S32, &[128, 32]);
+    let xt1 = m_tup.param(Element::S32, &[128, 32]);
+    let init_s = m_tup.splat(0, Element::S32, &[], 3);
+    let init_m = m_tup.splat(0, Element::S32, &[], -100);
+    let tbody = m_tup.body(&[init_s, init_m, init_s, init_m]);
+    let [h0, h1, e0, e1] = m_tup.program.bodies[tbody].args[..] else { unreachable!() };
+    let n0 = m_tup.op(tbody, Op::Binary(Binary::Add), &[h0, e0], (Element::S32, &[]));
+    let n1 = m_tup.op(tbody, Op::Binary(Binary::Maximum), &[h1, e1], (Element::S32, &[]));
+    m_tup.program.bodies[tbody].results = vec![n0, n1];
+    let r_sum = m_tup.value(Element::S32, &[128]);
+    let r_max = m_tup.value(Element::S32, &[128]);
+    m_tup.node(0, Op::Reduce { dims: vec![1], body: tbody }, &[xt0, xt1, init_s, init_m], vec![r_sum, r_max]);
+    let p_tup = m_tup.returns(&[r_sum, r_max]);
+    let (c_tup, f_tup, w_tup) = both_on(&p_tup, &mut m_tup.random, one_sm);
+    let ptx_tup = launch_ptxs(&c_tup);
+    assert_eq!(ptx_tup.len(), 1);
+    assert!(ptx_tup[0].contains("shfl.sync"));
+    assert_eq!(f_tup, w_tup, "tuple Reduce(Add(3), Maximum(-100)) must apply Add init once");
 }

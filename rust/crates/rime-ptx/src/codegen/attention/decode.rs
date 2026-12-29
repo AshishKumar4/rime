@@ -35,7 +35,7 @@ use crate::codegen::legalize::{IsaRequest, LegalizedIsaPlan, NvidiaTargetFacts, 
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::{
     ReduceOp, emit_block_reduce_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    io_to_buffer_dtype,
+    emit_warp_reduce_f32, io_to_buffer_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -55,38 +55,44 @@ pub struct FlashDecodeSpec {
     pub has_spans: bool,
 }
 
-/// Emits 16B-vectorized (`LDG.E.128`) unpack of 4× `b32` words (`%r_v0..%r_v3`) into FP32
+/// Emits 16B-vectorized (`LDG.E.128`) unpack of 4× `b32` words (`src[0..4]`) into FP32
 /// registers (`%f_u0..%f_u7` for BF16/F16, `%f_u0..%f_u3` for F32).
-pub(super) fn emit_unpack_ldg128_to_f32(body: &mut Vec<String>, io_dtype: ReductionIoDType) {
+fn emit_unpack_ldg128_to_f32_from(body: &mut Vec<String>, io_dtype: ReductionIoDType, src: [&str; 4]) {
     match io_dtype {
         ReductionIoDType::F32 => {
-            for i in 0..4 {
-                body.push(format!("mov.b32 %f_u{i}, %r_v{i};"));
+            for (i, reg) in src.into_iter().enumerate() {
+                body.push(format!("mov.b32 %f_u{i}, {reg};"));
             }
         }
         ReductionIoDType::Bf16 => {
             // Exact IEEE BF16 -> FP32 via bit shifts (zero `cvt` latency, universal sm_80..sm_120a).
-            for i in 0..4 {
+            for (i, reg) in src.into_iter().enumerate() {
                 let lo = i * 2;
                 let hi = lo + 1;
-                body.push(format!("shl.b32 %r_u0, %r_v{i}, 16;"));
+                body.push(format!("shl.b32 %r_u0, {reg}, 16;"));
                 body.push(format!("mov.b32 %f_u{lo}, %r_u0;"));
-                body.push(format!("and.b32 %r_u0, %r_v{i}, 0xFFFF0000;"));
+                body.push(format!("and.b32 %r_u0, {reg}, 0xFFFF0000;"));
                 body.push(format!("mov.b32 %f_u{hi}, %r_u0;"));
             }
         }
         ReductionIoDType::F16 => {
-            for i in 0..4 {
+            for (i, reg) in src.into_iter().enumerate() {
                 let lo = i * 2;
                 let hi = lo + 1;
-                body.push(format!("cvt.u16.u32 %h0, %r_v{i};"));
+                body.push(format!("cvt.u16.u32 %h0, {reg};"));
                 body.push(format!("cvt.f32.f16 %f_u{lo}, %h0;"));
-                body.push(format!("shr.u32 %r_u0, %r_v{i}, 16;"));
+                body.push(format!("shr.u32 %r_u0, {reg}, 16;"));
                 body.push("cvt.u16.u32 %h0, %r_u0;".into());
                 body.push(format!("cvt.f32.f16 %f_u{hi}, %h0;"));
             }
         }
     }
+}
+
+/// Emits 16B-vectorized (`LDG.E.128`) unpack of 4× `b32` words (`%r_v0..%r_v3`) into FP32
+/// registers (`%f_u0..%f_u7` for BF16/F16, `%f_u0..%f_u3` for F32).
+pub(super) fn emit_unpack_ldg128_to_f32(body: &mut Vec<String>, io_dtype: ReductionIoDType) {
+    emit_unpack_ldg128_to_f32_from(body, io_dtype, ["%r_v0", "%r_v1", "%r_v2", "%r_v3"]);
 }
 
 /// Emits GQA-packed FlashDecoding Split-KV kernel (`[B, Sq, Hq, Dqk]` × `[B/P, Skv, Hkv, Dqk/Dv]` ->
@@ -500,7 +506,7 @@ fn emit_flash_decode_core(
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let planned = plan_flash_decode_core(spec, facts, is_direct)?;
     let plan = planned.launch_plan;
-    let kernel = build_vec_gqa_decode_kernel(spec, plan, planned.kernel_name, planned.params, is_direct);
+    let kernel = build_vec_gqa_decode_kernel(spec, plan, facts, planned.kernel_name, planned.params, is_direct);
     certify_kernel(
         Emitter::Decode,
         facts,
@@ -691,21 +697,102 @@ fn emit_row_address(body: &mut Vec<String>, dst: &str, base: &str, row_bytes: u6
     body.push(format!("add.u64 {dst}, {base}, {dst};"));
 }
 
+/// Emits paged KV logical-to-physical coordinate translation for `%r_k` with same-page carry
+/// (`%r_pidx_cur` -> `%r_phys_pg`, skipping repeated global page-table loads within a page) and
+/// power-of-2 shift/mask decomposition. In `striped` mode updates `%p_kval` without diverging; in
+/// non-striped mode branches to `L_KV_DONE` / `L_KV_NEXT`.
+fn emit_paged_kv_row(
+    body: &mut Vec<String>,
+    pg: u32,
+    h_kv: u32,
+    kv_head_major_pages: bool,
+    striped: bool,
+) {
+    if pg.is_power_of_two() {
+        body.extend([
+            format!("shr.u32 %r_pidx, %r_k, {};", pg.trailing_zeros()),
+            format!("and.b32 %r_poff, %r_k, {};", pg - 1),
+        ]);
+    } else {
+        body.extend([
+            format!("div.u32 %r_pidx, %r_k, {pg};"),
+            format!("rem.u32 %r_poff, %r_k, {pg};"),
+        ]);
+    }
+    if striped {
+        body.extend([
+            "setp.lt.u32 %p_tmp, %r_pidx, %r_max_pg;".into(),
+            "and.pred %p_kval, %p_kval, %p_tmp;".into(),
+            "setp.ne.u32 %p_tmp, %r_pidx, %r_pidx_cur;".into(),
+            "and.pred %p_tmp, %p_tmp, %p_kval;".into(),
+            "@!%p_tmp bra L_PG_HIT;".into(),
+        ]);
+    } else {
+        body.extend([
+            "setp.ge.u32 %p_tmp, %r_pidx, %r_max_pg;".into(),
+            "@%p_tmp bra L_KV_DONE;".into(),
+            "setp.eq.u32 %p_tmp, %r_pidx, %r_pidx_cur;".into(),
+            "@%p_tmp bra L_PG_HIT;".into(),
+        ]);
+    }
+    emit_row(body, "%r_b", &[("%r_max_pg", "%r_pidx")]);
+    emit_row_address(body, "%rd_ptr", "%rd_pt", 4);
+    body.extend([
+        "ld.global.u32 %r_phys_pg, [%rd_ptr];".into(),
+        "mov.u32 %r_pidx_cur, %r_pidx;".into(),
+        "L_PG_HIT:".into(),
+    ]);
+    if striped {
+        body.extend([
+            "setp.lt.u32 %p_tmp, %r_phys_pg, 0x80000000;".into(),
+            "and.pred %p_kval, %p_kval, %p_tmp;".into(),
+            "setp.lt.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into(),
+            "and.pred %p_kval, %p_kval, %p_tmp;".into(),
+        ]);
+    } else {
+        body.extend([
+            "setp.ge.u32 %p_tmp, %r_phys_pg, 0x80000000;".into(),
+            "@%p_tmp bra L_KV_NEXT;".into(),
+            "setp.ge.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into(),
+            "@%p_tmp bra L_KV_NEXT;".into(),
+        ]);
+    }
+    let page = pg.to_string();
+    if kv_head_major_pages {
+        emit_row(body, "%r_hkv", &[("%r_num_pg", "%r_phys_pg"), (&page, "%r_poff")]);
+    } else {
+        emit_row(body, "%r_phys_pg", &[(&page, "%r_poff"), (&h_kv.to_string(), "%r_hkv")]);
+    }
+}
+
+/// Live 32-bit register budget inside the striped `L_KV_LOOP`: `%f_ro` output accumulators, optional
+/// `%f_rq` query cache, per-head `m`/`l`/`dot`/`al`/`p` banks, prefetched `K`/`V` + unpack scratch,
+/// and loop/address scalars (calibrated to `ptxas` 168 regs on `sm_80` BF16 GQA8 paged+softcap).
+const fn striped_live_regs(g_blk: u32, vec_elems: u32, hold_q: bool) -> u32 {
+    let o_regs = g_blk * vec_elems;
+    let q_regs = if hold_q { o_regs } else { 0 };
+    o_regs + q_regs + 5 * g_blk + vec_elems + 56
+}
+
 /// Vectorized `LDG.E.128` KV-once GQA-packed FlashDecoding kernel (`g_blk = plan.gqa_group_tile`
 /// query heads staged once into SMEM, streaming each K/V token ONCE per `g_blk` heads).
 ///
-/// When `K` and `V` are 16-byte aligned and each key needs at most 32 lanes (`D <= 256` in 16-bit,
-/// `D <= 128` in FP32) with `g_blk * vec_elems <= 64`, keys are striped across `subwarps = threads / sub_lanes`
-/// independent subwarps (P1-7): all 128 lanes stay active, dot products reduce via in-warp
-/// `shfl.sync.bfly.b32` with ZERO CTA barriers inside the KV loop, `O` accumulates in registers, and
-/// subwarps merge once after `L_KV_DONE` through the existing SMEM budget.
+/// When `K` and `V` are 16-byte aligned, each key needs at most 32 lanes (`D <= 256` in 16-bit,
+/// `D <= 128` in FP32), and `striped_live_regs` fits within the launch-occupancy register ceiling
+/// (`MIN_CTAS = 2`), keys are striped across `subwarps = threads / sub_lanes` independent subwarps
+/// (P1-7): all 128 lanes stay active, dot products reduce via in-warp `shfl.sync.bfly.b32` with ZERO
+/// CTA barriers inside the KV loop, `O` accumulates in registers, `Q` stays register-resident when
+/// `Q + O` fits the higher `MIN_CTAS + 1` occupancy ceiling (else 16B-vectorized `ld.shared.v4.f32`),
+/// and subwarps merge once after `L_KV_DONE`.
 fn build_vec_gqa_decode_kernel(
     spec: FlashDecodeSpec,
     plan: AttentionLaunchPlan,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
     params: Vec<PtxParam>,
     is_direct: bool,
 ) -> PtxKernel {
+    const MIN_CTAS: u32 = 2;
     let req = spec.req;
     let elem_bytes = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
@@ -727,13 +814,16 @@ fn build_vec_gqa_decode_kernel(
     let n_vec_v = dv / vec_elems;
     let min_sub_lanes = (threads / 16).max(1);
     let sub_lanes = n_vec_k.max(n_vec_v).max(min_sub_lanes).next_power_of_two();
+    let launch_reg_budget = (facts.block_registers / (MIN_CTAS * threads)).min(facts.thread_registers);
+    let q_reg_budget = (facts.block_registers / ((MIN_CTAS + 1) * threads)).min(facts.thread_registers);
     let striped = vec_k
         && vec_v
         && sub_lanes <= 32
         && threads.is_multiple_of(sub_lanes)
         && threads / sub_lanes >= 2
-        && g_blk * vec_elems <= 64;
+        && striped_live_regs(g_blk, vec_elems, false) <= launch_reg_budget;
     let subwarps = if striped { threads / sub_lanes } else { 1 };
+    let q_in_regs = striped && striped_live_regs(g_blk, vec_elems, true) <= q_reg_budget;
     let q_smem_off: u32 = 128;
     let q_head_stride_bytes: u32 = dqk * 4;
     let o_smem_off: u32 = q_smem_off + g_blk * q_head_stride_bytes;
@@ -799,9 +889,14 @@ fn build_vec_gqa_decode_kernel(
             body.push(format!("mul.lo.u32 %r_soff, %r_d, {};", vec_elems * 4));
             body.push(format!("add.u32 %r_saddr, %r_q_base, {q_goff};"));
             body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-            for u in 0..vec_elems {
+            for u in (0..vec_elems).step_by(4) {
                 let uoff = u * 4;
-                body.push(format!("st.shared.f32 [%r_saddr + {uoff}], %f_u{u};"));
+                body.push(format!(
+                    "st.shared.v4.f32 [%r_saddr + {uoff}], {{%f_u{u}, %f_u{}, %f_u{}, %f_u{}}};",
+                    u + 1,
+                    u + 2,
+                    u + 3,
+                ));
             }
             body.push(format!("add.u32 %r_d, %r_d, {threads};"));
             body.push(format!("bra L_LQ_{g};"));
@@ -860,8 +955,38 @@ fn build_vec_gqa_decode_kernel(
         body.push(format!("L_INIT_SKIP_{g}:"));
     }
     body.push("bar.sync 0;".into());
+    if is_paged {
+        body.extend([
+            "mov.u32 %r_pidx_cur, 0xFFFFFFFF;".into(),
+            "mov.u32 %r_phys_pg, 0;".into(),
+        ]);
+    }
 
     if striped {
+        if q_in_regs {
+            body.push(format!("mul.lo.u32 %r_soff, %r_slane, {};", vec_elems * 4));
+            for g in 0..g_blk {
+                let q_goff = g * q_head_stride_bytes;
+                body.extend([
+                    format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+                    "and.pred %p_tmp, %p_kok, %p_gok;".into(),
+                    format!("@!%p_tmp bra L_RQ_SKIP_{g};"),
+                    format!("add.u32 %r_saddr, %r_q_base, {q_goff};"),
+                    "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+                ]);
+                for u in (0..vec_elems).step_by(4) {
+                    let b = g * vec_elems + u;
+                    body.push(format!(
+                        "ld.shared.v4.f32 {{%f_rq{b}, %f_rq{}, %f_rq{}, %f_rq{}}}, [%r_saddr + {}];",
+                        b + 1,
+                        b + 2,
+                        b + 3,
+                        u * 4,
+                    ));
+                }
+                body.push(format!("L_RQ_SKIP_{g}:"));
+            }
+        }
         // 2. Subwarp key-striped KV loop: `subwarps` keys in flight simultaneously, ZERO CTA barriers inside loop!
         body.extend([
             "add.u32 %r_k, %r_kstart, %r_sub;".into(),
@@ -871,36 +996,15 @@ fn build_vec_gqa_decode_kernel(
             "setp.lt.u32 %p_kval, %r_k, %r_kend;".into(),
         ]);
         if is_paged {
-            let pg = plan.page_size;
-            body.extend([
-                format!("div.u32 %r_pidx, %r_k, {pg};"),
-                format!("rem.u32 %r_poff, %r_k, {pg};"),
-                "setp.lt.u32 %p_tmp, %r_pidx, %r_max_pg;".into(),
-                "and.pred %p_kval, %p_kval, %p_tmp;".into(),
-                "mov.u32 %r_phys_pg, 0;".into(),
-            ]);
-            emit_row(&mut body, "%r_b", &[("%r_max_pg", "%r_pidx")]);
-            emit_row_address(&mut body, "%rd_ptr", "%rd_pt", 4);
-            body.extend([
-                "@%p_kval ld.global.u32 %r_phys_pg, [%rd_ptr];".into(),
-                "setp.lt.u32 %p_tmp, %r_phys_pg, 0x80000000;".into(),
-                "and.pred %p_kval, %p_kval, %p_tmp;".into(),
-                "setp.lt.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into(),
-                "and.pred %p_kval, %p_kval, %p_tmp;".into(),
-            ]);
-            let page = pg.to_string();
-            if spec.kv_head_major_pages {
-                emit_row(&mut body, "%r_hkv", &[("%r_num_pg", "%r_phys_pg"), (&page, "%r_poff")]);
-            } else {
-                emit_row(&mut body, "%r_phys_pg", &[(&page, "%r_poff"), (&h_kv.to_string(), "%r_hkv")]);
-            }
+            emit_paged_kv_row(&mut body, plan.page_size, h_kv, spec.kv_head_major_pages, true);
         } else {
             emit_row(&mut body, "%r_b", &[("%r_kv_str", "%r_k"), (&h_kv.to_string(), "%r_hkv")]);
         }
         emit_row_address(&mut body, "%rd_krow", "%rd_k", u64::from(dqk * elem_bytes));
         emit_row_address(&mut body, "%rd_vrow", "%rd_v", u64::from(dv * elem_bytes));
 
-        // 2a. Load K[k] ONCE via LDG.E.128 across `n_vec_k` active lanes and dot against all `g_blk` Q heads.
+        // 2a. Issue K[k] AND V[k] LDG.E.128 back-to-back so V[k]'s HBM latency overlaps K unpack, Q·K,
+        //     subwarp butterfly shuffles, and online softmax.
         body.extend([
             "and.pred %p_tmp, %p_kval, %p_kok;".into(),
             "mov.b32 %r_v0, 0;".into(),
@@ -911,9 +1015,18 @@ fn build_vec_gqa_decode_kernel(
             "cvt.u64.u32 %rd_off, %r_soff;".into(),
             "add.u64 %rd_ptr, %rd_krow, %rd_off;".into(),
             "@%p_tmp ld.global.v4.b32 {%r_v0, %r_v1, %r_v2, %r_v3}, [%rd_ptr];".into(),
+            "and.pred %p_tmp, %p_kval, %p_vok;".into(),
+            "mov.b32 %r_vv0, 0;".into(),
+            "mov.b32 %r_vv1, 0;".into(),
+            "mov.b32 %r_vv2, 0;".into(),
+            "mov.b32 %r_vv3, 0;".into(),
+            "add.u64 %rd_ptr, %rd_vrow, %rd_off;".into(),
+            "@%p_tmp ld.global.v4.b32 {%r_vv0, %r_vv1, %r_vv2, %r_vv3}, [%rd_ptr];".into(),
         ]);
         emit_unpack_ldg128_to_f32(&mut body, spec.io_dtype);
-        body.push(format!("mul.lo.u32 %r_soff, %r_slane, {};", vec_elems * 4));
+        if !q_in_regs {
+            body.push(format!("mul.lo.u32 %r_soff, %r_slane, {};", vec_elems * 4));
+        }
         for g in 0..g_blk {
             let q_goff = g * q_head_stride_bytes;
             body.push(format!("mov.f32 %f_dot{g}, 0f00000000;"));
@@ -921,12 +1034,21 @@ fn build_vec_gqa_decode_kernel(
             body.push("and.pred %p_tmp, %p_kval, %p_kok;".into());
             body.push("and.pred %p_tmp, %p_tmp, %p_gok;".into());
             body.push(format!("@!%p_tmp bra L_DK_SKIP_{g};"));
-            body.push(format!("add.u32 %r_saddr, %r_q_base, {q_goff};"));
-            body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-            for u in 0..vec_elems {
-                let uoff = u * 4;
-                body.push(format!("ld.shared.f32 %f_qv, [%r_saddr + {uoff}];"));
-                body.push(format!("fma.rn.f32 %f_dot{g}, %f_qv, %f_u{u}, %f_dot{g};"));
+            if q_in_regs {
+                for u in 0..vec_elems {
+                    let b = g * vec_elems + u;
+                    body.push(format!("fma.rn.f32 %f_dot{g}, %f_rq{b}, %f_u{u}, %f_dot{g};"));
+                }
+            } else {
+                body.push(format!("add.u32 %r_saddr, %r_q_base, {q_goff};"));
+                body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
+                for u in (0..vec_elems).step_by(4) {
+                    let uoff = u * 4;
+                    body.push(format!("ld.shared.v4.f32 {{%f_q0, %f_q1, %f_q2, %f_q3}}, [%r_saddr + {uoff}];"));
+                    for j in 0..4 {
+                        body.push(format!("fma.rn.f32 %f_dot{g}, %f_q{j}, %f_u{}, %f_dot{g};", u + j));
+                    }
+                }
             }
             body.push(format!("L_DK_SKIP_{g}:"));
         }
@@ -962,19 +1084,8 @@ fn build_vec_gqa_decode_kernel(
             ]);
         }
 
-        // 2c. Load V[k] ONCE via LDG.E.128 and update register-resident `%f_ro` directly (ZERO SMEM O traffic!).
-        body.extend([
-            "and.pred %p_tmp, %p_kval, %p_vok;".into(),
-            "mov.b32 %r_v0, 0;".into(),
-            "mov.b32 %r_v1, 0;".into(),
-            "mov.b32 %r_v2, 0;".into(),
-            "mov.b32 %r_v3, 0;".into(),
-            "shl.b32 %r_soff, %r_slane, 4;".into(),
-            "cvt.u64.u32 %rd_off, %r_soff;".into(),
-            "add.u64 %rd_ptr, %rd_vrow, %rd_off;".into(),
-            "@%p_tmp ld.global.v4.b32 {%r_v0, %r_v1, %r_v2, %r_v3}, [%rd_ptr];".into(),
-        ]);
-        emit_unpack_ldg128_to_f32(&mut body, spec.io_dtype);
+        // 2c. Consume prefetched V[k] (`%r_vv0..3`) and update register-resident `%f_ro` directly (ZERO SMEM O traffic!).
+        emit_unpack_ldg128_to_f32_from(&mut body, spec.io_dtype, ["%r_vv0", "%r_vv1", "%r_vv2", "%r_vv3"]);
         for g in 0..g_blk {
             for u in 0..vec_elems {
                 let ro = format!("%f_ro{}", g * vec_elems + u);
@@ -1069,24 +1180,7 @@ fn build_vec_gqa_decode_kernel(
     body.push("@%p_kdone bra L_KV_DONE;".into());
 
     if is_paged {
-        let pg = plan.page_size;
-        body.push(format!("div.u32 %r_pidx, %r_k, {pg};"));
-        body.push(format!("rem.u32 %r_poff, %r_k, {pg};"));
-        body.push("setp.ge.u32 %p_tmp, %r_pidx, %r_max_pg;".into());
-        body.push("@%p_tmp bra L_KV_DONE;".into());
-        emit_row(&mut body, "%r_b", &[("%r_max_pg", "%r_pidx")]);
-        emit_row_address(&mut body, "%rd_ptr", "%rd_pt", 4);
-        body.push("ld.global.u32 %r_phys_pg, [%rd_ptr];".into());
-        body.push("setp.ge.u32 %p_tmp, %r_phys_pg, 0x80000000;".into());
-        body.push("@%p_tmp bra L_KV_NEXT;".into());
-        body.push("setp.ge.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into());
-        body.push("@%p_tmp bra L_KV_NEXT;".into());
-        let page = pg.to_string();
-        if spec.kv_head_major_pages {
-            emit_row(&mut body, "%r_hkv", &[("%r_num_pg", "%r_phys_pg"), (&page, "%r_poff")]);
-        } else {
-            emit_row(&mut body, "%r_phys_pg", &[(&page, "%r_poff"), (&h_kv.to_string(), "%r_hkv")]);
-        }
+        emit_paged_kv_row(&mut body, plan.page_size, h_kv, spec.kv_head_major_pages, false);
     } else {
         emit_row(&mut body, "%r_b", &[("%r_kv_str", "%r_k"), (&h_kv.to_string(), "%r_hkv")]);
     }
@@ -1361,8 +1455,17 @@ fn build_vec_gqa_decode_kernel(
             ],
         ),
     ];
+    if is_paged {
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_pidx_cur"]));
+    }
     if striped {
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%r_vv0", "%r_vv1", "%r_vv2", "%r_vv3"]));
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_ro", g_blk * vec_elems));
+        if q_in_regs {
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rq", g_blk * vec_elems));
+        } else {
+            reg_decls.push(PtxRegDecl::named(PtxType::F32, &["%f_q0", "%f_q1", "%f_q2", "%f_q3"]));
+        }
     }
 
     PtxKernel {
@@ -1371,7 +1474,7 @@ fn build_vec_gqa_decode_kernel(
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
-            minnctapersm: Some(2),
+            minnctapersm: Some(MIN_CTAS),
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_dec".into()),
@@ -1564,9 +1667,10 @@ pub fn plan_decode_merge_with_facts(
     })
 }
 
-/// Emits `spec`'s merge on `facts`: thread 0 weighs the parts of its row by their LSEs, the sink and the carried state
-/// beside them, and every thread sums its columns of the partials (and carried values) by those weights, several loads
-/// at a time.
+/// Emits `spec`'s merge on `facts`: warp 0 computes the splits' weights in parallel via `shfl.sync`
+/// (in registers with zero intermediate SMEM round-trips when `splits <= 32`, else striding 32 lanes),
+/// lane 0 folds any sink and carried state and writes the merged LSE, and after one `bar.sync 0` every
+/// thread sums its columns of the partials (and carried values) by those weights, several loads at a time.
 pub fn emit_decode_merge_ptx_with_facts(
     spec: DecodeMergeSpec,
     facts: NvidiaTargetFacts,
@@ -1578,6 +1682,7 @@ pub fn emit_decode_merge_ptx_with_facts(
     let vec4 = dv.is_multiple_of(4);
     let values = spec.carried.is_some_and(|carried| carried.values);
     let log2e = "0f3FB8AA3B";
+    let in_warp_regs = splits <= 32;
 
     let mut body = Vec::with_capacity(256);
     if spec.uses_pdl {
@@ -1606,33 +1711,12 @@ pub fn emit_decode_merge_ptx_with_facts(
     body.push("mov.u64 %rd_stat, %rd_row;".into());
     emit_row_address(&mut body, "%rd_lse_base", "%rd_plse", u64::from(splits) * 4);
 
-    // The log sums of all splits, each thread loading every `threads`th.
-    body.extend([
-        "mov.u32 %r_s, %r_tid;".into(),
-        "L_LSE:".into(),
-        format!("setp.ge.u32 %p_sdone, %r_s, {splits};"),
-        "@%p_sdone bra L_LSEE;".into(),
-        "mul.wide.u32 %rd_off, %r_s, 4;".into(),
-        "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
-        "ld.global.f32 %f_v, [%rd_ptr];".into(),
-        "mad.lo.u32 %r_saddr, %r_s, 4, %r_smem_base;".into(),
-        "st.shared.f32 [%r_saddr], %f_v;".into(),
-        format!("add.u32 %r_s, %r_s, {threads};"),
-        "bra L_LSE;".into(),
-        "L_LSEE:".into(),
-        "bar.sync 0;".into(),
-    ]);
-
-    // One thread weighs the parts, in the order of the splits, then the sink and the carried state.
-    let each_split = |body: &mut Vec<String>, label: &str, what: &[&str]| {
-        body.push("mov.u32 %r_s, 0;".into());
-        body.push(format!("{label}:"));
-        body.push("mad.lo.u32 %r_saddr, %r_s, 4, %r_smem_base;".into());
-        body.push("ld.shared.f32 %f_v, [%r_saddr];".into());
-        body.extend(what.iter().map(|&line| line.to_string()));
-        body.push("add.u32 %r_s, %r_s, 1;".into());
-        body.push(format!("setp.lt.u32 %p_sdone, %r_s, {splits};"));
-        body.push(format!("@%p_sdone bra {label};"));
+    let warp_bcast0 = |body: &mut Vec<String>, reg: &str| {
+        body.extend([
+            format!("mov.b32 %b_shfl_in, {reg};"),
+            "shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into(),
+            format!("mov.b32 {reg}, %b_shfl_out;"),
+        ]);
     };
     let load_f32 = |body: &mut Vec<String>, dst: &str, param: &str, offset: &str| {
         body.extend([
@@ -1642,8 +1726,42 @@ pub fn emit_decode_merge_ptx_with_facts(
             format!("ld.global.f32 {dst}, [%rd_ptr];"),
         ]);
     };
-    body.extend(["setp.eq.u32 %p_t0, %r_tid, 0;".into(), "@!%p_t0 bra L_AFTER_W;".into(), "mov.f32 %f_m, 0fFF800000;".into()]);
-    each_split(&mut body, "L_MAX", &["max.f32 %f_m, %f_m, %f_v;"]);
+
+    // Warp 0 (`%r_tid < 32`) computes all split weights in parallel; other warps wait at the single `bar.sync 0`.
+    body.extend([
+        "setp.lt.u32 %p_w0, %r_tid, 32;".into(),
+        "@!%p_w0 bra L_AFTER_W;".into(),
+        "setp.eq.u32 %p_t0, %r_tid, 0;".into(),
+    ]);
+    if in_warp_regs {
+        body.extend([
+            "mov.f32 %f_v, 0fFF800000;".into(),
+            format!("setp.lt.u32 %p_sdone, %r_tid, {splits};"),
+            "mul.wide.u32 %rd_off, %r_tid, 4;".into(),
+            "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
+            "@%p_sdone ld.global.f32 %f_v, [%rd_ptr];".into(),
+            "mov.f32 %f_m, %f_v;".into(),
+        ]);
+    } else {
+        body.extend([
+            "mov.f32 %f_m, 0fFF800000;".into(),
+            "mov.u32 %r_s, %r_tid;".into(),
+            "L_MAX:".into(),
+            format!("setp.ge.u32 %p_sdone, %r_s, {splits};"),
+            "@%p_sdone bra L_MAX_DONE;".into(),
+            "mul.wide.u32 %rd_off, %r_s, 4;".into(),
+            "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
+            "ld.global.f32 %f_v, [%rd_ptr];".into(),
+            "mad.lo.u32 %r_saddr, %r_s, 4, %r_smem_base;".into(),
+            "st.shared.f32 [%r_saddr], %f_v;".into(),
+            "max.f32 %f_m, %f_m, %f_v;".into(),
+            "add.u32 %r_s, %r_s, 32;".into(),
+            "bra L_MAX;".into(),
+            "L_MAX_DONE:".into(),
+        ]);
+    }
+    emit_warp_reduce_f32(&mut body, "%f_m", "%f_m", ReduceOp::Max);
+    body.push("@!%p_t0 bra L_BCAST_M;".into());
     match spec.sinks {
         Some(Sinks::Head) => body.push("mul.wide.u32 %rd_off, %r_h, 4;".into()),
         Some(Sinks::Query) => body.extend([
@@ -1678,20 +1796,39 @@ pub fn emit_decode_merge_ptx_with_facts(
     body.extend([
         "setp.eq.f32 %p_none, %f_m, 0fFF800000;".into(),
         "selp.f32 %f_m, 0f00000000, %f_m, %p_none;".into(),
-        "mov.f32 %f_sum, 0f00000000;".into(),
+        "L_BCAST_M:".into(),
     ]);
-    each_split(
-        &mut body,
-        "L_EXP",
-        &[
-            "setp.gt.f32 %p_fin, %f_v, 0fFF800000;",
-            "sub.f32 %f_tmp, %f_v, %f_m;",
-            "ex2.approx.f32 %f_tmp, %f_tmp;",
-            "selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_fin;",
-            "st.shared.f32 [%r_saddr], %f_tmp;",
-            "add.f32 %f_sum, %f_sum, %f_tmp;",
-        ],
-    );
+    warp_bcast0(&mut body, "%f_m");
+    if in_warp_regs {
+        body.extend([
+            "setp.gt.f32 %p_fin, %f_v, 0fFF800000;".into(),
+            "sub.f32 %f_tmp, %f_v, %f_m;".into(),
+            "ex2.approx.f32 %f_v, %f_tmp;".into(),
+            "selp.f32 %f_v, %f_v, 0f00000000, %p_fin;".into(),
+            "mov.f32 %f_sum, %f_v;".into(),
+        ]);
+    } else {
+        body.extend([
+            "mov.f32 %f_sum, 0f00000000;".into(),
+            "mov.u32 %r_s, %r_tid;".into(),
+            "L_EXP:".into(),
+            format!("setp.ge.u32 %p_sdone, %r_s, {splits};"),
+            "@%p_sdone bra L_EXP_DONE;".into(),
+            "mad.lo.u32 %r_saddr, %r_s, 4, %r_smem_base;".into(),
+            "ld.shared.f32 %f_v, [%r_saddr];".into(),
+            "setp.gt.f32 %p_fin, %f_v, 0fFF800000;".into(),
+            "sub.f32 %f_tmp, %f_v, %f_m;".into(),
+            "ex2.approx.f32 %f_tmp, %f_tmp;".into(),
+            "selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_fin;".into(),
+            "st.shared.f32 [%r_saddr], %f_tmp;".into(),
+            "add.f32 %f_sum, %f_sum, %f_tmp;".into(),
+            "add.u32 %r_s, %r_s, 32;".into(),
+            "bra L_EXP;".into(),
+            "L_EXP_DONE:".into(),
+        ]);
+    }
+    emit_warp_reduce_f32(&mut body, "%f_sum", "%f_sum", ReduceOp::Sum);
+    body.push("@!%p_t0 bra L_BCAST_INV;".into());
     if spec.sinks.is_some() {
         body.extend(["sub.f32 %f_tmp, %f_sink, %f_m;".into(), "ex2.approx.f32 %f_tmp, %f_tmp;".into(), "add.f32 %f_sum, %f_sum, %f_tmp;".into()]);
     }
@@ -1718,9 +1855,31 @@ pub fn emit_decode_merge_ptx_with_facts(
     ]);
     emit_row_address(&mut body, "%rd_ptr", "%rd_lse", 4);
     body.push("st.global.f32 [%rd_ptr], %f_lse;".into());
-    each_split(&mut body, "L_NORM", &["mul.f32 %f_v, %f_v, %f_inv;", "st.shared.f32 [%r_saddr], %f_v;"]);
     if values {
         body.extend(["mul.f32 %f_cw, %f_cw, %f_inv;".into(), format!("st.shared.f32 [%r_smem_base + {}], %f_cw;", splits * 4)]);
+    }
+    body.push("L_BCAST_INV:".into());
+    warp_bcast0(&mut body, "%f_inv");
+    if in_warp_regs {
+        body.extend([
+            "mul.f32 %f_v, %f_v, %f_inv;".into(),
+            "mad.lo.u32 %r_saddr, %r_tid, 4, %r_smem_base;".into(),
+            "@%p_sdone st.shared.f32 [%r_saddr], %f_v;".into(),
+        ]);
+    } else {
+        body.extend([
+            "mov.u32 %r_s, %r_tid;".into(),
+            "L_NORM:".into(),
+            format!("setp.ge.u32 %p_sdone, %r_s, {splits};"),
+            "@%p_sdone bra L_NORM_DONE;".into(),
+            "mad.lo.u32 %r_saddr, %r_s, 4, %r_smem_base;".into(),
+            "ld.shared.f32 %f_v, [%r_saddr];".into(),
+            "mul.f32 %f_v, %f_v, %f_inv;".into(),
+            "st.shared.f32 [%r_saddr], %f_v;".into(),
+            "add.u32 %r_s, %r_s, 32;".into(),
+            "bra L_NORM;".into(),
+            "L_NORM_DONE:".into(),
+        ]);
     }
     body.extend(["L_AFTER_W:".into(), "bar.sync 0;".into()]);
 
@@ -1807,9 +1966,12 @@ pub fn emit_decode_merge_ptx_with_facts(
 
     let loads = PARTS_MERGED_AT_ONCE.min(splits.max(1));
     let reg_decls = vec![
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_t0", "%p_sdone", "%p_fin", "%p_pos", "%p_ddone", "%p_wzero", "%p_none", "%p_cl"]),
+        PtxRegDecl::named(
+            PtxType::Pred,
+            &["%p_oob", "%p_w0", "%p_t0", "%p_sdone", "%p_fin", "%p_pos", "%p_ddone", "%p_wzero", "%p_none", "%p_cl"],
+        ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
-        PtxRegDecl::named(PtxType::B32, &["%r_pk0", "%r_pk1"]),
+        PtxRegDecl::named(PtxType::B32, &["%r_pk0", "%r_pk1", "%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(PtxType::U32, &["%r_BH", "%r_Sq", "%r_tid", "%r_bh", "%r_qi", "%r_b", "%r_h", "%r_smem_base", "%r_s", "%r_saddr", "%r_d"]),
         PtxRegDecl::named(
             PtxType::U64,
@@ -1820,7 +1982,7 @@ pub fn emit_decode_merge_ptx_with_facts(
         ),
         PtxRegDecl::named(
             PtxType::F32,
-            &["%f_v", "%f_m", "%f_sum", "%f_tmp", "%f_den", "%f_inv", "%f_lse", "%f_sink", "%f_cm", "%f_cl", "%f_cw", "%f_a0", "%f_a1", "%f_a2", "%f_a3"],
+            &["%f_v", "%f_m", "%f_sum", "%f_tmp", "%f_den", "%f_inv", "%f_lse", "%f_sink", "%f_cm", "%f_cl", "%f_cw", "%f_shfl", "%f_a0", "%f_a1", "%f_a2", "%f_a3"],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f_w", loads),
         PtxRegDecl::named(PtxType::F32, &(0..loads).flat_map(|j| (0..4).map(move |c| format!("%f_v{j}_{c}"))).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>()),

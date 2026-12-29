@@ -732,6 +732,7 @@ const SYRK_ATTRS: &[AttrSpec] = &[
     opt_str_none("output_dtype", IO_DTYPE_NAMES),
     opt_str("a_layout", "mk", &["mk", "km"]),
     opt_bool_inferred("accumulate"),
+    opt_bool("inplace", false),
     opt_u32("requested_tile", 0),
     opt_bool("uses_pdl", false),
 ];
@@ -748,6 +749,7 @@ const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
     opt_str("a_layout", "mk", &["mk", "km"]),
     opt_str("b_layout", "nk", &["nk", "kn"]),
     opt_bool_inferred("accumulate"),
+    opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -822,8 +824,8 @@ const RECURRENCE_BWD_ATTRS: &[AttrSpec] = &[
 /// The states' gradient's walk's attributes: the decay and rule, the final state's gradient, the chunk size and value
 /// block a caller asks for, a packed row's chunk table and a forked call's table of memories (`slots_given`,
 /// `slots_held`: its forks table after the chunk table, its given memories' gradient in the entering state's place
-/// and its held ones' after its results) and its documents' entry writes' gradients (`slots_entries`, after the
-/// held ones').
+/// and its held ones' after its results), its documents' entry writes' gradients (`slots_entries`, after the
+/// held ones'), and whether `dv_new` is written unrounded in fp32 (`wide`, `ChunkRecurrenceBwdSpec::wide`).
 const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_bool("score_tape", false),
     opt_bool("key_tape", false),
@@ -841,6 +843,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_u32("slots_turns", 0),
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
+    opt_bool("wide", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),

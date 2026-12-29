@@ -5,7 +5,8 @@
 
 use rime_fusion::RewriteOptions;
 use rime_fusion::ir::{
-    AttrVal, BinaryOp, DotDims, Dtype as FusionDtype, Graph, Op, ScalarConst, Shape, UnaryOp, ValueId,
+    AttrVal, BinaryOp, CompareOp, DotDims, Dtype as FusionDtype, Graph, Op, ScalarConst, Shape,
+    UnaryOp, ValueId,
 };
 use rime_xla::compile::compile_kernel;
 use rime_xla::fusion_wire::{plan_replacement, rewrite_graph_admitted};
@@ -623,50 +624,81 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         assert!(rep2.results[1].value.is_none(), "private sum should use auxiliary stream");
         compile_admitted_replacement(target, rep2);
 
-        // 2c. Splittable pre-norm Add -> row_norm_fwd -> skinny Dot (`down+inject`-shaped):
-        //     `rms_split_fusion` absorbs Add into `residual="add", epilogue="stats_only", emit_msq=true`
-        //     while the consumer reads `p_stream` directly; on a compute-bound square Dot where CM02
-        //     retains TMA, `row_hook_fusion` still absorbs Add into `rime.row_norm_fwd(residual="add")`.
-        let mut g3 = Graph::default();
-        let x3 = add_param(&mut g3, 0, Shape::new(FusionDtype::Bf16, [1024, 2048]));
-        let br3 = add_param(&mut g3, 1, Shape::new(FusionDtype::Bf16, [1024, 2048]));
-        let nw3 = add_param(&mut g3, 2, Shape::new(FusionDtype::Bf16, [2048]));
-        let gw3 = add_param(&mut g3, 3, Shape::new(FusionDtype::Bf16, [2048, 256]));
-        let sum3 = add_node(&mut g3, Op::Binary(BinaryOp::Add), vec![x3, br3], vec![Shape::new(FusionDtype::Bf16, [1024, 2048])])[0];
-        let norm3 = add_node(
-            &mut g3,
-            Op::Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                    ("eps".into(), AttrVal::F64(1e-6)),
+        // 2c. Pre-norm Add -> row_norm_fwd -> Dot (`[1024, 2048] x [2048, n_cols]`):
+        //     - With `fuse_row_hooks=false`, declining the split leaves a standalone `Add` launch,
+        //       so `rms_split_fusion` absorbs Add into `residual="add", epilogue="stats_only"` and
+        //       feeds `p_stream` directly into the hooked `rime.gemm`.
+        //     - With default `fuse_row_hooks=true`, `rms_split_fusion` compares honestly against
+        //       `Plain+Add` (not `Plain + standalone Add`) so CM02 declines on B300 where losing
+        //       TMA outweighs saving 4 MiB of `y`, letting `row_hook_fusion` absorb Add into
+        //       `rime.row_norm_fwd(residual="add")` while preserving the unhooked TMA `Dot`.
+        let build_add_norm_dot = |n_cols: u64| {
+            let mut g = Graph::default();
+            let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [1024, 2048]));
+            let br = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [1024, 2048]));
+            let nw = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [2048]));
+            let gw = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [2048, n_cols]));
+            let sum = add_node(
+                &mut g,
+                Op::Binary(BinaryOp::Add),
+                vec![x, br],
+                vec![Shape::new(FusionDtype::Bf16, [1024, 2048])],
+            )[0];
+            let norm = add_node(
+                &mut g,
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("eps".into(), AttrVal::F64(1e-6)),
+                    ],
+                },
+                vec![sum, nw],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [1024, 2048]),
+                    Shape::new(FusionDtype::F32, [1024]),
                 ],
-            },
-            vec![sum3, nw3],
-            vec![
-                Shape::new(FusionDtype::Bf16, [1024, 2048]),
-                Shape::new(FusionDtype::F32, [1024]),
-            ],
-        );
-        let dot3 = add_node(
-            &mut g3,
-            Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-            vec![norm3[0], gw3],
-            vec![Shape::new(FusionDtype::Bf16, [1024, 256])],
-        )[0];
-        g3.outputs = vec![dot3, sum3, norm3[1]];
-
-        let plan3 = rewrite_graph_admitted(&g3, target, &opts).expect("admit split norm + residual add");
-        assert_eq!(plan3.replacements.len(), 2);
-        let norm_rep = plan3.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").unwrap();
-        let gemm_rep = plan3.replacements.iter().find(|r| r.composite_name == "rime.gemm").unwrap();
+            );
+            let dot = add_node(
+                &mut g,
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![norm[0], gw],
+                vec![Shape::new(FusionDtype::Bf16, [1024, n_cols])],
+            )[0];
+            g.outputs = vec![dot, sum, norm[1]];
+            (g, sum)
+        };
+        let (g3, sum3) = build_add_norm_dot(256);
+        let opts_no_row_hooks = RewriteOptions { fuse_row_hooks: false, ..opts.clone() };
+        let plan3_split = rewrite_graph_admitted(&g3, target, &opts_no_row_hooks)
+            .expect("admit split norm + residual add when row_hook_fusion is disabled");
+        assert_eq!(plan3_split.replacements.len(), 2);
+        let norm_rep = plan3_split.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").unwrap();
+        let gemm_rep = plan3_split.replacements.iter().find(|r| r.composite_name == "rime.gemm").unwrap();
         assert!(norm_rep.attrs.iter().any(|(k, v)| k == "residual" && *v == AttrVal::Str("add".into())));
         assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
         assert_eq!(norm_rep.results[0].value, Some(sum3));
         assert_eq!(gemm_rep.operands[0].value, Some(sum3));
         compile_admitted_replacement(target, norm_rep);
         compile_admitted_replacement(target, gemm_rep);
+
+        for n_cols in [256u64, 2048u64] {
+            let (g3_honest, sum3_honest) = build_add_norm_dot(n_cols);
+            let plan3_honest = rewrite_graph_admitted(&g3_honest, target, &opts)
+                .expect("honest Plain+Add baseline keeps unhooked TMA dot");
+            assert_eq!(
+                plan3_honest.replacements.len(),
+                1,
+                "n_cols={n_cols}: must not falsely split norm into hooked GEMM against Plain+Add"
+            );
+            let keep_norm = &plan3_honest.replacements[0];
+            assert_eq!(keep_norm.composite_name, "rime.row_norm_fwd");
+            assert!(keep_norm.attrs.iter().any(|(k, v)| k == "residual" && *v == AttrVal::Str("add".into())));
+            assert!(!keep_norm.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
+            assert_eq!(keep_norm.results[1].value, Some(sum3_honest));
+            compile_admitted_replacement(target, keep_norm);
+        }
 
         // 2d. Negative guards: `has_total=true`, cycle (`gate` depends on `sum`), and private
         //     elementwise branch (`Mul(a, b)`) under cost gate must NOT absorb Add.
@@ -1454,6 +1486,125 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         assert!(!rep.attrs.iter().any(|(k, _)| k == "b_layout"));
     }
 
+    // 1f. Batched `Bias` + `BiasResidualAdd` (narrowed BF16) + dead-intermediate `Bias` in-place
+    //     `accumulate=true, inplace=true` compile cleanly through Stage 4 with exact `output_aliases`.
+    {
+        for (mode, expect_ep, expect_alias) in [
+            ("bias_bf16", "bias", None),
+            ("bias_res_bf16", "bias_residual", None),
+            ("bias_inplace_acc", "bias", Some(3u32)),
+        ] {
+            let mut g = Graph::default();
+            let a = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [4, 64, 128]));
+            let b = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [4, 96, 128]));
+            let bias = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [4, 96]));
+            let bbc = add_node(&mut g, Op::Broadcast { dims: vec![0, 2] }, vec![bias], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+            let dot = dot_3d(&mut g, a, b, [4, 64, 96], 2, 2);
+            let biased = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dot, bbc], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+            let out = match mode {
+                "bias_bf16" => add_node(&mut g, Op::Convert, vec![biased], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0],
+                "bias_res_bf16" => {
+                    let res = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [4, 64, 96]));
+                    let rw = add_node(&mut g, Op::Convert, vec![res], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![biased, rw], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                "bias_inplace_acc" => {
+                    let p3 = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [4, 64, 96]));
+                    let dead = add_node(&mut g, Op::Unary(UnaryOp::Neg), vec![p3], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0];
+                    let rw = add_node(&mut g, Op::Convert, vec![dead], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![biased, rw], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                _ => unreachable!(),
+            };
+            g.outputs = vec![out];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect(mode);
+            let [rep] = &plan.replacements[..] else { panic!("{mode}: expected 1 replacement") };
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str(expect_ep.into())));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            assert_eq!(
+                planned.output_aliases,
+                expect_alias.map_or_else(Vec::new, |op| vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: op }])
+            );
+            compile_admitted_replacement(target, rep);
+        }
+    }
+
+    // 1g. Batched activations (`UnaryOp::Silu` + dead in-place `accumulate`, `Gelu`, `ReluSq`)
+    //     and `rime.syrk` (`accumulate=true` out-of-place & dead in-place) all admit and compile.
+    {
+        for (mode, expect_ep) in [("silu_acc", "silu"), ("gelu", "gelu"), ("relu_sq", "relu_sq")] {
+            let mut g = Graph::default();
+            let a = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [4, 64, 128]));
+            let b = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [4, 96, 128]));
+            let dot = dot_3d(&mut g, a, b, [4, 64, 96], 2, 2);
+            let out = match mode {
+                "silu_acc" => {
+                    let act = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![dot], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let p2 = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [4, 64, 96]));
+                    let dead = add_node(&mut g, Op::Unary(UnaryOp::Neg), vec![p2], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0];
+                    let acc_f32 = add_node(&mut g, Op::Convert, vec![dead], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![act, acc_f32], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                "gelu" => {
+                    let act = add_node(&mut g, Op::Unary(UnaryOp::GeluTanh), vec![dot], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![act], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                "relu_sq" => {
+                    let c0 = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+                    let z = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![c0], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let relu = add_node(&mut g, Op::Binary(BinaryOp::Max), vec![dot, z], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let sq = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![relu, relu], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    add_node(&mut g, Op::Convert, vec![sq], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0]
+                }
+                _ => unreachable!(),
+            };
+            g.outputs = vec![out];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect(mode);
+            let [rep] = &plan.replacements[..] else { panic!("{mode}: expected 1 replacement") };
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str(expect_ep.into())));
+            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            if mode == "silu_acc" {
+                assert_eq!(planned.output_aliases, vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: 2 }]);
+            } else {
+                assert!(planned.output_aliases.is_empty());
+            }
+            compile_admitted_replacement(target, rep);
+        }
+
+        for dead_acc in [false, true] {
+            let mut g = Graph::default();
+            let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [4, 64, 128]));
+            let p1 = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [4, 64, 64]));
+            let acc_bf = if dead_acc {
+                add_node(&mut g, Op::Unary(UnaryOp::Neg), vec![p1], vec![Shape::new(FusionDtype::Bf16, [4, 64, 64])])[0]
+            } else {
+                p1
+            };
+            let dot = dot_3d(&mut g, x, x, [4, 64, 64], 2, 2);
+            let acc_f32 = add_node(&mut g, Op::Convert, vec![acc_bf], vec![Shape::new(FusionDtype::F32, [4, 64, 64])])[0];
+            let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dot, acc_f32], vec![Shape::new(FusionDtype::F32, [4, 64, 64])])[0];
+            let out = add_node(&mut g, Op::Convert, vec![sum], vec![Shape::new(FusionDtype::Bf16, [4, 64, 64])])[0];
+            g.outputs = vec![out];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect("syrk accumulate");
+            let [rep] = &plan.replacements[..] else { panic!("syrk accumulate: expected 1 replacement") };
+            assert_eq!(rep.composite_name, "rime.syrk");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+            assert_eq!(rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)), dead_acc);
+            let planned = plan_replacement(target, rep).unwrap().unwrap();
+            assert_eq!(
+                planned.output_aliases,
+                if dead_acc { vec![rime_xla::wire::OutputAlias { result_index: 0, operand_index: 1 }] } else { Vec::new() }
+            );
+            compile_admitted_replacement(target, rep);
+        }
+    }
+
     // 2a. Existing `rime.grouped_gmm(gather_mode="gathered_rows", first=true, epilogue="swiglu")`
     //     absorbs FP32->BF16 weight cast into `prologue_b` while preserving `swiglu`, `gather`, `first`.
     {
@@ -1917,5 +2068,701 @@ fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
         assert!(rep.attrs.iter().any(|(k, v)| k == "scale_mode" && *v == AttrVal::Str("nvfp4_w".into())));
         assert!(!rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
         compile_admitted_replacement(target, rep);
+    }
+}
+
+fn mul_side_bf16_hook(idx: rime_ptx::codegen::hooks::Index) -> String {
+    use rime_ptx::codegen::hooks::{Binary as HookBin, Builder as HookBuilder, Dtype as HookDt};
+    let mut pb = HookBuilder::new(1);
+    let l0 = pb.lane(0).unwrap();
+    let s0 = pb.side(HookDt::Bf16, idx).unwrap();
+    let prod = pb.binary(HookBin::Mul, l0, s0).unwrap();
+    pb.output(prod, HookDt::Bf16).unwrap();
+    pb.finish().unwrap().canonical()
+}
+
+#[test]
+fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
+    use rime_ptx::codegen::hooks::Index as HookIdx;
+    let target = DeviceTarget {
+        sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
+    };
+    let no_cost = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+    let add_tgmm = |g: &mut Graph,
+                    attrs: Vec<(String, AttrVal)>,
+                    ops: Vec<ValueId>,
+                    dt: FusionDtype,
+                    out_dims: [u64; 3]| {
+        add_node(
+            g,
+            Op::Composite { name: "rime.grouped_tgmm".into(), version: 1, attrs },
+            ops,
+            vec![Shape::new(dt, out_dims)],
+        )[0]
+    };
+
+    let pro_b_col_scale = mul_side_bf16_hook(HookIdx::COL);
+    let build_step128_tgmm = |x_dt: FusionDtype| {
+        let mut g = Graph::default();
+        let dy = add_param(&mut g, 0, Shape::new(FusionDtype::F8E4M3Fn, [256, 256]));
+        let x = add_param(&mut g, 1, Shape::new(x_dt, [256, 512]));
+        let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [5]));
+        let sfa = add_param(&mut g, 3, Shape::new(FusionDtype::F32, [2, 256]));
+        let sfb = add_param(&mut g, 4, Shape::new(FusionDtype::F32, [2, 512]));
+        let acc = add_param(&mut g, 5, Shape::new(FusionDtype::F32, [4, 256, 512]));
+        let dw = add_tgmm(
+            &mut g,
+            vec![("scale_mode".into(), AttrVal::Str("step128".into()))],
+            vec![dy, x, off, sfa, sfb],
+            FusionDtype::F32,
+            [4, 256, 512],
+        );
+        let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dw, acc], vec![Shape::new(FusionDtype::F32, [4, 256, 512])])[0];
+        g.outputs = vec![sum];
+        (g, [dy, x, off, sfa, sfb, acc])
+    };
+
+    let build_pre_pro_b_tgmm = |side_shape: Shape| {
+        let mut g = Graph::default();
+        let dy_f32 = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [256, 256]));
+        let x_f32 = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [256, 512]));
+        let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [5]));
+        let side = add_param(&mut g, 3, side_shape);
+        let dy_bf = add_node(&mut g, Op::Convert, vec![dy_f32], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        let dw = add_tgmm(
+            &mut g,
+            vec![("prologue_b".into(), AttrVal::Str(pro_b_col_scale.clone()))],
+            vec![dy_bf, x_f32, off, side],
+            FusionDtype::Bf16,
+            [4, 256, 512],
+        );
+        g.outputs = vec![dw];
+        (g, [dy_f32, x_f32, off, side, dw])
+    };
+
+    // 1. Gathered `rime.grouped_tgmm` absorbing BOTH `prologue_a` (`Convert(dY_f32 -> Bf16)`) AND
+    //    `prologue_b` (`Convert(X_f32 -> Bf16)`) + dead F32 accumulator `dW_acc += dW` into ONE
+    //    native `accumulate=true, inplace=true` launch.
+    {
+        let mut g = Graph::default();
+        let dy_f32 = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [256, 256]));
+        let x_f32 = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [128, 512]));
+        let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [5]));
+        let gath = add_param(&mut g, 3, Shape::new(FusionDtype::S32, [256]));
+        let acc = add_param(&mut g, 4, Shape::new(FusionDtype::F32, [4, 256, 512]));
+        let dy_bf = add_node(&mut g, Op::Convert, vec![dy_f32], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        let x_bf = add_node(&mut g, Op::Convert, vec![x_f32], vec![Shape::new(FusionDtype::Bf16, [128, 512])])[0];
+        let dw = add_tgmm(
+            &mut g,
+            vec![("gather_mode".into(), AttrVal::Str("gathered_steps".into()))],
+            vec![dy_bf, x_bf, off, gath],
+            FusionDtype::F32,
+            [4, 256, 512],
+        );
+        let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dw, acc], vec![Shape::new(FusionDtype::F32, [4, 256, 512])])[0];
+        g.outputs = vec![sum];
+
+        let plan = rewrite_graph_admitted(&g, target, &no_cost)
+            .expect("tgmm gathered prologue_a + prologue_b + inplace accumulate");
+        assert_eq!(plan.replacements.len(), 1);
+        let rep = &plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.grouped_tgmm");
+        assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+        assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_b"));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
+        assert_eq!(
+            rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![Some(dy_f32), Some(x_f32), Some(off), Some(gath), Some(acc)]
+        );
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 2. Pre-existing `prologue_b` with a real `HookIdx::COL` side buffer (`scale[512]`) absorbs
+    //    `prologue_a` (`dY_f32`) AND epilogue `res` in exact `[dY_f32, X_f32, off, res (ep), scale (pro_b)]` order.
+    {
+        let (mut g, [dy_f32, x_f32, off, scale, dw]) =
+            build_pre_pro_b_tgmm(Shape::new(FusionDtype::Bf16, [512]));
+        let res = add_param(&mut g, 4, Shape::new(FusionDtype::Bf16, [4, 256, 512]));
+        let out = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dw, res], vec![Shape::new(FusionDtype::Bf16, [4, 256, 512])])[0];
+        g.outputs = vec![out, res];
+
+        let plan = rewrite_graph_admitted(&g, target, &no_cost)
+            .expect("tgmm pre-existing prologue_b side + prologue_a + epilogue");
+        assert_eq!(plan.replacements.len(), 1);
+        let rep = &plan.replacements[0];
+        assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+        assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_b"));
+        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+        assert_eq!(
+            rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![Some(dy_f32), Some(x_f32), Some(off), Some(res), Some(scale)]
+        );
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 3. `StepScales1x128` (`scale_mode="step128"`) `rime.grouped_tgmm` + dead F32 `dW_acc += dW` ->
+    //    native in-place `accumulate=true` preserving `scale_mode="step128"` and `[dY, X, off, sfa, sfb, acc]`.
+    {
+        let (g, [dy, x, off, sfa, sfb, acc]) = build_step128_tgmm(FusionDtype::F8E4M3Fn);
+
+        let plan = rewrite_graph_admitted(&g, target, &no_cost)
+            .expect("tgmm step128 + inplace accumulate");
+        assert_eq!(plan.replacements.len(), 1);
+        let rep = &plan.replacements[0];
+        assert!(rep.attrs.iter().any(|(k, v)| k == "scale_mode" && *v == AttrVal::Str("step128".into())));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
+        assert_eq!(
+            rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![Some(dy), Some(x), Some(off), Some(sfa), Some(sfb), Some(acc)]
+        );
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 4. `requested_splits=2` `rime.grouped_tgmm` under default CM02 (`use_cost_gate=true`):
+    //    bare, hooked epilogue, native paired accumulate, and prologue-only paths must all plan
+    //    and price as 2-launch split-K pairs (`sums` + `finish`).
+    {
+        let cm02 = RewriteOptions::default();
+        // 4a. BF16 `dw + acc` preserves BF16 rounding before add via `hook` + `inplace_side=0`
+        //     on a 2-launch split-K pair (never silently turning BF16 into native pre-round accumulate).
+        let mut g = Graph::default();
+        let dy = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [1024, 256]));
+        let x = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [1024, 512]));
+        let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [5]));
+        let acc = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [4, 256, 512]));
+        let dw = add_tgmm(
+            &mut g,
+            vec![
+                ("requested_splits".into(), AttrVal::I64(2)),
+                ("output_dtype".into(), AttrVal::Str("bf16".into())),
+            ],
+            vec![dy, x, off],
+            FusionDtype::Bf16,
+            [4, 256, 512],
+        );
+        let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dw, acc], vec![Shape::new(FusionDtype::Bf16, [4, 256, 512])])[0];
+        g.outputs = vec![sum];
+
+        let plan = rewrite_graph_admitted(&g, target, &cm02)
+            .expect("requested_splits=2 BF16 tgmm + hooked inplace_side under CM02");
+        assert_eq!(plan.replacements.len(), 1);
+        let rep = &plan.replacements[0];
+        assert!(rep.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+        assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "inplace_side" && *v == AttrVal::I64(0)));
+        assert!(!rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+        assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(dy), Some(x), Some(off), Some(acc)]);
+        assert_eq!(compile_admitted_replacement(target, rep).len(), 2, "BF16 split-K TGMM must emit sums + finish pair");
+
+        // 4b. Native paired `accumulate=true, inplace=true` on `F32` dW + `has_a_tensor_scale=true`
+        //     + `requested_splits=2` under CM02 (`epilogue_scales.any()` pairs both bare and acc).
+        let mut ga = Graph::default();
+        let dy_a = add_param(&mut ga, 0, Shape::new(FusionDtype::Bf16, [1024, 256]));
+        let x_a = add_param(&mut ga, 1, Shape::new(FusionDtype::Bf16, [1024, 512]));
+        let off_a = add_param(&mut ga, 2, Shape::new(FusionDtype::S32, [5]));
+        let a_ts = add_param(&mut ga, 3, Shape::new(FusionDtype::F32, [1]));
+        let acc_a = add_param(&mut ga, 4, Shape::new(FusionDtype::F32, [4, 256, 512]));
+        let dw_a = add_tgmm(
+            &mut ga,
+            vec![
+                ("requested_splits".into(), AttrVal::I64(2)),
+                ("has_a_tensor_scale".into(), AttrVal::Bool(true)),
+            ],
+            vec![dy_a, x_a, off_a, a_ts],
+            FusionDtype::F32,
+            [4, 256, 512],
+        );
+        let sum_a = add_node(&mut ga, Op::Binary(BinaryOp::Add), vec![dw_a, acc_a], vec![Shape::new(FusionDtype::F32, [4, 256, 512])])[0];
+        ga.outputs = vec![sum_a];
+
+        let plan_a = rewrite_graph_admitted(&ga, target, &cm02)
+            .expect("requested_splits=2 F32 scaled tgmm + native paired accumulate under CM02");
+        assert_eq!(plan_a.replacements.len(), 1);
+        let rep_a = &plan_a.replacements[0];
+        assert!(rep_a.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)));
+        assert!(rep_a.attrs.iter().any(|(k, v)| k == "has_a_tensor_scale" && *v == AttrVal::Bool(true)));
+        assert!(rep_a.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+        assert!(rep_a.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)));
+        assert_eq!(rep_a.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(dy_a), Some(x_a), Some(off_a), Some(a_ts), Some(acc_a)]);
+        assert_eq!(compile_admitted_replacement(target, rep_a).len(), 2, "scaled F32 split-K TGMM accumulate must emit sums + finish pair");
+
+        // 4c. Prologue-only (`Convert(dY_f32 -> Bf16)`) on `requested_splits=2` BF16 TGMM under CM02.
+        let mut gp = Graph::default();
+        let dy_f32 = add_param(&mut gp, 0, Shape::new(FusionDtype::F32, [1024, 256]));
+        let x_bf = add_param(&mut gp, 1, Shape::new(FusionDtype::Bf16, [1024, 128]));
+        let off_p = add_param(&mut gp, 2, Shape::new(FusionDtype::S32, [5]));
+        let dy_bf = add_node(&mut gp, Op::Convert, vec![dy_f32], vec![Shape::new(FusionDtype::Bf16, [1024, 256])])[0];
+        let dw_p = add_tgmm(
+            &mut gp,
+            vec![
+                ("requested_splits".into(), AttrVal::I64(2)),
+                ("output_dtype".into(), AttrVal::Str("bf16".into())),
+            ],
+            vec![dy_bf, x_bf, off_p],
+            FusionDtype::Bf16,
+            [4, 256, 128],
+        );
+        gp.outputs = vec![dw_p];
+
+        let plan_p = rewrite_graph_admitted(&gp, target, &cm02)
+            .expect("requested_splits=2 BF16 tgmm + prologue_a under CM02");
+        assert_eq!(plan_p.replacements.len(), 1);
+        let rep_p = &plan_p.replacements[0];
+        assert!(rep_p.attrs.iter().any(|(k, _)| k == "prologue_a"));
+        assert!(rep_p.attrs.iter().any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(2)));
+        assert!(rep_p.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+        assert_eq!(rep_p.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(dy_f32), Some(x_bf), Some(off_p)]);
+        assert_eq!(compile_admitted_replacement(target, rep_p).len(), 2, "BF16 prologue-only split-K TGMM must emit sums + finish pair");
+    }
+
+    // 5. Narrowing `F32 -> F8E4M3Fn` epilogue on `rime.grouped_tgmm` emits `output_dtype="f8e4m3"`
+    //    (matching `GemmOutputDType::F8E4M3::tag()`, not `"f8_e4m3fn"`), elides the redundant
+    //    identity `"hook"`, and compiles cleanly.
+    {
+        let mut g = Graph::default();
+        let dy = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let x = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [256, 512]));
+        let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [5]));
+        let dw = add_tgmm(&mut g, vec![], vec![dy, x, off], FusionDtype::F32, [4, 256, 512]);
+        let dw_fp8 = add_node(&mut g, Op::Convert, vec![dw], vec![Shape::new(FusionDtype::F8E4M3Fn, [4, 256, 512])])[0];
+        g.outputs = vec![dw_fp8];
+
+        let plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default())
+            .expect("tgmm f8e4m3 narrowing epilogue");
+        assert_eq!(plan.replacements.len(), 1);
+        let rep = &plan.replacements[0];
+        assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("f8e4m3".into())));
+        assert!(!rep.attrs.iter().any(|(k, _)| k == "hook"));
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 6. Ungated `rime_fusion::rewrite_graph` contract guards (FormalKernelAbi + attr validation),
+    //    each paired with its matching positive control.
+    {
+        let sm103 = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm103a)
+            .expect("sm103 facts");
+        let build_tgmm_case = |dup_attr: bool, bad_gather_dt: bool, extra_op: bool, miss_scale: bool| {
+            let mut g = Graph::default();
+            let dy_f32 = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [256, 256]));
+            let x = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [128, 512]));
+            let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [5]));
+            let gath = add_param(&mut g, 3, Shape::new(if bad_gather_dt { FusionDtype::F32 } else { FusionDtype::S32 }, [256]));
+            let dy_bf = add_node(&mut g, Op::Convert, vec![dy_f32], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+            let mut attrs = vec![("gather_mode".into(), AttrVal::Str("gathered_steps".into()))];
+            if dup_attr {
+                attrs.push(("gather_mode".into(), AttrVal::Str("gathered_steps".into())));
+            }
+            if miss_scale {
+                attrs.push(("has_a_tensor_scale".into(), AttrVal::Bool(true)));
+            }
+            let mut ops = vec![dy_bf, x, off, gath];
+            if extra_op {
+                ops.push(add_param(&mut g, 4, Shape::new(FusionDtype::S32, [256])));
+            }
+            let dw = add_tgmm(&mut g, attrs, ops, FusionDtype::F32, [4, 256, 512]);
+            g.outputs = vec![dw];
+            g
+        };
+        assert_eq!(
+            rime_fusion::rewrite_graph(&build_tgmm_case(false, false, false, false), sm103, &no_cost).replacements.len(),
+            1,
+            "valid tgmm prologue_a control must fuse"
+        );
+        for (label, dup, bad_g, extra, miss_sc) in [
+            ("duplicate gather_mode attr", true, false, false, false),
+            ("non-S32 gather_steps operand", false, true, false, false),
+            ("extra trailing operand", false, false, true, false),
+            ("missing has_a_tensor_scale operand", false, false, false, true),
+        ] {
+            let plan = rime_fusion::rewrite_graph(&build_tgmm_case(dup, bad_g, extra, miss_sc), sm103, &no_cost);
+            assert!(plan.replacements.is_empty(), "{label}: unexpected {:?}", plan.replacements);
+        }
+
+        // 6a. `Step128` malformed X dtype (`Bf16` vs `F8E4M3Fn`) on TGMM & malformed B dtype on dense GEMM.
+        assert_eq!(rime_fusion::rewrite_graph(&build_step128_tgmm(FusionDtype::F8E4M3Fn).0, sm103, &no_cost).replacements.len(), 1);
+        assert!(rime_fusion::rewrite_graph(&build_step128_tgmm(FusionDtype::Bf16).0, sm103, &no_cost).replacements.is_empty());
+
+        let build_step128_dense = |b_dt: FusionDtype| {
+            let mut g = Graph::default();
+            let a = add_param(&mut g, 0, Shape::new(FusionDtype::F8E4M3Fn, [256, 256]));
+            let b = add_param(&mut g, 1, Shape::new(b_dt, [512, 256]));
+            let sfa = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [2, 256]));
+            let sfb = add_param(&mut g, 3, Shape::new(FusionDtype::F32, [2, 512]));
+            let acc = add_param(&mut g, 4, Shape::new(FusionDtype::F32, [256, 512]));
+            let c = add_node(
+                &mut g,
+                Op::Composite { name: "rime.gemm".into(), version: 1, attrs: vec![("scale_mode".into(), AttrVal::Str("step128".into()))] },
+                vec![a, b, sfa, sfb],
+                vec![Shape::new(FusionDtype::F32, [256, 512])],
+            )[0];
+            let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![c, acc], vec![Shape::new(FusionDtype::F32, [256, 512])])[0];
+            g.outputs = vec![sum];
+            g
+        };
+        assert_eq!(rime_fusion::rewrite_graph(&build_step128_dense(FusionDtype::F8E4M3Fn), sm103, &no_cost).replacements.len(), 1);
+        assert!(rime_fusion::rewrite_graph(&build_step128_dense(FusionDtype::Bf16), sm103, &no_cost).replacements.is_empty());
+
+        // 6b. Block-scaled `mxfp8` TGMM: valid tiled rank-4 `sfa[2, 2, 32, 16]` vs malformed rank-4 `[1, 1, 32, 16]`.
+        let build_mxfp8_tgmm = |sfa_dims: [u64; 4]| {
+            let mut g = Graph::default();
+            let dy = add_param(&mut g, 0, Shape::new(FusionDtype::F8E4M3Fn, [256, 256]));
+            let x = add_param(&mut g, 1, Shape::new(FusionDtype::F8E4M3Fn, [512, 256]));
+            let off = add_param(&mut g, 2, Shape::new(FusionDtype::S32, [5]));
+            let sfa = add_param(&mut g, 3, Shape::new(FusionDtype::F8E8M0Fnu, sfa_dims));
+            let sfb = add_param(&mut g, 4, Shape::new(FusionDtype::F8E8M0Fnu, [4, 2, 32, 16]));
+            let acc = add_param(&mut g, 5, Shape::new(FusionDtype::F32, [4, 256, 512]));
+            let dw = add_tgmm(&mut g, vec![("scale_mode".into(), AttrVal::Str("mxfp8".into()))], vec![dy, x, off, sfa, sfb], FusionDtype::F32, [4, 256, 512]);
+            let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![dw, acc], vec![Shape::new(FusionDtype::F32, [4, 256, 512])])[0];
+            g.outputs = vec![sum];
+            g
+        };
+        assert_eq!(rime_fusion::rewrite_graph(&build_mxfp8_tgmm([2, 2, 32, 16]), sm103, &no_cost).replacements.len(), 1);
+        assert!(rime_fusion::rewrite_graph(&build_mxfp8_tgmm([1, 1, 32, 16]), sm103, &no_cost).replacements.is_empty());
+
+        // 6c. Pre-existing `prologue_b` hook side buffer: valid `Bf16[512]` vs malformed `F32[16]`.
+        assert_eq!(rime_fusion::rewrite_graph(&build_pre_pro_b_tgmm(Shape::new(FusionDtype::Bf16, [512])).0, sm103, &no_cost).replacements.len(), 1);
+        assert!(rime_fusion::rewrite_graph(&build_pre_pro_b_tgmm(Shape::new(FusionDtype::F32, [16])).0, sm103, &no_cost).replacements.is_empty());
+    }
+}
+
+#[test]
+fn rows_gated_read_gather_row_and_channel_scan_e2e() {
+    use rime_ptx::codegen::hooks::Index as HookIdx;
+    let target = DeviceTarget {
+        sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
+    };
+    let cm02 = RewriteOptions::default();
+
+    // 1. `rime.gated_read`: contiguous backward `d_streams + d_res` -> native vectorized
+    //    `has_other=true`; backward with existing `streams_prologue` side -> splices cotangent
+    //    side before prologue side; forward `Convert(F32 -> Bf16)` -> `streams_prologue=`.
+    {
+        // 1a. Native `has_other=true` backward.
+        let mut g = Graph::default();
+        let up = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [128, 1024]));
+        let st = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [128, 1024]));
+        let dr = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [128, 256]));
+        let oth = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [128, 4, 256]));
+        let gr = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![("ways".into(), AttrVal::I64(4)), ("backward".into(), AttrVal::Bool(true))],
+            },
+            vec![up, st, dr],
+            vec![Shape::new(FusionDtype::Bf16, [128, 1024]), Shape::new(FusionDtype::Bf16, [128, 1024])],
+        );
+        let ds3 = add_node(&mut g, Op::Reshape, vec![gr[1]], vec![Shape::new(FusionDtype::Bf16, [128, 4, 256])])[0];
+        let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![ds3, oth], vec![Shape::new(FusionDtype::Bf16, [128, 4, 256])])[0];
+        g.outputs = vec![gr[0], sum];
+        let plan = rewrite_graph_admitted(&g, target, &cm02).expect("gated_read bwd has_other");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, v)| k == "has_other" && *v == AttrVal::Bool(true)));
+        assert!(!rep.attrs.iter().any(|(k, _)| k == "hook"));
+        compile_admitted_replacement(target, rep);
+
+        // 1b. Backward with existing `streams_prologue` side + cotangent side splices in ABI order.
+        let pro_str = mul_side_bf16_hook(HookIdx::ELEMENT);
+        let mut g2 = Graph::default();
+        let up2 = add_param(&mut g2, 0, Shape::new(FusionDtype::Bf16, [64, 1024]));
+        let st2 = add_param(&mut g2, 1, Shape::new(FusionDtype::Bf16, [64, 1024]));
+        let dr2 = add_param(&mut g2, 2, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let pro_s = add_param(&mut g2, 3, Shape::new(FusionDtype::Bf16, [64, 1024]));
+        let cot_s = add_param(&mut g2, 4, Shape::new(FusionDtype::Bf16, [64, 4, 256]));
+        let gr2 = add_node(
+            &mut g2,
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![
+                    ("ways".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                    ("streams_prologue".into(), AttrVal::Str(pro_str)),
+                ],
+            },
+            vec![up2, st2, dr2, pro_s],
+            vec![Shape::new(FusionDtype::Bf16, [64, 1024]), Shape::new(FusionDtype::Bf16, [64, 1024])],
+        );
+        let ds2 = add_node(&mut g2, Op::Reshape, vec![gr2[1]], vec![Shape::new(FusionDtype::Bf16, [64, 4, 256])])[0];
+        let sum2 = add_node(&mut g2, Op::Binary(BinaryOp::Add), vec![ds2, cot_s], vec![Shape::new(FusionDtype::Bf16, [64, 4, 256])])[0];
+        g2.outputs = vec![gr2[0], sum2];
+        let plan2 = rewrite_graph_admitted(&g2, target, &cm02).expect("gated_read bwd cot+pro splice");
+        let [rep2] = &plan2.replacements[..] else { panic!("expected 1 replacement: {plan2:?}") };
+        assert_eq!(
+            rep2.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![
+                Some(up2), Some(st2), Some(dr2),
+                Some(cot_s), Some(cot_s), Some(cot_s), Some(cot_s),
+                Some(pro_s),
+            ]
+        );
+        compile_admitted_replacement(target, rep2);
+
+        // 1c. Forward `Convert(F32 -> Bf16)` absorbed into `streams_prologue=`.
+        let mut gf = Graph::default();
+        let upf = add_param(&mut gf, 0, Shape::new(FusionDtype::Bf16, [512, 1024]));
+        let st_f32 = add_param(&mut gf, 1, Shape::new(FusionDtype::F32, [512, 1024]));
+        let st_bf = add_node(&mut gf, Op::Convert, vec![st_f32], vec![Shape::new(FusionDtype::Bf16, [512, 1024])])[0];
+        let outf = add_node(
+            &mut gf,
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![("ways".into(), AttrVal::I64(4)), ("backward".into(), AttrVal::Bool(false))],
+            },
+            vec![upf, st_bf],
+            vec![Shape::new(FusionDtype::Bf16, [512, 256])],
+        )[0];
+        gf.outputs = vec![outf];
+        let planf = rewrite_graph_admitted(&gf, target, &cm02).expect("gated_read fwd streams_prologue");
+        let [repf] = &planf.replacements[..] else { panic!("expected 1 replacement: {planf:?}") };
+        assert!(repf.attrs.iter().any(|(k, _)| k == "streams_prologue"));
+        compile_admitted_replacement(target, repf);
+    }
+
+    // 2. `rime.gather_row(kind="gather_sum")` + `Convert(Bf16, Add(out_f32, Convert(F32, init_bf16)))`
+    //    -> `has_initial=true, output_dtype="bf16"` compiles cleanly through Stage 4.
+    {
+        let mut g = Graph::default();
+        let rows = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [256, 512]));
+        let tbl = add_param(&mut g, 1, Shape::new(FusionDtype::S32, [128, 4]));
+        let wgt = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [128, 4]));
+        let init_bf = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [128, 512]));
+        let gs = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.gather_row".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("gather_sum".into())),
+                    ("routes".into(), AttrVal::I64(4)),
+                    ("output_dtype".into(), AttrVal::Str("f32".into())),
+                ],
+            },
+            vec![rows, tbl, wgt],
+            vec![Shape::new(FusionDtype::F32, [128, 512])],
+        )[0];
+        let init_f32 = add_node(&mut g, Op::Convert, vec![init_bf], vec![Shape::new(FusionDtype::F32, [128, 512])])[0];
+        let sum_f32 = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![gs, init_f32], vec![Shape::new(FusionDtype::F32, [128, 512])])[0];
+        let sum_bf = add_node(&mut g, Op::Convert, vec![sum_f32], vec![Shape::new(FusionDtype::Bf16, [128, 512])])[0];
+        g.outputs = vec![sum_bf];
+
+        let plan = rewrite_graph_admitted(&g, target, &cm02).expect("gather_row has_initial + narrow");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, v)| k == "has_initial" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 3. 3D `rime.chunked_prefix_scan` (forward & reverse) absorbing `addend`, `input_scale`,
+    //    and `zero_mask` compiles cleanly through Stage 4.
+    for reverse in [false, true] {
+        let mut g = Graph::default();
+        let a = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [8, 64, 128]));
+        let b = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [8, 64, 128]));
+        let mask = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [8, 64]));
+        let add = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![a, b], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let sc = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.5)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+        let sc_bc = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![sc], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let scaled = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![add, sc_bc], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let mask_bc = add_node(&mut g, Op::Broadcast { dims: vec![0, 1] }, vec![mask], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let z0 = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+        let z_bc = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![z0], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let nz = add_node(&mut g, Op::Compare(CompareOp::Ne), vec![mask_bc, z_bc], vec![Shape::new(FusionDtype::Pred, [8, 64, 128])])[0];
+        let scan_attrs = vec![
+            ("op".into(), AttrVal::Str("add".into())),
+            ("reverse".into(), AttrVal::Bool(reverse)),
+        ];
+        let out = if !reverse {
+            let masked = add_node(&mut g, Op::Select, vec![nz, z_bc, scaled], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+            add_node(&mut g, Op::Composite { name: "rime.chunked_prefix_scan".into(), version: 1, attrs: scan_attrs }, vec![masked], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0]
+        } else {
+            let scanned = add_node(&mut g, Op::Composite { name: "rime.chunked_prefix_scan".into(), version: 1, attrs: scan_attrs }, vec![scaled], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+            add_node(&mut g, Op::Select, vec![nz, z_bc, scanned], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0]
+        };
+        g.outputs = vec![out];
+        let plan = rewrite_graph_admitted(&g, target, &cm02).expect("chunked_prefix_scan terms");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, v)| k == "has_addend" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "has_zero_mask" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "input_scale" && matches!(v, AttrVal::F64(x) if (*x as f32).to_bits() == 0.5f32.to_bits())));
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 4. `rime.mhc_collapsed_norm` `formed=` fusion E2E: forward parted elementwise + mixed F32
+    //    weight, forward `jnp.stack`/`Concatenate` + `epilogue_hook=`, weightless forward `formed=`,
+    //    and backward `formed=` + parted `hook=`/`hook_outs=` all admit and compile through Stage 4.
+    {
+        // 4a. Forward parted elementwise `formed=` + mixed F32 weight (`io_dtype="bf16"` pinned).
+        let mut g = Graph::default();
+        let prev = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [64, 4 * 256]));
+        let delta = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [64, 4 * 256]));
+        let pre = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [64, 4]));
+        let w = add_param(&mut g, 3, Shape::new(FusionDtype::F32, [256]));
+        let st = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![prev, delta], vec![Shape::new(FusionDtype::Bf16, [64, 4 * 256])])[0];
+        let mhc = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![st, pre, w],
+            vec![
+                Shape::new(FusionDtype::Bf16, [64, 256]),
+                Shape::new(FusionDtype::Bf16, [64, 256]),
+                Shape::new(FusionDtype::F32, [64]),
+            ],
+        );
+        g.outputs = mhc;
+        let plan = rewrite_graph_admitted(&g, target, &cm02).expect("mhc fwd formed + mixed w");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, _)| k == "formed"));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "io_dtype" && *v == AttrVal::Str("bf16".into())));
+        compile_admitted_replacement(target, rep);
+
+        // 4b. Forward `jnp.stack`/`Concatenate` `formed=` + `epilogue_hook=` (both weighted and weightless).
+        for has_weight in [true, false] {
+            let mut g2 = Graph::default();
+            let s0 = add_param(&mut g2, 0, Shape::new(FusionDtype::Bf16, [64, 256]));
+            let s1 = add_param(&mut g2, 1, Shape::new(FusionDtype::Bf16, [64, 256]));
+            let pre2 = add_param(&mut g2, 2, Shape::new(FusionDtype::F32, [64, 2]));
+            let ep_s = add_param(&mut g2, 3, Shape::new(FusionDtype::Bf16, [64, 256]));
+            let r0 = add_node(&mut g2, Op::Reshape, vec![s0], vec![Shape::new(FusionDtype::Bf16, [64, 1, 256])])[0];
+            let r1 = add_node(&mut g2, Op::Reshape, vec![s1], vec![Shape::new(FusionDtype::Bf16, [64, 1, 256])])[0];
+            let cat = add_node(&mut g2, Op::Concatenate { dim: 1 }, vec![r0, r1], vec![Shape::new(FusionDtype::Bf16, [64, 2, 256])])[0];
+            let flat = add_node(&mut g2, Op::Reshape, vec![cat], vec![Shape::new(FusionDtype::Bf16, [64, 2 * 256])])[0];
+            let mut ops = vec![flat, pre2];
+            if has_weight {
+                ops.push(add_param(&mut g2, 4, Shape::new(FusionDtype::Bf16, [256])));
+            }
+            let mhc2 = add_node(
+                &mut g2,
+                Op::Composite {
+                    name: "rime.mhc_collapsed_norm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("streams".into(), AttrVal::I64(2)),
+                        ("backward".into(), AttrVal::Bool(false)),
+                        ("has_weight".into(), AttrVal::Bool(has_weight)),
+                    ],
+                },
+                ops,
+                vec![
+                    Shape::new(FusionDtype::Bf16, [64, 256]),
+                    Shape::new(FusionDtype::Bf16, [64, 256]),
+                    Shape::new(FusionDtype::F32, [64]),
+                ],
+            );
+            let out2 = add_node(&mut g2, Op::Binary(BinaryOp::Add), vec![mhc2[0], ep_s], vec![Shape::new(FusionDtype::Bf16, [64, 256])])[0];
+            g2.outputs = vec![out2, mhc2[1], mhc2[2]];
+            let plan2 = rewrite_graph_admitted(&g2, target, &cm02).expect("mhc concat formed + epilogue");
+            let [rep2] = &plan2.replacements[..] else { panic!("expected 1 replacement: {plan2:?}") };
+            assert!(rep2.attrs.iter().any(|(k, _)| k == "formed"));
+            assert!(rep2.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+            compile_admitted_replacement(target, rep2);
+        }
+
+        // 4c. Backward `formed=` + parted `hook=`/`hook_outs=` composed in exact ABI order.
+        let mut gb = Graph::default();
+        let s0 = add_param(&mut gb, 0, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let s1 = add_param(&mut gb, 1, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let pre_b = add_param(&mut gb, 2, Shape::new(FusionDtype::F32, [64, 2]));
+        let dy_b = add_param(&mut gb, 3, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let msq_b = add_param(&mut gb, 4, Shape::new(FusionDtype::F32, [64]));
+        let w_b = add_param(&mut gb, 5, Shape::new(FusionDtype::Bf16, [256]));
+        let cot_res = add_param(&mut gb, 6, Shape::new(FusionDtype::Bf16, [64, 2 * 256]));
+        let cat_b = add_node(&mut gb, Op::Concatenate { dim: 1 }, vec![s0, s1], vec![Shape::new(FusionDtype::Bf16, [64, 2 * 256])])[0];
+        let mhc_b = add_node(
+            &mut gb,
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(2)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![cat_b, pre_b, dy_b, msq_b, w_b],
+            vec![
+                Shape::new(FusionDtype::Bf16, [64, 2 * 256]),
+                Shape::new(FusionDtype::F32, [64, 2]),
+                Shape::new(FusionDtype::F32, [16, 256]),
+            ],
+        );
+        let d_sum = add_node(&mut gb, Op::Binary(BinaryOp::Add), vec![mhc_b[0], cot_res], vec![Shape::new(FusionDtype::Bf16, [64, 2 * 256])])[0];
+        gb.outputs = vec![d_sum, mhc_b[1], mhc_b[2]];
+        let plan_b = rewrite_graph_admitted(&gb, target, &cm02).expect("mhc bwd formed + cotangent");
+        let [rep_b] = &plan_b.replacements[..] else { panic!("expected 1 replacement: {plan_b:?}") };
+        assert!(rep_b.attrs.iter().any(|(k, _)| k == "formed"));
+        assert!(rep_b.attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(rep_b.attrs.iter().any(|(k, v)| k == "hook_outs" && *v == AttrVal::Str("parted".into())));
+        assert_eq!(
+            rep_b.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![
+                Some(pre_b), Some(dy_b), Some(msq_b), Some(w_b),
+                Some(s0), Some(s1),
+                Some(cot_res), Some(cot_res),
+            ]
+        );
+        compile_admitted_replacement(target, rep_b);
+
+        // 4d. Existing weightless `formed` `mhc_collapsed_norm` (BF16 `y`/`read`, no explicit
+        //     `io_dtype`) + F32 widening `epilogue_hook` must pin `io_dtype="bf16"` so `read`
+        //     remains valid through Stage 4 planning & compilation.
+        let formed_prog_str = {
+            use rime_ptx::codegen::hooks::{Axis, Builder, Dtype as HookDtype, Index};
+            let mut b = Builder::new(0);
+            let s0 = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::EACH }).unwrap();
+            let s1 = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::EACH }).unwrap();
+            b.output(s0, HookDtype::Bf16).unwrap();
+            b.output(s1, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        let mut gw = Graph::default();
+        let pre_w = add_param(&mut gw, 0, Shape::new(FusionDtype::F32, [64, 2]));
+        let fs0 = add_param(&mut gw, 1, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let fs1 = add_param(&mut gw, 2, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let ep_f32 = add_param(&mut gw, 3, Shape::new(FusionDtype::F32, [64, 256]));
+        let mhc_w = add_node(
+            &mut gw,
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(2)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                    ("has_weight".into(), AttrVal::Bool(false)),
+                    ("formed".into(), AttrVal::Str(formed_prog_str)),
+                ],
+            },
+            vec![pre_w, fs0, fs1],
+            vec![
+                Shape::new(FusionDtype::Bf16, [64, 256]),
+                Shape::new(FusionDtype::Bf16, [64, 256]),
+                Shape::new(FusionDtype::F32, [64]),
+            ],
+        );
+        let y32 = add_node(&mut gw, Op::Convert, vec![mhc_w[0]], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let out_f32 = add_node(&mut gw, Op::Binary(BinaryOp::Add), vec![y32, ep_f32], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        gw.outputs = vec![out_f32, mhc_w[1], mhc_w[2]];
+        let plan_w = rewrite_graph_admitted(&gw, target, &cm02).expect("existing weightless formed + f32 epilogue");
+        let [rep_w] = &plan_w.replacements[..] else { panic!("expected 1 replacement: {plan_w:?}") };
+        assert!(rep_w.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+        assert!(rep_w.attrs.iter().any(|(k, v)| k == "io_dtype" && *v == AttrVal::Str("bf16".into())));
+        compile_admitted_replacement(target, rep_w);
     }
 }

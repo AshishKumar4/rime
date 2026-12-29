@@ -277,7 +277,8 @@ fn blackwell_tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, reads: G
 }
 
 /// Expected M-row tile count across `req.groups` ragged expert groups (shared by `gemm_tiles`
-/// and `gemm_work`). Each active group adds on average `(tile_m - 1) / 2` partial-tile rounding rows.
+/// and `gemm_work`). Balanced groups distribute `req.m` into `rem` groups of `base + 1` rows and
+/// `active_g - rem` groups of `base` rows.
 fn grouped_m_tiles(req: &GemmPlanRequest, tile_m: u32) -> u64 {
     let groups = product_groups(req);
     if groups <= 1 {
@@ -287,12 +288,10 @@ fn grouped_m_tiles(req: &GemmPlanRequest, tile_m: u32) -> u64 {
     if active_g == 0 {
         return 0;
     }
-    u64::from(
-        req.m
-            .saturating_add(active_g.saturating_mul(tile_m.saturating_sub(1)) / 2)
-            .div_ceil(tile_m)
-            .max(active_g),
-    )
+    let base = req.m / active_g;
+    let rem = req.m % active_g;
+    u64::from(active_g - rem) * u64::from(base.div_ceil(tile_m))
+        + u64::from(rem) * u64::from((base + 1).div_ceil(tile_m))
 }
 
 /// Total logical output tiles (including split-K partitions, excluding cluster replicas).
@@ -561,6 +560,23 @@ fn blackwell_drain_kind(
     }
 }
 
+/// Exposed fraction of one Hopper tile's epilogue drain on a CTA's critical chain:
+/// 2-WG ping-pong overlaps WG 0's drain with WG 1's next tile (`1 / tiles_per_cta`),
+/// while 1-WG and cooperative 2-WG stall on every tile's drain (`1.0`).
+fn hopper_pingpong_drain_share(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<f64> {
+    if !plan.pingpong {
+        return Some(1.0);
+    }
+    let total_tiles = gemm_tiles(req, plan)?;
+    let a_m_mult = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
+        plan.cluster_ctas
+    } else {
+        1
+    };
+    let active_clusters = (plan.active_ctas / a_m_mult).max(1);
+    Some(1.0 / (total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64))
+}
+
 /// Execution chains for one tile launch of `req` under `plan`.
 fn gemm_chains(
     req: &GemmPlanRequest,
@@ -624,24 +640,50 @@ fn gemm_chains_inner(
             && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
             && !req.output_dtype.is_block_quant()
         {
-            let base_off = plan
-                .stage_stride_bytes
-                .saturating_mul(plan.stages)
-                .saturating_add(gemm_stage_trailer_bytes(plan.stages));
-            let ep_slack = plan.smem_bytes.saturating_sub(base_off);
-            let (atom, _, _) = hopper_epilogue_tma_box(
-                *req,
-                family,
-                plan.warpgroups,
-                plan.tile_n,
-                ep_slack,
-                plan.uses_tma || plan.b_uses_tma,
-                plan.persistent,
-            );
+            // `product_price` replaces dense Hopper Split-K (`splits > 1`) stores/barriers with the
+            // calibrated `cp.reduce.async.bulk` drain; omit non-reduced TMA epilogue syncs there so
+            // `extra_barriers` is never charged twice.
+            let hopper_ep = (!drain.scratch && !(plan.splits > 1 && req.kind.is_dense()))
+                .then(|| crate::codegen::gemm::persistent::hopper_smem_epilogue(*req, *plan, family))
+                .flatten();
             let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
             let local_m = if hopper_mcast { plan.tile_m / plan.cluster_ctas } else { plan.tile_m };
-            if drain.scratch || atom == 0 {
-                let elems_per_thr = f64::from(local_m * out_tile_n) / f64::from((plan.warpgroups * 128).max(1));
+            let out_bytes =
+                f64::from(local_m) * f64::from(out_tile_n) * f64::from(req.output_dtype.element_bytes());
+            let thr = f64::from((plan.warpgroups * 128).max(1));
+            if let Some(ep) = hopper_ep {
+                if !store_priced {
+                    // Only charge SMEM/TMA epilogue syncs when the target's LSU `store_latency`
+                    // is calibrated too; otherwise TMA/SMEM pays drain latency while scalar LSU pays 0.
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let subtiles = f64::from(ep.subtiles.max(1));
+                    if req.kind.is_dense() {
+                        // Wide double-buffered swizzled Hopper TMA epilogues (`atom >= 64 B` and
+                        // `bufs >= 2`) overlap across subtiles, leaving one exposed drain amortized
+                        // by ping-pong; narrow unswizzled boxes (`atom < 64 B`, e.g. `tile_n = 72`)
+                        // and single-buffered multi-subtile epilogues (`bufs == 1 && subtiles > 1`,
+                        // `persistent.rs:2278-2296` `wait_group.read 0` + PRE/POST) serialize per subtile.
+                        let drain_share = hopper_pingpong_drain_share(req, plan)?;
+                        if ep.atom_bytes < 64 || (ep.bufs == 1 && ep.subtiles > 1) {
+                            (
+                                0.0,
+                                0.0,
+                                drain_share * subtiles,
+                                out_bytes * drain_share,
+                                2.0 * drain_share * subtiles,
+                            )
+                        } else {
+                            (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
+                        }
+                    } else {
+                        // Grouped SMEM-coalesced epilogue (`grouped.rs:967,1028,1066`): POST + NEXT
+                        // WG barriers and 16 B vectorized global LSU stores per subtile (no proxy fence).
+                        (out_bytes / (thr * 16.0), out_bytes / thr, 0.0, 0.0, 2.0 * subtiles)
+                    }
+                }
+            } else {
+                let elems_per_thr = f64::from(local_m * out_tile_n) / thr;
                 let paired = req.kind.is_dense()
                     && !drain.scratch
                     && crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
@@ -658,18 +700,6 @@ fn gemm_chains_inner(
                     0.0,
                     0.0,
                 )
-            } else if store_priced {
-                let out_bytes =
-                    f64::from(local_m) * f64::from(out_tile_n) * f64::from(req.output_dtype.element_bytes());
-                let total_tiles = gemm_tiles(req, plan)?;
-                let active_clusters = (plan.active_ctas / a_m_mult).max(1);
-                let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
-                let drain_share = if plan.pingpong { 1.0 / tiles_per_cta } else { 1.0 };
-                (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
-            } else {
-                // Only charge TMA epilogue fences/barriers when the target's LSU `store_latency`
-                // is calibrated too; otherwise TMA pays positive drain latency while LSU pays 0.
-                (0.0, 0.0, 0.0, 0.0, 0.0)
             }
         } else if let Some(bw_drain) = blackwell_drain_kind(req, plan, family, drain) {
             let local_m = plan.tile_m / cta_div;
@@ -827,10 +857,8 @@ fn gemm_chains_inner(
                     ..Chain::default()
                 });
             }
-            let direct_2cta_tma =
-                crate::codegen::gemm::plan::blackwell_direct_2cta_tma(*req, *plan);
-            let barriers = if plan.uses_cta_group_2 && matches!(req.kind, GemmKernelKind::GroupedGmm) && !direct_2cta_tma {
-                // Relayed 2-CTA GroupedGmm peer relays each K-step via cluster `pfull_bars`.
+            let barriers = if blackwell_relays_2cta_peer(req, plan, reads) {
+                // Relayed 2-CTA GroupedGmm/GroupedTgmm/Dense peer relays each K-step via cluster `pfull_bars`.
                 steps
             } else if plan.uses_cta_group_2 && matches!(req.kind, GemmKernelKind::GroupedTgmm) {
                 match crate::codegen::gemm::ring::blackwell_tgmm_direct_2cta_mode(*req, *plan, reads) {
@@ -1481,9 +1509,9 @@ struct StagedProducerParams {
 /// inline consumer decode (`weight_only` / Ampere `emit_read_fragment`).
 /// Scales per-SMSP pipes by `schedulers / copier_warps` and adds unhidden LSU dependency latency
 /// strictly from pinned hardware facts (`mem.smemLatency`, `mem.l2NearHitLatency`, `loaded_clock_hz`).
-/// When every warp of a single-warpgroup CTA (`cta_warps <= schedulers`) decodes inline, `work.rs`
-/// adds `throughput + walked`, so `throughput` already covers `exec_secs`; return only genuinely
-/// exposed L1/L2 dependency latency above `exec_secs`.
+/// When every warp of the CTA decodes inline (`inline_consumer && copier_threads == cta_threads`),
+/// `work.rs` already accounts for `exec_secs` in `throughput`, so return only genuinely exposed
+/// L1/L2 dependency latency above `exec_secs`.
 fn staged_producer_chain(
     facts: &NvidiaTargetFacts,
     programs: i64,
@@ -1555,8 +1583,7 @@ fn staged_producer_chain(
         // the per-piece ALU window and expose unhidden latency on single-warp-per-SMSP copiers.
         prod_secs = prod_secs.max(l1_secs) + l2_secs;
     }
-    let cta_warps = f64::from(cta_threads) / 32.0;
-    let seconds = if inline_consumer && copier_threads == cta_threads && cta_warps <= schedulers {
+    let seconds = if inline_consumer && copier_threads == cta_threads {
         let exposed = (prod_secs - exec_secs).max(0.0);
         if exposed == 0.0 {
             return None;
@@ -1915,27 +1942,83 @@ fn gemm_work(
     let mut l2_stall_ops = 0.0;
     let l1_cap_bytes = remaining_sm_l1_bytes(facts, plan, resident);
     let groups = product_groups(req);
-    let [a_tot, b_tot] = if req.kind.is_tgmm() {
+    let [a_full, b_full] = if req.kind.is_tgmm() {
         [[req.m, req.n], [req.m, req.k]]
     } else {
         [[req.m, req.k], [req.n, req.k]]
     };
     let aggregate_side_bytes = read_hooks
         .a
-        .map_or(0u64, |r| side_footprint_bytes(r.program, a_tot, groups))
+        .map_or(0u64, |r| side_footprint_bytes(r.program, a_full, groups))
         .saturating_add(
             read_hooks
                 .b
-                .map_or(0u64, |r| side_footprint_bytes(r.program, b_tot, groups)),
+                .map_or(0u64, |r| side_footprint_bytes(r.program, b_full, groups)),
         );
-    // Shared LRU capacity-miss fraction across BOTH operands' side vectors against the SM's actual
-    // remaining L1 SRAM (`None` when pinned facts are unavailable -> no fabricated L2 stall).
+    let splits = plan.splits.max(1);
+    let active_clusters = u64::from((plan.active_ctas / plan.cluster_ctas.max(1)).max(1));
+    let total_tiles = u64::try_from(tiles_m.saturating_mul(tiles_n / bw_a_peers))
+        .unwrap_or(1)
+        .saturating_mul(u64::from(splits));
+    let sm_tiles = u32::try_from(
+        total_tiles
+            .div_ceil(active_clusters)
+            .max(1)
+            .saturating_mul(u64::try_from(resident.max(1)).unwrap_or(1)),
+    )
+    .unwrap_or(u32::MAX);
+    // Partitioned axes with no cross-tile reuse (`splits` along the reduction axis, using the
+    // longest tile-aligned K partition matching `ring.rs:3292-3300`, and single peer-tile strips
+    // `tiles_n == 1` for A or `tiles_m == 1` for B) touch only one SM's slice in L1; reused
+    // multi-tile axes keep their full operand extent across waves. Full-launch `device_bytes`
+    // always bills `aggregate_side_bytes` over the whole operand domain.
+    let [a_sm, b_sm] = if req.kind.is_tgmm() {
+        let m_split = req.m.div_ceil(splits);
+        let a_cols = if tiles_n == 1 {
+            sm_tiles.saturating_mul(plan.tile_m / cta_div).min(req.n)
+        } else {
+            req.n
+        };
+        let b_cols = if tiles_m == 1 {
+            sm_tiles.saturating_mul(plan.tile_n / cta_div).min(req.k)
+        } else {
+            req.k
+        };
+        [[m_split, a_cols], [m_split, b_cols]]
+    } else {
+        let k_split = gemm_cta_k_steps(req, plan)
+            .saturating_mul(plan.tile_k)
+            .min(req.k);
+        let a_rows_sm = if tiles_n == 1 {
+            sm_tiles
+                .saturating_mul(crate::codegen::gemm::persistent::dense_a_box_rows(req, plan))
+                .min(req.m)
+        } else {
+            req.m
+        };
+        let b_rows_sm = if tiles_m == 1 {
+            sm_tiles.saturating_mul(plan.tile_n / cta_div).min(req.n)
+        } else {
+            req.n
+        };
+        [[a_rows_sm, k_split], [b_rows_sm, k_split]]
+    };
+    let sm_side_bytes = read_hooks
+        .a
+        .map_or(0u64, |r| side_footprint_bytes(r.program, a_sm, groups))
+        .saturating_add(
+            read_hooks
+                .b
+                .map_or(0u64, |r| side_footprint_bytes(r.program, b_sm, groups)),
+        );
+    // Shared LRU capacity-miss fraction across BOTH operands' per-SM side working set against the
+    // SM's actual remaining L1 SRAM (`None` when pinned facts are unavailable -> no fabricated stall).
     let l2_miss_frac = match l1_cap_bytes {
-        Some(cap) if aggregate_side_bytes > cap => {
+        Some(cap) if sm_side_bytes > cap => {
             if cap == 0 {
                 1.0
             } else {
-                1.0 - (cap as f64 / aggregate_side_bytes as f64)
+                1.0 - (cap as f64 / sm_side_bytes as f64)
             }
         }
         _ => 0.0,
@@ -2777,6 +2860,29 @@ fn gemm_work(
     })
 }
 
+/// Whether a Blackwell 2-CTA `Dense`/`GroupedGmm`/`GroupedTgmm` launch relays each K-step through
+/// peer `pfull_bars` (`L_MMA_PEER` -> `mapa.shared::cluster` -> leader `mbarrier.try_wait.cluster`).
+fn blackwell_relays_2cta_peer(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    reads: GemmReads,
+) -> bool {
+    plan.uses_cta_group_2
+        && match req.kind {
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
+                !crate::codegen::gemm::plan::blackwell_direct_2cta_tma(*req, *plan)
+            }
+            GemmKernelKind::GroupedTgmm => {
+                !crate::codegen::gemm::ring::blackwell_tgmm_direct_2cta_tma(
+                    *req,
+                    *plan,
+                    TgmmLoads::planned(*req, *plan, reads),
+                )
+            }
+            _ => false,
+        }
+}
+
 /// Actual per-operand TMA issue flags matching `ring.rs` (`GatheredRows` uses `TMA gather4` when
 /// `blackwell_gmm_a_gather4` holds, otherwise stages A via the copier) and `TgmmLoads::planned`.
 fn blackwell_actual_tma(
@@ -2960,6 +3066,12 @@ fn tma_ring_service(
             load_busy_s = g4_busy;
         }
         load_done_s = load_done_s.max(g4_fixed + g4_busy);
+    }
+    if blackwell_relays_2cta_peer(req, plan, reads)
+        && let Some(relay_cyc) = pinned.and_then(|p| p.sync_cluster_mbarrier_latency)
+    {
+        // Peer CTA waits for full stage completion (TMA or gather4) before signaling leader `pfull_bars`.
+        load_done_s += f64::from(relay_cyc) / boost_clock_hz;
     }
 
     let local_m = u64::from(plan.tile_m / cta_div);
@@ -3257,17 +3369,33 @@ pub fn gemm_product_seconds_for_split(
         b_kn,
         (hooks.reads(), hooks),
         (ep_info, pair, split_kind),
+        false,
         rime_facts::quote::quote_tiled,
     )
 }
 
+#[cfg(test)]
 fn product_price<E>(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    reads_hooks: (GemmReads, Hooks<'_>),
+    ep_pair: (EpiloguePriceInfo, bool),
+    scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
+) -> Result<Option<f64>, GemmPlanError> {
+    product_price_inner(req, plan, facts, b_kn, reads_hooks, ep_pair, false, scorer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn product_price_inner<E>(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
     b_kn: bool,
     (reads, hooks): (GemmReads, Hooks<'_>),
     (ep_info, pair): (EpiloguePriceInfo, bool),
+    is_ranking: bool,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     product_price_with_split(
@@ -3277,6 +3405,7 @@ fn product_price<E>(
         b_kn,
         (reads, hooks),
         (ep_info, pair, SplitPriceKind::Atomic),
+        is_ranking,
         scorer,
     )
 }
@@ -3309,6 +3438,7 @@ fn dense_finish_seconds(
     fin_exec.max(fixed.max(launch) + total_bytes / rate) + handoff
 }
 
+#[allow(clippy::too_many_arguments)]
 fn product_price_with_split<E>(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -3316,6 +3446,7 @@ fn product_price_with_split<E>(
     b_kn: bool,
     (reads, hooks): (GemmReads, Hooks<'_>),
     (ep_info, pair, split_kind): (EpiloguePriceInfo, bool, SplitPriceKind),
+    is_ranking: bool,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let product = if pair { req.fp32_sums() } else { *req };
@@ -3532,12 +3663,13 @@ fn product_price_with_split<E>(
             }
             (bytes / (128.0 * if vector { 16.0 } else { 4.0 }), 0.0)
         };
+        let drain_share = hopper_pingpong_drain_share(&product, plan).unwrap_or(1.0);
         for chain in work.chains.iter_mut().filter(|c| c.products > 0.0 || c.mma_products > 0.0) {
             chain.stores = 0.0;
             chain.store_bytes = 0.0;
-            chain.reduced_stores = reduced_stores;
-            chain.reduced_store_bytes = bytes;
-            chain.barriers += extra_barriers;
+            chain.reduced_stores = reduced_stores * drain_share;
+            chain.reduced_store_bytes = bytes * drain_share;
+            chain.barriers += extra_barriers * drain_share;
         }
         let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
         let pinned_facts = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for);
@@ -3604,6 +3736,23 @@ fn product_price_with_split<E>(
             let waves_per_sm = launched_ctas.div_ceil(u64::from(facts.multiprocessors.max(1)));
             auxiliary += shared_rate.per((waves_per_sm as f64) * f64::from(zero_a_bytes));
         }
+    }
+    if is_ranking
+        && sku_of(facts.target_sm)
+            .and_then(rime_facts::catalog::pinned_facts_for)
+            .is_none()
+        && let Ok(target) = priced_target(facts)
+        && target.spec().l2_rate().is_none()
+        && let Some(l2_cap) = target.spec().l2_bytes.map(|b| b as f64)
+        && l2_cap > 0.0
+        && work.device_bytes > l2_cap
+        && work.l2_bytes > work.device_bytes
+    {
+        // On targets with uncalibrated L2 bandwidth (e.g. A10, 6 MiB L2), tiled re-reads above
+        // L2 capacity spill to DRAM; account for that LRU overflow during tile ranking so narrow
+        // tiles that thrash L2/HBM never beat wider operand-reusing tiles on minor wave tails.
+        let overflow_frac = (1.0 - l2_cap / work.device_bytes).clamp(0.0, 1.0);
+        work.device_bytes += (work.l2_bytes - work.device_bytes) * overflow_frac;
     }
     let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
     let mut seconds = score_launches_with_slots(
@@ -3722,13 +3871,14 @@ pub fn gemm_plan_rank_key_hooked(
     // the selected launch's quote, keeping full tiled L2 bytes in `rank_key` so wider tiles that
     // reuse operands in L2 outrank narrow tiles (`tile_n = 32`).
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    product_price(
+    product_price_inner(
         req,
         plan,
         facts,
         b_kn,
         (reads, hooks),
         (EpiloguePriceInfo::of(*req, Default::default(), hooks.epilogue, false), false),
+        true,
         rank_key,
     )
 }
@@ -4072,10 +4222,8 @@ type DenseGemmCacheKey = (
 type TileTriple = (u32, u32, u32);
 type TileChoice = (u32, u32, u32, u32, u32);
 
-/// How a tile's plan walks its K steps at a tie of rank keys: pipelined Hopper rings (`stages >= 3`,
-/// `wgmma.wait_group 1`) ahead of per-step draining rings (`stages < 3`, `wgmma.wait_group 0`), then
-/// the deepest in-flight K depth `(stages * tile_k).min(req.k)` first (so fixed SMEM does not
-/// penalize wider K tiles for holding fewer, larger stages), then the fewer K steps.
+/// How a tile's plan walks its K steps at a tie of rank keys: pipelined rings ahead of ring-starved
+/// rings, then the deepest in-flight K depth, then fewer K steps.
 type KWalk = (bool, std::cmp::Reverse<u32>, u32);
 
 struct RankedGemmTiles {
@@ -4357,10 +4505,19 @@ fn rank_dense_gemm_tiles_pass(
             dtype.mma_sync_k()
         }
     };
-    let n_fit_cap = narrow_n_fit_cap(&req);
+    let out_n = if req.kind.is_tgmm() { req.k } else { req.n };
+    let n_fit_cap = if req.requested_tile_n == 0 && !req.output_dtype.is_block_quant() && out_n > 0 {
+        if out_n < 64 {
+            narrow_n_fit_cap(&req)
+        } else {
+            out_n.checked_next_multiple_of(row_k).unwrap_or(u32::MAX)
+        }
+    } else {
+        u32::MAX
+    };
     let k_fit_cap = if req.requested_tile_k == 0 && red_k > 0 {
         let min_k = if is_mn_tgmm || red_k < row_k { step_k } else { row_k };
-        red_k.next_multiple_of(step_k).max(min_k)
+        red_k.checked_next_multiple_of(step_k).unwrap_or(u32::MAX).max(min_k)
     } else {
         u32::MAX
     };
@@ -4382,36 +4539,104 @@ fn rank_dense_gemm_tiles_pass(
             && plan.stages < 3
             && gemm_cta_k_steps(&req, plan) > plan.stages
     };
-    let ampere_dense_clean = !req.scale_mode.is_weight_only()
+    let ampere_clean = !req.scale_mode.is_weight_only()
         && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
-        && req.kind.is_dense()
+        && matches!(
+            req.kind,
+            GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+        )
         && !matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
         && !req.dtype.is_block_scaled_fp4();
-    let out_n = if req.kind.is_tgmm() { req.k } else { req.n };
-    let n_row_bytes = req.dtype.checked_tile_bytes(out_n).unwrap_or(0);
+    let ampere_dense_clean = ampere_clean && req.kind.is_dense();
+    let b_seg_n = if !req.kind.is_tgmm() && req.epilogue.is_gated_packed() {
+        out_n / 2
+    } else {
+        out_n
+    };
+    let n_row_bytes = req.dtype.checked_tile_bytes(b_seg_n).unwrap_or(0);
     let k_row_bytes = req.dtype.checked_tile_bytes(red_k).unwrap_or(0);
-    let min_b_swz = if n_row_bytes >= SwizzleMode::B32.bytes() && k_row_bytes >= SwizzleMode::B32.bytes() {
+    let base_b_swz = if n_row_bytes >= SwizzleMode::B32.bytes() && k_row_bytes >= SwizzleMode::B32.bytes() {
         SwizzleMode::B64.bytes().min(n_row_bytes).min(k_row_bytes)
     } else {
         0
     };
+    let min_b_swz_for = |plan: &GemmLaunchPlan| {
+        let m_tiles = if req.kind.is_tgmm() {
+            u64::from(req.groups.max(1)).saturating_mul(u64::from(req.n.div_ceil(plan.tile_m)))
+        } else {
+            grouped_m_tiles(&req, plan.tile_m)
+        };
+        let cta_group = if plan.uses_cta_group_2 { 2 } else { 1 };
+        let b128_n_tiles = u64::from(b_seg_n.div_ceil(row_k.saturating_mul(cta_group).max(1)));
+        let peers = u64::from(plan.blackwell_a_mcast_peers().max(1));
+        let b128_ctas = m_tiles
+            .saturating_mul(b128_n_tiles.div_ceil(peers))
+            .saturating_mul(u64::from(plan.splits.max(1)))
+            .saturating_mul(u64::from(plan.cluster_ctas.max(1)));
+        if !req.kind.is_dense()
+            && n_row_bytes >= SwizzleMode::B128.bytes()
+            && k_row_bytes >= SwizzleMode::B128.bytes()
+            && b128_ctas >= u64::from(facts.multiprocessors.max(1))
+        {
+            SwizzleMode::B128.bytes()
+        } else {
+            base_b_swz
+        }
+    };
+    let hopper_ring_starved = |plan: &GemmLaunchPlan| {
+        matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
+            && !req.scale_mode.is_per_step()
+            && plan.stages < 3
+            && gemm_cta_k_steps(&req, plan) > plan.stages
+    };
+    let ampere_ring_starved_fn = |plan: &GemmLaunchPlan| {
+        !plan.uses_tma
+            && !req.scale_mode.is_weight_only()
+            && !req.kind.is_tgmm()
+            && matches!(plan.exec_family(), NvidiaIsaFamily::AmpereAdaMmaSync)
+            && plan.stages < 3
+            && gemm_cta_k_steps(&req, plan) > plan.stages
+    };
+    let wo_prefer_n64 = req.scale_mode.is_weight_only()
+        && req.requested_tile_n == 0
+        && (req.n >= 64 || req.epilogue.is_gated_packed());
+    let k64_ampere = (512 / req.dtype.element_bits()).max(step_k);
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(req, *plan) {
             return false;
         }
         if !hopper_or_blackwell {
-            if ampere_dense_clean && !plan.uses_tma {
+            if req.scale_mode.is_weight_only() {
+                let narrow_n = wo_prefer_n64 && plan.tile_n < 64;
+                let dead_m = req.requested_tile_m == 0
+                    && plan.tile_m > 16
+                    && tile_rows <= 16
+                    && grouped_m_tiles(&req, plan.tile_m) >= grouped_m_tiles(&req, 16);
+                return narrow_n || dead_m;
+            }
+            if ampere_clean && !plan.uses_tma {
                 let row_b = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
-                let clean_k = row_b >= 64 && row_b.is_power_of_two();
-                return (req.requested_tile_k == 0 && red_k >= 32 && !clean_k)
+                // `build_tgmm_mma_sync` uses unswizzled 1-stage SMEM (`row_bytes = tile_k * elem_bytes`),
+                // so `row_bytes >= 128` hits 16-way `ldmatrix` bank conflicts, starves L1 cache for
+                // transposed loads, and unrolls 8-24x K subtiles; prefer 64 B rows (`tile_k = 32` BF16).
+                let clean_k = if req.kind.is_tgmm() {
+                    row_b == 64
+                } else {
+                    row_b >= 64 && row_b.is_power_of_two()
+                };
+                return (req.requested_tile_k == 0 && red_k >= k64_ampere && !clean_k)
                     || (req.requested_tile_n == 0
                         && b_layout.0
-                        && req.n >= 64
-                        && !plan.tile_n.is_multiple_of(64));
+                        && out_n >= 64
+                        && !plan.tile_n.is_multiple_of(64))
+                    || (req.requested_stages == 0 && ampere_ring_starved_fn(plan));
             }
             return false;
         }
         if (req.requested_tile_m == 0 && crate::codegen::gemm::plan::hopper_mcast_2x1(plan))
+            || (req.requested_tile_m == 0
+                && plan.pingpong
+                && gemm_tiles(&req, plan).is_some_and(|t| t <= u64::from(plan.active_ctas)))
             || (req.requested_tile_m == 0
                 && matches!(
                     req.kind,
@@ -4419,7 +4644,15 @@ fn rank_dense_gemm_tiles_pass(
                 )
                 && plan.uses_cta_group_2
                 && plan.tile_m > tile_rows)
-            || (req.requested_stages == 0 && bw_c1_ring_starved(plan))
+            || (req.requested_tile_m == 0
+                && req.kind == GemmKernelKind::GroupedGmm
+                && plan.tile_m > 64
+                && tile_rows <= 64
+                && grouped_m_tiles(&req, plan.tile_m) >= grouped_m_tiles(&req, 64)
+                && (!matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                    || crate::codegen::gemm::plan::derive_tcgen05_halves_swizzle(req.dtype, out_n)
+                        != SwizzleMode::None))
+            || (req.requested_stages == 0 && (bw_c1_ring_starved(plan) || hopper_ring_starved(plan)))
             || (req.requested_tile_n == 0
                 && ((out_n >= 32 && plan.tile_n < 32) || (out_n >= 16 && plan.tile_n < 16)))
             || plan.tile_n > n_fit_cap
@@ -4428,22 +4661,26 @@ fn rank_dense_gemm_tiles_pass(
             return true;
         }
         if is_mn_tgmm {
-            let sub_row_k = red_k >= row_k && !plan.tile_k.is_multiple_of(row_k);
-            sub_row_k
-                || match TgmmLoads::planned(req, *plan, reads) {
-                    TgmmLoads::MnMajor { a, b } => {
-                        (req.n >= row_k && a.swizzle.bytes() < SwizzleMode::B64.bytes())
-                            || (req.k >= row_k && b.swizzle.bytes() < SwizzleMode::B64.bytes())
-                    }
-                    _ => false,
+            let bad_k = if red_k >= row_k {
+                !plan.tile_k.is_multiple_of(row_k)
+            } else {
+                req.requested_tile_k == 0 && plan.tile_k < red_k.next_multiple_of(step_k)
+            };
+            let bad_swz = match TgmmLoads::planned(req, *plan, reads) {
+                TgmmLoads::MnMajor { a, b } => {
+                    (req.n >= row_k && a.swizzle.bytes() < SwizzleMode::B64.bytes())
+                        || (req.k >= row_k && b.swizzle.bytes() < min_b_swz_for(plan))
                 }
+                _ => false,
+            };
+            bad_k || bad_swz
         } else {
             (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
                 || (red_k >= row_k
                     && (plan.uses_tma || plan.b_uses_tma)
                     && tile_rows > 64
                     && plan.swizzle.bytes() < SwizzleMode::B64.bytes())
-                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < min_b_swz)
+                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < min_b_swz_for(plan))
         }
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
@@ -4456,10 +4693,7 @@ fn rank_dense_gemm_tiles_pass(
             && (bw_c1_ring_starved(plan)
                 || tma_ring_service(&req, plan, facts, reads, b_layout.0, progs, res)
                     .is_some_and(|svc| svc.ring_starved));
-        let ampere_ring_starved = !plan.uses_tma
-            && matches!(plan.exec_family(), NvidiaIsaFamily::AmpereAdaMmaSync)
-            && plan.stages < 3
-            && k_steps > plan.stages;
+        let ampere_ring_starved = ampere_ring_starved_fn(plan);
         let ring_starved = hopper_drains_each_step(&req, plan, plan.exec_family())
             || bw_ring_starved
             || ampere_ring_starved;
@@ -4485,6 +4719,7 @@ fn rank_dense_gemm_tiles_pass(
             b_layout.0,
             (reads, hooks),
             (ep_info, is_pair, SplitPriceKind::Atomic),
+            true,
             rank_key,
         )?;
         if is_pair
@@ -4503,6 +4738,7 @@ fn rank_dense_gemm_tiles_pass(
                 b_layout.0,
                 (reads, hooks),
                 (ep_info, true, SplitPriceKind::Partials),
+                true,
                 rank_key,
             )?;
             return Ok(match (atomic_key, partials_key) {
@@ -4547,6 +4783,17 @@ fn rank_dense_gemm_tiles_pass(
         u64,
         u64,
     ) = if req.scale_mode.is_weight_only() {
+        let n_step = if !part_rows_only && wo_prefer_n64 {
+            has_part_rows = true;
+            64
+        } else {
+            32
+        };
+        let n_cap = if req.requested_tile_n == 0 && req.n <= 64 && !req.epilogue.is_gated_packed() {
+            64
+        } else {
+            128
+        };
         if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             // Blackwell `tcgen05` weight-only runs native `tcgen05.mma` at `tile_n ∈ {64, 128}`
             // (falling off `tcgen05` to `mma.sync` at `tile_n == 32`) with 32-column minimum TMEM
@@ -4567,7 +4814,7 @@ fn rank_dense_gemm_tiles_pass(
             };
             (ms, n_step, n_cap, 128 * 128, 8)
         } else {
-            (vec![16, 32, 64], 32, 128, 128 * 128, 8)
+            (vec![16, 32, 64], n_step, n_cap, 128 * 128, 8)
         }
     } else {
         match facts.family {
@@ -4619,14 +4866,14 @@ fn rank_dense_gemm_tiles_pass(
                 128 * 128
             };
             let base_n_step = if req.epilogue.is_gated_packed() { 32 } else { 16 };
-            let (ms, n_step) = if !part_rows_only && dense_wg2 {
+            let (ms, n_step) = if !part_rows_only && ampere_clean {
                 has_part_rows = true;
-                let ms = if req.m >= 64 && req.n >= 64 {
+                let ms = if dense_wg2 && req.m >= 64 && req.n >= 64 {
                     vec![64, 128, 192, 256]
                 } else {
                     (32..=256).step_by(32).collect()
                 };
-                let ns = if req.requested_tile_n == 0 && b_layout.0 && req.n >= 64 {
+                let ns = if req.requested_tile_n == 0 && b_layout.0 && out_n >= 64 {
                     64
                 } else {
                     base_n_step
@@ -4660,25 +4907,29 @@ fn rank_dense_gemm_tiles_pass(
         let max_k = (u128::from(facts.max_smem_bytes) * u128::from(smem_scale) * den) / bits_num;
         u64::try_from(max_k).unwrap_or(u64::MAX)
     };
+    let ampere_tgmm_k64 = !part_rows_only
+        && ampere_clean
+        && req.kind.is_tgmm()
+        && req.requested_tile_k == 0
+        && red_k >= k64_ampere;
     let (k_step, ampere_pow2_k) = if req.scale_mode.is_weight_only() {
         (32, false)
     } else if !part_rows_only
         && hopper_or_blackwell
         && req.requested_tile_k == 0
-        && !is_mn_tgmm
         && red_k >= row_k
     {
         has_part_rows = true;
         (row_k, false)
     } else if !part_rows_only
-        && ampere_dense_clean
+        && ampere_clean
         && req.requested_tile_k == 0
-        && red_k >= 32
+        && red_k >= k64_ampere
     {
         has_part_rows = true;
-        // Power-of-2 row widths (`>= 64 B`) use shift indexing and bank-conflict-free XOR swizzle.
-        let k64 = (512 / req.dtype.element_bits()).max(step_k);
-        (k64, true)
+        // Power-of-2 row widths (`>= 64 B`) use shift indexing and bank-conflict-free XOR swizzle;
+        // unswizzled 1-stage Ampere TGMM stays at `64 B` (`tile_k = 32` BF16).
+        (k64_ampere, !req.kind.is_tgmm())
     } else {
         (step_k, false)
     };
@@ -4752,6 +5003,8 @@ fn rank_dense_gemm_tiles_pass(
                     } else {
                         vec![128]
                     }
+                } else if ampere_tgmm_k64 {
+                    if u64::from(k_step) <= max_k { vec![k_step] } else { Vec::new() }
                 } else if ampere_pow2_k {
                     let mut ks = Vec::new();
                     let mut k = k_step;
@@ -10323,13 +10576,26 @@ mod tests {
             },
             backward: false,
             fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let sr_hooked = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                threads_per_block: 256,
+                row_width_hint: 2048,
+                ..rms_norm_spec(TargetSm::Sm103a, 2048)
+            },
+            backward: false,
+            fixed_ctas: None,
             opts: RowNormPriceOpts { has_epilogue_hook: true, ..Default::default() },
         };
         let (w_sr, _, _, smem_sr, _) = row_launch_work(sr_2048, 64, 2048, &sm103).unwrap();
-        let (w_sr_stream, _, _, smem_sr_stream, _) = row_launch_work(sr_stream, 64, 2048, &sm103).unwrap();
+        let (w_sr_stream, _, _, smem_sr_stream, _) = row_launch_work(sr_stream, 64, 2052, &sm103).unwrap();
+        let (w_sr_hooked, _, _, smem_sr_hooked, _) = row_launch_work(sr_hooked, 64, 2048, &sm103).unwrap();
         assert_eq!(smem_sr, 128);
         assert_eq!(smem_sr, smem_sr_stream);
+        assert_eq!(smem_sr, smem_sr_hooked);
         assert_eq!(w_sr.shared_bytes, w_sr_stream.shared_bytes);
+        assert_eq!(w_sr.l2_bytes, w_sr_hooked.l2_bytes);
         assert!(w_sr.l2_bytes < w_sr_stream.l2_bytes);
         let ln_384_spec = RowNormSpec {
             kind: RowNormKind::LayerNorm,
@@ -10371,12 +10637,65 @@ mod tests {
         let d_opts = RowNormPriceOpts::default();
         let w_ln520_fast = fwd_work(RowNormSpec { accurate: false, row_width_hint: 0, ..ln_384_spec }, d_opts, 520);
         assert_eq!(w_ln520_stream.l2_bytes - w_ln520_fast.l2_bytes, 16.0 * 520.0 * 2.0);
-        let w_ln384_fast_st = fwd_work(
-            RowNormSpec { accurate: false, ..ln_384_spec },
-            RowNormPriceOpts { has_epilogue_hook: true, ..d_opts },
-            384,
+        // Same 64-thread geometry at unaligned width 386 (`386 % 8 != 0`): both accurate and fast
+        // LayerNorm stay SMEM-staged, isolating the 1 centered-variance SMEM reread.
+        let ln_386_acc = RowNormSpec { row_width_hint: 386, ..ln_384_spec };
+        let w_ln386_acc = fwd_work(ln_386_acc, d_opts, 386);
+        let w_ln386_fast = fwd_work(RowNormSpec { accurate: false, ..ln_386_acc }, d_opts, 386);
+        assert_eq!(w_ln386_acc.shared_bytes - w_ln386_fast.shared_bytes, 16.0 * 386.0 * 2.0);
+        // Hooked backward (`cotangent_vec_outs = 1`, `omit_dx = true`) stays register-resident
+        // with zero Pass-2 `x`/`dy`/`w` L2 reread and zero partial SMEM RMW (keeping only the
+        // 8-warp reduction scratch shared with unhooked single-reg at the same thread geometry).
+        let bwd_sr_spec = RowNormSpec {
+            threads_per_block: 256,
+            row_width_hint: 2048,
+            ..rms_norm_spec(TargetSm::Sm103a, 2048)
+        };
+        let bwd_hk_opts = RowNormPriceOpts {
+            has_cotangent_hook: true,
+            omit_dx: true,
+            cotangent_vec_outs: 1,
+            cotangent_out_bytes_per_elem: 2,
+            cotangent_side_bytes: 64 * 2048 * 2,
+            cotangent_narrow_convs_per_elem: 2,
+            ..d_opts
+        };
+        let (w_bwd_hk, ..) = row_launch_work(
+            RowPriceSpec::RowNorm { spec: bwd_sr_spec, backward: true, fixed_ctas: Some(64), opts: bwd_hk_opts },
+            64,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        let (w_bwd_plain_sr, ..) = row_launch_work(
+            RowPriceSpec::RowNorm { spec: bwd_sr_spec, backward: true, fixed_ctas: Some(64), opts: d_opts },
+            64,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        let (w_bwd_hk_unvec, ..) = row_launch_work(
+            RowPriceSpec::RowNorm {
+                spec: bwd_sr_spec,
+                backward: true,
+                fixed_ctas: Some(64),
+                opts: RowNormPriceOpts { cotangent_vec_outs: 0, ..bwd_hk_opts },
+            },
+            64,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        assert_eq!(w_bwd_hk.l2_bytes, w_bwd_hk.device_bytes, "hooked bwd single-reg must skip Pass-2 L2 reread");
+        assert_eq!(
+            w_bwd_hk.shared_bytes,
+            w_bwd_plain_sr.shared_bytes,
+            "hooked bwd single-reg must match unhooked single-reg reduction-only SMEM"
         );
-        assert_eq!(w_ln384.shared_bytes - w_ln384_fast_st.shared_bytes, 16.0 * 384.0 * 2.0);
+        assert!(
+            w_bwd_hk_unvec.shared_bytes > w_bwd_hk.shared_bytes,
+            "non-vectorized hooked bwd must pay partial SMEM RMW"
+        );
         let stream_64 = RowNormSpec { threads_per_block: 64, row_width_hint: 0, ..rms_norm_spec(TargetSm::Sm103a, 0) };
         let fp8_64 = RowNormSpec { epilogue: RowNormEpilogue::RowQuantizeFp8E4M3, ..stream_64 };
         let w_fp8_st = fwd_work(fp8_64, d_opts, 520);
@@ -10509,8 +10828,9 @@ mod tests {
         };
         let bias_opts = RowNormPriceOpts { weight_dtype: Some(ReductionIoDType::Bf16), ..Default::default() };
         let bias_fwd = derive_row_norm_fwd_plan(bias_only_ln, bias_opts, sm103).unwrap();
-        assert_eq!(bias_fwd.single_reg_col_align, 8);
-        assert!(!bias_fwd.single_reg_at_cols(132));
+        assert_eq!(bias_fwd.single_reg_col_align, 4);
+        assert!(bias_fwd.single_reg_at_cols(132));
+        assert!(!bias_fwd.single_reg_at_cols(130));
         let gr_spec = GatedReadSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
@@ -11962,11 +12282,23 @@ mod tests {
         let p_st3 = crate::codegen::gemm::plan::derive_gemm_plan(h_st3, h100).unwrap();
         let p_st2 = crate::codegen::gemm::plan::derive_gemm_plan(h_st2, h100).unwrap();
         let p_mc = crate::codegen::gemm::plan::derive_gemm_plan(h_mc, h100).unwrap();
-        let ch_st3 = gemm_chains(&h_st3, &p_st3, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let ch_st3_k = gemm_chains(&h_st3, &p_st3, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let ch_st2_k = gemm_chains(&h_st2, &p_st2, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        let ch_mc_k = gemm_chains(&h_mc, &p_mc, h100.family, GemmReads::NONE, DrainMode::default(), false).unwrap()[0];
+        assert_eq!((ch_st2_k.barriers - ch_st3_k.barriers).round(), 64.0);
+        assert!(ch_mc_k.barriers - ch_st3_k.barriers >= 64.0);
+        // With `store_priced = true`, single-buffered multi-subtile Hopper TMA epilogues (`bufs == 1`:
+        // `h_st2` 11 KiB slack -> `atom=64, subtiles=4` = 64+8 barriers / 4 fences; `h_st3` 17 KiB
+        // slack -> `atom=128, subtiles=2` = 4 barriers / 2 fences) serialize per subtile, whereas
+        // `h_st4` (99 KiB slack -> `atom=128, bufs=2`) overlaps double-buffered (1 barrier / 1 fence).
+        let h_st4 = GemmPlanRequest { requested_stages: 4, ..h_st3 };
+        let p_st4 = crate::codegen::gemm::plan::derive_gemm_plan(h_st4, h100).unwrap();
         let ch_st2 = gemm_chains(&h_st2, &p_st2, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
-        let ch_mc = gemm_chains(&h_mc, &p_mc, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
-        assert_eq!((ch_st2.barriers - ch_st3.barriers).round(), 64.0);
-        assert!(ch_mc.barriers - ch_st3.barriers >= 64.0);
+        let ch_st3 = gemm_chains(&h_st3, &p_st3, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        let ch_st4 = gemm_chains(&h_st4, &p_st4, h100.family, GemmReads::NONE, DrainMode::default(), true).unwrap()[0];
+        assert_eq!((ch_st2.barriers.round(), ch_st2.fences.round()), (72.0, 4.0));
+        assert_eq!((ch_st3.barriers.round(), ch_st3.fences.round()), (4.0, 2.0));
+        assert_eq!((ch_st4.barriers.round(), ch_st4.fences.round()), (1.0, 1.0));
         let fp8_plain = GemmPlanRequest {
             dtype: MmaDType::F8E4M3, persistent: true, uses_pdl: false,
             requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 128, requested_stages: 3,
@@ -13061,10 +13393,10 @@ mod tests {
                 tgt_facts.target_sm,
             );
         }
-        // 1-WG Ampere dense packed-B (`32x64x64`, 128 threads == copier_threads <= 4 schedulers)
-        // keeps `exec_secs` in `throughput` alone (zero duplicate `chain.seconds` when no L2
-        // spill exposes latency above execution), avoiding `work.rs`'s `lone = throughput + walked`
-        // 2x double-count while preserving `copies_beside` grouped decode (`threads = 256`).
+        // Both 1-WG (128-thread) and 2-WG (256-thread) Ampere dense packed-B kernels execute
+        // inline decode across every warp (`copier_threads == cta_threads`), keeping `exec_secs`
+        // in `throughput` alone (zero duplicate `chain.seconds` when no L2 spill exposes latency),
+        // while `copies_beside` grouped decode (`copier_threads = 128 < 256`) retains its chain.
         let a100 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         let dense_ampere_work = |tile_m: u32| {
             let req = GemmPlanRequest {
@@ -13100,8 +13432,36 @@ mod tests {
         let (dense_2wg_plan, dense_2wg_work) = dense_ampere_work(64);
         assert_eq!(dense_2wg_plan.threads_per_block, 256);
         assert!(
-            dense_2wg_work.chains.first().is_some_and(|c| c.seconds > 0.0),
-            "2-WG Ampere dense packed-B (warps > schedulers) must retain serialized decode chain: {dense_2wg_work:?}",
+            dense_2wg_work.integer_operations > 0.0
+                && dense_2wg_work.chains.iter().all(|c| c.seconds == 0.0),
+            "2-WG Ampere dense packed-B (copier_threads == cta_threads) must not double-count inline decode exec_secs in walked: {dense_2wg_work:?}",
+        );
+        let beside_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            groups: 4,
+            output_dtype: GemmOutputDType::F32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            ..request(64, 64, 256)
+        };
+        let (beside_plan, _) =
+            derive_gemm_plan_for_layout(beside_req, a100, (false, 1), dense_nv_hooks.reads()).unwrap();
+        let (beside_work, _) = gemm_launch_geometry_with_hooks(
+            &beside_req,
+            &beside_plan,
+            &a100,
+            (dense_nv_hooks.reads(), OperandReadHooks::from_hooks(dense_nv_hooks)),
+            false,
+            DrainMode::default(),
+        )
+        .unwrap();
+        assert_eq!(beside_plan.threads_per_block, 256);
+        assert!(
+            beside_work.chains.first().is_some_and(|c| c.seconds > 0.0),
+            "copies_beside grouped packed-B (copier_threads < cta_threads) must retain serialized decode chain: {beside_work:?}",
         );
         // Plain dense BF16 at `k_tiles = 2` (`128x4096x256`) keeps `splits == 1` via CM02
         // split-vs-unsplit competition (avoiding zeroing-launch overhead for 1 K-step).
@@ -13678,5 +14038,403 @@ mod tests {
         let h256_work = attention_work(&h256_req, &h256_plan).unwrap();
         assert_eq!(h256_work.chains[0].products, 8.0, "Hopper 64x256 st=2 must price serialized 2*longest products");
         assert_eq!(h256_work.chains[0].barriers, 8.0, "Hopper 64x256 st=2 must price serialized 2*longest barriers");
+    }
+
+    /// CM02 ranking witnesses covering Hopper dead-WG ping-pong deferral, Hopper ring-starved
+    /// `stages < 3` deferral, `GroupedGmm` `m_per_g` tile sizing, full-wave `b_kn` `B128` swizzle,
+    /// Ampere clean `GroupedGmm` tiles, and 8-warp weight-only inline-decode parity.
+    #[test]
+    fn cm02_banks_and_hopper_nk_avoid_narrow_starved_and_dead_pingpong_tiles() {
+        use crate::codegen::gemm::{
+            GemmEpilogueScales, GroupedCall, GroupedGemmSpec, Stage4GemmSpec,
+            plan_grouped_gmm_called, plan_stage4_gemm_with_facts,
+        };
+        use crate::codegen::gemm::plan::GemmGatherMode;
+
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let a10 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+
+        // 1. H100 dense `nk` single-wave shapes (`total_tiles <= 132`) must never pick dead-WG
+        //    ping-pong (`pp = true`) or odd unswizzled `tile_n = 72` (`144 B` -> 16B epilogue).
+        for (m, k, n, want_tn) in [
+            (1024u32, 8192u32, 512u32, Some(64u32)),
+            (512, 4096, 512, None),
+            (128, 8192, 2048, None),
+            (256, 12288, 4096, None),
+        ] {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: false,
+                ..request(m, n, k)
+            };
+            let lp = plan_stage4_gemm_with_facts(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm90a,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                h100,
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            assert!(!lp.pingpong, "H100 {m}x{k}x{n} nk must not select dead-WG ping-pong: {lp:?}");
+            assert!(lp.stages >= 3, "H100 {m}x{k}x{n} nk must stay pipelined: {lp:?}");
+            if let Some(tn) = want_tn {
+                assert_eq!(lp.tile_n, tn, "H100 {m}x{k}x{n} nk must pick clean TMA-epilogue tile_n={tn}: {lp:?}");
+            }
+        }
+
+        // 2. BF16 gathered `b_kn` banks: B300/H100 keep `tile_m=64` + `B128` (`tile_n >= 64`) on
+        //    sparse `m_per_g=4` (`G=128`) while preserving wide tiles on `m_per_g=512` (`G=32`);
+        //    A10 keeps clean pow2 `tile_k`, `stages>=3`, and wide `128x128` on `G=32 M=16384`.
+        let gmm_plan = |facts: NvidiaTargetFacts, g: u32, k: u32, n: u32, m: u32, scale: GemmScaleMode, b_kn: bool, hooks: Hooks<'_>| {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                groups: g,
+                scale_mode: scale,
+                gather_mode: GemmGatherMode::GatheredRows,
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: false,
+                ..request(m, n, k)
+            };
+            let planned = plan_grouped_gmm_called(
+                GroupedGemmSpec {
+                    target_sm: facts.target_sm,
+                    req,
+                    b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                GroupedCall { hooks, ..GroupedCall::default() },
+            )
+            .unwrap();
+            (planned.launch_plan.unwrap(), planned.b_kn_swz)
+        };
+
+        for (tag, facts) in [("B300", b300), ("H100", h100)] {
+            let (p_sparse, swz_sparse) = gmm_plan(facts, 128, 2048, 768, 512, GemmScaleMode::None, true, Hooks::default());
+            assert_eq!(p_sparse.tile_m, 64, "{tag} sparse G=128 m_per_g=4 must keep tile_m=64: {p_sparse:?}");
+            assert!(p_sparse.tile_n >= 64, "{tag} sparse G=128 must avoid narrow tile_n<64: {p_sparse:?}");
+            assert_eq!(swz_sparse, Some(SwizzleMode::B128), "{tag} full-wave b_kn bank must keep B128: {p_sparse:?}");
+            let (p_wide, _) = gmm_plan(facts, 32, 768, 2048, 16384, GemmScaleMode::None, true, Hooks::default());
+            assert!(p_wide.tile_m >= 128 && p_wide.tile_n == 256, "{tag} dense G=32 must keep wide tile: {p_wide:?}");
+        }
+
+        let (a10_sparse, _) = gmm_plan(a10, 128, 2048, 768, 512, GemmScaleMode::None, true, Hooks::default());
+        assert!(
+            a10_sparse.tile_n >= 64 && a10_sparse.tile_n.is_multiple_of(64) && a10_sparse.stages >= 3,
+            "A10 sparse G=128 must use clean b_kn tile_n>=64 and stages>=3: {a10_sparse:?}",
+        );
+        let (a10_dense, _) = gmm_plan(a10, 32, 768, 2048, 16384, GemmScaleMode::None, true, Hooks::default());
+        assert_eq!(
+            (a10_dense.tile_m, a10_dense.tile_n),
+            (128, 128),
+            "A10 G=32 M=16384 must keep wide 128x128 tile (no L2-thrashing 32x16 collapse): {a10_dense:?}",
+        );
+        assert!(a10_dense.stages >= 3 && a10_dense.tile_k.is_power_of_two(), "A10 G=32 must stay pipelined with pow2 K: {a10_dense:?}");
+
+        // 3. Weight-only (`mxfp8_w`/`nvfp4_w`) and Hopper packed-B (`nvfp4_pb`) banks avoid
+        //    over-padded M on `m_per_g<=16`, `32x32` collapse on `m_per_g=64`, and Hopper `st<3`.
+        let (h_mx_16, _) = gmm_plan(h100, 32, 2048, 768, 512, GemmScaleMode::WeightOnlyMxFp8, false, Hooks::default());
+        assert!(h_mx_16.tile_m == 16 && h_mx_16.tile_n >= 64, "H100 mxfp8_w m_per_g=16 must keep tile_m=16, tile_n>=64: {h_mx_16:?}");
+        let (h_nv_6, _) = gmm_plan(h100, 4, 1024, 512, 24, GemmScaleMode::WeightOnlyNvFp4, false, Hooks::default());
+        assert!(h_nv_6.tile_m == 16 && h_nv_6.tile_n >= 64, "H100 nvfp4_w m_per_g=6 must keep tile_m=16, tile_n>=64: {h_nv_6:?}");
+        let (h_nv_64, _) = gmm_plan(h100, 32, 768, 2048, 2048, GemmScaleMode::WeightOnlyNvFp4, false, Hooks::default());
+        assert_eq!((h_nv_64.tile_m, h_nv_64.tile_n), (32, 64), "H100 nvfp4_w m_per_g=64 must pick wave-balanced 32x64 (avoiding 32x32 collapse): {h_nv_64:?}");
+        let (a_mx_64, _) = gmm_plan(a10, 32, 768, 2048, 2048, GemmScaleMode::WeightOnlyMxFp8, false, Hooks::default());
+        assert_eq!((a_mx_64.tile_m, a_mx_64.tile_n), (64, 128), "A10 mxfp8_w m_per_g=64 must pick 64x128: {a_mx_64:?}");
+        // Verify final quote (H100) and rank key (A10) price the wide winner strictly below 32x32.
+        for (tag, facts, scale, (wtm, wtn), check_quote) in [
+            ("H100 nvfp4_w", h100, GemmScaleMode::WeightOnlyNvFp4, (32u32, 64u32), true),
+            ("A10 mxfp8_w", a10, GemmScaleMode::WeightOnlyMxFp8, (64u32, 128u32), false),
+        ] {
+            let base = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                groups: 32,
+                scale_mode: scale,
+                gather_mode: GemmGatherMode::GatheredRows,
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_k: 64,
+                ..request(2048, 2048, 768)
+            };
+            let score_of = |tm: u32, tn: u32| {
+                let r = GemmPlanRequest { requested_tile_m: tm, requested_tile_n: tn, ..base };
+                let (p, _) = derive_gemm_plan_for_layout(r, facts, (false, 1), GemmReads::NONE).unwrap();
+                if check_quote {
+                    gemm_product_seconds(&r, &p, &facts, false, Hooks::default(), false).unwrap().unwrap()
+                } else {
+                    gemm_plan_rank_key_hooked(&r, &p, &facts, false, GemmReads::NONE, OperandReadHooks::default())
+                        .unwrap()
+                        .unwrap()
+                }
+            };
+            let q_wide = score_of(wtm, wtn);
+            let q_narrow = score_of(32, 32);
+            assert!(
+                q_wide < q_narrow,
+                "{tag} score must price {wtm}x{wtn} ({:.2}us) below 32x32 ({:.2}us)",
+                q_wide * 1e6,
+                q_narrow * 1e6,
+            );
+        }
+
+        let nvfp4_packing = crate::codegen::gemm::hooked::Packing::parse("g16 w2 p4.1.0").unwrap();
+        let nv_prog = crate::codegen::gemm::staging::test_nvfp4_read_program(16, false, None, Some(1.0 / 256.0));
+        let nv_hooks = Hooks { b: Some(Read { stored: Stored::Packed(nvfp4_packing), program: &nv_prog }), ..Hooks::default() };
+        let (h_pb_64, _) = gmm_plan(h100, 32, 768, 2048, 2048, GemmScaleMode::None, false, nv_hooks);
+        assert!(h_pb_64.stages >= 3, "H100 nvfp4_pb G=32 must stay pipelined (stages>=3, no wait_group 0 drain): {h_pb_64:?}");
+
+        // 4. Deferred weight-only `tile_n = 32` stays reachable on pass 2 when pinned stages forbid
+        //    `tile_n = 64` (Sm86 WeightOnlyMxFp8 `M=256, G=4, N=64, K=512, tm=64, tk=64, st=8`),
+        //    and `grouped_m_tiles` distributes remainders smoothly (`M=8193, G=128, tm=64 -> 129`).
+        let narrow_wo_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            groups: 4,
+            scale_mode: GemmScaleMode::WeightOnlyMxFp8,
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_k: 64,
+            requested_stages: 8,
+            ..request(256, 64, 512)
+        };
+        let narrow_wo_plan = plan_grouped_gmm_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm86,
+                req: narrow_wo_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            a10,
+            GroupedCall::default(),
+        )
+        .expect("Sm86 weight-only pass 2 must still admit legal tile_n=32 when tile_n=64 exceeds SMEM")
+        .launch_plan
+        .unwrap();
+        assert_eq!((narrow_wo_plan.tile_m, narrow_wo_plan.tile_n, narrow_wo_plan.tile_k, narrow_wo_plan.stages), (64, 32, 64, 8));
+
+        let pinned_wide_wo = plan_grouped_gmm_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm86,
+                req: GemmPlanRequest { requested_tile_n: 128, requested_tile_k: 0, ..narrow_wo_req },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            a10,
+            GroupedCall::default(),
+        )
+        .expect("Sm86 weight-only pinned tile_n=128 on N=64 must still admit legal tk=32")
+        .launch_plan
+        .unwrap();
+        assert_eq!((pinned_wide_wo.tile_m, pinned_wide_wo.tile_n, pinned_wide_wo.tile_k, pinned_wide_wo.stages), (64, 128, 32, 8));
+
+        let rem_req = GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 128, ..request(8193, 64, 64) };
+        assert_eq!(grouped_m_tiles(&rem_req, 64), 129);
+
+        // 5. Blackwell & Ampere `GroupedTgmm` keep full-row K tiles, B128 B-swizzle, relay barrier
+        //    accounting, and 17 KiB Ampere SMEM (`128x128x32 st=1`), while 1-SM Blackwell rejects
+        //    illegal 2-CTA clusters.
+        use crate::codegen::gemm::plan_grouped_tgmm_called;
+        let tgmm_plan = |facts: NvidiaTargetFacts, m: u32, n: u32, k: u32| {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                groups: 1,
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: false,
+                ..request(m, n, k)
+            };
+            let lp = plan_grouped_tgmm_called(
+                GroupedGemmSpec {
+                    target_sm: facts.target_sm,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                Hooks::default(),
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            (req, lp)
+        };
+        for (m, n, k) in [(8192u32, 3072u32, 768u32), (4404, 1536, 13824), (4096, 2816, 1024)] {
+            let (req, lp) = tgmm_plan(b300, m, n, k);
+            assert!(lp.tile_k >= 64, "B300 TGMM {m}x{n}x{k} must keep tile_k>=64: {lp:?}");
+            assert!(
+                matches!(
+                    TgmmLoads::planned(req, lp, GemmReads::NONE),
+                    TgmmLoads::MnMajor { b, .. } if b.swizzle == SwizzleMode::B128
+                ),
+                "B300 TGMM {m}x{n}x{k} must keep B128 B-swizzle: {lp:?}",
+            );
+            assert!(blackwell_relays_2cta_peer(&req, &lp, GemmReads::NONE));
+            let chains = gemm_chains(&req, &lp, lp.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+            let steps = f64::from(gemm_cta_k_steps(&req, &lp));
+            assert!(chains[0].barriers >= steps, "relayed 2-CTA TGMM must bill peer relay barriers: {chains:?}");
+        }
+        let (_, b300_m32) = tgmm_plan(b300, 32, 768, 4608);
+        assert_eq!(b300_m32.tile_k, 32, "B300 M=32 TGMM must complete in one K=32 step: {b300_m32:?}");
+        for (m, n, k) in [(8192u32, 3072u32, 768u32), (4404, 6144, 1536)] {
+            let (_, lp) = tgmm_plan(a10, m, n, k);
+            assert_eq!(
+                (lp.tile_m, lp.tile_n, lp.tile_k, lp.stages, lp.smem_bytes),
+                (128, 128, 32, 1, 17408),
+                "A10 TGMM {m}x{n}x{k} must keep 17 KiB 128x128x32 st=1: {lp:?}",
+            );
+        }
+        let mut sm100_1sm = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        sm100_1sm.multiprocessors = 1;
+        let sm1_req = GemmPlanRequest {
+            requested_tile_m: 128,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            persistent: true,
+            uses_pdl: false,
+            ..request(128, 128, 64)
+        };
+        assert_eq!(
+            crate::codegen::gemm::plan::derive_gemm_plan_for_b_cluster(
+                sm1_req,
+                sm100_1sm,
+                false,
+                GemmReads::NONE,
+                2,
+            ),
+            Err(GemmPlanError::TileUnsupportedOnFamily),
+            "1-SM Blackwell target must reject requested_cluster=2",
+        );
+        let sm1_pinned_256 = GemmPlanRequest {
+            requested_tile_m: 256,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            persistent: true,
+            uses_pdl: false,
+            ..request(256, 128, 64)
+        };
+        assert_eq!(
+            crate::codegen::gemm::plan::derive_gemm_plan(sm1_pinned_256, sm100_1sm),
+            Err(GemmPlanError::TileUnsupportedOnFamily),
+            "1-SM Blackwell target must reject pinned tm=256 (resolved 2-CTA cluster)",
+        );
+        let sm1_auto = crate::codegen::gemm::plan::derive_gemm_plan(
+            GemmPlanRequest { persistent: true, uses_pdl: false, ..request(512, 512, 256) },
+            sm100_1sm,
+        )
+        .expect("1-SM Blackwell unpinned auto plan must select a legal single-CTA tile");
+        assert_eq!((sm1_auto.cluster_ctas, sm1_auto.uses_cta_group_2, sm1_auto.active_ctas), (1, false, 1));
+
+        // 6. Full-domain side DRAM accounting vs per-SM tile-aligned L1 slice: a dense K=8192 FP32
+        //    column side at splits=4 still bills all 32768 B to `work.device_bytes`, while a
+        //    non-divisible K=144, tk=64, splits=2 launch touches 128 columns (2 tiles), not 72.
+        let col_side_prog = {
+            use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let s = b.side(HookDtype::F32, Index { group: false, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
+            let y = b.binary(Binary::Mul, x, s).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let col_read = Read { stored: Stored::Elements(MmaDType::Bf16), program: &col_side_prog };
+        let col_hooks = Hooks { a: Some(col_read), b: None, epilogue: None };
+        let split_dram_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_splits: 4,
+            ..request(256, 256, 8192)
+        };
+        let (split_dram_plan, _) =
+            derive_gemm_plan_for_layout(split_dram_req, b300, (false, 1), col_hooks.reads()).unwrap();
+        let w_bare_dram = gemm_work(
+            &split_dram_req,
+            &split_dram_plan,
+            &b300,
+            (GemmReads::NONE, OperandReadHooks::default()),
+            false,
+            DrainMode::default(),
+            [16, 1],
+        )
+        .unwrap();
+        let w_side_dram = gemm_work(
+            &split_dram_req,
+            &split_dram_plan,
+            &b300,
+            (col_hooks.reads(), OperandReadHooks::from_hooks(col_hooks)),
+            false,
+            DrainMode::default(),
+            [16, 1],
+        )
+        .unwrap();
+        assert_eq!(
+            w_side_dram.device_bytes - w_bare_dram.device_bytes,
+            8192.0 * 4.0,
+            "splits=4 dense K=8192 FP32 column side must bill full 32768 B to device_bytes",
+        );
+        let k144_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_splits: 2,
+            ..request(128, 128, 144)
+        };
+        let (k144_plan, _) =
+            derive_gemm_plan_for_layout(k144_req, b300, (false, 1), GemmReads::NONE).unwrap();
+        assert_eq!(
+            gemm_cta_k_steps(&k144_req, &k144_plan).saturating_mul(k144_plan.tile_k).min(k144_req.k),
+            128,
+            "K=144 tk=64 splits=2 longest tile partition must cover 128 columns, not ceil(144/2)=72",
+        );
+
+        // 7. Paired block-scaled Dense relays via `pfull_bars` (`blackwell_relays_2cta_peer == true`),
+        //    and `n_fit_cap` never overflows for near-`u32::MAX` `N`.
+        let bs_dense_req = GemmPlanRequest {
+            dtype: MmaDType::F8E4M3,
+            scale_mode: GemmScaleMode::BlockScaledMxFp8,
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 256,
+            requested_tile_n: 128,
+            requested_tile_k: 128,
+            ..request(512, 512, 512)
+        };
+        let bs_dense_plan = crate::codegen::gemm::plan::derive_gemm_plan(bs_dense_req, b300).unwrap();
+        assert!(bs_dense_plan.uses_cta_group_2);
+        assert!(blackwell_relays_2cta_peer(&bs_dense_req, &bs_dense_plan, GemmReads::NONE));
+        let bs_chains = gemm_chains(&bs_dense_req, &bs_dense_plan, bs_dense_plan.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+        assert!(bs_chains[0].barriers >= f64::from(gemm_cta_k_steps(&bs_dense_req, &bs_dense_plan)));
     }
 }

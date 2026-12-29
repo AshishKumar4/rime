@@ -41,7 +41,7 @@ use crate::boundary_fusion::{
 };
 use crate::hook_build::CompiledHook;
 use crate::ir::{
-    AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
+    AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, RowLaunchAttrs, SlotShape, ValueId,
 };
 use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
@@ -220,10 +220,7 @@ fn match_splittable_row_norm(
     let mut has_total = false;
     let mut emit_msq = false;
     let mut eps = 1e-6_f64;
-    let mut accurate = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut row_width_hint = 0u32;
+    let mut launch = RowLaunchAttrs::default();
 
     for (k, v) in attrs {
         match k.as_str() {
@@ -296,23 +293,11 @@ fn match_splittable_row_norm(
                 let AttrVal::F64(f) = v else { return None };
                 eps = *f;
             }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
+            other => {
+                if !launch.parse_attr(other, v, true, true)? {
+                    return None;
+                }
             }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
-            }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            "row_width_hint" => {
-                let AttrVal::I64(x) = v else { return None };
-                row_width_hint = u32::try_from(*x).ok()?;
-            }
-            _ => return None,
         }
     }
 
@@ -412,10 +397,10 @@ fn match_splittable_row_norm(
         weight_period,
         inject_group_size,
         eps,
-        accurate,
-        uses_pdl,
-        threads_per_block,
-        row_width_hint,
+        accurate: launch.accurate,
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
+        row_width_hint: launch.row_width_hint,
     })
 }
 
@@ -1672,74 +1657,8 @@ fn match_gated_read(
     if node.operands.len() < 2 || node.results.is_empty() || node.operands[1] != consumed_val {
         return None;
     }
-    let mut ways = 0u32;
-    let mut backward = false;
-    let mut run_cols = 0u32;
-    let mut has_other = false;
-    let mut hook_text: Option<&str> = None;
-    let mut hook_outs_text: Option<&str> = None;
-    let mut accurate = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut row_width_hint = 0u32;
-    for (k, v) in attrs {
-        match k.as_str() {
-            "ways" => {
-                let AttrVal::I64(x) = v else { return None };
-                ways = u32::try_from(*x).ok()?;
-            }
-            "backward" => {
-                let AttrVal::Bool(b) = v else { return None };
-                backward = *b;
-            }
-            "run_cols" => {
-                let AttrVal::I64(x) = v else { return None };
-                run_cols = u32::try_from(*x).ok()?;
-            }
-            "has_other" => {
-                let AttrVal::Bool(b) = v else { return None };
-                has_other = *b;
-            }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
-            }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
-            }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            "row_width_hint" => {
-                let AttrVal::I64(x) = v else { return None };
-                row_width_hint = u32::try_from(*x).ok()?;
-            }
-            "hook" => {
-                let AttrVal::Str(s) = v else { return None };
-                hook_text = Some(s.as_str());
-            }
-            "hook_outs" => {
-                let AttrVal::Str(s) = v else { return None };
-                hook_outs_text = Some(s.as_str());
-            }
-            "streams_prologue" => return None,
-            _ => return None,
-        }
-    }
-    if ways == 0 {
-        return None;
-    }
-    let cotangent = match (hook_text, hook_outs_text) {
-        (None, None) => None,
-        (Some(text), Some(outs_str)) if backward => {
-            let prog = HookProgram::parse(text).ok()?;
-            let outs = CollapsedHookOut::parse_list(outs_str, &prog, ways).ok()?;
-            Some((prog, outs))
-        }
-        _ => return None,
-    };
+    let parsed = crate::row_hook_fusion::parse_gated_read_attrs(attrs, false)?;
+    let (ways, backward, run_cols, has_other) = (parsed.ways, parsed.backward, parsed.run_cols, parsed.has_other);
     if !backward && (has_other || node.operands.len() != 2 || node.results.len() != 1) {
         return None;
     }
@@ -1769,11 +1688,11 @@ fn match_gated_read(
         backward,
         run_cols,
         has_other,
-        cotangent,
-        accurate,
-        uses_pdl,
-        threads_per_block,
-        row_width_hint,
+        cotangent: parsed.cotangent,
+        accurate: parsed.accurate,
+        uses_pdl: parsed.uses_pdl,
+        threads_per_block: parsed.threads_per_block,
+        row_width_hint: parsed.row_width_hint,
         rows,
         cols,
     })
@@ -2049,20 +1968,33 @@ fn estimate_row_norm_split_saved_seconds(
         emit_msq: true,
         ..Default::default()
     };
+    // When `row_hook_fusion` is enabled, declining a split with an absorbed pre-norm residual `Add`
+    // still fuses that `Add` into `rime.row_norm_fwd(residual="add", epilogue="plain")` in pass 7
+    // without hooking downstream GEMMs. Price the un-split baseline honestly against that fused
+    // `Plain`+`Add` norm rather than crediting the split with a phantom standalone `Add` launch.
+    let baseline_absorbs_add = upstream_add.is_some() && options.fuse_row_hooks;
+    let baseline_spec = RowNormSpec {
+        residual: if baseline_absorbs_add { ResidualMode::Add } else { plain_spec.residual },
+        ..plain_spec
+    };
+    let baseline_opts = RowNormPriceOpts {
+        branch_dtype: if baseline_absorbs_add { stats_br_dt } else { br_dt },
+        ..plain_opts
+    };
     // On warp-per-row (`row_bytes <= 512`), every warp independently reduces one 32-lane row, so
     // `StatsOnly` can pick its own optimal warps-per-CTA without changing any row's reduction
-    // order. On CTA-per-row, pin `StatsOnly` to `Plain`'s chosen thread count so `vstride_bytes`
+    // order. On CTA-per-row, pin `StatsOnly` to the baseline's chosen thread count so `vstride_bytes`
     // and warp reduction tree produce bit-exact `msq`.
     let plain_price = RowPriceSpec::RowNorm {
-        spec: plain_spec,
+        spec: baseline_spec,
         backward: false,
         fixed_ctas: None,
-        opts: plain_opts,
+        opts: baseline_opts,
     };
     let (plain_chosen, plain_s) = resolve_row_plan_seconds(plain_price, rows, cols, &target).ok()?;
     let stats_threads_per_block = if norm.threads_per_block > 0 {
         norm.threads_per_block
-    } else if row_norm_fwd_warp_per_row(plain_spec, plain_opts) {
+    } else if row_norm_fwd_warp_per_row(baseline_spec, baseline_opts) {
         0
     } else {
         plain_chosen.requested_threads()
@@ -2086,13 +2018,17 @@ fn estimate_row_norm_split_saved_seconds(
         opts: stats_opts,
     };
     let (_, stats_s) = resolve_row_plan_seconds(stats_price, rows, cols, &target).ok()?;
-    let standalone_add_s = upstream_add.map_or(0.0, |add| {
-        let x_b = graph.value_shape(add.x_val).byte_size().unwrap_or(0);
-        let br_b = graph.value_shape(add.branch_val).byte_size().unwrap_or(0);
-        let add_bytes = x_b.saturating_add(br_b).saturating_add(add.sum_bytes);
-        let bw = crate::dram_bytes_per_sec(target);
-        let launch_s = if add.severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
-        launch_s + (add_bytes as f64 - add.severed_bytes as f64) / bw
-    });
+    let standalone_add_s = if baseline_absorbs_add {
+        0.0
+    } else {
+        upstream_add.map_or(0.0, |add| {
+            let x_b = graph.value_shape(add.x_val).byte_size().unwrap_or(0);
+            let br_b = graph.value_shape(add.branch_val).byte_size().unwrap_or(0);
+            let add_bytes = x_b.saturating_add(br_b).saturating_add(add.sum_bytes);
+            let bw = crate::dram_bytes_per_sec(target);
+            let launch_s = if add.severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
+            launch_s + (add_bytes as f64 - add.severed_bytes as f64) / bw
+        })
+    };
     Some(((plain_s + standalone_add_s) - stats_s, stats_threads_per_block))
 }

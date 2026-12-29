@@ -390,6 +390,119 @@ fn only_the_elements_are_read_and_written() {
     get!(Event_Destroy(PJRT_Event_Destroy_Args { event: read.event }));
     assert_eq!(wide, [1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0]);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: made.buffer }));
+
+    // Contiguous row-major explicit `byte_strides` (including arbitrary stride on a size-1 dim)
+    // take the zero-copy fast path on upload and readback, while mismatched stride counts still fail.
+    let contig_host = [10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0];
+    let contig_dims = [2i64, 1, 3];
+    let contig_strides = [12i64, 9999, 4];
+    let contig = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client,
+        data: contig_host.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: contig_dims.as_ptr(),
+        num_dims: 3,
+        byte_strides: contig_strides.as_ptr(),
+        num_byte_strides: 3,
+        device,
+    }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: contig.done_with_host_buffer }));
+    assert_eq!(values(contig.buffer), contig_host);
+    let strided_layout = |strides: &[i64]| PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            strides: PJRT_Buffer_MemoryLayout_Strides {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Strides>(),
+                extension_start: null_mut(),
+                byte_strides: strides.as_ptr(),
+                num_byte_strides: strides.len(),
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Strides,
+    };
+    let read_with_layout = |layout: &PJRT_Buffer_MemoryLayout| {
+        let mut out = [0f32; 6];
+        let done = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+            src: contig.buffer,
+            host_layout: (&raw const *layout).cast_mut(),
+            dst: out.as_mut_ptr().cast(),
+            dst_size: size_of_val(&out),
+        }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: done.event }));
+        out
+    };
+    let contig_layout = strided_layout(&contig_strides);
+    assert_eq!(read_with_layout(&contig_layout), contig_host);
+    // Canonical row-major tiled layout also hits the zero-allocation contiguous D2H fast path.
+    let minor_to_major = [2i64, 1, 0];
+    let tiled_layout = PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+                extension_start: null_mut(),
+                minor_to_major: minor_to_major.as_ptr(),
+                minor_to_major_size: 3,
+                tile_dims: null_mut(),
+                tile_dim_sizes: null_mut(),
+                num_tiles: 0,
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+    };
+    assert_eq!(read_with_layout(&tiled_layout), contig_host);
+    // Explicit device_layout accepts exact dense row-major strides and rejects non-dense strides.
+    let dev_strides = [12i64, 12, 4];
+    let dev_layout = strided_layout(&dev_strides);
+    let explicit_dev = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client,
+        data: contig_host.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: contig_dims.as_ptr(),
+        num_dims: 3,
+        device_layout: (&raw const dev_layout).cast_mut(),
+        device,
+    }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: explicit_dev.done_with_host_buffer }));
+    assert_eq!(values(explicit_dev.buffer), contig_host);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: explicit_dev.buffer }));
+    let bad_dev_strides = [12i64, 999, 4];
+    let bad_dev_layout = strided_layout(&bad_dev_strides);
+    let mut bad_dev_args = PJRT_Client_BufferFromHostBuffer_Args {
+        struct_size: size_of::<PJRT_Client_BufferFromHostBuffer_Args>(),
+        client,
+        data: contig_host.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: contig_dims.as_ptr(),
+        num_dims: 3,
+        device_layout: (&raw const bad_dev_layout).cast_mut(),
+        device,
+        ..unsafe { std::mem::zeroed() }
+    };
+    assert_eq!(
+        outcome(unsafe { API.0.Client_BufferFromHostBuffer.unwrap()(&raw mut bad_dev_args) }).unwrap_err().0,
+        PJRT_Error_Code_UNIMPLEMENTED
+    );
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: contig.buffer }));
+    let empty_dims = [0i64, 4];
+    let bad_strides = [16i64];
+    let mut bad_args = PJRT_Client_BufferFromHostBuffer_Args {
+        struct_size: size_of::<PJRT_Client_BufferFromHostBuffer_Args>(),
+        client,
+        type_: Element::F32.code(),
+        dims: empty_dims.as_ptr(),
+        num_dims: 2,
+        byte_strides: bad_strides.as_ptr(),
+        num_byte_strides: 1,
+        device,
+        ..unsafe { std::mem::zeroed() }
+    };
+    assert_eq!(
+        outcome(unsafe { API.0.Client_BufferFromHostBuffer.unwrap()(&raw mut bad_args) }).map_err(|(c, _)| c),
+        Err(PJRT_Error_Code_INVALID_ARGUMENT)
+    );
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }
 

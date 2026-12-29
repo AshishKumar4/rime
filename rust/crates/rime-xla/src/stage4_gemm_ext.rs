@@ -454,9 +454,10 @@ fn build_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
     results_optional: bool,
-) -> Result<Result<Stage4GemmExtPlan, String>, XlaError> {
+) -> Result<Result<(Stage4GemmExtPlan, bool), String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
+    let mut want_inplace = req.has_inplace_accumulator;
     let kind = match req.composite_name.as_str() {
         COMPOSITE_SYRK => {
             let rank = req.operands.first().map_or(0, |op| op.dims.len());
@@ -502,13 +503,9 @@ fn build_plan(
                     )));
                 }
             };
-            let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
-            if req.has_inplace_accumulator && !accumulate {
-                return Err(XlaError::InvalidContract {
-                    composite: req.composite_name.clone(),
-                    detail: "has_inplace_accumulator=true requires accumulate=true".into(),
-                });
-            }
+            let (accumulate, inplace) =
+                attrs.take_accumulate_and_inplace(req.has_inplace_accumulator)?;
+            want_inplace = inplace;
             let requested_tile = attrs.take_u32("requested_tile", 0)?;
             let (batch, m_dim, k_dim) = if rank == 3 {
                 let Ok(b) = positive_u32_dim(req.operands[0].dims[0], "B") else {
@@ -684,13 +681,9 @@ fn build_plan(
                 },
                 None => GemmEpilogue::Plain,
             };
-            let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
-            if req.has_inplace_accumulator && !accumulate {
-                return Err(XlaError::InvalidContract {
-                    composite: req.composite_name.clone(),
-                    detail: "has_inplace_accumulator=true requires accumulate=true".into(),
-                });
-            }
+            let (accumulate, inplace) =
+                attrs.take_accumulate_and_inplace(req.has_inplace_accumulator)?;
+            want_inplace = inplace;
             let accurate = attrs.take_bool("accurate", false)?;
             let (a_m_dim, a_k_dim) = if a_km { (2, 1) } else { (1, 2) };
             let (b_n_dim, b_k_dim) = if b_kn { (2, 1) } else { (1, 2) };
@@ -720,13 +713,16 @@ fn build_plan(
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    Ok(Ok(Stage4GemmExtPlan {
-        target_sm,
-        max_smem_bytes: req.target.smem_per_block_optin,
-        sm_count: req.target.sm_count,
-        uses_pdl,
-        kind,
-    }))
+    Ok(Ok((
+        Stage4GemmExtPlan {
+            target_sm,
+            max_smem_bytes: req.target.smem_per_block_optin,
+            sm_count: req.target.sm_count,
+            uses_pdl,
+            kind,
+        },
+        want_inplace,
+    )))
 }
 
 enum Stage4GemmExtSpec {
@@ -747,7 +743,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let plan = match build_plan(req, target_sm, results_optional)? {
+    let (plan, want_inplace) = match build_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
@@ -761,7 +757,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         }
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases = if req.has_inplace_accumulator {
+    let output_aliases = if want_inplace {
         let Some(rule) = planned
             .formal_abi
             .allowed_aliases
@@ -1264,5 +1260,105 @@ mod tests {
             let compiled = compile_kernel(&compile_req).unwrap();
             assert_eq!(compiled.launches.len(), 1);
         }
+
+        // Explicit `inplace=true` attribute aliasing & `inplace=true, accumulate=false` rejection
+        // across `rime.syrk`, `rime.batched_gemm`, and `rime.chained_gemm` (`has_inplace_accumulator`).
+        for (name, operands, results, attrs, expected_alias_op) in [
+            (
+                COMPOSITE_SYRK,
+                vec![tensor(Dtype::Bf16, &[4, 64, 128], false), tensor(Dtype::F32, &[4, 64, 64], false)],
+                vec![tensor(Dtype::F32, &[4, 64, 64], false)],
+                vec![("inplace".into(), crate::wire::AttrValue::Bool(true))],
+                1u32,
+            ),
+            (
+                COMPOSITE_BATCHED_GEMM,
+                vec![
+                    tensor(Dtype::Bf16, &[4, 64, 128], false),
+                    tensor(Dtype::Bf16, &[4, 96, 128], false),
+                    tensor(Dtype::F32, &[4, 64, 96], false),
+                ],
+                vec![tensor(Dtype::F32, &[4, 64, 96], false)],
+                vec![
+                    ("epilogue".into(), crate::wire::AttrValue::Str("silu".into())),
+                    ("accumulate".into(), crate::wire::AttrValue::Bool(true)),
+                    ("inplace".into(), crate::wire::AttrValue::Bool(true)),
+                ],
+                2u32,
+            ),
+            (
+                COMPOSITE_BATCHED_GEMM,
+                vec![
+                    tensor(Dtype::Bf16, &[4, 64, 128], false),
+                    tensor(Dtype::Bf16, &[4, 96, 128], false),
+                    tensor(Dtype::F32, &[4, 96], false),
+                    tensor(Dtype::Bf16, &[4, 64, 96], false),
+                ],
+                vec![tensor(Dtype::Bf16, &[4, 64, 96], false)],
+                vec![
+                    ("epilogue".into(), crate::wire::AttrValue::Str("bias".into())),
+                    ("inplace".into(), crate::wire::AttrValue::Bool(true)),
+                ],
+                3u32,
+            ),
+        ] {
+            let req = RegionPlanRequest {
+                composite_name: name.into(),
+                composite_version: 1,
+                target: b300,
+                operands: operands.clone(),
+                results: results.clone(),
+                attrs: attrs.clone(),
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("expected Accepted for {name} inplace attrs={attrs:?}");
+            };
+            assert_eq!(
+                plan.output_aliases,
+                vec![OutputAlias { result_index: 0, operand_index: expected_alias_op }]
+            );
+            let with_layout = |ts: &[TensorDesc]| -> Vec<TensorDesc> {
+                ts.iter()
+                    .map(|t| tensor(t.dtype, &t.dims, true))
+                    .collect()
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands: with_layout(&operands),
+                results: with_layout(&results),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            assert_eq!(compiled.launches.len(), 1);
+
+            let mut conflict_attrs = attrs;
+            conflict_attrs.retain(|(k, _)| k != "accumulate");
+            conflict_attrs.push(("accumulate".into(), crate::wire::AttrValue::Bool(false)));
+            let conflict = RegionPlanRequest {
+                attrs: conflict_attrs,
+                ..req
+            };
+            assert!(
+                matches!(plan_region(&conflict), Err(XlaError::InvalidContract { .. })),
+                "{name} with inplace=true and accumulate=false must return InvalidContract"
+            );
+        }
+
+        // `rime.chained_gemm` declines `has_inplace_accumulator = true` cleanly.
+        let t64 = tensor(Dtype::Bf16, &[64, 64], false);
+        let chained_inplace = RegionPlanRequest {
+            composite_name: COMPOSITE_CHAINED_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![t64.clone(); 3],
+            results: vec![t64; 2],
+            attrs: Vec::new(),
+            has_inplace_accumulator: true,
+        };
+        assert!(matches!(plan_region(&chained_inplace).unwrap(), PlanOutcome::Declined(_)));
     }
 }

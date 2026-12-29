@@ -5598,6 +5598,36 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
     )
 }
 
+/// Whether a Blackwell `tcgen05` 2-CTA `GroupedTgmm` launch uses direct paired TMA
+/// (`TmaLoadCluster::Paired2Cta`) into the leader's `full_bars` with zero peer `pfull_bars`
+/// cluster relay. Shared between `build_ws_tcgen05_tgmm_kernel` and CM02 `cost.rs`.
+pub(crate) fn blackwell_tgmm_direct_2cta_tma(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    loads: TgmmLoads,
+) -> bool {
+    if !plan.uses_cta_group_2 || !loads.tma() {
+        return false;
+    }
+    let is_block_scaled_in = matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    if is_block_scaled_in {
+        return false;
+    }
+    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    match loads {
+        TgmmLoads::MnMajor { a, b } => {
+            a.tma
+                && b.tma
+                && (has_step_scales || (a.gather4 && b.gather4))
+        }
+        TgmmLoads::KMajor => true,
+        TgmmLoads::Transposed => false,
+    }
+}
+
 /// Mode A (`WarpSpecializedTcgen05`) 256-thread 3-role Blackwell `tcgen05` `RingPipeline` for
 /// MoE weight-gradient `grouped_tgmm` (`dW[G, N, K]`, its operands loaded as `loads` says: unscaled rows by TMA
 /// MN-major, each step's rows past its part of the group zeroed, or through a coalesced transpose; block-scaled

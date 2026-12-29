@@ -12,7 +12,7 @@ use crate::Error;
 use crate::eval::{self, Alone, Bytes};
 use crate::exchange::Exchange;
 use crate::flat::rename;
-use crate::number::{Element, Number};
+use crate::number::{Class, Element, Number};
 use crate::program::{
     Along, Binary, Compare, Dot, Gather, Grouped, Literal, Node, Op, Program, Scatter, Setting, Shape, Space, Unary,
     Value,
@@ -149,6 +149,211 @@ pub(crate) fn projection(gather: &crate::program::Gather, from: &Shape, to: &Sha
         }
     });
     full.then(|| gather.from.iter().filter_map(|part| part.at).collect())
+}
+
+struct ConstGather {
+    start: Vec<u64>,
+    dims: Vec<u64>,
+    window: Vec<usize>,
+}
+
+/// If `gather` reads a single constant clamped slice from `src` (because `starts` is a splat or a
+/// single-tuple constant literal), returns its static slice start/dims and projection window so
+/// `Op::Gather` lowers directly to static `Op::Slice` + [`project_gather`] (`Reshape`/`Broadcast`).
+fn constant_gather_slice(
+    gather: &Gather,
+    src_shape: &Shape,
+    starts_shape: &Shape,
+    dst_shape: &Shape,
+    lit: &Literal,
+) -> Option<ConstGather> {
+    if src_shape.count() == 0 || starts_shape.count() == 0 || dst_shape.count() == 0 {
+        return None;
+    }
+    if !lit.splat
+        && (gather.starts.iter().filter(|mapped| mapped.is_none()).count() > 1
+            || gather
+                .starts
+                .iter()
+                .zip(&starts_shape.dims)
+                .any(|(mapped, &ext)| mapped.is_some() && ext != 1))
+    {
+        return None;
+    }
+    let mut used = vec![false; dst_shape.dims.len()];
+    let mut window_dims = Vec::new();
+    let mut slice_dims = Vec::with_capacity(src_shape.dims.len());
+    for (part, &extent) in gather.from.iter().zip(&src_shape.dims) {
+        if part.size > extent {
+            return None;
+        }
+        match part.at {
+            Some(dim) => {
+                if dst_shape.dims.get(dim) != Some(&part.size) || std::mem::replace(&mut used[dim], true) {
+                    return None;
+                }
+                window_dims.push(dim);
+            }
+            None => {
+                if part.size != 1 {
+                    return None;
+                }
+            }
+        }
+        slice_dims.push(part.size);
+    }
+    let el = starts_shape.element;
+    let w = el.bytes();
+    let next = if lit.splat {
+        0
+    } else {
+        let mut stride = w;
+        let mut found = 0;
+        for (mapped, &ext) in gather.starts.iter().zip(&starts_shape.dims).rev() {
+            if mapped.is_none() {
+                found = stride;
+            }
+            stride = stride.checked_mul(usize::try_from(ext).ok()?)?;
+        }
+        found
+    };
+    let mut slice_start = Vec::with_capacity(src_shape.dims.len());
+    for (part, &extent) in gather.from.iter().zip(&src_shape.dims) {
+        let start = match part.start {
+            None => 0,
+            Some(nth) => {
+                let bytes = if lit.splat {
+                    &lit.bytes[..]
+                } else {
+                    let lo = nth.checked_mul(next)?;
+                    lit.bytes.get(lo..lo.checked_add(w)?)?
+                };
+                let raw = Number::read(el, bytes).integer(el);
+                raw.clamp(0, i128::from(extent - part.size)) as u64
+            }
+        };
+        slice_start.push(start);
+    }
+    Some(ConstGather { start: slice_start, dims: slice_dims, window: window_dims })
+}
+
+fn splat_lit(element: Element, val: i64) -> Literal {
+    let mut bytes = vec![0; element.bytes()];
+    Number::Int(val).write(element, &mut bytes);
+    Literal { bytes, splat: true }
+}
+
+/// Result of an exact algebraic identity rewrite on a single pure node.
+enum IdentityRewrite {
+    /// Forward the node's result directly to `keep`, fencing `discarded` if order-dependent.
+    Forward(Value, Vec<Value>),
+    /// Replace the node with `Op::Unary(Unary::Not)` on `operand`, fencing `discarded`.
+    Not(Value, Vec<Value>),
+    /// Replace the node with splat constant `lit`, fencing `discarded` if order-dependent.
+    Const(Literal, Vec<Value>),
+}
+
+/// Recognizes bit-exact integer/`Pred` algebraic identities and value-exact (`!bit_observed`)
+/// floating-point multiplicative identities (`* 1.0`, `/ 1.0`).
+fn algebraic_identity(
+    program: &Program,
+    node: &Node,
+    known: &HashMap<Value, Literal>,
+    nots: &HashMap<Value, Value>,
+    bit_observed: &HashSet<Value>,
+) -> Option<IdentityRewrite> {
+    let [dst] = node.results[..] else { return None };
+    let dst_el = program.values[dst].element;
+    let int_val = |v: Value| {
+        let lit = known.get(&v)?;
+        (lit.splat && program.values[v].element.is_integer())
+            .then(|| Number::read(program.values[v].element, &lit.bytes).integer(program.values[v].element))
+    };
+    let bool_val = |v: Value| {
+        let lit = known.get(&v)?;
+        (lit.splat && program.values[v].element == Element::Pred).then(|| lit.bytes[0] != 0)
+    };
+    let float_is_one = |v: Value| {
+        known.get(&v).is_some_and(|lit| {
+            let el = program.values[v].element;
+            lit.splat && el.class() == Class::Float && Number::read(el, &lit.bytes).float() == 1.0
+        })
+    };
+    match (&node.op, &node.operands[..]) {
+        (Op::Unary(Unary::Not), &[x]) if dst_el == Element::Pred => {
+            nots.get(&x).map(|&orig| IdentityRewrite::Forward(orig, Vec::new()))
+        }
+        (Op::Select, &[p, yes, no])
+            if dst_el == Element::Pred && program.values[p].dims == program.values[dst].dims =>
+        {
+            match (bool_val(yes), bool_val(no)) {
+                (Some(true), Some(false)) => Some(IdentityRewrite::Forward(p, vec![yes, no])),
+                (Some(false), Some(true)) => Some(IdentityRewrite::Not(p, vec![yes, no])),
+                _ => None,
+            }
+        }
+        (Op::Compare(op), &[a, b])
+            if a == b
+                && (program.values[a].element.is_integer() || program.values[a].element == Element::Pred) =>
+        {
+            let truth = matches!(op, Compare::Eq | Compare::Le | Compare::Ge);
+            Some(IdentityRewrite::Const(splat_lit(Element::Pred, i64::from(truth)), vec![a]))
+        }
+        (Op::Binary(op), &[a, b]) if dst_el.is_integer() => match op {
+            Binary::Add | Binary::Or | Binary::Xor if int_val(b) == Some(0) => {
+                Some(IdentityRewrite::Forward(a, vec![b]))
+            }
+            Binary::Add | Binary::Or | Binary::Xor if int_val(a) == Some(0) => {
+                Some(IdentityRewrite::Forward(b, vec![a]))
+            }
+            Binary::Subtract | Binary::ShiftLeft | Binary::ShiftRightLogical | Binary::ShiftRightArithmetic
+                if int_val(b) == Some(0) =>
+            {
+                Some(IdentityRewrite::Forward(a, vec![b]))
+            }
+            Binary::Multiply if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
+            Binary::Multiply if int_val(a) == Some(1) => Some(IdentityRewrite::Forward(b, vec![a])),
+            Binary::Divide if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
+            Binary::Multiply | Binary::And if int_val(a) == Some(0) || int_val(b) == Some(0) => {
+                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+            }
+            Binary::And | Binary::Or | Binary::Maximum | Binary::Minimum if a == b => {
+                Some(IdentityRewrite::Forward(a, Vec::new()))
+            }
+            Binary::Subtract | Binary::Xor if a == b => {
+                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a]))
+            }
+            _ => None,
+        },
+        (Op::Binary(op), &[a, b]) if dst_el == Element::Pred => match op {
+            Binary::And if bool_val(b) == Some(true) => Some(IdentityRewrite::Forward(a, vec![b])),
+            Binary::And if bool_val(a) == Some(true) => Some(IdentityRewrite::Forward(b, vec![a])),
+            Binary::And if bool_val(a) == Some(false) || bool_val(b) == Some(false) => {
+                Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
+            }
+            Binary::Or | Binary::Xor if bool_val(b) == Some(false) => Some(IdentityRewrite::Forward(a, vec![b])),
+            Binary::Or | Binary::Xor if bool_val(a) == Some(false) => Some(IdentityRewrite::Forward(b, vec![a])),
+            Binary::Or if bool_val(a) == Some(true) || bool_val(b) == Some(true) => {
+                Some(IdentityRewrite::Const(splat_lit(Element::Pred, 1), vec![a, b]))
+            }
+            Binary::And | Binary::Or | Binary::Maximum | Binary::Minimum if a == b => {
+                Some(IdentityRewrite::Forward(a, Vec::new()))
+            }
+            Binary::Xor if a == b => Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a])),
+            _ => None,
+        },
+        (Op::Binary(op), &[a, b])
+            if dst_el.class() == Class::Float && !bit_observed.contains(&dst) =>
+        {
+            match op {
+                Binary::Multiply if float_is_one(b) => Some(IdentityRewrite::Forward(a, vec![b])),
+                Binary::Multiply if float_is_one(a) => Some(IdentityRewrite::Forward(b, vec![a])),
+                Binary::Divide if float_is_one(b) => Some(IdentityRewrite::Forward(a, vec![b])),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Emits the reshape-then-broadcast sequence equivalent to `Op::Gather` when [`projection`] matched.
@@ -800,6 +1005,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut seen: HashMap<Key, Vec<Value>> = HashMap::new();
         let mut bodies = BodyInterner::default();
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
+        let mut broadcasts: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
+        let mut nots: HashMap<Value, Value> = HashMap::new();
         let mut converts: HashMap<Value, Value> = HashMap::new();
         let mut same_bytes: HashMap<Value, Value> = HashMap::new();
         let mut concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
@@ -819,6 +1026,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             if matches!(node.op, Op::Barrier) {
                 seen.clear();
                 transposes.clear();
+                broadcasts.clear();
+                nots.clear();
                 converts.clear();
                 same_bytes.clear();
                 slices.clear();
@@ -1023,6 +1232,122 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     continue;
                 }
             }
+            // Bit-exact integer/`Pred` identities and value-exact (`!bit_observed`) float `* 1` / `/ 1`.
+            if let Some(rewrite) = algebraic_identity(program, &node, &known, &nots, &bit_observed) {
+                let dst = node.results[0];
+                match rewrite {
+                    IdentityRewrite::Forward(value, discarded) => {
+                        let fenced = fence_discarded_order(
+                            program, &mut kept, value, &discarded, &mut hosted, &mut order_dependent,
+                            &pure_operands, &mut barrier_peers, &mut gather_memo,
+                        );
+                        record_same(dst, fenced, &mut same, &mut order_dependent);
+                        continue;
+                    }
+                    IdentityRewrite::Not(operand, discarded) => {
+                        let fenced = fence_discarded_order(
+                            program, &mut kept, operand, &discarded, &mut hosted, &mut order_dependent,
+                            &pure_operands, &mut barrier_peers, &mut gather_memo,
+                        );
+                        node.op = Op::Unary(Unary::Not);
+                        node.operands = vec![fenced];
+                        mark_order_dependent(&node, &mut order_dependent);
+                        record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                    }
+                    IdentityRewrite::Const(lit, discarded) if !hosted.contains(&dst) => {
+                        if discarded.iter().any(|d| order_dependent.contains(d)) {
+                            let c_val = program.values.len();
+                            program.values.push(program.values[dst].clone());
+                            known.insert(c_val, lit.clone());
+                            kept.push(constant(c_val, lit));
+                            let fenced = fence_discarded_order(
+                                program, &mut kept, c_val, &discarded, &mut hosted, &mut order_dependent,
+                                &pure_operands, &mut barrier_peers, &mut gather_memo,
+                            );
+                            record_same(dst, fenced, &mut same, &mut order_dependent);
+                            continue;
+                        }
+                        node = constant(dst, lit);
+                    }
+                    IdentityRewrite::Const(..) => {}
+                }
+            }
+            // Lower whole-slice / singleton-group `Op::Gather` directly to `Reshape`/`Broadcast`
+            // (including post-partition 1-row tables where `dst_count >= src_count`), and lower
+            // constant single-tuple or splat-indexed `Op::Gather` to static `Op::Slice` + projection.
+            if let (Op::Gather(gather), [src, starts], [dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && !hosted.contains(dst)
+                && !hosted.contains(src)
+                && !order_dependent.contains(starts)
+            {
+                let (src, starts, dst) = (*src, *starts, *dst);
+                let proj = projection(gather, &program.values[src], &program.values[dst]);
+                let const_g = if proj.is_none() {
+                    known.get(&starts).and_then(|lit| {
+                        constant_gather_slice(
+                            gather, &program.values[src], &program.values[starts], &program.values[dst], lit,
+                        )
+                    })
+                } else {
+                    None
+                };
+                if proj.is_some() || const_g.is_some() {
+                    let dst_dims = program.values[dst].dims.clone();
+                    if let Some(dims) = proj {
+                        let (op, operand) = project_gather(&mut program.values, src, &dst_dims, dims, &mut kept);
+                        if operand != src {
+                            let reshaped = kept.last().expect("project_gather pushed reshape");
+                            mark_order_dependent(reshaped, &mut order_dependent);
+                            record_order_edges(reshaped, program, &mut pure_operands, &mut barrier_peers);
+                        }
+                        node.op = op;
+                        node.operands = vec![operand];
+                    } else if let Some(ConstGather { start, dims, window }) = const_g {
+                        let stride = vec![1; start.len()];
+                        if dims == dst_dims && window.iter().copied().eq(0..dst_dims.len()) {
+                            node.op = Op::Slice { start, stride };
+                            node.operands = vec![src];
+                        } else {
+                            let el = program.values[dst].element;
+                            let sliced_val = program.values.len();
+                            program.values.push(Shape { element: el, dims });
+                            let sl_node = Node {
+                                op: Op::Slice { start: start.clone(), stride: stride.clone() },
+                                operands: vec![src],
+                                results: vec![sliced_val],
+                                captures: Vec::new(),
+                            };
+                            mark_order_dependent(&sl_node, &mut order_dependent);
+                            record_order_edges(&sl_node, program, &mut pure_operands, &mut barrier_peers);
+                            slices.insert(sliced_val, (src, start, stride));
+                            kept.push(sl_node);
+                            let (op, operand) =
+                                project_gather(&mut program.values, sliced_val, &dst_dims, window, &mut kept);
+                            if operand != sliced_val {
+                                let reshaped = kept.last().expect("project_gather pushed reshape");
+                                mark_order_dependent(reshaped, &mut order_dependent);
+                                record_order_edges(reshaped, program, &mut pure_operands, &mut barrier_peers);
+                            }
+                            node.op = op;
+                            node.operands = vec![operand];
+                        }
+                    }
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                }
+            }
+            // Compose back-to-back `Op::Broadcast` into one direct broadcast.
+            if let (Op::Broadcast { dims: outer }, &[mid], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && let Some((orig, inner)) = broadcasts.get(&mid).cloned()
+                && hosted.contains(&dst) == hosted.contains(&orig)
+            {
+                let composed: Vec<usize> = inner.iter().map(|&d| outer[d]).collect();
+                node.op = Op::Broadcast { dims: composed };
+                node.operands = vec![orig];
+                mark_order_dependent(&node, &mut order_dependent);
+                record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+            }
             // Cancel byte-preserving shape round trips (`reshape` / unit-dim `broadcast`, e.g.
             // `slice -> reshape -> broadcast([1, ..])`) when the target shape matches an earlier
             // value with identical element order.
@@ -1069,6 +1394,25 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 let mut discarded = Vec::new();
                 if !cur_dims.contains(&0) {
                     loop {
+                        if let Some((base, s1, st1)) = slices.get(&cur)
+                            && let Some(next_start) = s1
+                                .iter()
+                                .zip(&cur_start)
+                                .zip(st1)
+                                .map(|((&b, &c), &st)| c.checked_mul(st).and_then(|o| b.checked_add(o)))
+                                .collect::<Option<Vec<u64>>>()
+                            && let Some(next_stride) = st1
+                                .iter()
+                                .zip(&cur_stride)
+                                .map(|(&a, &b)| a.checked_mul(b))
+                                .collect::<Option<Vec<u64>>>()
+                        {
+                            cur = *base;
+                            cur_start = next_start;
+                            cur_stride = next_stride;
+                            bank_hit = true;
+                            continue;
+                        }
                         if let Some((old, upd, dus_start)) = duses.get(&cur).cloned() {
                             match slice_vs_update(
                                 &cur_dims,
@@ -1221,6 +1565,65 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     continue;
                 }
             }
+            // Pull static `Slice` through `Op::Broadcast`: drop slicing on broadcast-added or
+            // size-1 stretched dims, and slice the smaller base tensor before expanding.
+            if let (Op::Slice { start, stride }, &[cur], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && let Some((base, bdims)) = broadcasts.get(&cur).cloned()
+                && !hosted.contains(&dst)
+                && !hosted.contains(&cur)
+                && !hosted.contains(&base)
+                && !program.values[dst].dims.contains(&0)
+            {
+                let base_dims = program.values[base].dims.clone();
+                let out_dims = program.values[dst].dims.clone();
+                let mut base_start = Vec::with_capacity(base_dims.len());
+                let mut base_stride = Vec::with_capacity(base_dims.len());
+                let mut base_out = Vec::with_capacity(base_dims.len());
+                for (k, &ext) in base_dims.iter().enumerate() {
+                    if ext == 1 {
+                        base_start.push(0);
+                        base_stride.push(1);
+                        base_out.push(1);
+                    } else {
+                        let od = bdims[k];
+                        base_start.push(start[od]);
+                        base_stride.push(stride[od]);
+                        base_out.push(out_dims[od]);
+                    }
+                }
+                let base_identity = base_start.iter().all(|&s| s == 0)
+                    && base_stride.iter().all(|&s| s == 1)
+                    && base_out == base_dims;
+                if base_identity {
+                    if out_dims == base_dims && bdims.iter().copied().eq(0..base_dims.len()) {
+                        record_same(dst, base, &mut same, &mut order_dependent);
+                        continue;
+                    }
+                    node.op = Op::Broadcast { dims: bdims };
+                    node.operands = vec![base];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                } else if program.values[cur].count() > program.values[base].count() {
+                    let el = program.values[dst].element;
+                    let sliced_base = program.values.len();
+                    program.values.push(Shape { element: el, dims: base_out });
+                    let sl_node = Node {
+                        op: Op::Slice { start: base_start.clone(), stride: base_stride.clone() },
+                        operands: vec![base],
+                        results: vec![sliced_base],
+                        captures: Vec::new(),
+                    };
+                    mark_order_dependent(&sl_node, &mut order_dependent);
+                    record_order_edges(&sl_node, program, &mut pure_operands, &mut barrier_peers);
+                    slices.insert(sliced_base, (base, base_start, base_stride));
+                    kept.push(sl_node);
+                    node.op = Op::Broadcast { dims: bdims };
+                    node.operands = vec![sliced_base];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                }
+            }
             // Cancel single-operand `Concatenate` and `Concatenate` that reassembles contiguous
             // stride-1 slices of one source tensor back into that exact tensor.
             if let Op::Concatenate { dim } = node.op {
@@ -1337,6 +1740,14 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
                 if let (Op::Transpose { dims }, &[src]) = (&node.op, &node.operands[..]) {
                     transposes.insert(node.results[0], (src, dims.clone()));
+                }
+                if let (Op::Broadcast { dims }, &[src]) = (&node.op, &node.operands[..]) {
+                    broadcasts.insert(node.results[0], (src, dims.clone()));
+                }
+                if let (Op::Unary(Unary::Not), &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                    && program.values[dst].element == Element::Pred
+                {
+                    nots.insert(dst, src);
                 }
                 if let (Op::Convert, &[src]) = (&node.op, &node.operands[..])
                     && program.values[src].element.value_round_trips_in(program.values[node.results[0]].element)
@@ -2182,5 +2593,184 @@ mod tests {
         let program = Program::read(module.as_bytes()).expect("a program");
         let mut program = crate::flat::flat(&program).expect("a flat program");
         simplify(&mut program).expect("simplified");
+    }
+
+    #[test]
+    fn singleton_and_constant_gather_slice_broadcast_and_algebraic_identities_match_host() {
+        use std::rc::Rc;
+
+        use crate::compile::{Target, compile};
+        use crate::eval::{Alone, node as eval_node};
+        use crate::fuse::tests::{Maker, run};
+        use crate::options::Options;
+
+        let mut m = Maker::new(187790);
+        let one_row = m.param(Element::F32, &[1, 4]);
+        let table = m.param(Element::F32, &[4, 6]);
+        let dyn_idx = m.param(Element::S32, &[3]);
+        let iv = m.param(Element::S32, &[4]);
+        let bv = m.param(Element::Pred, &[4]);
+        let fv = m.param(Element::F32, &[4]);
+
+        // 1. Singleton-group `Gather([1, 4], dyn_idx: [3]) -> [3, 4]` (expanding: dst > src!)
+        //    must lower directly to `Broadcast`, eliminating `Op::Gather` inside `simplify()`.
+        let g_single = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 4 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let out_single = m.op(0, Op::Gather(g_single), &[one_row, dyn_idx], (Element::F32, &[3, 4]));
+
+        // 2. Constant single-tuple & splat `Gather` with negative / OOB clamping -> static `Slice`.
+        let g_splat_6 = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 6 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let idx_oob = m.splat(0, Element::S32, &[3], 99);
+        let out_splat_g = m.op(0, Op::Gather(g_splat_6), &[table, idx_oob], (Element::F32, &[3, 6]));
+        let idx_neg = m.splat(0, Element::S32, &[], -7);
+        let g_scalar = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(0), size: 6 },
+            ],
+            starts: Vec::new(),
+        };
+        let out_scalar_g = m.op(0, Op::Gather(g_scalar), &[table, idx_neg], (Element::F32, &[6]));
+
+        // 3. `Broadcast(Broadcast)` + `Slice(Broadcast)` (including size-1 stretched dim) + `Slice(Slice)`.
+        let b1 = m.op(0, Op::Broadcast { dims: vec![0, 1] }, &[one_row], (Element::F32, &[6, 4]));
+        let b2 = m.op(0, Op::Broadcast { dims: vec![1, 2] }, &[b1], (Element::F32, &[2, 6, 4]));
+        let sb = m.op(
+            0,
+            Op::Slice { start: vec![1, 2, 1], stride: vec![1, 2, 1] },
+            &[b2],
+            (Element::F32, &[1, 2, 3]),
+        );
+        let s1 = m.op(
+            0,
+            Op::Slice { start: vec![1, 1], stride: vec![1, 1] },
+            &[table],
+            (Element::F32, &[3, 5]),
+        );
+        let out_ss = m.op(
+            0,
+            Op::Slice { start: vec![1, 2], stride: vec![1, 2] },
+            &[s1],
+            (Element::F32, &[2, 2]),
+        );
+
+        // 4. Integer & `Pred` algebraic identities + `!bit_observed` float `* 1.0` / `/ 1.0`
+        //    (into `Compare`), while preserving `bit_observed` float `* 1.0` and `Add(-0.0, +0.0)`.
+        let izero = m.splat(0, Element::S32, &[4], 0);
+        let ione = m.splat(0, Element::S32, &[4], 1);
+        let i1 = m.op(0, Op::Binary(Binary::Add), &[iv, izero], (Element::S32, &[4]));
+        let i2 = m.op(0, Op::Binary(Binary::Multiply), &[i1, ione], (Element::S32, &[4]));
+        let i3 = m.op(0, Op::Binary(Binary::Divide), &[i2, ione], (Element::S32, &[4]));
+        let i4 = m.op(0, Op::Binary(Binary::Xor), &[i3, izero], (Element::S32, &[4]));
+        let i5 = m.op(0, Op::Binary(Binary::And), &[i4, i4], (Element::S32, &[4]));
+        let iz = m.op(0, Op::Binary(Binary::Multiply), &[iv, izero], (Element::S32, &[4]));
+        let out_int = m.op(0, Op::Binary(Binary::Add), &[i5, iz], (Element::S32, &[4]));
+
+        let ptrue = m.splat(0, Element::Pred, &[4], 1);
+        let pfalse = m.splat(0, Element::Pred, &[4], 0);
+        let bnot = m.op(0, Op::Unary(Unary::Not), &[bv], (Element::Pred, &[4]));
+        let bnot2 = m.op(0, Op::Unary(Unary::Not), &[bnot], (Element::Pred, &[4]));
+        let bsel = m.op(0, Op::Select, &[bnot2, ptrue, pfalse], (Element::Pred, &[4]));
+        let bsame = m.op(0, Op::Compare(Compare::Eq), &[iv, iv], (Element::Pred, &[4]));
+        let out_pred = m.op(0, Op::Binary(Binary::And), &[bsel, bsame], (Element::Pred, &[4]));
+
+        let fone = m.op(
+            0,
+            Op::Constant(Literal { bytes: 1.0f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[4]),
+        );
+        let fzero = m.op(
+            0,
+            Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[4]),
+        );
+        let fm1 = m.op(0, Op::Binary(Binary::Multiply), &[fv, fone], (Element::F32, &[4]));
+        let fm1_div = m.op(0, Op::Binary(Binary::Divide), &[fm1, fone], (Element::F32, &[4]));
+        let out_fm1_cmp = m.op(0, Op::Compare(Compare::Lt), &[fm1_div, fzero], (Element::Pred, &[4]));
+        // Returned directly -> `bit_observed`: MUST NOT fold away `Multiply(fv, 1.0)`.
+        let out_fm1_obs = m.op(0, Op::Binary(Binary::Multiply), &[fv, fone], (Element::F32, &[4]));
+        // `Add(-0.0, +0.0)` MUST produce `+0.0` (must NOT be simplified away to `fv`).
+        let out_fadd0 = m.op(0, Op::Binary(Binary::Add), &[fv, fzero], (Element::F32, &[4]));
+
+        let orig = m.returns(&[
+            out_single, out_splat_g, out_scalar_g, sb, out_ss, out_int, out_pred, out_fm1_cmp, out_fm1_obs, out_fadd0,
+        ]);
+        // Pass the already-flat graph directly to `simplify` (without `flat::flat`) so the
+        // singleton-group `Op::Gather` exercises `simplify`'s own top-level projection path.
+        let mut simp = orig.clone();
+        simplify(&mut simp).expect("simplify");
+
+        let nodes = &simp.body_of(simp.main).nodes;
+        let ops: Vec<&Op> = nodes.iter().map(|n| &n.op).collect();
+        assert!(!ops.iter().any(|op| matches!(op, Op::Gather(_))), "all 3 Gathers must simplify away: {ops:?}");
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::Unary(Unary::Not) | Op::Select | Op::Compare(Compare::Eq))),
+            "Pred/Compare(Eq)/Select identities must simplify away: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::Binary(Binary::Divide | Binary::Xor | Binary::And))),
+            "integer/float div/xor/and identities must simplify away: {ops:?}"
+        );
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::Binary(Binary::Multiply))).count(),
+            1,
+            "non-bit-observed float/int multiplies must fold while bit-observed float * 1.0 stays: {ops:?}"
+        );
+        let cmp_node = nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Compare(Compare::Lt)))
+            .expect("payload-blind Compare(Lt) preserved");
+        assert_eq!(cmp_node.operands[0], fv, "Compare(Lt) must read fv directly after *1 /1 elision");
+        let ss_node = nodes.iter().find(|n| n.results == [out_ss]).expect("composed Slice(Slice) present");
+        assert_eq!(ss_node.operands, [table], "Slice(Slice) must compose directly onto table");
+        let sb_node = nodes.iter().find(|n| n.results == [sb]).expect("pulled Slice(Broadcast) present");
+        assert!(matches!(sb_node.op, Op::Broadcast { .. }), "Slice(Broadcast) must pull slice below broadcast");
+        let sb_slice = nodes.iter().find(|n| n.results == sb_node.operands).expect("base slice present");
+        assert_eq!(sb_slice.operands, [one_row], "pulled slice must read one_row directly");
+        assert!(
+            ops.iter().any(|op| matches!(op, Op::Binary(Binary::Add))),
+            "float Add(fv, +0.0) must NOT be simplified away (preserves -0.0 + +0.0 = +0.0)"
+        );
+
+        let opts = Options::default();
+        let after = compile(simp, &opts, &Target::default()).expect("compile simplified");
+        let f32s = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs = vec![vec![
+            f32s(&[1.5, -2.25, 3.0, 4.5]),
+            f32s(&(0..24).map(|i| (i as f32) * 0.5 - 3.0).collect::<Vec<_>>()),
+            i32s(&[0, 5, -3]),
+            i32s(&[-7, 0, 42, i32::MIN]),
+            vec![0u8, 1, 0, 1],
+            f32s(&[-0.0, -2.5, f32::NEG_INFINITY, f32::INFINITY]),
+        ]];
+        let main_body = orig.body_of(orig.main);
+        let call = Node {
+            op: Op::Call { function: orig.main },
+            operands: main_body.args.clone(),
+            results: main_body.results.clone(),
+            captures: Vec::new(),
+        };
+        let raw_ins: Vec<Rc<Vec<u8>>> = inputs[0].iter().cloned().map(Rc::new).collect();
+        let want: Vec<Vec<u8>> = eval_node(&orig, &call, raw_ins, &Alone(0), None)
+            .expect("eval unsimplified")
+            .into_iter()
+            .map(|b| (*b).clone())
+            .collect();
+        let got = run(&after, &inputs);
+        assert_eq!(got[0], want, "simplified program must match raw unsimplified evaluator bit-for-bit");
     }
 }

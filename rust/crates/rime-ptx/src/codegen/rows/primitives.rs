@@ -292,6 +292,22 @@ pub fn emit_b32_global_store_from_f32(
     body.push(format!("st.global.b32 [{ptr_u64}], %b_vp0;"));
 }
 
+/// ORs `ptr_reg` into `dst_reg` shifted so that `(dst_reg & 15) == 0` enforces `req_align`-byte
+/// alignment (a power of two in `1..=16`). Uses `%rd_ptr` as scratch when `req_align < 16`.
+pub(crate) fn emit_or_aligned_ptr(body: &mut Vec<String>, dst_reg: &str, ptr_reg: &str, req_align: u32) {
+    debug_assert!(req_align.is_power_of_two() && req_align <= 16);
+    if req_align <= 1 {
+        return;
+    }
+    let shift = 16u32.trailing_zeros() - req_align.trailing_zeros();
+    if shift == 0 {
+        body.push(format!("or.b64 {dst_reg}, {dst_reg}, {ptr_reg};"));
+    } else {
+        body.push(format!("shl.b64 %rd_ptr, {ptr_reg}, {shift};"));
+        body.push(format!("or.b64 {dst_reg}, {dst_reg}, %rd_ptr;"));
+    }
+}
+
 fn emit_matching_vec_addr(
     body: &mut Vec<String>,
     base_reg: &str,
@@ -317,7 +333,7 @@ fn emit_matching_vec_addr(
 
 /// Coalesced vector global load of `regs.len()` elements of `op_dtype` at `base_reg + coff_reg * (op_bytes / io_bytes)`,
 /// where `coff_reg` is the byte offset in `io_dtype` units. Handles all `2B`/`4B` `(io_dtype, op_dtype)` pairs
-/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure 16B base alignment.
+/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure `(regs.len() * op_bytes).min(16)`-byte base alignment.
 pub(crate) fn emit_vec_global_load_matching(
     body: &mut Vec<String>,
     regs: &[&str],
@@ -342,7 +358,7 @@ pub(crate) fn emit_vec_global_load_matching(
 
 /// Coalesced vector global store of `regs.len()` elements of `op_dtype` at `base_reg + coff_reg * (op_bytes / io_bytes)`,
 /// where `coff_reg` is the byte offset in `io_dtype` units. Handles all `2B`/`4B` `(io_dtype, op_dtype)` pairs
-/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure 16B base alignment.
+/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure `(regs.len() * op_bytes).min(16)`-byte base alignment.
 pub(crate) fn emit_vec_global_store_matching(
     body: &mut Vec<String>,
     base_reg: &str,

@@ -1271,18 +1271,22 @@ fn work_of(
                 }
                 Recurrence::ChunkFwdH => {
                     let w = (1.0 + delta) * state;
-                    (w, w, false, true)
+                    (w, w, false, p.chunk_spec().uses_tensor_cores())
                 }
-                Recurrence::ChunkFwdO => (state + c * v + grams(2), state + c * v + c * k, false, true),
+                Recurrence::ChunkFwdO => {
+                    (state + c * v + grams(2), state + c * v + c * k, false, p.chunk_spec().uses_tensor_cores())
+                }
                 Recurrence::ChunkBwdDqDh => {
-                    let low = f64::from(u8::from(p.chunk_spec().split_head_gate()));
+                    let spec = p.chunk_spec();
+                    let low = f64::from(u8::from(spec.split_head_gate()));
                     let base = (2.0 + delta + low) * state + c * v;
-                    let scores = if p.score_tape { 0.0 } else { grams(1) };
-                    (base + scores, base, false, true)
+                    let stripe_axis = usize::from(!spec.dq_dh_v_fastest());
+                    let scores = if p.score_tape { 0.0 } else { grams(stripe_axis) };
+                    (base + scores, base, false, spec.uses_tensor_cores())
                 }
                 Recurrence::ChunkBwdWyKey => {
                     let w = (2.0 + delta) * state + c * (2.0 * k + v);
-                    (w, w, false, true)
+                    (w, w, false, p.chunk_spec().uses_tensor_cores())
                 }
             };
             let hw_macs = rows * hw_work;
@@ -1447,13 +1451,14 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         let (products, turns, _) = work_full(req);
         (products, turns)
     };
-    // Four stripes read one tape, or each forms its own QK product.
-    // The per-head case also multiplies the low part of the gated factor.
+    // Two stripes (`grid = [2, 4, 1]`, unequal axes so X=stripes vs Y=B*Hv cannot be conflated)
+    // read one tape, or each forms its own QK product. The per-head case also multiplies the low
+    // part of the gated factor.
     let mut walk = request.clone();
     walk.composite_name = rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into();
     walk.attrs.extend([
         ("delta_rule".into(), AttrValue::Bool(true)),
-        ("requested_value_block".into(), AttrValue::I64(32)),
+        ("requested_value_block".into(), AttrValue::I64(64)),
     ]);
     walk.operands = vec![tokens(128), tokens(128), tokens(128), tokens(128), gates()];
     walk.results = vec![
@@ -1465,7 +1470,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     };
     let state_and_values = 400.0 * (4.0 * 128.0 * 128.0 + 64.0 * 128.0);
     let no_tape = launched_kernel(&walk);
-    assert_eq!(no_tape.products, state_and_values + 400.0 * 4.0 * 64.0 * 128.0);
+    assert_eq!(no_tape.products, state_and_values + 400.0 * 2.0 * 64.0 * 128.0);
     assert_eq!(no_tape.cost.hardware_flops, 2.0 * no_tape.products);
     assert_eq!(no_tape.cost.model_flops, 2.0 * state_and_values);
     walk.attrs.push(("score_tape".into(), AttrValue::Bool(true)));
@@ -1474,6 +1479,68 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     assert_eq!(with_tape.products, state_and_values);
     assert_eq!(with_tape.cost.hardware_flops, 2.0 * state_and_values);
     assert_eq!(with_tape.cost.model_flops, 2.0 * state_and_values);
+    // Accurate FP32 chunked linear-scan launches run IEEE `fma.rn.f32` on CUDA cores (`turns`)
+    // rather than TF32 tensor cores (`products`) while preserving exact closed-form FLOP counts
+    // (including unequal-axis `grid = [2, 4, 1]` 2-stripe QK accounting on `ChunkBwdDqDh`).
+    let f32_tok = |w| tensor(Dtype::F32, &[2, 100, 2, w]);
+    let f32_chunks = tensor(Dtype::F32, &[2, 2, 2, 64, 128]);
+    let f32_state = tensor(Dtype::F32, &[2, 2, 64, 128]);
+    let (r, st, ck, cv) = (400.0, 64.0 * 128.0, 64.0 * 64.0, 64.0 * 128.0);
+    for (name, ops, rets, extra, want_hw, want_model) in [
+        (
+            rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_H,
+            vec![f32_tok(64), f32_tok(128), gates(), gates()],
+            vec![f32_chunks.clone()],
+            vec![("delta_rule", AttrValue::Bool(false)), ("has_write_gate", AttrValue::Bool(true))],
+            r * st,
+            r * st,
+        ),
+        (
+            rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![f32_tok(64), f32_tok(64), f32_tok(128), f32_chunks.clone(), gates()],
+            vec![f32_tok(128)],
+            vec![("requested_value_block", AttrValue::I64(64))],
+            r * (st + cv + 2.0 * ck),
+            r * (st + cv + ck),
+        ),
+        (
+            rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+            vec![f32_tok(64), f32_tok(64), f32_tok(128), gates()],
+            vec![f32_chunks.clone(), f32_state.clone(), f32_tok(128)],
+            vec![("delta_rule", AttrValue::Bool(false)), ("requested_value_block", AttrValue::I64(64))],
+            r * (2.0 * st + cv + 2.0 * ck),
+            r * (2.0 * st + cv),
+        ),
+        (
+            rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+            vec![f32_tok(64), f32_tok(64), f32_tok(128), f32_tok(128), f32_chunks.clone(), f32_chunks, gates()],
+            vec![f32_tok(64), f32_tok(64), gates()],
+            vec![("delta_rule", AttrValue::Bool(false))],
+            r * (2.0 * st + 2.0 * ck + cv),
+            r * (2.0 * st + 2.0 * ck + cv),
+        ),
+    ] {
+        let mut fast_req = RegionPlanRequest {
+            composite_name: name.into(),
+            operands: ops,
+            results: rets,
+            attrs: vec![("decay".into(), AttrValue::Str("per_head".into()))],
+            ..request.clone()
+        };
+        fast_req.attrs.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
+        let fast = launched_kernel(&fast_req);
+        assert_eq!(fast.products, want_hw, "{name} fast tensor-core MACs");
+        assert_eq!(fast.turns, 0.0, "{name} fast CUDA-core turns");
+        assert_eq!(fast.cost.hardware_flops, 2.0 * want_hw, "{name} fast hardware FLOPs");
+        assert_eq!(fast.cost.model_flops, 2.0 * want_model, "{name} fast model FLOPs");
+        let mut acc_req = fast_req;
+        acc_req.attrs.push(("accurate".into(), AttrValue::Bool(true)));
+        let acc = launched_kernel(&acc_req);
+        assert_eq!(acc.products, 0.0, "{name} accurate FP32 must not price on tensor cores");
+        assert_eq!(acc.turns, want_hw, "{name} accurate FP32 must route MACs to CUDA-core turns");
+        assert_eq!(acc.cost.hardware_flops, 2.0 * want_hw, "{name} accurate hardware FLOPs");
+        assert_eq!(acc.cost.model_flops, 2.0 * want_model, "{name} accurate model FLOPs");
+    }
     let implicit = work(&request);
     request.attrs.push(("requested_chunk_size".into(), AttrValue::I64(RECURRENCE_CHUNK.into())));
     assert_eq!(implicit, work(&request));

@@ -1887,7 +1887,7 @@ fn emit_channel_scan_rows(
     for i in 0..loads {
         body.push(format!("@!%p_in{i} bra L_TOTAL;"));
         if terms.masked {
-            body.push(format!("setp.ne.f32 %p_zero, %f_mask{i}, 0f00000000;"));
+            body.push(format!("setp.neu.f32 %p_zero, %f_mask{i}, 0f00000000;"));
         }
         for lane in 0..lanes {
             let idx = i * lanes + lane;
@@ -1895,7 +1895,7 @@ fn emit_channel_scan_rows(
                 body.push(format!("add.f32 %f_b{idx}, %f_b{idx}, %f_add{idx};"));
             }
             if terms.scale_bits != 1.0f32.to_bits() {
-                body.push(format!("mul.f32 %f_b{idx}, %f_b{idx}, 0f{:08X};", terms.scale_bits));
+                body.push(format!("mul.rn.f32 %f_b{idx}, %f_b{idx}, 0f{:08X};", terms.scale_bits));
             }
             if terms.masked && !spec.reverse {
                 body.push(format!("@%p_zero mov.f32 %f_b{idx}, 0f00000000;"));
@@ -2530,7 +2530,9 @@ mod tests {
             let ca = vec![1.0; slots];
             let cb: Vec<_> = (0..slots).map(|i| i as f32).collect();
             let add: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
-            let mask: Vec<_> = (0..rows * len).map(|t| if t % 19 == 0 { 1.0 } else { 0.0 }).collect();
+            let mask: Vec<_> = (0..rows * len)
+                .map(|t| if t % 19 == 0 { 1.0 } else if t % 23 == 0 { f32::NAN } else { 0.0 })
+                .collect();
             let affine = op == PrefixScanOp::Affine;
             let expected_lanes = u32::from(channel_vec_lanes(channels as u64));
             for (reverse, exclusive, base_terms) in [

@@ -4475,72 +4475,84 @@ mod tests {
             if accumulate {
                 for b in 0..b_cnt {
                     for r in 0..m {
-                        for c in r..m {
-                            let v = (((b * 7 + r * 3 + c * 5) % 11) as f32 - 5.0) * 0.25;
-                            acc_f32[(b * m + r) * m + c] = v;
-                            acc_f32[(b * m + c) * m + r] = v;
+                        for c in 0..m {
+                            // Deliberately asymmetric (`acc[r, c] != acc[c, r]`) so upper & lower
+                            // triangle accumulator reads are both verified independently.
+                            acc_f32[(b * m + r) * m + c] =
+                                (((b * 7 + r * 13 + c * 5) % 19) as f32 - 9.0) * 0.25;
                         }
                     }
                 }
             }
             let acc_bytes: Vec<u8> = acc_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let mut buffers = vec![a_bytes];
-            let mut params: Vec<(&str, ParamVal)> = if gk.uses_tma {
-                let tma = &gk.formal_abi.tma_expectations[0];
-                let (rows, cols) = if a_km { (k, m) } else { (m, k) };
-                let p = if let Some(b) = batch {
-                    ParamVal::Tma3d {
-                        buf: 0,
-                        batches: b as u32,
-                        rows: rows as u32,
-                        cols: cols as u32,
-                        box_rows: tma.box_dim[1],
-                        box_cols: tma.box_dim[0],
-                        elem_bytes: 2,
-                    }
-                } else {
-                    ParamVal::Tma2d {
-                        buf: 0,
-                        rows: rows as u32,
-                        cols: cols as u32,
-                        box_rows: tma.box_dim[1],
-                        box_cols: tma.box_dim[0],
-                        elem_bytes: 2,
-                    }
-                };
-                vec![("tmap_a", p)]
-            } else {
-                vec![("p_a", ParamVal::Buf(0))]
-            };
-            if accumulate {
-                params.push(("p_acc_in", ParamVal::Buf(buffers.len())));
-                buffers.push(acc_bytes);
-            }
-            let out_idx = buffers.len();
-            buffers.push(vec![0u8; b_cnt * m * m * 4]);
-            params.push(("p_out", ParamVal::Buf(out_idx)));
-            if let Some(b) = batch {
-                params.push(("p_batch", ParamVal::U32(b as u32)));
-            }
-            params.push(("p_m", ParamVal::U32(m as u32)));
-            params.push(("p_k", ParamVal::U32(k as u32)));
-
-            let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, buffers);
-            let got = read_f32s(&res.buffers[out_idx]);
-            for b in 0..b_cnt {
-                for r in 0..m {
-                    for c in 0..m {
-                        let mut exp = if accumulate { acc_f32[(b * m + r) * m + c] as f64 } else { 0.0 };
-                        for kk in 0..k {
-                            let av = if a_km { a_f32[(b * k + kk) * m + r] } else { a_f32[(b * m + r) * k + kk] } as f64;
-                            let bv = if a_km { a_f32[(b * k + kk) * m + c] } else { a_f32[(b * m + c) * k + kk] } as f64;
-                            exp += av * bv;
+            for &inplace in if accumulate { [false, true].as_slice() } else { [false].as_slice() } {
+                let mut buffers = vec![a_bytes.clone()];
+                let mut params: Vec<(&str, ParamVal)> = if gk.uses_tma {
+                    let tma = &gk.formal_abi.tma_expectations[0];
+                    let (rows, cols) = if a_km { (k, m) } else { (m, k) };
+                    let p = if let Some(b) = batch {
+                        ParamVal::Tma3d {
+                            buf: 0,
+                            batches: b as u32,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: tma.box_dim[1],
+                            box_cols: tma.box_dim[0],
+                            elem_bytes: 2,
                         }
-                        let actual = got[(b * m + r) * m + c] as f64;
-                        assert!(
-                            (actual - exp).abs() < 1e-3,
-                            "{target_sm} batch={batch:?} ({m},{k}) a_km={a_km} acc={accumulate} mismatch at ({b},{r},{c}): {actual} vs {exp}"
-                        );
+                    } else {
+                        ParamVal::Tma2d {
+                            buf: 0,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: tma.box_dim[1],
+                            box_cols: tma.box_dim[0],
+                            elem_bytes: 2,
+                        }
+                    };
+                    vec![("tmap_a", p)]
+                } else {
+                    vec![("p_a", ParamVal::Buf(0))]
+                };
+                let out_idx = if accumulate && inplace {
+                    let idx = buffers.len();
+                    buffers.push(acc_bytes.clone());
+                    params.push(("p_acc_in", ParamVal::Buf(idx)));
+                    params.push(("p_out", ParamVal::Buf(idx)));
+                    idx
+                } else {
+                    if accumulate {
+                        params.push(("p_acc_in", ParamVal::Buf(buffers.len())));
+                        buffers.push(acc_bytes.clone());
+                    }
+                    let idx = buffers.len();
+                    buffers.push(vec![0u8; b_cnt * m * m * 4]);
+                    params.push(("p_out", ParamVal::Buf(idx)));
+                    idx
+                };
+                if let Some(b) = batch {
+                    params.push(("p_batch", ParamVal::U32(b as u32)));
+                }
+                params.push(("p_m", ParamVal::U32(m as u32)));
+                params.push(("p_k", ParamVal::U32(k as u32)));
+
+                let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, buffers);
+                let got = read_f32s(&res.buffers[out_idx]);
+                for b in 0..b_cnt {
+                    for r in 0..m {
+                        for c in 0..m {
+                            let mut exp = if accumulate { acc_f32[(b * m + r) * m + c] as f64 } else { 0.0 };
+                            for kk in 0..k {
+                                let av = if a_km { a_f32[(b * k + kk) * m + r] } else { a_f32[(b * m + r) * k + kk] } as f64;
+                                let bv = if a_km { a_f32[(b * k + kk) * m + c] } else { a_f32[(b * m + c) * k + kk] } as f64;
+                                exp += av * bv;
+                            }
+                            let actual = got[(b * m + r) * m + c] as f64;
+                            assert!(
+                                (actual - exp).abs() < 1e-3,
+                                "{target_sm} batch={batch:?} ({m},{k}) a_km={a_km} acc={accumulate} inplace={inplace} mismatch at ({b},{r},{c}): {actual} vs {exp}"
+                            );
+                        }
                     }
                 }
             }

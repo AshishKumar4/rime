@@ -1,6 +1,6 @@
 //! A PJRT client: devices, buffers on them, and programs compiled to run there.
 
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::compile::{Compiled, Target, compile, fit};
@@ -30,6 +30,14 @@ pub trait Backend: Send + Sync {
     fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
     /// `bytes` bytes of `device`'s memory `space`, holding anything.
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
+    /// Allocates memory on `device` in `space` initialized with `bytes`, returning both memory
+    /// and its readiness event. Backends may fuse allocation and upload under one stream lock or
+    /// write directly into freshly allocated mapped host memory.
+    fn allocate_from_host(&self, device: i64, space: Space, bytes: &[u8]) -> Result<(Arc<dyn Memory>, Event), Error> {
+        let memory = self.allocate(device, space, bytes.len())?;
+        let ready = memory.write(bytes)?;
+        Ok((memory, ready))
+    }
     /// Memory of `device`'s `space` holding what `memory` holds once `after` is over, and the event that is over once it
     /// does. Work started after this changes neither before the copy is made.
     fn duplicate(
@@ -61,9 +69,7 @@ pub fn through_host<B: Backend + ?Sized>(
     after.wait()?;
     let mut bytes = crate::eval::zeroed(memory.len())?;
     memory.read(0, &mut bytes)?;
-    let copy = backend.allocate(device, space, bytes.len())?;
-    let ready = copy.write(&bytes)?;
-    Ok((copy, ready))
+    backend.allocate_from_host(device, space, &bytes)
 }
 
 /// How much of a device's memory this process's tensors hold, in bytes: now and the most they have, the most they can,
@@ -189,8 +195,13 @@ pub trait Producer: Send + Sync {
     fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error>;
 }
 
+const EVENT_PENDING: u8 = 0;
+const EVENT_OK: u8 = 1;
+const EVENT_ERR: u8 = 2;
+
 #[derive(Default)]
 struct Pending {
+    done: AtomicU8,
     state: Mutex<State>,
     over: Condvar,
 }
@@ -207,10 +218,22 @@ impl Event {
     /// without enqueueing another marker after unrelated work.
     pub fn from_producer(producer: Arc<dyn Producer>) -> Self {
         let state = State { producer: Some(producer), ..State::default() };
-        Self(Arc::new(Pending { state: Mutex::new(state), over: Condvar::new() }))
+        Self(Arc::new(Pending {
+            done: AtomicU8::new(EVENT_PENDING),
+            state: Mutex::new(state),
+            over: Condvar::new(),
+        }))
+    }
+
+    /// Whether the event is already known to have succeeded, without taking a lock.
+    pub fn is_ok(&self) -> bool {
+        self.0.done.load(Ordering::Acquire) == EVENT_OK
     }
 
     pub(crate) fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error> {
+        if self.is_ok() {
+            return Ok(());
+        }
         let state = lock(&self.0.state);
         if let Some(outcome) = &state.outcome { return outcome.clone(); }
         let producer = state.producer.clone().ok_or_else(|| Error::precondition("the buffer has no stream marker"))?;
@@ -220,9 +243,13 @@ impl Event {
 
     /// One that is over already.
     pub fn over(outcome: Result<(), Error>) -> Self {
-        let event = Self::default();
-        event.set(outcome);
-        event
+        let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
+        let state = State { outcome: Some(outcome), ..State::default() };
+        Self(Arc::new(Pending {
+            done: AtomicU8::new(done),
+            state: Mutex::new(state),
+            over: Condvar::new(),
+        }))
     }
 
     /// Ends it and calls everyone who asked to be. Whether it was not over before.
@@ -238,6 +265,8 @@ impl Event {
             return false;
         }
         state.outcome = Some(outcome.clone());
+        let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
+        self.0.done.store(done, Ordering::Release);
         let producer = state.producer.take();
         let callbacks = std::mem::take(&mut state.callbacks);
         drop(state);
@@ -252,10 +281,16 @@ impl Event {
 
     /// How it ended, if it did.
     pub fn outcome(&self) -> Option<Result<(), Error>> {
+        if self.is_ok() {
+            return Some(Ok(()));
+        }
         lock(&self.0.state).outcome.clone()
     }
 
     pub fn wait(&self) -> Result<(), Error> {
+        if self.is_ok() {
+            return Ok(());
+        }
         let mut state = lock(&self.0.state);
         loop {
             if let Some(outcome) = &state.outcome {
@@ -267,6 +302,10 @@ impl Event {
 
     /// Calls `callback` when it is over, or now.
     pub fn on_over(&self, callback: impl FnOnce(Result<(), Error>) + Send + 'static) {
+        if self.is_ok() {
+            callback(Ok(()));
+            return;
+        }
         let mut state = lock(&self.0.state);
         match state.outcome.clone() {
             Some(outcome) => {
@@ -458,8 +497,7 @@ impl Buffer {
             let (given, wanted) = (bytes.len(), shape.bytes());
             return Err(Error::invalid(format!("{given} bytes are given for a tensor of {wanted}")));
         }
-        let memory = backend.allocate(device, space, bytes.len())?;
-        let ready = memory.write(bytes)?;
+        let (memory, ready) = backend.allocate_from_host(device, space, bytes)?;
         Ok(Self::new(backend, shape, (device, space), memory, ready))
     }
 
@@ -702,15 +740,18 @@ impl Executable {
         }
         // Which of the program's arguments each is, and for which device.
         let of = |nth: usize| (nth % inputs.len(), self.local[nth / inputs.len()]);
-        let (taken_in, _) = self.spaces();
+        let main = self.compiled.program.main();
+        let params = &main.params;
+        let spaces = &main.spaces;
         for (nth, arg) in args.iter().enumerate() {
             let (own, device) = of(nth);
             let wanted = &tensors[inputs[own]].shape;
             if !same(&arg.backend, backend) {
                 return Err(Error::invalid(format!("argument {own} is of another client than the program")));
             }
-            if arg.space != taken_in[own] {
-                let (given, taken) = (arg.space.name(), taken_in[own].name());
+            let taken_space = params[own].space;
+            if arg.space != taken_space {
+                let (given, taken) = (arg.space.name(), taken_space.name());
                 return Err(Error::invalid(format!("argument {own} is in {given} memory, and the program takes it in {taken}")));
             }
             if arg.shape != *wanted || arg.device != device {
@@ -722,9 +763,17 @@ impl Executable {
             }
         }
         // A result takes over an argument's memory, or that of a copy where the caller keeps the argument.
-        let is_taken = |nth: usize| aliases[of(nth).0].is_some() && !keep.contains(&(of(nth).0 as i64));
-        let taken: Vec<bool> = (0..args.len()).map(is_taken).collect();
-        let mut kept: Vec<usize> = (0..args.len()).filter(|nth| aliases[of(*nth).0].is_some() && !taken[*nth]).collect();
+        let is_kept = |own: usize| !keep.is_empty() && keep.contains(&(own as i64));
+        let is_taken = |nth: usize| {
+            let own = of(nth).0;
+            aliases[own].is_some() && !is_kept(own)
+        };
+        let mut kept: Vec<usize> = (0..args.len())
+            .filter(|&nth| {
+                let own = of(nth).0;
+                aliases[own].is_some() && is_kept(own)
+            })
+            .collect();
         // Take the handles in address order. A callback can delete or
         // donate the same handle, so keep the bytes without holding a
         // handle lock across user code.
@@ -733,21 +782,21 @@ impl Executable {
         order.sort_by_key(|nth| place(*nth));
         let (mut reading, mut taking) = (Vec::new(), Vec::new());
         let mut leases = Vec::new();
-        let mut held: HashMap<usize, Arc<dyn Memory>> = HashMap::new();
+        let mut slots: Vec<Option<Arc<dyn Memory>>> = vec![None; args.len()];
         for same in order.chunk_by(|a, b| place(*a) == place(*b)) {
             let nth = same[0];
-            let memory = if let Some(nth) = same.iter().find(|nth| taken[**nth]) {
+            let memory = if let Some(&nth) = same.iter().find(|&&nth| is_taken(nth)) {
                 if same.len() > 1 {
-                    let own = of(*nth).0;
+                    let own = of(nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
                 }
-                let memory = args[*nth].memory.write().unwrap_or_else(PoisonError::into_inner);
-                let holds = lock(&args[*nth].holds);
+                let memory = args[nth].memory.write().unwrap_or_else(PoisonError::into_inner);
+                let holds = lock(&args[nth].holds);
                 if !holds.external.is_empty() {
-                    let own = of(*nth).0;
+                    let own = of(nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result while something outside holds its memory")));
                 }
-                if holds.readers != 0 { kept.push(*nth); }
+                if holds.readers != 0 { kept.push(nth); }
                 let of = memory.clone();
                 taking.push(memory);
                 of
@@ -763,30 +812,47 @@ impl Executable {
                 }
                 of
             };
-            held.insert(place(nth), memory.ok_or_else(deleted)?);
+            let mem = memory.ok_or_else(deleted)?;
+            for &idx in &same[1..] {
+                slots[idx] = Some(Arc::clone(&mem));
+            }
+            slots[same[0]] = Some(mem);
         }
-        let mut memory: Vec<Arc<dyn Memory>> = (0..args.len()).map(|nth| Arc::clone(&held[&place(nth)])).collect();
-        let mut ready: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
+        let mut memory: Vec<Arc<dyn Memory>> = slots.into_iter().map(|m| m.expect("every argument resolved")).collect();
         // The backend orders a kept argument's private copy after its producer.
+        let mut dup_ready: Vec<Option<Event>> = if kept.is_empty() { Vec::new() } else { vec![None; args.len()] };
         for nth in kept {
-            (memory[nth], ready[nth]) = backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &ready[nth])?;
+            let (dup, ev) = backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &args[nth].ready)?;
+            memory[nth] = dup;
+            dup_ready[nth] = Some(ev);
         }
-        let spaces = &self.compiled.program.main().spaces;
+        let mut all_inputs = Some(memory);
+        let mut iter = Vec::new().into_iter();
+        if self.local.len() > 1 {
+            iter = all_inputs.take().expect("inputs present").into_iter();
+        }
         let mut runs = Vec::with_capacity(self.local.len());
         for (nth, device) in self.local.iter().enumerate() {
             let own = nth * inputs.len()..(nth + 1) * inputs.len();
-            let inputs = memory[own.clone()].to_vec();
+            let dev_inputs = all_inputs
+                .take()
+                .unwrap_or_else(|| iter.by_ref().take(inputs.len()).collect());
             let mut over: Vec<Option<Arc<dyn Memory>>> = vec![None; shapes.len()];
-            for (alias, memory) in aliases.iter().zip(&inputs) {
-                alias.iter().for_each(|result| over[*result] = Some(Arc::clone(memory)));
+            for (alias, mem) in aliases.iter().zip(&dev_inputs) {
+                alias.iter().for_each(|result| over[*result] = Some(Arc::clone(mem)));
             }
             let mut outputs = Vec::with_capacity(over.len());
             for ((over, shape), space) in over.into_iter().zip(shapes).zip(spaces) {
                 outputs.push(over.map_or_else(|| backend.allocate(*device, *space, shape.bytes()), Ok)?);
             }
-            let after = ready[own].iter().filter(|event| event.outcome().is_none_or(|over| over.is_err()));
+            let after: Vec<Event> = own
+                .filter_map(|idx| {
+                    let ev = dup_ready.get(idx).and_then(Option::as_ref).unwrap_or(&args[idx].ready);
+                    (!ev.is_ok()).then(|| ev.clone())
+                })
+                .collect();
             let transfers = transfers.get(nth).cloned();
-            runs.push(Run { inputs, outputs, after: after.cloned().collect(), transfers });
+            runs.push(Run { inputs: dev_inputs, outputs, after, transfers });
         }
         let outputs: Vec<Vec<Arc<dyn Memory>>> = runs.iter().map(|run| run.outputs.clone()).collect();
         // Whatever comes of the run, there is no telling what they hold after it.
@@ -808,6 +874,29 @@ impl Executable {
 /// Copies a tensor between row-major order and any other: `strides` are the bytes from each element to the next along
 /// each dimension, from the one at `start`. Calls `copy` with where each run of `count` bytes is in the first and
 /// in the second.
+/// Returns `(outer, run_bytes)` where dimensions `outer..dims.len()` form one contiguous
+/// row-major run of `run_bytes` bytes. Requires `strides.len() == dims.len()` and `!dims.contains(&0)`.
+fn contiguous_suffix(element: Element, dims: &[u64], strides: &[i64]) -> (usize, usize) {
+    let mut run = element.bytes();
+    let mut outer = dims.len();
+    while outer > 0 && (strides[outer - 1] == run as i64 || dims[outer - 1] == 1) {
+        let Some(next) = usize::try_from(dims[outer - 1]).ok().and_then(|d| run.checked_mul(d)) else {
+            break;
+        };
+        outer -= 1;
+        run = next;
+    }
+    (outer, run)
+}
+
+/// Whether `strides` lays out `(element, dims)` as one contiguous row-major byte slice `[0..bytes)`.
+pub(crate) fn is_row_major_contiguous(element: Element, dims: &[u64], strides: &[i64]) -> bool {
+    if strides.len() != dims.len() {
+        return false;
+    }
+    dims.contains(&0) || contiguous_suffix(element, dims, strides).0 == 0
+}
+
 pub(crate) fn strided(
     (element, dims): (Element, &[u64]),
     strides: &[i64],
@@ -820,12 +909,7 @@ pub(crate) fn strided(
         return Ok(());
     }
     // The inner dimensions that are laid out as here are one run.
-    let mut run = element.bytes();
-    let mut outer = dims.len();
-    while outer > 0 && (strides[outer - 1] == run as i64 || dims[outer - 1] == 1) {
-        outer -= 1;
-        run *= dims[outer] as usize;
-    }
+    let (outer, run) = contiguous_suffix(element, dims, strides);
     let mut index = vec![0; outer];
     let mut at = 0;
     loop {
@@ -1376,5 +1460,66 @@ mod tests {
         assert_eq!(err_both.code, crate::Code::ResourceExhausted);
         let (ord_lim, _, _, _) = crate::options::read_memory_allocation_failure(&err_both.payloads[0].1).unwrap();
         assert_eq!(ord_lim, 1, "OOM payload must report limiting local GPU ordinal 1, not 0");
+    }
+
+    #[test]
+    fn event_fast_path_and_execute_with_repeated_and_kept_arguments() {
+        let ok = Event::over(Ok(()));
+        assert!(ok.is_ok());
+        assert_eq!(ok.outcome(), Some(Ok(())));
+        assert_eq!(ok.wait(), Ok(()));
+        let seen = Arc::new(Mutex::new(None));
+        let seen_ok = Arc::clone(&seen);
+        ok.on_over(move |res| *lock(&seen_ok) = Some(res));
+        assert_eq!(*lock(&seen), Some(Ok(())));
+
+        let err_ev = Event::over(Err(Error::invalid("boom")));
+        assert!(!err_ev.is_ok());
+        assert_eq!(err_ev.outcome(), Some(Err(Error::invalid("boom"))));
+        assert_eq!(err_ev.wait(), Err(Error::invalid("boom")));
+
+        let pending = Event::default();
+        assert!(!pending.is_ok());
+        assert_eq!(pending.outcome(), None);
+        let cb_res = Arc::new(Mutex::new(None));
+        let cb_slot = Arc::clone(&cb_res);
+        pending.on_over(move |res| *lock(&cb_slot) = Some(res));
+        assert!(pending.set(Ok(())));
+        assert!(!pending.set(Err(Error::invalid("late"))));
+        assert!(pending.is_ok());
+        assert_eq!(pending.outcome(), Some(Ok(())));
+        assert_eq!(*lock(&cb_res), Some(Ok(())));
+
+        let pending_err = Event::default();
+        assert!(pending_err.set(Err(Error::invalid("failed"))));
+        assert!(!pending_err.is_ok());
+        assert_eq!(pending_err.outcome(), Some(Err(Error::invalid("failed"))));
+        assert_eq!(pending_err.wait(), Err(Error::invalid("failed")));
+
+        let dummy_stream = 0isize;
+        assert_eq!(ok.wait_on(ExternalStream(&dummy_stream)), Ok(()));
+        assert_eq!(err_ev.wait_on(ExternalStream(&dummy_stream)), Err(Error::invalid("boom")));
+
+        let client = client();
+        let mlir = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>}> ({
+          ^bb0(%a: tensor<4xf32>, %b: tensor<4xf32>):
+            %s = "stablehlo.add"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+            "func.return"(%s) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let prog = client.compile(mlir, &[]).expect("compile");
+        let x = floats(&client, &[4], &[1.0, 2.0, 3.0, 4.0]);
+        let got = run(&prog, &[&x, &x], &[]).expect("repeated read-only arg");
+        assert_eq!(numbers(&got[0]), [2.0, 4.0, 6.0, 8.0]);
+
+        let donated_body = "%b = \"stablehlo.add\"(%a, %a) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>\n\
+                            %r = \"stablehlo.negate\"(%b) : (tensor<4xf32>) -> tensor<4xf32>\n";
+        let donated = client.compile(taking_over(donated_body, "%r", 1).as_bytes(), &[]).expect("donated");
+        let keep_arg = floats(&client, &[4], &[1.0, -2.0, 3.0, -4.0]);
+        let kept_out = run(&donated, &[&keep_arg], &[0]).expect("keep donated arg");
+        assert!(!keep_arg.is_deleted());
+        assert_eq!(numbers(&keep_arg), [1.0, -2.0, 3.0, -4.0]);
+        assert_eq!(numbers(&kept_out[0]), [-2.0, 4.0, -6.0, 8.0]);
     }
 }
