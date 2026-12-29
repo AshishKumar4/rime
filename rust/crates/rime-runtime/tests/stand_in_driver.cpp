@@ -754,6 +754,7 @@ CUresult CUDAAPI cuMemcpyHtoDAsync(CUdeviceptr to, const void* from, size_t byte
     return submit(stream, [=] {
         touch("upload", to);
         std::memcpy(reinterpret_cast<void*>(to), from, bytes);
+        note("upload ", to, " ", bytes, " ", id(stream));
     });
 }
 CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUstream stream) {

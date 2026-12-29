@@ -798,12 +798,22 @@ impl Drop for PooledEvent {
         let Some(event) = self.event.take() else {
             return;
         };
-        // Recycle only when the GPU has already reached the event (never hijack an in-flight mark)
-        // and without touching `Context::check_err`.
-        // SAFETY: `event` is a live `CUevent` owned exclusively by this `PooledEvent` during drop,
-        // and `cuEventQuery` does not require a current context.
-        let done = self.completed.load(Ordering::Acquire)
-            || unsafe { sys::cuEventQuery(event.cu_event()) } == sys::cudaError_enum_CUDA_SUCCESS;
+        // Recycle only when the GPU has already reached the event (never hijack an in-flight mark),
+        // recording any unexpected driver error on the owning context without consuming `check_err`.
+        let done = if self.completed.load(Ordering::Acquire) {
+            true
+        } else {
+            // SAFETY: `event` is a live `CUevent` owned exclusively by this `PooledEvent` during
+            // drop, and `cuEventQuery` does not require a current context.
+            match unsafe { sys::cuEventQuery(event.cu_event()) } {
+                sys::cudaError_enum_CUDA_SUCCESS => true,
+                sys::cudaError_enum_CUDA_ERROR_NOT_READY => false,
+                other => {
+                    event.context().record_err(Err::<(), _>(DriverError(other)));
+                    false
+                }
+            }
+        };
         if done && let Some(pool) = self.pool.upgrade() {
             let bucket = if self.blocking { &pool.blocking } else { &pool.non_blocking };
             bucket.lock().unwrap_or_else(PoisonError::into_inner).push(event);

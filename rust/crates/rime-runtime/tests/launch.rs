@@ -2425,7 +2425,15 @@ fn event_pool_recycles_completed_events_skips_inflight_and_pinned_from_host_skip
     driver.refuse_events(false);
     assert_eq!(buf.to_host::<u8>(&mut stream).unwrap(), [11u8; 16]);
 
-    // 2. `Gpu::pinned_from_host` allocates once and copies directly on CPU (no staging pin or DMA).
+    // 2. `Gpu::pinned_from_host` allocates once and copies directly on CPU (no staging pin or DMA),
+    //    contrasted against `buf.write` whose `cuMemcpyHtoDAsync` does record an `upload ` entry.
+    let before_write = driver.journal().len();
+    buf.write(&mut stream, &[13u8; 16]).unwrap();
+    stream.synchronize().unwrap();
+    assert!(
+        driver.journal()[before_write..].iter().any(|line| line.starts_with("upload ")),
+        "expected cuMemcpyHtoDAsync to log an upload entry"
+    );
     let before = driver.journal().len();
     let want: Vec<u32> = (0..16).map(|i| i * 3 + 7).collect();
     let pinned = gpu.pinned_from_host(BufferDType::U32, &[16], &want).unwrap();
