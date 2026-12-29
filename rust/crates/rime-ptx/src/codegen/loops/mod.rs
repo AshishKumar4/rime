@@ -24,6 +24,7 @@ mod index;
 mod math;
 mod param;
 mod sort;
+mod transpose;
 mod write;
 
 use rime_facts::TargetSm;
@@ -873,11 +874,21 @@ pub struct Parallelism {
     pub resident: u64,
     stream: Option<Stream>,
     sums: bool,
+    max_smem_bytes: u32,
+    max_threads_per_block: u32,
 }
 
 impl Parallelism {
     pub fn of(facts: &NvidiaTargetFacts) -> Result<Self, IsaLegalityError> {
         Self::for_device(facts, rime_facts::quote::sku_of(facts.target_sm), None)
+    }
+
+    pub(super) const fn max_smem_bytes(self) -> u32 {
+        self.max_smem_bytes
+    }
+
+    pub(super) const fn max_threads_per_block(self) -> u32 {
+        self.max_threads_per_block
     }
 
     /// The SKU and cache reported by a particular device. A named board
@@ -904,7 +915,13 @@ impl Parallelism {
             }
             _ => None,
         };
-        Ok(Self { resident, stream, sums })
+        Ok(Self {
+            resident,
+            stream,
+            sums,
+            max_smem_bytes: facts.max_smem_bytes,
+            max_threads_per_block: facts.max_threads_per_block,
+        })
     }
 
     /// A cold column fold needs independent resident warps. Issuing all
@@ -969,13 +986,14 @@ pub fn emit_planned(
     loops.parts.iter_mut().for_each(Part::simplify);
     let written = write::write(&loops, &facts, parallel)?;
     let threads = threads(written.steps);
+    let shared_bytes = written.shared_bytes;
     let buffers = Buffers {
         inputs: &loops.inputs,
         outputs: &loops.outputs,
         in_place: &loops.in_place,
         scalars: &loops.scalars,
     };
-    certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
+    certified(Emitter::Loops, written, &buffers, (threads, shared_bytes), facts)
 }
 
 /// Whether each part of `loops` is as it says, and each output it updates in place can be the memory of its input, one

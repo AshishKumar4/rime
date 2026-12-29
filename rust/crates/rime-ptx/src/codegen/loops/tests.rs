@@ -335,7 +335,13 @@ fn streaming_words_fold_only_the_columns_the_thread_owns() {
     let places = HashMap::from([("in0".to_owned(), 0), ("out0".to_owned(), 1)]);
     for units in [4, 8, 16] {
         let stream = Some(Stream { l2: 0, latency: BLOCK as u32, units, cycles: 1, sms: 1 });
-        let device = Parallelism { resident: BLOCK, stream, sums: false };
+        let device = Parallelism {
+            resident: BLOCK,
+            stream,
+            sums: false,
+            max_smem_bytes: facts.max_smem_bytes,
+            max_threads_per_block: facts.max_threads_per_block,
+        };
         let written = write::write(&loops, &facts, device).unwrap();
         assert_eq!(written.steps * u64::from(units), columns * 2);
         let kernel = certified(Emitter::Loops, written, &buffers, (BLOCK, 0), facts).unwrap();
@@ -2927,5 +2933,318 @@ fn single_sfu_exp_and_half_float_transcendentals_are_accurate() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn tiled_smem_transpose_covers_aligned_odd_batched_fused_and_negative_controls() {
+    let sm103a = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm103a facts");
+    let parallel = Parallelism::of(&sm103a).expect("parallelism");
+
+    // 1. Pure 2D aligned `[64, 96]` and odd `[37, 53]` transposes across BF16 (preserving raw
+    //    signaling NaN + `-0.0` bits), F32, F64 (2-plane conflict-free 8,448 B SMEM), S8, and Pred.
+    for &(r, c) in &[(64u64, 96u64), (37, 53)] {
+        for ty in [Ty::Bf16, Ty::F32, Ty::F64, Ty::S8, Ty::Pred] {
+            let n = r * c;
+            let b = ty.bytes() as usize;
+            let at = Index::dim(1).times(r as i64).plus(&Index::dim(0));
+            let loops = one(vec![buffer(ty, n)], buffer(ty, n), each(&[r, c], vec![load(0, at)]));
+            let k = emit_planned(&loops, sm103a, parallel).expect("emit tiled transpose");
+            let want_smem = if b == 8 { 8448u32 } else { 4224u32 };
+            assert_eq!(k.formal_abi.smem_bytes, want_smem, "{ty:?} [{r},{c}] SMEM");
+            assert!(k.ptx_text.contains("bar.sync 0;"), "{ty:?} [{r},{c}] must sync SMEM tile");
+            assert!(k.ptx_text.contains("st.shared."), "{ty:?} [{r},{c}] must stage in SMEM");
+            assert_eq!(
+                loops.steps(parallel).expect("steps"),
+                r.div_ceil(32) * c.div_ceil(32) * BLOCK,
+                "{ty:?} [{r},{c}] steps must match tiled grid"
+            );
+
+            let mut src = vec![0u8; n as usize * b];
+            let mut want = vec![0u8; n as usize * b];
+            for ci in 0..c as usize {
+                for ri in 0..r as usize {
+                    let s_off = (ci * r as usize + ri) * b;
+                    let d_off = (ri * c as usize + ci) * b;
+                    let idx = ci * r as usize + ri;
+                    match ty {
+                        Ty::Bf16 => {
+                            let bits: u16 = match idx % 7 {
+                                0 => 0x7f81, // signaling NaN must survive bit-exact
+                                1 => 0x8000, // -0.0
+                                _ => f32_to_bf16(((idx * 17) % 101) as f32 - 50.0),
+                            };
+                            src[s_off..s_off + 2].copy_from_slice(&bits.to_le_bytes());
+                            want[d_off..d_off + 2].copy_from_slice(&bits.to_le_bytes());
+                        }
+                        Ty::F32 => {
+                            let v = ((idx * 13) % 97) as f32 * 0.25 - 12.0;
+                            src[s_off..s_off + 4].copy_from_slice(&v.to_le_bytes());
+                            want[d_off..d_off + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        Ty::F64 => {
+                            let v = ((idx * 29) % 131) as f64 * 0.125 - 8.0;
+                            src[s_off..s_off + 8].copy_from_slice(&v.to_le_bytes());
+                            want[d_off..d_off + 8].copy_from_slice(&v.to_le_bytes());
+                        }
+                        Ty::S8 => {
+                            let v = ((idx * 7) as i8).wrapping_sub(64) as u8;
+                            src[s_off] = v;
+                            want[d_off] = v;
+                        }
+                        Ty::Pred => {
+                            let v = ((ci * 3 + ri) & 1) as u8;
+                            src[s_off] = v;
+                            want[d_off] = v;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let got = run(&loops, &[src], 0);
+            assert_eq!(got[0], want, "{ty:?} [{r},{c}] tiled transpose bit-exact parity");
+        }
+    }
+
+    // 2. Batched `[3, 40, 50]`, non-adjacent `[48, 3, 40]` (`r_dim=0, c_dim=2`), and NCHW->NHWC
+    //    `[2, 8, 8, 32]` (where `Part::simplify` collapses `[8, 8] -> 64` to match tiled transpose).
+    {
+        let (b, r, c) = (3u64, 40u64, 50u64);
+        let at = Index::dim(0)
+            .times((r * c) as i64)
+            .plus(&Index::dim(2).times(r as i64))
+            .plus(&Index::dim(1));
+        let loops = one(vec![buffer(Ty::F32, b * r * c)], buffer(Ty::F32, b * r * c), each(&[b, r, c], vec![load(0, at)]));
+        let k = emit_planned(&loops, sm103a, parallel).expect("batched tiled transpose");
+        assert_eq!(k.formal_abi.smem_bytes, 4224);
+        let input: Vec<f32> = (0..(b * r * c) as usize).map(|i| (i % 89) as f32 - 44.0).collect();
+        let mut want = vec![0.0f32; (b * r * c) as usize];
+        for bi in 0..b as usize {
+            for ri in 0..r as usize {
+                for ci in 0..c as usize {
+                    want[(bi * r as usize + ri) * c as usize + ci] =
+                        input[(bi * c as usize + ci) * r as usize + ri];
+                }
+            }
+        }
+        assert_eq!(read(&run(&loops, &[floats(&input)], 0)[0]), want, "batched [3,40,50]");
+    }
+    {
+        // Non-adjacent `[48, 3, 40]`: input `[40, 3, 48]`, output `[48, 3, 40]`.
+        let (r, mid, c) = (48u64, 3u64, 40u64);
+        let at = Index::dim(2)
+            .times((mid * r) as i64)
+            .plus(&Index::dim(1).times(r as i64))
+            .plus(&Index::dim(0));
+        let loops = one(
+            vec![buffer(Ty::F32, r * mid * c)],
+            buffer(Ty::F32, r * mid * c),
+            each(&[r, mid, c], vec![load(0, at)]),
+        );
+        let k = emit_planned(&loops, sm103a, parallel).expect("non-adjacent tiled transpose");
+        assert_eq!(k.formal_abi.smem_bytes, 4224);
+        let input: Vec<f32> = (0..(r * mid * c) as usize).map(|i| (i % 71) as f32 * 0.5).collect();
+        let mut want = vec![0.0f32; (r * mid * c) as usize];
+        for ri in 0..r as usize {
+            for mi in 0..mid as usize {
+                for ci in 0..c as usize {
+                    want[(ri * mid as usize + mi) * c as usize + ci] =
+                        input[(ci * mid as usize + mi) * r as usize + ri];
+                }
+            }
+        }
+        assert_eq!(read(&run(&loops, &[floats(&input)], 0)[0]), want, "non-adjacent [48,3,40]");
+    }
+    {
+        // NCHW `[2, 32, 8, 8]` -> NHWC `[2, 8, 8, 32]` (`Part::simplify` collapses `[8, 8] -> 64`).
+        let (n, h, w, ch) = (2u64, 8u64, 8u64, 32u64);
+        let total = n * h * w * ch;
+        let at = Index::dim(0)
+            .times((ch * h * w) as i64)
+            .plus(&Index::dim(3).times((h * w) as i64))
+            .plus(&Index::dim(1).times(w as i64))
+            .plus(&Index::dim(2));
+        let loops = one(vec![buffer(Ty::Bf16, total)], buffer(Ty::Bf16, total), each(&[n, h, w, ch], vec![load(0, at)]));
+        let k = emit_planned(&loops, sm103a, parallel).expect("nchw->nhwc tiled transpose");
+        assert_eq!(k.formal_abi.smem_bytes, 4224);
+        let src: Vec<u16> = (0..total as usize).map(|i| f32_to_bf16((i % 53) as f32 - 26.0)).collect();
+        let mut want = vec![0u16; total as usize];
+        for ni in 0..n as usize {
+            for hi in 0..h as usize {
+                for wi in 0..w as usize {
+                    for ci in 0..ch as usize {
+                        want[((ni * h as usize + hi) * w as usize + wi) * ch as usize + ci] =
+                            src[((ni * ch as usize + ci) * h as usize + hi) * w as usize + wi];
+                    }
+                }
+            }
+        }
+        let src_bytes: Vec<u8> = src.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let want_bytes: Vec<u8> = want.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(run(&loops, &[src_bytes], 0)[0], want_bytes, "NCHW->NHWC tiled transpose");
+    }
+
+    // 3. Fused transpose + pointwise:
+    //    (a) BF16->F32 cast + `bias[c]` + `residual[r, c]` + deduplicated second load of `x^T` (`4224 B`),
+    //    (b) Symmetrization `X + X^T` (`[35, 35]` F32) + reversed transpose + `in_place` `y += x^T`.
+    {
+        let (r, c) = (35u64, 41u64);
+        let n = r * c;
+        let xt_at = Index::dim(1).times(r as i64).plus(&Index::dim(0));
+        let lin_at = Index::dim(0).times(c as i64).plus(&Index::dim(1));
+        let part = each(
+            &[r, c],
+            vec![
+                load(0, xt_at.clone()),      // 0: x[c, r] (Bf16)
+                load(0, xt_at),              // 1: duplicate load of x[c, r] (deduped to 1 tile!)
+                Node::Convert(Ty::F32, 0),   // 2
+                Node::Convert(Ty::F32, 1),   // 3
+                Node::Binary(Binary::Multiply, 2, 3), // 4: x^2
+                load(1, Index::dim(1)),      // 5: bias[c] (F32)
+                load(2, lin_at),             // 6: residual[r, c] (F32)
+                Node::Binary(Binary::Add, 4, 5), // 7
+                Node::Binary(Binary::Add, 7, 6), // 8
+            ],
+        );
+        let loops = one(
+            vec![buffer(Ty::Bf16, n), buffer(Ty::F32, c), buffer(Ty::F32, n)],
+            buffer(Ty::F32, n),
+            part,
+        );
+        let k = emit_planned(&loops, sm103a, parallel).expect("fused cast+bias+residual transpose");
+        assert_eq!(k.formal_abi.smem_bytes, 4224, "duplicate transposed load must share one SMEM tile");
+        let x_bf16: Vec<u16> = (0..n as usize).map(|i| f32_to_bf16(((i % 19) as f32) * 0.25 - 2.0)).collect();
+        let bias: Vec<f32> = (0..c as usize).map(|i| (i as f32) * 0.5).collect();
+        let res: Vec<f32> = (0..n as usize).map(|i| ((i % 13) as f32) - 6.0).collect();
+        let mut want = vec![0.0f32; n as usize];
+        for ri in 0..r as usize {
+            for ci in 0..c as usize {
+                let xv = f32::from_bits(u32::from(x_bf16[ci * r as usize + ri]) << 16);
+                want[ri * c as usize + ci] = xv * xv + bias[ci] + res[ri * c as usize + ci];
+            }
+        }
+        let x_bytes: Vec<u8> = x_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let got = read(&run(&loops, &[x_bytes, floats(&bias), floats(&res)], 0)[0]);
+        assert_eq!(got, want, "fused BF16->F32 transpose + bias + residual");
+    }
+    {
+        // Symmetrization `y[r, c] = y[r, c] + x[c, R - 1 - r]` (`in_place` + reversed transpose).
+        let (r, c) = (35u64, 35u64);
+        let n = r * c;
+        let rev_t = Index::dim(1)
+            .times(r as i64)
+            .plus(&Index::constant((r - 1) as i64))
+            .plus(&Index::dim(0).times(-1));
+        let lin = Index::dim(0).times(c as i64).plus(&Index::dim(1));
+        let part = each(
+            &[r, c],
+            vec![load(0, rev_t), load(1, lin), Node::Binary(Binary::Add, 0, 1)],
+        );
+        let loops = Loops {
+            inputs: vec![buffer(Ty::F32, n), buffer(Ty::F32, n)],
+            outputs: vec![buffer(Ty::F32, n)],
+            parts: vec![part],
+            in_place: vec![(0, 1)],
+            scalars: Vec::new(),
+        };
+        let k = emit_planned(&loops, sm103a, parallel).expect("in-place reversed transpose add");
+        assert_eq!(k.formal_abi.smem_bytes, 4224);
+        let x: Vec<f32> = (0..n as usize).map(|i| (i % 31) as f32 - 15.0).collect();
+        let y: Vec<f32> = (0..n as usize).map(|i| (i % 23) as f32 * 0.5).collect();
+        let mut want = vec![0.0f32; n as usize];
+        for ri in 0..r as usize {
+            for ci in 0..c as usize {
+                want[ri * c as usize + ci] = x[ci * r as usize + (r as usize - 1 - ri)] + y[ri * c as usize + ci];
+            }
+        }
+        let got = read(&run(&loops, &[floats(&x), floats(&y)], 0)[0]);
+        assert_eq!(got, want, "in-place reversed transpose add");
+    }
+
+    // 4. Multi-part `Loops::beside`: unaligned 100-elem elementwise part beside a tiled `[35, 40]`
+    //    transpose aligns the tiled part to `BLOCK` (256) so all 256 CTA lanes hit `bar.sync 0`.
+    {
+        let ew = one(
+            vec![buffer(Ty::F32, 100)],
+            buffer(Ty::F32, 100),
+            each(&[100], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)]),
+        );
+        let (r, c) = (35u64, 40u64);
+        let tr = one(
+            vec![buffer(Ty::F32, r * c)],
+            buffer(Ty::F32, r * c),
+            each(&[r, c], vec![load(0, Index::dim(1).times(r as i64).plus(&Index::dim(0)))]),
+        );
+        let joined = ew.beside(tr, &[1]);
+        let k = emit_planned(&joined, sm103a, parallel).expect("beside ew + tiled transpose");
+        assert_eq!(k.formal_abi.smem_bytes, 4224);
+        assert_eq!(
+            joined.steps(parallel).expect("beside steps"),
+            BLOCK + r.div_ceil(32) * c.div_ceil(32) * BLOCK
+        );
+        let a: Vec<f32> = (0..100).map(|i| i as f32 * 0.25).collect();
+        let b: Vec<f32> = (0..(r * c) as usize).map(|i| (i % 47) as f32 - 20.0).collect();
+        let want_a: Vec<f32> = a.iter().map(|v| v + v).collect();
+        let mut want_b = vec![0.0f32; (r * c) as usize];
+        for ri in 0..r as usize {
+            for ci in 0..c as usize {
+                want_b[ri * c as usize + ci] = b[ci * r as usize + ri];
+            }
+        }
+        let got = run(&joined, &[floats(&a), floats(&b)], 0);
+        assert_eq!(read(&got[0]), want_a, "beside part 0 elementwise");
+        assert_eq!(read(&got[1]), want_b, "beside part 1 tiled transpose");
+    }
+
+    // 5. Negative controls: tiny broadcast table + huge vectorized tensor, column broadcast
+    //    (`sc == 0`), single-tile `16 × 16`, and insufficient SMEM budget all stay untiled.
+    {
+        // 5a. Tiny `[16, 16]` transposed broadcast added to `[64, 16, 16]` BF16 stays untiled & vectorized.
+        let (b, r, c) = (64u64, 16u64, 16u64);
+        let tiny_at = Index::dim(2).times(r as i64).plus(&Index::dim(1));
+        let big_at = Index::dim(0)
+            .times((r * c) as i64)
+            .plus(&Index::dim(1).times(c as i64))
+            .plus(&Index::dim(2));
+        let loops = one(
+            vec![buffer(Ty::Bf16, r * c), buffer(Ty::Bf16, b * r * c)],
+            buffer(Ty::Bf16, b * r * c),
+            each(&[b, r, c], vec![load(0, tiny_at), load(1, big_at), Node::Binary(Binary::Add, 0, 1)]),
+        );
+        let k = emit_planned(&loops, sm103a, parallel).expect("tiny broadcast negative control");
+        assert_eq!(k.formal_abi.smem_bytes, 0, "tiny broadcast table must not degrade main 16B path");
+    }
+    {
+        // 5b. Column broadcast `x[r]` along `c` (`[64, 64]`, `sc == 0`) stays untiled.
+        let loops = one(
+            vec![buffer(Ty::F32, 64)],
+            buffer(Ty::F32, 64 * 64),
+            each(&[64, 64], vec![load(0, Index::dim(0))]),
+        );
+        let k = emit_planned(&loops, sm103a, parallel).expect("column broadcast");
+        assert_eq!(k.formal_abi.smem_bytes, 0);
+    }
+    {
+        // 5c. Single-tile `[16, 16]` transpose stays untiled (`total_tiles == 1`).
+        let loops = one(
+            vec![buffer(Ty::F32, 256)],
+            buffer(Ty::F32, 256),
+            each(&[16, 16], vec![load(0, Index::dim(1).times(16).plus(&Index::dim(0)))]),
+        );
+        let k = emit_planned(&loops, sm103a, parallel).expect("single-tile transpose");
+        assert_eq!(k.formal_abi.smem_bytes, 0);
+    }
+    {
+        // 5d. Tight SMEM budget (`2048 B < 4224 B`) falls back cleanly without failing.
+        let tight = small(TargetSm::Sm103a, 2048);
+        let tight_par = Parallelism::of(&tight).expect("tight parallelism");
+        let (r, c) = (35u64, 40u64);
+        let loops = one(
+            vec![buffer(Ty::F32, r * c)],
+            buffer(Ty::F32, r * c),
+            each(&[r, c], vec![load(0, Index::dim(1).times(r as i64).plus(&Index::dim(0)))]),
+        );
+        let k = emit_planned(&loops, tight, tight_par).expect("tight smem fallback");
+        assert_eq!(k.formal_abi.smem_bytes, 0);
     }
 }

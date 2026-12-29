@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
+use super::transpose::{self, TransposePlan};
 use super::{Parallelism, StreamGrid};
 use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
@@ -27,6 +28,8 @@ pub(super) struct Written {
     pub(super) fold_edges: Vec<u64>,
     /// The most turns a thread takes around a fold, which walks no memory of its own (`certify_kernel_turning`).
     pub(super) turns: u64,
+    /// Dynamic shared memory bytes required by tiled transpose parts (0 when no part uses SMEM).
+    pub(super) shared_bytes: u64,
 }
 
 /// How the steps of a part are shared out.
@@ -42,6 +45,8 @@ struct Shares {
     warp: bool,
     /// Threads with complete, contiguous loads in the fold's prefetch window.
     streaming: Option<StreamGrid>,
+    /// Coalesced 2D tiled shared-memory transpose plan when active for this part.
+    tiled: Option<TransposePlan>,
 }
 
 impl Shares {
@@ -273,7 +278,19 @@ pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffe
 /// When `vectorize_non_folding` is false (the whole `Loops` already fits in one
 /// scalar block `<= BLOCK`), non-folding parts stay scalar to preserve full warp
 /// parallelism and avoid sub-warp PTX unrolling.
-fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding: bool) -> Shares {
+fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding: bool, allow_tiled: bool) -> Shares {
+    if allow_tiled && let Some(plan) = transpose::plan(part, loops, device) {
+        let threads = plan.total_tiles * super::BLOCK;
+        return Shares {
+            axis: None,
+            folds: false,
+            lanes: 1,
+            threads,
+            warp: false,
+            streaming: None,
+            tiled: Some(plan),
+        };
+    }
     let kept = part.dims.len();
     let extents = part.extents();
     let loads = || {
@@ -365,7 +382,7 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
     } else {
         (None, 1, false, None)
     };
-    let mut found = Shares { axis, folds, lanes, threads: 0, warp, streaming };
+    let mut found = Shares { axis, folds, lanes, threads: 0, warp, streaming, tiled: None };
     found.threads = outer.saturating_mul(found.along(part)).saturating_mul(if warp { WARP } else { 1 });
     found
 }
@@ -496,7 +513,7 @@ struct FoldCache {
 pub(super) struct Body<'a> {
     pub(super) out: Writer,
     fold_reg_budget: u64,
-    loops: &'a Loops,
+    pub(super) loops: &'a Loops,
     /// The base address of each input and output.
     pub(super) inputs: Vec<String>,
     pub(super) outputs: Vec<String>,
@@ -504,42 +521,50 @@ pub(super) struct Body<'a> {
     scalars: Vec<String>,
     /// Whether indices take 64 bits.
     pub(super) wide: bool,
-    part: &'a Part,
-    extents: Vec<u64>,
-    types: Vec<Ty>,
-    needs: Vec<Needs>,
-    axis: Option<usize>,
-    lanes: u64,
-    folds: bool,
+    pub(super) part: &'a Part,
+    pub(super) extents: Vec<u64>,
+    pub(super) types: Vec<Ty>,
+    pub(super) needs: Vec<Needs>,
+    pub(super) axis: Option<usize>,
+    pub(super) lanes: u64,
+    pub(super) folds: bool,
     /// The registers of the counters. The axis' is where the vector starts.
-    counters: Vec<String>,
+    pub(super) counters: Vec<String>,
     /// Whether loads may be of whole vectors.
-    vectors: bool,
+    pub(super) vectors: bool,
     /// The column steps one thread owns, when the fold narrows the load.
-    stream_lanes: Option<u64>,
+    pub(super) stream_lanes: Option<u64>,
     /// What is known here, and in what is around it.
-    known: Vec<HashMap<Known, String>>,
+    pub(super) known: Vec<HashMap<Known, String>>,
     /// What the fold has come to, by what it holds and by step of the vector.
     held: Vec<Vec<String>>,
     /// What another thread's share of it has come to, by what it holds.
     beside: Vec<String>,
-    warp: Option<Warp>,
+    pub(super) warp: Option<Warp>,
     /// Buffer alignments required by the vector instructions actually
     /// emitted for this part, including those after a shared fold.
     alignment: BTreeMap<String, u64>,
     /// Deferred `(text_index, fallback_label)` placeholders patched in `Body::part` only when
     /// `alignment` is non-empty (dropped otherwise so no dead alignment guard is ever emitted).
     unaligned_branches: Vec<(usize, String)>,
-    fold_cache: Option<FoldCache>,
+    pub(super) fold_cache: Option<FoldCache>,
 }
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
-/// The step each part of `shares` starts at, the first of a warp where its threads share folds, and the steps of all.
+/// The step each part of `shares` starts at, aligned to a whole CTA (`BLOCK`) for tiled SMEM
+/// transposes or a warp (`WARP`) for warp-shared folds, and the total steps of all parts.
 fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     let mut starts = Vec::with_capacity(shares.len());
     let mut steps = Some(0u64);
     for part in shares {
-        let start = steps.and_then(|end| if part.warp { end.checked_next_multiple_of(WARP) } else { Some(end) });
+        let align = if part.tiled.is_some() {
+            super::BLOCK
+        } else if part.warp {
+            WARP
+        } else {
+            1
+        };
+        let start = steps.and_then(|end| if align > 1 { end.checked_next_multiple_of(align) } else { Some(end) });
         starts.push(start.unwrap_or(0));
         steps = start.and_then(|start| start.checked_add(part.threads));
     }
@@ -547,7 +572,7 @@ fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     Ok((starts, steps))
 }
 
-fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
+fn distribution(loops: &Loops, device: Parallelism, allow_tiled: bool) -> Vec<Shares> {
     // Prefer scalar when the entire `Loops` already fits within one block (`<= BLOCK` threads),
     // retaining vector packing whenever scalar threads would exceed one block (including multipart
     // phases that pack into one block and multi-block layout loops below `device.resident`).
@@ -565,8 +590,17 @@ fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
     let mut all: Vec<_> = loops
         .parts
         .iter()
-        .map(|part| shares(part, loops, device, vectorize_non_folding))
+        .map(|part| shares(part, loops, device, vectorize_non_folding, allow_tiled))
         .collect();
+    // If tiling multi-part loops would exceed the CUDA X-grid ceiling, fall back to untiled so
+    // tiling never refuses a launch that standard vectorized loops can emit.
+    if allow_tiled
+        && all.iter().any(|part| part.tiled.is_some())
+        && laid_out(&all)
+            .is_err_or(|(_, steps)| steps.div_ceil(super::BLOCK) > u64::from(super::CUDA_MAX_GRID_X))
+    {
+        return distribution(loops, device, false);
+    }
     // Split remainders share one grid with the longer pieces. Only
     // parts with the same issue window contribute to its coverage.
     let mut active = HashMap::new();
@@ -578,7 +612,7 @@ fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
     }
     for (part, chosen) in loops.parts.iter().zip(&mut all) {
         if let Some(grid) = chosen.streaming && active[&grid] < grid.threads {
-            *chosen = shares(part, loops, Parallelism { stream: None, ..device }, vectorize_non_folding);
+            *chosen = shares(part, loops, Parallelism { stream: None, ..device }, vectorize_non_folding, allow_tiled);
         }
     }
     all
@@ -626,7 +660,7 @@ fn covers_results(loops: &Loops) -> bool {
 }
 
 pub(super) fn steps(loops: &Loops, device: Parallelism) -> Result<u64, LoopsError> {
-    Ok(laid_out(&distribution(loops, device))?.1)
+    Ok(laid_out(&distribution(loops, device, true))?.1)
 }
 
 /// Maximum increment added to a loop counter in one step (`AHEAD * WARP * VECTOR`), reserving
@@ -648,7 +682,12 @@ fn part_counters_exceed_u32(part: &Part) -> bool {
 }
 
 pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
-    let shares = distribution(loops, device);
+    let shares = distribution(loops, device, true);
+    let shared_bytes = shares
+        .iter()
+        .filter_map(|s| s.tiled.as_ref().map(|plan| plan.smem_bytes))
+        .max()
+        .unwrap_or(0);
     let (starts, steps) = laid_out(&shares)?;
     let threads = super::threads(steps);
     let max_step = steps.checked_next_multiple_of(threads);
@@ -716,13 +755,13 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     if !fold_edges.is_empty() && !covers_results(loops) {
         fold_edges.clear();
     }
-    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges })
+    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges, shared_bytes })
 }
 
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
 /// laid out from its first thread on, as `write` lays out those of one.
 pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
-    let shares: Vec<_> = phases.phases.iter().map(|loops| distribution(loops, device)).collect();
+    let shares: Vec<_> = phases.phases.iter().map(|loops| distribution(loops, device, false)).collect();
     // Where each part's threads start in its phase, and how many the most of any phase takes.
     let mut starts: Vec<Vec<u64>> = Vec::with_capacity(shares.len());
     let mut steps = 0u64;
@@ -797,7 +836,7 @@ pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: P
     });
     let turns = turns.fold(0u64, u64::saturating_add);
     // All phases execute in one block.
-    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges: Vec::new() })
+    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges: Vec::new(), shared_bytes: 0 })
 }
 
 impl<'a> Body<'a> {
@@ -965,6 +1004,10 @@ impl<'a> Body<'a> {
         step: &str,
         end: &str,
     ) -> Result<(), LoopsError> {
+        if let Some(plan) = &shares.tiled {
+            self.emit_transpose(part, plan, step, end);
+            return Ok(());
+        }
         let kept = part.dims.len();
         self.part = part;
         self.extents = part.extents();
@@ -1965,7 +2008,7 @@ impl<'a> Body<'a> {
 
     /// Where the element at `at` of the buffer at `base` is, in step `step` of the vector: a register, and how many
     /// bytes from there.
-    fn address(&mut self, key: (usize, bool), at: &Index, (base, bytes): (&str, u64), step: u64) -> (String, i64) {
+    pub(super) fn address(&mut self, key: (usize, bool), at: &Index, (base, bytes): (&str, u64), step: u64) -> (String, i64) {
         let by = self.axis.map_or(Some(0), |axis| {
             if self.lanes > 1 {
                 aligned_step(at, axis, self.lanes, &self.extents, &self.needs).map(|(stride, _)| stride)
@@ -2085,7 +2128,7 @@ impl<'a> Body<'a> {
     }
 
     /// Element `nth` of those that a word holds, which is not of floats of 16 bits.
-    fn element(&mut self, ty: Ty, word: &str, nth: u64) -> String {
+    pub(super) fn element(&mut self, ty: Ty, word: &str, nth: u64) -> String {
         let bits = 8 * ty.bytes();
         if bits >= 32 {
             return word.to_owned();
@@ -2107,7 +2150,7 @@ impl<'a> Body<'a> {
         if ty == Ty::Pred { self.out.op(Bank::B32, "selp.b32", &["1", "0", &val]) } else { val }
     }
 
-    fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
+    pub(super) fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
         let Store { output, at, of, when, by, unique } = store;
         let ty = self.loops.outputs[*output].ty;
         let base = self.outputs[*output].clone();
@@ -2244,6 +2287,14 @@ impl<'a> Body<'a> {
         if let Some(known) = self.known.last_mut() {
             known.insert(what, register.to_owned());
         }
+    }
+
+    pub(super) fn know_node(&mut self, node: usize, register: &str) {
+        self.know(Known::Node(node, 0), register);
+    }
+
+    pub(super) fn know_raw(&mut self, node: usize, register: &str) {
+        self.know(Known::Raw(node, 0), register);
     }
 
     /// The register that holds the bits of node `node`, a float of 16, in step `step` of the vector. Where it is only
@@ -2535,7 +2586,7 @@ pub(super) fn needs(part: &Part, axis: Option<usize>) -> Vec<Needs> {
 /// As [`needs`], where what the fold holds moves along `axis` if `held_moves`: it does along the fold's, and is one
 /// for all steps along a dimension after it. When `lanes > 1`, `Div`/`Mod` atoms whose exact aligned stride across
 /// `lanes` steps along `axis` is zero are vector-invariant (`axis = false`) while preserving `fold` and `then`.
-fn needs_of(part: &Part, axis: Option<usize>, held_moves: bool, lanes: u64) -> Vec<Needs> {
+pub(super) fn needs_of(part: &Part, axis: Option<usize>, held_moves: bool, lanes: u64) -> Vec<Needs> {
     let extents = part.extents();
     let zones = zones(part);
     let mut all: Vec<Needs> = Vec::with_capacity(part.nodes.len());
