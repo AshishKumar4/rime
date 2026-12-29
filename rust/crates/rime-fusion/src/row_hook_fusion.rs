@@ -30,24 +30,34 @@ struct RowHookCtx<'a> {
     claimed: &'a HashSet<NodeId>,
 }
 
-fn attr_bool(attrs: &[(String, AttrVal)], key: &str, default: bool) -> bool {
-    attrs
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            (name, AttrVal::Bool(b)) if name == key => Some(*b),
-            _ => None,
-        })
-        .unwrap_or(default)
+/// Strictly parses an optional typed attribute, returning `None` if `key` is present with a
+/// mismatched value type or duplicated (preserving invalid attributes for Stage 4 contract validation).
+fn opt_attr<'a, T>(
+    attrs: &'a [(String, AttrVal)],
+    key: &str,
+    default: T,
+    parse: impl Fn(&'a AttrVal) -> Option<T>,
+) -> Option<T> {
+    let mut out = default;
+    let mut seen = false;
+    for (k, v) in attrs {
+        if k == key {
+            if seen {
+                return None;
+            }
+            out = parse(v)?;
+            seen = true;
+        }
+    }
+    Some(out)
 }
 
-fn attr_str<'a>(attrs: &'a [(String, AttrVal)], key: &str, default: &'a str) -> &'a str {
-    attrs
-        .iter()
-        .find_map(|(k, v)| match (k.as_str(), v) {
-            (name, AttrVal::Str(s)) if name == key => Some(s.as_str()),
-            _ => None,
-        })
-        .unwrap_or(default)
+fn opt_attr_bool(attrs: &[(String, AttrVal)], key: &str, default: bool) -> Option<bool> {
+    opt_attr(attrs, key, default, |v| match v { AttrVal::Bool(b) => Some(*b), _ => None })
+}
+
+fn opt_attr_str<'a>(attrs: &'a [(String, AttrVal)], key: &str, default: &'a str) -> Option<&'a str> {
+    opt_attr(attrs, key, default, |v| match v { AttrVal::Str(s) => Some(s.as_str()), _ => None })
 }
 
 /// Matched pre-norm residual add `sum = x + branch` (either direct IO-dtype `Add` or narrowed
@@ -313,21 +323,26 @@ pub fn fuse_row_hooks(
             }
             "rime.row_norm_fwd" => try_fuse_row_norm_fwd(ctx, node.id, attrs),
             "rime.mhc_collapsed_norm" => {
-                let is_bwd = attr_bool(attrs, "backward", false);
-                if is_bwd {
-                    if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
-                        None
-                    } else {
-                        TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
-                            try_hook_mhc_collapsed_bwd(ctx, node.id, attrs, primary_val, &grid)
-                        })
+                match opt_attr_bool(attrs, "backward", false) {
+                    Some(true) => {
+                        if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
+                            None
+                        } else {
+                            TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
+                                try_hook_mhc_collapsed_bwd(ctx, node.id, attrs, primary_val, &grid)
+                            })
+                        }
                     }
-                } else if attrs.iter().any(|(k, _)| k == "epilogue_hook") {
-                    None
-                } else {
-                    TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
-                        try_hook_mhc_collapsed_fwd(ctx, node.id, attrs, primary_val, &grid)
-                    })
+                    Some(false) => {
+                        if attrs.iter().any(|(k, _)| k == "epilogue_hook") {
+                            None
+                        } else {
+                            TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
+                                try_hook_mhc_collapsed_fwd(ctx, node.id, attrs, primary_val, &grid)
+                            })
+                        }
+                    }
+                    None => None,
                 }
             }
             "rime.gated_read" => {
@@ -364,7 +379,7 @@ fn try_hook_gated_read_bwd(
     orig_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
     let RowHookCtx { graph, index, target, options, claimed } = ctx;
-    if !attr_bool(orig_attrs, "backward", false) {
+    if !opt_attr_bool(orig_attrs, "backward", false)? {
         return None;
     }
     let ways = orig_attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
@@ -508,11 +523,11 @@ fn try_fuse_row_norm_fwd(
     let anchor_node = graph.node(anchor_id);
     let x_val = *anchor_node.operands.first()?;
     let x_grid = TileGrid::from_shape(graph.value_shape(x_val))?;
-    let ep = attr_str(orig_attrs, "epilogue", "plain");
-    let residual = attr_str(orig_attrs, "residual", "none");
-    let has_total = attr_bool(orig_attrs, "has_total", false);
-    let has_weight = attr_bool(orig_attrs, "has_weight", true);
-    let has_bias = attr_bool(orig_attrs, "has_bias", false);
+    let ep = opt_attr_str(orig_attrs, "epilogue", "plain")?;
+    let residual = opt_attr_str(orig_attrs, "residual", "none")?;
+    let has_total = opt_attr_bool(orig_attrs, "has_total", false)?;
+    let has_weight = opt_attr_bool(orig_attrs, "has_weight", true)?;
+    let has_bias = opt_attr_bool(orig_attrs, "has_bias", false)?;
     let has_hook = orig_attrs.iter().any(|(k, _)| k == "hook");
 
     // 1. Check optional downstream post-norm epilogue hook on `y` (`epilogue="plain"`, no hook yet).
@@ -678,8 +693,8 @@ fn try_fuse_mhc_stream_mix_squares(
     grid: &TileGrid,
 ) -> Option<Replacement> {
     let RowHookCtx { graph, index, target, options, claimed } = ctx;
-    let is_backward = attr_bool(orig_attrs, "backward", false);
-    let already_squares = attr_bool(orig_attrs, "emit_squares", false);
+    let is_backward = opt_attr_bool(orig_attrs, "backward", false)?;
+    let already_squares = opt_attr_bool(orig_attrs, "emit_squares", false)?;
     let anchor_node = graph.node(anchor_id);
     if is_backward || already_squares || anchor_node.results.len() != 1 {
         return None;
@@ -839,7 +854,7 @@ fn try_hook_mhc_collapsed_bwd(
     parted_grid: &TileGrid,
 ) -> Option<Replacement> {
     let RowHookCtx { graph, index, target, options, claimed } = ctx;
-    if !attr_bool(orig_attrs, "backward", false) {
+    if !opt_attr_bool(orig_attrs, "backward", false)? {
         return None;
     }
     let streams = orig_attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {

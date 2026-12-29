@@ -494,6 +494,47 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         assert!(rep.results[0].value.is_none(), "private dx slot should be auxiliary");
         assert_eq!(rep.results[2].value, Some(out));
         compile_admitted_replacement(target, rep);
+
+        // 1b. `Reshape(Broadcast([2048] -> [1024, 4, 2048], dims=[2])) -> [1024, 8192]` uses the
+        //     unified `broadcast_to_index` path to map directly to `col: Periodic(2048)`.
+        let mut grb = Graph::default();
+        let rbx = add_param(&mut grb, 0, Shape::new(FusionDtype::Bf16, [1024, 8192]));
+        let rbdy = add_param(&mut grb, 1, Shape::new(FusionDtype::Bf16, [1024, 8192]));
+        let rbstat = add_param(&mut grb, 2, Shape::new(FusionDtype::F32, [1024]));
+        let rbw = add_param(&mut grb, 3, Shape::new(FusionDtype::Bf16, [8192]));
+        let rb_chan = add_param(&mut grb, 4, Shape::new(FusionDtype::Bf16, [2048]));
+        let rb_bwd = add_node(
+            &mut grb,
+            Op::Composite {
+                name: "rime.row_norm_bwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![rbx, rbdy, rbstat, rbw],
+            vec![
+                Shape::new(FusionDtype::Bf16, [1024, 8192]),
+                Shape::new(FusionDtype::F32, [64, 8192]),
+            ],
+        );
+        let rb_b = add_node(
+            &mut grb,
+            Op::Broadcast { dims: vec![2] },
+            vec![rb_chan],
+            vec![Shape::new(FusionDtype::Bf16, [1024, 4, 2048])],
+        )[0];
+        let rb_r = add_node(&mut grb, Op::Reshape, vec![rb_b], vec![Shape::new(FusionDtype::Bf16, [1024, 8192])])[0];
+        let rb_out = add_node(&mut grb, Op::Binary(BinaryOp::Add), vec![rb_bwd[0], rb_r], vec![Shape::new(FusionDtype::Bf16, [1024, 8192])])[0];
+        grb.outputs = vec![rb_out, rb_bwd[1]];
+        let rb_plan = rewrite_graph_admitted(&grb, target, &opts).expect("admit Reshape(Broadcast) periodic col");
+        assert_eq!(rb_plan.replacements.len(), 1);
+        assert_eq!(rb_plan.replacements[0].operands.len(), 5);
+        assert_eq!(rb_plan.replacements[0].operands[4].value, Some(rb_chan));
+        assert_eq!(rb_plan.replacements[0].operands[4].composite_dims, vec![2048]);
+        compile_admitted_replacement(target, &rb_plan.replacements[0]);
     }
 
     // 2. Pre-norm residual `Add` -> `rime.row_norm_fwd(residual="add")` (escaping residual +
@@ -678,7 +719,23 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
             vec![s_priv, wn],
             vec![Shape::new(FusionDtype::Bf16, [256, 512]), Shape::new(FusionDtype::F32, [256])],
         );
-        g_neg.outputs = vec![n_tot[0], n_cyc[0], n_priv[0]];
+        // Guard 4: mistyped residual attribute (`I64(1)`) must NOT be treated as absent/overwritten.
+        let s_bad = add_node(&mut g_neg, Op::Binary(BinaryOp::Add), vec![xn, bn], vec![Shape::new(FusionDtype::Bf16, [256, 512])])[0];
+        let n_bad = add_node(
+            &mut g_neg,
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("residual".into(), AttrVal::I64(1)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![s_bad, wn],
+            vec![Shape::new(FusionDtype::Bf16, [256, 512]), Shape::new(FusionDtype::F32, [256])],
+        );
+        g_neg.outputs = vec![n_tot[0], n_cyc[0], n_priv[0], n_bad[0]];
         let plan_neg = rewrite_graph_admitted(&g_neg, target, &opts).expect("negative residual add guards");
         assert!(plan_neg.replacements.is_empty(), "none of the guarded norms should fuse: {:?}", plan_neg.replacements);
     }

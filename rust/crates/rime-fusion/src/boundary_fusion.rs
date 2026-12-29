@@ -1968,6 +1968,82 @@ fn flip_gemm_b_layout_attrs(
     Some(attrs)
 }
 
+#[derive(Clone, Copy)]
+enum TransposeReader {
+    Committed(usize),
+    Unclaimed(NodeId),
+}
+
+fn lift_transpose_reader(
+    graph: &Graph,
+    replacements: &[Replacement],
+    reader: TransposeReader,
+) -> Option<Replacement> {
+    match reader {
+        TransposeReader::Committed(ri) => Some(replacements[ri].clone()),
+        TransposeReader::Unclaimed(uid) => {
+            let node = graph.node(uid);
+            let Op::Composite { name, version: 1, attrs } = &node.op else {
+                return None;
+            };
+            Some(Replacement::new(
+                uid,
+                vec![uid],
+                name.clone(),
+                attrs.clone(),
+                graph.bound_slots(&node.operands),
+                graph.bound_slots(&node.results),
+                0.0,
+            ))
+        }
+    }
+}
+
+/// Validates and rewrites B-weight operand slots (`b_pairs`: `(old_t, new_w)` per part) on a
+/// normalized `rime.gemm` / `rime.grouped_gmm` replacement, flipping `"b_layout"`, rechecking
+/// native accumulator & `inplace_side` aliasing, and gating through `admit`.
+#[allow(clippy::too_many_arguments)]
+fn rewrite_gemm_b_slots(
+    graph: &Graph,
+    index: &GraphIndex,
+    mut rep: Replacement,
+    expected_name: &str,
+    grouped: bool,
+    b_pairs: &[(ValueId, ValueId)],
+    extra_replaced: &[NodeId],
+    saved_seconds: f64,
+    admit: &dyn Fn(&Replacement) -> bool,
+) -> Option<Replacement> {
+    if rep.composite_name != expected_name {
+        return None;
+    }
+    let (b_kn, b_parts) = parse_gemm_transpose_attrs(&rep.attrs, grouped)?;
+    let n_parts = usize::from(b_parts);
+    if b_pairs.len() != n_parts || rep.operands.len() < 1 + n_parts {
+        return None;
+    }
+    if (0..n_parts).any(|k| rep.operands[1 + k].value != Some(b_pairs[k].0))
+        || rep.operands.iter().enumerate().any(|(i, s)| {
+            !(1..=n_parts).contains(&i)
+                && s.value.is_some_and(|v| b_pairs.iter().any(|&(old, _)| old == v))
+        })
+    {
+        return None;
+    }
+    for (k, &(_, new_w)) in b_pairs.iter().enumerate() {
+        rep.operands[1 + k] = bound_slot(graph, new_w);
+    }
+    rep.attrs = flip_gemm_b_layout_attrs(&rep.attrs, !b_kn, &rep.operands)?;
+    if !extra_replaced.is_empty() {
+        rep.replaced_nodes.extend_from_slice(extra_replaced);
+        rep.replaced_nodes
+            .sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        rep.replaced_nodes.dedup();
+    }
+    rep.estimated_saved_seconds += saved_seconds;
+    admit(&rep).then_some(rep)
+}
+
 /// Unwraps single- and multi-consumer weight `Op::Transpose` ops across both already-committed
 /// `rime.gemm` / `rime.grouped_gmm` `Replacement`s and remaining unclaimed composites (including
 /// `b_parts=2` pairs and coordinate-free `prologue_b` weights), committing each transpose group
@@ -1981,161 +2057,111 @@ pub(crate) fn fuse_gemm_weight_transposes(
     claimed: &mut HashSet<NodeId>,
     replacements: &mut Vec<Replacement>,
 ) {
-    // Pass 1: `b_parts == 2` composites reading two DISTINCT private transposes `(t0, t1)`.
-    // (Shared `t0 == t1` or multi-consumer single-part transposes are handled by Pass 2.)
-    let match_distinct_b_parts = |b0: ValueId,
-                                  b1: ValueId,
-                                  b_kn: bool,
-                                  grouped: bool,
-                                  sole_nid: Option<NodeId>,
-                                  sole_ri: Option<usize>,
-                                  claimed: &HashSet<NodeId>,
-                                  replacements: &[Replacement]|
-     -> Option<(ValueId, NodeId, ValueId, NodeId, bool, u64)> {
-        if b0 == b1 {
-            return None;
+    // Pass 1: `b_parts == 2` composites (committed or unclaimed) reading two DISTINCT private
+    // transposes `(b0, b1)`. Shared `b0 == b1` and all single-part transposes run in Pass 2.
+    let dual_readers: Vec<TransposeReader> = (0..replacements.len())
+        .map(TransposeReader::Committed)
+        .chain(
+            graph
+                .nodes
+                .iter()
+                .filter(|n| !claimed.contains(&n.id))
+                .map(|n| TransposeReader::Unclaimed(n.id)),
+        )
+        .collect();
+    for reader in dual_readers {
+        if let TransposeReader::Unclaimed(uid) = reader
+            && claimed.contains(&uid)
+        {
+            continue;
         }
+        let Some(rep) = lift_transpose_reader(graph, replacements, reader) else {
+            continue;
+        };
+        let grouped = match rep.composite_name.as_str() {
+            "rime.gemm" => false,
+            "rime.grouped_gmm" => true,
+            _ => continue,
+        };
+        let Some((b_kn, 2)) = parse_gemm_transpose_attrs(&rep.attrs, grouped) else {
+            continue;
+        };
+        if rep.operands.len() < 3 {
+            continue;
+        }
+        let (Some(b0), Some(b1)) = (rep.operands[1].value, rep.operands[2].value) else {
+            continue;
+        };
+        if b0 == b1 {
+            continue;
+        }
+        let (w0, _, Some(tid0), bytes0) =
+            unwrap_gemm_b_transpose(graph, index, claimed, b0, b_kn, grouped)
+        else {
+            continue;
+        };
+        let (w1, _, Some(tid1), bytes1) =
+            unwrap_gemm_b_transpose(graph, index, claimed, b1, b_kn, grouped)
+        else {
+            continue;
+        };
+        let sole_nid = match reader {
+            TransposeReader::Unclaimed(uid) => Some(uid),
+            TransposeReader::Committed(_) => None,
+        };
+        let sole_ri = match reader {
+            TransposeReader::Committed(ri) => Some(ri),
+            TransposeReader::Unclaimed(_) => None,
+        };
         let sole_live = |t_val: ValueId| -> bool {
             !index.is_graph_output(t_val)
                 && !index
                     .users_of(t_val)
                     .iter()
                     .any(|&u| !claimed.contains(&u) && Some(u) != sole_nid)
-                && !replacements.iter().enumerate().any(|(ri, rep)| {
-                    Some(ri) != sole_ri && rep.operands.iter().any(|s| s.value == Some(t_val))
+                && !replacements.iter().enumerate().any(|(ri, r)| {
+                    Some(ri) != sole_ri && r.operands.iter().any(|s| s.value == Some(t_val))
                 })
         };
-        let (w0, new_b_kn, Some(tid0), bytes0) =
-            unwrap_gemm_b_transpose(graph, index, claimed, b0, b_kn, grouped)
-        else {
-            return None;
-        };
-        let (w1, _, Some(tid1), bytes1) =
-            unwrap_gemm_b_transpose(graph, index, claimed, b1, b_kn, grouped)
-        else {
-            return None;
-        };
         if w0 == b1 || w1 == b0 || !sole_live(b0) || !sole_live(b1) {
-            return None;
-        }
-        Some((w0, tid0, w1, tid1, new_b_kn, bytes0.saturating_add(bytes1)))
-    };
-
-    // 1a. Existing `b_parts == 2` replacements in `replacements`.
-    for ri in 0..replacements.len() {
-        let grouped = match replacements[ri].composite_name.as_str() {
-            "rime.gemm" => false,
-            "rime.grouped_gmm" => true,
-            _ => continue,
-        };
-        let Some((b_kn, 2)) = parse_gemm_transpose_attrs(&replacements[ri].attrs, grouped) else {
-            continue;
-        };
-        if replacements[ri].operands.len() < 3 {
             continue;
         }
-        let (Some(b0), Some(b1)) =
-            (replacements[ri].operands[1].value, replacements[ri].operands[2].value)
-        else {
-            continue;
+        let extra_replaced: &[NodeId] = match reader {
+            TransposeReader::Unclaimed(_) => &[tid0, tid1],
+            TransposeReader::Committed(_) => &[],
         };
-        if replacements[ri]
-            .operands
-            .iter()
-            .enumerate()
-            .any(|(i, s)| i != 1 && i != 2 && (s.value == Some(b0) || s.value == Some(b1)))
-        {
-            continue;
-        }
-        let Some((w0, tid0, w1, tid1, new_b_kn, total_bytes)) = match_distinct_b_parts(
-            b0, b1, b_kn, grouped, None, Some(ri), claimed, replacements,
+        let expected_name = rep.composite_name.clone();
+        let saved_seconds =
+            saved_kernel_dram_seconds(target, bytes0.saturating_add(bytes1).saturating_mul(2), 2);
+        let Some(cand) = rewrite_gemm_b_slots(
+            graph,
+            index,
+            rep,
+            &expected_name,
+            grouped,
+            &[(b0, w0), (b1, w1)],
+            extra_replaced,
+            saved_seconds,
+            admit,
         ) else {
             continue;
         };
-        let mut updated = replacements[ri].clone();
-        updated.operands[1] = bound_slot(graph, w0);
-        updated.operands[2] = bound_slot(graph, w1);
-        let Some(new_attrs) = flip_gemm_b_layout_attrs(&updated.attrs, new_b_kn, &updated.operands) else {
-            continue;
-        };
-        updated.attrs = new_attrs;
-        updated.estimated_saved_seconds +=
-            saved_kernel_dram_seconds(target, total_bytes.saturating_mul(2), 2);
-        if !admit(&updated) {
-            continue;
-        }
         let erased = [(tid0, b0, w0), (tid1, b1, w1)];
-        let rebinds = [(updated.anchor, b0, w0), (updated.anchor, b1, w1)];
-        if commit_group(&erased, &rebinds, &[]) {
-            claimed.insert(tid0);
-            claimed.insert(tid1);
-            replacements[ri] = updated;
-        }
-    }
-
-    // 1b. Unclaimed `b_parts == 2` composites in `graph.nodes`.
-    for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        let Op::Composite { name, version: 1, attrs } = &node.op else {
-            continue;
-        };
-        let grouped = match name.as_str() {
-            "rime.gemm" => false,
-            "rime.grouped_gmm" => true,
-            _ => continue,
-        };
-        let Some((b_kn, 2)) = parse_gemm_transpose_attrs(attrs, grouped) else {
-            continue;
-        };
-        if node.operands.len() < 3 {
-            continue;
-        }
-        let (b0, b1) = (node.operands[1], node.operands[2]);
-        if node
-            .operands
-            .iter()
-            .enumerate()
-            .any(|(i, &v)| i != 1 && i != 2 && (v == b0 || v == b1))
-        {
-            continue;
-        }
-        let Some((w0, tid0, w1, tid1, new_b_kn, total_bytes)) = match_distinct_b_parts(
-            b0, b1, b_kn, grouped, Some(node.id), None, claimed, replacements,
-        ) else {
-            continue;
-        };
-        let mut operands = bound_slots(graph, &node.operands);
-        operands[1] = bound_slot(graph, w0);
-        operands[2] = bound_slot(graph, w1);
-        let Some(new_attrs) = flip_gemm_b_layout_attrs(attrs, new_b_kn, &operands) else {
-            continue;
-        };
-        let mut replaced_nodes = vec![tid0, tid1, node.id];
-        replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-        let cand = Replacement {
-            anchor: node.id,
-            replaced_nodes,
-            composite_name: name.clone(),
-            attrs: new_attrs,
-            operands,
-            results: bound_slots(graph, &node.results),
-            estimated_saved_seconds: saved_kernel_dram_seconds(
-                target,
-                total_bytes.saturating_mul(2),
-                2,
-            ),
-            model_flops: 0.0,
-            hardware_flops: 0.0,
-        };
-        if !admit(&cand) {
-            continue;
-        }
-        let erased = [(tid0, b0, w0), (tid1, b1, w1)];
-        if commit_group(&erased, &[], std::slice::from_ref(&cand)) {
-            claimed.extend(cand.replaced_nodes.iter().copied());
-            replacements.push(cand);
+        match reader {
+            TransposeReader::Committed(ri) => {
+                let rebinds = [(cand.anchor, b0, w0), (cand.anchor, b1, w1)];
+                if commit_group(&erased, &rebinds, &[]) {
+                    claimed.insert(tid0);
+                    claimed.insert(tid1);
+                    replacements[ri] = cand;
+                }
+            }
+            TransposeReader::Unclaimed(_) => {
+                if commit_group(&erased, &[], std::slice::from_ref(&cand)) {
+                    claimed.extend(cand.replaced_nodes.iter().copied());
+                    replacements.push(cand);
+                }
+            }
         }
     }
 
@@ -2164,11 +2190,14 @@ pub(crate) fn fuse_gemm_weight_transposes(
             continue;
         }
 
-        let existing_idxs: Vec<usize> = replacements
+        let mut readers: Vec<TransposeReader> = replacements
             .iter()
             .enumerate()
             .filter_map(|(ri, rep)| {
-                rep.operands.iter().any(|s| s.value == Some(t_val)).then_some(ri)
+                rep.operands
+                    .iter()
+                    .any(|s| s.value == Some(t_val))
+                    .then_some(TransposeReader::Committed(ri))
             })
             .collect();
         let mut unclaimed_nids: Vec<NodeId> = index
@@ -2179,164 +2208,56 @@ pub(crate) fn fuse_gemm_weight_transposes(
             .collect();
         unclaimed_nids.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
         unclaimed_nids.dedup();
-
-        let total_consumers = existing_idxs.len() + unclaimed_nids.len();
-        if total_consumers == 0 {
+        let single_unclaimed = readers.is_empty() && unclaimed_nids.len() == 1;
+        readers.extend(unclaimed_nids.into_iter().map(TransposeReader::Unclaimed));
+        if readers.is_empty() {
             continue;
         }
 
         let bytes = graph.value_shape(t_val).byte_size().unwrap_or(0);
         let saved_seconds = saved_kernel_dram_seconds(target, bytes.saturating_mul(2), 1);
-        let w_slot = bound_slot(graph, w_val);
-        let single_unclaimed = existing_idxs.is_empty() && unclaimed_nids.len() == 1;
-
-        let mut existing_updates: Vec<(usize, Replacement)> = Vec::with_capacity(existing_idxs.len());
-        let mut new_reps: Vec<Replacement> = Vec::with_capacity(unclaimed_nids.len());
-        let mut rebinds: Vec<(NodeId, ValueId, ValueId)> = Vec::with_capacity(existing_idxs.len());
-        let mut credited = false;
+        let mut existing_updates: Vec<(usize, Replacement)> = Vec::new();
+        let mut new_reps: Vec<Replacement> = Vec::new();
+        let mut rebinds: Vec<(NodeId, ValueId, ValueId)> = Vec::new();
         let mut all_ok = true;
 
-        for ri in existing_idxs {
-            let rep = &replacements[ri];
-            if rep.composite_name != expected_name {
-                all_ok = false;
-                break;
-            }
-            let Some((b_kn, b_parts)) = parse_gemm_transpose_attrs(&rep.attrs, grouped_tr) else {
+        for (idx, reader) in readers.into_iter().enumerate() {
+            let Some(rep) = lift_transpose_reader(graph, replacements, reader) else {
                 all_ok = false;
                 break;
             };
-            let valid_slots = match b_parts {
-                1 => {
-                    rep.operands.len() >= 2
-                        && rep.operands[1].value == Some(t_val)
-                        && rep
-                            .operands
-                            .iter()
-                            .enumerate()
-                            .all(|(i, s)| i == 1 || s.value != Some(t_val))
-                }
-                2 => {
-                    rep.operands.len() >= 3
-                        && rep.operands[1].value == Some(t_val)
-                        && rep.operands[2].value == Some(t_val)
-                        && rep
-                            .operands
-                            .iter()
-                            .enumerate()
-                            .all(|(i, s)| i == 1 || i == 2 || s.value != Some(t_val))
-                }
-                _ => false,
-            };
-            if !valid_slots {
-                all_ok = false;
-                break;
-            }
-            let mut updated = rep.clone();
-            updated.operands[1] = w_slot.clone();
-            if b_parts == 2 {
-                updated.operands[2] = w_slot.clone();
-            }
-            let Some(new_attrs) =
-                flip_gemm_b_layout_attrs(&updated.attrs, !b_kn, &updated.operands)
-            else {
+            let Some((_, b_parts)) = parse_gemm_transpose_attrs(&rep.attrs, grouped_tr) else {
                 all_ok = false;
                 break;
             };
-            updated.attrs = new_attrs;
-            if !credited {
-                updated.estimated_saved_seconds += saved_seconds;
-                credited = true;
-            }
-            if !admit(&updated) {
-                all_ok = false;
-                break;
-            }
-            rebinds.push((updated.anchor, t_val, w_val));
-            existing_updates.push((ri, updated));
-        }
-        if !all_ok {
-            continue;
-        }
-
-        for uid in unclaimed_nids {
-            let unode = graph.node(uid);
-            let Op::Composite { name, version: 1, attrs } = &unode.op else {
-                all_ok = false;
-                break;
-            };
-            if name != expected_name {
-                all_ok = false;
-                break;
-            }
-            let Some((b_kn, b_parts)) = parse_gemm_transpose_attrs(attrs, grouped_tr) else {
-                all_ok = false;
-                break;
-            };
-            let valid_slots = match b_parts {
-                1 => {
-                    unode.operands.len() >= 2
-                        && unode.operands[1] == t_val
-                        && unode
-                            .operands
-                            .iter()
-                            .enumerate()
-                            .all(|(i, &v)| i == 1 || v != t_val)
-                }
-                2 => {
-                    unode.operands.len() >= 3
-                        && unode.operands[1] == t_val
-                        && unode.operands[2] == t_val
-                        && unode
-                            .operands
-                            .iter()
-                            .enumerate()
-                            .all(|(i, &v)| i == 1 || i == 2 || v != t_val)
-                }
-                _ => false,
-            };
-            if !valid_slots {
-                all_ok = false;
-                break;
-            }
-            let mut operands = bound_slots(graph, &unode.operands);
-            operands[1] = w_slot.clone();
-            if b_parts == 2 {
-                operands[2] = w_slot.clone();
-            }
-            let Some(new_attrs) = flip_gemm_b_layout_attrs(attrs, !b_kn, &operands) else {
-                all_ok = false;
-                break;
-            };
-            let replaced_nodes = if single_unclaimed {
-                let mut nodes = vec![tid, uid];
-                nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-                nodes
+            let pairs: &[(ValueId, ValueId)] = if b_parts == 2 {
+                &[(t_val, w_val), (t_val, w_val)]
             } else {
-                vec![uid]
+                &[(t_val, w_val)]
             };
-            let cand_saved = if !credited {
-                credited = true;
-                saved_seconds
-            } else {
-                0.0
-            };
-            let cand = Replacement {
-                anchor: uid,
-                replaced_nodes,
-                composite_name: name.clone(),
-                attrs: new_attrs,
-                operands,
-                results: bound_slots(graph, &unode.results),
-                estimated_saved_seconds: cand_saved,
-                model_flops: 0.0,
-                hardware_flops: 0.0,
-            };
-            if !admit(&cand) {
+            let extra_replaced: &[NodeId] = if single_unclaimed { &[tid] } else { &[] };
+            let credit = if idx == 0 { saved_seconds } else { 0.0 };
+            let Some(cand) = rewrite_gemm_b_slots(
+                graph,
+                index,
+                rep,
+                expected_name,
+                grouped_tr,
+                pairs,
+                extra_replaced,
+                credit,
+                admit,
+            ) else {
                 all_ok = false;
                 break;
+            };
+            match reader {
+                TransposeReader::Committed(ri) => {
+                    rebinds.push((cand.anchor, t_val, w_val));
+                    existing_updates.push((ri, cand));
+                }
+                TransposeReader::Unclaimed(_) => new_reps.push(cand),
             }
-            new_reps.push(cand);
         }
         if !all_ok {
             continue;
