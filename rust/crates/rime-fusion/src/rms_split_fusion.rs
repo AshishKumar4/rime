@@ -41,7 +41,7 @@ use crate::boundary_fusion::{
 };
 use crate::hook_build::CompiledHook;
 use crate::ir::{
-    AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
+    AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, RowLaunchAttrs, SlotShape, ValueId,
 };
 use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
@@ -220,10 +220,7 @@ fn match_splittable_row_norm(
     let mut has_total = false;
     let mut emit_msq = false;
     let mut eps = 1e-6_f64;
-    let mut accurate = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut row_width_hint = 0u32;
+    let mut launch = RowLaunchAttrs::default();
 
     for (k, v) in attrs {
         match k.as_str() {
@@ -296,23 +293,11 @@ fn match_splittable_row_norm(
                 let AttrVal::F64(f) = v else { return None };
                 eps = *f;
             }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
+            other => {
+                if !launch.parse_attr(other, v, true, true)? {
+                    return None;
+                }
             }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
-            }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            "row_width_hint" => {
-                let AttrVal::I64(x) = v else { return None };
-                row_width_hint = u32::try_from(*x).ok()?;
-            }
-            _ => return None,
         }
     }
 
@@ -412,10 +397,10 @@ fn match_splittable_row_norm(
         weight_period,
         inject_group_size,
         eps,
-        accurate,
-        uses_pdl,
-        threads_per_block,
-        row_width_hint,
+        accurate: launch.accurate,
+        uses_pdl: launch.uses_pdl,
+        threads_per_block: launch.threads_per_block,
+        row_width_hint: launch.row_width_hint,
     })
 }
 
@@ -1649,74 +1634,8 @@ fn match_gated_read(
     if node.operands.len() < 2 || node.results.is_empty() || node.operands[1] != consumed_val {
         return None;
     }
-    let mut ways = 0u32;
-    let mut backward = false;
-    let mut run_cols = 0u32;
-    let mut has_other = false;
-    let mut hook_text: Option<&str> = None;
-    let mut hook_outs_text: Option<&str> = None;
-    let mut accurate = false;
-    let mut uses_pdl = false;
-    let mut threads_per_block = 0u32;
-    let mut row_width_hint = 0u32;
-    for (k, v) in attrs {
-        match k.as_str() {
-            "ways" => {
-                let AttrVal::I64(x) = v else { return None };
-                ways = u32::try_from(*x).ok()?;
-            }
-            "backward" => {
-                let AttrVal::Bool(b) = v else { return None };
-                backward = *b;
-            }
-            "run_cols" => {
-                let AttrVal::I64(x) = v else { return None };
-                run_cols = u32::try_from(*x).ok()?;
-            }
-            "has_other" => {
-                let AttrVal::Bool(b) = v else { return None };
-                has_other = *b;
-            }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
-            }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                uses_pdl = *b;
-            }
-            "threads_per_block" => {
-                let AttrVal::I64(x) = v else { return None };
-                threads_per_block = u32::try_from(*x).ok()?;
-            }
-            "row_width_hint" => {
-                let AttrVal::I64(x) = v else { return None };
-                row_width_hint = u32::try_from(*x).ok()?;
-            }
-            "hook" => {
-                let AttrVal::Str(s) = v else { return None };
-                hook_text = Some(s.as_str());
-            }
-            "hook_outs" => {
-                let AttrVal::Str(s) = v else { return None };
-                hook_outs_text = Some(s.as_str());
-            }
-            "streams_prologue" => return None,
-            _ => return None,
-        }
-    }
-    if ways == 0 {
-        return None;
-    }
-    let cotangent = match (hook_text, hook_outs_text) {
-        (None, None) => None,
-        (Some(text), Some(outs_str)) if backward => {
-            let prog = HookProgram::parse(text).ok()?;
-            let outs = CollapsedHookOut::parse_list(outs_str, &prog, ways).ok()?;
-            Some((prog, outs))
-        }
-        _ => return None,
-    };
+    let parsed = crate::row_hook_fusion::parse_gated_read_attrs(attrs, false)?;
+    let (ways, backward, run_cols, has_other) = (parsed.ways, parsed.backward, parsed.run_cols, parsed.has_other);
     if !backward && (has_other || node.operands.len() != 2 || node.results.len() != 1) {
         return None;
     }
@@ -1746,11 +1665,11 @@ fn match_gated_read(
         backward,
         run_cols,
         has_other,
-        cotangent,
-        accurate,
-        uses_pdl,
-        threads_per_block,
-        row_width_hint,
+        cotangent: parsed.cotangent,
+        accurate: parsed.accurate,
+        uses_pdl: parsed.uses_pdl,
+        threads_per_block: parsed.threads_per_block,
+        row_width_hint: parsed.row_width_hint,
         rows,
         cols,
     })

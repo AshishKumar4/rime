@@ -4534,6 +4534,14 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        if matches!(sm, TargetSm::Sm80 | TargetSm::Sm100a) {
+            let mg40 = emit_decode_merge_ptx(DecodeMergeSpec {
+                target_sm: sm, io_dtype: ReductionIoDType::Bf16, splits: 40, value_dim: 128, heads: 32,
+                sinks: Some(Sinks::Query), carried: Some(Carried { values: true }), gate: None, accurate: false, uses_pdl: pdl,
+            })
+            .unwrap();
+            check_clean_cubin("attn_s4_decode_merge_sp40", &mg40, sm, &mg40.module.kernels[0].name, ptxas, &scratch, &mut report);
+        }
     }
 
     // Absorbed MLA `Dqk=576 (512+64), Dv=512` on Blackwell B300 + tight-SMEM auto prefill on L4 (`sm_89`).

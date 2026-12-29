@@ -5,7 +5,8 @@
 
 use rime_fusion::RewriteOptions;
 use rime_fusion::ir::{
-    AttrVal, BinaryOp, DotDims, Dtype as FusionDtype, Graph, Op, ScalarConst, Shape, UnaryOp, ValueId,
+    AttrVal, BinaryOp, CompareOp, DotDims, Dtype as FusionDtype, Graph, Op, ScalarConst, Shape,
+    UnaryOp, ValueId,
 };
 use rime_xla::compile::compile_kernel;
 use rime_xla::fusion_wire::{plan_replacement, rewrite_graph_admitted};
@@ -1920,11 +1921,19 @@ fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
     }
 }
 
+fn mul_side_bf16_hook(idx: rime_ptx::codegen::hooks::Index) -> String {
+    use rime_ptx::codegen::hooks::{Binary as HookBin, Builder as HookBuilder, Dtype as HookDt};
+    let mut pb = HookBuilder::new(1);
+    let l0 = pb.lane(0).unwrap();
+    let s0 = pb.side(HookDt::Bf16, idx).unwrap();
+    let prod = pb.binary(HookBin::Mul, l0, s0).unwrap();
+    pb.output(prod, HookDt::Bf16).unwrap();
+    pb.finish().unwrap().canonical()
+}
+
 #[test]
 fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
-    use rime_ptx::codegen::hooks::{
-        Binary as HookBin, Builder as HookBuilder, Dtype as HookDt, Index as HookIdx,
-    };
+    use rime_ptx::codegen::hooks::Index as HookIdx;
     let target = DeviceTarget {
         sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
         sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
@@ -1944,14 +1953,7 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
         )[0]
     };
 
-    let pro_b_col_scale = {
-        let mut pb = HookBuilder::new(1);
-        let l0 = pb.lane(0).unwrap();
-        let s0 = pb.side(HookDt::Bf16, HookIdx::COL).unwrap();
-        let prod = pb.binary(HookBin::Mul, l0, s0).unwrap();
-        pb.output(prod, HookDt::Bf16).unwrap();
-        pb.finish().unwrap().canonical()
-    };
+    let pro_b_col_scale = mul_side_bf16_hook(HookIdx::COL);
     let build_step128_tgmm = |x_dt: FusionDtype| {
         let mut g = Graph::default();
         let dy = add_param(&mut g, 0, Shape::new(FusionDtype::F8E4M3Fn, [256, 256]));
@@ -2275,5 +2277,173 @@ fn grouped_tgmm_prologues_and_scaled_epilogue_e2e() {
         // 6c. Pre-existing `prologue_b` hook side buffer: valid `Bf16[512]` vs malformed `F32[16]`.
         assert_eq!(rime_fusion::rewrite_graph(&build_pre_pro_b_tgmm(Shape::new(FusionDtype::Bf16, [512])).0, sm103, &no_cost).replacements.len(), 1);
         assert!(rime_fusion::rewrite_graph(&build_pre_pro_b_tgmm(Shape::new(FusionDtype::F32, [16])).0, sm103, &no_cost).replacements.is_empty());
+    }
+}
+
+#[test]
+fn rows_gated_read_gather_row_and_channel_scan_e2e() {
+    use rime_ptx::codegen::hooks::Index as HookIdx;
+    let target = DeviceTarget {
+        sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
+    };
+    let cm02 = RewriteOptions::default();
+
+    // 1. `rime.gated_read`: contiguous backward `d_streams + d_res` -> native vectorized
+    //    `has_other=true`; backward with existing `streams_prologue` side -> splices cotangent
+    //    side before prologue side; forward `Convert(F32 -> Bf16)` -> `streams_prologue=`.
+    {
+        // 1a. Native `has_other=true` backward.
+        let mut g = Graph::default();
+        let up = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [128, 1024]));
+        let st = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [128, 1024]));
+        let dr = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [128, 256]));
+        let oth = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [128, 4, 256]));
+        let gr = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![("ways".into(), AttrVal::I64(4)), ("backward".into(), AttrVal::Bool(true))],
+            },
+            vec![up, st, dr],
+            vec![Shape::new(FusionDtype::Bf16, [128, 1024]), Shape::new(FusionDtype::Bf16, [128, 1024])],
+        );
+        let ds3 = add_node(&mut g, Op::Reshape, vec![gr[1]], vec![Shape::new(FusionDtype::Bf16, [128, 4, 256])])[0];
+        let sum = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![ds3, oth], vec![Shape::new(FusionDtype::Bf16, [128, 4, 256])])[0];
+        g.outputs = vec![gr[0], sum];
+        let plan = rewrite_graph_admitted(&g, target, &cm02).expect("gated_read bwd has_other");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, v)| k == "has_other" && *v == AttrVal::Bool(true)));
+        assert!(!rep.attrs.iter().any(|(k, _)| k == "hook"));
+        compile_admitted_replacement(target, rep);
+
+        // 1b. Backward with existing `streams_prologue` side + cotangent side splices in ABI order.
+        let pro_str = mul_side_bf16_hook(HookIdx::ELEMENT);
+        let mut g2 = Graph::default();
+        let up2 = add_param(&mut g2, 0, Shape::new(FusionDtype::Bf16, [64, 1024]));
+        let st2 = add_param(&mut g2, 1, Shape::new(FusionDtype::Bf16, [64, 1024]));
+        let dr2 = add_param(&mut g2, 2, Shape::new(FusionDtype::Bf16, [64, 256]));
+        let pro_s = add_param(&mut g2, 3, Shape::new(FusionDtype::Bf16, [64, 1024]));
+        let cot_s = add_param(&mut g2, 4, Shape::new(FusionDtype::Bf16, [64, 4, 256]));
+        let gr2 = add_node(
+            &mut g2,
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![
+                    ("ways".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                    ("streams_prologue".into(), AttrVal::Str(pro_str)),
+                ],
+            },
+            vec![up2, st2, dr2, pro_s],
+            vec![Shape::new(FusionDtype::Bf16, [64, 1024]), Shape::new(FusionDtype::Bf16, [64, 1024])],
+        );
+        let ds2 = add_node(&mut g2, Op::Reshape, vec![gr2[1]], vec![Shape::new(FusionDtype::Bf16, [64, 4, 256])])[0];
+        let sum2 = add_node(&mut g2, Op::Binary(BinaryOp::Add), vec![ds2, cot_s], vec![Shape::new(FusionDtype::Bf16, [64, 4, 256])])[0];
+        g2.outputs = vec![gr2[0], sum2];
+        let plan2 = rewrite_graph_admitted(&g2, target, &cm02).expect("gated_read bwd cot+pro splice");
+        let [rep2] = &plan2.replacements[..] else { panic!("expected 1 replacement: {plan2:?}") };
+        assert_eq!(
+            rep2.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![
+                Some(up2), Some(st2), Some(dr2),
+                Some(cot_s), Some(cot_s), Some(cot_s), Some(cot_s),
+                Some(pro_s),
+            ]
+        );
+        compile_admitted_replacement(target, rep2);
+
+        // 1c. Forward `Convert(F32 -> Bf16)` absorbed into `streams_prologue=`.
+        let mut gf = Graph::default();
+        let upf = add_param(&mut gf, 0, Shape::new(FusionDtype::Bf16, [512, 1024]));
+        let st_f32 = add_param(&mut gf, 1, Shape::new(FusionDtype::F32, [512, 1024]));
+        let st_bf = add_node(&mut gf, Op::Convert, vec![st_f32], vec![Shape::new(FusionDtype::Bf16, [512, 1024])])[0];
+        let outf = add_node(
+            &mut gf,
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![("ways".into(), AttrVal::I64(4)), ("backward".into(), AttrVal::Bool(false))],
+            },
+            vec![upf, st_bf],
+            vec![Shape::new(FusionDtype::Bf16, [512, 256])],
+        )[0];
+        gf.outputs = vec![outf];
+        let planf = rewrite_graph_admitted(&gf, target, &cm02).expect("gated_read fwd streams_prologue");
+        let [repf] = &planf.replacements[..] else { panic!("expected 1 replacement: {planf:?}") };
+        assert!(repf.attrs.iter().any(|(k, _)| k == "streams_prologue"));
+        compile_admitted_replacement(target, repf);
+    }
+
+    // 2. `rime.gather_row(kind="gather_sum")` + `Convert(Bf16, Add(out_f32, Convert(F32, init_bf16)))`
+    //    -> `has_initial=true, output_dtype="bf16"` compiles cleanly through Stage 4.
+    {
+        let mut g = Graph::default();
+        let rows = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [256, 512]));
+        let tbl = add_param(&mut g, 1, Shape::new(FusionDtype::S32, [128, 4]));
+        let wgt = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [128, 4]));
+        let init_bf = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [128, 512]));
+        let gs = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.gather_row".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("gather_sum".into())),
+                    ("routes".into(), AttrVal::I64(4)),
+                    ("output_dtype".into(), AttrVal::Str("f32".into())),
+                ],
+            },
+            vec![rows, tbl, wgt],
+            vec![Shape::new(FusionDtype::F32, [128, 512])],
+        )[0];
+        let init_f32 = add_node(&mut g, Op::Convert, vec![init_bf], vec![Shape::new(FusionDtype::F32, [128, 512])])[0];
+        let sum_f32 = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![gs, init_f32], vec![Shape::new(FusionDtype::F32, [128, 512])])[0];
+        let sum_bf = add_node(&mut g, Op::Convert, vec![sum_f32], vec![Shape::new(FusionDtype::Bf16, [128, 512])])[0];
+        g.outputs = vec![sum_bf];
+
+        let plan = rewrite_graph_admitted(&g, target, &cm02).expect("gather_row has_initial + narrow");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, v)| k == "has_initial" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 3. 3D `rime.chunked_prefix_scan` (forward & reverse) absorbing `addend`, `input_scale`,
+    //    and `zero_mask` compiles cleanly through Stage 4.
+    for reverse in [false, true] {
+        let mut g = Graph::default();
+        let a = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [8, 64, 128]));
+        let b = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [8, 64, 128]));
+        let mask = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [8, 64]));
+        let add = add_node(&mut g, Op::Binary(BinaryOp::Add), vec![a, b], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let sc = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.5)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+        let sc_bc = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![sc], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let scaled = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![add, sc_bc], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let mask_bc = add_node(&mut g, Op::Broadcast { dims: vec![0, 1] }, vec![mask], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let z0 = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
+        let z_bc = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![z0], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+        let nz = add_node(&mut g, Op::Compare(CompareOp::Ne), vec![mask_bc, z_bc], vec![Shape::new(FusionDtype::Pred, [8, 64, 128])])[0];
+        let scan_attrs = vec![
+            ("op".into(), AttrVal::Str("add".into())),
+            ("reverse".into(), AttrVal::Bool(reverse)),
+        ];
+        let out = if !reverse {
+            let masked = add_node(&mut g, Op::Select, vec![nz, z_bc, scaled], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+            add_node(&mut g, Op::Composite { name: "rime.chunked_prefix_scan".into(), version: 1, attrs: scan_attrs }, vec![masked], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0]
+        } else {
+            let scanned = add_node(&mut g, Op::Composite { name: "rime.chunked_prefix_scan".into(), version: 1, attrs: scan_attrs }, vec![scaled], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0];
+            add_node(&mut g, Op::Select, vec![nz, z_bc, scanned], vec![Shape::new(FusionDtype::F32, [8, 64, 128])])[0]
+        };
+        g.outputs = vec![out];
+        let plan = rewrite_graph_admitted(&g, target, &cm02).expect("chunked_prefix_scan terms");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, v)| k == "has_addend" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "has_zero_mask" && *v == AttrVal::Bool(true)));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "input_scale" && matches!(v, AttrVal::F64(x) if (*x as f32).to_bits() == 0.5f32.to_bits())));
+        compile_admitted_replacement(target, rep);
     }
 }

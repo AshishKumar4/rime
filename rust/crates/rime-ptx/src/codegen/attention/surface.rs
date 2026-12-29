@@ -1854,6 +1854,7 @@ pub(super) fn emit_span_bits_words(
     body.extend([
         format!("shr.u32 %r_sf_word0, {kv0}, 5;"),
         format!("and.b32 %r_sf_shift, {kv0}, 31;"),
+        "setp.ne.u32 %p_sf0, %r_sf_shift, 0;".into(),
         "mul.wide.u32 %rd_sf, %r_sf_word0, %r_seq_q;".into(),
         "shl.b64 %rd_sf, %rd_sf, 2;".into(),
         format!("add.u64 %rd_sf_ptr, %rd_sf_bits{slot}, %rd_sf;"),
@@ -1864,6 +1865,12 @@ pub(super) fn emit_span_bits_words(
             format!("mov.u32 %r_sf_v{j}, 0;"),
             format!("add.u32 %r_sf_t, %r_sf_word0, {j};"),
             "setp.lt.u32 %p_sf, %r_sf_t, %r_sf_words;".into(),
+        ]);
+        if j == words {
+            // Trailing overlap word is unused when `kv0` is 32-aligned (`%r_sf_shift == 0`).
+            body.push("and.pred %p_sf, %p_sf, %p_sf0;".into());
+        }
+        body.extend([
             format!("@%p_sf ld.global.u32 %r_sf_v{j}, [%rd_sf_ptr];"),
             "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
         ]);
