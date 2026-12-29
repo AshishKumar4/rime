@@ -719,6 +719,7 @@ const SYRK_ATTRS: &[AttrSpec] = &[
     opt_str_none("output_dtype", IO_DTYPE_NAMES),
     opt_str("a_layout", "mk", &["mk", "km"]),
     opt_bool_inferred("accumulate"),
+    opt_bool("inplace", false),
     opt_u32("requested_tile", 0),
     opt_bool("uses_pdl", false),
 ];
@@ -735,6 +736,7 @@ const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
     opt_str("a_layout", "mk", &["mk", "km"]),
     opt_str("b_layout", "nk", &["nk", "kn"]),
     opt_bool_inferred("accumulate"),
+    opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];

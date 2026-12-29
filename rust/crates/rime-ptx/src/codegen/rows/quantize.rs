@@ -2812,12 +2812,7 @@ pub fn emit_gather_row_ptx_with_facts(
         body.push("L_gc: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
         body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
         body.push(format!("mul.wide.u32 %rd_out_coff, %r_col, {out_elem_bytes};"));
-        if spec.has_initial {
-            body.push("add.u64 %rd_ptr, %rd_init_row, %rd_out_coff;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_acc", "%rd_ptr", spec.out_dtype);
-        } else {
-            body.push("mov.f32 %f_acc, 0f00000000;".into());
-        }
+        body.push("mov.f32 %f_acc, 0f00000000;".into());
         body.push("mov.u32 %r_k, 0;".into());
         body.push(format!("L_gk: setp.ge.u32 %p_kd, %r_k, {routes}; @%p_kd bra L_gke;"));
         body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_tbl_base, %r_soff; ld.shared.u32 %r_idx, [%r_saddr];".into());
@@ -2834,6 +2829,13 @@ pub fn emit_gather_row_ptx_with_facts(
             body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
         }
         body.push("L_gkn: add.u32 %r_k, %r_k, 1; bra L_gk; L_gke:".into());
+        if spec.has_initial {
+            // Add `initial` after the route sum so large residuals never absorb cancelling route terms
+            // and post-sum `gather_sum(...) + initial` fusion stays bit-exact.
+            body.push("add.u64 %rd_ptr, %rd_init_row, %rd_out_coff;".into());
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.out_dtype);
+            body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
+        }
         body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.out_dtype);
         body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_gc;"));

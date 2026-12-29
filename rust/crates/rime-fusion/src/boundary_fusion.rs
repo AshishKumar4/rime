@@ -29,11 +29,11 @@ use rime_ptx::codegen::hooks::Program as HookProgram;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::BlockQuantFormat;
-use rime_ptx::codegen::rows::hooked::validate_row_program;
 
-use crate::hook_build::{TileGrid, compile_hook_subgraph};
+use crate::hook_build::{TileGrid, capture_private_row_prologue, compile_hook_subgraph};
 use crate::ir::{
-    AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp, ValueId,
+    AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, UnaryOp,
+    ValueId, set_attr,
 };
 use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmLaunchOptions, PrologueCapture, match_dense_matmul,
@@ -291,14 +291,6 @@ fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
     match find_attr(attrs, key)? {
         AttrVal::Bool(b) => Some(*b),
         _ => None,
-    }
-}
-
-fn set_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrVal) {
-    if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == key) {
-        *slot = val;
-    } else {
-        attrs.push((key.to_owned(), val));
     }
 }
 
@@ -3954,82 +3946,17 @@ fn try_fuse_block_quantize_prologue(
         return None;
     }
     let grid = TileGrid::from_shape(x_sh)?;
-
-    // Walk backward along a private chain of same-grid elementwise ops (casts, scales, activations).
-    let mut visited = Vec::new();
-    let mut seen: HashSet<NodeId> = HashSet::new();
-    let mut cur = x_val;
-    let root_val = loop {
-        if index.is_graph_output(cur) {
-            break cur;
-        }
-        let users = index.users_of(cur);
-        if cur == x_val && users != [bq_id] {
-            break cur;
-        }
-        if cur != x_val && users.iter().any(|&u| !seen.contains(&u)) {
-            break cur;
-        }
-        let Some((pid, _)) = index.producer_of(cur) else {
-            break cur;
-        };
-        if claimed.contains(&pid) || pid == bq_id || !seen.insert(pid) {
-            break cur;
-        }
-        let pn = graph.node(pid);
-        if pn.results.len() != 1 || !pn.op.is_elementwise() || !grid.matches_element_grid(graph.value_shape(cur)) {
-            seen.remove(&pid);
-            break cur;
-        }
-        let next = pn.operands.iter().copied().find(|&op| {
-            grid.matches_element_grid(graph.value_shape(op))
-                && index.scalar_const(graph, op).is_none()
-                && crate::hook_build::resolve_side_index(graph, index, op, &grid)
-                    .is_none_or(|(_, idx, _)| idx == rime_ptx::codegen::hooks::Index::ELEMENT)
-        });
-        visited.push(pid);
-        match next {
-            Some(v) => cur = v,
-            None => {
-                visited.pop();
-                seen.remove(&pid);
-                break cur;
-            }
-        }
-    };
-    if visited.is_empty() || root_val == x_val {
-        return None;
-    }
-    visited.reverse();
-    let compiled = compile_hook_subgraph(graph, index, &grid, &[root_val], &visited, &[x_val], false)?;
-    // `quantize.rs:178-186`: prologue takes 1 lane, emits 1 F32-kind value, and supports `prologue_sides`
-    // appended after `[x, [live], [tscale_buf]]` when `batched=false` (enforced by `parse_bq_upstream_attrs`).
-    if compiled.program.outputs().len() != 1
-        || compiled.program.outputs()[0].dtype.kind() != rime_ptx::codegen::hooks::Kind::F32
-        || validate_row_program(&compiled.program, 1, target).is_err()
-    {
-        return None;
-    }
-    let root_sh = graph.value_shape(root_val);
-    if root_sh.dtype.to_row_io_dtype().is_none() || root_sh.dims != x_sh.dims {
-        return None;
-    }
-    let mut replaced_nodes = visited;
+    let pro = capture_private_row_prologue(
+        graph, index, target, claimed, bq_id, x_val, &grid, &bq_node.operands[1..],
+    )?;
+    let mut replaced_nodes = pro.nodes;
     replaced_nodes.push(bq_id);
-    let side_producers: HashSet<NodeId> = compiled
-        .sides
-        .iter()
-        .filter_map(|s| s.value.and_then(|v| index.producer_of(v)).map(|(pid, _)| pid))
-        .collect();
-    if !side_producers.is_empty() && index.reaches_any(graph, &replaced_nodes, &side_producers) {
-        return None;
-    }
     let mut operands = graph.bound_slots(&bq_node.operands);
-    operands[0] = graph.bound_slot(root_val);
-    operands.extend(compiled.sides);
+    operands[0] = graph.bound_slot(pro.root_val);
+    operands.extend(pro.compiled.sides);
     let results = graph.bound_slots(&bq_node.results);
     let mut attrs = bq_attrs.to_vec();
-    set_attr(&mut attrs, "prologue", AttrVal::Str(compiled.program.canonical()));
+    set_attr(&mut attrs, "prologue", AttrVal::Str(pro.compiled.program.canonical()));
 
     let inter_bytes = x_sh.byte_size().unwrap_or(0);
     let saved_seconds = saved_kernel_dram_seconds(target, inter_bytes.saturating_mul(2), 1);

@@ -52,14 +52,17 @@ use rime_ptx::codegen::reduction::{
 use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    GateActivation, GateForm, GatedReadHooks, GatedReadSpec, GatherRowKind, GatherRowSpec,
-    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
-    ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue,
-    RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
+    CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
+    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
+    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce,
+    RowChainSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec,
+    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
     emit_block_quantize_ptx, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
-    emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx,
-    emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx,
+    emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx,
+    emit_router_ptx, emit_row_chain_ptx, emit_row_norm_bwd_ptx,
+    emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
+    emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
 };
 use rime_ptx::ptxas::{
@@ -1500,10 +1503,18 @@ ptxas: &Path, version: Version) -> Report {
                     check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
                 }
             }
-            // Default zero-SMEM coalesced warp-per-row gated `attention_delta` at `D=256` + Hopper `128x64 st=2`
-            // packed-document forward with SMEM `key_ids` cache and uniform-doc fast path.
-            for (delta_tag, split_grads) in [("bf16", false), ("f32", true)] {
-                let label = format!("attn_delta_vec_gated_{delta_tag}_d256_{sm_tag}");
+            // Default zero-SMEM coalesced subwarp-per-row gated `attention_delta` across `vec_w = 8` (`narrow_output=true`,
+            // `row_lanes ∈ {4, 16, 32}` for `D=32`, `D=72` predicated per-head, `D=256`), `vec_w = 4` (mixed BF16/FP32 `O`
+            // and FP32 `dO` at `D=256`), and `accurate=true` gated `narrow_output=true` at `D=64`.
+            for (delta_tag, dv, split_grads, narrow_output, per_head, accurate) in [
+                ("bf16_narrow_d32", 32u32, false, true, false, false),
+                ("bf16_narrow_d64_acc", 64, false, true, false, true),
+                ("bf16_narrow_d72_ph", 72, false, true, true, false),
+                ("bf16_narrow_d256", 256, false, true, false, false),
+                ("bf16_mixed_d256", 256, false, false, false, false),
+                ("f32_d256", 256, true, false, false, false),
+            ] {
+                let label = format!("attn_delta_vec_gated_{delta_tag}_{sm_tag}");
                 let spec = AttentionCodegenSpec {
                     symbol: format!("rime_{label}"),
                     target_sm: sm,
@@ -1511,8 +1522,8 @@ ptxas: &Path, version: Version) -> Report {
                     dtype: MmaDType::Bf16,
                     block_q: 64,
                     block_kv: 64,
-                    head_dim: 256,
-                    value_dim: 256,
+                    head_dim: dv,
+                    value_dim: dv,
                     stages: 1,
                     cluster_ctas: 1,
                     allow_nonportable_cluster: false,
@@ -1525,19 +1536,23 @@ ptxas: &Path, version: Version) -> Report {
                     surface: AttentionSurface {
                         layout: AttentionLayout::Bshd,
                         heads: 16,
-                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head, scale: 1.0f32.to_bits(), keeps_ungated: false }),
                         delta: true,
                         delta_products: false,
                         dq_only: true,
                         split_grads,
+                        narrow_output,
+                        accurate,
                         ..AttentionSurface::default()
                     },
                     kv_splits: 1,
                     packed_heads: 1,
                 };
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-                assert_eq!(generated.smem_bytes, 0, "{label} must use zero SMEM");
-                assert_eq!(generated.tmem_columns, 0, "{label} must use zero TMEM");
+                if !accurate {
+                    assert_eq!(generated.smem_bytes, 0, "{label} must use zero SMEM");
+                    assert_eq!(generated.tmem_columns, 0, "{label} must use zero TMEM");
+                }
                 check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }
             if sm == TargetSm::Sm90a {
@@ -1891,6 +1906,8 @@ ptxas: &Path, version: Version) -> Report {
     // precision too.
     for (sm, width, dtype) in [
         (TargetSm::Sm80, 72, MmaDType::Bf16),
+        (TargetSm::Sm86, 64, MmaDType::Bf16),
+        (TargetSm::Sm86, 128, MmaDType::Bf16),
         (TargetSm::Sm90a, 72, MmaDType::Bf16),
         (TargetSm::Sm100a, 72, MmaDType::Bf16),
         (TargetSm::Sm120a, 72, MmaDType::Bf16),
@@ -2312,6 +2329,59 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
         let row_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let (fwd_ep_prog, cot_1out_prog, cot_2out_prog) = {
+            use rime_ptx::codegen::hooks::{Binary as HB, Builder as HBuild, Dtype as HDt, Index as HIdx};
+            let mut fb = HBuild::new(1);
+            let fy = fb.lane(0).unwrap();
+            let fs = fb.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let fo = fb.binary(HB::Add, fy, fs).unwrap();
+            fb.output(fo, HDt::F32).unwrap();
+            let mut c1 = HBuild::new(1);
+            let dx1 = c1.lane(0).unwrap();
+            let s1 = c1.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let o1 = c1.binary(HB::Add, dx1, s1).unwrap();
+            c1.output(o1, HDt::Bf16).unwrap();
+            let mut c2 = HBuild::new(1);
+            let dx2 = c2.lane(0).unwrap();
+            let s2a = c2.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let s2b = c2.side(HDt::F32, HIdx::ROW).unwrap();
+            let o2a = c2.binary(HB::Add, dx2, s2a).unwrap();
+            let o2b = c2.binary(HB::Mul, dx2, s2b).unwrap();
+            c2.output(o2a, HDt::Bf16).unwrap();
+            c2.output(o2b, HDt::F32).unwrap();
+            (fb.finish().unwrap(), c1.finish().unwrap(), c2.finish().unwrap())
+        };
+        let hooked_fwd_ops = RowNormOperands { epilogue_hook: Some(&fwd_ep_prog), ..Default::default() };
+        let hooked_bwd_1out = RowNormOperands { cotangent_hook: Some(&cot_1out_prog), omit_dx: true, ..Default::default() };
+        let hooked_bwd_2out = RowNormOperands { cotangent_hook: Some(&cot_2out_prog), omit_dx: false, ..Default::default() };
+        let hooked_bwd_wpr128 = RowNormSpec {
+            gate_form: GateForm::None,
+            residual: ResidualMode::None,
+            has_stream_cotangent: false,
+            threads_per_block: 128,
+            row_width_hint: 128,
+            ..stream_rms
+        };
+        let hooked_bwd_sr2048 = RowNormSpec {
+            threads_per_block: 256,
+            row_width_hint: 2048,
+            ..hooked_bwd_wpr128
+        };
+        let hooked_bwd_sr4096 = RowNormSpec {
+            threads_per_block: 512,
+            row_width_hint: 4096,
+            ..hooked_bwd_wpr128
+        };
+        for (tag, g) in [
+            ("rows_hooked_rmsnorm_fwd_wpr128", emit_row_norm_fwd_ptx_with_operands(wpr2_ungated_rms, hooked_fwd_ops, row_facts).unwrap()),
+            ("rows_hooked_rmsnorm_fwd_sr2048", emit_row_norm_fwd_ptx_with_operands(single_reg_rms, hooked_fwd_ops, row_facts).unwrap()),
+            ("rows_hooked_rmsnorm_bwd_wpr128", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_wpr128, hooked_bwd_1out, row_facts).unwrap()),
+            ("rows_hooked_rmsnorm_bwd_sr2048", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_sr2048, hooked_bwd_1out, row_facts).unwrap()),
+            ("rows_hooked_rmsnorm_bwd_sr4096_2out", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_sr4096, hooked_bwd_2out, row_facts).unwrap()),
+        ] {
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
         for (tag, backward, has_other, dt) in [
             ("rows_gated_read_fwd_bf16", false, false, ReductionIoDType::Bf16),
             ("rows_gated_read_bwd_bf16", true, false, ReductionIoDType::Bf16),
@@ -2406,6 +2476,59 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             .unwrap();
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
+        {
+            use rime_ptx::codegen::hooks::{Axis as HAxis, Binary as HBin, Builder as HBuilder, Dtype as HDtype, Index as HIndex};
+            let mut fb = HBuilder::new(0);
+            for s in 0..4u16 {
+                let a = fb.side(HDtype::Bf16, HIndex { group: false, row: HAxis::EACH, col: HAxis::Part { at: s, count: 4 } }).unwrap();
+                let b = fb.side(HDtype::Bf16, HIndex { group: false, row: HAxis::EACH, col: HAxis::Part { at: s, count: 4 } }).unwrap();
+                let sum = fb.binary(HBin::Add, a, b).unwrap();
+                fb.output(sum, HDtype::Bf16).unwrap();
+            }
+            let formed_prog = fb.finish().unwrap();
+            let mut cb = HBuilder::new(4);
+            for s in 0..4u8 {
+                let l = cb.lane(s).unwrap();
+                let side = cb.side(HDtype::Bf16, HIndex { group: false, row: HAxis::EACH, col: HAxis::Part { at: u16::from(s), count: 4 } }).unwrap();
+                let sum = cb.binary(HBin::Add, l, side).unwrap();
+                cb.output(sum, HDtype::Bf16).unwrap();
+            }
+            let cot_prog = cb.finish().unwrap();
+            let cot_outs = [CollapsedHookOut::Parted(HDtype::Bf16)];
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (tag, backward, width) in [
+                ("rows_mhc_collapsed_fwd_formed", false, 2560u32),
+                ("rows_mhc_collapsed_bwd_formed_cot_2560", true, 2560),
+                ("rows_mhc_collapsed_bwd_formed_cot_4096", true, 4096),
+            ] {
+                let hooks = CollapsedHooks {
+                    formed: Some(&formed_prog),
+                    cotangent: backward.then_some((&cot_prog, &cot_outs[..])),
+                    epilogue: None,
+                };
+                let g = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec {
+                        target_sm: sm,
+                        io_dtype: ReductionIoDType::Bf16,
+                        streams: 4,
+                        has_weight: true,
+                        weight_offset: false,
+                        after_cast: false,
+                        backward,
+                        has_read_cotangent: false,
+                        accurate: false,
+                        uses_pdl: pdl,
+                        threads_per_block: 0,
+                        row_width_hint: width,
+                    },
+                    hooks,
+                    facts,
+                )
+                .unwrap();
+                let sym = &g.module.kernels[0].name;
+                check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+            }
         }
 
         for (tag, branch_dtype, backward) in [
@@ -4479,6 +4602,14 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        if matches!(sm, TargetSm::Sm80 | TargetSm::Sm100a) {
+            let mg40 = emit_decode_merge_ptx(DecodeMergeSpec {
+                target_sm: sm, io_dtype: ReductionIoDType::Bf16, splits: 40, value_dim: 128, heads: 32,
+                sinks: Some(Sinks::Query), carried: Some(Carried { values: true }), gate: None, accurate: false, uses_pdl: pdl,
+            })
+            .unwrap();
+            check_clean_cubin("attn_s4_decode_merge_sp40", &mg40, sm, &mg40.module.kernels[0].name, ptxas, &scratch, &mut report);
+        }
     }
 
     // Absorbed MLA `Dqk=576 (512+64), Dv=512` on Blackwell B300 + tight-SMEM auto prefill on L4 (`sm_89`).

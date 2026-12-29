@@ -1310,15 +1310,8 @@ fn build_gemm_plan(
                 },
                 None => GemmGatherMode::None,
             };
-            let inplace = attrs.take_bool("inplace", false)?;
-            let want_inplace = req.has_inplace_accumulator || inplace;
-            let accumulate = attrs.take_bool("accumulate", want_inplace)?;
-            if want_inplace && !accumulate {
-                return Err(XlaError::InvalidContract {
-                    composite: req.composite_name.clone(),
-                    detail: "in-place accumulator aliasing requires accumulate=true".into(),
-                });
-            }
+            let (accumulate, want_inplace) =
+                attrs.take_accumulate_and_inplace(req.has_inplace_accumulator)?;
             inplace_side = attrs.take_opt_u32("inplace_side")?;
             if let Some(side) = inplace_side {
                 if want_inplace {

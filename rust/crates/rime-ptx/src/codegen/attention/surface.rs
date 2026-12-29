@@ -1854,6 +1854,7 @@ pub(super) fn emit_span_bits_words(
     body.extend([
         format!("shr.u32 %r_sf_word0, {kv0}, 5;"),
         format!("and.b32 %r_sf_shift, {kv0}, 31;"),
+        "setp.ne.u32 %p_sf0, %r_sf_shift, 0;".into(),
         "mul.wide.u32 %rd_sf, %r_sf_word0, %r_seq_q;".into(),
         "shl.b64 %rd_sf, %rd_sf, 2;".into(),
         format!("add.u64 %rd_sf_ptr, %rd_sf_bits{slot}, %rd_sf;"),
@@ -1864,6 +1865,12 @@ pub(super) fn emit_span_bits_words(
             format!("mov.u32 %r_sf_v{j}, 0;"),
             format!("add.u32 %r_sf_t, %r_sf_word0, {j};"),
             "setp.lt.u32 %p_sf, %r_sf_t, %r_sf_words;".into(),
+        ]);
+        if j == words {
+            // Trailing overlap word is unused when `kv0` is 32-aligned (`%r_sf_shift == 0`).
+            body.push("and.pred %p_sf, %p_sf, %p_sf0;".into());
+        }
+        body.extend([
             format!("@%p_sf ld.global.u32 %r_sf_v{j}, [%rd_sf_ptr];"),
             "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
         ]);
@@ -3301,6 +3308,24 @@ pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSp
     match col_reg {
         Some(reg) => body.extend([format!("mul.wide.u32 %rd_gate_at, {reg}, {elem};"), "add.u64 %rd_gate_at, %rd_gate_at, %rd_gate_row;".into()]),
         None => body.push(format!("add.u64 %rd_gate_at, %rd_gate_row, {};", col * elem)),
+    }
+    // Issue 16-byte `ld.global.v4.b32` (`LDG.E.128`) whenever 8-element chunks start on a 16-byte boundary.
+    if elem == 2 && col_reg.is_none() && col.is_multiple_of(8) && spec.value_dim.is_multiple_of(8) && regs.len().is_multiple_of(8) {
+        for (blk, chunk) in regs.chunks(8).enumerate() {
+            let off = blk as u32 * 16;
+            body.extend((0..4).map(|k| format!("mov.b32 %r_gw{k}, 0;")));
+            body.push(format!(
+                "{pred}ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_gate_at + {off}];"
+            ));
+            for (pair, values) in chunk.chunks(2).enumerate() {
+                for (high, reg) in values.iter().enumerate() {
+                    emit_gate_element(body, spec, &format!("%r_gw{pair}"), high == 1);
+                    scaled(body);
+                    body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
+                }
+            }
+        }
+        return;
     }
     for (pair, values) in regs.chunks(2).enumerate() {
         body.extend(["mov.b32 %r_gw, 0;".into(), format!("{pred}ld.global.b32 %r_gw, [%rd_gate_at + {}];", pair as u32 * 2 * elem)]);
