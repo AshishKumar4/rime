@@ -1173,16 +1173,16 @@ fn active_since(cuts: &[Cut], since: usize) -> Vec<(usize, usize)> {
 }
 
 /// Rebuilds the exact `RematProblem` and `dropped` mask from immutable `base_spans` and the
-/// surviving subset of `active`, ensuring spans moved only by a superseded cut are restored.
+/// pre-filtered `surviving` cuts, ensuring spans moved only by a superseded cut are restored.
 fn build_problem_for(
     base_spans: &[LiveSpan],
     cuts: &[Cut],
-    active: &[(usize, usize)],
+    surviving: &[(usize, usize)],
 ) -> (RematProblem, Vec<bool>) {
     let mut spans = base_spans.to_vec();
     let mut units: Vec<RematUnit> = cuts.iter().map(|c| c.variants[0].unit.clone()).collect();
     let mut dropped = vec![false; cuts.len()];
-    for (i, v_idx) in surviving_active(cuts, active) {
+    for &(i, v_idx) in surviving {
         dropped[i] = true;
         let cut = &cuts[i];
         let variant = &cut.variants[v_idx];
@@ -2018,7 +2018,10 @@ mod tests {
         assert_eq!(sbd.iter().filter(|s| s.recomputed).count(), 2);
         let after_rel_bd = Releases::new(&sbd, &tbd, &mbd, &speeds).expect("after boundary-death releases");
         let after_bd = evaluate_peak(&after_rel_bd.problem, &vec![false; after_rel_bd.cuts.len()]).expect("after boundary-death peak");
-        assert_eq!(after_bd.peak_bytes, (11 << 20) + 4096);
+        // Extending `X (3 MiB)` through `replay(A)` leaves `X(3)+A(4)+P(5) = 12 MiB` at original
+        // `bd_p` (`11 MiB + 4 KiB` at `spike`, `11 MiB` at replay), strictly beating `[P]`'s
+        // `12 MiB + 4 KiB` at `spike` and `13 MiB + 4 KiB` baseline.
+        assert_eq!(after_bd.peak_bytes, 12 << 20);
 
         // 9. Deferred kept output absent at original birth:
         //    `X (8 MiB)`, independent `Y (4 MiB)` (sole reader at `use_y`), `use_x(X) -> ext`,
