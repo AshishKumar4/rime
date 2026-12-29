@@ -1275,7 +1275,7 @@ functions! {
         let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
         if !(*args).device_layout.is_null()
             && let LayoutStrides::Custom(strides) = layout_strides((*args).device_layout, element, &dims)?
-            && strides.as_ref() != dense(element, &dims, &by_rows(dims.len())).as_slice()
+            && !is_dense_row_major_strides(element, &dims, strides.as_ref())
         {
             return Err(Error::unimplemented("buffers on a device that are not stored by rows"));
         }
@@ -1327,7 +1327,7 @@ functions! {
         let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
         if !(*args).layout.is_null()
             && let LayoutStrides::Custom(strides) = layout_strides((*args).layout, element, &dims)?
-            && strides.as_ref() != dense(element, &dims, &by_rows(dims.len())).as_slice()
+            && !is_dense_row_major_strides(element, &dims, strides.as_ref())
         {
             return Err(Error::unimplemented("views of memory on a device that is not stored by rows"));
         }
@@ -2165,9 +2165,20 @@ fn sharding(split: &Split) -> Vec<u8> {
     message
 }
 
-/// Dimensions from the innermost outwards, where rows are stored one after the other.
-fn by_rows(rank: usize) -> Vec<i64> {
-    (0..rank as i64).rev().collect()
+/// Whether `strides` equals exact dense row-major byte strides (`dense(element, dims, rev(0..rank))`)
+/// without allocating a stride vector.
+fn is_dense_row_major_strides(element: Element, dims: &[u64], strides: &[i64]) -> bool {
+    if strides.len() != dims.len() {
+        return false;
+    }
+    let mut expected = element.bytes() as i64;
+    for (&size, &stride) in dims.iter().zip(strides).rev() {
+        if stride != expected {
+            return false;
+        }
+        expected = expected.wrapping_mul(size.max(1) as i64);
+    }
+    true
 }
 
 /// Bytes from each element to the next along each dimension, with dimensions stored `minor_to_major`.
