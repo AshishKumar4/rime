@@ -11122,6 +11122,54 @@ pub(crate) mod tests {
         );
     }
 
+    fn assert_partitioned_paged_tma(
+        kernel: &PtxKernel,
+        n_pages: u32,
+        atoms_per_page: u32,
+        max_bank: u32,
+        context: &str,
+    ) {
+        use crate::codegen::inst::{Operand, PtxInst, PtxStmt};
+        let mut prefetched_tmas = 0u32;
+        let mut streamed_tmas = 0u32;
+        let mut distinct_hoisted = std::collections::BTreeSet::new();
+        for stmt in kernel.body.stmts().unwrap() {
+            if let PtxStmt::Op { inst: PtxInst::TmaLoad { coords, .. }, .. } = stmt
+                && coords.len() == 4
+                && matches!(&coords[1], Operand::Reg(r) if r.as_str() == "%r_kv_in")
+                && let Operand::Reg(page_reg) = &coords[2]
+            {
+                if page_reg.as_str() == "%r_kv_page" {
+                    streamed_tmas += 1;
+                } else {
+                    prefetched_tmas += 1;
+                    distinct_hoisted.insert(page_reg.as_str().to_string());
+                }
+            }
+        }
+        let hoisted_pages = distinct_hoisted.len() as u32;
+        let want_hoisted = n_pages.min(max_bank);
+        assert_eq!(
+            prefetched_tmas + streamed_tmas,
+            n_pages * atoms_per_page,
+            "{context}: must emit TMA loads for all {n_pages} pages across both K and V"
+        );
+        assert_eq!(
+            hoisted_pages, want_hoisted,
+            "{context}: hoisted page operands must match derived register-budget partition"
+        );
+        assert_eq!(
+            prefetched_tmas,
+            hoisted_pages * atoms_per_page,
+            "{context}: every hoisted page operand must feed all K/V atoms"
+        );
+        assert_eq!(
+            streamed_tmas,
+            (n_pages - hoisted_pages) * atoms_per_page,
+            "{context}: remaining pages beyond register budget must stream through %r_kv_page"
+        );
+    }
+
     #[test]
     fn emits_and_audits_attention_across_all_nvidia_families() {
         let cases = [
@@ -15139,16 +15187,10 @@ pub(crate) mod tests {
             };
             let emitted = emit_attention_ptx(&pdec).unwrap_or_else(|e| panic!("persistent decode {tag}: {e}"));
             if tag == "paged8_bkv128_16pg" {
-                let kernel = &emitted.module.kernels[0];
-                let has_pg13 = kernel.reg_decls.iter().any(|decl| {
-                    matches!(decl, PtxRegDecl::Bank { prefix, count, .. } if prefix == "%r_kv_pg" && *count == 13)
-                });
-                assert!(has_pg13, "persistent 40-reg 16-page tile must partition into 13 prefetched + 3 streamed pages");
-                // Q (2 atoms) + K (16 pages * 2 atoms = 32) + V (16 pages * 2 atoms = 32) = 66 TMA loads total.
-                let tma_loads = kernel.body.stmts().unwrap().iter().filter(|s| {
-                    matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::TmaLoad { .. }, .. })
-                }).count();
-                assert_eq!(tma_loads, 66, "partitioned 16-page persistent decode must emit all K/V page TMA loads");
+                let prod_regs = blackwell_fwd_setmaxnreg(true, false, 1, emitted.threads_per_block).unwrap().0;
+                let max_bank = prod_regs.saturating_sub(loader_live_regs(true, false, false, false)).max(1);
+                assert!(max_bank > 8, "derived persistent bank must exceed 8 pages");
+                assert_partitioned_paged_tma(&emitted.module.kernels[0], 16, 4, max_bank, "persistent 16-page");
             }
             if tag == "st32_d16" {
                 assert!(emitted.smem_bytes >= 135_168, "st=32 persistent header must reserve >=2 KiB");
@@ -15176,9 +15218,8 @@ pub(crate) mod tests {
             ));
         }
 
-        // Hopper 256-row paged tile with `page_size=8` (32 pages > 22-reg producer bank on `setmaxnreg 40`)
-        // partitions cleanly into 22 pre-wait prefetched pages + 10 streamed pages, emitting all 32 K + 32 V
-        // TMA loads and certifying cleanly.
+        // Hopper 256-row paged tile with `page_size=8` (32 pages > producer register bank on `setmaxnreg 40`)
+        // partitions cleanly into budget-derived hoisted pages + streamed tail pages across all 32 K + 32 V loads.
         {
             let h_stream = AttentionCodegenSpec {
                 block_kv: 256,
@@ -15207,16 +15248,11 @@ pub(crate) mod tests {
                 )
             };
             let h_em = emit_attention_ptx(&h_stream).expect("Hopper 32-page partitioned prefetch must certify");
-            let kernel = &h_em.module.kernels[0];
-            let has_pg22 = kernel.reg_decls.iter().any(|decl| {
-                matches!(decl, PtxRegDecl::Bank { prefix, count, .. } if prefix == "%r_kv_pg" && *count == 22)
-            });
-            assert!(has_pg22, "Hopper 32-page tile on setmaxnreg 40 must partition into 22 prefetched + 10 streamed pages");
-            // Q (1 atom) + K (32 pages * 1 atom) + V (32 pages * 1 atom) = 65 TMA loads total.
-            let tma_loads = kernel.body.stmts().unwrap().iter().filter(|s| {
-                matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::TmaLoad { .. }, .. })
-            }).count();
-            assert_eq!(tma_loads, 65, "Hopper 32-page partitioned decode must emit all 32 K + 32 V TMA loads");
+            let prod_regs = hopper_setmaxnreg_budgets(h_em.threads_per_block / 128, 1).0;
+            let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, 64, 0, 2);
+            let max_bank = prod_regs.saturating_sub(loader_live_regs(false, values_ring, false, false)).max(1);
+            assert!(max_bank > 8 && max_bank < 32, "Hopper 32-page tile must exercise partitioned prefetch + tail stream");
+            assert_partitioned_paged_tma(&h_em.module.kernels[0], 32, 2, max_bank, "Hopper 32-page");
         }
 
         // Blackwell `cta_group::2` Layout B (`M=128`) 128x128 single-pass backward certifies for D=128 and D=256
