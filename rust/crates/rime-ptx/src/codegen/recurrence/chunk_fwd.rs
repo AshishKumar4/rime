@@ -508,7 +508,7 @@ fn planned_chunk_launch(
         &format!("rime_rec_{}_{}", stage.stem(), spec.io_dtype.tag()),
         &spec_key,
         spec.target_sm,
-        stage.stem() == "cfwd_wu",
+        true,
     );
     params.extend(["p_batch", "p_seq"].map(scalar));
     let (args, rets) = (arg_specs.len() as u8, ret_specs.len() as u8);

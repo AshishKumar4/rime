@@ -2416,9 +2416,11 @@ fn plan_chunk_bwd_dq_dh_internal(
         if req.uses_pdl { "_pdl" } else { "" },
         spec.target_sm,
     );
-    let kernel_name = crate::codegen::ir::kernel_symbol(
+    let kernel_name = crate::codegen::ir::kernel_symbol_for(
         &format!("rime_rec_cbwd_dqdh_{}", spec.io_dtype.tag()),
         &spec_key,
+        spec.target_sm,
+        true,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));

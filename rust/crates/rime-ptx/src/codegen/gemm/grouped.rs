@@ -4363,7 +4363,7 @@ pub fn plan_grouped_gmm_called(
         &format!("rime_gmm_{}", req.dtype.tag()),
         &spec_key,
         spec.target_sm,
-        matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) && plan.tile_m == 32,
+        matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem),
     );
 
     let abi = build_gmm_abi_and_params(spec, plan, facts, b_kn_swz, call)?;
