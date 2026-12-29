@@ -10505,15 +10505,24 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             (Element::F32, &[64, 64]),
         );
         outs.extend([q_next, q_dot]);
-        // Pure-zero 2-slice DUS bank in the same segment exercising `beside` pure-zero hoisting.
+        // Two independent pure-zero 2-slice DUS banks (bank1's zero sits between bank0's DUS and
+        // bank1's DUS, so `beside` must hoist bank1's zero before bank0's DUS to pack both into
+        // one launch, and `Assembly::elide` must then eliminate both `Action::Zero` seeds).
         let z0 = m.splat(0, Element::S32, &[], 0);
         let c1 = m.splat(0, Element::S32, &[], 1);
         let bank0 = m.splat(0, Element::F32, &[2, 32], 0);
+        let bank1 = m.splat(0, Element::F32, &[2, 32], 0);
         let r0 = m.op(0, Op::Reshape, &[new_a], (Element::F32, &[1, 32]));
         let r1 = m.op(0, Op::Reshape, &[new_b], (Element::F32, &[1, 32]));
+        let r2 = m.op(0, Op::Reshape, &[new_c], (Element::F32, &[1, 32]));
         let d1 = m.op(0, Op::DynamicUpdateSlice, &[bank0, r0, z0, z0], (Element::F32, &[2, 32]));
         let d2 = m.op(0, Op::DynamicUpdateSlice, &[d1, r1, c1, z0], (Element::F32, &[2, 32]));
+        let e1 = m.op(0, Op::DynamicUpdateSlice, &[bank1, r1, z0, z0], (Element::F32, &[2, 32]));
+        let e2 = m.op(0, Op::DynamicUpdateSlice, &[e1, r2, c1, z0], (Element::F32, &[2, 32]));
+        let bank0_out_idx = outs.len();
         outs.push(d2);
+        let bank1_out_idx = outs.len();
+        outs.push(e2);
 
         let mut prog = m.returns(&outs);
         let main_idx = prog.main;
@@ -10535,8 +10544,33 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             0,
             "indexed copack/defer/beside must preserve all donated aliases with zero copies"
         );
-        let loop_steps = count(&compiled.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
-        assert!(loop_steps < n_pairs, "beside must horizontally pack 24 independent pairs (got {loop_steps} launches)");
+        assert_eq!(
+            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "both hoisted-zero DUS banks must elide Action::Zero completely"
+        );
+        let loop_steps: Vec<&Step> = compiled
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+            .collect();
+        assert!(
+            !loop_steps.is_empty() && loop_steps.len() < n_pairs,
+            "beside must pack 24 independent pairs into 1..{n_pairs} loops (got {})",
+            loop_steps.len()
+        );
+        let donated_out_tensors: HashSet<usize> = compiled.outputs[..2 * n_pairs + 3].iter().copied().collect();
+        assert!(
+            loop_steps
+                .iter()
+                .any(|s| s.writes.iter().filter(|w| donated_out_tensors.contains(w)).count() >= 4),
+            "at least one packed loops launch must write multiple donated alias pairs"
+        );
+        let (t_bank0, t_bank1) = (compiled.outputs[bank0_out_idx], compiled.outputs[bank1_out_idx]);
+        assert!(
+            loop_steps.iter().any(|s| s.writes.contains(&t_bank0) && s.writes.contains(&t_bank1)),
+            "beside pure-zero hoisting must pack both independent zero-seeded DUS banks into one launch"
+        );
     }
 }
 
