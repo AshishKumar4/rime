@@ -657,16 +657,27 @@ fn plan_mhc_collapsed_norm_inner(
         if extra_regs > facts.thread_registers {
             return Err(RowSpecError::InvalidStreamCount);
         }
-        // Keep vectorized backward hooks spill-free across sm_80..sm_120a: wide rows (`512`
-        // threads) cap hardware registers at 128/thread, while `S >= 4` vectorized `formed` +
-        // `cotangent` hooks need ~200 regs/thread (`256` threads, `min_cta_per_sm = 1`).
-        if spec.streams >= 4 && spec.threads_per_block == 0 && plan.threads_per_block > 256 {
+        // Vectorized backward (`S <= 8`) with `formed`/`cotangent` hooks holds `S` stream vectors +
+        // hook/reduction live state; derive auto-thread cap and `min_cta_per_sm` directly from
+        // `facts.block_registers` so `sm_80..sm_120a` stay zero-spill (e.g. `256t` 4-stream needs
+        // `min_cta_per_sm = 1` for a 255-reg budget instead of `2` CTAs -> 128-reg spill on sm_80).
+        let vec_bwd_regs = if s_cnt <= 8 {
+            96u32.saturating_add(s_cnt.saturating_mul(24)).min(facts.thread_registers)
+        } else {
+            extra_regs
+        };
+        if spec.threads_per_block == 0
+            && facts.block_registers / plan.threads_per_block.max(1) < vec_bwd_regs
+        {
+            let max_threads = ((facts.block_registers / vec_bwd_regs.max(1)) / 32 * 32).max(32);
             plan = validate_mhc_collapsed_spec(
-                MhcCollapsedNormSpec { threads_per_block: 256, ..spec },
+                MhcCollapsedNormSpec { threads_per_block: max_threads, ..spec },
                 facts,
             )?;
-            plan.min_cta_per_sm = 1;
-        } else if plan.threads_per_block >= 512 {
+        }
+        if plan.min_cta_per_sm > 1
+            && facts.block_registers / plan.threads_per_block.saturating_mul(2).max(1) < vec_bwd_regs
+        {
             plan.min_cta_per_sm = 1;
         }
     }
@@ -1024,7 +1035,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
     }
 
     let spec_key = format!(
-        "rime_rows_mhc_collapsed_{}_{}_s{}_w{}_off{}_ac{}_dr{}_{}{}{}{}_{}",
+        "rime_rows_mhc_collapsed_{}_{}_s{}_w{}_off{}_ac{}_dr{}_t{}_{}{}{}{}_{}",
         if spec.backward { "bwd" } else { "fwd" },
         spec.io_dtype.tag(),
         s_cnt,
@@ -1032,6 +1043,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
         u8::from(spec.weight_offset),
         u8::from(spec.after_cast),
         u8::from(spec.backward && spec.has_read_cotangent),
+        stride,
         if spec.accurate { "acc" } else { "fast" },
         if spec.uses_pdl { "_pdl" } else { "" },
         opt_tag,
