@@ -3801,7 +3801,9 @@ private theorem derive_blackwell_dc_tile_cluster_spec
                 cases req.uses_clc
                 · simp only [Bool.false_eq_true, ↓reduceIte]; exact htn16
                 · simp only [↓reduceIte]
-                  step as ⟨bd, _⟩
+                  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+                  · unfold codegen.gemm.plan.GemmKernelKind.is_dense; cases gkk1 <;> simp
+                  intro bd _
                   cases bd
                   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                   · simp only [↓reduceIte]; exact htn16
@@ -3940,7 +3942,10 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
         simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
       intro valid_lm hvalid_lm
-      simp only [↓reduceIte, bind_ok]
+      apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
+      · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
+      intro n_align hn_align
+      subst hn_align
       cases valid_lm
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
@@ -3971,7 +3976,10 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
         simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
       intro valid_lm hvalid_lm
-      simp only [eq_self_iff_true, ↓reduceIte, bind_ok]
+      apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
+      · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
+      intro n_align hn_align
+      subst hn_align
       cases valid_lm
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
@@ -3999,7 +4007,10 @@ private theorem derive_blackwell_dc_tile_cluster_spec
           · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; right; scalar_tac
           simp only [h64, ↓reduceIte, WP.spec_ok]; intro h; cases h
         intro valid_lm hvalid_lm
-        simp only [eq_self_iff_true, ↓reduceIte, bind_ok]
+        apply WP.spec_bind (Pₘ := fun na => na = 16#u32)
+        · rw [ite_eq_left rfl]; exact (WP.spec_ok _).mpr rfl
+        intro n_align hn_align
+        subst hn_align
         cases valid_lm
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte]

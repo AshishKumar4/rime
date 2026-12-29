@@ -4214,18 +4214,9 @@ pub fn plan_grouped_gmm_called(
     );
 
     let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, facts, b_kn_swz, call)?;
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family,
-        b_kn_swz,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    Ok(PlannedGemmKernel::for_plan(
+        spec.target_sm, isa_plan, plan, b_kn_swz, formal_abi, kernel_name, params,
+    ))
 }
 
 /// Emits a Stage 4 MoE ragged grouped GEMM (`gmm`) kernel under explicit [`NvidiaTargetFacts`].

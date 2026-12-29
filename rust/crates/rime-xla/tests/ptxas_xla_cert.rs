@@ -654,7 +654,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: [0u8, 1, 2, 3, 4].into_iter().map(Operand)
+            expect_bindings: [0u32, 1, 2, 3, 4].into_iter().map(Operand)
                 .chain([Res(0)])
                 .chain([8u32, 256, 256, 512, 384].into_iter().map(ScalarU32))
                 .collect(),
@@ -677,7 +677,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
-            expect_bindings: [0u8, 1, 2, 3].into_iter().map(Operand)
+            expect_bindings: [0u32, 1, 2, 3].into_iter().map(Operand)
                 .chain([Res(0)])
                 .chain([4u32, 128, 128, 16_384, 8_192].into_iter().map(ScalarU32))
                 .collect(),

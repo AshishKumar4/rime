@@ -4081,20 +4081,12 @@ fn build_ws_tcgen05_kernel(
     let sub_sf_cols = 4 + 4 * sfb_chunks;
     emit_tcgen05_k_subtiles(
         &mut body,
-        k_subtiles,
-        idesc,
-        is_block_scaled_tc,
-        is_const_fp4,
-        has_step_scales,
-        subtiles_per_slot,
-        scale_vec,
-        sf_tmem_off,
-        sub_sf_cols,
-        cta_mod,
-        tc_kind,
-        ("%r_kidx", "%r_kstart"),
-        desc_a_template,
-        desc_b_template,
+        Tcgen05KSubtiles {
+            k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+            subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, cta_mod, tc_kind,
+            k_loop_cmp: ("%r_kidx", "%r_kstart"),
+            desc_a_template, desc_b_template,
+        },
         |ks| {
             let a_off = if a_copied {
                 ks * (k_sub_stride_bytes / 16) * 128
@@ -4627,10 +4619,8 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     )
 }
 
-/// Emits the K-subtile `tcgen05.mma` issue sequence shared by Dense/GroupedGmm and GroupedTgmm.
-#[allow(clippy::too_many_arguments)]
-fn emit_tcgen05_k_subtiles(
-    body: &mut Vec<String>,
+/// Parameters for the K-subtile `tcgen05.mma` issue sequence shared by Dense/GroupedGmm and GroupedTgmm.
+struct Tcgen05KSubtiles<'a> {
     k_subtiles: u32,
     idesc: u32,
     is_block_scaled_tc: bool,
@@ -4640,13 +4630,23 @@ fn emit_tcgen05_k_subtiles(
     scale_vec: u32,
     sf_tmem_off: u32,
     sub_sf_cols: u32,
-    cta_mod: &str,
-    tc_kind: &str,
-    k_loop_cmp: (&str, &str),
+    cta_mod: &'a str,
+    tc_kind: &'a str,
+    k_loop_cmp: (&'a str, &'a str),
     desc_a_template: u64,
     desc_b_template: u64,
+}
+
+fn emit_tcgen05_k_subtiles(
+    body: &mut Vec<String>,
+    cfg: Tcgen05KSubtiles<'_>,
     mut ab_offsets: impl FnMut(u32) -> (u32, u32),
 ) {
+    let Tcgen05KSubtiles {
+        k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+        subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, cta_mod, tc_kind,
+        k_loop_cmp, desc_a_template, desc_b_template,
+    } = cfg;
     let constant_idesc = !is_block_scaled_tc || is_const_fp4;
     if constant_idesc {
         body.push(format!("mov.u32 %r_idesc, {idesc};"));
@@ -5523,20 +5523,12 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
 
     emit_tcgen05_k_subtiles(
         &mut body,
-        k_subtiles,
-        idesc,
-        is_block_scaled_tc,
-        is_const_fp4,
-        has_step_scales,
-        subtiles_per_slot,
-        scale_vec,
-        sf_tmem_off,
-        sub_sf_cols,
-        cta_mod,
-        tc_kind,
-        ("%r_t", "%r_sstart"),
-        desc_a,
-        desc_b,
+        Tcgen05KSubtiles {
+            k_subtiles, idesc, is_block_scaled_tc, is_const_fp4, has_step_scales,
+            subtiles_per_slot, scale_vec, sf_tmem_off, sub_sf_cols, cta_mod, tc_kind,
+            k_loop_cmp: ("%r_t", "%r_sstart"),
+            desc_a_template: desc_a, desc_b_template: desc_b,
+        },
         |ks| {
             // A K step `k_unit` rows on in an MN-major operand's atoms.
             if let Some((atom_a, atom_b)) = mn_atoms {
