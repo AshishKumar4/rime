@@ -4744,8 +4744,9 @@ fn emit_empty_fwd_fast_exit(
 }
 
 /// Emits warp-uniform predicate `%p_warp_active`: true iff at least one lane of this warp owns a query row
-/// inside `%r_seq_q` with at least one non-empty span (when `spans` is present without `fill`), letting fully
-/// padded or empty-span warps skip softmax/MUFU/TMEM work without diverging on barriers or MMA.
+/// inside `%r_seq_q` (and, when `spans` is present without `fill` or carried values, at least one non-empty
+/// span), letting fully padded or empty-span warps skip softmax/MUFU/TMEM work without diverging on barriers
+/// or MMA while preserving valid carried outputs on empty spans.
 fn emit_warp_active_pred(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -4757,7 +4758,11 @@ fn emit_warp_active_pred(
         if let Some(guard) = extra_guard {
             body.push(format!("and.pred %p_mask, %p_mask, {guard};"));
         }
-        if let Some(spans) = spec.surface.spans.filter(|s| s.runs > 0 && !spec.surface.fill) {
+        if let Some(spans) = spec
+            .surface
+            .spans
+            .filter(|s| s.runs > 0 && !spec.surface.fill && !surface::starts_with_values(spec))
+        {
             for r in 0..spans.runs {
                 body.push(format!("setp.lt.u32 %p_m2, %r_sf_lo{slot}_{r}, %r_sf_hi{slot}_{r};"));
                 body.push(if r == 0 {

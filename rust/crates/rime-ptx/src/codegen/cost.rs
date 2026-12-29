@@ -14408,12 +14408,17 @@ mod tests {
             Err(GemmPlanError::TileUnsupportedOnFamily),
             "1-SM Blackwell target must reject pinned tm=256 (resolved 2-CTA cluster)",
         );
-        let sm1_auto = crate::codegen::gemm::plan::derive_gemm_plan(
-            GemmPlanRequest { persistent: true, uses_pdl: false, ..request(512, 512, 256) },
+        let sm1_auto_req = GemmPlanRequest { persistent: true, uses_pdl: false, ..request(512, 512, 256) };
+        let sm1_auto = crate::codegen::gemm::plan::derive_gemm_plan(sm1_auto_req, sm100_1sm)
+            .expect("1-SM Blackwell unpinned auto plan must select a legal single-CTA tile");
+        let sm1_res = gemm_resident_ctas(&sm1_auto_req, &sm1_auto, &sm100_1sm, GemmReads::NONE) as u32;
+        assert_eq!((sm1_auto.cluster_ctas, sm1_auto.uses_cta_group_2, sm1_auto.active_ctas), (1, false, sm1_res));
+        let sm1_deep = crate::codegen::gemm::plan::derive_gemm_plan(
+            GemmPlanRequest { persistent: true, uses_pdl: false, ..request(512, 512, 1024) },
             sm100_1sm,
         )
-        .expect("1-SM Blackwell unpinned auto plan must select a legal single-CTA tile");
-        assert_eq!((sm1_auto.cluster_ctas, sm1_auto.uses_cta_group_2, sm1_auto.active_ctas), (1, false, 1));
+        .expect("1-SM Blackwell deep-K auto plan must select a legal single-CTA tile");
+        assert_eq!((sm1_deep.cluster_ctas, sm1_deep.uses_cta_group_2, sm1_deep.active_ctas), (1, false, 1));
 
         // 6. Full-domain side DRAM accounting vs per-SM tile-aligned L1 slice: a dense K=8192 FP32
         //    column side at splits=4 still bills all 32768 B to `work.device_bytes`, while a

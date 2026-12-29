@@ -3306,7 +3306,7 @@ fn gemm_stages(
         }
         if cap_2cta > 0 {
             cap_2cta
-        } else if k_tiles <= 2 {
+        } else if k_tiles <= 2 && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             4u32
         } else {
             0u32
