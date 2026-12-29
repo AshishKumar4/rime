@@ -1911,7 +1911,7 @@ mod tests {
                     requested_chunk_size: c_sz as u32,
                     requested_value_block: vq_c as u32,
                 };
-                let k1 = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                let dqdh_spec = ChunkRecurrenceBwdSpec {
                     target_sm: sm,
                     io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: hk_n as u32,
@@ -1926,8 +1926,8 @@ mod tests {
                     wide: false,
                     own: false,
                     req: dqdh_req,
-                })
-                .unwrap();
+                };
+                let k1 = emit_recurrence_chunk_bwd_dq_dh_ptx(dqdh_spec).unwrap();
                 // The entering state's gradient, a forked call's given memories' (each slot's block over 7.0,
                 // which its walk zeroes before its documents add to it), and the held ones' after.
                 let entering = if forked { given } else { 1 };
@@ -1966,6 +1966,11 @@ mod tests {
                     params.push(("p_turns", ParamVal::Buf(13)));
                     buffers.push(f32_bytes(&frames.data));
                 }
+                let wide_init = (!forked && table_chunks == 0).then(|| {
+                    let mut wide_buffers = buffers.clone();
+                    wide_buffers[8] = vec![0u8; t_sz * hv_n * dv_c * 4];
+                    wide_buffers
+                });
                 let g1 = if matches!(k1.formal_abi.grid_rules[0], crate::codegen::abi::GridDimRule::Fixed(_)) {
                     [(dv_c / vq_c) as u32, hv_n as u32]
                 } else {
@@ -1996,6 +2001,36 @@ mod tests {
                 near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dH_c"), &read_f32s(&r1.buffers[6]), &ref_dhc, 2e-2);
                 let dv_new = read_bf16s(&r1.buffers[8]);
                 near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dV_new"), &dv_new, &ref_dv_new, 2e-2);
+                if let Some(wide_buffers) = wide_init {
+                    // Wide fp32 `dV_new` under `delta_rule=true` preserves the staged signed bf16 SMEM copy
+                    // consumed by `dH_c -= W^T @ dV_new` (`dH_c`/`dH0` bit-identical) while returning unrounded fp32.
+                    let k1_wide = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                        wide: true,
+                        ..dqdh_spec
+                    })
+                    .unwrap();
+                    let g1_wide = if matches!(k1_wide.formal_abi.grid_rules[0], crate::codegen::abi::GridDimRule::Fixed(_)) {
+                        [(dv_c / vq_c) as u32, hv_n as u32]
+                    } else {
+                        [hv_n as u32, (dv_c / vq_c) as u32]
+                    };
+                    let r1_wide = run_ptx_grid(
+                        &k1_wide.ptx_text,
+                        g1_wide,
+                        k1_wide.threads_per_block,
+                        k1_wide.smem_bytes,
+                        &crate::codegen::machine::launch::bind_head_tma_params(&k1_wide, &params),
+                        wide_buffers,
+                    );
+                    assert_eq!(r1_wide.buffers[6], r1.buffers[6], "ChunkBwdDqDh wide ({sm:?}, {layout}) dH_c");
+                    assert_eq!(r1_wide.buffers[7], r1.buffers[7], "ChunkBwdDqDh wide ({sm:?}, {layout}) dH0");
+                    let dv_wide = read_f32s(&r1_wide.buffers[8]);
+                    near(&format!("ChunkBwdDqDh wide ({sm:?}, {layout}) dV_new"), &dv_wide, &ref_dv_new, 2e-2);
+                    assert!(
+                        dv_wide.iter().zip(&dv_new).any(|(w, n)| (w - n).abs() > 1e-6),
+                        "ChunkBwdDqDh wide ({sm:?}, {layout}) must preserve sub-bf16 precision in dV_new",
+                    );
+                }
 
                 let k2 = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
                     requested_key_heads: hk_n as u32,

@@ -37,7 +37,7 @@ use crate::codegen::ir::{
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use super::RecurrenceLaunchPlan;
 use crate::codegen::tma::{
-    BufferDType, TileRows, TmaCopy, TmaDataType, emit_elected_tma_issue,
+    TileRows, TmaCopy, TmaDataType, emit_elected_tma_issue,
     emit_tma_tile_atoms_offset, tma_atom_subtile_offset,
 };
 use crate::codegen::recurrence::{
@@ -51,7 +51,7 @@ use crate::codegen::recurrence::heads::{
     emit_heads, emit_entry_block, emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk,
     emit_one_document_throughout, emit_row_address, emit_slot_block, emit_slot_element, emit_wide_index_bytes, head_state,
     leading_operand, pointer, push_chunk_table,
-    scalar, slot_states, state_head_bytes, table_tag, token_operand, token_stride, value_head_rows,
+    scalar, slot_states, state_head_bytes, table_tag, token_operand, token_output, token_stride, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrencePlanError,
@@ -2357,8 +2357,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     // A forked call's given memories' gradient in the entering state's (`ChunkSlots`), its held ones' after.
     let ChunkSlots { given, held, entries, .. } = spec.slots;
     let entering = if spec.slots.forked() { slot_states(hv, dk, dv, given) } else { head_state(hv, dk, dv) };
-    let dvn_mask = if spec.wide { dtype_bit(BufferDType::F32) } else { io_mask };
-    let mut ret_specs = vec![chunk_states(spec, dv), entering, token_operand(dvn_mask, hv, dv)];
+    let mut ret_specs = vec![chunk_states(spec, dv), entering, token_output(io_mask, hv, dv, spec.wide)];
     params.extend([pointer("p_dh_chunks"), pointer("p_dh0"), pointer("p_dv_new")]);
     if held > 0 {
         params.push(pointer("p_dheld"));
@@ -2569,7 +2568,6 @@ pub fn emit_scaled_query_adjoint(
     }
     let wide_dvn = spec.wide || eb == 4;
     let dvn_eb: u32 = if wide_dvn { 4 } else { 2 };
-    let coalesced_dvn = !wide_dvn && bv.is_multiple_of(8);
     columns.push(("%rd_dvn", "%r_h", u64::from(dv) * u64::from(dvn_eb)));
     emit_heads(&mut body, spec, &columns);
 
@@ -2887,7 +2885,7 @@ pub fn emit_scaled_query_adjoint(
         };
         let store_dvn_slice = |body: &mut Vec<String>, nt: u32, bv_off: u32| {
             let acc = slice_acc_prefix(family, req.dtype, nt);
-            if req.delta_rule || coalesced_dvn {
+            if req.delta_rule || !wide_dvn {
                 // Every warp has read this slice of `dO_c` before it is replaced.
                 body.push("bar.sync 0;".into());
             }
@@ -2913,19 +2911,12 @@ pub fn emit_scaled_query_adjoint(
                         }
                     } else if !wide_dvn || req.delta_rule {
                         body.push(format!("{pack_op} %r_pk0, {acc}{}, {acc}{f};", f + 1));
-                        if !wide_dvn && !coalesced_dvn {
-                            emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, "%r_dc", 2);
-                            body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
-                            body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
+                        body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                        emit_tile_addr(body, core_matrix, "%r_do_addr", row_r, "%r_lcb", c, bv * 2);
+                        if req.delta_rule && carry.direct() {
+                            body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
                         }
-                        if req.delta_rule || coalesced_dvn {
-                            body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
-                            emit_tile_addr(body, core_matrix, "%r_do_addr", row_r, "%r_lcb", c, bv * 2);
-                            if req.delta_rule && carry.direct() {
-                                body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
-                            }
-                            body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-                        }
+                        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                     }
                 }
             }
@@ -3202,7 +3193,7 @@ pub fn emit_scaled_query_adjoint(
                 store_dvn_slice(body, nt, bv_off);
                 bv_off += nt;
             }
-            if coalesced_dvn {
+            if !wide_dvn {
                 // Coalesced 16B `st.global.v4.b32` writeback of `dV_new[C, bv]` from `%r_do_addr` (100% L2 sectors).
                 let stride = token_stride(hv, dv) * 2;
                 emit_each_element(body, c, bv / 8, threads, "DVN_V4", |body| {

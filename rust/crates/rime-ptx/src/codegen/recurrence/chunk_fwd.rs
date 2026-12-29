@@ -50,7 +50,7 @@ use crate::codegen::recurrence::heads::{
     emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk, emit_one_document_throughout,
     emit_row_address, emit_slot_block, emit_slot_element, head_keys, head_state,
     leading_operand, pointer, push_chunk_table,
-    push_reads, scalar, slot_states, state_head_bytes, table_tag, token_operand, token_stride, token_vector, value_head_rows,
+    push_reads, scalar, slot_states, state_head_bytes, table_tag, token_operand, token_output, token_stride, token_vector, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
@@ -61,7 +61,7 @@ use crate::codegen::recurrence::{
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::io_to_buffer_dtype;
-use crate::codegen::tma::{BufferDType, TmaDataType, emit_elected_tma_issue};
+use crate::codegen::tma::{TmaDataType, emit_elected_tma_issue};
 
 
 /// The fp32 registers a state's four values move through (`emit_each_quad`): the staging's first load's
@@ -2364,14 +2364,7 @@ fn plan_chunk_fwd_o_internal(
         .ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
     let (dk, dv, hv, hk) = (req.key_dim, req.value_dim, req.num_heads, spec.key_heads());
     let io = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    // Its output in the tokens' dtype, or fp32 whatever theirs where its caller reads it wide
-    // (`ChunkRecurrenceBwdSpec::wide`).
-    let narrow = token_operand(io, hv, dv);
-    let output = if spec.wide {
-        FormalBufferSpec { dtype_mask: dtype_bit(BufferDType::F32), same_dtype_as_arg: None, ..narrow }
-    } else {
-        narrow
-    };
+    let output = token_output(io, hv, dv, spec.wide);
     let mut params = ["p_q", "p_k", "p_v_new", "p_h_chunks"].map(pointer).to_vec();
     let mut arg_specs = vec![
         leading_operand(io, hk, dk),

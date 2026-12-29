@@ -1627,6 +1627,7 @@ fn build_recurrence_plan(
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
             };
+            let wide = !is_wy_key && attrs.declares("wide") && attrs.take_bool("wide", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1658,6 +1659,7 @@ fn build_recurrence_plan(
                 chunks,
                 slots,
                 readout,
+                wide,
                 token_tape: token_tape(kind, req),
                 score_tape,
                 prescaled: PrescaledTapes { key: key_tape, query: query_tape },
