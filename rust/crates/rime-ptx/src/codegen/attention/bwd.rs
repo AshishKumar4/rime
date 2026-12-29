@@ -6633,7 +6633,7 @@ fn emit_two_row_pair_pack_store(
 
 /// Scales logit `%f_s{idx}`, applies optional softcap + bias + mask/span/fill hiding, and writes probability `%f_p_val`.
 #[allow(clippy::too_many_arguments)]
-fn emit_blackwell_bwd_score_to_prob(
+fn emit_bwd_score_to_prob(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (slot, q_reg, lse_reg, ex2): (&str, &str, &str, &str),
