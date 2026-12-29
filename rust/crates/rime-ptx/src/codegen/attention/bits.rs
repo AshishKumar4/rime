@@ -100,6 +100,20 @@ fn bits_launch_seconds(
     (sec.is_finite() && sec >= 0.0).then_some(sec)
 }
 
+/// Shared cost accounting for [`emit_cta_minmax_bounds`] (`pairs` `(lo, hi)` signed-integer bound pairs
+/// reduced across `THREADS` threads and `THREADS / 32` warps via one `bar.sync 0`).
+/// Returns `(shuffles, integer_operations, shared_bytes, control)`.
+fn cta_minmax_bounds_work(ctas: f64, pairs: u32) -> (f64, f64, f64, f64) {
+    let warps = f64::from(THREADS / 32);
+    let threads = f64::from(THREADS);
+    let p = f64::from(pairs);
+    let shuffles = ctas * threads * (10.0 * p);
+    let int_ops = ctas * threads * ((10.0 + (warps - 1.0) * 2.0) * p);
+    let shared_bytes = ctas * (warps + threads * warps) * (8.0 * p);
+    let control = ctas * threads;
+    (shuffles, int_ops, shared_bytes, control)
+}
+
 /// Hardware physics runtime quote in seconds for one [`PackedBitsSpec`] launch on `facts`.
 pub fn packed_bits_seconds(spec: PackedBitsSpec, facts: NvidiaTargetFacts) -> Option<f64> {
     let r = f64::from(spec.rows);
@@ -117,6 +131,7 @@ pub fn packed_bits_seconds(spec: PackedBitsSpec, facts: NvidiaTargetFacts) -> Op
     let kid_bytes = if spec.documents { r * k * 4.0 } else { 0.0 };
     let out_bytes = r * w * q * 4.0;
     let staged_chosen = f64::from(spec.entries.min(CHOSEN_SPAN));
+    let (red_shfl, red_int, red_smem, red_ctrl) = cta_minmax_bounds_work(ctas, if spec.documents { 3 } else { 1 });
     let work = Work {
         device_bytes: chosen_bytes + entry_bytes + own_bytes + qid_bytes + kid_bytes + out_bytes,
         l2_bytes: (ctas * f64::from(BITS_QUERIES) * staged_chosen).max(chosen_bytes)
@@ -125,12 +140,15 @@ pub fn packed_bits_seconds(spec: PackedBitsSpec, facts: NvidiaTargetFacts) -> Op
             + qid_bytes * w_tiles
             + kid_bytes * q_tiles
             + out_bytes,
-        shared_bytes: ctas
-            * (f64::from(BLOCK_KEYS) * if spec.documents { 8.0 } else { 4.0 }
-                + f64::from(BITS_QUERIES) * staged_chosen
-                + f64::from(THREADS * THREAD_WORDS * 32) * if spec.documents { 9.0 } else { 5.0 }),
-        operations: r * q * k * (8.0 + if spec.documents { 4.0 } else { 0.0 } + if spec.own { 4.0 } else { 0.0 }),
-        control: ctas * f64::from(THREADS) * if spec.documents { 4.0 } else { 3.0 },
+        shared_bytes: red_smem
+            + ctas
+                * (f64::from(BLOCK_KEYS) * if spec.documents { 8.0 } else { 4.0 }
+                    + f64::from(BITS_QUERIES) * staged_chosen
+                    + f64::from(THREADS * THREAD_WORDS * 32) * if spec.documents { 9.0 } else { 5.0 }),
+        integer_operations: red_int
+            + r * q * k * (8.0 + if spec.documents { 4.0 } else { 0.0 } + if spec.own { 4.0 } else { 0.0 }),
+        shuffles: red_shfl,
+        control: red_ctrl + ctas * f64::from(THREADS) * if spec.documents { 3.0 } else { 2.0 },
         kernels: 1.0,
         ..Work::default()
     };
@@ -154,12 +172,14 @@ pub fn packed_slot_bits_seconds(spec: PackedSlotBitsSpec, facts: NvidiaTargetFac
     let kid_bytes = r * k * 4.0;
     let out_bytes = r * w * q * 4.0;
     let bsearch_bytes = ctas * f64::from(THREADS) * (2.0 * steps) * 4.0;
+    let (red_shfl, red_int, red_smem, red_ctrl) = cta_minmax_bounds_work(ctas, 2);
     let work = Work {
         device_bytes: slots_bytes + meta_q_bytes + kid_bytes + out_bytes,
         l2_bytes: slots_bytes + bsearch_bytes + meta_q_bytes * 2.0 * w_tiles + kid_bytes * q_tiles + out_bytes,
-        shared_bytes: ctas * f64::from(BLOCK_KEYS) * 4.0 + slots_bytes,
-        operations: ctas * f64::from(THREADS) * (20.0 * steps) + r * q * kept * 18.0,
-        control: ctas * f64::from(THREADS) * 2.0,
+        shared_bytes: red_smem + ctas * f64::from(BLOCK_KEYS) * 4.0 + slots_bytes,
+        integer_operations: red_int + ctas * f64::from(THREADS) * (17.0 * steps) + r * q * kept * 18.0,
+        shuffles: red_shfl,
+        control: red_ctrl + ctas * f64::from(THREADS),
         kernels: 1.0,
         ..Work::default()
     };
@@ -341,11 +361,11 @@ fn emit_store(body: &mut Vec<String>, (nth, value): (u32, &str), (queries, words
     ]);
 }
 
-/// Reduces 1..=3 `(lo, hi)` signed-integer bound pairs across the 128-thread CTA via warp butterfly
+/// Reduces one or more `(lo, hi)` signed-integer bound pairs across the 128-thread CTA via warp butterfly
 /// shuffles and a single `bar.sync 0` through `[%r_sm + off ..)` (16 B/warp per pair-of-pairs, 8 B/warp
 /// for an odd trailing pair).
 fn emit_cta_minmax_bounds(body: &mut Vec<String>, pairs: &[(&str, &str)], off: u32) {
-    debug_assert!(!pairs.is_empty() && pairs.len() <= 3);
+    debug_assert!(!pairs.is_empty());
     for delta in [16u32, 8, 4, 2, 1] {
         for &(lo, hi) in pairs {
             body.extend([
@@ -830,13 +850,12 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
         format!("mul.lo.u64 %rd_t, %rd_rq, {};", u64::from(kept) * 4),
         "add.u64 %rd_srow, %rd_slots, %rd_t;".into(),
     ]);
-    // Lower-bound binary search over `[lo_init, %r_cnt)` for `target`, exiting as soon as `%r_lo == %r_hi`.
-    let steps = u32::BITS - kept.leading_zeros();
+    // Lower-bound binary search over `[lo_init, %r_cnt)` for `target`: `lo < hi` strictly shrinks `hi - lo`
+    // each step (`lo <= mid < hi`), so `%r_lo == %r_hi` terminates cleanly with no separate step counter.
     let emit_bsearch = |body: &mut Vec<String>, lo_init: &str, target: &str, found: &str, label: &str| {
         body.extend([
             lo_init.to_string(),
             "mov.u32 %r_hi, %r_cnt;".into(),
-            "mov.u32 %r_step, 0;".into(),
             format!("{label}:"),
             "setp.lt.u32 %p_act, %r_lo, %r_hi;".into(),
             format!("@!%p_act bra {label}_DONE;"),
@@ -848,9 +867,7 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
             format!("setp.lt.s32 %p_less, %r_v, {target};"),
             "@%p_less add.u32 %r_lo, %r_mid, 1;".into(),
             "@!%p_less mov.u32 %r_hi, %r_mid;".into(),
-            "add.u32 %r_step, %r_step, 1;".into(),
-            format!("setp.lt.u32 %p_t, %r_step, {steps};"),
-            format!("@%p_t bra {label};"),
+            format!("bra {label};"),
             format!("{label}_DONE:"),
             format!("mov.u32 {found}, %r_lo;"),
         ]);
@@ -914,7 +931,7 @@ pub fn emit_packed_slot_bits_ptx_with_facts(
     let accumulators: Vec<String> = (0..THREAD_WORDS).map(|nth| format!("%r_acc{nth}")).collect();
     let mut words_own = vec![
         "%r_k", "%r_kg", "%r_ka", "%r_sm", "%r_klo", "%r_khi", "%r_qlo", "%r_qhi", "%r_dlo", "%r_dhi", "%r_t",
-        "%r_b0", "%r_b1", "%r_b2", "%r_b3", "%r_cnt", "%r_qid", "%r_lo", "%r_hi", "%r_step", "%r_mid", "%r_v",
+        "%r_b0", "%r_b1", "%r_b2", "%r_b3", "%r_cnt", "%r_qid", "%r_lo", "%r_hi", "%r_mid", "%r_v",
         "%r_ilo", "%r_ihi", "%r_i", "%r_kid", "%r_rel", "%r_bit", "%r_one",
     ];
     words_own.extend(accumulators.iter().map(String::as_str));
@@ -1074,7 +1091,8 @@ mod tests {
         let mut count: Vec<i32> = (0..n(rows * queries)).map(|q| (q % 26) as i32 - 3).collect();
         let mut qids: Vec<i32> = (0..n(rows * queries)).map(|q| (q / 15 % 4) as i32).collect();
         let mut kids: Vec<i32> = (0..n(rows * keys)).map(|k| (k / 70 % 4) as i32).collect();
-        // Force row 0 query 1 to hit exactly 1 slot at `ilo + 1 == count` (`slot[0] = 5`) and query 2 to peek-skip (`slot[0] = 200`).
+        // Force row 0 query 1 to hit exactly 1 slot at `ilo + 1 == count` (`slot[0] = 5`), query 2 to peek-skip
+        // (`slot[0] = 200`), and query 3 to carry live negative + duplicate slots (`[-5, 12, 12, 129, 129]`).
         slots[n(kept)] = 5;
         count[1] = 1;
         qids[1] = kids[5].max(1);
@@ -1083,6 +1101,13 @@ mod tests {
         count[2] = 1;
         qids[2] = kids[200].max(1);
         kids[200] = qids[2];
+        for (i, val) in [-5, 12, 12, 129, 129].into_iter().enumerate() {
+            slots[3 * n(kept) + i] = val;
+        }
+        count[3] = 5;
+        qids[3] = 2;
+        kids[12] = 2;
+        kids[129] = 2;
         // Force row 1 block 0 (`keys[0..256]`) completely disjoint from row 1 queries (`qid=3` vs `kid=1`),
         // while `keys[256..330]` holds doc 3 (with doc 0 padding at `300..310`).
         for q in 0..n(queries) {
@@ -1091,23 +1116,36 @@ mod tests {
         for k in 0..n(keys) {
             kids[n(keys) + k] = if k < 256 { 1 } else if (300..310).contains(&k) { 0 } else { 3 };
         }
-        for target_sm in TARGETS {
-            let spec = PackedSlotBitsSpec { target_sm, rows, queries, kept, keys, uses_pdl: false };
+        let run_case = |spec: PackedSlotBitsSpec, s: &[i32], c: &[i32], (q, k): (&[i32], &[i32])| {
             let kernel = emit_packed_slot_bits_ptx(spec).unwrap_or_else(|e| panic!("{spec:?}: {e}"));
             let words = spec.words();
             let memory = vec![
-                bytes(&slots, i32::to_le_bytes),
-                bytes(&count, i32::to_le_bytes),
-                bytes(&qids, i32::to_le_bytes),
-                bytes(&kids, i32::to_le_bytes),
-                vec![0xa5; (rows * words * queries * 4) as usize],
+                bytes(s, i32::to_le_bytes),
+                bytes(c, i32::to_le_bytes),
+                bytes(q, i32::to_le_bytes),
+                bytes(k, i32::to_le_bytes),
+                vec![0xa5; (spec.rows * words * spec.queries * 4) as usize],
             ];
             let names = ["p_slots", "p_count", "p_qid", "p_kid", "p_out"];
             let arguments: Vec<(&str, Argument)> =
                 names.iter().enumerate().map(|(buffer, name)| (*name, Argument::Buffer { buffer, first: 0 })).collect();
             let run = numbers::launch(&kernel, &arguments, memory).unwrap_or_else(|why| panic!("{spec:?}: {why}"));
             let found: Vec<i32> = run.buffers[4].as_chunks::<4>().0.iter().map(|word| i32::from_le_bytes(*word)).collect();
-            assert_eq!(found, expected_slots(spec, &slots, &count, (&qids, &kids)), "{spec:?}");
+            assert_eq!(found, expected_slots(spec, s, c, (q, k)), "{spec:?}");
+        };
+        for target_sm in TARGETS {
+            run_case(PackedSlotBitsSpec { target_sm, rows, queries, kept, keys, uses_pdl: false }, &slots, &count, (&qids, &kids));
         }
+        // `kept == 1` boundary (hit, negative slot, OOB slot, zero count, and doc mismatch).
+        let k1_slots = [-3, 7, 130, 5, 200];
+        let k1_count = [1, 1, 1, 0, 2];
+        let k1_qids = [1, 1, 1, 1, 2];
+        let k1_kids: Vec<i32> = (0..160).map(|k| if k == 7 || k == 130 { 1 } else { 2 }).collect();
+        run_case(
+            PackedSlotBitsSpec { target_sm: TargetSm::Sm100a, rows: 1, queries: 5, kept: 1, keys: 160, uses_pdl: false },
+            &k1_slots,
+            &k1_count,
+            (&k1_qids, &k1_kids),
+        );
     }
 }
