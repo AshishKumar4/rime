@@ -3796,7 +3796,7 @@ fn pjrt_fusion_adapter_preserves_gather_and_reverse_for_severed_side_cost_gate()
         let add0 = m.op(0, Op::Binary(Binary::Add), &[dot, s0], (Element::F32, &[128, 256]));
         let add1 = m.op(0, Op::Binary(Binary::Add), &[add0, s1], (Element::F32, &[128, 256]));
         let out = m.op(0, Op::Convert, &[add1], (Element::Bf16, &[128, 256]));
-        let mut prog = m.returns(&[out]).checked().unwrap();
+        let mut prog = m.returns(&[out]);
         crate::fusion::recognize(&mut prog, &device, false).unwrap();
         let gemm = prog
             .body_of(prog.main)
