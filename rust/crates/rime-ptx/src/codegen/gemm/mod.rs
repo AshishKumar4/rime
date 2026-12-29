@@ -18221,11 +18221,12 @@ mod tests {
             (a, words, scales, ref_w)
         };
 
-        // 1. Hopper (`sm_90a`) dense NVFP4 at `k_tiles < 8`: CM02 ranking on real H100
-        //    (`64x1792x1792`, `tile_n=112`, `tile_k=256` -> `k_tiles=7`, unpinned `tile_m`/`splits`)
-        //    activates Split-K below `k_tiles = 8`, and multi-split execution (`16x64x256`,
-        //    `splits = 2`) emits `prmt.b32` 96-thread `(row, group)` settle and matches FP64 bit-exactly.
+        // 1. Hopper (`sm_90a`) dense NVFP4 unpinned split-K (`64x768x8192`) + Blackwell (`sm_103a`)
+        //    sub-8 `k_tiles` CM02 split-K (`64x1536x1536`, `tile_n=64, tile_k=256` -> `k_tiles=6`),
+        //    plus Hopper multi-split execution (`16x64x256`, `k_tiles=4 < 8`, `splits = 2`) emitting
+        //    `prmt.b32` 96-thread `(row, group)` settle and matching FP64 bit-exactly.
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let (hm, hn, hk) = (16usize, 64usize, 256usize);
         let (ha, hwords, hscales, href_w) = build_inputs(hm, hn, hk);
         let mut sm90 = h100;
@@ -18250,30 +18251,36 @@ mod tests {
             input_tiled_scales: false,
             round_pre_act: false,
         };
-        let h100_plan = plan_stage4_gemm_hooked(
-            Stage4GemmSpec {
-                req: GemmPlanRequest {
-                    m: 64,
-                    n: 1792,
-                    k: 1792,
-                    requested_tile_m: 0,
-                    requested_tile_n: 112,
-                    requested_tile_k: 256,
-                    requested_splits: 0,
-                    ..hreq
+        let check_split = |facts: NvidiaTargetFacts, m, n, k, tn, tk| {
+            let plan = plan_stage4_gemm_hooked(
+                Stage4GemmSpec {
+                    target_sm: facts.target_sm,
+                    req: GemmPlanRequest {
+                        m,
+                        n,
+                        k,
+                        requested_tile_m: 0,
+                        requested_tile_n: tn,
+                        requested_tile_k: tk,
+                        requested_splits: 0,
+                        ..hreq
+                    },
+                    ..hspec
                 },
-                ..hspec
-            },
-            h100,
-            hooks,
-        )
-        .unwrap()
-        .launch_plan
-        .unwrap();
-        assert!(
-            h100_plan.tile_k == 256 && 1792u32.div_ceil(h100_plan.tile_k) < 8 && h100_plan.splits > 1,
-            "Hopper small-M NVFP4 64x1792x1792 (tile_n=112, tile_k=256) must split K with k_tiles < 8: {h100_plan:?}"
-        );
+                facts,
+                hooks,
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            assert!(
+                plan.splits > 1 && (tk == 0 || (plan.tile_k == tk && k.div_ceil(plan.tile_k) < 8)),
+                "{:?} small-M NVFP4 {m}x{n}x{k} (tn={tn}, tk={tk}) must split K: {plan:?}",
+                facts.target_sm,
+            );
+        };
+        check_split(h100, 64, 768, 8192, 0, 0);
+        check_split(b300, 64, 1536, 1536, 64, 256);
         let hplan = plan_stage4_gemm_hooked(hspec, sm90, hooks).unwrap().launch_plan.unwrap();
         assert_eq!(hplan.splits, 2);
         let hkern = emit_stage4_gemm_ptx_hooked(hspec, sm90, hooks).unwrap();
