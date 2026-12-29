@@ -8514,11 +8514,37 @@ mod tests {
                     let res = run_ptx_grid(&k.ptx_text, [grid_x, 1], k.threads_per_block, k.smem_bytes, &params, bufs);
                     res.buffers[ret_start..].to_vec()
                 };
+                let aligned = run_ms(false);
+                let misaligned = run_ms(true);
                 assert_eq!(
-                    run_ms(false),
-                    run_ms(true),
-                    "mixed_sources vec vs scalar mismatch (io={io_dt:?}, kind={kind:?}, bwd={backward}, tbl={table_rows})"
+                    aligned,
+                    misaligned,
+                    "mixed_sources vec vs scalar mismatch (io={io_dt:?}, kind={kind:?}, bwd={backward}, tbl={table_rows}, cols={cols})"
                 );
+                // On non-multiple-of-4 `cols = 5` (scalar `%p_l0..3` tail in both runs), verify
+                // the final column `c = 4` of forward `stream_out = sum_s start_s * v_s` against
+                // an independent oracle so a dropped tail lane cannot pass silently.
+                if !backward && cols == 5 && emit_stream {
+                    let got_str = read_bf16s(&aligned[1]);
+                    for r_idx in 0..rows {
+                        let c = cols - 1;
+                        let mut acc = 0.0f32;
+                        for s in 0..n_src {
+                            let v = if last_partial && s == n_src - 1 {
+                                quant_io(state[r_idx * cols + c] - anchor[r_idx * cols + c], io_dt)
+                            } else {
+                                srcs[(r_idx * exp_n + s) * cols + c]
+                            };
+                            acc = starts[s].mul_add(v, acc);
+                        }
+                        let exp = quant_io(acc, io_dt);
+                        assert_eq!(
+                            got_str[r_idx * cols + c].to_bits(),
+                            exp.to_bits(),
+                            "cols=5 tail stream_out oracle mismatch at row {r_idx}"
+                        );
+                    }
+                }
             }
         }
 
@@ -8692,6 +8718,17 @@ mod tests {
             .buffers[6..]
                 .to_vec()
         };
-        assert_eq!(run_mt(false), run_mt(true), "multi-tile dweights cancellation alignment drift");
+        let mt_aligned = run_mt(false);
+        let mt_misaligned = run_mt(true);
+        assert_eq!(mt_aligned, mt_misaligned, "multi-tile dweights cancellation alignment drift");
+        let want_dw = 2.0f32 + 2.0f32.powi(-12);
+        let mut exp_dw = vec![0.0f32; mt_r];
+        exp_dw[0] = want_dw;
+        exp_dw[6] = want_dw;
+        assert_eq!(
+            read_f32s(&mt_aligned[4]),
+            exp_dw,
+            "multi-tile dweights oracle mismatch (tile 0 knot 0 and extra tile 1 knot 6)"
+        );
     }
 }
