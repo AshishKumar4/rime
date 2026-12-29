@@ -17547,26 +17547,18 @@ mod tests {
         //    `GroupedTgmm` and `GroupedGmm` (prevents kernel-cache symbol collisions).
         let base_tgmm_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,
-            dtype: MmaDType::Bf16,
             output_dtype: GemmOutputDType::F32,
-            epilogue: GemmEpilogue::Plain,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
             m: 128,
             n: 64,
             k: 64,
             groups: 2,
-            accumulate: false,
-            tiled_scales: false,
-            persistent: true,
             uses_pdl: false,
-            uses_clc: false,
-            accurate: false,
             requested_tile_m: 64,
             requested_tile_n: 64,
             requested_tile_k: 64,
             requested_stages: 2,
             requested_splits: 1,
+            ..base_stage4_req()
         };
         let make_tgmm_spec = |req| GroupedGemmSpec {
             target_sm: TargetSm::Sm90a,
@@ -18229,9 +18221,10 @@ mod tests {
             (a, words, scales, ref_w)
         };
 
-        // 1. Hopper (`sm_90a`) dense NVFP4 at `k_tiles = 4 < 8`: activates Split-K (`splits > 1`),
-        //    emits `prmt.b32` 96-thread `(row, group)` settle, and matches FP64 reference bit-exactly.
-        let (hm, hn, hk) = (16usize, 64usize, 256usize);
+        // 1. Hopper (`sm_90a`) dense NVFP4 at `k_tiles = 4 < 8` (`tile_k = 256`, `K = 1024`):
+        //    activates Split-K (`splits > 1`), emits `prmt.b32` 96-thread `(row, group)` settle,
+        //    and matches FP64 reference bit-exactly.
+        let (hm, hn, hk) = (16usize, 64usize, 1024usize);
         let (ha, hwords, hscales, href_w) = build_inputs(hm, hn, hk);
         let mut sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         sm90.multiprocessors = 8;
@@ -18338,6 +18331,112 @@ mod tests {
             for c in 0..an {
                 let want: f64 = (0..ak).map(|kk| f64::from(aa[r * ak + kk]) * f64::from(aref_w[c * ak + kk])).sum();
                 assert_eq!(aout[r * an + c].to_bits(), (want as f32).to_bits(), "sm86 ({r},{c})");
+            }
+        }
+
+        // 3. Ampere (`sm_80`) WeightOnlyMxFp8 Bias + GatheredRows pinned to `32x128x32` (`256`
+        //    threads, `8` CTAs, `4` stages): warp-striped `GatheredCached` A copy keeps all 8 warps
+        //    participating across multi-tile CTA execution (`G = 9 > 8` CTAs, `K = 96 = 3 * tile_k`),
+        //    passing `audit_protocol` (`needed-waits`) and matching FP64 reference bit-exactly.
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let wo_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm80,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                scale_mode: GemmScaleMode::WeightOnlyMxFp8,
+                epilogue: GemmEpilogue::Bias,
+                output_dtype: GemmOutputDType::Bf16,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: 16,
+                n: 128,
+                k: 128,
+                groups: 8,
+                uses_pdl: false,
+                requested_tile_m: 32,
+                requested_tile_n: 128,
+                requested_tile_k: 32,
+                requested_stages: 4,
+                ..base_stage4_req()
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let wo_plan = plan_grouped_gmm_with_facts(wo_spec, sm80).unwrap().launch_plan.unwrap();
+        assert_eq!((wo_plan.tile_m, wo_plan.tile_n, wo_plan.tile_k, wo_plan.stages), (32, 128, 32, 4));
+        assert_eq!(wo_plan.active_ctas, 8);
+        let wo_kern = emit_grouped_gmm_ptx_with_facts(wo_spec, sm80)
+            .expect("sm80 32x128x32 WeightOnlyMxFp8 GatheredRows must pass audit_protocol");
+        let (wg, wm_src, wm_out, wn, wk) = (9usize, 11usize, 9usize, 128usize, 96usize);
+        let wa: Vec<f32> = (0..wm_src * wk)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 9) as f32 - 4.0) * 0.125)))
+            .collect();
+        let w_e4m3_pal: [f32; 7] = [0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0];
+        let mut ww = vec![0u8; wg * wn * wk];
+        let mut wsfb = vec![0u8; wg * wn * (wk / 32)];
+        let mut wbias = vec![0f32; wg * wn];
+        let mut wref = vec![0f32; wg * wn * wk];
+        for g in 0..wg {
+            for c in 0..wn {
+                wbias[g * wn + c] = (((g * 7 + c * 3) % 9) as f32 - 4.0) * 0.25;
+                for kb in 0..(wk / 32) {
+                    let sb = 126u8 + ((g * 3 + c * 5 + kb) % 3) as u8;
+                    wsfb[(g * wn + c) * (wk / 32) + kb] = sb;
+                    let sf = f32::from_bits(u32::from(sb) << 23);
+                    for j in 0..32 {
+                        let kk = kb * 32 + j;
+                        let v = w_e4m3_pal[(g * 11 + c * 7 + kk * 3 + 1) % w_e4m3_pal.len()];
+                        let enc = f32_to_e4m3fn_satfinite(v);
+                        ww[(g * wn + c) * wk + kk] = enc;
+                        wref[(g * wn + c) * wk + kk] = bf16_to_f32(f32_to_bf16(e4m3fn_to_f32(enc) * sf));
+                    }
+                }
+            }
+        }
+        let woff: Vec<i32> = (0..=wg as i32).collect();
+        let wgath: Vec<i32> = (0..wm_out).map(|r| ((r * 3 + 2) % wm_src) as i32).collect();
+        let wres = run_ptx_grid(
+            &wo_kern.ptx_text,
+            [wo_plan.active_ctas, 1],
+            wo_kern.threads_per_block,
+            wo_kern.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_sfb", ParamVal::Buf(3)),
+                ("p_gather", ParamVal::Buf(4)),
+                ("p_bias", ParamVal::Buf(5)),
+                ("p_out", ParamVal::Buf(6)),
+                ("p_groups", ParamVal::U32(wg as u32)),
+                ("p_n", ParamVal::U32(wn as u32)),
+                ("p_k", ParamVal::U32(wk as u32)),
+                ("p_m_src", ParamVal::U32(wm_src as u32)),
+                ("p_m_out", ParamVal::U32(wm_out as u32)),
+            ],
+            vec![
+                bf16_bytes(&wa),
+                ww,
+                woff.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                wsfb,
+                wgath.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                f32_bytes(&wbias),
+                vec![0u8; wm_out * wn * 2],
+            ],
+        );
+        let wout = &wres.buffers[6];
+        for g in 0..wg {
+            let src = wgath[g] as usize;
+            for c in 0..wn {
+                let acc: f64 = (0..wk)
+                    .map(|kk| f64::from(wa[src * wk + kk]) * f64::from(wref[(g * wn + c) * wk + kk]))
+                    .sum();
+                let want = f32_to_bf16((acc as f32) + wbias[g * wn + c]);
+                let idx = (g * wn + c) * 2;
+                let got = u16::from_le_bytes([wout[idx], wout[idx + 1]]);
+                assert_eq!(got, want, "sm80 wo mxfp8 g={g} c={c}");
             }
         }
     }

@@ -1801,11 +1801,11 @@ fn gemm_work(
         // into SMEM (`emit_issue_read_tile`) and decode each `mma.sync` fragment inline inside the
         // consumer warps (`(wm, wn)` warp grid, `emit_read_fragment`): A once per `(ks, mi)` on
         // each `wn` warp, and B once per `(ks, ni)` on each `wm` warp across `m_passes`.
-        copier_threads = plan.threads_per_block;
-        inline_consumer_decode = true;
-        let per_reg = 32 / req.dtype.element_bits();
         let (wm, wn) =
             crate::codegen::gemm::plan::mma_sync_warp_grid(plan.tile_m, plan.tile_n, plan.warpgroups);
+        copier_threads = wm * wn * 32;
+        inline_consumer_decode = true;
+        let per_reg = 32 / req.dtype.element_bits();
         let m_atoms = (plan.tile_m / (wm * 16)).max(1);
         let m_passes = m_atoms.div_ceil(4);
         let a_elems = steps * f64::from(a_rows) * f64::from(plan.tile_k);
@@ -3219,6 +3219,8 @@ fn rank_dense_gemm_tiles_pass(
         u64,
         u64,
     ) = if req.scale_mode.is_weight_only() {
+        let active_g = req.groups.min(req.m).max(1);
+        let m_per_g = req.m.div_ceil(active_g);
         if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             // Blackwell `tcgen05` weight-only runs native `tcgen05.mma` at `tile_n ∈ {64, 128}`
             // (falling off `tcgen05` to `mma.sync` at `tile_n == 32`) with 32-column minimum TMEM
@@ -3226,8 +3228,6 @@ fn rank_dense_gemm_tiles_pass(
             // decode never pads 2x-8x zero rows without reducing tile count.
             let n_step = if req.n >= 64 || req.epilogue.is_gated_packed() { 64 } else { 32 };
             let n_cap = if req.n <= 64 && !req.epilogue.is_gated_packed() { 64 } else { 128 };
-            let active_g = req.groups.min(req.m).max(1);
-            let m_per_g = req.m.div_ceil(active_g);
             let ms = if m_per_g <= 16 {
                 vec![16]
             } else if m_per_g <= 32 {
@@ -3239,7 +3239,14 @@ fn rank_dense_gemm_tiles_pass(
             };
             (ms, n_step, n_cap, 128 * 128, 8)
         } else {
-            (vec![16, 32, 64], 32, 128, 128 * 128, 8)
+            let ms = if m_per_g <= 16 {
+                vec![16]
+            } else if m_per_g <= 32 {
+                vec![16, 32]
+            } else {
+                vec![16, 32, 64]
+            };
+            (ms, 32, 128, 128 * 128, 8)
         }
     } else {
         match facts.family {

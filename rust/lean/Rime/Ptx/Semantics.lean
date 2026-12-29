@@ -920,7 +920,11 @@ private def prmtByteVal (all sel : Nat) : Nat :=
 
 private theorem prmtByteVal_lt (all sel : Nat) : prmtByteVal all sel < 256 := by
   unfold prmtByteVal
-  split_ifs <;> omega
+  dsimp only
+  split_ifs
+  · omega
+  · omega
+  · exact Nat.mod_lt _ (by decide)
 
 private theorem prmt_byte_spec (all sel : Std.U64) :
     codegen.semantics.prmt_byte all sel ⦃ r => r.val = prmtByteVal all.val sel.val ⦄ := by
@@ -956,10 +960,10 @@ private theorem prmt_byte_spec (all sel : Std.U64) :
     by_cases hsign : 128 ≤ byte.val
     · rw [ite_is (show byte >= 128#u64 from (UScalar.le_equiv _ _).mpr hsign), WP.spec_ok]
       have hsign' : all.val / 2 ^ (8 * (sel.val % 8)) % 256 ≥ 128 := by omega
-      simp [hsel, hsign']; rfl
+      simp [hsel, hsign']
     · rw [ite_not (show ¬ byte >= 128#u64 from fun h => hsign ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
       have hsign' : ¬ (all.val / 2 ^ (8 * (sel.val % 8)) % 256 ≥ 128) := by omega
-      simp [hsel, hsign']; rfl
+      simp [hsel, hsign']
   · rw [ite_not (show ¬ sel >= 8#u64 from fun h => hsel ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
     simp [hsel, hbyte_val]
 
@@ -1447,10 +1451,42 @@ private theorem or_byte_shift_toNat (acc p : UInt64) (k : Nat)
   rw [UInt64.toNat_or, hshift, Nat.or_comm, ← Nat.shiftLeft_eq,
     ← Nat.shiftLeft_add_eq_or_of_lt hacc, Nat.shiftLeft_eq, Nat.add_comm]
 
+private theorem nat_and_two_pow_bne_zero (n b : Nat) (hn : n < 2 ^ (b + 1)) :
+    (n &&& 2 ^ b != 0) = decide (n ≥ 2 ^ b) := by
+  have hpow : (0 : Nat) < 2 ^ b := Nat.pow_pos (by decide)
+  have h2 : 2 ^ (b + 1) = 2 * 2 ^ b := by rw [Nat.pow_succ, Nat.mul_comm]
+  apply Bool.eq_iff_iff.mpr
+  simp only [bne_iff_ne, ne_eq, decide_eq_true_eq]
+  constructor
+  · intro hne
+    by_contra hlt
+    apply hne
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [Nat.testBit_and, Nat.testBit_two_pow, Nat.zero_testBit]
+    by_cases hi : b = i
+    · rw [decide_eq_true hi, Bool.and_true, ← hi, Nat.testBit_eq_decide_div_mod_eq]
+      have hdiv : n / 2 ^ b = 0 := Nat.div_eq_of_lt (by omega)
+      rw [hdiv]; rfl
+    · rw [decide_eq_false hi, Bool.and_false]
+  · intro hge hzero
+    have htb := congrArg (fun x => x.testBit b) hzero
+    rw [Nat.testBit_and, Nat.testBit_two_pow, decide_eq_true rfl, Bool.and_true,
+      Nat.testBit_eq_decide_div_mod_eq, Nat.zero_testBit] at htb
+    have hdiv : n / 2 ^ b = 1 := by
+      have hlo : 1 ≤ n / 2 ^ b := (Nat.le_div_iff_mul_le hpow).mpr (by omega)
+      have hhi : n / 2 ^ b < 2 := (Nat.div_lt_iff_lt_mul hpow).mpr (by omega)
+      omega
+    rw [hdiv] at htb
+    simp at htb
+
+private def prmtPick (bytes : UInt64) (sel : Nat) : UInt64 :=
+  let v := (bytes >>> (8 * ((sel &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
+  if sel &&& 8 != 0 then if v &&& (0x80 : UInt64) != 0 then (0xFF : UInt64) else 0 else v
+
 private theorem prmt_pick_toNat (bytes : UInt64) (sel : Nat) (hsel : sel < 16) :
-    (let v := (bytes >>> (8 * ((sel &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
-     if sel &&& 8 != 0 then if v &&& (0x80 : UInt64) != 0 then (0xFF : UInt64) else 0 else v).toNat =
-      prmtByteVal bytes.toNat sel := by
+    (prmtPick bytes sel).toNat = prmtByteVal bytes.toNat sel := by
+  unfold prmtPick
   have h7 : sel &&& 7 = sel % 8 := by
     simpa [show 2 ^ 3 - 1 = 7 by decide] using Nat.and_two_pow_sub_one_eq_mod sel 3
   have hmod : (sel &&& 7) % 8 = sel % 8 := by rw [h7, Nat.mod_mod]
@@ -1461,18 +1497,17 @@ private theorem prmt_pick_toNat (bytes : UInt64) (sel : Nat) (hsel : sel < 16) :
     rw [hmod, UInt64.toNat_and, UInt64.toNat_shiftRight, hsh,
       Nat.mod_eq_of_lt (by omega : 8 * (sel % 8) < 64), Nat.shiftRight_eq_div_pow,
       show (0xFF : UInt64).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
-    rfl
-  have hbit3 : ∀ s : Fin 16, (s.val &&& 8 != 0) = decide (s.val ≥ 8) := by decide
-  have hbit7 : ∀ n : Fin 256, (n.val &&& 128 != 0) = decide (n.val ≥ 128) := by decide
-  have hsel_bit : (sel &&& 8 != 0) = decide (sel ≥ 8) := hbit3 ⟨sel, hsel⟩
+  have hsel_bit : (sel &&& 8 != 0) = decide (sel ≥ 8) := by
+    simpa only [show (2 : Nat) ^ 3 = 8 from rfl] using nat_and_two_pow_bne_zero sel 3 (by omega)
   set v := (bytes >>> (8 * ((sel &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
   have hv_lt : v.toNat < 256 := by rw [hbyte]; exact Nat.mod_lt _ (by decide)
   have hv_bit : (v &&& (0x80 : UInt64) != 0) = decide (v.toNat ≥ 128) := by
     have hne : (v &&& (0x80 : UInt64) != 0) = (v.toNat &&& 128 != 0) := by
-      simp only [bne_iff_ne, ne_eq, Bool.eq_iff_iff, ← UInt64.toNat_inj, UInt64.toNat_and,
+      apply Bool.eq_iff_iff.mpr
+      simp only [bne_iff_ne, ne_eq, ← UInt64.toNat_inj, UInt64.toNat_and,
         UInt64.toNat_zero, show (0x80 : UInt64).toNat = 128 from rfl]
     rw [hne]
-    exact hbit7 ⟨v.toNat, hv_lt⟩
+    simpa only [show (2 : Nat) ^ 7 = 128 from rfl] using nat_and_two_pow_bne_zero v.toNat 7 (by omega)
   dsimp only
   unfold prmtByteVal
   rw [hsel_bit, hv_bit]
@@ -1485,6 +1520,44 @@ private theorem prmt_pick_toNat (bytes : UInt64) (sel : Nat) (hsel : sel < 16) :
       simp only [h2, h2', decide_false, Bool.false_eq_true, ↓reduceIte]; rfl
   · simp only [h1, decide_false, Bool.false_eq_true, ↓reduceIte, hbyte]
 
+private theorem list_zipIdx_4 {α : Type} (x0 x1 x2 x3 : α) :
+    [x0, x1, x2, x3].zipIdx = [(x0, 0), (x1, 1), (x2, 2), (x3, 3)] := rfl
+
+private theorem prmt_none_eq (a b c : UInt64) :
+    NV.PTX.Sem.Int.prmt none a b c =
+      let bytes : UInt64 := (a &&& (0xFFFFFFFF : UInt64)) ||| ((b &&& (0xFFFFFFFF : UInt64)) <<< 32)
+      let s0 := ((c >>> (4 * 0).toUInt64) &&& (0xF : UInt64)).toNat
+      let s1 := ((c >>> (4 * 1).toUInt64) &&& (0xF : UInt64)).toNat
+      let s2 := ((c >>> (4 * 2).toUInt64) &&& (0xF : UInt64)).toNat
+      let s3 := ((c >>> (4 * 3).toUInt64) &&& (0xF : UInt64)).toNat
+      ((((0 : UInt64) ||| (prmtPick bytes s0 <<< (8 * 0).toUInt64)) |||
+        (prmtPick bytes s1 <<< (8 * 1).toUInt64)) |||
+       (prmtPick bytes s2 <<< (8 * 2).toUInt64)) |||
+      (prmtPick bytes s3 <<< (8 * 3).toUInt64) := by
+  unfold NV.PTX.Sem.Int.prmt prmtPick
+  dsimp only
+  rw [show List.range 4 = [0, 1, 2, 3] from rfl]
+  simp only [List.map_cons, List.map_nil, list_zipIdx_4, List.foldl_cons, List.foldl_nil]
+
+private theorem prmt_pack4_toNat (p0 p1 p2 p3 : UInt64)
+    (h0 : p0.toNat < 256) (h1 : p1.toNat < 256)
+    (h2 : p2.toNat < 256) (h3 : p3.toNat < 256) :
+    (((((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)) |||
+       (p1 <<< (8 * 1).toUInt64)) |||
+      (p2 <<< (8 * 2).toUInt64)) |||
+     (p3 <<< (8 * 3).toUInt64)).toNat =
+      p0.toNat + p1.toNat * 256 + p2.toNat * 65536 + p3.toNat * 16777216 := by
+  set a0 : UInt64 := (0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)
+  set a1 : UInt64 := a0 ||| (p1 <<< (8 * 1).toUInt64)
+  set a2 : UInt64 := a1 ||| (p2 <<< (8 * 2).toUInt64)
+  have ha0 : a0.toNat = p0.toNat := by
+    simpa [a0] using or_byte_shift_toNat 0 p0 0 (by decide) h0 (by decide)
+  have ha1 : a1.toNat = p0.toNat + p1.toNat * 256 := by
+    simpa [a1, ha0] using or_byte_shift_toNat a0 p1 8 (by omega) h1 (by decide)
+  have ha2 : a2.toNat = p0.toNat + p1.toNat * 256 + p2.toNat * 65536 := by
+    simpa [a2, ha1] using or_byte_shift_toNat a1 p2 16 (by omega) h2 (by decide)
+  simpa [ha2] using or_byte_shift_toNat a2 p3 24 (by omega) h3 (by decide)
+
 open NV.PTX.Sem in
 /-- `prmt` is nvgpu-lean's generic `prmt.b32` (`mode = none`) for every triple of 64-bit words. -/
 theorem prmt_refines (a b c : Std.U64) :
@@ -1494,21 +1567,7 @@ theorem prmt_refines (a b c : Std.U64) :
   apply WP.spec_mono (prmt_spec a b c)
   intro r hr
   apply UInt64.toNat_inj.mp
-  rw [toNat_ofNat_val]
-  change r.val =
-    (let bytes : UInt64 := (UInt64.ofNat a.val &&& (0xFFFFFFFF : UInt64)) |||
-        ((UInt64.ofNat b.val &&& (0xFFFFFFFF : UInt64)) <<< 32)
-     let pick (sel : Nat) : UInt64 :=
-       let v := (bytes >>> (8 * ((sel &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
-       if sel &&& 8 != 0 then if v &&& (0x80 : UInt64) != 0 then (0xFF : UInt64) else 0 else v
-     let s0 := ((UInt64.ofNat c.val >>> (4 * 0).toUInt64) &&& (0xF : UInt64)).toNat
-     let s1 := ((UInt64.ofNat c.val >>> (4 * 1).toUInt64) &&& (0xF : UInt64)).toNat
-     let s2 := ((UInt64.ofNat c.val >>> (4 * 2).toUInt64) &&& (0xF : UInt64)).toNat
-     let s3 := ((UInt64.ofNat c.val >>> (4 * 3).toUInt64) &&& (0xF : UInt64)).toNat
-     ((((0 : UInt64) ||| (pick s0 <<< (8 * 0).toUInt64)) |||
-       (pick s1 <<< (8 * 1).toUInt64)) |||
-      (pick s2 <<< (8 * 2).toUInt64)) |||
-     (pick s3 <<< (8 * 3).toUInt64)).toNat
+  rw [toNat_ofNat_val, prmt_none_eq]
   dsimp only
   have hbytes : ((UInt64.ofNat a.val &&& (0xFFFFFFFF : UInt64)) |||
       ((UInt64.ofNat b.val &&& (0xFFFFFFFF : UInt64)) <<< 32)).toNat =
@@ -1533,7 +1592,6 @@ theorem prmt_refines (a b c : Std.U64) :
     rw [UInt64.toNat_and, UInt64.toNat_shiftRight, toNat_ofNat_val, htk, Nat.mod_eq_of_lt hk,
       Nat.shiftRight_eq_div_pow, show (0xF : UInt64).toNat = 2 ^ 4 - 1 from rfl,
       Nat.and_two_pow_sub_one_eq_mod]
-    rfl
   set bytes : UInt64 := (UInt64.ofNat a.val &&& (0xFFFFFFFF : UInt64)) |||
       ((UInt64.ofNat b.val &&& (0xFFFFFFFF : UInt64)) <<< 32)
   have hs0 : ((UInt64.ofNat c.val >>> (4 * 0).toUInt64) &&& (0xF : UInt64)).toNat = c.val % 16 := by
@@ -1545,52 +1603,15 @@ theorem prmt_refines (a b c : Std.U64) :
   have hs3 : ((UInt64.ofNat c.val >>> (4 * 3).toUInt64) &&& (0xF : UInt64)).toNat = c.val / 4096 % 16 := by
     simpa using hsel 12 (by decide)
   rw [hs0, hs1, hs2, hs3]
-  set p0 :=
-    let v := (bytes >>> (8 * ((c.val % 16 &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
-    if c.val % 16 &&& 8 != 0 then if v &&& (0x80 : UInt64) != 0 then (0xFF : UInt64) else 0 else v
-  set p1 :=
-    let v := (bytes >>> (8 * ((c.val / 16 % 16 &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
-    if c.val / 16 % 16 &&& 8 != 0 then if v &&& (0x80 : UInt64) != 0 then (0xFF : UInt64) else 0 else v
-  set p2 :=
-    let v := (bytes >>> (8 * ((c.val / 256 % 16 &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
-    if c.val / 256 % 16 &&& 8 != 0 then if v &&& (0x80 : UInt64) != 0 then (0xFF : UInt64) else 0 else v
-  set p3 :=
-    let v := (bytes >>> (8 * ((c.val / 4096 % 16 &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
-    if c.val / 4096 % 16 &&& 8 != 0 then if v &&& (0x80 : UInt64) != 0 then (0xFF : UInt64) else 0 else v
-  have hp0 : p0.toNat = prmtByteVal bytes.toNat (c.val % 16) :=
-    prmt_pick_toNat bytes (c.val % 16) (Nat.mod_lt _ (by decide))
-  have hp1 : p1.toNat = prmtByteVal bytes.toNat (c.val / 16 % 16) :=
-    prmt_pick_toNat bytes (c.val / 16 % 16) (Nat.mod_lt _ (by decide))
-  have hp2 : p2.toNat = prmtByteVal bytes.toNat (c.val / 256 % 16) :=
-    prmt_pick_toNat bytes (c.val / 256 % 16) (Nat.mod_lt _ (by decide))
-  have hp3 : p3.toNat = prmtByteVal bytes.toNat (c.val / 4096 % 16) :=
-    prmt_pick_toNat bytes (c.val / 4096 % 16) (Nat.mod_lt _ (by decide))
-  have hp0_lt : p0.toNat < 256 := hp0 ▸ prmtByteVal_lt _ _
-  have hp1_lt : p1.toNat < 256 := hp1 ▸ prmtByteVal_lt _ _
-  have hp2_lt : p2.toNat < 256 := hp2 ▸ prmtByteVal_lt _ _
-  have hp3_lt : p3.toNat < 256 := hp3 ▸ prmtByteVal_lt _ _
-  have ha0 : ((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)).toNat = p0.toNat := by
-    have := or_byte_shift_toNat 0 p0 0 (by decide) hp0_lt (by decide)
-    simpa using this
-  have ha1 : (((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)) ||| (p1 <<< (8 * 1).toUInt64)).toNat =
-      p0.toNat + p1.toNat * 256 := by
-    have := or_byte_shift_toNat ((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)) p1 8 (by omega) hp1_lt (by decide)
-    simpa [ha0] using this
-  have ha2 : ((((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)) ||| (p1 <<< (8 * 1).toUInt64)) |||
-      (p2 <<< (8 * 2).toUInt64)).toNat = p0.toNat + p1.toNat * 256 + p2.toNat * 65536 := by
-    have := or_byte_shift_toNat
-      (((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)) ||| (p1 <<< (8 * 1).toUInt64)) p2 16
-      (by omega) hp2_lt (by decide)
-    simpa [ha1] using this
-  have ha3 : (((((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)) ||| (p1 <<< (8 * 1).toUInt64)) |||
-      (p2 <<< (8 * 2).toUInt64)) ||| (p3 <<< (8 * 3).toUInt64)).toNat =
-      p0.toNat + p1.toNat * 256 + p2.toNat * 65536 + p3.toNat * 16777216 := by
-    have := or_byte_shift_toNat
-      ((((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)) ||| (p1 <<< (8 * 1).toUInt64)) |||
-        (p2 <<< (8 * 2).toUInt64)) p3 24
-      (by omega) hp3_lt (by decide)
-    simpa [ha2] using this
-  rw [ha3, hp0, hp1, hp2, hp3, hbytes]
+  have hp0 := prmt_pick_toNat bytes (c.val % 16) (Nat.mod_lt _ (by decide))
+  have hp1 := prmt_pick_toNat bytes (c.val / 16 % 16) (Nat.mod_lt _ (by decide))
+  have hp2 := prmt_pick_toNat bytes (c.val / 256 % 16) (Nat.mod_lt _ (by decide))
+  have hp3 := prmt_pick_toNat bytes (c.val / 4096 % 16) (Nat.mod_lt _ (by decide))
+  have hp0_lt := hp0.symm ▸ prmtByteVal_lt bytes.toNat (c.val % 16)
+  have hp1_lt := hp1.symm ▸ prmtByteVal_lt bytes.toNat (c.val / 16 % 16)
+  have hp2_lt := hp2.symm ▸ prmtByteVal_lt bytes.toNat (c.val / 256 % 16)
+  have hp3_lt := hp3.symm ▸ prmtByteVal_lt bytes.toNat (c.val / 4096 % 16)
+  rw [prmt_pack4_toNat _ _ _ _ hp0_lt hp1_lt hp2_lt hp3_lt, hp0, hp1, hp2, hp3, hbytes]
   exact hr
 
 /-- The set bits of a number below `2 ^ w`: those of its first `w` bits. -/
