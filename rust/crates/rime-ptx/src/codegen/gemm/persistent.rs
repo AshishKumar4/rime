@@ -1494,14 +1494,20 @@ pub(crate) const fn hopper_gemm_setmaxnreg_budgets(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HopperDenseMode {
+    Standard,
+    OrderedPlanes,
+    Legacy,
+}
+
 /// Emits Hopper (`sm_90a`) persistent cooperative / ping-pong warp-specialized `wgmma.mma_async`
 /// GEMM with planar-snake L2 swizzle, `StepScales1x128`, fused epilogues, and arbitrary `(M, N, K)`.
 fn build_stage4_hopper_wgmma(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
-    ordered_planes: bool,
-    legacy_params: bool,
+    mode: HopperDenseMode,
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
@@ -1576,8 +1582,9 @@ fn build_stage4_hopper_wgmma(
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
+    let legacy_params = mode == HopperDenseMode::Legacy;
     let dense_split_k = uses_dense_split_k(req, plan, NvidiaIsaFamily::HopperWgmmaTma);
-    let ordered_planes = ordered_planes && dense_split_k;
+    let ordered_planes = mode == HopperDenseMode::OrderedPlanes && dense_split_k;
     let splits = plan.splits.max(1);
     let tma_ep = if legacy_params || !params.iter().any(|p| p.name == "tmap_out") {
         None
@@ -4033,7 +4040,12 @@ fn emit_dense(
             build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, ordered_planes, kernel_name, params, hooks)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
-            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, ordered_planes, false, kernel_name, params, hooks)
+            let mode = if ordered_planes {
+                HopperDenseMode::OrderedPlanes
+            } else {
+                HopperDenseMode::Standard
+            };
+            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, mode, kernel_name, params, hooks)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             build_stage4_mma_sync(spec, Some(facts), plan, false, kernel_name, params, hooks)
@@ -4157,7 +4169,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
             stage4, launch_plan, None, false, false, true, None, spec.symbol.clone(), params, Hooks::default(),
         ),
         NvidiaIsaFamily::HopperWgmmaTma => build_stage4_hopper_wgmma(
-            stage4, launch_plan, None, false, true, spec.symbol.clone(), params, Hooks::default(),
+            stage4, launch_plan, None, HopperDenseMode::Legacy, spec.symbol.clone(), params, Hooks::default(),
         ),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             build_stage4_mma_sync(

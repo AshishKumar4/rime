@@ -1072,7 +1072,7 @@ struct PlainProductAttrs {
     controls: GemmControls,
 }
 
-fn has_duplicate_attrs(attrs: &[(String, AttrVal)]) -> bool {
+pub(crate) fn has_duplicate_attrs(attrs: &[(String, AttrVal)]) -> bool {
     let mut seen: HashSet<&str> = HashSet::with_capacity(attrs.len());
     !attrs.iter().all(|(k, _)| seen.insert(k.as_str()))
 }

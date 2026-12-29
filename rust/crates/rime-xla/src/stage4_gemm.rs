@@ -209,6 +209,37 @@ pub struct Stage4GemmPlan {
     pub deterministic: bool,
 }
 
+impl Stage4GemmPlan {
+    fn plain_defaults(
+        target_sm: TargetSm,
+        req: GemmPlanRequest,
+        max_smem_bytes: u32,
+        sm_count: u32,
+    ) -> Self {
+        Self {
+            target_sm,
+            req,
+            out_tensor_scale_bits: None,
+            max_smem_bytes,
+            sm_count,
+            io_dtype: ReductionIoDType::F32,
+            round_pre_act: false,
+            round_logits: false,
+            emit_best: false,
+            keep_oob_logsumexp: false,
+            store_logits: false,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            hooks: PlanHooks::default(),
+            first: false,
+            scatter: false,
+            deterministic: false,
+        }
+    }
+}
+
 /// The element programs a dense or grouped GEMM runs (`rime_ptx::codegen::gemm::Hooks`), each its composite's
 /// attribute as `Program::canonical` text: `hook`, its epilogue's; `prologue_a` and `prologue_b`, an
 /// operand's, which lies as that operand's own type (`gemm::Read`), or packed as `prologue_b_packing` says
@@ -1987,47 +2018,36 @@ fn build_gemm_plan(
             }
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
             Stage4GemmPlan {
-                target_sm,
-                req: GemmPlanRequest {
-                    kind,
-                    dtype: io_dtype.to_mma_dtype(),
-                    output_dtype,
-                    epilogue,
-                    scale_mode: GemmScaleMode::None,
-                    gather_mode,
-                    m,
-                    n,
-                    k: 128,
-                    groups,
-                    accumulate,
-                    tiled_scales: false,
-                    persistent: false,
-                    uses_pdl,
-                    uses_clc: false,
-                    accurate,
-                    requested_tile_m: 0,
-                    requested_tile_n: 0,
-                    requested_tile_k: 0,
-                    requested_stages: 0,
-                    requested_splits: inferred_splits,
-                },
-                out_tensor_scale_bits: None,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
                 io_dtype,
                 round_pre_act,
-                round_logits: false,
-                emit_best: false,
-                keep_oob_logsumexp: false,
-                store_logits: false,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                hooks: PlanHooks::default(),
-                first: false,
-                scatter: false,
-                deterministic: false,
+                ..Stage4GemmPlan::plain_defaults(
+                    target_sm,
+                    GemmPlanRequest {
+                        kind,
+                        dtype: io_dtype.to_mma_dtype(),
+                        output_dtype,
+                        epilogue,
+                        scale_mode: GemmScaleMode::None,
+                        gather_mode,
+                        m,
+                        n,
+                        k: 128,
+                        groups,
+                        accumulate,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl,
+                        uses_clc: false,
+                        accurate,
+                        requested_tile_m: 0,
+                        requested_tile_n: 0,
+                        requested_tile_k: 0,
+                        requested_stages: 0,
+                        requested_splits: inferred_splits,
+                    },
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                )
             }
         }
         GemmKernelKind::LinearCe => {
@@ -2070,51 +2090,41 @@ fn build_gemm_plan(
                 return Ok(Err("rime.linear_ce dimensions exceed u32 or are zero".into()));
             };
             Stage4GemmPlan {
-                target_sm,
-                req: GemmPlanRequest {
-                    kind,
-                    dtype,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: if has_bias {
-                        GemmEpilogue::Bias
-                    } else {
-                        GemmEpilogue::Plain
-                    },
-                    scale_mode: GemmScaleMode::None,
-                    gather_mode: GemmGatherMode::None,
-                    m,
-                    n: v,
-                    k,
-                    groups: 1,
-                    accumulate: false,
-                    tiled_scales: false,
-                    persistent: false,
-                    uses_pdl,
-                    uses_clc: false,
-                    accurate,
-                    requested_tile_m,
-                    requested_tile_n,
-                    requested_tile_k,
-                    requested_stages,
-                    requested_splits: 0,
-                },
-                out_tensor_scale_bits: None,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                io_dtype: ReductionIoDType::F32,
-                round_pre_act: false,
                 round_logits,
                 emit_best,
-                keep_oob_logsumexp: false,
                 store_logits,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                hooks: PlanHooks::default(),
-                first: false,
-                scatter: false,
-                deterministic: false,
+                ..Stage4GemmPlan::plain_defaults(
+                    target_sm,
+                    GemmPlanRequest {
+                        kind,
+                        dtype,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: if has_bias {
+                            GemmEpilogue::Bias
+                        } else {
+                            GemmEpilogue::Plain
+                        },
+                        scale_mode: GemmScaleMode::None,
+                        gather_mode: GemmGatherMode::None,
+                        m,
+                        n: v,
+                        k,
+                        groups: 1,
+                        accumulate: false,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl,
+                        uses_clc: false,
+                        accurate,
+                        requested_tile_m,
+                        requested_tile_n,
+                        requested_tile_k,
+                        requested_stages,
+                        requested_splits: 0,
+                    },
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                )
             }
         }
         GemmKernelKind::LinearCeMerge => {
@@ -2143,47 +2153,36 @@ fn build_gemm_plan(
                 return Ok(Err("rime.linear_ce_merge M exceeds u32 or is zero".into()));
             };
             Stage4GemmPlan {
-                target_sm,
-                req: GemmPlanRequest {
-                    kind,
-                    dtype: MmaDType::Bf16,
-                    output_dtype: GemmOutputDType::F32,
-                    epilogue: GemmEpilogue::Plain,
-                    scale_mode: GemmScaleMode::None,
-                    gather_mode: GemmGatherMode::None,
-                    m,
-                    n: vocab_size,
-                    k: 128,
-                    groups: 1,
-                    accumulate: false,
-                    tiled_scales: false,
-                    persistent: false,
-                    uses_pdl,
-                    uses_clc: false,
-                    accurate,
-                    requested_tile_m: 0,
-                    requested_tile_n: 0,
-                    requested_tile_k: 0,
-                    requested_stages: 0,
-                    requested_splits: 0,
-                },
-                out_tensor_scale_bits: None,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                io_dtype: ReductionIoDType::F32,
-                round_pre_act: false,
-                round_logits: false,
                 emit_best,
                 keep_oob_logsumexp,
-                store_logits: false,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                hooks: PlanHooks::default(),
-                first: false,
-                scatter: false,
-                deterministic: false,
+                ..Stage4GemmPlan::plain_defaults(
+                    target_sm,
+                    GemmPlanRequest {
+                        kind,
+                        dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::None,
+                        gather_mode: GemmGatherMode::None,
+                        m,
+                        n: vocab_size,
+                        k: 128,
+                        groups: 1,
+                        accumulate: false,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl,
+                        uses_clc: false,
+                        accurate,
+                        requested_tile_m: 0,
+                        requested_tile_n: 0,
+                        requested_tile_k: 0,
+                        requested_stages: 0,
+                        requested_splits: 0,
+                    },
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                )
             }
         }
     };
@@ -4287,18 +4286,23 @@ mod tests {
         // TMA cannot load an N-minor B of 17 columns. It is staged beside A, which TMA loads, with a queue of tiles
         // (`uses_clc=true`, 1 launch) and without (`uses_clc=false`, ordered partial-plane SplitPair beating scalar
         // atomics with zero memset).
+        let kn17_ops = vec![
+            tensor(Dtype::Bf16, &[128, 16384], false),
+            tensor(Dtype::Bf16, &[16384, 17], false),
+        ];
+        let kn17_out = vec![tensor(Dtype::F32, &[128, 17], false)];
+        let kn17_attrs = |clc: bool| {
+            vec![
+                ("b_layout".into(), AttrValue::Str("kn".into())),
+                ("uses_clc".into(), AttrValue::Bool(clc)),
+            ]
+        };
         let (_, kn17_clc) = plan_and_compile_standalone(
             COMPOSITE_STAGE4_GEMM,
             b300,
-            vec![
-                tensor(Dtype::Bf16, &[128, 16384], false),
-                tensor(Dtype::Bf16, &[16384, 17], false),
-            ],
-            vec![tensor(Dtype::F32, &[128, 17], false)],
-            vec![
-                ("b_layout".into(), AttrValue::Str("kn".into())),
-                ("uses_clc".into(), AttrValue::Bool(true)),
-            ],
+            kn17_ops.clone(),
+            kn17_out.clone(),
+            kn17_attrs(true),
             false,
         );
         assert_eq!(kn17_clc.tma_descriptors.len(), 1);
@@ -4307,15 +4311,9 @@ mod tests {
         let (_, kn17_split) = plan_and_compile_launches(
             COMPOSITE_STAGE4_GEMM,
             b300,
-            vec![
-                tensor(Dtype::Bf16, &[128, 16384], false),
-                tensor(Dtype::Bf16, &[16384, 17], false),
-            ],
-            vec![tensor(Dtype::F32, &[128, 17], false)],
-            vec![
-                ("b_layout".into(), AttrValue::Str("kn".into())),
-                ("uses_clc".into(), AttrValue::Bool(false)),
-            ],
+            kn17_ops,
+            kn17_out,
+            kn17_attrs(false),
             false,
         );
         assert_eq!(kn17_split.len(), 2);

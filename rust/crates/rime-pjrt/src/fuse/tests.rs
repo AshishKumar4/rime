@@ -2634,8 +2634,8 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
     let got = run(&det_split_gemm, &vec![vec![a_bytes, b_bytes]]);
     let want_bits = 1.0f32.to_le_bytes();
     assert_eq!(got[0][0].len(), m * n * 4);
-    for (idx, chunk) in got[0][0].chunks_exact(4).enumerate() {
-        assert_eq!(chunk, want_bits, "PJRT ordered split-K cancellation mismatch at {idx}");
+    for (idx, chunk) in got[0][0].as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(*chunk, want_bits, "PJRT ordered split-K cancellation mismatch at {idx}");
     }
 
     let tgmm_module = "\"builtin.module\"() ({

@@ -259,6 +259,17 @@ pub struct FormalScratchSpec {
 }
 
 impl FormalScratchSpec {
+    /// Constructs a scratch contract with `unique_writes: false` (chain `.unique_writes()` for
+    /// write-once producer planes).
+    pub const fn new(
+        min_align: u32,
+        size_factors: [ScratchFactor; 4],
+        needs_initialized: bool,
+        writes_output: bool,
+    ) -> Self {
+        Self { min_align, size_factors, needs_initialized, writes_output, unique_writes: false }
+    }
+
     /// Convenience constructor for a fixed-byte-span scratch contract.
     pub const fn fixed(
         min_align: u32,
@@ -266,9 +277,9 @@ impl FormalScratchSpec {
         needs_initialized: bool,
         writes_output: bool,
     ) -> Self {
-        Self {
+        Self::new(
             min_align,
-            size_factors: [
+            [
                 ScratchFactor::Fixed(size_bytes),
                 ScratchFactor::One,
                 ScratchFactor::One,
@@ -276,8 +287,7 @@ impl FormalScratchSpec {
             ],
             needs_initialized,
             writes_output,
-            unique_writes: false,
-        }
+        )
     }
 
     /// Marks this uninitialized producer scratch as write-once across all threads and clusters.

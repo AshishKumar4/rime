@@ -4345,6 +4345,33 @@ fn build_ws_tcgen05_kernel(
         body.push("L_EP_NONEMPTY:".into());
     }
 
+    let emit_ep = |body: &mut Vec<String>, from_step_acc: bool| {
+        emit_ws_tcgen05_epilogue(
+            body,
+            cfg.target_sm,
+            req,
+            cfg.epilogue_scales,
+            cfg.round_pre_act,
+            plan,
+            cta_group,
+            local_m,
+            local_n,
+            ep_reduce,
+            ep_out_ptr,
+            from_step_acc,
+            if from_step_acc { None } else { cfg.tma_ep },
+            smem_ep,
+            a_lim_reg,
+            call.scatter,
+            hooked.as_ref(),
+            element,
+            |b| {
+                if !from_step_acc {
+                    emit_ep_tmem_release(b, "L_EP_REL_DONE");
+                }
+            },
+        );
+    };
     if has_step_scales {
         for c in 0..plan.tile_n {
             body.push(format!("mov.f32 %f_acc{c}, 0f00000000;"));
@@ -4481,27 +4508,7 @@ fn build_ws_tcgen05_kernel(
         body.push("bra L_EP_SS_K;".into());
         body.push("L_EP_SS_DONE:".into());
 
-        emit_ws_tcgen05_epilogue(
-            &mut body,
-            cfg.target_sm,
-            req,
-            cfg.epilogue_scales,
-            cfg.round_pre_act,
-            plan,
-            cta_group,
-            local_m,
-            local_n,
-            ep_reduce,
-            ep_out_ptr,
-            true,
-            None,
-            smem_ep,
-            a_lim_reg,
-            call.scatter,
-            hooked.as_ref(),
-            element,
-            |_| {},
-        );
+        emit_ep(&mut body, true);
     } else {
         body.push("shl.b32 %r_boff, %r_turn, 3;".into());
         body.push("add.u32 %r_bar, %r_tfull_bars, %r_boff;".into());
@@ -4522,27 +4529,7 @@ fn build_ws_tcgen05_kernel(
         body.push("shl.b32 %r_wbase, %r_warp, 21;".into());
         body.push("add.u32 %r_wbase, %r_tmem_cur, %r_wbase;".into());
 
-        emit_ws_tcgen05_epilogue(
-            &mut body,
-            cfg.target_sm,
-            req,
-            cfg.epilogue_scales,
-            cfg.round_pre_act,
-            plan,
-            cta_group,
-            local_m,
-            local_n,
-            ep_reduce,
-            ep_out_ptr,
-            false,
-            cfg.tma_ep,
-            smem_ep,
-            a_lim_reg,
-            call.scatter,
-            hooked.as_ref(),
-            element,
-            |body| emit_ep_tmem_release(body, "L_EP_REL_DONE"),
-        );
+        emit_ep(&mut body, false);
 
         emit_next_turn(&mut body, turns);
     }

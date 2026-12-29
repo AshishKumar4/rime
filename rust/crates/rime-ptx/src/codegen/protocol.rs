@@ -3961,29 +3961,32 @@ mod tests {
     fn reduction_scratch_above_full_cluster_limit_checks_bounds_and_fixed_sub_arg_dim() {
         use crate::codegen::abi::ScratchFactor;
         use crate::codegen::ir::{KernelDirectives, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
-        let run_case = |dim_constraint: DimConstraint, scratch_op: &str| {
+        let make_sub_abi = |dim_constraint: DimConstraint| {
             let mut abi = row_of_floats(2);
             abi.arg_specs[0].dims[0] = dim_constraint;
             abi.ret_specs[0].dims[0] = DimConstraint::AnyPos;
             abi.grid_rules[0] = GridDimRule::Fixed(65);
-            abi.scratch_specs = vec![FormalScratchSpec {
-                min_align: 16,
-                size_factors: [
+            abi.scratch_specs = vec![FormalScratchSpec::new(
+                16,
+                [
                     ScratchFactor::SubArgDim { arg: 0, dim: 0, sub: 1 },
                     ScratchFactor::Fixed(4),
                     ScratchFactor::One,
                     ScratchFactor::One,
                 ],
-                needs_initialized: true,
-                writes_output: true,
-                unique_writes: false,
-            }];
+                true,
+                true,
+            )];
             abi.param_roles = vec![
                 FormalParamRole::DeviceArg(0),
                 FormalParamRole::Scratch(0),
                 FormalParamRole::DeviceRet(0),
             ];
             abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+            abi
+        };
+        let run_case = |dim_constraint: DimConstraint, scratch_op: &str| {
+            let abi = make_sub_abi(dim_constraint);
             let kernel = PtxKernel {
                 name: "red_oob_above_64".into(),
                 params: vec![
@@ -4040,28 +4043,7 @@ mod tests {
         //    `verify_launch_scratch_coverage` and `audit_protocol` (no sampling escape hatch!).
         //    Use `AtLeast(2)` so `audit_protocol`'s minimum shape satisfies `SubArgDim(sub=1) >= 1`
         //    and exercises `AbiWide` on real launches (verified by the in-bounds control below).
-        let mut abi_selp = row_of_floats(2);
-        abi_selp.arg_specs[0].dims[0] = DimConstraint::AtLeast(2);
-        abi_selp.ret_specs[0].dims[0] = DimConstraint::AnyPos;
-        abi_selp.grid_rules[0] = GridDimRule::Fixed(65);
-        abi_selp.scratch_specs = vec![FormalScratchSpec {
-            min_align: 16,
-            size_factors: [
-                ScratchFactor::SubArgDim { arg: 0, dim: 0, sub: 1 },
-                ScratchFactor::Fixed(4),
-                ScratchFactor::One,
-                ScratchFactor::One,
-            ],
-            needs_initialized: true,
-            writes_output: true,
-            unique_writes: false,
-        }];
-        abi_selp.param_roles = vec![
-            FormalParamRole::DeviceArg(0),
-            FormalParamRole::Scratch(0),
-            FormalParamRole::DeviceRet(0),
-        ];
-        abi_selp.scalar_rules = vec![ScalarParamRule::Any; 3];
+        let abi_selp = make_sub_abi(DimConstraint::AtLeast(2));
         let selp_kernel = PtxKernel {
             name: "red_selp_cta17_oob".into(),
             params: vec![
@@ -4518,42 +4500,35 @@ mod tests {
         use crate::codegen::abi::ScratchFactor;
         let mut abi = row_of_floats(4);
         // 4 CTAs * 32 threads * 16 B = 2048 B exact span.
-        abi.scratch_specs = vec![FormalScratchSpec {
-            min_align: 16,
-            size_factors: [
-                ScratchFactor::GridDim(0),
-                ScratchFactor::Fixed(512),
-                ScratchFactor::One,
-                ScratchFactor::One,
-            ],
-            needs_initialized: false,
-            writes_output: true,
-            unique_writes: false,
-        }];
+        abi.scratch_specs = vec![FormalScratchSpec::new(
+            16,
+            [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
+            false,
+            true,
+        )];
         abi.param_roles =
             vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
         abi.scalar_rules = vec![ScalarParamRule::Any; 3];
-        let write_body = "
-            ld.param.u64 %rd0, [in];
-            ld.param.u64 %rd1, [scratch];
-            ld.param.u64 %rd2, [out];
-            mov.u32 %r0, %tid.x;
-            setp.ge.u32 %p0, %r0, 32;
-            @%p0 bra L_DONE;
-            mov.u32 %r1, %ctaid.x;
-            mul.lo.u32 %r1, %r1, 32;
-            add.u32 %r1, %r1, %r0;
-            mul.wide.u32 %rd3, %r1, 16;
-            add.u64 %rd0, %rd0, %rd3;
-            add.u64 %rd1, %rd1, %rd3;
-            add.u64 %rd2, %rd2, %rd3;
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
-            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
-            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
-            L_DONE: ret;";
+        let scratch_ptx = |oob_lbl: &str, add_in: bool, ops: &str| {
+            let in_step = if add_in { "add.u64 %rd0, %rd0, %rd3;" } else { "" };
+            format!(
+                "ld.param.u64 %rd0, [in]; ld.param.u64 %rd1, [scratch]; ld.param.u64 %rd2, [out]; \
+                 mov.u32 %r0, %tid.x; setp.ge.u32 %p0, %r0, 32; @%p0 bra {oob_lbl}; \
+                 mov.u32 %r1, %ctaid.x; mul.lo.u32 %r1, %r1, 32; add.u32 %r1, %r1, %r0; \
+                 mul.wide.u32 %rd3, %r1, 16; {in_step} add.u64 %rd1, %rd1, %rd3; add.u64 %rd2, %rd2, %rd3; \
+                 {ops} L_DONE: ret;"
+            )
+        };
+        let write_body = scratch_ptx(
+            "L_DONE",
+            true,
+            "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
+        );
         let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
         let audited =
-            audit_of(TargetSm::Sm90a, &params, &abi, write_body.into()).expect("exact scratch write audits");
+            audit_of(TargetSm::Sm90a, &params, &abi, write_body.clone()).expect("exact scratch write audits");
         assert_eq!(audited.starts, BufferStarts { args: vec![16], rets: vec![16], scratches: vec![16] });
         abi.starts = audited.starts;
         abi.ptx_blake3 = [1; 32];
@@ -4563,69 +4538,48 @@ mod tests {
         // Out-of-bounds write past declared span (1024 B < 2048 B written) must be refused.
         let mut short_abi = abi.clone();
         short_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 1024, false, true);
-        assert!(audit_of(TargetSm::Sm90a, &params, &short_abi, write_body.into()).is_err());
+        assert!(audit_of(TargetSm::Sm90a, &params, &short_abi, write_body.clone()).is_err());
 
         // Under-written producer scratch (4096 B declared, 2048 B written) must be refused.
         let mut oversized_abi = abi.clone();
         oversized_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 4096, false, true);
-        let under = audit_of(TargetSm::Sm90a, &params, &oversized_abi, write_body.into())
+        let under = audit_of(TargetSm::Sm90a, &params, &oversized_abi, write_body.clone())
             .expect_err("under-written producer scratch must fail coverage");
         assert!(under.contains("scratch 0"), "{under}");
 
         // Write to a read-only scratch (`writes_output: false`) must be refused.
         let mut ro_abi = abi.clone();
         ro_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, false);
-        assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, write_body.into()).is_err());
+        assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, write_body.clone()).is_err());
 
         // Reading uninitialized scratch (`needs_initialized: false`) BEFORE writing it must be
         // refused even when a subsequent store covers every byte of scratch (so write coverage
         // cannot mask an uninitialized read).
-        let read_then_write_body = "
-            ld.param.u64 %rd0, [in];
-            ld.param.u64 %rd1, [scratch];
-            ld.param.u64 %rd2, [out];
-            mov.u32 %r0, %tid.x;
-            setp.ge.u32 %p0, %r0, 32;
-            @%p0 bra L_DONE;
-            mov.u32 %r1, %ctaid.x;
-            mul.lo.u32 %r1, %r1, 32;
-            add.u32 %r1, %r1, %r0;
-            mul.wide.u32 %rd3, %r1, 16;
-            add.u64 %rd1, %rd1, %rd3;
-            add.u64 %rd2, %rd2, %rd3;
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1];
-            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
-            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
-            L_DONE: ret;";
+        let read_then_write_body = scratch_ptx(
+            "L_DONE",
+            false,
+            "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
+        );
         let mut uninit_rw_abi = abi.clone();
         uninit_rw_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, false, true);
-        let uninit_err = audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, read_then_write_body.into())
+        let uninit_err = audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, read_then_write_body.clone())
             .expect_err("read-before-write on uninitialized scratch must fail even with full write coverage");
         assert!(uninit_err.contains("reads uninitialized"), "{uninit_err}");
         // Sequential overwrite by the same lane is legal on a generic uninitialized scratch
         // (`unique_writes: false`), but refused when the producer contracts write-once planes
         // (`unique_writes: true`), and a cross-lane intra-cluster overlap reports its exact byte.
-        let dup_write_body = "
-            ld.param.u64 %rd0, [in];
-            ld.param.u64 %rd1, [scratch];
-            ld.param.u64 %rd2, [out];
-            mov.u32 %r0, %tid.x;
-            setp.ge.u32 %p0, %r0, 32;
-            @%p0 bra L_DONE;
-            mov.u32 %r1, %ctaid.x;
-            mul.lo.u32 %r1, %r1, 32;
-            add.u32 %r1, %r1, %r0;
-            mul.wide.u32 %rd3, %r1, 16;
-            add.u64 %rd0, %rd0, %rd3;
-            add.u64 %rd1, %rd1, %rd3;
-            add.u64 %rd2, %rd2, %rd3;
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
-            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
-            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
-            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
-            L_DONE: ret;";
+        let dup_write_body = scratch_ptx(
+            "L_DONE",
+            true,
+            "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
+        );
         assert!(
-            audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, dup_write_body.into()).is_ok(),
+            audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, dup_write_body.clone()).is_ok(),
             "sequential same-lane overwrite on generic !needs_initialized scratch must succeed"
         );
         let make_kernel = |body: &str| PtxKernel {
@@ -4659,49 +4613,32 @@ mod tests {
         let unique_wire = encode_formal_abi(&unique_abi).unwrap();
         assert_eq!(decode_formal_abi(&unique_wire).unwrap(), unique_abi);
         assert!(
-            audit_of(TargetSm::Sm90a, &params, &unique_abi, dup_write_body.into()).is_err(),
+            audit_of(TargetSm::Sm90a, &params, &unique_abi, dup_write_body.clone()).is_err(),
             "duplicate write on unique_writes scratch must fail"
         );
         assert_eq!(
-            scratch_race_of(&unique_abi, dup_write_body),
+            scratch_race_of(&unique_abi, &dup_write_body),
             Some((2, ScratchRace::DuplicateWrite(0)))
         );
-        let cross_lane_overlap_body = "
-            ld.param.u64 %rd0, [in];
-            ld.param.u64 %rd1, [scratch];
-            ld.param.u64 %rd2, [out];
-            mov.u32 %r0, %tid.x;
-            setp.ge.u32 %p0, %r0, 32;
-            @%p0 bra L_W1;
-            mov.u32 %r1, %ctaid.x;
-            mul.lo.u32 %r1, %r1, 32;
-            add.u32 %r1, %r1, %r0;
-            mul.wide.u32 %rd3, %r1, 16;
-            add.u64 %rd0, %rd0, %rd3;
-            add.u64 %rd1, %rd1, %rd3;
-            add.u64 %rd2, %rd2, %rd3;
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
-            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
-            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
-            bra L_DONE;
-            L_W1:
-            setp.ne.u32 %p1, %r0, 32;
-            @%p1 bra L_DONE;
-            mov.u32 %r1, %ctaid.x;
-            mul.lo.u32 %r1, %r1, 32;
-            add.u32 %r1, %r1, 16;
-            mul.wide.u32 %rd3, %r1, 16;
-            add.u64 %rd0, %rd0, %rd3;
-            add.u64 %rd1, %rd1, %rd3;
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
-            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
-            L_DONE: ret;";
+        let cross_lane_overlap_body = scratch_ptx(
+            "L_W1",
+            true,
+            "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3}; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3}; \
+             bra L_DONE; \
+             L_W1: setp.ne.u32 %p1, %r0, 32; @%p1 bra L_DONE; \
+             mov.u32 %r1, %ctaid.x; mul.lo.u32 %r1, %r1, 32; add.u32 %r1, %r1, 16; \
+             mul.wide.u32 %rd3, %r1, 16; add.u64 %rd0, %rd0, %rd3; add.u64 %rd1, %rd1, %rd3; \
+             ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0]; \
+             st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};",
+        );
         assert!(
-            audit_of(TargetSm::Sm90a, &params, &unique_abi, cross_lane_overlap_body.into()).is_err(),
+            audit_of(TargetSm::Sm90a, &params, &unique_abi, cross_lane_overlap_body.clone()).is_err(),
             "cross-lane intra-cluster overlap on unique_writes scratch must fail"
         );
         assert_eq!(
-            scratch_race_of(&unique_abi, cross_lane_overlap_body),
+            scratch_race_of(&unique_abi, &cross_lane_overlap_body),
             Some((2, ScratchRace::DuplicateWrite(256)))
         );
         // Open-ABI >64-cluster affine path enforces `unique_writes` without rejecting generic overwrites.
@@ -4712,7 +4649,7 @@ mod tests {
         let open_buf = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [128 * 128, 1, 1, 1, 1] };
         assert!(
             verify_launch_scratch_coverage(
-                &make_kernel(dup_write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+                &make_kernel(&dup_write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
             )
             .is_ok(),
             "open-ABI >64-cluster generic scratch allows sequential overwrite"
@@ -4720,46 +4657,36 @@ mod tests {
         open_abi.scratch_specs[0].unique_writes = true;
         assert!(
             verify_launch_scratch_coverage(
-                &make_kernel(write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+                &make_kernel(&write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
             )
             .is_ok(),
             "open-ABI >64-cluster disjoint unique_writes scratch must pass affine verification"
         );
         assert!(
             verify_launch_scratch_coverage(
-                &make_kernel(dup_write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+                &make_kernel(&dup_write_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
             )
             .is_err(),
             "open-ABI >64-cluster unique_writes scratch must reject duplicate write"
         );
         assert!(
             verify_launch_scratch_coverage(
-                &make_kernel(cross_lane_overlap_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
+                &make_kernel(&cross_lane_overlap_body), &open_abi, TargetSm::Sm90a, &[open_buf], &[open_buf], &[],
             )
             .is_err(),
             "open-ABI >64-cluster unique_writes scratch must reject cross-lane overlap"
         );
         let mut init_rw_abi = abi.clone();
         init_rw_abi.scratch_specs[0] = FormalScratchSpec::fixed(16, 2048, true, true);
-        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, read_then_write_body.into()).is_ok());
+        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, read_then_write_body).is_ok());
         // Read-only consumer scratch (`needs_initialized: true, writes_output: false`) passes reads.
-        let ro_read_body = "
-            ld.param.u64 %rd0, [in];
-            ld.param.u64 %rd1, [scratch];
-            ld.param.u64 %rd2, [out];
-            mov.u32 %r0, %tid.x;
-            setp.ge.u32 %p0, %r0, 32;
-            @%p0 bra L_DONE;
-            mov.u32 %r1, %ctaid.x;
-            mul.lo.u32 %r1, %r1, 32;
-            add.u32 %r1, %r1, %r0;
-            mul.wide.u32 %rd3, %r1, 16;
-            add.u64 %rd1, %rd1, %rd3;
-            add.u64 %rd2, %rd2, %rd3;
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1];
-            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
-            L_DONE: ret;";
-        assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, ro_read_body.into()).is_ok());
+        let ro_read_body = scratch_ptx(
+            "L_DONE",
+            false,
+            "ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1]; \
+             st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};",
+        );
+        assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, ro_read_body).is_ok());
 
         // The output always covers every CTA's rows. Vary only the
         // scratch offsets. At CTA zero the three programs agree.
@@ -4946,18 +4873,12 @@ mod tests {
             DimConstraint::AnyPos,
             DimConstraint::AnyPos,
         ];
-        dyn_abi.scratch_specs[0] = FormalScratchSpec {
-            min_align: 16,
-            size_factors: [
-                ScratchFactor::GridDim(0),
-                ScratchFactor::Fixed(512),
-                ScratchFactor::One,
-                ScratchFactor::One,
-            ],
-            needs_initialized: false,
-            writes_output: true,
-            unique_writes: false,
-        };
+        dyn_abi.scratch_specs[0] = FormalScratchSpec::new(
+            16,
+            [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
+            false,
+            true,
+        );
         // 64-bit dynamic-grid addressing (`mul.wide.u32`) is wrap-free for all legal u32 grids,
         // even alongside an unrelated data-predicated epilogue store on `out`.
         let write_body_u64 = "

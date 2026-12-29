@@ -570,6 +570,9 @@ fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) ->
 /// `{1, 2}` and coordinate-free elementwise `prologue_b` (without `prologue_b_packing`), while
 /// declining any B-axis-dependent, scaled, or unknown attribute.
 fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Option<(bool, u8)> {
+    if crate::product_fusion::has_duplicate_attrs(attrs) {
+        return None;
+    }
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
     let mut b_parts = 1u8;
     let mut has_prologue_b = false;

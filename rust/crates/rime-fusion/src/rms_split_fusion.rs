@@ -1277,6 +1277,9 @@ fn match_existing_product(
     attrs: &[(String, AttrVal)],
     consumed_val: ValueId,
 ) -> Option<ExistingProductConsumer> {
+    if crate::product_fusion::has_duplicate_attrs(attrs) {
+        return None;
+    }
     let node = graph.node(node_id);
     let min_ops = if matches!(kind, GemmKernelKind::Dense) { 2 } else { 3 };
     if node.operands.len() < min_ops || node.results.is_empty() {
