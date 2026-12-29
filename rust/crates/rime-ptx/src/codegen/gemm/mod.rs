@@ -11798,6 +11798,98 @@ mod tests {
             }
         }
 
+        // 3b. Packed-ring `div_ceil(K, tile_k)` with 64-element K tail (`M=16, N=128, K=192, tile_k=128, st2`)
+        //     enables the 2-stage async packed ring and matches FP32 reference; non-tcgen05 weight-only
+        //     planners (`Sm90a` MXFP8 and `Sm103a` pinned `tile_n=32`) preserve `AmpereAdaMmaSync` `exec_family`.
+        let (tg, tm, tn, tk) = (2usize, 16usize, 128usize, 192usize);
+        let toff = [0i32, 7, 16];
+        let ta: Vec<f32> = (0..tm * tk)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.1)))
+            .collect();
+        let tw_codes: Vec<u8> = (0..tg * tn * (tk / 2))
+            .map(|i| (((i * 3 + 1) % 16) as u8) | ((((i * 7 + 5) % 16) as u8) << 4))
+            .collect();
+        let tw_scales: Vec<u8> = (0..tg * tn * (tk / 16))
+            .map(|i| [0x38u8, 0x3Cu8, 0x34u8, 0x40u8][i % 4])
+            .collect();
+        let tail_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+            gather_mode: GemmGatherMode::None,
+            m: tm as u32,
+            n: tn as u32,
+            k: tk as u32,
+            groups: tg as u32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_n: 128,
+            requested_tile_k: 128,
+            requested_stages: 2,
+            ..base_stage4_req()
+        };
+        let (_, tplan, tbufs) = run_wo_gmm(
+            TargetSm::Sm103a, facts, tail_req, false, (&ta, tw_codes.clone(), &toff, tw_scales.clone()), None,
+        );
+        assert_eq!((tplan.tile_n, tplan.tile_k, tplan.stages), (128, 128, 2));
+        assert_eq!(
+            super::plan::weight_only_tcgen05_plan_ep_and_packed(tail_req, tplan, facts).1,
+            2,
+            "K=192 tile_k=128 st2 must derive 2 packed-ring stages via div_ceil"
+        );
+        let tgot = read_f32s(&tbufs[4]);
+        for row in [0usize, 3, 6, 7, 11, 15] {
+            let eg = (0..tg).find(|&e| (row as i32) >= toff[e] && (row as i32) < toff[e + 1]).unwrap();
+            for col in [0usize, 31, 63, 64, 95, 127] {
+                let mut want = 0.0f32;
+                for p in 0..tk {
+                    let byte = tw_codes[(eg * tn + col) * (tk / 2) + p / 2];
+                    let nib = if p % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                    let sc = e4m3fn_to_f32(tw_scales[(eg * tn + col) * (tk / 16) + p / 16]);
+                    let wq = bf16_to_f32(f32_to_bf16(e2m1(nib) * sc));
+                    want += ta[row * tk + p] * wq;
+                }
+                let tol = 1e-2f32.max(want.abs() * 1e-3);
+                assert!(
+                    (tgot[row * tn + col] - want).abs() <= tol,
+                    "tcgen05 nvfp4_w packed-ring K=192 tail mismatch at ({row},{col}): got {} want {want}",
+                    tgot[row * tn + col]
+                );
+            }
+        }
+        let sm90_wo_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let sm90_wo_plan = super::grouped::plan_grouped_gmm_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    scale_mode: GemmScaleMode::WeightOnlyMxFp8,
+                    m: 128, n: 128, k: 128, groups: 2,
+                    requested_tile_k: 0, requested_stages: 0,
+                    ..tail_req
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            sm90_wo_facts,
+        ).unwrap();
+        assert_eq!(sm90_wo_plan.exec_family, NvidiaIsaFamily::AmpereAdaMmaSync);
+        let sm103_n32_plan = super::grouped::plan_grouped_gmm_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    m: 128, n: 128, k: 128, groups: 2,
+                    requested_tile_n: 32, requested_tile_k: 0, requested_stages: 0,
+                    ..tail_req
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            b300_facts,
+        ).unwrap();
+        assert_eq!(sm103_n32_plan.exec_family, NvidiaIsaFamily::AmpereAdaMmaSync);
+
         // 4. `sm_120a` `mma.sync` `nvfp4_w` uses HW `cvt.rn.f16x2.e2m1x2` + `2^112` lift (facts.supports_fp4).
         let mut sm120_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm120a).unwrap();
         sm120_facts.multiprocessors = 2;
@@ -16268,14 +16360,14 @@ mod tests {
             vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
         };
         let read_bf16s = |buf: &[u8]| -> Vec<f32> {
-            buf.chunks_exact(2)
-                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+            buf.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
                 .collect()
         };
         let read_f32s = |buf: &[u8]| -> Vec<f32> {
-            buf.chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()
+            buf.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
         };
         let f32_bytes = |vals: &[f32]| -> Vec<u8> {
             vals.iter().flat_map(|v| v.to_le_bytes()).collect()

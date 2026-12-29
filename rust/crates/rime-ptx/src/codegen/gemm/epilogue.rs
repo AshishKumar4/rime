@@ -1259,6 +1259,31 @@ pub struct PlannedGemmKernel {
     pub(crate) params: Vec<PtxParam>,
 }
 
+impl PlannedGemmKernel {
+    pub(crate) fn for_plan(
+        target_sm: TargetSm,
+        isa_plan: LegalizedIsaPlan,
+        plan: GemmLaunchPlan,
+        exec_family: NvidiaIsaFamily,
+        b_kn_swz: Option<SwizzleMode>,
+        kernel_name: String,
+        (params, formal_abi): (Vec<PtxParam>, FormalKernelAbi),
+    ) -> Self {
+        Self {
+            target_sm,
+            isa_plan,
+            launch_plan: Some(plan),
+            exec_family,
+            b_kn_swz,
+            tmem_columns: plan.tmem_columns,
+            threads_per_block: plan.threads_per_block,
+            formal_abi,
+            kernel_name,
+            params,
+        }
+    }
+}
+
 /// Legalizes an auxiliary non-MMA GEMM-family ISA request (Split-K GEMV, LinearCe merge, or
 /// hook epilogue) against caller-supplied `facts`, enforcing `facts.target_sm == req.target_sm`.
 pub(crate) fn legalize_gemm_aux_request(

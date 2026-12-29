@@ -27485,7 +27485,7 @@ def codegen.gemm.plan.weight_only_tcgen05_packed_ring
             else
               let slack ← tier_cap - base_smem
               let smem_slots ← slack / slot_bytes
-              let k_steps ← req_k / tile_k
+              let k_steps ← core.num.U32.div_ceil req_k tile_k
               let hw_cap ← codegen.prefetch.CP_ASYNC_PENDING + 1#u32
               let by_k ← if k_steps < hw_cap
                            then ok k_steps
@@ -27517,7 +27517,7 @@ def codegen.gemm.plan.weight_only_tcgen05_packed_ring
           else
             let slack ← tier_cap - base_smem
             let smem_slots ← slack / slot_bytes
-            let k_steps ← req_k / tile_k
+            let k_steps ← core.num.U32.div_ceil req_k tile_k
             let hw_cap ← codegen.prefetch.CP_ASYNC_PENDING + 1#u32
             let by_k ← if k_steps < hw_cap
                          then ok k_steps
