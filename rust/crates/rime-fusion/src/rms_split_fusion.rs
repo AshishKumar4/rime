@@ -1321,6 +1321,9 @@ fn match_existing_product(
         u32::try_from(*x).ok()
     };
     for (k, v) in attrs {
+        if crate::product_fusion::parse_epilogue_scale_attr(&mut epilogue_scales, k.as_str(), v)? {
+            continue;
+        }
         match k.as_str() {
             "prologue_a_packing" | "input_dtype" => return None,
             "prologue_a" => {
@@ -1380,18 +1383,6 @@ fn match_existing_product(
                     2 if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) => 2,
                     _ => return None,
                 };
-            }
-            "has_a_tensor_scale" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_a_tensor_scale = *b;
-            }
-            "has_b_tensor_scale" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_b_tensor_scale = *b;
-            }
-            "has_b_column_scales" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_b_column_scales = *b;
             }
             "has_out_tensor_scale_buf" => {
                 let AttrVal::Bool(b) = v else { return None };

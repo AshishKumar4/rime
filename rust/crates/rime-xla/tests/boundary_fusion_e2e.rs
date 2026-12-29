@@ -577,13 +577,15 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         assert!(rep2.results[1].value.is_none(), "private sum should use auxiliary stream");
         compile_admitted_replacement(target, rep2);
 
-        // 2c. Splittable pre-norm Add -> row_norm_fwd -> Dot: rms_split_fusion absorbs Add into
-        //     `residual="add", epilogue="stats_only", emit_msq=true` while consumer reads stream.
+        // 2c. Splittable pre-norm Add -> row_norm_fwd -> skinny Dot (`down+inject`-shaped):
+        //     `rms_split_fusion` absorbs Add into `residual="add", epilogue="stats_only", emit_msq=true`
+        //     while the consumer reads `p_stream` directly; on a compute-bound square Dot where CM02
+        //     retains TMA, `row_hook_fusion` still absorbs Add into `rime.row_norm_fwd(residual="add")`.
         let mut g3 = Graph::default();
         let x3 = add_param(&mut g3, 0, Shape::new(FusionDtype::Bf16, [1024, 2048]));
         let br3 = add_param(&mut g3, 1, Shape::new(FusionDtype::Bf16, [1024, 2048]));
         let nw3 = add_param(&mut g3, 2, Shape::new(FusionDtype::Bf16, [2048]));
-        let gw3 = add_param(&mut g3, 3, Shape::new(FusionDtype::Bf16, [2048, 2048]));
+        let gw3 = add_param(&mut g3, 3, Shape::new(FusionDtype::Bf16, [2048, 256]));
         let sum3 = add_node(&mut g3, Op::Binary(BinaryOp::Add), vec![x3, br3], vec![Shape::new(FusionDtype::Bf16, [1024, 2048])])[0];
         let norm3 = add_node(
             &mut g3,
@@ -605,7 +607,7 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
             &mut g3,
             Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
             vec![norm3[0], gw3],
-            vec![Shape::new(FusionDtype::Bf16, [1024, 2048])],
+            vec![Shape::new(FusionDtype::Bf16, [1024, 256])],
         )[0];
         g3.outputs = vec![dot3, sum3, norm3[1]];
 

@@ -341,6 +341,15 @@ impl Graph {
         &self.nodes[id.0 as usize]
     }
 
+    pub fn bound_slot(&self, v: ValueId) -> SlotShape {
+        let sh = self.value_shape(v);
+        SlotShape::bound(v, sh.dtype, sh.dims.clone())
+    }
+
+    pub fn bound_slots(&self, vals: &[ValueId]) -> Vec<SlotShape> {
+        vals.iter().map(|&v| self.bound_slot(v)).collect()
+    }
+
     /// Convenience builder helper for tests and frontend adapters.
     pub fn push_node(&mut self, op: Op, operands: Vec<ValueId>, result_shapes: Vec<Shape>) -> (NodeId, Vec<ValueId>) {
         let id = NodeId(self.nodes.len() as u32);

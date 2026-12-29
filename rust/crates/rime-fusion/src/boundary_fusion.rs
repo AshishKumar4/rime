@@ -1991,25 +1991,42 @@ pub(crate) fn fuse_gemm_weight_transposes(
 ) {
     // Pass 1: `b_parts == 2` composites reading two DISTINCT private transposes `(t0, t1)`.
     // (Shared `t0 == t1` or multi-consumer single-part transposes are handled by Pass 2.)
-    let has_sole_live_consumer = |t_val: ValueId,
+    let match_distinct_b_parts = |b0: ValueId,
+                                  b1: ValueId,
+                                  b_kn: bool,
+                                  grouped: bool,
                                   sole_nid: Option<NodeId>,
                                   sole_ri: Option<usize>,
                                   claimed: &HashSet<NodeId>,
                                   replacements: &[Replacement]|
-     -> bool {
-        if index.is_graph_output(t_val) {
-            return false;
+     -> Option<(ValueId, NodeId, ValueId, NodeId, bool, u64)> {
+        if b0 == b1 {
+            return None;
         }
-        if index
-            .users_of(t_val)
-            .iter()
-            .any(|&u| !claimed.contains(&u) && Some(u) != sole_nid)
-        {
-            return false;
+        let sole_live = |t_val: ValueId| -> bool {
+            !index.is_graph_output(t_val)
+                && !index
+                    .users_of(t_val)
+                    .iter()
+                    .any(|&u| !claimed.contains(&u) && Some(u) != sole_nid)
+                && !replacements.iter().enumerate().any(|(ri, rep)| {
+                    Some(ri) != sole_ri && rep.operands.iter().any(|s| s.value == Some(t_val))
+                })
+        };
+        let (w0, new_b_kn, Some(tid0), bytes0) =
+            unwrap_gemm_b_transpose(graph, index, claimed, b0, b_kn, grouped)
+        else {
+            return None;
+        };
+        let (w1, _, Some(tid1), bytes1) =
+            unwrap_gemm_b_transpose(graph, index, claimed, b1, b_kn, grouped)
+        else {
+            return None;
+        };
+        if w0 == b1 || w1 == b0 || !sole_live(b0) || !sole_live(b1) {
+            return None;
         }
-        !replacements.iter().enumerate().any(|(ri, rep)| {
-            Some(ri) != sole_ri && rep.operands.iter().any(|s| s.value == Some(t_val))
-        })
+        Some((w0, tid0, w1, tid1, new_b_kn, bytes0.saturating_add(bytes1)))
     };
 
     // 1a. Existing `b_parts == 2` replacements in `replacements`.
@@ -2025,44 +2042,30 @@ pub(crate) fn fuse_gemm_weight_transposes(
         if replacements[ri].operands.len() < 3 {
             continue;
         }
-        let (Some(b0), Some(b1)) = (replacements[ri].operands[1].value, replacements[ri].operands[2].value) else {
-            continue;
-        };
-        if b0 == b1
-            || replacements[ri]
-                .operands
-                .iter()
-                .enumerate()
-                .any(|(i, s)| i != 1 && i != 2 && (s.value == Some(b0) || s.value == Some(b1)))
-        {
-            continue;
-        }
-        let (w0, new_b_kn, Some(tid0), bytes0) =
-            unwrap_gemm_b_transpose(graph, index, claimed, b0, b_kn, grouped)
+        let (Some(b0), Some(b1)) =
+            (replacements[ri].operands[1].value, replacements[ri].operands[2].value)
         else {
             continue;
         };
-        let (w1, _, Some(tid1), bytes1) =
-            unwrap_gemm_b_transpose(graph, index, claimed, b1, b_kn, grouped)
-        else {
-            continue;
-        };
-        if w0 == b1
-            || w1 == b0
-            || !has_sole_live_consumer(b0, None, Some(ri), claimed, replacements)
-            || !has_sole_live_consumer(b1, None, Some(ri), claimed, replacements)
+        if replacements[ri]
+            .operands
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != 1 && i != 2 && (s.value == Some(b0) || s.value == Some(b1)))
         {
             continue;
         }
+        let Some((w0, tid0, w1, tid1, new_b_kn, total_bytes)) = match_distinct_b_parts(
+            b0, b1, b_kn, grouped, None, Some(ri), claimed, replacements,
+        ) else {
+            continue;
+        };
         let mut updated = replacements[ri].clone();
         updated.operands[1] = bound_slot(graph, w0);
         updated.operands[2] = bound_slot(graph, w1);
         updated.attrs = flip_gemm_b_layout_attrs(&updated.attrs, new_b_kn, &updated.operands);
-        updated.estimated_saved_seconds += saved_kernel_dram_seconds(
-            target,
-            bytes0.saturating_add(bytes1).saturating_mul(2),
-            2,
-        );
+        updated.estimated_saved_seconds +=
+            saved_kernel_dram_seconds(target, total_bytes.saturating_mul(2), 2);
         let Some(admitted) = admit_flipped_candidate(admit, updated) else {
             continue;
         };
@@ -2095,32 +2098,19 @@ pub(crate) fn fuse_gemm_weight_transposes(
             continue;
         }
         let (b0, b1) = (node.operands[1], node.operands[2]);
-        if b0 == b1
-            || node
-                .operands
-                .iter()
-                .enumerate()
-                .any(|(i, &v)| i != 1 && i != 2 && (v == b0 || v == b1))
+        if node
+            .operands
+            .iter()
+            .enumerate()
+            .any(|(i, &v)| i != 1 && i != 2 && (v == b0 || v == b1))
         {
             continue;
         }
-        let (w0, new_b_kn, Some(tid0), bytes0) =
-            unwrap_gemm_b_transpose(graph, index, claimed, b0, b_kn, grouped)
-        else {
+        let Some((w0, tid0, w1, tid1, new_b_kn, total_bytes)) = match_distinct_b_parts(
+            b0, b1, b_kn, grouped, Some(node.id), None, claimed, replacements,
+        ) else {
             continue;
         };
-        let (w1, _, Some(tid1), bytes1) =
-            unwrap_gemm_b_transpose(graph, index, claimed, b1, b_kn, grouped)
-        else {
-            continue;
-        };
-        if w0 == b1
-            || w1 == b0
-            || !has_sole_live_consumer(b0, Some(node.id), None, claimed, replacements)
-            || !has_sole_live_consumer(b1, Some(node.id), None, claimed, replacements)
-        {
-            continue;
-        }
         let mut operands = bound_slots(graph, &node.operands);
         operands[1] = bound_slot(graph, w0);
         operands[2] = bound_slot(graph, w1);
@@ -2136,7 +2126,7 @@ pub(crate) fn fuse_gemm_weight_transposes(
             results: bound_slots(graph, &node.results),
             estimated_saved_seconds: saved_kernel_dram_seconds(
                 target,
-                bytes0.saturating_add(bytes1).saturating_mul(2),
+                total_bytes.saturating_mul(2),
                 2,
             ),
             model_flops: 0.0,

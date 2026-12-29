@@ -61,6 +61,91 @@ pub(crate) struct GemmControls {
 }
 
 impl GemmControls {
+    /// Parses one schedule/execution control attribute, returning `Some(true)` if consumed,
+    /// `Some(false)` if `key` is not a control attribute, or `None` on invalid value type/scope.
+    pub(crate) fn parse_attr(
+        &mut self,
+        key: &str,
+        val: &AttrVal,
+        allow_splits: bool,
+        allow_explicit: bool,
+    ) -> Option<bool> {
+        let req_u32 = |v: &AttrVal| -> Option<u32> {
+            let AttrVal::I64(x) = v else { return None };
+            u32::try_from(*x).ok()
+        };
+        match key {
+            "accurate" => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.accurate = *b;
+            }
+            "persistent" => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.persistent = *b;
+            }
+            "uses_pdl" => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.uses_pdl = *b;
+            }
+            "uses_clc" => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.uses_clc = *b;
+            }
+            "requested_tile_m" => self.requested_tile_m = req_u32(val)?,
+            "requested_tile_n" => self.requested_tile_n = req_u32(val)?,
+            "requested_tile_k" => self.requested_tile_k = req_u32(val)?,
+            "requested_stages" => self.requested_stages = req_u32(val)?,
+            "requested_splits" if allow_splits => self.requested_splits = req_u32(val)?,
+            "explicit" if allow_explicit => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.explicit = *b;
+            }
+            _ => return Some(false),
+        }
+        Some(true)
+    }
+
+    /// Builds a [`GemmPlanRequest`] carrying these schedule/execution controls.
+    #[allow(clippy::too_many_arguments)]
+    fn build_request(
+        &self,
+        kind: GemmKernelKind,
+        dtype: MmaDType,
+        output_dtype: GemmOutputDType,
+        epilogue: GemmEpilogue,
+        scale_mode: GemmScaleMode,
+        gather_mode: GemmGatherMode,
+        dims: [u32; 4],
+        accumulate: bool,
+        tiled_scales: bool,
+        accurate: bool,
+        requested_splits: u32,
+    ) -> GemmPlanRequest {
+        GemmPlanRequest {
+            kind,
+            dtype,
+            output_dtype,
+            epilogue,
+            scale_mode,
+            gather_mode,
+            m: dims[0],
+            n: dims[1],
+            k: dims[2],
+            groups: dims[3],
+            accumulate,
+            tiled_scales,
+            persistent: self.persistent,
+            uses_pdl: self.uses_pdl,
+            uses_clc: self.uses_clc,
+            accurate,
+            requested_tile_m: self.requested_tile_m,
+            requested_tile_n: self.requested_tile_n,
+            requested_tile_k: self.requested_tile_k,
+            requested_stages: self.requested_stages,
+            requested_splits,
+        }
+    }
+
     /// Appends canonical schedule/execution control attributes for `rime.gemm` / `rime.grouped_gmm`.
     pub(crate) fn push_attrs(&self, attrs: &mut Vec<(String, AttrVal)>, grouped: bool) {
         attrs.push(("persistent".to_owned(), AttrVal::Bool(self.persistent)));
@@ -180,6 +265,24 @@ const fn is_materialized_op(op: &Op) -> bool {
     !matches!(op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_))
 }
 
+/// Parses one epilogue tensor/column scale boolean flag, returning `Some(true)` if matched,
+/// `Some(false)` if `key` is another attribute, or `None` on non-bool value.
+pub(crate) fn parse_epilogue_scale_attr(
+    scales: &mut GemmEpilogueScales,
+    key: &str,
+    val: &AttrVal,
+) -> Option<bool> {
+    let slot = match key {
+        "has_a_tensor_scale" => &mut scales.has_a_tensor_scale,
+        "has_b_tensor_scale" => &mut scales.has_b_tensor_scale,
+        "has_b_column_scales" => &mut scales.has_b_column_scales,
+        _ => return Some(false),
+    };
+    let AttrVal::Bool(b) = val else { return None };
+    *slot = *b;
+    Some(true)
+}
+
 /// Computes `(boundary_saved_bytes, severed_bytes, net_eliminated_kernels)` for absorbing
 /// `epilogue` into a product producing `out_val`.
 fn epilogue_standalone_cost(
@@ -214,6 +317,87 @@ fn epilogue_standalone_cost(
     );
     let net_eliminated_kernels = if s_cnt == 0 { 1.0 } else { 0.0 };
     (boundary_saved_bytes, severed_bytes, net_eliminated_kernels)
+}
+
+/// Returns unfused standalone epilogue time (seconds) saved by absorbing `epi` into its producer.
+fn epilogue_unfused_extra_seconds(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    out_val: ValueId,
+    epi: &EpilogueCapture,
+    replaced_set: &HashSet<NodeId>,
+) -> f64 {
+    let mut seen_severed = HashSet::new();
+    let mut only_region_memo = HashMap::new();
+    let (boundary_saved_bytes, severed_bytes, net_eliminated_kernels) = epilogue_standalone_cost(
+        graph,
+        index,
+        out_val,
+        epi,
+        replaced_set,
+        &mut seen_severed,
+        &mut only_region_memo,
+    );
+    let bw = crate::dram_bytes_per_sec(target);
+    let launch_s = crate::kernel_launch_seconds(target);
+    net_eliminated_kernels * launch_s + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw
+}
+
+/// Appends `"hook"` and optional `"inplace_side"` attributes for an epilogue hook onto `attrs`.
+#[allow(clippy::too_many_arguments)]
+fn push_epilogue_hook_attrs(
+    attrs: &mut Vec<(String, AttrVal)>,
+    index: &GraphIndex,
+    epi: &EpilogueCapture,
+    expected_dims: &[u64],
+    output_dtype: GemmOutputDType,
+    fused_planned: &PlannedGemmKernel,
+    fused_is_split: bool,
+    operands: &[SlotShape],
+    replaced_set: &HashSet<NodeId>,
+) {
+    attrs.push(("hook".to_owned(), AttrVal::Str(epi.hook.program.canonical())));
+    let allows_raw_alias = fused_is_split
+        || fused_planned
+            .formal_abi
+            .param_roles
+            .contains(&rime_ptx::codegen::abi::FormalParamRole::DeviceRet(0));
+    if allows_raw_alias
+        && let Some(side) = match_inplace_hook_side(
+            index,
+            epi,
+            HookIndex::ELEMENT,
+            expected_dims,
+            output_dtype,
+            operands,
+            replaced_set,
+        )
+    {
+        attrs.push(("inplace_side".to_owned(), AttrVal::I64(i64::from(side))));
+    }
+}
+
+fn gemm_composite_replacement(
+    anchor: NodeId,
+    replaced_nodes: Vec<NodeId>,
+    grouped: bool,
+    attrs: Vec<(String, AttrVal)>,
+    operands: Vec<SlotShape>,
+    results: Vec<SlotShape>,
+    estimated_saved_seconds: f64,
+) -> Replacement {
+    Replacement {
+        anchor,
+        replaced_nodes,
+        composite_name: if grouped { "rime.grouped_gmm" } else { "rime.gemm" }.to_owned(),
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    }
 }
 
 pub(crate) fn is_coordinate_free_elementwise(program: &HookProgram) -> bool {
@@ -603,37 +787,11 @@ fn parse_plain_product_attrs(
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
     let mut gather_mode = GemmGatherMode::None;
     let mut controls = GemmControls::default();
-    let req_u32 = |v: &AttrVal| -> Option<u32> {
-        let AttrVal::I64(x) = v else { return None };
-        u32::try_from(*x).ok()
-    };
     for (k, v) in attrs {
+        if controls.parse_attr(k.as_str(), v, allow_splits, allow_splits && allow_b_kn)? {
+            continue;
+        }
         match k.as_str() {
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.accurate = *b;
-            }
-            "persistent" => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.persistent = *b;
-            }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.uses_pdl = *b;
-            }
-            "uses_clc" => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.uses_clc = *b;
-            }
-            "requested_tile_m" => controls.requested_tile_m = req_u32(v)?,
-            "requested_tile_n" => controls.requested_tile_n = req_u32(v)?,
-            "requested_tile_k" => controls.requested_tile_k = req_u32(v)?,
-            "requested_stages" => controls.requested_stages = req_u32(v)?,
-            "requested_splits" if allow_splits => controls.requested_splits = req_u32(v)?,
-            "explicit" if allow_splits && allow_b_kn => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.explicit = *b;
-            }
             "b_layout" => {
                 let AttrVal::Str(s) = v else { return None };
                 b_kn = parse_b_layout_str(s)?;
@@ -1319,25 +1477,17 @@ fn try_fuse_matmul_inner(
         if use_inplace_acc {
             accumulate_in_place(&mut attrs);
         } else if let Some(e) = ce {
-            attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
-            let allows_raw_alias = fused_is_split
-                || fused_planned
-                    .formal_abi
-                    .param_roles
-                    .contains(&rime_ptx::codegen::abi::FormalParamRole::DeviceRet(0));
-            if allows_raw_alias
-                && let Some(side) = match_inplace_hook_side(
-                    index,
-                    e,
-                    HookIndex::ELEMENT,
-                    &[mm.m, mm.n],
-                    req.output_dtype,
-                    &operands,
-                    &replaced_set,
-                )
-            {
-                attrs.push(("inplace_side".to_owned(), AttrVal::I64(i64::from(side))));
-            }
+            push_epilogue_hook_attrs(
+                &mut attrs,
+                index,
+                e,
+                &[mm.m, mm.n],
+                req.output_dtype,
+                &fused_planned,
+                fused_is_split,
+                &operands,
+                &replaced_set,
+            );
         }
         if let Some(a) = ca.filter(|_| !a_is_identity) {
             attrs.push(("prologue_a".to_owned(), AttrVal::Str(a.hook.program.canonical())));
@@ -1348,21 +1498,15 @@ fn try_fuse_matmul_inner(
 
         let n_rep = replaced_nodes.len();
         let hook_count = u8::from(use_a) + u8::from(use_b) + u8::from(use_e);
-        let candidate = Replacement {
-            anchor: dot_id,
+        let candidate = gemm_composite_replacement(
+            dot_id,
             replaced_nodes,
-            composite_name: if mm.grouped.is_some() {
-                "rime.grouped_gmm".to_owned()
-            } else {
-                "rime.gemm".to_owned()
-            },
+            mm.grouped.is_some(),
             attrs,
             operands,
             results,
-            estimated_saved_seconds: saved_seconds,
-            model_flops: 0.0,
-            hardware_flops: 0.0,
-        };
+            saved_seconds,
+        );
         candidates.push((saved_seconds, n_rep, hook_count, variant_ord, cost_delta_seconds, candidate));
     }
     candidates.sort_by(|a, b| {
@@ -1403,7 +1547,7 @@ fn capture_prologue(
         return None;
     }
     let prod = graph.node(prod_id);
-    if !is_fusible_prologue_op(&prod.op) {
+    if !is_fusible_hook_op(&prod.op) {
         return None;
     }
 
@@ -1442,7 +1586,7 @@ fn capture_prologue(
             break cur;
         }
         let node = graph.node(nid);
-        if node.results.len() != 1 || !is_fusible_prologue_op(&node.op) {
+        if node.results.len() != 1 || !is_fusible_hook_op(&node.op) {
             break cur;
         }
         if !grid.matches_element_grid(graph.value_shape(cur)) {
@@ -1520,7 +1664,7 @@ fn capture_epilogue(
         dot_id,
         dot_out,
         grid,
-        is_fusible_epilogue_op,
+        is_fusible_hook_op,
         true,
     )?;
 
@@ -1764,21 +1908,7 @@ fn reuse_add_operand(
     })
 }
 
-fn is_fusible_prologue_op(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Unary(_)
-            | Op::Binary(_)
-            | Op::Compare(_)
-            | Op::Select
-            | Op::Clamp
-            | Op::Convert
-            | Op::Reshape
-            | Op::Bitcast
-    )
-}
-
-fn is_fusible_epilogue_op(op: &Op) -> bool {
+const fn is_fusible_hook_op(op: &Op) -> bool {
     matches!(
         op,
         Op::Unary(_)
@@ -1829,11 +1959,12 @@ fn try_fuse_existing_product_epilogue(
     let mut tiled_scales_attr = false;
     let mut controls = GemmControls::default();
 
-    let req_u32 = |v: &AttrVal| -> Option<u32> {
-        let AttrVal::I64(x) = v else { return None };
-        u32::try_from(*x).ok()
-    };
     for (k, v) in orig_attrs {
+        if controls.parse_attr(k.as_str(), v, !grouped, !grouped)?
+            || parse_epilogue_scale_attr(&mut epilogue_scales, k.as_str(), v)?
+        {
+            continue;
+        }
         match k.as_str() {
             "hook" | "prologue_a_packing" | "inplace_side" | "out_tensor_scale" => return None,
             "epilogue" => {
@@ -1899,46 +2030,9 @@ fn try_fuse_existing_product_epilogue(
                 }
                 first = *b;
             }
-            "has_a_tensor_scale" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_a_tensor_scale = *b;
-            }
-            "has_b_tensor_scale" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_b_tensor_scale = *b;
-            }
-            "has_b_column_scales" => {
-                let AttrVal::Bool(b) = v else { return None };
-                epilogue_scales.has_b_column_scales = *b;
-            }
             "tiled_scales" => {
                 let AttrVal::Bool(b) = v else { return None };
                 tiled_scales_attr = *b;
-            }
-            "persistent" => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.persistent = *b;
-            }
-            "uses_pdl" => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.uses_pdl = *b;
-            }
-            "uses_clc" => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.uses_clc = *b;
-            }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.accurate = *b;
-            }
-            "requested_tile_m" => controls.requested_tile_m = req_u32(v)?,
-            "requested_tile_n" => controls.requested_tile_n = req_u32(v)?,
-            "requested_tile_k" => controls.requested_tile_k = req_u32(v)?,
-            "requested_stages" => controls.requested_stages = req_u32(v)?,
-            "requested_splits" if !grouped => controls.requested_splits = req_u32(v)?,
-            "explicit" if !grouped => {
-                let AttrVal::Bool(b) = v else { return None };
-                controls.explicit = *b;
             }
             _ => return None,
         }
@@ -2104,29 +2198,19 @@ fn try_fuse_existing_product_epilogue(
         None
     };
 
-    let base_req = GemmPlanRequest {
+    let base_req = controls.build_request(
         kind,
-        dtype: mma_dtype,
-        output_dtype: primary_out_dtype,
-        epilogue: GemmEpilogue::Plain,
+        mma_dtype,
+        primary_out_dtype,
+        GemmEpilogue::Plain,
         scale_mode,
         gather_mode,
-        m,
-        n,
-        k,
-        groups,
-        accumulate: false,
-        tiled_scales: false,
-        persistent: controls.persistent,
-        uses_pdl: controls.uses_pdl,
-        uses_clc: controls.uses_clc,
-        accurate: options.accurate || controls.accurate,
-        requested_tile_m: controls.requested_tile_m,
-        requested_tile_n: controls.requested_tile_n,
-        requested_tile_k: controls.requested_tile_k,
-        requested_stages: controls.requested_stages,
-        requested_splits: if grouped { 0 } else { controls.requested_splits },
-    };
+        [m, n, k, groups],
+        false,
+        false,
+        options.accurate || controls.accurate,
+        if grouped { 0 } else { controls.requested_splits },
+    );
     let launch_opts = GemmLaunchOptions {
         b_kn,
         b_parts: 1,
@@ -2158,21 +2242,8 @@ fn try_fuse_existing_product_epilogue(
 
     let mut saved_seconds = 0.0;
     if options.use_cost_gate {
-        let mut seen_severed = HashSet::new();
-        let mut only_region_memo = HashMap::new();
-        let (boundary_saved_bytes, severed_bytes, net_eliminated_kernels) = epilogue_standalone_cost(
-            graph,
-            index,
-            out_val,
-            &epi,
-            &replaced_set,
-            &mut seen_severed,
-            &mut only_region_memo,
-        );
-        let bw = crate::dram_bytes_per_sec(target);
-        let launch_s = crate::kernel_launch_seconds(target);
-        let unfused_extra_s = net_eliminated_kernels * launch_s
-            + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw;
+        let unfused_extra_s =
+            epilogue_unfused_extra_seconds(graph, index, target, out_val, &epi, &replaced_set);
         let bare_req = GemmPlanRequest { output_dtype: bare_out_dtype, ..base_req };
         let (bare_planned, bare_is_split) =
             plan_gemm_launch(target, bare_req, launch_opts, bare_hooks)?;
@@ -2202,14 +2273,7 @@ fn try_fuse_existing_product_epilogue(
         }
     }
 
-    let mut operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = graph.bound_slots(&node.operands);
     if let Some(acc_slot) = inplace_acc_slot.filter(|_| use_inplace_acc) {
         operands.insert(epilogue_insert_at, acc_slot);
     } else {
@@ -2238,42 +2302,28 @@ fn try_fuse_existing_product_epilogue(
     if use_inplace_acc {
         accumulate_in_place(&mut attrs);
     } else {
-        attrs.push(("hook".to_owned(), AttrVal::Str(epi.hook.program.canonical())));
-        let allows_raw_alias = fused_is_split
-            || fused_planned
-                .formal_abi
-                .param_roles
-                .contains(&rime_ptx::codegen::abi::FormalParamRole::DeviceRet(0));
-        if allows_raw_alias
-            && let Some(side) = match_inplace_hook_side(
-                index,
-                &epi,
-                HookIndex::ELEMENT,
-                &[m_raw, n_raw],
-                primary_out_dtype,
-                &operands,
-                &replaced_set,
-            )
-        {
-            attrs.push(("inplace_side".to_owned(), AttrVal::I64(i64::from(side))));
-        }
+        push_epilogue_hook_attrs(
+            &mut attrs,
+            index,
+            &epi,
+            &[m_raw, n_raw],
+            primary_out_dtype,
+            &fused_planned,
+            fused_is_split,
+            &operands,
+            &replaced_set,
+        );
     }
 
-    let candidate = Replacement {
-        anchor: node_id,
+    let candidate = gemm_composite_replacement(
+        node_id,
         replaced_nodes,
-        composite_name: if grouped {
-            "rime.grouped_gmm".to_owned()
-        } else {
-            "rime.gemm".to_owned()
-        },
+        grouped,
         attrs,
         operands,
         results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    };
+        saved_seconds,
+    );
     admit(&candidate).then_some(candidate)
 }
 
@@ -2429,28 +2479,20 @@ fn try_fuse_grouped_tgmm(
         None
     };
 
-    let make_req = |output_dtype, accumulate, requested_splits| GemmPlanRequest {
-        kind: GemmKernelKind::GroupedTgmm,
-        dtype: mma_dtype,
-        output_dtype,
-        epilogue: GemmEpilogue::Plain,
-        scale_mode: GemmScaleMode::None,
-        gather_mode,
-        m: m_u32,
-        n: n_u32,
-        k: k_u32,
-        groups,
-        accumulate,
-        tiled_scales: false,
-        persistent: controls.persistent,
-        uses_pdl: controls.uses_pdl,
-        uses_clc: controls.uses_clc,
-        accurate: options.accurate || controls.accurate,
-        requested_tile_m: controls.requested_tile_m,
-        requested_tile_n: controls.requested_tile_n,
-        requested_tile_k: controls.requested_tile_k,
-        requested_stages: controls.requested_stages,
-        requested_splits,
+    let make_req = |output_dtype, accumulate, requested_splits| {
+        controls.build_request(
+            GemmKernelKind::GroupedTgmm,
+            mma_dtype,
+            output_dtype,
+            GemmEpilogue::Plain,
+            GemmScaleMode::None,
+            gather_mode,
+            [m_u32, n_u32, k_u32, groups],
+            accumulate,
+            false,
+            options.accurate || controls.accurate,
+            requested_splits,
+        )
     };
     let make_spec = |req| GroupedGemmSpec {
         target_sm: target.target_sm,
@@ -2519,21 +2561,8 @@ fn try_fuse_grouped_tgmm(
 
     let mut saved_seconds = 0.0;
     if options.use_cost_gate {
-        let mut seen_severed = HashSet::new();
-        let mut only_region_memo = HashMap::new();
-        let (boundary_saved_bytes, severed_bytes, net_eliminated_kernels) = epilogue_standalone_cost(
-            graph,
-            index,
-            out_val,
-            &epi,
-            &replaced_set,
-            &mut seen_severed,
-            &mut only_region_memo,
-        );
-        let bw = crate::dram_bytes_per_sec(target);
-        let launch_s = crate::kernel_launch_seconds(target);
-        let unfused_extra_s = net_eliminated_kernels * launch_s
-            + (boundary_saved_bytes as f64 - severed_bytes as f64) / bw;
+        let unfused_extra_s =
+            epilogue_unfused_extra_seconds(graph, index, target, out_val, &epi, &replaced_set);
         let fused_s = quote_plan(&fused_req, &fused_planned, fused_hooks, fused_is_split)?;
         let bare_s = quote_plan(&bare_req, &bare_planned, Hooks::default(), false)?;
         saved_seconds = unfused_extra_s - (fused_s - bare_s);
@@ -2542,14 +2571,7 @@ fn try_fuse_grouped_tgmm(
         }
     }
 
-    let mut operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = graph.bound_slots(&node.operands);
     if let Some(acc_slot) = inplace_acc_slot.filter(|_| use_inplace_acc) {
         operands.push(acc_slot);
     } else {

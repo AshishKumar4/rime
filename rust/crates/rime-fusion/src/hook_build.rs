@@ -865,6 +865,45 @@ fn resolve_parted_side_index(
     None
 }
 
+/// Handles passthrough view/broadcast/constant ops inside hook subgraph compilation, returning
+/// `Some(true)` when handled, `Some(false)` for elementwise compute ops, or `None` on invalid grid.
+fn try_emit_hook_passthrough(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &crate::ir::Node,
+    res: ValueId,
+    res_shape: &Shape,
+    grid_ok: bool,
+    env: &mut HashMap<ValueId, HookVal>,
+    resolve: &mut impl FnMut(&mut Builder, ValueId) -> Option<HookVal>,
+) -> Option<bool> {
+    match &node.op {
+        Op::Reshape | Op::Bitcast
+            if matches!(node.op, Op::Reshape)
+                || graph.value_shape(node.operands[0]).dtype == res_shape.dtype =>
+        {
+            if !grid_ok {
+                return None;
+            }
+            let a = resolve(builder, node.operands[0])?;
+            env.insert(res, a);
+            Some(true)
+        }
+        Op::Broadcast { .. } => {
+            let a = resolve(builder, res)?;
+            env.insert(res, a);
+            Some(true)
+        }
+        Op::Constant(c) => {
+            let bits = c.as_f32_bits()?;
+            let hv = builder.constant_bits(bits).ok()?;
+            env.insert(res, hv);
+            Some(true)
+        }
+        _ => Some(false),
+    }
+}
+
 /// Compiles `nodes` (elementwise/reshape consumers over `parted_grid` `[R, S * C]`) into a
 /// `streams`-lane `hooks::Program` for `rime.mhc_collapsed_norm(backward=true)` where lane `s`
 /// carries stream `s` of `seed_val` and every output in `output_values` is emitted as `S`
@@ -931,38 +970,20 @@ pub fn compile_parted_hook_subgraph(
             }
             let res = node.results[0];
             let res_shape = graph.value_shape(res);
-            match &node.op {
-                Op::Reshape | Op::Bitcast
-                    if matches!(node.op, Op::Reshape)
-                        || graph.value_shape(node.operands[0]).dtype == res_shape.dtype =>
-                {
-                    if !parted_grid.matches_parted_grid(res_shape, streams) {
-                        return None;
-                    }
-                    let a = resolve_for_stream(
-                        &mut builder,
-                        node.operands[0],
-                        &mut env,
-                        &mut side_map,
-                        &mut sides,
-                    )?;
-                    env.insert(res, a);
-                    continue;
-                }
-                Op::Broadcast { .. } => {
-                    let a = resolve_for_stream(&mut builder, res, &mut env, &mut side_map, &mut sides)?;
-                    env.insert(res, a);
-                    continue;
-                }
-                Op::Constant(c) => {
-                    let bits = c.as_f32_bits()?;
-                    let hv = builder.constant_bits(bits).ok()?;
-                    env.insert(res, hv);
-                    continue;
-                }
-                _ => {}
+            let grid_ok = parted_grid.matches_parted_grid(res_shape, streams);
+            if try_emit_hook_passthrough(
+                graph,
+                &mut builder,
+                node,
+                res,
+                res_shape,
+                grid_ok,
+                &mut env,
+                &mut |b, v| resolve_for_stream(b, v, &mut env, &mut side_map, &mut sides),
+            )? {
+                continue;
             }
-            if !parted_grid.matches_parted_grid(res_shape, streams) {
+            if !grid_ok {
                 return None;
             }
             let hv = emit_elementwise_op(
@@ -1074,34 +1095,20 @@ pub fn compile_hook_subgraph(
         }
         let res = node.results[0];
         let res_shape = graph.value_shape(res);
-        // Allow element-grid reshapes/dtype-preserving bitcasts and broadcasts to pass through unchanged.
-        match &node.op {
-            Op::Reshape | Op::Bitcast
-                if matches!(node.op, Op::Reshape)
-                    || graph.value_shape(node.operands[0]).dtype == res_shape.dtype =>
-            {
-                if !grid.matches_element_grid(res_shape) {
-                    return None;
-                }
-                let a = resolve_operand(node.operands[0], &mut builder, &mut env, &mut side_map, &mut sides)?;
-                env.insert(res, a);
-                continue;
-            }
-            Op::Broadcast { .. } => {
-                let a = resolve_operand(res, &mut builder, &mut env, &mut side_map, &mut sides)?;
-                env.insert(res, a);
-                continue;
-            }
-            Op::Constant(c) => {
-                let bits = c.as_f32_bits()?;
-                let hv = builder.constant_bits(bits).ok()?;
-                env.insert(res, hv);
-                continue;
-            }
-            _ => {}
+        let grid_ok = grid.matches_element_grid(res_shape);
+        if try_emit_hook_passthrough(
+            graph,
+            &mut builder,
+            node,
+            res,
+            res_shape,
+            grid_ok,
+            &mut env,
+            &mut |b, v| resolve_operand(v, b, &mut env, &mut side_map, &mut sides),
+        )? {
+            continue;
         }
-
-        if !grid.matches_element_grid(res_shape) {
+        if !grid_ok {
             return None;
         }
 
