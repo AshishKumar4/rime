@@ -180,26 +180,57 @@ impl TileGrid {
         Some(Self { groups: None, rows, cols, row_dims })
     }
 
-    /// True if `shape` has the exact same row-major `[rows, cols]` (or `[groups, rows, cols]`)
-    /// element grid under any leading row-axis factorization.
-    pub fn matches_element_grid(&self, shape: &Shape) -> bool {
-        if let Some(g) = self.groups {
-            let Some((&first, rest)) = shape.dims.split_first() else {
-                return false;
-            };
-            let Some((&last, mid)) = rest.split_last() else {
-                return false;
-            };
-            return first == g
-                && last == self.cols
-                && !mid.is_empty()
-                && mid.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) == Some(self.rows);
+    /// Splits `dims` into `(row_start, col_start)` such that:
+    /// - when `self.groups == Some(g)`, `dims[0] == g` and `row_start == 1`, else `row_start == 0`;
+    /// - `prod(dims[row_start..col_start]) == self.rows` (non-empty when `self.groups.is_some()`);
+    /// - `prod(dims[col_start..]) == self.cols` (shortest trailing suffix multiplying to `self.cols`).
+    ///
+    /// Because non-unit factors are strictly `>= 2`, the non-unit split point is unique, and taking
+    /// the shortest suffix preserves exact trailing `dims.last() == self.cols` splits when `cols`
+    /// is unfactored while accepting column-factorized layouts such as `[1, 1024, 4, 2048]` for
+    /// `[1024, 8192]`.
+    pub(crate) fn split_row_col_axes(&self, dims: &[u64]) -> Option<(usize, usize)> {
+        if self.rows == 0 || self.cols == 0 {
+            return None;
         }
-        let Some((&last, lead)) = shape.dims.split_last() else {
-            return false;
+        let row_start = if let Some(g) = self.groups {
+            if dims.first().copied() != Some(g) {
+                return None;
+            }
+            1
+        } else {
+            0
         };
-        last == self.cols
-            && lead.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) == Some(self.rows)
+        let min_col_start = if self.groups.is_some() { 2 } else { 0 };
+        if dims.len() <= min_col_start {
+            return None;
+        }
+        let mut suffix_prod = 1u64;
+        for col_start in (min_col_start..dims.len()).rev() {
+            let d = dims[col_start];
+            if d == 0 {
+                return None;
+            }
+            suffix_prod = suffix_prod.checked_mul(d)?;
+            if suffix_prod == self.cols {
+                let prefix_prod = dims[row_start..col_start]
+                    .iter()
+                    .try_fold(1u64, |acc, &x| (x > 0).then(|| acc.checked_mul(x)).flatten())?;
+                if prefix_prod == self.rows {
+                    return Some((row_start, col_start));
+                }
+            }
+            if suffix_prod > self.cols {
+                break;
+            }
+        }
+        None
+    }
+
+    /// True if `shape` has the exact same row-major `[rows, cols]` (or `[groups, rows, cols]`)
+    /// element grid under any contiguous row-axis and column-axis factorization.
+    pub fn matches_element_grid(&self, shape: &Shape) -> bool {
+        self.split_row_col_axes(&shape.dims).is_some()
     }
 
     /// True if `shape` has the exact same row-major `[rows, streams * cols]` layout, either
@@ -419,25 +450,67 @@ fn reshape_broadcast_to_index(
     None
 }
 
+/// Classifies which subset of a logical axis's factorized dimensions (`dst_dims`) are covered by a
+/// broadcast source: none (`Broadcast`), all (`EACH`), contiguous prefix (`Block(span)`), or
+/// contiguous suffix (`Periodic(period)`). Non-contiguous gaps return `None`.
+fn classify_axis_subset(
+    dst_dims: &[u64],
+    present: &[bool],
+    total_extent: u64,
+) -> Option<(Axis, Option<u64>)> {
+    let all_non_unit: Vec<usize> = (0..dst_dims.len()).filter(|&a| dst_dims[a] > 1).collect();
+    let active: Vec<usize> = (0..dst_dims.len())
+        .filter(|&a| present[a] && dst_dims[a] > 1)
+        .collect();
+    if active.is_empty() {
+        return Some((Axis::Broadcast, None));
+    }
+    if active == all_non_unit {
+        return Some((Axis::EACH, Some(total_extent)));
+    }
+    let first = active[0];
+    let last = *active.last()?;
+    let is_prefix = all_non_unit.iter().all(|&a| present[a] == (a <= last));
+    let is_suffix = all_non_unit.iter().all(|&a| present[a] == (a >= first));
+    let active_prod = active
+        .iter()
+        .try_fold(1u64, |acc, &a| acc.checked_mul(dst_dims[a]))?;
+    if is_prefix && total_extent.is_multiple_of(active_prod) {
+        let span = total_extent / active_prod;
+        let span_u16 = u16::try_from(span).ok()?;
+        if span_u16 <= 1 {
+            return None;
+        }
+        Some((Axis::Block(span_u16), Some(active_prod)))
+    } else if is_suffix && total_extent.is_multiple_of(active_prod) {
+        let period_u16 = u16::try_from(active_prod).ok()?;
+        if period_u16 <= 1 {
+            return None;
+        }
+        Some((Axis::Periodic(period_u16), Some(active_prod)))
+    } else {
+        None
+    }
+}
+
 fn broadcast_to_index(
     src: &Shape,
     dst: &Shape,
     broadcast_dims: &[usize],
     grid: &TileGrid,
 ) -> Option<(Index, Vec<u64>)> {
-    if !grid.matches_element_grid(dst) || broadcast_dims.len() != src.rank() {
+    let (row_start, col_start) = grid.split_row_col_axes(&dst.dims)?;
+    if broadcast_dims.len() != src.rank() {
         return None;
     }
-    let col_dim = dst.rank().checked_sub(1)?;
-    let row_start = usize::from(grid.groups.is_some());
-    let row_rank = col_dim.checked_sub(row_start)?;
+    let row_rank = col_start.checked_sub(row_start)?;
+    let col_rank = dst.rank().checked_sub(col_start)?;
 
-    // Track which group/row axes and col axis receive non-unit source dims, requiring strictly
+    // Track which group, row, and col axes receive non-unit source dims, requiring strictly
     // ascending destination axes so source element order matches row-major flattened order.
     let mut spans_group = false;
     let mut row_present = vec![false; row_rank];
-    let mut spans_col = false;
-    let mut col_elems = 1u64;
+    let mut col_present = vec![false; col_rank];
     let mut prev_dst_axis: Option<usize> = None;
     for (src_axis, &dst_axis) in broadcast_dims.iter().enumerate() {
         let d = *src.dims.get(src_axis)?;
@@ -455,83 +528,36 @@ fn broadcast_to_index(
                 return None;
             }
             spans_group = true;
-        } else if dst_axis == col_dim {
-            if d != grid.cols {
-                return None;
-            }
-            spans_col = true;
-            col_elems = d;
-        } else if dst_axis >= row_start && dst_axis < col_dim {
+        } else if dst_axis >= row_start && dst_axis < col_start {
             if d != dst.dims[dst_axis] {
                 return None;
             }
             row_present[dst_axis - row_start] = true;
+        } else if dst_axis >= col_start && dst_axis < dst.rank() {
+            if d != dst.dims[dst_axis] {
+                return None;
+            }
+            col_present[dst_axis - col_start] = true;
         } else {
             return None;
         }
     }
 
-    // Classify the row axis subset: none (Broadcast), all (Each), contiguous prefix (Block),
-    // or contiguous suffix (Periodic). Any non-contiguous gap stays un-unwrapped (None).
-    let active_row_axes: Vec<usize> = (0..row_rank)
-        .filter(|&a| row_present[a] && dst.dims[row_start + a] > 1)
-        .collect();
-    let row_axis = if active_row_axes.is_empty() {
-        (Axis::Broadcast, None)
-    } else {
-        let all_non_unit: Vec<usize> =
-            (0..row_rank).filter(|&a| dst.dims[row_start + a] > 1).collect();
-        if active_row_axes == all_non_unit {
-            (Axis::EACH, Some(grid.rows))
-        } else {
-            let first = active_row_axes[0];
-            let last = *active_row_axes.last()?;
-            let is_prefix = all_non_unit
-                .iter()
-                .all(|&a| row_present[a] == (a <= last));
-            let is_suffix = all_non_unit
-                .iter()
-                .all(|&a| row_present[a] == (a >= first));
-            let active_prod = active_row_axes
-                .iter()
-                .try_fold(1u64, |acc, &a| acc.checked_mul(dst.dims[row_start + a]))?;
-            if is_prefix && grid.rows.is_multiple_of(active_prod) {
-                let span = grid.rows / active_prod;
-                let span_u16 = u16::try_from(span).ok()?;
-                if span_u16 <= 1 {
-                    return None;
-                }
-                (Axis::Block(span_u16), Some(active_prod))
-            } else if is_suffix && grid.rows.is_multiple_of(active_prod) {
-                let period_u16 = u16::try_from(active_prod).ok()?;
-                if period_u16 <= 1 {
-                    return None;
-                }
-                (Axis::Periodic(period_u16), Some(active_prod))
-            } else {
-                return None;
-            }
-        }
-    };
+    let (row_axis, row_dim) =
+        classify_axis_subset(&dst.dims[row_start..col_start], &row_present, grid.rows)?;
+    let (col_axis, col_dim) =
+        classify_axis_subset(&dst.dims[col_start..], &col_present, grid.cols)?;
 
-    let col_axis = if spans_col && col_elems == grid.cols {
-        Axis::EACH
-    } else if !spans_col {
-        Axis::Broadcast
-    } else {
-        return None;
-    };
-
-    let idx = Index { group: spans_group, row: row_axis.0, col: col_axis };
+    let idx = Index { group: spans_group, row: row_axis, col: col_axis };
     let mut abi_dims = Vec::with_capacity(3);
     if let Some(g) = grid.groups.filter(|_| spans_group) {
         abi_dims.push(g);
     }
-    if let Some(r) = row_axis.1 {
+    if let Some(r) = row_dim {
         abi_dims.push(r);
     }
-    if spans_col {
-        abi_dims.push(grid.cols);
+    if let Some(c) = col_dim {
+        abi_dims.push(c);
     }
     if abi_dims.is_empty() {
         abi_dims.push(1);
@@ -906,7 +932,10 @@ pub fn compile_parted_hook_subgraph(
             let res = node.results[0];
             let res_shape = graph.value_shape(res);
             match &node.op {
-                Op::Reshape => {
+                Op::Reshape | Op::Bitcast
+                    if matches!(node.op, Op::Reshape)
+                        || graph.value_shape(node.operands[0]).dtype == res_shape.dtype =>
+                {
                     if !parted_grid.matches_parted_grid(res_shape, streams) {
                         return None;
                     }

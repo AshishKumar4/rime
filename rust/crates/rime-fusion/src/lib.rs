@@ -260,6 +260,24 @@ where
         ) {
             replacements.push(rep);
         }
+        let commit_transpose_group =
+            |erased: &[(NodeId, ValueId, ValueId)],
+             rebinds: &[(NodeId, ValueId, ValueId)],
+             new_reps: &[Replacement]|
+             -> bool {
+                contracted.borrow_mut().commit_transpose_group(
+                    graph, &index, erased, rebinds, new_reps,
+                )
+            };
+        boundary_fusion::fuse_gemm_weight_transposes(
+            graph,
+            &index,
+            target,
+            &admit,
+            &commit_transpose_group,
+            &mut claimed,
+            &mut replacements,
+        );
     }
 
     // Populate model & hardware FLOPs from replaced `Op::Dot` nodes when not explicitly stated
@@ -742,6 +760,111 @@ impl ContractedDag {
         for &pos in &slots[cursor..] {
             self.clear_by_ord(pos, undo.as_deref_mut());
         }
+    }
+
+    /// Atomically commits a weight-transpose unwrap across already-committed replacements
+    /// (`existing_rebinds`: `(anchor_nid, old_t_val, new_w_val)`) and newly created replacements
+    /// (`new_reps`), verifying every erased transpose value has zero remaining live users and
+    /// rolling back via [`DagUndo`] if any check fails.
+    fn commit_transpose_group(
+        &mut self,
+        graph: &Graph,
+        index: &GraphIndex,
+        erased_transposes: &[(NodeId, ValueId, ValueId)],
+        existing_rebinds: &[(NodeId, ValueId, ValueId)],
+        new_reps: &[Replacement],
+    ) -> bool {
+        let n = graph.nodes.len();
+        for &(tid, t_val, w_val) in erased_transposes {
+            let tid_idx = tid.0 as usize;
+            if tid_idx >= n
+                || self.node_to_rep[tid_idx].is_some()
+                || self.erased_values.get(t_val.0 as usize).copied().unwrap_or(true)
+                || self.erased_values.get(w_val.0 as usize).copied().unwrap_or(true)
+                || erased_transposes.iter().any(|&(_, et, _)| et == w_val)
+                || index.is_graph_output(t_val)
+            {
+                return false;
+            }
+        }
+        let mut resolved_rebinds: Vec<(usize, ValueId, ValueId)> =
+            Vec::with_capacity(existing_rebinds.len());
+        for &(anchor, old_t, new_w) in existing_rebinds {
+            let Some(super_id) = self.node_to_rep.get(anchor.0 as usize).copied().flatten() else {
+                return false;
+            };
+            if self.erased_values.get(new_w.0 as usize).copied().unwrap_or(true) {
+                return false;
+            }
+            if !self
+                .super_operand_users
+                .get(&old_t)
+                .is_some_and(|us| us.contains(&super_id))
+            {
+                return false;
+            }
+            // Shortcut `W -> t -> Super(super_id)` preserves strict topological order iff `W`'s
+            // producer strictly precedes `Super(super_id)`.
+            if let Some((prod_id, _)) = index.producer_of(new_w) {
+                let pv = self.vertex_of(prod_id);
+                if pv == DagVertex::Super(super_id)
+                    || self.vertex_ord(pv) >= self.super_ord[super_id]
+                {
+                    return false;
+                }
+            }
+            resolved_rebinds.push((super_id, old_t, new_w));
+        }
+
+        let mut undo = DagUndo::new(self);
+        for rep in new_reps {
+            let Some(check) = self.check_replacement(graph, index, rep) else {
+                self.rollback(undo);
+                return false;
+            };
+            self.commit_replacement_impl(graph, rep, check, Some(&mut undo));
+        }
+
+        // Verify every erased transpose value has zero remaining live singleton or supernode users
+        // once `resolved_rebinds` disconnect the rebound supernodes from `t_val`.
+        for &(_, t_val, _) in erased_transposes {
+            if index
+                .users_of(t_val)
+                .iter()
+                .any(|&u| self.node_to_rep[u.0 as usize].is_none())
+            {
+                self.rollback(undo);
+                return false;
+            }
+            if let Some(super_users) = self.super_operand_users.get(&t_val)
+                && super_users.iter().any(|&r| {
+                    !resolved_rebinds
+                        .iter()
+                        .any(|&(sr, old_t, _)| sr == r && old_t == t_val)
+                })
+            {
+                self.rollback(undo);
+                return false;
+            }
+        }
+
+        // All checks succeeded; apply rebinds and mark erased transposes.
+        for &(super_id, old_t, new_w) in &resolved_rebinds {
+            if let Some(users) = self.super_operand_users.get_mut(&old_t) {
+                users.retain(|&r| r != super_id);
+                if users.is_empty() {
+                    self.super_operand_users.remove(&old_t);
+                }
+            }
+            let new_users = self.super_operand_users.entry(new_w).or_default();
+            if !new_users.contains(&super_id) {
+                new_users.push(super_id);
+            }
+        }
+        for &(_, t_val, _) in erased_transposes {
+            self.erased_values[t_val.0 as usize] = true;
+        }
+        true
     }
 }
 
