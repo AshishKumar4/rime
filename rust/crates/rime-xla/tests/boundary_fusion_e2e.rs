@@ -624,11 +624,14 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         assert!(rep2.results[1].value.is_none(), "private sum should use auxiliary stream");
         compile_admitted_replacement(target, rep2);
 
-        // 2c. Splittable pre-norm Add -> row_norm_fwd -> skinny Dot (`down+inject`-shaped):
-        //     `rms_split_fusion` absorbs Add into `residual="add", epilogue="stats_only", emit_msq=true`
-        //     while the consumer reads `p_stream` directly; on a compute-bound square Dot where CM02
-        //     retains TMA, `rms_split_fusion` compares honestly against `Plain+Add` (not `Plain+standalone Add`)
-        //     and declines so `row_hook_fusion` absorbs Add into `rime.row_norm_fwd(residual="add")`.
+        // 2c. Pre-norm Add -> row_norm_fwd -> Dot (`[1024, 2048] x [2048, n_cols]`):
+        //     - With `fuse_row_hooks=false`, declining the split leaves a standalone `Add` launch,
+        //       so `rms_split_fusion` absorbs Add into `residual="add", epilogue="stats_only"` and
+        //       feeds `p_stream` directly into the hooked `rime.gemm`.
+        //     - With default `fuse_row_hooks=true`, `rms_split_fusion` compares honestly against
+        //       `Plain+Add` (not `Plain + standalone Add`) so CM02 declines on B300 where losing
+        //       TMA outweighs saving 4 MiB of `y`, letting `row_hook_fusion` absorb Add into
+        //       `rime.row_norm_fwd(residual="add")` while preserving the unhooked TMA `Dot`.
         let build_add_norm_dot = |n_cols: u64| {
             let mut g = Graph::default();
             let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [1024, 2048]));
@@ -667,10 +670,12 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
             (g, sum)
         };
         let (g3, sum3) = build_add_norm_dot(256);
-        let plan3 = rewrite_graph_admitted(&g3, target, &opts).expect("admit split norm + residual add");
-        assert_eq!(plan3.replacements.len(), 2);
-        let norm_rep = plan3.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").unwrap();
-        let gemm_rep = plan3.replacements.iter().find(|r| r.composite_name == "rime.gemm").unwrap();
+        let opts_no_row_hooks = RewriteOptions { fuse_row_hooks: false, ..opts.clone() };
+        let plan3_split = rewrite_graph_admitted(&g3, target, &opts_no_row_hooks)
+            .expect("admit split norm + residual add when row_hook_fusion is disabled");
+        assert_eq!(plan3_split.replacements.len(), 2);
+        let norm_rep = plan3_split.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").unwrap();
+        let gemm_rep = plan3_split.replacements.iter().find(|r| r.composite_name == "rime.gemm").unwrap();
         assert!(norm_rep.attrs.iter().any(|(k, v)| k == "residual" && *v == AttrVal::Str("add".into())));
         assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
         assert_eq!(norm_rep.results[0].value, Some(sum3));
@@ -678,15 +683,22 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         compile_admitted_replacement(target, norm_rep);
         compile_admitted_replacement(target, gemm_rep);
 
-        let (g3_sq, sum3_sq) = build_add_norm_dot(2048);
-        let plan3_sq = rewrite_graph_admitted(&g3_sq, target, &opts).expect("square dot keeps unhooked norm+add");
-        assert_eq!(plan3_sq.replacements.len(), 1, "square dot must not falsely split norm into hooked GEMM");
-        let sq_norm = &plan3_sq.replacements[0];
-        assert_eq!(sq_norm.composite_name, "rime.row_norm_fwd");
-        assert!(sq_norm.attrs.iter().any(|(k, v)| k == "residual" && *v == AttrVal::Str("add".into())));
-        assert!(!sq_norm.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
-        assert_eq!(sq_norm.results[1].value, Some(sum3_sq));
-        compile_admitted_replacement(target, sq_norm);
+        for n_cols in [256u64, 2048u64] {
+            let (g3_honest, sum3_honest) = build_add_norm_dot(n_cols);
+            let plan3_honest = rewrite_graph_admitted(&g3_honest, target, &opts)
+                .expect("honest Plain+Add baseline keeps unhooked TMA dot");
+            assert_eq!(
+                plan3_honest.replacements.len(),
+                1,
+                "n_cols={n_cols}: must not falsely split norm into hooked GEMM against Plain+Add"
+            );
+            let keep_norm = &plan3_honest.replacements[0];
+            assert_eq!(keep_norm.composite_name, "rime.row_norm_fwd");
+            assert!(keep_norm.attrs.iter().any(|(k, v)| k == "residual" && *v == AttrVal::Str("add".into())));
+            assert!(!keep_norm.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
+            assert_eq!(keep_norm.results[1].value, Some(sum3_honest));
+            compile_admitted_replacement(target, keep_norm);
+        }
 
         // 2d. Negative guards: `has_total=true`, cycle (`gate` depends on `sum`), and private
         //     elementwise branch (`Mul(a, b)`) under cost gate must NOT absorb Add.
