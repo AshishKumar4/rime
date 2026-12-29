@@ -791,8 +791,12 @@ fn match_batched_bias(
     Some((bias_val, helpers))
 }
 
-/// Matches a fusible FP32 batched activation (`Silu`, expanded `x * Sigmoid(x)`, `GeluTanh`, or
+/// Matches a fusible FP32 batched activation (`UnaryOp::Silu`, `GeluTanh`, or
 /// `ReluSq` = `Max(x, 0)^2`) consuming `cur_val` exclusively.
+///
+/// Expanded `x * sigmoid(x)` is intentionally NOT folded into `GemmEpilogue::Silu` because
+/// `hooks::emit::emit_unary(Unary::Silu)` clamps `x <= -88` to `+0.0` (avoiding `-inf * 0 = NaN`),
+/// which differs from raw IEEE multiplication at `-inf`.
 fn match_batched_activation(
     graph: &Graph,
     index: &GraphIndex,
@@ -803,110 +807,83 @@ fn match_batched_activation(
         return None;
     }
     let cur_numel = graph.value_shape(cur_val).num_elements()?;
-    let users = index.users_of(cur_val);
-    if users.len() == 1 {
-        let uid = users[0];
-        if claimed.contains(&uid) {
-            return None;
+    let &[uid] = index.users_of(cur_val) else {
+        return None;
+    };
+    if claimed.contains(&uid) {
+        return None;
+    }
+    let u = graph.node(uid);
+    if u.results.len() != 1 {
+        return None;
+    }
+    let uout = u.results[0];
+    let ush = graph.value_shape(uout);
+    if ush.dtype != Dtype::F32 || ush.num_elements() != Some(cur_numel) {
+        return None;
+    }
+    match u.op {
+        Op::Unary(UnaryOp::Silu) if u.operands.as_slice() == [cur_val] => {
+            return Some((GemmEpilogue::Silu, uout, vec![uid], Vec::new()));
         }
-        let u = graph.node(uid);
-        if u.results.len() != 1 {
-            return None;
+        Op::Unary(UnaryOp::GeluTanh) if u.operands.as_slice() == [cur_val] => {
+            return Some((GemmEpilogue::Gelu, uout, vec![uid], Vec::new()));
         }
-        let uout = u.results[0];
-        let ush = graph.value_shape(uout);
-        if ush.dtype != Dtype::F32 || ush.num_elements() != Some(cur_numel) {
-            return None;
-        }
-        match u.op {
-            Op::Unary(UnaryOp::Silu) if u.operands.as_slice() == [cur_val] => {
-                return Some((GemmEpilogue::Silu, uout, vec![uid], Vec::new()));
-            }
-            Op::Unary(UnaryOp::GeluTanh) if u.operands.as_slice() == [cur_val] => {
-                return Some((GemmEpilogue::Gelu, uout, vec![uid], Vec::new()));
-            }
-            Op::Binary(BinaryOp::Max) if u.operands.len() == 2 => {
-                let z = if u.operands[0] == cur_val {
-                    u.operands[1]
-                } else if u.operands[1] == cur_val {
-                    u.operands[0]
-                } else {
-                    return None;
-                };
-                if graph.value_shape(z).dtype != Dtype::F32
-                    || index.scalar_const(graph, z).and_then(|c| c.as_f32_bits())
-                        != Some(0.0f32.to_bits())
-                {
-                    return None;
-                }
-                if index.is_graph_output(uout) {
-                    return None;
-                }
-                let &[sq_id] = index.users_of(uout) else {
-                    return None;
-                };
-                if claimed.contains(&sq_id) {
-                    return None;
-                }
-                let sq = graph.node(sq_id);
-                if matches!(sq.op, Op::Binary(BinaryOp::Mul))
-                    && sq.operands.as_slice() == [uout, uout]
-                    && sq.results.len() == 1
-                {
-                    let mut helpers = Vec::new();
-                    let mut cur_z = z;
-                    let mut seen = HashSet::new();
-                    while seen.insert(cur_z)
-                        && let Some((zid, _)) = index.producer_of(cur_z)
-                        && !claimed.contains(&zid)
-                    {
-                        let zn = graph.node(zid);
-                        match zn.op {
-                            Op::Constant(_) => {
-                                helpers.push(zid);
-                                break;
-                            }
-                            Op::Broadcast { .. } | Op::Reshape | Op::Bitcast | Op::Convert => {
-                                helpers.push(zid);
-                                let Some(&next) = zn.operands.first() else {
-                                    break;
-                                };
-                                cur_z = next;
-                            }
-                            _ => break,
-                        }
-                    }
-                    return Some((GemmEpilogue::ReluSq, sq.results[0], vec![uid, sq_id], helpers));
-                }
-            }
-            _ => {}
-        }
-    } else if users.len() == 2 && !claimed.contains(&users[0]) && !claimed.contains(&users[1]) {
-        // Expanded SiLU: `x * sigmoid(x)`.
-        for (sig_id, mul_id) in [(users[0], users[1]), (users[1], users[0])] {
-            let sig = graph.node(sig_id);
-            let mul = graph.node(mul_id);
-            if matches!(sig.op, Op::Unary(UnaryOp::Sigmoid))
-                && sig.operands.as_slice() == [cur_val]
-                && sig.results.len() == 1
-                && matches!(mul.op, Op::Binary(BinaryOp::Mul))
-                && mul.operands.len() == 2
-                && mul.results.len() == 1
+        Op::Binary(BinaryOp::Max) if u.operands.len() == 2 => {
+            let z = if u.operands[0] == cur_val {
+                u.operands[1]
+            } else if u.operands[1] == cur_val {
+                u.operands[0]
+            } else {
+                return None;
+            };
+            if graph.value_shape(z).dtype != Dtype::F32
+                || index.scalar_const(graph, z).and_then(|c| c.as_f32_bits())
+                    != Some(0.0f32.to_bits())
             {
-                let sig_out = sig.results[0];
-                if !index.is_graph_output(sig_out)
-                    && index.users_of(sig_out) == [mul_id]
-                    && ((mul.operands[0] == cur_val && mul.operands[1] == sig_out)
-                        || (mul.operands[1] == cur_val && mul.operands[0] == sig_out))
+                return None;
+            }
+            if index.is_graph_output(uout) {
+                return None;
+            }
+            let &[sq_id] = index.users_of(uout) else {
+                return None;
+            };
+            if claimed.contains(&sq_id) {
+                return None;
+            }
+            let sq = graph.node(sq_id);
+            if matches!(sq.op, Op::Binary(BinaryOp::Mul))
+                && sq.operands.as_slice() == [uout, uout]
+                && sq.results.len() == 1
+            {
+                let mut helpers = Vec::new();
+                let mut cur_z = z;
+                let mut seen = HashSet::new();
+                while seen.insert(cur_z)
+                    && let Some((zid, _)) = index.producer_of(cur_z)
+                    && !claimed.contains(&zid)
                 {
-                    let mul_out = mul.results[0];
-                    let msh = graph.value_shape(mul_out);
-                    if msh.dtype == Dtype::F32 && msh.num_elements() == Some(cur_numel) {
-                        return Some((GemmEpilogue::Silu, mul_out, vec![sig_id, mul_id], Vec::new()));
+                    let zn = graph.node(zid);
+                    match zn.op {
+                        Op::Constant(_) => {
+                            helpers.push(zid);
+                            break;
+                        }
+                        Op::Broadcast { .. } | Op::Reshape | Op::Bitcast | Op::Convert => {
+                            helpers.push(zid);
+                            let Some(&next) = zn.operands.first() else {
+                                break;
+                            };
+                            cur_z = next;
+                        }
+                        _ => break,
                     }
                 }
+                return Some((GemmEpilogue::ReluSq, sq.results[0], vec![uid, sq_id], helpers));
             }
         }
+        _ => {}
     }
     None
 }
@@ -1099,6 +1076,25 @@ fn collect_batched_trailing_outcomes(
     }
 }
 
+/// True iff `op` is guaranteed to allocate a fresh, non-aliasing, writable materialized buffer
+/// (excluding parameters, constants, broadcasts, slices, composites, and opaque ops).
+const fn produces_fresh_writable_buffer(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Unary(_)
+            | Op::Binary(_)
+            | Op::Compare(_)
+            | Op::Select
+            | Op::Clamp
+            | Op::Convert
+            | Op::Transpose { .. }
+            | Op::Concatenate { .. }
+            | Op::Dot(_)
+            | Op::Reduce { .. }
+            | Op::Iota { .. }
+    )
+}
+
 /// Strips zero-copy `Reshape`/`Bitcast` views to find the underlying storage root of `val`.
 fn storage_root_of(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> ValueId {
     let mut seen = HashSet::new();
@@ -1112,9 +1108,9 @@ fn storage_root_of(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> Value
     val
 }
 
-/// True iff `val` (tracing through zero-copy `Reshape`/`Bitcast` views) is backed by a dead
-/// in-graph intermediate (never an undonated `Op::Parameter` or `Op::Constant`) whose storage does
-/// not escape `rep_set` and does not alias any other operand of the replacement.
+/// True iff `val` (tracing through zero-copy `Reshape`/`Bitcast` views) is backed by a proven
+/// freshly-allocated, non-aliasing, dead materialized intermediate whose storage does not escape
+/// `rep_set` and does not alias any other operand of the replacement.
 fn is_dead_non_param_acc(
     graph: &Graph,
     index: &GraphIndex,
@@ -1139,12 +1135,11 @@ fn is_dead_non_param_acc(
         };
         let node = graph.node(pid);
         match node.op {
-            Op::Parameter(_) | Op::Constant(_) => return false,
             Op::Reshape | Op::Bitcast if node.operands.len() == 1 => {
                 dead_nodes.insert(pid);
                 cur = node.operands[0];
             }
-            _ => return !other_roots.contains(&cur),
+            _ => return produces_fresh_writable_buffer(&node.op) && !other_roots.contains(&cur),
         }
     }
     false
@@ -1236,6 +1231,9 @@ fn try_fuse_batched_matmul(
                 && let Some((bias_val, bias_helpers)) = match_batched_bias(graph, index, claimed, other, bm)
             {
                 let bias_slot = SlotShape::bound(bias_val, Dtype::F32, vec![bm.batch, bm.n]);
+                let bias_bytes = graph.value_shape(bias_val).byte_size().unwrap_or(0);
+                let bias_saved_s = launch_s
+                    + dot_bytes.saturating_mul(2).saturating_add(dot_bytes.saturating_sub(bias_bytes)) as f64 / bw;
                 collect_batched_trailing_outcomes(
                     graph,
                     index,
@@ -1247,7 +1245,7 @@ fn try_fuse_batched_matmul(
                         bias_op: Some(bias_slot),
                         nodes: vec![dot_id, uid],
                         helpers: bias_helpers,
-                        saved_s: launch_s + dot_bytes.saturating_mul(2) as f64 / bw,
+                        saved_s: bias_saved_s,
                         bm,
                     },
                     &mut outcomes,

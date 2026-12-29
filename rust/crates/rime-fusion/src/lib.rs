@@ -2525,24 +2525,50 @@ mod tests {
             assert_eq!(rep.operands[3].value, Some(bbc[0]));
         }
 
-        // 2e. Activations (`Silu`, expanded `x*sigmoid(x)`, `GeluTanh`, `ReluSq` = `Max(x, 0)^2`)
-        //     + `accumulate=true` with dead vs reshaped-parameter vs aliased-input `inplace` guards.
+        // 2e. Activations (`UnaryOp::Silu`, `GeluTanh`, `ReluSq` = `Max(x, 0)^2`) + `accumulate=true`
+        //     with dead vs reshaped-parameter/non-materialized/aliased-input `inplace` guards, plus
+        //     negative control ensuring expanded `x * sigmoid(x)` is NOT rewritten to `epilogue="silu"`.
         for (kind, expect_ep) in [
             ("silu", "silu"),
-            ("silu_expanded", "silu"),
             ("gelu", "gelu"),
             ("relu_sq", "relu_sq"),
         ] {
-            for acc_kind in ["dead_inter", "reshaped_param"] {
+            for acc_kind in ["dead_inter", "reshaped_param", "broadcast", "slice", "opaque"] {
                 let mut g = Graph::default();
                 let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
                 let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
                 let (_, p_acc) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [2, 2, 64, 96])]);
-                let acc = if acc_kind == "dead_inter" {
-                    let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![p_acc[0]], vec![Shape::new(Dtype::F32, [2, 2, 64, 96])]);
-                    g.push_node(Op::Reshape, vec![neg[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
-                } else {
-                    g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                let acc = match acc_kind {
+                    "dead_inter" => {
+                        let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![p_acc[0]], vec![Shape::new(Dtype::F32, [2, 2, 64, 96])]);
+                        g.push_node(Op::Reshape, vec![neg[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "reshaped_param" => {
+                        g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "broadcast" => {
+                        let (_, s) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [96])]);
+                        g.push_node(Op::Broadcast { dims: vec![2] }, vec![s[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "slice" => {
+                        let (_, big) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [8, 64, 96])]);
+                        let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![big[0]], vec![Shape::new(Dtype::F32, [8, 64, 96])]);
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0, 0], limits: vec![4, 64, 96], strides: vec![1, 1, 1] },
+                            vec![neg[0]],
+                            vec![Shape::new(Dtype::F32, [4, 64, 96])],
+                        )
+                        .1[0]
+                    }
+                    "opaque" => {
+                        g.push_node(
+                            Op::Opaque { opcode: "custom".into() },
+                            vec![p_acc[0]],
+                            vec![Shape::new(Dtype::F32, [4, 64, 96])],
+                        )
+                        .1[0]
+                    }
+                    _ => unreachable!(),
                 };
                 let (_, dot) = g.push_node(
                     Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
@@ -2551,10 +2577,6 @@ mod tests {
                 );
                 let act = match kind {
                     "silu" => g.push_node(Op::Unary(UnaryOp::Silu), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0],
-                    "silu_expanded" => {
-                        let (_, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
-                        g.push_node(Op::Binary(BinaryOp::Mul), vec![dot[0], sig[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
-                    }
                     "gelu" => g.push_node(Op::Unary(UnaryOp::GeluTanh), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0],
                     "relu_sq" => {
                         let (_, c0) = g.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
@@ -2575,9 +2597,27 @@ mod tests {
                 assert_eq!(
                     rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)),
                     acc_kind == "dead_inter",
-                    "{kind}/{acc_kind}: inplace must be true only for dead non-parameter intermediate"
+                    "{kind}/{acc_kind}: inplace must be true only for proven freshly-allocated dead intermediate"
                 );
             }
+        }
+        {
+            // Expanded `x * sigmoid(x)` must NOT rewrite to `epilogue="silu"` (`-inf * 0 = NaN` vs `+0`).
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 96])],
+            );
+            let (sig_id, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (mul_id, mul) = g.push_node(Op::Binary(BinaryOp::Mul), vec![dot[0], sig[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            g.outputs = vec![mul[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 plain batched_gemm replacement") };
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("plain".into())));
+            assert!(!rep.replaced_nodes.contains(&sig_id) && !rep.replaced_nodes.contains(&mul_id));
         }
 
         // 2f. `rime.syrk` `accumulate=true` (out-of-place for parameter or aliased `X`, in-place for dead intermediate).

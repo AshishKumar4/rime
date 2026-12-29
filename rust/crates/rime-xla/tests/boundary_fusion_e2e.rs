@@ -1502,9 +1502,8 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
         }
     }
 
-    // 1g. Batched activations (`Silu` expanded `x*sigmoid(x)` + dead in-place `accumulate`,
-    //     `Gelu`, `ReluSq`) and `rime.syrk` (`accumulate=true` out-of-place & dead in-place)
-    //     all admit and compile through Stage 4.
+    // 1g. Batched activations (`UnaryOp::Silu` + dead in-place `accumulate`, `Gelu`, `ReluSq`)
+    //     and `rime.syrk` (`accumulate=true` out-of-place & dead in-place) all admit and compile.
     {
         for (mode, expect_ep) in [("silu_acc", "silu"), ("gelu", "gelu"), ("relu_sq", "relu_sq")] {
             let mut g = Graph::default();
@@ -1513,8 +1512,7 @@ fn batched_dot_narrow_transpose_and_existing_product_prologue_e2e() {
             let dot = dot_3d(&mut g, a, b, [4, 64, 96], 2, 2);
             let out = match mode {
                 "silu_acc" => {
-                    let sig = add_node(&mut g, Op::Unary(UnaryOp::Sigmoid), vec![dot], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
-                    let act = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![dot, sig], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
+                    let act = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![dot], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
                     let p2 = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [4, 64, 96]));
                     let dead = add_node(&mut g, Op::Unary(UnaryOp::Neg), vec![p2], vec![Shape::new(FusionDtype::Bf16, [4, 64, 96])])[0];
                     let acc_f32 = add_node(&mut g, Op::Convert, vec![dead], vec![Shape::new(FusionDtype::F32, [4, 64, 96])])[0];
