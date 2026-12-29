@@ -923,6 +923,15 @@ impl Reader<'_> {
                     layout.give(to, sharding, self.grid, &own)?;
                     layout.flow(from, to);
                 }
+                Op::Barrier => {
+                    // A scheduling fence carries each operand independently with its own sharding
+                    // and unreduced shares, avoiding the single-factor-per-axis site constraint.
+                    for (&operand, &result) in node.operands.iter().zip(&node.results) {
+                        let from = layout.class(program, operand, barred, times);
+                        let to = layout.class(program, result, barred, times);
+                        layout.flow(from, to);
+                    }
+                }
                 Op::Manual { body, inputs, outputs, manual } => {
                     let more = manual.iter().flat_map(|axis| self.grid.along(*axis));
                     let inner: BTreeSet<usize> = barred.iter().copied().chain(more).collect();

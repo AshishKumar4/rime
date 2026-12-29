@@ -1203,15 +1203,14 @@ const fn is_each(op: &Op) -> bool {
     is_pointwise(op) || op.is_move()
 }
 
-/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
-/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
-fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+/// Whether `node`'s op and element types are eligible for compile-time constant folding in [`folded`].
+fn can_fold_op(program: &Program, node: &Node) -> bool {
     if matches!(node.op, Op::BitcastBytes)
         || (matches!(node.op, Op::Reshape)
             && program.values[node.operands[0]].element != program.values[node.results[0]].element)
     {
         // A repeated wide element need not have identical sub-elements or lanes.
-        return Ok(None);
+        return false;
     }
     let computes = !matches!(
         node.op,
@@ -1231,15 +1230,89 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
             | Op::Send { .. }
             | Op::Recv { .. }
     );
+    computes
+        && node
+            .operands
+            .iter()
+            .chain(&node.captures)
+            .chain(&node.results)
+            .all(|value| program.values[*value].element.is_number())
+}
+
+#[derive(Clone, Copy)]
+enum FoldKind {
+    SplatEach,
+    WithinBudget,
+}
+
+/// Shared splat and byte-budget eligibility rule for [`folded`] and [`folds_to_literals`].
+fn fold_eligibility(op: &Op, all_splat: bool, held: usize, made: usize) -> Option<FoldKind> {
+    if all_splat && is_each(op) {
+        Some(FoldKind::SplatEach)
+    } else if made <= held {
+        Some(FoldKind::WithinBudget)
+    } else {
+        None
+    }
+}
+
+/// Abstract counterpart of [`folded`]: given `known` values with `(guaranteed_splat, min_held_bytes)`,
+/// returns the sound `(guaranteed_splat, min_held_bytes)` lower bound of `node`'s results when
+/// [`folded`] is guaranteed to fold `node` to compile-time literals (e.g. after loop-counter
+/// substitution in `apart`), accounting for [`literal`] compressing multi-element all-equal outputs
+/// to a single element.
+pub(crate) fn folds_to_literals(
+    program: &Program,
+    node: &Node,
+    known: &HashMap<Value, (bool, usize)>,
+) -> Option<Vec<(bool, usize)>> {
+    if !can_fold_op(program, node) {
+        return None;
+    }
+    let inputs: Vec<(bool, usize)> = node
+        .operands
+        .iter()
+        .chain(&node.captures)
+        .map(|value| known.get(value).copied())
+        .collect::<Option<_>>()?;
+    let all_splat = inputs.iter().all(|(splat, _)| *splat);
+    let min_held: usize = inputs.iter().map(|(_, bytes)| *bytes).sum();
+    let made: usize = node.results.iter().map(|&r| program.values[r].bytes()).sum();
+    match fold_eligibility(&node.op, all_splat, min_held, made)? {
+        FoldKind::SplatEach => Some(
+            node.results
+                .iter()
+                .map(|&r| (true, program.values[r].element.bytes()))
+                .collect(),
+        ),
+        FoldKind::WithinBudget => Some(
+            node.results
+                .iter()
+                .map(|&r| {
+                    let s = &program.values[r];
+                    (s.count() == 1, s.bytes().min(s.element.bytes()))
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
+/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
+fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+    if !can_fold_op(program, node) {
+        return Ok(None);
+    }
     let read: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
-    let numbers = read.iter().chain(&node.results).all(|value| program.values[*value].element.is_number());
-    let literals: Option<Vec<&Literal>> = read.iter().map(|value| known.get(value)).collect();
-    let (true, true, Some(literals)) = (computes, numbers, literals) else {
+    let Some(literals) = read.iter().map(|value| known.get(value)).collect::<Option<Vec<&Literal>>>() else {
         return Ok(None);
     };
     let shapes: Vec<&Shape> = read.iter().map(|value| &program.values[*value]).collect();
     let made: Vec<&Shape> = node.results.iter().map(|value| &program.values[*value]).collect();
-    if literals.iter().all(|literal| literal.splat) && is_each(&node.op) {
+    let all_splat = literals.iter().all(|literal| literal.splat);
+    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
+    let made_bytes = made.iter().map(|shape| shape.bytes()).sum::<usize>();
+    if matches!(fold_eligibility(&node.op, all_splat, held, made_bytes), Some(FoldKind::SplatEach)) {
         let one = |shape: &Shape| Shape { element: shape.element, dims: Vec::new() };
         let bytes = if node.op.is_move() {
             literals[0].bytes.clone()
@@ -1267,8 +1340,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
     {
         return Ok(Some(vec![Literal { bytes: literals[1].bytes.clone(), splat: true }]));
     }
-    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
-    if made.iter().map(|shape| shape.bytes()).sum::<usize>() > held {
+    if fold_eligibility(&node.op, false, held, made_bytes).is_none() {
         return Ok(None);
     }
     let ins: Vec<Bytes> = (literals.iter().zip(&shapes))

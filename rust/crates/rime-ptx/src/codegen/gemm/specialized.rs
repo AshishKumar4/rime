@@ -3549,7 +3549,7 @@ mod tests {
             let total_ctas = grid[0] * grid[1] * grid[2];
             assert_eq!(
                 plan.active_ctas,
-                total_ctas.min(facts.multiprocessors),
+                total_ctas,
                 "{target_sm} {dtype:?} batched plan active_ctas must match launched grid {grid:?}"
             );
             let gk = emit_batched_gemm_ptx_with_facts(spec, facts).unwrap();

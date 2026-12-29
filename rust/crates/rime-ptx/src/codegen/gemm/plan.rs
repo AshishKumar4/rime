@@ -4039,7 +4039,7 @@ fn read_rows(rows: GemmRows, reads: GemmReads, apart: bool) -> GemmRows {
 }
 
 /// Shared MN-major SMEM swizzle derivation for 3D Batched GEMM planning and emission.
-pub(crate) fn batched_mn_swizzles(
+pub(super) fn batched_mn_swizzles(
     exec_family: NvidiaIsaFamily,
     dtype: MmaDType,
     tile_m: u32,
@@ -4061,7 +4061,7 @@ pub(crate) fn batched_mn_swizzles(
 /// operand's physical contiguous stride (`M` / `N` vs `K`), sizing coupled TMA or raw staging slots
 /// together through [`gemm_stages`], and computing the actual `[tiles_n, tiles_m, batch]` grid
 /// (`splits = 1`).
-pub fn derive_batched_gemm_plan(
+pub(super) fn derive_batched_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     batch: u32,
@@ -4090,8 +4090,15 @@ pub fn derive_batched_gemm_plan(
     if cta_group != 1 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    struct BatchedTileLayout {
+        swizzle: SwizzleMode,
+        a_km_swz: Option<SwizzleMode>,
+        b_kn_swz: Option<SwizzleMode>,
+        loaded: GemmRows,
+        raw_bytes: u32,
+    }
     let elem_raw = RawOperand::Elements(req.dtype);
-    let lay = |tile_k: u32| -> Result<(SwizzleMode, Option<SwizzleMode>, Option<SwizzleMode>, GemmRows, u32), GemmPlanError> {
+    let lay = |tile_k: u32| -> Result<BatchedTileLayout, GemmPlanError> {
         let swizzle = if can_tma_dims || stages_rows(req, exec_family) {
             derive_gemm_swizzle_for_tile(exec_family, req.dtype, tile_m, tile_n, tile_k)
         } else {
@@ -4130,7 +4137,7 @@ pub fn derive_batched_gemm_plan(
             a_raw: elem_raw,
             b_raw: elem_raw,
         };
-        Ok((swizzle, a_km_swz, b_kn_swz, loaded, raw_bytes))
+        Ok(BatchedTileLayout { swizzle, a_km_swz, b_kn_swz, loaded, raw_bytes })
     };
     let k_min = match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => req.dtype.tcgen05_k(),
@@ -4140,11 +4147,22 @@ pub fn derive_batched_gemm_plan(
         }
     };
     let mut tile_k = derive_gemm_tile_k(req, exec_family)?;
-    let (swizzle, a_km_swz, b_kn_swz, loaded, raw_bytes) = loop {
+    let BatchedTileLayout { swizzle, a_km_swz, b_kn_swz, loaded, raw_bytes } = loop {
         let lay_res = lay(tile_k)?;
         let tile = (tile_m, tile_n, tile_k, cta_group, cluster_ctas);
         let probe = GemmPlanRequest { requested_stages: 0, ..req };
-        if gemm_stages(probe, exec_family, facts, tile, warpgroups, false, lay_res.3, lay_res.4, 1).is_ok()
+        if gemm_stages(
+            probe,
+            exec_family,
+            facts,
+            tile,
+            warpgroups,
+            false,
+            lay_res.loaded,
+            lay_res.raw_bytes,
+            1,
+        )
+        .is_ok()
             || req.requested_tile_k > 0
             || tile_k < 2 * k_min
         {

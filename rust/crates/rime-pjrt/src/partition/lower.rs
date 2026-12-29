@@ -298,6 +298,14 @@ impl Writer<'_> {
                     let own = self.get(node.operands[0], &held)?;
                     self.know(node.results[0], held, own);
                 }
+                Op::Barrier => {
+                    let mut operands = Vec::with_capacity(node.operands.len());
+                    for (&operand, &result) in node.operands.iter().zip(&node.results) {
+                        let held = self.held(result).clone();
+                        operands.push(self.get(operand, &held)?);
+                    }
+                    self.finish(Op::Barrier, operands, &node.results);
+                }
                 Op::While { condition, body } => {
                     let args = &self.from.bodies[*body].args;
                     let state = |nth: usize| self.layout.of[&args[nth]];

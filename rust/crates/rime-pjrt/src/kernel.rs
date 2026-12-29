@@ -23,7 +23,7 @@ use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4Attenti
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite};
 use rime_xla::stage4_gemm_ext::{
-    COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
+    COMPOSITE_BATCHED_GEMM, COMPOSITE_SYRK, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
 };
 use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
@@ -610,7 +610,11 @@ pub(crate) fn narrowed_composite_node(program: &Program, node: &Node, narrow: Va
         Op::Composite(comp) => {
             if !matches!(
                 comp.name.as_str(),
-                COMPOSITE_GROUPED_TGMM | COMPOSITE_STAGE4_GEMM | COMPOSITE_GROUPED_GMM
+                COMPOSITE_GROUPED_TGMM
+                    | COMPOSITE_STAGE4_GEMM
+                    | COMPOSITE_GROUPED_GMM
+                    | COMPOSITE_BATCHED_GEMM
+                    | COMPOSITE_SYRK
             ) {
                 return None;
             }
