@@ -5,7 +5,7 @@
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType};
 
 use super::chunk_bwd::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, emit_pack_quad, emit_query_exponent, emit_readout_mask,
+    ChunkReadout, ChunkRecurrenceBwdSpec, emit_query_exponent, emit_readout_mask,
     emit_tile_addr, emit_unpack_16_to_f32,
 };
 use super::heads::{CHUNK, documents_within, emit_document_first_row};

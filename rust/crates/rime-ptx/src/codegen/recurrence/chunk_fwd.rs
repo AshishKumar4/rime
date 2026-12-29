@@ -2901,23 +2901,7 @@ fn plan_chunk_wu_bwd_internal(
     let facts = super::chunk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::WuBwd)?;
     let req = spec.req;
-    let mut layout = derive_chunk_wu_bwd_layout(req.decay, req.key_dim, req.value_dim, spec.reads)?;
-    let uses_tma = uses_chunk_tma(facts.family, spec);
-    // On Hopper TMA keywise decay, keep `G` in its own dedicated tile past `f1_off` only when
-    // doing so preserves SMEM-limited CTA/SM occupancy (at `Dk=Dv=128`, keeping `G` pushes SMEM
-    // from 98 KiB = 2 CTAs/SM to 130 KiB = 1 CTA/SM, halving latency hiding across `gram::emit`
-    // and `gram::pull` for far more cost than one L2 TMA reload of `G`).
-    if uses_tma && matches!(req.decay, DecayKind::PerKeyDim) {
-        let gk_off = align_up(layout.total_bytes, 1024);
-        let gk_bytes = align_up(CHUNK * req.key_dim * 4, 1024);
-        let new_total = gk_off + gk_bytes;
-        if new_total <= facts.max_smem_bytes
-            && (facts.max_smem_bytes / new_total) >= (facts.max_smem_bytes / layout.total_bytes)
-        {
-            layout.gk_off = gk_off;
-            layout.total_bytes = new_total;
-        }
-    }
+    let layout = derive_chunk_wu_bwd_layout(req.decay, req.key_dim, req.value_dim, spec.reads)?;
     if layout.total_bytes > facts.max_smem_bytes {
         return Err(RecurrencePlanError::SmemBudgetExceeded);
     }
@@ -2957,7 +2941,9 @@ fn plan_chunk_wu_bwd_internal(
             ("p_dw", dk_pad, tok_dt, 2),
             ("p_du", dv, tok_dt, 2),
         ]);
-        push_wy_tma_extras(&mut tma_params, spec, dk_pad, tok_dt);
+        if spec.reads {
+            tma_params.push(("p_r", dk_pad, tok_dt, 2));
+        }
     }
     let launch = ChunkLaunch {
         shape: String::new(),
@@ -3050,10 +3036,8 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     ] {
         emit_load_global_ptr(&mut body, reg, param);
     }
-    if by_head || (!uses_tma && by_key) {
-        emit_load_global_ptr(&mut body, "%rd_g", "p_g");
-    }
     if decays {
+        emit_load_global_ptr(&mut body, "%rd_g", "p_g");
         emit_load_global_ptr(&mut body, "%rd_dg", "p_dg");
     }
     if spec.reads {
@@ -3088,9 +3072,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     }
     if decays {
         let g_bytes = if by_key { u64::from(dk) * 4 } else { 4 };
-        if by_head || !uses_tma {
-            columns.push(("%rd_g", "%r_h", g_bytes));
-        }
+        columns.push(("%rd_g", "%r_h", g_bytes));
         columns.push(("%rd_dg", "%r_h", g_bytes));
     }
     if spec.reads {
@@ -3129,7 +3111,14 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     };
     let keys_after_du = layout.k_off == layout.du_off;
     let early_t = layout.t_off >= layout.kg_off + c * dk_pad * 2;
-    let keep_g = by_key && layout.gk_off >= layout.f1_off;
+    let load_exponents = |body: &mut Vec<String>, tag: &str| {
+        let stride = token_stride(hv, dk);
+        chunk_start(body, "%rd_g", stride * 4);
+        emit_stage_tile(
+            body, Staged::Exponents, "%rd_src", "%r_g_addr", (c, "%r_last"), (dk, dk),
+            stride, false, THREADS, tag,
+        );
+    };
     let tma_phase = |body: &mut Vec<String>, slot: u32, entries: &[(&str, &str, MmaDType, u32, &str)], tag: &str| {
         let tx_bytes: u32 = entries
             .iter()
@@ -3158,14 +3147,16 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         if early_t {
             init.push(("p_a", "%r_t_addr", dtype, c, "%r_h"));
         }
-        if by_key {
-            init.push(("p_g", "%r_g_addr", MmaDType::Tf32, dk, "%r_h"));
-        }
-        if !by_key || keep_g {
+        if !by_key {
             init.push(("p_v", "%r_v_addr", dtype, dv, "%r_h"));
             init.push(("p_du", "%r_du_addr", dtype, dv, "%r_h"));
         }
         tma_phase(&mut body, 0, &init, "INIT");
+        if by_key {
+            // Overlap bank-XORed `G` staging (no TMA swizzle needed; keeps `cwu_bwd` at 98 KiB =
+            // 2 CTAs/SM on H100 and avoids serial TMA reloads to the overlaid `V`/`dU` tile).
+            load_exponents(&mut body, "GK0");
+        }
     } else {
         if !keys_after_du {
             keys(&mut body);
@@ -3210,9 +3201,6 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     if uses_tma {
         emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_INIT");
         body.push("bar.sync 0;".into());
-        if by_key {
-            emit_g_tma_tail_fixup(&mut body, dk, THREADS, "WUB0");
-        }
     } else {
         publish_copies(&mut body, false);
     }
@@ -3230,13 +3218,13 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         reads.load(body);
         body.push(format!("sub.u32 %r_aptr, %r_saddr, {rows_off};"));
         body.push(format!("add.u32 %r_aptr, %r_aptr, {};", layout.kg_off));
-        reads.scale(body, req.decay, dk, uses_tma, false, false);
+        reads.scale(body, req.decay, dk, false, false, false);
         emit_pack_quad(body, QUAD, dtype);
         body.push("st.shared.v2.b32 [%r_aptr], {%r_pk0, %r_pk1};".into());
     });
     // Key scaling has consumed the exponents. Only the keywise case
     // now needs to load values. In both cases publish the scaled keys.
-    if by_key && !keep_g {
+    if by_key {
         if uses_tma {
             body.push("fence.proxy.async.shared::cta;".into());
         }
@@ -3452,24 +3440,10 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         }
     }
     if by_key {
-        // dV has retired. Replace both value tiles with the cumulative exponents unless `keep_g`
-        // already kept `G` resident in its own dedicated tile.
-        if !keep_g {
-            if uses_tma {
-                body.push("fence.proxy.async.shared::cta;".into());
-                body.push("bar.sync 0;".into());
-                tma_phase(&mut body, 3, &[("p_g", "%r_g_addr", MmaDType::Tf32, dk, "%r_h")], "G2");
-                emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_G2");
-                emit_g_tma_tail_fixup(&mut body, dk, THREADS, "WUB1");
-            } else {
-                let stride = token_stride(hv, dk);
-                chunk_start(&mut body, "%rd_g", stride * 4);
-                emit_stage_tile(&mut body, Staged::Exponents, "%rd_src", "%r_g_addr", (c, "%r_last"), (dk, dk),
-                                stride, false, THREADS, "GK_GRAM");
-                body.push("bar.sync 0;".into());
-            }
-        }
-        gram::emit(&mut body, spec, dk_pad, core_matrix, uses_tma, THREADS, gram::Product::Pullback { beta: b_vec });
+        // dV has retired. Reload the cumulative exponents into the retired value tiles (L2-hot).
+        load_exponents(&mut body, "GK_GRAM");
+        body.push("bar.sync 0;".into());
+        gram::emit(&mut body, spec, dk_pad, core_matrix, false, THREADS, gram::Product::Pullback { beta: b_vec });
     } else {
         emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, c, dk_pad, rows_addr, 0, c, dk_pad * 2, false, "%r_k_addr", 0, c, dk_pad * 2, false, false, false);
         emit_drain_tc_to_smem_f32(&mut body, c, "%r_f2_addr", 0, 0, c, None, false);
@@ -3567,7 +3541,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             emit_drain_tc_to_smem_f32(&mut body, n, "%r_f1_addr", 0, 0, n, None, false);
             body.push("bar.sync 0;".into());
             let keys = gram::Gradient::Solve { offset: off, stripe: n, pitch: dk_pad };
-            gram::pull(&mut body, spec, core_matrix, uses_tma, THREADS, keys);
+            gram::pull(&mut body, spec, core_matrix, false, THREADS, keys);
             body.push("bar.sync 0;".into());
             off += n;
             continue;
