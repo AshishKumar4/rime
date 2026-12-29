@@ -1312,6 +1312,44 @@ impl TileWalkOrder {
     }
 }
 
+/// Maps logical query-tile index `qt` (`0..%r_q_tiles`) to its walked query token offset in `dst`
+/// (`%r_q0 + walked_qt * tile_tokens`). `dst` may alias `qt`.
+fn emit_walk_q_origin(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    qt: &str,
+    dst: &str,
+    order: TileWalkOrder,
+) {
+    let tokens = spec.tile_tokens();
+    match order {
+        TileWalkOrder::Forward => {
+            body.push(format!("mad.lo.u32 {dst}, {qt}, {tokens}, %r_q0;"));
+        }
+        TileWalkOrder::CyclicFull => {
+            if dst != qt && spec.block_kv.is_power_of_two() {
+                body.extend([
+                    format!("shr.u32 {dst}, %r_kv_base, {};", spec.block_kv.trailing_zeros()),
+                    format!("add.u32 {dst}, {dst}, {qt};"),
+                ]);
+            } else {
+                body.push(format!("add.u32 {dst}, {qt}, %r_bid_kv_blk;"));
+            }
+            body.extend([
+                format!("rem.u32 {dst}, {dst}, %r_q_tiles;"),
+                format!("mad.lo.u32 {dst}, {dst}, {tokens}, %r_q0;"),
+            ]);
+        }
+        TileWalkOrder::ReverseCausal => {
+            body.extend([
+                format!("sub.u32 {dst}, %r_q_tiles, {qt};"),
+                format!("sub.u32 {dst}, {dst}, 1;"),
+                format!("mad.lo.u32 {dst}, {dst}, {tokens}, %r_q0;"),
+            ]);
+        }
+    }
+}
+
 fn emit_tile_origin_order(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -1351,25 +1389,7 @@ fn emit_tile_origin_order(
                 format!("mad.lo.u32 {q}, {q}, {tokens}, %r_q0;"),
             ]);
         } else {
-            match order {
-                TileWalkOrder::Forward => {
-                    body.push(format!("mad.lo.u32 {q}, {tile}, {tokens}, %r_q0;"));
-                }
-                TileWalkOrder::CyclicFull => {
-                    body.extend([
-                        format!("add.u32 {q}, {tile}, %r_bid_kv_blk;"),
-                        format!("rem.u32 {q}, {q}, %r_q_tiles;"),
-                        format!("mad.lo.u32 {q}, {q}, {tokens}, %r_q0;"),
-                    ]);
-                }
-                TileWalkOrder::ReverseCausal => {
-                    body.extend([
-                        format!("sub.u32 {q}, %r_q_tiles, 1;"),
-                        format!("sub.u32 {q}, {q}, {tile};"),
-                        format!("mad.lo.u32 {q}, {q}, {tokens}, %r_q0;"),
-                    ]);
-                }
-            }
+            emit_walk_q_origin(body, spec, tile, q, order);
         }
         if spec.packed_heads > 1 {
             body.extend([
@@ -1390,28 +1410,12 @@ fn emit_tile_origin_order(
                 format!("shl.b32 {q}, {q}, 2;"),
                 format!("add.u32 {q}, {q}, %r_smem32;"),
                 format!("ld.shared.u32 {q}, [{q} + {off}];"),
+                format!("mad.lo.u32 {q}, {q}, {tokens}, %r_q0;"),
             ]);
         } else {
-            match order {
-                TileWalkOrder::Forward => {}
-                TileWalkOrder::CyclicFull => {
-                    body.extend([
-                        format!("add.u32 {q}, {q}, %r_bid_kv_blk;"),
-                        format!("rem.u32 {q}, {q}, %r_q_tiles;"),
-                    ]);
-                }
-                TileWalkOrder::ReverseCausal => {
-                    body.extend([
-                        format!("sub.u32 {q}, %r_q_tiles, {q};"),
-                        format!("sub.u32 {q}, {q}, 1;"),
-                    ]);
-                }
-            }
+            emit_walk_q_origin(body, spec, q, q, order);
         }
-        body.extend([
-            format!("mad.lo.u32 {q}, {q}, {tokens}, %r_q0;"),
-            format!("mad.lo.u32 {bh}, {kv_base}, {group}, {bh};"),
-        ]);
+        body.push(format!("mad.lo.u32 {bh}, {kv_base}, {group}, {bh};"));
     }
     if spec.reads_rows() {
         body.extend([
@@ -1460,12 +1464,14 @@ fn ring_tiles(spec: &AttentionCodegenSpec) -> [&'static str; 2] {
 /// Loads query tile number `tile` and its output gradient into `slots` with TMA from thread 0, completing
 /// `bar`. When `stage_meta` is `Some((stage_reg, off))`, records `(%r_load_q, %r_load_bh)` at
 /// `[%r_smem32 + stage_reg * 8 + off]` before the releasing `mbarrier.arrive.expect_tx`.
-/// Computes `(q, bh, head)` from sequential `(qt, g)` counters without integer `div.u32`/`rem.u32`.
+/// Computes `(q, bh, head)` from sequential `(qt, g)` counters without integer `div.u32`/`rem.u32`
+/// on `Forward`/`ReverseCausal` (or cyclic `%r_q_tiles` on `CyclicFull`).
 fn emit_tile_origin_stepped(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (qt, g): (&str, &str),
     (q, bh, head): (&str, &str, &str),
+    order: TileWalkOrder,
 ) {
     if spec.walks_keys() {
         body.extend([format!("mad.lo.u32 {q}, {qt}, {}, %r_q0;", spec.block_kv), format!("mov.u32 {bh}, %r_bid_kv;")]);
@@ -1474,7 +1480,7 @@ fn emit_tile_origin_stepped(
         }
         return;
     }
-    body.push(format!("mad.lo.u32 {q}, {qt}, {}, %r_q0;", spec.tile_tokens()));
+    emit_walk_q_origin(body, spec, qt, q, order);
     let group = spec.bwd_gqa_group();
     let kv_base = if spec.bwd_gqa_splits() > 1 { "%r_bid_dkv" } else { "%r_bid_kv" };
     if group == 1 {
@@ -3320,7 +3326,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         }
         body.push("L_S128_DK_LOOP:".into());
         let _qrow_dk = emit_bwd_tile_qrow(&mut body, spec, active_q_off, true, "L_S128_DK_SKIP_LSE");
-        emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
         emit_d_row_load(&mut body, spec, "%f_drow");
         surface::emit_lse_tail_load(&mut body, spec, "0");
         body.push("L_S128_DK_SKIP_LSE:".into());
@@ -3330,6 +3335,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         emit_build_tile_vis_mask(&mut body, spec, skip_smem, "S128_DK");
         emit_mbarrier_wait_phase(&mut body, s_bar_off, "%r_s_par", true, "S128_DK_S");
         body.push("tcgen05.fence::after_thread_sync;".into());
+        emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
         if fast_logit {
             body.push("neg.f32 %f_neg_lse, %f_lse;".into());
         }
@@ -3527,7 +3533,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "L_S128_DV_LOOP:".into(),
         ]);
         let _qrow_dv = emit_bwd_tile_qrow(&mut body, spec, active_q_off, false, "L_S128_DV_SKIP_LSE");
-        emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
         surface::emit_lse_tail_load(&mut body, spec, "0");
         body.push("L_S128_DV_SKIP_LSE:".into());
         surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "S128_DV");
@@ -3536,6 +3541,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         emit_build_tile_vis_mask(&mut body, spec, skip_smem, "S128_DV");
         emit_mbarrier_wait_addr(&mut body, "%r_s_bar", "%r_s_par", true, "S128_DV_S");
         body.push("tcgen05.fence::after_thread_sync;".into());
+        emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
         if visits > 1 {
             body.extend([
                 "add.u32 %r_next_kidx, %r_kidx, 1;".into(),
@@ -3736,7 +3742,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         body.push("L_FIRST_TILE:".into());
     }
     let _qrow_main = emit_bwd_tile_qrow(&mut body, spec, active_q_off, true, "L_SKIP_LSE_DROW");
-    emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
     emit_d_row_load(&mut body, spec, "%f_drow");
     surface::emit_lse_tail_load(&mut body, spec, "0");
     body.extend([
@@ -3754,6 +3759,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
     emit_mbarrier_wait_phase(&mut body, s_bar_off, "%r_iter_phase", false, "S");
     body.push("tcgen05.fence::after_thread_sync;".into());
+    emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
     // Step 2: compute P (and P_scaled = P * dcap * scale_ln when needed); in `fast_p`, batch `tcgen05.ld.x16`
     // loads (64 cols in 1 wait for bkv=64, 32 cols in 1 wait for bkv=128), fuse `S*scale - lse` into 1 `fma.rn`,
     // and skip storing `P_scaled` to `smem_ds` (either kept in `%f_p0..63` for bkv=64 or read from read-only `smem_p` in Step 4).
@@ -5680,7 +5686,6 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
     body.push("@!%p_load_q bra L_DQ_ROW_LOADED;".into());
     surface::emit_stats_row_offset(&mut body, (&qrow_dq.bh, &qrow_dq.tok), "%rd_tmp");
     body.extend(["add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(), "ld.global.f32 %f_lse, [%rd_ptr];".into()]);
-    emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
     emit_d_row_load(&mut body, spec, "%f_drow");
     surface::emit_lse_tail_load(&mut body, spec, "0");
     body.push("L_DQ_ROW_LOADED:".into());
@@ -5690,6 +5695,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         body.push("mov.f32 %f_grow0, 0f00000000;".into());
     }
     emit_held_query_tiles(&mut body, spec, &format!("%r_smem32 + {held_bar}"));
+    emit_normalize_lse(&mut body, "%f_lse", "%p_m2");
     // An fp32 output gradient's halves come of its tile once it lands, for every tile's `dP`.
     if halves {
         body.extend([
@@ -9140,7 +9146,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         },
         format!("@%p_done bra {prod_done};"),
     ]);
-    emit_tile_origin_stepped(&mut body, spec, ("%r_qt", "%r_g"), ("%r_load_q", "%r_load_bh", "%r_load_head"));
+    let hopper_walk_order = if !keys_walk && !skip_bits && !spec.surface.deterministic && spec.surface.spans.is_none() {
+        TileWalkOrder::of(spec)
+    } else {
+        TileWalkOrder::Forward
+    };
+    emit_tile_origin_stepped(&mut body, spec, ("%r_qt", "%r_g"), ("%r_load_q", "%r_load_bh", "%r_load_head"), hopper_walk_order);
     let tile_refills = spec
         .most_tiles()
         .saturating_mul(1 + u32::from(two_walk_wide))
@@ -9473,7 +9484,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         } else if keys_walk {
             body.push(format!("mad.lo.u32 %r_kv_base, %r_kidx, {}, %r_q0;", spec.block_kv));
         } else {
-            emit_tile_origin(body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None);
+            emit_tile_origin_order(body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None, hopper_walk_order);
         }
         body.extend([
             format!("add.u32 {first_tile}, %r_smem32, {q_off};"),
