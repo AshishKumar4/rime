@@ -201,10 +201,10 @@ impl Kernel {
                 KernelParamBinding::DeviceArg(index) => Param::U64(args[index as usize].address),
                 KernelParamBinding::DeviceRet(index) => Param::U64(rets[index as usize].address),
                 KernelParamBinding::TmaInput { arg_index, spec } => {
-                    self.tensor_map(&spec, args[arg_index as usize])?
+                    self.tensor_map(&spec, args[arg_index as usize].address)?
                 }
                 KernelParamBinding::TmaOutput { ret_index, spec } => {
-                    self.tensor_map(&spec, rets[ret_index as usize])?
+                    self.tensor_map(&spec, rets[ret_index as usize].address)?
                 }
                 KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => {
                     Param::U32(bits)
@@ -239,8 +239,8 @@ impl Kernel {
         })
     }
 
-    fn tensor_map(&self, spec: &TmaTiledSpec, buffer: Buffer) -> Result<Param, RuntimeError> {
-        let address = std::ptr::without_provenance_mut(buffer.address as usize);
+    pub(crate) fn tensor_map(&self, spec: &TmaTiledSpec, address: u64) -> Result<Param, RuntimeError> {
+        let address = std::ptr::without_provenance_mut(address as usize);
         // SAFETY: `spec` was derived from this buffer's contract, and whoever runs the launch holds the
         // buffer for as long as the descriptor is used.
         let map = unsafe { encode_tma_tiled(spec, self.target, address) }?;

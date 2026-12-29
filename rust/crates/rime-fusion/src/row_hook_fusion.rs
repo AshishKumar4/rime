@@ -1978,7 +1978,7 @@ fn try_fuse_mhc_collapsed_norm(
     let mhc_scalars: &[KernelParamBinding] = if parsed.backward {
         &[]
     } else {
-        &[KernelParamBinding::ScalarF32(parsed.eps_bits)]
+        &[KernelParamBinding::ScalarF32Bits(parsed.eps_bits)]
     };
     let orig_plan =
         plan_mhc_collapsed_norm_with_options(orig_spec, orig_opts, orig_hooks, target).ok()?;

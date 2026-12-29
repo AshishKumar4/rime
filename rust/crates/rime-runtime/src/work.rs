@@ -91,9 +91,15 @@ impl Work {
         }
     }
 
-    /// Calls `then` with this as the parameters of a node, which last for that call.
-    fn into_node<T>(mut self, then: impl FnOnce(&mut sys::CUgraphNodeParams) -> T) -> T {
-        let mut params = self.pointers();
+    /// Calls `then` with this as the parameters of a node, reusing `ptrs` for the kernel parameter
+    /// pointer table without per-node heap allocations.
+    fn with_node_params<T>(
+        &mut self,
+        ptrs: &mut Vec<*mut c_void>,
+        then: impl FnOnce(&mut sys::CUgraphNodeParams) -> T,
+    ) -> T {
+        ptrs.clear();
+        ptrs.extend(self.params.iter_mut().map(Param::pointer));
         let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL);
         node.__bindgen_anon_1.kernel = sys::CUDA_KERNEL_NODE_PARAMS_v3 {
             // SAFETY: `self` holds the function, whose handle the driver only reads in this call; the
@@ -106,7 +112,7 @@ impl Work {
             blockDimY: self.block[1],
             blockDimZ: self.block[2],
             sharedMemBytes: self.smem_bytes,
-            kernelParams: params.as_mut_ptr(),
+            kernelParams: ptrs.as_mut_ptr(),
             extra: null_mut(),
             kern: null_mut(),
             ctx: null_mut(),
@@ -120,13 +126,14 @@ impl Work {
     /// `graph` must be a live graph and `waits` nodes of it, the kernel's context must be current, and
     /// the memory the parameters point into must be held whenever the graph runs.
     pub(crate) unsafe fn add_to(
-        self,
+        mut self,
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
     ) -> Result<sys::CUgraphNode, DriverError> {
         let cluster = self.cluster;
+        let mut ptrs = Vec::with_capacity(self.params.len());
         // SAFETY: the caller's promises; the driver copies the parameters during the call.
-        let added = self.into_node(|node| unsafe { add_node(graph, waits, node) })?;
+        let added = self.with_node_params(&mut ptrs, |node| unsafe { add_node(graph, waits, node) })?;
         if cluster != [1, 1, 1] {
             // SAFETY: every bit pattern is a value of this C union.
             let mut value: sys::CUkernelNodeAttrValue = unsafe { std::mem::zeroed() };
@@ -145,18 +152,20 @@ impl Work {
         Ok(added)
     }
 
-    /// Makes this the launch of `node` when `executable` runs from now on. Its cluster stays what it was.
+    /// Makes this the launch of `node` when `executable` runs from now on, reusing `ptrs` across
+    /// calls. Its cluster stays what it was.
     ///
     /// # Safety
     /// As for [`set_node`], of a node [`add_to`](Self::add_to) made of the same kernel. The memory the parameters
     /// point into must be held whenever the graph runs.
-    pub(crate) unsafe fn set(
-        self,
+    pub(crate) unsafe fn set_with_scratch(
+        &mut self,
         executable: sys::CUgraphExec,
         node: sys::CUgraphNode,
+        ptrs: &mut Vec<*mut c_void>,
     ) -> Result<(), DriverError> {
         // SAFETY: the caller's promises; the driver copies the parameters during the call.
-        self.into_node(|params| unsafe { set_node(executable, node, params) })
+        self.with_node_params(ptrs, |params| unsafe { set_node(executable, node, params) })
     }
 }
 

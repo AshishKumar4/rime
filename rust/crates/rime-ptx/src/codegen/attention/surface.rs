@@ -3309,6 +3309,24 @@ pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSp
         Some(reg) => body.extend([format!("mul.wide.u32 %rd_gate_at, {reg}, {elem};"), "add.u64 %rd_gate_at, %rd_gate_at, %rd_gate_row;".into()]),
         None => body.push(format!("add.u64 %rd_gate_at, %rd_gate_row, {};", col * elem)),
     }
+    // Issue 16-byte `ld.global.v4.b32` (`LDG.E.128`) whenever 8-element chunks start on a 16-byte boundary.
+    if elem == 2 && col_reg.is_none() && col.is_multiple_of(8) && spec.value_dim.is_multiple_of(8) && regs.len().is_multiple_of(8) {
+        for (blk, chunk) in regs.chunks(8).enumerate() {
+            let off = blk as u32 * 16;
+            body.extend((0..4).map(|k| format!("mov.b32 %r_gw{k}, 0;")));
+            body.push(format!(
+                "{pred}ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_gate_at + {off}];"
+            ));
+            for (pair, values) in chunk.chunks(2).enumerate() {
+                for (high, reg) in values.iter().enumerate() {
+                    emit_gate_element(body, spec, &format!("%r_gw{pair}"), high == 1);
+                    scaled(body);
+                    body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
+                }
+            }
+        }
+        return;
+    }
     for (pair, values) in regs.chunks(2).enumerate() {
         body.extend(["mov.b32 %r_gw, 0;".into(), format!("{pred}ld.global.b32 %r_gw, [%rd_gate_at + {}];", pair as u32 * 2 * elem)]);
         for (high, reg) in values.iter().enumerate() {
