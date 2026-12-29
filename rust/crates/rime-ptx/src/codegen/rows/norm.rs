@@ -730,9 +730,11 @@ fn norm_kernel_name(
         ext,
         arch,
     );
-    crate::codegen::ir::kernel_symbol(
+    crate::codegen::ir::kernel_symbol_for(
         &format!("rime_rows_{}_{}_{}", spec.kind.tag(), dir, spec.io_dtype.tag()),
         &spec_key,
+        spec.target_sm,
+        true,
     )
 }
 

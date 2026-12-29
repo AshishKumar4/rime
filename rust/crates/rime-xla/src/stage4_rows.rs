@@ -1242,6 +1242,8 @@ impl Stage4RowsPlan {
                     opts.skip_dstarts,
                     opts.emit_stats,
                     opts.split_sources,
+                    opts.stream_norm_bwd,
+                    opts.emit_normed,
                 ]);
                 let opts_byte = pack_flags_u8(&[
                     opts.backward,
@@ -1846,6 +1848,8 @@ impl Stage4RowsPlan {
                         skip_dstarts: (opts_ext & (1 << 1)) != 0,
                         emit_stats: (opts_ext & (1 << 2)) != 0,
                         split_sources: (opts_ext & (1 << 3)) != 0,
+                        stream_norm_bwd: (opts_ext & (1 << 4)) != 0,
+                        emit_normed: (opts_ext & (1 << 5)) != 0,
                     }
                 } else {
                     MixedSourcesOptions::default()
@@ -2915,6 +2919,8 @@ fn build_rows_plan(
             let skip_dstarts = attrs.take_bool("skip_dstarts", false)?;
             let emit_stats = attrs.take_bool("emit_stats", false)?;
             let split_sources = attrs.take_bool("split_sources", false)?;
+            let stream_norm_bwd = attrs.take_bool("stream_norm_bwd", false)?;
+            let emit_normed = attrs.take_bool("emit_normed", false)?;
             let has_known = attrs.take_bool("has_known", false)?;
             let has_valid = attrs.take_bool("has_valid", false)?;
             let shifted = attrs.take_bool("shifted", false)?;
@@ -2981,6 +2987,8 @@ fn build_rows_plan(
                 skip_dstarts,
                 emit_stats,
                 split_sources,
+                stream_norm_bwd,
+                emit_normed,
             };
             let eps = attrs.take_f32("eps", 1e-6)?;
             Stage4RowsPlan::MixedSources {
@@ -5356,6 +5364,8 @@ mod tests {
                     emit_stream: true,
                     saved_stats: true,
                     skip_dstarts: true,
+                    stream_norm_bwd: true,
+                    emit_normed: true,
                     ..Default::default()
                 },
                 eps_bits: 1e-6_f32.to_bits(),

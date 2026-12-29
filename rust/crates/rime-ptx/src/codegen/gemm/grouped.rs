@@ -4210,9 +4210,11 @@ pub fn plan_grouped_gmm_called(
         plan.tile_k,
         arch,
     );
-    let kernel_name = crate::codegen::ir::kernel_symbol(
+    let kernel_name = crate::codegen::ir::kernel_symbol_for(
         &format!("rime_gmm_{}", req.dtype.tag()),
         &spec_key,
+        spec.target_sm,
+        matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) && plan.tile_m == 32,
     );
 
     let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, facts, b_kn_swz, call)?;
@@ -6539,9 +6541,11 @@ fn plan_grouped_tgmm_internal(
         plan.tile_k,
         arch,
     );
-    let kernel_name = crate::codegen::ir::kernel_symbol(
+    let kernel_name = crate::codegen::ir::kernel_symbol_for(
         &format!("rime_tgmm_{}", req.dtype.tag()),
         &spec_key,
+        spec.target_sm,
+        true,
     );
 
     let in_mask = mma_dtype_mask(req.dtype);

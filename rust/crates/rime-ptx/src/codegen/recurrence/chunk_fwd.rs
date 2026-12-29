@@ -454,9 +454,11 @@ fn planned_chunk_launch(
         if req.has_state_out { "_hf" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
     );
-    let kernel_name = crate::codegen::ir::kernel_symbol(
+    let kernel_name = crate::codegen::ir::kernel_symbol_for(
         &format!("rime_rec_{}_{}", stage.stem(), spec.io_dtype.tag()),
         &spec_key,
+        spec.target_sm,
+        stage.stem() == "cfwd_wu",
     );
     params.extend(["p_batch", "p_seq"].map(scalar));
     let (args, rets) = (arg_specs.len() as u8, ret_specs.len() as u8);

@@ -26,6 +26,25 @@ pub fn kernel_symbol(prefix: &str, specialization_key: &str) -> String {
     )
 }
 
+/// Derives a PTX-valid entry symbol (`{prefix}_{12_hex}`, or `{prefix}_{12_hex}_cutlass` on
+/// Blackwell when `use_cutlass_scheduler` selects ptxas's alternative SASS scheduler on verified
+/// zero-spill regimes while preserving `starts_with(prefix)`).
+pub fn kernel_symbol_for(
+    prefix: &str,
+    specialization_key: &str,
+    target_sm: TargetSm,
+    use_cutlass_scheduler: bool,
+) -> String {
+    let base = kernel_symbol(prefix, specialization_key);
+    if use_cutlass_scheduler
+        && matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a)
+    {
+        format!("{base}_cutlass")
+    } else {
+        base
+    }
+}
+
 /// PTX scalar storage type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PtxType {

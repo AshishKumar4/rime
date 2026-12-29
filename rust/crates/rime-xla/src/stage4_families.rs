@@ -1225,7 +1225,18 @@ impl Stage4FamilyPlan {
                 packed_heads,
                 ..
             } => Stage4FamilySpec::Attention(Box::new(AttentionCodegenSpec {
-                symbol: self.canonical_symbol(encoded_plan),
+                symbol: {
+                    let base = self.canonical_symbol(encoded_plan);
+                    if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a)
+                        && direction == AttentionDirection::Forward
+                        && head_dim <= 128
+                        && value_dim <= 128
+                    {
+                        format!("{base}_cutlass")
+                    } else {
+                        base
+                    }
+                },
                 target_sm,
                 direction,
                 dtype,
