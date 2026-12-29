@@ -18,19 +18,23 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::hooked::validate_row_program;
 use rime_ptx::codegen::rows::scan::{ScanTerms, plan_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
-    ChunkedPrefixScanSpec, CollapsedHookOut, GatherRowKind, GatherRowSpec, GatedReadHooks,
-    GatedReadSpec, PrefixScanOp, plan_gather_row_with_facts, plan_gated_read_with_facts,
+    ChunkedPrefixScanSpec, CollapsedHookOut, CollapsedHooks, GatherRowKind, GatherRowSpec,
+    GatedReadHooks, GatedReadSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, PrefixScanOp,
+    plan_gather_row_with_facts, plan_gated_read_with_facts, plan_mhc_collapsed_norm_with_options,
 };
+use rime_ptx::codegen::tma::KernelParamBinding;
 
 use crate::RewriteOptions;
 use crate::hook_build::{
-    TileGrid, capture_private_row_prologue, collect_forward_elementwise_region,
-    collect_forward_elementwise_region_matching, compile_hook_subgraph, compile_parted_hook_subgraph,
-    is_pure_view_node, is_region_cycle_free, severed_side_materialization_cost,
+    TileGrid, capture_private_parted_formed, capture_private_row_prologue,
+    collect_forward_elementwise_region, collect_forward_elementwise_region_matching,
+    compile_hook_subgraph, compile_parted_hook_subgraph, is_pure_view_node, is_region_cycle_free,
+    severed_side_materialization_cost,
 };
 use crate::ir::{
     AttrVal, BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement,
     RowLaunchAttrs, SlotShape, ValueId, has_duplicate_attrs, set_attr, validate_abi_slots,
+    validate_abi_slots_with_scalars,
 };
 
 #[derive(Clone, Copy)]
@@ -337,27 +341,15 @@ pub fn fuse_row_hooks(
             }
             "rime.row_norm_fwd" => try_fuse_row_norm_fwd(ctx, node.id, attrs),
             "rime.mhc_collapsed_norm" => {
-                match opt_attr_bool(attrs, "backward", false) {
-                    Some(true) => {
-                        if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
-                            None
-                        } else {
-                            TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
-                                try_hook_mhc_collapsed_bwd(ctx, node.id, attrs, primary_val, &grid)
-                            })
-                        }
+                // Candidates are checked against `admit` inside `try_fuse_mhc_collapsed_norm` so
+                // single-arm fallbacks run if the outer admission rejects a combined fusion.
+                if let Some(rep) = try_fuse_mhc_collapsed_norm(ctx, node.id, attrs, admit) {
+                    for &nid in &rep.replaced_nodes {
+                        claimed.insert(nid);
                     }
-                    Some(false) => {
-                        if attrs.iter().any(|(k, _)| k == "epilogue_hook") {
-                            None
-                        } else {
-                            TileGrid::from_shape(graph.value_shape(primary_val)).and_then(|grid| {
-                                try_hook_mhc_collapsed_fwd(ctx, node.id, attrs, primary_val, &grid)
-                            })
-                        }
-                    }
-                    None => None,
+                    out.push(rep);
                 }
+                continue;
             }
             "rime.gated_read" => try_fuse_gated_read(ctx, node.id, attrs),
             "rime.mhc_stream_mix" => {
@@ -1746,31 +1738,470 @@ fn try_fuse_row_norm_fwd(
     ))
 }
 
-fn try_hook_mhc_collapsed_fwd(
+fn hook_dtype_to_row_io(dt: rime_ptx::codegen::hooks::Dtype) -> Option<ReductionIoDType> {
+    match dt {
+        rime_ptx::codegen::hooks::Dtype::F32 => Some(ReductionIoDType::F32),
+        rime_ptx::codegen::hooks::Dtype::Bf16 => Some(ReductionIoDType::Bf16),
+        rime_ptx::codegen::hooks::Dtype::F16 => Some(ReductionIoDType::F16),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct ParsedMhcCollapsedAttrs {
+    streams: u32,
+    backward: bool,
+    has_weight: bool,
+    weight_offset: bool,
+    after_cast: bool,
+    weight_first: bool,
+    inverse_rounded: bool,
+    has_read_cotangent: bool,
+    formed: Option<HookProgram>,
+    epilogue: Option<HookProgram>,
+    cotangent: Option<(HookProgram, Vec<CollapsedHookOut>)>,
+    explicit_io: Option<ReductionIoDType>,
+    explicit_out: Option<ReductionIoDType>,
+    explicit_weight: Option<ReductionIoDType>,
+    eps_bits: u32,
+    launch: RowLaunchAttrs,
+}
+
+fn parse_mhc_collapsed_attrs(attrs: &[(String, AttrVal)]) -> Option<ParsedMhcCollapsedAttrs> {
+    if has_duplicate_attrs(attrs) {
+        return None;
+    }
+    let mut parsed = ParsedMhcCollapsedAttrs {
+        has_weight: true,
+        eps_bits: 1e-6f32.to_bits(),
+        ..Default::default()
+    };
+    let mut backward: Option<bool> = None;
+    let mut hook_text: Option<&str> = None;
+    let mut hook_outs_text: Option<&str> = None;
+    for (k, v) in attrs {
+        match k.as_str() {
+            "streams" => {
+                let AttrVal::I64(x) = v else { return None };
+                parsed.streams = u32::try_from(*x).ok()?;
+            }
+            "backward" => {
+                let AttrVal::Bool(b) = v else { return None };
+                backward = Some(*b);
+            }
+            "has_weight" => {
+                let AttrVal::Bool(b) = v else { return None };
+                parsed.has_weight = *b;
+            }
+            "weight_offset" => {
+                let AttrVal::Bool(b) = v else { return None };
+                parsed.weight_offset = *b;
+            }
+            "after_cast" => {
+                let AttrVal::Bool(b) = v else { return None };
+                parsed.after_cast = *b;
+            }
+            "weight_first" => {
+                let AttrVal::Bool(b) = v else { return None };
+                parsed.weight_first = *b;
+            }
+            "inverse_rounded" => {
+                let AttrVal::Bool(b) = v else { return None };
+                parsed.inverse_rounded = *b;
+            }
+            "has_read_cotangent" => {
+                let AttrVal::Bool(b) = v else { return None };
+                parsed.has_read_cotangent = *b;
+            }
+            "formed" => {
+                let AttrVal::Str(s) = v else { return None };
+                parsed.formed = Some(HookProgram::parse(s).ok()?);
+            }
+            "epilogue_hook" => {
+                let AttrVal::Str(s) = v else { return None };
+                parsed.epilogue = Some(HookProgram::parse(s).ok()?);
+            }
+            "hook" => {
+                let AttrVal::Str(s) = v else { return None };
+                hook_text = Some(s.as_str());
+            }
+            "hook_outs" => {
+                let AttrVal::Str(s) = v else { return None };
+                hook_outs_text = Some(s.as_str());
+            }
+            "io_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                parsed.explicit_io = Some(parse_io_dtype_str(s)?);
+            }
+            "out_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                parsed.explicit_out = Some(parse_io_dtype_str(s)?);
+            }
+            "weight_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                parsed.explicit_weight = Some(parse_io_dtype_str(s)?);
+            }
+            "eps" => {
+                let AttrVal::F64(f) = v else { return None };
+                let eps = *f as f32;
+                if !eps.is_finite() {
+                    return None;
+                }
+                parsed.eps_bits = eps.to_bits();
+            }
+            other => {
+                if !parsed.launch.parse_attr(other, v, true, true)? {
+                    return None;
+                }
+            }
+        }
+    }
+    parsed.backward = backward?;
+    if parsed.streams == 0 {
+        return None;
+    }
+    parsed.cotangent = match (hook_text, hook_outs_text) {
+        (None, None) => None,
+        (Some(text), Some(outs_str)) if parsed.backward => {
+            let prog = HookProgram::parse(text).ok()?;
+            let outs = CollapsedHookOut::parse_list(outs_str, &prog, parsed.streams).ok()?;
+            Some((prog, outs))
+        }
+        _ => return None,
+    };
+    Some(parsed)
+}
+
+/// Fuses upstream `formed=` stream prologues (private parted elementwise ops / casts / stream-stack
+/// `Op::Concatenate`) and downstream forward `epilogue_hook=` or backward parted `hook=`/`hook_outs=`
+/// into `rime.mhc_collapsed_norm`, validating both the original and fused contracts against
+/// `plan_mhc_collapsed_norm_with_options`.
+fn try_fuse_mhc_collapsed_norm(
     ctx: RowHookCtx<'_>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
-    y_val: ValueId,
-    grid: &TileGrid,
+    admit: &dyn Fn(&Replacement) -> bool,
 ) -> Option<Replacement> {
-    let (region, compiled, estimated_saved_seconds) =
-        compile_forward_norm_epilogue(ctx, anchor_id, y_val, grid)?;
-    let anchor_node = ctx.graph.node(anchor_id);
-    let mut operands = ctx.graph.bound_slots(&anchor_node.operands);
-    operands.extend(compiled.sides.iter().cloned());
+    let RowHookCtx { graph, index, target, options, claimed } = ctx;
+    let parsed = parse_mhc_collapsed_attrs(orig_attrs)?;
+    let anchor_node = graph.node(anchor_id);
+    if anchor_node.operands.is_empty() || anchor_node.results.is_empty() {
+        return None;
+    }
 
-    let mut results = vec![compiled.outputs[0].clone()];
-    results.extend(ctx.graph.bound_slots(&anchor_node.results[1..]));
+    let orig_ops = graph.bound_slots(&anchor_node.operands);
+    let orig_rets = graph.bound_slots(&anchor_node.results);
 
-    let mut attrs = orig_attrs.to_vec();
-    attrs.push(("epilogue_hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
+    // Resolve `io_dtype`, `out_dtype`, `weight_dtype`, and `row_width_hint` matching `stage4_rows.rs`.
+    let has_orig_formed = parsed.formed.is_some();
+    let io_dtype = if let Some(dt) = parsed.explicit_io {
+        dt
+    } else if !has_orig_formed {
+        orig_ops.first()?.dtype.to_row_io_dtype()?
+    } else if parsed.backward || parsed.has_weight {
+        orig_ops.get(1)?.dtype.to_row_io_dtype()?
+    } else if let Some(dt) = orig_rets.first().and_then(|t| t.dtype.to_row_io_dtype()) {
+        dt
+    } else {
+        parsed
+            .formed
+            .as_ref()
+            .and_then(|p| p.outputs().first())
+            .and_then(|o| hook_dtype_to_row_io(o.dtype))?
+    };
+    let opt_diff = |slot: Option<&SlotShape>| -> Option<ReductionIoDType> {
+        let dt = slot?.dtype.to_row_io_dtype()?;
+        (dt != io_dtype).then_some(dt)
+    };
+    let orig_out_dtype = if let Some(dt) = parsed.explicit_out {
+        (dt != io_dtype).then_some(dt)
+    } else if parsed.backward {
+        let dy_idx = 1 + usize::from(!has_orig_formed);
+        opt_diff(orig_ops.get(dy_idx))
+    } else {
+        opt_diff(orig_rets.first())
+    };
+    let weight_dtype = if !parsed.has_weight {
+        None
+    } else if let Some(dt) = parsed.explicit_weight {
+        (dt != io_dtype).then_some(dt)
+    } else if parsed.backward {
+        let w_idx = 3 + usize::from(!has_orig_formed);
+        opt_diff(orig_ops.get(w_idx))
+    } else {
+        let w_idx = 1 + usize::from(!has_orig_formed);
+        opt_diff(orig_ops.get(w_idx))
+    };
 
-    let mut replaced_nodes = vec![anchor_id];
-    replaced_nodes.extend(&region.nodes);
-    Some(Replacement::new(
-        anchor_id, replaced_nodes, "rime.mhc_collapsed_norm", attrs, operands, results,
-        estimated_saved_seconds,
-    ))
+    let hint = if parsed.launch.row_width_hint > 0 {
+        parsed.launch.row_width_hint
+    } else if !has_orig_formed {
+        let total = *orig_ops.first()?.composite_dims.get(1)?;
+        let s = u64::from(parsed.streams);
+        if !total.is_multiple_of(s) {
+            return None;
+        }
+        u32::try_from(total / s).ok()?
+    } else if parsed.backward {
+        u32::try_from(*orig_ops.get(1)?.composite_dims.get(1)?).ok()?
+    } else if parsed.has_weight {
+        u32::try_from(*orig_ops.get(1)?.composite_dims.first()?).ok()?
+    } else {
+        u32::try_from(*orig_rets.first()?.composite_dims.get(1)?).ok()?
+    };
+
+    let orig_spec = MhcCollapsedNormSpec {
+        target_sm: target.target_sm,
+        io_dtype,
+        streams: parsed.streams,
+        has_weight: parsed.has_weight,
+        weight_offset: parsed.weight_offset,
+        after_cast: parsed.after_cast,
+        backward: parsed.backward,
+        has_read_cotangent: parsed.has_read_cotangent,
+        accurate: parsed.launch.accurate,
+        uses_pdl: parsed.launch.uses_pdl,
+        threads_per_block: parsed.launch.threads_per_block,
+        row_width_hint: hint,
+    };
+    let orig_opts = MhcCollapsedOptions {
+        out_dtype: orig_out_dtype,
+        weight_dtype,
+        weight_first: parsed.weight_first,
+        inverse_rounded: parsed.inverse_rounded,
+    };
+    let orig_hooks = CollapsedHooks {
+        formed: parsed.formed.as_ref(),
+        cotangent: parsed.cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+        epilogue: parsed.epilogue.as_ref(),
+    };
+    let mhc_scalars: &[KernelParamBinding] = if parsed.backward {
+        &[]
+    } else {
+        &[KernelParamBinding::ScalarF32Bits(parsed.eps_bits)]
+    };
+    let orig_plan =
+        plan_mhc_collapsed_norm_with_options(orig_spec, orig_opts, orig_hooks, target).ok()?;
+    if !validate_abi_slots_with_scalars(&orig_plan.formal_abi, &orig_ops, &orig_rets, mhc_scalars, target) {
+        return None;
+    }
+
+    // 1. Optional upstream `formed=` prologue replacing `operands[0]` (`streams[R, S*C]`).
+    let new_formed = if !has_orig_formed {
+        let streams_val = anchor_node.operands[0];
+        let streams_grid = TileGrid::from_shape(graph.value_shape(streams_val))?;
+        let extra_ops: Vec<ValueId> = anchor_node.operands[1..].to_vec();
+        capture_private_parted_formed(
+            graph,
+            index,
+            target,
+            claimed,
+            anchor_id,
+            streams_val,
+            &streams_grid,
+            parsed.streams,
+            &extra_ops,
+        )
+        .and_then(|pro| {
+            let mut region_set: HashSet<NodeId> = pro.nodes.iter().copied().collect();
+            region_set.insert(anchor_id);
+            let saved = row_hook_saved_seconds(
+                graph,
+                index,
+                target,
+                streams_val,
+                &pro.compiled.sides,
+                &region_set,
+            );
+            (!options.use_cost_gate || saved > 0.0).then_some((pro, saved))
+        })
+    } else {
+        None
+    };
+
+    // 2. Optional downstream forward `epilogue_hook=` or backward parted `hook=`/`hook_outs=`.
+    let new_fwd_ep = if !parsed.backward && parsed.epilogue.is_none() {
+        let y_val = anchor_node.results[0];
+        let y_dt = graph.value_shape(y_val).dtype;
+        TileGrid::from_shape(graph.value_shape(y_val))
+            .and_then(|grid| compile_forward_norm_epilogue(ctx, anchor_id, y_val, &grid))
+            .filter(|(_, compiled, _)| {
+                // `after_cast` and `inverse_rounded` use `out_dtype` BEFORE `epilogue_hook`, so do
+                // not silently change `out_dtype` under those modes.
+                !(parsed.after_cast || parsed.inverse_rounded)
+                    || compiled.outputs[0].dtype == y_dt
+            })
+    } else {
+        None
+    };
+
+    let new_bwd_cot = if parsed.backward && parsed.cotangent.is_none() {
+        let dstreams_val = anchor_node.results[0];
+        TileGrid::from_shape(graph.value_shape(dstreams_val))
+            .filter(|g| g.cols.is_multiple_of(u64::from(parsed.streams)))
+            .and_then(|grid| {
+                let (region, compiled) = compile_parted_row_hook(
+                    graph,
+                    index,
+                    target,
+                    claimed,
+                    anchor_id,
+                    dstreams_val,
+                    &grid,
+                    parsed.streams,
+                )?;
+                let saved = row_hook_saved_seconds(
+                    graph,
+                    index,
+                    target,
+                    dstreams_val,
+                    &compiled.sides,
+                    &region.region_set,
+                );
+                (!options.use_cost_gate || saved > 0.0).then_some((region, compiled, saved))
+            })
+    } else {
+        None
+    };
+
+    if new_formed.is_none() && new_fwd_ep.is_none() && new_bwd_cot.is_none() {
+        return None;
+    }
+
+    // Splice operands in exact `rows/pointwise.rs` ABI order:
+    // - fwd: `[streams?, pre, w?, formed_sides..., epilogue_sides...]`
+    // - bwd: `[streams?, pre, dy, msq, w?, dread?, formed_sides..., cotangent_sides..., epilogue_sides...]`
+    let orig_base_len = if parsed.backward {
+        usize::from(!has_orig_formed)
+            + 3
+            + usize::from(parsed.has_weight)
+            + usize::from(parsed.has_read_cotangent)
+    } else {
+        usize::from(!has_orig_formed) + 1 + usize::from(parsed.has_weight)
+    };
+    let orig_ep_sides = parsed.epilogue.as_ref().map_or(0, |p| p.sides().len());
+
+    let build_candidate = |use_formed: bool, use_downstream: bool| -> Option<Replacement> {
+        let formed_arm = use_formed.then_some(new_formed.as_ref()).flatten();
+        let fwd_ep_arm = use_downstream.then_some(new_fwd_ep.as_ref()).flatten();
+        let bwd_cot_arm = use_downstream.then_some(new_bwd_cot.as_ref()).flatten();
+        if formed_arm.is_none() && fwd_ep_arm.is_none() && bwd_cot_arm.is_none() {
+            return None;
+        }
+
+        let mut operands = orig_ops.clone();
+        let mut results = orig_rets.clone();
+        let mut attrs = orig_attrs.to_vec();
+        let mut replaced_nodes = vec![anchor_id];
+        let mut estimated_saved_seconds = 0.0;
+
+        if let Some((pro, saved)) = formed_arm {
+            operands.remove(0);
+            let insert_at = orig_base_len.checked_sub(1)?;
+            operands.splice(insert_at..insert_at, pro.compiled.sides.iter().cloned());
+            set_attr(&mut attrs, "formed", AttrVal::Str(pro.compiled.program.canonical()));
+            replaced_nodes.extend(&pro.nodes);
+            estimated_saved_seconds += *saved;
+        }
+        if formed_arm.is_some() || has_orig_formed {
+            // Pin `io_dtype` explicitly whenever `formed` is present so removing `streams` or
+            // widening `results[0]` on an existing weightless `formed` composite never shifts
+            // `stage4_rows.rs` `io_dtype` inference.
+            set_attr(&mut attrs, "io_dtype", AttrVal::Str(io_dtype.tag().to_owned()));
+        }
+
+        if let Some((region, compiled, saved)) = fwd_ep_arm {
+            operands.extend(compiled.sides.iter().cloned());
+            results[0] = compiled.outputs[0].clone();
+            set_attr(&mut attrs, "epilogue_hook", AttrVal::Str(compiled.program.canonical()));
+            replaced_nodes.extend(&region.nodes);
+            estimated_saved_seconds += *saved;
+        }
+
+        let mut parsed_new_cot_outs: Option<Vec<CollapsedHookOut>> = None;
+        if let Some((region, compiled, saved)) = bwd_cot_arm {
+            let insert_at = operands.len().checked_sub(orig_ep_sides)?;
+            operands.splice(insert_at..insert_at, compiled.sides.iter().cloned());
+            // Hooked backward ABI omits `p_dstreams` (slot 0) and appends `hook_outs...`.
+            results.remove(0);
+            results.extend(compiled.outputs.iter().cloned());
+            let hook_outs = vec!["parted"; compiled.outputs.len()].join(",");
+            let cot_outs =
+                CollapsedHookOut::parse_list(&hook_outs, &compiled.program, parsed.streams).ok()?;
+            parsed_new_cot_outs = Some(cot_outs);
+            set_attr(&mut attrs, "hook", AttrVal::Str(compiled.program.canonical()));
+            set_attr(&mut attrs, "hook_outs", AttrVal::Str(hook_outs));
+            replaced_nodes.extend(&region.nodes);
+            estimated_saved_seconds += *saved;
+        }
+
+        replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        replaced_nodes.dedup();
+        if !is_region_cycle_free(
+            graph,
+            index,
+            &replaced_nodes,
+            operands.iter().filter_map(|s| s.value),
+        ) {
+            return None;
+        }
+
+        let final_out_dtype = if parsed.backward {
+            orig_out_dtype
+        } else if let Some(dt) = parsed.explicit_out {
+            (dt != io_dtype).then_some(dt)
+        } else {
+            opt_diff(results.first())
+        };
+        let fused_spec = MhcCollapsedNormSpec {
+            accurate: options.accurate || orig_spec.accurate,
+            ..orig_spec
+        };
+        let fused_opts = MhcCollapsedOptions { out_dtype: final_out_dtype, ..orig_opts };
+        let fused_hooks = CollapsedHooks {
+            formed: formed_arm.map(|(p, _)| &p.compiled.program).or(parsed.formed.as_ref()),
+            cotangent: bwd_cot_arm
+                .zip(parsed_new_cot_outs.as_ref())
+                .map(|((_, c, _), outs)| (&c.program, outs.as_slice()))
+                .or_else(|| parsed.cotangent.as_ref().map(|(p, o)| (p, o.as_slice()))),
+            epilogue: fwd_ep_arm.map(|(_, c, _)| &c.program).or(parsed.epilogue.as_ref()),
+        };
+        let fused_plan =
+            plan_mhc_collapsed_norm_with_options(fused_spec, fused_opts, fused_hooks, target).ok()?;
+        if !validate_abi_slots_with_scalars(&fused_plan.formal_abi, &operands, &results, mhc_scalars, target) {
+            return None;
+        }
+        if options.accurate {
+            set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+        }
+
+        Some(Replacement::new(
+            anchor_id,
+            replaced_nodes,
+            "rime.mhc_collapsed_norm",
+            attrs,
+            operands,
+            results,
+            estimated_saved_seconds,
+        ))
+    };
+
+    let has_formed = new_formed.is_some();
+    let has_downstream = new_fwd_ep.is_some() || new_bwd_cot.is_some();
+    let order: &[(bool, bool)] = match (has_formed, has_downstream) {
+        (true, true) => &[(true, true), (true, false), (false, true)],
+        (true, false) => &[(true, false)],
+        (false, true) => &[(false, true)],
+        (false, false) => &[],
+    };
+    for &(use_formed, use_downstream) in order {
+        if let Some(rep) = build_candidate(use_formed, use_downstream)
+            && admit(&rep)
+        {
+            return Some(rep);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1999,70 +2430,6 @@ fn try_fuse_mhc_stream_mix_squares(
         attrs,
         operands,
         results,
-        estimated_saved_seconds,
-    ))
-}
-
-fn try_hook_mhc_collapsed_bwd(
-    ctx: RowHookCtx<'_>,
-    anchor_id: NodeId,
-    orig_attrs: &[(String, AttrVal)],
-    dstreams_val: ValueId,
-    parted_grid: &TileGrid,
-) -> Option<Replacement> {
-    let RowHookCtx { graph, index, target, options, claimed } = ctx;
-    if !opt_attr_bool(orig_attrs, "backward", false)? {
-        return None;
-    }
-    let streams = orig_attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        ("streams", AttrVal::I64(s)) if *s >= 1 => u32::try_from(*s).ok(),
-        _ => None,
-    })?;
-    if !parted_grid.cols.is_multiple_of(u64::from(streams)) {
-        return None;
-    }
-
-    let (region, compiled) = compile_parted_row_hook(
-        graph,
-        index,
-        target,
-        claimed,
-        anchor_id,
-        dstreams_val,
-        parted_grid,
-        streams,
-    )?;
-
-    let anchor_node = graph.node(anchor_id);
-    let mut operands = graph.bound_slots(&anchor_node.operands);
-    operands.extend(compiled.sides.iter().cloned());
-
-    // Hooked `rime.mhc_collapsed_norm` backward ABI (`rows/pointwise.rs:730-757`):
-    // omits unhooked `p_dstreams` (slot 0) and emits `[dpre, (dw_partials), hook_outs...]`.
-    let mut results = graph.bound_slots(&anchor_node.results[1..]);
-    results.extend(compiled.outputs.iter().cloned());
-
-    let hook_outs = vec!["parted"; compiled.outputs.len()].join(",");
-    let mut attrs = orig_attrs.to_vec();
-    attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
-    attrs.push(("hook_outs".to_owned(), AttrVal::Str(hook_outs)));
-
-    let mut replaced_nodes = vec![anchor_id];
-    replaced_nodes.extend(&region.nodes);
-
-    let estimated_saved_seconds = row_hook_saved_seconds(
-        graph,
-        index,
-        target,
-        dstreams_val,
-        &compiled.sides,
-        &region.region_set,
-    );
-    if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
-        return None;
-    }
-    Some(Replacement::new(
-        anchor_id, replaced_nodes, "rime.mhc_collapsed_norm", attrs, operands, results,
         estimated_saved_seconds,
     ))
 }
