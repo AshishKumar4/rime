@@ -1920,7 +1920,7 @@ fn radix_sort_keys_descending_and_stability() {
             assert!(!kernel.ptx_text.contains("bar.sync"), "{label} must use 0 barriers");
             assert!(kernel.ptx_text.contains("shfl.sync"), "{label} must use warp shuffles");
             if let Some(block) = expect_block {
-                assert_eq!(kernel.formal_abi.block_dims[0], block, "{label} block width");
+                assert_eq!(kernel.formal_abi.required_block[0], block, "{label} block width");
             }
             let out_elems = sort.lines * sort.pass.left(sort.length);
             let mut memory = vec![
@@ -2047,6 +2047,23 @@ fn radix_sort_keys_descending_and_stability() {
                 verify_warp_bitonic(&label, sort, facts, (k_in.clone(), v_in.clone()), (&want_k, &want_v), None);
             }
         }
+
+        // Oversized multi-run grid exceeding `BLOCK/32 * CUDA_MAX_GRID_X` grows warps up to the
+        // hardware `max_threads_per_block` ceiling (e.g. `10` warps = `320` threads on 1024-thread SM).
+        let huge_runs = 10 * u64::from(crate::codegen::abi::CUDA_MAX_GRID_X);
+        let k_wide_grid = emit_sort(
+            &Sort {
+                of: of_f32.to_vec(),
+                lines: huge_runs,
+                length: 256,
+                pass: Pass { from: 1, to: 256, keep: 8 },
+                before: before_desc,
+            },
+            &sm90a,
+        )
+        .expect("oversized warp-bitonic grid should grow past BLOCK up to max_threads_per_block");
+        assert_eq!(k_wide_grid.formal_abi.smem_bytes, 0);
+        assert_eq!(k_wide_grid.formal_abi.required_block[0], 320);
     }
 
     // 6. Verify bitonic, warp-bitonic, and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).

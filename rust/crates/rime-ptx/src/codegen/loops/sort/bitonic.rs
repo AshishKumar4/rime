@@ -10,7 +10,7 @@
 
 use super::super::math::Bank;
 use super::super::write::{moved_as, moved_in, place};
-use super::super::{Binary, Compare, Node, Ty};
+use super::super::{BLOCK, Binary, Compare, Node, Ty};
 use super::{Moved, OWN, Pass, SHARED, Sort, Sorter};
 use crate::codegen::abi::CUDA_MAX_GRID_X;
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -176,7 +176,32 @@ pub(super) const fn bitonic_shared_bytes(tile: u64, bytes: u64, n: u64, packed_b
     (second + n * packed_bytes).next_multiple_of(128)
 }
 
-/// Plans single-run bitonic sort or `keep == 1` argmin/argmax reduction when applicable for `sort`.
+/// Packs `runs` subgroup/warp runs (`group_lanes <= 32` lanes/run) into a CTA of `warps * 32`
+/// threads: prefers up to `BLOCK / 32` warps for balanced occupancy, growing up to the hardware
+/// `max_block_threads / 32` limit when needed so large grids still fit `CUDA_MAX_GRID_X`.
+fn pack_subgroup_threads(runs: u64, group_lanes: u64, max_block_threads: u64, max_grid: u64) -> Option<u64> {
+    let hw_max_warps = max_block_threads / 32;
+    if hw_max_warps == 0 {
+        return None;
+    }
+    let preferred_warps = hw_max_warps.min(BLOCK / 32);
+    let runs_per_warp = 32 / group_lanes;
+    let needed_warps = runs.div_ceil(runs_per_warp);
+    let min_warps_for_grid = u128::from(runs).div_ceil(u128::from(max_grid) * u128::from(runs_per_warp));
+    let warps = needed_warps
+        .min(preferred_warps)
+        .max(u64::try_from(min_warps_for_grid).ok()?)
+        .max(1);
+    if warps > hw_max_warps {
+        return None;
+    }
+    let threads = warps * 32;
+    let runs_per_block = threads / group_lanes;
+    (runs.div_ceil(runs_per_block) <= max_grid).then_some(threads)
+}
+
+/// Plans single-run bitonic sort, subgroup/warp register bitonic sort, or `keep == 1` argmin/argmax
+/// reduction when applicable for `sort`.
 pub(super) fn plan_bitonic(
     sort: &Sort,
     inside: bool,
@@ -192,20 +217,14 @@ pub(super) fn plan_bitonic(
     let max_grid = u64::from(CUDA_MAX_GRID_X);
     let max_smem = u64::from(facts.max_smem_bytes);
     let max_block_threads = u64::from(facts.max_threads_per_block);
-    let max_warps = max_block_threads.min(256) / 32;
-    if max_warps == 0 {
+    let preferred_warps = (max_block_threads.min(BLOCK)) / 32;
+    if preferred_warps == 0 {
         return None;
     }
-    let max_keep_one_threads = max_warps * 32;
+    let max_keep_one_threads = (1u64 << preferred_warps.ilog2()) * 32;
     if keep == 1 && to < u16::MAX as u64 {
         if to < 32 {
-            // Pack `32 / to` short runs per warp (up to `max_warps` warps/CTA) so oversized line
-            // counts (e.g. `[2^31, 2]`) stay well below `CUDA_MAX_GRID_X` and honor `max_threads_per_block`.
-            let per_warp = 32 / to;
-            let warps = runs.div_ceil(per_warp).clamp(1, max_warps);
-            let threads = warps * 32;
-            let per_block = threads / to;
-            if runs.div_ceil(per_block) <= max_grid {
+            if let Some(threads) = pack_subgroup_threads(runs, to, max_block_threads, max_grid) {
                 return Some(BitonicPlan { rk, tile: threads, threads, smem_bytes: 0, mode: BitonicMode::KeepOne });
             }
         } else if runs <= max_grid {
@@ -223,18 +242,14 @@ pub(super) fn plan_bitonic(
             }
         }
     }
-    // Zero-SMEM, zero-barrier subgroup/warp register bitonic sort for `2 <= to <= 256` (e.g.
+    // Zero-SMEM, zero-barrier subgroup/warp register bitonic sort for `2 <= to < 32 * OWN` (e.g.
     // 8..256-expert MoE `top_k` routing and Stage 2 vocab `top_k` merges): packs multiple runs per
-    // CTA up to `max_warps` warps for 100% occupancy.
-    if (2..=256).contains(&to) {
-        let group_lanes = to.min(32);
-        let runs_per_warp = 32 / group_lanes;
-        let warps = runs.div_ceil(runs_per_warp).clamp(1, max_warps);
-        let threads = warps * 32;
-        let runs_per_block = threads / group_lanes;
-        if runs.div_ceil(runs_per_block) <= max_grid {
-            return Some(BitonicPlan { rk, tile: threads, threads, smem_bytes: 0, mode: BitonicMode::Warp });
-        }
+    // CTA up to `BLOCK / 32` warps (or hardware `max_threads_per_block` when needed to fit grid).
+    if to >= 2
+        && to < 32 * OWN
+        && let Some(threads) = pack_subgroup_threads(runs, to.min(32), max_block_threads, max_grid)
+    {
+        return Some(BitonicPlan { rk, tile: threads, threads, smem_bytes: 0, mode: BitonicMode::Warp });
     }
     if !(to >= 32 * OWN || runs == 1) || runs > max_grid {
         return None;
