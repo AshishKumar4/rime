@@ -5365,27 +5365,33 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
-        let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            top_k: 100,
-            emit_indices: true,
-            emit_values: true,
-            has_keep: false,
-            mask_output: false,
-            uses_pdl: pdl,
-            threads_per_block: 0,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "rows_s4_top_k_mask_k100",
-            &tkm_k,
-            sm,
-            &tkm_k.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
+        for (tag, top_k, emit_iv, has_keep, mask_output) in [
+            ("rows_s4_top_k_mask_k100", 100u32, true, false, false),
+            ("rows_s4_topk_radix_masked_bf16", 128u32, false, true, false),
+            ("rows_s4_topk_radix_mask_u8", 128u32, false, true, true),
+        ] {
+            let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                top_k,
+                emit_indices: emit_iv,
+                emit_values: emit_iv,
+                has_keep,
+                mask_output,
+                uses_pdl: pdl,
+                threads_per_block: 0,
+            })
+            .unwrap();
+            check_clean_cubin(
+                tag,
+                &tkm_k,
+                sm,
+                &tkm_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         for (tag, op, excl, rev, chunked) in [
             ("rows_s4_prefix_scan_add_rev", PrefixScanOp::Add, true, true, true),
