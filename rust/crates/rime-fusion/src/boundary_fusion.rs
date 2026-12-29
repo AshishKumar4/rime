@@ -612,7 +612,8 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
             | "accurate" | "uses_pdl" => {
                 let AttrVal::Bool(_) = v else { return None };
             }
-            "requested_tile_m" | "requested_tile_n" | "requested_tile_k" | "requested_stages" => {
+            "requested_tile_m" | "requested_tile_n" | "requested_tile_k" | "requested_stages"
+            | "inplace_side" => {
                 let AttrVal::I64(_) = v else { return None };
             }
             "requested_splits" if !grouped => {

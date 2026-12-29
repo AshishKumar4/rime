@@ -760,9 +760,16 @@ fn build_gmm_abi_and_params(
     };
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M_out, N_out]` and the groups.
+        let side_arg_start = declared.arg_specs.len() as u8;
         let rows = Extent::of(if has_gather { gather_arg_idx } else { 0 }, 0);
         let cols = Extent { arg: 1, dim: w_n_dim, div: halved };
         hooked.declare(&mut declared, Extents { rows, cols, groups })?;
+        allowed_aliases.extend(hooked.element_aliases(
+            side_arg_start,
+            declared.arg_specs,
+            declared.ret_specs,
+            call.scatter,
+        ));
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M_src, K]`, W's `[N, K]` (`hooked::Read`), K
     // A's, however W lies (packed words, or as [K, N]).
@@ -6767,6 +6774,7 @@ fn plan_grouped_tgmm_internal(
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[G, N, K]`: its rows A's columns,
         // its columns B's, its groups the offsets' count less one.
+        let side_arg_start = arg_specs.len() as u8;
         let mut declared = Declared {
             params: &mut params,
             param_roles: &mut param_roles,
@@ -6776,6 +6784,12 @@ fn plan_grouped_tgmm_internal(
         };
         let groups = DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 };
         hooked.declare(&mut declared, Extents { rows, cols, groups })?;
+        allowed_aliases.extend(hooked.element_aliases(
+            side_arg_start,
+            &arg_specs,
+            &ret_specs,
+            false,
+        ));
     }
     // An operand's program's sides over its own rows and columns: dY's `[M, N]` (its own rows where a table
     // gathers them), X's `[M_src, K]`, each by its group (`tgmm_reads`).
@@ -7067,6 +7081,7 @@ fn plan_tgmm_pair<'a>(
         ScalarParamRule::Fixed(req.k),
     ]);
     if let Some(hooked) = hooks.epilogue() {
+        let side_arg_start = arg_specs.len() as u8;
         let mut declared = Declared {
             params: &mut params,
             param_roles: &mut param_roles,
@@ -7075,6 +7090,12 @@ fn plan_tgmm_pair<'a>(
             ret_specs: &mut ret_specs,
         };
         hooked.declare(&mut declared, Extents { rows, cols, groups: groups_dim })?;
+        allowed_aliases.extend(hooked.element_aliases(
+            side_arg_start,
+            &arg_specs,
+            &ret_specs,
+            false,
+        ));
     }
 
     let scratch_specs = vec![FormalScratchSpec {

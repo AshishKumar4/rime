@@ -6,7 +6,8 @@
 //! their addresses loaded once.
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit, mma_dtype_mask,
+    AliasRule, DimConstraint, FormalBufferSpec, FormalParamRole, ScalarParamRule, dtype_bit,
+    mma_dtype_mask,
 };
 use crate::codegen::gemm::epilogue::{emit_accumulated, emit_epilogue_elem_f32, emit_gated_pair_f32};
 use crate::codegen::gemm::plan::{
@@ -17,7 +18,7 @@ use crate::codegen::hooks::emit::{
     KEPT, Run, SUM, Site, col_vector_sides, defect, emit_load_col_side_vec, emit_store,
     emit_stored_address, emit_where, emit_where_preloaded, held_over, register,
 };
-use crate::codegen::hooks::{Dtype, Extent, Kind, Program, Value};
+use crate::codegen::hooks::{Axis, Dtype, Extent, Index, Kind, Program, Value};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::BufferDType;
@@ -607,6 +608,53 @@ impl<'a> Hooked<'a> {
             declared.scalar_rules.push(ScalarParamRule::Any);
         }
         Ok(())
+    }
+
+    /// Optional in-place alias rules (`ret[0]` onto epilogue `side[s]`) for sides whose elements
+    /// map 1:1 to `ret[0]` with identical rank, dimensions, and dtype.
+    ///
+    /// Safe whenever each element is stored at its own coordinates (`!scatter`) and `ret[0]` is a
+    /// direct non-summed, non-quantized store of output 0: every kernel evaluates an element's
+    /// hook (including all side reads) before storing `ret[0]` at that coordinate.
+    pub fn element_aliases(
+        &self,
+        side_arg_start: u8,
+        arg_specs: &[FormalBufferSpec],
+        ret_specs: &[FormalBufferSpec],
+        scatter: bool,
+    ) -> Vec<AliasRule> {
+        if self.role != Role::Epilogue || scatter {
+            return Vec::new();
+        }
+        let Some(ret0) = ret_specs.first() else {
+            return Vec::new();
+        };
+        let Some(out0) = self.program.outputs().first() else {
+            return Vec::new();
+        };
+        if out0.summed.is_some() || ret0.dtype_mask != dtype_bit(out0.dtype.buffer()) {
+            return Vec::new();
+        }
+        let expected_index = match ret0.rank {
+            Some(2) => Index::ELEMENT,
+            Some(3) => Index { group: true, row: Axis::EACH, col: Axis::EACH },
+            _ => return Vec::new(),
+        };
+        self.program
+            .sides()
+            .iter()
+            .enumerate()
+            .filter_map(|(s, side)| {
+                let arg_index = side_arg_start.checked_add(u8::try_from(s).ok()?)?;
+                let spec = arg_specs.get(usize::from(arg_index))?;
+                (side.index == expected_index
+                    && side.dtype == out0.dtype
+                    && spec.rank == ret0.rank
+                    && spec.dims == ret0.dims
+                    && spec.dtype_mask == ret0.dtype_mask)
+                    .then_some(AliasRule { arg_index, ret_index: 0, required: false })
+            })
+            .collect()
     }
 
     /// Whether the program fits the product `req` names, as the kernel hands it its lanes and stores its first
