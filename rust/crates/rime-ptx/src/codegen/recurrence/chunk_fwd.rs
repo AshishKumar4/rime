@@ -2903,15 +2903,19 @@ fn plan_chunk_wu_bwd_internal(
     let req = spec.req;
     let mut layout = derive_chunk_wu_bwd_layout(req.decay, req.key_dim, req.value_dim, spec.reads)?;
     let uses_tma = uses_chunk_tma(facts.family, spec);
-    // On Hopper TMA keywise decay, keep `G` in its own dedicated tile past `f1_off` whenever it
-    // fits so `K/V/dW/dU/G` load in one overlapped `INIT` TMA batch and `G` is never reloaded from
-    // global memory a second time.
+    // On Hopper TMA keywise decay, keep `G` in its own dedicated tile past `f1_off` only when
+    // doing so preserves SMEM-limited CTA/SM occupancy (at `Dk=Dv=128`, keeping `G` pushes SMEM
+    // from 98 KiB = 2 CTAs/SM to 130 KiB = 1 CTA/SM, halving latency hiding across `gram::emit`
+    // and `gram::pull` for far more cost than one L2 TMA reload of `G`).
     if uses_tma && matches!(req.decay, DecayKind::PerKeyDim) {
         let gk_off = align_up(layout.total_bytes, 1024);
         let gk_bytes = align_up(CHUNK * req.key_dim * 4, 1024);
-        if gk_off + gk_bytes <= facts.max_smem_bytes {
+        let new_total = gk_off + gk_bytes;
+        if new_total <= facts.max_smem_bytes
+            && (facts.max_smem_bytes / new_total) >= (facts.max_smem_bytes / layout.total_bytes)
+        {
             layout.gk_off = gk_off;
-            layout.total_bytes = gk_off + gk_bytes;
+            layout.total_bytes = new_total;
         }
     }
     if layout.total_bytes > facts.max_smem_bytes {
@@ -6459,6 +6463,17 @@ mod tests {
                 "{sm:?} taped DqDh SMEM {} should drop sharply vs raw {}",
                 taped_dq.formal_abi.smem_bytes, raw_dq.formal_abi.smem_bytes
             );
+            // Keywise `ChunkWuBwd` at Dk=Dv=128 preserves 2 CTAs/SM occupancy on 228 KiB Hopper/Blackwell.
+            let mut wub_req = wu_spec(sm, DecayKind::PerKeyDim, 4096, 128, 128);
+            wub_req.req.batch = 1;
+            wub_req.req.num_heads = 32;
+            wub_req.requested_key_heads = 32;
+            let wub_plan = plan_recurrence_chunk_wu_bwd_with_facts(wub_req, facts).unwrap();
+            assert!(
+                wub_plan.formal_abi.smem_bytes * 2 <= facts.max_smem_bytes,
+                "{sm:?} KDA cwu_bwd SMEM {} must preserve 2 CTAs/SM on {}",
+                wub_plan.formal_abi.smem_bytes, facts.max_smem_bytes
+            );
         }
 
         // 2. Full emulated execution parity on Hopper (4D TMA + wgmma) and Ampere/Blackwell
@@ -6553,26 +6568,38 @@ mod tests {
                 ..wu_spec(sm, DecayKind::PerKeyDim, t as u32, dk as u32, dv as u32)
             };
 
-            // Wu (with key_tape=true emits W, U, A, and pre-scaled kg)
-            let wu_k = emit_recurrence_chunk_fwd_wu_ptx(mk_wu(true)).unwrap();
-            let (mut n, mut b) = with_table(
-                &["p_k", "p_v", "p_beta", "p_g"],
-                vec![laid_k.clone(), laid_v.clone(), laid_beta.clone(), laid_g.clone()],
-            );
-            let wu_out = n.len();
-            n.extend(["p_w", "p_u", "p_a", "p_kg"]);
-            b.extend([
-                vec![0u8; ROWS * t * dk * 2],
-                vec![0u8; ROWS * t * dv * 2],
-                vec![0u8; ROWS * t * c * 2],
-                vec![0u8; ROWS * t * dk * 2],
-            ]);
-            let wu_res = launch(&wu_k, [chunks_n as u32, ROWS as u32, 1], &n, b);
+            // Wu untaped vs Wu(key_tape=true): W, U, and inverse must match bit-for-bit.
+            let run_wu = |key_tape: bool| {
+                let wu_k = emit_recurrence_chunk_fwd_wu_ptx(mk_wu(key_tape)).unwrap();
+                let (mut n, mut b) = with_table(
+                    &["p_k", "p_v", "p_beta", "p_g"],
+                    vec![laid_k.clone(), laid_v.clone(), laid_beta.clone(), laid_g.clone()],
+                );
+                let out = n.len();
+                n.extend(["p_w", "p_u", "p_a"]);
+                b.extend([
+                    vec![0u8; ROWS * t * dk * 2],
+                    vec![0u8; ROWS * t * dv * 2],
+                    vec![0u8; ROWS * t * c * 2],
+                ]);
+                if key_tape {
+                    n.push("p_kg");
+                    b.push(vec![0u8; ROWS * t * dk * 2]);
+                }
+                let res = launch(&wu_k, [chunks_n as u32, ROWS as u32, 1], &n, b);
+                (out, res)
+            };
+            let (wu_raw_at, wu_raw) = run_wu(false);
+            let (wu_out, wu_res) = run_wu(true);
+            assert_eq!(wu_res[wu_out], wu_raw[wu_raw_at], "{sm:?} p={packed} Wu(key_tape) W drift");
+            assert_eq!(wu_res[wu_out + 1], wu_raw[wu_raw_at + 1], "{sm:?} p={packed} Wu(key_tape) U drift");
+            assert_eq!(wu_res[wu_out + 2], wu_raw[wu_raw_at + 2], "{sm:?} p={packed} Wu(key_tape) A drift");
+            let (w_raw, u_raw) = (wu_raw[wu_raw_at].clone(), wu_raw[wu_raw_at + 1].clone());
             let (w_bytes, u_bytes, kg_bytes) =
                 (wu_res[wu_out].clone(), wu_res[wu_out + 1].clone(), wu_res[wu_out + 3].clone());
 
-            // H untaped vs H taped (consuming kg with terminal g_last only)
-            let run_h = |key_tape: bool, k_in: Vec<u8>| {
+            // H untaped (using untaped Wu's W/U) vs H taped (consuming kg with terminal g_last only)
+            let run_h = |key_tape: bool, k_in: Vec<u8>, w_in: Vec<u8>, u_in: Vec<u8>| {
                 let mut s = h_spec(sm, DecayKind::PerKeyDim, t as u32, dk as u32, dv as u32);
                 s.requested_chunks = req_chunks;
                 s.key_tape = key_tape;
@@ -6583,7 +6610,7 @@ mod tests {
                 let (_, [gx, gy]) = state_blocks_and_grid(&kern, ROWS as u32);
                 let (mut n, mut b) = with_table(
                     &["p_k", "p_w", "p_u", "p_g", "p_h0"],
-                    vec![k_in, w_bytes.clone(), u_bytes.clone(), laid_g.clone(), f32_bytes(&h0)],
+                    vec![k_in, w_in, u_in, laid_g.clone(), f32_bytes(&h0)],
                 );
                 let at = n.len();
                 n.extend(["p_h_chunks", "p_v_new", "p_h_final"]);
@@ -6595,33 +6622,65 @@ mod tests {
                 let out = launch(&kern, [gx, gy, 1], &n, b);
                 (out[at].clone(), out[at + 1].clone(), out[at + 2].clone())
             };
-            let (hc_raw, vn_raw, hf_raw) = run_h(false, laid_k.clone());
-            let (hc_kg, vn_kg, hf_kg) = run_h(true, kg_bytes.clone());
+            let (hc_raw, vn_raw, hf_raw) = run_h(false, laid_k.clone(), w_raw, u_raw);
+            let (hc_kg, vn_kg, hf_kg) = run_h(true, kg_bytes.clone(), w_bytes.clone(), u_bytes.clone());
             assert_close(&format!("{sm:?} p={packed} H_c"), &read_f32s(&hc_kg), &read_f32s(&hc_raw), 2e-3);
             assert_close(&format!("{sm:?} p={packed} V_new"), &read_bf16s(&vn_kg), &read_bf16s(&vn_raw), 2e-3);
             assert_close(&format!("{sm:?} p={packed} H_final"), &read_f32s(&hf_kg), &read_f32s(&hf_raw), 2e-3);
 
-            // O with score_tape=true + query_tape=true (emits O, scores, and pre-scaled qg)
-            let o_spec = ChunkRecurrenceBwdSpec {
-                score_tape: true,
-                query_tape: true,
-                req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkOutput, ..mk_wu(false).req },
-                ..mk_wu(false)
+            // O untaped on (hc_raw, vn_raw) vs O(score_tape, query_tape) on (hc_kg, vn_kg), plus
+            // pinned bv < dv (grid.z = 2) query-only O(score_tape=false, query_tape=true).
+            let run_o = |score_tape: bool, query_tape: bool, req_bv: u32, vn_in: Vec<u8>, hc_in: Vec<u8>| {
+                let o_spec = ChunkRecurrenceBwdSpec {
+                    score_tape,
+                    query_tape,
+                    req: RecurrencePlanRequest {
+                        kind: RecurrenceKernelKind::ChunkOutput,
+                        requested_value_block: req_bv,
+                        ..mk_wu(false).req
+                    },
+                    ..mk_wu(false)
+                };
+                let o_k = emit_recurrence_chunk_fwd_o_ptx(o_spec).unwrap();
+                let gz = if req_bv > 0 { dv as u32 / req_bv } else { 1 };
+                let (mut n, mut b) = with_table(
+                    &["p_q", "p_k", "p_v_new", "p_h_chunks", "p_g"],
+                    vec![laid_q.clone(), laid_k.clone(), vn_in, hc_in, laid_g.clone()],
+                );
+                let at = n.len();
+                n.push("p_out");
+                b.push(vec![0u8; ROWS * t * dv * 2]);
+                if score_tape {
+                    n.push("p_scores");
+                    b.push(vec![0u8; ROWS * t * c * 2]);
+                }
+                if query_tape {
+                    n.push("p_qg");
+                    b.push(vec![0u8; ROWS * t * dk * 2]);
+                }
+                let res = launch(&o_k, [chunks_n as u32, ROWS as u32, gz], &n, b);
+                (at, res)
             };
-            let o_k = emit_recurrence_chunk_fwd_o_ptx(o_spec).unwrap();
-            let (mut n, mut b) = with_table(
-                &["p_q", "p_k", "p_v_new", "p_h_chunks", "p_g"],
-                vec![laid_q.clone(), laid_k.clone(), vn_kg.clone(), hc_kg.clone(), laid_g.clone()],
+            let (o_raw_at, o_raw) = run_o(false, false, 0, vn_raw.clone(), hc_raw.clone());
+            let (o_at, o_res) = run_o(true, true, 0, vn_kg.clone(), hc_kg.clone());
+            assert_close(
+                &format!("{sm:?} p={packed} O"),
+                &read_bf16s(&o_res[o_at]),
+                &read_bf16s(&o_raw[o_raw_at]),
+                3e-3,
             );
-            let o_at = n.len();
-            n.extend(["p_out", "p_scores", "p_qg"]);
-            b.extend([
-                vec![0u8; ROWS * t * dv * 2],
-                vec![0u8; ROWS * t * c * 2],
-                vec![0u8; ROWS * t * dk * 2],
-            ]);
-            let o_res = launch(&o_k, [chunks_n as u32, ROWS as u32, 1], &n, b);
             let (scores_bytes, qg_bytes) = (o_res[o_at + 1].clone(), o_res[o_at + 2].clone());
+            let (o_qonly_at, o_qonly) = run_o(false, true, 16, vn_raw.clone(), hc_raw.clone());
+            assert_close(
+                &format!("{sm:?} p={packed} O(bv=16,qg)"),
+                &read_bf16s(&o_qonly[o_qonly_at]),
+                &read_bf16s(&o_raw[o_raw_at]),
+                3e-3,
+            );
+            assert_eq!(
+                o_qonly[o_qonly_at + 1], qg_bytes,
+                "{sm:?} p={packed} O(bv=16, query_tape only) p_qg slot 1 mismatch"
+            );
 
             // BwdDqDh untaped vs BwdDqDh taped (consuming qg, kg, scores, and terminal g_last only)
             let run_dqdh = |taped: bool| {
