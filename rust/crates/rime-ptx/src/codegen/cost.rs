@@ -11357,8 +11357,8 @@ mod tests {
             .unwrap();
         assert_eq!(plain_k2_plan.splits, 1, "plain BF16 128x4096x256 must keep splits=1: {plain_k2_plan:?}");
         for (g, k, n, each, want_decoded) in [
-            (4u32, 512u32, 128u32, 16u32, false),
-            (4, 512, 128, 4096, true),
+            (4u32, 2048u32, 768u32, 16u32, false),
+            (4, 2048, 768, 4096, true),
             (32, 2048, 768, 16, false),
             (32, 2048, 768, 4096, true),
         ] {
