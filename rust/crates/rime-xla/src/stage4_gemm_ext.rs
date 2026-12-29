@@ -263,8 +263,11 @@ impl Stage4GemmExtPlan {
                 for dim in [batch, m, n, k] {
                     write_wire(&mut out, dim)?;
                 }
-                for flag in [a_km, b_kn, accumulate, accurate] {
-                    write_wire(&mut out, flag)?;
+                write_wire(&mut out, accumulate)?;
+                write_wire(&mut out, accurate)?;
+                let layout_flags = u8::from(*a_km) | (u8::from(*b_kn) << 1);
+                if layout_flags != 0 {
+                    out.push(layout_flags);
                 }
             }
         }
@@ -318,19 +321,31 @@ impl Stage4GemmExtPlan {
                     has_bias,
                 }
             }
-            TAG_BATCHED_GEMM => Stage4GemmExtKind::BatchedGemm {
-                dtype: cur.read_wire()?,
-                output_dtype: cur.read_wire()?,
-                epilogue: cur.read_wire()?,
-                batch: cur.read_u32()?,
-                m: cur.read_u32()?,
-                n: cur.read_u32()?,
-                k: cur.read_u32()?,
-                a_km: cur.read_bool()?,
-                b_kn: cur.read_bool()?,
-                accumulate: cur.read_bool()?,
-                accurate: cur.read_bool()?,
-            },
+            TAG_BATCHED_GEMM => {
+                let dtype = cur.read_wire()?;
+                let output_dtype = cur.read_wire()?;
+                let epilogue = cur.read_wire()?;
+                let batch = cur.read_u32()?;
+                let m = cur.read_u32()?;
+                let n = cur.read_u32()?;
+                let k = cur.read_u32()?;
+                let accumulate = cur.read_bool()?;
+                let accurate = cur.read_bool()?;
+                let (a_km, b_kn) = if cur.remaining() > 0 {
+                    let flags = cur.read_u8()?;
+                    if flags == 0 || flags > 3 {
+                        return Err(XlaError::Wire(format!(
+                            "invalid BatchedGemm layout trailer 0x{flags:02x}"
+                        )));
+                    }
+                    ((flags & 1) != 0, (flags & 2) != 0)
+                } else {
+                    (false, false)
+                };
+                Stage4GemmExtKind::BatchedGemm {
+                    dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
+                }
+            }
             other => {
                 return Err(XlaError::Wire(format!(
                     "unknown Stage4GemmExtKind tag {other}"
@@ -1067,6 +1082,49 @@ mod tests {
                 has_inplace_accumulator: false,
             };
             assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)));
+        }
+
+        // Legacy RXE4 tag 4 wire compatibility: default `mk x nk` omits the packed layout trailer
+        // byte; non-default layouts append 1 byte; non-canonical 0x00 and invalid > 0x03 trailers
+        // are rejected cleanly.
+        let mk_nk = Stage4GemmExtPlan {
+            target_sm: TargetSm::Sm103a,
+            max_smem_bytes: 232_448,
+            sm_count: 160,
+            uses_pdl: false,
+            kind: Stage4GemmExtKind::BatchedGemm {
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                batch: 2,
+                m: 64,
+                n: 64,
+                k: 64,
+                a_km: false,
+                b_kn: false,
+                accumulate: true,
+                accurate: false,
+            },
+        };
+        let legacy_bytes = mk_nk.encode().unwrap();
+        let dec_legacy = Stage4GemmExtPlan::decode(&legacy_bytes).unwrap();
+        assert_eq!(dec_legacy, mk_nk);
+        let mut km_kn = mk_nk;
+        if let Stage4GemmExtKind::BatchedGemm { ref mut a_km, ref mut b_kn, .. } = km_kn.kind {
+            *a_km = true;
+            *b_kn = true;
+        }
+        let trailer_bytes = km_kn.encode().unwrap();
+        assert_eq!(trailer_bytes.len(), legacy_bytes.len() + 1);
+        assert_eq!(*trailer_bytes.last().unwrap(), 0x03);
+        assert_eq!(Stage4GemmExtPlan::decode(&trailer_bytes).unwrap(), km_kn);
+        for bad_trailer in [0x00u8, 0x04u8] {
+            let mut bad_wire = legacy_bytes.clone();
+            bad_wire.push(bad_trailer);
+            assert!(
+                Stage4GemmExtPlan::decode(&bad_wire).is_err(),
+                "layout trailer 0x{bad_trailer:02x} must be rejected"
+            );
         }
     }
 }

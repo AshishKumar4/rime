@@ -4037,3 +4037,136 @@ fn read_rows(rows: GemmRows, reads: GemmReads, apart: bool) -> GemmRows {
         b_raw: reads.b.unwrap_or(rows.b_raw),
     }
 }
+
+/// Derives a complete single-CTA `GemmLaunchPlan` and MN-major SMEM swizzles `(a_km_swz, b_kn_swz)`
+/// for 3D Batched GEMM (`a_m_minor` = `A[B, K, M]`, `b_n_minor` = `B[B, K, N]`), checking each
+/// operand's physical contiguous stride (`M` / `N` vs `K`) and sizing coupled TMA or raw staging
+/// slots together through [`gemm_stages`].
+pub fn derive_batched_gemm_plan(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    (a_m_minor, b_n_minor): (bool, bool),
+) -> Result<(GemmLaunchPlan, Option<SwizzleMode>, Option<SwizzleMode>), GemmPlanError> {
+    validate_gemm_epilogue_and_scales(req, facts)?;
+    let tensor_cores = is_tensor_core_family(facts.family);
+    let a_stride_ok = gemm_row_stride_tma_aligned(req.dtype, if a_m_minor { req.m } else { req.k });
+    let b_stride_ok = gemm_row_stride_tma_aligned(req.dtype, if b_n_minor { req.n } else { req.k });
+    let can_tma_dims = facts.supports_tma
+        && a_stride_ok
+        && b_stride_ok
+        && (tensor_cores || (!a_m_minor && !b_n_minor));
+    let exec_family = if tensor_cores || can_tma_dims {
+        facts.family
+    } else if req.uses_clc {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    } else {
+        NvidiaIsaFamily::AmpereAdaMmaSync
+    };
+    let (tile_m, tile_n, cta_group, cluster_ctas, warpgroups, pingpong) =
+        derive_gemm_family_tile(req, exec_family, facts)?;
+    if cta_group != 1 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let elem_raw = RawOperand::Elements(req.dtype);
+    let lay = |tile_k: u32| -> Result<(SwizzleMode, Option<SwizzleMode>, Option<SwizzleMode>, GemmRows, u32), GemmPlanError> {
+        let swizzle = if can_tma_dims || stages_rows(req, exec_family) {
+            derive_gemm_swizzle_for_tile(exec_family, req.dtype, tile_m, tile_n, tile_k)
+        } else {
+            SwizzleMode::None
+        };
+        let a_km_swz = a_m_minor
+            .then(|| gemm_n_minor_swizzle(exec_family, req.dtype, tile_m, swizzle))
+            .flatten();
+        let b_kn_swz = b_n_minor
+            .then(|| gemm_n_minor_swizzle(exec_family, req.dtype, tile_n, swizzle))
+            .flatten();
+        let k_box_fits = gemm_tma_swizzle_legal(exec_family, req.dtype, tile_k, swizzle);
+        let a_tma_tile = can_tma_dims
+            && if a_m_minor {
+                a_km_swz.is_some_and(|s| gemm_tma_swizzle_legal(exec_family, req.dtype, tile_m, s))
+            } else {
+                k_box_fits
+            };
+        let b_tma_tile = can_tma_dims
+            && if b_n_minor {
+                b_kn_swz.is_some_and(|s| gemm_tma_swizzle_legal(exec_family, req.dtype, tile_n, s))
+            } else {
+                k_box_fits
+            };
+        // Specialized batched kernels load both operands by TMA or stage both through `Staging`.
+        let uses_tma = a_tma_tile && b_tma_tile;
+        let raw_bytes = if !uses_tma && stages_rows(req, exec_family) {
+            let (ar, ac) = if a_m_minor { (tile_k, tile_m) } else { (tile_m, tile_k) };
+            let (br, bc) = if b_n_minor { (tile_k, tile_n) } else { (tile_n, tile_k) };
+            raw_operand_bytes(elem_raw, ar, ac)?
+                .checked_add(raw_operand_bytes(elem_raw, br, bc)?)
+                .ok_or(GemmPlanError::SmemBudgetExceeded)?
+        } else {
+            0
+        };
+        let loaded = GemmRows {
+            a_tma: uses_tma,
+            b_tma: uses_tma,
+            b_n_minor: b_n_minor && tensor_cores,
+            a_raw: elem_raw,
+            b_raw: elem_raw,
+        };
+        Ok((swizzle, a_km_swz, b_kn_swz, loaded, raw_bytes))
+    };
+    let k_min = match exec_family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => req.dtype.tcgen05_k(),
+        NvidiaIsaFamily::HopperWgmmaTma => req.dtype.wgmma_k(),
+        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+            req.dtype.mma_sync_k()
+        }
+    };
+    let mut tile_k = derive_gemm_tile_k(req, exec_family)?;
+    let (swizzle, a_km_swz, b_kn_swz, loaded, raw_bytes) = loop {
+        let lay_res = lay(tile_k)?;
+        let tile = (tile_m, tile_n, tile_k, cta_group, cluster_ctas);
+        let probe = GemmPlanRequest { requested_stages: 0, ..req };
+        if gemm_stages(probe, exec_family, facts, tile, warpgroups, false, lay_res.3, lay_res.4, 1).is_ok()
+            || req.requested_tile_k > 0
+            || tile_k < 2 * k_min
+        {
+            break lay_res;
+        }
+        tile_k /= 2;
+    };
+    let tile = (tile_m, tile_n, tile_k, cta_group, cluster_ctas);
+    let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
+    let (splits, active_ctas, grid_block_n, takes_turns) =
+        gemm_grid(req, exec_family, facts, tile, false, false)?;
+    let (tmem_turns, tmem_columns) =
+        gemm_tmem(req, exec_family, facts, tile_n, tile_k, takes_turns)?;
+    let (stages, stage_stride_bytes, base_smem) =
+        gemm_stages(req, exec_family, facts, tile, warpgroups, false, loaded, raw_bytes, splits)?;
+    Ok((
+        GemmLaunchPlan {
+            family: facts.family,
+            tile_m,
+            tile_n,
+            tile_k,
+            stages,
+            cluster_ctas,
+            uses_cta_group_2: false,
+            warpgroups,
+            threads_per_block,
+            stage_stride_bytes,
+            smem_bytes: base_smem,
+            tmem_columns,
+            tmem_turns,
+            grid_block_n,
+            pingpong,
+            persistent: false,
+            uses_clc: false,
+            uses_tma: loaded.a_tma,
+            b_uses_tma: loaded.b_tma,
+            splits,
+            swizzle,
+            active_ctas,
+        },
+        a_km_swz,
+        b_kn_swz,
+    ))
+}

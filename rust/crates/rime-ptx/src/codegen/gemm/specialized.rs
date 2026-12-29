@@ -31,8 +31,8 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, RawOperand, derive_gemm_plan, gemm_n_minor_swizzle,
-    gemm_row_stride_tma_aligned, gemm_stage_trailer_bytes, next_tmem_pow2, raw_operand_bytes,
+    GemmPlanRequest, GemmScaleMode, RawOperand, derive_batched_gemm_plan, derive_gemm_plan,
+    gemm_n_minor_swizzle, gemm_stage_trailer_bytes, next_tmem_pow2, raw_operand_bytes,
 };
 use crate::codegen::gemm::ring::{WsRing, emit_coalesced_row_stores};
 use crate::codegen::sync_check::Ring;
@@ -2181,13 +2181,14 @@ fn batched_mn_swizzles(
     spec: BatchedGemmSpec,
     plan: GemmLaunchPlan,
 ) -> (Option<SwizzleMode>, Option<SwizzleMode>) {
+    let exec_family = plan.exec_family();
     let a_km_swz = spec
         .a_km
-        .then(|| gemm_n_minor_swizzle(plan.family, spec.dtype, plan.tile_m, plan.swizzle))
+        .then(|| gemm_n_minor_swizzle(exec_family, spec.dtype, plan.tile_m, plan.swizzle))
         .flatten();
     let b_kn_swz = spec
         .b_kn
-        .then(|| gemm_n_minor_swizzle(plan.family, spec.dtype, plan.tile_n, plan.swizzle))
+        .then(|| gemm_n_minor_swizzle(exec_family, spec.dtype, plan.tile_n, plan.swizzle))
         .flatten();
     (a_km_swz, b_kn_swz)
 }
@@ -2244,96 +2245,11 @@ pub fn plan_batched_gemm_with_facts(
         requested_stages: 0,
         requested_splits: 0,
     };
-    let mut plan = one_tile(req, derive_gemm_plan(req, facts)?);
-    let exec_family = plan.exec_family();
-    if plan.uses_cta_group_2 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
-    let (mut a_km_swz, mut b_kn_swz) = batched_mn_swizzles(spec, plan);
-    let a_tma_ok = if spec.a_km {
-        a_km_swz.is_some() && gemm_row_stride_tma_aligned(spec.dtype, spec.m)
-    } else {
-        gemm_row_stride_tma_aligned(spec.dtype, spec.k)
-    };
-    let b_tma_ok = if spec.b_kn {
-        b_kn_swz.is_some() && gemm_row_stride_tma_aligned(spec.dtype, spec.n)
-    } else {
-        gemm_row_stride_tma_aligned(spec.dtype, spec.k)
-    };
-    let want_tma = facts.supports_tma
-        && a_tma_ok
-        && b_tma_ok
-        && !(matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma) && (spec.a_km || spec.b_kn));
-    let recompute_staged = |p: &mut GemmLaunchPlan| -> Result<(), GemmPlanError> {
-        p.uses_tma = false;
-        p.b_uses_tma = false;
-        let a_bytes = spec
-            .dtype
-            .checked_tile_bytes(p.tile_m * p.tile_k)
-            .ok_or(GemmPlanError::SmemBudgetExceeded)?;
-        let b_bytes = spec
-            .dtype
-            .checked_tile_bytes(p.tile_n * p.tile_k)
-            .ok_or(GemmPlanError::SmemBudgetExceeded)?;
-        let staged_tc = matches!(
-            exec_family,
-            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-        );
-        let raw_bytes = if staged_tc {
-            let (ar, ac) = if spec.a_km { (p.tile_k, p.tile_m) } else { (p.tile_m, p.tile_k) };
-            let (br, bc) = if spec.b_kn { (p.tile_k, p.tile_n) } else { (p.tile_n, p.tile_k) };
-            raw_operand_bytes(RawOperand::Elements(spec.dtype), ar, ac)?
-                .checked_add(raw_operand_bytes(RawOperand::Elements(spec.dtype), br, bc)?)
-                .ok_or(GemmPlanError::SmemBudgetExceeded)?
-        } else {
-            0
-        };
-        let stride = checked_align_up(
-            a_bytes
-                .checked_add(b_bytes)
-                .and_then(|v| v.checked_add(raw_bytes))
-                .ok_or(GemmPlanError::SmemBudgetExceeded)?,
-            1024,
-        )
-        .ok_or(GemmPlanError::SmemBudgetExceeded)?;
-        let trailer = gemm_stage_trailer_bytes(2);
-        let max_stages = facts
-            .max_smem_bytes
-            .saturating_sub(trailer)
-            .checked_div(stride)
-            .unwrap_or(0)
-            .min(4);
-        if max_stages < 2 {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        p.stages = max_stages;
-        p.stage_stride_bytes = stride;
-        p.smem_bytes = stride * max_stages + gemm_stage_trailer_bytes(max_stages);
-        Ok(())
-    };
-    if !want_tma {
-        if let Err(err) = recompute_staged(&mut plan) {
-            if plan.tile_k < 32 {
-                return Err(err.into());
-            }
-            let mut half = one_tile(
-                req,
-                derive_gemm_plan(GemmPlanRequest { requested_tile_k: plan.tile_k / 2, ..req }, facts)?,
-            );
-            if half.uses_cta_group_2 {
-                return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-            }
-            recompute_staged(&mut half)?;
-            plan = half;
-            let swz = batched_mn_swizzles(spec, plan);
-            a_km_swz = swz.0;
-            b_kn_swz = swz.1;
-        }
-    } else {
-        // Batched GEMM uses scalar global stores rather than Hopper's dense TMA output staging buffer.
-        plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
-    }
+    let (plan, a_km_swz, b_kn_swz) =
+        derive_batched_gemm_plan(req, facts, (spec.a_km, spec.b_kn))?;
+    let mut plan = one_tile(req, plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
+    let exec_family = plan.exec_family();
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let spec_key = format!(
@@ -3730,12 +3646,18 @@ mod tests {
         }
 
         // Hopper FP8 `km x kn`: WGMMA requires K-major SMEM for FP8, so `Staging` transposes both
-        // M-minor A and N-minor B into K-minor swizzled SMEM with `uses_tma == false`.
-        {
-            let (batch, m, n, k) = (2usize, 64usize, 64usize, 64usize);
+        // M-minor A and N-minor B into K-minor swizzled SMEM with `uses_tma == false` (also cover
+        // odd K=1025 with aligned M=N=64 on B300 FP8 TMA, H100 BF16 TMA, and H100 FP8 staged).
+        for (target_sm, dtype, k, expect_tma) in [
+            (TargetSm::Sm90a, MmaDType::F8E4M3, 64usize, false),
+            (TargetSm::Sm90a, MmaDType::F8E4M3, 1025usize, false),
+            (TargetSm::Sm103a, MmaDType::F8E4M3, 1025usize, true),
+            (TargetSm::Sm90a, MmaDType::Bf16, 1025usize, true),
+        ] {
+            let (batch, m, n) = (2usize, 64usize, 64usize);
             let spec = BatchedGemmSpec {
-                target_sm: TargetSm::Sm90a,
-                dtype: MmaDType::F8E4M3,
+                target_sm,
+                dtype,
                 output_dtype: GemmOutputDType::F32,
                 epilogue: GemmEpilogue::Plain,
                 batch: batch as u32,
@@ -3748,26 +3670,60 @@ mod tests {
                 uses_pdl: false,
                 accurate: false,
             };
-            let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             let planned = plan_batched_gemm_with_facts(spec, facts).unwrap();
             let plan = planned.launch_plan.unwrap();
             let gk = emit_batched_gemm_ptx_with_facts(spec, facts).unwrap();
-            assert!(!gk.uses_tma, "Hopper FP8 km x kn must stage+transpose without TMA");
-            let a_u8: Vec<u8> = (0..batch * k * m)
-                .map(|i| f32_to_e4m3fn_satfinite((((i * 5 + 3) % 13) as f32 - 6.0) * 0.25))
-                .collect();
-            let b_u8: Vec<u8> = (0..batch * k * n)
-                .map(|i| f32_to_e4m3fn_satfinite((((i * 7 + 1) % 11) as f32 - 5.0) * 0.25))
-                .collect();
-            let params = vec![
-                ("p_a", ParamVal::Buf(0)),
-                ("p_b", ParamVal::Buf(1)),
+            assert_eq!(gk.uses_tma, expect_tma, "{target_sm} {dtype:?} k={k} km x kn TMA mismatch");
+            let elem_bytes = if dtype == MmaDType::Bf16 { 2u32 } else { 1u32 };
+            let (a_bytes, b_bytes, a_f64, b_f64): (Vec<u8>, Vec<u8>, Vec<f64>, Vec<f64>) =
+                if dtype == MmaDType::Bf16 {
+                    let a_f32 = mk_mat(batch * k * m, 5);
+                    let b_f32 = mk_mat(batch * k * n, 9);
+                    (
+                        bf16_bytes(&a_f32),
+                        bf16_bytes(&b_f32),
+                        a_f32.iter().map(|&v| v as f64).collect(),
+                        b_f32.iter().map(|&v| v as f64).collect(),
+                    )
+                } else {
+                    let a_u8: Vec<u8> = (0..batch * k * m)
+                        .map(|i| f32_to_e4m3fn_satfinite((((i * 5 + 3) % 13) as f32 - 6.0) * 0.25))
+                        .collect();
+                    let b_u8: Vec<u8> = (0..batch * k * n)
+                        .map(|i| f32_to_e4m3fn_satfinite((((i * 7 + 1) % 11) as f32 - 5.0) * 0.25))
+                        .collect();
+                    let af = a_u8.iter().map(|&b| e4m3fn_to_f32(b) as f64).collect();
+                    let bf = b_u8.iter().map(|&b| e4m3fn_to_f32(b) as f64).collect();
+                    (a_u8, b_u8, af, bf)
+                };
+            let mut params = if gk.uses_tma {
+                let mk_tma = |arg: usize, buf: usize, [batches, rows, cols]: [usize; 3]| {
+                    let tma = &gk.formal_abi.tma_expectations[arg];
+                    ParamVal::Tma3d {
+                        buf,
+                        batches: batches as u32,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        box_rows: tma.box_dim[1],
+                        box_cols: tma.box_dim[0],
+                        elem_bytes,
+                    }
+                };
+                vec![
+                    ("tmap_a", mk_tma(0, 0, [batch, k, m])),
+                    ("tmap_b", mk_tma(1, 1, [batch, k, n])),
+                ]
+            } else {
+                vec![("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1))]
+            };
+            params.extend([
                 ("p_out", ParamVal::Buf(2)),
                 ("p_batch", ParamVal::U32(batch as u32)),
                 ("p_m", ParamVal::U32(m as u32)),
                 ("p_n", ParamVal::U32(n as u32)),
                 ("p_k", ParamVal::U32(k as u32)),
-            ];
+            ]);
             let grid = [
                 (n as u32).div_ceil(plan.tile_n),
                 (m as u32).div_ceil(plan.tile_m),
@@ -3779,7 +3735,7 @@ mod tests {
                 gk.threads_per_block,
                 gk.smem_bytes,
                 &params,
-                vec![a_u8.clone(), b_u8.clone(), vec![0u8; batch * m * n * 4]],
+                vec![a_bytes, b_bytes, vec![0u8; batch * m * n * 4]],
             );
             let got = read_f32s(&res.buffers[2]);
             for b in 0..batch {
@@ -3787,13 +3743,12 @@ mod tests {
                     for c in 0..n {
                         let mut exp = 0.0f64;
                         for kk in 0..k {
-                            exp += (e4m3fn_to_f32(a_u8[(b * k + kk) * m + r]) as f64)
-                                * (e4m3fn_to_f32(b_u8[(b * k + kk) * n + c]) as f64);
+                            exp += a_f64[(b * k + kk) * m + r] * b_f64[(b * k + kk) * n + c];
                         }
                         let actual = got[(b * m + r) * n + c] as f64;
                         assert!(
-                            (actual - exp).abs() < 1e-3,
-                            "Sm90a FP8 km x kn mismatch at ({b},{r},{c}): got {actual} vs {exp}"
+                            (actual - exp).abs() < 1e-2,
+                            "{target_sm} {dtype:?} k={k} km x kn mismatch at ({b},{r},{c}): got {actual} vs {exp}"
                         );
                     }
                 }
