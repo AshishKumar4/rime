@@ -128,9 +128,7 @@ impl Releases {
                     scratch += span.bytes;
                 }
             }
-            let mut req_roots = inputs;
-            req_roots.insert(root(anchor));
-            let required_when_dropped = req_roots.into_iter().filter_map(|id| {
+            let required_when_dropped = inputs.into_iter().filter_map(|id| {
                 let span = &spans[*by_root.get(&id)?];
                 // A dependency which is itself recomputed must keep the
                 // original version for this replay as well.
@@ -619,9 +617,13 @@ mod tests {
         let mut relv = Releases::new(&sv, &tv, &mv, &speeds).expect("build releases view anchor");
         assert_eq!(relv.cuts.len(), 2, "expected deferred p0 and replayed p1");
         assert_eq!(relv.cuts[0].anchor, 7, "p0 must select within-view tensor 7 as its anchor");
-        for cut in &mut relv.cuts {
-            cut.proposal = Some(0);
-        }
+        let before_v = evaluate_peak(&relv.problem, &vec![false; relv.cuts.len()]).expect("before view-anchor peak");
+        assert_eq!(before_v.peak_bytes, (4 << 20) + (64 << 10));
+        assert!(relv.advance((1 << 20) + (64 << 10), 0).expect("advance view-anchor cuts"));
+        assert!(
+            relv.cuts.iter().all(|c| c.proposal == Some(0)),
+            "advance must select both deferred p0 and replayed p1 without falsely pinning anchor t2"
+        );
         relv.install(&mut sv, &mut tv, &mut mv, 0);
         assert_no_use_before_def(&sv, &tv, &[0]);
         let p2_pos = sv.iter().position(|s| matches!(&s.action, Action::Launch(k) if k.name == "p2")).unwrap();
@@ -637,6 +639,13 @@ mod tests {
         assert!(
             sv[p2_pos + 1..].iter().all(|s| !s.reads.contains(&2) && !s.reads.contains(&7)),
             "old root 2 and old view 7 must have zero post-p2 uses so old storage dies before peak"
+        );
+        let after_v_rel = Releases::new(&sv, &tv, &mv, &speeds).expect("after view-anchor releases");
+        let after_v = evaluate_peak(&after_v_rel.problem, &vec![false; after_v_rel.cuts.len()]).expect("after view-anchor peak");
+        assert_eq!(
+            after_v.peak_bytes,
+            3 << 20,
+            "selecting both cuts must reduce realized live peak from 4 MiB + 64 KiB to 3 MiB"
         );
 
         // 3. Exact brute-force oracle verification of `cover()` at `at = 10` across shared inputs,
