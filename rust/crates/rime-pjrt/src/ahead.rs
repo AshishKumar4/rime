@@ -843,11 +843,16 @@ impl Times {
             }
         }
         // Then what is early as late as it can be: over before whatever has to wait for it, and an exchange before the next.
-        // It may take twice as long as it is thought to, as an exchange seldom has all of a link.
+        // An exchange may take twice as long as it is thought to, as it seldom has all of a link; compute steps run
+        // serially on the compute stream so pulling them back by 2x would only hoist them across prior compute and bloat peak memory.
         let kernels: Vec<usize> = (0..steps.len()).filter(|nth| !early[*nth] && !is_exchange[*nth]).collect();
         let mut needed = vec![f64::INFINITY; steps.len()];
         for nth in (0..steps.len()).rev() {
-            let mut last = needed[nth] - 2.0 * takes[nth];
+            let mut last = if is_exchange[nth] {
+                needed[nth] - 2.0 * takes[nth]
+            } else {
+                needed[nth]
+            };
             if is_beside(nth) {
                 // The kernel that runs by then may have all of the device until it is over, so this one goes before it.
                 let begun = kernels.partition_point(|kernel| begins[*kernel] <= last);
