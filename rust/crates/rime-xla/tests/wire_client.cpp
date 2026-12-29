@@ -30,6 +30,10 @@ int main(int argc, char** argv) {
       reinterpret_cast<int32_t (*)(const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
           dlsym(handle, "rime_xla_rewrite_computation"));
   assert(api.valid() && api.rewrite_computation != nullptr);
+  // A table of the members before `plan_region_standalone`, by position, is no table of this client's.
+  assert(!(rime::xla_wire::RimeXlaApi{api.abi_version, api.plan_region, api.compile_kernel, api.free_buf,
+                                      api.rewrite_computation}
+               .valid()));
   assert(api.abi_version() == RIME_XLA_ABI_VERSION);
   assert(dlsym(handle, "rime_xla_cubin_cache_get") != nullptr);
   assert(dlsym(handle, "rime_xla_cubin_cache_put") != nullptr);
