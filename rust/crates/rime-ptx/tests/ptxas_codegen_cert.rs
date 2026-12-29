@@ -790,6 +790,20 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
+        // Genuine single-stage sparse `spans+bits` (`L_MF_CHK` at `stages == 1`) where a second stage
+        // (`225 KiB`) exceeds `sm_80`'s `163 KiB` SMEM budget.
+        if label == "attn_fwd_fa2_d64_sm80" {
+            let st1_label = "attn_fwd_sparse_st1_d256_sm80";
+            let st1_spec = AttentionCodegenSpec {
+                symbol: format!("rime_{st1_label}"), block_q: 64, block_kv: 128, head_dim: 256, value_dim: 128,
+                stages: 1, surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd, heads: 8,
+                    spans: Some(KeySpans { runs: 2, ids: true, bits: true }), ..AttentionSurface::default()
+                }, ..spec.clone()
+            };
+            let generated = emit_attention_ptx(&st1_spec).unwrap_or_else(|e| panic!("emit {st1_label}: {e}"));
+            check_clean_cubin(st1_label, &generated, sm, &st1_spec.symbol, ptxas, &scratch, &mut report);
+        }
         // On a Blackwell tile of 128 keys, a row's every score in registers beside what each key adds: packed documents'
         // bits of its keys (Dew's packed bf16 heads of 64, row 20043), and a key's and a separable bias's terms.
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) && !g2 {
@@ -820,7 +834,7 @@ ptxas: &Path, version: Version) -> Report {
         // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys; each packed row's
         // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
         // each its own scales of its query and keys, quantized.
-        if g2 || stages == 1 {
+        if g2 {
             return report;
         }
         let decoding = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, ..AttentionSurface::default() };
@@ -947,6 +961,7 @@ ptxas: &Path, version: Version) -> Report {
                 symbol: format!("rime_{label}"),
                 block_q: 64,
                 value_dim: hd / 2,
+                stages: stages.max(2),
                 gqa_ratio: 8,
                 surface,
                 kv_splits: splits,
@@ -959,7 +974,7 @@ ptxas: &Path, version: Version) -> Report {
         // Absorbed MLA: queries and keys 576 wide whose leading 512 are the values, one key head for 16 query heads, as
         // the planner tiles it: a prefill, and a decode over head-major pages of 64 keys split, each CTA a part of 256 of
         // the values (`value_parts`) read from its keys' tile (`values_share_keys`).
-        if cluster == 1 {
+        if cluster == 1 && stages >= 2 {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let prefill = AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillForward,
