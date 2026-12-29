@@ -596,13 +596,28 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 target_sm,
                 dtype,
                 output_dtype,
+                batch: None,
                 m: 256,
                 k: 256,
+                a_km: false,
                 accumulate,
                 uses_pdl: false,
                 requested_tile: 0,
             };
             kernels.push(("syrk", emit_syrk_ptx(syrk).expect("syrk")));
+            let syrk_batched_km = SyrkSpec {
+                target_sm,
+                dtype,
+                output_dtype,
+                batch: Some(3),
+                m: 256,
+                k: 256,
+                a_km: true,
+                accumulate,
+                uses_pdl: false,
+                requested_tile: 0,
+            };
+            kernels.push(("syrk_batched_km", emit_syrk_ptx(syrk_batched_km).expect("syrk_batched_km")));
             let batched = BatchedGemmSpec {
                 target_sm,
                 dtype,

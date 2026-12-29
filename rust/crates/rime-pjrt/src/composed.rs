@@ -16,7 +16,7 @@ use rime_xla::loops::{BLOCK, sort_passes};
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
-use crate::kernel::{admits_single_group_tgmm, kernel_order, on_tensor_cores};
+use crate::kernel::{admits_single_group_tgmm, kernel_order, on_tensor_cores, symmetric_dot_layout};
 use crate::number::{Class, Element, Number};
 use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Origin, Program, Scatter, Shape, Unary, Value};
 
@@ -2506,7 +2506,10 @@ impl Maker<'_> {
             return None;
         };
         let (x, y, out) = (self.shape(*a), self.shape(*b), self.shape(*result));
-        if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
+        if !on_tensor_cores(dot, &x, &y, &out)
+            || kernel_order(dot, x.dims.len(), y.dims.len()).is_some()
+            || symmetric_dot_layout(dot, *a, *b, x.dims.len()).is_some()
+        {
             return None;
         }
         let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
