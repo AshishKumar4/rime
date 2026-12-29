@@ -2271,3 +2271,47 @@ fn graph_fill_nodes_support_4_2_and_1_byte_aligned_spans() {
     drop((graph, buf));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let mut other = gpu.stream().unwrap();
+    let buf = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    stream.synchronize().unwrap();
+
+    // Immediately after a submission, `stream.mark()` reuses the submission's tail event without
+    // allocating a second CUDA event, even while event creation is refused.
+    driver.hold(handle);
+    buf.write(&mut stream, &[7u8; 16]).unwrap();
+    driver.refuse_events(true);
+    let reused = stream.mark().expect("mark right after submission must reuse tail event");
+    driver.refuse_events(false);
+
+    // Enqueueing a stream wait (`after`) invalidates tail reuse so `mark()` allocates a fresh event.
+    let other_mark = other.mark().unwrap();
+    stream.after(&other_mark).unwrap();
+    let refused = sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY;
+    driver.refuse_events(true);
+    assert_driver_error(stream.mark().map(drop), refused);
+    driver.refuse_events(false);
+
+    reused.wait().unwrap();
+    let got: Vec<u8> = buf.to_host(&mut stream).unwrap();
+    assert_eq!(got, [7u8; 16]);
+
+    // A stream-ordered pool allocation also invalidates tail reuse so `mark()` never precedes it.
+    driver.hold(handle);
+    buf.write(&mut stream, &[9u8; 16]).unwrap();
+    let fresh = gpu.uninitialized(&mut stream, BufferDType::U8, &[256]).unwrap();
+    driver.refuse_events(true);
+    assert_driver_error(stream.mark().map(drop), refused);
+    driver.refuse_events(false);
+    driver.finish(handle);
+    stream.synchronize().unwrap();
+    let got2: Vec<u8> = buf.to_host(&mut stream).unwrap();
+    assert_eq!(got2, [9u8; 16]);
+    drop((fresh, buf));
+    driver.assert_no_misuse();
+}

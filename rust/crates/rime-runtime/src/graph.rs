@@ -575,10 +575,10 @@ impl Rendezvous {
     fn enqueue(&self, rank: usize, run: &Run, nth: usize) -> Result<(), DriverError> {
         let exec = &run.executables[nth];
         exec.context.bind_to_thread()?;
-        let queue = self.queues[rank].lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self.queues[rank].lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: each caller retains its run, leases and graph lock until
         // this component has submitted its work.
-        unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw().cu_stream()) }.result()
+        unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw_for_enqueue().cu_stream()) }.result()
     }
 
     fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, members: &Participants) -> Result<(), RuntimeError> {
