@@ -1551,14 +1551,16 @@ impl Placer<'_> {
         steps: &mut Vec<Step>,
         assembly: &mut stacks::Assembly,
     ) -> Result<(), Error> {
-        let updates = work.updates();
+        let updates = work.required_updates();
         let Work { reads, writes, doing, folded } = work;
         if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
             return Ok(());
         }
         let mut from = self.all(&reads);
         let mut to = self.all(&writes);
-        // Where a result is wanted that updates something else, that is there first.
+        // Where a result is wanted that MUST update something else, that is there first.
+        // Optional aliases (`required == false`) execute cleanly with separate buffers when
+        // placement could not share storage (for example, an undonated parameter).
         for (write, read) in updates {
             if from[read] != to[write] {
                 steps.push(Step::copy(from[read], to[write]));
