@@ -751,11 +751,11 @@ fn try_split_row_norm(
                 let (bare_k, bare_split) = plan_gemm_launch(target, bare_req, bare_opts, hooks_bare)?;
                 let fused_secs = gemm_product_seconds_for(
                     &fused_req, fused_k.launch_plan.as_ref()?, &target,
-                    eff_b_kn, hooks_fused, prod.epilogue_scales.has_b_column_scales, fused_split,
+                    eff_b_kn, hooks_fused, prod.epilogue_scales, prod.scatter, fused_split,
                 ).ok()?;
                 let bare_secs = gemm_product_seconds_for(
                     &bare_req, bare_k.launch_plan.as_ref()?, &target,
-                    prod.b_kn, hooks_bare, prod.epilogue_scales.has_b_column_scales, bare_split,
+                    prod.b_kn, hooks_bare, prod.epilogue_scales, prod.scatter, bare_split,
                 ).ok()?;
                 let replace_idx = usize::from(!prod.is_a);
                 let mut operands: Vec<SlotShape> = node

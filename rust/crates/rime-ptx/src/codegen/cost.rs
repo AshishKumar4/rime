@@ -2627,39 +2627,13 @@ pub fn gemm_product_seconds(
     hooks: Hooks<'_>,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    gemm_product_seconds_for(req, plan, facts, b_kn, hooks, false, pair)
+    gemm_product_seconds_for(req, plan, facts, b_kn, hooks, Default::default(), false, pair)
 }
 
-/// [`gemm_product_seconds`] carrying `has_b_column_scales` so Blackwell epilogue drain pricing
-/// matches `persistent::blackwell_smem_epilogue` on scaled F8E4M3 outputs.
-pub fn gemm_product_seconds_for(
-    req: &GemmPlanRequest,
-    plan: &GemmLaunchPlan,
-    facts: &NvidiaTargetFacts,
-    b_kn: bool,
-    hooks: Hooks<'_>,
-    has_b_column_scales: bool,
-    pair: bool,
-) -> Result<Option<f64>, GemmPlanError> {
-    gemm_product_seconds_for_scattered(
-        req,
-        plan,
-        facts,
-        b_kn,
-        hooks,
-        crate::codegen::gemm::epilogue::GemmEpilogueScales {
-            has_b_column_scales,
-            ..Default::default()
-        },
-        false,
-        pair,
-    )
-}
-
-/// [`gemm_product_seconds_for`] also carrying full `epilogue_scales` and `is_scattered` so
-/// scaled or scattered residual quotes match emission and planner ranking.
+/// [`gemm_product_seconds`] carrying full `epilogue_scales` and `is_scattered` so scaled or
+/// scattered residual quotes match emission and planner ranking.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_product_seconds_for_scattered(
+pub fn gemm_product_seconds_for(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
@@ -2712,6 +2686,8 @@ fn product_price<E>(
         residual_side: (!pair).then_some(ep_info.pure_residual_side).flatten(),
         residual_vec_fallback: !pair
             && !ep_info.has_input_scales
+            && !product.scale_mode.is_per_step()
+            && !product.kind.is_tgmm()
             && (ep_info.has_epilogue_hook || hooks.epilogue.is_some()),
     };
     let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(

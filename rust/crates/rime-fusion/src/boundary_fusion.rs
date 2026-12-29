@@ -1013,7 +1013,7 @@ impl SwigluQuantFusion {
         let (planned, is_split) = plan_gemm_launch(target, req, launch_opts, hooks)?;
         gemm_product_seconds_for(
             &req, planned.launch_plan.as_ref()?, &target, self.fused_b_kn, hooks,
-            launch_opts.epilogue_scales.has_b_column_scales, is_split,
+            launch_opts.epilogue_scales, launch_opts.scatter, is_split,
         )
         .ok()
     }
