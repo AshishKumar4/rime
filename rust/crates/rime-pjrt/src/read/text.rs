@@ -550,11 +550,12 @@ impl<'t, 'm> Parser<'t, 'm> {
 
     /// The attributes between braces, by their names.
     fn dict(&mut self) -> Result<Vec<(String, AttrId)>, Malformed> {
+        let before = self.module.attrs.len();
         let id = self.attr()?;
         if !matches!(self.module.attrs[id], Attr::Dict(_)) {
             return self.error("a dictionary");
         }
-        if id + 1 == self.module.attrs.len() {
+        if id >= before && id + 1 == self.module.attrs.len() {
             let Some(Attr::Dict(items)) = self.module.attrs.pop() else { unreachable!() };
             return Ok(items);
         }
@@ -1300,30 +1301,42 @@ mod tests {
 
     #[test]
     fn cached_tensors_and_dicts_match_uncached_parsing() {
-        // Repeated simple tensors (including nested `>>`), encoded/complex tensors bypassing the
-        // fast-path cache, aliased vs inline op attr dicts, and escaped/unescaped strings.
+        // Consecutive aliased `<#d>` dicts immediately after `#d` (must not pop `#d`), inline `{}`
+        // dict pop, repeated simple tensors, encoded/complex bypass, and `ty()` nested `tuple<...>`.
         let src = r#"
           #d = {k = "a\nb", plain = "ok"}
-          %0 = "op.a"() {x = 1 : i64} : () -> tuple<tensor<2x?xf32>, tensor<2x?xf32>>
-          %1 = "op.b"(%0) <#d> : (tuple<tensor<2x?xf32>, tensor<2x?xf32>>) -> tensor<2x?xf32>
-          %2 = "op.c"(%1) : (tensor<2x?xf32>) -> tensor<2x?xf32, #sdy.sharding<@m, [{}, {}]>>
+          %0 = "op.a"() <#d> : () -> tensor<2x?xf32>
+          %1 = "op.b"(%0) <#d> : (tensor<2x?xf32>) -> tensor<2x?xf32>
+          %2 = "op.c"(%1) {x = 1 : i64, t = tuple<tensor<2x?xf32>, tensor<2x?xf32>>} : (tensor<2x?xf32>) -> tensor<2x?xf32, #sdy.sharding<@m, [{}, {}]>>
           %3 = "op.d"(%2) : (tensor<2x?xf32, #sdy.sharding<@m, [{}, {}]>>) -> tensor<complex<f32>>
         "#;
         let m = read(src).expect("module parses");
         assert_eq!(m.ops.len(), 4);
-        // op.b's result shares the exact interned TypeId with the tuple's two elements.
+        // Both consecutive <#d> ops keep exact escaped/unescaped entries without dangling #d.
+        for op_i in [0usize, 1] {
+            let k_attr = m.ops[op_i].attrs.iter().find(|(k, _)| k == "k").expect("k attr").1;
+            let p_attr = m.ops[op_i].attrs.iter().find(|(k, _)| k == "plain").expect("plain attr").1;
+            assert_eq!(m.attrs[k_attr], Attr::String("a\nb".into()));
+            assert_eq!(m.attrs[p_attr], Attr::String("ok".into()));
+        }
+        // Repeated simple tensor<2x?xf32> shares the exact interned TypeId, including inside tuple<...>.
+        let t_a = m.values[m.ops[0].results[0]];
         let t_b = m.values[m.ops[1].results[0]];
-        let Type::Tuple(items) = &m.types[m.values[m.ops[0].results[0]]] else {
-            panic!("expected tuple");
-        };
-        assert_eq!(items.as_slice(), &[t_b, t_b]);
+        assert_eq!(t_a, t_b);
+        let t_attr = m.ops[2].attrs.iter().find(|(k, _)| k == "t").expect("t attr").1;
+        let Attr::Type(tuple_ty) = m.attrs[t_attr] else { panic!("expected type attr") };
+        let Type::Tuple(items) = &m.types[tuple_ty] else { panic!("expected tuple type") };
+        assert_eq!(items.as_slice(), &[t_a, t_a]);
+        // Standalone lone_type exercises nested `>>` right after a cached tensor.
+        let mut lone_mod = Module::default();
+        let lone_tuple = Parser::new("tuple<tensor<2x?xf32>, tensor<2x?xf32>>", &mut lone_mod)
+            .and_then(Parser::lone_type)
+            .expect("lone tuple parses");
+        assert!(matches!(lone_tuple, Type::Tuple(ref elems) if elems.len() == 2 && elems[0] == elems[1]));
         // Encoded tensor must stay distinct from unencoded tensor<2x?xf32>.
         let t_c = m.values[m.ops[2].results[0]];
-        assert_ne!(t_b, t_c);
+        assert_ne!(t_a, t_c);
         assert!(matches!(m.types[t_c], Type::Tensor { encoded: true, .. }));
-        // Aliased dict #d on op.b preserves escaped and unescaped string values.
-        let k_attr = m.ops[1].attrs.iter().find(|(k, _)| k == "k").expect("k attr").1;
-        assert_eq!(m.attrs[k_attr], Attr::String("a\nb".into()));
         // Invalid simple-looking tensor must never poison cache.
         assert!(read("%0 = \"a\"() : () -> tensor<tensor>").is_err());
     }

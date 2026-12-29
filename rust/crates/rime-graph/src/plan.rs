@@ -52,17 +52,23 @@ pub(super) fn with_waits(program: &Program, waits: Vec<Vec<usize>>) -> Result<Pl
     place_users(program, users(program)?, waits)
 }
 
+struct WorkspaceTensor {
+    tensor: usize,
+    bytes: u64,
+    least: u64,
+}
+
 /// Packs workspace offsets with precomputed `waits` without solving Dinic's lower bound, for
 /// candidate comparison where only `(offsets, bytes)` are used.
 pub(super) fn pack_with_waits(program: &Program, waits: &[Vec<usize>]) -> Result<(Vec<u64>, u64), PlanError> {
     let users = users(program)?;
     let tensors = workspace_tensors(program, &users)?;
-    let sizes: Vec<(usize, u64)> = tensors.iter().map(|&(t, (bytes, _))| (t, bytes)).collect();
+    let sizes: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.bytes)).collect();
     let after = lifetimes(waits, &users, &sizes);
     pack(program.tensors.len(), sizes, &after)
 }
 
-fn workspace_tensors(program: &Program, users: &[Vec<usize>]) -> Result<Vec<(usize, (u64, u64))>, PlanError> {
+fn workspace_tensors(program: &Program, users: &[Vec<usize>]) -> Result<Vec<WorkspaceTensor>, PlanError> {
     let mut tensors = Vec::new();
     for (tensor, memory) in program.tensors.iter().enumerate() {
         let Memory::Workspace { bytes, least } = *memory else {
@@ -72,21 +78,21 @@ fn workspace_tensors(program: &Program, users: &[Vec<usize>]) -> Result<Vec<(usi
             return Err(PlanError::Least { tensor });
         }
         if bytes > 0 && !users[tensor].is_empty() {
-            let sizes = aligned(bytes)
+            let (bytes, least) = aligned(bytes)
                 .zip(aligned(least))
                 .ok_or(PlanError::TooLarge)?;
-            tensors.push((tensor, sizes));
+            tensors.push(WorkspaceTensor { tensor, bytes, least });
         }
     }
     // As they come into use.
-    tensors.sort_by_key(|&(tensor, _)| users[tensor][0]);
+    tensors.sort_by_key(|t| users[t.tensor][0]);
     Ok(tensors)
 }
 
 fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
     let tensors = workspace_tensors(program, &users)?;
-    let least: Vec<(usize, u64)> = tensors.iter().map(|&(t, (_, least))| (t, least)).collect();
-    let sizes: Vec<(usize, u64)> = tensors.iter().map(|&(t, (bytes, _))| (t, bytes)).collect();
+    let least: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.least)).collect();
+    let sizes: Vec<(usize, u64)> = tensors.iter().map(|t| (t.tensor, t.bytes)).collect();
     let after = lifetimes(&waits, &users, &sizes);
     let (offsets, bytes) = pack(program.tensors.len(), sizes, &after)?;
     let mut held = heaviest_together(&least, &after);
