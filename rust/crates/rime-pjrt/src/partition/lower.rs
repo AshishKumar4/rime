@@ -299,12 +299,38 @@ impl Writer<'_> {
                     self.know(node.results[0], held, own);
                 }
                 Op::Barrier => {
-                    let mut operands = Vec::with_capacity(node.operands.len());
-                    for (&operand, &result) in node.operands.iter().zip(&node.results) {
-                        let held = self.held(result).clone();
-                        operands.push(self.get(operand, &held)?);
+                    // Fence each operand at its incoming sharding first so no collective
+                    // (e.g. an AllGather of a replicated barrier output) can be hoisted
+                    // into an operand's defining scope before other fenced operands finish.
+                    let scope = self.innermost();
+                    let mut incoming = Vec::with_capacity(node.operands.len());
+                    let mut from_held = Vec::with_capacity(node.operands.len());
+                    let mut fenced = Vec::with_capacity(node.operands.len());
+                    for &operand in &node.operands {
+                        let held = self.held(operand).clone();
+                        let own = self.get(operand, &held)?;
+                        let shape = self.to.values[own].clone();
+                        let out = self.value(shape.element, shape.dims);
+                        incoming.push(own);
+                        from_held.push(held);
+                        fenced.push(out);
                     }
-                    self.finish(Op::Barrier, operands, &node.results);
+                    self.scopes[scope].nodes.push(Node {
+                        op: Op::Barrier,
+                        operands: incoming,
+                        results: fenced.clone(),
+                        captures: Vec::new(),
+                    });
+                    for ((&result, from), fenced_val) in node.results.iter().zip(from_held).zip(fenced) {
+                        let to = self.held(result).clone();
+                        let own = if from == to {
+                            fenced_val
+                        } else {
+                            let shape = self.from.values[result].clone();
+                            self.exchanged(scope, fenced_val, &shape, &from, &to)?
+                        };
+                        self.know(result, to, own);
+                    }
                 }
                 Op::While { condition, body } => {
                     let args = &self.from.bodies[*body].args;

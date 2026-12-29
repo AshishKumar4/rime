@@ -2596,6 +2596,30 @@ impl Dot {
         (a, b)
     }
 
+    /// Remaps operand `a` (`is_rhs == false`) or `b` (`is_rhs == true`) through an input
+    /// `Transpose { dims: perm }` when the operand's free dimensions stay in ascending order,
+    /// returning the rewritten contraction whose output layout is unchanged.
+    pub(crate) fn absorb_transpose(&self, rank_a: usize, rank_b: usize, is_rhs: bool, perm: &[usize]) -> Option<Self> {
+        let (a_free, b_free) = self.free(rank_a, rank_b);
+        let free = if is_rhs { &b_free } else { &a_free };
+        if !free.windows(2).all(|w| perm[w[0]] < perm[w[1]]) {
+            return None;
+        }
+        Some(Self {
+            batch: self
+                .batch
+                .iter()
+                .map(|&(i, j)| if is_rhs { (i, perm[j]) } else { (perm[i], j) })
+                .collect(),
+            contract: self
+                .contract
+                .iter()
+                .map(|&(i, j)| if is_rhs { (i, perm[j]) } else { (perm[i], j) })
+                .collect(),
+            ..self.clone()
+        })
+    }
+
     /// Total multiply-add count of this dot product given LHS shape `a` and result shape `to`.
     pub(crate) fn products(&self, a: &Shape, to: &Shape) -> f64 {
         let over = self.contract.iter().map(|(dim, _)| a.dims[*dim] as f64);

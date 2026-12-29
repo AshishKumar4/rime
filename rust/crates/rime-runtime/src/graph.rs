@@ -959,10 +959,10 @@ impl Graph {
             true => None,
             false => Some(ConditionKernels::load(context)?),
         };
-        let sends = PeerTables::prepare(gpu, stream, &frame, &addresses)?;
+        let sends = PeerTables::prepare(gpu, stream, &frame)?;
         let peer_writes = sends.as_ref().is_some_and(PeerTables::shared);
-        if let Some(tables) = &sends {
-            buffers.push((tables.memory.storage().clone(), peer_writes));
+        if let Some(memory) = sends.as_ref().and_then(|tables| tables.memory.as_ref()) {
+            buffers.push((memory.storage().clone(), peer_writes));
         }
         // Peer-published graphs keep a live lease in `buffers` so remote ranks' direct writes
         // stay backed across `Publication`; all other graphs lease strictly per execution.
@@ -1728,14 +1728,19 @@ impl Builder<'_> {
                     added
                 }
                 Action::Send { ref pieces, ref among } => {
-                    let table = self.tables[self.at.table];
                     let kernels = self.peer_kernels.clone().expect("a step with peer writes has its kernels");
                     let ranks = among.as_ref().map_or(1, |group| group.ranks().len() as u32);
                     let own = among.as_ref().map_or(0, |group| group.own() as u32);
-                    let skip = among.as_ref().map_or(0, |_| table + (table_words(ranks.into()) - 1) * 8);
+                    let (table0, skip) = match among {
+                        Some(_) => {
+                            let t = self.tables[self.at.table];
+                            (t, t + (table_words(ranks.into()) - 1) * 8)
+                        }
+                        None => (0, 0),
+                    };
                     let stop = self.stop;
                     let barrier = || {
-                        let params = vec![Param::U64(table), Param::U32(ranks), Param::U32(own), Param::U64(stop)];
+                        let params = vec![Param::U64(table0), Param::U32(ranks), Param::U32(own), Param::U64(stop)];
                         one_thread(kernels.barrier.clone(), params)
                     };
                     let first;
@@ -1745,9 +1750,22 @@ impl Builder<'_> {
                     } else { &waits[..] };
                     let mut sent = Vec::with_capacity(pieces.len());
                     for piece in pieces {
-                        let table = self.tables[self.at.table];
-                        self.at.table += 1;
-                        let (work, slots) = kernels.send(self.layout, piece.operand, piece.route, table, skip, [own, ranks]);
+                        let (table, local_dst) = if among.is_some() {
+                            let t = self.tables[self.at.table];
+                            self.at.table += 1;
+                            (t, None)
+                        } else {
+                            (self.layout.addresses[piece.received], Some(piece.received))
+                        };
+                        let (work, slots) = kernels.send(
+                            self.layout,
+                            piece.operand,
+                            local_dst,
+                            piece.route,
+                            table,
+                            skip,
+                            [own, ranks],
+                        );
                         let moves = given && slots.iter().any(|&slot| Slot::argument_root(&self.layout.slots, slot).is_some());
                         let patch = moves.then(|| Patch::Send { work: work.clone(), slots });
                         let added = self.launch(graph, waits, work)?;
@@ -2021,6 +2039,7 @@ impl PeerKernels {
         &self,
         layout: &Layout,
         operand: usize,
+        local_dst: Option<usize>,
         route: Route,
         table: u64,
         skip: u64,
@@ -2042,6 +2061,10 @@ impl PeerKernels {
         };
         let mut params: Vec<_> = slots.iter().map(|&slot| Param::U64(layout.addresses[slot])).collect();
         params.resize(4, Param::U64(0));
+        if let Some(dst) = local_dst {
+            debug_assert_eq!(slots.len(), 4, "local direct destination applies only to 4-input indexed sends");
+            slots.push(dst);
+        }
         params.extend([
             Param::U64(table), Param::U64(skip), Param::U32(kinds), Param::U32(per_peer),
             Param::U64(row_bytes), Param::U64(rows[0]), Param::U64(rows[1]), Param::U32(own),
@@ -2067,12 +2090,12 @@ const fn table_words(ranks: u64) -> u64 {
 struct PeerTables {
     kernels: PeerKernels,
     tables: Vec<Table>,
-    memory: Tensor,
+    memory: Option<Tensor>,
 }
 
 struct Table {
     received: usize,
-    group: Option<Communicator>,
+    group: Communicator,
     /// Only the first table of a group holds its barrier counters.
     leader: bool,
     occurrence: usize,
@@ -2083,37 +2106,39 @@ struct Table {
 
 impl PeerTables {
     fn shared(&self) -> bool {
-        self.tables.iter().any(|table| table.group.is_some())
+        !self.tables.is_empty()
     }
 
-    fn prepare(gpu: &Gpu, stream: &mut Stream, frame: &Frame, addresses: &[u64]) -> Result<Option<Self>, RuntimeError> {
-        fn collect(frame: &Frame, tables: &mut Vec<Table>, words: &mut usize) {
+    fn prepare(gpu: &Gpu, stream: &mut Stream, frame: &Frame) -> Result<Option<Self>, RuntimeError> {
+        fn collect(frame: &Frame, tables: &mut Vec<Table>, words: &mut usize, has_send: &mut bool) {
             for node in &frame.nodes {
                 match &node.action {
                     Action::Send { pieces, among } => {
+                        *has_send = true;
+                        let Some(group) = among else { continue };
                         for (index, piece) in pieces.iter().enumerate() {
                             let (_, bytes, updates) = piece.route.description();
                             let leader = index == 0;
                             tables.push(Table {
-                                received: piece.received, group: among.clone(), leader, occurrence: 0,
+                                received: piece.received, group: group.clone(), leader, occurrence: 0,
                                 moved: (bytes, updates), first: *words, address: 0,
                             });
-                            *words += match among {
-                                Some(group) if leader => table_words(group.ranks().len() as u64) as usize,
-                                Some(group) => group.ranks().len(),
-                                None => 1,
+                            *words += if leader {
+                                table_words(group.ranks().len() as u64) as usize
+                            } else {
+                                group.ranks().len()
                             };
                         }
                     }
-                    Action::Loop { body, .. } => collect(body, tables, words),
+                    Action::Loop { body, .. } => collect(body, tables, words, has_send),
                     _ => {}
                 }
             }
         }
 
-        let (mut tables, mut words) = (Vec::new(), 0);
-        collect(frame, &mut tables, &mut words);
-        if tables.is_empty() { return Ok(None); }
+        let (mut tables, mut words, mut has_send) = (Vec::new(), 0, false);
+        collect(frame, &mut tables, &mut words, &mut has_send);
+        if !has_send { return Ok(None); }
         let context = gpu.context();
         let module = Owned::new(context.clone(), context.load_module_from_ptx_src(include_str!("ragged.ptx"))?);
         let function = |name| -> Result<_, DriverError> {
@@ -2124,22 +2149,21 @@ impl PeerTables {
             barrier: function("rime_ragged_barrier")?,
             maximum: function("rime_word_maximum")?,
         };
-        let memory = gpu.uninitialized(stream, BufferDType::U64, &[words as u64])?;
-        let mut sequence = HashMap::new();
-        for table in &mut tables {
-            table.address = memory.storage().cu_deviceptr() + (table.first * size_of::<u64>()) as u64;
-            if let Some(group) = &table.group {
-                let next = sequence.entry(group.group().name).or_insert(0);
+        let memory = if words > 0 {
+            let tensor = gpu.uninitialized(stream, BufferDType::U64, &[words as u64])?;
+            let base = tensor.storage().cu_deviceptr();
+            let mut sequence = HashMap::new();
+            for table in &mut tables {
+                table.address = base + (table.first * size_of::<u64>()) as u64;
+                let next = sequence.entry(table.group.group().name).or_insert(0);
                 table.occurrence = *next;
                 *next += 1;
             }
-        }
-        let sends = Self { kernels, tables, memory };
-        if !sends.shared() {
-            let local: Vec<_> = sends.tables.iter().map(|t| addresses[t.received]).collect();
-            sends.memory.write(stream, &local)?;
-        }
-        Ok(Some(sends))
+            Some(tensor)
+        } else {
+            None
+        };
+        Ok(Some(Self { kernels, tables, memory }))
     }
 }
 
@@ -2236,7 +2260,7 @@ impl Graph {
         let publication = shared.map(|tables| {
             let mut sends = HashMap::new();
             for table in &tables.tables {
-                let Some(group) = &table.group else { continue };
+                let group = &table.group;
                 let name = group.group().name;
                 let counts = table.leader.then(|| table.address + 2 * size_of::<u64>() as u64 * group.ranks().len() as u64);
                 sends.insert((name, table.occurrence), Destination {
@@ -2283,14 +2307,12 @@ impl Graph {
 
         let mut place = || -> Result<Option<Arc<[RemoteBuffers]>>, RuntimeError> {
             let Some(tables) = shared else { return Ok(None) };
+            let memory = tables.memory.as_ref().expect("shared peer tables allocate memory");
             let mut peers = HashMap::new();
-            let mut entries = vec![0u64; tables.memory.storage().len_bytes() / size_of::<u64>()];
+            let mut entries = vec![0u64; memory.storage().len_bytes() / size_of::<u64>()];
             let mut reached = std::collections::BTreeSet::new();
             for table in &tables.tables {
-                let Some(group) = &table.group else {
-                    entries[table.first] = self.layout.addresses[table.received];
-                    continue;
-                };
+                let group = &table.group;
                 let name = group.group().name;
                 let next = table.occurrence;
                 let slot = &self.layout.slots[table.received];
@@ -2330,7 +2352,7 @@ impl Graph {
             if let Some(registered) = &prepared.registered {
                 registered.reach(&reached)?;
             }
-            tables.memory.write(stream, &entries)?;
+            memory.write(stream, &entries)?;
             // Its counts are zero before any other device can write them.
             stream.synchronize()?;
             Ok(Some(peers.into_values().map(|peer| peer.buffers.clone()).collect()))

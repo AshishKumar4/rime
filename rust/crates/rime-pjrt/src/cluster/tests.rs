@@ -27,9 +27,19 @@ fn distributed_owners_match_turns_and_release_failed_ranks() {
         thread::scope(|scope| {
             let connect = &store;
             let workers = [0, 1, 2].map(|process| scope.spawn(move || {
-                let mut target = Target { devices: vec![0], ..Target::default() };
+                let mut target = Target {
+                    devices: vec![0],
+                    memory: Some((process as u64 + 1) * 1024),
+                    device_memory: [(0i64, (process as u64 + 1) * 1024)].into_iter().collect(),
+                    ..Target::default()
+                };
                 let nodes = Processes { process, count: 3, partition: None };
                 let cluster = Cluster::connect(&mut target, nodes, connect).unwrap();
+                assert_eq!(target.memory, Some(1024));
+                assert_eq!(target.memory_of(0), Some(1024));
+                assert_eq!(target.memory_of(1), Some(2048));
+                assert_eq!(target.memory_of(2), Some(3072));
+                assert_eq!(target.memory_for(&[1, 2]).0, Some(2048));
                 let team = Team::new(&[1, 0], &target.topology, Some(&cluster), "program").unwrap();
                 (team, cluster)
             }));

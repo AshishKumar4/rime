@@ -1887,33 +1887,18 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
                 // Absorb any trailing transpose on `a` or `b` directly into `dot`'s batch/contract
                 // axes when the free axes stay in ascending order, avoiding an intermediate transpose
                 // kernel (for example `dot(convert(x), transpose(convert(w), [1, 0]))`).
-                let absorb_tail = |moves: &mut Vec<Move>,
-                                   dot: &mut Dot,
-                                   is_rhs: bool,
-                                   rank_a: usize,
-                                   rank_b: usize| {
+                let absorb_tail = |moves: &mut Vec<Move>, dot: &mut Dot, is_rhs: bool| {
                     while let Some(Move::Transpose(perm, _)) = moves.last() {
-                        let (a_free, b_free) = dot.free(rank_a, rank_b);
-                        let free = if is_rhs { &b_free } else { &a_free };
-                        let mapped_free: Vec<usize> = free.iter().map(|&d| perm[d]).collect();
-                        if !mapped_free.windows(2).all(|w| w[0] < w[1]) {
+                        let Some(remapped) = dot.absorb_transpose(rank_a, rank_b, is_rhs, perm) else {
                             break;
-                        }
-                        let Some(Move::Transpose(perm, _)) = moves.pop() else { unreachable!() };
-                        if is_rhs {
-                            for (_, j) in dot.batch.iter_mut().chain(&mut dot.contract) {
-                                *j = perm[*j];
-                            }
-                        } else {
-                            for (i, _) in dot.batch.iter_mut().chain(&mut dot.contract) {
-                                *i = perm[*i];
-                            }
-                        }
+                        };
+                        *dot = remapped;
+                        moves.pop();
                     }
                 };
                 let (mut a_moves, mut b_moves) = (a_moves, b_moves);
-                absorb_tail(&mut a_moves, &mut narrow_dot, false, rank_a, rank_b);
-                absorb_tail(&mut b_moves, &mut narrow_dot, true, rank_a, rank_b);
+                absorb_tail(&mut a_moves, &mut narrow_dot, false);
+                absorb_tail(&mut b_moves, &mut narrow_dot, true);
                 let a_narrow = replay(a_src, a_moves);
                 let b_narrow = replay(b_src, b_moves);
                 rewritten.push(Node {
@@ -2548,11 +2533,7 @@ impl Maker<'_> {
         deterministic: bool,
         origins: &mut Origins,
     ) -> Result<bool, Error> {
-        if !info.dot.batch.is_empty() || !info.b_k_major {
-            return Ok(false);
-        }
-        let a_kn_order = [&info.over[..], &info.rows].concat();
-        if matches!(Op::transpose(a_kn_order, &info.x.dims), Op::Transpose { .. }) {
+        if !crate::kernel::unbatched_k_major_dot(info.dot, info.x, info.y) {
             return Ok(false);
         }
         let extent = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|&d| shape.dims[d]).product() };
