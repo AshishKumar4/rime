@@ -60,7 +60,7 @@ where
     let weights: Vec<usize> = items.iter().map(weight).collect();
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| weights[b].cmp(&weights[a]));
-    let mut results: Vec<Option<Result<V, E>>> = if workers <= 1 {
+    let results: Vec<Option<Result<V, E>>> = if workers <= 1 {
         let mut results: Vec<Option<Result<V, E>>> = (0..items.len()).map(|_| None).collect();
         let mut first_err = usize::MAX;
         for idx in order {
@@ -104,21 +104,7 @@ where
             .map(|slot| slot.into_inner().unwrap_or_else(|e| e.into_inner()))
             .collect()
     };
-    if let Some(err) = results.iter_mut().find_map(|slot| match slot {
-        Some(Err(_)) => slot.take().and_then(Result::err),
-        _ => None,
-    }) {
-        return Err(err);
-    }
-    let mut out = Vec::with_capacity(items.len());
-    for slot in results {
-        match slot {
-            Some(Ok(v)) => out.push(v),
-            Some(Err(e)) => return Err(e),
-            None => unreachable!("every item completes when no worker returned Err"),
-        }
-    }
-    Ok(out)
+    results.into_iter().flatten().collect()
 }
 
 pub(crate) struct PlanCursor<'a> {

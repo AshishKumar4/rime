@@ -10099,6 +10099,362 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "Barrier-aliased DUS after Gather must keep Gather materialized so DUS updates x in place"
         );
     }
+
+    // 15. Linearized `apart::write_out` (lazy `same` resolution across nested counted loops) and
+    //     `Placer::direct_parts` / `Assembly::elide` (multi-bank hoisted seeds + dependent banks).
+    for mode in 0u8..3 {
+        // (a) Outer 1-turn counted loop containing an inner 2-turn DUS stack-builder whose result
+        //     becomes the outer loop's returned stack (`same` maps outer result -> inner result).
+        //     mode 0: exclusively unpacked by static slices -> `resolve_same` unrolls inner loop.
+        //     mode 1: outer result escapes in main results -> `parent_results` blocks unroll.
+        //     mode 2: non-slice `Add` consumes outer result -> `remaining` blocks unroll.
+        let mut m = Maker::new(207450 + u64::from(mode));
+        let x0 = m.param(Element::F32, &[16, 16]);
+        let bias = m.param(Element::F32, &[2, 16, 16]);
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let init_stk = m.splat(0, Element::F32, &[2, 16, 16], 0);
+        let outer_cond = m.body(&[z0, x0, init_stk]);
+        let oc_i = m.program.bodies[outer_cond].args[0];
+        let oc_lim = m.splat(outer_cond, Element::S32, &[], 1);
+        let oc_p = m.op(outer_cond, Op::Compare(Compare::Lt), &[oc_i, oc_lim], (Element::Pred, &[]));
+        m.program.bodies[outer_cond].results = vec![oc_p];
+
+        let outer_body = m.body(&[z0, x0, init_stk]);
+        let [ob_i, ob_x, _ob_stk] = m.program.bodies[outer_body].args[..] else { unreachable!() };
+        let ob_z = m.splat(outer_body, Element::S32, &[], 0);
+        let ob_one = m.splat(outer_body, Element::S32, &[], 1);
+        let ob_x_next = m.op(outer_body, Op::Unary(Unary::Negate), &[ob_x], (Element::F32, &[16, 16]));
+        let ob_init = m.splat(outer_body, Element::F32, &[2, 16, 16], 0);
+        let inner_cond = m.body(&[ob_z, ob_init]);
+        let ic_j = m.program.bodies[inner_cond].args[0];
+        let ic_lim = m.splat(inner_cond, Element::S32, &[], 2);
+        let ic_p = m.op(inner_cond, Op::Compare(Compare::Lt), &[ic_j, ic_lim], (Element::Pred, &[]));
+        m.program.bodies[inner_cond].results = vec![ic_p];
+
+        let inner_body = m.body(&[ob_z, ob_init]);
+        let [ib_j, ib_stk] = m.program.bodies[inner_body].args[..] else { unreachable!() };
+        let ib_z = m.splat(inner_body, Element::S32, &[], 0);
+        let ib_one = m.splat(inner_body, Element::S32, &[], 1);
+        let j_f = m.op(inner_body, Op::Convert, &[ib_j], (Element::F32, &[]));
+        let j_b = m.op(inner_body, Op::Broadcast { dims: vec![] }, &[j_f], (Element::F32, &[16, 16]));
+        let row2d = m.op(inner_body, Op::Binary(Binary::Add), &[ob_x_next, j_b], (Element::F32, &[16, 16]));
+        let row3d = m.op(inner_body, Op::Reshape, &[row2d], (Element::F32, &[1, 16, 16]));
+        let stk_next = m.op(
+            inner_body,
+            Op::DynamicUpdateSlice,
+            &[ib_stk, row3d, ib_j, ib_z, ib_z],
+            (Element::F32, &[2, 16, 16]),
+        );
+        let j_next = m.op(inner_body, Op::Binary(Binary::Add), &[ib_j, ib_one], (Element::S32, &[]));
+        m.program.bodies[inner_body].results = vec![j_next, stk_next];
+
+        let ib_res_j = m.value(Element::S32, &[]);
+        let ib_res_stk = m.value(Element::F32, &[2, 16, 16]);
+        m.node(
+            outer_body,
+            Op::While { condition: inner_cond, body: inner_body },
+            &[ob_z, ob_init],
+            vec![ib_res_j, ib_res_stk],
+        );
+        let i_next = m.op(outer_body, Op::Binary(Binary::Add), &[ob_i, ob_one], (Element::S32, &[]));
+        m.program.bodies[outer_body].results = vec![i_next, ob_x_next, ib_res_stk];
+
+        let r_i = m.value(Element::S32, &[]);
+        let r_x = m.value(Element::F32, &[16, 16]);
+        let r_stk = m.value(Element::F32, &[2, 16, 16]);
+        m.node(
+            0,
+            Op::While { condition: outer_cond, body: outer_body },
+            &[z0, x0, init_stk],
+            vec![r_i, r_x, r_stk],
+        );
+        let s0 = m.op(
+            0,
+            Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] },
+            &[r_stk],
+            (Element::F32, &[1, 16, 16]),
+        );
+        let s1 = m.op(
+            0,
+            Op::Slice { start: vec![1, 0, 0], stride: vec![1, 1, 1] },
+            &[r_stk],
+            (Element::F32, &[1, 16, 16]),
+        );
+        let sum = m.op(0, Op::Binary(Binary::Add), &[s0, s1], (Element::F32, &[1, 16, 16]));
+        let prog = match mode {
+            0 => m.returns(&[r_x, sum]),
+            1 => m.returns(&[r_x, sum, r_stk]),
+            _ => {
+                let shifted = m.op(0, Op::Binary(Binary::Add), &[r_stk, bias], (Element::F32, &[2, 16, 16]));
+                m.returns(&[r_x, sum, shifted])
+            }
+        };
+        let (dev, found, want) = both(&prog, &mut m.random);
+        dev.program.clone().checked().expect("nested unrolled program must stay well-typed");
+        near(&found, &want, &dev);
+        let has_loop = dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. }));
+        assert_eq!(
+            has_loop,
+            mode != 0,
+            "inner stack loop must unroll iff outer result is unpacked only by static slices (mode={mode})"
+        );
+    }
+    {
+        // (b) Multiple DUS banks whose `rime.gemm` slice writers precede their pure zero seeds
+        //     (`hoisted_roots`) plus a downstream `Concatenate` bank consuming slices of the
+        //     earlier banks: verifies incremental `DirectIndex`, single-pass seed hoisting,
+        //     `Assembly::elide`, and Host parity.
+        let mut m = Maker::new(207455);
+        let a = m.param(Element::Bf16, &[64, 64]);
+        let b = m.param(Element::Bf16, &[64, 64]);
+        let c = m.param(Element::Bf16, &[64, 64]);
+        let d = m.param(Element::Bf16, &[64, 64]);
+        let ps = [a, b, c, d];
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let c1 = m.splat(0, Element::S32, &[], 1);
+        let c2 = m.splat(0, Element::S32, &[], 2);
+        let idxs = [z0, c1, c2];
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+        let mut banks = Vec::new();
+        for bank_i in 0..3 {
+            let mut slices = Vec::new();
+            for s_i in 0..3 {
+                let lhs = ps[bank_i];
+                let rhs = ps[(bank_i + 1 + s_i) % 4];
+                let prod = m.op(0, Op::Dot(dot.clone()), &[lhs, rhs], (Element::F32, &[64, 64]));
+                slices.push(m.op(0, Op::Reshape, &[prod], (Element::F32, &[1, 64, 64])));
+            }
+            // Place the zero seed AFTER all slice writers so hoisted_roots triggers on all 3 banks.
+            let mut acc = m.splat(0, Element::F32, &[3, 64, 64], 0);
+            for (sl, &idx) in slices.into_iter().zip(&idxs) {
+                acc = m.op(0, Op::DynamicUpdateSlice, &[acc, sl, idx, z0, z0], (Element::F32, &[3, 64, 64]));
+            }
+            banks.push(acc);
+        }
+        // Dependent 4th bank assembled via Concatenate from GEMMs reading slice 1 of each bank.
+        let mut dep_pieces = Vec::new();
+        for &bk in &banks {
+            let sl = m.op(
+                0,
+                Op::Slice { start: vec![1, 0, 0], stride: vec![1, 1, 1] },
+                &[bk],
+                (Element::F32, &[1, 64, 64]),
+            );
+            let sl2d = m.op(0, Op::Reshape, &[sl], (Element::F32, &[64, 64]));
+            let sl_bf16 = m.op(0, Op::Convert, &[sl2d], (Element::Bf16, &[64, 64]));
+            let p = m.op(0, Op::Dot(dot.clone()), &[sl_bf16, a], (Element::F32, &[64, 64]));
+            dep_pieces.push(m.op(0, Op::Reshape, &[p], (Element::F32, &[1, 64, 64])));
+        }
+        let dep_bank = m.op(0, Op::Concatenate { dim: 0 }, &dep_pieces, (Element::F32, &[3, 64, 64]));
+        let prog = m.returns(&[banks[0], banks[1], banks[2], dep_bank]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "all 3 hoisted-seed DUS banks must elide Action::Zero via single-pass hoist + Assembly::elide"
+        );
+        let direct_gemms = dev
+            .steps
+            .iter()
+            .filter(|s| {
+                matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm")
+                    && s.writes.iter().any(|&w| dev.tensors[w].within.is_some())
+            })
+            .count();
+        assert_eq!(
+            direct_gemms,
+            3 * 3 + 3,
+            "all 9 DUS slices and 3 Concatenate pieces must write directly into bank within views"
+        );
+    }
+    {
+        // (c) & (d) Mixed-placement witnesses:
+        //   (c) 1-turn loop taking device bank `x` and returning `Place(PinnedHost, arg)` must NOT
+        //       poison `x` as pinned-host during unrolling.
+        //   (d) 1-turn loop taking a `PinnedHost` initial state and returning `Place(Device, arg)`
+        //       must clear stale hosted membership on a downstream `Reshape` of its result.
+        //   In both cases a following 2-turn hardware-product scan slicing the device bank unrolls.
+        let one_turn_place = |m: &mut Maker, z0: Value, init: Value, dims: &[u64], to: Space| {
+            let c1 = m.body(&[z0, init]);
+            let c1_i = m.program.bodies[c1].args[0];
+            let c1_lim = m.splat(c1, Element::S32, &[], 1);
+            let c1_p = m.op(c1, Op::Compare(Compare::Lt), &[c1_i, c1_lim], (Element::Pred, &[]));
+            m.program.bodies[c1].results = vec![c1_p];
+
+            let b1 = m.body(&[z0, init]);
+            let [b1_i, b1_arg] = m.program.bodies[b1].args[..] else { unreachable!() };
+            let b1_one = m.splat(b1, Element::S32, &[], 1);
+            let b1_next = m.op(b1, Op::Binary(Binary::Add), &[b1_i, b1_one], (Element::S32, &[]));
+            let b1_out = m.op(b1, Op::Place(to), &[b1_arg], (Element::Bf16, dims));
+            m.program.bodies[b1].results = vec![b1_next, b1_out];
+
+            let r1_i = m.value(Element::S32, &[]);
+            let r1_out = m.value(Element::Bf16, dims);
+            m.node(0, Op::While { condition: c1, body: b1 }, &[z0, init], vec![r1_i, r1_out]);
+            r1_out
+        };
+        let two_turn_dot_scan = |m: &mut Maker, z0: Value, x0: Value, bank: Value| {
+            let c2 = m.body(&[z0, x0]);
+            let c2_i = m.program.bodies[c2].args[0];
+            let c2_lim = m.splat(c2, Element::S32, &[], 2);
+            let c2_p = m.op(c2, Op::Compare(Compare::Lt), &[c2_i, c2_lim], (Element::Pred, &[]));
+            m.program.bodies[c2].results = vec![c2_p];
+
+            let b2 = m.body(&[z0, x0]);
+            let [b2_i, b2_x] = m.program.bodies[b2].args[..] else { unreachable!() };
+            let b2_z = m.splat(b2, Element::S32, &[], 0);
+            let b2_one = m.splat(b2, Element::S32, &[], 1);
+            let w_sl = m.op(b2, Op::DynamicSlice, &[bank, b2_i, b2_z, b2_z], (Element::Bf16, &[1, 64, 64]));
+            let w_2d = m.op(b2, Op::Reshape, &[w_sl], (Element::Bf16, &[64, 64]));
+            let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+            let y_f32 = m.op(b2, Op::Dot(dot), &[b2_x, w_2d], (Element::F32, &[64, 64]));
+            let y_bf16 = m.op(b2, Op::Convert, &[y_f32], (Element::Bf16, &[64, 64]));
+            let b2_next = m.op(b2, Op::Binary(Binary::Add), &[b2_i, b2_one], (Element::S32, &[]));
+            m.program.bodies[b2].results = vec![b2_next, y_bf16];
+
+            let r2_i = m.value(Element::S32, &[]);
+            let r2_x = m.value(Element::Bf16, &[64, 64]);
+            m.node(0, Op::While { condition: c2, body: b2 }, &[z0, x0], vec![r2_i, r2_x]);
+            r2_x
+        };
+
+        // (c) device bank -> 1-turn Place(PinnedHost) -> 2-turn Dot scan slicing caller bank.
+        let mut mc = Maker::new(207458);
+        let raw_bank = mc.param(Element::Bf16, &[2, 64, 64]);
+        let x0 = mc.param(Element::Bf16, &[64, 64]);
+        let bank = mc.op(0, Op::Unary(Unary::Negate), &[raw_bank], (Element::Bf16, &[2, 64, 64]));
+        let z0 = mc.splat(0, Element::S32, &[], 0);
+        let r1_host = one_turn_place(&mut mc, z0, bank, &[2, 64, 64], Space::PinnedHost);
+        let r1_dev = mc.op(0, Op::Place(Space::Device), &[r1_host], (Element::Bf16, &[2, 64, 64]));
+        let r2_x = two_turn_dot_scan(&mut mc, z0, x0, bank);
+        let (dev_c, found_c, want_c) = both(&mc.returns(&[r2_x, r1_dev]), &mut mc.random);
+        near(&found_c, &want_c, &dev_c);
+        assert!(
+            !dev_c.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "unrolling mixed-placement 1-turn loop must keep caller device bank unhosted so the 2-turn Dot scan unrolls"
+        );
+
+        // (d) PinnedHost init -> 1-turn Place(Device) -> Reshape -> 2-turn Dot scan vs expanded baseline.
+        let build_rev = |with_one_turn_loop: bool| {
+            let mut m = Maker::new(207459);
+            let raw = m.param(Element::Bf16, &[1, 2, 64, 64]);
+            let x0 = m.param(Element::Bf16, &[64, 64]);
+            let pinned_init = m.op(0, Op::Place(Space::PinnedHost), &[raw], (Element::Bf16, &[1, 2, 64, 64]));
+            let z0 = m.splat(0, Element::S32, &[], 0);
+            let dev_bank_4d = if with_one_turn_loop {
+                one_turn_place(&mut m, z0, pinned_init, &[1, 2, 64, 64], Space::Device)
+            } else {
+                m.op(0, Op::Place(Space::Device), &[pinned_init], (Element::Bf16, &[1, 2, 64, 64]))
+            };
+            let bank = m.op(0, Op::Reshape, &[dev_bank_4d], (Element::Bf16, &[2, 64, 64]));
+            let r2_x = two_turn_dot_scan(&mut m, z0, x0, bank);
+            (m.returns(&[r2_x]), m.random)
+        };
+        let (prog_loop, mut rng) = build_rev(true);
+        let (prog_flat, _) = build_rev(false);
+        let dev_loop = compile(prog_loop, &Options::default(), &b300_1)
+            .expect("reverse mixed-placement 1-turn loop must compile on device");
+        let host_flat = compile(prog_flat, &Options::default(), &Target::default())
+            .expect("explicitly expanded baseline must compile on host");
+        assert!(
+            !dev_loop.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
+            "demoting pinned->device across 1-turn loop must clear stale hosted membership on downstream Reshape so the 2-turn Dot scan unrolls"
+        );
+        let inputs = vec![dev_loop.inputs.iter().map(|t| rng.tensor(&dev_loop.tensors[*t].shape)).collect()];
+        let found = run(&dev_loop, &inputs);
+        let want = run(&host_flat, &inputs);
+        near(&found, &want, &dev_loop);
+    }
+
+    // 16. Structured CSE keys in `simplify.rs`: structurally identical composites across distinct
+    //     function IDs deduplicate within a barrier region, do not cross `Op::Barrier`,
+    //     distinguish signed-zero float attributes (`+0.0` vs `-0.0`) and distinct bodies, and
+    //     intern a 20-level diamond composite DAG linearly without exponential re-hashing.
+    {
+        let push_fn = |m: &mut Maker, body: usize, prefix: &str| {
+            m.program.functions.push(crate::program::Function {
+                name: format!("{prefix}_{}", m.program.functions.len()),
+                body,
+                params: vec![crate::program::Param::default()],
+                results: vec![None],
+                spaces: vec![Space::Device],
+            });
+            m.program.functions.len() - 1
+        };
+        let make_unary_fn = |m: &mut Maker, param: Value, dims: &[u64], op: Op| {
+            let body = m.body(&[param]);
+            let arg = m.program.bodies[body].args[0];
+            let res = m.op(body, op, &[arg], (Element::F32, dims));
+            m.program.bodies[body].results = vec![res];
+            push_fn(m, body, "unary_fn")
+        };
+        let call_comp = |m: &mut Maker, body: usize, name: &str, func: usize, arg: Value, dims: &[u64], scale: Option<f64>| {
+            let attrs = scale
+                .map(|s| vec![("scale".into(), crate::program::Setting::Float(s))])
+                .unwrap_or_default();
+            m.op(
+                body,
+                Op::Composite(crate::program::Composite {
+                    name: name.into(),
+                    version: 1,
+                    attrs,
+                    function: func,
+                }),
+                &[arg],
+                (Element::F32, dims),
+            )
+        };
+
+        let mut m = Maker::new(207460);
+        let x = m.param(Element::F32, &[16, 16]);
+        let f_neg1 = make_unary_fn(&mut m, x, &[16, 16], Op::Unary(Unary::Negate));
+        let f_neg2 = make_unary_fn(&mut m, x, &[16, 16], Op::Unary(Unary::Negate));
+        let f_abs = make_unary_fn(&mut m, x, &[16, 16], Op::Unary(Unary::Abs));
+        let c0 = call_comp(&mut m, 0, "custom.unary", f_neg1, x, &[16, 16], Some(0.0));
+        let c1 = call_comp(&mut m, 0, "custom.unary", f_neg2, x, &[16, 16], Some(0.0));
+        let c_neg0 = call_comp(&mut m, 0, "custom.unary", f_neg1, x, &[16, 16], Some(-0.0));
+        let c_abs = call_comp(&mut m, 0, "custom.unary", f_abs, x, &[16, 16], Some(0.0));
+        let bar = m.value(Element::F32, &[16, 16]);
+        m.node(0, Op::Barrier, &[c0], vec![bar]);
+        let c2 = call_comp(&mut m, 0, "custom.unary", f_neg1, x, &[16, 16], Some(0.0));
+        let c3 = call_comp(&mut m, 0, "custom.unary", f_neg2, x, &[16, 16], Some(0.0));
+        let mut prog = m.returns(&[c0, c1, c_neg0, c_abs, bar, c2, c3]);
+        crate::simplify::simplify(&mut prog).expect("structured CSE simplifies");
+        let main = prog.body_of(prog.main);
+        assert_eq!(main.results[0], main.results[1], "identical composite bodies must CSE");
+        assert_ne!(main.results[0], main.results[2], "+0.0 and -0.0 float attrs must not CSE");
+        assert_ne!(main.results[0], main.results[3], "distinct composite bodies must not CSE");
+        assert_ne!(main.results[0], main.results[5], "CSE must not cross Op::Barrier");
+        assert_eq!(main.results[5], main.results[6], "post-barrier identical composites must CSE");
+        let live_comps = main.nodes.iter().filter(|n| matches!(n.op, Op::Composite(_))).count();
+        assert_eq!(live_comps, 4, "expected 4 surviving composites after structured CSE (c0, c_neg0, c_abs, c2)");
+
+        let mut md = Maker::new(207461);
+        let dx = md.param(Element::F32, &[4]);
+        let mut f_a = make_unary_fn(&mut md, dx, &[4], Op::Unary(Unary::Negate));
+        let mut f_b = make_unary_fn(&mut md, dx, &[4], Op::Unary(Unary::Negate));
+        let mut f_c = make_unary_fn(&mut md, dx, &[4], Op::Unary(Unary::Abs));
+        for _ in 0..20 {
+            for func in [&mut f_a, &mut f_b, &mut f_c] {
+                let body = md.body(&[dx]);
+                let a = md.program.bodies[body].args[0];
+                let l = call_comp(&mut md, body, "dag.node", *func, a, &[4], None);
+                let r = call_comp(&mut md, body, "dag.node", *func, a, &[4], None);
+                let s = md.op(body, Op::Binary(Binary::Add), &[l, r], (Element::F32, &[4]));
+                md.program.bodies[body].results = vec![s];
+                *func = push_fn(&mut md, body, "dag_lvl");
+            }
+        }
+        let ra = call_comp(&mut md, 0, "dag.root", f_a, dx, &[4], None);
+        let rb = call_comp(&mut md, 0, "dag.root", f_b, dx, &[4], None);
+        let rc = call_comp(&mut md, 0, "dag.root", f_c, dx, &[4], None);
+        let mut dag_prog = md.returns(&[ra, rb, rc]);
+        crate::simplify::simplify(&mut dag_prog).expect("20-level diamond composite DAG simplifies linearly");
+        let dag_main = dag_prog.body_of(dag_prog.main);
+        assert_eq!(dag_main.results[0], dag_main.results[1], "identical 20-level diamond DAGs must CSE");
+        assert_ne!(dag_main.results[0], dag_main.results[2], "distinct leaf in 20-level DAG must not CSE");
+    }
 }
 
 /// Column-factorized epilogue (`[64, 128] -> [1, 64, 4, 32]` with `[1, 64, 4]` `col: Block(32)`
