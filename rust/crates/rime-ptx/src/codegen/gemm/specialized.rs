@@ -697,10 +697,7 @@ fn build_spec_hopper(
     body.push("L_CONSUMER:".into());
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc};"));
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
-    let a_cwg_reg = (consumer_wgs > 1 && cwg_a_stride > 0).then_some("%r_cwg_a");
-    if a_cwg_reg.is_some() {
-        body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride};"));
-    }
+    let a_cwg_reg = crate::codegen::ir::emit_hopper_cwg_a_offset(&mut body, consumer_wgs, cwg_a_stride);
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());

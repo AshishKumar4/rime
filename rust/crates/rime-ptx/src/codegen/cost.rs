@@ -3189,35 +3189,39 @@ fn gemm_tile(
             {
                 plan.smem_bytes = plan.stages * plan.stage_stride_bytes + gemm_stage_trailer_bytes(plan.stages);
             }
-            NvidiaIsaFamily::BlackwellTcgen05Tmem
-                if (drain.scratch || drain.inline_stores)
-                    && crate::codegen::gemm::persistent::blackwell_smem_epilogue(
-                        req,
-                        plan,
-                        family,
-                        drain.elem_ops,
-                        drain.scratch,
-                        drain.inline_stores,
-                    )
-                    .is_none() =>
-            {
-                let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
                 let base_smem = plan
                     .stage_stride_bytes
                     .saturating_mul(plan.stages)
                     .saturating_add(gemm_stage_trailer_bytes(plan.stages));
-                let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
-                let (_, _, single_ep) = crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
+                if let Some(ep) = crate::codegen::gemm::persistent::blackwell_smem_epilogue(
                     req,
+                    plan,
                     family,
-                    plan.tile_m,
-                    plan.tile_n,
-                    cta_group,
-                    plan.splits,
-                    ep_slack,
-                    false,
-                );
-                plan.smem_bytes = base_smem.saturating_add(single_ep);
+                    drain.elem_ops,
+                    drain.scratch,
+                    drain.inline_stores,
+                ) {
+                    // Trim SMEM to the exact TMA epilogue buffers used (`ep.bufs * ep.sub_bytes`,
+                    // e.g. 64 B hooked chunks use 16 KiB instead of `plan.rs`'s unhooked 32 KiB
+                    // box) so `live-buffers` sees zero unreferenced trailing SMEM.
+                    plan.smem_bytes =
+                        base_smem.saturating_add(ep.bufs.saturating_mul(ep.sub_bytes));
+                } else if drain.scratch || drain.inline_stores {
+                    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+                    let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
+                    let (_, _, single_ep) = crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
+                        req,
+                        family,
+                        plan.tile_m,
+                        plan.tile_n,
+                        cta_group,
+                        plan.splits,
+                        ep_slack,
+                        false,
+                    );
+                    plan.smem_bytes = base_smem.saturating_add(single_ep);
+                }
             }
             NvidiaIsaFamily::AmpereAdaMmaSync if !plan.uses_tma => {
                 plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
@@ -12426,6 +12430,38 @@ mod tests {
         assert!(
             !h100_swiglu48_pass1.is_empty(),
             "H100 gated-packed BF16 N=48 (48 B output row) must admit fitting tiles in pass 1",
+        );
+        // Hooked Blackwell dense `1024x8192x320 kn` (`256x128x64 st=8 cl=4`): `gemm_tile` must
+        // trim `smem_bytes` to the actual 64 B hooked TMA epilogue (`16 KiB` vs unhooked `32 KiB`)
+        // and stay an exact fixed point of `blackwell_smem_epilogue` (zero unused `live-buffers` tail).
+        let bw_hook_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 256,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_splits: 1,
+            ..request(1024, 8192, 320)
+        };
+        let bw_hook_drain = DrainMode { elem_ops: true, scratch: false, inline_stores: false };
+        let (bw_hook_plan, _) =
+            gemm_tile(bw_hook_req, b300, (true, 1), GemmReads::NONE, bw_hook_drain, 4).unwrap();
+        let bw_hook_ep = crate::codegen::gemm::persistent::blackwell_smem_epilogue(
+            bw_hook_req,
+            bw_hook_plan,
+            bw_hook_plan.exec_family(),
+            true,
+            false,
+            false,
+        )
+        .expect("hooked 256x128x64 cl=4 must retain 64 B double-buffered TMA epilogue");
+        let bw_hook_base = bw_hook_plan.stages * bw_hook_plan.stage_stride_bytes
+            + gemm_stage_trailer_bytes(bw_hook_plan.stages);
+        assert_eq!(
+            bw_hook_plan.smem_bytes,
+            bw_hook_base + bw_hook_ep.bufs * bw_hook_ep.sub_bytes,
+            "gemm_tile must trim Blackwell hooked TMA epilogue SMEM to exact used bytes: {bw_hook_plan:?} {bw_hook_ep:?}",
         );
         for (m, n, k) in [(8192u32, 3072u32, 768u32), (4404, 6144, 1536)] {
             let (_, lp) = tgmm_plan(a10, m, n, k);

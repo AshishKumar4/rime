@@ -580,6 +580,22 @@ pub(crate) fn emit_smem_desc_offset<'a>(
     }
 }
 
+/// Emits `%r_cwg_a = %r_cwg * stride_bytes` and returns `Some("%r_cwg_a")` only when a Hopper
+/// WGMMA kernel runs multiple cooperative consumer warpgroups with a nonzero A-slice stride;
+/// single-warpgroup and ping-pong loops omit the multiply so `%rd_da` stays lane-uniform.
+pub(crate) fn emit_hopper_cwg_a_offset(
+    body: &mut Vec<String>,
+    consumer_wgs: u32,
+    stride_bytes: u32,
+) -> Option<&'static str> {
+    if consumer_wgs > 1 && stride_bytes > 0 {
+        body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {stride_bytes};"));
+        Some("%r_cwg_a")
+    } else {
+        None
+    }
+}
+
 /// Builds uniform stage-base descriptors once from `base_reg` (+ optional `a_extra`, e.g.
 /// `%r_cwg_a`), then calls `emit_step(body, idx, da_reg, db_reg)` for every `(a_off, b_off)` pair.
 /// Monotonically non-decreasing operand sequences step `%rd_da`/`%rd_db` in place (`add.u64`)

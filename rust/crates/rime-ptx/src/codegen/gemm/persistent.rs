@@ -1870,10 +1870,7 @@ fn build_stage4_hopper_wgmma(
         emit_zeroed_a_rows(&mut body, &plan, atom_bytes, atoms, a_rows, consumer_threads);
     }
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
-    let a_cwg_reg = (consumer_wgs > 1 && cwg_a_stride_bytes > 0).then_some("%r_cwg_a");
-    if a_cwg_reg.is_some() {
-        body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
-    }
+    let a_cwg_reg = crate::codegen::ir::emit_hopper_cwg_a_offset(&mut body, consumer_wgs, cwg_a_stride_bytes);
     if let Some(ep) = tma_ep {
         if consumer_wgs > 1 {
             body.push("setp.eq.u32 %p_cwg1, %r_cwg, 1;".into());

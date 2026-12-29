@@ -1000,10 +1000,7 @@ fn build_linear_ce_hopper(
     body.push("L_CONSUMER:".into());
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
-    let a_cwg_reg = (consumer_wgs > 1 && cwg_a_stride_bytes > 0).then_some("%r_cwg_a");
-    if a_cwg_reg.is_some() {
-        body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
-    }
+    let a_cwg_reg = crate::codegen::ir::emit_hopper_cwg_a_offset(&mut body, consumer_wgs, cwg_a_stride_bytes);
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
