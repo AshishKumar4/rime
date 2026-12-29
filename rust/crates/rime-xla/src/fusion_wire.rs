@@ -785,6 +785,41 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
+    fn a100_target() -> DeviceTarget {
+        DeviceTarget {
+            sm_major: 8,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Base,
+            sm_count: 108,
+            smem_per_block_optin: 163 * 1024,
+            l2_bytes: 40 * 1024 * 1024,
+            clock_mhz: 1410,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 7,
+        }
+    }
+
+    #[cfg(not(miri))]
+    fn compile_admitted(
+        dev: DeviceTarget,
+        rep: &rime_fusion::ir::Replacement,
+    ) -> (RegionPlanRequest, crate::wire::RegionPlanResponse, crate::wire::CompileKernelResponse) {
+        let plan_req = replacement_request(dev, rep).unwrap();
+        let planned = plan_replacement_for(dev, rep, false).unwrap().unwrap();
+        let compiled = compile_kernel(&CompileKernelRequest {
+            target: dev,
+            backend_config: planned.backend_config.clone(),
+            operands: plan_req.operands.clone(),
+            results: plan_req.results.clone(),
+            output_aliases: planned.output_aliases.clone(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("admitted replacement must compile");
+        (plan_req, planned, compiled)
+    }
+
     #[test]
     fn wire_roundtrip_and_ssa_validation() {
         let target = sm103_target();
@@ -2939,14 +2974,7 @@ mod tests {
         // Exercise both `DeviceRet(0)` (`sm80` `[256, 256]` and `sm103a` unaligned `[256, 260]`,
         // which emit `inplace_side=0` + `output_alias 0 -> 2`) and `TmaOutput(0)` (`sm103a`
         // `[256, 256]`, which upgrades to 2D TMA store and cleanly omits `inplace_side`).
-        let a100 = DeviceTarget {
-            sm_major: 8,
-            sm_minor: 0,
-            arch_suffix: ArchSuffix::Base,
-            sm_count: 108,
-            smem_per_block_optin: 163 * 1024,
-            ..target
-        };
+        let a100 = a100_target();
         for (label, dev, n_cols, expect_alias) in [
             ("sm80_raw", a100, 256u64, true),
             ("sm103a_raw_unaligned", target, 260u64, true),
@@ -3014,7 +3042,7 @@ mod tests {
                     "{label} accurate={accurate}: unexpected inplace_side: {:?}",
                     r.attrs
                 );
-                let planned_bf16 = plan_replacement_for(dev, r, false).unwrap().unwrap();
+                let (_, planned_bf16, compiled_bf16) = compile_admitted(dev, r);
                 let want_aliases = if expect_alias {
                     vec![crate::wire::OutputAlias { result_index: 0, operand_index: 2 }]
                 } else {
@@ -3024,6 +3052,15 @@ mod tests {
                     planned_bf16.output_aliases, want_aliases,
                     "{label} accurate={accurate}: unexpected output_aliases"
                 );
+                let has_tma_output = compiled_bf16.launches[0]
+                    .tma_descriptors
+                    .iter()
+                    .any(|d| d.is_result);
+                assert_eq!(
+                    has_tma_output, !expect_alias,
+                    "{label} accurate={accurate}: expected TmaOutput(0)={}",
+                    !expect_alias
+                );
             }
         }
     }
@@ -3032,29 +3069,7 @@ mod tests {
     #[test]
     fn hooked_inplace_side_selects_dead_element_side_and_declines_unsafe_cases() {
         let target = sm103_target();
-        let a100 = DeviceTarget {
-            sm_major: 8,
-            sm_minor: 0,
-            arch_suffix: ArchSuffix::Base,
-            sm_count: 108,
-            smem_per_block_optin: 163 * 1024,
-            ..target
-        };
-        let compile_admitted = |dev: DeviceTarget, rep: &rime_fusion::ir::Replacement| {
-            let plan_req = replacement_request(dev, rep).unwrap();
-            let planned = plan_replacement_for(dev, rep, false).unwrap().unwrap();
-            let compiled = compile_kernel(&CompileKernelRequest {
-                target: dev,
-                backend_config: planned.backend_config.clone(),
-                operands: plan_req.operands.clone(),
-                results: plan_req.results.clone(),
-                output_aliases: planned.output_aliases.clone(),
-                ptxas_path: None,
-                scratch_dir: None,
-            })
-            .expect("admitted hooked GEMM must compile");
-            (plan_req, planned, compiled)
-        };
+        let a100 = a100_target();
 
         // 1. Multi-side hook on `DeviceRet(0)` (`sm80` `[256, 256]`): side 0 is `Index::COL` bias
         //    `[N]`, side 1 is dead `Index::ELEMENT` residual `[M, N]` -> must select
@@ -3375,17 +3390,7 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn grouped_tgmm_epilogue_pins_single_split_across_stage4_planning() {
-        let sm80 = DeviceTarget {
-            sm_major: 8,
-            sm_minor: 0,
-            arch_suffix: ArchSuffix::Base,
-            sm_count: 108,
-            smem_per_block_optin: 163 * 1024,
-            l2_bytes: 40 * 1024 * 1024,
-            clock_mhz: 1410,
-            driver_ptx_major: 8,
-            driver_ptx_minor: 7,
-        };
+        let sm80 = a100_target();
         let build_tgmm_graph = |out_dt: FusionDtype, req_splits: Option<i64>| {
             let mut g = Graph::default();
             let (_, dy) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 128])]);
