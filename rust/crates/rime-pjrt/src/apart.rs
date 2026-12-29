@@ -79,7 +79,6 @@ fn takes_layers(
     turn: &Body,
     counter: usize,
     viewable: &HashSet<Value>,
-    fixed: &HashMap<Value, i128>,
 ) -> bool {
     let values = &program.values;
     let counted_on = counted_on(turn, counter);
@@ -97,30 +96,27 @@ fn takes_layers(
         .flat_map(|n| n.results.iter().copied())
         .collect();
     let constants = named(program, &constants);
-    // Values in `turn` that fold to compile-time constants once `turn.args[counter]` is substituted
-    // with each iteration's literal, and the subset that actually depends on the loop counter.
-    let mut known: HashSet<Value> = fixed.keys().copied().collect();
-    known.insert(turn.args[counter]);
-    let mut varies: HashSet<Value> = HashSet::from([turn.args[counter]]);
+    // Values in `turn` guaranteed to fold to compile-time literals under `simplify::folded` once
+    // `turn.args[counter]` is substituted with each iteration's scalar literal, plus the subset
+    // that actually varies with the loop counter.
+    let mut known: HashMap<Value, (bool, usize)> = program
+        .bodies
+        .iter()
+        .flat_map(|b| &b.nodes)
+        .filter_map(|n| match (&n.op, &n.results[..]) {
+            (Op::Constant(lit), &[v]) => Some((v, (lit.splat, lit.bytes.len()))),
+            _ => None,
+        })
+        .collect();
+    let counter_val = turn.args[counter];
+    known.insert(counter_val, (true, values[counter_val].element.bytes()));
+    let mut varies: HashSet<Value> = HashSet::from([counter_val]);
     for n in &turn.nodes {
-        if n.captures.is_empty()
-            && !matches!(
-                n.op,
-                Op::Exchange(_)
-                    | Op::Barrier
-                    | Op::After
-                    | Op::Send { .. }
-                    | Op::Recv { .. }
-                    | Op::PartitionId
-                    | Op::While { .. }
-                    | Op::Case { .. }
-                    | Op::Manual { .. }
-                    | Op::Composite(_)
-            )
-            && n.operands.iter().all(|of| known.contains(of))
-        {
-            known.extend(&n.results);
-            if n.operands.iter().any(|of| varies.contains(of)) {
+        if let Some(folded) = crate::simplify::folds_to_literals(program, n, &known) {
+            for (&res, info) in n.results.iter().zip(folded) {
+                known.insert(res, info);
+            }
+            if n.operands.iter().chain(&n.captures).any(|of| varies.contains(of)) {
                 varies.extend(&n.results);
             }
         }
@@ -171,7 +167,7 @@ fn takes_layers(
             let mut any_varying = false;
             for (dim, &start) in starts.iter().enumerate() {
                 if res_dims[dim] != of_dims[dim] {
-                    if !known.contains(&start) {
+                    if !known.contains_key(&start) {
                         return false;
                     }
                     any_varying |= varies.contains(&start);
@@ -307,7 +303,7 @@ fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Valu
     };
     let turn = &program.bodies[body];
     if turns != 1
-        && !takes_layers(program, &node, turn, slot, viewable, &fixed)
+        && !takes_layers(program, &node, turn, slot, viewable)
         && !builds_sliced_stacks(program, at, &node, turn, slot, u64::from(turns))
     {
         return false;

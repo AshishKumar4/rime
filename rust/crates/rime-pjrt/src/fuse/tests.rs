@@ -8790,10 +8790,11 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         );
     }
 
-    // 7. Negative unroll control: a counted loop whose `DynamicSlice` uses a runtime start on the
-    //    only sliced axis (even when an unsliced full-size axis passes the loop counter `i`, which
-    //    clamps to 0) or takes a full-size slice must stay rolled instead of unrolling.
-    for (seed, full_slice) in [(207330u64, false), (207331u64, true)] {
+    // 7. Negative unroll controls: a counted loop whose `DynamicSlice` (a) uses a runtime start on
+    //    the only sliced axis while an unsliced full-size axis passes `ti`, (b) takes a full-size
+    //    slice, or (c) offsets `ti` by an unfoldable operand-free op (`reduce_add(iota<s32>[2])`)
+    //    must stay rolled instead of unrolling without resolvable static views.
+    for (seed, kind) in [(207330u64, 0u8), (207331u64, 1u8), (207332u64, 2u8)] {
         let mut m = Maker::new(seed);
         let raw = m.param(Element::Bf16, &[2, 128, 128]);
         let runtime_layer = m.param(Element::S32, &[]);
@@ -8810,16 +8811,29 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let turn = m.body(&[z0, acc0]);
         let [ti, tacc] = m.program.bodies[turn].args[..] else { unreachable!() };
         let zero = m.splat(turn, Element::S32, &[], 0);
-        let prod = if full_slice {
-            let sl = m.op(turn, Op::DynamicSlice, &[bank, ti, zero, zero], (Element::Bf16, &[2, 128, 128]));
-            let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
-            let p = m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[2, 128, 128]));
-            m.op(turn, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[p], (Element::F32, &[1, 128, 128]))
-        } else {
-            // Sliced axis 0 uses `runtime_layer` (unresolvable); unsliced axis 1 uses `ti` (clamped to 0).
-            let sl = m.op(turn, Op::DynamicSlice, &[bank, runtime_layer, ti, zero], (Element::Bf16, &[1, 128, 128]));
-            let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
-            m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+        let prod = match kind {
+            0 => {
+                // Sliced axis 0 uses `runtime_layer` (unresolvable); unsliced axis 1 uses `ti`.
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, runtime_layer, ti, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
+            1 => {
+                // Full-size slice `[2, 128, 128]` has no sliced axis.
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, ti, zero, zero], (Element::Bf16, &[2, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                let p = m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[2, 128, 128]));
+                m.op(turn, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[p], (Element::F32, &[1, 128, 128]))
+            }
+            _ => {
+                // `j = ti + reduce_add(iota<s32>[2], 0)`: `iota` does not fold in `simplify::folded`.
+                let iota = m.op(turn, Op::Iota { dim: 0 }, &[], (Element::S32, &[2]));
+                let red = m.reduce(turn, iota, &[0], Binary::Add, 0);
+                let j = m.op(turn, Op::Binary(Binary::Add), &[ti, red], (Element::S32, &[]));
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, j, zero, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
         };
         let prod2 = m.op(turn, Op::Reshape, &[prod], (Element::F32, &[128, 128]));
         let next_acc = m.op(turn, Op::Binary(Binary::Add), &[tacc, prod2], (Element::F32, &[128, 128]));
@@ -8834,7 +8848,7 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             .expect("unresolvable-start or full-size slice loop compiles");
         assert!(
             dev.steps.iter().any(|s| matches!(s.action, Action::Loop { .. })),
-            "full_slice={full_slice}: loop without resolvable sliced-axis counter must stay rolled"
+            "kind={kind}: loop without foldable sliced-axis counter must stay rolled"
         );
     }
 }

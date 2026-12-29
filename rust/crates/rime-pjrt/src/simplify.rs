@@ -1153,15 +1153,14 @@ const fn is_each(op: &Op) -> bool {
     is_pointwise(op) || op.is_move()
 }
 
-/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
-/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
-fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+/// Whether `node`'s op and element types are eligible for compile-time constant folding in [`folded`].
+fn can_fold_op(program: &Program, node: &Node) -> bool {
     if matches!(node.op, Op::BitcastBytes)
         || (matches!(node.op, Op::Reshape)
             && program.values[node.operands[0]].element != program.values[node.results[0]].element)
     {
         // A repeated wide element need not have identical sub-elements or lanes.
-        return Ok(None);
+        return false;
     }
     let computes = !matches!(
         node.op,
@@ -1181,10 +1180,61 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
             | Op::Send { .. }
             | Op::Recv { .. }
     );
+    computes
+        && node
+            .operands
+            .iter()
+            .chain(&node.captures)
+            .chain(&node.results)
+            .all(|value| program.values[*value].element.is_number())
+}
+
+/// Abstract counterpart of [`folded`]: given `known` values with `(is_splat, held_bytes)`, returns
+/// the `(is_splat, held_bytes)` of `node`'s results when `folded` is guaranteed to fold `node` to
+/// compile-time literals (e.g. after loop-counter substitution in `apart`), or `None` otherwise.
+pub(crate) fn folds_to_literals(
+    program: &Program,
+    node: &Node,
+    known: &HashMap<Value, (bool, usize)>,
+) -> Option<Vec<(bool, usize)>> {
+    if !can_fold_op(program, node) {
+        return None;
+    }
+    let inputs: Vec<(bool, usize)> = node
+        .operands
+        .iter()
+        .chain(&node.captures)
+        .map(|value| known.get(value).copied())
+        .collect::<Option<_>>()?;
+    if inputs.iter().all(|(splat, _)| *splat) && is_each(&node.op) {
+        return Some(
+            node.results
+                .iter()
+                .map(|&r| (true, program.values[r].element.bytes()))
+                .collect(),
+        );
+    }
+    let held: usize = inputs.iter().map(|(_, bytes)| *bytes).sum();
+    let made: usize = node.results.iter().map(|&r| program.values[r].bytes()).sum();
+    (made <= held).then(|| {
+        node.results
+            .iter()
+            .map(|&r| {
+                let s = &program.values[r];
+                (s.count() <= 1, s.bytes())
+            })
+            .collect()
+    })
+}
+
+/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
+/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
+fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+    if !can_fold_op(program, node) {
+        return Ok(None);
+    }
     let read: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
-    let numbers = read.iter().chain(&node.results).all(|value| program.values[*value].element.is_number());
-    let literals: Option<Vec<&Literal>> = read.iter().map(|value| known.get(value)).collect();
-    let (true, true, Some(literals)) = (computes, numbers, literals) else {
+    let Some(literals) = read.iter().map(|value| known.get(value)).collect::<Option<Vec<&Literal>>>() else {
         return Ok(None);
     };
     let shapes: Vec<&Shape> = read.iter().map(|value| &program.values[*value]).collect();
