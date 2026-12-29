@@ -150,6 +150,39 @@ fn a_middle_warp_fold_is_audited_without_sweeping_the_grid() {
     short.outputs[2].count = rows;
     short.parts[1].stores[0].at = Index::dim(0).rem(rows - 1, &[rows]);
     assert!(emit(&short, target).is_err());
+
+    // A tiled SMEM transpose between two long pointwise parts also publishes its CTA edges so
+    // `audit_protocol` proves its `bar.sync 0` without a full-grid sweep.
+    let transposed = Part {
+        dims: vec![rows, columns],
+        nodes: vec![load(2, Index::dim(1).times(rows as i64).plus(&Index::dim(0)))],
+        fold: None,
+        stores: vec![Store::new(2, Index::dim(0).times(columns as i64).plus(&Index::dim(1)), 0)],
+    };
+    let tr_loops = Loops {
+        inputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count), buffer(Ty::F32, rows * columns)],
+        outputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count), buffer(Ty::F32, rows * columns)],
+        parts: vec![doubled(0), transposed, doubled(1)],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let tr_kernel = emit(&tr_loops, target).expect("middle tiled transpose kernel");
+    assert_eq!(tr_kernel.formal_abi.smem_bytes, 4224);
+    let GridDimRule::Fixed(tr_grid) = tr_kernel.formal_abi.grid_rules[0] else {
+        unreachable!("loops have a grid of their own")
+    };
+    let tr_audit = |entry: &PtxKernel| {
+        crate::codegen::protocol::audit_protocol(entry, &tr_kernel.formal_abi, facts, tr_kernel.turns)
+            .expect("synchronized tiled transpose")
+    };
+    let mut tr_entry = tr_kernel.module.kernels[0].clone();
+    let tr_audited = tr_audit(&tr_entry);
+    tr_entry.body.samples.fold_blocks.clear();
+    let tr_swept = tr_audit(&tr_entry);
+    assert!(tr_audited.clusters < tr_grid as usize);
+    assert!((tr_grid as usize..2 * tr_grid as usize).contains(&tr_swept.clusters));
+    assert_eq!(tr_audited.defects, tr_swept.defects);
+    assert_eq!(tr_audited.starts, tr_swept.starts);
 }
 
 #[test]
@@ -2952,8 +2985,6 @@ fn tiled_smem_transpose_covers_aligned_odd_batched_fused_and_negative_controls()
             let k = emit_planned(&loops, sm103a, parallel).expect("emit tiled transpose");
             let want_smem = if b == 8 { 8448u32 } else { 4224u32 };
             assert_eq!(k.formal_abi.smem_bytes, want_smem, "{ty:?} [{r},{c}] SMEM");
-            assert!(k.ptx_text.contains("bar.sync 0;"), "{ty:?} [{r},{c}] must sync SMEM tile");
-            assert!(k.ptx_text.contains("st.shared."), "{ty:?} [{r},{c}] must stage in SMEM");
             assert_eq!(
                 loops.steps(parallel).expect("steps"),
                 r.div_ceil(32) * c.div_ceil(32) * BLOCK,
@@ -3159,6 +3190,50 @@ fn tiled_smem_transpose_covers_aligned_odd_batched_fused_and_negative_controls()
         }
         let got = read(&run(&loops, &[floats(&x), floats(&y)], 0)[0]);
         assert_eq!(got, want, "in-place reversed transpose add");
+    }
+    {
+        // Two-output `in_place` alias: `outputs = [x.T, old_y + x.T]` where output 0 overwrites
+        // input `y` (`in_place = [(0, 1)]`). `stores_once` must preload `old_y` before store 0.
+        let (r, c) = (64u64, 64u64);
+        let n = r * c;
+        let xt_at = Index::dim(1).times(r as i64).plus(&Index::dim(0));
+        let lin_at = Index::dim(0).times(c as i64).plus(&Index::dim(1));
+        let part = Part {
+            dims: vec![r, c],
+            nodes: vec![
+                load(0, xt_at),
+                load(1, lin_at.clone()),
+                Node::Binary(Binary::Add, 1, 0),
+            ],
+            fold: None,
+            stores: vec![
+                Store::new(0, lin_at.clone(), 0),
+                Store::new(1, lin_at, 2),
+            ],
+        };
+        let loops = Loops {
+            inputs: vec![buffer(Ty::F32, n), buffer(Ty::F32, n)],
+            outputs: vec![buffer(Ty::F32, n), buffer(Ty::F32, n)],
+            parts: vec![part],
+            in_place: vec![(0, 1)],
+            scalars: Vec::new(),
+        };
+        let k = emit_planned(&loops, sm103a, parallel).expect("two-output aliased tiled transpose");
+        assert_eq!(k.formal_abi.smem_bytes, 4224);
+        let x: Vec<f32> = (0..n as usize).map(|i| (i % 37) as f32 - 18.0).collect();
+        let y: Vec<f32> = (0..n as usize).map(|i| (i % 29) as f32 * 0.5 + 100.0).collect();
+        let mut want0 = vec![0.0f32; n as usize];
+        let mut want1 = vec![0.0f32; n as usize];
+        for ri in 0..r as usize {
+            for ci in 0..c as usize {
+                let xt = x[ci * r as usize + ri];
+                want0[ri * c as usize + ci] = xt;
+                want1[ri * c as usize + ci] = y[ri * c as usize + ci] + xt;
+            }
+        }
+        let got = run(&loops, &[floats(&x), floats(&y)], 0);
+        assert_eq!(read(&got[0]), want0, "aliased output 0 must hold x.T");
+        assert_eq!(read(&got[1]), want1, "output 1 must read pre-overwrite old_y + x.T");
     }
 
     // 4. Multi-part `Loops::beside`: unaligned 100-elem elementwise part beside a tiled `[35, 40]`

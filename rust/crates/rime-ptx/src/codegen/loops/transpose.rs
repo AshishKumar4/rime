@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use super::index::Atom;
 use super::math::Bank;
 use super::sort::SHARED;
-use super::write::{Body, is_half, moved_as, moved_in, needs_of, place};
-use super::{BLOCK, CUDA_MAX_GRID_X, Index, Loops, Node, Parallelism, Part, Ty};
+use super::write::{Body, is_half, moved_as, moved_in, place};
+use super::{BLOCK, CUDA_MAX_GRID_X, Index, Loops, LoopsError, Node, Parallelism, Part, Ty};
 
 /// Tile width along both `r_dim` and `c_dim` (one warp wide).
 pub(super) const TILE: u64 = 32;
@@ -204,21 +204,16 @@ pub(super) fn plan(part: &Part, loops: &Loops, device: Parallelism) -> Option<Tr
 impl<'a> Body<'a> {
     /// Emits a bank-conflict-free `32 × 32` coalesced shared-memory transpose for `part`,
     /// pipelining all 4 global loads per staged input before shared-memory stores and reusing
-    /// `Body::store` for arbitrary fused post-transpose compute and coalesced global writes.
-    pub(super) fn emit_transpose(&mut self, part: &'a Part, plan: &TransposePlan, step: &str, end: &str) {
-        self.part = part;
-        self.extents = part.extents();
-        self.types = part.types(&self.loops.inputs, &self.loops.scalars).expect("checked part types");
-        self.axis = None;
-        self.folds = false;
-        self.stream_lanes = None;
-        self.vectors = false;
-        self.lanes = 1;
-        self.warp = None;
-        self.fold_cache = None;
-        self.needs = needs_of(part, None, true, 1);
-        self.counters = vec![String::new(); self.extents.len()];
-        self.known = vec![HashMap::new()];
+    /// `Body::stores_once` for arbitrary fused post-transpose compute, in-place preloads, and
+    /// coalesced global writes.
+    pub(super) fn emit_transpose(
+        &mut self,
+        part: &'a Part,
+        plan: &TransposePlan,
+        step: &str,
+        end: &str,
+    ) -> Result<(), LoopsError> {
+        self.begin_tiled_part(part)?;
 
         // `step` starts on a `BLOCK` (256) boundary for tiled parts, so `step >> 8` is the tile
         // index and `step & 255` is the CTA-local thread index (`tx = lane`, `ty = warp`).
@@ -316,10 +311,14 @@ impl<'a> Body<'a> {
         }
 
         // Issue every global load across all 4 tile rows first for full memory-level parallelism.
-        let mut loaded: Vec<Vec<String>> = vec![Vec::with_capacity(TILE_ITERS as usize); plan.staged.len()];
+        let mut loaded: Vec<Vec<String>> = plan
+            .staged
+            .iter()
+            .map(|_| Vec::with_capacity(TILE_ITERS as usize))
+            .collect();
         for (c_load, pred) in c_loads.iter().zip(&load_preds) {
             self.counters[plan.c_dim] = c_load.clone();
-            self.known.push(HashMap::new());
+            self.push_scope();
             let guard = pred.as_deref().map_or(String::new(), |p| format!("@{p} "));
             for (s, st) in plan.staged.iter().enumerate() {
                 let Node::Load { at, .. } = &part.nodes[st.node] else {
@@ -332,7 +331,7 @@ impl<'a> Body<'a> {
                 self.out.put(format!("{guard}ld.global.{} {reg}, {from};", moved_as(st.ty)));
                 loaded[s].push(reg);
             }
-            self.known.pop();
+            self.pop_scope();
         }
 
         // Store loaded tile rows into padded SMEM slots with constant immediate offsets.
@@ -369,6 +368,7 @@ impl<'a> Body<'a> {
         let c_in_store = c_need_guard.then(|| self.below(&c_store, c_extent));
         self.counters[plan.c_dim] = c_store;
 
+        let no_turns = vec![false; part.stores.len()];
         let col_step_bytes = TILE_ROWS_PER_ITER * 4;
         for k in 0..TILE_ITERS {
             let sub_r = if k == 0 {
@@ -394,7 +394,7 @@ impl<'a> Body<'a> {
             });
 
             self.counters[plan.r_dim] = r_store;
-            self.known.push(HashMap::new());
+            self.push_scope();
             for st in &plan.staged {
                 let slot_off = (st.smem_offset + k * col_step_bytes) as i64;
                 if st.ty.bytes() == 8 {
@@ -423,14 +423,15 @@ impl<'a> Body<'a> {
                     }
                 }
             }
-            for (nth, store) in part.stores.iter().enumerate() {
-                self.store(nth, store, 1);
-            }
-            self.known.pop();
+            // Reuse `stores_once` so any `in_place` input read by a later store (e.g. two-output
+            // `[x.T, old_y + x.T]` where output 0 aliases `y`) is preloaded before any store writes.
+            self.stores_once(&no_turns, 1);
+            self.pop_scope();
             if let Some(lbl) = skip {
                 self.out.put(format!("{lbl}:"));
             }
         }
         self.out.put(format!("bra {end};"));
+        Ok(())
     }
 }

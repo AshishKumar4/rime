@@ -513,7 +513,7 @@ struct FoldCache {
 pub(super) struct Body<'a> {
     pub(super) out: Writer,
     fold_reg_budget: u64,
-    pub(super) loops: &'a Loops,
+    loops: &'a Loops,
     /// The base address of each input and output.
     pub(super) inputs: Vec<String>,
     pub(super) outputs: Vec<String>,
@@ -521,33 +521,33 @@ pub(super) struct Body<'a> {
     scalars: Vec<String>,
     /// Whether indices take 64 bits.
     pub(super) wide: bool,
-    pub(super) part: &'a Part,
-    pub(super) extents: Vec<u64>,
-    pub(super) types: Vec<Ty>,
-    pub(super) needs: Vec<Needs>,
-    pub(super) axis: Option<usize>,
-    pub(super) lanes: u64,
-    pub(super) folds: bool,
+    part: &'a Part,
+    extents: Vec<u64>,
+    types: Vec<Ty>,
+    needs: Vec<Needs>,
+    axis: Option<usize>,
+    lanes: u64,
+    folds: bool,
     /// The registers of the counters. The axis' is where the vector starts.
     pub(super) counters: Vec<String>,
     /// Whether loads may be of whole vectors.
-    pub(super) vectors: bool,
+    vectors: bool,
     /// The column steps one thread owns, when the fold narrows the load.
-    pub(super) stream_lanes: Option<u64>,
+    stream_lanes: Option<u64>,
     /// What is known here, and in what is around it.
-    pub(super) known: Vec<HashMap<Known, String>>,
+    known: Vec<HashMap<Known, String>>,
     /// What the fold has come to, by what it holds and by step of the vector.
     held: Vec<Vec<String>>,
     /// What another thread's share of it has come to, by what it holds.
     beside: Vec<String>,
-    pub(super) warp: Option<Warp>,
+    warp: Option<Warp>,
     /// Buffer alignments required by the vector instructions actually
     /// emitted for this part, including those after a shared fold.
     alignment: BTreeMap<String, u64>,
     /// Deferred `(text_index, fallback_label)` placeholders patched in `Body::part` only when
     /// `alignment` is non-empty (dropped otherwise so no dead alignment guard is ever emitted).
     unaligned_branches: Vec<(usize, String)>,
-    pub(super) fold_cache: Option<FoldCache>,
+    fold_cache: Option<FoldCache>,
 }
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
@@ -596,8 +596,8 @@ fn distribution(loops: &Loops, device: Parallelism, allow_tiled: bool) -> Vec<Sh
     // tiling never refuses a launch that standard vectorized loops can emit.
     if allow_tiled
         && all.iter().any(|part| part.tiled.is_some())
-        && laid_out(&all)
-            .is_err_or(|(_, steps)| steps.div_ceil(super::BLOCK) > u64::from(super::CUDA_MAX_GRID_X))
+        && !laid_out(&all)
+            .is_ok_and(|(_, steps)| steps.div_ceil(super::BLOCK) <= u64::from(super::CUDA_MAX_GRID_X))
     {
         return distribution(loops, device, false);
     }
@@ -715,7 +715,7 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     let mut done = 0;
     let mut fold_edges = Vec::new();
     for ((part, shares), first) in loops.parts.iter().zip(&shares).zip(starts) {
-        if shares.warp && shares.threads != 0 {
+        if (shares.warp || shares.tiled.is_some()) && shares.threads != 0 {
             fold_edges.extend([first, first + shares.threads - 1]);
         }
         let next = body.out.label();
@@ -1005,7 +1005,7 @@ impl<'a> Body<'a> {
         end: &str,
     ) -> Result<(), LoopsError> {
         if let Some(plan) = &shares.tiled {
-            self.emit_transpose(part, plan, step, end);
+            self.emit_transpose(part, plan, step, end)?;
             return Ok(());
         }
         let kept = part.dims.len();
@@ -1544,8 +1544,34 @@ impl<'a> Body<'a> {
             (axis, saved_lanes, needs, folds, vectors, known);
     }
 
+    /// Resets per-part codegen state for a scalar/tiled part without exposing internal field types.
+    pub(super) fn begin_tiled_part(&mut self, part: &'a Part) -> Result<(), LoopsError> {
+        self.part = part;
+        self.extents = part.extents();
+        self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
+        self.axis = None;
+        self.folds = false;
+        self.stream_lanes = None;
+        self.vectors = false;
+        self.lanes = 1;
+        self.warp = None;
+        self.fold_cache = None;
+        self.needs = needs_of(part, None, true, 1);
+        self.counters = vec![String::new(); self.extents.len()];
+        self.known = vec![HashMap::new()];
+        Ok(())
+    }
+
+    pub(super) fn push_scope(&mut self) {
+        self.known.push(HashMap::new());
+    }
+
+    pub(super) fn pop_scope(&mut self) {
+        self.known.pop();
+    }
+
     /// The stores that are once for each of `count` steps, those that are not of `turns`.
-    fn stores_once(&mut self, turns: &[bool], count: u64) {
+    pub(super) fn stores_once(&mut self, turns: &[bool], count: u64) {
         let part = self.part;
         // What it takes from memory that stores go to, before any of them.
         let in_place = |input: &usize| self.loops.in_place.iter().any(|(_, updated)| updated == input);
@@ -2150,7 +2176,7 @@ impl<'a> Body<'a> {
         if ty == Ty::Pred { self.out.op(Bank::B32, "selp.b32", &["1", "0", &val]) } else { val }
     }
 
-    pub(super) fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
+    fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
         let Store { output, at, of, when, by, unique } = store;
         let ty = self.loops.outputs[*output].ty;
         let base = self.outputs[*output].clone();
@@ -2586,7 +2612,7 @@ pub(super) fn needs(part: &Part, axis: Option<usize>) -> Vec<Needs> {
 /// As [`needs`], where what the fold holds moves along `axis` if `held_moves`: it does along the fold's, and is one
 /// for all steps along a dimension after it. When `lanes > 1`, `Div`/`Mod` atoms whose exact aligned stride across
 /// `lanes` steps along `axis` is zero are vector-invariant (`axis = false`) while preserving `fold` and `then`.
-pub(super) fn needs_of(part: &Part, axis: Option<usize>, held_moves: bool, lanes: u64) -> Vec<Needs> {
+fn needs_of(part: &Part, axis: Option<usize>, held_moves: bool, lanes: u64) -> Vec<Needs> {
     let extents = part.extents();
     let zones = zones(part);
     let mut all: Vec<Needs> = Vec::with_capacity(part.nodes.len());
