@@ -44,7 +44,7 @@ use crate::codegen::gemm::plan::{
 };
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
-    emit_smem_desc_addr, emit_tcgen05_local_row_map, encode_tcgen05_idesc_major,
+    emit_smem_desc_steps, emit_tcgen05_local_row_map, encode_tcgen05_idesc_major,
 };
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_subtile_offset};
@@ -1398,27 +1398,26 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("tcgen05.fence::after_thread_sync;".into());
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-    let desc_lit = format!("{desc_template}");
-    for ks in 0..k_subtiles {
-        let w_sub = layout.w_off + tma_atom_subtile_offset(tile_n, atom_bytes, 32, ks);
-        let x_sub = layout.x_off + tma_atom_subtile_offset(tile_m, atom_bytes, 32, ks);
-        if w_sub == 0 {
-            body.push("mov.u32 %r_da, %r_sbase;".into());
-        } else {
-            body.push(format!("add.u32 %r_da, %r_sbase, {w_sub};"));
-        }
-        emit_smem_desc_addr(&mut body, "%rd_da", &desc_lit, "%r_da", "%rd_da");
-        body.push(format!("add.u32 %r_db, %r_sbase, {x_sub};"));
-        emit_smem_desc_addr(&mut body, "%rd_db", &desc_lit, "%r_db", "%rd_db");
-        if ks == 0 {
-            body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
-        } else {
-            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
-        }
-        body.push(format!(
-            "tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, %p_acc;"
-        ));
-    }
+    let wo_offsets: Vec<(u32, u32)> = (0..k_subtiles)
+        .map(|ks| {
+            (
+                layout.w_off + tma_atom_subtile_offset(tile_n, atom_bytes, 32, ks),
+                layout.x_off + tma_atom_subtile_offset(tile_m, atom_bytes, 32, ks),
+            )
+        })
+        .collect();
+    emit_smem_desc_steps(
+        &mut body, "%r_sbase", None, (desc_template, desc_template), &wo_offsets, |body, ks, da, db| {
+            if ks == 0 {
+                body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
+            } else if ks == 1 {
+                body.push("setp.eq.u32 %p_acc, %r_kidx, %r_kidx;".into());
+            }
+            body.push(format!(
+                "tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem_cur], {da}, {db}, %r_idesc, %p_acc;"
+            ));
+        },
+    );
 
     body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
     body.push("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];".into());
@@ -1880,7 +1879,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 "%r_wst0", "%r_wst1", "%r_wst2", "%r_wst3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[

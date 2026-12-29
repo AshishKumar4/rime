@@ -160,20 +160,27 @@ impl Work {
     }
 }
 
-/// Fills `bytes` bytes at `address`.
+/// Fills `bytes` bytes at `address`, using 32-bit or 16-bit graph memset widths when aligned.
 pub(crate) fn fill_node(
     context: &Context,
     address: u64,
     byte: u8,
     bytes: u64,
 ) -> sys::CUgraphNodeParams {
+    let (element_size, width, value) = if address.is_multiple_of(4) && bytes.is_multiple_of(4) {
+        (4, (bytes / 4) as usize, u32::from_ne_bytes([byte; 4]))
+    } else if address.is_multiple_of(2) && bytes.is_multiple_of(2) {
+        (2, (bytes / 2) as usize, u32::from(u16::from_ne_bytes([byte; 2])))
+    } else {
+        (1, bytes as usize, u32::from(byte))
+    };
     let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_MEMSET);
     node.__bindgen_anon_1.memset = sys::CUDA_MEMSET_NODE_PARAMS_v2 {
         dst: address,
         pitch: 0,
-        value: byte.into(),
-        elementSize: 1,
-        width: bytes as usize,
+        value,
+        elementSize: element_size,
+        width,
         height: 1,
         ctx: context.cu_ctx(),
     };

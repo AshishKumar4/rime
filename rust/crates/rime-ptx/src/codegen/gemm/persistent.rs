@@ -42,8 +42,8 @@ use crate::codegen::gemm::ring::{
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
-    Coords, FETCH_LANES, Fragment, ReadTile, Staging, emit_issue_read_tile, emit_read_fragment, stage_atom_bytes,
-    stage_lbo_sbo, staged_reads, with_tile_read_registers,
+    Coords, FETCH_LANES, Fragment, HOPPER_SETTLE_THREADS, ReadTile, Staging, emit_issue_read_tile,
+    emit_read_fragment, stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
@@ -1504,7 +1504,8 @@ fn build_stage4_hopper_wgmma(
         stages,
         tx_bytes > 0,
         a_bytes + b_bytes + scale_bytes,
-    );
+    )
+    .with_settle_threads(HOPPER_SETTLE_THREADS);
     // Operands read through programs (`hooked::Read`): A's rows span M, B's its N.
     let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None, spec.req.accurate);
     if !a_uses_tma {
@@ -1674,8 +1675,8 @@ fn build_stage4_hopper_wgmma(
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
 
-    // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, and all its lanes fetch the rows TMA cannot load,
-    // which warps 2..3 put in their place. Lanes with nothing to do leave.
+    // Producer warpgroup: lane 0 of warp 0 issues the TMA loads, all lanes of warp 0 fetch rows TMA
+    // cannot load, and warps 1..3 (96 threads) settle them into place.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
     if staging.is_empty() {
         body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
@@ -1683,10 +1684,8 @@ fn build_stage4_hopper_wgmma(
         body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
         body.push("@!%p_wrap bra L_PROD_EXIT;".into());
     } else {
-        body.push("setp.ge.u32 %p_wrap, %r_tid, 64;".into());
-        body.push("@%p_wrap bra L_PROD_SETTLE;".into());
         body.push(format!("setp.ge.u32 %p_wrap, %r_tid, {FETCH_LANES};"));
-        body.push("@%p_wrap bra L_PROD_EXIT;".into());
+        body.push("@%p_wrap bra L_PROD_SETTLE;".into());
     }
     let out_tile_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
     // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`), a staged
@@ -1835,7 +1834,7 @@ fn build_stage4_hopper_wgmma(
                 }));
         });
         body.push("L_PROD_SETTLE:".into());
-        body.push("sub.u32 %r_tid, %r_tid, 64;".into());
+        body.push(format!("sub.u32 %r_tid, %r_tid, {FETCH_LANES};"));
         walk(&mut body, "SETTLE", &WsRing::start, &mut |body: &mut Vec<String>| {
             rings.push(producer_ring.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_SETTLE_NEXT_TILE"), raw,
                 |body: &mut Vec<String>, kidx: &str, sbase: &str| {
@@ -1931,37 +1930,25 @@ fn build_stage4_hopper_wgmma(
     let acc_list: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
     let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
-        for ks in 0..k_subtiles {
-            let a_sub_off = tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks);
-            let b_sub_off = a_bytes
-                + if let Some(b_ab) = b_kn_atom_bytes {
-                    ks * wk * b_ab
-                } else {
-                    tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks)
-                };
-            body.push("add.u32 %r_da, %r_sbase, %r_cwg_a;".into());
-            if a_sub_off != 0 {
-                body.push(format!("add.u32 %r_da, %r_da, {a_sub_off};"));
-            }
-            body.push("shr.u32 %r_da, %r_da, 4;".into());
-            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-            body.push(format!("add.u32 %r_db, %r_sbase, {b_sub_off};"));
-            body.push("shr.u32 %r_db, %r_db, 4;".into());
-            body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-            body.push(format!("or.b64 %rd_da, %rd_da, {desc_template};"));
-            body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-            body.push(format!("or.b64 %rd_db, %rd_db, {desc_b_template};"));
-            body.push(format_hopper_wgmma_ss_inst_major(
-                req.dtype,
-                wgmma_n,
-                wk,
-                &acc_list,
-                "%rd_da",
-                "%rd_db",
-                (false, b_kn_swz.is_some()),
-            ));
-        }
+        let offsets: Vec<(u32, u32)> = (0..k_subtiles)
+            .map(|ks| {
+                let a_sub_off = tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks);
+                let b_sub_off = a_bytes
+                    + if let Some(b_ab) = b_kn_atom_bytes {
+                        ks * wk * b_ab
+                    } else {
+                        tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks)
+                    };
+                (a_sub_off, b_sub_off)
+            })
+            .collect();
+        crate::codegen::ir::emit_smem_desc_steps(
+            body, "%r_sbase", Some("%r_cwg_a"), (desc_template, desc_b_template), &offsets, |body, _, da, db| {
+                body.push(format_hopper_wgmma_ss_inst_major(
+                    req.dtype, wgmma_n, wk, &acc_list, da, db, (false, b_kn_swz.is_some()),
+                ));
+            },
+        );
     };
     let emit_wgmma_rows = |body: &mut Vec<String>, quad_reg: &str| {
         body.push("shr.u32 %r_w4, %r_twg, 5;".into());
@@ -2331,6 +2318,26 @@ fn build_stage4_hopper_wgmma(
                 body.push("xor.b32 %r_ep_buf, %r_ep_buf, 1;".into());
             }
         }
+    } else if !dense_split_k
+        && crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+            req,
+            is_swiglu,
+            hooked.is_some(),
+            spec.epilogue_scales,
+        )
+    {
+        let regs = crate::codegen::gemm::epilogue::PairRegs {
+            tmp_u32: "%r_st0",
+            pred_align: "%p_col_ok",
+            packed_b32: "%b_stm0",
+        };
+        for g in 0..eff_groups {
+            body.push(format!("add.u32 %r_gcol, %r_gc0, {};", g * 8));
+            crate::codegen::gemm::epilogue::emit_plain_pair_acc_store_rows(
+                &mut body, g * 4, req.output_dtype, "%rd_out", acc_in_ptr, "%r_gcol", "%r_ldo",
+                regs, &format!("HDPA_{g}"),
+            );
+        }
     } else {
         for g in 0..eff_groups {
             let br = g * 4;
@@ -2449,7 +2456,8 @@ fn build_stage4_hopper_wgmma(
             PtxType::U64,
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_tmap_out", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
-                "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem", "%rd_da", "%rd_db",
+                "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem",
+                "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base",
                 "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr", "%rd_st_tmp",
             ],
         ),
@@ -3372,69 +3380,23 @@ fn build_stage4_mma_sync(
         let plain_pair = !is_swiglu
             && hooked.is_none()
             && matches!(req.epilogue, GemmEpilogue::Plain)
-            && !req.accumulate
             && !spec.epilogue_scales.has_input_scales()
             && matches!(
                 req.output_dtype,
                 GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
             );
         if plain_pair {
-            let eb = req.output_dtype.element_bytes();
-            let pair_bytes = eb * 2;
+            let regs = crate::codegen::gemm::epilogue::PairRegs {
+                tmp_u32: "%r_tmp",
+                pred_align: "%p_v",
+                packed_b32: "%b_qpair",
+            };
             for ni in 0..eff_atoms {
-                let fb = (mi * n_atoms + ni) * 4;
                 body.push(format!("add.u32 %r_gcol, %r_cbase, {};", ni * 8));
-                body.push("add.u32 %r_tmp, %r_gcol, 1;".into());
-                body.push("setp.lt.u32 %p_col_ok, %r_tmp, %r_ldo;".into());
-                body.push("and.b32 %r_tmp, %r_ldo, 1;".into());
-                body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
-                body.push("and.pred %p_col_ok, %p_col_ok, %p_v;".into());
-                for (rreg, rok, r0, r1, rtag) in [
-                    ("%r_gr0", "%p_r0_ok", fb, fb + 1, format!("MPR0_{mi}_{ni}")),
-                    ("%r_gr1", "%p_r1_ok", fb + 2, fb + 3, format!("MPR1_{mi}_{ni}")),
-                ] {
-                    body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                    body.push(format!("@!%p_store bra L_{rtag}_SC;"));
-                    body.push(format!("mul.wide.u32 %rd_ep_off, {rreg}, %r_ldo;"));
-                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
-                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-                    body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {eb};"));
-                    body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
-                    body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
-                    body.push(format!("and.b32 %r_tmp, %r_tmp, {};", pair_bytes - 1));
-                    body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
-                    body.push(format!("@!%p_v bra L_{rtag}_SC;"));
-                    match req.output_dtype {
-                        GemmOutputDType::Bf16 => {
-                            body.push(format!("cvt.rn.bf16x2.f32 %b_qpair, %f{r1}, %f{r0};"));
-                            body.push("st.global.b32 [%rd_ep_ptr], %b_qpair;".into());
-                        }
-                        GemmOutputDType::F16 => {
-                            body.push(format!("cvt.rn.f16x2.f32 %b_qpair, %f{r1}, %f{r0};"));
-                            body.push("st.global.b32 [%rd_ep_ptr], %b_qpair;".into());
-                        }
-                        GemmOutputDType::F32 => {
-                            body.push(format!("st.global.v2.f32 [%rd_ep_ptr], {{%f{r0}, %f{r1}}};"));
-                        }
-                        _ => unreachable!(),
-                    }
-                    body.push(format!("bra L_{rtag}_DN;"));
-                    body.push(format!("L_{rtag}_SC:"));
-                    for (ri, sub) in [(r0, 0u32), (r1, 1u32)] {
-                        let reg = format!("%f{ri}");
-                        if sub == 0 {
-                            body.push("mov.u32 %r_tmp, %r_gcol;".into());
-                        } else {
-                            body.push("add.u32 %r_tmp, %r_gcol, 1;".into());
-                        }
-                        body.push("setp.lt.u32 %p_v, %r_tmp, %r_ldo;".into());
-                        body.push(format!("and.pred %p_store, {rok}, %p_v;"));
-                        body.push(format!("@!%p_store bra L_{rtag}_S{sub};"));
-                        emit_epilogue_store_f32(&mut body, &reg, req.output_dtype, "%rd_out", rreg, "%r_tmp", "%r_ldo");
-                        body.push(format!("L_{rtag}_S{sub}:"));
-                    }
-                    body.push(format!("L_{rtag}_DN:"));
-                }
+                crate::codegen::gemm::epilogue::emit_plain_pair_acc_store_rows(
+                    &mut body, (mi * n_atoms + ni) * 4, req.output_dtype, "%rd_out", acc_in_ptr,
+                    "%r_gcol", "%r_ldo", regs, &format!("MPR_{mi}_{ni}"),
+                );
             }
             continue;
         }

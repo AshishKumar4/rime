@@ -25,8 +25,8 @@ on Aeneas's extraction of Rime's functions, for every width up to 64:
   other than zero, where nvgpu-lean states no value;
 - `shr_refines`: `shr` is `shr`, arithmetic on signed types and logical on the rest, for every amount a 32-bit
   register holds;
-- `not_refines`, `select_refines`, `extended_refines`, `funnel_refines`: `not`, `select`, `extended` and `funnel` are
-  `not`, `selp`, `sext` and `shf.r.clamp`;
+- `not_refines`, `select_refines`, `extended_refines`, `funnel_refines`, `prmt_refines`: `not`, `select`, `extended`,
+  `funnel` and `prmt` are `not`, `selp`, `sext`, `shf.r.clamp` and generic `prmt.b32`;
 - `popc_refines`: `popc` is `popc` of the register's bits of the width;
 - `low_refines`: `low`, the bits moves and conversions between integers keep, is `NV.PTX.Sem.mask`.
 
@@ -913,6 +913,129 @@ theorem funnel_spec (low high b : Std.U64) (hb : b.val < 2 ^ 32) :
     simp only [bind_ok]
     exact tail _ (by rw [hby, min_eq_left hle'])
 
+/-- Byte `sel % 8` of `all`, or its sign-bit fill (`255`/`0`) when `sel ≥ 8`. -/
+private def prmtByteVal (all sel : Nat) : Nat :=
+  let byte := all / 2 ^ (8 * (sel % 8)) % 256
+  if sel ≥ 8 then if byte ≥ 128 then 255 else 0 else byte
+
+private theorem prmtByteVal_lt (all sel : Nat) : prmtByteVal all sel < 256 := by
+  unfold prmtByteVal
+  dsimp only
+  split_ifs
+  · omega
+  · omega
+  · exact Nat.mod_lt _ (by decide)
+
+private theorem prmt_byte_spec (all sel : Std.U64) :
+    codegen.semantics.prmt_byte all sel ⦃ r => r.val = prmtByteVal all.val sel.val ⦄ := by
+  unfold codegen.semantics.prmt_byte prmtByteVal
+  apply WP.spec_bind (U64.rem_spec sel (by decide : (8#u64 : Std.U64).val ≠ 0))
+  intro idx hidx
+  have hidx_lt : idx.val < 8 := by rw [hidx]; exact Nat.mod_lt _ (by decide)
+  have hmul_le : (8#u64 : Std.U64).val * idx.val ≤ UScalar.max .U64 := by
+    simp only [UScalar.max, UScalarTy.numBits]
+    change 8 * idx.val ≤ 2 ^ 64 - 1
+    omega
+  apply WP.spec_bind (UScalar.mul_spec (x := 8#u64) (y := idx) hmul_le)
+  intro i hi
+  have hi_val : i.val = 8 * (sel.val % 8) := by rw [hi, hidx]; rfl
+  have hi_lt64 : i.val < 64 := by omega
+  apply WP.spec_bind (U64.ShiftLeft_spec 1#u64 i hi_lt64)
+  intro i1 ⟨hi1, _⟩
+  have h1u : (1#u64 : Std.U64).val = 1 := rfl
+  have hi1' : i1.val = 2 ^ (8 * (sel.val % 8)) := by
+    rw [hi1, h1u, Nat.one_shiftLeft, hi_val]
+    have hpow : (2 : Nat) ^ (8 * (sel.val % 8)) ≤ 2 ^ 56 := Nat.pow_le_pow_right (by decide) (by omega)
+    exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; omega)
+  have hnz1 : i1.val ≠ 0 := by rw [hi1']; positivity
+  obtain ⟨i2, hd, hi2⟩ := UScalar.div_spec all hnz1
+  rw [hd]
+  simp only [bind_ok]
+  apply WP.spec_bind (U64.rem_spec i2 (by decide : (256#u64 : Std.U64).val ≠ 0))
+  intro byte hbyte
+  have hbyte_val : byte.val = all.val / 2 ^ (8 * (sel.val % 8)) % 256 := by
+    rw [hbyte, hi2, hi1']; rfl
+  by_cases hsel : 8 ≤ sel.val
+  · rw [ite_is (show sel >= 8#u64 from (UScalar.le_equiv _ _).mpr hsel)]
+    by_cases hsign : 128 ≤ byte.val
+    · rw [ite_is (show byte >= 128#u64 from (UScalar.le_equiv _ _).mpr hsign), WP.spec_ok]
+      have hsign' : all.val / 2 ^ (8 * (sel.val % 8)) % 256 ≥ 128 := by omega
+      simp [hsel, hsign']
+    · rw [ite_not (show ¬ byte >= 128#u64 from fun h => hsign ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
+      have hsign' : ¬ (all.val / 2 ^ (8 * (sel.val % 8)) % 256 ≥ 128) := by omega
+      simp [hsel, hsign']
+  · rw [ite_not (show ¬ sel >= 8#u64 from fun h => hsel ((UScalar.le_equiv _ _).mp h)), WP.spec_ok]
+    simp [hsel, hbyte_val]
+
+/-- `prmt(a, b, c)`: four bytes selected from `[a, b]` by the four 4-bit selectors of `c`. -/
+theorem prmt_spec (a b c : Std.U64) :
+    codegen.semantics.prmt a b c ⦃ r =>
+      let all := b.val % 2 ^ 32 * 2 ^ 32 + a.val % 2 ^ 32
+      r.val = prmtByteVal all (c.val % 16)
+        + prmtByteVal all (c.val / 16 % 16) * 256
+        + prmtByteVal all (c.val / 256 % 16) * 65536
+        + prmtByteVal all (c.val / 4096 % 16) * 16777216 ⦄ := by
+  unfold codegen.semantics.prmt
+  apply WP.spec_bind (joined_spec 32#u32 b a (by decide))
+  intro all hall
+  have h32u : (32#u32 : Std.U32).val = 32 := rfl
+  rw [h32u] at hall
+  apply WP.spec_bind (U64.rem_spec c (by decide : (16#u64 : Std.U64).val ≠ 0))
+  intro i hi
+  apply WP.spec_bind (prmt_byte_spec all i)
+  intro b0 hb0
+  apply WP.spec_bind (U64.div_spec c (by decide : (16#u64 : Std.U64).val ≠ 0))
+  intro i1 hi1
+  apply WP.spec_bind (U64.rem_spec i1 (by decide : (16#u64 : Std.U64).val ≠ 0))
+  intro i2 hi2
+  apply WP.spec_bind (prmt_byte_spec all i2)
+  intro b1 hb1
+  apply WP.spec_bind (U64.div_spec c (by decide : (256#u64 : Std.U64).val ≠ 0))
+  intro i3 hi3
+  apply WP.spec_bind (U64.rem_spec i3 (by decide : (16#u64 : Std.U64).val ≠ 0))
+  intro i4 hi4
+  apply WP.spec_bind (prmt_byte_spec all i4)
+  intro b2 hb2
+  apply WP.spec_bind (U64.div_spec c (by decide : (4096#u64 : Std.U64).val ≠ 0))
+  intro i5 hi5
+  apply WP.spec_bind (U64.rem_spec i5 (by decide : (16#u64 : Std.U64).val ≠ 0))
+  intro i6 hi6
+  apply WP.spec_bind (prmt_byte_spec all i6)
+  intro b3 hb3
+  have hb0_lt : b0.val < 256 := hb0 ▸ prmtByteVal_lt _ _
+  have hb1_lt : b1.val < 256 := hb1 ▸ prmtByteVal_lt _ _
+  have hb2_lt : b2.val < 256 := hb2 ▸ prmtByteVal_lt _ _
+  have hb3_lt : b3.val < 256 := hb3 ▸ prmtByteVal_lt _ _
+  have hm1 : b1.val * (256#u64 : Std.U64).val ≤ UScalar.max .U64 := by
+    simp only [UScalar.max, UScalarTy.numBits]; change b1.val * 256 ≤ 2 ^ 64 - 1; omega
+  apply WP.spec_bind (UScalar.mul_spec (x := b1) (y := 256#u64) hm1)
+  intro i7 hi7
+  have ha1 : b0.val + i7.val ≤ UScalar.max .U64 := by
+    rw [hi7]; simp only [UScalar.max, UScalarTy.numBits]; change b0.val + b1.val * 256 ≤ 2 ^ 64 - 1; omega
+  apply WP.spec_bind (UScalar.add_spec (x := b0) (y := i7) ha1)
+  intro i8 hi8
+  have hm2 : b2.val * (65536#u64 : Std.U64).val ≤ UScalar.max .U64 := by
+    simp only [UScalar.max, UScalarTy.numBits]; change b2.val * 65536 ≤ 2 ^ 64 - 1; omega
+  apply WP.spec_bind (UScalar.mul_spec (x := b2) (y := 65536#u64) hm2)
+  intro i9 hi9
+  have ha2 : i8.val + i9.val ≤ UScalar.max .U64 := by
+    rw [hi8, hi7, hi9]; simp only [UScalar.max, UScalarTy.numBits]
+    change b0.val + b1.val * 256 + b2.val * 65536 ≤ 2 ^ 64 - 1; omega
+  apply WP.spec_bind (UScalar.add_spec (x := i8) (y := i9) ha2)
+  intro i10 hi10
+  have hm3 : b3.val * (16777216#u64 : Std.U64).val ≤ UScalar.max .U64 := by
+    simp only [UScalar.max, UScalarTy.numBits]; change b3.val * 16777216 ≤ 2 ^ 64 - 1; omega
+  apply WP.spec_bind (UScalar.mul_spec (x := b3) (y := 16777216#u64) hm3)
+  intro i11 hi11
+  have ha3 : i10.val + i11.val ≤ UScalar.max .U64 := by
+    rw [hi10, hi8, hi7, hi9, hi11]; simp only [UScalar.max, UScalarTy.numBits]
+    change b0.val + b1.val * 256 + b2.val * 65536 + b3.val * 16777216 ≤ 2 ^ 64 - 1; omega
+  apply WP.spec_mono (UScalar.add_spec (x := i10) (y := i11) ha3)
+  intro r hr
+  dsimp only
+  rw [hr, hi10, hi8, hi7, hi9, hi11, hb0, hb1, hb2, hb3, hall, hi, hi2, hi1, hi4, hi3, hi6, hi5]
+  rfl
+
 /-- `not(width, a)`: the complement of the last `width` bits of `a`. -/
 theorem not_spec (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
     codegen.semantics.not width a ⦃ r => r.val = 2 ^ width.val - 1 - a.val % 2 ^ width.val ⦄ := by
@@ -1314,6 +1437,181 @@ theorem funnel_refines (low high b : Std.U64) (hb : b.val < 2 ^ 32) :
   rw [← Nat.shiftLeft_add_eq_or_of_lt hl, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, UInt64.toNat_and,
     Nat.toUInt64_eq, UInt64.toNat_ofNat', show (0xFFFFFFFF : UInt64).toNat = 2 ^ 32 - 1 from rfl,
     Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod_of_dvd _ (by norm_num : 2 ^ 32 ∣ 2 ^ 64), hr]
+
+private theorem or_byte_shift_toNat (acc p : UInt64) (k : Nat)
+    (hacc : acc.toNat < 2 ^ k) (hp : p.toNat < 256) (hk : k ≤ 24) :
+    (acc ||| (p <<< k.toUInt64)).toNat = acc.toNat + p.toNat * 2 ^ k := by
+  have htk : k.toUInt64.toNat = k := by
+    rw [Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have hshift : (p <<< k.toUInt64).toNat = p.toNat * 2 ^ k := by
+    rw [UInt64.toNat_shiftLeft, htk, Nat.mod_eq_of_lt (by omega : k < 64), Nat.shiftLeft_eq]
+    have hpow : (2 : Nat) ^ k ≤ 2 ^ 24 := Nat.pow_le_pow_right (by decide) hk
+    have hprod : p.toNat * 2 ^ k ≤ 255 * 2 ^ 24 := Nat.mul_le_mul (by omega) hpow
+    exact Nat.mod_eq_of_lt (by omega)
+  rw [UInt64.toNat_or, hshift, Nat.or_comm, ← Nat.shiftLeft_eq,
+    ← Nat.shiftLeft_add_eq_or_of_lt hacc, Nat.shiftLeft_eq, Nat.add_comm]
+
+private theorem nat_and_two_pow_bne_zero (n b : Nat) (hn : n < 2 ^ (b + 1)) :
+    (n &&& 2 ^ b != 0) = decide (n ≥ 2 ^ b) := by
+  have hpow : (0 : Nat) < 2 ^ b := Nat.pow_pos (by decide)
+  have h2 : 2 ^ (b + 1) = 2 * 2 ^ b := by rw [Nat.pow_succ, Nat.mul_comm]
+  apply Bool.eq_iff_iff.mpr
+  simp only [bne_iff_ne, ne_eq, decide_eq_true_eq]
+  constructor
+  · intro hne
+    by_contra hlt
+    apply hne
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [Nat.testBit_and, Nat.testBit_two_pow, Nat.zero_testBit]
+    by_cases hi : b = i
+    · rw [decide_eq_true hi, Bool.and_true, ← hi, Nat.testBit_eq_decide_div_mod_eq]
+      have hdiv : n / 2 ^ b = 0 := Nat.div_eq_of_lt (by omega)
+      rw [hdiv]; rfl
+    · rw [decide_eq_false hi, Bool.and_false]
+  · intro hge hzero
+    have htb := congrArg (fun x => x.testBit b) hzero
+    rw [Nat.testBit_and, Nat.testBit_two_pow, decide_eq_true rfl, Bool.and_true,
+      Nat.testBit_eq_decide_div_mod_eq, Nat.zero_testBit] at htb
+    have hdiv : n / 2 ^ b = 1 := by
+      have hlo : 1 ≤ n / 2 ^ b := (Nat.le_div_iff_mul_le hpow).mpr (by omega)
+      have hhi : n / 2 ^ b < 2 := (Nat.div_lt_iff_lt_mul hpow).mpr (by omega)
+      omega
+    rw [hdiv] at htb
+    simp at htb
+
+private def prmtPick (bytes : UInt64) (sel : Nat) : UInt64 :=
+  let v := (bytes >>> (8 * ((sel &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
+  if sel &&& 8 != 0 then if v &&& (0x80 : UInt64) != 0 then (0xFF : UInt64) else 0 else v
+
+private theorem prmt_pick_toNat (bytes : UInt64) (sel : Nat) (hsel : sel < 16) :
+    (prmtPick bytes sel).toNat = prmtByteVal bytes.toNat sel := by
+  unfold prmtPick
+  have h7 : sel &&& 7 = sel % 8 := by
+    simpa [show 2 ^ 3 - 1 = 7 by decide] using Nat.and_two_pow_sub_one_eq_mod sel 3
+  have hmod : (sel &&& 7) % 8 = sel % 8 := by rw [h7, Nat.mod_mod]
+  have hsh : (8 * (sel % 8)).toUInt64.toNat = 8 * (sel % 8) := by
+    rw [Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+  have hbyte : ((bytes >>> (8 * ((sel &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)).toNat =
+      bytes.toNat / 2 ^ (8 * (sel % 8)) % 256 := by
+    rw [hmod, UInt64.toNat_and, UInt64.toNat_shiftRight, hsh,
+      Nat.mod_eq_of_lt (by omega : 8 * (sel % 8) < 64), Nat.shiftRight_eq_div_pow,
+      show (0xFF : UInt64).toNat = 2 ^ 8 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+  have hsel_bit : (sel &&& 8 != 0) = decide (sel ≥ 8) := by
+    simpa only [show (2 : Nat) ^ 3 = 8 from rfl] using nat_and_two_pow_bne_zero sel 3 (by omega)
+  set v := (bytes >>> (8 * ((sel &&& 7) % 8)).toUInt64) &&& (0xFF : UInt64)
+  have hv_lt : v.toNat < 256 := by rw [hbyte]; exact Nat.mod_lt _ (by decide)
+  have hv_bit : (v &&& (0x80 : UInt64) != 0) = decide (v.toNat ≥ 128) := by
+    have hne : (v &&& (0x80 : UInt64) != 0) = (v.toNat &&& 128 != 0) := by
+      apply Bool.eq_iff_iff.mpr
+      simp only [bne_iff_ne, ne_eq, ← UInt64.toNat_inj, UInt64.toNat_and,
+        UInt64.toNat_zero, show (0x80 : UInt64).toNat = 128 from rfl]
+    rw [hne]
+    simpa only [show (2 : Nat) ^ 7 = 128 from rfl] using nat_and_two_pow_bne_zero v.toNat 7 (by omega)
+  dsimp only
+  unfold prmtByteVal
+  rw [hsel_bit, hv_bit]
+  by_cases h1 : sel ≥ 8
+  · simp only [h1, decide_true, ↓reduceIte]
+    by_cases h2 : v.toNat ≥ 128
+    · have h2' : bytes.toNat / 2 ^ (8 * (sel % 8)) % 256 ≥ 128 := hbyte ▸ h2
+      simp only [h2, h2', decide_true, ↓reduceIte]; rfl
+    · have h2' : ¬ (bytes.toNat / 2 ^ (8 * (sel % 8)) % 256 ≥ 128) := hbyte ▸ h2
+      simp only [h2, h2', decide_false, Bool.false_eq_true, ↓reduceIte]; rfl
+  · simp only [h1, decide_false, Bool.false_eq_true, ↓reduceIte, hbyte]
+
+private theorem list_zipIdx_4 {α : Type} (x0 x1 x2 x3 : α) :
+    [x0, x1, x2, x3].zipIdx = [(x0, 0), (x1, 1), (x2, 2), (x3, 3)] := rfl
+
+private theorem prmt_none_eq (a b c : UInt64) :
+    NV.PTX.Sem.Int.prmt none a b c =
+      let bytes : UInt64 := (a &&& (0xFFFFFFFF : UInt64)) ||| ((b &&& (0xFFFFFFFF : UInt64)) <<< 32)
+      let s0 := ((c >>> (4 * 0).toUInt64) &&& (0xF : UInt64)).toNat
+      let s1 := ((c >>> (4 * 1).toUInt64) &&& (0xF : UInt64)).toNat
+      let s2 := ((c >>> (4 * 2).toUInt64) &&& (0xF : UInt64)).toNat
+      let s3 := ((c >>> (4 * 3).toUInt64) &&& (0xF : UInt64)).toNat
+      ((((0 : UInt64) ||| (prmtPick bytes s0 <<< (8 * 0).toUInt64)) |||
+        (prmtPick bytes s1 <<< (8 * 1).toUInt64)) |||
+       (prmtPick bytes s2 <<< (8 * 2).toUInt64)) |||
+      (prmtPick bytes s3 <<< (8 * 3).toUInt64) := by
+  unfold NV.PTX.Sem.Int.prmt prmtPick
+  dsimp only
+  rw [show List.range 4 = [0, 1, 2, 3] from rfl]
+  simp only [List.map_cons, List.map_nil, list_zipIdx_4, List.foldl_cons, List.foldl_nil]
+
+private theorem prmt_pack4_toNat (p0 p1 p2 p3 : UInt64)
+    (h0 : p0.toNat < 256) (h1 : p1.toNat < 256)
+    (h2 : p2.toNat < 256) (h3 : p3.toNat < 256) :
+    (((((0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)) |||
+       (p1 <<< (8 * 1).toUInt64)) |||
+      (p2 <<< (8 * 2).toUInt64)) |||
+     (p3 <<< (8 * 3).toUInt64)).toNat =
+      p0.toNat + p1.toNat * 256 + p2.toNat * 65536 + p3.toNat * 16777216 := by
+  set a0 : UInt64 := (0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)
+  set a1 : UInt64 := a0 ||| (p1 <<< (8 * 1).toUInt64)
+  set a2 : UInt64 := a1 ||| (p2 <<< (8 * 2).toUInt64)
+  have ha0 : a0.toNat = p0.toNat := by simp [a0]
+  have ha1 : a1.toNat = p0.toNat + p1.toNat * 256 := by
+    simpa [a1, ha0] using or_byte_shift_toNat a0 p1 8 (by omega) h1 (by decide)
+  have ha2 : a2.toNat = p0.toNat + p1.toNat * 256 + p2.toNat * 65536 := by
+    simpa [a2, ha1] using or_byte_shift_toNat a1 p2 16 (by omega) h2 (by decide)
+  simpa [ha2] using or_byte_shift_toNat a2 p3 24 (by omega) h3 (by decide)
+
+open NV.PTX.Sem in
+/-- `prmt` is nvgpu-lean's generic `prmt.b32` (`mode = none`) for every triple of 64-bit words. -/
+theorem prmt_refines (a b c : Std.U64) :
+    codegen.semantics.prmt a b c ⦃ r =>
+      UInt64.ofNat r.val =
+        Int.prmt none (UInt64.ofNat a.val) (UInt64.ofNat b.val) (UInt64.ofNat c.val) ⦄ := by
+  apply WP.spec_mono (prmt_spec a b c)
+  intro r hr
+  apply UInt64.toNat_inj.mp
+  rw [toNat_ofNat_val, prmt_none_eq]
+  dsimp only
+  have hbytes : ((UInt64.ofNat a.val &&& (0xFFFFFFFF : UInt64)) |||
+      ((UInt64.ofNat b.val &&& (0xFFFFFFFF : UInt64)) <<< 32)).toNat =
+      b.val % 2 ^ 32 * 2 ^ 32 + a.val % 2 ^ 32 := by
+    have ha : (UInt64.ofNat a.val &&& (0xFFFFFFFF : UInt64)).toNat = a.val % 2 ^ 32 := by
+      rw [UInt64.toNat_and, toNat_ofNat_val,
+        show (0xFFFFFFFF : UInt64).toNat = 2 ^ 32 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+    have hb : (UInt64.ofNat b.val &&& (0xFFFFFFFF : UInt64)).toNat = b.val % 2 ^ 32 := by
+      rw [UInt64.toNat_and, toNat_ofNat_val,
+        show (0xFFFFFFFF : UInt64).toNat = 2 ^ 32 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+    have hbs : ((UInt64.ofNat b.val &&& (0xFFFFFFFF : UInt64)) <<< 32).toNat =
+        b.val % 2 ^ 32 * 2 ^ 32 := by
+      rw [UInt64.toNat_shiftLeft, hb, show (32 : UInt64).toNat % 64 = 32 from rfl, Nat.shiftLeft_eq]
+      exact Nat.mod_eq_of_lt (by have := Nat.mod_lt b.val (show 0 < 2 ^ 32 by decide); omega)
+    rw [UInt64.toNat_or, ha, hbs, Nat.or_comm, ← Nat.shiftLeft_eq,
+      ← Nat.shiftLeft_add_eq_or_of_lt (Nat.mod_lt a.val (by decide)), Nat.shiftLeft_eq]
+  have hsel : ∀ k : Nat, k < 64 →
+      ((UInt64.ofNat c.val >>> k.toUInt64) &&& (0xF : UInt64)).toNat = c.val / 2 ^ k % 16 := by
+    intro k hk
+    have htk : k.toUInt64.toNat = k := by
+      rw [Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+    rw [UInt64.toNat_and, UInt64.toNat_shiftRight, toNat_ofNat_val, htk, Nat.mod_eq_of_lt hk,
+      Nat.shiftRight_eq_div_pow, show (0xF : UInt64).toNat = 2 ^ 4 - 1 from rfl,
+      Nat.and_two_pow_sub_one_eq_mod]
+  set bytes : UInt64 := (UInt64.ofNat a.val &&& (0xFFFFFFFF : UInt64)) |||
+      ((UInt64.ofNat b.val &&& (0xFFFFFFFF : UInt64)) <<< 32)
+  have hs0 : ((UInt64.ofNat c.val >>> (4 * 0).toUInt64) &&& (0xF : UInt64)).toNat = c.val % 16 := by
+    simpa using hsel 0 (by decide)
+  have hs1 : ((UInt64.ofNat c.val >>> (4 * 1).toUInt64) &&& (0xF : UInt64)).toNat = c.val / 16 % 16 := by
+    simpa using hsel 4 (by decide)
+  have hs2 : ((UInt64.ofNat c.val >>> (4 * 2).toUInt64) &&& (0xF : UInt64)).toNat = c.val / 256 % 16 := by
+    simpa using hsel 8 (by decide)
+  have hs3 : ((UInt64.ofNat c.val >>> (4 * 3).toUInt64) &&& (0xF : UInt64)).toNat = c.val / 4096 % 16 := by
+    simpa using hsel 12 (by decide)
+  rw [hs0, hs1, hs2, hs3]
+  have hp0 := prmt_pick_toNat bytes (c.val % 16) (Nat.mod_lt _ (by decide))
+  have hp1 := prmt_pick_toNat bytes (c.val / 16 % 16) (Nat.mod_lt _ (by decide))
+  have hp2 := prmt_pick_toNat bytes (c.val / 256 % 16) (Nat.mod_lt _ (by decide))
+  have hp3 := prmt_pick_toNat bytes (c.val / 4096 % 16) (Nat.mod_lt _ (by decide))
+  have hp0_lt := hp0.symm ▸ prmtByteVal_lt bytes.toNat (c.val % 16)
+  have hp1_lt := hp1.symm ▸ prmtByteVal_lt bytes.toNat (c.val / 16 % 16)
+  have hp2_lt := hp2.symm ▸ prmtByteVal_lt bytes.toNat (c.val / 256 % 16)
+  have hp3_lt := hp3.symm ▸ prmtByteVal_lt bytes.toNat (c.val / 4096 % 16)
+  rw [prmt_pack4_toNat _ _ _ _ hp0_lt hp1_lt hp2_lt hp3_lt, hp0, hp1, hp2, hp3, hbytes]
+  exact hr
 
 /-- The set bits of a number below `2 ^ w`: those of its first `w` bits. -/
 theorem setBits_eq_filter (w x : ℕ) (hx : x < 2 ^ w) :
