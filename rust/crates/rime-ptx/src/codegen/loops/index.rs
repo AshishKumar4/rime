@@ -242,6 +242,29 @@ impl Index {
         Some(own.map_or(0, |(_, by)| *by))
     }
 
+    /// Width of the warp-shared fold axis selected after `Part::simplify` coalesces every
+    /// adjacent fold group that all `accesses` step through as one, returning `Some(width)` only
+    /// when the chosen (longest, innermost on ties — matching `write::shared_fold_axis`) group
+    /// has unit stride (`factor == Some(1)`) in `self`.
+    pub fn shared_fold_unit_width(&self, offset: usize, dims: &[u64], accesses: &[Self]) -> Option<u64> {
+        let mut groups: Vec<(usize, u64)> = Vec::new();
+        for (i, &extent) in dims.iter().enumerate().filter(|(_, e)| **e > 1) {
+            let dim = offset + i;
+            let joins = groups.last().is_some_and(|&(outer, _)| {
+                accesses.iter().all(|at| at.is_one(outer, dim, extent))
+            });
+            if joins {
+                let last = groups.last_mut().expect("nonempty group");
+                last.0 = dim;
+                last.1 = last.1.checked_mul(extent)?;
+            } else {
+                groups.push((dim, extent));
+            }
+        }
+        let &(inner_dim, width) = groups.iter().max_by_key(|&&(_, extent)| extent)?;
+        (self.factor(inner_dim) == Some(1)).then_some(width)
+    }
+
     /// Width of the unit-stride output run after the neighbouring
     /// dimensions of `dims` that all accesses count together coalesce.
     /// A batch dimension separated by the reduction is not part of a row.
@@ -252,7 +275,7 @@ impl Index {
         let mut width = dims[inner];
         for outer in varying {
             if !accesses.iter().all(|at| at.is_one(outer, inner, dims[inner])) { break; }
-            width *= dims[outer];
+            width = width.checked_mul(dims[outer])?;
             inner = outer;
         }
         Some(width)
