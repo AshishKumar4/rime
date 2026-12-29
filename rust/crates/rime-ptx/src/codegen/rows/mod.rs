@@ -8731,4 +8731,403 @@ mod tests {
             "multi-tile dweights oracle mismatch (tile 0 knot 0 and extra tile 1 knot 6)"
         );
     }
+
+    #[test]
+    fn row_chain_vectorized_matches_scalar_and_cancellation() {
+        use crate::codegen::machine::launch::{
+            ParamVal, f16_to_f32, f32_bytes, read_bf16s, read_f32s, run_ptx_grid,
+        };
+
+        let decode = |bytes: &[u8], dt: ReductionIoDType| match dt {
+            ReductionIoDType::F32 => read_f32s(bytes),
+            ReductionIoDType::Bf16 => read_bf16s(bytes),
+            ReductionIoDType::F16 => bytes
+                .chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect(),
+        };
+
+        // 1. Mixed-width & streaming/staged parity across all reductions + ops (aligned vs misaligned scalar fallback):
+        //    includes F32->BF16 at cols=132 (264 B stride = 8 mod 16 -> vectorized v2.b32), BF16->F32 (2x v4.f32)
+        //    LayerNorm with TeeAuxOut(0) before PreSubRed verified against an independent f64 oracle,
+        //    F16->F16 staged Softmax, and pure pointwise with non-multiple tail.
+        let cases: &[(
+            &str,
+            ReductionIoDType,
+            ReductionIoDType,
+            RowChainReduce,
+            usize,
+            usize,
+            u32,
+            &[RowChainOp],
+            &[RowChainOp],
+        )] = &[
+            (
+                "f32_to_bf16_rmsnorm_132",
+                ReductionIoDType::F32,
+                ReductionIoDType::Bf16,
+                RowChainReduce::RmsNorm { has_weight: true, weight_offset: true },
+                2,
+                132,
+                132,
+                &[RowChainOp::AddSide(0), RowChainOp::TeeAuxOut(0)],
+                &[RowChainOp::Gelu],
+            ),
+            (
+                "bf16_to_f32_layernorm_stream",
+                ReductionIoDType::Bf16,
+                ReductionIoDType::F32,
+                RowChainReduce::LayerNorm { has_weight: true, has_bias: true },
+                2,
+                72,
+                0,
+                &[RowChainOp::SubSide(0), RowChainOp::ScaleConst(0.5f32.to_bits())],
+                &[RowChainOp::Tanh, RowChainOp::TeeAuxOut(0), RowChainOp::PreSubRed],
+            ),
+            (
+                "f16_softmax_staged",
+                ReductionIoDType::F16,
+                ReductionIoDType::F16,
+                RowChainReduce::Softmax,
+                2,
+                40,
+                40,
+                &[RowChainOp::BiasConst((-0.25f32).to_bits())],
+                &[RowChainOp::ReluSq],
+            ),
+            (
+                "bf16_pointwise_tail_75",
+                ReductionIoDType::Bf16,
+                ReductionIoDType::Bf16,
+                RowChainReduce::None,
+                2,
+                75,
+                0,
+                &[RowChainOp::MulSide(0), RowChainOp::CastRoundIo],
+                &[RowChainOp::Silu, RowChainOp::TeeAuxOut(0)],
+            ),
+            (
+                "f32_mean_prediv",
+                ReductionIoDType::F32,
+                ReductionIoDType::F32,
+                RowChainReduce::Mean,
+                2,
+                20,
+                20,
+                &[RowChainOp::Abs, RowChainOp::BiasConst(1.0f32.to_bits())],
+                &[RowChainOp::PreDivRed],
+            ),
+        ];
+
+        for &(label, in_dt, out_dt, reduce, rows, cols, width_hint, pre, post) in cases {
+            let num_sides = u32::from(pre.iter().chain(post).any(|op| {
+                matches!(op, RowChainOp::AddSide(_) | RowChainOp::SubSide(_) | RowChainOp::MulSide(_))
+            }));
+            let num_aux_outs = u32::from(
+                pre.iter().chain(post).any(|op| matches!(op, RowChainOp::TeeAuxOut(_))),
+            );
+            let has_w = matches!(
+                reduce,
+                RowChainReduce::RmsNorm { has_weight: true, .. }
+                    | RowChainReduce::LayerNorm { has_weight: true, .. }
+            );
+            let has_b = matches!(reduce, RowChainReduce::LayerNorm { has_bias: true, .. });
+            let k = emit_row_chain_ptx(
+                RowChainSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: in_dt,
+                    out_dtype: out_dt,
+                    reduce,
+                    num_sides,
+                    num_aux_outs,
+                    eps_bits: 1e-5f32.to_bits(),
+                    accurate: true,
+                    uses_pdl: false,
+                    threads_per_block: 64,
+                    row_width_hint: width_hint,
+                },
+                pre,
+                post,
+            )
+            .unwrap();
+            let x_vals: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.13)
+                .collect();
+            let s_vals: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 5 + 1) % 13) as f32 - 6.0) * 0.11)
+                .collect();
+            let w_vals: Vec<f32> = (0..cols).map(|c| 0.8 + ((c % 7) as f32) * 0.05).collect();
+            let b_vals: Vec<f32> = (0..cols).map(|c| ((c % 5) as f32 - 2.0) * 0.04).collect();
+            let in_eb = in_dt.element_bytes() as usize;
+            let out_eb = out_dt.element_bytes() as usize;
+
+            let run = |shift_out_only: bool, shift_x: bool| {
+                let mut params: Vec<(&str, ParamVal)> = Vec::new();
+                let mut bufs: Vec<Vec<u8>> = Vec::new();
+                let x_raw = encode_row_io(&x_vals, in_dt);
+                if shift_x {
+                    let mut b = vec![0u8; in_eb];
+                    b.extend_from_slice(&x_raw);
+                    params.push(("p_x", ParamVal::BufFrom(bufs.len(), in_eb)));
+                    bufs.push(b);
+                } else {
+                    params.push(("p_x", ParamVal::Buf(bufs.len())));
+                    bufs.push(x_raw);
+                }
+                if num_sides == 1 {
+                    params.push(("p_side0", ParamVal::Buf(bufs.len())));
+                    bufs.push(encode_row_io(&s_vals, in_dt));
+                }
+                if has_w {
+                    params.push(("p_w", ParamVal::Buf(bufs.len())));
+                    bufs.push(encode_row_io(&w_vals, in_dt));
+                }
+                if has_b {
+                    params.push(("p_b", ParamVal::Buf(bufs.len())));
+                    bufs.push(encode_row_io(&b_vals, in_dt));
+                }
+                let out_idx = bufs.len();
+                let out_shift = if shift_out_only { out_eb } else { 0 };
+                params.push((
+                    "p_out",
+                    if out_shift > 0 {
+                        ParamVal::BufFrom(out_idx, out_shift)
+                    } else {
+                        ParamVal::Buf(out_idx)
+                    },
+                ));
+                bufs.push(vec![0u8; out_shift + rows * cols * out_eb]);
+                let aux_idx = if num_aux_outs == 1 {
+                    let idx = bufs.len();
+                    params.push(("p_aux0", ParamVal::Buf(idx)));
+                    bufs.push(vec![0u8; rows * cols * in_eb]);
+                    Some(idx)
+                } else {
+                    None
+                };
+                params.push(("p_rows", ParamVal::U32(rows as u32)));
+                params.push(("p_cols", ParamVal::U32(cols as u32)));
+                let res = run_ptx_grid(&k.ptx_text, [rows as u32, 1], k.threads_per_block, k.smem_bytes, &params, bufs);
+                let out = decode(&res.buffers[out_idx][out_shift..], out_dt);
+                let aux = aux_idx.map(|i| decode(&res.buffers[i], in_dt));
+                (out, aux)
+            };
+
+            let (aligned_out, aligned_aux) = run(false, false);
+            let (mis_x_out, mis_x_aux) = run(false, true);
+            assert_eq!(aligned_out, mis_x_out, "{label}: aligned vs misaligned p_x drift");
+            assert_eq!(aligned_aux, mis_x_aux, "{label}: aligned vs misaligned aux drift");
+            if in_dt == ReductionIoDType::F32 && out_dt == ReductionIoDType::Bf16 {
+                let (mis_out, _) = run(true, false);
+                assert_eq!(aligned_out, mis_out, "{label}: misaligned p_out-only drift");
+            }
+            if matches!(reduce, RowChainReduce::LayerNorm { .. }) {
+                // Independent f64 oracle checking LayerNorm (variance, weight, bias, Tanh) via `aux0`
+                // and `PreSubRed` (`pre - sum(pre)`) via `out`.
+                let aux = aligned_aux.as_ref().expect("layernorm tee aux");
+                for r in 0..rows {
+                    let pre_r: Vec<f64> = (0..cols)
+                        .map(|c| {
+                            let xv = f64::from(quant_row_io(x_vals[r * cols + c], in_dt));
+                            let sv = f64::from(quant_row_io(s_vals[r * cols + c], in_dt));
+                            (xv - sv) * 0.5
+                        })
+                        .collect();
+                    let sum: f64 = pre_r.iter().sum();
+                    let mean = sum / (cols as f64);
+                    let var = pre_r.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / (cols as f64);
+                    let inv = 1.0 / (var + 1e-5f64).sqrt();
+                    for c in 0..cols {
+                        let wv = f64::from(quant_row_io(w_vals[c], in_dt));
+                        let bv = f64::from(quant_row_io(b_vals[c], in_dt));
+                        let want_aux = (((pre_r[c] - mean) * inv) * wv + bv).tanh();
+                        let want_out = pre_r[c] - sum;
+                        assert!(
+                            (f64::from(aux[r * cols + c]) - want_aux).abs() < 1e-2,
+                            "layernorm aux oracle ({r},{c}): got={} exp={want_aux}",
+                            aux[r * cols + c]
+                        );
+                        assert!(
+                            (f64::from(aligned_out[r * cols + c]) - want_out).abs() < 1e-4,
+                            "layernorm PreSubRed oracle ({r},{c}): got={} exp={want_out}",
+                            aligned_out[r * cols + c]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Alignment-invariant FP32 cancellation witness (`[64, 2^-20, -64, 1]`):
+        //    sequential lane order gives `(((64 + 2^-20) - 64) + 1) == 1.0` (since 2^-20 < ULP(64)/2),
+        //    whereas the old 1-lane-per-thread butterfly paired `(64 + -64) + (2^-20 + 1) == 1 + 2^-20`.
+        //    Both aligned (vectorized v4) and misaligned (`BufFrom(0, 4)`, chunked scalar) must yield 1.0.
+        let cancel_x = vec![64.0f32, 2.0f32.powi(-20), -64.0, 1.0];
+        let sum_k = emit_row_chain_ptx(
+            RowChainSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                out_dtype: ReductionIoDType::F32,
+                reduce: RowChainReduce::Sum,
+                num_sides: 0,
+                num_aux_outs: 0,
+                eps_bits: 1e-6f32.to_bits(),
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: 4,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let run_cancel = |misalign: bool| {
+            let mut xb = if misalign { vec![0u8; 4] } else { Vec::new() };
+            xb.extend_from_slice(&f32_bytes(&cancel_x));
+            let res = run_ptx_grid(
+                &sum_k.ptx_text,
+                [1, 1],
+                sum_k.threads_per_block,
+                sum_k.smem_bytes,
+                &[
+                    ("p_x", if misalign { ParamVal::BufFrom(0, 4) } else { ParamVal::Buf(0) }),
+                    ("p_out", ParamVal::Buf(1)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(4)),
+                ],
+                vec![xb, vec![0u8; 16]],
+            );
+            read_f32s(&res.buffers[1])
+        };
+        let c_al = run_cancel(false);
+        let c_mis = run_cancel(true);
+        assert_eq!(c_al, vec![1.0f32; 4], "aligned cancellation must follow sequential chunk order");
+        assert_eq!(c_al, c_mis, "aligned vs misaligned cancellation drift");
+
+        // 3. Distinct CUPTI symbols across threads, stage_cap (staged vs streaming), and eps_bits.
+        let base = RowChainSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::Bf16,
+            reduce: RowChainReduce::RmsNorm { has_weight: true, weight_offset: false },
+            num_sides: 0,
+            num_aux_outs: 0,
+            eps_bits: 1e-6f32.to_bits(),
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: 128,
+        };
+        let s0 = emit_row_chain_ptx(base, &[], &[]).unwrap().module.kernels[0].name.clone();
+        let s_t = emit_row_chain_ptx(RowChainSpec { threads_per_block: 128, ..base }, &[], &[])
+            .unwrap()
+            .module
+            .kernels[0]
+            .name
+            .clone();
+        let s_st = emit_row_chain_ptx(RowChainSpec { row_width_hint: 0, ..base }, &[], &[])
+            .unwrap()
+            .module
+            .kernels[0]
+            .name
+            .clone();
+        let s_eps = emit_row_chain_ptx(
+            RowChainSpec { eps_bits: 1e-5f32.to_bits(), ..base },
+            &[],
+            &[],
+        )
+        .unwrap()
+        .module
+        .kernels[0]
+        .name
+        .clone();
+        assert_ne!(s0, s_t, "threads_per_block must disambiguate row_chain symbol");
+        assert_ne!(s0, s_st, "stage_cap_elems must disambiguate row_chain symbol");
+        assert_ne!(s0, s_eps, "eps_bits must disambiguate row_chain symbol");
+
+        // Distinct symbols & ABIs across RMSNorm/LayerNorm option flags and pre/post op splits.
+        let s_wo = emit_row_chain_ptx(
+            RowChainSpec {
+                reduce: RowChainReduce::RmsNorm { has_weight: true, weight_offset: true },
+                ..base
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let s_nw = emit_row_chain_ptx(
+            RowChainSpec {
+                reduce: RowChainReduce::RmsNorm { has_weight: false, weight_offset: false },
+                ..base
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_ne!(s0, s_wo.module.kernels[0].name, "weight_offset must disambiguate rmsnorm symbol");
+        assert_ne!(s0, s_nw.module.kernels[0].name, "has_weight must disambiguate rmsnorm symbol");
+        assert_eq!(s_wo.formal_abi.arg_specs.len(), 2);
+        assert_eq!(s_nw.formal_abi.arg_specs.len(), 1);
+
+        let ln_wb = emit_row_chain_ptx(
+            RowChainSpec { reduce: RowChainReduce::LayerNorm { has_weight: true, has_bias: true }, ..base },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let ln_w = emit_row_chain_ptx(
+            RowChainSpec { reduce: RowChainReduce::LayerNorm { has_weight: true, has_bias: false }, ..base },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let ln_0 = emit_row_chain_ptx(
+            RowChainSpec { reduce: RowChainReduce::LayerNorm { has_weight: false, has_bias: false }, ..base },
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_ne!(ln_wb.module.kernels[0].name, ln_w.module.kernels[0].name, "has_bias must disambiguate layernorm");
+        assert_ne!(ln_w.module.kernels[0].name, ln_0.module.kernels[0].name, "has_weight must disambiguate layernorm");
+        assert_eq!(ln_wb.formal_abi.arg_specs.len(), 3);
+        assert_eq!(ln_w.formal_abi.arg_specs.len(), 2);
+        assert_eq!(ln_0.formal_abi.arg_specs.len(), 1);
+
+        let sum_spec = RowChainSpec {
+            io_dtype: ReductionIoDType::F32,
+            out_dtype: ReductionIoDType::F32,
+            reduce: RowChainReduce::Sum,
+            ..base
+        };
+        let split_a = emit_row_chain_ptx(sum_spec, &[RowChainOp::Neg, RowChainOp::Abs], &[RowChainOp::Silu]).unwrap();
+        let split_b = emit_row_chain_ptx(sum_spec, &[RowChainOp::Neg], &[RowChainOp::Abs, RowChainOp::Silu]).unwrap();
+        assert_ne!(
+            split_a.module.kernels[0].name, split_b.module.kernels[0].name,
+            "pre/post boundary must disambiguate row_chain symbol"
+        );
+        // Verify distinct execution outputs on `[1.0, -2.0, 0.5, -0.5]`:
+        // split_a sums `| -x | = [1, 2, 0.5, 0.5] -> 4.0 -> silu(4.0) > 3.9`;
+        // split_b sums `-x = [-1, 2, -0.5, 0.5] -> 1.0 -> silu(|1.0|) < 0.8`.
+        let split_x = f32_bytes(&[1.0f32, -2.0, 0.5, -0.5]);
+        let run_split = |k: &crate::codegen::ir::GeneratedKernel| {
+            read_f32s(
+                &run_ptx_grid(
+                    &k.ptx_text,
+                    [1, 1],
+                    k.threads_per_block,
+                    k.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_out", ParamVal::Buf(1)),
+                        ("p_rows", ParamVal::U32(1)),
+                        ("p_cols", ParamVal::U32(4)),
+                    ],
+                    vec![split_x.clone(), vec![0u8; 16]],
+                )
+                .buffers[1],
+            )[0]
+        };
+        let va = run_split(&split_a);
+        let vb = run_split(&split_b);
+        assert!(va > 3.5 && vb < 1.0, "expected distinct pre/post split results, got {va} vs {vb}");
+    }
 }

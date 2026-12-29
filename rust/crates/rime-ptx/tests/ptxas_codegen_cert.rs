@@ -5437,6 +5437,60 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        let rch_ln_k = emit_row_chain_ptx(
+            RowChainSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::F32,
+                out_dtype: ReductionIoDType::Bf16,
+                reduce: RowChainReduce::LayerNorm { has_weight: true, has_bias: true },
+                num_sides: 1,
+                num_aux_outs: 0,
+                eps_bits: 1e-5f32.to_bits(),
+                accurate: true,
+                uses_pdl: pdl,
+                threads_per_block: 256,
+                row_width_hint: 0,
+            },
+            &[RowChainOp::SubSide(0)],
+            &[RowChainOp::PreSubRed, RowChainOp::Gelu],
+        )
+        .unwrap();
+        check_clean_cubin(
+            "rows_s4_chain_ln_f32_bf16_stream",
+            &rch_ln_k,
+            sm,
+            &rch_ln_k.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
+        let rch_sm_k = emit_row_chain_ptx(
+            RowChainSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::F32,
+                reduce: RowChainReduce::Softmax,
+                num_sides: 0,
+                num_aux_outs: 0,
+                eps_bits: 1e-6f32.to_bits(),
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 512,
+                row_width_hint: 4096,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        check_clean_cubin(
+            "rows_s4_chain_softmax_bf16_f32_512t",
+            &rch_sm_k,
+            sm,
+            &rch_sm_k.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
 
         let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
             target_sm: sm,
