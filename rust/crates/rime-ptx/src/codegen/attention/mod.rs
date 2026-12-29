@@ -5243,8 +5243,16 @@ fn emit_fwd_check_kv_tile_bits(
     body.extend([
         format!("shr.u32 %r_bt_w0, {kv_reg}, 5;"),
         format!("and.b32 %r_bt_sh, {kv_reg}, 31;"),
+        format!("setp.ne.u32 {out_pred}, %r_bt_sh, 0;"),
         "mov.u32 %r_bt_any, 0;".into(),
         "mul.wide.u32 %rd_bt_wstride, %r_seq_q, 4;".into(),
+        // Compute base pointer for `qi = 0` once and step by `32 * 4 = 128` bytes across `q_iters`.
+        format!("add.u32 %r_bt_q, {q_base_reg}, %r_lane;"),
+        "mul.wide.u32 %rd_bt_tmp, %r_bt_w0, %r_seq_q;".into(),
+        "cvt.u64.u32 %rd_bt_cur, %r_bt_q;".into(),
+        "add.u64 %rd_bt_tmp, %rd_bt_tmp, %rd_bt_cur;".into(),
+        "shl.b64 %rd_bt_tmp, %rd_bt_tmp, 2;".into(),
+        "add.u64 %rd_bt_tmp, %rd_sf_bits, %rd_bt_tmp;".into(),
     ]);
     for qi in 0..q_iters {
         let q_off = qi * 32;
@@ -5264,11 +5272,11 @@ fn emit_fwd_check_kv_tile_bits(
             body.push("setp.lt.u32 %p_bt_qok, %r_bt_q, %r_seq_q;".into());
         }
         body.extend([
-            "mul.wide.u32 %rd_bt_cur, %r_bt_w0, %r_seq_q;".into(),
-            "cvt.u64.u32 %rd_bt_tmp, %r_bt_q;".into(),
-            "add.u64 %rd_bt_cur, %rd_bt_cur, %rd_bt_tmp;".into(),
-            "shl.b64 %rd_bt_cur, %rd_bt_cur, 2;".into(),
-            "add.u64 %rd_bt_cur, %rd_sf_bits, %rd_bt_cur;".into(),
+            if qi == 0 {
+                "mov.u64 %rd_bt_cur, %rd_bt_tmp;".into()
+            } else {
+                format!("add.u64 %rd_bt_cur, %rd_bt_tmp, {};", qi * 128)
+            },
             "setp.lt.u32 %p_bt_ld, %r_bt_w0, %r_sf_words;".into(),
             "and.pred %p_bt_ld, %p_bt_ld, %p_bt_qok;".into(),
             "mov.u32 %r_bt_prev, 0;".into(),
@@ -5280,6 +5288,12 @@ fn emit_fwd_check_kv_tile_bits(
                 format!("add.u32 %r_bt_t, %r_bt_w0, {};", j + 1),
                 "setp.lt.u32 %p_bt_ld, %r_bt_t, %r_sf_words;".into(),
                 "and.pred %p_bt_ld, %p_bt_ld, %p_bt_qok;".into(),
+            ]);
+            if j + 1 == words {
+                // Skip trailing overlap word load when `kv_reg` is 32-aligned (`%r_bt_sh == 0`).
+                body.push(format!("and.pred %p_bt_ld, %p_bt_ld, {out_pred};"));
+            }
+            body.extend([
                 "mov.u32 %r_bt_next, 0;".into(),
                 "@%p_bt_ld ld.global.u32 %r_bt_next, [%rd_bt_cur];".into(),
                 "shf.r.clamp.b32 %r_bt_v, %r_bt_prev, %r_bt_next, %r_bt_sh;".into(),

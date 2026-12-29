@@ -780,25 +780,29 @@ fn decoding_is_attention_whole_and_in_parts() {
 
     let whole = emit_flash_decode_direct_ptx(spec(AttentionScheduleKind::DecodeDirect, 0)).unwrap();
     let whole = run(whole, &args, (BufferDType::Bf16, &[1, 1, heads, HEAD_DIM]), &[1, heads, 1], &scalars);
-    let parts = emit_flash_decode_split_kv_ptx(spec(AttentionScheduleKind::DecodeSplitKv, 3)).unwrap();
-    let parts = run(parts, &args, (BufferDType::F32, &[heads, 1, 3, HEAD_DIM]), &[heads, 1, 3], &scalars);
-    let merge = emit_decode_merge_ptx(DecodeMergeSpec {
-        target_sm,
-        io_dtype: ReductionIoDType::Bf16,
-        splits: 3,
-        value_dim: HEAD_DIM as u32,
-        heads: heads as u32,
-        sinks: None,
-        carried: None,
-        gate: None,
-        accurate: false,
-        uses_pdl: false,
-    })
-    .unwrap();
-    let merged = run(merge, &parts.each_ref(), (BufferDType::Bf16, &[heads, 1, HEAD_DIM]), &[heads, 1], &[]);
-    for (what, [output, sums]) in [("whole", whole), ("in parts", merged)] {
-        assert_near(what, &values(&mut stream, &output), &expected, 0.01);
-        assert_near(what, &values(&mut stream, &sums), &expected_sums, 1e-4);
+    assert_near("whole", &values(&mut stream, &whole[0]), &expected, 0.01);
+    assert_near("whole", &values(&mut stream, &whole[1]), &expected_sums, 1e-4);
+    // Cover both in-warp register merge (`splits <= 32`) and multi-pass strided warp-0 merge (`splits = 40`, with empty tail splits).
+    for splits in [3u32, 40u32] {
+        let parts = emit_flash_decode_split_kv_ptx(spec(AttentionScheduleKind::DecodeSplitKv, splits)).unwrap();
+        let parts = run(parts, &args, (BufferDType::F32, &[heads, 1, splits as usize, HEAD_DIM]), &[heads, 1, splits as usize], &scalars);
+        let merge = emit_decode_merge_ptx(DecodeMergeSpec {
+            target_sm,
+            io_dtype: ReductionIoDType::Bf16,
+            splits,
+            value_dim: HEAD_DIM as u32,
+            heads: heads as u32,
+            sinks: None,
+            carried: None,
+            gate: None,
+            accurate: false,
+            uses_pdl: false,
+        })
+        .unwrap();
+        let merged = run(merge, &parts.each_ref(), (BufferDType::Bf16, &[heads, 1, HEAD_DIM]), &[heads, 1], &[]);
+        let tag = format!("in {splits} parts");
+        assert_near(&tag, &values(&mut stream, &merged[0]), &expected, 0.01);
+        assert_near(&tag, &values(&mut stream, &merged[1]), &expected_sums, 1e-4);
     }
 }
 
