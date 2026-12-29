@@ -326,18 +326,35 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
         whole.then_some((axis, width, largest, stream))
     });
     let along_it = fold.and_then(|extent| {
+        let fold_spec = part.fold.as_ref()?;
+        let reached = part.reached(&fold_spec.next);
         let raw_needs = needs_of(part, Some(along_fold), true, 1);
-        let whole = widest(along_fold, extent, &raw_needs);
-        let width = column_vector_width(part, (&loops.inputs, &loops.outputs), (along_fold, extent), (&extents, &raw_needs));
-        let width = if warp
-            && let Some(fold_spec) = &part.fold
-            && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1)
-        {
+        let live_fold_loads = || {
+            part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
+                Node::Load { input, at } => Some((at, &loops.inputs[*input])),
+                _ => None,
+            })
+        };
+        let width = aligned_vector_width(
+            live_fold_loads().map(|(at, buf)| (at, buf.ty.bytes())),
+            std::iter::empty(),
+            (along_fold, extent),
+            (&extents, &raw_needs),
+        );
+        let width = if warp && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1) {
             let balanced = warp_balanced_lanes(width, extent);
             if extent.is_multiple_of(balanced) { balanced } else { width }
         } else {
             width
         };
+        // Re-check live fold-load eligibility at the balanced lane cap (e.g. a 64-element `Pred`
+        // warp fold balances to `lanes = 2`, where `2 * 1 B < 4 B` cannot emit any vector load).
+        let cap = max_pow2_at_most(width);
+        let whole = live_fold_loads()
+            .filter(|(at, buffer)| best_vector_lanes(at, along_fold, buffer.ty.bytes(), cap, &extents, &raw_needs).is_some())
+            .map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes()))
+            .max()
+            .unwrap_or(0);
         (width > 1 && whole > 0 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
     });
     let (axis, lanes, folds, streaming) = if let Some(width) = along_it {
@@ -454,7 +471,9 @@ pub(super) struct Body<'a> {
     /// Buffer alignments required by the vector instructions actually
     /// emitted for this part, including those after a shared fold.
     alignment: BTreeMap<String, u64>,
-    unaligned: Option<String>,
+    /// Deferred `(text_index, fallback_label)` placeholders patched in `Body::part` only when
+    /// `alignment` is non-empty (dropped otherwise so no dead alignment guard is ever emitted).
+    unaligned_branches: Vec<(usize, String)>,
     fold_cache: Option<FoldCache>,
 }
 
@@ -776,7 +795,7 @@ impl<'a> Body<'a> {
             axis: None,
             lanes: 1,
             alignment: BTreeMap::new(),
-            unaligned: None,
+            unaligned_branches: Vec::new(),
             fold_cache: None,
             folds: false,
             counters: Vec::new(),
@@ -840,8 +859,8 @@ impl<'a> Body<'a> {
     }
 
     fn branch_if_unaligned(&mut self, scalars: &str) {
-        let predicate = self.unaligned.get_or_insert_with(|| self.out.reg(Bank::Pred));
-        self.out.put(format!("@{predicate} bra {scalars};"));
+        self.unaligned_branches.push((self.out.text.len(), scalars.to_owned()));
+        self.out.put(String::new());
     }
 
     /// Put the alignment predicate before the first use, once the actual
@@ -849,27 +868,43 @@ impl<'a> Body<'a> {
     /// naturally aligned load through a view of a different buffer.
     fn part(&mut self, part: &'a Part, shares: &Shares, step: &str, end: &str) -> Result<(), LoopsError> {
         let first = self.out.text.len();
+        self.unaligned_branches.clear();
+        self.alignment.clear();
         self.part_code(part, shares, step, end)?;
-        if let Some(predicate) = self.unaligned.take() {
-            let start = self.out.text.len();
-            let mut by_width: BTreeMap<u64, String> = BTreeMap::new();
-            for (base, width) in std::mem::take(&mut self.alignment) {
-                by_width.entry(width).and_modify(|any| *any = self.out.op(Bank::B64, "or.b64", &[any, &base]))
-                    .or_insert(base);
+        let branches = std::mem::take(&mut self.unaligned_branches);
+        let alignment = std::mem::take(&mut self.alignment);
+        if !branches.is_empty() {
+            if alignment.is_empty() {
+                for (idx, _) in branches.into_iter().rev() {
+                    self.out.text.remove(idx);
+                }
+            } else {
+                let predicate = self.out.reg(Bank::Pred);
+                for (idx, target) in branches {
+                    self.out.text[idx] = format!("@{predicate} bra {target};");
+                }
+                let start = self.out.text.len();
+                let mut by_width: BTreeMap<u64, String> = BTreeMap::new();
+                for (base, width) in alignment {
+                    by_width
+                        .entry(width)
+                        .and_modify(|any| *any = self.out.op(Bank::B64, "or.b64", &[any, &base]))
+                        .or_insert(base);
+                }
+                let mut bits: Option<String> = None;
+                for (width, base) in by_width {
+                    let low = self.out.op(Bank::B32, "cvt.u32.u64", &[&base]);
+                    let low = self.out.op(Bank::B32, "and.b32", &[&low, &(width - 1).to_string()]);
+                    bits = Some(match bits {
+                        None => low,
+                        Some(previous) => self.out.op(Bank::B32, "or.b32", &[&previous, &low]),
+                    });
+                }
+                let bits = bits.expect("non-empty alignment produces alignment bitmask");
+                self.out.put(format!("setp.ne.u32 {predicate}, {bits}, 0;"));
+                let size = self.out.text.len() - start;
+                self.out.text[first..].rotate_right(size);
             }
-            let mut bits: Option<String> = None;
-            for (width, base) in by_width {
-                let low = self.out.op(Bank::B32, "cvt.u32.u64", &[&base]);
-                let low = self.out.op(Bank::B32, "and.b32", &[&low, &(width - 1).to_string()]);
-                bits = Some(match bits {
-                    None => low,
-                    Some(previous) => self.out.op(Bank::B32, "or.b32", &[&previous, &low]),
-                });
-            }
-            let bits = bits.unwrap_or_else(|| self.out.op(Bank::B32, "mov.b32", &["0"]));
-            self.out.put(format!("setp.ne.u32 {predicate}, {bits}, 0;"));
-            let size = self.out.text.len() - start;
-            self.out.text[first..].rotate_right(size);
         }
         Ok(())
     }

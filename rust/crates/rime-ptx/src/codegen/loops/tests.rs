@@ -2525,4 +2525,76 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
         assert_eq!(out, base10, "stride-10 F32+Pred fold parity at shifts={shifts:?}");
     }
     assert_eq!(read(&base10[0]), want10);
+
+    // 5. Contiguous 64-element `Pred` OR warp fold (no `then`): balances to `lanes = 2`, where
+    //    `2 * 1 B < 4 B` cannot vectorize, so `along_it` declines cleanly to scalar across all 32
+    //    warp lanes with zero vector loads, zero dead alignment guard, and exact execution parity.
+    let pred_fold_part = Part {
+        dims: vec![8],
+        nodes: vec![
+            Node::Const(Ty::Pred, 0),
+            Node::Held(0),
+            load(0, Index::ravel(&[Index::dim(0), Index::dim(1)], &[8, 64])),
+            Node::Binary(Binary::Or, 1, 2),
+            Node::Beside(0),
+            Node::Binary(Binary::Or, 1, 4),
+        ],
+        fold: Some(Fold {
+            dims: vec![64],
+            inits: vec![0],
+            next: vec![3],
+            joined: vec![5],
+            then: Vec::new(),
+        }),
+        stores: vec![Store::new(0, Index::dim(0), 1)],
+    };
+    let pred_fold = Loops {
+        inputs: vec![buffer(Ty::Pred, 8 * 64)],
+        outputs: vec![buffer(Ty::Pred, 8)],
+        parts: vec![pred_fold_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let k = emit(&pred_fold, target).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed PTX statements");
+        let b32_global_loads = stmts
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op {
+                        inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        let u8_global_loads = stmts
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op {
+                        inst: PtxInst::Load { space: Space::Global, ty: PtxType::U8, .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(b32_global_loads, 0, "{target:?}: 64-elem Pred warp fold must stay scalar");
+        assert_eq!(
+            u8_global_loads, 1,
+            "{target:?}: 64-elem Pred warp fold must emit 1 scalar load (no dead vector/scalar duplicate)"
+        );
+    }
+    let mut pred_in = vec![0u8; 8 * 64];
+    for r in [1usize, 3, 6] {
+        pred_in[r * 64 + (r * 17) % 64] = 1;
+    }
+    let want_pred = vec![0u8, 1, 0, 1, 0, 0, 1, 0];
+    for shifts in [[0u64, 0], [1, 0], [0, 1], [1, 1]] {
+        let out = run_shifted(&pred_fold, std::slice::from_ref(&pred_in), &shifts);
+        assert_eq!(out[0], want_pred, "64-elem Pred OR warp fold at shifts={shifts:?}");
+    }
 }
