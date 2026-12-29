@@ -1030,6 +1030,9 @@ impl Placer<'_> {
         // `root -> (max_orig_wi, require_seed)` for surviving-writer span reconstruction.
         let mut redirected_roots: HashMap<usize, (usize, bool)> = HashMap::new();
         let mut hoisted_roots: HashSet<usize> = HashSet::new();
+        // Cache each bank's pre-redirect pure `Doing::Zero` seed before any earlier slice writer
+        // is redirected into `within(root_dst, ...)` and precedes the seed prior to hoisting.
+        let mut seed_zero_of: HashMap<usize, Option<usize>> = HashMap::new();
 
         for nth in (0..frame.work.len()).rev() {
             let updates = frame.work[nth].updates();
@@ -1062,16 +1065,18 @@ impl Placer<'_> {
                     continue;
                 }
                 let root_bytes = self.tensors[root_dst].shape.bytes() as u64;
-                let seed_zero = frame
-                    .work
-                    .iter()
-                    .position(|w| self.work_touches_root(w, root_dst))
-                    .filter(|&i| {
-                        matches!(frame.work[i].doing, Doing::Zero)
-                            && frame.work[i].reads.is_empty()
-                            && frame.work[i].writes.len() == 1
-                            && self.of.get(&self.views.is(frame.work[i].writes[0])) == Some(&root_dst)
-                    });
+                let seed_zero = *seed_zero_of.entry(root_dst).or_insert_with(|| {
+                    frame
+                        .work
+                        .iter()
+                        .position(|w| self.work_touches_root(w, root_dst))
+                        .filter(|&i| {
+                            matches!(frame.work[i].doing, Doing::Zero)
+                                && frame.work[i].reads.is_empty()
+                                && frame.work[i].writes.len() == 1
+                                && self.of.get(&self.views.is(frame.work[i].writes[0])) == Some(&root_dst)
+                        })
+                });
 
                 let mut seen_tmps: HashSet<usize> = HashSet::new();
                 let mut seen_users: HashSet<usize> = HashSet::new();

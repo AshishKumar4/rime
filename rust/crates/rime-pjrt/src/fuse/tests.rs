@@ -1468,7 +1468,10 @@ fn what_a_program_offloads_is_in_the_hosts_memory() {
                 .count(),
             on_host,
         );
-        assert_eq!(temps.clone().filter(|(_, t)| t.shape == [4, 8, 16]).count(), on_host);
+        assert_eq!(temps.clone().filter(|(_, t)| t.memory_space == Space::PinnedHost).count(), on_host);
+        if on_host == 0 {
+            assert_eq!(temps.clone().filter(|(_, t)| t.shape == [4, 8, 16]).count(), 0);
+        }
         assert!(temps.clone().any(|(_, t)| t.in_workspace && t.shape == [8, 16]));
         for (_, t) in temps {
             assert_eq!(t.in_workspace, t.memory_space == Space::Device);
