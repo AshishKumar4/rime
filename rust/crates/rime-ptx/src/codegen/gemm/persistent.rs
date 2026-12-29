@@ -4520,9 +4520,9 @@ fn build_dense_finish(
         if partial_splits > 1 {
             if partial_splits <= 16 {
                 for sp in 1..partial_splits {
-                    body.push(format!("mul.lo.u64 %rd_ep_off, %rd_plane, {sp};"));
-                    body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_ep_off;".into());
-                    body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ep_ptr];".into());
+                    body.push(format!("mul.lo.u64 %rd_sp_off, %rd_plane, {sp};"));
+                    body.push("add.u64 %rd_sp_ptr, %rd_ptr, %rd_sp_off;".into());
+                    body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_sp_ptr];".into());
                     body.push("add.f32 %f_g, %f_g, %f_v0;".into());
                     body.push("add.f32 %f_u, %f_u, %f_v1;".into());
                     body.push("add.f32 %f_ep_tmp, %f_ep_tmp, %f_v2;".into());
@@ -4533,10 +4533,10 @@ fn build_dense_finish(
                 body.push("L_SP_V4:".into());
                 body.push(format!("setp.ge.u32 %p_qfin, %r_sp, {partial_splits};"));
                 body.push("@%p_qfin bra L_SP_V4_END;".into());
-                body.push("cvt.u64.u32 %rd_ep_off, %r_sp;".into());
-                body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_plane;".into());
-                body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_ep_off;".into());
-                body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ep_ptr];".into());
+                body.push("cvt.u64.u32 %rd_sp_off, %r_sp;".into());
+                body.push("mul.lo.u64 %rd_sp_off, %rd_sp_off, %rd_plane;".into());
+                body.push("add.u64 %rd_sp_ptr, %rd_ptr, %rd_sp_off;".into());
+                body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_sp_ptr];".into());
                 body.push("add.f32 %f_g, %f_g, %f_v0;".into());
                 body.push("add.f32 %f_u, %f_u, %f_v1;".into());
                 body.push("add.f32 %f_ep_tmp, %f_ep_tmp, %f_v2;".into());
@@ -4640,17 +4640,17 @@ fn build_dense_finish(
         let b_col_ptr = scales.has_b_column_scales.then_some("%rd_b_col_s");
         let lanes: &[&str] = if gated {
             body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
-            body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_off;".into());
-            body.push("ld.global.f32 %f_u, [%rd_ep_ptr];".into());
+            body.push("add.u64 %rd_sp_u, %rd_ptr, %rd_off;".into());
+            body.push("ld.global.f32 %f_u, [%rd_sp_u];".into());
             if partial_splits > 1 {
                 if partial_splits <= 16 {
                     for sp in 1..partial_splits {
-                        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_plane, {sp};"));
-                        body.push("add.u64 %rd_st_tmp, %rd_ptr, %rd_ep_off;".into());
-                        body.push("ld.global.f32 %f_v0, [%rd_st_tmp];".into());
+                        body.push(format!("mul.lo.u64 %rd_sp_off, %rd_plane, {sp};"));
+                        body.push("add.u64 %rd_sp_ptr, %rd_ptr, %rd_sp_off;".into());
+                        body.push("ld.global.f32 %f_v0, [%rd_sp_ptr];".into());
                         body.push("add.f32 %f_g, %f_g, %f_v0;".into());
-                        body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
-                        body.push("ld.global.f32 %f_v1, [%rd_st_tmp];".into());
+                        body.push("add.u64 %rd_sp_ptr, %rd_sp_u, %rd_sp_off;".into());
+                        body.push("ld.global.f32 %f_v1, [%rd_sp_ptr];".into());
                         body.push("add.f32 %f_u, %f_u, %f_v1;".into());
                     }
                 } else {
@@ -4658,13 +4658,13 @@ fn build_dense_finish(
                     body.push("L_SP_G:".into());
                     body.push(format!("setp.ge.u32 %p_qfin, %r_sp, {partial_splits};"));
                     body.push("@%p_qfin bra L_SP_G_END;".into());
-                    body.push("cvt.u64.u32 %rd_ep_off, %r_sp;".into());
-                    body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_plane;".into());
-                    body.push("add.u64 %rd_st_tmp, %rd_ptr, %rd_ep_off;".into());
-                    body.push("ld.global.f32 %f_v0, [%rd_st_tmp];".into());
+                    body.push("cvt.u64.u32 %rd_sp_off, %r_sp;".into());
+                    body.push("mul.lo.u64 %rd_sp_off, %rd_sp_off, %rd_plane;".into());
+                    body.push("add.u64 %rd_sp_ptr, %rd_ptr, %rd_sp_off;".into());
+                    body.push("ld.global.f32 %f_v0, [%rd_sp_ptr];".into());
                     body.push("add.f32 %f_g, %f_g, %f_v0;".into());
-                    body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
-                    body.push("ld.global.f32 %f_v1, [%rd_st_tmp];".into());
+                    body.push("add.u64 %rd_sp_ptr, %rd_sp_u, %rd_sp_off;".into());
+                    body.push("ld.global.f32 %f_v1, [%rd_sp_ptr];".into());
                     body.push("add.f32 %f_u, %f_u, %f_v1;".into());
                     body.push("add.u32 %r_sp, %r_sp, 1;".into());
                     body.push("bra L_SP_G;".into());
@@ -4677,9 +4677,9 @@ fn build_dense_finish(
             if partial_splits > 1 {
                 if partial_splits <= 16 {
                     for sp in 1..partial_splits {
-                        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_plane, {sp};"));
-                        body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_ep_off;".into());
-                        body.push("ld.global.f32 %f_v0, [%rd_ep_ptr];".into());
+                        body.push(format!("mul.lo.u64 %rd_sp_off, %rd_plane, {sp};"));
+                        body.push("add.u64 %rd_sp_ptr, %rd_ptr, %rd_sp_off;".into());
+                        body.push("ld.global.f32 %f_v0, [%rd_sp_ptr];".into());
                         body.push("add.f32 %f_g, %f_g, %f_v0;".into());
                     }
                 } else {
@@ -4687,10 +4687,10 @@ fn build_dense_finish(
                     body.push("L_SP_S:".into());
                     body.push(format!("setp.ge.u32 %p_qfin, %r_sp, {partial_splits};"));
                     body.push("@%p_qfin bra L_SP_S_END;".into());
-                    body.push("cvt.u64.u32 %rd_ep_off, %r_sp;".into());
-                    body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_plane;".into());
-                    body.push("add.u64 %rd_ep_ptr, %rd_ptr, %rd_ep_off;".into());
-                    body.push("ld.global.f32 %f_v0, [%rd_ep_ptr];".into());
+                    body.push("cvt.u64.u32 %rd_sp_off, %r_sp;".into());
+                    body.push("mul.lo.u64 %rd_sp_off, %rd_sp_off, %rd_plane;".into());
+                    body.push("add.u64 %rd_sp_ptr, %rd_ptr, %rd_sp_off;".into());
+                    body.push("ld.global.f32 %f_v0, [%rd_sp_ptr];".into());
                     body.push("add.f32 %f_g, %f_g, %f_v0;".into());
                     body.push("add.u32 %r_sp, %r_sp, 1;".into());
                     body.push("bra L_SP_S;".into());
@@ -4777,7 +4777,8 @@ fn build_dense_finish(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_sums", "%rd_plane", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os",
+                "%rd_sums", "%rd_plane", "%rd_sp_off", "%rd_sp_ptr", "%rd_sp_u",
+                "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os",
                 "%rd_b_col_s", "%rd_off", "%rd_ptr", "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
             ],
         ),

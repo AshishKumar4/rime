@@ -4550,11 +4550,22 @@ fn rank_dense_gemm_tiles_pass(
         if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             // Blackwell `tcgen05` weight-only runs native `tcgen05.mma` at `tile_n ∈ {64, 128}`
             // (falling off `tcgen05` to `mma.sync` at `tile_n == 32`) with 32-column minimum TMEM
-            // width; rank every legal `tile_m ∈ {16, 32, 64, 128}` honestly from wave, padding,
-            // residency, and repeated-weight-read physics instead of a mean-based cap.
+            // width; bound `tile_m` to at most ~2x mean rows/active-group so sparse decode does
+            // not pad 4x dead rows while skewed decode and prefill still compete up to 64/128.
             let n_step = if req.n >= 64 || req.epilogue.is_gated_packed() { 64 } else { 32 };
             let n_cap = if req.n <= 64 && !req.epilogue.is_gated_packed() { 64 } else { 128 };
-            (vec![16, 32, 64, 128], n_step, n_cap, 128 * 128, 8)
+            let active_g = req.groups.min(req.m).max(1);
+            let m_per_g = req.m.div_ceil(active_g);
+            let ms = if m_per_g <= 8 {
+                vec![16]
+            } else if m_per_g <= 16 {
+                vec![16, 32]
+            } else if m_per_g <= 32 {
+                vec![16, 32, 64]
+            } else {
+                vec![16, 32, 64, 128]
+            };
+            (ms, n_step, n_cap, 128 * 128, 8)
         } else {
             (vec![16, 32, 64], 32, 128, 128 * 128, 8)
         }
