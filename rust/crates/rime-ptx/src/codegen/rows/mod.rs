@@ -8367,6 +8367,7 @@ mod tests {
             (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12),
             (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8),
             (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5),
         ] {
             let rows = 2usize;
             let n_src = 3usize;
@@ -8521,9 +8522,11 @@ mod tests {
             }
         }
 
-        // 2. FP32 cancellation witness (`cols = 4`, `v = [64, 1, -64, 0]`, `q = [64, 2^-12, 64, 0]`):
-        //    aligned `v4.f32` and misaligned `BufFrom(4)` preserve identical 4-element chunk grouping.
-        let c_src = f32_bytes(&[64.0, 1.0, -64.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
+        // 2. FP32 cancellation witness (`cols = 4`, `v0 = [64, 1, -64, 0]`, `v1 = [1, 0, -1, 0]`
+        //    orthogonal to `q = [64, 2^-12, 64, 0]`): under 4-lane sequential chunking both dots
+        //    equal 0, so shares equal starts (0.5) and forward departure is exact zero across both
+        //    aligned `v4.f32` and misaligned `BufFrom(4)`.
+        let c_src = f32_bytes(&[64.0, 1.0, -64.0, 0.0, 1.0, 0.0, -1.0, 0.0]);
         let c_q = f32_bytes(&[64.0, 2.0f32.powi(-12), 64.0, 0.0]);
         let c_st = f32_bytes(&[0.5, 0.5]);
         let c_do = f32_bytes(&[1.0, -0.5, 0.25, 0.75]);
@@ -8586,7 +8589,109 @@ mod tests {
                     [ret_start..]
                     .to_vec()
             };
-            assert_eq!(run_c(false), run_c(true), "mixed_sources cancellation alignment drift (bwd={backward})");
+            let aligned = run_c(false);
+            let misaligned = run_c(true);
+            assert_eq!(aligned, misaligned, "mixed_sources cancellation alignment drift (bwd={backward})");
+            if !backward {
+                assert_eq!(read_f32s(&aligned[0]), vec![0.0f32; 4], "equal-logit departure must be exact zero");
+            }
         }
+
+        // 3. Multi-tile `want_dweights` (`k_tile < r`, forcing `L_dwt_loop`) cancellation witness
+        //    plus non-multiple-of-4 (`cols = 5`) tail guard: `max_smem_bytes = 1024`, `r = 8`,
+        //    `threads = 32` gives `k_tile = 6 < 8`, exercising BOTH tile 0 (`0..6`) and extra tile
+        //    1 (`6..8`) with large cancelling `bias`/`q` values across aligned vs misaligned `p_query`.
+        let mut tiny_smem = b200;
+        tiny_smem.max_smem_bytes = 1024;
+        let mt_r = 8usize;
+        let mt_n = 2usize;
+        let mt_cols = 4usize;
+        let mt_spec = MixedSourcesSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            kind: MixedSourcesKind::Anchored,
+            sources: mt_n as u32,
+            scaled: true,
+            has_known: false,
+            has_valid: false,
+            shifted: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: 0,
+        };
+        let mt_opts = MixedSourcesOptions {
+            backward: true,
+            last_partial: false,
+            emit_stream: false,
+            table_rows: mt_r as u32,
+            want_dweights: true,
+        };
+        let k_mt = emit_mixed_sources_ptx_with_options(mt_spec, mt_opts, tiny_smem).unwrap();
+        let mt_srcs = f32_bytes(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        let mt_w = f32_bytes(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let mut mt_q = vec![0.0f32; mt_r * mt_cols];
+        let mut mt_bias = vec![0.0f32; mt_r * mt_n * mt_cols];
+        for knot in [0usize, 6] {
+            // Source 0 adds +4096 on lanes 0..3; source 1 adds -4096; `dq * q` adds 2^-12 on lane 1,
+            // so source-major 4-lane order vs lane-interleaved order yields different FP32 bits!
+            mt_q[knot * mt_cols..knot * mt_cols + 4].copy_from_slice(&[64.0, 2.0f32.powi(-12), -64.0, 0.0]);
+            mt_bias[(knot * mt_n) * mt_cols..(knot * mt_n) * mt_cols + 4]
+                .copy_from_slice(&[4096.0, 2.0f32.powi(-12), -4096.0, 1.0]);
+            mt_bias[(knot * mt_n + 1) * mt_cols..(knot * mt_n + 1) * mt_cols + 4]
+                .copy_from_slice(&[-4096.0, 1.0, 4096.0, 2.0f32.powi(-12)]);
+        }
+        let mt_st = f32_bytes(&[0.5, 0.5]);
+        let mt_do = f32_bytes(&[1.0, 1.0, 1.0, 1.0]);
+        let mt_qb = f32_bytes(&mt_q);
+        let mt_bb = f32_bytes(&mt_bias);
+        let run_mt = |misalign: bool| {
+            let (qp, qb) = if misalign {
+                let mut p = vec![0u8; 4];
+                p.extend_from_slice(&mt_qb);
+                (ParamVal::BufFrom(2, 4), p)
+            } else {
+                (ParamVal::Buf(2), mt_qb.clone())
+            };
+            run_ptx_grid(
+                &k_mt.ptx_text,
+                [1, 1],
+                k_mt.threads_per_block,
+                k_mt.smem_bytes,
+                &[
+                    ("p_sources", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_query", qp),
+                    ("p_starts", ParamVal::Buf(3)),
+                    ("p_bias", ParamVal::Buf(4)),
+                    ("p_dout", ParamVal::Buf(5)),
+                    ("p_dsources", ParamVal::Buf(6)),
+                    ("p_dquery", ParamVal::Buf(7)),
+                    ("p_dstarts", ParamVal::Buf(8)),
+                    ("p_dbias", ParamVal::Buf(9)),
+                    ("p_dweights", ParamVal::Buf(10)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(mt_cols as u32)),
+                    ("p_weight_rows", ParamVal::U32(1)),
+                    ("p_eps", ParamVal::F32(1e-6)),
+                ],
+                vec![
+                    mt_srcs.clone(),
+                    mt_w.clone(),
+                    qb,
+                    mt_st.clone(),
+                    mt_bb.clone(),
+                    mt_do.clone(),
+                    vec![0u8; mt_n * mt_cols * 4],
+                    vec![0u8; mt_r * mt_cols * 4],
+                    vec![0u8; mt_n * 4],
+                    vec![0u8; mt_r * mt_n * mt_cols * 4],
+                    vec![0u8; mt_r * 4],
+                ],
+            )
+            .buffers[6..]
+                .to_vec()
+        };
+        assert_eq!(run_mt(false), run_mt(true), "multi-tile dweights cancellation alignment drift");
     }
 }

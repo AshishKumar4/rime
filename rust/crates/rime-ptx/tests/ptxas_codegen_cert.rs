@@ -2634,6 +2634,17 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 MixedSourcesOptions::default(),
             ),
             (
+                "rows_mixed_sources_fwd_1024t_part_str",
+                MixedSourcesSpec { threads_per_block: 1024, row_width_hint: 4096, ..ms_base },
+                MixedSourcesOptions {
+                    backward: false,
+                    last_partial: true,
+                    emit_stream: true,
+                    table_rows: 0,
+                    want_dweights: false,
+                },
+            ),
+            (
                 "rows_mixed_sources_bwd_part_str",
                 ms_base,
                 MixedSourcesOptions {
