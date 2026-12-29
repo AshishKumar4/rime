@@ -9810,4 +9810,35 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             );
         }
     }
+    {
+        // (13c) Donated shifted DUS reading the widened `f32` conversion back into donated `x`
+        //       must NOT inline `Convert(x)` into its own update (which would fail `can_update`,
+        //       drop the donor alias, and emit a whole-bank copy).
+        let mut m = Maker::new(207435);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let w_f32 = m.param(Element::F32, &[128, 128]);
+        let wide = m.op(0, Op::Convert, &[x], (Element::F32, &[128, 128]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: true, ..Dot::default() };
+        let prod = m.op(0, Op::Dot(dot), &[wide, w_f32], (Element::F32, &[128, 128]));
+        let shifted = m.op(
+            0,
+            Op::Slice { start: vec![1, 0], stride: vec![1, 1] },
+            &[wide],
+            (Element::F32, &[64, 128]),
+        );
+        let narrowed = m.op(0, Op::Convert, &[shifted], (Element::Bf16, &[64, 128]));
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let x_updated = m.op(0, Op::DynamicUpdateSlice, &[x, narrowed, z0, z0], (Element::Bf16, &[128, 128]));
+        let mut prog = m.returns(&[x_updated, prod]);
+        let main_idx = prog.main;
+        prog.functions[main_idx].params[0].alias = Some(0);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert_eq!(dev.aliases[0], Some(0), "donated shifted DUS must keep in-place alias on x");
+        assert_eq!(
+            count(&dev.steps, &|s| matches!(s.action, Action::Copy)),
+            0,
+            "donated shifted DUS reading materialized f32 convert must emit zero whole-bank copies"
+        );
+    }
 }

@@ -2066,15 +2066,25 @@ impl Pass<'_, '_> {
             return;
         }
         let canon_src = self.fuser.views.is(src);
+        let canon_res = self.fuser.views.is(result);
         let Some(&src_last_rev) = self.latest_use_rev.get(&canon_src) else {
             return;
         };
         let mut eligible: HashSet<usize> = HashSet::new();
         for &(group, _, _) in asked {
             if src_last_rev <= self.group_rev_pos[group] {
-                let Group { asks, results, .. } = &self.groups[group];
+                let Group { asks, results, updates, .. } = &self.groups[group];
+                // Never inline into a group that updates `src` in place (an overlapping read such
+                // as a shifted slice would fail `Loops::can_update` and force a whole-bank copy)
+                // or updates `result` itself (which retains `result` in `asks` as its destination).
+                if updates.is_some_and(|u| {
+                    let cu = self.fuser.views.is(u);
+                    cu == canon_src || cu == canon_res
+                }) {
+                    continue;
+                }
                 let more = usize::from(!asks.contains(&src));
-                if asks.len() - 1 + more + results.len() <= MOST_BUFFERS {
+                if asks.len().saturating_sub(1) + more + results.len() <= MOST_BUFFERS {
                     eligible.insert(group);
                 }
             }
