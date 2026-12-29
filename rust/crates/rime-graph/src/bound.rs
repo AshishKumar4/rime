@@ -137,11 +137,9 @@ impl Matching<'_> {
                     idx += 1;
                 }
                 if more > 0 {
-                    if let Some(entry) = self.matched[b].iter_mut().find(|(k, _)| *k == a) {
-                        entry.1 += more;
-                    } else {
-                        self.matched[b].push((a, more));
-                    }
+                    // Parallel residual entries avoid O(degree) scans on high-fan-in sinks;
+                    // `levels` deduplicates visited left vertices and `send` drains all entries.
+                    self.matched[b].push((a, more));
                     sent += more;
                 }
             }

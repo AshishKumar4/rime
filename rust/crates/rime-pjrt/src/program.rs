@@ -2843,19 +2843,9 @@ fn body_node_captures<'a>(
 ) -> HashSet<Value> {
     let mut around = HashSet::with_capacity(nodes.len());
     for node in nodes {
-        let captures: Vec<Value> = match &node.op {
-            Op::While { condition, body } => {
-                let mut v: Vec<Value> = free_of(*condition).iter().chain(free_of(*body)).copied().collect();
-                v.sort_unstable();
-                v.dedup();
-                v
-            }
-            Op::Case { bodies } => {
-                let mut v: Vec<Value> = bodies.iter().flat_map(|body| free_of(*body)).copied().collect();
-                v.sort_unstable();
-                v.dedup();
-                v
-            }
+        let mut captures: Vec<Value> = match &node.op {
+            Op::While { condition, body } => free_of(*condition).iter().chain(free_of(*body)).copied().collect(),
+            Op::Case { bodies } => bodies.iter().flat_map(|body| free_of(*body)).copied().collect(),
             Op::Manual { body, .. } if !free_of(*body).is_empty() => {
                 node.op = Op::Unknown("sdy.manual_computation that uses values from around it".into());
                 Vec::new()
@@ -2867,6 +2857,10 @@ fn body_node_captures<'a>(
             }
             _ => Vec::new(),
         };
+        if captures.len() > 1 {
+            captures.sort_unstable();
+            captures.dedup();
+        }
         around.extend(node.operands.iter().chain(&captures));
         node.captures = captures;
     }

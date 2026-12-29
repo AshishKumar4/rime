@@ -227,10 +227,8 @@ fn lifetimes(waits: &[Vec<usize>], users: &[Vec<usize>], tensors: &[(usize, u64)
             for nth in first..end {
                 row[nth / 64] |= 1 << (nth % 64);
             }
-            if start_word < words {
-                for (into, &from) in row[start_word..].iter_mut().zip(&rest[0][start_word..]) {
-                    *into |= from;
-                }
+            for (into, &from) in row[start_word..].iter_mut().zip(&rest[0][start_word..]) {
+                *into |= from;
             }
         }
     }
@@ -375,4 +373,58 @@ pub(super) fn lend(local: &Program, network: &Program, fixed: &mut Plan) -> Resu
         }
     }
     Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::placement::{read, write};
+    use crate::{ALIGN, Memory, Program, check, plan};
+
+    #[test]
+    fn multi_word_shared_births_and_star_sink_match_exact_bound() {
+        let ws = |units: u64| Memory::Workspace { bytes: units * ALIGN, least: units * ALIGN };
+        // 193 workspace tensors (>3 64-bit words) + 1 zero-byte ordering token (193).
+        // Shared births: 0..64 + 192 at op 0, 64..128 at op 2, 128..192 at op 4.
+        // Live peaks: op 0..1 = 106, op 2..3 = 202 (32..128 + 192 across words 0..=3), op 4..5 = 170.
+        let mut tensors = Vec::with_capacity(194);
+        tensors.extend((0..32).map(|_| ws(1)));
+        tensors.extend((32..64).map(|_| ws(2)));
+        tensors.extend((64..96).map(|_| ws(3)));
+        tensors.extend((96..128).map(|_| ws(1)));
+        tensors.extend((128..192).map(|_| ws(2)));
+        tensors.push(ws(10)); // 192: spans all 3 waves
+        let tok = 193usize;
+        tensors.push(Memory::Elsewhere);
+        let ops = vec![
+            (0..64).chain([192, tok]).map(write).collect(),
+            (0..32).map(read).chain([write(tok)]).collect(),
+            (64..128).chain([tok]).map(write).collect(),
+            (32..96).map(read).chain([write(tok)]).collect(),
+            (128..192).chain([tok]).map(write).collect(),
+            (96..193).map(read).chain([write(tok)]).collect(),
+        ];
+        let prog = Program { tensors, ops };
+        let built = plan(&prog).expect("multi-word plan succeeds");
+        check(&prog, &built).expect("multi-word plan passes verified checker");
+        assert_eq!(built.bound.bytes, 202 * ALIGN);
+        assert!(built.bytes >= built.bound.bytes);
+        assert!(built.bound.tensors.contains(&32) && built.bound.tensors.contains(&96) && built.bound.tensors.contains(&192));
+
+        // 160 unit tensors preceding a single 160-unit sink (high fan-in reverse edges across 3 words).
+        let mut star_tensors: Vec<Memory> = (0..160).map(|_| ws(1)).collect();
+        star_tensors.push(ws(160));
+        let star_tok = 161usize;
+        star_tensors.push(Memory::Elsewhere);
+        let star_ops = vec![
+            (0..160).chain([star_tok]).map(write).collect(),
+            (0..160).map(read).chain([write(star_tok)]).collect(),
+            vec![write(160), write(star_tok)],
+            vec![read(160), write(star_tok)],
+        ];
+        let star_prog = Program { tensors: star_tensors, ops: star_ops };
+        let star_plan = plan(&star_prog).expect("star plan succeeds");
+        check(&star_prog, &star_plan).expect("star plan passes verified checker");
+        assert_eq!(star_plan.bound.bytes, 160 * ALIGN);
+        assert_eq!(star_plan.bytes, 160 * ALIGN);
+    }
 }
