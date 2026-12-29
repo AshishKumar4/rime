@@ -893,6 +893,12 @@ impl Builder {
     fn fill(&mut self, body: usize, block: BlockId) -> Result<(), Error> {
         let args = self.module.blocks[block].args.clone();
         self.bodies[body].args = args.into_iter().map(|arg| self.define(arg)).collect::<Result<_, _>>()?;
+        let results = self.fill_ops(body, block)?;
+        self.bodies[body].results = results;
+        Ok(())
+    }
+
+    fn fill_ops(&mut self, body: usize, block: BlockId) -> Result<Vec<Value>, Error> {
         let ops = std::mem::take(&mut self.module.blocks[block].ops);
         let Some((last, ops)) = ops.split_last() else {
             return invalid("a body returns nothing");
@@ -913,8 +919,7 @@ impl Builder {
         if !matches!(self.module.ops[*last].name.as_str(), "func.return" | "stablehlo.return" | "sdy.return") {
             return invalid(format!("a body ends in {}", self.module.ops[*last].name));
         }
-        self.bodies[body].results = self.operands(*last)?;
-        Ok(())
+        self.operands(*last)
     }
 
     fn operands(&self, op: OpId) -> Result<Vec<Value>, Error> {
@@ -1212,6 +1217,9 @@ impl Builder {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 maker.window((inputs, inits), &windows, (body, by), results);
                 done = Some(maker.nodes);
+            }
+            ("chlo.scan", operands, results) => {
+                done = Some(self.chlo_scan(op, operands, results)?);
             }
             ("stablehlo.convolution", [x, kernel], [result]) => {
                 let place = |names: [&str; 3]| -> Result<Places, Error> {
@@ -1609,6 +1617,24 @@ impl Builder {
                 let space = self.placement(op)?;
                 (one == out).then_some(Op::Place(space))
             }
+            ("custom_call", _, _) if self.text(op, "call_target_name")? == "AllocateBuffer" => {
+                match (ins, outs) {
+                    ([], [out])
+                        if matches!(
+                            self.module.types[self.module.values[self.module.ops[op].results[0]]],
+                            Type::Tensor { .. }
+                        ) =>
+                    {
+                        let literal = if out.count() == 0 {
+                            Literal { bytes: Vec::new(), splat: false }
+                        } else {
+                            Literal { bytes: vec![0; out.element.bytes()], splat: true }
+                        };
+                        Some(Op::Constant(literal))
+                    }
+                    _ => None,
+                }
+            }
             ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
                 return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
             }
@@ -1998,6 +2024,255 @@ impl Builder {
             "LT" => Compare::Lt,
             _ => return self.unfit(op, "comparison_direction"),
         })
+    }
+
+    /// Parses and lowers `chlo.scan`: uses `O(log N)` parallel Hillis-Steele doubling when the
+    /// body is an associative 1-input/1-carry single binary reduction returning `(y, y)`, and a
+    /// general counted `Op::While` loop for arbitrary multi-input/multi-carry or non-associative scans.
+    fn chlo_scan(&mut self, op: OpId, operands: &[Value], results: &[Value]) -> Result<Vec<Node>, Error> {
+        let segments = |name: &str| -> Result<(usize, usize), Error> {
+            let raw = self.integers(op, name)?;
+            let [a, b] = raw[..] else { return self.unfit(op, name) };
+            let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b)) else {
+                return self.unfit(op, name);
+            };
+            Ok((a, b))
+        };
+        let (n_inputs, n_inits) = segments("operandSegmentSizes")?;
+        let (n_outputs, n_carries) = segments("resultSegmentSizes")?;
+        if n_inputs + n_inits != operands.len()
+            || n_outputs + n_carries != results.len()
+            || n_carries != n_inits
+            || (n_inputs == 0 && n_outputs == 0)
+        {
+            return invalid("chlo.scan segment sizes do not match operands or results");
+        }
+        let (inputs, inits) = operands.split_at(n_inputs);
+        let (outputs, carries) = results.split_at(n_outputs);
+        let opt_bool = |name: &str| -> Result<bool, Error> {
+            match self.attr(op, name).map(|a| &self.module.attrs[a]) {
+                None => Ok(false),
+                Some(Attr::Bool(b)) => Ok(*b),
+                _ => self.unfit(op, name),
+            }
+        };
+        let is_reverse = opt_bool("is_reverse")?;
+        let is_associative = opt_bool("is_associative")?;
+        let ref_val = inputs.first().or_else(|| outputs.first()).copied().expect("non-empty scan");
+        let dim = self.dim(op, "dimension", self.values[ref_val].dims.len())?;
+        let n = self.values[ref_val].dims[dim];
+
+        let without_dim = |shape: &Shape| -> Option<Shape> {
+            if shape.dims.len() <= dim || shape.dims[dim] != n {
+                return None;
+            }
+            let mut dims = shape.dims.clone();
+            dims.remove(dim);
+            Some(Shape { element: shape.element, dims })
+        };
+        let mut expected_args = Vec::with_capacity(n_inputs + n_inits);
+        for &inp in inputs {
+            let Some(slice_shape) = without_dim(&self.values[inp]) else {
+                return invalid("chlo.scan input shape does not match scan dimension");
+            };
+            expected_args.push(slice_shape);
+        }
+        for (&init, &carry) in inits.iter().zip(carries) {
+            if self.values[init] != self.values[carry] {
+                return invalid("chlo.scan init and carry shapes differ");
+            }
+            expected_args.push(self.values[init].clone());
+        }
+        let mut expected_rets = Vec::with_capacity(n_outputs + n_carries);
+        for &out in outputs {
+            let Some(slice_shape) = without_dim(&self.values[out]) else {
+                return invalid("chlo.scan output shape does not match scan dimension");
+            };
+            expected_rets.push(slice_shape);
+        }
+        for &carry in carries {
+            expected_rets.push(self.values[carry].clone());
+        }
+
+        let Some([block]) = self.module.ops[op].regions.first().map(|blocks| &blocks[..]) else {
+            return invalid("chlo.scan has no region of one block for its body");
+        };
+        let block = *block;
+        let block_args = self.module.blocks[block].args.clone();
+        if block_args.len() != expected_args.len() {
+            return invalid("chlo.scan body argument count does not match inputs and inits");
+        }
+        for (&arg_id, expected) in block_args.iter().zip(&expected_args) {
+            let ty = self.module.values[arg_id];
+            if self.shape(ty)?.as_ref() != Some(expected) {
+                return invalid("chlo.scan body argument shape does not match operand");
+            }
+        }
+        let Some(&last_op) = self.module.blocks[block].ops.last() else {
+            return invalid("chlo.scan body returns nothing");
+        };
+        if !matches!(self.module.ops[last_op].name.as_str(), "stablehlo.return" | "func.return") {
+            return invalid(format!("chlo.scan body ends in {}", self.module.ops[last_op].name));
+        }
+        let ret_ids = self.module.ops[last_op].operands.clone();
+        if ret_ids.len() != expected_rets.len() {
+            return invalid("chlo.scan body return count does not match outputs and carries");
+        }
+        for (&ret_id, expected) in ret_ids.iter().zip(&expected_rets) {
+            let ty = self.module.values[ret_id];
+            if self.shape(ty)?.as_ref() != Some(expected) {
+                return invalid("chlo.scan body return shape does not match result");
+            }
+        }
+
+        let zero_lit = |shape: &Shape| {
+            if shape.count() == 0 {
+                Literal { bytes: Vec::new(), splat: false }
+            } else {
+                Literal { bytes: vec![0; shape.element.bytes()], splat: true }
+            }
+        };
+
+        if n == 0 {
+            let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+            for &out in outputs {
+                let lit = zero_lit(&maker.values[out]);
+                maker.nodes.push(Node { op: Op::Constant(lit), operands: Vec::new(), results: vec![out], captures: Vec::new() });
+            }
+            for (&init, &carry) in inits.iter().zip(carries) {
+                maker.becomes(init, carry);
+            }
+            return Ok(maker.nodes);
+        }
+
+        if let ([x], [init], [out], [final_carry]) = (inputs, inits, outputs, carries)
+            && self.values[*x] == self.values[*out]
+            && self.values[*x].element.is_number()
+            && let element = self.values[*x].element
+            && let Some(by) = self.scan_combiner(block, element)
+            && let Some(identity) = nothing(element, by)
+            && (is_associative
+                || !matches!(element.class(), Class::Float | Class::Complex)
+                || matches!(by, Binary::Maximum | Binary::Minimum))
+        {
+            let init_is_identity = self.splats.get(init).is_some_and(|b| b == &identity);
+            let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+            maker.chlo_prefix_scan(*x, *init, dim, is_reverse, by, &identity, init_is_identity, [*out, *final_carry]);
+            return Ok(maker.nodes);
+        }
+
+        // General counted While loop for arbitrary multi-input/multi-carry or non-associative scans.
+        let index = Maker::index_type(n);
+        let mut outer = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+        let first = outer.all(index, &[], 0);
+        let mut state_inits = Vec::with_capacity(1 + inits.len() + outputs.len());
+        state_inits.push(first);
+        state_inits.extend_from_slice(inits);
+        for &out in outputs {
+            let shape = outer.values[out].clone();
+            let lit = zero_lit(&shape);
+            let acc = outer.op(Op::Constant(lit), &[], shape.element, &shape.dims);
+            state_inits.push(acc);
+        }
+        let shapes: Vec<Shape> = state_inits.iter().map(|&v| outer.values[v].clone()).collect();
+
+        let mut cond = Maker { values: &mut *outer.values, bodies: &mut *outer.bodies, nodes: Vec::new() };
+        let cond_args = cond.values_of(&shapes);
+        let limit = cond.all(index, &[], n as i64);
+        let more = cond.compare(Compare::Lt, cond_args[0], limit);
+        let cond_nodes = cond.nodes;
+        outer.bodies.push(Body { args: cond_args, nodes: cond_nodes, results: vec![more] });
+        let condition = outer.bodies.len() - 1;
+
+        let mut prelude = Maker { values: &mut *outer.values, bodies: &mut *outer.bodies, nodes: Vec::new() };
+        let body_args = prelude.values_of(&shapes);
+        let step = body_args[0];
+        let carry_args = &body_args[1..1 + inits.len()];
+        let out_acc_args = &body_args[1 + inits.len()..];
+        let idx = if is_reverse {
+            let last = prelude.all(index, &[], (n - 1) as i64);
+            prelude.op(Op::Binary(Binary::Subtract), &[last, step], index, &[])
+        } else {
+            step
+        };
+        let in_slices: Vec<Value> = inputs.iter().map(|&inp| prelude.line(inp, dim, idx)).collect();
+        let prelude_nodes = prelude.nodes;
+        let carry_args = carry_args.to_vec();
+        let out_acc_args = out_acc_args.to_vec();
+        let outer_nodes = outer.nodes;
+
+        self.bodies.push(Body { args: body_args, nodes: prelude_nodes, results: Vec::new() });
+        let while_body = self.bodies.len() - 1;
+        for (&arg_id, val) in block_args.iter().zip(in_slices.into_iter().chain(carry_args)) {
+            self.shapes[arg_id] = Some(val);
+        }
+        let body_results = self.fill_ops(while_body, block)?;
+        let (out_slices, next_carries) = body_results.split_at(outputs.len());
+
+        let mut epilogue = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+        let updated_accs: Vec<Value> = out_acc_args
+            .iter()
+            .zip(out_slices)
+            .map(|(&acc, &slice)| epilogue.put_line(acc, dim, idx, slice))
+            .collect();
+        let next_step = epilogue.by(Binary::Add, step, 1);
+        let epilogue_nodes = epilogue.nodes;
+        self.bodies[while_body].nodes.extend(epilogue_nodes);
+        self.bodies[while_body].results = std::iter::once(next_step)
+            .chain(next_carries.iter().copied())
+            .chain(updated_accs)
+            .collect();
+
+        let mut finish = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: outer_nodes };
+        let ends = finish.values_of(&shapes);
+        finish.nodes.push(Node {
+            op: Op::While { condition, body: while_body },
+            operands: state_inits,
+            results: ends.clone(),
+            captures: Vec::new(),
+        });
+        for (&carry, &end) in carries.iter().zip(&ends[1..1 + inits.len()]) {
+            finish.becomes(end, carry);
+        }
+        for (&out, &end) in outputs.iter().zip(&ends[1 + inits.len()..]) {
+            finish.becomes(end, out);
+        }
+        Ok(finish.nodes)
+    }
+
+    /// Recognizes a 2-arg `chlo.scan` body that computes one associative commutative binary op
+    /// over its two arguments and returns `(y, y)` for both output slice and carry.
+    fn scan_combiner(&self, block: BlockId, element: Element) -> Option<Binary> {
+        let block = &self.module.blocks[block];
+        if block.args.len() != 2 {
+            return None;
+        }
+        let [one, ref same @ .., last] = block.ops[..] else {
+            return None;
+        };
+        let mut result = &self.module.ops[one].results;
+        for op in same.iter().map(|op| &self.module.ops[*op]) {
+            if !is_nothing(&op.name) || op.operands != *result {
+                return None;
+            }
+            result = &op.results;
+        }
+        let [res] = result[..] else {
+            return None;
+        };
+        let mut operands = self.module.ops[one].operands.clone();
+        let mut expected_args = block.args.clone();
+        operands.sort_unstable();
+        expected_args.sort_unstable();
+        if operands != expected_args || self.module.ops[last].operands != [res, res] {
+            return None;
+        }
+        let (by, classes) = binary(self.module.ops[one].name.strip_prefix("stablehlo.")?)?;
+        let commutes = matches!(
+            by,
+            Binary::Add | Binary::And | Binary::Maximum | Binary::Minimum | Binary::Multiply | Binary::Or | Binary::Xor
+        );
+        (commutes && classes.contains(&element.class())).then_some(by)
     }
 
     /// Whether the one body of `op` returns the second of its two arguments.

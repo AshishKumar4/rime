@@ -920,22 +920,36 @@ static ATTRIBUTES: Constant<[PJRT_NamedValue; 2]> = Constant([
     versions("stablehlo_minimum_version", &OLDEST_STABLEHLO),
 ]);
 
+/// A slice of versioned C-ABI structs whose caller element size matches this plugin's layout.
+///
+/// # Safety
+///
+/// `first` is null or points to `count` versioned structs starting with `struct_size`.
+unsafe fn sized_elements<'a, A: Args>(first: *const A, count: usize, what: &str) -> Result<&'a [A], Error> {
+    if count > 0 {
+        // SAFETY: the first element's size field is readable; check stride before building `&[A]`.
+        let size = unsafe { whole(first)?.cast::<usize>().read() };
+        if size > size_of::<A>() {
+            return Err(Error::invalid(format!("{what} of {size} bytes each are of a later version than this plugin")));
+        }
+    }
+    // SAFETY: `count == 0` or the caller's element size fits `A`.
+    let items = unsafe { elements(first, count)? };
+    for item in items {
+        // SAFETY: each element in `items` begins with its `struct_size`.
+        unsafe { whole(item)? };
+    }
+    Ok(items)
+}
+
 /// The options a caller gives, by name.
 ///
 /// # Safety
 ///
 /// `first` points to `count` named values as the module's documentation says.
 unsafe fn options(first: *const PJRT_NamedValue, count: usize) -> Result<Vec<(String, Value)>, Error> {
-    if count > 0 {
-        // SAFETY: there is one.
-        let size = unsafe { whole(first)?.cast::<usize>().read() };
-        // Only in a list of these is the next where it is looked for.
-        if size > size_of::<PJRT_NamedValue>() {
-            return Err(Error::invalid(format!("options of {size} bytes each are of a later version than this plugin")));
-        }
-    }
     // SAFETY: as the caller of this says.
-    let values = unsafe { elements(first, count)? };
+    let values = unsafe { sized_elements(first, count, "options")? };
     let option = |value: &PJRT_NamedValue| {
         // SAFETY: the name is there, and the value is of the kind its type says.
         unsafe {
@@ -1113,9 +1127,8 @@ functions! {
 
     fn client_processes(args: PJRT_Client_UpdateGlobalProcessInfo_Args) {
         let handle: &ClientHandle = behind((*args).client)?;
-        let infos = elements((*args).process_infos, (*args).num_process_infos)?;
+        let infos = sized_elements((*args).process_infos, (*args).num_process_infos, "process infos")?;
         for info in infos {
-            whole(info)?;
             match info.state {
                 PJRT_ProcessState_kConnected => handle.client.update_process(info.task_id, Some(info.incarnation_id)),
                 PJRT_ProcessState_kDisconnected | PJRT_ProcessState_kError => handle.client.update_process(info.task_id, None),

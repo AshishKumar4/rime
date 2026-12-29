@@ -57,8 +57,9 @@ pub struct EmittedKernel {
     /// The tensors it was compiled for, as the ABI sees them.
     pub args: Vec<BufferContract>,
     pub rets: Vec<BufferContract>,
-    /// The bits of the F32 parameters that the ABI leaves to the caller, in its order.
-    pub scalars: Vec<u32>,
+    /// The typed free scalar parameters (`ScalarU32`/`ScalarU64`/`ScalarF32Bits`/`ScalarF64Bits`)
+    /// that the ABI leaves to the caller, in its order.
+    pub scalars: Vec<KernelParamBinding>,
     /// The composite's operand that each of its arguments is, and its result that each of its results is.
     pub operands: Vec<u32>,
     pub results: Vec<u32>,
@@ -102,13 +103,7 @@ pub fn certify_compiled_pipelines(
         let mut seq_ev = Vec::new();
         for compiled in compiled_seq {
             for emitted in &compiled.emitted {
-                let scalars: Vec<KernelParamBinding> = emitted
-                    .scalars
-                    .iter()
-                    .copied()
-                    .map(KernelParamBinding::ScalarF32Bits)
-                    .collect();
-                let ev = Evidence::of(&emitted.kernel, &emitted.args, &emitted.rets, &scalars)
+                let ev = Evidence::of(&emitted.kernel, &emitted.args, &emitted.rets, &emitted.scalars)
                     .map_err(|why| {
                         XlaError::Verification(format!("emitted floor evidence failed: {why}"))
                     })?;
