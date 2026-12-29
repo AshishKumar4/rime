@@ -3357,11 +3357,17 @@ fn product_price<E>(
         let busiest_total = total_clusters
             .div_ceil(cluster_wave)
             .saturating_mul(first_wave.div_ceil(eff_clusters));
-        // Persistent unswizzled launches step by `stride = active_ctas / cluster_ctas` over
-        // `tiles_n` periodic N-tiles: when `gcd(stride, tiles_n) == 1`, every CTA visits the
-        // partial tail at least once per `tiles_n` steps; otherwise CTAs in full-tile residue
-        // classes (and non-persistent/CLC/swizzled grids) can execute all full tiles (`min_rem = 0`).
-        let min_rem = if plan.persistent && !plan.uses_clc && plan.grid_block_n <= 1 {
+        // When each group (or dense grid) has a single M-tile, `epilogue.rs:1459-1474` maps tile
+        // index `t` to `n_tile = t % tiles_n` regardless of `grid_block_n`. A persistent launch
+        // stepping by `stride = active_ctas / cluster_ctas` with `gcd(stride, tiles_n) == 1` then
+        // visits the partial tail at least `busiest_total / tiles_n` times per CTA; otherwise
+        // full-tile residue classes or multi-M-tile bands can execute all full tiles (`min_rem = 0`).
+        let m_per_group = if product.kind.is_dense() {
+            m_tiles
+        } else {
+            m_tiles.div_ceil(u64::from(product_groups(&product)))
+        };
+        let min_rem = if plan.persistent && !plan.uses_clc && m_per_group <= 1 {
             let mut a = u64::from((plan.active_ctas / plan.cluster_ctas.max(1)).max(1));
             let mut b = tiles_n;
             while b != 0 {
