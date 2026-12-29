@@ -27,7 +27,7 @@ use crate::codegen::rows::plan::{
     ROW_CONTROL_REGISTERS, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_block_reduce_f32, finalize_planned_row_kernel,
+    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_warp_reduce_f32, finalize_planned_row_kernel,
     plain_row_abi, plan_row_kernel,
 };
 
@@ -385,10 +385,23 @@ fn plan_row_map_inner(
             mul: 1,
         }
     };
-    let smem_bytes = if total_rowsums > 0 {
-        plan.reduce_scratch_bytes
+    let smem_bytes = if total_rowsums > 0 && plan.warps_per_block > 1 {
+        let bytes = u32::try_from(total_rowsums)
+            .ok()
+            .and_then(|n| n.checked_mul(plan.warps_per_block * 4))
+            .and_then(|b| b.checked_next_multiple_of(128))
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        if bytes > facts.max_smem_bytes {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+        bytes
     } else {
         0
+    };
+    let min_cta_per_sm = if smem_bytes <= facts.max_smem_bytes / 2 {
+        plan.min_cta_per_sm
+    } else {
+        1
     };
     let mut formal_abi = plain_row_abi(PlainRowAbi {
         param_roles, scalar_rules, arg_specs, ret_specs,
@@ -401,7 +414,7 @@ fn plan_row_map_inner(
         spec.target_sm,
         row_map_legalize_dtype(program),
         plan.threads_per_block,
-        plan.min_cta_per_sm,
+        min_cta_per_sm,
         spec.uses_pdl,
         facts,
         params,
@@ -457,9 +470,12 @@ pub fn emit_row_map_ptx_with_facts(
     body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
     body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    let uses_smem = total_rowsums > 0 && plan.warps_per_block > 1;
     if total_rowsums > 0 {
-        body.push("and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
-        body.push("mov.u64 %rd_smem_tmp, smem_row; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
+        if uses_smem {
+            body.push("and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
+            body.push("mov.u64 %rd_smem_tmp, smem_row; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
+        }
         for slot in 0..total_rowsums {
             body.push(format!("mov.f32 %f_rs{slot}, 0f00000000;"));
         }
@@ -525,30 +541,62 @@ pub fn emit_row_map_ptx_with_facts(
     body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_rm_col; L_rm_end:"));
 
     if total_rowsums > 0 {
+        // Batched single-barrier CTA reduction across all `RowSums` slots: warp-reduce every slot,
+        // publish all warp partials into disjoint `[slot * warps * 4 + warp * 4]` SMEM slots behind
+        // ONE `bar.sync 0`, then finish in warp 0 and write all results from thread 0 (0 barriers
+        // for 1-warp CTAs, 1 barrier total instead of `2 * total_rowsums` for multi-warp CTAs).
+        let warps = plan.warps_per_block;
+        let slot_stride = warps * 4;
+        for slot in 0..total_rowsums {
+            let reg = format!("%f_rs{slot}");
+            emit_warp_reduce_f32(&mut body, &reg, &reg, ReduceOp::Sum);
+        }
+        if warps > 1 {
+            body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_rm_rs_sync;".into());
+            body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+            for slot in 0..total_rowsums {
+                body.push(format!(
+                    "st.shared.f32 [%r_saddr + {}], %f_rs{slot};",
+                    (slot as u32) * slot_stride
+                ));
+            }
+            body.push("L_rm_rs_sync: bar.sync 0;".into());
+            body.push("setp.eq.u32 %p_w0, %r_warp, 0; @!%p_w0 bra L_exit;".into());
+            body.push(format!("setp.lt.u32 %p_inw, %r_lane, {warps};"));
+            body.push("shl.b32 %r_soff, %r_lane, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+            let warp_pow2 = warps.checked_next_power_of_two().unwrap_or(32);
+            for slot in 0..total_rowsums {
+                let reg = format!("%f_rs{slot}");
+                body.push(format!("mov.f32 {reg}, 0f00000000;"));
+                body.push(format!(
+                    "@%p_inw ld.shared.f32 {reg}, [%r_saddr + {}];",
+                    (slot as u32) * slot_stride
+                ));
+                for delta in [16u32, 8, 4, 2, 1] {
+                    if delta < warp_pow2 {
+                        body.push(format!("mov.b32 %b_shfl_in, {reg};"));
+                        body.push(format!(
+                            "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
+                        ));
+                        body.push(format!("mov.b32 %f_shfl, %b_shfl_out; add.f32 {reg}, {reg}, %f_shfl;"));
+                    }
+                }
+            }
+        }
+        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
         let mut slot = 0usize;
         for (out_idx, &out) in outputs.iter().enumerate() {
             if let RowMapOut::RowSums { count, dtype } = out {
                 for s in 0..u32::from(count) {
-                    emit_block_reduce_f32(
-                        &mut body,
-                        &format!("%f_rs{slot}"),
-                        "%f_sum",
-                        ReduceOp::Sum,
-                        plan.warps_per_block,
-                        0,
-                        &format!("rm_rs_{out_idx}_{s}"),
-                    );
-                    body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_rm_rsn_{out_idx}_{s};"));
                     emit_store_rowsum_output(
                         &mut body,
                         out_idx,
-                        "%f_sum",
+                        &format!("%f_rs{slot}"),
                         dtype,
                         "%r_row",
                         s,
                         u32::from(count),
                     );
-                    body.push(format!("L_rm_rsn_{out_idx}_{s}:"));
                     slot += 1;
                 }
             }
@@ -567,14 +615,18 @@ pub fn emit_row_map_ptx_with_facts(
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done"]),
     ];
     if total_rowsums > 0 {
-        reg_decls.push(PtxRegDecl::named(
-            PtxType::U32,
-            &["%r_lane", "%r_warp", "%r_smem_base", "%r_soff", "%r_saddr"],
-        ));
-        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_smem_tmp"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::F32, &["%f_sum", "%f_shfl", "%f_wacc"]));
+        if uses_smem {
+            reg_decls.push(PtxRegDecl::named(
+                PtxType::U32,
+                &["%r_lane", "%r_warp", "%r_smem_base", "%r_soff", "%r_saddr"],
+            ));
+            reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_smem_tmp"]));
+            reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_lane0", "%p_w0", "%p_inw", "%p_t0"]));
+        } else {
+            reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_t0"]));
+        }
+        reg_decls.push(PtxRegDecl::named(PtxType::F32, &["%f_shfl"]));
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_lane0", "%p_w0", "%p_inw", "%p_t0"]));
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rs", total_rowsums as u32));
     }
 
@@ -583,8 +635,81 @@ pub fn emit_row_map_ptx_with_facts(
         facts,
         planned,
         kernel_name,
-        (total_rowsums > 0).then(|| "smem_row".into()),
+        uses_smem.then(|| "smem_row".into()),
         reg_decls,
         body,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::hooks::{Builder, Index};
+    use crate::codegen::machine::launch::{ParamVal, f32_bytes, read_f32s, run_ptx_grid};
+
+    #[test]
+    fn row_map_batched_rowsums_matches_oracle_across_single_and_multi_warp() {
+        let p = {
+            let mut b = Builder::new(0);
+            for part in 0..4u16 {
+                let s = b
+                    .side(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Part { at: part, count: 4 } })
+                    .unwrap();
+                b.output(s, Dtype::F32).unwrap();
+            }
+            b.finish().unwrap()
+        };
+        let outs = [RowMapOut::RowSums { count: 4, dtype: Dtype::F32 }];
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let (rows, cols) = (2usize, 130usize);
+        let input: Vec<f32> = (0..rows * 4 * cols)
+            .map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.25)
+            .collect();
+        let mut want = vec![0.0f64; rows * 4];
+        for r in 0..rows {
+            for part in 0..4 {
+                for c in 0..cols {
+                    want[r * 4 + part] += f64::from(input[(r * 4 + part) * cols + c]);
+                }
+            }
+        }
+        for &(threads, uses_pdl) in &[(32u32, false), (128u32, true), (192u32, false)] {
+            let k = emit_row_map_ptx_with_facts(
+                RowMapSpec {
+                    target_sm: TargetSm::Sm103a,
+                    accurate: false,
+                    uses_pdl,
+                    threads_per_block: threads,
+                    row_width_hint: cols as u32,
+                },
+                &p,
+                &outs,
+                facts,
+            )
+            .unwrap();
+            if threads == 32 {
+                assert_eq!(k.smem_bytes, 0, "1-warp RowSums should allocate zero SMEM");
+            }
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_hook_s0", ParamVal::Buf(0)),
+                    ("p_hook_s1", ParamVal::Buf(0)),
+                    ("p_hook_s2", ParamVal::Buf(0)),
+                    ("p_hook_s3", ParamVal::Buf(0)),
+                    ("p_hook_o0", ParamVal::Buf(1)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![f32_bytes(&input), vec![0u8; rows * 4 * 4]],
+            );
+            let got = read_f32s(&res.buffers[1]);
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert!((f64::from(g) - w).abs() < 1e-4, "threads={threads} idx={i}: got={g} want={w}");
+            }
+        }
+    }
 }
