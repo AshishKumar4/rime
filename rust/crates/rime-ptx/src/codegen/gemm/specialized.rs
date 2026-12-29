@@ -32,7 +32,7 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, RawOperand, batched_mn_swizzles, derive_batched_gemm_plan,
-    derive_gemm_plan, gemm_stage_trailer_bytes, next_tmem_pow2, raw_operand_bytes,
+    derive_gemm_plan, next_tmem_pow2, raw_operand_bytes,
 };
 use crate::codegen::gemm::ring::{WsRing, emit_coalesced_row_stores};
 use crate::codegen::sync_check::Ring;
@@ -442,7 +442,7 @@ fn build_spec_blackwell(
     emit_prologue(&mut body, &staging);
     staging.emit_setup(&mut body);
     if let Some(batch) = cfg.batch_coord {
-        staging.emit_batch(&mut body, batch, &["%r_M", "%r_N"]);
+        staging.emit_batch(&mut body, batch, &["%r_M", cfg.b_row_lims[0].as_str()]);
     }
     body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
@@ -641,7 +641,7 @@ fn build_spec_hopper(
     emit_prologue(&mut body, &staging);
     staging.emit_setup(&mut body);
     if let Some(batch) = cfg.batch_coord {
-        staging.emit_batch(&mut body, batch, &["%r_M", "%r_N"]);
+        staging.emit_batch(&mut body, batch, &["%r_M", cfg.b_row_lims[0].as_str()]);
     }
     body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
@@ -1056,7 +1056,7 @@ fn build_spec_mma_sync(
 }
 
 // =================================================================================================
-// 1. SYRK: Symmetric `C[M, M] = A[M, K] @ A[M, K]^T` (+ optional `accumulate`)
+// 1. SYRK: Symmetric `C[M, M] = A[M, K] @ A[M, K]^T` or `A[K, M]^T @ A[K, M]` (2D or 3D batched)
 // =================================================================================================
 
 /// Complete specification for Stage 5.4 symmetric rank-K update (`rime.syrk`).
@@ -1065,8 +1065,12 @@ pub struct SyrkSpec {
     pub target_sm: TargetSm,
     pub dtype: MmaDType,
     pub output_dtype: GemmOutputDType,
+    /// `None` for 2D `A[M, K]`/`A[K, M] -> C[M, M]`; `Some(B)` for 3D batched `A[B, M, K]`/`A[B, K, M] -> C[B, M, M]`.
+    pub batch: Option<u32>,
     pub m: u32,
     pub k: u32,
+    /// `false` = `A[..., M, K]` (`A @ A^T`), `true` = `A[..., K, M]` (`A^T @ A`).
+    pub a_km: bool,
     pub accumulate: bool,
     pub uses_pdl: bool,
     pub requested_tile: u32,
@@ -1088,12 +1092,15 @@ pub fn emit_syrk_ptx(spec: SyrkSpec) -> Result<GeneratedKernel, EmitError<GemmPl
     emit_syrk_ptx_with_facts(spec, facts)
 }
 
-/// Plans symmetric `C[M, M] = A[M, K] @ A[M, K]^T` under explicit [`NvidiaTargetFacts`] without
-/// emitting PTX or running `audit_protocol`.
+/// Plans symmetric `C = A @ A^T` or `A^T @ A` (2D or 3D batched) under explicit
+/// [`NvidiaTargetFacts`] without emitting PTX or running `audit_protocol`.
 pub fn plan_syrk_with_facts(
     spec: SyrkSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    if spec.batch == Some(0) {
+        return Err(GemmPlanError::InvalidDimensions.into());
+    }
     if facts.target_sm != spec.target_sm
         || spec.dtype.is_block_scaled_fp4()
         || !matches!(
@@ -1133,9 +1140,9 @@ pub fn plan_syrk_with_facts(
         requested_stages: 0,
         requested_splits: 0,
     };
-    let mut plan = one_tile(req, derive_gemm_plan(req, facts)?);
-    // SYRK uses scalar global stores rather than Hopper's dense TMA output staging buffer.
-    plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
+    let (plan, a_km_swz, _) =
+        derive_batched_gemm_plan(req, facts, spec.batch.unwrap_or(1), (spec.a_km, spec.a_km))?;
+    let mut plan = one_tile(req, plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     if plan.tile_m != plan.tile_n || plan.uses_cta_group_2 {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
@@ -1146,9 +1153,11 @@ pub fn plan_syrk_with_facts(
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let spec_key = format!(
-        "rime_syrk_{}_{}{}{}_{}x{}_{}",
+        "rime_syrk_{}_{}{}{}{}{}_{}x{}_{}",
         spec.dtype.ptx_elem(),
         spec.output_dtype.tag(),
+        if spec.batch.is_some() { "_b3d" } else { "" },
+        if spec.a_km { "_akm" } else { "" },
         if spec.accumulate { "_acc" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         tile,
@@ -1163,95 +1172,128 @@ pub fn plan_syrk_with_facts(
     let in_mask = mma_dtype_mask(spec.dtype);
     let out_mask = spec_output_mask(spec.output_dtype);
     let d_any = DimConstraint::AnyPos;
-    let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let k_rule = if plan.uses_tma {
+    let batched = spec.batch.is_some();
+    let rank = if batched { 3u8 } else { 2u8 };
+    let (m_dim, k_dim) = match (batched, spec.a_km) {
+        (false, false) => (0u8, 1u8),
+        (false, true) => (1u8, 0u8),
+        (true, false) => (1u8, 2u8),
+        (true, true) => (2u8, 1u8),
+    };
+    let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    let eq_m = DimConstraint::EqArgDim { arg: 0, dim: m_dim };
+    let tma_align = if plan.uses_tma {
         DimConstraint::LogicalMultipleOf(tma_k_align_for(spec.dtype))
     } else {
         d_any
     };
 
-    let mut params = Vec::with_capacity(6);
-    let mut param_roles = Vec::with_capacity(6);
-    let mut scalar_rules = Vec::with_capacity(6);
+    let mut params = Vec::with_capacity(7);
+    let mut param_roles = Vec::with_capacity(7);
+    let mut scalar_rules = Vec::with_capacity(7);
     let mut tma_expectations = Vec::new();
     let mut allowed_aliases = Vec::new();
 
     if plan.uses_tma {
         params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
         param_roles.push(FormalParamRole::TmaInput(0));
-        tma_expectations.push(
-            derive_expected_tma_spec(0, 2, tile, tile_k, spec.dtype, plan.swizzle)
-                .map_err(EmitError::<GemmPlanError>::Internal)?,
-        );
+        let tma_a = if let Some(a_swz) = a_km_swz {
+            derive_expected_tma_spec(0, rank, tile_k, tile, spec.dtype, a_swz)
+        } else {
+            derive_expected_tma_spec(0, rank, tile, tile_k, spec.dtype, plan.swizzle)
+        };
+        tma_expectations.push(tma_a.map_err(EmitError::<GemmPlanError>::Internal)?);
     } else {
         params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(0));
     }
     scalar_rules.push(ScalarParamRule::Any);
 
+    let a_dims = if batched {
+        [d_any, d_any, tma_align, d_any, d_any]
+    } else {
+        [d_any, tma_align, d_any, d_any, d_any]
+    };
+    let out_dims = if batched {
+        [eq_b, eq_m, eq_m, d_any, d_any]
+    } else {
+        [eq_m, eq_m, d_any, d_any, d_any]
+    };
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: in_mask,
-        rank: Some(2),
-        dims: [d_any, k_rule, d_any, d_any, d_any],
+        rank: Some(rank),
+        dims: a_dims,
         same_dtype_as_arg: None,
     }];
     if spec.accumulate {
         let acc_idx = arg_specs.len() as u8;
         params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(acc_idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_m, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: out_mask,
+            rank: Some(rank),
+            dims: out_dims,
+            same_dtype_as_arg: None,
+        });
         scalar_rules.push(ScalarParamRule::Any);
         allowed_aliases.push(AliasRule { arg_index: acc_idx, ret_index: 0, required: false });
     }
     let ret_specs = vec![FormalBufferSpec {
         dtype_mask: out_mask,
-        rank: Some(2),
-        dims: [eq_m, eq_m, d_any, d_any, d_any],
+        rank: Some(rank),
+        dims: out_dims,
         same_dtype_as_arg: None,
     }];
+    params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+    param_roles.push(FormalParamRole::DeviceRet(0));
+    scalar_rules.push(ScalarParamRule::Any);
+    if batched {
+        params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        param_roles.push(FormalParamRole::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    }
     params.extend([
-        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
         PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
         PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
     ]);
-    param_roles.extend([
-        FormalParamRole::DeviceRet(0),
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-    ]);
+    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
     scalar_rules.extend([
-        ScalarParamRule::Any,
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
+        ScalarParamRule::EqArgDim { arg: 0, dim: m_dim },
+        ScalarParamRule::EqArgDim { arg: 0, dim: k_dim },
     ]);
 
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: tile, mul: 1 },
-        GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: tile, mul: 1 },
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes: plan.smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations,
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        scratch_specs: Vec::new(),
+        allowed_aliases,
+        zeroed_ret_indices: Vec::new(),
+        required_block: [plan.threads_per_block, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::CeilDivArgDim { arg: 0, dim: m_dim, div: tile, mul: 1 },
+            GridDimRule::CeilDivArgDim { arg: 0, dim: m_dim, div: tile, mul: 1 },
+            if batched { GridDimRule::EqArgDim { arg: 0, dim: 0 } } else { GridDimRule::Fixed(1) },
+        ],
+        smem_bytes: plan.smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations,
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
 
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
+    Ok(planned_spec_kernel(
+        spec.target_sm,
         isa_plan,
-        launch_plan: Some(plan),
+        plan,
         exec_family,
-        b_kn_swz: None,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: plan.threads_per_block,
+        a_km_swz,
         formal_abi,
         kernel_name,
         params,
-    })
+    ))
 }
 
 /// Emits symmetric `C[M, M] = A[M, K] @ A[M, K]^T` under explicit [`NvidiaTargetFacts`].
@@ -1285,6 +1327,14 @@ pub fn emit_syrk_ptx_with_facts(
 }
 
 fn syrk_contract(spec: SyrkSpec, plan: GemmLaunchPlan, banner: &'static str) -> SpecContract {
+    let (a_km_swz, _) = batched_mn_swizzles(
+        plan.exec_family(),
+        spec.dtype,
+        plan.tile_m,
+        plan.tile_n,
+        plan.swizzle,
+        (spec.a_km, spec.a_km),
+    );
     SpecContract {
         banner,
         dtype: spec.dtype,
@@ -1295,24 +1345,29 @@ fn syrk_contract(spec: SyrkSpec, plan: GemmLaunchPlan, banner: &'static str) -> 
         b_tmaps: vec!["%rd_tmap_a".into()],
         b_ptrs: vec!["%rd_a".into()],
         b_row_lims: vec!["%r_M".into()],
-        batch_coord: None,
+        batch_coord: spec.batch.map(|_| "%r_b"),
         has_early_exit: true,
         stage_prefix_a: "SYA",
         stage_prefix_b: "SYB",
-        a_km: false,
-        b_kn: false,
-        a_km_swz: None,
-        b_kn_swz: None,
+        a_km: spec.a_km,
+        b_kn: spec.a_km,
+        a_km_swz,
+        b_kn_swz: a_km_swz,
     }
 }
 
-fn syrk_extra_regs() -> SpecExtraRegs {
-    SpecExtraRegs {
+fn syrk_extra_regs(batched: bool) -> SpecExtraRegs {
+    let mut extra = SpecExtraRegs {
         preds: vec!["%p_lower".into(), "%p_up".into(), "%p_mir".into()],
         u64s: vec!["%rd_acc_in".into(), "%rd_out".into()],
         f32s: vec!["%f_sv".into()],
         ..SpecExtraRegs::default()
+    };
+    if batched {
+        extra.preds.push("%p_oob".into());
+        extra.u32s.extend(["%r_B".into(), "%r_b".into()]);
     }
+    extra
 }
 
 fn emit_syrk_common_prologue(body: &mut Vec<String>, spec: SyrkSpec, exit_lbl: &str, emit_a: impl FnOnce(&mut Vec<String>)) {
@@ -1320,6 +1375,12 @@ fn emit_syrk_common_prologue(body: &mut Vec<String>, spec: SyrkSpec, exit_lbl: &
     body.push("mov.u32 %r_mt, %ctaid.y;".into());
     body.push("setp.lt.u32 %p_lower, %r_nt, %r_mt;".into());
     body.push(format!("@%p_lower bra {exit_lbl};"));
+    if spec.batch.is_some() {
+        body.push("ld.param.u32 %r_B, [p_batch];".into());
+        body.push("mov.u32 %r_b, %ctaid.z;".into());
+        body.push("setp.ge.u32 %p_oob, %r_b, %r_B;".into());
+        body.push(format!("@%p_oob bra {exit_lbl};"));
+    }
     emit_a(body);
     if spec.accumulate {
         body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
@@ -1329,6 +1390,19 @@ fn emit_syrk_common_prologue(body: &mut Vec<String>, spec: SyrkSpec, exit_lbl: &
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
+    if spec.batch.is_some() {
+        let out_eb = spec.output_dtype.element_bytes();
+        body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_M;".into());
+        if out_eb > 1 {
+            body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {out_eb};"));
+        }
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_b;".into());
+        body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push("add.u64 %rd_out, %rd_out, %rd_ep_off;".into());
+        if spec.accumulate {
+            body.push("add.u64 %rd_acc_in, %rd_acc_in, %rd_ep_off;".into());
+        }
+    }
 }
 
 fn build_syrk_blackwell(
@@ -1347,7 +1421,7 @@ fn build_syrk_blackwell(
         &cfg,
         kernel_name,
         params,
-        syrk_extra_regs(),
+        syrk_extra_regs(spec.batch.is_some()),
         |body, staging| {
             emit_syrk_common_prologue(body, spec, "L_EXIT", |b| {
                 staging.emit_operand(b, 0, "a");
@@ -1398,7 +1472,7 @@ fn build_syrk_hopper(
         &cfg,
         kernel_name,
         params,
-        syrk_extra_regs(),
+        syrk_extra_regs(spec.batch.is_some()),
         |body, staging| {
             emit_syrk_common_prologue(body, spec, "L_EARLY_EXIT", |b| {
                 staging.emit_operand(b, 0, "a");
@@ -1448,7 +1522,7 @@ fn build_syrk_mma_sync(
         &cfg,
         kernel_name,
         params,
-        syrk_extra_regs(),
+        syrk_extra_regs(spec.batch.is_some()),
         |body| {
             emit_syrk_common_prologue(body, spec, "L_EXIT", |b| {
                 if plan.uses_tma {
@@ -1460,6 +1534,12 @@ fn build_syrk_mma_sync(
                 }
             });
             emit_kbytes(body, spec.dtype);
+            if spec.batch.is_some() && !plan.uses_tma {
+                body.push("mul.wide.u32 %rd_ep_off, %r_M, %r_kbytes;".into());
+                body.push("cvt.u64.u32 %rd_ep_ptr, %r_b;".into());
+                body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                body.push("add.u64 %rd_a, %rd_a, %rd_ep_off;".into());
+            }
         },
         |body, m_atoms, n_atoms, _acc_per_p| {
             for mi in 0..m_atoms {
@@ -2988,8 +3068,10 @@ mod tests {
                 target_sm,
                 dtype: MmaDType::Bf16,
                 output_dtype: GemmOutputDType::F32,
+                batch: None,
                 m: m as u32,
                 k: k as u32,
+                a_km: false,
                 accumulate: true,
                 uses_pdl: false,
                 requested_tile: syrk_tile,
@@ -3652,6 +3734,130 @@ mod tests {
             (TargetSm::Sm90a, MmaDType::Bf16, 1025usize, true),
         ] {
             run_case(target_sm, dtype, [2, 64, 64, k], (true, true), expect_tma, 1e-2);
+        }
+    }
+
+    #[test]
+    fn batched_and_km_syrk_behavioral_ptx_eval() {
+        let mk_mat = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + seed * 11) % 17) as f32 - 8.0) * 0.125)))
+                .collect()
+        };
+        let run_case = |target_sm: TargetSm,
+                        batch: Option<usize>,
+                        m: usize,
+                        k: usize,
+                        a_km: bool,
+                        accumulate: bool,
+                        expect_tma: bool| {
+            let b_cnt = batch.unwrap_or(1);
+            let spec = SyrkSpec {
+                target_sm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                batch: batch.map(|b| b as u32),
+                m: m as u32,
+                k: k as u32,
+                a_km,
+                accumulate,
+                uses_pdl: false,
+                requested_tile: 0,
+            };
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            let planned = plan_syrk_with_facts(spec, facts).unwrap();
+            let plan = planned.launch_plan.unwrap();
+            let tiles = (m as u32).div_ceil(plan.tile_m);
+            let grid = [tiles, tiles, b_cnt as u32];
+            assert_eq!(plan.splits, 1);
+            assert_eq!(plan.active_ctas, grid[0] * grid[1] * grid[2]);
+            let gk = emit_syrk_ptx_with_facts(spec, facts).unwrap();
+            assert_eq!(gk.uses_tma, expect_tma, "{target_sm} batch={batch:?} ({m},{k}) a_km={a_km}");
+
+            let a_f32 = mk_mat(b_cnt * m * k, 3 + usize::from(a_km) + b_cnt);
+            let a_bytes = bf16_bytes(&a_f32);
+            let mut acc_f32 = vec![0.0f32; b_cnt * m * m];
+            if accumulate {
+                for b in 0..b_cnt {
+                    for r in 0..m {
+                        for c in r..m {
+                            let v = (((b * 7 + r * 3 + c * 5) % 11) as f32 - 5.0) * 0.25;
+                            acc_f32[(b * m + r) * m + c] = v;
+                            acc_f32[(b * m + c) * m + r] = v;
+                        }
+                    }
+                }
+            }
+            let acc_bytes: Vec<u8> = acc_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut buffers = vec![a_bytes];
+            let mut params: Vec<(&str, ParamVal)> = if gk.uses_tma {
+                let tma = &gk.formal_abi.tma_expectations[0];
+                let (rows, cols) = if a_km { (k, m) } else { (m, k) };
+                let p = if let Some(b) = batch {
+                    ParamVal::Tma3d {
+                        buf: 0,
+                        batches: b as u32,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        box_rows: tma.box_dim[1],
+                        box_cols: tma.box_dim[0],
+                        elem_bytes: 2,
+                    }
+                } else {
+                    ParamVal::Tma2d {
+                        buf: 0,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        box_rows: tma.box_dim[1],
+                        box_cols: tma.box_dim[0],
+                        elem_bytes: 2,
+                    }
+                };
+                vec![("tmap_a", p)]
+            } else {
+                vec![("p_a", ParamVal::Buf(0))]
+            };
+            if accumulate {
+                params.push(("p_acc_in", ParamVal::Buf(buffers.len())));
+                buffers.push(acc_bytes);
+            }
+            let out_idx = buffers.len();
+            buffers.push(vec![0u8; b_cnt * m * m * 4]);
+            params.push(("p_out", ParamVal::Buf(out_idx)));
+            if let Some(b) = batch {
+                params.push(("p_batch", ParamVal::U32(b as u32)));
+            }
+            params.push(("p_m", ParamVal::U32(m as u32)));
+            params.push(("p_k", ParamVal::U32(k as u32)));
+
+            let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, buffers);
+            let got = read_f32s(&res.buffers[out_idx]);
+            for b in 0..b_cnt {
+                for r in 0..m {
+                    for c in 0..m {
+                        let mut exp = if accumulate { acc_f32[(b * m + r) * m + c] as f64 } else { 0.0 };
+                        for kk in 0..k {
+                            let av = if a_km { a_f32[(b * k + kk) * m + r] } else { a_f32[(b * m + r) * k + kk] } as f64;
+                            let bv = if a_km { a_f32[(b * k + kk) * m + c] } else { a_f32[(b * m + c) * k + kk] } as f64;
+                            exp += av * bv;
+                        }
+                        let actual = got[(b * m + r) * m + c] as f64;
+                        assert!(
+                            (actual - exp).abs() < 1e-3,
+                            "{target_sm} batch={batch:?} ({m},{k}) a_km={a_km} acc={accumulate} mismatch at ({b},{r},{c}): {actual} vs {exp}"
+                        );
+                    }
+                }
+            }
+        };
+
+        for &(sm, expect_tma) in &[(TargetSm::Sm103a, true), (TargetSm::Sm90a, true), (TargetSm::Sm80, false)] {
+            run_case(sm, None, 64, 64, true, false, expect_tma);
+            run_case(sm, Some(2), 64, 64, false, true, expect_tma);
+            run_case(sm, Some(2), 64, 96, true, false, expect_tma);
+            // Odd K=65 forces non-TMA staged/cp.async path for `a_km=false` and stays TMA for aligned `M=64, a_km=true` on Hopper/Blackwell.
+            run_case(sm, Some(2), 64, 65, false, false, false);
+            run_case(sm, Some(2), 65, 65, true, false, false);
         }
     }
 }

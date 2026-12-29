@@ -8554,21 +8554,99 @@ fn batched_dot_all_layouts_dispatch_without_transpose() {
         assert_eq!(dev.workspace, 0, "seed={seed}: batched dot must need 0 workspace");
     }
 
-    // Explicit `Op::Transpose` feeding a batched `Op::Dot` (e.g. `swapaxes(X, -1, -2) @ X`) folds
-    // directly into `rime.batched_gemm(a_layout="km", b_layout="kn")` with 0 transpose loops.
+    // Explicit `Op::Transpose` feeding a distinct-operand batched `Op::Dot` (`swapaxes(A, -1, -2) @ B`)
+    // folds directly into `rime.batched_gemm(a_layout="km", b_layout="kn")` with 0 transpose loops.
     {
         let mut m = Maker::new(207405);
-        let x = m.param(Element::Bf16, &[4, 128, 64]);
-        let xt = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[x], (Element::Bf16, &[4, 64, 128]));
+        let a = m.param(Element::Bf16, &[4, 128, 64]);
+        let b = m.param(Element::Bf16, &[4, 128, 64]);
+        let at = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[a], (Element::Bf16, &[4, 64, 128]));
         let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], ..Dot::default() };
-        let y = m.op(0, Op::Dot(dot), &[xt, x], (Element::F32, &[4, 64, 64]));
+        let y = m.op(0, Op::Dot(dot), &[at, b], (Element::F32, &[4, 64, 64]));
         let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
         near(&found, &want, &dev);
         let bgemm = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
         let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
-        assert_eq!(bgemm, 1, "transposed batched dot must emit 1 direct rime.batched_gemm launch");
+        assert_eq!(bgemm, 1, "transposed distinct batched dot must emit 1 direct rime.batched_gemm launch");
         assert_eq!(loops, 0, "explicit Op::Transpose feeding batched Op::Dot must fold with 0 loops");
         assert_eq!(dev.workspace, 0);
+    }
+
+    // Symmetric self-dots (`X @ X^T` and `swapaxes(X, -1, -2) @ X`, including narrowed `bf16`
+    // output) dispatch directly to `rime.syrk` (1 operand, 0 transpose loops, 0 workspace) while
+    // non-symmetric `X @ X` stays on `rime.batched_gemm` and tiny unbatched `X @ X^T` stays folded.
+    {
+        // Batched `X^T @ X` via explicit Transpose -> `rime.syrk(a_layout="km")` (f32 + narrowed bf16).
+        for narrow in [false, true] {
+            let mut m = Maker::new(207407 + u64::from(narrow));
+            let x = m.param(Element::Bf16, &[4, 128, 64]);
+            let xt = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[x], (Element::Bf16, &[4, 64, 128]));
+            let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], ..Dot::default() };
+            let y32 = m.op(0, Op::Dot(dot), &[xt, x], (Element::F32, &[4, 64, 64]));
+            let out = if narrow {
+                m.op(0, Op::Convert, &[y32], (Element::Bf16, &[4, 64, 64]))
+            } else {
+                y32
+            };
+            let (dev, found, want) = both(&m.returns(&[out]), &mut m.random);
+            near(&found, &want, &dev);
+            let syrk = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.syrk"));
+            let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+            assert_eq!(syrk, 1, "narrow={narrow}: symmetric batched X^T @ X must dispatch to rime.syrk");
+            assert_eq!(loops, 0, "narrow={narrow}: symmetric batched X^T @ X must emit 0 loops");
+            assert_eq!(dev.workspace, 0);
+        }
+        // Batched `X @ X^T` -> `rime.syrk(a_layout="mk")`.
+        {
+            let mut m = Maker::new(207409);
+            let x = m.param(Element::Bf16, &[4, 64, 128]);
+            let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+            let y = m.op(0, Op::Dot(dot), &[x, x], (Element::F32, &[4, 64, 64]));
+            let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+            near(&found, &want, &dev);
+            let syrk = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.syrk"));
+            let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+            assert_eq!(syrk, 1, "symmetric batched X @ X^T must dispatch to rime.syrk");
+            assert_eq!(loops, 0);
+            assert_eq!(dev.workspace, 0);
+        }
+        // Non-symmetric `X @ X` (`a_km != b_kn`) must NOT route to `rime.syrk`.
+        {
+            let mut m = Maker::new(207410);
+            let x = m.param(Element::Bf16, &[4, 64, 64]);
+            let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], ..Dot::default() };
+            let y = m.op(0, Op::Dot(dot), &[x, x], (Element::F32, &[4, 64, 64]));
+            let (dev, found, want) = both(&m.returns(&[y]), &mut m.random);
+            near(&found, &want, &dev);
+            let syrk = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.syrk"));
+            let bgemm = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.batched_gemm"));
+            assert_eq!(syrk, 0, "non-symmetric X @ X must not dispatch to rime.syrk");
+            assert_eq!(bgemm, 1, "non-symmetric X @ X must stay on rime.batched_gemm");
+        }
+        // Unbatched 2D `X^T @ X` large enough to exceed L2/SM folding dispatches to 2D `rime.syrk(a_layout="km")`,
+        // while tiny unbatched 2D `X @ X^T` stays folded in `loops`.
+        {
+            let b300_1 = Target::cuda_offline("b300:1", &[]).expect("b300:1 target");
+            let mut m = Maker::new(207411);
+            let x = m.param(Element::Bf16, &[4096, 2048]);
+            let xt = m.op(0, Op::Transpose { dims: vec![1, 0] }, &[x], (Element::Bf16, &[2048, 4096]));
+            let dot = Dot { contract: vec![(1, 0)], ..Dot::default() };
+            let y = m.op(0, Op::Dot(dot), &[xt, x], (Element::F32, &[2048, 2048]));
+            let dev = compile(m.returns(&[y]), &Options::default(), &b300_1).expect("2D X^T @ X compiles");
+            let syrk = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.syrk"));
+            let loops = count(&dev.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"));
+            assert_eq!(syrk, 1, "large 2D X^T @ X must dispatch to 2D rime.syrk");
+            assert_eq!(loops, 0, "large 2D X^T @ X must emit 0 transpose loops");
+            assert_eq!(dev.workspace, 0);
+
+            let mut small = Maker::new(207412);
+            let xs = small.param(Element::Bf16, &[16, 16]);
+            let dots = Dot { contract: vec![(1, 1)], ..Dot::default() };
+            let ys = small.op(0, Op::Dot(dots), &[xs, xs], (Element::F32, &[16, 16]));
+            let dev_s = compile(small.returns(&[ys]), &Options::default(), &b300_1).expect("small 2D compiles");
+            let syrk_s = count(&dev_s.steps, &|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.syrk"));
+            assert_eq!(syrk_s, 0, "tiny L2-resident 2D X @ X^T must stay folded in loops");
+        }
     }
 
     // Negative control: an `Op::Transpose` that swaps two free dimensions of `A` must NOT fold

@@ -26,7 +26,9 @@ use rime_ptx::codegen::gemm::persistent::{
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
 };
-use rime_ptx::codegen::gemm::specialized::{BatchedGemmSpec, plan_batched_gemm_with_facts};
+use rime_ptx::codegen::gemm::specialized::{
+    BatchedGemmSpec, SyrkSpec, plan_batched_gemm_with_facts, plan_syrk_with_facts,
+};
 use rime_ptx::codegen::hooks::{
     Axis as HookAxis, Binary as HookBinary, Index as HookIndex, Node as HookNode,
     Program as HookProgram,
@@ -387,6 +389,54 @@ fn try_fuse_batched_matmul(
         return None;
     };
     let mut candidates: Vec<(f64, usize, usize, Replacement)> = Vec::new();
+    // Candidate 0 (lowest ord tie-breaker among bare 1-node replacements): symmetric `rime.syrk`
+    // halves FLOPs & TMA reads on `X @ X^T` / `X^T @ X`; any multi-node residual fusion (`saved_s > 0`)
+    // still outranks it cleanly.
+    if bm.a_val == bm.b_val && bm.a_km == bm.b_kn && m == n && !options.accurate {
+        let out_shape = graph.value_shape(bm.out_val);
+        if let Some(output_dtype) = wire_to_gemm_out_dtype(out_shape.dtype)
+            && matches!(output_dtype, GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16)
+            && plan_syrk_with_facts(
+                SyrkSpec {
+                    target_sm: target.target_sm,
+                    dtype: bm.mma_dtype,
+                    output_dtype,
+                    batch: Some(batch),
+                    m,
+                    k,
+                    a_km: bm.a_km,
+                    accumulate: false,
+                    uses_pdl: false,
+                    requested_tile: 0,
+                },
+                target,
+            )
+            .is_ok()
+        {
+            let a_dims = if bm.a_km { vec![bm.batch, bm.k, bm.m] } else { vec![bm.batch, bm.m, bm.k] };
+            let mut attrs = vec![("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned()))];
+            if bm.a_km {
+                attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
+            }
+            let ord = candidates.len();
+            candidates.push((
+                0.0,
+                1,
+                ord,
+                Replacement {
+                    anchor: dot_id,
+                    replaced_nodes: vec![dot_id],
+                    composite_name: "rime.syrk".to_owned(),
+                    attrs,
+                    operands: vec![SlotShape::bound(bm.a_val, graph.value_shape(bm.a_val).dtype, a_dims)],
+                    results: vec![SlotShape::bound(bm.out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.m])],
+                    estimated_saved_seconds: 0.0,
+                    model_flops: 0.0,
+                    hardware_flops: 0.0,
+                },
+            ));
+        }
+    }
     let mut consider = |epilogue: GemmEpilogue,
                         extra_ops: Vec<SlotShape>,
                         out_val: ValueId,

@@ -56,8 +56,10 @@ pub enum Stage4GemmExtKind {
     Syrk {
         dtype: MmaDType,
         output_dtype: GemmOutputDType,
+        batch: Option<u32>,
         m: u32,
         k: u32,
+        a_km: bool,
         accumulate: bool,
         requested_tile: u32,
     },
@@ -124,16 +126,20 @@ impl Stage4GemmExtPlan {
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
+                batch,
                 m,
                 k,
+                a_km,
                 accumulate,
                 requested_tile,
             } => Stage4GemmExtSpec::Syrk(SyrkSpec {
                 target_sm: self.target_sm,
                 dtype: *dtype,
                 output_dtype: *output_dtype,
+                batch: *batch,
                 m: *m,
                 k: *k,
+                a_km: *a_km,
                 accumulate: *accumulate,
                 uses_pdl: self.uses_pdl,
                 requested_tile: *requested_tile,
@@ -217,8 +223,10 @@ impl Stage4GemmExtPlan {
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
+                batch,
                 m,
                 k,
+                a_km,
                 accumulate,
                 requested_tile,
             } => {
@@ -229,6 +237,13 @@ impl Stage4GemmExtPlan {
                 write_wire(&mut out, k)?;
                 write_wire(&mut out, accumulate)?;
                 write_wire(&mut out, requested_tile)?;
+                let flags = u8::from(*a_km) | (u8::from(batch.is_some()) << 1);
+                if flags != 0 {
+                    out.push(flags);
+                    if let Some(b) = batch {
+                        write_wire(&mut out, b)?;
+                    }
+                }
             }
             Stage4GemmExtKind::ChainedGemm {
                 dtype,
@@ -279,14 +294,37 @@ impl Stage4GemmExtPlan {
             read_plan_header(bytes, MAGIC_STAGE4_GEMM_EXT_PLAN, "Stage4GemmExtPlan")?;
         let uses_pdl = cur.read_bool()?;
         let kind = match cur.read_u8()? {
-            TAG_SYRK => Stage4GemmExtKind::Syrk {
-                dtype: cur.read_wire()?,
-                output_dtype: cur.read_wire()?,
-                m: cur.read_u32()?,
-                k: cur.read_u32()?,
-                accumulate: cur.read_bool()?,
-                requested_tile: cur.read_u32()?,
-            },
+            TAG_SYRK => {
+                let dtype = cur.read_wire()?;
+                let output_dtype = cur.read_wire()?;
+                let m = cur.read_u32()?;
+                let k = cur.read_u32()?;
+                let accumulate = cur.read_bool()?;
+                let requested_tile = cur.read_u32()?;
+                let (a_km, batch) = if cur.remaining() > 0 {
+                    let flags = cur.read_u8()?;
+                    if flags == 0 || flags > 3 {
+                        return Err(XlaError::Wire(format!(
+                            "invalid Syrk layout/batch trailer 0x{flags:02x}"
+                        )));
+                    }
+                    let a_km = (flags & 1) != 0;
+                    let batch = if (flags & 2) != 0 { Some(cur.read_u32()?) } else { None };
+                    (a_km, batch)
+                } else {
+                    (false, None)
+                };
+                Stage4GemmExtKind::Syrk {
+                    dtype,
+                    output_dtype,
+                    batch,
+                    m,
+                    k,
+                    a_km,
+                    accumulate,
+                    requested_tile,
+                }
+            }
             TAG_CHAINED_GEMM => {
                 let dtype = cur.read_wire()?;
                 let output_dtype = cur.read_wire()?;
@@ -369,6 +407,7 @@ impl Stage4GemmExtPlan {
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
+                batch,
                 m,
                 k,
                 ..
@@ -382,8 +421,8 @@ impl Stage4GemmExtPlan {
                 ) {
                     return Err("Syrk output_dtype must be f32, bf16, or f16".into());
                 }
-                if *m == 0 || *k == 0 {
-                    return Err("Syrk m and k must be positive".into());
+                if *m == 0 || *k == 0 || *batch == Some(0) {
+                    return Err("Syrk batch, m, and k must be positive".into());
                 }
                 Ok(())
             }
@@ -447,13 +486,14 @@ fn build_plan(
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let kind = match req.composite_name.as_str() {
         COMPOSITE_SYRK => {
+            let rank = req.operands.first().map_or(0, |op| op.dims.len());
             if req.operands.is_empty()
                 || (!results_optional && req.results.len() != 1)
-                || req.operands[0].dims.len() != 2
+                || !matches!(rank, 2 | 3)
             {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "rime.syrk requires rank-2 A[M, K] and 1 result C[M, M]".into(),
+                    detail: "rime.syrk requires rank-2 A[M, K]/A[K, M] or rank-3 A[B, M, K]/A[B, K, M] and 1 result".into(),
                 });
             }
             let Some(dtype) = wire_dtype_to_mma_dtype(req.operands[0].dtype) else {
@@ -480,6 +520,15 @@ fn build_plan(
                     }
                 },
             };
+            let a_km = match attrs.take_str("a_layout")? {
+                None | Some("mk") => false,
+                Some("km") => true,
+                Some(other) => {
+                    return Ok(Err(format!(
+                        "unsupported rime.syrk a_layout {other:?} (expected \"mk\" or \"km\")"
+                    )));
+                }
+            };
             let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
             if req.has_inplace_accumulator && !accumulate {
                 return Err(XlaError::InvalidContract {
@@ -488,17 +537,27 @@ fn build_plan(
                 });
             }
             let requested_tile = attrs.take_u32("requested_tile", 0)?;
+            let (batch, m_dim, k_dim) = if rank == 3 {
+                let Ok(b) = positive_u32_dim(req.operands[0].dims[0], "B") else {
+                    return Ok(Err("rime.syrk batch dimension exceeds u32 or is zero".into()));
+                };
+                (Some(b), if a_km { 2 } else { 1 }, if a_km { 1 } else { 2 })
+            } else {
+                (None, if a_km { 1 } else { 0 }, if a_km { 0 } else { 1 })
+            };
             let (Ok(m), Ok(k)) = (
-                positive_u32_dim(req.operands[0].dims[0], "M"),
-                positive_u32_dim(req.operands[0].dims[1], "K"),
+                positive_u32_dim(req.operands[0].dims[m_dim], "M"),
+                positive_u32_dim(req.operands[0].dims[k_dim], "K"),
             ) else {
                 return Ok(Err("rime.syrk dimensions exceed u32 or are zero".into()));
             };
             Stage4GemmExtKind::Syrk {
                 dtype,
                 output_dtype,
+                batch,
                 m,
                 k,
+                a_km,
                 accumulate,
                 requested_tile,
             }
@@ -1137,6 +1196,87 @@ mod tests {
                 Stage4GemmExtPlan::decode(&bad_wire).is_err(),
                 "layout trailer 0x{bad_trailer:02x} must be rejected"
             );
+        }
+
+        // Batched & K-major `rime.syrk` planning, compilation, and RXE4 tag 2 legacy compatibility.
+        let mut syrk_prior = write_plan_header(MAGIC_STAGE4_GEMM_EXT_PLAN, TargetSm::Sm103a, 232_448, 160);
+        write_wire(&mut syrk_prior, &false).unwrap();
+        syrk_prior.push(TAG_SYRK);
+        write_wire(&mut syrk_prior, &MmaDType::Bf16).unwrap();
+        write_wire(&mut syrk_prior, &GemmOutputDType::F32).unwrap();
+        write_wire(&mut syrk_prior, &128u32).unwrap();
+        write_wire(&mut syrk_prior, &64u32).unwrap();
+        write_wire(&mut syrk_prior, &true).unwrap();
+        write_wire(&mut syrk_prior, &0u32).unwrap();
+
+        let syrk_2d_mk = Stage4GemmExtPlan {
+            target_sm: TargetSm::Sm103a,
+            max_smem_bytes: 232_448,
+            sm_count: 160,
+            uses_pdl: false,
+            kind: Stage4GemmExtKind::Syrk {
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                batch: None,
+                m: 128,
+                k: 64,
+                a_km: false,
+                accumulate: true,
+                requested_tile: 0,
+            },
+        };
+        assert_eq!(Stage4GemmExtPlan::decode(&syrk_prior).unwrap(), syrk_2d_mk);
+        assert_eq!(syrk_2d_mk.encode().unwrap(), syrk_prior);
+
+        for (batch, a_km, want_flag, extra_len) in [
+            (None, true, 0x01u8, 1usize),
+            (Some(4), false, 0x02u8, 5usize),
+            (Some(4), true, 0x03u8, 5usize),
+        ] {
+            let mut p = syrk_2d_mk.clone();
+            if let Stage4GemmExtKind::Syrk { batch: ref mut b, a_km: ref mut km, .. } = p.kind {
+                *b = batch;
+                *km = a_km;
+            }
+            let encoded = p.encode().unwrap();
+            assert_eq!(encoded.len(), syrk_prior.len() + extra_len);
+            assert_eq!(encoded[syrk_prior.len()], want_flag);
+            assert_eq!(Stage4GemmExtPlan::decode(&encoded).unwrap(), p);
+        }
+        for bad_trailer in [0x00u8, 0x04u8] {
+            let mut bad_wire = syrk_prior.clone();
+            bad_wire.push(bad_trailer);
+            assert!(Stage4GemmExtPlan::decode(&bad_wire).is_err());
+        }
+
+        for (a_dims, out_dims, layout) in [
+            (vec![128, 64], vec![64, 64], "km"),
+            (vec![4, 64, 128], vec![4, 64, 64], "mk"),
+            (vec![4, 128, 64], vec![4, 64, 64], "km"),
+        ] {
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_SYRK.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![tensor(Dtype::Bf16, &a_dims, false)],
+                results: vec![tensor(Dtype::F32, &out_dims, false)],
+                attrs: vec![("a_layout".into(), crate::wire::AttrValue::Str(layout.into()))],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("expected Accepted for rime.syrk a_dims={a_dims:?} layout={layout}");
+            };
+            let compile_req = CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands: vec![tensor(Dtype::Bf16, &a_dims, true)],
+                results: vec![tensor(Dtype::F32, &out_dims, true)],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let compiled = compile_kernel(&compile_req).unwrap();
+            assert_eq!(compiled.launches.len(), 1);
         }
     }
 }

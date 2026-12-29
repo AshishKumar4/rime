@@ -451,6 +451,87 @@ pub(crate) fn is_work_op(op: &Op) -> bool {
     }
 }
 
+/// Whether a tensor-core `Op::Dot` is a symmetric self-contraction (`a == b`, same batch and
+/// contracting axes in matching order) in canonical `mk` (`A @ A^T`) or `km` (`A^T @ A`) layout.
+/// Returns `Some(a_km)`.
+pub(crate) fn symmetric_dot_layout(dot: &Dot, a: Value, b: Value, rank: usize) -> Option<bool> {
+    if a != b
+        || !dot.batch.iter().all(|&(i, j)| i == j)
+        || !dot.contract.iter().all(|&(i, j)| i == j)
+    {
+        return None;
+    }
+    let (rows, _) = dot.free(rank, rank);
+    let batch: Vec<usize> = dot.batch.iter().map(|&(i, _)| i).collect();
+    let over: Vec<usize> = dot.contract.iter().map(|&(i, _)| i).collect();
+    let order = |parts: &[&[usize]]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
+    if order(&[&batch, &rows, &over]) {
+        Some(false)
+    } else if order(&[&batch, &over, &rows]) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Builds a `rime.syrk` [`Wanted`] for a symmetric tensor-core `Op::Dot` (`A @ A^T` or `A^T @ A`,
+/// 2D or 3D batched).
+fn syrk_wanted(program: &Program, node: &Node) -> Option<Wanted> {
+    let (Op::Dot(dot), &[a_val, b_val], &[to_val]) = (&node.op, &node.operands[..], &node.results[..]) else {
+        return None;
+    };
+    let (a, b, to) = (&program.values[a_val], &program.values[b_val], &program.values[to_val]);
+    let a_km = symmetric_dot_layout(dot, a_val, b_val, a.dims.len())
+        .filter(|_| on_tensor_cores(dot, a, b, to))?;
+    let (rows, _) = dot.free(a.dims.len(), b.dims.len());
+    let batch_dims: Vec<usize> = dot.batch.iter().map(|&(i, _)| i).collect();
+    let over_dims: Vec<usize> = dot.contract.iter().map(|&(i, _)| i).collect();
+    let prod = |dims: &[usize]| -> u64 { dims.iter().map(|&d| a.dims[d]).product() };
+    let (batch, m, k) = (prod(&batch_dims), prod(&rows), prod(&over_dims));
+    let (in_dims, out_dims) = if dot.batch.is_empty() {
+        (if a_km { vec![k, m] } else { vec![m, k] }, vec![m, m])
+    } else {
+        (if a_km { vec![batch, k, m] } else { vec![batch, m, k] }, vec![batch, m, m])
+    };
+    let attrs = if a_km {
+        vec![("a_layout".to_owned(), AttrValue::Str("km".into()))]
+    } else {
+        Vec::new()
+    };
+    Some(Wanted {
+        name: COMPOSITE_SYRK.into(),
+        version: COMPOSITE_VERSION,
+        attrs,
+        operands: vec![Shape { element: a.element, dims: in_dims }],
+        results: vec![Shape { element: to.element, dims: out_dims }],
+    })
+}
+
+/// Whether an unbatched `Op::Dot` routed to `rime.syrk` is L2-resident and under-occupied so it
+/// should stay folded in `rime_loops`, matching `Stage4GemmPlan::dense_work` / `folded`.
+fn syrk_dot_folded(request: &RegionPlanRequest) -> bool {
+    let ([a], [out]) = (&request.operands[..], &request.results[..]) else {
+        return false;
+    };
+    if a.dims.len() != 2 || out.dims.len() != 2 {
+        return false;
+    }
+    let Some(target_sm) = request.target.to_target_sm() else {
+        return false;
+    };
+    let m = out.dims[0];
+    let k = if a.dims[0] == m { a.dims[1] } else { a.dims[0] };
+    let blackwell_dc = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(target_sm)
+        .is_ok_and(|f| matches!(f.family, rime_ptx::codegen::legalize::NvidiaIsaFamily::BlackwellTcgen05Tmem));
+    let tile = if blackwell_dc && m >= 128 { 128u64 } else { 64u64 };
+    let tiles = m.div_ceil(tile);
+    let blocks = tiles.saturating_mul(tiles + 1) / 2;
+    let products = u128::from(m) * u128::from(m) * u128::from(k);
+    let rereads = u64::try_from(products * (a.dtype.byte_width() as u128) * 2).unwrap_or(u64::MAX);
+    let work = GemmWork { blocks, processors: request.target.sm_count, rereads, target_sm };
+    folded(&work, request)
+}
+
 /// The composite that `node` is, or that computes the same.
 fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     let shapes = |values: &[Value]| values.iter().map(|value| program.values[*value].clone()).collect::<Vec<_>>();
@@ -745,6 +826,19 @@ impl Kernel {
         (target, deterministic): (&DeviceTarget, bool),
         kernels: &Kernels,
     ) -> Result<Found, Error> {
+        if let Some(syrk) = syrk_wanted(program, node)
+            && let Ok(request) = plan_request(syrk, (target, deterministic))?
+        {
+            if syrk_dot_folded(&request) {
+                return Ok(Found::Loops);
+            }
+            let key = request
+                .encode()
+                .map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
+            if let found @ Found::Kernel(_) = kernels.nodes.get_or_build(key, move || Self::planned(request))? {
+                return Ok(found);
+            }
+        }
         let Some(wanted) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
@@ -771,13 +865,17 @@ impl Kernel {
         let Some(candidate) = narrowed_composite_node(program, node, narrow) else {
             return Ok(None);
         };
-        let Some(wide_wanted) = wanted(program, node) else {
+        let pick_wanted = |n: &Node| syrk_wanted(program, n).or_else(|| wanted(program, n));
+        let Some(wide_wanted) = pick_wanted(node) else {
             return Ok(None);
         };
         let Ok(wide_req) = plan_request(wide_wanted, (target, deterministic))? else {
             return Ok(None);
         };
-        let Some(narrow_wanted) = wanted(program, &candidate) else {
+        if matches!(node.op, Op::Dot(_)) && wide_req.composite_name == COMPOSITE_SYRK && syrk_dot_folded(&wide_req) {
+            return Ok(None);
+        }
+        let Some(narrow_wanted) = pick_wanted(&candidate) else {
             return Ok(None);
         };
         let Ok(narrow_req) = plan_request(narrow_wanted, (target, deterministic))? else {
@@ -1006,8 +1104,8 @@ fn work_of(
             let products = match Stage4GemmExtPlan::decode(config)?.kind {
                 Stage4GemmExtKind::BatchedGemm { batch, m, n, k, .. } =>
                     f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k),
-                Stage4GemmExtKind::Syrk { m, k, .. } =>
-                    f64::from(m) * (f64::from(m) + 1.0) * f64::from(k) / 2.0,
+                Stage4GemmExtKind::Syrk { batch, m, k, .. } =>
+                    f64::from(batch.unwrap_or(1)) * f64::from(m) * (f64::from(m) + 1.0) * f64::from(k) / 2.0,
                 Stage4GemmExtKind::ChainedGemm { m, k, num_outputs, n_dims, .. } => {
                     let columns: f64 = n_dims[..usize::from(num_outputs)].iter().copied().map(f64::from).sum();
                     f64::from(m) * f64::from(k) * columns
