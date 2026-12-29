@@ -11975,7 +11975,8 @@ pub(crate) mod tests {
         // starts across Ampere/Hopper/Blackwell and match FP64 truth for both aligned and +1B-shifted
         // scale pointers (proving both the vectorized path and byte fallback).
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, run_ptx_grid_3d, s32_bytes,
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, run_ptx_grid_3d,
+            s32_bytes,
         };
         let fp8_e4m3_to_f64 = |b: u8| -> f64 {
             let sign = if (b & 0x80) != 0 { -1.0 } else { 1.0 };
@@ -12087,16 +12088,16 @@ pub(crate) mod tests {
                         .eval_launch(
                             sm,
                             &[
-                                BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 1, sq as u64, hd as u64, 1] },
-                                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [1, 1, cap as u64, hd as u64, 1] },
-                                BufferContract { dtype: BufferDType::U8, rank: 4, dims: [1, 1, cap as u64, dv as u64, 1] },
+                                BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [1, sq as u64, hd as u64, 1, 1] },
+                                BufferContract { dtype: BufferDType::F8E4M3Fn, rank: 3, dims: [1, cap as u64, hd as u64, 1, 1] },
+                                BufferContract { dtype: BufferDType::F8E4M3Fn, rank: 3, dims: [1, cap as u64, dv as u64, 1, 1] },
                                 BufferContract { dtype: BufferDType::S32, rank: 1, dims: [1, 1, 1, 1, 1] },
                                 BufferContract { dtype: BufferDType::U8, rank: 4, dims: [1, 1, cap as u64, (hd / 32) as u64, 1] },
                                 BufferContract { dtype: BufferDType::U8, rank: 4, dims: [1, 1, cap as u64, (dv / 32) as u64, 1] },
                             ],
                             &[
-                                BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [1, 1, sq as u64, dv as u64, 1] },
-                                BufferContract { dtype: BufferDType::F32, rank: 3, dims: [1, 1, sq as u64, 1, 1] },
+                                BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [1, sq as u64, dv as u64, 1, 1] },
+                                BufferContract { dtype: BufferDType::F32, rank: 2, dims: [1, sq as u64, 1, 1, 1] },
                             ],
                             &[KernelParamBinding::ScalarF32Bits(scale_log2e.to_bits())],
                             None,
@@ -12133,16 +12134,13 @@ pub(crate) mod tests {
                         ];
                         let res = run_ptx_grid_3d(
                             &emitted.ptx_text,
-                            launch.grid_dims,
+                            launch.grid(),
                             emitted.threads_per_block,
                             emitted.smem_bytes,
                             &params,
                             bufs,
                         );
-                        let got: Vec<f32> = res.buffers[3]
-                            .chunks_exact(2)
-                            .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-                            .collect();
+                        let got = read_bf16s(&res.buffers[3]);
                         assert_eq!(got.len(), ref_o.len());
                         let mut max_err = 0.0f64;
                         for (i, (&g, &r)) in got.iter().zip(&ref_o).enumerate() {
@@ -12268,10 +12266,7 @@ pub(crate) mod tests {
                     f32_bytes(&sin_host),
                 ],
             );
-            let got_qp: Vec<f32> = res.buffers[6]
-                .chunks_exact(2)
-                .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-                .collect();
+            let got_qp = read_bf16s(&res.buffers[6]);
             assert_eq!(got_qp.len(), ref_qp.len());
             for (i, (&g, &r)) in got_qp.iter().zip(&ref_qp).enumerate() {
                 assert!(g.is_finite(), "sm120a d96 prologue Q'[{i}] non-finite: {g}");
