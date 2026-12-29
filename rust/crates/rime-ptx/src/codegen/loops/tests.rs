@@ -336,7 +336,7 @@ fn streaming_words_fold_only_the_columns_the_thread_owns() {
     for units in [4, 8, 16] {
         let stream = Some(Stream { l2: 0, latency: BLOCK as u32, units, cycles: 1, sms: 1 });
         let device = Parallelism { resident: BLOCK, stream, sums: false };
-        let written = write::write(&loops, target, device).unwrap();
+        let written = write::write(&loops, &facts, device).unwrap();
         assert_eq!(written.steps * u64::from(units), columns * 2);
         let kernel = certified(Emitter::Loops, written, &buffers, (BLOCK, 0), facts).unwrap();
         for shift in SHIFTS {
