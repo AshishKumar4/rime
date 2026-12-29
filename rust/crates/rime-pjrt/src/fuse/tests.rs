@@ -11657,4 +11657,23 @@ fn sm86_wide_payload_radix_sort_uses_direct_zero_smem_warp_bitonic() {
         "SM86 104B non-radix U64 sort must stay conservative and use index gathers, got {names_u64:?}"
     );
     assert_eq!(f_u64, w_u64);
+
+    // 3. Comparator with non-scalar `[1]` intermediates (reshape `[] -> [1]`, compare `[1]`,
+    //    reshape `[1] -> []`) must refuse cleanly with `Unimplemented` instead of panicking.
+    let sm86_target = Target::cuda_offline("sm86:1", &[]).expect("sm86 target");
+    let mut m_ns = Maker::new(863);
+    let x_ns = m_ns.param(Element::U32, &[3, 256]);
+    let s_ns = m_ns.value(Element::U32, &[]);
+    let less_ns = m_ns.body(&[s_ns, s_ns]);
+    let [na0, na1] = m_ns.program.bodies[less_ns].args[..] else { unreachable!() };
+    let r0 = m_ns.op(less_ns, Op::Reshape, &[na0], (Element::U32, &[1]));
+    let r1 = m_ns.op(less_ns, Op::Reshape, &[na1], (Element::U32, &[1]));
+    let rc = m_ns.op(less_ns, Op::Compare(Compare::Lt), &[r0, r1], (Element::Pred, &[1]));
+    let rb = m_ns.op(less_ns, Op::Reshape, &[rc], (Element::Pred, &[]));
+    m_ns.program.bodies[less_ns].results = vec![rb];
+    let sorted_ns = m_ns.value(Element::U32, &[3, 256]);
+    m_ns.node(0, Op::Sort { dim: 1, body: less_ns }, &[x_ns], vec![sorted_ns]);
+    let err = compile(m_ns.returns(&[sorted_ns]), &Options::default(), &sm86_target)
+        .expect_err("non-scalar comparator intermediates must be refused cleanly");
+    assert_eq!(err.code, crate::Code::Unimplemented, "unexpected error: {err:?}");
 }

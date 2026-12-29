@@ -253,7 +253,7 @@ pub(crate) const fn stored(element: Element) -> Option<Ty> {
     }
 }
 
-/// Whether a loop can compute `node` over `values` and `bodies`.
+/// Whether `node` computes a supported scalar or tensor loop operation over `values` and `bodies`.
 fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> bool {
     let of = |nth: usize| node.operands.get(nth).and_then(|value| ty(values[*value].element));
     let moves = matches!(
@@ -274,8 +274,12 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> 
         && match &node.op {
             Op::Unary(op) => unary(*op).zip(of(0)).is_some_and(|(op, ty)| has_unary(op, ty)),
             Op::Binary(op) => binary(*op).zip(of(0)).is_some_and(|(op, ty)| has_binary(op, ty)),
-            Op::Reduce { body, .. } | Op::Merge { body, .. } => {
+            Op::Reduce { body, .. } => {
                 bodies[*body].nodes.iter().all(|node| node_fits(values, bodies, node))
+            }
+            Op::Merge { body, .. } => {
+                let b = &bodies[*body];
+                scalar_comparator_fits(values, bodies, &b.args, &b.nodes, &b.results)
             }
             // Starts are not only moved.
             Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
@@ -301,6 +305,43 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> 
         }
 }
 
+/// Admission predicate shared between `Fuser::fits` (`Op::Merge`) and `sort_comparator`: every
+/// argument, result, and intermediate operation must be a supported 0-D scalar loop op.
+fn scalar_comparator_fits(
+    values: &[Shape],
+    bodies: &[crate::program::Body],
+    args: &[Value],
+    nodes: &[Node],
+    results: &[Value],
+) -> bool {
+    let is_scalar = |n: &Node| {
+        n.captures.is_empty()
+            && n.operands.iter().chain(&n.results).all(|&v| values[v].dims.is_empty())
+            && !matches!(
+                n.op,
+                Op::Iota { .. }
+                    | Op::Reduce { .. }
+                    | Op::Merge { .. }
+                    | Op::Dot(_)
+                    | Op::Grouped(_)
+                    | Op::Scatter(_)
+                    | Op::DynamicUpdateSlice
+                    | Op::DynamicSlice
+                    | Op::Gather(_)
+                    | Op::Pad { .. }
+                    | Op::Concatenate { .. }
+                    | Op::Composite(_)
+            )
+            && node_fits(values, bodies, n)
+    };
+    results.len() == 1
+        && args
+            .iter()
+            .chain(results)
+            .all(|&v| values[v].dims.is_empty() && stored(values[v].element).is_some())
+        && nodes.iter().all(is_scalar)
+}
+
 fn scalars_into(values: &[Shape], part: &mut Open, nodes: &[Node]) {
     for node in nodes {
         if matches!(node.op, Op::Barrier) {
@@ -324,30 +365,7 @@ pub(crate) fn sort_comparator(
     nodes: &[Node],
     results: &[Value],
 ) -> Option<Loops> {
-    let is_scalar = |n: &Node| {
-        n.captures.is_empty()
-            && n.operands.iter().chain(&n.results).all(|&v| values[v].dims.is_empty())
-            && !matches!(
-                n.op,
-                Op::Iota { .. }
-                    | Op::Reduce { .. }
-                    | Op::Merge { .. }
-                    | Op::Dot(_)
-                    | Op::Grouped(_)
-                    | Op::Scatter(_)
-                    | Op::DynamicUpdateSlice
-                    | Op::DynamicSlice
-                    | Op::Gather(_)
-                    | Op::Pad { .. }
-                    | Op::Concatenate { .. }
-                    | Op::Composite(_)
-            )
-            && node_fits(values, bodies, n)
-    };
-    if results.len() != 1
-        || !args.iter().chain(results).all(|&v| values[v].dims.is_empty())
-        || !nodes.iter().all(is_scalar)
-    {
+    if !scalar_comparator_fits(values, bodies, args, nodes, results) {
         return None;
     }
     let to_buf = |&v: &Value| stored(values[v].element).map(|ty| Buffer { ty, count: values[v].count() as u64 });
@@ -1024,8 +1042,12 @@ impl Fuser<'_> {
                         frames: frames.into_iter().map(|frame| self.frame_in(frame, &[], splats)).collect(),
                     }
                 }
-                Doing::Node(ref node @ Node { op: Op::Merge { body, pass }, .. }) if self.fits(node) => {
-                    Doing::Sort(Box::new(self.sort(node, body, pass)))
+                Doing::Node(node) if matches!(node.op, Op::Merge { .. }) && self.fits(&node) => {
+                    let Op::Merge { body, pass } = node.op else { unreachable!() };
+                    match self.sort(&node, body, pass) {
+                        Some(sort) => Doing::Sort(Box::new(sort)),
+                        None => Doing::Node(node),
+                    }
                 }
                 doing => doing,
             };
@@ -1257,7 +1279,7 @@ impl Fuser<'_> {
     }
 
     /// The pass that `node` is, which merges runs of its operands as `body` has it.
-    fn sort(&self, node: &Node, body: usize, pass: loops::Pass) -> Sort {
+    fn sort(&self, node: &Node, body: usize, pass: loops::Pass) -> Option<Sort> {
         let body = &self.program.bodies[body];
         // It has two elements of each tensor, whether it looks at them or not.
         let before = sort_comparator(
@@ -1267,12 +1289,11 @@ impl Fuser<'_> {
             &body.args,
             &body.nodes,
             &body.results,
-        )
-        .expect("sort comparator validated by Fuser::fits");
+        )?;
         let shape = self.shape(node.operands[0]);
         let length = shape.dims.last().copied().unwrap_or(1);
         let of = self.buffers(&node.operands).into_iter().map(|buffer| buffer.ty).collect();
-        Sort { of, lines: shape.count() as u64 / length, length, pass, before }
+        Some(Sort { of, lines: shape.count() as u64 / length, length, pass, before })
     }
 
     /// The work that `group` is; none where its result has the bytes of something else.
