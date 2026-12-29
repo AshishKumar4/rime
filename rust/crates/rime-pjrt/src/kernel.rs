@@ -1347,7 +1347,7 @@ fn replay_keeps_unordered_products_at_their_first_execution() {
             attrs: vec![("requested_splits".into(), AttrValue::I64(4))],
             has_inplace_accumulator: false,
         };
-        let Found::Kernel(kernel) = Kernel::planned(request).unwrap() else { panic!("requested split product was lost") };
+        let Found::Kernel(kernel) = Kernel::planned(request, false).unwrap() else { panic!("requested split product was lost") };
         assert!(!kernel.repeatable());
     }
 }
@@ -1391,7 +1391,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         tensor(Dtype::F32, &[2, 2, 2, 128, 128]), tensor(Dtype::F32, &[2, 2, 128, 128]), tokens(128),
     ];
     let launched_kernel = |req: &RegionPlanRequest| {
-        let Found::Kernel(kernel) = Kernel::planned(req.clone()).unwrap() else { panic!("missing walk") };
+        let Found::Kernel(kernel) = Kernel::planned(req.clone(), false).unwrap() else { panic!("missing walk") };
         kernel
     };
     let state_and_values = 400.0 * (4.0 * 128.0 * 128.0 + 64.0 * 128.0);
