@@ -11919,6 +11919,36 @@ mod tests {
             b300_facts,
         ).unwrap();
         assert_eq!(sm103_n32_plan.exec_family, NvidiaIsaFamily::AmpereAdaMmaSync);
+        // Narrow-slack (10 KiB) 1-CTA F32 dense GEMM with `has_b_column_scales` (`128x160x128 st3`)
+        // must keep the 16-col (64 B) drain chunk so hardware 2D TMA store stays enabled.
+        let narrow_tma_plan = plan_stage4_gemm_with_facts(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    m: 128, n: 160, k: 256, persistent: true, uses_pdl: false,
+                    requested_tile_m: 128, requested_tile_n: 160, requested_tile_k: 128,
+                    requested_stages: 3, requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales {
+                    has_b_column_scales: true,
+                    ..GemmEpilogueScales::default()
+                },
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300_facts,
+        )
+        .unwrap();
+        assert_eq!(narrow_tma_plan.formal_abi.tma_expectations.len(), 3);
+        assert_eq!(narrow_tma_plan.formal_abi.tma_expectations[2].box_dim[0], 16);
 
         // 4. `sm_120a` `mma.sync` `nvfp4_w` uses HW `cvt.rn.f16x2.e2m1x2` + `2^112` lift (facts.supports_fp4).
         let mut sm120_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm120a).unwrap();

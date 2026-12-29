@@ -6785,9 +6785,9 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
             launch_names(&dev)
         );
         assert!(dev.workspace <= 1024, "fused RMSNorm + gathered MoE must avoid [256,256]/[512,256] intermediates, got {}", dev.workspace);
-        // On B200, bare `gathered_rows` grouped_gmm emits hardware `TMA gather4` (and bare router
-        // uses `TmaStore`), so CM02 keeps the hardware TMA gather4 path instead of downgrading 512
-        // gathered rows to software `StagedRows` for a 128 KiB L2 norm write.
+        // On B200, bare `gathered_rows` grouped_gmm emits hardware `TMA gather4`, so CM02 keeps
+        // the hardware TMA gather4 path instead of downgrading 512 gathered rows to software
+        // `StagedRows` for a 128 KiB L2 norm write.
         let dev_b200 = compile(prog, &Options::default(), &full_b200).expect("b200 rms+gathered moe");
         assert_eq!(
             launch_names(&dev_b200),
