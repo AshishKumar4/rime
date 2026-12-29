@@ -680,7 +680,11 @@ enum Given {
 impl Part {
     /// Makes the part of the device that `peer` is, once those of all others are as far.
     fn load(
-        compiled: &Compiled, device: Arc<Device>, peer: &Peer<'_>, remote: Option<&ProcessLoss>,
+        compiled: &Compiled,
+        device: Arc<Device>,
+        peer: &Peer<'_>,
+        remote: Option<&ProcessLoss>,
+        load_workers: usize,
     ) -> Result<Self, Error> {
         // Release physical workspace pages left idle by previously run executables (such as a
         // cached initializer) before compiling and loading another program on this device.
@@ -734,7 +738,7 @@ impl Part {
             }
         });
         let code_bytes = kernels.iter().map(|(_, launch)| launch.code.ptx.len()).sum();
-        let loaded = load_kernels(&device.gpu, kernels)?;
+        let loaded = load_kernels(&device.gpu, kernels, load_workers)?;
         let joined = join(compiled, &device.gpu, peer, remote)?;
         let writer = Writer {
             kernel: &|launch| &loaded[&launch.code.abi],
@@ -1110,30 +1114,23 @@ impl Writer<'_> {
     }
 }
 
-/// Each of `kernels`, which the driver compiles for `gpu` as it loads them, on as many threads as there are to compile
-/// them at once, each its share in their order.
-fn load_kernels<K: Eq + std::hash::Hash + Send>(
+/// Each of `kernels`, which the driver compiles for `gpu` as it loads them, using up to
+/// `max_workers` scoped threads ordered largest-PTX-first via atomic work stealing.
+fn load_kernels<K: Eq + std::hash::Hash + Sync>(
     gpu: &Gpu,
     kernels: Vec<(K, &Launch)>,
+    max_workers: usize,
 ) -> Result<HashMap<K, LoadedKernel>, Error> {
-    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(kernels.len().max(1));
-    let share = kernels.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let mut left = kernels;
-        let mut workers = Vec::with_capacity(workers);
-        while !left.is_empty() {
-            let mine: Vec<(K, &Launch)> = left.drain(..share.min(left.len())).collect();
-            workers.push(scope.spawn(move || -> Result<Vec<(K, LoadedKernel)>, Error> {
-                mine.into_iter().map(|(key, code)| Ok((key, load_kernel(gpu, code)?))).collect()
-            }));
-        }
-        let mut loaded = HashMap::new();
-        for worker in workers {
-            let done = worker.join().map_err(|_| Error::internal("a thread loading kernels panicked"))?;
-            loaded.extend(done?);
-        }
-        Ok(loaded)
-    })
+    let loaded = rime_xla::try_map_lpt(
+        &kernels,
+        max_workers,
+        |(_, launch)| launch.code.ptx.len(),
+        |(_, launch)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_kernel(gpu, launch)))
+                .map_err(|_| Error::internal("a thread loading kernels panicked"))?
+        },
+    )?;
+    Ok(kernels.into_iter().zip(loaded).map(|((key, _), k)| (key, k)).collect())
 }
 
 fn load_kernel(gpu: &Gpu, launch: &Launch) -> Result<LoadedKernel, Error> {
@@ -1349,8 +1346,12 @@ impl CudaProgram {
             let loss = loss.clone();
             team.on_loss(move || loss.stop())
         });
+        let load_workers = (std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            / devices.len().max(1))
+        .max(1);
         let parts = team.build(instance, devices, |peer, device| {
-            let mut part = Part::load(compiled, device, &peer, loss.as_deref())?;
+            let mut part = Part::load(compiled, device, &peer, loss.as_deref(), load_workers)?;
             if let Some(loss) = &loss {
                 let mut markers = lock(&loss.markers);
                 if loss.stopped.load(Ordering::Acquire) { return Err(rime_pjrt::exchange::left_alone()); }
