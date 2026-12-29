@@ -663,20 +663,30 @@ pub fn emit_row_chain_ptx_with_facts(
 
     let pre_tag: String = pre_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
     let post_tag: String = post_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
-    let eps_tag = match spec.reduce {
-        RowChainReduce::RmsNorm { .. } | RowChainReduce::LayerNorm { .. } => {
-            format!("_eps{:08x}", spec.eps_bits)
-        }
-        _ => String::new(),
+    let reduce_key = match spec.reduce {
+        RowChainReduce::RmsNorm { has_weight, weight_offset } => format!(
+            "rmsnorm_w{}_wo{}_eps{:08x}",
+            u8::from(has_weight),
+            u8::from(weight_offset),
+            spec.eps_bits
+        ),
+        RowChainReduce::LayerNorm { has_weight, has_bias } => format!(
+            "layernorm_w{}_b{}_eps{:08x}",
+            u8::from(has_weight),
+            u8::from(has_bias),
+            spec.eps_bits
+        ),
+        other => other.tag().to_string(),
     };
     let spec_key = format!(
-        "rime_rows_chain_{}_{}_to_{}_s{}_a{}_t{threads}_st{stage_cap_elems}{eps_tag}_{}_{}{}{}_{}",
-        spec.reduce.tag(),
+        "rime_rows_chain_{reduce_key}_{}_to_{}_s{}_a{}_t{threads}_st{stage_cap_elems}|pre{}:{}|post{}:{}{}{}_{}",
         spec.io_dtype.tag(),
         spec.out_dtype.tag(),
         spec.num_sides,
         spec.num_aux_outs,
+        pre_ops.len(),
         if pre_tag.is_empty() { "id" } else { &pre_tag },
+        post_ops.len(),
         if post_tag.is_empty() { "id" } else { &post_tag },
         if spec.accurate { "_acc" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
