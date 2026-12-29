@@ -1547,6 +1547,13 @@ fn build_recurrence_plan(
             let key_heads = if has_conv {
                 if key_heads_attr == 0 { num_heads } else { key_heads_attr }
             } else if req.operands[0].dims.len() == 4 {
+                if let Err(reason) = crate::stage4_families::validate_rank4_key_heads(
+                    &req.composite_name,
+                    u64::from(key_heads_attr),
+                    &req.operands[0].dims,
+                ) {
+                    return Ok(Err(reason));
+                }
                 let Ok(hk) = positive_u32_dim(req.operands[0].dims[2], "key_heads") else {
                     return Ok(Err("invalid key_heads dim".into()));
                 };
@@ -2868,6 +2875,13 @@ mod tests {
             assert_ne!(compiled.entry_symbol, staged_compiled.entry_symbol);
             assert!(staged_syms.insert(compiled.entry_symbol));
         }
+        // No-conv staged steps validate explicit `key_heads` against rank-4 `Q[2]` (matching Stage 6).
+        let mut ok_kh = rwkv6_req.clone();
+        ok_kh.attrs.push(("key_heads".into(), AttrValue::I64(4)));
+        assert!(matches!(plan_region(&ok_kh).unwrap(), PlanOutcome::Accepted(_)));
+        let mut bad_kh = rwkv6_req.clone();
+        bad_kh.attrs.push(("key_heads".into(), AttrValue::I64(2)));
+        assert!(matches!(plan_region(&bad_kh).unwrap(), PlanOutcome::Declined(_)));
         // A given decay stating a law's options at their defaults is accepted, and one stating a law's bound
         // refused, as every entry reads them (`StepGates::from_options`).
         let mut stated = staged_req.clone();
@@ -3268,7 +3282,7 @@ mod tests {
                     has_inplace_accumulator: false,
                 }
             };
-            let h100_cases: [(&str, RegionPlanRequest, Vec<(u32, u8)>); 6] = [
+            let h100_cases = [
                 (
                     "cfwd_wu",
                     h100_req(COMPOSITE_RECURRENCE_CHUNK_WU, vec![keys(), tokens(d), gates(), g_desc()],

@@ -1664,6 +1664,20 @@ fn emit_gated_adjoint(
     let matrix = carry.family == NvidiaIsaFamily::HopperWgmmaTma;
     let documents = documents_within(spec);
     let on_output = 2 * carry.values <= CHUNK;
+    let emit_split_pair = |body: &mut Vec<String>, j: u32, lo_reg: &str| {
+        body.push(format!("mov.b32 {{%h0,%h1}}, %r_pk{j};"));
+        body.push("cvt.f32.bf16 %f_qv, %h0;".into());
+        body.push("cvt.f32.bf16 %f_kv, %h1;".into());
+        body.push("mul.f32 %f_qv, %f_qv, %f_dg;".into());
+        body.push("mul.f32 %f_kv, %f_kv, %f_dg;".into());
+        body.push(format!("cvt.rn.bf16x2.f32 %r_pk{j}, %f_kv, %f_qv;"));
+        body.push(format!("mov.b32 {{%h0,%h1}}, %r_pk{j};"));
+        body.push("cvt.f32.bf16 %f_tmp, %h0;".into());
+        body.push("cvt.f32.bf16 %f_old, %h1;".into());
+        body.push("sub.f32 %f_qv, %f_qv, %f_tmp;".into());
+        body.push("sub.f32 %f_kv, %f_kv, %f_old;".into());
+        body.push(format!("cvt.rn.bf16x2.f32 {lo_reg}, %f_kv, %f_qv;"));
+    };
     if split_tiles && on_output {
         let width = carry.values;
         let pitch = width * 2;
@@ -1685,18 +1699,7 @@ fn emit_gated_adjoint(
                 body.push("@!%p_doc mov.f32 %f_dg, 0f00000000;".into());
             }
             for j in 0..4u32 {
-                body.push(format!("mov.b32 {{%h0,%h1}}, %r_pk{j};"));
-                body.push("cvt.f32.bf16 %f_qv, %h0;".into());
-                body.push("cvt.f32.bf16 %f_kv, %h1;".into());
-                body.push("mul.f32 %f_qv, %f_qv, %f_dg;".into());
-                body.push("mul.f32 %f_kv, %f_kv, %f_dg;".into());
-                body.push(format!("cvt.rn.bf16x2.f32 %r_pk{j}, %f_kv, %f_qv;"));
-                body.push(format!("mov.b32 {{%h0,%h1}}, %r_pk{j};"));
-                body.push("cvt.f32.bf16 %f_tmp, %h0;".into());
-                body.push("cvt.f32.bf16 %f_old, %h1;".into());
-                body.push("sub.f32 %f_qv, %f_qv, %f_tmp;".into());
-                body.push("sub.f32 %f_kv, %f_kv, %f_old;".into());
-                body.push(format!("cvt.rn.bf16x2.f32 %r_a{j}, %f_kv, %f_qv;"));
+                emit_split_pair(body, j, &format!("%r_a{j}"));
             }
             body.push("sub.u32 %r_soff, %r_saddr, %r_do_addr;".into());
             body.push("add.u32 %r_gptr, %r_do_hi_addr, %r_soff;".into());
@@ -1760,18 +1763,7 @@ fn emit_gated_adjoint(
                     body.push("@!%p_doc mov.f32 %f_dg, 0f00000000;".into());
                 }
                 for (j, part) in parts.iter().enumerate() {
-                    body.push(format!("mov.b32 {{%h0,%h1}}, %r_pk{j};"));
-                    body.push("cvt.f32.bf16 %f_qv, %h0;".into());
-                    body.push("cvt.f32.bf16 %f_kv, %h1;".into());
-                    body.push("mul.f32 %f_qv, %f_qv, %f_dg;".into());
-                    body.push("mul.f32 %f_kv, %f_kv, %f_dg;".into());
-                    body.push(format!("cvt.rn.bf16x2.f32 %r_pk{j}, %f_kv, %f_qv;"));
-                    body.push(format!("mov.b32 {{%h0,%h1}}, %r_pk{j};"));
-                    body.push("cvt.f32.bf16 %f_tmp, %h0;".into());
-                    body.push("cvt.f32.bf16 %f_old, %h1;".into());
-                    body.push("sub.f32 %f_qv, %f_qv, %f_tmp;".into());
-                    body.push("sub.f32 %f_kv, %f_kv, %f_old;".into());
-                    body.push(format!("cvt.rn.bf16x2.f32 {part}, %f_kv, %f_qv;"));
+                    emit_split_pair(body, j as u32, part);
                 }
                 body.push("st.shared.v4.b32 [%r_saddr], {%r_pk0,%r_pk1,%r_pk2,%r_pk3};".into());
             }
@@ -2523,22 +2515,29 @@ pub fn emit_scaled_query_adjoint(
     // its last): `Q_c`, `K_c` and `W_c` of `[C, dk_pad]`, `dO_c[C, bv]` and `g_c`.
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
         reversed(body, step, "%r_load");
+        let load_per_head_g = |body: &mut Vec<String>, async_copy: bool| {
+            body.push("mov.u32 %r_load_dst, %r_sbase;".into());
+            body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
+            body.push(format!("@!%p_in bra L_GPH_{suffix};"));
+            body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_lr_src;".into());
+            body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", token_stride(hv, 1) * 4));
+            body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
+            body.push("shl.b32 %r_idx, %r_tid, 2;".into());
+            body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
+            if async_copy {
+                body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 4;".into());
+            } else {
+                body.push("ld.global.f32 %f_tmp, [%rd_load_src];".into());
+                body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+            }
+            body.push(format!("L_GPH_{suffix}:"));
+        };
         if uses_tma {
             if matches!(req.decay, DecayKind::PerHead) {
                 emit_load_chunk(body, spec, c, "%r_load", "%rd_load");
-                body.push("mov.u32 %r_load_dst, %r_sbase;".into());
-                body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
-                body.push(format!("@!%p_in bra L_GPH_{suffix};"));
-                body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
-                body.push("cvt.u64.u32 %rd_tmp, %r_lr_src;".into());
-                body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
-                body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", token_stride(hv, 1) * 4));
-                body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
-                body.push("shl.b32 %r_idx, %r_tid, 2;".into());
-                body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
-                body.push("ld.global.f32 %f_tmp, [%rd_load_src];".into());
-                body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-                body.push(format!("L_GPH_{suffix}:"));
+                load_per_head_g(body, false);
             }
             let issue_tma = |body: &mut Vec<String>| {
                 body.push("shl.b32 %r_tma_row0, %r_load, 6;".into());
@@ -2580,21 +2579,7 @@ pub fn emit_scaled_query_adjoint(
         }
         emit_load_chunk(body, spec, c, "%r_load", "%rd_load");
         if matches!(req.decay, DecayKind::PerHead) {
-            // One exponent per token, which make one row of shared memory, a tail's past its last token its
-            // last one's.
-            body.push("mov.u32 %r_load_dst, %r_sbase;".into());
-            body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
-            body.push(format!("@!%p_in bra L_GPH_{suffix};"));
-            body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
-            body.push("cvt.u64.u32 %rd_tmp, %r_lr_src;".into());
-            body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
-            body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", token_stride(hv, 1) * 4));
-            body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
-            body.push("shl.b32 %r_idx, %r_tid, 2;".into());
-            body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
-            // Into the stage's copy group, as its rows are (`emit_copy_rows`).
-            body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 4;".into());
-            body.push(format!("L_GPH_{suffix}:"));
+            load_per_head_g(body, true);
         }
         // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
         // of every head, `token_stride`, in 64 bits).
@@ -3755,6 +3740,23 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
+    let (planned, reg_decls, body) = build_chunk_bwd_wy_key_body(spec, facts)?;
+    finalize_planned_recurrence_kernel(
+        Emitter::ChunkBackwardWyKey,
+        facts,
+        planned,
+        1,
+        Some("smem_cbwd".into()),
+        reg_decls,
+        body,
+    )
+}
+
+/// Assembles `ChunkBwdWyKey`'s planned metadata, registers, and PTX body without running protocol audit.
+pub(super) fn build_chunk_bwd_wy_key_body(
+    spec: ChunkRecurrenceBwdSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<(PlannedRecurrenceKernel, Vec<PtxRegDecl>, Vec<String>), RecurrencePlanError> {
     let (planned, layout) = plan_chunk_bwd_wy_key_internal(spec, facts)?;
     let plan = planned
         .launch_plan
@@ -4354,15 +4356,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         }
     }
 
-    finalize_planned_recurrence_kernel(
-        Emitter::ChunkBackwardWyKey,
-        facts,
-        planned,
-        1,
-        Some("smem_cbwd".into()),
-        reg_decls,
-        body,
-    )
+    Ok((planned, reg_decls, body))
 }
 
 /// Store one stripe of token gradients. A warp owns a row and works in quads,

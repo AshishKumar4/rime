@@ -213,6 +213,20 @@ pub fn derive_chunk_fwd_wu_layout(
     Ok(ChunkFwdWuLayout { g_off, beta_off, k_off, v_off, a_off, t_off, r_off, total_bytes })
 }
 
+fn push_wy_tma_extras(
+    tma_params: &mut Vec<(&'static str, u32, TmaDataType, u32)>,
+    spec: ChunkRecurrenceBwdSpec,
+    dk_pad: u32,
+    tok_dt: TmaDataType,
+) {
+    if matches!(spec.req.decay, DecayKind::PerKeyDim) {
+        tma_params.push(("p_g", spec.req.key_dim, TmaDataType::Float32, 4));
+    }
+    if spec.reads {
+        tma_params.push(("p_r", dk_pad, tok_dt, 2));
+    }
+}
+
 /// Plans a chunk's WY launch of `spec` (`ChunkStage::Wu`) against `facts`: a CTA a chunk of a head, its values whole.
 fn plan_chunk_fwd_wu_internal(
     spec: ChunkRecurrenceBwdSpec,
@@ -241,12 +255,7 @@ fn plan_chunk_fwd_wu_internal(
     if uses_chunk_tma(facts.family, spec) {
         let tok_dt = mma_dtype_to_tma_dtype(req.dtype);
         tma_params.extend([("p_k", dk_pad, tok_dt, 2), ("p_v", dv, tok_dt, 2)]);
-        if matches!(req.decay, DecayKind::PerKeyDim) {
-            tma_params.push(("p_g", dk, TmaDataType::Float32, 4));
-        }
-        if spec.reads {
-            tma_params.push(("p_r", dk_pad, tok_dt, 2));
-        }
+        push_wy_tma_extras(&mut tma_params, spec, dk_pad, tok_dt);
     }
     let launch = ChunkLaunch {
         shape: String::new(),
@@ -2818,12 +2827,7 @@ fn plan_chunk_wu_bwd_internal(
             ("p_dw", dk_pad, tok_dt, 2),
             ("p_du", dv, tok_dt, 2),
         ]);
-        if matches!(req.decay, DecayKind::PerKeyDim) {
-            tma_params.push(("p_g", dk, TmaDataType::Float32, 4));
-        }
-        if spec.reads {
-            tma_params.push(("p_r", dk_pad, tok_dt, 2));
-        }
+        push_wy_tma_extras(&mut tma_params, spec, dk_pad, tok_dt);
     }
     let launch = ChunkLaunch {
         shape: String::new(),
@@ -3445,34 +3449,27 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             ("%r_s16_addr", false, "%r_k_addr", true, !spec.reads, "S"),
             ("%r_s16_addr", true, rows_addr, !spec.reads, false, "ST"),
         ];
+        let store_dk = |body: &mut Vec<String>, tag: &str| {
+            let scratch = if n <= 128 {
+                Some(("%r_f1_addr", tag))
+            } else if off == 0 && n == dk_pad {
+                Some(("%r_dw_addr", tag))
+            } else {
+                None
+            };
+            emit_store_product(body, dtype, n, off, dk, token_stride(hv, dk), ProductOutput::Narrow, scratch);
+            body.push("bar.sync 0;".into());
+        };
         for &(a, a_mn, b, accumulate, continues, part) in products {
             emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, dtype, n, c, a, 0, c, c * 2, a_mn, b, keys, c, dk_pad * 2, true, accumulate, continues);
             if spec.reads && part != "W" {
                 let dst = if part == "S" { "%rd_rdst" } else { "%rd_kdst" };
                 body.push(format!("mov.u64 %rd_dst, {dst};"));
-                let tag = format!("DK_V4_{part}_{off}");
-                let scratch = if n <= 128 {
-                    Some(("%r_f1_addr", tag.as_str()))
-                } else if off == 0 && n == dk_pad {
-                    Some(("%r_dw_addr", tag.as_str()))
-                } else {
-                    None
-                };
-                emit_store_product(&mut body, dtype, n, off, dk, token_stride(hv, dk), ProductOutput::Narrow, scratch);
-                body.push("bar.sync 0;".into());
+                store_dk(&mut body, &format!("DK_V4_{part}_{off}"));
             }
         }
         if !spec.reads {
-            let tag = format!("DK_V4_{off}");
-            let scratch = if n <= 128 {
-                Some(("%r_f1_addr", tag.as_str()))
-            } else if off == 0 && n == dk_pad {
-                Some(("%r_dw_addr", tag.as_str()))
-            } else {
-                None
-            };
-            emit_store_product(&mut body, dtype, n, off, dk, token_stride(hv, dk), ProductOutput::Narrow, scratch);
-            body.push("bar.sync 0;".into());
+            store_dk(&mut body, &format!("DK_V4_{off}"));
         }
         off += n;
     }
@@ -4313,7 +4310,7 @@ mod tests {
                     let (_, grid) = state_blocks_and_grid(&kernel, heads as u32);
                     let run = |kernel: &GeneratedKernel, inputs| run_ptx_grid(
                         &kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes,
-                        &bind_head_tma_params(&kernel, &params), inputs,
+                        &bind_head_tma_params(kernel, &params), inputs,
                     );
                     let ran = run(&kernel, buffers.clone());
                     let states = read_f32s(&ran.buffers[at]);
@@ -4898,7 +4895,7 @@ mod tests {
               -> Vec<Vec<u8>> {
         let mut params: Vec<(&str, ParamVal)> = names.iter().enumerate().map(|(index, &name)| (name, ParamVal::Buf(index))).collect();
         params.extend([("p_batch", ParamVal::U32(BATCH as u32)), ("p_seq", ParamVal::U32(t as u32))]);
-        let bound = bind_head_tma_params(&kernel, &params);
+        let bound = bind_head_tma_params(kernel, &params);
         run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &bound, buffers).buffers
     }
 

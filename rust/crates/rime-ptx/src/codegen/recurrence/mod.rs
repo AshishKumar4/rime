@@ -2762,42 +2762,28 @@ mod tests {
         // budgets must NOT silently emit an unaligned Hopper `ChunkBwdWyKey` layout: whole-key
         // planning refuses (forcing either a smaller 1024B-aligned key stripe or `SmemBudgetExceeded`
         // when at minimum `key_dim = 16`).
+        let mk_bwd_req = |kind, decay, seq_len, key_dim, value_dim, requested_value_block| RecurrencePlanRequest {
+            kind, dtype: MmaDType::Bf16, decay, delta_rule: true, batch: 1, seq_len, num_heads: 2,
+            key_dim, value_dim, conv_width: 0, has_skip: false, has_silu: false, has_bias: false,
+            has_state_in: false, has_state_out: false, accurate: false, uses_pdl: false,
+            requested_chunk_size: 64, requested_value_block,
+        };
         {
             let sm90 = chunk_facts(NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap()).unwrap();
-            let req = RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::ChunkBwdWyKey,
-                dtype: MmaDType::Bf16,
-                decay: DecayKind::PerHead,
-                delta_rule: true,
-                batch: 1,
-                seq_len: 64,
-                num_heads: 2,
-                key_dim: 64,
-                value_dim: 128,
-                conv_width: 0,
-                has_skip: false,
-                has_silu: false,
-                has_bias: false,
-                has_state_in: false,
-                has_state_out: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_chunk_size: 64,
-                requested_value_block: 128,
-            };
+            let req = mk_bwd_req(RecurrenceKernelKind::ChunkBwdWyKey, DecayKind::PerHead, 64, 64, 128, 128);
             let full_plan = plan::derive_recurrence_plan(req, sm90).unwrap();
-            assert_eq!(full_plan.smem_bytes % 1024, 0);
+            assert!(full_plan.smem_bytes.is_multiple_of(1024));
             let tight = NvidiaTargetFacts { max_smem_bytes: full_plan.smem_bytes - 128, ..sm90 };
             assert!(
                 plan::derive_recurrence_plan(req, tight).is_err(),
                 "tight SMEM below Hopper 1024B-aligned layout must refuse whole-key plan"
             );
             let striped = select_recurrence_tile(req, tight).unwrap();
-            assert!(striped.key_dim < req.key_dim && striped.smem_bytes % 1024 == 0 && striped.smem_bytes <= tight.max_smem_bytes);
+            assert!(striped.key_dim < req.key_dim && striped.smem_bytes.is_multiple_of(1024) && striped.smem_bytes <= tight.max_smem_bytes);
 
             let min_req = RecurrencePlanRequest { key_dim: 16, ..req };
             let min_plan = select_recurrence_tile(min_req, sm90).unwrap();
-            assert_eq!(min_plan.smem_bytes % 1024, 0);
+            assert!(min_plan.smem_bytes.is_multiple_of(1024));
             let min_tight = NvidiaTargetFacts { max_smem_bytes: min_plan.smem_bytes - 128, ..sm90 };
             assert!(
                 select_recurrence_tile(min_req, min_tight).is_err(),
@@ -2811,41 +2797,11 @@ mod tests {
         // `v_fastest` lifts `dv / bv` to `CUDA_MAX_GRID_X` with 64-bit head/state strides.
         {
             let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-            let base_req = RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::ChunkBwdDqDh,
-                dtype: MmaDType::Bf16,
-                decay: DecayKind::PerKeyDim,
-                delta_rule: true,
-                batch: 1,
-                seq_len: 128,
-                num_heads: 2,
-                key_dim: 64,
-                value_dim: 64,
-                conv_width: 0,
-                has_skip: false,
-                has_silu: false,
-                has_bias: false,
-                has_state_in: false,
-                has_state_out: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_chunk_size: 64,
-                requested_value_block: 32,
-            };
+            let base_req = mk_bwd_req(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerKeyDim, 128, 64, 64, 32);
             let base_spec = |req: RecurrencePlanRequest| ChunkRecurrenceBwdSpec {
-                target_sm: TargetSm::Sm90a,
-                io_dtype: ReductionIoDType::Bf16,
-                requested_key_heads: 0,
-                requested_chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                req,
+                target_sm: TargetSm::Sm90a, io_dtype: ReductionIoDType::Bf16, requested_key_heads: 0,
+                requested_chunks: 0, reads: false, slots: ChunkSlots::NONE, gated: false,
+                readout: ChunkReadout::After, token_tape: false, score_tape: false, wide: false, own: false, req,
             };
             for decay in [DecayKind::PerKeyDim, DecayKind::PerHead] {
                 let req = RecurrencePlanRequest { decay, ..base_req };
@@ -2881,21 +2837,20 @@ mod tests {
             };
             let wide_wy = RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
-                value_dim: 256,
-                requested_value_block: 128,
                 ..wide_stride
             };
-            // Both `ChunkBwdDqDh` (`Dk=256, Dv=4_194_304`, 4 GiB/head FP32 state) and
-            // `ChunkBwdWyKey` share `state_head_bytes` + `MulLoU64` without 32-bit overflow,
-            // and executing the shared 64-bit address helpers (`emit_heads`, `emit_block_offset`,
-            // `emit_wide_index_bytes`) at nonzero head/stripe/row/col produces exact >4 GiB
-            // byte offsets into a tiny output buffer.
+            // Both `ChunkBwdDqDh` and `ChunkBwdWyKey` at `Dk=256, Dv=4_194_304` (4 GiB/head FP32
+            // state) must emit `MulLoU64` with `1u64 << 32` (never wrapping `u32`), and executing
+            // the shared 64-bit address helpers (`emit_heads`, `emit_wide_index_bytes`, and both
+            // branches of `emit_block_offset` with element indices exceeding `u32::MAX`) must
+            // produce exact >4 GiB byte offsets into a tiny output buffer.
             let dqdh_wide = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(base_spec(wide_stride), sm90).unwrap();
-            let wy_wide = emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(base_spec(wide_wy), sm90).unwrap();
-            let check_wide_muls = |emitted: &GeneratedKernel, want: u64, min_count: usize| {
-                let parsed = crate::codegen::machine::launch::parse_ptx_kernel_body(&emitted.ptx_text).unwrap();
-                let hits = parsed
-                    .stmts
+            let dqdh_parsed = crate::codegen::machine::launch::parse_ptx_kernel_body(&dqdh_wide.ptx_text).unwrap();
+            let (_, _, wy_body) = chunk_bwd::build_chunk_bwd_wy_key_body(base_spec(wide_wy), sm90).unwrap();
+            let wy_refs: Vec<&str> = wy_body.iter().map(String::as_str).collect();
+            let wy_stmts = crate::codegen::inst::parse_ptx_body(&wy_refs).unwrap();
+            let check_wide_muls = |stmts: &[crate::codegen::inst::PtxStmt], want: u64, min_count: usize| {
+                let hits = stmts
                     .iter()
                     .filter(|s| matches!(
                         s,
@@ -2916,9 +2871,10 @@ mod tests {
             };
             let head_bytes = heads::state_head_bytes(wide_stride.key_dim, wide_stride.value_dim, 4);
             assert_eq!(head_bytes, 1u64 << 32);
-            check_wide_muls(&dqdh_wide, head_bytes, 2);
-            check_wide_muls(&wy_wide, heads::state_head_bytes(wide_wy.key_dim, wide_wy.value_dim, 4), 1);
+            check_wide_muls(&dqdh_parsed.stmts, head_bytes, 2);
+            check_wide_muls(&wy_stmts, head_bytes, 1);
 
+            let (mid_dv, wide_dv) = (1u32 << 29, 1u32 << 30);
             let mut probe = vec![
                 ".version 8.0".to_string(),
                 ".target sm_90a".to_string(),
@@ -2926,24 +2882,26 @@ mod tests {
                 ".visible .entry probe_wide(.param .u64 p_out)".to_string(),
                 "{".to_string(),
                 ".reg .u32 %r_b, %r_h, %r_hk, %r_bh, %r_lr, %r_lc, %r_stripe;".to_string(),
-                ".reg .u64 %rd_out, %rd_tmp, %rd_ptr, %rd_off, %rd_head, %rd_state, %rd_stripe;".to_string(),
+                ".reg .u64 %rd_out, %rd_tmp, %rd_ptr, %rd_off_mid, %rd_off_wide, %rd_head, %rd_state, %rd_stripe;".to_string(),
                 "ld.param.u64 %rd_out, [p_out];".to_string(),
                 "cvta.to.global.u64 %rd_out, %rd_out;".to_string(),
                 "mov.u32 %r_bh, 3;".to_string(),
                 "mov.u32 %r_lr, 255;".to_string(),
-                "mov.u32 %r_lc, 4194240;".to_string(),
+                "mov.u32 %r_lc, 128;".to_string(),
                 "mov.u32 %r_stripe, 128;".to_string(),
                 "mov.u64 %rd_head, 0;".to_string(),
             ];
             heads::emit_heads(&mut probe, base_spec(wide_stride), &[("%rd_head", "%r_h", u64::from(wide_stride.value_dim) * 2)]);
             heads::emit_wide_index_bytes(&mut probe, "%rd_state", "%r_bh", head_bytes);
             heads::emit_wide_index_bytes(&mut probe, "%rd_stripe", "%r_stripe", u64::from(wide_stride.value_dim) * 4);
-            heads::emit_block_offset(&mut probe, "%rd_off", "%rd_ptr", "%r_lr", wide_stride.value_dim, "%r_lc", 4);
+            heads::emit_block_offset(&mut probe, "%rd_off_mid", "%rd_ptr", "%r_lr", mid_dv, "%r_lc", 4);
+            heads::emit_block_offset(&mut probe, "%rd_off_wide", "%rd_ptr", "%r_lr", wide_dv, "%r_lc", 4);
             probe.extend([
                 "st.global.u64 [%rd_out], %rd_head;".to_string(),
                 "st.global.u64 [%rd_out + 8], %rd_state;".to_string(),
                 "st.global.u64 [%rd_out + 16], %rd_stripe;".to_string(),
-                "st.global.u64 [%rd_out + 24], %rd_off;".to_string(),
+                "st.global.u64 [%rd_out + 24], %rd_off_mid;".to_string(),
+                "st.global.u64 [%rd_out + 32], %rd_off_wide;".to_string(),
                 "ret;".to_string(),
                 "}".to_string(),
             ]);
@@ -2953,17 +2911,20 @@ mod tests {
                 1,
                 0,
                 &[("p_out", crate::codegen::machine::launch::ParamVal::Buf(0))],
-                vec![vec![0u8; 32]],
+                vec![vec![0u8; 40]],
             );
             let got: Vec<u64> = ran.buffers[0]
-                .chunks_exact(8)
-                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
                 .collect();
             assert_eq!(got, vec![
                 u64::from(wide_stride.value_dim) * 2,
                 3 * head_bytes,
                 128 * u64::from(wide_stride.value_dim) * 4,
-                (255u64 * u64::from(wide_stride.value_dim) + 4_194_240u64) * 4,
+                (255u64 * u64::from(mid_dv) + 128u64) * 4,
+                (255u64 * u64::from(wide_dv) + 128u64) * 4,
             ]);
         }
     }

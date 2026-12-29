@@ -312,11 +312,19 @@ impl Recording<'_> {
                 }
                 Action::Barrier => {
                     let token = self.place(frame.id, 0);
-                    let slots = step.reads.iter().copied().filter(|&id| self.bytes(id) > 0);
-                    let waits = slots.clone().map(|id| frame.assembly.dependency(id, self.root(id)));
-                    let accesses = waits.chain([write(token)]).collect();
+                    let mut accesses = Vec::with_capacity(step.reads.len() + 1);
+                    for &id in &step.reads {
+                        if self.bytes(id) > 0 {
+                            accesses.push(frame.assembly.dependency(id, self.root(id)));
+                        } else if let Some(&prev) = frame.barriers.get(&self.root(id)) {
+                            accesses.push(read(prev));
+                        }
+                    }
+                    accesses.push(write(token));
                     self.push(frame, accesses);
-                    for id in slots { frame.barriers.insert(self.root(id), token); }
+                    for &id in &step.reads {
+                        frame.barriers.insert(self.root(id), token);
+                    }
                 }
                 Action::Transfer { to_host, .. } => {
                     let id = if *to_host { step.reads.first() } else { step.writes.first() };
