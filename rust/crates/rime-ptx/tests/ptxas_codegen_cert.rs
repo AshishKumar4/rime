@@ -2677,9 +2677,10 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         );
         for (tag, kind, out_dt, routes, hw, hi, tpb, width) in [
             ("rows_gather_sum_k8", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2560u32),
-            ("rows_gather_sum_k8_f32out_256t", GatherRowKind::GatherSum, ReductionIoDType::F32, 8u32, true, true, 256u32, 4096u32),
+            ("rows_gather_sum_k16_f32out_256t", GatherRowKind::GatherSum, ReductionIoDType::F32, 16u32, true, true, 256u32, 4096u32),
             ("rows_gather_sum_k8_f32out_512t", GatherRowKind::GatherSum, ReductionIoDType::F32, 8u32, true, true, 512u32, 4096u32),
             ("rows_gather_sum_k4_512t", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 4u32, true, true, 512u32, 4096u32),
+            ("rows_gather_dot_k12_64t", GatherRowKind::GatherDot, ReductionIoDType::F32, 12u32, false, false, 64u32, 2560u32),
             ("rows_gather_dot_k8", GatherRowKind::GatherDot, ReductionIoDType::F32, 8u32, false, false, 128u32, 2560u32),
             ("rows_gather_dot_k16", GatherRowKind::GatherDot, ReductionIoDType::F32, 16u32, false, false, 128u32, 2560u32),
             ("rows_gather_sum_k64_1w", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 64u32, true, false, 32u32, 2560u32),

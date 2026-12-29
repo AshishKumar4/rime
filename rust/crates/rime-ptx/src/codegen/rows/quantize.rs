@@ -2804,17 +2804,21 @@ pub fn emit_gather_row_ptx_with_facts(
     let acc_vec = ["%f_a0", "%f_a1", "%f_a2", "%f_a3", "%f_a4", "%f_a5", "%f_a6", "%f_a7"];
     let v_vec = ["%f_v0", "%f_v1", "%f_v2", "%f_v3", "%f_v4", "%f_v5", "%f_v6", "%f_v7"];
 
-    // Derive hoisted-route eligibility from the launch's actual register budget (8-reg granularity)
-    // so multi-CTA launches never spill on any warp multiple or `min_cta_per_sm`.
-    let launch_reg_budget = (facts.block_registers
-        / plan.threads_per_block.saturating_mul(plan.min_cta_per_sm).max(1))
-    .min(facts.thread_registers)
+    // Derive hoisted-route eligibility purely from hardware register and scratch budgets (8-reg
+    // granularity, keeping at least 25% SM thread occupancy so high-route 1-warp launches stay
+    // looped instead of collapsing occupancy).
+    let min_resident_threads = plan
+        .threads_per_block
+        .saturating_mul(plan.min_cta_per_sm)
+        .max(facts.resident_threads / 4)
+        .max(1);
+    let hoist_reg_budget = (facts.block_registers / min_resident_threads)
+        .min(facts.thread_registers)
         & !7;
     let hoist_base_regs = 32 + 2 * (vlen as u32) + 2 * u32::from(!is_dot && spec.has_initial);
     let hoist_per_route_regs = 2 + u32::from(is_dot || spec.has_weights);
-    let hoist_fits = routes <= 8
-        && hoist_base_regs.saturating_add(routes.saturating_mul(hoist_per_route_regs))
-            <= launch_reg_budget;
+    let hoist_fits = hoist_base_regs.saturating_add(routes.saturating_mul(hoist_per_route_regs))
+        <= hoist_reg_budget;
     let fused_dot = is_dot
         && hoist_fits
         && plan.warps_per_block.saturating_mul(routes).saturating_mul(4)
@@ -2989,9 +2993,23 @@ pub fn emit_gather_row_ptx_with_facts(
     } else {
         body.push("add.u64 %rd_ag_row, %rd_ag, %rd_row_off;".into());
         emit_vec_align_guard(&mut body, &[("%rd_ag_row", 16)]);
+        // Shared scalar fallback walking the exact same 16B per-thread chunks so reduction
+        // grouping is alignment-invariant and `u64` offsets never wrap near `u32::MAX` widths.
+        let emit_dot_scalar_chunks =
+            |body: &mut Vec<String>, emit_elem: &mut dyn FnMut(&mut Vec<String>)| {
+                body.push("L_dc: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
+                body.push("add.u64 %rd_chunk_end, %rd_coff, 16; mov.u64 %rd_eoff, %rd_coff;".into());
+                body.push("L_dc_e: setp.ge.u64 %p_done, %rd_eoff, %rd_d_bytes; @%p_done bra L_dce;".into());
+                body.push("setp.ge.u64 %p_done, %rd_eoff, %rd_chunk_end; @%p_done bra L_dc_next;".into());
+                body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_eoff;".into());
+                emit_scalar_load_to_f32(body, "%f_w", "%rd_ptr", spec.io_dtype);
+                emit_elem(body);
+                body.push(format!("add.u64 %rd_eoff, %rd_eoff, {elem_bytes}; bra L_dc_e;"));
+                body.push(format!("L_dc_next: add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc; L_dce:"));
+            };
         if fused_dot {
-            // Single-pass vectorized multi-route dot product (`routes <= 8`): reads `ag[t, col..+vlen]`
-            // ONCE per 128-bit vector across all routes and reduces all `routes` warp partials behind ONE `bar.sync 0`.
+            // Single-pass vectorized multi-route dot product: reads `ag[t, col..+vlen]` ONCE per
+            // 128-bit vector across all routes and reduces all warp partials behind ONE `bar.sync 0`.
             for k in 0..routes {
                 body.push(format!("mov.f32 %f_acc{k}, 0f00000000;"));
             }
@@ -3025,23 +3043,15 @@ pub fn emit_gather_row_ptx_with_facts(
             }
             body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc_vec;"));
 
-            // Scalar fallback walks the exact same 16B per-thread chunks so reduction grouping is
-            // alignment-invariant and `u64` byte offsets never wrap near `u32::MAX` widths.
-            body.push("L_dc: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
-            body.push("add.u64 %rd_chunk_end, %rd_coff, 16; mov.u64 %rd_eoff, %rd_coff;".into());
-            body.push("L_dc_e: setp.ge.u64 %p_done, %rd_eoff, %rd_d_bytes; @%p_done bra L_dce;".into());
-            body.push("setp.ge.u64 %p_done, %rd_eoff, %rd_chunk_end; @%p_done bra L_dc_next;".into());
-            body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_eoff;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr", spec.io_dtype);
-            for k in 0..routes {
-                body.push(format!("@%p_inv{k} bra L_dc_sk_{k};"));
-                body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_eoff;"));
-                emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-                body.push(format!("fma.rn.f32 %f_acc{k}, %f_v, %f_w, %f_acc{k};"));
-                body.push(format!("L_dc_sk_{k}:"));
-            }
-            body.push(format!("add.u64 %rd_eoff, %rd_eoff, {elem_bytes}; bra L_dc_e;"));
-            body.push(format!("L_dc_next: add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc; L_dce:"));
+            emit_dot_scalar_chunks(&mut body, &mut |body: &mut Vec<String>| {
+                for k in 0..routes {
+                    body.push(format!("@%p_inv{k} bra L_dc_sk_{k};"));
+                    body.push(format!("add.u64 %rd_ptr, %rd_src{k}, %rd_eoff;"));
+                    emit_scalar_load_to_f32(body, "%f_v", "%rd_ptr", spec.io_dtype);
+                    body.push(format!("fma.rn.f32 %f_acc{k}, %f_v, %f_w, %f_acc{k};"));
+                    body.push(format!("L_dc_sk_{k}:"));
+                }
+            });
 
             let warps = plan.warps_per_block;
             body.push("setp.eq.u32 %p_lane0, %r_lane, 0;".into());
@@ -3095,17 +3105,11 @@ pub fn emit_gather_row_ptx_with_facts(
                 body.push(format!("fma.rn.f32 %f_acc, {vr}, {ag_r}, %f_acc;"));
             }
             body.push(format!("add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc_vec;"));
-            body.push("L_dc: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
-            body.push("add.u64 %rd_chunk_end, %rd_coff, 16; mov.u64 %rd_eoff, %rd_coff;".into());
-            body.push("L_dc_e: setp.ge.u64 %p_done, %rd_eoff, %rd_d_bytes; @%p_done bra L_dce;".into());
-            body.push("setp.ge.u64 %p_done, %rd_eoff, %rd_chunk_end; @%p_done bra L_dc_next;".into());
-            body.push("add.u64 %rd_ptr, %rd_src_row, %rd_eoff;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-            body.push("add.u64 %rd_ptr, %rd_ag_row, %rd_eoff;".into());
-            emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr", spec.io_dtype);
-            body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
-            body.push(format!("add.u64 %rd_eoff, %rd_eoff, {elem_bytes}; bra L_dc_e;"));
-            body.push(format!("L_dc_next: add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc; L_dce:"));
+            emit_dot_scalar_chunks(&mut body, &mut |body: &mut Vec<String>| {
+                body.push("add.u64 %rd_ptr, %rd_src_row, %rd_eoff;".into());
+                emit_scalar_load_to_f32(body, "%f_v", "%rd_ptr", spec.io_dtype);
+                body.push("fma.rn.f32 %f_acc, %f_v, %f_w, %f_acc;".into());
+            });
             emit_block_reduce_f32(&mut body, "%f_acc", "%f_sum", ReduceOp::Sum, plan.warps_per_block, 0, "gd_sum");
             if plan.warps_per_block == 1 {
                 body.push("bar.sync 0;".into());

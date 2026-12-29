@@ -7947,7 +7947,7 @@ mod tests {
         };
 
         // 1. `GatherSum`: aligned 128-bit `v4` vs misaligned-buffer scalar fallback across
-        //    uniform BF16/F16 (`routes=8` hoisted, `routes=12` looped, `512t` `routes=8` looped),
+        //    uniform BF16/F16 (`routes=8`/`12` hoisted, `routes=32` & `512t` `routes=8` looped),
         //    BF16->F32, F32->BF16 (`cols=4` 8B `v2.b32` row-1 parity), and non-16B stride (`cols=20`).
         for &(io_dt, out_dt, routes, cols, tpb, has_w, has_init) in &[
             (ReductionIoDType::Bf16, ReductionIoDType::Bf16, 8usize, 24usize, 64u32, true, true),
@@ -7955,6 +7955,7 @@ mod tests {
             (ReductionIoDType::Bf16, ReductionIoDType::F32, 8, 16, 64, true, true),
             (ReductionIoDType::F32, ReductionIoDType::Bf16, 4, 4, 64, true, true),
             (ReductionIoDType::Bf16, ReductionIoDType::Bf16, 12, 16, 64, true, false),
+            (ReductionIoDType::Bf16, ReductionIoDType::Bf16, 32, 16, 64, true, false),
             (ReductionIoDType::Bf16, ReductionIoDType::F32, 8, 16, 512, true, true),
             (ReductionIoDType::Bf16, ReductionIoDType::Bf16, 8, 20, 64, false, true),
         ] {
@@ -8116,12 +8117,14 @@ mod tests {
         };
         assert_ne!(emit_sum_tpb(256).module.kernels[0].name, emit_sum_tpb(512).module.kernels[0].name);
 
-        // 2. `GatherDot`: vectorized `fused_dot` (`routes=8`) and unfused loop (`routes=12`)
+        // 2. `GatherDot`: vectorized `fused_dot` (`routes=8`/`12` within 64t scratch budget) and
+        //    unfused loop (`routes=20` exceeding `2 warps * routes * 4 = 160 > 128B` scratch)
         //    across BF16/F16/F32, aligned vs misaligned-`p_against` scalar fallback, and non-16B stride.
         for &(io_dt, routes, cols) in &[
             (ReductionIoDType::Bf16, 8usize, 24usize),
             (ReductionIoDType::F16, 8, 24),
             (ReductionIoDType::Bf16, 12, 24),
+            (ReductionIoDType::Bf16, 20, 24),
             (ReductionIoDType::F32, 8, 12),
             (ReductionIoDType::Bf16, 8, 20),
         ] {
@@ -8182,12 +8185,13 @@ mod tests {
             }
         }
 
-        // 3. `GatherDot` alignment-invariant cancellation witness for both fused (`routes=4`) and
-        //    looped (`routes=12`) paths: `row=[64, 1, -64, 0]`, `against=[64, 2^-12, 64, 0]` must
-        //    preserve exact 16B per-thread grouping across aligned `v4` and misaligned `BufFrom(4)`.
+        // 3. `GatherDot` alignment-invariant cancellation witness for both fused (`routes=4`,
+        //    `routes=12` within 64t scratch) and looped (`routes=20` exceeding 128B scratch) paths:
+        //    `row=[64, 1, -64, 0]`, `against=[64, 2^-12, 64, 0]` must preserve exact 16B per-thread
+        //    grouping across aligned `v4` and misaligned `BufFrom(4)`.
         let cancel_row = f32_bytes(&[64.0, 1.0, -64.0, 0.0]);
         let cancel_ag = f32_bytes(&[64.0, 2.0f32.powi(-12), 64.0, 0.0]);
-        for routes in [4usize, 12] {
+        for routes in [4usize, 12, 20] {
             let tbl = s32_bytes(&vec![0i32; routes]);
             let k = emit_gather_row_ptx_with_facts(
                 GatherRowSpec {
