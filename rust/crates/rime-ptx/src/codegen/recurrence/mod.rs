@@ -142,6 +142,7 @@ pub fn select_recurrence_tile(
         let io_dtype = match req.dtype {
             MmaDType::Bf16 => ReductionIoDType::Bf16,
             MmaDType::F16 => ReductionIoDType::F16,
+            MmaDType::Tf32 => ReductionIoDType::F32,
             _ => return Err(RecurrencePlanError::UnsupportedDTypeOnTarget),
         };
         let spec = ChunkRecurrenceBwdSpec {
@@ -170,26 +171,55 @@ pub fn select_recurrence_tile(
     let backward = matches!(req.kind, RecurrenceKernelKind::ChunkBwdDqDh | RecurrenceKernelKind::ChunkBwdWyKey);
     let facts = if backward { chunk_facts(facts)? } else { facts };
     if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
-        let stripe = |width| {
+        let try_tile = |width, vb| {
             let striped = width < req.key_dim;
-            if req.delta_rule && req.requested_value_block == 0 && req.value_dim != 0
-                && let Ok(full) = plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.value_dim), facts, striped)
-            {
-                return Ok(full);
+            let plan = plan::plan_chunk_bwd_wy_key(wy_tile(req, width, vb), facts, striped)?;
+            if !chunk_bwd::wy_key_fits_registers(facts, req, width, plan.value_block, striped) {
+                return Err(RecurrencePlanError::SmemBudgetExceeded);
             }
-            plan::plan_chunk_bwd_wy_key(wy_tile(req, width, req.requested_value_block), facts, striped)
+            Ok(plan)
         };
-        match stripe(req.key_dim) {
-            Err(RecurrencePlanError::SmemBudgetExceeded) => {}
-            full => return full,
+        let widths = |vb| {
+            match try_tile(req.key_dim, vb) {
+                Err(RecurrencePlanError::SmemBudgetExceeded) => {}
+                full => return full,
+            }
+            for n in (1..req.key_dim / 16).rev() {
+                let width = n * 16;
+                if req.key_dim.is_multiple_of(width) && let Ok(plan) = try_tile(width, vb) {
+                    return Ok(plan);
+                }
+            }
+            Err(RecurrencePlanError::SmemBudgetExceeded)
+        };
+        if req.requested_value_block != 0 {
+            return widths(req.requested_value_block);
         }
-        for n in (1..req.key_dim / 16).rev() {
-            let width = n * 16;
-            if req.key_dim.is_multiple_of(width) && let Ok(plan) = stripe(width) {
-                return Ok(plan);
+        let mut first_err = None;
+        let candidates = [
+            if req.delta_rule { req.value_dim } else { 0 },
+            128,
+            req.value_dim,
+            64,
+            32,
+            16,
+        ];
+        for (idx, &vb) in candidates.iter().enumerate() {
+            if vb == 0 || candidates[..idx].contains(&vb) {
+                continue;
+            }
+            match widths(vb) {
+                Ok(plan) => return Ok(plan),
+                Err(RecurrencePlanError::SmemBudgetExceeded) => {
+                    first_err = Some(RecurrencePlanError::SmemBudgetExceeded);
+                }
+                Err(RecurrencePlanError::TileUnsupportedOnFamily) => {
+                    first_err.get_or_insert(RecurrencePlanError::TileUnsupportedOnFamily);
+                }
+                Err(other) => return Err(other),
             }
         }
-        return Err(RecurrencePlanError::SmemBudgetExceeded);
+        return Err(first_err.unwrap_or(RecurrencePlanError::SmemBudgetExceeded));
     }
     if req.kind == RecurrenceKernelKind::ChunkBwdDqDh {
         return chunk_bwd::select_dq_dh_tile(None, req, facts).map(|(plan, _, _)| plan);

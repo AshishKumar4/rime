@@ -1256,7 +1256,7 @@ fn token_tape(kind: Stage4RecurrenceKind, req: &RegionPlanRequest) -> bool {
         Stage4RecurrenceKind::ChunkBwdWyKey => req.operands.get(4),
         _ => None,
     };
-    tape.is_some_and(|t| t.dtype == req.operands[0].dtype)
+    tape.is_some_and(|t| t.dtype != Dtype::F32 && t.dtype == req.operands[0].dtype)
 }
 
 /// `req`'s plan and whether its caller lets it write a state over its own input (`inplace`, a caller's
@@ -3343,6 +3343,86 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(actual, expected_tma, "Hopper {decay} {tag} TMA descriptors mismatch");
+            }
+        }
+
+        // FP32 linear chunked recurrence (SSD) plans, round-trips (`token_tape == false`), and
+        // compiles across both Hopper (`sm_90a`, zero TMA descriptors) and 99 KiB `sm_89` at `Dk=256`.
+        let ada89 = DeviceTarget {
+            sm_major: 8,
+            sm_minor: 9,
+            arch_suffix: crate::wire::ArchSuffix::Base,
+            sm_count: 128,
+            clock_mhz: 2520,
+            smem_per_block_optin: 101_376,
+            l2_bytes: 75_497_472,
+            ..DeviceTarget::B300
+        };
+        for (target, dk) in [(h100, 64u64), (ada89, 256u64)] {
+            let f32_k = || tensor(Dtype::F32, &[b, t, hk, dk]);
+            let f32_v = || tensor(Dtype::F32, &[b, t, hv, d]);
+            let f32_dk = || tensor(Dtype::F32, &[b, t, hv, dk]);
+            let f32_hc = || tensor(Dtype::F32, &[b, hv, 2, dk, d]);
+            let f32_h = || tensor(Dtype::F32, &[b, hv, dk, d]);
+            let f32_req = |name: &str, operands: Vec<TensorDesc>, results: Vec<TensorDesc>, extra_attrs: Vec<(&str, AttrValue)>| {
+                let mut attrs = vec![("decay".into(), AttrValue::Str("per_head".into()))];
+                if name != COMPOSITE_RECURRENCE_CHUNK_O {
+                    attrs.push(("delta_rule".into(), AttrValue::Bool(false)));
+                }
+                attrs.extend(extra_attrs.into_iter().map(|(k, v)| (k.into(), v)));
+                RegionPlanRequest {
+                    composite_name: name.into(),
+                    composite_version: 1,
+                    target,
+                    operands,
+                    results,
+                    attrs,
+                    has_inplace_accumulator: false,
+                }
+            };
+            let f32_cases = [
+                f32_req(
+                    COMPOSITE_RECURRENCE_CHUNK_H,
+                    vec![f32_k(), f32_v(), gates(), gates(), f32_h()],
+                    vec![f32_hc(), f32_h()],
+                    vec![
+                        ("has_write_gate", AttrValue::Bool(true)),
+                        ("has_state_in", AttrValue::Bool(true)),
+                        ("has_state_out", AttrValue::Bool(true)),
+                    ],
+                ),
+                f32_req(
+                    COMPOSITE_RECURRENCE_CHUNK_O,
+                    vec![f32_k(), f32_k(), f32_v(), f32_hc(), gates()],
+                    vec![f32_v()],
+                    vec![],
+                ),
+                f32_req(
+                    COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH,
+                    vec![f32_k(), f32_k(), f32_v(), gates(), f32_h()],
+                    vec![f32_hc(), f32_h(), f32_v()],
+                    vec![("has_state_out", AttrValue::Bool(true))],
+                ),
+                f32_req(
+                    COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
+                    vec![f32_k(), f32_k(), f32_v(), f32_v(), f32_hc(), f32_hc(), gates()],
+                    vec![f32_dk(), f32_dk(), gates()],
+                    vec![],
+                ),
+            ];
+            for req in f32_cases {
+                let outcome = plan_region(&req).unwrap();
+                let PlanOutcome::Accepted(plan) = outcome else {
+                    panic!(
+                        "FP32 {} sm_{}{} dk={dk} was not accepted: {outcome:?}",
+                        req.composite_name, target.sm_major, target.sm_minor
+                    );
+                };
+                let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+                assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+                assert!(!decoded.token_tape, "F32 state tape must not set token_tape");
+                let compiled = compile_planned(&req, &plan);
+                assert!(compiled.tma_descriptors.is_empty(), "TF32 chunk launch uses mma.sync without TMA");
             }
         }
     }

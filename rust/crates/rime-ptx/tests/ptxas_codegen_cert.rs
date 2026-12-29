@@ -4906,6 +4906,15 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
         let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
+        let f32_linear = |kind, gated, dk, dv| {
+            let mut s = linear(tabled(kind, gated));
+            s.io_dtype = ReductionIoDType::F32;
+            s.req.dtype = MmaDType::Tf32;
+            s.req.key_dim = dk;
+            s.req.value_dim = dv;
+            s.requested_chunks = 0;
+            s
+        };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
@@ -4929,6 +4938,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerHead))),
             ("rec_s4_chunk_bwd_wy_key_taped_pkd",
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
+            ("rec_s4_chunk_fwd_h_f32_linear",
+             emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64))),
+            ("rec_s4_chunk_fwd_o_f32_dk256",
+             emit_recurrence_chunk_fwd_o_ptx(f32_linear(ChunkOutput, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk256",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk64_dv128",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 64, 128))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk256",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 256, 64))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv32",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv128",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 128))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
