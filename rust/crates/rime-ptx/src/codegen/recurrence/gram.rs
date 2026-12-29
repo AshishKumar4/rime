@@ -359,6 +359,18 @@ fn off_diagonal(
     body.push("L_OFF8_DONE:".into());
 }
 
+/// Computes the row and 2-column coordinate for lane `part` (`0..7`) of a 4×4 block at
+/// `(quad_y, quad_x)` and stores its reduced pair via `store_pair`.
+fn store_4x4_pair(
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, product: Product, mask_kind: ChunkReadout,
+) {
+    body.push("shr.u32 %r_lr, %r_part, 1;".into());
+    body.push("add.u32 %r_lr, %r_lr, %r_quad_y;".into());
+    body.push("and.b32 %r_bit, %r_part, 1;".into());
+    body.push(format!("mad.lo.u32 %r_bit, %r_bit, {STORES}, %r_quad_x;"));
+    store_pair(body, spec, core, product, mask_kind, "%r_bit", 0);
+}
+
 /// Level 3: 8 lower-left 4×4 `(1,0)` blocks (`[q+4..q+8) × [q..q+4)`), 16 lanes each (1 wave on
 /// 128 threads), factored at `anchor = q + 3` so only 8 `ex2` execute per 16-key step.
 #[allow(clippy::too_many_arguments)]
@@ -442,11 +454,7 @@ fn factored_4x4_blocks(
     body.push("L_FACT4_WRITE:".into());
     body.push("setp.lt.u32 %p_in, %r_part, 8;".into());
     body.push("@!%p_in bra L_FACT4_NEXT;".into());
-    body.push("shr.u32 %r_lr, %r_part, 1;".into());
-    body.push("add.u32 %r_lr, %r_lr, %r_quad_y;".into());
-    body.push("and.b32 %r_bit, %r_part, 1;".into());
-    body.push(format!("mad.lo.u32 %r_bit, %r_bit, {STORES}, %r_quad_x;"));
-    store_pair(body, spec, core, product, mask_kind, "%r_bit", 0);
+    store_4x4_pair(body, spec, core, product, mask_kind);
     body.push("L_FACT4_NEXT:".into());
     if threads < 128 {
         body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 16));
@@ -550,11 +558,7 @@ pub(super) fn emit(
         body.push("@%p_in bra L_GRAM_DIM;".into());
         reduce(body);
     }
-    body.push("shr.u32 %r_lr, %r_part, 1;".into());
-    body.push("add.u32 %r_lr, %r_lr, %r_quad_y;".into());
-    body.push("and.b32 %r_bit, %r_part, 1;".into());
-    body.push(format!("mad.lo.u32 %r_bit, %r_bit, {STORES}, %r_quad_x;"));
-    store_pair(body, spec, core, product, mask_kind, "%r_bit", 0);
+    store_4x4_pair(body, spec, core, product, mask_kind);
     if threads < 128 {
         body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 8));
         body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", CHUNK / 4));
