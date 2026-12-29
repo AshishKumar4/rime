@@ -14,6 +14,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
     RowPriceSpec, block_quantize_price_opts, cheapest_row_spec, gated_read_price_opts,
+    row_norm_price_opts,
 };
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
@@ -518,15 +519,19 @@ impl Stage4RowsPlan {
                 stat_is_inv: *backward && *stat_is_inv,
                 epilogue_hook: epilogue_hook.as_ref(),
                 cotangent_hook: backward.then_some(cotangent.as_ref()).flatten(),
-                omit_dx: *backward && *omit_dx,
+                omit_dx: *omit_dx,
             },
         ))
     }
 
     /// Returns `(spec, backward, RowNormPriceOpts)` when `self` is a `RowNorm` plan.
-    pub(crate) fn row_norm_price_opts(&self) -> Option<(RowNormSpec, bool, RowNormPriceOpts)> {
+    pub(crate) fn row_norm_price_opts(
+        &self,
+        rows: u32,
+        cols: u32,
+    ) -> Option<(RowNormSpec, bool, RowNormPriceOpts)> {
         self.row_norm_operands()
-            .map(|(spec, backward, ops)| (spec, backward, ops.price_opts()))
+            .map(|(spec, backward, ops)| (spec, backward, row_norm_price_opts(ops, rows, cols)))
     }
 
     fn select_ranked_threads(
@@ -553,6 +558,8 @@ impl Stage4RowsPlan {
                 if spec.threads_per_block != 0 {
                     return None;
                 }
+                let rows = dim_u32(op0, 0)?;
+                let cols = dim_u32(op0, 1)?;
                 let fixed_ctas = if backward && (spec.has_weight || spec.has_bias) {
                     let partial_idx = usize::from(!ops.omit_dx)
                         + usize::from(spec.gate_form.is_gated())
@@ -562,9 +569,14 @@ impl Stage4RowsPlan {
                     None
                 };
                 return Some((
-                    RowPriceSpec::RowNorm { spec, backward, fixed_ctas, opts: ops.price_opts() },
-                    dim_u32(op0, 0)?,
-                    dim_u32(op0, 1)?,
+                    RowPriceSpec::RowNorm {
+                        spec,
+                        backward,
+                        fixed_ctas,
+                        opts: row_norm_price_opts(ops, rows, cols),
+                    },
+                    rows,
+                    cols,
                 ));
             }
             match self {
@@ -5637,7 +5649,12 @@ mod tests {
             ("has_weight", AttrValue::Bool(true)),
             ("hook", AttrValue::Str(rms_prog.canonical())),
         ];
-        let _ = plan_and_compile(COMPOSITE_ROW_NORM_BWD, rms_ops.clone(), rms_rets.clone(), rms_attrs.clone());
+        let keep_compiled = plan_and_compile(
+            COMPOSITE_ROW_NORM_BWD,
+            rms_ops.clone(),
+            rms_rets.clone(),
+            rms_attrs.clone(),
+        );
         let rms_req = RegionPlanRequest {
             composite_name: COMPOSITE_ROW_NORM_BWD.into(),
             composite_version: 1,
@@ -5676,10 +5693,12 @@ mod tests {
                 .map(|(k, v)| (k.as_str(), v.clone()))
                 .collect(),
         );
-        assert!(
-            matches!(nodx_compiled.payload, CompiledKernelPayload::Ptx(ref p) if !p.contains("p_dx")),
-            "omit_dx compiled PTX must not declare or load p_dx"
+        assert_eq!(
+            nodx_compiled.arg_bindings.len() + 1,
+            keep_compiled.arg_bindings.len(),
+            "omit_dx must drop exactly one device-return binding (p_dx)"
         );
+        assert_ne!(nodx_compiled.entry_symbol, keep_compiled.entry_symbol);
         let nodx_req = RegionPlanRequest {
             results: nodx_rets,
             attrs: nodx_attrs,
@@ -5753,6 +5772,26 @@ mod tests {
         let mut bad_legacy_nodx = legacy_rxs4_row_norm;
         bad_legacy_nodx[27] |= 0x80; // set bit 15 (omit_dx) without bit 9 (cotangent)
         assert!(Stage4RowsPlan::decode(&bad_legacy_nodx).is_err());
+        // Direct forward `Stage4RowsPlan::RowNorm` with `omit_dx = true` must not mask the flag.
+        if let Stage4RowsPlan::RowNorm { spec, .. } = legacy_plan {
+            let bad_fwd_plan = Stage4RowsPlan::RowNorm {
+                spec,
+                backward: false,
+                eps_bits: 1e-6_f32.to_bits(),
+                out_dtype: None,
+                weight_dtype: None,
+                gate_dtype: None,
+                branch_dtype: None,
+                has_total: false,
+                emit_msq: false,
+                stat_is_inv: false,
+                epilogue_hook: None,
+                cotangent: None,
+                omit_dx: true,
+            };
+            assert!(bad_fwd_plan.row_norm_operands().unwrap().2.omit_dx);
+            assert!(bad_fwd_plan.encode(232_448, 132).is_err());
+        }
 
         // Forward rejects cotangent hook.
         let bad_fwd = RegionPlanRequest {

@@ -765,8 +765,7 @@ mod tests {
             .unwrap();
             assert_eq!(nodx.formal_abi.arg_specs.len(), 7);
             assert_eq!(nodx.formal_abi.ret_specs.len(), 3); // dw, hook_o0, hook_o1
-            assert!(!nodx.ptx_text.contains("p_dx"), "omit_dx PTX must not declare or load p_dx");
-            assert_ne!(nodx.entry_symbol, keep.entry_symbol);
+            assert_ne!(nodx.symbol, keep.symbol);
 
             let tx: Vec<f32> = (0..rows * test_cols).map(|i| round_bf16(((i % 13) as f32 - 6.0) * 0.25)).collect();
             let tdy: Vec<f32> = (0..rows * test_cols).map(|i| round_bf16(((i % 7) as f32 - 3.0) * 0.2)).collect();

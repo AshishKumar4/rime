@@ -49,7 +49,8 @@ use crate::codegen::rows::gated_read::{
 };
 use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
-    RowNormPriceOpts, derive_row_norm_bwd_plan, derive_row_norm_fwd_plan, row_norm_fwd_warp_per_row,
+    RowNormOperands, RowNormPriceOpts, derive_row_norm_bwd_plan, derive_row_norm_fwd_plan,
+    row_norm_fwd_warp_per_row,
 };
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
@@ -821,6 +822,28 @@ pub fn gated_read_price_opts(
         opts.cotangent_out_bytes_per_elem = Some(out_bytes);
         opts.cotangent_side_bytes = side_bytes;
         opts.cotangent_narrow_convs_per_elem = narrow_convs.saturating_add(narrow_sides);
+    }
+    opts
+}
+
+/// Derives [`RowNormPriceOpts`] from [`RowNormOperands`] at runtime shape `[rows, cols]`,
+/// accounting for cotangent hook side reads, output writes, narrow conversions, and `omit_dx`.
+pub fn row_norm_price_opts(ops: RowNormOperands<'_>, rows: u32, cols: u32) -> RowNormPriceOpts {
+    let mut opts = ops.price_opts();
+    if let Some(prog) = ops.cotangent_hook {
+        let mut out_bytes = 0u32;
+        let mut narrow_outs = 0u32;
+        for out in prog.outputs() {
+            let b = out.dtype.bytes();
+            out_bytes = out_bytes.saturating_add(b);
+            if b < 4 {
+                narrow_outs = narrow_outs.saturating_add(1);
+            }
+        }
+        let (side_bytes, narrow_sides) = side_footprint_and_narrow_loads(prog, [rows, cols], 1);
+        opts.cotangent_out_bytes_per_elem = out_bytes;
+        opts.cotangent_side_bytes = side_bytes;
+        opts.cotangent_narrow_convs_per_elem = narrow_outs.saturating_add(narrow_sides);
     }
     opts
 }
@@ -5746,7 +5769,8 @@ fn row_launch_work(
                         f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * br_elem
                     } else {
                         0.0
-                    };
+                    }
+                    + opts.cotangent_side_bytes as f64;
                 let partial_f = f64::from(partial_rows);
                 let single_reg = bwd.single_reg_at_cols(spec, cols);
                 let partial_smem_staged = bwd.partial_smem_at_cols(spec, cols);
@@ -5775,7 +5799,8 @@ fn row_launch_work(
                     // GMEM partial accumulation: per-CTA zero-init (`4B`) + per-row GMEM RMW (`8B`).
                     (((programs as f64) * 4.0 + r * 8.0) * partial_f * c, 0.0)
                 };
-                let writes = elems * elem
+                let writes = if opts.omit_dx { 0.0 } else { elems * elem }
+                    + elems * f64::from(opts.cotangent_out_bytes_per_elem)
                     + if is_gated { elems * g_elem } else { 0.0 }
                     + if has_inject { r * 4.0 } else { 0.0 }
                     + partial_gmem;
@@ -5789,10 +5814,11 @@ fn row_launch_work(
                             + if spec.has_weight { elems * w_elem } else { 0.0 }
                     };
                 let passes = (if is_stats_only { 0.0 } else { red_count }) + f64::from(u8::from(has_inject));
-                let narrow_terms = f64::from(u8::from(elem < 4.0)) * 2.0
+                let narrow_terms = f64::from(u8::from(elem < 4.0)) * if opts.omit_dx { 1.0 } else { 2.0 }
                     + f64::from(u8::from(!is_stats_only && y_elem < 4.0)) * 2.0
                     + f64::from(u8::from(is_gated && g_elem < 4.0)) * 2.0
-                    + f64::from(u8::from(spec.has_weight && w_elem < 4.0));
+                    + f64::from(u8::from(spec.has_weight && w_elem < 4.0))
+                    + f64::from(opts.cotangent_narrow_convs_per_elem);
                 let (reduce_smem, shuffles, whole_reductions) = if plan.warps_per_block == 1 || wpr_multi {
                     let cta_flushes = if plan.warps_per_block > 1 {
                         programs as f64
@@ -8183,6 +8209,65 @@ mod tests {
         let w_st_no_msq = fwd_work(stats_base, d_opts, 520);
         let w_st_msq = fwd_work(stats_base, RowNormPriceOpts { emit_msq: true, ..d_opts }, 520);
         assert_eq!(w_st_msq.device_bytes - w_st_no_msq.device_bytes, 16.0 * 4.0);
+        // Backward cotangent hook charges side reads + hook outputs, and `omit_dx` drops one full `dx`.
+        {
+            use crate::codegen::hooks::{Binary as HBin, Builder as HBuilder, Dtype as HDt, Index as HIdx};
+            let mut hb = HBuilder::new(1);
+            let dx = hb.lane(0).unwrap();
+            let s_el = hb.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let s_row = hb.side(HDt::F32, HIdx::ROW).unwrap();
+            let o0 = hb.binary(HBin::Add, dx, s_el).unwrap();
+            let o1 = hb.binary(HBin::Mul, dx, s_row).unwrap();
+            hb.output(o0, HDt::Bf16).unwrap();
+            hb.output(o1, HDt::F32).unwrap();
+            let cot = hb.finish().unwrap();
+            let bwd_spec = RowNormSpec { threads_per_block: 32, ..rms_norm_spec(TargetSm::Sm103a, 520) };
+            let (rows, cols) = (16u32, 520u32);
+            let elems = f64::from(rows * cols);
+            let plain_opts = row_norm_price_opts(RowNormOperands::default(), rows, cols);
+            let keep_opts = row_norm_price_opts(
+                RowNormOperands { cotangent_hook: Some(&cot), omit_dx: false, ..Default::default() },
+                rows,
+                cols,
+            );
+            let omit_opts = row_norm_price_opts(
+                RowNormOperands { cotangent_hook: Some(&cot), omit_dx: true, ..Default::default() },
+                rows,
+                cols,
+            );
+            let (w_plain, ..) = row_launch_work(
+                RowPriceSpec::RowNorm { spec: bwd_spec, backward: true, fixed_ctas: Some(4), opts: plain_opts },
+                rows,
+                cols,
+                &sm103,
+            )
+            .unwrap();
+            let (w_keep, ..) = row_launch_work(
+                RowPriceSpec::RowNorm { spec: bwd_spec, backward: true, fixed_ctas: Some(4), opts: keep_opts },
+                rows,
+                cols,
+                &sm103,
+            )
+            .unwrap();
+            let (w_omit, ..) = row_launch_work(
+                RowPriceSpec::RowNorm { spec: bwd_spec, backward: true, fixed_ctas: Some(4), opts: omit_opts },
+                rows,
+                cols,
+                &sm103,
+            )
+            .unwrap();
+            assert_eq!(w_keep.device_bytes - w_omit.device_bytes, elems * 2.0);
+            assert_eq!(w_keep.l2_bytes - w_omit.l2_bytes, elems * 2.0);
+            assert_eq!(w_keep.conversions - w_omit.conversions, elems);
+            let expected_hook_bytes = elems * (2.0 + 2.0 + 4.0) + f64::from(rows) * 4.0;
+            assert_eq!(w_keep.device_bytes - w_plain.device_bytes, expected_hook_bytes);
+            assert!(
+                derive_row_norm_bwd_plan(bwd_spec, RowNormPriceOpts { omit_dx: true, ..d_opts }, sm103).is_err()
+            );
+            assert!(
+                derive_row_norm_fwd_plan(bwd_spec, RowNormPriceOpts { omit_dx: true, ..d_opts }, sm103).is_err()
+            );
+        }
         let bias_only_ln = RowNormSpec {
             kind: RowNormKind::LayerNorm,
             io_dtype: ReductionIoDType::F32,

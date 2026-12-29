@@ -47,6 +47,10 @@ pub struct RowNormPriceOpts {
     pub emit_msq: bool,
     pub has_epilogue_hook: bool,
     pub has_cotangent_hook: bool,
+    pub omit_dx: bool,
+    pub cotangent_out_bytes_per_elem: u32,
+    pub cotangent_side_bytes: u64,
+    pub cotangent_narrow_convs_per_elem: u32,
 }
 
 /// Unified backward row-norm geometry, WPR, and single-register eligibility shared across pricing,
@@ -197,6 +201,9 @@ pub const fn derive_row_norm_fwd_plan(
     opts: RowNormPriceOpts,
     facts: NvidiaTargetFacts,
 ) -> Result<RowNormFwdPlan, RowSpecError> {
+    if opts.omit_dx {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
     let launch = match validate_row_norm_spec(spec, facts) {
         Ok(p) => p,
         Err(e) => return Err(e),
@@ -250,6 +257,9 @@ pub const fn derive_row_norm_bwd_plan(
 ) -> Result<RowNormBwdPlan, RowSpecError> {
     if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
         return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if opts.omit_dx && !opts.has_cotangent_hook {
+        return Err(RowSpecError::InvalidChainConfig);
     }
     let base_plan = match validate_row_norm_spec(spec, facts) {
         Ok(p) => p,
@@ -382,6 +392,10 @@ impl RowNormOperands<'_> {
             emit_msq: self.emit_msq,
             has_epilogue_hook: self.epilogue_hook.is_some(),
             has_cotangent_hook: self.cotangent_hook.is_some(),
+            omit_dx: self.omit_dx,
+            cotangent_out_bytes_per_elem: 0,
+            cotangent_side_bytes: 0,
+            cotangent_narrow_convs_per_elem: 0,
         }
     }
 
