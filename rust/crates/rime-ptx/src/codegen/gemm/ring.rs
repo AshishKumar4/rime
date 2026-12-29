@@ -1204,6 +1204,19 @@ pub(crate) const fn hook_residual_side_dtype(dt: crate::codegen::hooks::Dtype) -
     }
 }
 
+/// Shared row-alignment eligibility for Blackwell Phase-B coalesced residual loads/stores
+/// (`16 B`-aligned output and residual strides, `>= 32 B` row width).
+const fn blackwell_coalesced_residual_dims_ok(
+    req: GemmPlanRequest,
+    side_dt: GemmOutputDType,
+) -> bool {
+    let out_row_bytes = u64::from(req.n).saturating_mul(u64::from(req.output_dtype.element_bytes()));
+    let side_row_bytes = u64::from(req.n).saturating_mul(u64::from(side_dt.element_bytes()));
+    out_row_bytes >= 32
+        && out_row_bytes.is_multiple_of(16)
+        && side_row_bytes.is_multiple_of(16)
+}
+
 /// Single owner for whether a Blackwell `tcgen05` epilogue folds a pure `[rows, cols]` residual
 /// add (`GemmEpilogue::ResidualAdd` or pure `acc + side` hook) into warp-local Phase-B coalesced
 /// loads/stores, returning `Some((ptr_reg, side_dtype))`.
@@ -1227,7 +1240,7 @@ pub(crate) fn blackwell_coalesced_residual_source(
     {
         return None;
     }
-    if matches!(req.epilogue, GemmEpilogue::ResidualAdd) && epilogue_hook.is_none() {
+    let src = if matches!(req.epilogue, GemmEpilogue::ResidualAdd) && epilogue_hook.is_none() {
         Some(("%rd_res", req.output_dtype))
     } else if matches!(req.epilogue, GemmEpilogue::Plain)
         && let Some(res) = epilogue_hook.and_then(|p| Hooked::pure_residual_add_program(p, req.output_dtype))
@@ -1236,7 +1249,8 @@ pub(crate) fn blackwell_coalesced_residual_source(
         Some(("%hks0", side_dt))
     } else {
         None
-    }
+    };
+    src.filter(|&(_, side_dt)| blackwell_coalesced_residual_dims_ok(req, side_dt))
 }
 
 /// Single owner predicate for whether a Blackwell `tcgen05` launch with pre-classified pure residual
@@ -1266,14 +1280,7 @@ pub(crate) fn blackwell_uses_coalesced_residual_for_side(
             req.output_dtype,
             GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
         )
-    {
-        return false;
-    }
-    let out_row_bytes = u64::from(req.n).saturating_mul(u64::from(req.output_dtype.element_bytes()));
-    let side_row_bytes = u64::from(req.n).saturating_mul(u64::from(side_dt.element_bytes()));
-    if out_row_bytes < 32
-        || !out_row_bytes.is_multiple_of(16)
-        || !side_row_bytes.is_multiple_of(16)
+        || !blackwell_coalesced_residual_dims_ok(req, side_dt)
     {
         return false;
     }

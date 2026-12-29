@@ -2543,10 +2543,26 @@ pub fn gemm_product_seconds_for(
     has_b_column_scales: bool,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
+    gemm_product_seconds_for_scattered(req, plan, facts, b_kn, hooks, has_b_column_scales, false, pair)
+}
+
+/// [`gemm_product_seconds_for`] also carrying `is_scattered` so scattered grouped residual quotes
+/// match `grouped.rs` ranking and emission (disabling Phase-B coalescing when rows scatter).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_product_seconds_for_scattered(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    has_b_column_scales: bool,
+    is_scattered: bool,
+    pair: bool,
+) -> Result<Option<f64>, GemmPlanError> {
     let ep_info = if pair {
         EpiloguePriceInfo::default()
     } else {
-        EpiloguePriceInfo::of(*req, has_b_column_scales, hooks.epilogue, false)
+        EpiloguePriceInfo::of(*req, has_b_column_scales, hooks.epilogue, is_scattered)
     };
     product_price(
         req,
@@ -2614,7 +2630,9 @@ fn product_price<E>(
         // strips the epilogue hook pointer from `Hooks`.
         extra += f64::from(rows) * f64::from(groups) * output_row_bytes(side_dt, out_cols);
     } else if req.epilogue.has_residual() {
-        extra += output;
+        // Block-quantized enum `ResidualAdd` reads FP32 residual elements (`epilogue_side_elem_bytes`).
+        let side_eb = crate::codegen::gemm::epilogue::epilogue_side_elem_bytes(req.output_dtype);
+        extra += f64::from(rows) * f64::from(groups) * f64::from(out_cols) * f64::from(side_eb);
     }
     let reduced = plan.splits > 1 && (req.kind.is_dense() || req.kind.is_tgmm());
     if req.accumulate && (pair || !reduced) {
