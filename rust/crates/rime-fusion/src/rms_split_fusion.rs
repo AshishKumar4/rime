@@ -809,6 +809,23 @@ fn try_split_row_norm(
                     if prod.is_a { "prologue_a" } else { "prologue_b" }.to_owned(),
                     AttrVal::Str(hook.program.canonical()),
                 ));
+                let ep_sides = prod.epilogue_hook.as_ref().map_or(0, |p| p.sides().len());
+                let trailing = hook.sides.len()
+                    + prod.other_prologue.as_ref().map_or(0, |(_, p)| p.sides().len())
+                    + usize::from(prod.first)
+                    + usize::from(prod.scatter);
+                let allows_raw_alias = fused_split
+                    || fused_k
+                        .formal_abi
+                        .param_roles
+                        .contains(&rime_ptx::codegen::abi::FormalParamRole::DeviceRet(0));
+                crate::product_fusion::retain_unique_inplace_side(
+                    &mut attrs,
+                    &operands,
+                    ep_sides,
+                    trailing,
+                    allows_raw_alias,
+                );
                 let composite_name = match prod.kind {
                     GemmKernelKind::Dense => "rime.gemm",
                     GemmKernelKind::GroupedGmm => "rime.grouped_gmm",
@@ -1224,6 +1241,7 @@ fn match_existing_product(
     let mut scatter = false;
     let mut accumulate_attr: Option<bool> = None;
     let mut inplace = false;
+    let mut inplace_side: Option<u32> = None;
     let mut tiled_scales = false;
     let mut persistent = true;
     let mut uses_pdl = false;
@@ -1333,6 +1351,9 @@ fn match_existing_product(
                 let AttrVal::Bool(b) = v else { return None };
                 inplace = *b;
             }
+            "inplace_side" => {
+                inplace_side = Some(req_u32(v)?);
+            }
             "first" => {
                 let AttrVal::Bool(b) = v else { return None };
                 if *b && !matches!(kind, GemmKernelKind::GroupedGmm) {
@@ -1387,6 +1408,13 @@ fn match_existing_product(
     }
     let accumulate = accumulate_attr.unwrap_or(inplace);
     if inplace && !accumulate {
+        return None;
+    }
+    if let Some(side) = inplace_side
+        && (inplace
+            || scatter
+            || epilogue_hook.as_ref().is_none_or(|p| (side as usize) >= p.sides().len()))
+    {
         return None;
     }
     if matches!(kind, GemmKernelKind::GroupedGmm) && requested_splits != 0 {
