@@ -872,7 +872,7 @@ fn try_split_row_norm(
                     + prod.other_prologue.as_ref().map_or(0, |(_, p)| p.sides().len())
                     + usize::from(prod.first)
                     + usize::from(prod.scatter);
-                let allows_raw_alias = fused_split
+                let allows_raw_alias = fused_split.is_some()
                     || fused_k
                         .formal_abi
                         .param_roles
