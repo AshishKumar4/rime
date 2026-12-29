@@ -10,7 +10,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -141,8 +143,10 @@ def pack_bundle(
     binaries: list[dict[str, Any]],
     helpers: dict[str, str],
     out_path: Path,
+    libraries: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Enumerate tests for every compiled binary once and archive binaries + manifest."""
+    """Enumerate tests for every compiled binary once and archive binaries + manifest, with `libraries` of `target_dir`,
+    which no test here reads, for what a shard runs beside them."""
     if not binaries:
         raise RuntimeError("no compiled test binaries found")
     ws_resolved = workspace_root.resolve()
@@ -187,7 +191,7 @@ def pack_bundle(
         "binaries": enumerated,
         "helpers": helpers,
     }
-    rel_files = sorted({b["rel_exe"] for b in enumerated} | set(helpers.values()))
+    rel_files = sorted({b["rel_exe"] for b in enumerated} | set(helpers.values()) | set(libraries))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out_path.parent) as meta_dir:
@@ -286,15 +290,13 @@ def run_bundle(
         flush=True,
     )
 
-    failures: list[str] = []
-    for entry, tests in shard_plan:
+    # As many at once as there are cores: a binary of one long test leaves the others idle.
+    def run(planned: tuple[dict[str, Any], list[str]]) -> str | None:
+        entry, tests = planned
         exe = target_resolved / entry["rel_exe"]
         if not exe.is_file():
             raise FileNotFoundError(f"unpacked test binary missing: {exe}")
-        print(
-            f"=== {entry['package']}::{entry['target']} ({len(tests)} tests) ===",
-            flush=True,
-        )
+        began = time.monotonic()
         proc = subprocess.run(
             [str(exe), "--exact", *extra_args, "--", *tests],
             cwd=ws_resolved / entry["manifest_dir"],
@@ -305,10 +307,20 @@ def run_bundle(
                 entry=entry,
                 helpers=manifest["helpers"],
             ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             check=False,
         )
-        if proc.returncode != 0:
-            failures.append(f"{entry['package']}::{entry['target']} (exit {proc.returncode})")
+        name = f"{entry['package']}::{entry['target']}"
+        # Written whole: the outputs of those that end together do not mix.
+        sys.stdout.buffer.write(
+            f"=== {name} ({len(tests)} tests, {time.monotonic() - began:.0f} s) ===\n".encode() + proc.stdout
+        )
+        sys.stdout.flush()
+        return f"{name} (exit {proc.returncode})" if proc.returncode else None
+
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        failures = [failure for failure in pool.map(run, shard_plan) if failure]
 
     if failures:
         print("FAILED test binaries:", ", ".join(failures), file=sys.stderr, flush=True)
@@ -361,12 +373,20 @@ def _cmd_build(args: argparse.Namespace) -> int:
         target_dir=args.target_dir,
         package_info=pkg_info,
     )
+    if args.library:
+        # The packages of the tests but for the Python extension: any others would have other features, and compile again.
+        built = subprocess.run([*cargo_prefix, "build", "--manifest-path", str(args.manifest_path), "--release", "--locked",
+                                "--workspace", *(f"--exclude={name}" for name in ("rime-py", "rime-runtime", "rime-pjrt-cuda"))],
+                               check=False)
+        if built.returncode != 0:
+            return built.returncode
     pack_bundle(
         workspace_root=args.workspace_root,
         target_dir=args.target_dir,
         binaries=binaries,
         helpers=helpers,
         out_path=args.out,
+        libraries=args.library,
     )
     return 0
 
@@ -393,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--workspace-root", type=Path, default=Path("."))
     p_build.add_argument("--target-dir", type=Path, required=True)
     p_build.add_argument("--out", type=Path, required=True)
+    p_build.add_argument("--library", action="append", default=[], help="a library of the workspace to carry too, by its path in the target directory")
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--bundle", type=Path, required=True)

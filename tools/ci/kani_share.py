@@ -30,8 +30,10 @@ def share(names: list[str], part: str) -> list[str]:
 
 def main(argv: list[str]) -> int:
     target, crate, part = argv
+    if not (names := share(harnesses(Path(target), crate), part)):
+        raise SystemExit(f"{target} holds no harness of {crate} for its share {part}")
     print("--exact")
-    for name in share(harnesses(Path(target), crate), part):
+    for name in names:
         print("--harness")
         print(name)
     return 0

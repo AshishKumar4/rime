@@ -74,7 +74,7 @@ def build_env_and_path(
         env_lines.append(f"PYO3_PYTHON={venv_py}")
 
     path_entries: list[str] = []
-    if mode in ("clippy", "test-run"):
+    if mode == "test-run":
         if ptxas is None:
             raise ValueError(f"mode={mode!r} requires ptxas")
         env_lines.append(f"DEW_PTXAS={ptxas}")
@@ -93,7 +93,7 @@ def build_env_and_path(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("clippy", "test-build", "test-run", "packages"), required=True)
+    parser.add_argument("--mode", choices=("test-build", "test-run", "packages"), required=True)
     args = parser.parse_args(argv)
 
     runner_temp = Path(os.environ["RUNNER_TEMP"])
@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     packages: list[str] = []
     if args.mode == "packages":
         packages.extend(PACKAGING_PKGS)
-    elif args.mode in ("clippy", "test-run"):
+    elif args.mode == "test-run":
         packages.extend(PTXAS_PKGS)
     if packages:
         subprocess.run(["uv", "pip", "install", "--python", str(py), *packages], check=True)
@@ -121,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     ptxas: Path | None = None
-    if args.mode in ("clippy", "test-run"):
+    if args.mode == "test-run":
         ptxas_str = _run(
             [
                 str(py),
