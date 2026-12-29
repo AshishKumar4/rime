@@ -684,9 +684,12 @@ class QuoteEmittedPerKernelDict(QuoteEmittedBaseDict):
 class QuoteEmittedFullDict(QuoteEmittedByKernelDict):
     per_kernel: list[tuple[str, float]]
 
-class QuoteEmittedDict(QuoteEmittedBaseDict):
-    per_kernel: NotRequired[list[tuple[str, float]]]
-    by_kernel: NotRequired[dict[str, float]]
+QuoteEmittedDict = (
+    QuoteEmittedBaseDict
+    | QuoteEmittedByKernelDict
+    | QuoteEmittedPerKernelDict
+    | QuoteEmittedFullDict
+)
 
 class FusedPriceDict(TypedDict):
     work: Work
