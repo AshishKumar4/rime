@@ -3062,6 +3062,9 @@ pub fn emit_gather_row_ptx_with_facts(
                 body.push(format!("add.u64 %rd_eoff, %rd_eoff, {elem_bytes}; bra L_dc_e;"));
                 body.push(format!("L_dc_next: add.u64 %rd_coff, %rd_coff, {vstride_bytes}; bra L_dc; L_dce:"));
             };
+        let load_dot_vec = |body: &mut Vec<String>, dsts: &[&str], base: &str| {
+            emit_vec_global_load_matching(body, dsts, base, "%rd_coff", "%rd_ptr2", spec.io_dtype, spec.io_dtype);
+        };
         if fused_dot {
             // Single-pass vectorized multi-route dot product: reads `ag[t, col..+vlen]` ONCE per
             // 128-bit vector across all routes and reduces all warp partials behind ONE `bar.sync 0`.
@@ -3071,26 +3074,10 @@ pub fn emit_gather_row_ptx_with_facts(
             body.push("mul.wide.u32 %rd_coff, %r_tid, 16;".into());
             body.push("@!%p_vec bra L_dc;".into());
             body.push("L_dc_vec: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
-            emit_vec_global_load_matching(
-                &mut body,
-                &acc_vec[..vlen],
-                "%rd_ag_row",
-                "%rd_coff",
-                "%rd_ptr2",
-                spec.io_dtype,
-                spec.io_dtype,
-            );
+            load_dot_vec(&mut body, &acc_vec[..vlen], "%rd_ag_row");
             for k in 0..routes {
                 body.push(format!("@%p_inv{k} bra L_dcv_sk_{k};"));
-                emit_vec_global_load_matching(
-                    &mut body,
-                    &v_vec[..vlen],
-                    &format!("%rd_src{k}"),
-                    "%rd_coff",
-                    "%rd_ptr2",
-                    spec.io_dtype,
-                    spec.io_dtype,
-                );
+                load_dot_vec(&mut body, &v_vec[..vlen], &format!("%rd_src{k}"));
                 for (&ag_r, &vr) in acc_vec[..vlen].iter().zip(&v_vec[..vlen]) {
                     body.push(format!("fma.rn.f32 %f_acc{k}, {vr}, {ag_r}, %f_acc{k};"));
                 }
@@ -3138,24 +3125,8 @@ pub fn emit_gather_row_ptx_with_facts(
             body.push("mov.f32 %f_acc, 0f00000000; mul.wide.u32 %rd_coff, %r_tid, 16;".into());
             body.push("@!%p_vec bra L_dc;".into());
             body.push("L_dc_vec: setp.ge.u64 %p_done, %rd_coff, %rd_d_bytes; @%p_done bra L_dce;".into());
-            emit_vec_global_load_matching(
-                &mut body,
-                &v_vec[..vlen],
-                "%rd_src_row",
-                "%rd_coff",
-                "%rd_ptr2",
-                spec.io_dtype,
-                spec.io_dtype,
-            );
-            emit_vec_global_load_matching(
-                &mut body,
-                &acc_vec[..vlen],
-                "%rd_ag_row",
-                "%rd_coff",
-                "%rd_ptr2",
-                spec.io_dtype,
-                spec.io_dtype,
-            );
+            load_dot_vec(&mut body, &v_vec[..vlen], "%rd_src_row");
+            load_dot_vec(&mut body, &acc_vec[..vlen], "%rd_ag_row");
             for (&vr, &ag_r) in v_vec[..vlen].iter().zip(&acc_vec[..vlen]) {
                 body.push(format!("fma.rn.f32 %f_acc, {vr}, {ag_r}, %f_acc;"));
             }

@@ -2767,24 +2767,29 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         }
 
         // 5. Block-scaled quantization: MXFP8 on sm_89+, NVFP4 on sm_100a/sm_103a/sm_120a.
+        let bq_base = BlockQuantizeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: true,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: pdl,
+            threads_per_block: 128,
+        };
         if !matches!(sm, TargetSm::Sm80) {
             let mx = emit_block_quantize_ptx(BlockQuantizeSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                format: BlockQuantFormat::MxFp8,
-                transpose: false,
-                tiled_scales: true,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: false,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
                 fused_gated_swiglu: true,
                 keep_activation: true,
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: 128,
+                ..bq_base
             })
             .unwrap();
             check_clean_cubin(
@@ -2802,22 +2807,12 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 ("rows_mxfp8_dual_f16_live", ReductionIoDType::F16, true, false, true),
             ] {
                 let dual = emit_block_quantize_ptx(BlockQuantizeSpec {
-                    target_sm: sm,
                     io_dtype: io_dt,
-                    format: BlockQuantFormat::MxFp8,
-                    transpose: false,
                     tiled_scales: tiled_r,
                     dual_orientation: true,
                     tiled_scales_col: tiled_c,
-                    batched: false,
                     has_live,
-                    rounded_to: None,
-                    dynamic_tensor_scale: false,
-                    fused_gated_swiglu: false,
-                    keep_activation: false,
-                    accurate: false,
-                    uses_pdl: pdl,
-                    threads_per_block: 128,
+                    ..bq_base
                 })
                 .unwrap();
                 check_clean_cubin(
@@ -2833,22 +2828,9 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
         }
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
             let fp4 = emit_block_quantize_ptx(BlockQuantizeSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
                 format: BlockQuantFormat::NvFp4,
                 transpose: true,
-                tiled_scales: true,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: false,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
-                fused_gated_swiglu: false,
-                keep_activation: false,
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: 128,
+                ..bq_base
             })
             .unwrap();
             check_clean_cubin(
@@ -2866,22 +2848,13 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             ] {
                 let fp4_sl = emit_block_quantize_ptx_with_options(
                     BlockQuantizeSpec {
-                        target_sm: sm,
                         io_dtype: ReductionIoDType::F32,
                         format: BlockQuantFormat::NvFp4,
                         transpose,
-                        tiled_scales: true,
-                        dual_orientation: false,
-                        tiled_scales_col: false,
-                        batched: false,
                         has_live: true,
-                        rounded_to: None,
                         dynamic_tensor_scale: true,
-                        fused_gated_swiglu: false,
-                        keep_activation: false,
                         accurate,
-                        uses_pdl: pdl,
-                        threads_per_block: 128,
+                        ..bq_base
                     },
                     BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
                     NvidiaTargetFacts::for_sm(sm).unwrap(),

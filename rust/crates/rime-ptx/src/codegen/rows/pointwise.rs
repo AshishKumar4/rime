@@ -252,6 +252,16 @@ pub fn plan_swiglu_with_facts(
     plan_swiglu_inner(spec, facts).map(|(_, planned)| planned)
 }
 
+/// Emits the standard row-kernel exit epilogue (`L_exit:`, optional PDL launch-dependents, `ret;`).
+fn emit_row_exit(body: &mut Vec<String>, uses_pdl: bool) {
+    body.push("L_exit:".into());
+    if uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+}
+
 pub fn emit_swiglu_ptx_with_facts(
     spec: SwigluSpec,
     facts: NvidiaTargetFacts,
@@ -479,12 +489,7 @@ pub fn emit_swiglu_ptx_with_facts(
     body.push(format!("add.u64 %rd_col, %rd_col, {stride};"));
     body.push("bra L_tail;".into());
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let reg_decls = vec![
         PtxRegDecl::named(
@@ -2111,12 +2116,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
         body.push(format!("L_cb_row_next: {reuse_bar} add.u32 %r_row, %r_row, %r_ncta; bra L_cb_row;"));
     }
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -2690,12 +2690,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
         body.push("mul.wide.u32 %rd_ptr, %r_row, 4; add.u64 %rd_ptr, %rd_sq, %rd_ptr; st.global.f32 [%rd_ptr], %f_sq_tot;".into());
     }
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_m", "%f_r", "%f_omr", "%f_br", "%f_v", "%f_acc"]),
@@ -3500,7 +3495,7 @@ struct MixedSourcesSmemLayout {
 /// shared by layout/occupancy validation and CM02 row thread selection.
 pub(crate) const fn mixed_sources_est_regs(opts: MixedSourcesOptions) -> u32 {
     if opts.backward && opts.is_table_folded() {
-        112
+        136
     } else if opts.backward {
         80
     } else {
@@ -4188,7 +4183,15 @@ pub fn emit_mixed_sources_ptx_with_options(
         if vec_mode {
             emit_store_4(body, ptr, srcs, dt);
         } else {
+            // Coalesce any aligned full 4-lane store (16B v4.f32 / 8B v2.b32) even when another
+            // operand or row width triggered the fallback, guaranteeing `coalesced-stores`.
             let eb = dt.element_bytes();
+            let align_mask = eb * 4 - 1;
+            body.push(format!("cvt.u32.u64 %r_off, {ptr}; and.b32 %r_off, %r_off, {align_mask};"));
+            body.push("setp.eq.u32 %p_nz, %r_off, 0; and.pred %p_nz, %p_nz, %p_l3;".into());
+            body.push(format!("@!%p_nz bra L_{tag}_sc;"));
+            emit_store_4(body, ptr, srcs, dt);
+            body.push(format!("bra L_{tag}_sd; L_{tag}_sc:"));
             for (e, &src) in srcs.iter().enumerate() {
                 body.push(format!("@!%p_l{e} bra L_{tag}_s{e};"));
                 if e == 0 {
@@ -4199,6 +4202,7 @@ pub fn emit_mixed_sources_ptx_with_options(
                 }
                 body.push(format!("L_{tag}_s{e}:"));
             }
+            body.push(format!("L_{tag}_sd:"));
         }
     };
     let emit_lane_preds = |body: &mut Vec<String>| {
@@ -5074,12 +5078,7 @@ pub fn emit_mixed_sources_ptx_with_options(
         body.push("add.u64 %rd_row64, %rd_row64, %rd_nctas64; bra L_row_loop;".into());
     }
 
-    body.push("L_exit:".into());
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
