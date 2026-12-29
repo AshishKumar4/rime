@@ -54,12 +54,16 @@ pub(crate) struct GemmControls {
     pub(crate) requested_tile_k: u32,
     pub(crate) requested_stages: u32,
     pub(crate) requested_splits: u32,
+    pub(crate) explicit: bool,
 }
 
 impl GemmControls {
     /// Appends canonical schedule/execution control attributes for `rime.gemm` / `rime.grouped_gmm`.
     pub(crate) fn push_attrs(&self, attrs: &mut Vec<(String, AttrVal)>, grouped: bool) {
         attrs.push(("persistent".to_owned(), AttrVal::Bool(self.persistent)));
+        if !grouped && self.explicit {
+            attrs.push(("explicit".to_owned(), AttrVal::Bool(true)));
+        }
         if self.uses_pdl {
             attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
         }
@@ -96,6 +100,7 @@ impl Default for GemmControls {
             requested_tile_k: 0,
             requested_stages: 0,
             requested_splits: 0,
+            explicit: false,
         }
     }
 }
@@ -525,6 +530,10 @@ fn parse_plain_product_attrs(
             "requested_tile_k" => controls.requested_tile_k = req_u32(v)?,
             "requested_stages" => controls.requested_stages = req_u32(v)?,
             "requested_splits" if allow_splits => controls.requested_splits = req_u32(v)?,
+            "explicit" if allow_splits && allow_b_kn => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.explicit = *b;
+            }
             "b_layout" => {
                 let AttrVal::Str(s) = v else { return None };
                 b_kn = parse_b_layout_str(s)?;
@@ -1038,6 +1047,7 @@ fn try_fuse_matmul_inner(
             // prologues).
             let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
             let mut any_pro_materialized = false;
+            let mut strictly_dominated_replay = false;
             for (is_a, pro, target_val) in [(true, ca, mm.a_val), (false, cb, mm.b_val)] {
                 let Some(pro) = pro else {
                     continue;
@@ -1057,6 +1067,23 @@ fn try_fuse_matmul_inner(
                 }
                 any_pro_materialized = true;
                 let any_kept = mat_nodes.iter().any(|n| keep.contains(n));
+                if !has_synthetic_a
+                    && options.use_cost_gate
+                    && mat_nodes.iter().all(|n| keep.contains(n))
+                {
+                    let target_b = graph.value_shape(target_val).byte_size().unwrap_or(0);
+                    let replay_b = graph.value_shape(pro.root_val).byte_size().unwrap_or(0)
+                        + pro
+                            .hook
+                            .sides
+                            .iter()
+                            .filter_map(|s| s.value)
+                            .filter_map(|v| graph.value_shape(v).byte_size())
+                            .sum::<u64>();
+                    if replay_b >= target_b {
+                        strictly_dominated_replay = true;
+                    }
+                }
                 if mat_nodes.iter().any(|&n| !keep.contains(&n) && credited_pro_nodes.insert(n)) {
                     for &n in &mat_nodes {
                         if !keep.contains(&n) {
@@ -1086,6 +1113,9 @@ fn try_fuse_matmul_inner(
                         net_eliminated_kernels += 1.0;
                     }
                 }
+            }
+            if strictly_dominated_replay {
+                continue;
             }
             if !ce_materialized && !any_pro_materialized {
                 continue;

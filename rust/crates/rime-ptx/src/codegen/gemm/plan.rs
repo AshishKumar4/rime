@@ -3573,9 +3573,7 @@ pub fn blackwell_epilogue_smem_box(
         let r128 = blackwell_ep_try_row(out_row_bytes, seg_bytes, ep_rows, avail_smem, 128, want_double);
         if r128.0 > 0
             && (matches!(req.output_dtype, GemmOutputDType::F32)
-                || !want_double
-                || r128.1 == 2
-                || seg_bytes == 128)
+                || (want_double && (r128.1 == 2 || seg_bytes == 128)))
         {
             return r128;
         }

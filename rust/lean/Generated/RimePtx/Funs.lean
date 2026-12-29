@@ -21766,7 +21766,44 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
                                           codegen.gemm.plan.blackwell_ep_try_row
                                             out_row_bytes seg_bytes ep_rows
                                             avail_smem 32#u32 want_double
-                                  else ok (i4, i5, i6)
+                                  else
+                                    let b8 ←
+                                      match god with
+                                      | codegen.gemm.plan.GemmOutputDType.F32
+                                        =>
+                                        ok true
+                                      | codegen.gemm.plan.GemmOutputDType.Bf16
+                                        =>
+                                        ok true
+                                      | codegen.gemm.plan.GemmOutputDType.F16
+                                        =>
+                                        ok true
+                                      |
+                                        codegen.gemm.plan.GemmOutputDType.F8E4M3
+                                        =>
+                                        ok false
+                                      | codegen.gemm.plan.GemmOutputDType.MxFp8
+                                        =>
+                                        ok false
+                                      | codegen.gemm.plan.GemmOutputDType.NvFp4
+                                        =>
+                                        ok false
+                                    if b8
+                                    then
+                                      let (i7, i8, i9) ←
+                                        codegen.gemm.plan.blackwell_ep_try_row
+                                          out_row_bytes seg_bytes ep_rows
+                                          avail_smem 64#u32 want_double
+                                      if i7 > 0#u32
+                                      then ok (i7, i8, i9)
+                                      else
+                                        codegen.gemm.plan.blackwell_ep_try_row
+                                          out_row_bytes seg_bytes ep_rows
+                                          avail_smem 32#u32 want_double
+                                    else
+                                      codegen.gemm.plan.blackwell_ep_try_row
+                                        out_row_bytes seg_bytes ep_rows
+                                        avail_smem 32#u32 want_double
                               else
                                 let b7 ←
                                   match god with
@@ -22020,7 +22057,40 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
                                         codegen.gemm.plan.blackwell_ep_try_row
                                           out_row_bytes seg_bytes ep_rows
                                           avail_smem 32#u32 want_double
-                                else ok (i4, i5, i6)
+                                else
+                                  let b8 ←
+                                    match god with
+                                    | codegen.gemm.plan.GemmOutputDType.F32 =>
+                                      ok true
+                                    | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                                      ok true
+                                    | codegen.gemm.plan.GemmOutputDType.F16 =>
+                                      ok true
+                                    | codegen.gemm.plan.GemmOutputDType.F8E4M3
+                                      =>
+                                      ok false
+                                    | codegen.gemm.plan.GemmOutputDType.MxFp8
+                                      =>
+                                      ok false
+                                    | codegen.gemm.plan.GemmOutputDType.NvFp4
+                                      =>
+                                      ok false
+                                  if b8
+                                  then
+                                    let (i7, i8, i9) ←
+                                      codegen.gemm.plan.blackwell_ep_try_row
+                                        out_row_bytes seg_bytes ep_rows
+                                        avail_smem 64#u32 want_double
+                                    if i7 > 0#u32
+                                    then ok (i7, i8, i9)
+                                    else
+                                      codegen.gemm.plan.blackwell_ep_try_row
+                                        out_row_bytes seg_bytes ep_rows
+                                        avail_smem 32#u32 want_double
+                                  else
+                                    codegen.gemm.plan.blackwell_ep_try_row
+                                      out_row_bytes seg_bytes ep_rows
+                                      avail_smem 32#u32 want_double
                             else
                               let b7 ←
                                 match god with
@@ -22281,7 +22351,40 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
                                         codegen.gemm.plan.blackwell_ep_try_row
                                           out_row_bytes seg_bytes ep_rows
                                           avail_smem 32#u32 want_double
-                                else ok (i4, i5, i6)
+                                else
+                                  let b7 ←
+                                    match god with
+                                    | codegen.gemm.plan.GemmOutputDType.F32 =>
+                                      ok true
+                                    | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                                      ok true
+                                    | codegen.gemm.plan.GemmOutputDType.F16 =>
+                                      ok true
+                                    | codegen.gemm.plan.GemmOutputDType.F8E4M3
+                                      =>
+                                      ok false
+                                    | codegen.gemm.plan.GemmOutputDType.MxFp8
+                                      =>
+                                      ok false
+                                    | codegen.gemm.plan.GemmOutputDType.NvFp4
+                                      =>
+                                      ok false
+                                  if b7
+                                  then
+                                    let (i7, i8, i9) ←
+                                      codegen.gemm.plan.blackwell_ep_try_row
+                                        out_row_bytes seg_bytes ep_rows
+                                        avail_smem 64#u32 want_double
+                                    if i7 > 0#u32
+                                    then ok (i7, i8, i9)
+                                    else
+                                      codegen.gemm.plan.blackwell_ep_try_row
+                                        out_row_bytes seg_bytes ep_rows
+                                        avail_smem 32#u32 want_double
+                                  else
+                                    codegen.gemm.plan.blackwell_ep_try_row
+                                      out_row_bytes seg_bytes ep_rows
+                                      avail_smem 32#u32 want_double
                             else
                               let b6 ←
                                 match god with
@@ -22522,7 +22625,37 @@ def codegen.gemm.plan.blackwell_epilogue_smem_box
                                       codegen.gemm.plan.blackwell_ep_try_row
                                         out_row_bytes seg_bytes ep_rows
                                         avail_smem 32#u32 want_double
-                              else ok (i4, i5, i6)
+                              else
+                                let b7 ←
+                                  match god with
+                                  | codegen.gemm.plan.GemmOutputDType.F32 =>
+                                    ok true
+                                  | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                                    ok true
+                                  | codegen.gemm.plan.GemmOutputDType.F16 =>
+                                    ok true
+                                  | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                                    ok false
+                                  | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                                    ok false
+                                if b7
+                                then
+                                  let (i7, i8, i9) ←
+                                    codegen.gemm.plan.blackwell_ep_try_row
+                                      out_row_bytes seg_bytes ep_rows
+                                      avail_smem 64#u32 want_double
+                                  if i7 > 0#u32
+                                  then ok (i7, i8, i9)
+                                  else
+                                    codegen.gemm.plan.blackwell_ep_try_row
+                                      out_row_bytes seg_bytes ep_rows
+                                      avail_smem 32#u32 want_double
+                                else
+                                  codegen.gemm.plan.blackwell_ep_try_row
+                                    out_row_bytes seg_bytes ep_rows avail_smem
+                                    32#u32 want_double
                           else
                             let b6 ←
                               match god with

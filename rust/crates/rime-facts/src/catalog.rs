@@ -1953,7 +1953,6 @@ fn build_sku_from_pinned_facts(
         }
         "b300" => {
             let b200_clocks = b200_to_b300_clock_scale();
-            let (fixed, launch, handoff) = B200_MEASURED_OVERHEAD;
             spec.device_kind = "NVIDIA B300".into();
             spec.dense_peaks = peaks_map(&[(
                 "NVIDIA B300",
@@ -1965,17 +1964,6 @@ fn build_sku_from_pinned_facts(
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
             spec.host_links = links_map(&[("NVIDIA B300", 64e9), ("NVIDIA GB300", 450e9)]);
-            spec.measured = BTreeMap::from([(
-                "NVIDIA B300".into(),
-                Measured {
-                    fixed: Some(fixed),
-                    bytes_per_second: facts.dram_stream_bytes_per_sec,
-                    launch: Some(launch),
-                    handoff: Some(handoff),
-                    loaded_clock: Some(B200_LOADED_CLOCK_HZ / b200_clocks),
-                    ..Measured::default()
-                },
-            )]);
             spec.clocked = BTreeMap::from([(
                 "NVIDIA B300".into(),
                 scale_clocked_for_b300(&b200_clocked(), b200_clocks),
@@ -2062,17 +2050,6 @@ fn build_sku_from_pinned_facts(
             ),
             ProvenanceDep::ClockedGatherScaledByClock,
         );
-        for (field, dep, unit, desc) in [
-            ("measured.fixed", ProvenanceDep::MeasuredFixed, UnitKind::Seconds, "B200 fixed kernel overhead carried to B300 pending native B300 capture"),
-            ("measured.launch", ProvenanceDep::MeasuredLaunch, UnitKind::Seconds, "B200 host launch overhead carried to B300 pending native B300 capture"),
-            ("measured.handoff", ProvenanceDep::MeasuredHandoff, UnitKind::Seconds, "B200 inter-kernel handoff overhead carried to B300 pending native B300 capture"),
-            ("measured.loaded_clock", ProvenanceDep::MeasuredLoadedClock, UnitKind::Hertz, "B200 under-load SM clock scaled by B300/B200 boost clock ratio pending native B300 capture"),
-        ] {
-            push_bound(
-                prov(field, ProvenanceKind::Inferred, "NVIDIA B200", unit, desc),
-                dep,
-            );
-        }
     } else if sku == "h100" {
         push_bound(
             prov(

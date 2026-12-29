@@ -3230,15 +3230,20 @@ fn build_gmm_weight_only(
     body.push("and.b32 %r_pr_half, %r_ln, 3;".into());
     body.push("shl.b32 %r_pr, %r_pr_half, 1;".into());
     body.push(format!("mul.lo.u32 %r_wn, %r_wn_idx, {warp_n};"));
-    let a_swz_mask = a_row_bytes / 16 - 1;
+    let a_layout = StageLayout::swizzled(a_row_bytes);
     body.push("and.b32 %r_l0, %r_ln, 15;".into());
     body.push("and.b32 %r_l1, %r_ln, 16;".into());
     body.push(format!("mad.lo.u32 %r_la, %r_l0, {a_row_bytes}, %r_l1;"));
     if warps_m == 2 {
         body.push(format!("mad.lo.u32 %r_la, %r_wm_off, {a_row_bytes}, %r_la;"));
     }
-    body.push(format!("and.b32 %r_l1, %r_l0, {a_swz_mask};"));
-    body.push("shl.b32 %r_l1, %r_l1, 4;".into());
+    match a_layout {
+        StageLayout::Swizzled { row_shl, byte_mask } => {
+            body.push(format!("shl.b32 %r_l1, %r_l0, {row_shl};"));
+            body.push(format!("and.b32 %r_l1, %r_l1, {byte_mask};"));
+        }
+        _ => body.push("mov.u32 %r_l1, 0;".into()),
+    }
     if async_scales {
         // 8B `cp.async.ca` async scale staging is legal whenever `k_blks` and `sfb_all` are 8-byte
         // aligned (`K % 128 == 0` for NVFP4; `K % 256 == 0` for MXFP8).
@@ -3380,7 +3385,7 @@ fn build_gmm_weight_only(
                 "%r_kbytes",
                 "%r_koff",
                 a_src,
-                StageLayout::Swizzled { mask: a_swz_mask },
+                a_layout,
                 &format!("WMA_{itag}"),
             );
             // 2. Stage `W_codes[tile_n, w_row_tile_bytes]` (`u8`) via 16B `cp.async.cg`.

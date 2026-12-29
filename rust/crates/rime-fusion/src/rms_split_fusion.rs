@@ -1355,6 +1355,9 @@ fn match_existing_product(
             "requested_tile_k" => requested_tile_k = req_u32(v)?,
             "requested_stages" => requested_stages = req_u32(v)?,
             "requested_splits" => requested_splits = req_u32(v)?,
+            "explicit" if matches!(kind, GemmKernelKind::Dense) => {
+                let AttrVal::Bool(_) = v else { return None };
+            }
             _ => return None,
         }
     }

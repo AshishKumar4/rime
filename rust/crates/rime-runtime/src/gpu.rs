@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_int, c_void};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{
@@ -17,6 +17,23 @@ use crate::tensor::contract;
 pub use crate::workspace::WorkspaceMemory;
 use crate::workspace::{MemoryTracker, Workspace};
 use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Tensor};
+
+/// CUDA driver version that introduced `CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE` (CUDA 12.9).
+pub const CHILD_GRAPH_MOVE_CUDA_VERSION: i32 = 12_090;
+
+/// Returns the live CUDA driver version (`major * 1000 + minor * 10`, e.g. `13000` for CUDA 13.0),
+/// cached once after the first successful query.
+pub fn driver_version() -> Result<i32, DriverError> {
+    static VERSION: OnceLock<i32> = OnceLock::new();
+    if let Some(&version) = VERSION.get() {
+        return Ok(version);
+    }
+    let mut version: c_int = 0;
+    // SAFETY: `version` is a valid out-pointer for `cuDriverGetVersion`.
+    unsafe { sys::cuDriverGetVersion(&mut version) }.result()?;
+    let _ = VERSION.set(version);
+    Ok(version)
+}
 
 /// A CUDA device: its context, the memory pool [`Tensor`]s are allocated from, and a thread that lets go of
 /// what was dropped before the device was done with it.

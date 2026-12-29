@@ -22,7 +22,7 @@ from tools.ci.plan import (
     unread,
 )
 from tools.ci import source_times
-from tools.ci.setup_env import build_env_and_path
+from tools.ci.setup_env import build_env_and_path, stage_cuda_headers
 from tools.ci.test_bundle import (
     collect_active_cargo_hashes,
     pack_bundle,
@@ -309,13 +309,27 @@ class CiMatrixDerivationTests(TestCase):
             venv_py.symlink_to(base_py)
 
             zig_dir = root / "ci-venv" / "lib" / "python3.12" / "site-packages" / "ziglang"
+            site = root / "ci-venv" / "lib" / "python3.12" / "site-packages"
+            for sub, hdr in (("cuda_runtime", "cuda.h"), ("cuda_nvcc", "crt/host_defines.h"), ("curand", "curand.h")):
+                target = site / "nvidia" / sub / "include" / hdr
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("#define CUDA_VERSION 12080\n", encoding="utf-8")
+            cuda_dir = stage_cuda_headers(site, root / "cuda-12.8")
+            self.assertTrue((cuda_dir / "include" / "cuda.h").is_file())
+            self.assertTrue((cuda_dir / "include" / "curand.h").is_file())
+            self.assertTrue((cuda_dir / "include" / "crt" / "host_defines.h").is_file())
+            clang_dir = site / "clang" / "native"
             env_lines, path_entries = build_env_and_path(
                 mode="packages",
                 venv_python=venv_py,
                 rust_home=root / "rust-home",
                 zig_dir=zig_dir,
+                cuda_toolkit=cuda_dir,
+                libclang_dir=clang_dir,
             )
             self.assertIn(f"PYO3_PYTHON={venv_py}", env_lines)
+            self.assertIn(f"CUDA_TOOLKIT_PATH={cuda_dir}", env_lines)
+            self.assertIn(f"LIBCLANG_PATH={clang_dir}", env_lines)
             self.assertNotIn(str(base_py), "\n".join(env_lines))
             self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
             self.assertNotIn(str(base_bin), path_entries)

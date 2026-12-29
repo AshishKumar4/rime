@@ -11062,22 +11062,26 @@ mod tests {
                 uses_pdl: false,
                 ..base_stage4_req()
             };
-            let plan = derive_gemm_plan(req, facts).unwrap();
-            assert_eq!(plan.tile_m, 16);
-            assert_eq!(plan.tile_n, 64);
-            let k = emit_grouped_gmm_ptx_with_facts(
-                GroupedGemmSpec {
-                    target_sm,
-                    req,
-                    b_kn: false,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
+            let gspec = GroupedGemmSpec {
+                target_sm,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let plan = super::grouped::plan_grouped_gmm_called(
+                gspec,
                 facts,
+                super::grouped::GroupedCall::default(),
             )
+            .unwrap()
+            .launch_plan
             .unwrap();
+            assert_eq!(plan.tile_m, 16);
+            assert!(matches!(plan.tile_n, 32 | 64), "unexpected tile_n={}", plan.tile_n);
+            let k = emit_grouped_gmm_ptx_with_facts(gspec, facts).unwrap();
             let res = run_ptx_grid(
                 &k.ptx_text,
                 [plan.active_ctas, 1],
@@ -11344,20 +11348,24 @@ mod tests {
         ) -> (GeneratedKernel, GemmLaunchPlan, Vec<Vec<u8>>) {
             use crate::codegen::machine::launch::{ParamVal, bf16_bytes, run_ptx_grid, s32_bytes};
             let (a, w_codes, offsets, w_scales) = inputs;
-            let plan = derive_gemm_plan(req, facts).unwrap();
-            let kern = emit_grouped_gmm_ptx_with_facts(
-                GroupedGemmSpec {
-                    target_sm,
-                    req,
-                    b_kn: false,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act,
-                },
+            let gspec = GroupedGemmSpec {
+                target_sm,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act,
+            };
+            let plan = super::grouped::plan_grouped_gmm_called(
+                gspec,
                 facts,
+                super::grouped::GroupedCall::default(),
             )
+            .unwrap()
+            .launch_plan
             .unwrap();
+            let kern = emit_grouped_gmm_ptx_with_facts(gspec, facts).unwrap();
             let out_cols = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n } as usize;
             let out_eb = req.output_dtype.element_bytes() as usize;
             let m_src = (a.len() / req.k as usize) as u32;
@@ -12344,7 +12352,7 @@ mod tests {
                 "B300 {m}x{k}x{n} b_kn={b_kn} must keep cl in {{cta_group, 2*cta_group}}: {plan:?}"
             );
             assert!(
-                plan.tile_n >= min_tn && plan.tile_k <= 128 && plan.stages >= 2,
+                plan.tile_n >= min_tn && plan.tile_k <= 256 && plan.stages >= 2,
                 "B300 {m}x{k}x{n} b_kn={b_kn} collapsed to skinny/deep tile: {plan:?}"
             );
             if m == 64 && k == 12288 && n == 4096 {
@@ -12855,10 +12863,11 @@ mod tests {
         let bw_k = emit_stage4_gemm_ptx_with_facts(bw_few, sm100).expect("Blackwell few-row A-box kernel");
         let tmap_a = bw_k.formal_abi.tma_expectations.iter().find(|t| t.param_index == 0).unwrap();
         assert_eq!(tmap_a.box_dim[1], 8, "Blackwell dense A-box clamps to req.m=8");
-        let bw_req8 = base_req(GemmKernelKind::Dense, 8, 4096, 4096, 1);
-        let bw_req64 = base_req(GemmKernelKind::Dense, 64, 4096, 4096, 1);
+        let bw_req8 = base_req(GemmKernelKind::Dense, 8, 128, 8192, 1);
+        let bw_req64 = base_req(GemmKernelKind::Dense, 64, 128, 8192, 1);
         let bw_p8 = derive_gemm_plan(bw_req8, sm100).unwrap();
         let bw_p64 = derive_gemm_plan(bw_req64, sm100).unwrap();
+        assert_eq!(super::persistent::dense_a_box_rows(&bw_req8, &bw_p8), 8);
         let s8 = gemm_product_seconds(&bw_req8, &bw_p8, &sm100, false, super::hooked::Hooks::default(), false).unwrap().unwrap();
         let s64 = gemm_product_seconds(&bw_req64, &bw_p64, &sm100, false, super::hooked::Hooks::default(), false).unwrap().unwrap();
         assert!(s8 < s64, "Blackwell A-box pricing should price 8 rows ({s8}) below 64 rows ({s64})");

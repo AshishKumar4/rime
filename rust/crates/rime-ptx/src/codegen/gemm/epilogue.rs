@@ -1609,10 +1609,34 @@ pub enum StageLayout {
     Rows,
     /// The tensor cores' core matrices: 8 rows of 16 bytes together (LBO 128, SBO eight rows).
     CoreMatrix,
-    /// Each row whole after the last, its 16-byte pieces swizzled by its row (piece `p` of row `r` at piece
-    /// `p ^ (r & mask)`): the same piece of eight rows in eight distinct banks where a row holds eight pieces or
-    /// more, as `ldmatrix.trans` reads an N-minor B (`NMinorB`).
-    Swizzled { mask: u32 },
+    /// Each row whole after the last, its 16-byte pieces swizzled by its row:
+    /// byte offset `off ^= (row << row_shl) & byte_mask` (matching `recurrence/chunk_bwd.rs::bank_bits`),
+    /// placing the same piece of eight rows in eight distinct 16-byte bank groups for every `row_bytes`
+    /// divisible by 32 (including 32B/64B pitches and `NMinorB` `ldmatrix.trans`).
+    Swizzled { row_shl: u32, byte_mask: u32 },
+}
+
+impl StageLayout {
+    /// Bank-conflict-free SMEM row swizzle for any `row_bytes` divisible by 16:
+    /// - `16B`: already hits all 8 bank groups across 8 rows (`Rows`)
+    /// - `32B` (`sector_bits=1`): `row_shl = 2, byte_mask = 0x10` (`(r >> 2) & 1`)
+    /// - `64B`/`192B` (`sector_bits=2`): `row_shl = 3, byte_mask = 0x30` (`(r >> 1) & 3`)
+    /// - `128B`/`256B`/`384B`/`512B` (`sector_bits=3`): `row_shl = 4, byte_mask = 0x70` (`r & 7`)
+    pub(crate) const fn swizzled(row_bytes: u32) -> Self {
+        if !row_bytes.is_multiple_of(16) || row_bytes == 0 {
+            return Self::Rows;
+        }
+        let sector_bits = (row_bytes / 16).trailing_zeros();
+        let bits = if sector_bits > 3 { 3 } else { sector_bits };
+        if bits == 0 {
+            Self::Rows
+        } else {
+            Self::Swizzled {
+                row_shl: bits + 1,
+                byte_mask: ((1u32 << bits) - 1) << 4,
+            }
+        }
+    }
 }
 
 /// Copies the row-major tile `[tile_rows, tile_k]` from global memory to `[sbase + smem_off .. +total_bytes]` in shared
@@ -1645,21 +1669,23 @@ pub fn emit_stage_rowmajor_tile_to_smem(
 }
 
 /// Bank-conflict-free SMEM swizzle for non-TMA `mma.sync` row-major stages:
-/// returns `(StageLayout::Swizzled { mask }, shift)` for power-of-two `row_bytes ∈ {32, 64, 128, 256}`,
-/// else `(StageLayout::Rows, 0)`. Matches [`emit_mma_sync_row_swizzle`] bit-for-bit.
+/// returns `(StageLayout::Swizzled { row_shl, byte_mask }, offset_shr)` for power-of-two
+/// `row_bytes ∈ {32, 64, 128, 256}`, else `(StageLayout::Rows, 0)`. Matches [`emit_mma_sync_row_swizzle`] bit-for-bit.
 pub(crate) const fn mma_sync_row_swizzle(row_bytes: u32) -> (StageLayout, u32) {
     match row_bytes {
-        32 => (StageLayout::Swizzled { mask: 1 }, 1),
-        64 => (StageLayout::Swizzled { mask: 3 }, 2),
-        128 => (StageLayout::Swizzled { mask: 7 }, 3),
-        256 => (StageLayout::Swizzled { mask: 7 }, 4),
+        32 | 64 | 128 | 256 => match StageLayout::swizzled(row_bytes) {
+            layout @ StageLayout::Swizzled { row_shl, .. } => {
+                (layout, row_bytes.trailing_zeros() - row_shl)
+            }
+            _ => (StageLayout::Rows, 0),
+        },
         _ => (StageLayout::Rows, 0),
     }
 }
 
 /// Applies the inverse SMEM swizzle on `offset` for `ldmatrix` in `mma.sync` kernels:
 /// TMA operands use [`emit_tma_swizzle`]; non-TMA `StageLayout::Swizzled` operands apply
-/// `offset ^= ((offset >> shift) & (mask << 4))`.
+/// `offset ^= ((offset >> shift) & byte_mask)`.
 pub(crate) fn emit_mma_sync_row_swizzle(
     body: &mut Vec<String>,
     offset: &str,
@@ -1670,9 +1696,9 @@ pub(crate) fn emit_mma_sync_row_swizzle(
 ) {
     if uses_tma {
         crate::codegen::tma::emit_tma_swizzle(body, offset, tmp, tma_swizzle);
-    } else if let (StageLayout::Swizzled { mask }, shift) = row_layout {
+    } else if let (StageLayout::Swizzled { byte_mask, .. }, shift) = row_layout {
         body.push(format!("shr.u32 {tmp}, {offset}, {shift};"));
-        body.push(format!("and.b32 {tmp}, {tmp}, {};", mask << 4));
+        body.push(format!("and.b32 {tmp}, {tmp}, {byte_mask};"));
         body.push(format!("xor.b32 {offset}, {offset}, {tmp};"));
     }
 }
@@ -1754,11 +1780,11 @@ pub(crate) fn emit_stage_rows(
                 body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
                 body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
             }
-            if let StageLayout::Swizzled { mask } = layout {
-                // A row's pieces swizzled by its row (`StageLayout::Swizzled`): `off` with its piece's low bits
-                // flipped by the row's, the row still whole after the last.
-                body.push(format!("and.b32 %r_dst, %r_lr, {mask};"));
-                body.push("shl.b32 %r_dst, %r_dst, 4;".into());
+            if let StageLayout::Swizzled { row_shl, byte_mask } = layout {
+                // Bank-conflict-free row swizzle (`off ^ ((row << row_shl) & byte_mask)`):
+                // keeps each 16B piece inside its own row while spreading 8 rows across 8 bank groups.
+                body.push(format!("shl.b32 %r_dst, %r_lr, {row_shl};"));
+                body.push(format!("and.b32 %r_dst, %r_dst, {byte_mask};"));
                 body.push("xor.b32 %r_dst, %r_dst, %r_off;".into());
                 body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
                 if smem_off > 0 {
@@ -2062,10 +2088,9 @@ impl NMinorB {
         self.tile_n * 2
     }
 
-    /// The row bits a piece is swizzled by: the largest of eight a row's pieces hold whole runs of.
-    const fn mask(self) -> u32 {
-        let run = (self.row_bytes() / 16).isolate_lowest_one();
-        (if run > 8 { 8 } else { run }) - 1
+    /// Bank-conflict-free SMEM row swizzle matching `emit_stage_rows`.
+    const fn layout(self) -> StageLayout {
+        StageLayout::swizzled(self.row_bytes())
     }
 
     /// Registers the stage uses beside the kernel's.
@@ -2099,7 +2124,7 @@ impl NMinorB {
             gptr,
             ("%r_nb_row", "%r_nb_col"),
             TileRowSource::Direct { base_row: k_start, row_lim: k },
-            StageLayout::Swizzled { mask: self.mask() },
+            self.layout(),
             if self.aligned { Copies::Either } else { Copies::Elements },
             tag,
         );
@@ -2109,7 +2134,18 @@ impl NMinorB {
     /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
     pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
         body.push("and.b32 %r_nb_lk, %r_tid, 15;".into());
-        body.push(format!("and.b32 %r_nb_lx, %r_nb_lk, {};", self.mask()));
+        match self.layout() {
+            StageLayout::Swizzled { row_shl, byte_mask } => {
+                let row_shift = 4 - row_shl;
+                if row_shift > 0 {
+                    body.push(format!("shr.u32 %r_nb_lx, %r_nb_lk, {row_shift};"));
+                    body.push(format!("and.b32 %r_nb_lx, %r_nb_lx, {};", byte_mask >> 4));
+                } else {
+                    body.push(format!("and.b32 %r_nb_lx, %r_nb_lk, {};", byte_mask >> 4));
+                }
+            }
+            _ => body.push("mov.u32 %r_nb_lx, 0;".into()),
+        }
         body.push(format!("mul.lo.u32 %r_nb_lk, %r_nb_lk, {};", self.row_bytes()));
         body.push(format!("mul.lo.u32 %r_nb_wp, {warp_col}, {};", self.warp_n / 8));
     }
@@ -2916,4 +2952,54 @@ pub fn emit_gelu_f32(
         body.push(format!("fma.rn.f32 {sd}, %f_hk_t0, %f_hk_t1, %f_hk_sig;"));
     }
     body.push(format!("mul.f32 {dst}, {src}, %f_hk_sig;"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StageLayout, mma_sync_row_swizzle};
+
+    #[test]
+    fn non_tma_row_swizzle_is_bank_conflict_free_and_self_inverse() {
+        for row_bytes in [16u32, 32, 64, 128, 192, 256, 384, 512] {
+            let layout = StageLayout::swizzled(row_bytes);
+            let pieces = row_bytes / 16;
+            for piece in 0..pieces {
+                let mut banks = [false; 8];
+                for row in 0..16u32 {
+                    let raw = row * row_bytes + piece * 16;
+                    let swizzled = match layout {
+                        StageLayout::Swizzled { row_shl, byte_mask } => {
+                            raw ^ ((row << row_shl) & byte_mask)
+                        }
+                        StageLayout::Rows => raw,
+                        StageLayout::CoreMatrix => unreachable!(),
+                    };
+                    // Stays inside the same row and 16B-aligned.
+                    assert_eq!(swizzled / row_bytes, row, "row_bytes={row_bytes} row={row} piece={piece}");
+                    assert_eq!(swizzled % 16, 0);
+                    // Producer and offset-based reader (`mma_sync_row_swizzle`) agree bit-for-bit.
+                    if matches!(row_bytes, 32 | 64 | 128 | 256) {
+                        let (r_layout, shift) = mma_sync_row_swizzle(row_bytes);
+                        assert_eq!(r_layout, layout);
+                        if let StageLayout::Swizzled { byte_mask, .. } = r_layout {
+                            let reader = raw ^ ((raw >> shift) & byte_mask);
+                            assert_eq!(reader, swizzled, "row_bytes={row_bytes} row={row} piece={piece}");
+                            let inv = swizzled ^ ((swizzled >> shift) & byte_mask);
+                            assert_eq!(inv, raw, "row_bytes={row_bytes} row={row} piece={piece}");
+                        }
+                    }
+                    // Each 8-row `ldmatrix` half hits 8 distinct 16B bank groups (0..8).
+                    if row < 8 {
+                        let bank_group = ((swizzled / 16) % 8) as usize;
+                        assert!(
+                            !banks[bank_group],
+                            "bank conflict at row_bytes={row_bytes} piece={piece} row={row} group={bank_group}",
+                        );
+                        banks[bank_group] = true;
+                    }
+                }
+                assert!(banks.iter().all(|&b| b), "row_bytes={row_bytes} piece={piece} missed banks");
+            }
+        }
+    }
 }
