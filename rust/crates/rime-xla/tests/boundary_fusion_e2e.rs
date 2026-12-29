@@ -491,8 +491,9 @@ fn stage5_column_factorized_residual_norm_existing_product_and_multi_transpose_e
         assert_eq!(rep.operands.len(), 6, "4 base + [1024, 4] block side + [2048] periodic side");
         assert_eq!(rep.operands[4].composite_dims, vec![1024, 4]);
         assert_eq!(rep.operands[5].composite_dims, vec![2048]);
-        assert!(rep.results[0].value.is_none(), "private dx slot should be auxiliary");
-        assert_eq!(rep.results[2].value, Some(out));
+        assert!(rep.attrs.iter().any(|(k, v)| k == "omit_dx" && *v == AttrVal::Bool(true)));
+        assert_eq!(rep.results.len(), 2, "omit_dx drops private dx slot -> [dw_partials, out]");
+        assert_eq!(rep.results[1].value, Some(out));
         compile_admitted_replacement(target, rep);
 
         // 1b. `Reshape(Broadcast([2048] -> [1024, 4, 2048], dims=[2])) -> [1024, 8192]` uses the
