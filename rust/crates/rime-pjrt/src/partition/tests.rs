@@ -3377,10 +3377,10 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
                     let s = match case {
                         "unrelated_stays_late" => m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN)),
                         "barrier_gated_no_hoist" => {
-                            let raw = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
-                            let fenced = m.value(Element::S32, &[]);
-                            m.node(0, Op::Barrier, &[raw], vec![fenced]);
-                            fenced
+                            let fenced = m.value(Element::S32, &[2, 1]);
+                            m.node(0, Op::Barrier, &[s1_in], vec![fenced]);
+                            let kept = m.op(0, Op::Constrain(sh0.clone()), &[fenced], (Element::S32, &[2, 1]));
+                            m.reduce(0, kept, &[0, 1], Binary::Maximum, i64::from(i32::MIN))
                         }
                         "oversized_ancestor_no_hoist" => {
                             m.reduce(0, b, &[0, 1], Binary::Maximum, i64::from(i32::MIN))
