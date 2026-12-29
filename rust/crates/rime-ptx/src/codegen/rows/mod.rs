@@ -7300,6 +7300,11 @@ mod tests {
                         let tol_o1 = 2.5e-2 * exp_o1.abs().max(1.0);
                         assert!(((o1f[idx] as f64) - exp_o1).abs() < tol_o1, "hko1 fast [{r},{j}]");
                         assert!(((o1s[idx] as f64) - exp_o1).abs() < tol_o1, "hko1 sca [{r},{j}]");
+                        // Exact BF16-rounded `dx` check: `hko1` must equal each path's stored BF16 `dx * rsc[r]`.
+                        if let (Some(df), Some(ds)) = (dx_fast.as_ref(), dx_sca.as_ref()) {
+                            assert_eq!(o1f[idx].to_bits(), (df[idx] * rsc[r]).to_bits(), "hko1 fast exact bf16(dx)*rsc [{r},{j}]");
+                            assert_eq!(o1s[idx].to_bits(), (ds[idx] * rsc[r]).to_bits(), "hko1 sca exact bf16(dx)*rsc [{r},{j}]");
+                        }
                     }
                 }
             }
