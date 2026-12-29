@@ -6481,8 +6481,10 @@ mod tests {
         let dhf: Vec<f32> = (0..ROWS * dk * dv).map(|_| (draw() - 0.5) as f32 * 0.25).collect();
 
         let launch = |kernel: &GeneratedKernel, grid: [u32; 3], names: &[&str], bufs: Vec<Vec<u8>>| {
-            let mut params = bind_head_tma_params(kernel, names);
-            params.extend([("p_batch", ParamVal::U32(BATCH as u32)), ("p_seq", ParamVal::U32(t as u32))]);
+            let mut raw: Vec<(&str, ParamVal)> =
+                names.iter().enumerate().map(|(i, &name)| (name, ParamVal::Buf(i))).collect();
+            raw.extend([("p_batch", ParamVal::U32(BATCH as u32)), ("p_seq", ParamVal::U32(t as u32))]);
+            let params = bind_head_tma_params(kernel, &raw);
             run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, bufs).buffers
         };
         let assert_close = |label: &str, got: &[f32], want: &[f32], tol: f32| {
@@ -6536,8 +6538,8 @@ mod tests {
                     }
                 }
             }
-            let with_table = |names: &[&str], mut bufs: Vec<Vec<u8>>| {
-                let mut n: Vec<&str> = names.to_vec();
+            let with_table = |names: &[&'static str], mut bufs: Vec<Vec<u8>>| -> (Vec<&'static str>, Vec<Vec<u8>>) {
+                let mut n: Vec<&'static str> = names.to_vec();
                 if packed {
                     n.push("p_chunks");
                     bufs.push(table_bytes.clone());
