@@ -2028,7 +2028,7 @@ impl PeerKernels {
     fn send(
         &self,
         layout: &Layout,
-        piece: &Piece,
+        piece: &crate::step::Piece,
         table: Option<u64>,
         skip: u64,
         [own, ranks]: [u32; 2],
