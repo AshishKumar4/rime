@@ -1025,6 +1025,14 @@ fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads:
         format!("div.u32 %r_q_tiles, %r_q_tiles, {tokens};"),
         format!("mul.lo.u32 %r_tiles, %r_q_tiles, {};", spec.bwd_gqa_group()),
     ]);
+    if TileWalkOrder::of(spec) == TileWalkOrder::CyclicFull {
+        // Precompute `%r_bid_kv_blk % max(%r_q_tiles, 1)` once in the prologue so hot Q-tile
+        // cyclic wrapping uses 3-instruction `emit_mod_once` instead of a runtime `rem.u32`.
+        body.extend([
+            "max.u32 %r_cyc_off, %r_q_tiles, 1;".into(),
+            "rem.u32 %r_cyc_off, %r_bid_kv_blk, %r_cyc_off;".into(),
+        ]);
+    }
 }
 
 /// Whether `bwd` skips empty query tiles by scanning `spans.bits` in 32-tile chunks.
@@ -1302,7 +1310,9 @@ enum TileWalkOrder {
 
 impl TileWalkOrder {
     fn of(spec: &AttentionCodegenSpec) -> Self {
-        if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
+        if spec.walks_keys() || spec.surface.deterministic || spec.surface.spans.is_some() {
+            Self::Forward
+        } else if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
             Self::CyclicFull
         } else if spec.walk_mask() == AttentionMask::Causal {
             Self::ReverseCausal
@@ -1310,6 +1320,15 @@ impl TileWalkOrder {
             Self::Forward
         }
     }
+}
+
+/// Computes `dst = src % limit` without `rem.u32` when `0 <= src < 2 * limit`.
+fn emit_mod_once(body: &mut Vec<String>, dst: &str, src: &str, limit: &str, pred: &str, tmp: &str) {
+    body.extend([
+        format!("setp.ge.u32 {pred}, {src}, {limit};"),
+        format!("sub.u32 {tmp}, {src}, {limit};"),
+        format!("selp.u32 {dst}, {tmp}, {src}, {pred};"),
+    ]);
 }
 
 /// Maps logical query-tile index `qt` (`0..%r_q_tiles`) to its walked query token offset in `dst`
@@ -1327,18 +1346,9 @@ fn emit_walk_q_origin(
             body.push(format!("mad.lo.u32 {dst}, {qt}, {tokens}, %r_q0;"));
         }
         TileWalkOrder::CyclicFull => {
-            if dst != qt && spec.block_kv.is_power_of_two() {
-                body.extend([
-                    format!("shr.u32 {dst}, %r_kv_base, {};", spec.block_kv.trailing_zeros()),
-                    format!("add.u32 {dst}, {dst}, {qt};"),
-                ]);
-            } else {
-                body.push(format!("add.u32 {dst}, {qt}, %r_bid_kv_blk;"));
-            }
-            body.extend([
-                format!("rem.u32 {dst}, {dst}, %r_q_tiles;"),
-                format!("mad.lo.u32 {dst}, {dst}, {tokens}, %r_q0;"),
-            ]);
+            body.push(format!("add.u32 {dst}, {qt}, %r_cyc_off;"));
+            emit_mod_once(body, dst, dst, "%r_q_tiles", "%p_cyc", "%r_cyc_tmp");
+            body.push(format!("mad.lo.u32 {dst}, {dst}, {tokens}, %r_q0;"));
         }
         TileWalkOrder::ReverseCausal => {
             body.extend([
@@ -1903,19 +1913,22 @@ fn emit_query_ring(
     } else {
         Copies::CpAsync { tensor_cores: false }
     };
-    let walk_order = if !uses_tma
-        && !spec.walks_keys()
-        && !spec.surface.deterministic
-        && spec.surface.spans.is_none()
-    {
+    let walk_order = if !uses_tma {
         TileWalkOrder::of(spec)
     } else {
         TileWalkOrder::Forward
     };
+    let wrap_walk_tile = |body: &mut Vec<String>, dst: &str, src: &str| {
+        if walks.len() == 2 {
+            emit_mod_once(body, dst, src, "%r_tiles", "%p_cyc", "%r_cyc_tmp");
+        } else {
+            body.push(format!("rem.u32 {dst}, {src}, %r_tiles;"));
+        }
+    };
     let load = |body: &mut Vec<String>, tile: &str, suffix: &str| {
         let slots = ["%r_sbase", "%r_load_do"];
         let tile = if walked {
-            body.push(format!("rem.u32 %r_wtile_l, {tile}, %r_tiles;"));
+            wrap_walk_tile(body, "%r_wtile_l", tile);
             "%r_wtile_l"
         } else {
             tile
@@ -1941,7 +1954,7 @@ fn emit_query_ring(
         body.push(format!("mov.u32 {first_tile}, %r_sbase;"));
         body.push(format!("add.u32 {second_tile}, %r_sbase, {slot_bytes};"));
         if walked {
-            body.push("rem.u32 %r_wtile, %r_kidx, %r_tiles;".into());
+            wrap_walk_tile(body, "%r_wtile", "%r_kidx");
         }
         let step_tile = if walked { "%r_wtile" } else { "%r_kidx" };
         if spec.walks_keys() {
@@ -1987,6 +2000,7 @@ fn with_query_ring(mut registers: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
                 "%p_kdone",
                 "%p_wait",
                 "%p_wrap",
+                "%p_cyc",
                 "%p_loads",
                 "%p_bt",
                 "%p_bt_w",
@@ -2001,6 +2015,8 @@ fn with_query_ring(mut registers: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
             &[
                 "%r_q0",
                 "%r_q_tiles",
+                "%r_cyc_off",
+                "%r_cyc_tmp",
                 "%r_q_tiles_tot",
                 "%r_qchunk",
                 "%r_n_active",
@@ -5581,6 +5597,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                         "%p_mask",
                         "%p_m2",
                         "%p_vm",
+                        "%p_cyc",
                     ],
                 ),
                 PtxRegDecl::named(PtxType::B16, &["%rh_mcast"]),
@@ -5662,6 +5679,8 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                         "%r_q_end",
                         "%r_q_lim",
                         "%r_q_tiles",
+                        "%r_cyc_off",
+                        "%r_cyc_tmp",
                         "%r_tiles",
                         "%r_kidx",
                         "%r_par",
@@ -9316,11 +9335,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         },
         format!("@%p_done bra {prod_done};"),
     ]);
-    let hopper_walk_order = if !keys_walk && !skip_bits && !spec.surface.deterministic && spec.surface.spans.is_none() {
-        TileWalkOrder::of(spec)
-    } else {
-        TileWalkOrder::Forward
-    };
+    let hopper_walk_order = TileWalkOrder::of(spec);
     emit_tile_origin_stepped(&mut body, spec, ("%r_qt", "%r_g"), ("%r_load_q", "%r_load_bh", "%r_load_head"), hopper_walk_order);
     let tile_refills = spec
         .most_tiles()
