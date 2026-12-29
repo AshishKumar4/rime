@@ -547,6 +547,14 @@ impl Memory for CudaMemory {
             return Ok(());
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
+        if tensor.is_pinned_host() {
+            #[allow(unsafe_code)]
+            // SAFETY: `Memory::read` requires the producer of `tensor` to have completed, and
+            // `Buffer::read` holds the buffer's read lock across this call.
+            let bytes = unsafe { tensor.host_bytes(at, into.len()) }.map_err(failed)?.expect("pinned host");
+            into.copy_from_slice(bytes);
+            return Ok(());
+        }
         let staging = self.device.gpu.transfer_staging(into.len()).map_err(failed)?;
         let mut stream = lock(&self.device.reads);
         staging.copy_from(&mut stream, tensor, at, into.len()).map_err(failed)?;
@@ -565,6 +573,14 @@ impl Memory for CudaMemory {
             return Ok(self.device.ends.delivery(after, |then| then(&[])));
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
+        if tensor.is_pinned_host() && after.is_ok() {
+            #[allow(unsafe_code)]
+            // SAFETY: `after.is_ok()` guarantees the producer completed, and `Buffer::read_then`
+            // holds the buffer's read lock until `start_read` returns, so snapshotting now cannot
+            // race with any subsequent donating submission.
+            let bytes = unsafe { tensor.host_bytes(at, len) }.map_err(failed)?.expect("pinned host").to_vec();
+            return Ok(self.device.ends.delivery(after, move |then| then(&bytes)));
+        }
         let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
         let mut work = lock(&self.device.work);
         staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
@@ -2372,6 +2388,19 @@ mod tests {
             changed.wait().unwrap();
             let (pinned, offload) = cuda.duplicate(&other, (0, Space::PinnedHost), &ready).unwrap();
             let (restored, on_device) = cuda.duplicate(&pinned, (device, Space::Device), &offload).unwrap();
+            offload.wait().unwrap();
+            // Direct zero-DMA read and ready `start_read` snapshot on `Space::PinnedHost`,
+            // ensuring a later overwrite does not mutate the already-snapshotted `start_read` bytes.
+            let mut pin_got = [0; 6];
+            pinned.read(1, &mut pin_got).unwrap();
+            assert_eq!(pin_got, [device as u8; 6]);
+            let (pin_tell, pin_told) = channel();
+            let pin_delivery = pinned.start_read(2, 4, &offload).unwrap();
+            let pin_overwrite = pinned.write(&[0x55; 8]).unwrap();
+            let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
+            pin_done.wait().unwrap();
+            pin_overwrite.wait().unwrap();
+            assert_eq!(pin_told.recv(), Ok(vec![device as u8; 4]));
             drop((other, pinned));
             on_device.wait().unwrap();
             let mut got = [0; 6];

@@ -1,8 +1,17 @@
 use cuda_core::bytemuck::{AnyBitPattern, NoUninit, cast_slice};
-use cuda_core::{DeviceBuffer, DeviceCopy, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
+use cuda_core::{DeviceBuffer, DeviceCopy, DriverError, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::{RuntimeError, Stream};
+
+#[derive(Clone, Copy, Debug)]
+struct HostPtr(*const u8);
+
+// SAFETY: `HostPtr` points to the pinned host allocation owned by `Tensor::storage`
+// (`PinnedMemory`), which is allocated with `CU_MEMHOSTALLOC_PORTABLE` and remains valid
+// across threads for the entire lifetime of `Tensor::storage`.
+unsafe impl Send for HostPtr {}
+unsafe impl Sync for HostPtr {}
 
 /// Device memory with the element type and shape a kernel's ABI is checked against.
 ///
@@ -12,6 +21,8 @@ use crate::{RuntimeError, Stream};
 pub struct Tensor {
     contract: BufferContract,
     storage: RawDeviceBuffer,
+    /// Host pointer when backed by portable device-mapped pinned host memory (`Gpu::pinned*`).
+    host: Option<HostPtr>,
     /// The allocation is mapped into every CUDA context.
     pub(crate) portable: bool,
     /// The runtime can grant peers access only for pools it owns.
@@ -46,7 +57,35 @@ impl Tensor {
         storage: RawDeviceBuffer,
     ) -> Result<Self, RuntimeError> {
         aligned(storage.cu_deviceptr(), contract.dtype)?;
-        Ok(Self { contract, storage, portable: false, pool: None })
+        Ok(Self { contract, storage, host: None, portable: false, pool: None })
+    }
+
+    pub(crate) fn set_host(&mut self, ptr: *const u8) {
+        self.host = Some(HostPtr(ptr));
+    }
+
+    /// Whether this tensor resides in device-mapped pinned host memory directly readable on CPU.
+    pub fn is_pinned_host(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// Returns a host-readable byte slice `[at..at + len)` when this tensor resides in
+    /// device-mapped pinned host memory, avoiding any staging allocation or DMA copy.
+    ///
+    /// # Safety
+    /// Every GPU write targeting this tensor must have completed before reading the returned
+    /// slice, and no concurrent write may race with it while the slice is borrowed.
+    pub unsafe fn host_bytes(&self, at: usize, len: usize) -> Result<Option<&[u8]>, RuntimeError> {
+        let bytes = self.storage.len_bytes();
+        if at.checked_add(len).is_none_or(|end| end > bytes) {
+            return Err(RuntimeError::Outside { at, len, bytes });
+        }
+        let Some(ptr) = self.host else {
+            return Ok(None);
+        };
+        // SAFETY: `ptr.0` owns `bytes` pinned host bytes for the lifetime of `self.storage`,
+        // `at + len <= bytes`, and the caller guarantees prior GPU writes completed.
+        Ok(Some(unsafe { std::slice::from_raw_parts(ptr.0.add(at), len) }))
     }
 
     pub fn contract(&self) -> BufferContract {
@@ -101,7 +140,31 @@ impl Tensor {
         stream: &mut Stream,
     ) -> Result<Vec<T>, RuntimeError> {
         check_host_type::<T>(self.contract.dtype)?;
-        let elements = self.storage.len_bytes() / size_of::<T>();
+        let bytes = self.storage.len_bytes();
+        let elements = bytes / size_of::<T>();
+        if self.is_pinned_host() {
+            if self.storage.context() != stream.raw().context() {
+                return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT).into());
+            }
+            // Acquire the read lease and synchronize `stream` without creating an event or
+            // issuing a DMA copy; refuses with `CUDA_ERROR_NOT_READY` if another stream still
+            // holds an unfinished write lease.
+            stream.wait_with(|raw| {
+                let _lease = self.storage.acquire(raw, false, false)?;
+                raw.synchronize()
+            })?;
+            // SAFETY: `raw.synchronize()` completed every prior GPU write ordered before our
+            // lease, `bytes == elements * size_of::<T>()`, and `T: AnyBitPattern` admits any bytes.
+            let src = unsafe { self.host_bytes(0, bytes)? }.expect("pinned host tensor has host ptr");
+            let mut out = Vec::<T>::with_capacity(elements);
+            // SAFETY: `out` has capacity for `elements` items (`bytes` bytes), `src` is disjoint
+            // pinned memory, and `T: AnyBitPattern` is valid for every bit pattern.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes);
+                out.set_len(elements);
+            }
+            return Ok(out);
+        }
         // SAFETY: the storage holds `elements` of `T`. Any bytes a device's memory holds are a valid `T`, written or
         // not: the copy writes every one of the host's.
         let typed =
