@@ -158,17 +158,7 @@ impl Stage4GemmExtPlan {
                 uses_pdl: self.uses_pdl,
             }),
             Stage4GemmExtKind::BatchedGemm {
-                dtype,
-                output_dtype,
-                epilogue,
-                batch,
-                m,
-                n,
-                k,
-                a_km,
-                b_kn,
-                accumulate,
-                accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
             } => Stage4GemmExtSpec::BatchedGemm(BatchedGemmSpec {
                 target_sm: self.target_sm,
                 dtype: *dtype,
@@ -264,30 +254,18 @@ impl Stage4GemmExtPlan {
                 write_wire(&mut out, has_bias)?;
             }
             Stage4GemmExtKind::BatchedGemm {
-                dtype,
-                output_dtype,
-                epilogue,
-                batch,
-                m,
-                n,
-                k,
-                a_km,
-                b_kn,
-                accumulate,
-                accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
             } => {
                 out.push(TAG_BATCHED_GEMM);
                 write_wire(&mut out, dtype)?;
                 write_wire(&mut out, output_dtype)?;
                 write_wire(&mut out, epilogue)?;
-                write_wire(&mut out, batch)?;
-                write_wire(&mut out, m)?;
-                write_wire(&mut out, n)?;
-                write_wire(&mut out, k)?;
-                write_wire(&mut out, a_km)?;
-                write_wire(&mut out, b_kn)?;
-                write_wire(&mut out, accumulate)?;
-                write_wire(&mut out, accurate)?;
+                for dim in [batch, m, n, k] {
+                    write_wire(&mut out, dim)?;
+                }
+                for flag in [a_km, b_kn, accumulate, accurate] {
+                    write_wire(&mut out, flag)?;
+                }
             }
         }
         Ok(out)
@@ -694,17 +672,7 @@ fn build_plan(
                 ));
             }
             Stage4GemmExtKind::BatchedGemm {
-                dtype,
-                output_dtype,
-                epilogue,
-                batch,
-                m,
-                n,
-                k,
-                a_km,
-                b_kn,
-                accumulate,
-                accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
             }
         }
         other => return Ok(Err(format!("unsupported specialized GEMM composite {other:?}"))),
