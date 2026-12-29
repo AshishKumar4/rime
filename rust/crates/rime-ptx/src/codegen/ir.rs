@@ -498,18 +498,6 @@ fn emit_smem_desc_pack(
     ]);
 }
 
-/// Emits a 14-bit masked SMEM matrix descriptor (`((addr >> 4) & 0x3FFF) | desc_base`) per PTX ISA
-/// §9.7.14.5.11 so high generic/shared address bits never bleed into LBO bits `[29:16]`.
-pub(crate) fn emit_smem_desc_addr(
-    body: &mut Vec<String>,
-    desc_reg: &str,
-    desc_base_expr: &str,
-    step_reg: &str,
-    tmp64_reg: &str,
-) {
-    emit_smem_desc_pack(body, desc_reg, desc_base_expr, step_reg, step_reg, tmp64_reg);
-}
-
 /// Emits one step of an SMEM matrix descriptor sequence whose offsets are 16-byte aligned and
 /// non-decreasing within the CTA's `< 256 KiB` shared-memory space. Step 0 forms the full 14-bit
 /// masked descriptor via [`emit_smem_desc_pack`]; subsequent steps advance bits `[13:0]` in place
