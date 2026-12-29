@@ -59,9 +59,14 @@ impl Stream {
         &self.raw
     }
 
+    /// Clears tail-mark reuse before work is enqueued directly on the underlying stream.
+    pub(crate) fn invalidate_tail_mark(&mut self) {
+        self.tail_marked = false;
+    }
+
     /// Returns the underlying stream for a direct enqueue outside `submit`, clearing tail-mark reuse.
     pub(crate) fn raw_for_enqueue(&mut self) -> &Arc<RawStream> {
-        self.tail_marked = false;
+        self.invalidate_tail_mark();
         &self.raw
     }
 
@@ -268,9 +273,9 @@ impl Stream {
         &mut self,
         wait: impl FnOnce(&cuda_core::Stream) -> Result<T, DriverError>,
     ) -> Result<T, RuntimeError> {
+        self.tail_marked = false;
         let waited = wait(&self.raw)?;
         self.running.clear();
-        self.tail_marked = false;
         Ok(waited)
     }
 

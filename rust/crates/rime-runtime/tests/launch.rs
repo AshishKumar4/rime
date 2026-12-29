@@ -2312,6 +2312,66 @@ fn stream_mark_reuses_tail_submission_event_and_invalidates_on_enqueue() {
     stream.synchronize().unwrap();
     let got2: Vec<u8> = buf.to_host(&mut stream).unwrap();
     assert_eq!(got2, [9u8; 16]);
-    drop((fresh, buf));
+
+    // Reentrant callback submission during `replay_hosted` sets `tail_marked = true`; the
+    // following hosted graph piece / transfer arrival must invalidate it via `Hosted::lock`.
+    let target = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x5Au8; 16]).unwrap();
+    let side = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let mut step = Step::new();
+    let target_slot = step.tensor(&target);
+    step.transfer(1, None, true).unwrap();
+    step.zero(target_slot).unwrap();
+    step.transfer(2, Some(target_slot), true).unwrap();
+    let mut hosted_graph = gpu.compile(&mut stream, step).unwrap();
+    stream.synchronize().unwrap();
+    let queue = Mutex::new(stream);
+    struct Reentrant<'a> {
+        driver: &'a Driver,
+        queue: &'a Mutex<Stream>,
+        side: &'a Tensor,
+        saw_second: AtomicBool,
+    }
+    impl Host for Reentrant<'_> {
+        fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String> {
+            let mut s = self.queue.lock().unwrap();
+            if channel == 1 {
+                self.side.write(&mut s, &[3u8; 16]).map_err(|e| e.to_string())?;
+                self.driver.refuse_events(true);
+                let reused = s.mark();
+                self.driver.refuse_events(false);
+                reused.map_err(|e| e.to_string())?;
+            } else {
+                assert_eq!(bytes, [0u8; 16]);
+                self.driver.refuse_events(true);
+                let stale_check = s.mark().map(drop);
+                self.driver.refuse_events(false);
+                assert_driver_error(stale_check, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+                self.saw_second.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+    let host = Reentrant {
+        driver: &driver,
+        queue: &queue,
+        side: &side,
+        saw_second: AtomicBool::new(false),
+    };
+    {
+        // SAFETY: exclusive ownership of `hosted_graph` and its buffers across this replay.
+        let mut s = unsafe { Stream::replay_hosted(&queue, &mut hosted_graph, &[], Some(&host), None) }.unwrap();
+        driver.refuse_events(true);
+        let _end_mark = s.mark().expect("mark right after replay_hosted must reuse completion event");
+        driver.refuse_events(false);
+    }
+    assert!(host.saw_second.load(Ordering::SeqCst));
+    let mut stream = queue.into_inner().unwrap();
+    assert_eq!(side.to_host::<u8>(&mut stream).unwrap(), [3u8; 16]);
+    assert_eq!(target.to_host::<u8>(&mut stream).unwrap(), [0u8; 16]);
+
+    drop((hosted_graph, target, side, fresh, buf));
     driver.assert_no_misuse();
 }

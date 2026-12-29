@@ -625,7 +625,11 @@ impl Rendezvous {
 
 impl Hosted<'_> {
     fn lock(&self) -> Option<std::sync::MutexGuard<'_, Stream>> {
-        self.queue.map(|queue| queue.lock().unwrap_or_else(PoisonError::into_inner))
+        self.queue.map(|queue| {
+            let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.invalidate_tail_mark();
+            guard
+        })
     }
 }
 
