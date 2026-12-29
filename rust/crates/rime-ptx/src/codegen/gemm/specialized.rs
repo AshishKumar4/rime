@@ -34,7 +34,10 @@ use crate::codegen::gemm::plan::{
     GemmPlanRequest, GemmScaleMode, RawOperand, batched_mn_swizzles, derive_batched_gemm_plan,
     derive_gemm_plan, next_tmem_pow2, raw_operand_bytes,
 };
-use crate::codegen::gemm::ring::{WsRing, emit_coalesced_row_stores};
+use crate::codegen::gemm::ring::{
+    BlackwellWarpSmem, CoalescedAdd, WsRing, emit_blackwell_smem_coalesced_stores,
+    emit_coalesced_row_stores,
+};
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
@@ -342,6 +345,7 @@ fn finish_spec_kernel(
     f_acc_count: u32,
     staging: &Staging<'_>,
     with_ring: bool,
+    min_cta: u32,
     body: crate::codegen::inst::PtxBody,
 ) -> PtxKernel {
     let mut u32s: Vec<String> = base_u32s.iter().map(|&s| s.to_owned()).collect();
@@ -375,7 +379,7 @@ fn finish_spec_kernel(
         directives: KernelDirectives {
             reqntid: Some([cfg.plan.threads_per_block, 1, 1]),
             maxntid: None,
-            minnctapersm: Some(1),
+            minnctapersm: Some(min_cta.max(1)),
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_pool".into()),
@@ -442,6 +446,7 @@ fn spec_ab_offsets(
 #[allow(clippy::too_many_arguments)]
 fn build_spec_blackwell(
     cfg: &SpecContract,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
     params: Vec<PtxParam>,
     extra: SpecExtraRegs,
@@ -606,7 +611,17 @@ fn build_spec_blackwell(
         "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_lrow",
         "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
     ];
-    finish_spec_kernel(cfg, kernel_name, params, preds, b32s, BW_U32S, extra_tail, 16, &staging, true, body.into())
+    let cta_smem = plan.smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
+    let by_smem = facts.smem_per_sm / cta_smem;
+    let by_tmem = if plan.tmem_columns > 0 && facts.max_tmem_columns > 0 {
+        facts.max_tmem_columns / plan.tmem_columns
+    } else {
+        1
+    };
+    let by_thr = facts.resident_threads / plan.threads_per_block.max(1);
+    let by_regs = facts.block_registers / (plan.threads_per_block * 160).max(1);
+    let min_cta = by_smem.min(by_tmem).min(by_thr).min(by_regs).min(3).max(1);
+    finish_spec_kernel(cfg, kernel_name, params, preds, b32s, BW_U32S, extra_tail, 16, &staging, true, min_cta, body.into())
 }
 
 /// Shared Hopper warp-specialized WGMMA tile-contraction harness for SYRK, Chained, and Batched GEMMs.
@@ -777,7 +792,7 @@ fn build_spec_hopper(
         "%r_gc0", "%r_gcol", "%r_cvt",
     ];
     let checked = crate::codegen::sync_check::checked(body, &rings);
-    finish_spec_kernel(cfg, kernel_name, params, preds, b32s, HOP_U32S, extra_tail, total_acc, &staging, false, checked)
+    finish_spec_kernel(cfg, kernel_name, params, preds, b32s, HOP_U32S, extra_tail, total_acc, &staging, false, 1, checked)
 }
 
 /// Shared Ampere/Ada/SM120 2x2 warp-grid `mma.sync` tile-contraction harness for SYRK, Chained, and Batched GEMMs.
@@ -1289,7 +1304,7 @@ pub fn emit_syrk_ptx_with_facts(
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_syrk_blackwell(spec, plan, planned.kernel_name, planned.params)
+            build_syrk_blackwell(spec, plan, facts, planned.kernel_name, planned.params)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             build_syrk_hopper(spec, plan, planned.kernel_name, planned.params)
@@ -1390,6 +1405,7 @@ fn emit_syrk_common_prologue(body: &mut Vec<String>, spec: SyrkSpec, exit_lbl: &
 fn build_syrk_blackwell(
     spec: SyrkSpec,
     plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
@@ -1401,6 +1417,7 @@ fn build_syrk_blackwell(
     let tile = plan.tile_m;
     build_spec_blackwell(
         &cfg,
+        facts,
         kernel_name,
         params,
         syrk_extra_regs(spec.batch.is_some()),
@@ -1906,7 +1923,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_chained_blackwell(spec, plan, planned.kernel_name, planned.params)
+            build_chained_blackwell(spec, plan, facts, planned.kernel_name, planned.params)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             build_chained_hopper(spec, plan, planned.kernel_name, planned.params)
@@ -1988,6 +2005,7 @@ fn emit_chained_common_prologue(
 fn build_chained_blackwell(
     spec: &ChainedGemmSpec,
     plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
@@ -2000,6 +2018,7 @@ fn build_chained_blackwell(
     );
     build_spec_blackwell(
         &cfg,
+        facts,
         kernel_name,
         params,
         chained_extra_regs(p_cnt, true),
@@ -2442,7 +2461,7 @@ pub fn emit_batched_gemm_ptx_with_facts(
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_batched_blackwell(spec, plan, planned.kernel_name, planned.params)
+            build_batched_blackwell(spec, plan, facts, planned.kernel_name, planned.params)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             build_batched_hopper(spec, plan, planned.kernel_name, planned.params)
@@ -2524,8 +2543,30 @@ fn batched_extra_regs(blackwell: bool) -> SpecExtraRegs {
         ..SpecExtraRegs::default()
     };
     if blackwell {
-        extra.b32s.extend(["%r_pk0", "%r_pk1", "%r_pk2", "%r_pk3"].into_iter().map(String::from));
-        extra.u32s.push("%r_c1".into());
+        extra.preds.extend(["%p_ep_ok0", "%p_ep_ok1", "%p_ep_ok2", "%p_ep_ok3"].into_iter().map(String::from));
+        extra.b32s.extend((0..16u32).map(|i| format!("%r_pk{i}")));
+        extra.u32s.extend(
+            [
+                "%r_c1", "%r_lane", "%r_off", "%r_lr", "%r_dst", "%r_ep_r", "%r_ep_rb", "%r_ep_gv",
+                "%r_ep_s", "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3", "%r_ep_al", "%r_st0",
+                "%r_st1", "%r_st2",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        extra.u64s.extend(
+            [
+                "%rd_ep_ptr0", "%rd_ep_ptr1", "%rd_ep_ptr2", "%rd_ep_ptr3",
+                "%rd_acc_ptr0", "%rd_acc_ptr1", "%rd_acc_ptr2", "%rd_acc_ptr3",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        extra.f32s.extend(
+            ["%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qodd", "%f_qdec", "%f_qden", "%f_qinv"]
+                .into_iter()
+                .map(String::from),
+        );
     }
     extra
 }
@@ -2565,13 +2606,16 @@ fn emit_batched_common_prologue(
 fn build_batched_blackwell(
     spec: BatchedGemmSpec,
     plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
+    let tile_m = plan.tile_m;
     let tile_n = plan.tile_n;
     let cfg = batched_contract(spec, plan, "// Stage 5.4 Blackwell tcgen05 3D-TMA Batched GEMM");
     build_spec_blackwell(
         &cfg,
+        facts,
         kernel_name,
         params,
         batched_extra_regs(true),
@@ -2588,7 +2632,45 @@ fn build_batched_blackwell(
             let acc_ptr = spec.accumulate.then_some("%rd_acc_in");
             let chunks_16 = tile_n / 16;
             let has_tail_8 = (tile_n % 16) == 8;
-            let needs_b_elem = !matches!(spec.epilogue, GemmEpilogue::Plain) || spec.accumulate;
+            // Reuse retired mainloop SMEM at offset 0 for warp-local coalesced 128-bit stores
+            // (zero extra SMEM, eliminates 32-row-strided uncoalesced epilogue writes).
+            let coalesced_res = !spec.accumulate
+                && matches!(spec.epilogue, GemmEpilogue::ResidualAdd)
+                && matches!(
+                    spec.output_dtype,
+                    GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
+                );
+            let coalesced_acc = spec.accumulate
+                && matches!(spec.epilogue, GemmEpilogue::Plain)
+                && matches!(
+                    spec.output_dtype,
+                    GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
+                );
+            let stage_eb = if coalesced_res || coalesced_acc {
+                4u32
+            } else {
+                spec.output_dtype.element_bytes()
+            };
+            let want_rb = 16u32.saturating_mul(stage_eb);
+            let smem_ep = ((tile_m == 64 || tile_m == 128)
+                && want_rb >= 32
+                && plan.smem_bytes >= tile_m * want_rb)
+                .then_some(BlackwellWarpSmem { off: 0, row_bytes: want_rb });
+            let add_in = smem_ep.and_then(|_| {
+                if coalesced_acc {
+                    Some(CoalescedAdd::Accumulate("%rd_acc_in"))
+                } else if coalesced_res {
+                    Some(CoalescedAdd::Residual { ptr: "%rd_res", side_dtype: spec.output_dtype })
+                } else {
+                    None
+                }
+            });
+            let needs_b_elem = add_in.is_none()
+                && (!matches!(spec.epilogue, GemmEpilogue::Plain) || spec.accumulate);
+            if smem_ep.is_some() {
+                body.push("bar.sync 0;".into());
+                body.push("and.b32 %r_lane, %r_tid, 31;".into());
+            }
             for cc in 0..chunks_16 {
                 let off = cc * 16;
                 body.push(format!("add.u32 %r_tcol, %r_wbase, {off};"));
@@ -2611,19 +2693,28 @@ fn build_batched_blackwell(
                     }
                 }
                 let regs: Vec<String> = (0..16u32).map(|c| format!("%f{c}")).collect();
-                emit_coalesced_row_stores(
-                    body, &regs, spec.output_dtype, false, false, "%rd_out", "%r_grow", "%r_gcol",
-                    "%r_N", &format!("B{cc}"),
-                );
+                if smem_ep.is_some() {
+                    emit_blackwell_smem_coalesced_stores(
+                        body, smem_ep, tile_m, false, &regs, spec.output_dtype, false, false,
+                        "%rd_out", add_in, "%r_grow", "%r_arow", "%r_gcol", "%r_N", "%r_M", false,
+                        &format!("B{cc}"),
+                    );
+                } else {
+                    emit_coalesced_row_stores(
+                        body, &regs, spec.output_dtype, false, false, "%rd_out", "%r_grow", "%r_gcol",
+                        "%r_N", &format!("B{cc}"),
+                    );
+                }
             }
             if has_tail_8 {
+                let needs_tail_elem = !matches!(spec.epilogue, GemmEpilogue::Plain) || spec.accumulate;
                 let off = chunks_16 * 16;
                 body.push(format!("add.u32 %r_tcol, %r_wbase, {off};"));
                 body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f0,%f1,%f2,%f3,%f4,%f5,%f6,%f7}, [%r_tcol];".into());
                 body.push("tcgen05.wait::ld.sync.aligned;".into());
                 *drained = body.len();
                 body.push(format!("add.u32 %r_gcol, %r_bcol, {off};"));
-                if needs_b_elem {
+                if needs_tail_elem {
                     for c in 0..8u32 {
                         let reg = format!("%f{c}");
                         body.push(format!("add.u32 %r_c1, %r_gcol, {c};"));

@@ -1163,14 +1163,14 @@ pub(crate) struct BlackwellTmaEpilogue {
 
 /// Warp-local SMEM coalesced store staging geometry for Blackwell `tcgen05`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BlackwellWarpSmem {
-    off: u32,
-    row_bytes: u32,
+pub(super) struct BlackwellWarpSmem {
+    pub(super) off: u32,
+    pub(super) row_bytes: u32,
 }
 
 /// Phase-B coalesced global read-add-store operand for warp-local SMEM epilogues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CoalescedAdd<'a> {
+pub(super) enum CoalescedAdd<'a> {
     /// F32 `req.accumulate`: supports posted in-place `red.global.add.v4.f32` when `out == acc_in`.
     Accumulate(&'a str),
     /// F32/BF16/F16 residual add (`GemmEpilogue::ResidualAdd` or pure `acc + side` hook, including
@@ -1847,7 +1847,7 @@ fn emit_blackwell_tma_epilogue_store(
 /// Falls back cleanly to `emit_coalesced_row_stores` (with `emit_accumulated` when `acc_in_ptr` is
 /// `Some`) on partial/unaligned boundary sub-chunks.
 #[allow(clippy::too_many_arguments)]
-fn emit_blackwell_smem_coalesced_stores(
+pub(super) fn emit_blackwell_smem_coalesced_stores(
     body: &mut Vec<String>,
     smem_ep: Option<BlackwellWarpSmem>,
     local_m: u32,
