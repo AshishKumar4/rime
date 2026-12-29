@@ -2571,6 +2571,7 @@ fn launch_inputs(launches: &Bound<'_, PyAny>) -> PyResult<Vec<LaunchFeatureInput
             warps,
             live_regs,
             shared_bytes_cta,
+            wave_slots: None,
         });
     }
     Ok(parsed)
@@ -2697,6 +2698,7 @@ fn facts_quote_emitted<'py>(
                 warps: self.warps,
                 live_regs: self.live_regs,
                 shared_bytes_cta: self.shared_bytes_cta.unwrap_or(0),
+                wave_slots: None,
             }
         }
     }

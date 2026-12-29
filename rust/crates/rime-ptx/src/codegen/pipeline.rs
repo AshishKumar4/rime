@@ -150,10 +150,10 @@ impl Queues {
 struct Ring {
     closed_by: BTreeSet<usize>,
     stages: usize,
-    /// Distinct shared-memory start offsets observed for this ring's stages across all clusters,
-    /// merged by set union (commutative/associative/idempotent) to measure the common per-stage
-    /// footprint across all writers without counting one-off workspace in gaps.
-    stage_starts: BTreeSet<u32>,
+    /// Distinct shared-memory start offsets observed per issuer (`None` = CTA-wide TMA, `Some(w)` =
+    /// warp `w`'s copies/fills) across all clusters, merged by per-issuer set union so multiple
+    /// warps writing distinct sub-ranges of the same stage never collapse the ring's stage stride.
+    stage_starts: BTreeMap<Option<usize>, BTreeSet<u32>>,
     /// Most stages in use at once.
     live: usize,
     /// By the closing statements a launch ran: per number of batches in a trip, the fewest in flight when one
@@ -257,6 +257,7 @@ impl Pipelines {
     /// refills a stage: those up to the step whose stage was freed last. The most batches in one trip.
     pub(crate) fn note_batches(
         &mut self,
+        issuer: Option<usize>,
         loops: &[Loop],
         queues: &Queues,
         batches: &[Batch],
@@ -294,7 +295,7 @@ impl Pipelines {
             let live_max = ring.iter().map(live).max().unwrap_or(0);
             self.merge(Ring {
                 stages,
-                stage_starts: all,
+                stage_starts: BTreeMap::from([(issuer, all)]),
                 live: live_max,
                 trips: BTreeMap::from([(closed_by.clone(), trips)]),
                 closed_by,
@@ -310,7 +311,9 @@ impl Pipelines {
         for known in same {
             ring.closed_by.extend(known.closed_by);
             ring.stages = ring.stages.max(known.stages);
-            ring.stage_starts.extend(known.stage_starts);
+            for (issuer, starts) in known.stage_starts {
+                ring.stage_starts.entry(issuer).or_default().extend(starts);
+            }
             ring.live = ring.live.max(known.live);
             for (statements, trips) in known.trips {
                 let same = ring.trips.entry(statements).or_default();
@@ -398,23 +401,32 @@ impl Pipelines {
         let mut stage_bytes = self.stage_bytes as usize;
         if stage_bytes > 0 {
             for ring in &self.rings {
-                let starts: Vec<u32> = ring.stage_starts.iter().copied().collect();
-                if starts.len() >= 2 {
-                    let stride_words = starts
-                        .windows(2)
-                        .map(|w| ((w[1] - w[0]) as usize) / 4)
-                        .min()
-                        .unwrap_or(0);
-                    // Count only words written in EVERY stage of the ring, excluding one-off
-                    // shared-memory workspace that happens to sit in a gap between stage starts.
-                    let common_words = (0..stride_words)
-                        .filter(|&off| {
-                            starts.iter().all(|&s| {
-                                self.used_words.get((s as usize) / 4 + off).copied().unwrap_or(false)
+                for issuer_starts in ring.stage_starts.values() {
+                    let starts: Vec<u32> = issuer_starts.iter().copied().collect();
+                    if starts.len() >= 2 {
+                        let stride_words = starts
+                            .windows(2)
+                            .map(|w| ((w[1] - w[0]) as usize) / 4)
+                            .min()
+                            .unwrap_or(0);
+                        // Count words written in EVERY stage of the ring (whether placed after the
+                        // issuer's anchor at `s + off` or before it at `s - (stride - off)`, e.g.
+                        // copied A before TMA/cp.async B), excluding one-off workspace in gaps.
+                        let common_words = (0..stride_words)
+                            .filter(|&off| {
+                                let fwd = starts.iter().all(|&s| {
+                                    self.used_words.get((s as usize) / 4 + off).copied().unwrap_or(false)
+                                });
+                                let back = stride_words - off;
+                                let bwd = starts.iter().all(|&s| {
+                                    let w = (s as usize) / 4;
+                                    w >= back && self.used_words.get(w - back).copied().unwrap_or(false)
+                                });
+                                fwd || bwd
                             })
-                        })
-                        .count();
-                    stage_bytes = stage_bytes.max(4 * common_words);
+                            .count();
+                        stage_bytes = stage_bytes.max(4 * common_words);
+                    }
                 }
             }
         }
@@ -866,7 +878,7 @@ mod tests {
                     seen.note_break(OverlapRule::NeededWaits, 50 - cluster, 40);
                     seen.note_break(OverlapRule::NeededWaits, 60, 40);
                     let closed_by = BTreeSet::from([[20, 30, 10][cluster]]);
-                    seen.merge(Ring { closed_by, stages: 2, live: 1, trips: BTreeMap::new(), stage_starts: BTreeSet::new() });
+                    seen.merge(Ring { closed_by, stages: 2, live: 1, trips: BTreeMap::new(), stage_starts: BTreeMap::new() });
                 }
                 all.add(seen);
             }
@@ -892,6 +904,7 @@ mod tests {
         // 1. Order independence: two clusters share `closed_by`, observing `{0, 32}` vs `{0, 64}`,
         //    batch=16, used 0..96 in a 128-byte allocation, live=stages. Both merge orders must agree
         //    and catch the 32-byte idle tail (96..128 >= min stride 32).
+        let single = |starts: &[u32]| BTreeMap::from([(None, starts.iter().copied().collect())]);
         let run_order = |first_starts: &[u32], second_starts: &[u32]| {
             let mut a = Pipelines::new(128);
             a.note_stage(16);
@@ -899,7 +912,7 @@ mod tests {
             a.merge(Ring {
                 closed_by: BTreeSet::from([10]),
                 stages: 2,
-                stage_starts: first_starts.iter().copied().collect(),
+                stage_starts: single(first_starts),
                 live: 2,
                 trips: BTreeMap::new(),
             });
@@ -909,7 +922,7 @@ mod tests {
             b.merge(Ring {
                 closed_by: BTreeSet::from([10]),
                 stages: 2,
-                stage_starts: second_starts.iter().copied().collect(),
+                stage_starts: single(second_starts),
                 live: 2,
                 trips: BTreeMap::new(),
             });
@@ -933,7 +946,7 @@ mod tests {
             p.merge(Ring {
                 closed_by: BTreeSet::from([20]),
                 stages: 3,
-                stage_starts: BTreeSet::from([0, 64, 128]),
+                stage_starts: single(&[0, 64, 128]),
                 live: 3,
                 trips: BTreeMap::new(),
             });
@@ -957,7 +970,7 @@ mod tests {
         gap.merge(Ring {
             closed_by: BTreeSet::from([30]),
             stages: 2,
-            stage_starts: BTreeSet::from([0, 64]),
+            stage_starts: single(&[0, 64]),
             live: 2,
             trips: BTreeMap::new(),
         });
@@ -967,14 +980,43 @@ mod tests {
             "one-off workspace in gap must not inflate stage footprint to hide 96..128: {gap_defects:?}"
         );
 
-        // 4. Scalar-shared kernels with no TMA/cp.async ring (`stage_bytes == 0`, e.g. recurrence fills)
+        // 4. Multi-warp mixed-writer stage (`[A: 48B generic, B: 16B cp.async]` split across warps 0
+        //    and 1 at offsets +48 and +56 within each 64 B stage): separating starts per issuer keeps
+        //    the 64 B stage stride intact instead of collapsing to the 8 B intra-stage warp offset.
+        let mk_a_before_b = |smem: u32| {
+            let mut p = Pipelines::new(smem);
+            p.note_stage(16);
+            mark_range(&mut p, 0, 192);
+            p.merge(Ring {
+                closed_by: BTreeSet::from([35]),
+                stages: 3,
+                stage_starts: BTreeMap::from([(Some(0), BTreeSet::from([48, 112, 176]))]),
+                live: 3,
+                trips: BTreeMap::new(),
+            });
+            p.merge(Ring {
+                closed_by: BTreeSet::from([35]),
+                stages: 3,
+                stage_starts: BTreeMap::from([(Some(1), BTreeSet::from([56, 120, 184]))]),
+                live: 3,
+                trips: BTreeMap::new(),
+            });
+            p.defects(smem, smem, |pc| pc.to_string())
+        };
+        assert!(mk_a_before_b(224).is_empty(), "32 B trailer slack < 64 B [A, B] stage must be clean");
+        assert!(
+            mk_a_before_b(256).iter().any(|d| d.rule == OverlapRule::LiveBuffers && d.what.contains("192..256")),
+            "64 B idle tail after [A, B] stages must still be caught"
+        );
+
+        // 5. Scalar-shared kernels with no TMA/cp.async ring (`stage_bytes == 0`, e.g. recurrence fills)
         //    must not invent a stage size from `stage_starts` and flag unused workspace.
         let mut no_ring = Pipelines::new(128);
         mark_range(&mut no_ring, 0, 64);
         no_ring.merge(Ring {
             closed_by: BTreeSet::from([40]),
             stages: 2,
-            stage_starts: BTreeSet::from([0, 32]),
+            stage_starts: single(&[0, 32]),
             live: 2,
             trips: BTreeMap::new(),
         });

@@ -1907,15 +1907,41 @@ pub fn launch_seconds(
     warps: f64,
     serial: Option<Serial>,
 ) -> f64 {
+    launch_seconds_with_slots(work, programs, priced, resident, warps, serial, None)
+}
+
+/// [`launch_seconds`] with optional explicit chip-wide simultaneous CTA slots (`wave_slots`),
+/// e.g. `33 * 4 = 132` for GPC-limited 4-CTA Blackwell clusters on 148 SMs.
+pub fn launch_seconds_with_slots(
+    work: &Work,
+    programs: i64,
+    priced: &PricedTarget,
+    resident: i64,
+    warps: f64,
+    serial: Option<Serial>,
+    wave_slots: Option<i64>,
+) -> f64 {
     let target = priced.spec();
     let count = programs.max(1);
     let per_program = work.scaled_per_program(at_least_one(count));
-    let sms = match target.multiprocessors {
-        Some(m) => NonZeroU64::from(m),
-        None => NonZeroU64::MIN,
+    let (sms, wave_cap) = match wave_slots.filter(|&s| s > 0) {
+        Some(slots) => {
+            let eff_sms = (slots as u64).div_ceil(resident.max(1) as u64).max(1);
+            (
+                NonZeroU64::new(eff_sms).unwrap_or(NonZeroU64::MIN),
+                NonZeroU64::new(slots as u64).unwrap_or(NonZeroU64::MIN),
+            )
+        }
+        None => (
+            match target.multiprocessors {
+                Some(m) => NonZeroU64::from(m),
+                None => NonZeroU64::MIN,
+            },
+            wave(target.multiprocessors, resident),
+        ),
     };
     let per_sm = spread(count, sms);
-    let waves = spread(count, wave(target.multiprocessors, resident));
+    let waves = spread(count, wave_cap);
     let at = priced.core_rates();
     let on_units = units(&per_program, at).0;
     let turns = serial.is_some() && target.clocks().copy.is_some();
@@ -1973,7 +1999,7 @@ pub fn launch_seconds(
         };
     let wave_secs = busiest
         .larger((waves as f64) * walked)
-        .larger(streamed_busiest(&per_program, count, resident, priced));
+        .larger(streamed_busiest(&per_program, count, resident, priced, wave_slots));
     (wave_secs + target.launch_seconds().unwrap_or(0.0)).larger(seconds(work, priced))
 }
 
@@ -1988,6 +2014,7 @@ fn streamed_busiest(
     programs: i64,
     resident: i64,
     priced: &PricedTarget,
+    wave_slots: Option<i64>,
 ) -> f64 {
     let target = priced.spec();
     if target.is_tpu() {
@@ -1995,8 +2022,18 @@ fn streamed_busiest(
     }
     match (target.multiprocessors, priced.rates(true).device) {
         (Some(sms), Some(bandwidth)) => {
-            let busiest = busiest_programs(programs, wave(Some(sms), resident), sms);
-            streamed(per_program.device_bytes, busiest, bandwidth, sms)
+            let (eff_sms, cap) = match wave_slots.filter(|&s| s > 0) {
+                Some(slots) => {
+                    let s_u32 = u32::try_from((slots as u64).div_ceil(resident.max(1) as u64).max(1))
+                        .ok()
+                        .and_then(NonZeroU32::new)
+                        .unwrap_or(sms);
+                    (s_u32, NonZeroU64::new(slots as u64).unwrap_or(NonZeroU64::MIN))
+                }
+                None => (sms, wave(Some(sms), resident)),
+            };
+            let busiest = busiest_programs(programs, cap, eff_sms);
+            streamed(per_program.device_bytes, busiest, bandwidth, eff_sms)
         }
         _ => 0.0,
     }
