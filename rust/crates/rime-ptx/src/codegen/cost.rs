@@ -1667,10 +1667,7 @@ fn gemm_work(
     } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
         let codes = steps * f64::from(plan.tile_n * plan.tile_k * warps_m);
-        copier_threads = plan.threads_per_block;
-        inline_consumer_decode = true;
-        copier_ilp = if facts.supports_fp4 { 2.0 } else { 1.0 };
-        expand_weights(req, facts, codes, &mut producer_work);
+        expand_weights(req, facts, codes, &mut tensor);
     } else if stages_rows(*req, family) {
         // `staging.rs::emit_settle_read` runs on `settle_threads_for(family)` (`96` threads / 3 warps
         // on Hopper, `64` / 2 warps on Blackwell) in the producer role, short-circuiting out-of-bounds
@@ -2715,11 +2712,10 @@ fn product_price<E>(
         }
         let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
         let launch = spec.launch_seconds().unwrap_or_default();
-        let step = spec.step_seconds();
-        let fixed = spec.fixed_seconds().or(step).unwrap_or(launch);
+        let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
         if !product.accumulate {
-            let zero = step.unwrap_or(fixed).max(launch);
+            let zero = spec.step_seconds().unwrap_or(fixed).max(launch);
             auxiliary += zero + handoff + scratch / rate;
         }
         if pair {

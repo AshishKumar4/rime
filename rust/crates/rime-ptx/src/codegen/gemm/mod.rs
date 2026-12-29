@@ -18221,12 +18221,13 @@ mod tests {
             (a, words, scales, ref_w)
         };
 
-        // 1. Hopper (`sm_90a`) dense NVFP4 at `k_tiles = 4 < 8` (`tile_k = 256`, `K = 1024`):
-        //    activates Split-K (`splits > 1`), emits `prmt.b32` 96-thread `(row, group)` settle,
-        //    and matches FP64 reference bit-exactly.
-        let (hm, hn, hk) = (16usize, 64usize, 1024usize);
+        // 1. Hopper (`sm_90a`) dense NVFP4 at `k_tiles < 8`: unpinned real H100 (`64x512x1024`)
+        //    activates Split-K below `k_tiles = 8`, and multi-split execution (`16x64x256`,
+        //    `splits = 2`) emits `prmt.b32` 96-thread `(row, group)` settle and matches FP64 bit-exactly.
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let (hm, hn, hk) = (16usize, 64usize, 256usize);
         let (ha, hwords, hscales, href_w) = build_inputs(hm, hn, hk);
-        let mut sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let mut sm90 = h100;
         sm90.multiprocessors = 8;
         let hreq = GemmPlanRequest {
             output_dtype: GemmOutputDType::F32,
@@ -18235,6 +18236,8 @@ mod tests {
             k: hk as u32,
             persistent: true,
             uses_pdl: false,
+            requested_tile_k: 64,
+            requested_splits: 2,
             ..base_stage4_req()
         };
         let hspec = Stage4GemmSpec {
@@ -18246,12 +18249,30 @@ mod tests {
             input_tiled_scales: false,
             round_pre_act: false,
         };
-        let hplan = plan_stage4_gemm_hooked(hspec, sm90, hooks).unwrap().launch_plan.unwrap();
+        let h100_plan = plan_stage4_gemm_hooked(
+            Stage4GemmSpec {
+                req: GemmPlanRequest {
+                    m: 64,
+                    n: 512,
+                    k: 1024,
+                    requested_tile_k: 0,
+                    requested_splits: 0,
+                    ..hreq
+                },
+                ..hspec
+            },
+            h100,
+            hooks,
+        )
+        .unwrap()
+        .launch_plan
+        .unwrap();
         assert!(
-            hk.div_ceil(hplan.tile_k as usize) < 8,
-            "Hopper small-M NVFP4 witness must exercise k_tiles < 8: {hplan:?}"
+            1024u32.div_ceil(h100_plan.tile_k) < 8 && h100_plan.splits > 1,
+            "Hopper small-M NVFP4 64x512x1024 must split K with k_tiles < 8: {h100_plan:?}"
         );
-        assert!(hplan.splits > 1, "Hopper small-M NVFP4 k_tiles<8 must split K: {hplan:?}");
+        let hplan = plan_stage4_gemm_hooked(hspec, sm90, hooks).unwrap().launch_plan.unwrap();
+        assert_eq!(hplan.splits, 2);
         let hkern = emit_stage4_gemm_ptx_hooked(hspec, sm90, hooks).unwrap();
         let hstmts = hkern.module.kernels[0].body.stmts().expect("typed Hopper PTX");
         assert!(
@@ -18379,7 +18400,15 @@ mod tests {
         let woff: [i32; 10] = [0, 32, 33, 34, 35, 36, 37, 38, 39, 71];
         let (wg, wm_src, wm_out, wn, wk) = (9usize, 79usize, 71usize, 128usize, 96usize);
         let wa: Vec<f32> = (0..wm_src * wk)
-            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 9) as f32 - 4.0) * 0.125)))
+            .map(|i| {
+                let (row, col) = (i / wk, i % wk);
+                let digit = match col {
+                    0 => row % 9,
+                    1 => (row / 9) % 9,
+                    _ => (row * 7 + col * 5 + 1) % 9,
+                };
+                bf16_to_f32(f32_to_bf16((digit as f32 - 4.0) * 0.125))
+            })
             .collect();
         let w_e4m3_pal: [f32; 7] = [0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0];
         let mut ww = vec![0u8; wg * wn * wk];
@@ -18404,25 +18433,20 @@ mod tests {
             }
         }
         let wgath: Vec<i32> = (0..wm_out).map(|r| ((r * 7 + 3) % wm_src) as i32).collect();
+        let wparams = [
+            ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)),
+            ("p_offsets", ParamVal::Buf(2)), ("p_sfb", ParamVal::Buf(3)),
+            ("p_gather", ParamVal::Buf(4)), ("p_bias", ParamVal::Buf(5)),
+            ("p_out", ParamVal::Buf(6)), ("p_groups", ParamVal::U32(wg as u32)),
+            ("p_n", ParamVal::U32(wn as u32)), ("p_k", ParamVal::U32(wk as u32)),
+            ("p_m_src", ParamVal::U32(wm_src as u32)), ("p_m_out", ParamVal::U32(wm_out as u32)),
+        ];
         let wres = run_ptx_grid(
             &wo_kern.ptx_text,
             [wo_plan.active_ctas, 1],
             wo_kern.threads_per_block,
             wo_kern.smem_bytes,
-            &[
-                ("p_a", ParamVal::Buf(0)),
-                ("p_w", ParamVal::Buf(1)),
-                ("p_offsets", ParamVal::Buf(2)),
-                ("p_sfb", ParamVal::Buf(3)),
-                ("p_gather", ParamVal::Buf(4)),
-                ("p_bias", ParamVal::Buf(5)),
-                ("p_out", ParamVal::Buf(6)),
-                ("p_groups", ParamVal::U32(wg as u32)),
-                ("p_n", ParamVal::U32(wn as u32)),
-                ("p_k", ParamVal::U32(wk as u32)),
-                ("p_m_src", ParamVal::U32(wm_src as u32)),
-                ("p_m_out", ParamVal::U32(wm_out as u32)),
-            ],
+            &wparams,
             vec![
                 bf16_bytes(&wa),
                 ww,
@@ -18435,8 +18459,9 @@ mod tests {
         );
         let wout = &wres.buffers[6];
         for g in 0..wg {
-            for r in (woff[g] as usize)..(woff[g + 1] as usize) {
-                let src = wgath[r] as usize;
+            let (start, end) = (woff[g] as usize, woff[g + 1] as usize);
+            for (rel, &src_i32) in wgath[start..end].iter().enumerate() {
+                let (r, src) = (start + rel, src_i32 as usize);
                 for c in 0..wn {
                     let acc: f64 = (0..wk)
                         .map(|kk| f64::from(wa[src * wk + kk]) * f64::from(wref[(g * wn + c) * wk + kk]))

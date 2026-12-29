@@ -1550,8 +1550,7 @@ private theorem prmt_pack4_toNat (p0 p1 p2 p3 : UInt64)
   set a0 : UInt64 := (0 : UInt64) ||| (p0 <<< (8 * 0).toUInt64)
   set a1 : UInt64 := a0 ||| (p1 <<< (8 * 1).toUInt64)
   set a2 : UInt64 := a1 ||| (p2 <<< (8 * 2).toUInt64)
-  have ha0 : a0.toNat = p0.toNat := by
-    simpa [a0] using or_byte_shift_toNat 0 p0 0 (by decide) h0 (by decide)
+  have ha0 : a0.toNat = p0.toNat := by simp [a0]
   have ha1 : a1.toNat = p0.toNat + p1.toNat * 256 := by
     simpa [a1, ha0] using or_byte_shift_toNat a0 p1 8 (by omega) h1 (by decide)
   have ha2 : a2.toNat = p0.toNat + p1.toNat * 256 + p2.toNat * 65536 := by
