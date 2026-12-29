@@ -4512,6 +4512,7 @@ fn blackwell_pair_128x128_single_pass_backward_matches_fp64() {
     for (tag, hd, dv, layout, hq, hkv, sq, skv, mask, cap_opt) in [
         ("d256_causal_bhsd", 256usize, 256usize, AttentionLayout::Bhsd, 2usize, 2usize, 193usize, 193usize, AttentionMask::Causal, None),
         ("d128_full_bhsd", 128, 128, AttentionLayout::Bhsd, 2, 2, 260, 260, AttentionMask::Full, None),
+        ("d128_causal_empty_kv_bhsd", 128, 128, AttentionLayout::Bhsd, 1, 1, 64, 192, AttentionMask::Causal, None),
         ("d128_gqa4_sw96_cap_bshd", 128, 128, AttentionLayout::Bshd, 4, 1, 193, 193, AttentionMask::SlidingWindow { window_size: 96 }, Some(15.0f64)),
     ] {
         let b = 1usize;
