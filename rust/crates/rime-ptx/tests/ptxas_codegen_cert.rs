@@ -2696,6 +2696,42 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     &mut report,
                 );
             }
+            let fp4_pr46 = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    format: BlockQuantFormat::NvFp4,
+                    transpose: false,
+                    tiled_scales: false,
+                    dual_orientation: false,
+                    tiled_scales_col: false,
+                    batched: false,
+                    has_live: false,
+                    rounded_to: None,
+                    dynamic_tensor_scale: false,
+                    fused_gated_swiglu: false,
+                    keep_activation: false,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 256,
+                },
+                BlockQuantizeOptions {
+                    per_row_46_mae: true,
+                    row_width_hint: 2304,
+                    ..Default::default()
+                },
+                NvidiaTargetFacts::for_sm(sm).unwrap(),
+            )
+            .unwrap();
+            check_clean_cubin(
+                "block_quant_nvfp4_pr46_c2304",
+                &fp4_pr46,
+                sm,
+                &fp4_pr46.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
         }
     }
     report
@@ -2752,6 +2788,51 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (label, dt, sc, gm, tm, tk) in [
+                ("gmm_wasa_nvfp4_32x128x256_gath", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 32u32, 256u32),
+                ("gmm_wasa_nvfp4_16x128x128_seq", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 16u32, 128u32),
+                ("gmm_wasa_mxfp8_32x128x128_gath", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, GemmGatherMode::GatheredRows, 32u32, 128u32),
+            ] {
+                let k = emit_grouped_gmm_ptx_with_facts(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedGmm,
+                            dtype: dt,
+                            output_dtype: GemmOutputDType::Bf16,
+                            epilogue: GemmEpilogue::Plain,
+                            scale_mode: sc,
+                            gather_mode: gm,
+                            m: 4096,
+                            n: 2304,
+                            k: 2304,
+                            groups: 128,
+                            persistent: true,
+                            uses_pdl: pdl,
+                            uses_clc: false,
+                            accumulate: false,
+                            accurate: false,
+                            tiled_scales: false,
+                            requested_tile_m: tm,
+                            requested_tile_n: 128,
+                            requested_tile_k: tk,
+                            requested_stages: 0,
+                            requested_splits: 1,
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                )
+                .unwrap();
+                check_clean_cubin(label, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+        }
 
         let swiglu = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
         req: GemmPlanRequest {

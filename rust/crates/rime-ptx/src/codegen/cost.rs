@@ -553,6 +553,11 @@ fn gemm_chains(
         steps
             * (f64::from(local_a_rows) * a_row
                 + f64::from(plan.tile_n) * weight_bytes(req.scale_mode, plan.tile_k))
+    } else if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan) {
+        let row_b = f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
+        let sf_b = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
+            * 1024.0;
+        steps * (f64::from(plan.tile_m + plan.tile_n) * row_b + sf_b)
     } else {
         steps * stage_payload(req, plan, a_rows) / f64::from(a_m_mult)
     };
@@ -652,7 +657,8 @@ fn gemm_chains(
     let stage_settle = |a_rows_cta: u32, b_rows_cta: u32| -> Option<(f64, bool)> {
         let gather = matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
             && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(*req, *plan);
-        let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
+        let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan)
+            || crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
         let mut fenced = 0.0;
         let mut settles = false;
         for (is_a, tma, raw, rows, gathered) in [
@@ -690,7 +696,8 @@ fn gemm_chains(
                 // with one release `fence.proxy.async.shared::cta` per step; raw-slot staging
                 // issues both an acquire fence (after `cp.async`) and a release fence (after settle).
                 let direct_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
-                let fences_per_step = if direct_wo { 1.0 } else { 2.0 };
+                let direct_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
+                let fences_per_step = if direct_wo || direct_wasa { 1.0 } else { 2.0 };
                 let prod_copy_bytes = if direct_wo {
                     steps * f64::from(plan.tile_n) * weight_bytes(req.scale_mode, plan.tile_k)
                 } else {
@@ -721,7 +728,8 @@ fn gemm_chains(
             // On pipelined multi-stage TMA and weight-only `tcgen05` rings (`!is_per_step && stages > 1`),
             // all K-steps accumulate into the same TMEM turn before one tile-end sync drain
             // (`1 / tiles_per_cta` when double-buffered TMEM overlaps turns, `1.0` otherwise).
-            let tcgen05_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
+            let tcgen05_wo = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan)
+                || crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
             let products = if req.scale_mode.is_per_step()
                 || (plan.stages <= 1 && k_steps > 1)
                 || (!(a_tma || b_tma) && !tcgen05_wo)
@@ -1606,6 +1614,7 @@ fn gemm_work(
     let [programs, resident] = launch_ctas;
     let weights = req.scale_mode.is_weight_only();
     let tcgen05_weights = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
+    let tcgen05_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
     let family = if weights && !tcgen05_weights { NvidiaIsaFamily::AmpereAdaMmaSync } else { plan.exec_family() };
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
@@ -1799,6 +1808,15 @@ fn gemm_work(
         let packed_ring_smem = if packed_stages >= 2 { 2.0 * b_lying } else { 0.0 };
         producer_work.shared_bytes = w_elems * element + packed_ring_smem;
         producer_work.l2_bytes = b_lying;
+    } else if tcgen05_wasa {
+        // `weight_only::build_tcgen05_block_scaled_was_a`: 64-thread W+sfa + 32-thread X+sfb
+        // direct global -> swizzled SMEM loaders with zero decode ALU and native FP4/FP8 MMA.
+        let sf_b = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
+            * 1024.0;
+        let row_b = f64::from(plan.tile_k) * element;
+        copier_threads = 64;
+        producer_work.shared_bytes = steps * (f64::from(plan.tile_m + plan.tile_n) * row_b + sf_b);
+        producer_work.l2_bytes = producer_work.shared_bytes;
     } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
         let codes = steps * f64::from(plan.tile_n * plan.tile_k * warps_m);
@@ -2679,6 +2697,14 @@ fn gemm_resident_ctas(
     let (by_regs, by_tmem) = match facts.family {
         _ if req.scale_mode.is_weight_only() => (
             weight_only_cta_occupancy(*facts, plan.smem_bytes, plan.threads_per_block),
+            u32::MAX,
+        ),
+        _ if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan) => (
+            crate::codegen::gemm::plan::block_scaled_was_a_occupancy(
+                *facts,
+                plan.smem_bytes,
+                plan.tmem_columns,
+            ),
             u32::MAX,
         ),
         NvidiaIsaFamily::HopperWgmmaTma => {
@@ -3562,7 +3588,13 @@ fn rank_dense_gemm_tiles_pass(
     } else {
         match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let mut ms = vec![64, 128];
+            let mut ms = if crate::codegen::gemm::plan::block_scaled_was_a_eligible(
+                req, *facts, b_layout.0, b_layout.1,
+            ) {
+                vec![16, 32, 64, 128]
+            } else {
+                vec![64, 128]
+            };
             if !underfilled_bw_2cta || part_rows_only {
                 ms.push(256);
             } else {
@@ -3723,6 +3755,17 @@ fn rank_dense_gemm_tiles_pass(
                     } else {
                         vec![0]
                     }
+                } else if crate::codegen::gemm::plan::block_scaled_was_a_eligible(
+                    req, *facts, b_layout.0, b_layout.1,
+                ) && matches!(tile_m, 16 | 32 | 64)
+                {
+                    if req.requested_tile_k > 0 {
+                        vec![req.requested_tile_k]
+                    } else if matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4) {
+                        vec![128, 256]
+                    } else {
+                        vec![128]
+                    }
                 } else if ampere_pow2_k {
                     let mut ks = Vec::new();
                     let mut k = k_step;
@@ -3748,7 +3791,9 @@ fn rank_dense_gemm_tiles_pass(
                         Err(GemmPlanError::SmemBudgetExceeded) if req.requested_tile_k == 0 => break,
                         Err(_) => continue,
                     };
-                    if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
+                    if !crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(asked, plan)
+                        && ((own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma))
+                    {
                         continue;
                     }
                     // Reject `plan_gemm_rows_cluster`'s SMEM-overflow fallback into 2-CTA Layout B

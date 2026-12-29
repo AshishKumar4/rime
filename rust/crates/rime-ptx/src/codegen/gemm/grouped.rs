@@ -460,7 +460,9 @@ fn build_gmm_abi_and_params(
     // A bank's matrices from `first` on hold the call's groups' (`GroupedCall::first`): its offsets are the
     // call's `req.groups + 1`, its matrices at least the groups, so the bank's room past them is never negative.
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
-    let fixed_groups = is_tcgen05_wo || super::plan::blackwell_gmm_uses_prefix(req, plan);
+    let is_tcgen05_wasa = super::plan::is_block_scaled_tcgen05_was_a(req, plan);
+    let fixed_groups =
+        is_tcgen05_wo || is_tcgen05_wasa || super::plan::blackwell_gmm_uses_prefix(req, plan);
     let (bank, offsets_len) = if first {
         let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
         (DimConstraint::AtLeast(req.groups), DimConstraint::Fixed(offsets_len.into()))
@@ -4296,7 +4298,9 @@ pub fn plan_grouped_gmm_called(
         if call.scatter { "_sct" } else { "" }
     );
     let is_tcgen05_wo = super::plan::is_weight_only_tcgen05(req, plan);
-    let fixed_groups = is_tcgen05_wo || super::plan::blackwell_gmm_uses_prefix(req, plan);
+    let is_tcgen05_wasa = super::plan::is_block_scaled_tcgen05_was_a(req, plan);
+    let fixed_groups =
+        is_tcgen05_wo || is_tcgen05_wasa || super::plan::blackwell_gmm_uses_prefix(req, plan);
     let (wo_ep_rows, wo_packed_stages) =
         super::plan::weight_only_tcgen05_plan_ep_and_packed(req, plan, facts);
     let fast_wo_k32 = is_tcgen05_wo
@@ -4309,6 +4313,21 @@ pub fn plan_grouped_gmm_called(
             format!("_g{}{}_ap{}", req.groups, ep_tag, wo_packed_stages)
         } else {
             format!("_g{}{}{}", req.groups, ep_tag, if fast_wo_k32 { "_k32" } else { "" })
+        }
+    } else if is_tcgen05_wasa {
+        let ep_rows = super::plan::block_scaled_was_a_resolved_layout(
+            plan.tile_m,
+            plan.stages,
+            plan.stage_stride_bytes,
+            req.groups,
+            plan.tmem_columns,
+            facts,
+        )
+        .map_or(plan.tile_m, |v| v.0);
+        if ep_rows < plan.tile_m {
+            format!("_wasa_g{}_ep{ep_rows}", req.groups)
+        } else {
+            format!("_wasa_g{}", req.groups)
         }
     } else if fixed_groups {
         format!("_g{}", req.groups)
@@ -4378,6 +4397,8 @@ pub fn emit_grouped_gmm_ptx_called(
         } else {
             build_gmm_weight_only(spec, plan, facts, kernel_name, params, call)
         }
+    } else if super::plan::is_block_scaled_tcgen05_was_a(spec.req, plan) {
+        super::weight_only::build_tcgen05_block_scaled_was_a(spec, plan, facts, kernel_name, params, call)
     } else {
         match planned.exec_family {
             NvidiaIsaFamily::BlackwellTcgen05Tmem => {
