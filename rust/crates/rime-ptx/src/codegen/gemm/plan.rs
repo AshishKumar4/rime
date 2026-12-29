@@ -1273,6 +1273,25 @@ fn is_dense_odd_half_n(req: GemmPlanRequest, eff_n: u32, min_1cta_tn: u32) -> bo
     (eff_n / 2).is_multiple_of(16)
 }
 
+fn is_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
+    if !matches!(
+        req.kind,
+        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) {
+        return false;
+    }
+    if !matches!(req.scale_mode, GemmScaleMode::None) {
+        return false;
+    }
+    if req.epilogue.is_gated_packed() {
+        return false;
+    }
+    if req.output_dtype.is_block_quant() {
+        return false;
+    }
+    min_1cta_tn == 0
+}
+
 fn is_grouped_unscaled_plain(req: GemmPlanRequest, min_1cta_tn: u32) -> bool {
     if !matches!(
         req.kind,
@@ -1437,12 +1456,7 @@ fn blackwell_select_raw_tile(
         req.n
     };
     let grp_plain = is_grouped_unscaled_plain(req, min_1cta_tn);
-    let plain_unscaled = matches!(
-        req.kind,
-        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
-    ) && matches!(req.scale_mode, GemmScaleMode::None)
-        && !req.epilogue.is_gated_packed()
-        && min_1cta_tn == 0;
+    let plain_unscaled = is_unscaled_plain(req, min_1cta_tn);
     // A kernel gradient whose unscaled rows lie MN-major in its stages (`tgmm_mn_rows`, of a type the tensor cores read
     // so), by TMA or copied, whatever table gathers them, multiplies one CTA's tiles of 128 by up to 256 columns, which
     // outrun a pair's 256 by 128; when `eff_n` slightly exceeds 256 (e.g. 260) and 256-wide tiles leave most SMs
@@ -1679,12 +1693,7 @@ fn hopper_select_raw_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> (u3
                 .saturating_mul(req.groups as u64);
             tiles_256 >= sms || tiles_128 > sms
         };
-    let hopper_plain_unscaled = matches!(
-        req.kind,
-        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
-    ) && matches!(req.scale_mode, GemmScaleMode::None)
-        && !req.epilogue.is_gated_packed()
-        && !req.output_dtype.is_block_quant();
+    let hopper_plain_unscaled = is_unscaled_plain(req, 0);
     let tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
     } else if tgmm_wide_n {
