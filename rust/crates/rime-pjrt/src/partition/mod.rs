@@ -24,7 +24,7 @@ use crate::Error;
 use crate::compile::Target;
 use crate::exchange::{Exchange, Kind, together};
 use crate::flat::{definition, flat, rename};
-use crate::frames::{visit, within};
+use crate::frames::within;
 use crate::options::Options;
 use crate::number::Element;
 use crate::program::{Composite, Literal, Node, Op, Program, Shape};
@@ -402,18 +402,43 @@ fn grid(program: &Program) -> Option<Grid> {
     Grid::new(program.partitions, said(program), manual.flatten().copied())
 }
 
+fn body_has_device_ops(program: &Program, body: usize, cache: &mut HashMap<usize, bool>) -> bool {
+    if let Some(&found) = cache.get(&body) {
+        return found;
+    }
+    cache.insert(body, false);
+    let mut found = false;
+    for node in &program.bodies[body].nodes {
+        if matches!(node.op, Op::Manual { .. } | Op::Exchange(_) | Op::PartitionId) {
+            found = true;
+            break;
+        }
+        if let Op::Composite(Composite { function, .. }) = node.op
+            && body_has_device_ops(program, program.functions[function].body, cache)
+        {
+            found = true;
+            break;
+        }
+        if node.op.bodies().into_iter().any(|nested| body_has_device_ops(program, nested, cache)) {
+            found = true;
+            break;
+        }
+    }
+    cache.insert(body, found);
+    found
+}
+
 /// The composites whose definitions have devices do something by themselves or with each other, by body and place in it.
 /// Nothing stands for one of these.
 fn over_devices(program: &Program) -> BTreeSet<(usize, usize)> {
     let mut found = BTreeSet::new();
+    let mut cache = HashMap::new();
     for body in live(program) {
         for (nth, node) in program.bodies[body].nodes.iter().enumerate() {
-            if let Op::Composite(Composite { function, .. }) = node.op {
-                visit(program, &[program.functions[function].body], &mut |op| {
-                    if matches!(op, Op::Manual { .. } | Op::Exchange(_) | Op::PartitionId) {
-                        found.insert((body, nth));
-                    }
-                });
+            if let Op::Composite(Composite { function, .. }) = node.op
+                && body_has_device_ops(program, program.functions[function].body, &mut cache)
+            {
+                found.insert((body, nth));
             }
         }
     }

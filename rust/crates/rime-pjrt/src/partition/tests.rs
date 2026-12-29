@@ -3445,4 +3445,303 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
             assert_eq!(run(&dev, &inputs), run(&host, &inputs), "{case}: device must match host");
         }
     }
+
+    // 9. Stage 6 partition, `next::ahead`, `fusion::recognize`, `for_kernels`, and `Frame::join`
+    //    linear-time / zero-alloc fast-path witnesses:
+    //    (a) 4-device 2D `(dp=2, tp=2)` mesh combining a 16-hop `Reshape`/`Multiply(0.5)` float
+    //        chain feeding BOTH a kept unreduced sum AND an escaping `Exp` consumer (exercising
+    //        single-pass forward `sums` + reverse `apart` in `Floats::of`), folded `Reduce(Add)`
+    //        with both 0.0 and non-zero init (`is_worth_nothing` map), a twice-called `Composite`
+    //        wrapping an inner `AllReduce` (memoized `over_devices`), and repeated identical-shape
+    //        reshardings (`Scope::known` + `reshards` cache);
+    //    (b) 2-device sequential pipelined `While(4)` loops where loop 2 (and a nested `While(2)`
+    //        inside loop 2) plus a trailing unpipelined `While(2)` all capture loop 1's output
+    //        (exercising `next::ahead`'s worklist, incremental `populate_captures`, and lazy
+    //        capture-guarded `body_same`), followed by interleaved `AllReduce(Max)`/`AllReduce(Add)`
+    //        pairs where coalescing the `Max` pair shifts `Add`'s slot in `Frame::join`.
+    {
+        let dev4 = Target {
+            device: Some(rime_xla::wire::DeviceTarget { sm_count: 148, ..B200 }),
+            devices: vec![0, 1, 2, 3],
+            peers: (0..4)
+                .flat_map(|a| (0..4).filter(move |&b| a != b).map(move |b| (a, b)))
+                .collect(),
+            ..Target::default()
+        };
+        let dp4 = Axis { stride: 2, size: 2 };
+        let tp4 = Axis { stride: 1, size: 2 };
+        let over4 = |dims: Vec<Dim>| Sharding { devices: vec![0, 1, 2, 3], dims, ..Sharding::default() };
+        let sh_dptp = over4(vec![along(&[dp4]), along(&[tp4])]);
+        let sh_tpdp = over4(vec![along(&[tp4]), along(&[dp4])]);
+        let sh_tp0 = over4(vec![along(&[tp4]), along(&[])]);
+        let rep4_2d = over4(vec![along(&[]), along(&[])]);
+        let rep4_1d = over4(vec![along(&[])]);
+
+        let mut m = Maker::new(207334);
+        let x = m.param(Element::Bf16, &[4, 4]);
+        let w1 = m.param(Element::Bf16, &[4, 4]);
+        let w2 = m.param(Element::Bf16, &[4, 4]);
+        let grid_f = m.param(Element::F32, &[4, 4]);
+
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+        let p1 = m.op(0, Op::Dot(dot.clone()), &[x, w1], (Element::Bf16, &[4, 4]));
+        let p2 = m.op(0, Op::Dot(dot), &[x, w2], (Element::Bf16, &[4, 4]));
+        let p1_w_a = m.op(0, Op::Convert, &[p1], (Element::F32, &[4, 4]));
+        let p1_w_b = m.op(0, Op::Convert, &[p1], (Element::F32, &[4, 4]));
+        let p2_w = m.op(0, Op::Convert, &[p2], (Element::F32, &[4, 4]));
+        let half = m.op(
+            0,
+            Op::Constant(Literal { bytes: 0.5f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[4, 4]),
+        );
+
+        // Two 16-hop `Reshape` + `Multiply(0.5)` chains: `chain_a` ends in `Add` (stays in shares),
+        // `chain_b` ends in `Exp` (`apart` propagates back through all 16 hops in one reverse pass).
+        let mut scale_chain = |mut v: Value| {
+            for _ in 0..8 {
+                let flat = m.op(0, Op::Reshape, &[v], (Element::F32, &[16]));
+                let mat = m.op(0, Op::Reshape, &[flat], (Element::F32, &[4, 4]));
+                v = m.op(0, Op::Binary(Binary::Multiply), &[mat, half], (Element::F32, &[4, 4]));
+            }
+            v
+        };
+        let chain_a = scale_chain(p1_w_a);
+        let chain_b = scale_chain(p1_w_b);
+        let kept_sum = m.op(0, Op::Binary(Binary::Add), &[chain_a, p2_w], (Element::F32, &[4, 4]));
+        let kept_rep = m.op(0, Op::Constrain(rep4_2d.clone()), &[kept_sum], (Element::F32, &[4, 4]));
+        let esc_exp = m.op(0, Op::Unary(Unary::Exp), &[chain_b], (Element::F32, &[4, 4]));
+        let esc_rep = m.op(0, Op::Constrain(rep4_2d.clone()), &[esc_exp], (Element::F32, &[4, 4]));
+
+        // Folded `Reduce(Add)` with 0.0 (worth nothing) and 3.0 (non-zero init).
+        let red_zero = m.reduce(0, grid_f, &[1], Binary::Add, 0);
+        let red_three = m.reduce(0, grid_f, &[1], Binary::Add, 3);
+        let red_sum = m.op(0, Op::Binary(Binary::Add), &[red_zero, red_three], (Element::F32, &[4]));
+        let red_rep = m.op(0, Op::Constrain(rep4_1d.clone()), &[red_sum], (Element::F32, &[4]));
+
+        // Twice-called `Op::Composite` whose body executes a whole-mesh `AllReduce` (exercises
+        // memoized `over_devices` without making results rank-local).
+        let c_arg = m.value(Element::F32, &[4, 4]);
+        let c_body = m.body(&[c_arg]);
+        let [cb_x] = m.program.bodies[c_body].args[..] else { unreachable!() };
+        let c_ex = Exchange { kind: Kind::AllReduce(Binary::Add), groups: vec![vec![0, 1, 2, 3]] };
+        let cb_out = m.op(c_body, Op::Exchange(c_ex), &[cb_x], (Element::F32, &[4, 4]));
+        m.program.bodies[c_body].results = vec![cb_out];
+        let c_fn = m.program.functions.len();
+        m.program.functions.push(Function {
+            name: "user.all_reduce_twice".into(),
+            body: c_body,
+            params: vec![Param::default()],
+            results: vec![None],
+            spaces: vec![Space::Device],
+        });
+        let comp = Composite { name: "user.all_reduce_twice".into(), version: 1, attrs: Vec::new(), function: c_fn };
+        let c1 = m.op(0, Op::Composite(comp.clone()), &[grid_f], (Element::F32, &[4, 4]));
+        let c2 = m.op(0, Op::Composite(comp), &[grid_f], (Element::F32, &[4, 4]));
+        // Repeated identical `[dp, tp] -> [tp, dp] -> replicated` reshardings hitting `reshards` cache.
+        let g2 = m.op(0, Op::Binary(Binary::Add), &[grid_f, grid_f], (Element::F32, &[4, 4]));
+        let a1 = m.op(0, Op::Constrain(sh_tpdp.clone()), &[grid_f], (Element::F32, &[4, 4]));
+        let a2 = m.op(0, Op::Constrain(sh_tpdp), &[g2], (Element::F32, &[4, 4]));
+        let a_sum = m.op(0, Op::Binary(Binary::Add), &[a1, a2], (Element::F32, &[4, 4]));
+        let c_sum = m.op(0, Op::Binary(Binary::Add), &[c1, c2], (Element::F32, &[4, 4]));
+        let r_add = m.op(0, Op::Binary(Binary::Add), &[a_sum, c_sum], (Element::F32, &[4, 4]));
+        let r_rep = m.op(0, Op::Constrain(rep4_2d.clone()), &[r_add], (Element::F32, &[4, 4]));
+
+        let mut prog4 = m.returns(&[kept_rep, esc_rep, red_rep, r_rep]);
+        prog4.partitions = 4;
+        prog4.functions[0].params[0].sharding = Some(sh_dptp.clone());
+        prog4.functions[0].params[1].sharding = Some(sh_tp0.clone());
+        prog4.functions[0].params[2].sharding = Some(sh_tp0);
+        prog4.functions[0].params[3].sharding = Some(sh_dptp);
+        prog4.functions[0].results[0] = Some(rep4_2d.clone());
+        prog4.functions[0].results[1] = Some(rep4_2d.clone());
+        prog4.functions[0].results[2] = Some(rep4_1d);
+        prog4.functions[0].results[3] = Some(rep4_2d);
+
+        let opts4 = Options { partitions: 4, ..Options::default() };
+        let dev = compile(prog4.clone(), &opts4, &dev4).expect("compile 4-device partition speed witness");
+        let host = compile(prog4, &opts4, &Target::default()).expect("compile 4-device host witness");
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs4: Vec<Vec<Vec<u8>>> = (0..4)
+            .map(|rank| {
+                let r = rank as f32;
+                vec![
+                    bf16_bytes(&[1.0 + r * 0.25, -0.5, 0.5, 1.0]),
+                    bf16_bytes(&[0.5, 1.0, -0.25, 0.75, 0.25, -0.5, 1.0, 0.5]),
+                    bf16_bytes(&[-0.5, 0.25, 0.5, -0.25, 1.0, 0.5, -0.5, 0.25]),
+                    f32_bytes(&[1.0 + r, 2.0 + r, -0.5, 0.25]),
+                ]
+            })
+            .collect();
+        let got4 = run(&dev, &inputs4);
+        let want4 = run(&host, &inputs4);
+        for (rank, (g_rank, w_rank)) in got4.iter().zip(&want4).enumerate() {
+            for (slot, (g_bytes, w_bytes)) in g_rank.iter().zip(w_rank).enumerate() {
+                assert_eq!(g_bytes.len(), w_bytes.len());
+                for (i, (gb, wb)) in g_bytes.as_chunks::<4>().0.iter().zip(w_bytes.as_chunks::<4>().0).enumerate() {
+                    let g = f32::from_le_bytes(*gb);
+                    let w = f32::from_le_bytes(*wb);
+                    assert!(
+                        (g - w).abs() <= 1e-2 * w.abs().max(1.0),
+                        "9a rank={rank} out={slot}[{i}]: got {g} want {w}"
+                    );
+                }
+            }
+        }
+    }
+    {
+        // (b) 2-device chained + nested `next::ahead` pipelining with capture-guarded `body_same`
+        //     and interleaved `Frame::join` coalescing across shifted exchange indices.
+        let scalar_rep = over2(vec![]);
+        let sh_bank = over2(vec![along(&[]), along(&[dp]), along(&[])]);
+        let mut m = Maker::new(207335);
+        let ws1 = m.param(Element::F32, &[6, 4, 4]);
+        let ws2 = m.param(Element::F32, &[6, 4, 4]);
+        let s0 = m.param(Element::S32, &[2, 1]);
+        let s1 = m.param(Element::S32, &[2, 1]);
+        let s2 = m.param(Element::S32, &[2, 1]);
+        let s3 = m.param(Element::S32, &[2, 1]);
+
+        let make_cond = |m: &mut Maker, init_i: Value, init_acc: Value, limit: i64| {
+            let cond = m.body(&[init_i, init_acc]);
+            let [ci, _] = m.program.bodies[cond].args[..] else { unreachable!() };
+            let lim = m.splat(cond, Element::S32, &[], limit);
+            let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+            m.program.bodies[cond].results = vec![more];
+            cond
+        };
+        let slice_gather = |m: &mut Maker, body: usize, bank: Value, idx: Value, zero: Value| {
+            let sl = m.op(body, Op::DynamicSlice, &[bank, idx, zero, zero], (Element::F32, &[1, 4, 4]));
+            let sh = m.op(body, Op::Constrain(sh_bank.clone()), &[sl], (Element::F32, &[1, 4, 4]));
+            let mat = m.op(body, Op::Reshape, &[sh], (Element::F32, &[4, 4]));
+            m.op(body, Op::Constrain(rep.clone()), &[mat], (Element::F32, &[4, 4]))
+        };
+
+        // Loop 1 (`While(6)`): slices `ws1[i]`, constrains slice sharded then replicated (forces
+        // an in-loop `AllGather` that `next::ahead` pipelines into `Until::Count(2)` + 2 peeled turns).
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let acc0 = m.splat(0, Element::F32, &[4, 4], 0);
+        let c1 = make_cond(&mut m, z0, acc0, 6);
+        let b1 = m.body(&[z0, acc0]);
+        let [i1, a1] = m.program.bodies[b1].args[..] else { unreachable!() };
+        let z1 = m.splat(b1, Element::S32, &[], 0);
+        let sl1_rep = slice_gather(&mut m, b1, ws1, i1, z1);
+        let na1 = m.op(b1, Op::Binary(Binary::Add), &[a1, sl1_rep], (Element::F32, &[4, 4]));
+        let one1 = m.splat(b1, Element::S32, &[], 1);
+        let ni1 = m.op(b1, Op::Binary(Binary::Add), &[i1, one1], (Element::S32, &[]));
+        m.program.bodies[b1].results = vec![ni1, na1];
+        let (wi1, wacc1) = (m.value(Element::S32, &[]), m.value(Element::F32, &[4, 4]));
+        m.node(0, Op::While { condition: c1, body: b1 }, &[z0, acc0], vec![wi1, wacc1]);
+
+        // Loop 2 (`While(6)`): slices & gathers `ws2[i]`, captures `wacc1` BOTH directly AND inside
+        // a nested `While(4)` loop (verifies capture-guarded `body_same` + incremental `populate_captures`).
+        let c2 = make_cond(&mut m, z0, acc0, 6);
+        let b2 = m.body(&[z0, acc0]);
+        let [i2, a2] = m.program.bodies[b2].args[..] else { unreachable!() };
+        let z2 = m.splat(b2, Element::S32, &[], 0);
+        let sl2_rep = slice_gather(&mut m, b2, ws2, i2, z2);
+        let mix2 = m.op(b2, Op::Binary(Binary::Add), &[sl2_rep, wacc1], (Element::F32, &[4, 4]));
+        let inner_c = make_cond(&mut m, z2, a2, 4);
+        let inner_b = m.body(&[z2, a2]);
+        let [ii, ia] = m.program.bodies[inner_b].args[..] else { unreachable!() };
+        let ina = m.op(inner_b, Op::Binary(Binary::Add), &[ia, wacc1], (Element::F32, &[4, 4]));
+        let ione = m.splat(inner_b, Element::S32, &[], 1);
+        let ini = m.op(inner_b, Op::Binary(Binary::Add), &[ii, ione], (Element::S32, &[]));
+        m.program.bodies[inner_b].results = vec![ini, ina];
+        let (nwi, nwa) = (m.value(Element::S32, &[]), m.value(Element::F32, &[4, 4]));
+        m.node(b2, Op::While { condition: inner_c, body: inner_b }, &[z2, a2], vec![nwi, nwa]);
+        let na2 = m.op(b2, Op::Binary(Binary::Add), &[nwa, mix2], (Element::F32, &[4, 4]));
+        let one2 = m.splat(b2, Element::S32, &[], 1);
+        let ni2 = m.op(b2, Op::Binary(Binary::Add), &[i2, one2], (Element::S32, &[]));
+        m.program.bodies[b2].results = vec![ni2, na2];
+        let (wi2, wacc2) = (m.value(Element::S32, &[]), m.value(Element::F32, &[4, 4]));
+        m.node(0, Op::While { condition: c2, body: b2 }, &[z0, acc0], vec![wi2, wacc2]);
+
+        // Loop 3 (`While(3)`, unpipelined): captures BOTH `wacc1` and `wacc2`.
+        let c3 = make_cond(&mut m, z0, acc0, 3);
+        let b3 = m.body(&[z0, acc0]);
+        let [i3, a3] = m.program.bodies[b3].args[..] else { unreachable!() };
+        let sum3 = m.op(b3, Op::Binary(Binary::Add), &[wacc1, wacc2], (Element::F32, &[4, 4]));
+        let na3 = m.op(b3, Op::Binary(Binary::Add), &[a3, sum3], (Element::F32, &[4, 4]));
+        let one3 = m.splat(b3, Element::S32, &[], 1);
+        let ni3 = m.op(b3, Op::Binary(Binary::Add), &[i3, one3], (Element::S32, &[]));
+        m.program.bodies[b3].results = vec![ni3, na3];
+        let (wi3, wacc3) = (m.value(Element::S32, &[]), m.value(Element::F32, &[4, 4]));
+        m.node(0, Op::While { condition: c3, body: b3 }, &[z0, acc0], vec![wi3, wacc3]);
+
+        // Interleaved `AllReduce(Max)`, `AllReduce(Add)`, `AllReduce(Max)`, `AllReduce(Add)`.
+        let r_max0 = m.reduce(0, s0, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+        let e_max0 = m.op(0, Op::Constrain(scalar_rep.clone()), &[r_max0], (Element::S32, &[]));
+        let r_add0 = m.reduce(0, s1, &[0, 1], Binary::Add, 0);
+        let e_add0 = m.op(0, Op::Constrain(scalar_rep.clone()), &[r_add0], (Element::S32, &[]));
+        let r_max1 = m.reduce(0, s2, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+        let e_max1 = m.op(0, Op::Constrain(scalar_rep.clone()), &[r_max1], (Element::S32, &[]));
+        let r_add1 = m.reduce(0, s3, &[0, 1], Binary::Add, 0);
+        let e_add1 = m.op(0, Op::Constrain(scalar_rep.clone()), &[r_add1], (Element::S32, &[]));
+        let s_max = m.op(0, Op::Binary(Binary::Add), &[e_max0, e_max1], (Element::S32, &[]));
+        let s_all = m.op(0, Op::Binary(Binary::Add), &[s_max, e_add0], (Element::S32, &[]));
+        let s_out = m.op(0, Op::Binary(Binary::Add), &[s_all, e_add1], (Element::S32, &[]));
+
+        let mut prog = m.returns(&[wacc3, s_out]);
+        prog.partitions = 2;
+        prog.functions[0].params[0].sharding = Some(sh_bank.clone());
+        prog.functions[0].params[1].sharding = Some(sh_bank);
+        prog.functions[0].params[2].sharding = Some(sh0.clone());
+        prog.functions[0].params[3].sharding = Some(sh0.clone());
+        prog.functions[0].params[4].sharding = Some(sh0.clone());
+        prog.functions[0].params[5].sharding = Some(sh0);
+        prog.functions[0].results[0] = Some(rep);
+        prog.functions[0].results[1] = Some(scalar_rep);
+
+        let opts = Options { partitions: 2, ..Options::default() };
+        let dev = compile(prog.clone(), &opts, &dev2).expect("compile chained next::ahead + Frame::join witness");
+        let host = compile(prog, &opts, &Target::default()).expect("compile host witness");
+        let count_ex = |kind: Kind| {
+            dev.steps
+                .iter()
+                .filter(|s| matches!(&s.action, Action::Exchange(w, _) | Action::Peer(w, _) if w.kind == kind))
+                .count()
+        };
+        assert_eq!(count_ex(Kind::AllReduce(Binary::Maximum)), 1, "interleaved AllReduce(Max) pair must coalesce");
+        assert_eq!(count_ex(Kind::AllReduce(Binary::Add)), 1, "shifted AllReduce(Add) pair must coalesce");
+        let pipelined_loops = dev
+            .steps
+            .iter()
+            .filter(|s| matches!(s.action, Action::Loop { until: Until::Count(2), .. }))
+            .count();
+        assert_eq!(pipelined_loops, 2, "both chained While(6) gather loops must pipeline to Count(2)");
+        let trailing_loops = dev
+            .steps
+            .iter()
+            .filter(|s| matches!(s.action, Action::Loop { until: Until::Count(3), .. }))
+            .count();
+        assert_eq!(trailing_loops, 1, "trailing unpipelined While(3) must survive");
+
+        let f32_bytes = |vals: Vec<f32>| -> Vec<u8> { vals.into_iter().flat_map(f32::to_le_bytes).collect() };
+        let i32_bytes = |v: i32| v.to_le_bytes().to_vec();
+        let inputs = vec![
+            vec![
+                f32_bytes((0..48).map(|i| (i as f32) * 0.25 + 1.0).collect()),
+                f32_bytes((0..48).map(|i| (i as f32) * 0.5 - 2.0).collect()),
+                i32_bytes(7),
+                i32_bytes(11),
+                i32_bytes(13),
+                i32_bytes(17),
+            ],
+            vec![
+                f32_bytes((0..48).map(|i| (i as f32) * 0.25 + 5.0).collect()),
+                f32_bytes((0..48).map(|i| (i as f32) * 0.5 + 3.0).collect()),
+                i32_bytes(19),
+                i32_bytes(23),
+                i32_bytes(29),
+                i32_bytes(31),
+            ],
+        ];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs), "9b chained next::ahead + Frame::join must match Host");
+    }
 }
