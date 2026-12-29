@@ -635,14 +635,8 @@ fn try_hook_mhc_collapsed_fwd(
 
     let mut replaced_nodes = vec![anchor_id];
     replaced_nodes.extend(&region.nodes);
-
     Some(Replacement::new(
-        anchor_id,
-        replaced_nodes,
-        "rime.mhc_collapsed_norm",
-        attrs,
-        operands,
-        results,
+        anchor_id, replaced_nodes, "rime.mhc_collapsed_norm", attrs, operands, results,
         estimated_saved_seconds,
     ))
 }
@@ -919,14 +913,8 @@ fn try_hook_mhc_collapsed_bwd(
     if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
         return None;
     }
-
     Some(Replacement::new(
-        anchor_id,
-        replaced_nodes,
-        "rime.mhc_collapsed_norm",
-        attrs,
-        operands,
-        results,
+        anchor_id, replaced_nodes, "rime.mhc_collapsed_norm", attrs, operands, results,
         estimated_saved_seconds,
     ))
 }

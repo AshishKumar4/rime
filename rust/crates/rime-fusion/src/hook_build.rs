@@ -865,16 +865,44 @@ fn resolve_parted_side_index(
     None
 }
 
-/// Emits `nodes` in topological order into `builder`, updating `env` and invoking `resolve` for
-/// external operand reads.
+/// Emits `nodes` in topological order into `builder`, updating `env`, inlining scalar constants,
+/// and declaring deduplicated side buffers via `resolve_side`.
+#[allow(clippy::too_many_arguments)]
 fn emit_hook_node_list(
     graph: &Graph,
+    index: &GraphIndex,
     builder: &mut Builder,
     nodes: &[NodeId],
     env: &mut HashMap<ValueId, HookVal>,
+    side_map: &mut HashMap<(ValueId, Index), u8>,
+    sides: &mut Vec<SlotShape>,
     grid_matches: impl Fn(&Shape) -> bool,
-    resolve: &mut impl FnMut(&mut Builder, ValueId, &mut HashMap<ValueId, HookVal>) -> Option<HookVal>,
+    resolve_side: impl Fn(ValueId) -> Option<(ValueId, Index, Vec<u64>)>,
 ) -> Option<()> {
+    let mut resolve =
+        |b: &mut Builder, v: ValueId, env: &mut HashMap<ValueId, HookVal>| -> Option<HookVal> {
+            if let Some(&hv) = env.get(&v) {
+                return Some(hv);
+            }
+            if let Some(c) = index.scalar_const(graph, v) {
+                let hv = b.constant_bits(c.as_f32_bits()?).ok()?;
+                env.insert(v, hv);
+                return Some(hv);
+            }
+            let (src, side_idx, abi_dims) = resolve_side(v)?;
+            let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
+            let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
+                existing
+            } else {
+                let id = b.declare(hook_dt, side_idx).ok()?;
+                side_map.insert((src, side_idx), id);
+                sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
+                id
+            };
+            let hv = b.read(side_id).ok()?;
+            env.insert(v, hv);
+            Some(hv)
+        };
     for &nid in nodes {
         let node = graph.node(nid);
         if node.results.len() != 1 {
@@ -935,45 +963,16 @@ pub fn compile_parted_hook_subgraph(
         let lane_hv = builder.lane(u8::try_from(s).ok()?).ok()?;
         env.insert(seed_val, lane_hv);
 
-        let resolve_for_stream =
-            |builder: &mut Builder,
-             v: ValueId,
-             env: &mut HashMap<ValueId, HookVal>,
-             side_map: &mut HashMap<(ValueId, Index), u8>,
-             sides: &mut Vec<SlotShape>|
-             -> Option<HookVal> {
-                if let Some(&hv) = env.get(&v) {
-                    return Some(hv);
-                }
-                if let Some(c) = index.scalar_const(graph, v) {
-                    let bits = c.as_f32_bits()?;
-                    let hv = builder.constant_bits(bits).ok()?;
-                    env.insert(v, hv);
-                    return Some(hv);
-                }
-                let (src, side_idx, abi_dims) =
-                    resolve_parted_side_index(graph, index, v, parted_grid, streams, s)?;
-                let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
-                let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
-                    existing
-                } else {
-                    let id = builder.declare(hook_dt, side_idx).ok()?;
-                    side_map.insert((src, side_idx), id);
-                    sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
-                    id
-                };
-                let hv = builder.read(side_id).ok()?;
-                env.insert(v, hv);
-                Some(hv)
-            };
-
         emit_hook_node_list(
             graph,
+            index,
             &mut builder,
             nodes,
             &mut env,
+            &mut side_map,
+            &mut sides,
             |sh| parted_grid.matches_parted_grid(sh, streams),
-            &mut |b, v, e| resolve_for_stream(b, v, e, &mut side_map, &mut sides),
+            |v| resolve_parted_side_index(graph, index, v, parted_grid, streams, s),
         )?;
         envs.push(env);
     }
@@ -1037,44 +1036,16 @@ pub fn compile_hook_subgraph(
         env.insert(seed, hv);
     }
 
-    let resolve_operand = |v: ValueId,
-                               builder: &mut Builder,
-                               env: &mut HashMap<ValueId, HookVal>,
-                               side_map: &mut HashMap<(ValueId, Index), u8>,
-                               sides: &mut Vec<SlotShape>|
-     -> Option<HookVal> {
-        if let Some(&hv) = env.get(&v) {
-            return Some(hv);
-        }
-        // Inline scalar/splat constants directly as hook constants instead of side buffers!
-        if let Some(c) = index.scalar_const(graph, v) {
-            let bits = c.as_f32_bits()?;
-            let hv = builder.constant_bits(bits).ok()?;
-            env.insert(v, hv);
-            return Some(hv);
-        }
-        let (src, side_idx, abi_dims) = resolve_side_index(graph, index, v, grid)?;
-        let hook_dt = graph.value_shape(src).dtype.to_hook_dtype()?;
-        let side_id = if let Some(&existing) = side_map.get(&(src, side_idx)) {
-            existing
-        } else {
-            let id = builder.declare(hook_dt, side_idx).ok()?;
-            side_map.insert((src, side_idx), id);
-            sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
-            id
-        };
-        let hv = builder.read(side_id).ok()?;
-        env.insert(v, hv);
-        Some(hv)
-    };
-
     emit_hook_node_list(
         graph,
+        index,
         &mut builder,
         nodes,
         &mut env,
+        &mut side_map,
+        &mut sides,
         |sh| grid.matches_element_grid(sh),
-        &mut |b, v, e| resolve_operand(v, b, e, &mut side_map, &mut sides),
+        |v| resolve_side_index(graph, index, v, grid),
     )?;
 
     let out_dims = match grid.groups {
