@@ -1605,10 +1605,6 @@ struct PlainProductAttrs {
     controls: GemmControls,
 }
 
-pub(crate) fn has_duplicate_attrs(attrs: &[(String, AttrVal)]) -> bool {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(attrs.len());
-    !attrs.iter().all(|(k, _)| seen.insert(k.as_str()))
-}
 fn validate_explicit_output_dtype(
     explicit: Option<GemmOutputDType>,
     actual: Dtype,

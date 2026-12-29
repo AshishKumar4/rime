@@ -2917,7 +2917,7 @@ mod tests {
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.
         let mut decisions = HashSet::new();
-        for n in [128, 256, 512, 1024, 2048] {
+        for n in [128, 256, 512, 1024, 2048, 4096, 8192] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
@@ -2997,14 +2997,16 @@ mod tests {
 
         // 4. Kept-frontier prologue suffix: `h = neg(x)` escapes to graph outputs while
         //    `y = silu(h)` is private to `dot(y, W)`. Capture stops at `h`, fusing `silu` into
-        //    `prologue_a` while keeping `neg` outside (single N-tile `n = 128`, no A replay).
+        //    `prologue_a` while keeping `neg` outside (single N-tile `n = 128`, no A replay,
+        //    `m = 8192` so settle warps fill SMs instead of starving SFU on 8–16 CTAs).
         {
+            let m = 8192;
             let n = 128;
             let mut g = Graph::default();
-            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [m, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
-            let (neg_id, h) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
-            let (silu_id, y) = g.push_node(Op::Unary(UnaryOp::Silu), vec![h[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (neg_id, h) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [m, 1024])]);
+            let (silu_id, y) = g.push_node(Op::Unary(UnaryOp::Silu), vec![h[0]], vec![Shape::new(Dtype::Bf16, [m, 1024])]);
             let (_, dot) = g.push_node(
                 Op::Dot(DotDims {
                     lhs_batch: vec![],
@@ -3013,7 +3015,7 @@ mod tests {
                     rhs_contract: vec![1],
                 }),
                 vec![y[0], w[0]],
-                vec![Shape::new(Dtype::Bf16, [1024, n])],
+                vec![Shape::new(Dtype::Bf16, [m, n])],
             );
             g.outputs = vec![dot[0], h[0]];
             let plan = rewrite_graph(&g, facts, &RewriteOptions::default());

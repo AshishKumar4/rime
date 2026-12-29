@@ -4276,20 +4276,15 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
         let target = Target::cuda_offline(sku, &[]).unwrap();
         let prog = Program::read(head_mlir.as_bytes()).unwrap();
         let compiled = compile(prog, &Options::default(), &target).unwrap();
-        let gemm_launches: Vec<_> = compiled
+        let gemm_steps: Vec<_> = compiled
             .steps
             .iter()
             .filter_map(|s| match &s.action {
-                Action::Launch(k) if k.name == "rime.gemm" => Some(&k.launches),
+                Action::Launch(k) if k.name == "rime.gemm" => Some(k),
                 _ => None,
             })
-            .flatten()
             .collect();
-        assert!(
-            matches!(gemm_launches.len(), 1 | 2),
-            "{sku}: expected 1 direct or 2 ordered split-K rime.gemm launches, got {}",
-            gemm_launches.len()
-        );
+        assert_eq!(gemm_steps.len(), 1, "{sku}: expected exactly one rime.gemm step, got {}", gemm_steps.len());
         assert!(
             !compiled
                 .steps
@@ -4297,16 +4292,31 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
                 .any(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")),
             "{sku}: lossless cast round-trips must cancel without loop kernels"
         );
+        let gemm_launches = &gemm_steps[0].launches;
         assert!(
-            gemm_launches[0].code.abi.tma_expectations.len() >= 2,
-            "{sku}: both A and B must keep hardware TMA descriptors (no software-staged no-op prologue), got {}",
-            gemm_launches[0].code.abi.tma_expectations.len()
+            matches!(gemm_launches.len(), 1 | 2),
+            "{sku}: expected 1 direct or 2 ordered split-K launches in the single rime.gemm step, got {}",
+            gemm_launches.len()
+        );
+        let roles0 = &gemm_launches[0].code.abi.param_roles;
+        assert!(
+            roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::TmaInput(0))
+                && roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::TmaInput(1)),
+            "{sku}: both A and B must keep hardware TmaInput(0/1) roles (no software-staged no-op prologue), got {roles0:?}",
         );
         if gemm_launches.len() == 1 {
             assert_eq!(compiled.workspace, 0, "{sku}: no workspace expected for single-launch bare TMA GEMM");
         } else {
+            let roles1 = &gemm_launches[1].code.abi.param_roles;
             assert!(
-                gemm_launches[0].zeroed_scratch_regions.is_empty(),
+                roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::Scratch(0))
+                    && roles1.contains(&rime_ptx::codegen::abi::FormalParamRole::Scratch(0))
+                    && roles1.contains(&rime_ptx::codegen::abi::FormalParamRole::DeviceRet(0)),
+                "{sku}: ordered split-K pair must hand off Scratch(0) from sums to finish and write DeviceRet(0), got sums={roles0:?} finish={roles1:?}",
+            );
+            assert!(
+                gemm_launches[0].zeroed_scratch.is_empty()
+                    && gemm_launches[1].zeroed_scratch.is_empty(),
                 "{sku}: ordered split-K pair must not zero scratch"
             );
         }

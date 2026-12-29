@@ -1262,7 +1262,7 @@ fn match_existing_product(
     attrs: &[(String, AttrVal)],
     consumed_val: ValueId,
 ) -> Option<ExistingProductConsumer> {
-    if crate::product_fusion::has_duplicate_attrs(attrs) {
+    if crate::ir::has_duplicate_attrs(attrs) {
         return None;
     }
     let node = graph.node(node_id);

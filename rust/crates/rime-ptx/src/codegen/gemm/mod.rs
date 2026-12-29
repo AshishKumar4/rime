@@ -12924,25 +12924,80 @@ mod tests {
             assert_eq!(lkern.formal_abi.required_cluster, [2, 1, 1]);
             let la: Vec<f32> = (0..lm * lk).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.125).collect();
             let lb: Vec<f32> = (0..lk * ln).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.125).collect();
-            let a_exp = &lkern.formal_abi.tma_expectations[0];
-            let b_exp = &lkern.formal_abi.tma_expectations[1];
-            let o_exp = &lkern.formal_abi.tma_expectations[2];
-            let lres = run_ptx_grid_3d(
+            let tma_exp_for = |name: &str| {
+                let idx = lkern.module.kernels[0]
+                    .params
+                    .iter()
+                    .position(|p| p.name == name)
+                    .unwrap();
+                lkern
+                    .formal_abi
+                    .tma_expectations
+                    .iter()
+                    .find(|e| usize::from(e.param_index) == idx)
+                    .unwrap()
+            };
+            let a_exp = tma_exp_for("tmap_a");
+            let b_exp = tma_exp_for("tmap_b");
+            let o_exp = tma_exp_for("tmap_out");
+            let lres = run_ptx_grid(
                 &lkern.ptx_text,
-                [2, 1, 1],
+                [2, 1],
                 lkern.threads_per_block,
                 lkern.smem_bytes,
                 &[
-                    ("tmap_a", ParamVal::TensorMap(TmaDesc::tiled(0, [lk as u64, lm as u64], [lk as u64 * 2], [a_exp.box_dim[0] as u64, a_exp.box_dim[1] as u64], 2, a_exp.swizzle))),
-                    ("tmap_b", ParamVal::TensorMap(TmaDesc::tiled(1, [ln as u64, lk as u64], [ln as u64 * 2], [b_exp.box_dim[0] as u64, b_exp.box_dim[1] as u64], 2, b_exp.swizzle))),
-                    ("tmap_out", ParamVal::TensorMap(TmaDesc::tiled(2, [ln as u64, lm as u64], [ln as u64 * 4], [o_exp.box_dim[0] as u64, o_exp.box_dim[1] as u64], 4, o_exp.swizzle))),
+                    (
+                        "tmap_a",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma2d {
+                                buf: 0,
+                                rows: lm as u32,
+                                cols: lk as u32,
+                                box_rows: a_exp.box_dim[1],
+                                box_cols: a_exp.box_dim[0],
+                                elem_bytes: 2,
+                            }),
+                            a_exp.swizzle,
+                        ),
+                    ),
+                    (
+                        "tmap_b",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma2d {
+                                buf: 1,
+                                rows: lk as u32,
+                                cols: ln as u32,
+                                box_rows: b_exp.box_dim[1],
+                                box_cols: b_exp.box_dim[0],
+                                elem_bytes: 2,
+                            }),
+                            b_exp.swizzle,
+                        ),
+                    ),
+                    (
+                        "tmap_out",
+                        ParamVal::Writable(Box::new(ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma2d {
+                                buf: 2,
+                                rows: lm as u32,
+                                cols: ln as u32,
+                                box_rows: o_exp.box_dim[1],
+                                box_cols: o_exp.box_dim[0],
+                                elem_bytes: 4,
+                            }),
+                            o_exp.swizzle,
+                        ))),
+                    ),
                     ("p_m", ParamVal::U32(lm as u32)),
                     ("p_n", ParamVal::U32(ln as u32)),
                     ("p_k", ParamVal::U32(lk as u32)),
                 ],
                 vec![bf16_bytes(&la), bf16_bytes(&lb), vec![0u8; lm * ln * 4]],
             );
-            let lgot: Vec<f32> = lres.buffers[2].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let lgot: Vec<f32> = lres.buffers[2]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
             for r in [0usize, 63, 127, 128, 191, 255] {
                 for c in [0usize, 15, 32, 63] {
                     let want: f32 = (0..lk).map(|p| bf16_to_f32(f32_to_bf16(la[r * lk + p])) * bf16_to_f32(f32_to_bf16(lb[p * ln + c]))).sum();
