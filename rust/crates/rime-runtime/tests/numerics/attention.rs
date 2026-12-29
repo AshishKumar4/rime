@@ -5477,12 +5477,13 @@ fn mma_sync_fa2_tiles_and_row_bank_swizzle_match_fp64() {
         let d_row: Vec<f32> = want_d.iter().map(|&x| x as f32).collect();
         let d_row_buf = gpu.from_host(&mut stream, BufferDType::F32, &lse_dims, &d_row).unwrap();
         // Exercise `q_2frag` (`128x128` / `64x128`), `gqa_splits = 2` (looped coalesced atomic `dK`/`dV`),
-        // and `64x64 D=64` (1-frag coalesced `dK`/`dV` + `coalesced_smem_dq`) against the same FP64 truth.
+        // `64x64 D=64` (1-frag coalesced `dK`/`dV` + `coalesced_smem_dq`), and `64x64 D=128` (`split_sdp_halves`
+        // + 4-slice `dQ`) against the same FP64 truth.
         let mut bwd_variants: Vec<(&str, u32, u32, u32, u32)> = vec![("", bwd_bq, 128, 256, 0)];
         if !softcap && d == 128 && hq / hkv >= 2 {
             bwd_variants.push(("_gs2", bwd_bq, 128, 256, 2));
         }
-        if !softcap && d == 64 {
+        if !softcap {
             bwd_variants.push(("_64x64", 64, 64, 128, 0));
         }
         for (vtag, vbq, vbkv, want_thr, gqa_splits) in bwd_variants {
