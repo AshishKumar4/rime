@@ -14540,8 +14540,8 @@ pub(crate) mod tests {
         // DecodeMerge with an empty split (`partial_lse = -inf`) whose `partial_o` holds NaN must not pollute output,
         // and a row whose splits are all `-inf` with NaN partials must output zero and `-inf` LSE.
         let mut nan_po = vec![f32::NAN; batch * hq * sq * splits * dv];
-        for d in 0..dv {
-            nan_po[d] = 2.5 + (d as f32);
+        for (d, slot) in nan_po.iter_mut().take(dv).enumerate() {
+            *slot = 2.5 + (d as f32);
         }
         let mut nan_plse = vec![f32::NEG_INFINITY; batch * hq * sq * splits];
         nan_plse[0] = 1.0;
