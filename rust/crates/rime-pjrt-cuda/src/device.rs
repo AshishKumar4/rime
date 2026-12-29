@@ -547,16 +547,11 @@ impl Memory for CudaMemory {
             return Ok(());
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
-        if tensor.is_pinned_host() {
-            #[allow(unsafe_code)]
-            // SAFETY: `Memory::read` requires the producer of `tensor` to have completed, and
-            // `Buffer::read` holds the buffer's read lock across this call.
-            let bytes = unsafe { tensor.host_bytes(at, into.len()) }.map_err(failed)?.expect("pinned host");
-            into.copy_from_slice(bytes);
+        let mut stream = lock(&self.device.reads);
+        if tensor.copy_pinned_to_host(&mut stream, at, into).map_err(failed)? {
             return Ok(());
         }
         let staging = self.device.gpu.transfer_staging(into.len()).map_err(failed)?;
-        let mut stream = lock(&self.device.reads);
         staging.copy_from(&mut stream, tensor, at, into.len()).map_err(failed)?;
         stream.synchronize().map_err(failed)?;
         #[allow(unsafe_code)]
@@ -573,16 +568,29 @@ impl Memory for CudaMemory {
             return Ok(self.device.ends.delivery(after, |then| then(&[])));
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
-        if tensor.is_pinned_host() && after.is_ok() {
-            #[allow(unsafe_code)]
-            // SAFETY: `after.is_ok()` guarantees the producer completed, and `Buffer::read_then`
-            // holds the buffer's read lock until `start_read` returns, so snapshotting now cannot
-            // race with any subsequent donating submission.
-            let bytes = unsafe { tensor.host_bytes(at, len) }.map_err(failed)?.expect("pinned host").to_vec();
-            return Ok(self.device.ends.delivery(after, move |then| then(&bytes)));
-        }
-        let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
-        let mut work = lock(&self.device.work);
+        let (staging, mut work) = if tensor.is_pinned_host() && after.is_ok() {
+            let mut work = lock(&self.device.work);
+            work.release_finished().map_err(failed)?;
+            let mut bytes = vec![0u8; len];
+            let direct = {
+                let mut reads = lock(&self.device.reads);
+                tensor.copy_pinned_to_host(&mut reads, at, &mut bytes)
+            };
+            match direct {
+                Ok(true) => {
+                    drop(work);
+                    return Ok(self.device.ends.delivery(after, move |then| then(&bytes)));
+                }
+                Ok(false)
+                | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {
+                    (self.device.gpu.transfer_staging(len).map_err(failed)?, work)
+                }
+                Err(err) => return Err(failed(err)),
+            }
+        } else {
+            let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
+            (staging, lock(&self.device.work))
+        };
         staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
         let marker = work.mark().map_err(failed)?;
         drop(work);
@@ -2397,10 +2405,17 @@ mod tests {
             let (pin_tell, pin_told) = channel();
             let pin_delivery = pinned.start_read(2, 4, &offload).unwrap();
             let pin_overwrite = pinned.write(&[0x55; 8]).unwrap();
+            // Even a safe `Memory` caller passing an already-ready event while `pin_overwrite` is
+            // still queued on `work` orders cleanly without racing via lease check + fallback.
+            let (after_tell, after_told) = channel();
+            let after_delivery = pinned.start_read(0, 4, &Event::over(Ok(()))).unwrap();
             let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
+            let after_done = after_delivery(Box::new(move |bytes| after_tell.send(bytes.to_vec()).unwrap()));
             pin_done.wait().unwrap();
             pin_overwrite.wait().unwrap();
+            after_done.wait().unwrap();
             assert_eq!(pin_told.recv(), Ok(vec![device as u8; 4]));
+            assert_eq!(after_told.recv(), Ok(vec![0x55; 4]));
             drop((other, pinned));
             on_device.wait().unwrap();
             let mut got = [0; 6];

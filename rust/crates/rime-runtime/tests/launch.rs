@@ -2454,7 +2454,17 @@ fn event_pool_recycles_completed_events_skips_inflight_and_pinned_from_host_skip
     );
     let before_pin_d2h = driver.journal().len();
     driver.set(b"stand_in_refuse_allocs", 2);
+    driver.refuse_events(true);
     assert_eq!(pinned.to_host::<u32>(&mut stream).unwrap(), want);
+    let mut sub_bytes = [0u8; 16];
+    assert!(pinned.copy_pinned_to_host(&mut stream, 8, &mut sub_bytes).unwrap());
+    assert_eq!(sub_bytes, want[2..6].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>().as_slice());
+    assert!(!buf.copy_pinned_to_host(&mut stream, 0, &mut sub_bytes).unwrap());
+    assert!(matches!(
+        pinned.copy_pinned_to_host(&mut stream, 60, &mut sub_bytes),
+        Err(RuntimeError::Outside { .. })
+    ));
+    driver.refuse_events(false);
     driver.set(b"stand_in_refuse_allocs", 0);
     let pin_d2h_delta = &driver.journal()[before_pin_d2h..];
     assert!(
