@@ -81,7 +81,7 @@ struct Group {
 }
 
 /// A loop that others may still join.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Open {
     dims: Vec<u64>,
     fold: Option<OpenFold>,
@@ -105,6 +105,7 @@ struct OpenFold {
 }
 
 /// An element that goes into a result.
+#[derive(Clone)]
 struct Put {
     /// The number of the result, and where in it.
     result: usize,
@@ -118,6 +119,7 @@ struct Put {
 }
 
 /// How an element is computed.
+#[derive(Clone)]
 enum Made {
     /// It is another.
     Same(At),
@@ -142,6 +144,7 @@ struct Inside {
 }
 
 /// Where a slice starts, before it is moved to be inside.
+#[derive(Clone)]
 enum Start {
     Element(At),
     Padded(Inside),
@@ -2560,12 +2563,8 @@ impl Pass<'_, '_> {
                     Self::shift_asks_for_split(
                         &mut pending,
                         cursor,
-                        group,
-                        part,
-                        axis,
-                        &pieces,
-                        &new_parts,
-                        &new_extents,
+                        (group, part, axis),
+                        (&pieces, &new_parts, &new_extents),
                     );
                     let (group, part, at) = pending[cursor].clone();
                     self.groups[group].asks.remove(&result_val);
@@ -2584,16 +2583,11 @@ impl Pass<'_, '_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn shift_asks_for_split(
         entries: &mut Vec<(usize, usize, Vec<Index>)>,
         start: usize,
-        group: usize,
-        part: usize,
-        axis: usize,
-        pieces: &[(u64, u64)],
-        part_ids: &[usize],
-        extents: &[Vec<u64>],
+        (group, part, axis): (usize, usize, usize),
+        (pieces, part_ids, extents): (&[(u64, u64)], &[usize], &[Vec<u64>]),
     ) {
         let mut extra = Vec::new();
         for entry in &mut entries[start..] {
@@ -2633,7 +2627,6 @@ impl Pass<'_, '_> {
         at: &[Index],
         operands: &[Value],
     ) -> Option<(usize, Vec<(u64, u64)>)> {
-        const MAX_SPLIT_PARTS: usize = 16;
         let grp = &self.groups[group];
         let open = &grp.parts[part];
         if open.fold.is_some() {
@@ -2661,7 +2654,7 @@ impl Pass<'_, '_> {
             }
             first = end;
         }
-        if pieces.len() <= 1 || grp.parts.len() + pieces.len() - 1 > MAX_SPLIT_PARTS {
+        if pieces.len() <= 1 {
             return None;
         }
         // Preserve 16-byte store vectorization when splitting the innermost dimension.
@@ -2711,7 +2704,7 @@ impl Pass<'_, '_> {
         let asked_vals: Vec<Value> = self.groups[group].asks.iter().copied().collect();
         for val in asked_vals {
             if let Some(entries) = self.asked.get_mut(&val) {
-                Self::shift_asks_for_split(entries, 0, group, part, axis, pieces, &part_ids, &extents);
+                Self::shift_asks_for_split(entries, 0, (group, part, axis), (pieces, &part_ids, &extents));
             }
         }
         (part_ids, extents)

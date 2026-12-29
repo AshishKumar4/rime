@@ -1868,8 +1868,8 @@ impl<'a> Body<'a> {
         register
     }
 
-    const fn start_is_wide(&self, most: u64) -> bool {
-        self.wide || most > u32::MAX as u64
+    fn start_is_wide(&self, most: u64) -> bool {
+        self.wide || most > u64::from(u32::MAX)
     }
 
     fn index_is_wide(&self, at: &Index) -> bool {
@@ -1943,8 +1943,7 @@ impl<'a> Body<'a> {
             return register;
         }
         let register = match atom {
-            Atom::Dim(dim) if !wide && step == 0 => return self.counters[*dim].clone(),
-            Atom::Dim(dim) if wide && self.wide && step == 0 => return self.counters[*dim].clone(),
+            Atom::Dim(dim) if wide == self.wide && step == 0 => return self.counters[*dim].clone(),
             Atom::Dim(_) if wide && !self.wide => {
                 let narrow = self.atom_in(atom, step, false);
                 self.out.op(Bank::B64, "cvt.u64.u32", &[&narrow])

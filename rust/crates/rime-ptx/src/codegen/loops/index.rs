@@ -378,10 +378,7 @@ impl Index {
             .terms
             .iter()
             .chain(&other.terms)
-            .filter_map(|(_, by)| {
-                let m = by.unsigned_abs();
-                (m > 1).then(|| i64::try_from(m).ok()).flatten()
-            });
+            .filter_map(|(_, by)| i64::try_from(by.unsigned_abs()).ok().filter(|&m| m > 1));
         for m in moduli {
             let (ra_lo, ra_hi) = remainder(self, m).bounds(ext_a);
             let (rb_lo, rb_hi) = remainder(other, m).bounds(ext_b);
