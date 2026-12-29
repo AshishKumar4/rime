@@ -5377,7 +5377,11 @@ pub(crate) fn blackwell_fwd_setmaxnreg(
 ) -> Option<(u32, u32)> {
     let idle_warps = if persistent { 0 } else { (threads_per_block / 32).saturating_sub(4 * consumers + 2) };
     if persistent {
-        Some(if two_cta_resident { (40, 208) } else { (40, 232) })
+        // At 2 CTAs/SM, `(40, 208)` fits 2 * 128 * 248 = 63,488 <= 65,536 regs/SM.
+        // At 1 CTA/SM, SMEM/TMEM already caps residency at 1 CTA/SM (`65,536` regs available),
+        // so give the loader+MMA warpgroup 96 regs (`128 * (96 + 232) = 41,984 <= 65,536`) instead
+        // of starving wide `bkv=256` persistent tiles at 40 regs.
+        Some(if two_cta_resident { (40, 208) } else { (96, 232) })
     } else if two_cta_resident {
         Some((40, 208))
     } else {
@@ -15404,7 +15408,7 @@ pub(crate) mod tests {
                 ) else {
                     panic!("expected MultiPage prefetch on persistent 16-page tile");
                 };
-                assert!(max_bank > 8 && max_bank < 16, "derived persistent bank must exceed 8 and partition 16 pages");
+                assert_eq!(max_bank, 16, "1-CTA persistent decode (96-reg loader) must hoist all 16 pages");
                 assert_partitioned_paged_tma(&emitted.module.kernels[0], 16, 4, max_bank, "persistent 16-page");
             }
             if tag == "st32_d16" {
@@ -15433,8 +15437,8 @@ pub(crate) mod tests {
             ));
         }
 
-        // Hopper 256-row BF16 paged tile (`D=64, Dv=64, page_size=8`: 32 pages > 20-reg producer bank on
-        // `setmaxnreg 40`) partitions cleanly into 20 hoisted pages + a rolled `[20..32)` `.pragma "nounroll"`
+        // Hopper 256-row BF16 paged tile (`D=64, Dv=64, page_size=8`: 32 pages > 15-reg shared K+V producer
+        // bank on `setmaxnreg 40`) partitions cleanly into 15 hoisted pages + a rolled `[15..32)` `.pragma "nounroll"`
         // tail loop while serializing score/PV overlap to stay spill-free inside 255 consumer registers.
         {
             let h_stream = AttentionCodegenSpec {

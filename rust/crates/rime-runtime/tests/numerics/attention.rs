@@ -3489,10 +3489,10 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         }
         }
 
-        // Partitioned 32-page decode (`bkv = 256, page_size = 8, D = 64`: 20 hoisted + 12 rolled on Hopper
-        // `sm_90a`, 13 hoisted + 19 rolled on persistent Blackwell `sm_100a`/`sm_103a`) with distinct K/V
-        // across 48 physical pages and `max_pg = 35` (`280` tokens) crossing the hoisted/rolled boundary
-        // on tile 0 and clamping logical pages `35..63` to `table_last = 34` on tile 1.
+        // 32-page decode (`bkv = 256, page_size = 8, D = 64`: 15 hoisted + 17 rolled on Hopper `sm_90a`
+        // `setmaxnreg 40`, all 32 hoisted on 1-CTA persistent Blackwell `sm_100a`/`sm_103a` `(96, 232)`)
+        // with distinct K/V across 48 physical pages and `max_pg = 35` (`280` tokens) crossing page 15 on
+        // tile 0 and clamping logical pages `35..63` to `table_last = 34` on tile 1.
         {
             let (d32, bkv32, pg32, max_pg32, pool32) = (64usize, 256u32, 8usize, 35usize, 48usize);
             let q32_h: Vec<f32> = (0..b * sq * hq * d32).map(|i| (((i * 19 + 7) % 17) as f32 - 8.0) * 0.06).collect();
