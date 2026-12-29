@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rime_ptx::codegen::hooks::Dtype as HookDtype;
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_ptx::codegen::tma::BufferDType;
+use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 /// Index of a value in [`Graph::values`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -156,6 +156,27 @@ impl Shape {
     pub fn byte_size(&self) -> Option<u64> {
         self.num_elements()?.checked_mul(self.dtype.byte_width() as u64)
     }
+
+    pub fn to_buffer_contract(&self) -> Option<BufferContract> {
+        if self.dims.is_empty() || self.dims.len() > 5 {
+            return None;
+        }
+        let dtype = self.dtype.to_buffer_dtype()?;
+        let mut dims = [0u64; 5];
+        for (i, &d) in self.dims.iter().enumerate() {
+            if d == 0 {
+                return None;
+            }
+            dims[i] = d;
+        }
+        Some(BufferContract { dtype, rank: self.dims.len() as u8, dims })
+    }
+}
+
+/// Returns `true` when `attrs` declares any key more than once.
+pub(crate) fn has_duplicate_attrs(attrs: &[(String, AttrVal)]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(attrs.len());
+    !attrs.iter().all(|(k, _)| seen.insert(k.as_str()))
 }
 
 /// Scalar or splat constant payload.
