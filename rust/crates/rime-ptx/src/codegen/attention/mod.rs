@@ -4385,7 +4385,7 @@ fn emit_key_tile_with_mode(
                 format!("L_PG_TAIL_{tag}:"),
                 ".pragma \"nounroll\";".into(),
             ]);
-            surface::emit_key_place_page_offset(body, "%r_kv_at", "%r_kv_page");
+            surface::emit_key_place_page_offset(body, surface::PageOffset::Reg("%r_kv_at"), "%r_kv_page");
             emit_page(body, "%r_kv_dst", kv, "%r_kv_page");
             body.extend([
                 format!("add.u32 %r_kv_dst, %r_kv_dst, {step_bytes};"),
@@ -8013,12 +8013,27 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged, spec.stages);
     let values_bars = spec.stages * 16;
     let slots_off = 8 + spec.stages * ring_barrier_bytes(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged, spec.stages);
+    let consumers = spec.block_q / 64;
+    let value_wgs = spec.value_warpgroups();
+    let consumer_wgs = value_wgs.unwrap_or(consumers);
+    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
+    let wgmma_n = spec.block_kv;
+    let o_n = part;
+    let s_groups = (wgmma_n / 8).max(2);
+    let s_regs = s_groups * 4;
+    let o_regs = (o_n / 2).max(4);
+    let o_groups = o_regs / 4;
+    let p_regs = hopper_probability_words(spec.dtype, spec.block_kv);
     // A tile's scores multiply while the tile before multiplies its values, and its softmax runs while those values
     // multiply (FlashAttention 3's overlap within a warpgroup): a stage's values are free once multiplied, a tile later.
     // On a ring of their own its keys are free once scored, so two stages keep the next keys on their way; a stage of
-    // keys and values together takes a third. With fewer stages each tile multiplies its values before the next scores.
-    let overlapped = spec.stages >= 3 || values_ring && spec.stages >= 2;
-    let consumers = spec.block_q / 64;
+    // keys and values together takes a third. Overlap keeps S, P, and O accumulators live simultaneously beside ~68
+    // consumer scalar/softmax registers (measured from sm_90a ptxas on bkv=256 where 224 accum regs spilled 144 B at
+    // 255 regs); when that live set exceeds `cons_inc_regs.min(255)`, serialize score -> softmax -> PV so S dies
+    // before PV and legal `bkv = 256` tiles remain spill-free.
+    const HOPPER_FWD_CONSUMER_OVERHEAD: u32 = 68;
+    let overlap_fits_regs = s_regs + o_regs + p_regs + HOPPER_FWD_CONSUMER_OVERHEAD <= cons_inc_regs.min(255);
+    let overlapped = (spec.stages >= 3 || values_ring && spec.stages >= 2) && overlap_fits_regs;
     let rounds = spec.surface.rounds.is_some();
     // A cache's rows that no box of a tensor map places come one at a time, by the producer's first warp.
     let gathers = spec.gathers_keys();
@@ -8030,7 +8045,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         && spec.block_kv.is_multiple_of(32);
     let stage_kv_off = align_up(slots_off + 8 * threads_per_block / 32, 4);
     let mut header_end = stage_kv_off + if skip_bits { 4 * spec.stages } else { 0 };
-    let value_wgs = spec.value_warpgroups();
     let pingpong = consumers == 2 && overlapped && value_wgs.is_none() && !rounds && !skip_bits;
     let pp_bar0 = align_up(header_end, 8);
     let pp_bar1 = pp_bar0 + 8;
@@ -8069,13 +8083,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let wk = spec.dtype.wgmma_k();
     let qk_steps = (spec.head_cols() / wk).max(1);
     let pv_steps = (spec.block_kv / wk).max(1);
-    let wgmma_n = spec.block_kv;
-    let o_n = part;
-    let s_groups = (wgmma_n / 8).max(2);
-    let s_regs = s_groups * 4;
-    let o_regs = (o_n / 2).max(4);
-    let o_groups = o_regs / 4;
-    let p_regs = hopper_probability_words(spec.dtype, spec.block_kv);
     let wgmma_tail_zero = "0, 1, 1, 0, 0;";
     let wgmma_tail_acc = "1, 1, 1, 0, 0;";
     let s_reg_list = (0..s_regs)
@@ -8089,7 +8096,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // Where the CTA takes every part of its values (`value_warpgroups`), the warpgroup that scores each 64 rows multiplies
     // by the first part and hands their probabilities to one for each other part through a slot past the ring
     // (`probability_slot_bytes`), whose two barriers end it: the probabilities are in it, and the other parts took them.
-    let consumer_wgs = value_wgs.unwrap_or(consumers);
     let slot_bytes = probability_slot_bytes(spec.dtype, spec.block_kv).unwrap_or(0);
     let slots_at = kv_base + spec.stages * kv_stage_stride;
     let slot_rows_at = p_regs * 512;
@@ -8160,7 +8166,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {pp_bar1}], 128;"),
         ]);
     }
-    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
     emit_zero_packed_q_tail(&mut body, spec, q_off, threads_per_block);
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
@@ -11165,11 +11170,12 @@ pub(crate) mod tests {
         max_bank: u32,
         context: &str,
     ) {
-        use crate::codegen::inst::{Operand, PtxInst, PtxStmt};
+        use crate::codegen::inst::{Guard, Imm, Operand, PtxInst, PtxStmt, ScalarOp};
+        let stmts = kernel.body.stmts().unwrap();
         let mut prefetched_tmas = 0u32;
         let mut streamed_tmas = 0u32;
         let mut distinct_hoisted = std::collections::BTreeSet::new();
-        for stmt in kernel.body.stmts().unwrap() {
+        for stmt in stmts {
             if let PtxStmt::Op { inst: PtxInst::TmaLoad { coords, .. }, .. } = stmt
                 && coords.len() == 4
                 && matches!(&coords[1], Operand::Reg(r) if r.as_str() == "%r_kv_in")
@@ -11185,7 +11191,6 @@ pub(crate) mod tests {
         }
         let hoisted_pages = distinct_hoisted.len() as u32;
         let want_hoisted = n_pages.min(max_bank);
-        let want_streamed_tmas = if hoisted_pages < n_pages { atoms_per_page } else { 0 };
         assert_eq!(
             hoisted_pages, want_hoisted,
             "{context}: hoisted page operands must match derived register-budget partition"
@@ -11195,10 +11200,75 @@ pub(crate) mod tests {
             hoisted_pages * atoms_per_page,
             "{context}: every hoisted page operand must feed all K/V atoms"
         );
+        if hoisted_pages == n_pages {
+            assert_eq!(streamed_tmas, 0, "{context}: full-hoist tile must not emit streamed tail TMA loads");
+            return;
+        }
+        // Verify typed rolled tail loop(s) cover `[hoisted_pages .. n_pages)` with `.pragma "nounroll"`,
+        // streamed TMA loads inside the loop body, exact upper bound `n_pages`, and conditional backedge.
+        let mut verified_tail_tmas = 0u32;
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let PtxStmt::Label(lbl) = stmt else { continue };
+            if !lbl.starts_with("L_PG_TAIL_") {
+                continue;
+            }
+            let has_init = idx >= 2
+                && matches!(
+                    &stmts[idx - 2],
+                    PtxStmt::Op {
+                        guard: None,
+                        inst: PtxInst::Scalar { op: ScalarOp::MovU32, dst, srcs },
+                    } if dst.as_str() == "%r_kv_at"
+                        && matches!(srcs.as_slice(), [Operand::Imm(Imm::Dec(v))] if *v == u64::from(hoisted_pages))
+                );
+            assert!(has_init, "{context} ({lbl}): tail loop must initialize %r_kv_at = {hoisted_pages}");
+            assert!(
+                matches!(stmts.get(idx + 1), Some(PtxStmt::Op { guard: None, inst: PtxInst::NoUnroll })),
+                "{context} ({lbl}): tail loop must carry .pragma \"nounroll\""
+            );
+            let backedge = stmts[idx + 1..].iter().position(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op {
+                        guard: Some(Guard { pred, negated: false }),
+                        inst: PtxInst::Bra { target },
+                    } if pred.as_str() == "%p_pg_tail" && target == lbl
+                )
+            });
+            let end = idx + 1 + backedge.unwrap_or_else(|| panic!("{context} ({lbl}): missing @%p_pg_tail backedge"));
+            let body = &stmts[idx + 1..end];
+            let has_bound = body.iter().any(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op {
+                        guard: None,
+                        inst: PtxInst::Scalar { op: ScalarOp::SetpLtU32, dst, srcs },
+                    } if dst.as_str() == "%p_pg_tail"
+                        && matches!(
+                            srcs.as_slice(),
+                            [Operand::Reg(r), Operand::Imm(Imm::Dec(lim))]
+                                if r.as_str() == "%r_kv_at" && *lim == u64::from(n_pages)
+                        )
+                )
+            });
+            assert!(has_bound, "{context} ({lbl}): tail loop must compare %r_kv_at < {n_pages}");
+            let loop_tmas = body.iter().filter(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::TmaLoad { coords, .. }, .. }
+                        if coords.len() == 4
+                            && matches!(&coords[1], Operand::Reg(r) if r.as_str() == "%r_kv_in")
+                            && matches!(&coords[2], Operand::Reg(r) if r.as_str() == "%r_kv_page")
+                )
+            }).count() as u32;
+            assert!(loop_tmas > 0, "{context} ({lbl}): tail loop must contain streamed %r_kv_page TMA loads");
+            verified_tail_tmas += loop_tmas;
+        }
         assert_eq!(
-            streamed_tmas, want_streamed_tmas,
-            "{context}: remaining pages beyond register budget must stream through a rolled %r_kv_page tail loop"
+            verified_tail_tmas, atoms_per_page,
+            "{context}: verified rolled tail loops must cover all K and V atoms"
         );
+        assert_eq!(streamed_tmas, atoms_per_page, "{context}: unexpected streamed TMA loads outside tail loops");
     }
 
     #[test]
@@ -15249,19 +15319,20 @@ pub(crate) mod tests {
             ));
         }
 
-        // Hopper 192-row BF16 paged tile with `page_size=8` (24 pages > 20-reg producer bank on `setmaxnreg 40`)
-        // partitions cleanly into budget-derived hoisted pages + a rolled `.pragma "nounroll"` tail loop.
+        // Hopper 256-row BF16 paged tile (`D=64, Dv=64, page_size=8`: 32 pages > 20-reg producer bank on
+        // `setmaxnreg 40`) partitions cleanly into 20 hoisted pages + a rolled `[20..32)` `.pragma "nounroll"`
+        // tail loop while serializing score/PV overlap to stay spill-free inside 255 consumer registers.
         {
             let h_stream = AttentionCodegenSpec {
-                block_kv: 192,
+                block_kv: 256,
                 head_dim: 64,
-                value_dim: 32,
+                value_dim: 64,
                 gqa_ratio: 4,
                 stages: 2,
                 swizzle: SwizzleMode::B128,
                 packed_heads: 4,
                 ..bshd_fwd(
-                    "rime_test_hopper_paged8_bkv192_24pg".into(),
+                    "rime_test_hopper_paged8_bkv256_32pg".into(),
                     TargetSm::Sm90a,
                     64,
                     AttentionMask::Full,
@@ -15278,12 +15349,12 @@ pub(crate) mod tests {
                     },
                 )
             };
-            let h_em = emit_attention_ptx(&h_stream).expect("Hopper 24-page partitioned prefetch must certify");
+            let h_em = emit_attention_ptx(&h_stream).expect("Hopper 32-page partitioned prefetch must certify");
             let prod_regs = hopper_setmaxnreg_budgets(h_em.threads_per_block / 128, 1).0;
-            let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, 32, 0, 2);
+            let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, 64, 0, 2);
             let max_bank = prod_regs.saturating_sub(loader_live_regs(false, values_ring, false, false)).max(1);
-            assert!(max_bank > 8 && max_bank < 24, "Hopper 24-page tile must exercise partitioned prefetch + tail stream");
-            assert_partitioned_paged_tma(&h_em.module.kernels[0], 24, 2, max_bank, "Hopper 24-page");
+            assert!(max_bank > 8 && max_bank < 32, "Hopper 32-page tile must exercise partitioned prefetch + tail stream");
+            assert_partitioned_paged_tma(&h_em.module.kernels[0], 32, 2, max_bank, "Hopper 32-page");
         }
 
         // Blackwell `cta_group::2` Layout B (`M=128`) 128x128 single-pass backward certifies for D=128 and D=256

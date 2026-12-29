@@ -1153,7 +1153,7 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_fwd_nonpersist_pg8_bkv128_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 128, 128, 128, 3, Some(Pages { size: 8, head_major: true }), false, 0),
         ("attn_fwd_persistent_sourced_sm100a", TargetSm::Sm100a, MmaDType::Bf16, SwizzleMode::B128, 64, 128, 128, 3, None, true, 2),
         ("attn_fwd_pg8_bkv128_sm90a", TargetSm::Sm90a, MmaDType::Bf16, SwizzleMode::B128, 128, 128, 128, 2, Some(Pages { size: 8, head_major: true }), false, 0),
-        ("attn_fwd_pg8_bkv192_24pg_sm90a", TargetSm::Sm90a, MmaDType::Bf16, SwizzleMode::B128, 192, 64, 32, 2, Some(Pages { size: 8, head_major: true }), false, 0),
+        ("attn_fwd_pg8_bkv256_32pg_sm90a", TargetSm::Sm90a, MmaDType::Bf16, SwizzleMode::B128, 256, 64, 64, 2, Some(Pages { size: 8, head_major: true }), false, 0),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;

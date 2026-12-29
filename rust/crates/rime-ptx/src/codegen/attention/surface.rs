@@ -1544,16 +1544,26 @@ pub(super) fn emit_key_place_cached(body: &mut Vec<String>, spec: &AttentionCode
     ]);
 }
 
+/// Typed page offset relative to `%r_kv_pidx` for [`emit_key_place_page_offset`].
+#[derive(Clone, Copy)]
+pub(super) enum PageOffset<'a> {
+    Imm(u32),
+    Reg(&'a str),
+}
+
 /// Loads clamped page-table entry `min(%r_kv_pidx + page_off, %r_table_last)` into `dst` (after
-/// `emit_page_divmod` initialized `%r_kv_pidx` and `%r_kv_in`). `page_off` may be an immediate or register.
-pub(super) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: &str, dst: &str) {
-    if page_off == "0" {
-        body.push(format!("min.u32 {dst}, %r_kv_pidx, %r_table_last;"));
-    } else {
-        body.extend([
-            format!("add.u32 {dst}, %r_kv_pidx, {page_off};"),
+/// `emit_page_divmod` initialized `%r_kv_pidx` and `%r_kv_in`).
+pub(super) fn emit_key_place_page_offset(body: &mut Vec<String>, page_off: PageOffset<'_>, dst: &str) {
+    match page_off {
+        PageOffset::Imm(0) => body.push(format!("min.u32 {dst}, %r_kv_pidx, %r_table_last;")),
+        PageOffset::Imm(off) => body.extend([
+            format!("add.u32 {dst}, %r_kv_pidx, {off};"),
             format!("min.u32 {dst}, {dst}, %r_table_last;"),
-        ]);
+        ]),
+        PageOffset::Reg(reg) => body.extend([
+            format!("add.u32 {dst}, %r_kv_pidx, {reg};"),
+            format!("min.u32 {dst}, {dst}, %r_table_last;"),
+        ]),
     }
     body.extend([
         format!("mul.wide.u32 %rd_sf, {dst}, 4;"),
@@ -1575,7 +1585,7 @@ pub(super) fn emit_key_place_pages_batch(
     };
     emit_page_divmod(body, pages.size, kv, "%r_kv_pidx");
     for page in 0..prefetched {
-        emit_key_place_page_offset(body, &page.to_string(), &format!("%r_kv_pg{page}"));
+        emit_key_place_page_offset(body, PageOffset::Imm(page), &format!("%r_kv_pg{page}"));
     }
 }
 
