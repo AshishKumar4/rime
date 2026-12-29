@@ -2151,12 +2151,25 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    if defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference() {
+    let deferred = defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference();
+    let planned = plan_gemm_launches(req, target_sm, plan, results_optional)?;
+    // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
+    if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
         return Ok(PlanResult::reference(format!(
             "plain dense BF16 product deferred to XLA reference on {}",
             target_sm.ptx_arch_name().unwrap_or("unknown")
         )));
     }
+    Ok(planned)
+}
+
+/// The one launch of `plan` on `target_sm`, or its split pair, admitted against `req`'s own ABI and aliases.
+fn plan_gemm_launches(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    plan: Stage4GemmPlan,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let rejected = |reason: String| Ok(PlanResult::declined(format!("Stage 4 {} kernel rejected: {reason}", plan.composite_name())));
     let pair = match plan.plan_pair() {
         Ok(pair) => pair,

@@ -384,9 +384,11 @@ mod tests {
     #[test]
     fn a_product_left_to_xla_has_a_status_apart_from_one_rime_cannot_launch() {
         let old_driver = DeviceTarget { driver_ptx_major: 8, driver_ptx_minor: 5, ..b300_target() };
+        let no_tile_fits = DeviceTarget { smem_per_block_optin: 1024, ..b300_target() };
         for (target, status) in [
             (b300_target(), RimeXlaStatus::Reference),
             (old_driver, RimeXlaStatus::Declined),
+            (no_tile_fits, RimeXlaStatus::Declined),
         ] {
             assert_eq!(plain_product_status(rime_xla_plan_region_or_reference, target), status as i32);
             // The entry without the status declines both.
