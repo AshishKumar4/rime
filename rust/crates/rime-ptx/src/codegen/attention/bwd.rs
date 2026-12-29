@@ -2901,7 +2901,7 @@ fn emit_build_tile_vis_mask(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
 /// Computes `p_reg = exp2(score_to_logit(sv) - lse)` masked by column visibility when `masked`,
 /// shared across all 1-CTA Blackwell backward softmax/dS paths (`split_bf16_128` dK/dV, `fast_p`, `BackwardDq`).
 #[allow(clippy::too_many_arguments)]
-fn emit_bwd_score_to_prob(
+fn emit_blackwell_bwd_score_to_prob(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     col: u32,
@@ -3457,7 +3457,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 if needs_kv_tok {
                     body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
                 }
-                emit_bwd_score_to_prob(body, spec, col, &format!("%f_s{c}"), "%f_p0", fast_logit, masked, ex2);
+                emit_blackwell_bwd_score_to_prob(body, spec, col, &format!("%f_s{c}"), "%f_p0", fast_logit, masked, ex2);
                 if dropout {
                     surface::emit_drop(body, spec, "0", "%r_kv_tok");
                     body.push(format!("mul.rn.f32 %f_dp{c}, %f_dp{c}, %f_drop;"));
@@ -3677,7 +3677,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 if needs_kv_tok {
                     body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
                 }
-                emit_bwd_score_to_prob(body, spec, col, &sv, &format!("%f_p{c}"), fast_logit, masked, ex2);
+                emit_blackwell_bwd_score_to_prob(body, spec, col, &sv, &format!("%f_p{c}"), fast_logit, masked, ex2);
                 if dropout {
                     surface::emit_drop(body, spec, "0", "%r_kv_tok");
                     body.push(format!("mul.f32 %f_p{c}, %f_p{c}, %f_drop;"));
@@ -3892,7 +3892,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 if needs_kv_tok {
                     body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
                 }
-                emit_bwd_score_to_prob(body, spec, col, &format!("%f_s{c}"), &format!("%f_p{c}"), true, masked, ex2);
+                emit_blackwell_bwd_score_to_prob(body, spec, col, &format!("%f_s{c}"), &format!("%f_p{c}"), true, masked, ex2);
             }
         };
         emit_tmem_ld_issue_at(&mut body, "%r_tmem_scr_row", 0, step_cols, ("%f_s", 0));
@@ -5947,7 +5947,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             if needs_kv_tok {
                 body.push(format!("add.u32 %r_kv_tok, %r_kv_base, {col};"));
             }
-            emit_bwd_score_to_prob(body, spec, col, &sv, "%f_p0", fast_logit, masked, ex2);
+            emit_blackwell_bwd_score_to_prob(body, spec, col, &sv, "%f_p0", fast_logit, masked, ex2);
             if spec.surface.dropout.is_some() {
                 surface::emit_drop(body, spec, "0", "%r_kv_tok");
                 body.push(format!("mul.rn.f32 {dp}, {dp}, %f_drop;"));
@@ -6633,7 +6633,7 @@ fn emit_two_row_pair_pack_store(
 
 /// Scales logit `%f_s{idx}`, applies optional softcap + bias + mask/span/fill hiding, and writes probability `%f_p_val`.
 #[allow(clippy::too_many_arguments)]
-fn emit_bwd_score_to_prob(
+fn emit_blackwell_bwd_score_to_prob(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (slot, q_reg, lse_reg, ex2): (&str, &str, &str, &str),
