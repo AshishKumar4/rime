@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar
+from typing import Any, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar, overload
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -670,10 +670,21 @@ class LaunchFeatureDict(TypedDict):
     live_regs: NotRequired[float]
     shared_bytes_cta: NotRequired[int]
 
-class QuoteEmittedDict(TypedDict):
+class QuoteEmittedBaseDict(TypedDict):
     total: float
     calibrated: float | None
     launch_inputs: list[LaunchFeatureDict]
+
+class QuoteEmittedByKernelDict(QuoteEmittedBaseDict):
+    by_kernel: dict[str, float]
+
+class QuoteEmittedPerKernelDict(QuoteEmittedBaseDict):
+    per_kernel: list[tuple[str, float]]
+
+class QuoteEmittedFullDict(QuoteEmittedByKernelDict):
+    per_kernel: list[tuple[str, float]]
+
+class QuoteEmittedDict(QuoteEmittedBaseDict):
     per_kernel: NotRequired[list[tuple[str, float]]]
     by_kernel: NotRequired[dict[str, float]]
 
@@ -1295,15 +1306,46 @@ def facts_calibrated_seconds(
     *,
     profile: NodeSiliconProfile | None = None,
 ) -> float: ...
+@overload
 def facts_quote_emitted(
     launches: Sequence[object],
     target: object,
     *,
     family: str | None = None,
     profile: NodeSiliconProfile | None = None,
-    by_kernel: bool = True,
-    per_kernel: bool = False,
-) -> QuoteEmittedDict: ...
+    by_kernel: Literal[True] = True,
+    per_kernel: Literal[False] = False,
+) -> QuoteEmittedByKernelDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[True] = True,
+    per_kernel: Literal[True],
+) -> QuoteEmittedFullDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[False],
+    per_kernel: Literal[True],
+) -> QuoteEmittedPerKernelDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[False],
+    per_kernel: Literal[False] = False,
+) -> QuoteEmittedBaseDict: ...
 def facts_rank_key(sku: str, family: str, launches: Sequence[LaunchFeatureDict], analytic: float) -> float: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
 def facts_operation_prim_names() -> list[str]: ...
