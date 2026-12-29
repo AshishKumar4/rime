@@ -314,12 +314,9 @@ impl Stage4GemmPlan {
         ) && matches!(self.req.kind, GemmKernelKind::Dense)
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
-            && matches!(self.req.epilogue, GemmEpilogue::Plain)
+            && !self.computes_more_than_its_product()
             && matches!(self.req.scale_mode, GemmScaleMode::None)
-            && self.hooks.is_empty()
             && self.b_parts == 1
-            && !self.req.accumulate
-            && !self.epilogue_scales.any()
             && self.req.persistent
             && !self.req.uses_clc
             && !self.req.uses_pdl
@@ -328,6 +325,19 @@ impl Stage4GemmPlan {
             && self.req.requested_tile_k == 0
             && self.req.requested_stages == 0
             && self.req.requested_splits <= 1
+    }
+
+    /// Whether the launch computes more than its product: an epilogue, an element program of its own, a sum onto an
+    /// accumulator, its result's block scales or a head's loss, which a product launched alone leaves to other kernels.
+    pub(crate) fn computes_more_than_its_product(&self) -> bool {
+        // A split GEMV's launch stores its partial sums: its epilogue is the merge's.
+        let partial = matches!(self.req.kind, GemmKernelKind::SplitKGemv) && self.req.requested_splits > 1;
+        (!partial && !matches!(self.req.epilogue, GemmEpilogue::Plain))
+            || !self.hooks.is_empty()
+            || self.req.accumulate
+            || self.req.output_dtype.is_block_quant()
+            || self.epilogue_scales.any()
+            || matches!(self.req.kind, GemmKernelKind::LinearCe)
     }
 
     fn validate_kind_fields(&self) -> Result<(), String> {
