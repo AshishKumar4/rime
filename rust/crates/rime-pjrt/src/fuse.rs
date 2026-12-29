@@ -36,6 +36,19 @@ const WARP_FOLD: u64 = 128;
 /// Threads of a warp, which can share a fold.
 const WARP: u64 = 32;
 
+/// Shared warp-shared fold eligibility and unsplit turn limit for `(count, steps)` on `parallel`,
+/// used by both `Pass::fold_plan`/`Pass::shared` and `frames::device_rewrite_targets`.
+pub(crate) fn warp_fold_unsplit_limit(parallel: Parallelism, count: u64, steps: u64) -> Option<u64> {
+    let fits_grid = steps
+        .checked_mul(WARP)
+        .is_some_and(|threads| threads.div_ceil(BLOCK) <= u64::from(CUDA_MAX_GRID_X));
+    if count < WARP || !fits_grid {
+        return None;
+    }
+    let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
+    Some(alone.max(WARP_FOLD) * WARP)
+}
+
 /// Byte identity is shared by fusion, placement and liveness. A view has a different shape
 /// and starts at a possibly different address, but waits for the same producer.
 #[derive(Default)]
@@ -3531,7 +3544,11 @@ impl Pass<'_, '_> {
         let shared = self.shared((count, steps), across, fold_coalesced);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
-        let limit = alone.max(if shared { WARP_FOLD } else { FOLD }) * lanes;
+        let limit = if shared {
+            warp_fold_unsplit_limit(parallel, count, steps).expect("shared fold fits warp grid")
+        } else {
+            alone.max(FOLD)
+        };
         let stream = row.and_then(|(shape, columns)| {
             let matrix = Buffer { ty: stored(shape.element)?, count: shape.count() as u64 };
             parallel.stream_pieces(matrix, count, steps, columns)
@@ -3550,12 +3567,8 @@ impl Pass<'_, '_> {
     /// device. Where memory lies side by side `across` the part's steps instead, one thread per step is already
     /// coalesced and avoids warp-shuffle overhead.
     fn shared(&self, (count, steps): (u64, u64), across: bool, coalesced: bool) -> bool {
-        let fits_grid = steps
-            .checked_mul(WARP)
-            .is_some_and(|threads| threads.div_ceil(BLOCK) <= u64::from(CUDA_MAX_GRID_X));
         !across
-            && count >= WARP
-            && fits_grid
+            && warp_fold_unsplit_limit(self.fuser.parallel, count, steps).is_some()
             && (coalesced || steps.saturating_mul(WARP) <= self.fuser.parallel.resident)
     }
 

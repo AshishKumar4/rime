@@ -8,18 +8,18 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rime_ptx::codegen::abi::CUDA_MAX_GRID_X;
-use rime_xla::loops::{BLOCK, Loops, Phases, Sort};
+use rime_ptx::codegen::loops::Parallelism;
+use rime_xla::loops::{Loops, Phases, Sort};
 use rime_xla::schema::COMPOSITE_ROW_NORM_FWD;
 
 use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
 use crate::compile::Target;
-use crate::kernel::{Found, Kernel, KernelCost, Kernels};
+use crate::kernel::{FoldHint, Found, Kernel, KernelCost, Kernels};
 use crate::flat::{Copier, constants, definition, record_constants, turns};
 use crate::number::{Element, Number};
 use crate::partition::Local;
-use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Origin, Program, Setting, Shape, Value};
+use crate::program::{Binary, Body, Compare, Composite, Literal, Node, Op, Origin, Program, Shape, Value};
 
 /// Work in order, done once or in each turn of a loop.
 #[derive(Clone, Debug, Default)]
@@ -169,6 +169,7 @@ pub enum Constant {
 pub(crate) fn frames(
     local: &mut Local,
     hosted: &HashSet<Value>,
+    parallel: Option<Parallelism>,
     (target, deterministic): (&Target, bool),
     without: &mut BTreeSet<String>,
     declined: &mut BTreeSet<String>,
@@ -178,7 +179,7 @@ pub(crate) fn frames(
     let (main, fixed) = (program.main().body, constants(program));
     let refused = &mut *refused;
     let (narrowed_casts, strided_row_norms) = if target.device.is_some() {
-        device_rewrite_targets(program, hosted)
+        device_rewrite_targets(program, hosted, parallel)
     } else {
         (HashMap::new(), HashSet::new())
     };
@@ -251,24 +252,7 @@ fn strided_row_slice_tail(
         start_elems = start_elems.checked_add(start[d].checked_mul(src_strides[d])?)?;
     }
     let start_bytes = start_elems.checked_mul(elem_bytes)?;
-    // Already a contiguous, `ALIGN`-aligned sub-slice: `views.within` handles it with zero copy.
-    if stride.iter().all(|&s| s == 1) {
-        let first_partial = (0..rank).find(|&d| slice_dims[d] < src_dims[d] || start[d] > 0);
-        match first_partial {
-            None => return None,
-            Some(k)
-                if (0..k).all(|d| slice_dims[d] == 1)
-                    && (k + 1..rank).all(|d| start[d] == 0 && slice_dims[d] == src_dims[d])
-                    && start_bytes.is_multiple_of(rime_graph::ALIGN) =>
-            {
-                return None;
-            }
-            Some(_) => {}
-        }
-    }
-    if !start_bytes.is_multiple_of(4) {
-        return None;
-    }
+    let slice_count = slice_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
     let mut tail = 1u64;
     let mut tail_start = rank;
     for d in (0..rank).rev() {
@@ -289,6 +273,13 @@ fn strided_row_slice_tail(
         if slice_dims[d] < src_dims[d] || start[d] > 0 {
             break;
         }
+    }
+    // Whole slice is already contiguous and `ALIGN`-aligned: `views.within` aliases it zero-copy.
+    if tail == slice_count && start_bytes.is_multiple_of(rime_graph::ALIGN) {
+        return None;
+    }
+    if !start_bytes.is_multiple_of(4) {
+        return None;
     }
     for d in 0..tail_start {
         if slice_dims[d] > 1 {
@@ -326,38 +317,18 @@ fn is_pure_loop_body(program: &Program, body_id: usize, allow_reduce: bool) -> b
         })
 }
 
-/// Whether `comp` is a plain single-pass `rime.row_norm_fwd` (no residual, gate, hook, FP8
-/// epilogue, supplied total, or `accurate=true` override) whose fallback body lowers cleanly in
-/// `rime_loops` on a single warp-shared pass without splitting.
-fn is_inlinable_plain_row_norm(
+/// Geometry and fallback-body eligibility for folding a strided-slice `rime.row_norm_fwd` into
+/// `rime_loops` via `FoldHint::StridedRowNorm`; Stage 4 attribute validation and explicit launch
+/// override checks (`threads_per_block`, `uses_pdl`, `accurate`, hooks, etc.) remain owned by
+/// `Kernel::for_node_with`.
+fn is_inlinable_row_norm_geometry(
     program: &Program,
     node: &Node,
     comp: &Composite,
     slice_tail: u64,
+    parallel: Parallelism,
 ) -> bool {
     if comp.name != COMPOSITE_ROW_NORM_FWD || node.operands.is_empty() || node.results.is_empty() {
-        return false;
-    }
-    let attr = |key: &str| comp.attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-    let text_ok = |key: &str, expected: &str| match attr(key) {
-        None => true,
-        Some(Setting::Text(s)) => s == expected,
-        _ => false,
-    };
-    let bool_false = |key: &str| match attr(key) {
-        None => true,
-        Some(Setting::Bool(b)) => !*b,
-        _ => false,
-    };
-    if !text_ok("kind", "rmsnorm")
-        || !text_ok("residual", "none")
-        || !text_ok("gate_form", "none")
-        || !text_ok("epilogue", "plain")
-        || !text_ok("hook", "")
-        || !bool_false("has_total")
-        || !bool_false("has_bias")
-        || !bool_false("accurate")
-    {
         return false;
     }
     let x_shape = &program.values[node.operands[0]];
@@ -372,18 +343,12 @@ fn is_inlinable_plain_row_norm(
         return false;
     }
     let cols = *x_shape.dims.last().expect("rank >= 2");
-    let elem_bytes = x_shape.element.bytes() as u64;
-    if !(32..=4096).contains(&cols)
-        || !slice_tail.is_multiple_of(cols)
-        || !(cols.saturating_mul(elem_bytes)).is_multiple_of(4)
-    {
-        return false;
-    }
     let rows = (x_shape.count() as u64) / cols;
-    let fits_grid = rows
-        .checked_mul(32)
-        .is_some_and(|threads| threads.div_ceil(BLOCK) <= u64::from(CUDA_MAX_GRID_X));
-    if !fits_grid {
+    let elem_bytes = x_shape.element.bytes() as u64;
+    if !slice_tail.is_multiple_of(cols)
+        || !(cols.saturating_mul(elem_bytes)).is_multiple_of(4)
+        || !crate::fuse::warp_fold_unsplit_limit(parallel, cols, rows).is_some_and(|limit| cols <= limit)
+    {
         return false;
     }
     let def = program.body_of(comp.function);
@@ -395,13 +360,12 @@ fn is_inlinable_plain_row_norm(
 
 /// Computes both device rewrite target maps in one `uses` sweep over `program.bodies`:
 /// 1. Single-use `f32` GEMM/GMM/TGMM/Dot outputs eligible for direct epilogue narrowing;
-/// 2. Plain `rime.row_norm_fwd` calls whose sole-use input comes from a non-contiguous,
-///    row-contiguous `Op::Slice` (e.g. QK-norm on fused QKV), which inline cleanly into
-///    warp-shared `FoldCache` `rime_loops` to eliminate both the pre-copy launch and buffer.
-/// Shared by `prewarm_kernels` and `Writer::frame` so neither compiles an unused kernel.
+/// 2. Strided-slice `rime.row_norm_fwd` calls eligible for `FoldHint::StridedRowNorm` so Stage 4
+///    validates them and folds ordinary plain norms into warp-shared `FoldCache` `rime_loops`.
 fn device_rewrite_targets(
     program: &mut Program,
     hosted: &HashSet<Value>,
+    parallel: Option<Parallelism>,
 ) -> (HashMap<Value, NarrowTarget>, HashSet<Value>) {
     let mut uses: HashMap<Value, usize> = HashMap::new();
     for body in &program.bodies {
@@ -434,34 +398,37 @@ fn device_rewrite_targets(
             {
                 sole_pass.insert(src, dst);
             }
-            if let (Op::Slice { start, stride }, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
-                && uses.get(&dst) == Some(&1)
-                && !hosted.contains(&src)
-                && !hosted.contains(&dst)
-                && let Some(tail) = strided_row_slice_tail(
-                    &program.values[src].dims,
-                    &program.values[dst].dims,
-                    start,
-                    stride,
-                    program.values[dst].element.bytes() as u64,
-                )
-            {
-                single_use_slice_tail.insert(dst, tail);
-            } else if let (Op::Reshape, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
-                && uses.get(&dst) == Some(&1)
-                && !hosted.contains(&dst)
-                && program.values[src].element == program.values[dst].element
-                && let Some(&tail) = single_use_slice_tail.get(&src)
-            {
-                single_use_slice_tail.insert(dst, tail);
-            } else if let Op::Composite(comp) = &node.op
-                && let Some(&x) = node.operands.first()
-                && !node.results.iter().any(|r| hosted.contains(r))
-                && !node.operands.iter().any(|o| hosted.contains(o))
-                && let Some(&tail) = single_use_slice_tail.get(&x)
-                && is_inlinable_plain_row_norm(program, node, comp, tail)
-            {
-                strided_row_norms.insert(node.results[0]);
+            if let Some(parallel) = parallel {
+                if let (Op::Slice { start, stride }, &[src], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                    && uses.get(&dst) == Some(&1)
+                    && !hosted.contains(&src)
+                    && !hosted.contains(&dst)
+                    && let Some(tail) = strided_row_slice_tail(
+                        &program.values[src].dims,
+                        &program.values[dst].dims,
+                        start,
+                        stride,
+                        program.values[dst].element.bytes() as u64,
+                    )
+                {
+                    single_use_slice_tail.insert(dst, tail);
+                } else if let (Op::Reshape, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                    && uses.get(&dst) == Some(&1)
+                    && !hosted.contains(&dst)
+                    && program.values[src].element == program.values[dst].element
+                    && let Some(&tail) = single_use_slice_tail.get(&src)
+                {
+                    single_use_slice_tail.insert(dst, tail);
+                } else if let Op::Composite(comp) = &node.op
+                    && let Some(&x) = node.operands.first()
+                    && !node.results.iter().any(|r| hosted.contains(r))
+                    && !node.operands.iter().any(|o| hosted.contains(o))
+                    && let Some(&tail) = single_use_slice_tail.get(&x)
+                    && is_inlinable_row_norm_geometry(program, node, comp, tail, parallel)
+                {
+                    strided_row_norms.insert(node.results[0]);
+                }
             }
         }
         for node in &body.nodes {
@@ -523,9 +490,6 @@ fn prewarm_kernels(
             match &node.op {
                 Op::Dot(_) | Op::Grouped(_) => nodes.push(node),
                 Op::Composite(Composite { name, function, .. }) => {
-                    if node.results.first().is_some_and(|r| strided_row_norms.contains(r)) {
-                        continue;
-                    }
                     nodes.push(node);
                     if !name.starts_with("rime.") {
                         let inner = program.functions[*function].body;
@@ -593,7 +557,12 @@ fn prewarm_kernels(
                     {
                         continue;
                     }
-                    let _ = Kernel::for_node(program, node, (device, deterministic), kernels);
+                    let hint = if node.results.first().is_some_and(|r| strided_row_norms.contains(r)) {
+                        FoldHint::StridedRowNorm
+                    } else {
+                        FoldHint::None
+                    };
+                    let _ = Kernel::for_node_with(program, node, (device, deterministic), kernels, hint);
                 }
             });
         }
@@ -728,9 +697,7 @@ impl Writer<'_> {
             }
             let captured = self.named(&node.captures);
             node.operands = self.named(&node.operands);
-            if let Some(device) = self.device
-                && !node.results.first().is_some_and(|r| self.strided_row_norms.contains(r))
-            {
+            if let Some(device) = self.device {
                 if let &[out] = &node.results[..]
                     && let Some(target) = self.narrowed_casts.get(&out).cloned()
                     && let Some(kernel) = Kernel::for_narrowed_output(
@@ -766,7 +733,12 @@ impl Writer<'_> {
                     work.push(Work::new(reads, vec![target.narrow_out], Doing::Kernel(kernel)));
                     continue;
                 }
-                match Kernel::for_node(self.program, &node, (device, self.deterministic), self.kernels)? {
+                let hint = if node.results.first().is_some_and(|r| self.strided_row_norms.contains(r)) {
+                    FoldHint::StridedRowNorm
+                } else {
+                    FoldHint::None
+                };
+                match Kernel::for_node_with(self.program, &node, (device, self.deterministic), self.kernels, hint)? {
                     Found::Kernel(kernel) => {
                         let Node { op, operands, results: writes, .. } = node;
                         let reads = if matches!(op, Op::Dot(_)) && kernel.name == rime_xla::schema::COMPOSITE_SYRK {

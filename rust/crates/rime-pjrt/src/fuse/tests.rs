@@ -11015,8 +11015,16 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
         let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let hosted = crate::spaces::hosted(&local.program).expect("hosted");
         let mut fresh = HashMap::new();
-        let main = crate::frames::frames(&mut local, &hosted, (&b300, false), &mut without, &mut declined, &mut refused)
-            .expect("frames");
+        let main = crate::frames::frames(
+            &mut local,
+            &hosted,
+            Some(loop_target.parallelism()),
+            (&b300, false),
+            &mut without,
+            &mut declined,
+            &mut refused,
+        )
+        .expect("frames");
         let viewable: HashSet<Value> = main.args.iter().copied().collect();
         let constants = crate::flat::constants(&local.program);
         let aliases: Vec<(Value, Value)> = donated
@@ -11599,25 +11607,16 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
     let one_sm = DeviceTarget { sm_count: 1, ..B200 };
     let b300_target = Target::cuda_offline("b300:1", &[]).expect("B300 target");
     let opts = Options::default();
-    let launch_names = |c: &Compiled| -> Vec<&str> {
-        c.steps
+    fn launch_ptxs(compiled: &Compiled) -> Vec<&str> {
+        compiled
+            .steps
             .iter()
-            .filter_map(|s| match &s.action {
-                Action::Launch(k) => Some(k.name.as_str()),
-                _ => None,
+            .flat_map(|s| match &s.action {
+                Action::Launch(k) => k.launches.iter().map(|l| l.code.ptx.as_str()).collect::<Vec<_>>(),
+                _ => Vec::new(),
             })
             .collect()
-    };
-    let launch_ptxs = |c: &Compiled| -> Vec<&str> {
-        c.steps
-            .iter()
-            .filter_map(|s| match &s.action {
-                Action::Launch(k) => Some(k.launches.iter().map(|l| l.code.ptx.as_str()).collect::<Vec<_>>()),
-                _ => None,
-            })
-            .flatten()
-            .collect()
-    };
+    }
 
     // 1. Qwen3-style fused QKV `[tokens, 6144]` BF16 -> strided Q `[tokens*32, 128]` + K `[tokens*8, 128]`
     //    both calling `rime.row_norm_fwd` (inference: msq dead; training: msq live).
@@ -11763,5 +11762,55 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
         let msq = m.value(Element::F32, &[4]);
         m.node(0, Op::Composite(comp), &[r, w], vec![y, msq]);
         check_stays_row_norm("non-unit stride via trailing singleton slice", m.returns(&[y]));
+    }
+    // 2g. Contiguous 3D slice `[2, 8, 128]` -> `[1, 4, 128]` starting `[1, 2, 0]` (`offset = 2560 B % 256 == 0`).
+    {
+        let mut m = Maker::new(70);
+        let src = m.param(Element::Bf16, &[2, 8, 128]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(
+            0,
+            Op::Slice { start: vec![1, 2, 0], stride: vec![1, 1, 1] },
+            &[src],
+            (Element::Bf16, &[1, 4, 128]),
+        );
+        let r = m.op(0, Op::Reshape, &[sl], (Element::Bf16, &[4, 128]));
+        let comp = row_norm_fwd_composite(&mut m, (4, 128), r, w, false);
+        let y = m.value(Element::Bf16, &[4, 128]);
+        let msq = m.value(Element::F32, &[4]);
+        m.node(0, Op::Composite(comp), &[r, w], vec![y, msq]);
+        check_stays_row_norm("contiguous 3D ALIGN-aligned slice", m.returns(&[y]));
+    }
+    // 2h. Explicit launch overrides (`threads_per_block`, `uses_pdl`) on a strided slice stay on `rime.row_norm_fwd`.
+    for (label, attr) in [
+        ("explicit threads_per_block override", ("threads_per_block", Setting::Integer(256))),
+        ("explicit uses_pdl override", ("uses_pdl", Setting::Bool(true))),
+    ] {
+        let mut m = Maker::new(71);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.push((attr.0.into(), attr.1));
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        check_stays_row_norm(label, m.returns(&[y]));
+    }
+    // 2i. Malformed `rime.row_norm_fwd` (missing required `kind` attr) on a strided slice is still declined.
+    {
+        let mut m = Maker::new(72);
+        let qkv = m.param(Element::Bf16, &[16, 256]);
+        let w = m.param(Element::F32, &[128]);
+        let sl = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[qkv], (Element::Bf16, &[16, 128]));
+        let mut comp = row_norm_fwd_composite(&mut m, (16, 128), sl, w, false);
+        comp.attrs.retain(|(k, _)| k != "kind");
+        let y = m.value(Element::Bf16, &[16, 128]);
+        let msq = m.value(Element::F32, &[16]);
+        m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
+        assert!(
+            compile(m.returns(&[y]), &opts, &b300_target).is_err(),
+            "missing required kind attr on strided rime.row_norm_fwd must still be declined by Stage 4"
+        );
     }
 }
