@@ -11654,27 +11654,41 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
         (m.returns(&rets), m.random)
     };
 
-    // 1a. Inference (1-SM B200 Host parity + 148-SM B300 `4160`-token real admission shape):
-    //     both Q-norm and K-norm inline and pack into 1 single warp-shared FoldCache launch (0 copy!).
-    let (inf_1sm, mut rng_inf) = build_qkv_qk_norm(16, false, 61);
-    let (c_inf, f_inf, w_inf) = both_on(&inf_1sm, &mut rng_inf, one_sm);
-    assert_eq!(launch_names(&c_inf), vec!["loops"], "inference strided Q+K row_norm_fwd must pack into 1 loops launch");
-    let ptx_inf = launch_ptxs(&c_inf)[0];
-    assert!(ptx_inf.contains("shfl.sync") && ptx_inf.contains("ld.global.v2.b32"));
-    near(&f_inf, &w_inf, &c_inf);
+    // 1a & 1b. Both inference (msq dead) and training (msq live, fused via
+    //          `fuse_fold_into_consumers` with lane-0 `emit_stores_once` + `FoldCache` replay)
+    //          inline Q-norm + K-norm and pack into 1 single warp-shared loops launch (0 copy!),
+    //          verified on 1-SM B200 Host parity and 148-SM B300 `4160`-token real admission shape.
+    for (label, training, seed) in [("inference", false, 61u64), ("training", true, 63)] {
+        let (prog_1sm, mut rng) = build_qkv_qk_norm(16, training, seed);
+        let (c_1sm, f_1sm, w_1sm) = both_on(&prog_1sm, &mut rng, one_sm);
+        assert_eq!(launch_names(&c_1sm), vec!["loops"], "{label} strided Q+K row_norm_fwd must pack into 1 loops launch");
+        let ptx_1sm = launch_ptxs(&c_1sm)[0];
+        assert!(ptx_1sm.contains("shfl.sync") && ptx_1sm.contains("ld.global.v2.b32"), "{label} must use warp fold + v2");
+        near(&f_1sm, &w_1sm, &c_1sm);
 
-    let (inf_b300, _) = build_qkv_qk_norm(4160, false, 62);
-    let c_b300 = compile(inf_b300, &opts, &b300_target).expect("compile B300 4160-token Q+K norm");
-    assert_eq!(launch_names(&c_b300), vec!["loops"], "B300 4160-token strided Q+K row_norm_fwd must be 1 loops launch");
-    assert!(launch_ptxs(&c_b300)[0].contains("shfl.sync"));
+        let (prog_b300, _) = build_qkv_qk_norm(4160, training, seed + 1);
+        let c_b300 = compile(prog_b300, &opts, &b300_target)
+            .unwrap_or_else(|e| panic!("compile B300 4160-token {label} Q+K norm: {e}"));
+        assert_eq!(launch_names(&c_b300), vec!["loops"], "B300 4160-token {label} Q+K norm must be 1 loops launch");
+        assert!(launch_ptxs(&c_b300)[0].contains("shfl.sync"));
+    }
 
-    // 1b. Training (msq live): 0 `rime.row_norm_fwd`, 0 copy launch, exact Host parity.
-    let (trn_1sm, mut rng_trn) = build_qkv_qk_norm(16, true, 63);
-    let (c_trn, f_trn, w_trn) = both_on(&trn_1sm, &mut rng_trn, one_sm);
-    let trn_names = launch_names(&c_trn);
-    assert!(!trn_names.contains(&"rime.row_norm_fwd"), "training strided Q+K norm must inline, got {trn_names:?}");
-    assert!(trn_names.len() <= 2, "training strided Q+K norm must need <=2 packed launches, got {trn_names:?}");
-    near(&f_trn, &w_trn, &c_trn);
+    // 1c. `fuse_fold_into_consumers` respects `Op::Barrier` fences and shifted-row reads without
+    //     miscompiling or losing Host parity: `msq` crosses a barrier before `y` reads it.
+    {
+        let mut m = Maker::new(69);
+        let x = m.param(Element::Bf16, &[16, 128]);
+        let x32 = m.op(0, Op::Convert, &[x], (Element::F32, &[16, 128]));
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[x32, x32], (Element::F32, &[16, 128]));
+        let sum = m.reduce(0, sq, &[1], Binary::Add, 0);
+        let fenced = m.op(0, Op::Barrier, &[sum], (Element::F32, &[16]));
+        let bcast = m.op(0, Op::Broadcast { dims: vec![0] }, &[fenced], (Element::F32, &[16, 128]));
+        let y = m.op(0, Op::Binary(Binary::Add), &[x32, bcast], (Element::F32, &[16, 128]));
+        let p = m.returns(&[y, fenced]);
+        let (c, f, w) = both_on(&p, &mut m.random, one_sm);
+        assert_eq!(launch_names(&c).len(), 2, "Op::Barrier must prevent fold-into-consumer merge");
+        near(&f, &w, &c);
+    }
 
     // 2. Negative controls: contiguous full input, ALIGN-aligned dim-0 slice, multi-use slice,
     //    `accurate=true`, odd outer stride `[16, 129]`, and singleton-from-wider `[4, 128, 1]`
