@@ -332,8 +332,12 @@ pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedKernel, EmitErro
     .map_err(EmitError::<GemmPlanError>::Internal)?;
     let mut generated =
         certify_kernel(Emitter::Gemm, facts, plan, tmem_columns, kernel, formal_abi)?;
-    generated.prefers_mma_throughput =
-        spec.target_sm == TargetSm::Sm80 && spec.dtype == MmaDType::Bf16;
+    generated.prefers_mma_throughput = spec.target_sm == TargetSm::Sm80
+        && spec.dtype == MmaDType::Bf16
+        && spec.tile_m == 64
+        && spec.tile_n == 64
+        && spec.tile_k == 32
+        && spec.stages == 2;
     Ok(generated)
 }
 

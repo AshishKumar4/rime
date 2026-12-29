@@ -33,12 +33,8 @@ pub struct AssembledKernel {
     pub notes: Vec<AssemblerNote>,
 }
 
-/// Computes the cryptographic fingerprint of `ptxas_path` (`--version` + binary BLAKE3 + flags).
-pub fn fingerprint_ptxas(
-    ptxas_path: &Path,
-    flags: &[String],
-) -> Result<AssemblerFingerprint, PtxError> {
-    let binary_blake3 = hash_file_blake3(ptxas_path)?;
+/// Probes `ptxas_path --version` once without hashing the binary, returning `(version, build_id)`.
+pub fn probe_ptxas_version(ptxas_path: &Path) -> Result<((u32, u32, u32), String), PtxError> {
     let out = Command::new(ptxas_path)
         .arg("--version")
         .output()
@@ -53,7 +49,16 @@ pub fn fingerprint_ptxas(
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let (version, build_id) = parse_ptxas_version(&stdout)?;
+    parse_ptxas_version(&stdout)
+}
+
+/// Computes the cryptographic fingerprint of `ptxas_path` (`--version` + binary BLAKE3 + flags).
+pub fn fingerprint_ptxas(
+    ptxas_path: &Path,
+    flags: &[String],
+) -> Result<AssemblerFingerprint, PtxError> {
+    let binary_blake3 = hash_file_blake3(ptxas_path)?;
+    let (version, build_id) = probe_ptxas_version(ptxas_path)?;
     Ok(AssemblerFingerprint {
         version,
         build_id,
@@ -105,9 +110,10 @@ pub fn ptxas_supports_target(version: (u32, u32, u32), sm: TargetSm) -> bool {
     }
 }
 
-/// Returns whether a `ptxas` release supports PTX ISA 9.3+ bare `.pragma "mma_throughput";`.
+/// Returns whether a `ptxas` release supports PTX ISA 9.3+ bare `.pragma "mma_throughput";`
+/// (CUDA 13.3+ maps `(13, m) -> PTX (9, m)` consistently with `rime-pjrt-cuda`).
 pub const fn ptxas_supports_mma_throughput(version: (u32, u32, u32)) -> bool {
-    version.0 > 13 || (version.0 == 13 && version.1 >= 4)
+    version.0 > 13 || (version.0 == 13 && version.1 >= 3)
 }
 
 /// When `DEW_REQUIRE_PTXAS=1`, verifies `version` can assemble both `sm_100a` and `sm_103a`.

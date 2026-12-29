@@ -2658,7 +2658,7 @@ mod tests {
         ];
         let hooked_attrs = vec![
             ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
-            ("hook".into(), AttrValue::Str(hook)),
+            ("hook".into(), AttrValue::Str(hook.clone())),
         ];
         for (sm_minor, driver_ptx, expect_pragma) in [
             (3u16, (8u16, 8u16), false),
@@ -2684,28 +2684,81 @@ mod tests {
             assert_eq!(ptx.contains("    .pragma \"mma_throughput\";\n"), expect_pragma, "sm10.{sm_minor} {driver_ptx:?}");
             assert_eq!(compiled.emitted[0].kernel.module.ptx_version == (9, 3), expect_pragma, "sm10.{sm_minor} {driver_ptx:?}");
         }
-        // Unhooked packed SwiGLU grouped GEMM must stay plain even on PTX 9.4 drivers.
+        // Negative scope witnesses on PTX 9.4: unhooked SwiGLU, hooked SwiGLU, scattered hooked
+        // GeGLU, and block-scaled NVFP4 hooked SwiGLU must all stay plain (no extrapolation).
         let b300_94 = DeviceTarget {
             driver_ptx_major: 9,
             driver_ptx_minor: 4,
             ..target(10, 3, true, 232_448, 148, 8)
         };
-        let (_, plain_compiled) = plan_and_compile_emitted(
-            COMPOSITE_GROUPED_GMM,
-            b300_94,
-            vec![
-                tensor(Dtype::Bf16, &[128, 128], false),
-                tensor(Dtype::Bf16, &[4, 256, 128], false),
-                tensor(Dtype::S32, &[5], false),
-            ],
-            vec![tensor(Dtype::Bf16, &[128, 128], false)],
-            vec![("epilogue".into(), AttrValue::Str("swiglu_packed".into()))],
-            false,
-        );
-        let crate::wire::CompiledKernelPayload::Ptx(ref plain_ptx) = plain_compiled.response.launches[0].payload else {
-            panic!("expected PTX payload");
-        };
-        assert!(!plain_ptx.contains("mma_throughput"), "{plain_ptx}");
+        let mut neg_cases: Vec<(&str, Vec<TensorDesc>, Vec<TensorDesc>, Vec<(String, AttrValue)>)> = vec![
+            (
+                "unhooked_swiglu",
+                vec![
+                    tensor(Dtype::Bf16, &[128, 128], false),
+                    tensor(Dtype::Bf16, &[4, 256, 128], false),
+                    tensor(Dtype::S32, &[5], false),
+                ],
+                vec![tensor(Dtype::Bf16, &[128, 128], false)],
+                vec![("epilogue".into(), AttrValue::Str("swiglu_packed".into()))],
+            ),
+            (
+                "hooked_swiglu",
+                hooked_ops.clone(),
+                hooked_res.clone(),
+                vec![
+                    ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
+                    ("hook".into(), AttrValue::Str(hook.clone())),
+                ],
+            ),
+            (
+                "hooked_geglu_scattered",
+                vec![
+                    tensor(Dtype::Bf16, &[128, 128], false),
+                    tensor(Dtype::Bf16, &[4, 256, 128], false),
+                    tensor(Dtype::S32, &[5], false),
+                    tensor(Dtype::F32, &[128], false),
+                    tensor(Dtype::S32, &[128], false),
+                ],
+                hooked_res.clone(),
+                vec![
+                    ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
+                    ("scatter".into(), AttrValue::Bool(true)),
+                    ("hook".into(), AttrValue::Str(hook.clone())),
+                ],
+            ),
+            (
+                "hooked_nvfp4_block_scaled",
+                vec![
+                    tensor(Dtype::F4E2M1Fn, &[128, 128], false),
+                    tensor(Dtype::F4E2M1Fn, &[4, 256, 128], false),
+                    tensor(Dtype::S32, &[5], false),
+                    tensor(Dtype::F8E4M3Fn, &[128, 8], false),
+                    tensor(Dtype::F8E4M3Fn, &[4, 256, 8], false),
+                    tensor(Dtype::F32, &[128], false),
+                ],
+                hooked_res.clone(),
+                vec![
+                    ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
+                    ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+                    ("hook".into(), AttrValue::Str(hook)),
+                ],
+            ),
+        ];
+        for (name, ops, res, attrs) in neg_cases.drain(..) {
+            let (_, compiled) = plan_and_compile_emitted(
+                COMPOSITE_GROUPED_GMM,
+                b300_94,
+                ops,
+                res,
+                attrs,
+                false,
+            );
+            let crate::wire::CompiledKernelPayload::Ptx(ref ptx) = compiled.response.launches[0].payload else {
+                panic!("expected PTX payload for {name}");
+            };
+            assert!(!ptx.contains("mma_throughput"), "{name} must stay plain: {ptx}");
+        }
     }
 
     /// A bf16 product of 64 rows by 2048 columns over a depth of 4096, accumulating into its output in place, is 16 tiles

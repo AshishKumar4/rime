@@ -2105,10 +2105,22 @@ pub(crate) fn finalize_stage4_compile_launches(
         _ => {}
     }
 
-    let ptx_ceiling = (
-        u32::from(req.target.driver_ptx_major),
-        u32::from(req.target.driver_ptx_minor),
-    );
+    let ptx_ceiling = if launch_inputs.iter().any(|i| i.emitted.prefers_mma_throughput) {
+        match &req.ptxas_path {
+            Some(path) => match rime_ptx::ptxas::probe_ptxas_version(std::path::Path::new(path)) {
+                Ok((ver, _)) if rime_ptx::ptxas::ptxas_supports_mma_throughput(ver) => {
+                    rime_ptx::codegen::ir::PTX_MMA_THROUGHPUT_MIN_VERSION
+                }
+                _ => (0, 0),
+            },
+            None => (
+                u32::from(req.target.driver_ptx_major),
+                u32::from(req.target.driver_ptx_minor),
+            ),
+        }
+    } else {
+        (0, 0)
+    };
     let launch_inputs: Vec<Stage4LaunchInput> = launch_inputs
         .into_iter()
         .map(|mut input| {
@@ -3193,6 +3205,76 @@ mod tests {
                 assert!(!ptx.contains("mma_throughput"), "driver {driver_ptx:?}: {ptx}");
                 assert_eq!(ek.module.ptx_version, orig_ver);
                 assert_eq!(ek.formal_abi.ptx_blake3, orig_hash);
+            }
+        }
+
+        // Mixed driver/assembler ceilings: when `ptxas_path` is provided, the selected assembler's
+        // actual version governs PTX 9.3 promotion (so a CUDA 13.4 driver paired with a CUDA 12.9
+        // `ptxas` keeps `.version 8.8` without `.pragma "mma_throughput";`, while a CUDA 13.4
+        // `ptxas` upgrades even when driver PTX is 8.8 or unspecified).
+        #[cfg(all(unix, not(miri)))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = rime_fs::PrivateTempDir::new_in(&std::env::temp_dir(), "rime-mma-ptxas")
+                .expect("create temp dir");
+            for (tag, version_str, driver_ptx, expect_promoted) in [
+                ("old_ptxas_new_driver", "V12.9.86", (9u16, 4u16), false),
+                ("new_ptxas_old_driver", "V13.4.92", (8u16, 8u16), true),
+                ("new_ptxas_unspec_driver", "V13.4.92", (0u16, 0u16), true),
+            ] {
+                let capture = tmp.path().join(format!("{tag}.captured.ptx"));
+                let fake_ptxas = tmp.path().join(format!("fake_ptxas_{tag}.sh"));
+                let script = format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  printf 'Cuda compilation tools, release 0.0, {version_str}\\nBuild test_{tag}\\n'\n  exit 0\nfi\nfor arg in \"$@\"; do\n  case \"$arg\" in *.ptx) cp \"$arg\" '{}' ;; esac\ndone\nexit 1\n",
+                    capture.display()
+                );
+                std::fs::write(&fake_ptxas, script).unwrap();
+                std::fs::set_permissions(&fake_ptxas, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let req = CompileKernelRequest {
+                    backend_config: env.clone(),
+                    target: DeviceTarget {
+                        driver_ptx_major: driver_ptx.0,
+                        driver_ptx_minor: driver_ptx.1,
+                        ..b300_target()
+                    },
+                    operands: vec![row_of_floats(true)],
+                    results: vec![row_of_floats(true)],
+                    output_aliases: Vec::new(),
+                    ptxas_path: Some(fake_ptxas.display().to_string()),
+                    scratch_dir: Some(tmp.path().display().to_string()),
+                };
+                // Mock `ptxas` exits 1 after capturing the exact PTX handed to `assemble_ptx`.
+                assert!(
+                    finalize_stage4_compile_launches(
+                        &req,
+                        TargetSm::Sm103a,
+                        scratch.clone(),
+                        vec![Stage4LaunchInput {
+                            emitted: preferred.clone(),
+                            operand_indices: vec![0],
+                            result_indices: vec![0],
+                            scratch_bindings: vec![(0, 0)],
+                            free_scalars: Vec::new(),
+                            zeroed_scratch_regions: Vec::new(),
+                            use_pdl: false,
+                        }],
+                        "rime.test_mma_tput_mixed_ceiling",
+                    )
+                    .is_err(),
+                    "{tag}"
+                );
+                let captured = std::fs::read_to_string(&capture).expect("captured PTX");
+                assert_eq!(
+                    captured.starts_with(".version 9.3\n"),
+                    expect_promoted,
+                    "{tag}: {captured}"
+                );
+                assert_eq!(
+                    captured.contains("    .pragma \"mma_throughput\";\n"),
+                    expect_promoted,
+                    "{tag}: {captured}"
+                );
             }
         }
     }
