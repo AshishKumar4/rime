@@ -896,11 +896,8 @@ impl Frame {
     fn join(&mut self, program: &Program, most: u64) {
         let bytes = |values: &[Value]| values.iter().map(|value| program.values[*value].bytes() as u64).sum::<u64>();
         let sent = |work: &Work| bytes(&work.reads).max(bytes(&work.writes));
-        let is_view = |work: &Work| {
-            matches!(
-                work.doing,
-                Doing::Node(Node { op: Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Slice { .. }, .. })
-            )
+        let is_renamed = |work: &Work| {
+            matches!(&work.doing, Doing::Node(node) if crate::apart::renamed(node, &program.values).is_some())
         };
         let mut done: Vec<Work> = Vec::with_capacity(self.work.len());
         for work in std::mem::take(&mut self.work) {
@@ -918,20 +915,9 @@ impl Frame {
                 done.push(work);
                 continue;
             };
-            // Forward closure of values depending on `done[first]`: if `work` reads any of them,
-            // it depends on `done[first]` and cannot join with it.
-            let mut made: HashSet<Value> = done[first].writes.iter().copied().collect();
-            for other in &done[first + 1..] {
-                if other.reads.iter().any(|value| made.contains(value)) {
-                    made.extend(&other.writes);
-                }
-            }
-            if work.reads.iter().any(|value| made.contains(value)) {
-                done.push(work);
-                continue;
-            }
-            // Backward closure of `work`'s operands within `done[first + 1..]`: hoist only these
-            // exact ancestors, refusing if any is a fence or if hoisted materializations exceed `most`.
+            // Single backward closure of `work`'s operands within `done[first + 1..]`: hoist only
+            // these exact ancestors, refusing if `work` depends on `done[first]`, if any ancestor
+            // is a fence, or if non-alias hoisted writes exceed `most`.
             let tail = &done[first + 1..];
             let mut need: HashSet<Value> = work.reads.iter().copied().collect();
             let mut before = vec![false; tail.len()];
@@ -946,7 +932,7 @@ impl Frame {
                     can_hoist = false;
                     break;
                 }
-                if !is_view(other) {
+                if !is_renamed(other) {
                     hoisted_bytes = hoisted_bytes.saturating_add(bytes(&other.writes));
                     if hoisted_bytes > most {
                         can_hoist = false;
@@ -956,7 +942,7 @@ impl Frame {
                 before[idx] = true;
                 need.extend(&other.reads);
             }
-            if !can_hoist {
+            if !can_hoist || done[first].writes.iter().any(|value| need.contains(value)) {
                 done.push(work);
                 continue;
             }

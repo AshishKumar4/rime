@@ -1267,8 +1267,6 @@ pub(crate) fn try_update_work(
     }
 }
 
-/// Side-effecting, collective, host-transfer, control-flow, token-ordering, or barrier work that
-/// loops must not reorder across.
 /// True data/in-place hazard between `before` and `next` (without alias targets).
 fn data_waits(before: &Work, next: &Work, views: &Views, program: &Program) -> bool {
     let overlaps_any = |a: &[Value], b: &[Value]| {

@@ -3322,7 +3322,9 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
     //        into 1 `AllReduce(Max)`, sharing the `1 MiB` workspace buffer;
     //    (b) An `Op::Barrier`-gated `AllReduce(Max)` refuses to hoist the barrier across `ar0` (2 ops);
     //    (c) A `1 MiB` ancestor exceeding `sent_at_start` (`100 KB` on a 10 GB/s link) refuses to
-    //        hoist across `ar0` (2 `AllReduce(Max)` ops, sharing the `1 MiB` workspace buffer).
+    //        hoist across `ar0` (2 `AllReduce(Max)` ops, sharing the `1 MiB` workspace buffer);
+    //    (d) An expanding `1 MiB` `Op::Broadcast` ancestor (non-alias under `apart::renamed`) is
+    //        charged against `most` and refuses to hoist across `ar0` (2 `AllReduce(Max)` ops).
     {
         let scalar_rep = over2(vec![]);
         let words = |v: Vec<i32>| -> Vec<u8> { v.into_iter().flat_map(i32::to_le_bytes).collect() };
@@ -3341,15 +3343,18 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
         let one_mib = 512u64 * 512 * 4;
         let opts = Options { partitions: 2, ..Options::default() };
 
-        for case in ["unrelated_stays_late", "barrier_gated_no_hoist", "oversized_ancestor_no_hoist"] {
+        for case in [
+            "unrelated_stays_late",
+            "barrier_gated_no_hoist",
+            "oversized_ancestor_no_hoist",
+            "expanding_broadcast_ancestor_no_hoist",
+        ] {
             let mut m = Maker::new(207333);
             let x = m.param(Element::S32, &[128, 1024]);
             let s0_in = m.param(Element::S32, &[2, 1]);
             let s1_in = m.param(Element::S32, &[2, 1]);
             let c1 = m.splat(0, Element::S32, &[128, 1024], 1);
             let c2 = m.splat(0, Element::S32, &[128, 1024], 2);
-            let c3 = m.splat(0, Element::S32, &[128, 1024], 3);
-            let c4 = m.splat(0, Element::S32, &[128, 1024], 4);
             let sc0 = m.reduce(0, s0_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
             let ar0 = m.op(0, Op::Constrain(scalar_rep.clone()), &[sc0], (Element::S32, &[]));
             let x1 = m.op(0, Op::Binary(Binary::Add), &[x, c1], (Element::S32, &[128, 1024]));
@@ -3362,19 +3367,41 @@ fn multi_operand_barrier_edf_collectives_and_inplace_ragged_updates() {
             m.node(0, Op::Barrier, &[y0], vec![y0_bar]);
 
             // Layer 1's 1 MiB activation does not depend on `ar0` or `y0_bar`.
-            let x3 = m.op(0, Op::Binary(Binary::Add), &[x, c3], (Element::S32, &[128, 1024]));
-            let x4 = m.op(0, Op::Binary(Binary::Add), &[x, c4], (Element::S32, &[128, 1024]));
-            let big1 = m.op(0, Op::Concatenate { dim: 0 }, &[x3, x4, x3, x4], (Element::S32, &[512, 1024]));
-            let sc1_src = match case {
-                "unrelated_stays_late" => m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN)),
-                "barrier_gated_no_hoist" => {
-                    let raw = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
-                    let fenced = m.value(Element::S32, &[]);
-                    m.node(0, Op::Barrier, &[raw], vec![fenced]);
-                    fenced
+            let (big1, sc1_src) = match case {
+                "unrelated_stays_late" | "barrier_gated_no_hoist" | "oversized_ancestor_no_hoist" => {
+                    let c3 = m.splat(0, Element::S32, &[128, 1024], 3);
+                    let c4 = m.splat(0, Element::S32, &[128, 1024], 4);
+                    let x3 = m.op(0, Op::Binary(Binary::Add), &[x, c3], (Element::S32, &[128, 1024]));
+                    let x4 = m.op(0, Op::Binary(Binary::Add), &[x, c4], (Element::S32, &[128, 1024]));
+                    let b = m.op(0, Op::Concatenate { dim: 0 }, &[x3, x4, x3, x4], (Element::S32, &[512, 1024]));
+                    let s = match case {
+                        "unrelated_stays_late" => m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN)),
+                        "barrier_gated_no_hoist" => {
+                            let raw = m.reduce(0, s1_in, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+                            let fenced = m.value(Element::S32, &[]);
+                            m.node(0, Op::Barrier, &[raw], vec![fenced]);
+                            fenced
+                        }
+                        "oversized_ancestor_no_hoist" => {
+                            m.reduce(0, b, &[0, 1], Binary::Maximum, i64::from(i32::MIN))
+                        }
+                        _ => unreachable!(),
+                    };
+                    (b, s)
                 }
-                "oversized_ancestor_no_hoist" => {
-                    m.reduce(0, big1, &[0, 1], Binary::Maximum, i64::from(i32::MIN))
+                "expanding_broadcast_ancestor_no_hoist" => {
+                    // Reads param `x` directly (2 KiB slice <= 100 KB) so only the 1 MiB expanding
+                    // broadcast exceeds `sent_at_start`.
+                    let row = m.op(
+                        0,
+                        Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+                        &[x],
+                        (Element::S32, &[1, 1024]),
+                    );
+                    let row_1d = m.op(0, Op::Reshape, &[row], (Element::S32, &[1024]));
+                    let b = m.op(0, Op::Broadcast { dims: vec![1] }, &[row_1d], (Element::S32, &[512, 1024]));
+                    let s = m.reduce(0, b, &[0, 1], Binary::Maximum, i64::from(i32::MIN));
+                    (b, s)
                 }
                 _ => unreachable!(),
             };
