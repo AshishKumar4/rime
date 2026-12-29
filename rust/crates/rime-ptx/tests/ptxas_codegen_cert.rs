@@ -29,6 +29,7 @@ use rime_ptx::codegen::gemm::{
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::ratchet::Emitter;
 use rime_ptx::codegen::loops::{
     self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Sort, Store, Ty, Unary, has_binary, has_reduction,
     has_unary,
@@ -247,14 +248,20 @@ fn check_clean_cubin(
         report.failures.push(msg);
         return None;
     }
+    // Temporary opt-out strictly for Hopper `AttentionBackward` until its multi-width `wgmma`
+    // accumulator banks are separated; every other SM and emitter enforces zero `C7511`.
+    let allow_c7511 = sm == TargetSm::Sm90a && kernel.emitter == Emitter::AttentionBackward;
     let bad_notes: Vec<_> = assembled
         .notes
         .iter()
-        .filter(|n| n.code == "C7507")
+        .filter(|n| {
+            matches!(n.code.as_str(), "C7507" | "C7508")
+                || (!allow_c7511 && n.code == "C7511")
+        })
         .collect();
     if !bad_notes.is_empty() {
         report.failures.push(format!(
-            "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
+            "{label} ({sm}): ptxas emitted disallowed advisory note(s): {bad_notes:?}"
         ));
         return None;
     }
@@ -5005,10 +5012,17 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             spec.reads = true;
             spec
         };
+        // Narrow value width (`dv = 32`) exercises mixed `n = 32/64/128` Hopper accumulator banks.
+        let narrow_v = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.req.value_dim = 32;
+            spec
+        };
         let wy_kernels = [
             ("rec_s4_chunk_wu_bwd_table", tabled(ChunkIntra, false)),
             ("rec_s4_chunk_wu_bwd_table_pkd", by_key(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_wu_bwd_dense_pkd", ChunkRecurrenceBwdSpec { requested_chunks: 0, ..by_key(tabled(ChunkIntra, false)) }),
             ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_wu_bwd_dv32", narrow_v(tabled(ChunkIntra, false))),
         ]
         .into_iter()
         .filter(|(_, spec)| {
@@ -5016,7 +5030,11 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 .is_ok_and(|layout| layout.total_bytes <= wy_facts.max_smem_bytes)
         })
         .map(|(label, spec)| (label, emit_recurrence_chunk_wu_bwd_ptx(spec)))
-        .chain([("rec_s4_chunk_fwd_wu_table_reads", emit_recurrence_chunk_fwd_wu_ptx(reading(tabled(ChunkIntra, false))))]);
+        .chain([
+            ("rec_s4_chunk_fwd_wu_table_reads", emit_recurrence_chunk_fwd_wu_ptx(reading(tabled(ChunkIntra, false)))),
+            ("rec_s4_chunk_fwd_h_dv32", emit_recurrence_chunk_fwd_h_ptx(narrow_v(tabled(ChunkState, true)))),
+            ("rec_s4_chunk_bwd_dq_dh_dv32", emit_recurrence_chunk_bwd_dq_dh_ptx(narrow_v(tabled(ChunkBwdDqDh, false)))),
+        ]);
         for (label, kernel) in table_kernels.into_iter().chain(wy_kernels) {
             let kernel = kernel.unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
             check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
@@ -5102,9 +5120,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let paired_terms = ScanTerms::new(std::f32::consts::LOG2_E, true, true).unwrap();
         for (tag, op, rev, chunked, terms) in [
-            ("rows_s4_channel_scan_add_fwd", PrefixScanOp::Add, false, false, ScanTerms::default()),
-            ("rows_s4_channel_scan_add_rev_terms", PrefixScanOp::Add, true, false, paired_terms),
-            ("rows_s4_channel_scan_affine_rev_terms", PrefixScanOp::Affine, true, true, paired_terms),
+            ("rows_s4_channel_scan_add_fwd", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(512)),
+            ("rows_s4_channel_scan_add_fwd_v2", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(510)),
+            ("rows_s4_channel_scan_add_fwd_v1", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(511)),
+            ("rows_s4_channel_scan_add_rev_terms", PrefixScanOp::Add, true, false, paired_terms.for_channels(512)),
+            ("rows_s4_channel_scan_affine_rev_terms", PrefixScanOp::Affine, true, true, paired_terms.for_channels(512)),
+            ("rows_s4_channel_scan_affine_rev_terms_v1", PrefixScanOp::Affine, true, true, paired_terms.for_channels(511)),
         ] {
             let cs_k = emit_channel_scan_with_terms(
                 ChunkedPrefixScanSpec {
