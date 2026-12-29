@@ -42,7 +42,7 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::prefetch::{
-    Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
+    Copies, Emit, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
     TmaCopy, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_expect_tx, emit_tma_tile_atoms,
@@ -1641,12 +1641,11 @@ fn emit_single_tile_tma(
 /// slots; the suffix keeps its labels apart.
 type CopyTile<'c> = &'c dyn Fn(&mut Vec<String>, [&str; 2], &str);
 
-/// Runs each walk's step for each query tile, the walks one after another (`walks`, each with what it does once its tiles
-/// are through), on a ring of `spec.stages` slots at `q_off` that each hold a query tile (`%r_q_addr`) and its output
-/// gradient (`%r_do_addr`), which loads a walk's first tiles while the last of the walk before it still run. A step finds
-/// the tile's first token in `%r_q` and its head in `%r_bid_bh`. The key tile, loaded before with the barrier or copy
-/// group ahead of the ring's, has arrived when the first step runs and when the ring ends. Without `copy` TMA loads the
-/// tiles.
+/// Runs `step` for each query tile on a ring of `spec.stages` slots at `q_off` that each hold a query tile
+/// (`%r_q_addr`) and its output gradient (`%r_do_addr`), or a key/value tile when `walks_keys`. A step finds
+/// the tile's first token in `%r_q` (or `%r_kv_base`) and its head in `%r_bid_bh`. The held tile, loaded before
+/// with the barrier or copy group ahead of the ring's, has arrived when the first step runs and when the ring
+/// ends. Without `copy` TMA loads the tiles.
 #[allow(clippy::too_many_arguments)]
 fn emit_query_ring(
     body: &mut Vec<String>,
@@ -1654,7 +1653,7 @@ fn emit_query_ring(
     (q_off, q_bars_off): (u32, u32),
     (threads, slots_off): (u32, u32),
     copy: Option<CopyTile<'_>>,
-    walks: &[Walk<'_>],
+    step: &Emit<'_>,
     store: &Emit<'_>,
 ) {
     let uses_tma = copy.is_none();
@@ -1681,37 +1680,25 @@ fn emit_query_ring(
         body.push(format!("add.u32 %r_q_bars, %r_smem32, {q_bars_off};"));
     }
     if skip_bits {
-        debug_assert!((1..=2).contains(&walks.len()));
-        let n_walks = walks.len() as u32;
         body.extend([
             "mov.u32 %r_q_tiles_tot, %r_q_tiles;".into(),
             "mov.u32 %r_load_stage, 0;".into(),
             "mov.u32 %r_stage, 0;".into(),
             "mov.u32 %r_par, 0;".into(),
-            "mov.u32 %r_ld_walk, 0;".into(),
-            "mov.u32 %r_cur_walk, 0;".into(),
             "mov.u32 %r_qchunk, 0;".into(),
             "mov.u32 %r_load_tile, 0;".into(),
             "mov.u32 %r_tiles, 0;".into(),
             "mov.u32 %r_rem0, 0;".into(),
-            "mov.u32 %r_rem1, 0;".into(),
             format!("mov.u32 %r_pre_left, {};", spec.stages),
             "setp.lt.u32 %p_keys_waited, %r_tid, 0;".into(),
-            // Unified ring loop: prefills `stages` tiles seamlessly across chunks and across walks, then
-            // refills one tile per consumed step so >=2 loads stay in flight across chunk and walk boundaries.
+            // Unified ring loop: prefills `stages` tiles seamlessly across chunks, then refills
+            // one tile per consumed step so >=2 loads stay in flight across chunk boundaries.
             "L_QR_MAIN:".into(),
             "L_QR_CHK:".into(),
             "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
             "@%p_loads bra L_QR_HAVE;".into(),
-            format!("setp.ge.u32 %p_loads, %r_ld_walk, {n_walks};"),
+            "setp.ge.u32 %p_loads, %r_qchunk, %r_q_tiles_tot;".into(),
             "@%p_loads bra L_QR_NONE;".into(),
-            "setp.lt.u32 %p_loads, %r_qchunk, %r_q_tiles_tot;".into(),
-            "@%p_loads bra L_QR_SCAN;".into(),
-            "add.u32 %r_ld_walk, %r_ld_walk, 1;".into(),
-            "mov.u32 %r_qchunk, 0;".into(),
-            format!("setp.ge.u32 %p_loads, %r_ld_walk, {n_walks};"),
-            "@%p_loads bra L_QR_NONE;".into(),
-            "L_QR_SCAN:".into(),
         ]);
         emit_scan_active_q_chunk(body, spec, skip_smem, "QR");
         body.extend([
@@ -1722,17 +1709,7 @@ fn emit_query_ring(
             format!("mul.lo.u32 %r_tiles, %r_q_tiles, {};", if spec.walks_keys() { 1 } else { spec.bwd_gqa_group() }),
             "mov.u32 %r_load_tile, 0;".into(),
             "L_QR_HAVE:".into(),
-        ]);
-        if n_walks == 1 {
-            body.push("add.u32 %r_rem0, %r_rem0, 1;".into());
-        } else {
-            body.extend([
-                "setp.eq.u32 %p_loads, %r_ld_walk, 0;".into(),
-                "@%p_loads add.u32 %r_rem0, %r_rem0, 1;".into(),
-                "@!%p_loads add.u32 %r_rem1, %r_rem1, 1;".into(),
-            ]);
-        }
-        body.extend([
+            "add.u32 %r_rem0, %r_rem0, 1;".into(),
             format!("mad.lo.u32 %r_load_slot, %r_load_stage, {stage_stride}, %r_q_slots;"),
             format!("add.u32 %r_load_do, %r_load_slot, {slot_bytes};"),
         ]);
@@ -1791,33 +1768,9 @@ fn emit_query_ring(
                 "@%p_loads bra L_QR_MAIN;".into(),
             ]);
         }
-        // Walk boundary / completion checks: each walk's `done` is emitted once.
-        if n_walks == 1 {
-            body.extend([
-                "setp.ne.u32 %p_kdone, %r_rem0, 0;".into(),
-                "@%p_kdone bra L_QR_CONSUME;".into(),
-            ]);
-            walks[0].1(body);
-            body.push("bra L_BWD_EPILOGUE;".into());
-        } else {
-            body.extend([
-                "setp.ne.u32 %p_kdone, %r_cur_walk, 0;".into(),
-                "@%p_kdone bra L_QR_CHK_W1;".into(),
-                "setp.ne.u32 %p_kdone, %r_rem0, 0;".into(),
-                "@%p_kdone bra L_QR_CONSUME;".into(),
-            ]);
-            walks[0].1(body);
-            body.extend([
-                "mov.u32 %r_cur_walk, 1;".into(),
-                "L_QR_CHK_W1:".into(),
-                "setp.ne.u32 %p_kdone, %r_rem1, 0;".into(),
-                "@%p_kdone bra L_QR_CONSUME;".into(),
-            ]);
-            walks[1].1(body);
-            body.push("bra L_BWD_EPILOGUE;".into());
-        }
         body.extend([
-            "L_QR_CONSUME:".into(),
+            "setp.eq.u32 %p_kdone, %r_rem0, 0;".into(),
+            "@%p_kdone bra L_BWD_EPILOGUE;".into(),
             format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_q_slots;"),
         ]);
         if uses_tma {
@@ -1857,26 +1810,8 @@ fn emit_query_ring(
                 "sub.u32 %r_q_head, %r_bid_bh, %r_q_head;".into(),
             ]);
         }
-        if n_walks == 1 {
-            walks[0].0(body);
-            body.push("sub.u32 %r_rem0, %r_rem0, 1;".into());
-        } else {
-            body.extend([
-                "setp.ne.u32 %p_kdone, %r_cur_walk, 0;".into(),
-                "@%p_kdone bra L_QR_STEP_W1;".into(),
-            ]);
-            walks[0].0(body);
-            body.extend([
-                "sub.u32 %r_rem0, %r_rem0, 1;".into(),
-                "bra L_QR_STEP_DONE;".into(),
-                "L_QR_STEP_W1:".into(),
-            ]);
-            walks[1].0(body);
-            body.extend([
-                "sub.u32 %r_rem1, %r_rem1, 1;".into(),
-                "L_QR_STEP_DONE:".into(),
-            ]);
-        }
+        step(body);
+        body.push("sub.u32 %r_rem0, %r_rem0, 1;".into());
         if uses_tma {
             body.push("fence.proxy.async.shared::cta;".into());
         }
@@ -1896,17 +1831,12 @@ fn emit_query_ring(
         }
         return;
     }
-    // Walks after the first take the ring's steps on, each tile's again (`%r_wtile` of a step, `%r_wtile_l` of a load).
-    let walked = walks.len() > 1;
-    if walked {
-        body.push(format!("mul.lo.u32 %r_walk_steps, %r_tiles, {};", walks.len()));
-    }
     let ring = StepRing {
         stages: spec.stages,
         stage_stride,
-        steps: if walked { "%r_walk_steps" } else { "%r_tiles" },
+        steps: "%r_tiles",
         smem: "%r_q_slots",
-        refills: walked || spec.most_tiles() > spec.stages,
+        refills: spec.most_tiles() > spec.stages,
     };
     let copies = if uses_tma {
         Copies::Tma { bars: "%r_q_bars", bar: "%r_q_bar" }
@@ -1918,21 +1848,8 @@ fn emit_query_ring(
     } else {
         TileWalkOrder::Forward
     };
-    let wrap_walk_tile = |body: &mut Vec<String>, dst: &str, src: &str| {
-        if walks.len() == 2 {
-            emit_mod_once(body, dst, src, "%r_tiles", "%p_cyc", "%r_cyc_tmp");
-        } else {
-            body.push(format!("rem.u32 {dst}, {src}, %r_tiles;"));
-        }
-    };
     let load = |body: &mut Vec<String>, tile: &str, suffix: &str| {
         let slots = ["%r_sbase", "%r_load_do"];
-        let tile = if walked {
-            wrap_walk_tile(body, "%r_wtile_l", tile);
-            "%r_wtile_l"
-        } else {
-            tile
-        };
         body.push(format!("add.u32 %r_load_do, %r_sbase, {slot_bytes};"));
         match copy {
             None => emit_tile_tma(body, spec, tile, slots, "%r_q_bar", None, None),
@@ -1942,9 +1859,8 @@ fn emit_query_ring(
             }
         }
     };
-    // The first walk's steps wait for the key tile, which loads beside its first query tiles.
-    let tile = |body: &mut Vec<String>, first_walk: bool| {
-        if uses_tma && first_walk {
+    emit_shared_ring(body, ring, copies, "L_BWD_EPILOGUE", &load, &|body| {
+        if uses_tma {
             // The key tile loads beside the first query tiles.
             body.push("setp.ne.u32 %p_done, %r_kidx, 0;".into());
             body.push("@%p_done bra L_KEYS_HERE;".into());
@@ -1953,35 +1869,13 @@ fn emit_query_ring(
         }
         body.push(format!("mov.u32 {first_tile}, %r_sbase;"));
         body.push(format!("add.u32 {second_tile}, %r_sbase, {slot_bytes};"));
-        if walked {
-            wrap_walk_tile(body, "%r_wtile", "%r_kidx");
-        }
-        let step_tile = if walked { "%r_wtile" } else { "%r_kidx" };
         if spec.walks_keys() {
-            body.push(format!("mad.lo.u32 %r_kv_base, {step_tile}, {}, %r_q0;", spec.block_kv));
+            body.push(format!("mad.lo.u32 %r_kv_base, %r_kidx, {}, %r_q0;", spec.block_kv));
         } else {
-            emit_tile_origin_order(body, spec, step_tile, ("%r_q", "%r_bid_bh", "%r_q_head"), None, walk_order);
+            emit_tile_origin_order(body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None, walk_order);
         }
-    };
-    if let [(step, _)] = walks {
-        emit_shared_ring(body, ring, copies, "L_BWD_EPILOGUE", &load, &|body| {
-            tile(body, true);
-            step(body);
-        }, store);
-    } else {
-        let steps: Vec<Box<Emit<'_>>> = walks
-            .iter()
-            .enumerate()
-            .map(|(w, &(step, _))| -> Box<Emit<'_>> {
-                Box::new(move |body: &mut Vec<String>| {
-                    tile(body, w == 0);
-                    step(body);
-                })
-            })
-            .collect();
-        let each: Vec<Walk<'_>> = steps.iter().zip(walks).map(|(step, &(_, done))| (&**step as &Emit<'_>, done)).collect();
-        emit_shared_ring_walks(body, ring, copies, "%r_tiles", &load, &each);
-    }
+        step(body);
+    }, store);
     body.push("L_BWD_EPILOGUE:".into());
     // Without a query tile nothing waited for the key tile, which still lands in this CTA.
     await_keys(body, "LAST");
@@ -2020,10 +1914,7 @@ fn with_query_ring(mut registers: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
                 "%r_q_tiles_tot",
                 "%r_qchunk",
                 "%r_n_active",
-                "%r_ld_walk",
-                "%r_cur_walk",
                 "%r_rem0",
-                "%r_rem1",
                 "%r_pre_left",
                 "%r_tiles",
                 "%r_q_slots",
@@ -13235,7 +13126,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             "cp.async.wait_group 0;".into(),
         ]);
     } else {
-        emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads_per_block, slots_off), copy, &[(&step, &|_| {})], &dq_store);
+        emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads_per_block, slots_off), copy, &step, &dq_store);
     }
     if f16_ds {
         if keys_walk {
