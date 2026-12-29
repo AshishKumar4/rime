@@ -889,6 +889,7 @@ impl Fuser<'_> {
             work
         });
         let work: Vec<Work> = work.collect();
+        let updated_in_frame: HashSet<Value> = aliases.iter().map(|&(_, old)| self.views.is(old)).collect();
         let mut pass = Pass {
             needed: results.iter().copied().collect(),
             read_elsewhere: HashSet::new(),
@@ -896,6 +897,7 @@ impl Fuser<'_> {
             groups: Vec::new(),
             group_rev_pos: Vec::new(),
             latest_use_rev: results.iter().map(|&v| (v, 0usize)).collect(),
+            updated_in_frame,
             rev_pos: 0,
             makes: HashMap::new(),
             scalar_sfu: HashSet::new(),
@@ -977,6 +979,9 @@ impl Fuser<'_> {
                     found.extend((first..pass.groups.len()).map(Err));
                 }
                 _ => {
+                    for (_, input) in work.updates() {
+                        pass.updated_in_frame.insert(pass.fuser.views.is(work.reads[input]));
+                    }
                     pass.needed.extend(&work.reads);
                     pass.read_elsewhere.extend(&work.reads);
                     for &read in &work.reads {
@@ -1907,6 +1912,8 @@ struct Pass<'f, 'p> {
     group_rev_pos: Vec<usize>,
     /// Smallest `rev_pos` (latest forward-order consumer) recorded for each canonical value so far.
     latest_use_rev: HashMap<Value, usize>,
+    /// Canonical values updated in place later in the frame (visited earlier during reverse walk).
+    updated_in_frame: HashSet<Value>,
     /// Current work item's reverse index during the frame walk (`0` reserved for frame results).
     rev_pos: usize,
     /// How each value that a node of the frame computes is made: see [`Making`].
@@ -2162,7 +2169,7 @@ impl Pass<'_, '_> {
     fn scalar_expensive(&self, node: &Node, element: Element) -> bool {
         !is_cheap(&node.op, element)
             || is_scalar_sfu(&node.op)
-            || !self.light_with(&node.operands, false)
+            || !self.light_with(&node.operands, false, false)
     }
 
     /// Whether the loops that ask for elements of `node`'s result, of shape `of`, are to compute them.
@@ -2229,6 +2236,23 @@ impl Pass<'_, '_> {
         {
             return true;
         }
+        // A non-expanding gather over light/stored unmutated operands (e.g. MoE backward
+        // row-gather of a padded `bf16 -> f32` activation feeding both a scaling cast and a row
+        // reduction) visits each element at most once per consumer. Fusing it into up to 3
+        // non-mutating consumers eliminates the materialized gather buffer and cuts total HBM
+        // traffic (`k` reads vs `1` read + `1` write + `k` reads).
+        if matches!(node.op, Op::Gather(_))
+            && few
+            && once_each
+            && asked.len() <= 3
+            && self.light_with(&node.operands, true, true)
+            && asked.iter().all(|&(group, part, _)| {
+                self.groups[group].updates.is_none()
+                    && self.groups[group].parts[part].steps() <= of.count() as u64
+            })
+        {
+            return true;
+        }
         // A number of its own, made of numbers of their own or of memory, each step makes again in the few instructions
         // that make it, which is less than a launch of its own and a load of it in each.
         if of.count() == 1 {
@@ -2241,12 +2265,15 @@ impl Pass<'_, '_> {
 
     /// Whether what `values` are made of, down to what is in memory, is all made in a few instructions.
     fn light(&self, values: &[Value]) -> bool {
-        self.light_with(values, true)
+        self.light_with(values, true, false)
     }
 
-    fn light_with(&self, values: &[Value], allow_scalar_sfu: bool) -> bool {
+    fn light_with(&self, values: &[Value], allow_scalar_sfu: bool, forbid_updated: bool) -> bool {
         let (mut left, mut seen) = (values.to_vec(), HashSet::new());
         while let Some(value) = left.pop() {
+            if forbid_updated && self.updated_in_frame.contains(&self.fuser.views.is(value)) {
+                return false;
+            }
             if self.needed.contains(&value) || !seen.insert(value) {
                 continue;
             }
@@ -2423,6 +2450,7 @@ impl Pass<'_, '_> {
         self.groups[group].asks.insert(into);
         self.needed.insert(into);
         self.read_elsewhere.insert(into);
+        self.updated_in_frame.insert(self.fuser.views.is(into));
         self.note_read(into, self.group_rev_pos[group]);
         asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
     }

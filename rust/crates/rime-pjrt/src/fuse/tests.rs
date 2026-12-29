@@ -9841,4 +9841,163 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
             "donated shifted DUS reading materialized f32 convert must emit zero whole-bank copies"
         );
     }
+
+    // 14. (a) `Concatenate` bank forwarding across unrelated `Op::Barrier`s (unrolled layer weight
+    //         stack) + `Op::Barrier`-fenced full-coverage dim-0 `Concatenate` decomposition, plus
+    //         negative control with an order-dependent empty operand.
+    {
+        let mut m = Maker::new(207440);
+        let a0 = m.param(Element::F32, &[1, 16, 16]);
+        let a1 = m.param(Element::F32, &[1, 16, 16]);
+        let a2 = m.param(Element::F32, &[1, 16, 16]);
+        let aux = m.param(Element::F32, &[16]);
+        let z0 = m.splat(0, Element::S32, &[], 0);
+        let c1 = m.splat(0, Element::S32, &[], 1);
+        let c2 = m.splat(0, Element::S32, &[], 2);
+        let cat = m.op(0, Op::Concatenate { dim: 0 }, &[a0, a1, a2], (Element::F32, &[3, 16, 16]));
+        let s0 = m.op(0, Op::DynamicSlice, &[cat, z0, z0, z0], (Element::F32, &[1, 16, 16]));
+        let aux_b1 = m.value(Element::F32, &[16]);
+        m.node(0, Op::Barrier, &[aux], vec![aux_b1]);
+        let s1 = m.op(0, Op::DynamicSlice, &[cat, c1, z0, z0], (Element::F32, &[1, 16, 16]));
+        let aux_b2 = m.value(Element::F32, &[16]);
+        m.node(0, Op::Barrier, &[aux_b1], vec![aux_b2]);
+        let s2 = m.op(0, Op::DynamicSlice, &[cat, c2, z0, z0], (Element::F32, &[1, 16, 16]));
+        // Second concat bank directly fenced by `Op::Barrier` with checkpoint label.
+        let p0 = m.op(0, Op::Unary(Unary::Negate), &[a0], (Element::F32, &[1, 16, 16]));
+        let p1 = m.op(0, Op::Unary(Unary::Negate), &[a1], (Element::F32, &[1, 16, 16]));
+        let fcat = m.op(0, Op::Concatenate { dim: 0 }, &[p0, p1], (Element::F32, &[2, 16, 16]));
+        let fcat_bar = m.value(Element::F32, &[2, 16, 16]);
+        m.node(0, Op::Barrier, &[fcat], vec![fcat_bar]);
+        m.program.origins.insert(
+            fcat_bar,
+            crate::program::Origin { names: vec!["concat_bank".into()], ..Default::default() },
+        );
+        let f0 = m.op(0, Op::DynamicSlice, &[fcat_bar, z0, z0, z0], (Element::F32, &[1, 16, 16]));
+        let f1 = m.op(0, Op::DynamicSlice, &[fcat_bar, c1, z0, z0], (Element::F32, &[1, 16, 16]));
+        let prog = m.returns(&[s0, s1, s2, f0, f1, aux_b2]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        assert_eq!(found, want, "Concatenate bank forwarding across barriers must match Host");
+        assert!(
+            !dev.tensors.iter().any(|t| matches!(t.shape.dims.first(), Some(&2 | &3))),
+            "monolithic Concatenate banks must be completely eliminated across barriers"
+        );
+        assert_eq!(dev.workspace, 0, "eliminated Concatenate banks must allocate 0 workspace");
+        let fcat_bar_node = dev
+            .program
+            .body_of(dev.program.main)
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Barrier) && n.results.len() == 2)
+            .expect("decomposed Concatenate barrier must retain 2 fenced slice outputs");
+        for &v in &fcat_bar_node.results {
+            assert!(
+                dev.program
+                    .origins
+                    .get(&v)
+                    .is_some_and(|o| o.names.iter().any(|n| n == "concat_bank")),
+                "decomposed Concatenate barrier output {v} must preserve checkpoint label"
+            );
+        }
+        // Negative control: order-dependent empty `[0, 16, 16]` operand inside a barrier-fenced
+        // Concatenate must not be dropped during barrier decomposition.
+        let mut mn = Maker::new(207441);
+        let u0 = mn.param(Element::F32, &[1, 16, 16]);
+        let u1 = mn.param(Element::F32, &[1, 16, 16]);
+        let empty = mn.splat(0, Element::F32, &[0, 16, 16], 0);
+        let empty_bar = mn.value(Element::F32, &[0, 16, 16]);
+        mn.node(0, Op::Barrier, &[empty], vec![empty_bar]);
+        let cat_e = mn.op(0, Op::Concatenate { dim: 0 }, &[u0, empty_bar, u1], (Element::F32, &[2, 16, 16]));
+        let cat_e_bar = mn.value(Element::F32, &[2, 16, 16]);
+        mn.node(0, Op::Barrier, &[cat_e], vec![cat_e_bar]);
+        let zz = mn.splat(0, Element::S32, &[], 0);
+        let o1 = mn.splat(0, Element::S32, &[], 1);
+        let e0 = mn.op(0, Op::DynamicSlice, &[cat_e_bar, zz, zz, zz], (Element::F32, &[1, 16, 16]));
+        let e1 = mn.op(0, Op::DynamicSlice, &[cat_e_bar, o1, zz, zz], (Element::F32, &[1, 16, 16]));
+        let (dev_e, found_e, want_e) = both(&mn.returns(&[e0, e1]), &mut mn.random);
+        dev_e.program.clone().checked().expect("negative concat barrier control stays well-typed");
+        assert_eq!(found_e, want_e, "order-dependent empty concat operand control must match Host");
+        assert!(
+            dev_e.tensors.iter().any(|t| t.shape.dims == [2, 16, 16]),
+            "order-dependent empty concat operand must prevent barrier bank decomposition"
+        );
+    }
+    // (b) Non-expanding light `Op::Gather` over padded `bf16 -> f32` `Concatenate(2)` feeding both
+    //     a scaled `bf16` cast and a row `reduce_sum` (MoE backward pattern) fuses into both
+    //     consumers with zero materialized `f32` gather buffer, while an expanding consumer stays
+    //     materialized.
+    {
+        let mut m = Maker::new(207445);
+        let x_bf16 = m.param(Element::Bf16, &[64, 128]);
+        let act_bf16 = m.param(Element::Bf16, &[70, 128]);
+        let weights = m.param(Element::F32, &[70]);
+        let raw_idx = m.param(Element::S32, &[70]);
+        let x_f32 = m.op(0, Op::Convert, &[x_bf16], (Element::F32, &[64, 128]));
+        let pad_zero = m.splat(0, Element::F32, &[1, 128], 0);
+        let padded = m.op(0, Op::Concatenate { dim: 0 }, &[x_f32, pad_zero], (Element::F32, &[65, 128]));
+        let c65 = m.splat(0, Element::S32, &[70], 65);
+        let z0 = m.splat(0, Element::S32, &[70], 0);
+        let is_neg = m.op(0, Op::Compare(Compare::Lt), &[raw_idx, z0], (Element::Pred, &[70]));
+        let wrapped = m.op(0, Op::Binary(Binary::Add), &[raw_idx, c65], (Element::S32, &[70]));
+        let idx = m.op(0, Op::Select, &[is_neg, wrapped, raw_idx], (Element::S32, &[70]));
+        let idx2d = m.op(0, Op::Broadcast { dims: vec![0] }, &[idx], (Element::S32, &[70, 1]));
+        let gather = Gather {
+            from: vec![
+                Along { start: Some(0), at: None, size: 1 },
+                Along { start: None, at: Some(1), size: 128 },
+            ],
+            starts: vec![Some(0)],
+        };
+        let gathered = m.op(0, Op::Gather(gather), &[padded, idx2d], (Element::F32, &[70, 128]));
+        let w2d = m.op(0, Op::Broadcast { dims: vec![0] }, &[weights], (Element::F32, &[70, 128]));
+        let scaled = m.op(0, Op::Binary(Binary::Multiply), &[gathered, w2d], (Element::F32, &[70, 128]));
+        let out_bf16 = m.op(0, Op::Convert, &[scaled], (Element::Bf16, &[70, 128]));
+        let act_f32 = m.op(0, Op::Convert, &[act_bf16], (Element::F32, &[70, 128]));
+        let prod = m.op(0, Op::Binary(Binary::Multiply), &[act_f32, gathered], (Element::F32, &[70, 128]));
+        let zero = m.splat(0, Element::F32, &[], 0);
+        let add = m.body(&[zero, zero]);
+        let [ra, rb] = m.program.bodies[add].args[..] else { unreachable!() };
+        let rsum = m.op(add, Op::Binary(Binary::Add), &[ra, rb], (Element::F32, &[]));
+        m.program.bodies[add].results = vec![rsum];
+        let red = m.op(0, Op::Reduce { dims: vec![1], body: add }, &[prod, zero], (Element::F32, &[70]));
+        let prog = m.returns(&[out_bf16, red]);
+        let (dev, found, want) = both(&prog, &mut m.random);
+        near(&found, &want, &dev);
+        assert!(
+            !dev.tensors.iter().any(|t| {
+                t.in_workspace && t.shape == Shape { element: Element::F32, dims: vec![70, 128] }
+            }),
+            "non-expanding light Gather over padded bf16->f32 must fuse into both consumers with 0 f32 workspace"
+        );
+        assert_eq!(dev.workspace, 0, "fused dual-consumer MoE backward gather must allocate 0 workspace");
+
+        // Negative control: expanding broadcast of a 1D Gather (`[70]` -> `[70, 128]`) across 2
+        // consumers must stay materialized rather than repeating indirect loads 128x per row.
+        let mut me = Maker::new(207446);
+        let table = me.param(Element::F32, &[64]);
+        let eidx = me.param(Element::S32, &[70]);
+        let mat0 = me.param(Element::F32, &[70, 128]);
+        let mat1 = me.param(Element::F32, &[70, 128]);
+        let c64 = me.splat(0, Element::S32, &[70], 64);
+        let ez0 = me.splat(0, Element::S32, &[70], 0);
+        let eneg = me.op(0, Op::Compare(Compare::Lt), &[eidx, ez0], (Element::Pred, &[70]));
+        let ewrap = me.op(0, Op::Binary(Binary::Add), &[eidx, c64], (Element::S32, &[70]));
+        let epos = me.op(0, Op::Select, &[eneg, ewrap, eidx], (Element::S32, &[70]));
+        let eidx2d = me.op(0, Op::Broadcast { dims: vec![0] }, &[epos], (Element::S32, &[70, 1]));
+        let g1d = Gather {
+            from: vec![Along { start: Some(0), at: None, size: 1 }],
+            starts: vec![Some(0)],
+        };
+        let picked = me.op(0, Op::Gather(g1d), &[table, eidx2d], (Element::F32, &[70]));
+        let bcast = me.op(0, Op::Broadcast { dims: vec![0] }, &[picked], (Element::F32, &[70, 128]));
+        let o0 = me.op(0, Op::Binary(Binary::Add), &[mat0, bcast], (Element::F32, &[70, 128]));
+        let o1 = me.op(0, Op::Binary(Binary::Multiply), &[mat1, bcast], (Element::F32, &[70, 128]));
+        let (dev_e, found_e, want_e) = both(&me.returns(&[o0, o1]), &mut me.random);
+        near(&found_e, &want_e, &dev_e);
+        assert!(
+            dev_e.tensors.iter().any(|t| {
+                t.in_workspace && t.shape == Shape { element: Element::F32, dims: vec![70] }
+            }),
+            "expanding 1D Gather broadcast to [70, 128] must stay materialized in workspace"
+        );
+    }
 }
