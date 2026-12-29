@@ -6956,7 +6956,7 @@ mod tests {
                     tensor(Dtype::Bf16, &[131072, 2048], false),
                 ],
                 attrs: vec![
-                    ("kind".into(), AttrValue::String("anchored".into())),
+                    ("kind".into(), AttrValue::Str("anchored".into())),
                     ("sources".into(), AttrValue::I64(6)),
                     ("table_rows".into(), AttrValue::I64(1)),
                     ("scaled".into(), AttrValue::Bool(true)),

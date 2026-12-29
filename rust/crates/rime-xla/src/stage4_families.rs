@@ -1233,7 +1233,7 @@ impl Stage4FamilyPlan {
                         && head_dim <= 128
                         && value_dim <= 128
                         && surface.dropout.is_none()
-                        && surface.codes.is_none()
+                        && surface.codes().is_none()
                     {
                         format!("{base}_cutlass")
                     } else {
