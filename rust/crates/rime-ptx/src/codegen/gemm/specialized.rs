@@ -377,6 +377,7 @@ fn finish_spec_kernel(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls: staging.with_registers(decls),
@@ -1036,6 +1037,7 @@ fn build_spec_mma_sync(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls: with_ring_registers(vec![

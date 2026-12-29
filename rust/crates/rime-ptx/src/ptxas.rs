@@ -105,6 +105,11 @@ pub fn ptxas_supports_target(version: (u32, u32, u32), sm: TargetSm) -> bool {
     }
 }
 
+/// Returns whether a `ptxas` release supports PTX ISA 9.3+ bare `.pragma "mma_throughput";`.
+pub const fn ptxas_supports_mma_throughput(version: (u32, u32, u32)) -> bool {
+    version.0 > 13 || (version.0 == 13 && version.1 >= 4)
+}
+
 /// When `DEW_REQUIRE_PTXAS=1`, verifies `version` can assemble both `sm_100a` and `sm_103a`.
 pub fn require_blackwell_ptxas_if_enforced(version: (u32, u32, u32)) -> Result<(), String> {
     if std::env::var("DEW_REQUIRE_PTXAS").as_deref() == Ok("1")

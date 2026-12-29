@@ -281,6 +281,7 @@ pub(crate) fn finalize_planned_recurrence_kernel(
             maxntid: None,
             minnctapersm: Some(min_cta_per_sm),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym,
         reg_decls,

@@ -1275,6 +1275,7 @@ pub fn finalize_planned_row_kernel_turning(
             maxntid: None,
             minnctapersm: Some(planned.min_cta_per_sm),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym,
         reg_decls,

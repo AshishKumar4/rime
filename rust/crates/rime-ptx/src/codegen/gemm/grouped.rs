@@ -1776,6 +1776,7 @@ fn build_gmm_hopper(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
@@ -2937,6 +2938,7 @@ fn build_gmm_mma_sync(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
@@ -3989,6 +3991,7 @@ fn build_gmm_weight_only(
             maxntid: None,
             minnctapersm: Some(ctas_per_sm),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
@@ -4204,14 +4207,22 @@ pub fn emit_grouped_gmm_ptx_called(
             }
         }
     };
-    certify_kernel(
+    let mut generated = certify_kernel(
         Emitter::GroupedGmm,
         facts,
         planned.isa_plan,
         planned.tmem_columns,
         kernel,
         planned.formal_abi,
-    )
+    )?;
+    // Cycle-validated on Blackwell (`sm_100a` / `sm_103a`): `.pragma "mma_throughput";` removes
+    // epilogue dependency barriers on hooked gated-packed grouped GEMMs without spilling.
+    generated.prefers_mma_throughput = matches!(spec.target_sm, TargetSm::Sm100a | TargetSm::Sm103a)
+        && !spec.req.scale_mode.is_weight_only()
+        && spec.req.epilogue.is_gated_packed()
+        && call.hooks.epilogue.is_some()
+        && !call.scatter;
+    Ok(generated)
 }
 
 /// Loads a `tgmm`'s operands as `loads` reads them: the tensor map of each TMA loads (`tmap_a` of `dY` to
@@ -5832,6 +5843,7 @@ fn build_tgmm_hopper(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
@@ -6256,6 +6268,7 @@ fn build_tgmm_mma_sync(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
@@ -7278,6 +7291,7 @@ fn build_tgmm_finish(
             maxntid: None,
             minnctapersm: Some(1),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: None,
         reg_decls,

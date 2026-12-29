@@ -812,6 +812,7 @@ pub fn emit_reduction_kernel_with_facts(
             maxntid: None,
             minnctapersm: Some(min_cta_per_sm),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_reduce".into()),
         reg_decls,

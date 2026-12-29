@@ -264,6 +264,7 @@ pub fn certify_kernel_turning<P>(
         ptx_text,
         known_defects,
         turns,
+        prefers_mma_throughput: false,
     })
 }
 

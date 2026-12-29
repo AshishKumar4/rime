@@ -157,13 +157,18 @@ impl PtxRegDecl {
     }
 }
 
-/// Optional kernel launch-bounds and cluster directives emitted right on `.visible .entry`.
+/// Minimum PTX ISA version required by NVIDIA PTX ISA §12.5 for `.pragma "mma_throughput";`.
+pub const PTX_MMA_THROUGHPUT_MIN_VERSION: (u32, u32) = (9, 3);
+
+/// Optional kernel launch-bounds, cluster, and entry-scope pragma directives emitted on `.visible .entry`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KernelDirectives {
     pub reqntid: Option<[u32; 3]>,
     pub maxntid: Option<[u32; 3]>,
     pub minnctapersm: Option<u32>,
     pub reqnctapercluster: Option<[u32; 3]>,
+    /// Emits bare `.pragma "mma_throughput";` inside the entry body (requires `.version >= 9.3`).
+    pub mma_throughput: bool,
 }
 
 /// Tensor-core MMA operand data type supported across NVIDIA generations.
@@ -394,6 +399,19 @@ impl PtxModule {
                 let _ = write!(out, "\n.reqnctapercluster {cx}, {cy}, {cz}");
             }
             out.push_str("\n{\n");
+            if kernel.directives.mma_throughput {
+                if self.ptx_version < PTX_MMA_THROUGHPUT_MIN_VERSION {
+                    return Err(format!(
+                        "kernel `{}` requests .pragma \"mma_throughput\" which requires PTX ISA >= {}.{} (module has {}.{})",
+                        kernel.name,
+                        PTX_MMA_THROUGHPUT_MIN_VERSION.0,
+                        PTX_MMA_THROUGHPUT_MIN_VERSION.1,
+                        self.ptx_version.0,
+                        self.ptx_version.1,
+                    ));
+                }
+                out.push_str("    .pragma \"mma_throughput\";\n");
+            }
 
             for decl in &kernel.reg_decls {
                 match decl {
@@ -683,6 +701,44 @@ pub struct GeneratedKernel {
     pub known_defects: Vec<Defect>,
     /// The most turns a thread takes around loops that walk none of its launch's memory (`certify_kernel_turning`).
     pub turns: u64,
+    /// True when off-GPU cycle validation confirmed `.pragma "mma_throughput";` wins on this
+    /// kernel/target so downstream CUDA >= 13.4 (PTX ISA >= 9.3) callers can opt in cleanly.
+    pub prefers_mma_throughput: bool,
+}
+
+impl GeneratedKernel {
+    /// Enables bare `.pragma "mma_throughput";` on this certified kernel, raising `ptx_version`
+    /// to at least `(9, 3)` and atomically re-binding `ptx_text` and `formal_abi.ptx_blake3`.
+    pub fn with_mma_throughput(mut self) -> Result<Self, String> {
+        let target_ver = self.module.ptx_version.max(PTX_MMA_THROUGHPUT_MIN_VERSION);
+        self.module.ptx_version = target_ver;
+        self.plan.ptx_version = target_ver;
+        for kernel in &mut self.module.kernels {
+            kernel.directives.mma_throughput = true;
+        }
+        let ptx_text = self.module.emit_text()?;
+        self.formal_abi.ptx_blake3 = crate::codegen::abi::compute_ptx_blake3(&ptx_text);
+        crate::codegen::abi::verify_ptx_header_matches_abi(
+            &ptx_text,
+            &self.symbol,
+            &self.formal_abi,
+        )?;
+        self.ptx_text = ptx_text;
+        Ok(self)
+    }
+
+    /// Applies `.pragma "mma_throughput";` iff `self.prefers_mma_throughput` is set AND the
+    /// downstream assembler/driver PTX ISA ceiling explicitly meets `PTX_MMA_THROUGHPUT_MIN_VERSION`.
+    pub fn apply_mma_throughput_if_supported(
+        self,
+        ptx_isa_ceiling: (u32, u32),
+    ) -> Result<Self, String> {
+        if self.prefers_mma_throughput && ptx_isa_ceiling >= PTX_MMA_THROUGHPUT_MIN_VERSION {
+            self.with_mma_throughput()
+        } else {
+            Ok(self)
+        }
+    }
 }
 
 /// Validates a PTX entry symbol identifier per NVIDIA PTX ISA §4.4 ("Identifiers"):
@@ -1109,7 +1165,11 @@ mod kani_proofs {
 
 #[cfg(test)]
 mod kernel_symbol_tests {
-    use super::kernel_symbol;
+    use super::{
+        KernelDirectives, PTX_MMA_THROUGHPUT_MIN_VERSION, PtxKernel, PtxModule, PtxParam,
+        PtxParamKind, PtxRegDecl, PtxType, kernel_symbol,
+    };
+    use rime_facts::TargetSm;
 
     #[test]
     fn kernel_symbol_is_concise_ptx_valid_and_collision_free() {
@@ -1120,5 +1180,43 @@ mod kernel_symbol_tests {
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         assert_eq!(a, kernel_symbol("rime_gemm_bf16", "rime_gemm_s4_bf16_bf16_plain_none_clc_sm_103a"));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn mma_throughput_pragma_requires_ptx_9_3_and_emits_bare_entry_directive() {
+        let mk_mod = |ptx_version, mma_throughput| PtxModule {
+            ptx_version,
+            target_sm: TargetSm::Sm103a,
+            kernels: vec![PtxKernel {
+                name: "rime_test_k".into(),
+                params: vec![PtxParam { name: "p0".into(), kind: PtxParamKind::Scalar(PtxType::U64) }],
+                directives: KernelDirectives {
+                    reqntid: Some([32, 1, 1]),
+                    mma_throughput,
+                    ..KernelDirectives::default()
+                },
+                extern_shared_sym: None,
+                reg_decls: vec![PtxRegDecl::named(PtxType::U64, &["%rd0"])],
+                body: vec!["ret;".to_string()].into(),
+            }],
+        };
+
+        // PTX < 9.3 refuses `.pragma "mma_throughput";`.
+        assert!(mk_mod((9, 2), true).emit_text().is_err());
+        assert!(mk_mod((8, 8), true).emit_text().is_err());
+
+        // Plain kernel omits the pragma completely (never emits `"mma_throughput 0"`).
+        let plain = mk_mod((8, 8), false).emit_text().expect("plain emits");
+        assert!(!plain.contains("mma_throughput"), "{plain}");
+
+        // PTX >= 9.3 emits bare `.pragma "mma_throughput";` inside `{ ... }` before `.reg`.
+        let enabled = mk_mod(PTX_MMA_THROUGHPUT_MIN_VERSION, true)
+            .emit_text()
+            .expect("ptx 9.3 emits");
+        assert!(enabled.starts_with(".version 9.3\n"), "{enabled}");
+        let brace = enabled.find("\n{\n").expect("entry body open");
+        let pragma = enabled.find("    .pragma \"mma_throughput\";\n").expect("bare pragma");
+        let reg = enabled.find("    .reg ").expect("reg decl");
+        assert!(brace < pragma && pragma < reg, "{enabled}");
     }
 }

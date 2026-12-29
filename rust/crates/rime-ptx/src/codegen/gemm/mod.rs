@@ -330,7 +330,11 @@ pub fn emit_gemm_ptx(spec: &GemmCodegenSpec) -> Result<GeneratedKernel, EmitErro
         uses_tma,
     )
     .map_err(EmitError::<GemmPlanError>::Internal)?;
-    certify_kernel(Emitter::Gemm, facts, plan, tmem_columns, kernel, formal_abi)
+    let mut generated =
+        certify_kernel(Emitter::Gemm, facts, plan, tmem_columns, kernel, formal_abi)?;
+    generated.prefers_mma_throughput =
+        spec.target_sm == TargetSm::Sm80 && spec.dtype == MmaDType::Bf16;
+    Ok(generated)
 }
 
 fn build_gemm_formal_abi(
@@ -4638,6 +4642,7 @@ mod tests {
                     maxntid: None,
                     minnctapersm: None,
                     reqnctapercluster: None,
+                    mma_throughput: false,
                 },
                 extern_shared_sym: None,
                 reg_decls: vec![
@@ -4790,6 +4795,7 @@ mod tests {
                     maxntid: None,
                     minnctapersm: None,
                     reqnctapercluster: None,
+                    mma_throughput: false,
                 },
                 extern_shared_sym: None,
                 reg_decls: vec![
@@ -4889,6 +4895,7 @@ mod tests {
                     maxntid: None,
                     minnctapersm: None,
                     reqnctapercluster: None,
+                    mma_throughput: false,
                 },
                 extern_shared_sym: None,
                 reg_decls: vec![
@@ -4965,7 +4972,7 @@ mod tests {
                         PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
                         PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
                     ],
-                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), ..KernelDirectives::default() },
                     extern_shared_sym: None,
                     reg_decls: vec![
                         PtxRegDecl::named(PtxType::Pred, &["%p_skip", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
@@ -5015,7 +5022,7 @@ mod tests {
                         PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
                         PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
                     ],
-                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), ..KernelDirectives::default() },
                     extern_shared_sym: None,
                     reg_decls: vec![
                         PtxRegDecl::named(PtxType::Pred, &["%p_rok", "%p_col_ok", "%p_store", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
@@ -5063,7 +5070,7 @@ mod tests {
                         PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
                         PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
                     ],
-                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), ..KernelDirectives::default() },
                     extern_shared_sym: None,
                     reg_decls: vec![
                         PtxRegDecl::named(PtxType::Pred, &["%p_in", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),

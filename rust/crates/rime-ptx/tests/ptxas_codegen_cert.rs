@@ -63,8 +63,8 @@ use rime_ptx::codegen::rows::{
     emit_top_k_mask_ptx,
 };
 use rime_ptx::ptxas::{
-    assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
-    require_blackwell_ptxas_if_enforced, resolve_ptxas_from_env,
+    assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_mma_throughput,
+    ptxas_supports_target, require_blackwell_ptxas_if_enforced, resolve_ptxas_from_env,
 };
 
 fn resolve_ptxas() -> Option<PathBuf> {
@@ -169,6 +169,25 @@ fn ptxas_accepts_recurrence_steps() {
 #[test]
 fn ptxas_accepts_loops() {
     accepted(certify_loops);
+}
+
+fn check_clean_cubin_with_mma_tput(
+    label: &str,
+    kernel: GeneratedKernel,
+    sm: TargetSm,
+    version: Version,
+    ptxas: &Path,
+    scratch: &Path,
+    report: &mut Report,
+) {
+    let sym = kernel.symbol.clone();
+    check_clean_cubin(label, &kernel, sm, &sym, ptxas, scratch, report);
+    if kernel.prefers_mma_throughput && ptxas_supports_mma_throughput(version) {
+        let tuned = kernel
+            .with_mma_throughput()
+            .unwrap_or_else(|e| panic!("mma_throughput {label}: {e}"));
+        check_clean_cubin(&format!("{label}_mma_tput"), &tuned, sm, &sym, ptxas, scratch, report);
+    }
 }
 
 fn check_clean_cubin(
@@ -562,11 +581,12 @@ fn certify_gemm(ptxas: &Path, version: Version) -> Report {
             continue;
         }
         let generated = emit_gemm_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-        check_clean_cubin(
+        assert_eq!(generated.symbol, spec.symbol);
+        check_clean_cubin_with_mma_tput(
             label,
-            &generated,
+            generated,
             spec.target_sm,
-            &spec.symbol,
+            version,
             ptxas,
             &scratch,
             &mut report,
@@ -3634,7 +3654,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, scatter, ..GroupedCall::default() },
                 )
                 .unwrap();
-                check_clean_cubin(label, &grouped, sm, &grouped.module.kernels[0].name, ptxas, &scratch, &mut report);
+                check_clean_cubin_with_mma_tput(label, grouped, sm, version, ptxas, &scratch, &mut report);
             }
         }
 

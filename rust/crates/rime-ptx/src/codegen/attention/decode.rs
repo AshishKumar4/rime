@@ -1373,6 +1373,7 @@ fn build_vec_gqa_decode_kernel(
             maxntid: None,
             minnctapersm: Some(2),
             reqnctapercluster: None,
+            mma_throughput: false,
         },
         extern_shared_sym: Some("smem_dec".into()),
         reg_decls,
@@ -1837,7 +1838,7 @@ pub fn emit_decode_merge_ptx_with_facts(
     let kernel = PtxKernel {
         name: planned.kernel_name.clone(),
         params: planned.params.clone(),
-        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), ..KernelDirectives::default() },
         extern_shared_sym: Some("smem_mrg".into()),
         reg_decls,
         body: body.into(),

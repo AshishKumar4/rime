@@ -2105,6 +2105,21 @@ pub(crate) fn finalize_stage4_compile_launches(
         _ => {}
     }
 
+    let ptx_ceiling = (
+        u32::from(req.target.driver_ptx_major),
+        u32::from(req.target.driver_ptx_minor),
+    );
+    let launch_inputs: Vec<Stage4LaunchInput> = launch_inputs
+        .into_iter()
+        .map(|mut input| {
+            input.emitted = input
+                .emitted
+                .apply_mma_throughput_if_supported(ptx_ceiling)
+                .map_err(XlaError::Verification)?;
+            Ok(input)
+        })
+        .collect::<Result<_, XlaError>>()?;
+
     let check_driver_ptx = if req.ptxas_path.is_none() {
         Some((req.target.driver_ptx_major, req.target.driver_ptx_minor))
     } else {
@@ -3117,5 +3132,68 @@ mod tests {
                 Some(vec![None, Some(vec![(0, 2)])]), // local arg 1 -> comp op 0
             ]
         );
+    }
+
+    #[test]
+    fn finalize_stage4_compile_gates_mma_throughput_by_driver_ptx_ceiling() {
+        let mut preferred = make_scratch_producer_kernel("rime_test_mma_tput", 16);
+        preferred.prefers_mma_throughput = true;
+        let orig_ver = preferred.module.ptx_version;
+        let orig_hash = preferred.formal_abi.ptx_blake3;
+        let scratch = vec![ScratchBufferSpec { size_bytes: 512, align_bytes: 16 }];
+        let env = encode_scratch_envelope(&scratch, b"MMA_TPUT_GATE").unwrap();
+
+        for (driver_ptx, expect_enabled) in [
+            ((0u16, 0u16), false),
+            ((8, 8), false),
+            ((9, 2), false),
+            ((9, 3), true),
+            ((9, 4), true),
+        ] {
+            let req = CompileKernelRequest {
+                backend_config: env.clone(),
+                target: DeviceTarget {
+                    driver_ptx_major: driver_ptx.0,
+                    driver_ptx_minor: driver_ptx.1,
+                    ..b300_target()
+                },
+                operands: vec![row_of_floats(true)],
+                results: vec![row_of_floats(true)],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let compiled = finalize_stage4_compile_launches(
+                &req,
+                TargetSm::Sm103a,
+                scratch.clone(),
+                vec![Stage4LaunchInput {
+                    emitted: preferred.clone(),
+                    operand_indices: vec![0],
+                    result_indices: vec![0],
+                    scratch_bindings: vec![(0, 0)],
+                    free_scalars: Vec::new(),
+                    zeroed_scratch_regions: Vec::new(),
+                    use_pdl: false,
+                }],
+                "rime.test_mma_tput_gate",
+            )
+            .expect("compile succeeds at driver PTX ceiling");
+            let crate::wire::CompiledKernelPayload::Ptx(ref ptx) = compiled.response.launches[0].payload else {
+                panic!("expected PTX payload");
+            };
+            let ek = &compiled.emitted[0].kernel;
+            if expect_enabled {
+                assert!(ptx.starts_with(".version 9.3\n"), "driver {driver_ptx:?}: {ptx}");
+                assert!(ptx.contains("    .pragma \"mma_throughput\";\n"), "driver {driver_ptx:?}");
+                assert_eq!(ek.module.ptx_version, (9, 3));
+                assert_eq!(ek.plan.ptx_version, (9, 3));
+                assert_ne!(ek.formal_abi.ptx_blake3, orig_hash);
+            } else {
+                assert!(!ptx.contains("mma_throughput"), "driver {driver_ptx:?}: {ptx}");
+                assert_eq!(ek.module.ptx_version, orig_ver);
+                assert_eq!(ek.formal_abi.ptx_blake3, orig_hash);
+            }
+        }
     }
 }
