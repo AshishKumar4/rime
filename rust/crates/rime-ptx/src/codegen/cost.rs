@@ -9036,6 +9036,7 @@ mod tests {
             threads_per_block: 0,
             row_width_hint: 0,
         };
+        let gr_bwd_spec = GatedReadSpec { backward: true, ..gr_spec };
         let gr_bare_opts = GatedReadPriceOpts::default();
         let gr_hook_opts = GatedReadPriceOpts { has_hooks: true, ..GatedReadPriceOpts::default() };
         let gr_f32_cot_opts = GatedReadPriceOpts {
@@ -9063,28 +9064,27 @@ mod tests {
         // Hooked BF16 `streams_prologue` keeps 8-wide vectorization (`vec![1]`), F32 cotangent uses
         // 4-wide (`vec![1, 2]`), and non-float (`unvectorizable`) falls back to scalar (`contains(&8)`).
         assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_hook_opts), 512, 256, &sm103), vec![1]);
-        assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_f32_cot_opts), 512, 256, &sm103), vec![1, 2]);
+        assert_eq!(row_candidate_warps(RowPriceSpec::GatedRead(gr_bwd_spec, gr_f32_cot_opts), 512, 256, &sm103), vec![1, 2]);
         let (gr_unvec_chosen, gr_unvec_s) =
-            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, gr_unvec_opts), 512, 256, &sm103).unwrap();
-        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_spec, gr_unvec_opts), 512, 256, &sm103).contains(&8));
+            resolve_row_plan_seconds(RowPriceSpec::GatedRead(gr_bwd_spec, gr_unvec_opts), 512, 256, &sm103).unwrap();
+        assert!(row_candidate_warps(RowPriceSpec::GatedRead(gr_bwd_spec, gr_unvec_opts), 512, 256, &sm103).contains(&8));
         assert_eq!(
-            row_plan_seconds(RowPriceSpec::GatedRead(gr_spec, gr_unvec_opts), 512, 256, &sm103).unwrap(),
+            row_plan_seconds(RowPriceSpec::GatedRead(gr_bwd_spec, gr_unvec_opts), 512, 256, &sm103).unwrap(),
             gr_unvec_s,
             "unpinned scalar hooked GatedRead quote must match its resolved geometry ({gr_unvec_chosen:?})"
         );
         // Non-divisible `cols = 255` takes scalar fallback (`runtime_vec = 1`) and must NOT charge
         // packed cotangent registers, whereas divisible `cols = 256` charges packed registers.
         let (_, _, _, _, regs_256) =
-            row_launch_work(RowPriceSpec::GatedRead(gr_spec, gr_f32_cot_opts), 512, 256, &sm103).unwrap();
+            row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, gr_f32_cot_opts), 512, 256, &sm103).unwrap();
         let (_, _, _, _, regs_255) =
-            row_launch_work(RowPriceSpec::GatedRead(gr_spec, gr_f32_cot_opts), 512, 255, &sm103).unwrap();
+            row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, gr_f32_cot_opts), 512, 255, &sm103).unwrap();
         assert!(regs_256 > regs_255, "divisible cols must bill packed cotangent regs while scalar fallback does not ({regs_256} vs {regs_255})");
         assert_eq!(regs_255, 48);
         // Independent byte-traffic witness: backward BF16 `[512, 256]` (4 streams) replacing the
         // `[512, 1024]` `d_streams` store with a `[512, 256]` BF16 `Row` cotangent output saves
         // exactly `512 * 256 * (4 - 1) * 2 = 786,432 B`, while adding a `[512, 4, 256]` `Parted`
         // residual side + `Parted` BF16 output charges the exact side read (`+1,048,576 B`).
-        let gr_bwd_spec = GatedReadSpec { backward: true, ..gr_spec };
         let (bare_bwd_work, _, _, _, _) =
             row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, gr_bare_opts), 512, 256, &sm103).unwrap();
         let elems = 512.0 * 256.0;
