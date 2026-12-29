@@ -421,6 +421,24 @@ pub fn derive_tma_3d_plan(
     )
 }
 
+/// Bank-conflict-free SMEM row swizzle parameters `(row_shl, byte_mask)` for 8-row `ldmatrix`
+/// reads on any 16-byte-aligned row pitch (`row_bytes`): returns `(0, 0)` when the pitch already
+/// covers all 8 bank groups (`16 B` / odd multiples of `16 B`) or is unaligned, else
+/// `(bits + 1, ((1 << bits) - 1) << 4)` where `bits = min(trailing_zeros(row_bytes / 16), 3)`.
+/// Single owner shared across GEMM (`StageLayout::swizzled`) and recurrence (`chunk_bwd`/`gram`).
+pub(crate) const fn smem_row_bank_swizzle(row_bytes: u32) -> (u32, u32) {
+    if row_bytes == 0 || !row_bytes.is_multiple_of(16) {
+        return (0, 0);
+    }
+    let sector_bits = (row_bytes / 16).trailing_zeros();
+    let bits = if sector_bits > 3 { 3 } else { sector_bits };
+    if bits == 0 {
+        (0, 0)
+    } else {
+        (bits + 1, ((1u32 << bits) - 1) << 4)
+    }
+}
+
 /// Unified pointer-free kernel `.param` binding carried across `LaunchDescriptor`, `INSTANTIATE`,
 /// `EXECUTE`, and CUDA Graph `RECORD` (`CREATE` / `UPDATE`) for every Stage 4 kernel family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

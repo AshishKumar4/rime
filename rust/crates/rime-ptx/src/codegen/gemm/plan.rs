@@ -1516,14 +1516,13 @@ fn blackwell_select_raw_tile(
 /// Whether a Blackwell `tcgen05` tile uses Layout B (`cta_group::2`, `tile_m == 128`, `local_m == 64`):
 /// warps `0..1` own local rows `0..63`, columns `0..N/2`, and warps `2..3` own local rows `0..63`,
 /// columns `N/2..N`, occupying `N / 2` physical TMEM columns per turn (PTX 8.8 §9.7.16.10.5.2).
-/// Maximum concurrent clusters of size `cluster_ctas` that fit GPC-aligned residency on `sms`
-/// Blackwell SMs (`NV/Arch/B200.lean`: 74 pairs, 33 four-CTA clusters, 15 eight-CTA clusters on 148 SMs).
+/// Maximum concurrent clusters of size `cluster_ctas` on `sms` Blackwell SMs:
+/// uses measured GPC-aligned residency for 148-SM B200/B300 (`NV/Arch/B200.lean`: 74 pairs,
+/// 33 four-CTA clusters, 15 eight-CTA clusters) and exact geometric `sms / cluster_ctas` on
+/// unmeasured SM counts.
 pub const fn blackwell_max_active_clusters(sms: u32, cluster_ctas: u32) -> u32 {
     if cluster_ctas == 0 || sms < cluster_ctas {
         return 0;
-    }
-    if cluster_ctas <= 2 {
-        return sms / cluster_ctas;
     }
     if sms == 148 {
         return match cluster_ctas {
@@ -1532,13 +1531,7 @@ pub const fn blackwell_max_active_clusters(sms: u32, cluster_ctas: u32) -> u32 {
             _ => sms / cluster_ctas,
         };
     }
-    let raw = sms / cluster_ctas;
-    if sms.is_multiple_of(8 * cluster_ctas) {
-        raw
-    } else {
-        let lost = if cluster_ctas >= 8 { 3 } else { 4 };
-        if raw > lost { raw - lost } else { raw }
-    }
+    sms / cluster_ctas
 }
 
 pub const fn blackwell_a_mcast_peers_of(
@@ -1964,14 +1957,26 @@ fn derive_gemm_family_tile_cluster(
             NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
         )
     {
+        if requested_cluster > 1 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         return derive_mma_sync_tile(req, exec_family, facts);
     }
     match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             derive_blackwell_dc_tile_cluster(req, facts, requested_cluster)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => derive_hopper_tile(req, facts),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            let tile = derive_hopper_tile(req, facts)?;
+            if requested_cluster > 0 && tile.3 != requested_cluster {
+                return Err(GemmPlanError::TileUnsupportedOnFamily);
+            }
+            Ok(tile)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+            if requested_cluster > 1 {
+                return Err(GemmPlanError::TileUnsupportedOnFamily);
+            }
             derive_mma_sync_tile(req, exec_family, facts)
         }
     }
@@ -2924,7 +2929,7 @@ fn gemm_threads(
 }
 
 /// Accumulators a block takes turns with, and the TMEM columns of all of them with their scales.
-#[allow(clippy::question_mark)]
+#[allow(clippy::question_mark, clippy::too_many_arguments)]
 fn gemm_tmem(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -3620,11 +3625,11 @@ pub fn hopper_epilogue_slack_smem(max_smem_bytes: u32, base_smem: u32) -> u32 {
 }
 
 /// Plans a GEMM whose operands lie as `rows` says.
-#[allow(clippy::question_mark)]
 /// Whether a non-TMA 8-warp dense `AmpereAdaMmaSync` tile fits two concurrent CTAs per SM
 /// (SMEM `<= smem_per_sm / 2` and `<= 128 * 128` output area -> `<= 64` FP32 acc regs/thread,
 /// fitting `<= 128` regs/thread at 256 threads/CTA). Shared by `plan_gemm_rows` (2x persistent
 /// grid) and `build_stage4_mma_sync` (`.minnctapersm 2`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ampere_2cta_per_sm(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -3916,8 +3921,9 @@ pub struct WeightOnlyTcgen05Layout {
 
 /// Asynchronous multi-stage `cp.async` packed-W + scale SMEM ring sizing for Blackwell `tcgen05`
 /// NVFP4 weight-only GEMMs (`tile_n == 128`, `tile_k ∈ {64, 128}`, `K % 64 == 0`):
-/// returns `(packed_stages, packed_slot_bytes, packed_ring_bytes)` fitting inside the same
-/// resident-CTA SMEM tier as `base_smem`.
+/// derives exact slot width (`tile_n * (tile_k / 2 + tile_k / 16)`) and maximum depth from actual
+/// `K` steps, `CP_ASYNC_PENDING + 1`, and remaining SMEM inside the same resident-CTA tier as
+/// `base_smem`.
 pub const fn weight_only_tcgen05_packed_ring(
     scale_mode: GemmScaleMode,
     req_k: u32,
@@ -3933,10 +3939,18 @@ pub const fn weight_only_tcgen05_packed_ring(
     {
         return (0, 0, 0);
     }
-    let (slot_bytes, max_p_stages): (u32, u32) = if tile_k == 128 { (9_216, 3) } else { (4_608, 4) };
+    let slot_bytes: u32 = tile_n * (tile_k / 2 + tile_k / 16);
     let cap2 = weight_only_cta_smem_cap(facts, 2);
     let tier_cap = if cap2 > 0 && base_smem <= cap2 { cap2 } else { facts.max_smem_bytes };
-    let mut p_stages: u32 = max_p_stages;
+    if base_smem >= tier_cap {
+        return (0, 0, 0);
+    }
+    let slack = tier_cap - base_smem;
+    let smem_slots = slack / slot_bytes;
+    let k_steps = req_k / tile_k;
+    let hw_cap = crate::codegen::prefetch::CP_ASYNC_PENDING + 1;
+    let by_k = if k_steps < hw_cap { k_steps } else { hw_cap };
+    let mut p_stages: u32 = if smem_slots < by_k { smem_slots } else { by_k };
     while p_stages >= 2 {
         let Some(raw) = slot_bytes.checked_mul(p_stages) else {
             p_stages -= 1;
@@ -4048,7 +4062,7 @@ pub const fn weight_only_tcgen05_resolved_layout(
     }
     let cap2 = weight_only_cta_smem_cap(facts, 2);
     let tier_cap = if cap2 > 0 && min_base <= cap2 { cap2 } else { facts.max_smem_bytes };
-    let (best_p, slot_bytes, best_packed) = weight_only_tcgen05_packed_ring(
+    let (min_p, min_slot, min_packed) = weight_only_tcgen05_packed_ring(
         req.scale_mode,
         req.k,
         tile_n,
@@ -4062,20 +4076,32 @@ pub const fn weight_only_tcgen05_resolved_layout(
             && let Ok((ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)) =
                 weight_only_tcgen05_trailer_layout_for_ep(tile_m, tile_n, ep, stages, req.groups)
             && let Some(base) = ring.checked_add(trailer_bytes)
-            && let Some(total) = base.checked_add(best_packed)
-            && total <= tier_cap
+            && base <= tier_cap
         {
-            return Ok(WeightOnlyTcgen05Layout {
-                ep_rows: ep,
-                ep_rel,
-                mbar_rel,
-                prefix_rel,
-                gath_rel,
-                trailer_bytes,
-                packed_stages: best_p,
-                packed_slot_bytes: slot_bytes,
-                packed_ring_bytes: best_packed,
-            });
+            let (ep_p, ep_slot, ep_packed) = weight_only_tcgen05_packed_ring(
+                req.scale_mode,
+                req.k,
+                tile_n,
+                tile_k,
+                base,
+                facts,
+            );
+            if (min_p < 2 || ep_p >= 2)
+                && let Some(total) = base.checked_add(ep_packed)
+                && total <= tier_cap
+            {
+                return Ok(WeightOnlyTcgen05Layout {
+                    ep_rows: ep,
+                    ep_rel,
+                    mbar_rel,
+                    prefix_rel,
+                    gath_rel,
+                    trailer_bytes,
+                    packed_stages: ep_p,
+                    packed_slot_bytes: ep_slot,
+                    packed_ring_bytes: ep_packed,
+                });
+            }
         }
         ep /= 2;
     }
@@ -4086,9 +4112,9 @@ pub const fn weight_only_tcgen05_resolved_layout(
         prefix_rel: min_pref,
         gath_rel: min_gath,
         trailer_bytes: min_trailer,
-        packed_stages: best_p,
-        packed_slot_bytes: slot_bytes,
-        packed_ring_bytes: best_packed,
+        packed_stages: min_p,
+        packed_slot_bytes: min_slot,
+        packed_ring_bytes: min_packed,
     })
 }
 
@@ -4150,7 +4176,7 @@ fn weight_only_tcgen05_k_fits(
     let smem_ok = if requested_stages > 0 {
         weight_only_tcgen05_smem_for(tile_m, tile_n, stride, requested_stages, groups, cap).is_ok()
     } else {
-        weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stride, groups, cap, min_s).is_ok()
+        weight_only_tcgen05_smem_for(tile_m, tile_n, stride, min_s, groups, cap).is_ok()
     };
     if !smem_ok {
         return false;
@@ -4199,6 +4225,23 @@ fn weight_only_tcgen05_pick_k_in_cap(
     0
 }
 
+const fn weight_only_tcgen05_max_auto_stages(
+    req_k: u32,
+    tile_k: u32,
+    stage_stride: u32,
+    cap: u32,
+) -> u32 {
+    if stage_stride == 0 || tile_k == 0 {
+        return 0;
+    }
+    let hw_cap = crate::codegen::prefetch::CP_ASYNC_PENDING + 1;
+    let by_smem = cap / stage_stride;
+    let k_steps = req_k.div_ceil(tile_k);
+    let by_k = if k_steps < 2 { 2 } else { k_steps };
+    let cap_k = if by_k < hw_cap { by_k } else { hw_cap };
+    if by_smem < cap_k { by_smem } else { cap_k }
+}
+
 const fn weight_only_tcgen05_fit_with_packed_ring(
     req: GemmPlanRequest,
     tile: (u32, u32, u32),
@@ -4207,7 +4250,7 @@ const fn weight_only_tcgen05_fit_with_packed_ring(
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k) = tile;
-    let mut s: u32 = 4;
+    let mut s: u32 = weight_only_tcgen05_max_auto_stages(req.k, tile_k, stage_stride, cap);
     while s >= 2 {
         if let Ok(smem) = weight_only_tcgen05_smem_for(tile_m, tile_n, stage_stride, s, req.groups, cap) {
             let (p_stages, _, packed_bytes) =
@@ -4356,23 +4399,22 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     let tcgen05 = weight_only_uses_tcgen05(facts.family, pref_n);
     let pref_m: u32 = if req.requested_tile_m > 0 {
         req.requested_tile_m
-    } else if req.m > req.groups.saturating_mul(48) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536 {
-        64
-    } else if tcgen05
-        && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
-        && req.m >= req.groups.saturating_mul(32)
-        && req.k >= 64
-        && weight_only_cta_smem_cap(facts, 2) > 0
-        && weight_only_tcgen05_k_fits(
-            64,
-            pref_n,
-            64,
-            req.groups,
-            weight_only_cta_smem_cap(facts, 2),
-            facts.max_tmem_columns,
-            req.requested_stages,
-            2,
-        )
+    } else if (req.m > req.groups.saturating_mul(48) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536)
+        || (tcgen05
+            && matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
+            && req.m >= req.groups.saturating_mul(32)
+            && req.k >= 64
+            && weight_only_cta_smem_cap(facts, 2) > 0
+            && weight_only_tcgen05_k_fits(
+                64,
+                pref_n,
+                64,
+                req.groups,
+                weight_only_cta_smem_cap(facts, 2),
+                facts.max_tmem_columns,
+                req.requested_stages,
+                2,
+            ))
     {
         64
     } else if req.m > req.groups.saturating_mul(16) {
@@ -4500,7 +4542,7 @@ const fn weight_only_tcgen05_smem_for(
     Ok(smem_bytes)
 }
 
-/// Largest stage count in `min_s..=4` whose exact SMEM fits within `cap`.
+/// Largest stage count in `min_s..=max_s` whose exact SMEM fits within `cap`.
 const fn weight_only_tcgen05_fit_in_cap(
     tile_m: u32,
     tile_n: u32,
@@ -4508,27 +4550,21 @@ const fn weight_only_tcgen05_fit_in_cap(
     groups: u32,
     cap: u32,
     min_s: u32,
+    max_s: u32,
 ) -> Result<(u32, u32), GemmPlanError> {
-    if let Ok(smem) = weight_only_tcgen05_smem_for(tile_m, tile_n, stage_stride, 4, groups, cap) {
-        return Ok((4, smem));
-    }
-    if let Ok(smem) = weight_only_tcgen05_smem_for(tile_m, tile_n, stage_stride, 3, groups, cap) {
-        return Ok((3, smem));
-    }
-    if let Ok(smem) = weight_only_tcgen05_smem_for(tile_m, tile_n, stage_stride, 2, groups, cap) {
-        return Ok((2, smem));
-    }
-    if min_s <= 1
-        && let Ok(smem) = weight_only_tcgen05_smem_for(tile_m, tile_n, stage_stride, 1, groups, cap)
-    {
-        return Ok((1, smem));
+    let mut s = max_s;
+    while s >= min_s && s >= 1 {
+        if let Ok(smem) = weight_only_tcgen05_smem_for(tile_m, tile_n, stage_stride, s, groups, cap) {
+            return Ok((s, smem));
+        }
+        s -= 1;
     }
     Err(GemmPlanError::SmemBudgetExceeded)
 }
 
-/// Chooses Blackwell `tcgen05` weight-only pipeline stages (`1..=4` auto, any SMEM-fitting
-/// `requested_stages` explicitly) using exact `weight_only_tcgen05_trailer_layout` sizing,
-/// reservation-aware SMEM occupancy ceilings (`smem_per_sm / c - reserved_smem_per_cta`), and
+/// Chooses Blackwell `tcgen05` weight-only pipeline stages (derived from actual SMEM, `K` steps,
+/// and `CP_ASYNC_PENDING + 1`, or any SMEM-fitting `requested_stages` explicitly) using exact
+/// `weight_only_tcgen05_trailer_layout` sizing, reservation-aware SMEM occupancy ceilings, and
 /// async packed-W prefetch retention for NVFP4.
 const fn weight_only_tcgen05_stages(
     req: GemmPlanRequest,
@@ -4536,7 +4572,7 @@ const fn weight_only_tcgen05_stages(
     stage_stride: u32,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32), GemmPlanError> {
-    let (tile_m, tile_n, _tile_k) = tile;
+    let (tile_m, tile_n, tile_k) = tile;
     if req.requested_stages > 0 {
         let Ok(smem_bytes) = weight_only_tcgen05_smem_for(
             tile_m,
@@ -4555,11 +4591,13 @@ const fn weight_only_tcgen05_stages(
         if let Ok(pair) = weight_only_tcgen05_fit_with_packed_ring(req, tile, stage_stride, cap2, facts) {
             return Ok(pair);
         }
-        if let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, req.groups, cap2, 2) {
+        let max_s2 = weight_only_tcgen05_max_auto_stages(req.k, tile_k, stage_stride, cap2);
+        if let Ok(pair) = weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, req.groups, cap2, 2, max_s2) {
             return Ok(pair);
         }
     }
-    weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, req.groups, facts.max_smem_bytes, 1)
+    let max_s1 = weight_only_tcgen05_max_auto_stages(req.k, tile_k, stage_stride, facts.max_smem_bytes);
+    weight_only_tcgen05_fit_in_cap(tile_m, tile_n, stage_stride, req.groups, facts.max_smem_bytes, 1, max_s1)
 }
 
 fn plan_weight_only_gmm(
@@ -4717,6 +4755,9 @@ pub fn derive_gemm_plan_for_b_cluster(
     validate_gemm_epilogue_and_scales(req, facts)?;
 
     if req.kind.is_gemv() {
+        if requested_cluster > 1 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         return plan_splitk_gemv(req, facts);
     }
     let splits_run = req.requested_splits <= 1 || req.kind.is_dense() || req.kind.is_tgmm();
@@ -4724,9 +4765,15 @@ pub fn derive_gemm_plan_for_b_cluster(
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.scale_mode.is_weight_only() {
+        if requested_cluster > 1 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         return plan_weight_only_gmm(req, facts);
     }
     if req.kind.is_linear_ce_merge() {
+        if requested_cluster > 1 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         return plan_linear_ce_merge(req, facts);
     }
 

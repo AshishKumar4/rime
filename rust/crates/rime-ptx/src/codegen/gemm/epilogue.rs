@@ -1617,24 +1617,14 @@ pub enum StageLayout {
 }
 
 impl StageLayout {
-    /// Bank-conflict-free SMEM row swizzle for any `row_bytes` divisible by 16:
-    /// - `16B`: already hits all 8 bank groups across 8 rows (`Rows`)
-    /// - `32B` (`sector_bits=1`): `row_shl = 2, byte_mask = 0x10` (`(r >> 2) & 1`)
-    /// - `64B`/`192B` (`sector_bits=2`): `row_shl = 3, byte_mask = 0x30` (`(r >> 1) & 3`)
-    /// - `128B`/`256B`/`384B`/`512B` (`sector_bits=3`): `row_shl = 4, byte_mask = 0x70` (`r & 7`)
+    /// Bank-conflict-free SMEM row swizzle for any `row_bytes` divisible by 16, delegated to the
+    /// shared [`crate::codegen::tma::smem_row_bank_swizzle`] bank-bit derivation.
     pub(crate) const fn swizzled(row_bytes: u32) -> Self {
-        if !row_bytes.is_multiple_of(16) || row_bytes == 0 {
-            return Self::Rows;
-        }
-        let sector_bits = (row_bytes / 16).trailing_zeros();
-        let bits = if sector_bits > 3 { 3 } else { sector_bits };
-        if bits == 0 {
+        let (row_shl, byte_mask) = crate::codegen::tma::smem_row_bank_swizzle(row_bytes);
+        if byte_mask == 0 {
             Self::Rows
         } else {
-            Self::Swizzled {
-                row_shl: bits + 1,
-                byte_mask: ((1u32 << bits) - 1) << 4,
-            }
+            Self::Swizzled { row_shl, byte_mask }
         }
     }
 }
@@ -1669,17 +1659,19 @@ pub fn emit_stage_rowmajor_tile_to_smem(
 }
 
 /// Bank-conflict-free SMEM swizzle for non-TMA `mma.sync` row-major stages:
-/// returns `(StageLayout::Swizzled { row_shl, byte_mask }, offset_shr)` for power-of-two
-/// `row_bytes ∈ {32, 64, 128, 256}`, else `(StageLayout::Rows, 0)`. Matches [`emit_mma_sync_row_swizzle`] bit-for-bit.
+/// returns `(StageLayout::Swizzled { row_shl, byte_mask }, offset_shr)` for any power-of-two
+/// `row_bytes >= 32` (`32, 64, 128, 256, 512, ...`), else `(StageLayout::Rows, 0)`. Matches
+/// [`emit_mma_sync_row_swizzle`] bit-for-bit.
 pub(crate) const fn mma_sync_row_swizzle(row_bytes: u32) -> (StageLayout, u32) {
-    match row_bytes {
-        32 | 64 | 128 | 256 => match StageLayout::swizzled(row_bytes) {
+    if row_bytes >= 32 && row_bytes.is_power_of_two() {
+        match StageLayout::swizzled(row_bytes) {
             layout @ StageLayout::Swizzled { row_shl, .. } => {
                 (layout, row_bytes.trailing_zeros() - row_shl)
             }
             _ => (StageLayout::Rows, 0),
-        },
-        _ => (StageLayout::Rows, 0),
+        }
+    } else {
+        (StageLayout::Rows, 0)
     }
 }
 

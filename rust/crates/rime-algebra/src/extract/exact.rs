@@ -2125,7 +2125,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::solver(cadical)]
+    #[kani::solver(minisat)]
     #[kani::unwind(14)]
     fn kani_branching_diamond_exact_u1_d2() {
         prove_branching_diamond_csr([2, 1], [3, 4]);
@@ -2283,7 +2283,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::solver(cadical)]
+    #[kani::solver(minisat)]
     #[kani::unwind(14)]
     fn kani_two_level_diamond_exact_u1_d2() {
         prove_two_level_diamond_csr([2, 1], [3, 4]);
@@ -2381,28 +2381,28 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::solver(cadical)]
+    #[kani::solver(minisat)]
     #[kani::unwind(14)]
     fn kani_cyclic_egraph_exact_0l_p1_lo() {
         prove_cyclic_egraph_csr([0, 1], 0);
     }
 
     #[kani::proof]
-    #[kani::solver(cadical)]
+    #[kani::solver(minisat)]
     #[kani::unwind(14)]
     fn kani_cyclic_egraph_exact_0l_p1_hi() {
         prove_cyclic_egraph_csr([0, 1], 3);
     }
 
     #[kani::proof]
-    #[kani::solver(cadical)]
+    #[kani::solver(minisat)]
     #[kani::unwind(14)]
     fn kani_cyclic_egraph_exact_0e_p1_lo() {
         prove_cyclic_egraph_csr([1, 0], 0);
     }
 
     #[kani::proof]
-    #[kani::solver(cadical)]
+    #[kani::solver(minisat)]
     #[kani::unwind(14)]
     fn kani_cyclic_egraph_exact_0e_p1_hi() {
         prove_cyclic_egraph_csr([1, 0], 3);

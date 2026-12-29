@@ -106,6 +106,17 @@ impl PlanResult {
         Self::unlaunched(PlanOutcome::Reference(reason))
     }
 
+    pub(crate) fn with_launch(
+        mut self,
+        launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+    ) -> Self {
+        if matches!(self.outcome, PlanOutcome::Accepted(_)) {
+            self.gemm_launch = launch;
+            self.splits = launch.map(|l| l.splits);
+        }
+        self
+    }
+
     fn unlaunched(outcome: PlanOutcome) -> Self {
         Self {
             outcome,

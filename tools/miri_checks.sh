@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# What CI checks with Miri: rime-ffi's tests, rime-xla's C ABI (its only unsafe module), rime-fs's
-# (which open files), and rime-pjrt's C API. Pure-safe (#![forbid(unsafe_code)]) modules run natively
+# What CI checks with Miri, of the crates named or of all four: rime-ffi's tests, rime-xla's C ABI (its only unsafe module),
+# rime-fs's (which open files), and rime-pjrt's C API. Pure-safe (#![forbid(unsafe_code)]) modules run natively
 # under `cargo test` instead of spending >25 min interpreting CM02 ranking in Miri.
 #
 # When DEW_MIRI_PASSED names a cache directory, crates whose sound `crate-digest` already passed are
-# skipped; remaining crates compile once (`--no-run`) and run concurrently across isolated target
-# copies so multi-core runners finish cold Miri checks in ~3 minutes instead of ~10.
+# skipped; remaining crates compile once (`--no-run`) and run concurrently across isolated target copies.
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
 
@@ -30,11 +29,14 @@ check_crate() {
   need+=("$crate")
 }
 
-check_crate rime-ffi
-check_crate rime-xla
-check_crate rime-fs
-# rime-pjrt's build script reads the manifest, build script, sources and data of every crate.
-check_crate rime-pjrt rust/crates/rime-pjrt/tests/fixtures rust/crates/*/{Cargo.toml,build.rs,src,data}
+[ $# -gt 0 ] || set -- rime-ffi rime-xla rime-fs rime-pjrt
+for crate in "$@"; do
+  case $crate in
+    # Its build script reads the manifest, build script, sources and data of every crate.
+    rime-pjrt) check_crate rime-pjrt rust/crates/rime-pjrt/tests/fixtures rust/crates/*/{Cargo.toml,build.rs,src,data} ;;
+    *) check_crate "$crate" ;;
+  esac
+done
 
 if [ "${#need[@]}" -eq 0 ]; then
   echo "All Miri crates passed on this build already."
@@ -62,38 +64,22 @@ CARGO_TARGET_DIR="$base_target" sh tools/miri.sh test \
   --manifest-path rust/Cargo.toml "${build_args[@]}" --lib --locked --no-run
 echo "Miri compile (${need[*]}) finished in $(( $(date +%s) - t0 ))s"
 
-has_crate() {
-  local want="$1"
-  for c in "${need[@]}"; do
-    [ "$c" = "$want" ] && return 0
-  done
-  return 1
-}
-
-mark_passed() {
-  local crate="$1"
-  if [ -n "$passed" ]; then
-    touch "$passed/$crate-${digest_of[$crate]}"
-  fi
-}
-
 pids=()
-labels=()
+crates=()
 log_files=()
 
-spawn_worker() {
-  local label="$1"
+# Runs the command $2... for crate $1 beside the others, in a target of its own.
+spawn() {
+  local crate=$1 log=$work_dir/log-${#pids[@]}.txt tdir=$work_dir/target-${#pids[@]}
   shift
-  local tdir="$work_dir/target-$label"
-  local log="$work_dir/log-$label.txt"
   cp -a "$base_target" "$tdir"
   (
     start=$(date +%s)
     CARGO_TARGET_DIR="$tdir" "$@"
-    echo "[$label] OK in $(( $(date +%s) - start ))s"
+    echo "[$crate] OK in $(( $(date +%s) - start ))s"
   ) >"$log" 2>&1 &
   pids+=("$!")
-  labels+=("$label")
+  crates+=("$crate")
   log_files+=("$log")
 }
 
@@ -111,82 +97,38 @@ if not tests:
 print("\n".join(tests))' "$1" "$2" "$listed"
 }
 
-# Those tests under Miri.
-run_suite() {
-  tests_of "$1" "$2" > /dev/null
-  sh tools/miri.sh test --manifest-path rust/Cargo.toml -p "$1" --lib --locked -- ${2:+"$2"}
+# Those tests under Miri, in $3 processes. Not one a test: each process interprets again the facts it reads.
+check() {
+  local crate=$1 names tests own share at
+  names=$(CARGO_TARGET_DIR="$base_target" tests_of "$crate" "$2")
+  mapfile -t tests <<< "$names"
+  for ((share = 0; share < $3 && share < ${#tests[@]}; share++)); do
+    own=()
+    for ((at = share; at < ${#tests[@]}; at += $3)); do own+=("${tests[$at]}"); done
+    spawn "$crate" sh tools/miri.sh test --manifest-path rust/Cargo.toml -p "$crate" --lib --locked -- --exact "${own[@]}"
+  done
 }
 
-# rime-fs's tests open files.
-run_fs() {
-  export MIRIFLAGS="-Zmiri-disable-isolation"
-  run_suite rime-fs ""
-}
+for crate in "${need[@]}"; do
+  case $crate in
+    rime-xla) check rime-xla c_api:: 2 ;;
+    rime-pjrt) check rime-pjrt abi:: 2 ;;
+    # rime-fs's tests open files.
+    rime-fs) MIRIFLAGS=-Zmiri-disable-isolation check rime-fs "" 1 ;;
+    rime-ffi) check rime-ffi "" 1 ;;
+    *) echo "miri_checks.sh: no checks of $crate" >&2; exit 2 ;;
+  esac
+done
 
-xla_halves=0
-if has_crate rime-xla; then
-  xla_names=$(CARGO_TARGET_DIR="$base_target" tests_of rime-xla c_api::)
-  mapfile -t xla_tests <<< "$xla_names"
-  if [ "${#xla_tests[@]}" -ge 2 ]; then
-    even=()
-    odd=()
-    for idx in "${!xla_tests[@]}"; do
-      if (( idx % 2 == 0 )); then
-        even+=("${xla_tests[$idx]}")
-      else
-        odd+=("${xla_tests[$idx]}")
-      fi
-    done
-    xla_halves=2
-    spawn_worker rime-xla-0 sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-xla --lib --locked -- --exact "${even[@]}"
-    spawn_worker rime-xla-1 sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-xla --lib --locked -- --exact "${odd[@]}"
-  else
-    xla_halves=1
-    spawn_worker rime-xla-0 run_suite rime-xla c_api::
-  fi
-fi
-
-if has_crate rime-pjrt; then
-  spawn_worker rime-pjrt run_suite rime-pjrt abi::
-fi
-
-if has_crate rime-ffi; then
-  spawn_worker rime-ffi run_suite rime-ffi ""
-fi
-
-if has_crate rime-fs; then
-  spawn_worker rime-fs run_fs
-fi
-
-declare -A status_of
-failed=0
+declare -A red=()
 for i in "${!pids[@]}"; do
   rc=0
   wait "${pids[$i]}" || rc=$?
-  lbl="${labels[$i]}"
-  status_of["$lbl"]="$rc"
-  echo "=== Miri: $lbl (exit $rc) ==="
+  echo "=== Miri: ${crates[$i]} (exit $rc) ==="
   cat "${log_files[$i]}"
-  if [ "$rc" -ne 0 ]; then
-    failed=1
-  fi
+  [ "$rc" -eq 0 ] || red[${crates[$i]}]=1
 done
-
-for crate in rime-ffi rime-fs rime-pjrt; do
-  if has_crate "$crate" && [ "${status_of[$crate]:-1}" -eq 0 ]; then
-    mark_passed "$crate"
-  fi
+for crate in "${need[@]}"; do
+  if [ -n "$passed" ] && [ -z "${red[$crate]:-}" ]; then touch "$passed/$crate-${digest_of[$crate]}"; fi
 done
-if has_crate rime-xla; then
-  xla_ok=1
-  for (( h=0; h<xla_halves; h++ )); do
-    if [ "${status_of[rime-xla-$h]:-1}" -ne 0 ]; then
-      xla_ok=0
-    fi
-  done
-  if [ "$xla_ok" -eq 1 ]; then
-    mark_passed rime-xla
-  fi
-fi
-
-exit "$failed"
+[ "${#red[@]}" -eq 0 ]
