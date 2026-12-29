@@ -2456,6 +2456,262 @@ mod tests {
             }
         }
 
+        // 2d. Batched `Bias` (including bitcast/reshape stripping & unit-batch `[N]`),
+        //     `BiasResidualAdd` (F32 & single-rounding BF16), and negative `(dot + res) + bias`
+        //     ordering control that must NOT misassociate into `BiasResidualAdd`.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 96, 128])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [1, 64, 96])],
+            );
+            let (_, bbc) = g.push_node(Op::Broadcast { dims: vec![2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [1, 64, 96])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bbc[0]], vec![Shape::new(Dtype::F32, [1, 64, 96])]);
+            g.outputs = vec![sum[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 unit-batch bias replacement") };
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("bias".into())));
+            assert_eq!(rep.operands[2].value, Some(bias[0]));
+            assert_eq!(rep.operands[2].composite_dims, vec![1, 96]);
+            assert_eq!(rep.replaced_nodes.len(), 3);
+        }
+        {
+            // `(dot + res) + broadcast(bias)` must stay `residual` + outside bias add (FP add non-associative).
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+            let (_, res) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (_, bias) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [4, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 96])],
+            );
+            let (_, add_res) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], res[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (_, bbc) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (bias_add_id, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![add_res[0], bbc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement") };
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("residual".into())));
+            assert!(!rep.replaced_nodes.contains(&bias_add_id));
+            assert_eq!(rep.results[0].value, Some(add_res[0]));
+        }
+        {
+            // Shared broadcast used as BOTH bias and residual must NOT delete the broadcast node.
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 96])],
+            );
+            let (bbc_id, bbc) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (_, add1) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bbc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (_, add2) = g.push_node(Op::Binary(BinaryOp::Add), vec![add1[0], bbc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            g.outputs = vec![add2[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 BiasResidualAdd replacement") };
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("bias_residual".into())));
+            assert!(!rep.replaced_nodes.contains(&bbc_id), "broadcast feeding residual operand must stay live");
+            assert_eq!(rep.operands[2].value, Some(bias[0]));
+            assert_eq!(rep.operands[3].value, Some(bbc[0]));
+        }
+        {
+            // Two-batch-axis `Dot` with a malformed flattened result shape must decline cleanly
+            // without panicking when `match_batched_bias` checks `[batch..., M, N]`.
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 96, 128])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [6, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![3] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [6, 64, 96])],
+            );
+            let (_, bbc) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [6, 64, 96])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bbc[0]], vec![Shape::new(Dtype::F32, [6, 64, 96])]);
+            g.outputs = vec![sum[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert!(plan.replacements.is_empty(), "flattened multi-batch Dot result must decline cleanly");
+        }
+
+        // 2e. Activations (`UnaryOp::Silu`, `GeluTanh`, `ReluSq` = `Max(x, 0)^2`) + `accumulate=true`
+        //     with dead vs reshaped-parameter/non-materialized/aliased-input `inplace` guards, plus
+        //     negative control ensuring expanded `x * sigmoid(x)` is NOT rewritten to `epilogue="silu"`.
+        for (kind, expect_ep) in [
+            ("silu", "silu"),
+            ("gelu", "gelu"),
+            ("relu_sq", "relu_sq"),
+        ] {
+            for acc_kind in [
+                "dead_inter",
+                "reshaped_param",
+                "singleton_tr_param",
+                "same_dt_convert_param",
+                "one_input_concat_param",
+                "zero_pad_concat_param",
+                "broadcast",
+                "slice",
+                "opaque",
+            ] {
+                let mut g = Graph::default();
+                let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+                let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+                let (_, p_acc) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [2, 2, 64, 96])]);
+                let acc = match acc_kind {
+                    "dead_inter" => {
+                        let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![p_acc[0]], vec![Shape::new(Dtype::F32, [2, 2, 64, 96])]);
+                        g.push_node(Op::Reshape, vec![neg[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "reshaped_param" => {
+                        g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "singleton_tr_param" => {
+                        let (_, p1) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, 4, 64, 96])]);
+                        let (_, tr) = g.push_node(Op::Transpose { perm: vec![1, 0, 2, 3] }, vec![p1[0]], vec![Shape::new(Dtype::F32, [4, 1, 64, 96])]);
+                        g.push_node(Op::Reshape, vec![tr[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "same_dt_convert_param" => {
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Convert, vec![r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "one_input_concat_param" => {
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Concatenate { dim: 0 }, vec![r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "zero_pad_concat_param" => {
+                        let (_, empty) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [0, 64, 96])]);
+                        let (_, r) = g.push_node(Op::Reshape, vec![p_acc[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Concatenate { dim: 0 }, vec![empty[0], r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "broadcast" => {
+                        let (_, s) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [96])]);
+                        g.push_node(Op::Broadcast { dims: vec![2] }, vec![s[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    "slice" => {
+                        let (_, big) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [8, 64, 96])]);
+                        let (_, neg) = g.push_node(Op::Unary(UnaryOp::Neg), vec![big[0]], vec![Shape::new(Dtype::F32, [8, 64, 96])]);
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0, 0], limits: vec![4, 64, 96], strides: vec![1, 1, 1] },
+                            vec![neg[0]],
+                            vec![Shape::new(Dtype::F32, [4, 64, 96])],
+                        )
+                        .1[0]
+                    }
+                    "opaque" => {
+                        g.push_node(
+                            Op::Opaque { opcode: "custom".into() },
+                            vec![p_acc[0]],
+                            vec![Shape::new(Dtype::F32, [4, 64, 96])],
+                        )
+                        .1[0]
+                    }
+                    _ => unreachable!(),
+                };
+                let (_, dot) = g.push_node(
+                    Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                    vec![a[0], b[0]],
+                    vec![Shape::new(Dtype::F32, [4, 64, 96])],
+                );
+                let act = match kind {
+                    "silu" => g.push_node(Op::Unary(UnaryOp::Silu), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0],
+                    "gelu" => g.push_node(Op::Unary(UnaryOp::GeluTanh), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0],
+                    "relu_sq" => {
+                        let (_, c0) = g.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
+                        let (_, c1) = g.push_node(Op::Reshape, vec![c0[0]], vec![Shape::new(Dtype::F32, [1])]);
+                        let (_, z) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![c1[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        let (_, r) = g.push_node(Op::Binary(BinaryOp::Max), vec![dot[0], z[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                        g.push_node(Op::Binary(BinaryOp::Mul), vec![r[0], r[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]).1[0]
+                    }
+                    _ => unreachable!(),
+                };
+                let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![act, acc], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+                g.outputs = vec![sum[0]];
+                let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+                let [rep] = &plan.replacements[..] else { panic!("{kind}/{acc_kind}: expected 1 replacement") };
+                assert_eq!(rep.composite_name, "rime.batched_gemm");
+                assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str(expect_ep.into())));
+                assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+                assert_eq!(
+                    rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)),
+                    acc_kind == "dead_inter",
+                    "{kind}/{acc_kind}: inplace must be true only for proven freshly-allocated dead intermediate"
+                );
+            }
+        }
+        {
+            // Expanded `x * sigmoid(x)` must NOT rewrite to `epilogue="silu"` (`-inf * 0 = NaN` vs `+0`).
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 96, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 96])],
+            );
+            let (sig_id, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![dot[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            let (mul_id, mul) = g.push_node(Op::Binary(BinaryOp::Mul), vec![dot[0], sig[0]], vec![Shape::new(Dtype::F32, [4, 64, 96])]);
+            g.outputs = vec![mul[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("expected 1 plain batched_gemm replacement") };
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("plain".into())));
+            assert!(!rep.replaced_nodes.contains(&sig_id) && !rep.replaced_nodes.contains(&mul_id));
+        }
+
+        // 2f. `rime.syrk` `accumulate=true` (out-of-place for parameter, aliased `X`, or identity
+        //     transpose of `X`; in-place for proven dead intermediate).
+        for (case, expect_inplace) in [
+            ("param_acc", false),
+            ("dead_acc", true),
+            ("aliased_x", false),
+            ("aliased_x_identity_tr", false),
+        ] {
+            let mut g = Graph::default();
+            let (_, x_p) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+            let (_, x) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x_p[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![x[0], x[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 64])],
+            );
+            let acc_bf = match case {
+                "param_acc" => g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]).1[0],
+                "dead_acc" => {
+                    let (_, p1) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+                    g.push_node(Op::Unary(UnaryOp::Neg), vec![p1[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]).1[0]
+                }
+                "aliased_x" => x[0],
+                "aliased_x_identity_tr" => {
+                    g.push_node(Op::Transpose { perm: vec![0, 1, 2] }, vec![x[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]).1[0]
+                }
+                _ => unreachable!(),
+            };
+            let (_, acc_f32) = g.push_node(Op::Convert, vec![acc_bf], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], acc_f32[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+            let (_, out) = g.push_node(Op::Convert, vec![sum[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            let [rep] = &plan.replacements[..] else { panic!("syrk {case}: expected 1 replacement") };
+            assert_eq!(rep.composite_name, "rime.syrk");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+            assert_eq!(
+                rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)),
+                expect_inplace,
+                "syrk {case}: unexpected inplace flag {:?}",
+                rep.attrs
+            );
+            assert_eq!(rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(), vec![Some(x[0]), Some(acc_bf)]);
+        }
+
         // A private A prologue can save the input pass or cost more
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.

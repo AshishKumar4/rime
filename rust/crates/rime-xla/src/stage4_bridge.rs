@@ -720,6 +720,24 @@ impl<'a> AttrMap<'a> {
         }
     }
 
+    /// Consumes optional `"inplace"` and `"accumulate"` flags, returning `(accumulate, want_inplace)`
+    /// and enforcing that in-place accumulator aliasing requires `accumulate = true`.
+    pub(crate) fn take_accumulate_and_inplace(
+        &mut self,
+        has_inplace_accumulator: bool,
+    ) -> Result<(bool, bool), XlaError> {
+        let inplace = self.take_bool("inplace", false)?;
+        let want_inplace = has_inplace_accumulator || inplace;
+        let accumulate = self.take_bool("accumulate", want_inplace)?;
+        if want_inplace && !accumulate {
+            return Err(XlaError::InvalidContract {
+                composite: self.composite.into(),
+                detail: "in-place accumulator aliasing requires accumulate=true".into(),
+            });
+        }
+        Ok((accumulate, want_inplace))
+    }
+
     pub(crate) fn take_opt_bool(&mut self, key: &str) -> Result<Option<bool>, XlaError> {
         self.debug_assert_declared(key, None);
         match self.entries.remove(key) {
