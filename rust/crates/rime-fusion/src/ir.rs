@@ -704,6 +704,30 @@ pub struct Replacement {
     pub hardware_flops: f64,
 }
 
+impl Replacement {
+    pub fn new(
+        anchor: NodeId,
+        replaced_nodes: Vec<NodeId>,
+        composite_name: impl Into<String>,
+        attrs: Vec<(String, AttrVal)>,
+        operands: Vec<SlotShape>,
+        results: Vec<SlotShape>,
+        estimated_saved_seconds: f64,
+    ) -> Self {
+        Self {
+            anchor,
+            replaced_nodes,
+            composite_name: composite_name.into(),
+            attrs,
+            operands,
+            results,
+            estimated_saved_seconds,
+            model_flops: 0.0,
+            hardware_flops: 0.0,
+        }
+    }
+}
+
 /// Full output of [`crate::rewrite_graph`].
 #[derive(Debug, Clone, Default)]
 pub struct RewritePlan {
