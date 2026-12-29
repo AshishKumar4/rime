@@ -1296,6 +1296,20 @@ pub(crate) const fn blackwell_smem_coalesced_stage_dtype(
     }
 }
 
+/// Global vector width in bytes emitted by Phase B of `emit_blackwell_smem_coalesced_stores`:
+/// narrow `Bf16`/`F16` accumulate stages four FP32 values (16 B in SMEM) per 8 B global
+/// `ld/st.global.v2.b32`; all other paths emit 16 B `v4` vectors.
+pub(crate) const fn blackwell_smem_coalesced_vec_bytes(
+    out_dtype: GemmOutputDType,
+    has_acc_in: bool,
+) -> u32 {
+    if has_acc_in && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
+        8
+    } else {
+        16
+    }
+}
+
 /// Warp-local SMEM coalescing sub-chunk width in bytes (`128`/`64`/`32`, or `0` when the chunk
 /// bypasses SMEM and dispatches directly through `emit_coalesced_row_stores`), shared with `cost.rs`.
 #[allow(clippy::too_many_arguments)]
@@ -1582,7 +1596,7 @@ fn emit_blackwell_smem_coalesced_stores(
     let passes = rows_per_warp / rows_per_pass; // 1, 2, 4, or 8
     let sub_elems = sub_bytes / stage_elem_bytes;
     let n_subs = n / sub_elems;
-    let vec_bytes: u32 = if is_narrow_acc { 8 } else { 16 };
+    let vec_bytes = blackwell_smem_coalesced_vec_bytes(out_dtype, acc_in_ptr.is_some());
     let vec_shift = vec_bytes.trailing_zeros(); // 3 (v2.b32) or 4 (v4)
     let align_mask = vec_bytes - 1; // 7 or 15
     let row_shift = swz.bytes().trailing_zeros();

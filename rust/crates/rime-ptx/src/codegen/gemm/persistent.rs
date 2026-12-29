@@ -2240,47 +2240,24 @@ fn build_stage4_hopper_wgmma(
         } else {
             ("", "")
         };
-        let plain_acc_pair = req.accumulate
-            && !is_swiglu
-            && hooked.is_none()
-            && matches!(req.epilogue, GemmEpilogue::Plain)
-            && !spec.epilogue_scales.has_input_scales()
-            && matches!(
-                req.output_dtype,
-                GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
-            );
+        let plain_acc_pair = crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+            req,
+            is_swiglu,
+            hooked.is_some(),
+            spec.epilogue_scales,
+        );
         for s in 0..ep.subtiles {
             let g_start = s * ep_groups;
             if plain_acc_pair {
-                let acc_in = acc_in_ptr.expect("accumulate requires acc_in_ptr");
-                for g in g_start..g_start + ep_groups {
-                    let br = g * 4;
-                    body.push(format!("add.u32 %r_gcol, %r_gc0, {};", g * 8));
-                    crate::codegen::gemm::epilogue::emit_accumulated_pair(
-                        &mut body,
-                        (&format!("%f{br}"), &format!("%f{}", br + 1)),
-                        req.output_dtype,
-                        acc_in,
-                        "%r_gr0",
-                        "%p_r0_ok",
-                        "%r_gcol",
-                        "%r_ldo",
-                        "%b_stm0",
-                        &format!("HPA0_{g}"),
-                    );
-                    crate::codegen::gemm::epilogue::emit_accumulated_pair(
-                        &mut body,
-                        (&format!("%f{}", br + 2), &format!("%f{}", br + 3)),
-                        req.output_dtype,
-                        acc_in,
-                        "%r_gr1",
-                        "%p_r1_ok",
-                        "%r_gcol",
-                        "%r_ldo",
-                        "%b_stm0",
-                        &format!("HPA1_{g}"),
-                    );
-                }
+                crate::codegen::gemm::epilogue::emit_hopper_plain_acc_subtile(
+                    &mut body,
+                    g_start,
+                    ep_groups,
+                    req.output_dtype,
+                    acc_in_ptr.expect("accumulate requires acc_in_ptr"),
+                    ("%r_gr0", "%r_gr1"),
+                    "HPA",
+                );
             } else if needs_elem_ep {
                 for g in g_start..g_start + ep_groups {
                     let br = g * 4;

@@ -2457,6 +2457,67 @@ pub(crate) fn emit_accumulated_pair(
     body.push(format!("L_{tag}_DN:"));
 }
 
+/// Whether Hopper's SMEM epilogue can emit paired global accumulate (`emit_hopper_plain_acc_subtile`)
+/// directly without per-element hook/scale/bias/residual dispatch.
+pub(crate) fn hopper_plain_acc_pair_eligible(
+    req: GemmPlanRequest,
+    is_gated: bool,
+    has_hook: bool,
+    epilogue_scales: GemmEpilogueScales,
+) -> bool {
+    req.accumulate
+        && !is_gated
+        && !has_hook
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && !epilogue_scales.has_input_scales()
+        && matches!(
+            req.output_dtype,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+        )
+}
+
+/// Shared Hopper SMEM epilogue Phase A paired global accumulate over one subtile's
+/// `g_start..g_start + ep_groups` WGMMA column groups (used by both `persistent.rs` and `grouped.rs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_hopper_plain_acc_subtile(
+    body: &mut Vec<String>,
+    g_start: u32,
+    ep_groups: u32,
+    out_dtype: GemmOutputDType,
+    acc_in: &str,
+    (row0, row1): (&str, &str),
+    tag_prefix: &str,
+) {
+    for g in g_start..g_start + ep_groups {
+        let br = g * 4;
+        body.push(format!("add.u32 %r_gcol, %r_gc0, {};", g * 8));
+        emit_accumulated_pair(
+            body,
+            (&format!("%f{br}"), &format!("%f{}", br + 1)),
+            out_dtype,
+            acc_in,
+            row0,
+            "%p_r0_ok",
+            "%r_gcol",
+            "%r_ldo",
+            "%b_stm0",
+            &format!("{tag_prefix}0_{g}"),
+        );
+        emit_accumulated_pair(
+            body,
+            (&format!("%f{}", br + 2), &format!("%f{}", br + 3)),
+            out_dtype,
+            acc_in,
+            row1,
+            "%p_r1_ok",
+            "%r_gcol",
+            "%r_ldo",
+            "%b_stm0",
+            &format!("{tag_prefix}1_{g}"),
+        );
+    }
+}
+
 /// `val_f32` plus the output it accumulates into (`acc_in_ptr`, of `out_dtype`) at `[row_u32, col_u32]`.
 pub fn emit_accumulated(
     body: &mut Vec<String>,

@@ -310,7 +310,7 @@ fn hopper_drains_each_step(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlackwellDrainKind {
     TmaStore(crate::codegen::gemm::ring::BlackwellTmaEpilogue),
-    SmemCoalesced(u32),
+    SmemCoalesced { sub_bytes: u32, stage_elem_bytes: u32, vec_bytes: u32 },
     DirectVector(u32),
     DirectScalar,
 }
@@ -371,7 +371,16 @@ fn blackwell_drain_kind(
         false,
     );
     if sub_bytes > 0 {
-        return Some(BlackwellDrainKind::SmemCoalesced(sub_bytes));
+        let stage_elem_bytes = crate::codegen::gemm::ring::blackwell_smem_coalesced_stage_dtype(
+            req.output_dtype,
+            coalesced_acc,
+        )
+        .element_bytes();
+        let vec_bytes = crate::codegen::gemm::ring::blackwell_smem_coalesced_vec_bytes(
+            req.output_dtype,
+            coalesced_acc,
+        );
+        return Some(BlackwellDrainKind::SmemCoalesced { sub_bytes, stage_elem_bytes, vec_bytes });
     }
     let vec_bytes = crate::codegen::gemm::ring::blackwell_coalesced_vec_bytes(
         req.output_dtype,
@@ -498,8 +507,8 @@ fn gemm_chains(
                         (0.0, 0.0, 0.0, 0.0, 0.0)
                     }
                 }
-                BlackwellDrainKind::SmemCoalesced(_) => {
-                    (out_bytes / (128.0 * 16.0), out_bytes / 128.0, 0.0, 0.0, 0.0)
+                BlackwellDrainKind::SmemCoalesced { vec_bytes, .. } => {
+                    (out_bytes / (128.0 * f64::from(vec_bytes)), out_bytes / 128.0, 0.0, 0.0, 0.0)
                 }
                 BlackwellDrainKind::DirectVector(vb) => {
                     (out_bytes / (128.0 * f64::from(vb)), out_bytes / 128.0, 0.0, 0.0, 0.0)
@@ -2006,9 +2015,10 @@ fn gemm_work(
             BlackwellDrainKind::TmaStore(_) => {
                 extra_l1_bytes += ep_bytes;
             }
-            BlackwellDrainKind::SmemCoalesced(_) => {
-                extra_l1_bytes += 2.0 * ep_bytes;
-                let vecs = ep_bytes / 16.0;
+            BlackwellDrainKind::SmemCoalesced { stage_elem_bytes, vec_bytes, .. } => {
+                let staged_bytes = ep_elems * f64::from(stage_elem_bytes);
+                extra_l1_bytes += 2.0 * staged_bytes;
+                let vecs = ep_bytes / f64::from(vec_bytes);
                 tensor.integer_operations += 6.0 * vecs;
                 tensor.control += vecs;
             }
@@ -2588,7 +2598,7 @@ fn product_price<E>(
             work.shared_bytes += updates;
             work.l2_bytes += 2.0 * updates - scratch;
             (subtiles, if has_store_reduce { 2.0 * subtiles } else { 0.0 })
-        } else if let Some(BlackwellDrainKind::SmemCoalesced(sub_bytes)) = bw_drain {
+        } else if let Some(BlackwellDrainKind::SmemCoalesced { sub_bytes, .. }) = bw_drain {
             // `ring.rs:1468-1470,1649-1667` stages full `sub_bytes / 4` F32 subchunks through SMEM
             // and falls through to `emit_coalesced_row_stores` for the final partial subchunk.
             let sub_elems = (sub_bytes / 4).max(1);
@@ -9732,7 +9742,7 @@ mod tests {
             requested_tile_k: 64, requested_splits: 4, ..request(4096, 128, 128)
         };
         let tg_split_plan = crate::codegen::gemm::plan::derive_gemm_plan(tg_split_req, b300).unwrap();
-        assert!(matches!(blackwell_drain_kind(&tg_split_req, &tg_split_plan, b300.family, DrainMode::default()), Some(BlackwellDrainKind::SmemCoalesced(128))));
+        assert!(matches!(blackwell_drain_kind(&tg_split_req, &tg_split_plan, b300.family, DrainMode::default()), Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, .. })));
         let tg_expected_staged = 2.0 * f64::from((4096u32 / 2) / 64) * f64::from((128 + 128) * 64 * 2);
         let tg_out_bytes = 2.0 * 128.0 * 128.0 * 4.0;
         assert_eq!(priced_work(&tg_split_req, &tg_split_plan, &b300, false).shared_bytes, tg_expected_staged + 8.0 * tg_out_bytes);
@@ -9847,7 +9857,58 @@ mod tests {
             ..request(512, 260, 8192)
         };
         let rem260_plan = crate::codegen::gemm::plan::derive_gemm_plan(rem260_req.fp32_sums(), b300).unwrap();
-        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true, inline_stores: false }), Some(BlackwellDrainKind::SmemCoalesced(128))));
+        assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { elem_ops: false, scratch: true, inline_stores: false }), Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, .. })));
+        // Narrow BF16 coalesced accumulate stages FP32 (4 B) in SMEM and drains 8 B `v2.b32`
+        // vectors, doubling SMEM traffic and store vector counts vs plain 16 B BF16 SmemCoalesced.
+        let bf16_acc_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 1024,
+            n: 2048,
+            k: 16,
+            groups: 1,
+            accumulate: true,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 16,
+            requested_stages: 2,
+            requested_splits: 1,
+        };
+        let bf16_acc_plan = crate::codegen::gemm::plan::derive_gemm_plan(bf16_acc_req, b300).unwrap();
+        assert_eq!(
+            blackwell_drain_kind(&bf16_acc_req, &bf16_acc_plan, b300.family, DrainMode::default()),
+            Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 4, vec_bytes: 8 })
+        );
+        let bf16_plain_req = GemmPlanRequest { accumulate: false, ..bf16_acc_req };
+        let bf16_plain_plan = crate::codegen::gemm::plan::derive_gemm_plan(bf16_plain_req, b300).unwrap();
+        assert_eq!(
+            blackwell_drain_kind(&bf16_plain_req, &bf16_plain_plan, b300.family, DrainMode::default()),
+            Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 })
+        );
+        let acc_w = priced_work(&bf16_acc_req, &bf16_acc_plan, &b300, false);
+        let plain_w = priced_work(&bf16_plain_req, &bf16_plain_plan, &b300, false);
+        let acc_stores: f64 = acc_w.chains.iter().map(|c| c.stores).sum();
+        let plain_stores: f64 = plain_w.chains.iter().map(|c| c.stores).sum();
+        assert!(
+            (acc_stores - 2.0 * plain_stores).abs() < 1e-6,
+            "8 B narrow-acc vectors must double store counts: acc={acc_stores} plain={plain_stores}"
+        );
+        let ep_bytes_2 = f64::from(bf16_acc_req.m) * f64::from(bf16_acc_req.n) * 2.0;
+        let smem_delta = acc_w.shared_bytes - plain_w.shared_bytes;
+        assert!(
+            (smem_delta - 2.0 * ep_bytes_2).abs() < 1.0,
+            "FP32-staged BF16 acc must double staged SMEM bytes: delta={smem_delta} vs 2*ep_bytes={}",
+            2.0 * ep_bytes_2
+        );
         let rem260_w = priced_work(&rem260_req, &rem260_plan, &b300, true);
         let rem260_u = 512.0 * 260.0 * 4.0 * 4.0;
         assert!((rem260_w.global_reductions - (rem260_u * (4.0 / 260.0)) / 128.0).abs() < 1e-6);
