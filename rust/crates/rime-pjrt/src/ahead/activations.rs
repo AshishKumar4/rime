@@ -54,7 +54,9 @@ impl Releases {
         let owned = own.map(|slots| slots.iter().copied().collect::<HashSet<_>>());
         let mut spans = Vec::new();
         let mut by_root = HashMap::new();
-        for (&id, writes) in &uses.writers {
+        let mut writers: Vec<(usize, &Vec<usize>)> = uses.writers.iter().map(|(&id, w)| (id, w)).collect();
+        writers.sort_unstable_by_key(|&(id, _)| id);
+        for (id, writes) in writers {
             if owned.as_ref().is_some_and(|set| !set.contains(&id)) { continue; }
             let Memory::Workspace { bytes, .. } = memory[id] else { continue };
             if bytes == 0 { continue; }
