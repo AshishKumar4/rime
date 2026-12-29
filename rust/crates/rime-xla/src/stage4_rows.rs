@@ -5154,31 +5154,9 @@ mod tests {
         let (dec_gsum_f32, _, _) = Stage4RowsPlan::decode(&gsum_f32_bytes).unwrap();
         assert_eq!(dec_gsum_f32.encode(232_448, 148).unwrap(), gsum_f32_bytes);
 
-        let bq_v4_bytes = Stage4RowsPlan::BlockQuantize {
-            spec: BlockQuantizeSpec {
-                target_sm: TargetSm::Sm103a,
-                io_dtype: ReductionIoDType::Bf16,
-                format: BlockQuantFormat::MxFp8,
-                transpose: false,
-                tiled_scales: true,
-                dual_orientation: false,
-                tiled_scales_col: false,
-                batched: false,
-                has_live: false,
-                rounded_to: None,
-                dynamic_tensor_scale: false,
-                fused_gated_swiglu: false,
-                keep_activation: false,
-                accurate: false,
-                uses_pdl: false,
-                threads_per_block: 128,
-            },
-            tensor_scale_bits: None, prologue: None, input_parts: 1, decoded_dtype: None,
-            kept_dtype: None, scale_group_blocks: 1, slices: Vec::new(),
-            per_row_46_mae: false, row_width_hint: 0,
-        }
-        .encode(232_448, 148)
-        .unwrap();
+        let bq_v4_bytes = test_plain_bq_plan(test_bq_base_spec(), false, 0)
+            .encode(232_448, 148)
+            .unwrap();
         // Header (18) + tag(1) + io_dtype(1) + fmt(1) + flags(1) + threads(4) + has_tscale(1) = 27 (v0.1.4 exact).
         assert_eq!(bq_v4_bytes.len(), 27);
         assert_eq!(bq_v4_bytes[21] & (1 << 6), 0);
@@ -5220,6 +5198,46 @@ mod tests {
         bad_bq_ext[21] |= 1 << 6;
         bad_bq_ext.extend_from_slice(&[0u8, 0u8]);
         assert!(Stage4RowsPlan::decode(&bad_bq_ext).is_err());
+    }
+
+    fn test_bq_base_spec() -> BlockQuantizeSpec {
+        BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: true,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        }
+    }
+
+    fn test_plain_bq_plan(
+        spec: BlockQuantizeSpec,
+        per_row_46_mae: bool,
+        row_width_hint: u32,
+    ) -> Stage4RowsPlan {
+        Stage4RowsPlan::BlockQuantize {
+            spec,
+            tensor_scale_bits: None,
+            prologue: None,
+            input_parts: 1,
+            decoded_dtype: None,
+            kept_dtype: None,
+            scale_group_blocks: 1,
+            slices: Vec::new(),
+            per_row_46_mae,
+            row_width_hint,
+        }
     }
 
     #[test]
@@ -5440,65 +5458,29 @@ mod tests {
                 streams_prologue: None,
                 cotangent: None,
             },
-            Stage4RowsPlan::BlockQuantize {
-                spec: BlockQuantizeSpec {
-                    target_sm: TargetSm::Sm103a,
-                    io_dtype: ReductionIoDType::Bf16,
-                    format: BlockQuantFormat::MxFp8,
-                    transpose: false,
-                    tiled_scales: true,
-                    dual_orientation: false,
-                    tiled_scales_col: false,
-                    batched: false,
-                    has_live: false,
-                    rounded_to: None,
-                    dynamic_tensor_scale: false,
-                    fused_gated_swiglu: false,
-                    keep_activation: false,
-                    accurate: false,
-                    uses_pdl: false,
-                    threads_per_block: 128,
+            test_plain_bq_plan(test_bq_base_spec(), false, 0),
+            test_plain_bq_plan(
+                BlockQuantizeSpec {
+                    format: BlockQuantFormat::NvFp4,
+                    tiled_scales: false,
+                    ..test_bq_base_spec()
                 },
-                tensor_scale_bits: None, prologue: None, input_parts: 1, decoded_dtype: None,
-                kept_dtype: None, scale_group_blocks: 1, slices: Vec::new(),
-                per_row_46_mae: false, row_width_hint: 0,
-            },
-            Stage4RowsPlan::BlockQuantize {
-                spec: BlockQuantizeSpec {
-                    target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16,
-                    format: BlockQuantFormat::NvFp4, transpose: false, tiled_scales: false,
-                    dual_orientation: false, tiled_scales_col: false, batched: false,
-                    has_live: false, rounded_to: None, dynamic_tensor_scale: false,
-                    fused_gated_swiglu: false, keep_activation: false, accurate: false,
-                    uses_pdl: false, threads_per_block: 128,
-                },
-                tensor_scale_bits: None, prologue: None, input_parts: 1,
-                decoded_dtype: None, kept_dtype: None, scale_group_blocks: 1,
-                slices: Vec::new(), per_row_46_mae: true, row_width_hint: 2304,
-            },
-            Stage4RowsPlan::BlockQuantize {
-                spec: BlockQuantizeSpec {
-                    target_sm: TargetSm::Sm103a,
+                true,
+                2304,
+            ),
+            test_plain_bq_plan(
+                BlockQuantizeSpec {
                     io_dtype: ReductionIoDType::F32,
-                    format: BlockQuantFormat::MxFp8,
-                    transpose: false,
-                    tiled_scales: true,
                     dual_orientation: true,
                     tiled_scales_col: true,
                     batched: true,
                     has_live: true,
                     rounded_to: Some(ReductionIoDType::Bf16),
-                    dynamic_tensor_scale: false,
-                    fused_gated_swiglu: false,
-                    keep_activation: false,
-                    accurate: false,
-                    uses_pdl: false,
-                    threads_per_block: 128,
+                    ..test_bq_base_spec()
                 },
-                tensor_scale_bits: None, prologue: None, input_parts: 1, decoded_dtype: None,
-                kept_dtype: None, scale_group_blocks: 1, slices: Vec::new(),
-                per_row_46_mae: false, row_width_hint: 0,
-            },
+                false,
+                0,
+            ),
             Stage4RowsPlan::Router {
                 spec: RouterSpec {
                     target_sm: TargetSm::Sm103a,
