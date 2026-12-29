@@ -3841,9 +3841,16 @@ fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement(
     assert!(out[0][0].as_chunks::<2>().0.iter().all(|v| Number::read(Element::Bf16, v).float() == 0.0));
     assert!(compiled.steps.iter().all(|step| !is_copy(step)), "dead intermediate must insert zero copies");
     let inplace = compiled.steps.iter().filter(|step| matches!(
-        &step.action, Action::Launch(k) if k.name == "rime.gemm" && k.allows_alias(0, 2) && step.writes[0] == step.reads[2]
+        &step.action, Action::Launch(k) if k.name == "rime.gemm" && k.optional_updates == [(0, 2)] && k.updates.is_empty() && step.writes[0] == step.reads[2]
     ));
     assert_eq!(inplace.count(), 1, "dead intermediate BF16 residual must alias in place");
+    // Round-trip `optional_updates` across executable serialization (`serial::FORMAT`).
+    let bytes = crate::serial::write(&compiled, (b"", b""), &[0], target.device.as_ref()).unwrap();
+    let (reloaded, _) = crate::serial::read(&bytes, target.device.as_ref()).unwrap();
+    assert_eq!(run(&reloaded, &inputs), out);
+    assert!(reloaded.steps.iter().any(|step| matches!(
+        &step.action, Action::Launch(k) if k.name == "rime.gemm" && k.optional_updates == [(0, 2)] && k.updates.is_empty()
+    )));
 }
 
 /// Compensated TwoSum `stablehlo.reduce` with `stablehlo.optimization_barrier` compiles to GPU
