@@ -1015,6 +1015,101 @@ mod tests {
         assert_eq!(r2.operands[4].value, Some(dy_b[0]));
         assert_eq!(r2.operands[4].composite_dims, vec![131072, 2048]);
         assert_eq!(r2.replaced_nodes.len(), 3);
+
+        // 5. `gated_read` backward feeding `add(d_streams, dy_b) -> reshape -> row_norm_bwd`,
+        //    plus an escaping `dx.f32 * inj.f32 -> Reduce` consumer on `row_norm_bwd`:
+        //    - `row_norm_bwd` absorbs `add` into vectorized `has_dy_add=true` while `gated_read`
+        //      stays unhooked (preserving its 128-bit `v4.b32` path and avoiding opt-barrier cycles);
+        //    - the widening `dx.f32 * inj.f32 -> Reduce` hook is rejected by the cost gate.
+        let mut g3 = Graph::default();
+        let (_, x3) = g3.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [131072, 2048])]);
+        let (_, up3) = g3.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [32768, 8192])]);
+        let (_, nrm3) = g3.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [32768, 8192])]);
+        let (_, dr3) = g3.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [32768, 2048])]);
+        let (_, dy_ext) = g3.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [1, 32768, 8192])]);
+        let (_, stat3) = g3.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::F32, [131072])]);
+        let (_, w3) = g3.push_node(Op::Parameter(6), vec![], vec![Shape::new(Dtype::F32, [4, 2048])]);
+        let (_, inj3) = g3.push_node(Op::Parameter(7), vec![], vec![Shape::new(Dtype::Bf16, [1, 32768, 4])]);
+        let (_, gr3) = g3.push_node(
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![
+                    ("ways".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![up3[0], nrm3[0], dr3[0]],
+            vec![Shape::new(Dtype::Bf16, [32768, 8192]), Shape::new(Dtype::Bf16, [32768, 8192])],
+        );
+        let (_, gr_rsh) = g3.push_node(
+            Op::Reshape,
+            vec![gr3[1]],
+            vec![Shape::new(Dtype::Bf16, [1, 32768, 8192])],
+        );
+        let (_, dy_add3) = g3.push_node(
+            Op::Binary(BinaryOp::Add),
+            vec![gr_rsh[0], dy_ext[0]],
+            vec![Shape::new(Dtype::Bf16, [1, 32768, 8192])],
+        );
+        let (_, dy_2d3) = g3.push_node(
+            Op::Reshape,
+            vec![dy_add3[0]],
+            vec![Shape::new(Dtype::Bf16, [131072, 2048])],
+        );
+        let (_, bwd3) = g3.push_node(
+            Op::Composite {
+                name: "rime.row_norm_bwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("weight_period".into(), AttrVal::I64(4)),
+                ],
+            },
+            vec![x3[0], dy_2d3[0], stat3[0], w3[0]],
+            vec![Shape::new(Dtype::Bf16, [131072, 2048]), Shape::new(Dtype::F32, [2368, 2048])],
+        );
+        let (_, dx_4d) = g3.push_node(
+            Op::Reshape,
+            vec![bwd3[0]],
+            vec![Shape::new(Dtype::Bf16, [1, 32768, 4, 2048])],
+        );
+        let (_, dx_f32) = g3.push_node(
+            Op::Convert,
+            vec![dx_4d[0]],
+            vec![Shape::new(Dtype::F32, [1, 32768, 4, 2048])],
+        );
+        let (_, inj_f32) = g3.push_node(
+            Op::Convert,
+            vec![inj3[0]],
+            vec![Shape::new(Dtype::F32, [1, 32768, 4])],
+        );
+        let (_, inj_bcast) = g3.push_node(
+            Op::Broadcast { dims: vec![0, 1, 2] },
+            vec![inj_f32[0]],
+            vec![Shape::new(Dtype::F32, [1, 32768, 4, 2048])],
+        );
+        let (_, dx_scaled) = g3.push_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![dx_f32[0], inj_bcast[0]],
+            vec![Shape::new(Dtype::F32, [1, 32768, 4, 2048])],
+        );
+        let (_, d_branch) = g3.push_node(
+            Op::Reduce { dims: vec![2], kind: ReduceKind::Sum },
+            vec![dx_scaled[0]],
+            vec![Shape::new(Dtype::F32, [1, 32768, 2048])],
+        );
+        g3.outputs = vec![gr3[0], bwd3[0], bwd3[1], d_branch[0]];
+        let plan3 = rewrite_graph(&g3, sm103_facts(), &RewriteOptions::default());
+        assert_eq!(plan3.replacements.len(), 1);
+        let r3 = &plan3.replacements[0];
+        assert_eq!(r3.composite_name, "rime.row_norm_bwd");
+        assert!(r3.attrs.iter().any(|(k, v)| k == "has_dy_add" && *v == AttrVal::Bool(true)));
+        assert!(
+            !r3.attrs.iter().any(|(k, _)| k == "hook"),
+            "widening reduce-only dx*inj hook must be rejected by cost gate"
+        );
+        assert_eq!(r3.results.len(), 2);
     }
 
     #[test]

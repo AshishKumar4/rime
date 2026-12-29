@@ -5071,16 +5071,32 @@ fn row_launch_work(
                     + if spec.has_valid { s * 4.0 } else { 0.0 }
             };
             let (device_bytes, l2_reread, sync_passes, shuf_passes, ops, smem_tables, narrow_elems) = if !opts.backward {
-                let writes = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
+                let fast_fwd = layout.fast_fwd_reg
+                    && cols <= layout.fast_r1_cols
+                    && cols.is_multiple_of(4);
+                let out_w = if opts.emit_stats { 4.0 } else { out_elem };
+                let str_w = if opts.emit_stats { elem } else { out_elem };
+                let scored_s = f64::from(spec.sources.saturating_sub(opts.fixed_scores_cols));
+                let stat_writes = if opts.emit_stats {
+                    r * (s * 4.0 + scored_s * 8.0 + 4.0)
+                } else {
+                    0.0
+                };
+                let writes = elems * (out_w + if opts.emit_stream { str_w } else { 0.0 }) + stat_writes;
                 let db = base_reads + writes;
                 let table_l2 = if table_folded {
                     elems * 4.0 * active_knots * (1.0 + if is_anchored { s } else { 0.0 })
                 } else {
                     elems * 4.0 * (s - 1.0).max(0.0)
                 };
-                let reread = elems * elem * src_io_tensors + table_l2;
+                let reread = if fast_fwd {
+                    table_l2
+                } else {
+                    elems * elem * src_io_tensors * if opts.emit_stats { 2.0 } else { 1.0 } + table_l2
+                };
                 let conv = if elem < 4.0 {
-                    elems * (src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
+                    elems * (src_io_tensors
+                        + if opts.emit_stats { 1.0 } else if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
                 } else {
                     0.0
                 };
@@ -5089,7 +5105,9 @@ fn row_launch_work(
                 } else {
                     0.0
                 };
-                (db, reread, 2.0 * s, 2.0 * s, elems * (4.0 * s + 2.0) + extra_ops, r * (s * 16.0 + tr * 8.0), conv)
+                let fwd_shuf = 2.0 * scored_s + if opts.emit_stats { 1.0 } else { 0.0 };
+                let fwd_sync = if fast_fwd { 2.0 } else { fwd_shuf };
+                (db, reread, fwd_sync, fwd_shuf, elems * (4.0 * s + 2.0) + extra_ops, r * (s * 16.0 + tr * 8.0), conv)
             } else {
                 let dstr_elem = if opts.stream_f32 || !spec.shifted { 4.0 } else { elem };
                 let dout_bytes = elems * out_elem;
@@ -5202,7 +5220,7 @@ fn row_launch_work(
                 programs,
                 plan.threads_per_block,
                 plan.total_smem_bytes,
-                if layout.fast_r1_reg { 64 } else { mixed_sources_est_regs(opts) },
+                if layout.fast_r1_reg || layout.fast_fwd_reg { 64 } else { mixed_sources_est_regs(opts) },
             ))
         }
         RowPriceSpec::GatedRead(spec, opts) => {
@@ -5703,8 +5721,7 @@ fn row_candidate_warps(
         }
         RowPriceSpec::MixedSources(ms, opts) => {
             let mut all = pow2(cols.div_ceil(32));
-            if opts.backward
-                && opts.table_rows == 1
+            if opts.table_rows == 1
                 && !opts.want_dweights
                 && cols > 0
                 && cols.is_multiple_of(4)
@@ -5718,7 +5735,7 @@ fn row_candidate_warps(
                         opts,
                         *facts,
                     )
-                    .is_ok_and(|(_, l)| l.fast_r1_reg)
+                    .is_ok_and(|(_, l)| l.fast_r1_reg || l.fast_fwd_reg)
                 {
                     all.retain(|&w| w >= reg_w);
                 }
@@ -6987,6 +7004,8 @@ mod tests {
             stream_f32: true,
             saved_stats: false,
             skip_dstarts: false,
+            emit_stats: false,
+            split_sources: false,
         };
         let chosen_r1 = cheapest_row_spec(
             RowPriceSpec::MixedSources(ms_fast_r1, ms_fast_r1_opts),

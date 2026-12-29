@@ -694,15 +694,31 @@ fn build_linear_ce_blackwell(
         body.push(format!("@!%p_valid bra L_P1_EDGE_{tag};"));
         // Full in-bounds chunk fast path (zero per-element bounds checks).
         body.push("mov.f32 %f_m0, %f_m;".into());
-        for c in 0..drain {
-            let reg = format!("%f{c}");
-            if c > 0 {
-                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+        if !spec.emit_best {
+            body.push("mov.f32 %f_cm0, 0fFF800000; mov.f32 %f_cm1, 0fFF800000; mov.f32 %f_cm2, 0fFF800000; mov.f32 %f_cm3, 0fFF800000;".into());
+            for c in 0..drain {
+                let reg = format!("%f{c}");
+                if c > 0 {
+                    body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+                }
+                emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
+                body.push(format!("max.NaN.f32 %f_cm{}, %f_cm{}, {reg};", c & 3, c & 3));
+                body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
+                body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
             }
-            emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
-            emit_nan_first_max_update(body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
-            body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-            body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
+            body.push("max.NaN.f32 %f_cm0, %f_cm0, %f_cm1; max.NaN.f32 %f_cm2, %f_cm2, %f_cm3;".into());
+            body.push("max.NaN.f32 %f_cm0, %f_cm0, %f_cm2; max.NaN.f32 %f_m, %f_m, %f_cm0;".into());
+        } else {
+            for c in 0..drain {
+                let reg = format!("%f{c}");
+                if c > 0 {
+                    body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+                }
+                emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
+                emit_nan_first_max_update(body, &reg, "%r_gcol", "%f_m", "%r_best", true);
+                body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
+                body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
+            }
         }
         if spec.store_logits {
             emit_store_logit_chunk(body, req.dtype, drain, true, &format!("F_{tag}"));
@@ -713,18 +729,26 @@ fn build_linear_ce_blackwell(
         body.push("mul.f32 %f_l, %f_l, %f_e;".into());
         body.push("mul.f32 %f_r, %f_r, %f_e;".into());
         body.push(format!("L_P1_F_NORSC_{tag}:"));
+        body.push("setp.eq.f32 %p_ninf, %f_m, 0fFF800000;".into());
+        body.push(format!("@%p_ninf bra {next_lbl};"));
+        let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+        body.push("mov.f32 %f_cm0, 0f00000000; mov.f32 %f_cm1, 0f00000000; mov.f32 %f_cm2, 0f00000000; mov.f32 %f_cm3, 0f00000000;".into());
+        body.push("mov.f32 %f_cr0, 0f00000000; mov.f32 %f_cr1, 0f00000000; mov.f32 %f_cr2, 0f00000000; mov.f32 %f_cr3, 0f00000000;".into());
         body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
         for c in 0..drain {
             let reg = format!("%f{c}");
+            let lane = c & 3;
             if c > 0 {
                 body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
             }
-            emit_safe_exp_diff_f32(body, "%f_e", &reg, "%f_m", req.accurate);
-            body.push("add.f32 %f_l, %f_l, %f_e;".into());
+            body.push(format!("sub.f32 %f_diff, {reg}, %f_m; mul.f32 %f_diff, %f_diff, 0f3FB8AA3B; {ex2} %f_e, %f_diff;"));
+            body.push(format!("add.f32 %f_cm{lane}, %f_cm{lane}, %f_e;"));
             body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
             body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
-            body.push("add.f32 %f_r, %f_r, %f_e;".into());
+            body.push(format!("add.f32 %f_cr{lane}, %f_cr{lane}, %f_e;"));
         }
+        body.push("add.f32 %f_cm0, %f_cm0, %f_cm1; add.f32 %f_cm2, %f_cm2, %f_cm3; add.f32 %f_cm0, %f_cm0, %f_cm2; add.f32 %f_l, %f_l, %f_cm0;".into());
+        body.push("add.f32 %f_cr0, %f_cr0, %f_cr1; add.f32 %f_cr2, %f_cr2, %f_cr3; add.f32 %f_cr0, %f_cr0, %f_cr2; add.f32 %f_r, %f_r, %f_cr0;".into());
         body.push(format!("bra {next_lbl};"));
 
         // Partial / OOB edge chunk path.
@@ -854,7 +878,10 @@ fn build_linear_ce_blackwell(
         PtxRegDecl::bank(PtxType::F32, "%f", drain),
         PtxRegDecl::named(
             PtxType::F32,
-            &["%f_m", "%f_m0", "%f_l", "%f_t", "%f_r", "%f_diff", "%f_e", "%f_ep_tmp"],
+            &[
+                "%f_m", "%f_m0", "%f_l", "%f_t", "%f_r", "%f_diff", "%f_e", "%f_ep_tmp",
+                "%f_cm0", "%f_cm1", "%f_cm2", "%f_cm3", "%f_cr0", "%f_cr1", "%f_cr2", "%f_cr3",
+            ],
         ),
     ]);
 

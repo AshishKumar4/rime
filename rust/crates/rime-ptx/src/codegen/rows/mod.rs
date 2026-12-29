@@ -7279,6 +7279,8 @@ mod tests {
                 stream_f32: true,
                 saved_stats: false,
                 skip_dstarts: false,
+                emit_stats: false,
+                split_sources: false,
             };
             let kern = emit_mixed_sources_ptx_with_options(spec, opts, facts).unwrap();
             if r_knots == 1 && cols % 4 == 0 {
@@ -7610,6 +7612,308 @@ mod tests {
                 &res_saved.buffers[19],
                 &res_saved.buffers[20],
             );
+
+            // Split sources (`p_src_0..4` / `p_dsrc_0..4`) backward + single-pass `emit_stats` forward.
+            let split_src_bufs: Vec<Vec<u8>> = (0..exp_n)
+                .map(|s| {
+                    let mut v = Vec::with_capacity(rows * cols);
+                    for row in 0..rows {
+                        v.extend_from_slice(&src_f[(row * exp_n + s) * cols..(row * exp_n + s + 1) * cols]);
+                    }
+                    to_bf16_bytes(&v)
+                })
+                .collect();
+
+            let split_bwd_opts = MixedSourcesOptions {
+                split_sources: true,
+                ..saved_opts
+            };
+            let kern_sp_bwd = emit_mixed_sources_ptx_with_options(spec, split_bwd_opts, facts).unwrap();
+            let mut sp_bwd_params: Vec<(&str, ParamVal)> = Vec::new();
+            let mut sp_bwd_bufs: Vec<Vec<u8>> = Vec::new();
+            let src_names = ["p_src_0", "p_src_1", "p_src_2", "p_src_3", "p_src_4"];
+            let dsrc_names = ["p_dsrc_0", "p_dsrc_1", "p_dsrc_2", "p_dsrc_3", "p_dsrc_4"];
+            for s in 0..exp_n {
+                sp_bwd_params.push((src_names[s], ParamVal::Buf(sp_bwd_bufs.len())));
+                sp_bwd_bufs.push(split_src_bufs[s].clone());
+            }
+            for (nm, buf) in [
+                ("p_weights", f32_bytes(&weights_f)),
+                ("p_query", f32_bytes(&q_f)),
+                ("p_starts", f32_bytes(&starts_f)),
+                ("p_bias", f32_bytes(&bias_f)),
+                ("p_known", f32_bytes(&known_f)),
+                ("p_valid", f32_bytes(&valid_f)),
+                ("p_state", to_bf16_bytes(&state_f)),
+                ("p_anchor", to_bf16_bytes(&anch_f)),
+                ("p_shares", f32_bytes(&saved_shares_f)),
+                ("p_dots", f32_bytes(&saved_dots_f)),
+                ("p_inv", f32_bytes(&saved_inv_f)),
+                ("p_dout", to_bf16_bytes(&dout_f)),
+                ("p_dstream", f32_bytes(&dstr_f)),
+            ] {
+                sp_bwd_params.push((nm, ParamVal::Buf(sp_bwd_bufs.len())));
+                sp_bwd_bufs.push(buf);
+            }
+            let dsrc_base_idx = sp_bwd_bufs.len();
+            for s in 0..exp_n {
+                sp_bwd_params.push((dsrc_names[s], ParamVal::Buf(sp_bwd_bufs.len())));
+                sp_bwd_bufs.push(vec![0u8; rows * cols * 2]);
+            }
+            let tail_base = sp_bwd_bufs.len();
+            for (nm, sz) in [
+                ("p_dquery", g * r_knots * cols * 4),
+                ("p_dbias", g * r_knots * n_src * cols * 4),
+                ("p_dknown", rows * n_src * 4),
+                ("p_dstate", rows * cols * 2),
+                ("p_danchor", rows * cols * 2),
+                ("p_dfixed", rows * pre * 4),
+            ] {
+                sp_bwd_params.push((nm, ParamVal::Buf(sp_bwd_bufs.len())));
+                sp_bwd_bufs.push(vec![0u8; sz]);
+            }
+            sp_bwd_params.extend([
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_weight_rows", ParamVal::U32(wrows as u32)),
+                ("p_eps", ParamVal::F32(eps)),
+            ]);
+            let res_sp_bwd = run_ptx_grid(
+                &kern_sp_bwd.ptx_text,
+                [g as u32, 1],
+                kern_sp_bwd.threads_per_block,
+                kern_sp_bwd.smem_bytes,
+                &sp_bwd_params,
+                sp_bwd_bufs,
+            );
+            let mut merged_dsrc = vec![0u8; rows * exp_n * cols * 2];
+            for s in 0..exp_n {
+                let slice_b = &res_sp_bwd.buffers[dsrc_base_idx + s];
+                for row in 0..rows {
+                    let dst_off = (row * exp_n + s) * cols * 2;
+                    let src_off = row * cols * 2;
+                    merged_dsrc[dst_off..dst_off + cols * 2]
+                        .copy_from_slice(&slice_b[src_off..src_off + cols * 2]);
+                }
+            }
+            check_outputs(
+                "split_saved_bwd",
+                &merged_dsrc,
+                &res_sp_bwd.buffers[tail_base],
+                &res_sp_bwd.buffers[tail_base + 1],
+                &res_sp_bwd.buffers[tail_base + 2],
+                &res_sp_bwd.buffers[tail_base + 3],
+                &res_sp_bwd.buffers[tail_base + 4],
+                &res_sp_bwd.buffers[tail_base + 5],
+            );
+
+            // Forward `emit_stats=true` + `split_sources=true` (fast_fwd_reg for r=1, cols%4==0; general otherwise).
+            let fwd_opts = MixedSourcesOptions {
+                backward: false,
+                last_partial: true,
+                emit_stream: true,
+                table_rows: r_knots as u32,
+                want_dweights: false,
+                fixed_scores_cols: pre as u32,
+                stream_f32: false,
+                saved_stats: false,
+                skip_dstarts: false,
+                emit_stats: true,
+                split_sources: true,
+            };
+            let kern_fwd = emit_mixed_sources_ptx_with_options(spec, fwd_opts, facts).unwrap();
+            if r_knots == 1 && cols % 4 == 0 {
+                assert!(
+                    kern_fwd.ptx_text.contains("L_ffwd_entry:"),
+                    "expected single-pass fast_fwd_reg path for r_knots=1 cols={cols}"
+                );
+            }
+            let mut fwd_params: Vec<(&str, ParamVal)> = Vec::new();
+            let mut fwd_bufs: Vec<Vec<u8>> = Vec::new();
+            for s in 0..exp_n {
+                fwd_params.push((src_names[s], ParamVal::Buf(fwd_bufs.len())));
+                fwd_bufs.push(split_src_bufs[s].clone());
+            }
+            for (nm, buf) in [
+                ("p_weights", f32_bytes(&weights_f)),
+                ("p_query", f32_bytes(&q_f)),
+                ("p_starts", f32_bytes(&starts_f)),
+                ("p_bias", f32_bytes(&bias_f)),
+                ("p_known", f32_bytes(&known_f)),
+                ("p_valid", f32_bytes(&valid_f)),
+                ("p_state", to_bf16_bytes(&state_f)),
+                ("p_anchor", to_bf16_bytes(&anch_f)),
+                ("p_fixed", f32_bytes(&fixed_f)),
+            ] {
+                fwd_params.push((nm, ParamVal::Buf(fwd_bufs.len())));
+                fwd_bufs.push(buf);
+            }
+            let out_base = fwd_bufs.len();
+            for (nm, sz) in [
+                ("p_out", rows * cols * 4),
+                ("p_stream_out", rows * cols * 2),
+                ("p_shares_out", rows * n_src * 4),
+                ("p_dots_out", rows * (n_src - pre) * 4),
+                ("p_inv_out", rows * (n_src - pre) * 4),
+                ("p_str_inv_out", rows * 4),
+            ] {
+                fwd_params.push((nm, ParamVal::Buf(fwd_bufs.len())));
+                fwd_bufs.push(vec![0u8; sz]);
+            }
+            fwd_params.extend([
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_weight_rows", ParamVal::U32(wrows as u32)),
+                ("p_eps", ParamVal::F32(eps)),
+            ]);
+            let res_fwd = run_ptx_grid(
+                &kern_fwd.ptx_text,
+                [rows as u32, 1],
+                kern_fwd.threads_per_block,
+                kern_fwd.smem_bytes,
+                &fwd_params,
+                fwd_bufs,
+            );
+            let got_out = from_f32_bytes(&res_fwd.buffers[out_base]);
+            let got_normed = from_bf16_bytes(&res_fwd.buffers[out_base + 1]);
+            let got_shares = from_f32_bytes(&res_fwd.buffers[out_base + 2]);
+            let got_dots = from_f32_bytes(&res_fwd.buffers[out_base + 3]);
+            let got_inv = from_f32_bytes(&res_fwd.buffers[out_base + 4]);
+            let got_str_inv = from_f32_bytes(&res_fwd.buffers[out_base + 5]);
+            for (g_v, w_v) in got_shares.iter().zip(&saved_shares_f) {
+                assert!((g_v - w_v).abs() < 1e-4, "emit_stats shares cols={cols} got={g_v} want={w_v}");
+            }
+            for (g_v, w_v) in got_dots.iter().zip(&saved_dots_f) {
+                assert!((g_v - w_v).abs() < 1e-4, "emit_stats dots cols={cols} got={g_v} want={w_v}");
+            }
+            for (g_v, w_v) in got_inv.iter().zip(&saved_inv_f) {
+                assert!((g_v - w_v).abs() < 1e-4, "emit_stats inv cols={cols} got={g_v} want={w_v}");
+            }
+            for row in 0..rows {
+                let mut vs = vec![vec![0.0_f64; cols]; n_src];
+                for s in 0..exp_n {
+                    for c in 0..cols {
+                        vs[s][c] = src_f[(row * exp_n + s) * cols + c] as f64;
+                    }
+                }
+                for c in 0..cols {
+                    vs[n_src - 1][c] = bf16_round(state_f[row * cols + c] - anch_f[row * cols + c]) as f64;
+                }
+                let mut str_sq = 0.0_f64;
+                for c in 0..cols {
+                    let st_v: f64 = (0..n_src).map(|s| starts_f[s] as f64 * vs[s][c]).sum();
+                    str_sq += st_v * st_v;
+                }
+                let want_sinv = 1.0 / (str_sq / cols as f64 + eps as f64).sqrt();
+                assert!(
+                    (got_str_inv[row] as f64 - want_sinv).abs() < 1e-4,
+                    "emit_stats str_inv row={row} cols={cols} got={} want={want_sinv}",
+                    got_str_inv[row]
+                );
+                for c in 0..cols {
+                    let mut out_v = state_f[row * cols + c] as f64;
+                    let mut nrm_v = 0.0_f64;
+                    for s in 0..n_src {
+                        let sh = saved_shares_f[row * n_src + s] as f64;
+                        let om = starts_f[s] as f64;
+                        let bs: f64 = (0..r_knots)
+                            .map(|k| weights_f[k] as f64 * bias_f[(k * n_src + s) * cols + c] as f64)
+                            .sum();
+                        out_v += (sh * (om + bs) - om) * vs[s][c];
+                        nrm_v += (om * want_sinv) * vs[s][c];
+                    }
+                    assert!(
+                        (got_out[row * cols + c] as f64 - out_v).abs() < 2e-4,
+                        "emit_stats out r={row} c={c} cols={cols} got={} want={out_v}",
+                        got_out[row * cols + c]
+                    );
+                    assert!(
+                        (got_normed[row * cols + c] as f64 - nrm_v).abs() < 1e-2,
+                        "emit_stats normed r={row} c={c} cols={cols} got={} want={nrm_v}",
+                        got_normed[row * cols + c]
+                    );
+                }
+            }
+        }
+
+        // Regression witness: generic vectorized mixture forward (`L_ms_s2_v4`, FP32 -> outside
+        // `fast_fwd_reg`) with `emit_stats=true` keeps departure and normalized-stream coefficients
+        // disjoint across all 4 lanes.
+        let mix_spec = MixedSourcesSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            kind: MixedSourcesKind::Mixture,
+            sources: 2,
+            scaled: false,
+            has_known: false,
+            has_valid: false,
+            shifted: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: 4,
+        };
+        let mix_opts = MixedSourcesOptions {
+            backward: false,
+            last_partial: false,
+            emit_stream: true,
+            table_rows: 1,
+            want_dweights: false,
+            fixed_scores_cols: 0,
+            stream_f32: false,
+            saved_stats: false,
+            skip_dstarts: false,
+            emit_stats: true,
+            split_sources: true,
+        };
+        let mix_k = emit_mixed_sources_ptx_with_options(mix_spec, mix_opts, facts).unwrap();
+        let mix_res = run_ptx_grid(
+            &mix_k.ptx_text,
+            [1, 1],
+            mix_k.threads_per_block,
+            mix_k.smem_bytes,
+            &[
+                ("p_src_0", ParamVal::Buf(0)),
+                ("p_src_1", ParamVal::Buf(1)),
+                ("p_weights", ParamVal::Buf(2)),
+                ("p_query", ParamVal::Buf(3)),
+                ("p_starts", ParamVal::Buf(4)),
+                ("p_out", ParamVal::Buf(5)),
+                ("p_stream_out", ParamVal::Buf(6)),
+                ("p_shares_out", ParamVal::Buf(7)),
+                ("p_dots_out", ParamVal::Buf(8)),
+                ("p_inv_out", ParamVal::Buf(9)),
+                ("p_str_inv_out", ParamVal::Buf(10)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(4)),
+                ("p_weight_rows", ParamVal::U32(1)),
+                ("p_eps", ParamVal::F32(1e-6)),
+            ],
+            vec![
+                f32_bytes(&[1.0, 1.0, 1.0, 1.0]),
+                f32_bytes(&[0.0, 0.0, 0.0, 0.0]),
+                f32_bytes(&[1.0]),
+                f32_bytes(&[0.0, 0.0, 0.0, 0.0]),
+                f32_bytes(&[1.0, 0.0]),
+                vec![0u8; 4 * 4],
+                vec![0u8; 4 * 4],
+                vec![0u8; 2 * 4],
+                vec![0u8; 2 * 4],
+                vec![0u8; 2 * 4],
+                vec![0u8; 4],
+            ],
+        );
+        let mix_out: Vec<f32> = mix_res.buffers[5]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mix_nrm: Vec<f32> = mix_res.buffers[6]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        for lane in 0..4 {
+            assert!((mix_out[lane] - (-0.5)).abs() < 1e-5, "lane {lane}: {:?}", mix_out);
+            assert!((mix_nrm[lane] - 1.0).abs() < 1e-4, "lane {lane}: {:?}", mix_nrm);
         }
     }
 

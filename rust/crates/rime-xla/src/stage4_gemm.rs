@@ -307,11 +307,16 @@ impl Stage4GemmPlan {
     /// the reference):
     /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
     /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
-    fn is_plain_bf16_dense_deferred_to_reference(&self) -> bool {
+    fn is_plain_bf16_dense_deferred_to_reference(&self, whole: bool) -> bool {
+        let is_plain_kind = matches!(self.req.kind, GemmKernelKind::Dense)
+            || (matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
+                && whole
+                && self.req.groups == 1
+                && matches!(self.req.gather_mode, GemmGatherMode::None));
         matches!(
             self.target_sm,
             TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a
-        ) && matches!(self.req.kind, GemmKernelKind::Dense)
+        ) && is_plain_kind
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
             && !self.computes_more_than_its_product()
@@ -1053,6 +1058,7 @@ fn parse_gemv_gather_mode(
 struct BuiltGemmPlan {
     plan: Stage4GemmPlan,
     explicit: bool,
+    whole: bool,
 }
 
 fn build_gemm_plan(
@@ -1091,8 +1097,13 @@ fn build_gemm_plan(
     }
 
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
-    let explicit = if matches!(kind, GemmKernelKind::Dense) {
+    let explicit = if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm) {
         attrs.take_bool("explicit", false)?
+    } else {
+        false
+    };
+    let whole = if matches!(kind, GemmKernelKind::GroupedTgmm) {
+        attrs.take_bool("whole", false)?
     } else {
         false
     };
@@ -2118,7 +2129,7 @@ fn build_gemm_plan(
     if let Err(reason) = plan.validate_kind_fields() {
         return Ok(Err(reason));
     }
-    Ok(Ok(BuiltGemmPlan { plan, explicit }))
+    Ok(Ok(BuiltGemmPlan { plan, explicit, whole }))
 }
 
 /// The kernel a plan asks for, a dense or grouped GEMM's with its element programs (`PlanHooks`) and, a grouped
@@ -2148,11 +2159,12 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let BuiltGemmPlan { plan, explicit } = match build_gemm_plan(req, target_sm, results_optional)? {
+    let BuiltGemmPlan { plan, explicit, whole } = match build_gemm_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let deferred = defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference();
+    let deferred =
+        defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference(whole);
     let planned = plan_gemm_launches(req, target_sm, plan, results_optional)?;
     // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
     if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
@@ -3246,6 +3258,45 @@ mod tests {
         assert_eq!(dec_tgmm_det.req.gather_mode, GemmGatherMode::GatheredSteps);
         assert_eq!(dec_tgmm_det.plan_kernel().unwrap().launch_plan.unwrap().splits, 1);
         assert!(tgmm_det.entry_symbol.starts_with("rime_tgmm_bf16_"));
+
+        // 3. Dense single-group `whole=true` plain BF16 `rime.grouped_tgmm` defers to XLA cuBLAS
+        //    `Reference` on Blackwell `sm_103a`, while explicit Rime selection or non-whole (`G=1` or `G>1`)
+        //    stays `Accepted`.
+        let dense_tgmm_req = |whole: bool, explicit: bool, groups: u64| RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_TGMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32_768, 2048], false),
+                tensor(Dtype::Bf16, &[32_768, 4096], false),
+                tensor(Dtype::S32, &[groups + 1], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[groups, 2048, 4096], false)],
+            attrs: [
+                whole.then(|| ("whole".into(), AttrValue::Bool(true))),
+                explicit.then(|| ("explicit".into(), AttrValue::Bool(true))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(
+            crate::plan::plan_region(&dense_tgmm_req(true, false, 1)).expect("whole G=1"),
+            PlanOutcome::Reference(_)
+        ));
+        assert!(matches!(
+            crate::plan::plan_region(&dense_tgmm_req(true, true, 1)).expect("whole explicit G=1"),
+            PlanOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            crate::plan::plan_region(&dense_tgmm_req(false, false, 1)).expect("non-whole G=1"),
+            PlanOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            crate::plan::plan_region(&dense_tgmm_req(true, false, 4)).expect("whole G=4"),
+            PlanOutcome::Accepted(_)
+        ));
         assert_ne!(tgmm_det.entry_symbol, tgmm_f32.entry_symbol);
         assert!(tgmm_det.zeroed_output_indices.is_empty());
         assert_eq!(dec_tgmm_det.encode().unwrap(), tgmm_det_plan.backend_config);

@@ -33,61 +33,44 @@ pub fn fuse_row_hooks(
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
-    for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        let Op::Composite { name, version: 1, attrs } = &node.op else {
-            continue;
-        };
-        let Some(&primary_val) = node.results.first() else {
-            continue;
-        };
-        let Some(grid) = TileGrid::from_shape(graph.value_shape(primary_val)) else {
-            continue;
-        };
-        let rep = match name.as_str() {
-            "rime.row_norm_bwd" => try_hook_row_norm_bwd(
-                graph,
-                index,
-                target,
-                options,
-                claimed,
-                node.id,
-                attrs,
-                primary_val,
-                &grid,
-            ),
-            "rime.row_norm_fwd" => {
-                if attrs.iter().any(|(k, _)| k == "hook") {
-                    None
-                } else {
-                    try_hook_row_norm_fwd(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                        primary_val,
-                        &grid,
-                    )
-                }
+    // Pass 1: run `rime.row_norm_bwd` first so consumer-side `add(dy0, dy1) -> row_norm_bwd`
+    // absorbs cleanly into vectorized `has_dy_add=true` before upstream producers (such as
+    // `rime.gated_read`, which drops from 128-bit `v4.b32` to scalar when hooked) can claim it.
+    for row_norm_bwd_pass in [true, false] {
+        for node in &graph.nodes {
+            if claimed.contains(&node.id) {
+                continue;
             }
-            "rime.mhc_collapsed_norm" => {
-                let is_bwd = attrs
-                    .iter()
-                    .find_map(|(k, v)| match (k.as_str(), v) {
-                        ("backward", AttrVal::Bool(b)) => Some(*b),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                if is_bwd {
-                    if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
+            let Op::Composite { name, version: 1, attrs } = &node.op else {
+                continue;
+            };
+            let is_rnb = name == "rime.row_norm_bwd";
+            if is_rnb != row_norm_bwd_pass {
+                continue;
+            }
+            let Some(&primary_val) = node.results.first() else {
+                continue;
+            };
+            let Some(grid) = TileGrid::from_shape(graph.value_shape(primary_val)) else {
+                continue;
+            };
+            let rep = match name.as_str() {
+                "rime.row_norm_bwd" => try_hook_row_norm_bwd(
+                    graph,
+                    index,
+                    target,
+                    options,
+                    claimed,
+                    node.id,
+                    attrs,
+                    primary_val,
+                    &grid,
+                ),
+                "rime.row_norm_fwd" => {
+                    if attrs.iter().any(|(k, _)| k == "hook") {
                         None
                     } else {
-                        try_hook_mhc_collapsed_bwd(
+                        try_hook_row_norm_fwd(
                             graph,
                             index,
                             target,
@@ -99,61 +82,88 @@ pub fn fuse_row_hooks(
                             &grid,
                         )
                     }
-                } else if attrs.iter().any(|(k, _)| k == "epilogue_hook") {
-                    None
-                } else {
-                    try_hook_mhc_collapsed_fwd(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                        primary_val,
-                        &grid,
-                    )
                 }
-            }
-            "rime.gated_read" => {
-                if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
-                    None
-                } else {
-                    try_hook_gated_read_bwd(
-                        graph,
-                        index,
-                        target,
-                        options,
-                        claimed,
-                        node.id,
-                        attrs,
-                    )
+                "rime.mhc_collapsed_norm" => {
+                    let is_bwd = attrs
+                        .iter()
+                        .find_map(|(k, v)| match (k.as_str(), v) {
+                            ("backward", AttrVal::Bool(b)) => Some(*b),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    if is_bwd {
+                        if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
+                            None
+                        } else {
+                            try_hook_mhc_collapsed_bwd(
+                                graph,
+                                index,
+                                target,
+                                options,
+                                claimed,
+                                node.id,
+                                attrs,
+                                primary_val,
+                                &grid,
+                            )
+                        }
+                    } else if attrs.iter().any(|(k, _)| k == "epilogue_hook") {
+                        None
+                    } else {
+                        try_hook_mhc_collapsed_fwd(
+                            graph,
+                            index,
+                            target,
+                            options,
+                            claimed,
+                            node.id,
+                            attrs,
+                            primary_val,
+                            &grid,
+                        )
+                    }
                 }
+                "rime.gated_read" => {
+                    if attrs.iter().any(|(k, _)| k == "hook" || k == "hook_outs") {
+                        None
+                    } else {
+                        try_hook_gated_read_bwd(
+                            graph,
+                            index,
+                            target,
+                            options,
+                            claimed,
+                            node.id,
+                            attrs,
+                        )
+                    }
+                }
+                "rime.mhc_stream_mix" => try_fuse_mhc_stream_mix_squares(
+                    graph,
+                    index,
+                    target,
+                    options,
+                    claimed,
+                    node.id,
+                    attrs,
+                    primary_val,
+                    &grid,
+                ),
+                _ => None,
+            };
+            let Some(rep) = rep else {
+                continue;
+            };
+            if !admit(&rep) {
+                continue;
             }
-            "rime.mhc_stream_mix" => try_fuse_mhc_stream_mix_squares(
-                graph,
-                index,
-                target,
-                options,
-                claimed,
-                node.id,
-                attrs,
-                primary_val,
-                &grid,
-            ),
-            _ => None,
-        };
-        let Some(rep) = rep else {
-            continue;
-        };
-        if !admit(&rep) {
-            continue;
+            for &nid in &rep.replaced_nodes {
+                claimed.insert(nid);
+            }
+            out.push(rep);
         }
-        for &nid in &rep.replaced_nodes {
-            claimed.insert(nid);
-        }
-        out.push(rep);
     }
+    out.sort_by_key(|r| r.anchor);
     out
 }
 
@@ -254,6 +264,7 @@ fn try_hook_gated_read_bwd(
         target,
         d_streams_val,
         &compiled.sides,
+        &compiled.outputs,
         &region.region_set,
     );
     if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
@@ -429,6 +440,7 @@ fn try_hook_forward_norm_epilogue(
         target,
         y_val,
         &compiled.sides,
+        &compiled.outputs,
         &region.region_set,
     );
     if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
@@ -741,6 +753,7 @@ fn try_hook_mhc_collapsed_bwd(
         target,
         dstreams_val,
         &compiled.sides,
+        &compiled.outputs,
         &region.region_set,
     );
     if options.use_cost_gate && estimated_saved_seconds <= 0.0 {
@@ -806,7 +819,7 @@ fn match_row_norm_bwd_dy_add(
         }
         let def = graph.node(def_id);
         match &def.op {
-            Op::Reshape | Op::Bitcast if def.operands.len() == 1 => {
+            Op::Reshape | Op::Bitcast | Op::Convert if def.operands.len() == 1 => {
                 let src = def.operands[0];
                 let src_sh = graph.value_shape(src);
                 if src_sh.dtype != dy_sh.dtype || src_sh.num_elements() != Some(expected_elems) {
@@ -885,6 +898,23 @@ fn try_hook_row_norm_bwd(
         None
     };
 
+    let hook_part = hook_part.and_then(|(region, compiled)| {
+        let hook_saved = row_hook_saved_seconds(
+            graph,
+            index,
+            target,
+            dx_val,
+            &compiled.sides,
+            &compiled.outputs,
+            &region.region_set,
+        );
+        if options.use_cost_gate && hook_saved <= 0.0 {
+            None
+        } else {
+            Some((region, compiled, hook_saved))
+        }
+    });
+
     if dy_add.is_none() && hook_part.is_none() {
         return None;
     }
@@ -929,18 +959,11 @@ fn try_hook_row_norm_bwd(
 
     replaced_nodes.push(anchor_id);
 
-    let results: Vec<SlotShape> = if let Some((region, compiled)) = hook_part {
+    let results: Vec<SlotShape> = if let Some((region, compiled, hook_saved)) = hook_part {
         operands.extend(compiled.sides.iter().cloned());
         attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
         replaced_nodes.extend(&region.nodes);
-        estimated_saved_seconds += row_hook_saved_seconds(
-            graph,
-            index,
-            target,
-            dx_val,
-            &compiled.sides,
-            &region.region_set,
-        );
+        estimated_saved_seconds += hook_saved;
         // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs:1573-1628`):
         // `[dx (slot 0, auxiliary if absorbed privately), original non-dx results..., hook_outs...]`.
         let dx_shape = graph.value_shape(dx_val);
@@ -983,20 +1006,78 @@ fn try_hook_row_norm_bwd(
     })
 }
 
+/// Returns whether every external user of `val` (following single-user shape-only views) is an
+/// `Op::Reduce` that XLA would otherwise fuse directly with the preceding elementwise chain without
+/// materializing `val` to HBM.
+fn feeds_only_reduces(
+    graph: &Graph,
+    index: &GraphIndex,
+    mut val: ValueId,
+    region_set: &HashSet<NodeId>,
+) -> bool {
+    let mut hops = 0u32;
+    loop {
+        if index.is_graph_output(val) {
+            return false;
+        }
+        let ext_users: Vec<NodeId> = index
+            .users_of(val)
+            .iter()
+            .copied()
+            .filter(|uid| !region_set.contains(uid))
+            .collect();
+        if ext_users.is_empty() {
+            return false;
+        }
+        if ext_users.iter().all(|&uid| matches!(graph.node(uid).op, Op::Reduce { .. })) {
+            return true;
+        }
+        if ext_users.len() == 1 && hops < 4 {
+            let u = graph.node(ext_users[0]);
+            let src_sh = graph.value_shape(val);
+            if matches!(u.op, Op::Reshape | Op::Bitcast | Op::Transpose { .. })
+                && u.results.len() == 1
+                && graph.value_shape(u.results[0]).dtype == src_sh.dtype
+            {
+                val = u.results[0];
+                hops += 1;
+                continue;
+            }
+        }
+        return false;
+    }
+}
+
 fn row_hook_saved_seconds(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
     primary_val: ValueId,
     sides: &[SlotShape],
+    outputs: &[SlotShape],
     region_set: &HashSet<NodeId>,
 ) -> f64 {
     let primary_bytes = graph.value_shape(primary_val).byte_size().unwrap_or(0);
-    let saved_bytes = if !index.escapes(primary_val, region_set) {
+    let primary_escapes = index.escapes(primary_val, region_set);
+    let saved_bytes = if !primary_escapes {
         primary_bytes.saturating_mul(2)
     } else {
         primary_bytes
     };
+    // Pulling elementwise arithmetic out of a downstream XLA `Reduce` forces materializing the
+    // hook's output to HBM (write + reduce read = 2 * out_bytes) and saves no kernel launch.
+    let mut reduce_mat_bytes: u64 = 0;
+    let mut reduce_only_outs = 0usize;
+    let mut total_out_bytes: u64 = 0;
+    for slot in outputs {
+        let Some(val) = slot.value else { continue };
+        let ob = graph.value_shape(val).byte_size().unwrap_or(0);
+        total_out_bytes = total_out_bytes.saturating_add(ob);
+        if feeds_only_reduces(graph, index, val, region_set) {
+            reduce_mat_bytes = reduce_mat_bytes.saturating_add(ob.saturating_mul(2));
+            reduce_only_outs += 1;
+        }
+    }
     let mut seen_severed: HashSet<ValueId> = HashSet::new();
     let mut only_region_memo: std::collections::HashMap<ValueId, bool> =
         std::collections::HashMap::new();
@@ -1008,7 +1089,21 @@ fn row_hook_saved_seconds(
         &mut seen_severed,
         &mut only_region_memo,
     );
+    let all_reduce_only = !outputs.is_empty() && reduce_only_outs == outputs.len();
     let bw = crate::dram_bytes_per_sec(target);
-    let launch_s = if severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
-    launch_s + (saved_bytes as f64 - severed_bytes as f64) / bw
+    let launch_s = if severed_cnt == 0 && !all_reduce_only {
+        crate::kernel_launch_seconds(target)
+    } else {
+        0.0
+    };
+    // When `primary_val` still escapes and non-reduce hook outputs widen traffic beyond what
+    // skipping the primary read saves, account for the extra hook write cost.
+    let widen_extra = if primary_escapes && !all_reduce_only {
+        total_out_bytes.saturating_sub(primary_bytes)
+    } else {
+        0
+    };
+    launch_s
+        + (saved_bytes as f64 - severed_bytes as f64 - reduce_mat_bytes as f64 - widen_extra as f64)
+            / bw
 }

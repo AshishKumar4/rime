@@ -2877,11 +2877,27 @@ fn gemm_stages(
         crate::codegen::prefetch::CP_ASYNC_PENDING + 1
     };
     let k_cap = pinned_ring_k_cap(req, streams_across_tiles, loaded, tile_k, splits);
-    let max_stages = if k_cap > 0 && k_cap < base_max_stages {
+    // Shallow-K non-TGMM products (`k_tiles <= 2`, e.g. low-rank r=16/32 LoRA B projections)
+    // complete each output tile in 1-2 K-steps; even with cross-tile streaming, capping the
+    // ring at 4 stages keeps 2-4 output tiles prefetched while avoiding 13-26 stage 224 KiB
+    // SMEM allocations that force 1 CTA/SM occupancy.
+    let shallow_k_cap = if req.requested_stages == 0
+        && !req.kind.is_tgmm()
+        && tile_k > 0
+        && req.k.div_ceil(tile_k) <= 2
+    {
+        4u32
+    } else {
+        0u32
+    };
+    let mut max_stages = if k_cap > 0 && k_cap < base_max_stages {
         k_cap
     } else {
         base_max_stages
     };
+    if shallow_k_cap > 0 && shallow_k_cap < max_stages {
+        max_stages = shallow_k_cap;
+    }
     // A `tgmm` whose threads all multiply each step also wait for each step's loads, its issuer among them, so a second
     // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead. Likewise, a packed read prologue whose
     // ABI fixes K to a single K-tile on a per-tile-resetting ring only ever occupies 1 stage.

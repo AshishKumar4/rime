@@ -368,6 +368,8 @@ const MIXED_SOURCES_ATTRS: &[AttrSpec] = &[
     opt_bool("stream_f32", false),
     opt_bool("saved_stats", false),
     opt_bool("skip_dstarts", false),
+    opt_bool("emit_stats", false),
+    opt_bool("split_sources", false),
     opt_bool("has_known", false),
     opt_bool("has_valid", false),
     opt_bool("shifted", false),
@@ -663,7 +665,11 @@ const GEMM_DENSE_ATTRS: &[AttrSpec] = gemm_attrs!(
 
 const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = gemm_attrs!();
 
-const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = gemm_attrs!(opt_u32("requested_splits", 0));
+const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = gemm_attrs!(
+    opt_u32("requested_splits", 0),
+    opt_bool("whole", false),
+    opt_bool("explicit", false),
+);
 
 const SPLITK_GEMV_ATTRS: &[AttrSpec] = &[
     opt_str_none("prologue_b", &[]),
@@ -1099,6 +1105,10 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         results: &[
             opt_slot("out", "!backward"),
             opt_slot("stream_out", "!backward && emit_stream"),
+            opt_slot("shares_out", "!backward && emit_stats"),
+            opt_slot("dots_out", "!backward && emit_stats && sources > fixed_scores_cols"),
+            opt_slot("rms_inv_out", "!backward && emit_stats && sources > fixed_scores_cols"),
+            opt_slot("stream_rms_inv_out", "!backward && emit_stats"),
             opt_slot("d_sources", "backward && (!last_partial || sources > 1)"),
             opt_slot("d_query", "backward"),
             opt_slot("d_starts", "backward && !skip_dstarts"),

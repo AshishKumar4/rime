@@ -1597,9 +1597,6 @@ fn emit_gated_adjoint(
                 // The next pass, and the scores after the last, rewrite a tile every warp's products read.
                 body.push("bar.sync 0;".into());
             }
-            if carry.direct() {
-                body.push("bar.sync 0;".into());
-            }
         }
     }
 }
@@ -2586,9 +2583,6 @@ pub fn emit_scaled_query_adjoint(
             carry.update(body, spec, &stripes, Contribution::Query);
             if carry.direct() {
                 // The scores replace the queries every warp's products read.
-                body.push("bar.sync 0;".into());
-            }
-            if carry.direct() {
                 body.push("bar.sync 0;".into());
             }
         }

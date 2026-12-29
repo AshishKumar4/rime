@@ -600,7 +600,8 @@ impl Stage4RowsPlan {
                 Self::MixedSources { spec, opts, .. } if spec.threads_per_block == 0 => {
                     let explicit_n = spec.sources.saturating_sub(u32::from(opts.last_partial));
                     let (rows, cols) = if explicit_n > 0 {
-                        (dim_u32(op0, 0)?, div_u32(op0, 1, explicit_n)?)
+                        let div = if opts.split_sources { 1 } else { explicit_n };
+                        (dim_u32(op0, 0)?, div_u32(op0, 1, div)?)
                     } else if !opts.is_table_folded() {
                         (dim_u32(op0, 0)?, dim_u32(op0, 1)?)
                     } else {
@@ -1236,7 +1237,12 @@ impl Stage4RowsPlan {
                 out.push(TAG_MIXED_SOURCES);
                 write_wire(&mut out, &spec.io_dtype)?;
                 write_wire(&mut out, &spec.kind)?;
-                let opts_ext = pack_flags_u8(&[opts.saved_stats, opts.skip_dstarts]);
+                let opts_ext = pack_flags_u8(&[
+                    opts.saved_stats,
+                    opts.skip_dstarts,
+                    opts.emit_stats,
+                    opts.split_sources,
+                ]);
                 let opts_byte = pack_flags_u8(&[
                     opts.backward,
                     opts.last_partial,
@@ -1820,7 +1826,7 @@ impl Stage4RowsPlan {
                         0
                     };
                     let opts_ext = if (ob & (1 << 7)) != 0 {
-                        let ext = cur.read_flags_u8(2, "MixedSources opts_ext")?;
+                        let ext = cur.read_flags_u8(4, "MixedSources opts_ext")?;
                         if ext == 0 {
                             return Err(XlaError::Wire("MixedSources opts_ext flag set with 0".into()));
                         }
@@ -1838,6 +1844,8 @@ impl Stage4RowsPlan {
                         stream_f32: (ob & (1 << 6)) != 0,
                         saved_stats: (opts_ext & 1) != 0,
                         skip_dstarts: (opts_ext & (1 << 1)) != 0,
+                        emit_stats: (opts_ext & (1 << 2)) != 0,
+                        split_sources: (opts_ext & (1 << 3)) != 0,
                     }
                 } else {
                     MixedSourcesOptions::default()
@@ -2905,6 +2913,8 @@ fn build_rows_plan(
             let stream_f32 = attrs.take_bool("stream_f32", false)?;
             let saved_stats = attrs.take_bool("saved_stats", false)?;
             let skip_dstarts = attrs.take_bool("skip_dstarts", false)?;
+            let emit_stats = attrs.take_bool("emit_stats", false)?;
+            let split_sources = attrs.take_bool("split_sources", false)?;
             let has_known = attrs.take_bool("has_known", false)?;
             let has_valid = attrs.take_bool("has_valid", false)?;
             let shifted = attrs.take_bool("shifted", false)?;
@@ -2934,7 +2944,8 @@ fn build_rows_plan(
             let hint = if explicit_hint > 0 {
                 explicit_hint
             } else if explicit_n > 0 {
-                width_hint_from(&req.operands, u64::from(explicit_n), 0)
+                let div = if split_sources { 1u64 } else { u64::from(explicit_n) };
+                width_hint_from(&req.operands, div, 0)
             } else if table_rows > 0 {
                 req.operands
                     .get(state_idx)
@@ -2968,6 +2979,8 @@ fn build_rows_plan(
                 stream_f32,
                 saved_stats,
                 skip_dstarts,
+                emit_stats,
+                split_sources,
             };
             let eps = attrs.take_f32("eps", 1e-6)?;
             Stage4RowsPlan::MixedSources {
