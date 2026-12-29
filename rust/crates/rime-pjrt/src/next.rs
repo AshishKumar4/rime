@@ -9,7 +9,7 @@
 //! one or two turns that are left gather no more than they use, so each layer is gathered once. This is what XLA's
 //! collective pipeliner and its unrolling of loops for two buffers do together.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Error;
 use crate::flat::{Copied, Copier, Counted, constant, constants, counted, counted_on, rename, value};
@@ -23,16 +23,58 @@ pub(crate) fn ahead(local: &mut Local) -> Result<bool, Error> {
     let mut changed = false;
     let mut copier = Copier::new(&local.program);
     let mut fixed = constants(&local.program);
-    while let Some((at, nth)) = local.program.untried_loop(&tried) {
-        let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
-            return Err(Error::internal("an untried loop is no loop"));
-        };
-        tried.insert(body);
-        if pipeline(local, at, nth, &mut tried, &mut copier, &mut fixed) {
-            // What the bodies of copies use from around them, for the loops among them that are still to come.
-            local.program.check_in_place()?;
-            changed = true;
+    let mut open = vec![local.program.main().body];
+    let mut seen = HashSet::new();
+    while let Some(at) = open.pop() {
+        if !seen.insert(at) {
+            continue;
         }
+        let mut todo: Vec<Node> = std::mem::take(&mut local.program.bodies[at].nodes).into_iter().rev().collect();
+        let mut done: Vec<Node> = Vec::with_capacity(todo.len());
+        let mut body_same: HashMap<Value, Value> = HashMap::new();
+        while let Some(mut node) = todo.pop() {
+            if !body_same.is_empty() {
+                if node.captures.iter().any(|v| body_same.contains_key(v)) {
+                    let child_bodies = node.op.bodies();
+                    if !child_bodies.is_empty() {
+                        rename(&mut local.program, &child_bodies, &body_same);
+                    }
+                }
+                let resolve = |value: &mut Value| {
+                    while let Some(&other) = body_same.get(value) {
+                        *value = other;
+                    }
+                };
+                node.operands.iter_mut().chain(&mut node.captures).for_each(resolve);
+            }
+            if let Op::While { body, .. } = node.op
+                && tried.insert(body)
+                && let Some((before, same)) = pipeline(local, &node, &mut tried, &mut copier, &mut fixed)
+            {
+                body_same.extend(same);
+                todo.extend(before.into_iter().rev());
+                changed = true;
+                continue;
+            }
+            open.extend(node.op.bodies());
+            if let Op::Composite(composite) = &node.op
+                && !composite.name.starts_with("rime.")
+            {
+                open.push(local.program.functions[composite.function].body);
+            }
+            done.push(node);
+        }
+        if !body_same.is_empty() {
+            for value in &mut local.program.bodies[at].results {
+                while let Some(&other) = body_same.get(value) {
+                    *value = other;
+                }
+            }
+        }
+        local.program.bodies[at].nodes = done;
+    }
+    if changed {
+        local.program.check_in_place()?;
     }
     Ok(changed)
 }
@@ -46,26 +88,22 @@ fn advance(program: &mut Program, count: Value, step: i128, nodes: &mut Vec<Node
     at
 }
 
-/// Has the loop at place `nth` of body `at` gather ahead, with what comes before and after it, if it gathers at all and
-/// turns at least twice; and says whether it does. Its new turn joins `tried`.
+/// Has the loop `node` gather ahead, with what comes before and after it, if it gathers at all and
+/// turns at least twice; returns replacement nodes (with captures populated) and result renamings.
+/// Its new turn joins `tried`.
 fn pipeline(
     local: &mut Local,
-    at: usize,
-    nth: usize,
+    node: &Node,
     tried: &mut BTreeSet<usize>,
     copier: &mut Copier,
     fixed: &mut HashMap<Value, i128>,
-) -> bool {
+) -> Option<(Vec<Node>, HashMap<Value, Value>)> {
     let program = &local.program;
-    let node = program.bodies[at].nodes[nth].clone();
     let Op::While { condition, body } = node.op else {
-        return false;
+        return None;
     };
-    let Some(Counted { nth: slot, first, step, turns }) =
-        counted(program, (condition, body), &node.operands, fixed).filter(|counted| counted.turns >= 2)
-    else {
-        return false;
-    };
+    let Counted { nth: slot, first, step, turns } =
+        counted(program, (condition, body), &node.operands, fixed).filter(|counted| counted.turns >= 2)?;
     let turn = &program.bodies[body];
     let counter = turn.args[slot];
     // What depends on the count and on nothing else that changes from turn to turn: what depends on nothing at all is the
@@ -92,14 +130,15 @@ fn pipeline(
         open.extend(reads().filter_map(|of| made.get(of)));
     }
     if early.is_empty() {
-        return false;
+        return None;
     }
     // What the rest of the turn uses of it: what the loop holds from one turn for the next.
     let is_early = |of: &Value| made.get(of).is_some_and(|nth| early.contains(nth));
     let late = (0..turn.nodes.len()).filter(|nth| !early.contains(nth)).map(|nth| &turn.nodes[nth]);
     let mut held = Vec::new();
+    let mut held_seen = HashSet::new();
     for of in late.flat_map(|node| node.operands.iter().chain(&node.captures)).chain(&turn.results) {
-        if is_early(of) && !held.contains(of) {
+        if is_early(of) && held_seen.insert(*of) {
             held.push(*of);
         }
     }
@@ -108,14 +147,13 @@ fn pipeline(
     let (args, results) = (turn.args.clone(), turn.results.clone());
 
     // Loops and branches in copies whose conditions are the same on all devices, as those they are copies of.
-    let (was_shared, shared, copier) = (
-        local.shared.clone(),
-        std::cell::RefCell::new(BTreeSet::new()),
+    let (copier, new_bodies) = (
         std::cell::RefCell::new(copier),
+        std::cell::RefCell::new(Vec::<(usize, usize)>::new()),
     );
     let copied = |program: &mut Program, nodes: &[Node], names: HashMap<Value, Value>| {
         let Copied { nodes, names, bodies } = copier.borrow_mut().copy(program, nodes, names);
-        shared.borrow_mut().extend(bodies.into_iter().filter(|(of, _)| was_shared.contains(of)).map(|(_, new)| new));
+        new_bodies.borrow_mut().extend(bodies);
         (nodes, names)
     };
     // `E` for the turn whose count is `count`, into `nodes`; what the rest uses of it.
@@ -138,6 +176,7 @@ fn pipeline(
     // Each pair of turns but the last one or two.
     let pairs = if turns % 2 == 1 { (turns - 1) / 2 } else { turns / 2 - 1 };
     let mut ends: Vec<Value> = node.operands.iter().copied().chain(first_held).collect();
+    let mut turn_body_id = None;
     if pairs > 0 {
         let shapes: Vec<Shape> = ends.iter().map(|of| program.values[*of].clone()).collect();
         let turn_args: Vec<Value> = shapes.iter().map(|shape| value(program, shape.clone())).collect();
@@ -155,6 +194,7 @@ fn pipeline(
         left.extend(mine_next);
         program.bodies.push(Body { args: turn_args, nodes, results: left });
         let turn_body = program.bodies.len() - 1;
+        turn_body_id = Some(turn_body);
         // As many pairs as are to be taken, which `counted` reads back.
         let condition_args: Vec<Value> = shapes.iter().map(|shape| value(program, shape.clone())).collect();
         let (limit, made_limit) = constant(program, condition_args[slot], first + i128::from(pairs) * 2 * step);
@@ -163,10 +203,8 @@ fn pipeline(
         let test = Node { op: Op::Compare(direction), operands: vec![condition_args[slot], limit], results: vec![more], ..Node::default() };
         program.bodies.push(Body { args: condition_args, nodes: vec![made_limit, test], results: vec![more] });
         let condition_body = program.bodies.len() - 1;
-        if local.shared.contains(&condition) {
-            local.shared.insert(condition_body);
-        }
-        let program = &mut local.program;
+        new_bodies.borrow_mut().push((body, turn_body));
+        new_bodies.borrow_mut().push((condition, condition_body));
         let loop_ends: Vec<Value> = shapes.into_iter().map(|shape| value(program, shape)).collect();
         before.push(Node {
             op: Op::While { condition: condition_body, body: turn_body },
@@ -177,7 +215,6 @@ fn pipeline(
         ends = loop_ends;
         tried.insert(turn_body);
     }
-    let program = &mut local.program;
     let (state, mine) = ends.split_at(args.len());
     let left = if turns % 2 == 1 {
         work(program, state, mine, &mut before)
@@ -189,13 +226,17 @@ fn pipeline(
         work(program, &left, &other, &mut before)
     };
     let same: HashMap<Value, Value> = node.results.iter().copied().zip(left).collect();
-    let added = before.len();
-    program.bodies[at].nodes.splice(nth..=nth, before).for_each(drop);
-    rename(program, &[at], &same);
-    crate::flat::record_constants(program, &program.bodies[at].nodes[nth..nth + added], fixed);
+    let new_bodies = new_bodies.into_inner();
+    crate::program::populate_captures(program, &mut before, &new_bodies);
+    crate::flat::record_constants(program, &before, fixed);
     for b in prev_bodies..program.bodies.len() {
         crate::flat::record_constants(program, &program.bodies[b].nodes, fixed);
     }
-    local.shared.extend(shared.into_inner());
-    true
+    let added_shared: Vec<usize> = new_bodies
+        .iter()
+        .filter(|&&(old, new)| Some(new) != turn_body_id && local.shared.contains(&old))
+        .map(|&(_, new)| new)
+        .collect();
+    local.shared.extend(added_shared);
+    Some((before, same))
 }

@@ -12,7 +12,8 @@
 //!
 //! Any choice is right, since what has to be exchanged for it is ([`lower`](super::lower)). Only the time depends on it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rime_facts::TargetSm;
 use rime_facts::catalog::{TargetSpec, peer_link_rate, pinned_facts_for, target_by_sku, target_for_sm};
@@ -139,9 +140,77 @@ impl Class {
     }
 }
 
+/// Compact per-class reachability bitmasks across mesh axes (every valid `Grid` has `<= 31` modes
+/// because `devices: u32` and every mode has `shape >= 2`).
+struct Reach {
+    offsets: Vec<usize>,
+    dims: Vec<u32>,
+    shares: Vec<u32>,
+    any: Vec<u32>,
+    used: u32,
+}
+
+impl Reach {
+    fn new(classes: &[Class]) -> Self {
+        let mut offsets = Vec::with_capacity(classes.len() + 1);
+        let mut total_dims = 0usize;
+        for class in classes {
+            offsets.push(total_dims);
+            total_dims += class.shape.dims.len();
+        }
+        offsets.push(total_dims);
+        Self {
+            offsets,
+            dims: vec![0; total_dims],
+            shares: vec![0; classes.len()],
+            any: vec![0; classes.len()],
+            used: 0,
+        }
+    }
+
+    fn insert(&mut self, class: usize, at: At, axis: usize) -> bool {
+        let bit = 1u32 << axis;
+        let slot = match at {
+            At::Dim(dim) => &mut self.dims[self.offsets[class] + dim],
+            At::Shares => &mut self.shares[class],
+        };
+        if (*slot & bit) != 0 {
+            return false;
+        }
+        *slot |= bit;
+        self.any[class] |= bit;
+        self.used |= bit;
+        true
+    }
+
+    fn has_dim(&self, class: usize, dim: usize, axis: usize) -> bool {
+        (self.dims[self.offsets[class] + dim] & (1u32 << axis)) != 0
+    }
+
+    fn has_shares(&self, class: usize, axis: usize) -> bool {
+        (self.shares[class] & (1u32 << axis)) != 0
+    }
+
+    fn has_axis(&self, class: usize, axis: usize) -> bool {
+        (self.any[class] & (1u32 << axis)) != 0
+    }
+}
+
 impl Held {
     pub(super) fn whole(rank: usize) -> Self {
         Self { dims: vec![Vec::new(); rank], ..Self::default() }
+    }
+
+    fn is_whole(&self) -> bool {
+        self.shares.is_empty() && self.dims.iter().all(Vec::is_empty)
+    }
+
+    fn has_axis(&self, axis: usize) -> bool {
+        self.shares.contains_key(&axis) || self.dims.iter().any(|axes| axes.contains(&axis))
+    }
+
+    fn has_kept_shares(&self, to: &Self) -> bool {
+        self.shares.iter().any(|(axis, by)| to.shares.get(axis) == Some(by))
     }
 
     /// The same of a tensor of which that one is the part that a device has along the axes `own`.
@@ -462,8 +531,9 @@ impl Layout {
     }
 
     /// Where the axes that are given can get to, by class.
-    fn reach(&self, grid: &Grid, priority: u64) -> Result<Vec<HashSet<(At, usize)>>, Again> {
-        let mut reach: Vec<HashSet<(At, usize)>> = vec![HashSet::new(); self.classes.len()];
+    fn reach(&self, grid: &Grid, priority: u64) -> Result<Reach, Again> {
+        assert!(grid.layout.modes.len() <= 32, "mesh axis count exceeds u32 bitmask capacity");
+        let mut reach = Reach::new(&self.classes);
         let mut near: Vec<(Vec<usize>, Vec<usize>)> = vec![Default::default(); self.classes.len()];
         for (nth, site) in self.sites.iter().enumerate() {
             site.tensors.iter().for_each(|class| near[*class].0.push(nth));
@@ -494,7 +564,7 @@ impl Layout {
             {
                 continue;
             }
-            if !self.may(class, at, axis, grid) || !reach[class].insert((at, axis)) {
+            if !self.may(class, at, axis, grid) || !reach.insert(class, at, axis) {
                 continue;
             }
             for nth in &near[class].1 {
@@ -596,10 +666,15 @@ impl Layout {
                 }
             }
             let reach = self.reach(grid, level)?;
-            let used: BTreeSet<usize> = reach.iter().flatten().map(|(_, axis)| *axis).collect();
+            let used = reach.used;
             loop {
                 let mut better = false;
-                for axis in &used { better |= self.place(*axis, &reach, &costs); }
+                let mut mask = used;
+                while mask != 0 {
+                    let axis = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    better |= self.place(axis, &reach, &costs);
+                }
                 if !better { break; }
             }
         }
@@ -607,7 +682,7 @@ impl Layout {
     }
 
     /// What devices can hold of `class` for `axis`, first every place where it splits something.
-    fn held_choices(&self, class: usize, axis: usize, reach: &[HashSet<(At, usize)>], grid: &Grid) -> Vec<Held> {
+    fn held_choices(&self, class: usize, axis: usize, reach: &Reach, grid: &Grid) -> Vec<Held> {
         let of = &self.classes[class];
         if of.fixed(axis).is_some() {
             return vec![of.held.clone()];
@@ -616,12 +691,12 @@ impl Layout {
         base.dims.iter_mut().for_each(|axes| axes.retain(|other| *other != axis));
         base.shares.remove(&axis);
         let mut out = Vec::new();
+        let axis_size = grid.layout.modes[axis].shape;
         for dim in 0..of.given.len() {
-            if !reach[class].contains(&(At::Dim(dim), axis)) {
+            if !reach.has_dim(class, dim, axis) {
                 continue;
             }
-            let all: Vec<usize> = base.dims[dim].iter().copied().chain([axis]).collect();
-            if !of.shape.dims[dim].is_multiple_of(grid.count(&all)) {
+            if !of.shape.dims[dim].is_multiple_of(grid.count(&base.dims[dim]) * axis_size) {
                 continue;
             }
             let mut held = base.clone();
@@ -629,7 +704,7 @@ impl Layout {
             held.dims[dim][of.given[dim]..].sort_by_key(|a| self.order[*a]);
             out.push(held);
         }
-        if reach[class].contains(&(At::Shares, axis)) {
+        if reach.has_shares(class, axis) {
             let mut held = base.clone();
             held.shares.insert(axis, Binary::Add);
             out.push(held);
@@ -657,15 +732,28 @@ impl Layout {
     }
 
     /// Puts `axis` where it costs the least, and says whether that is less than before.
-    fn place(&mut self, axis: usize, reach: &[HashSet<(At, usize)>], costs: &Costs<'_>) -> bool {
+    fn place(&mut self, axis: usize, reach: &Reach, costs: &Costs<'_>) -> bool {
         let mut choices = Choices::default();
-        let mut now = Vec::new();
-        let held: Vec<Vec<Held>> =
-            (0..self.classes.len()).map(|class| self.held_choices(class, axis, reach, costs.grid)).collect();
-        for (class, held) in held.iter().enumerate() {
-            choices.add(std::iter::repeat_n(0.0, held.len()));
-            now.push(held.iter().position(|held| *held == self.classes[class].held).unwrap_or_default());
+        let mut now = Vec::with_capacity(self.classes.len() + self.sites.len());
+        let mut held_many: Vec<Option<Vec<Held>>> = Vec::with_capacity(self.classes.len());
+        for (class, of) in self.classes.iter().enumerate() {
+            if of.fixed(axis).is_some() || (!reach.has_axis(class, axis) && !of.held.has_axis(axis)) {
+                held_many.push(None);
+                choices.add(std::iter::once(0.0));
+                now.push(0);
+            } else {
+                let options = self.held_choices(class, axis, reach, costs.grid);
+                choices.add(std::iter::repeat_n(0.0, options.len()));
+                now.push(options.iter().position(|held| *held == of.held).unwrap_or_default());
+                held_many.push(Some(options));
+            }
         }
+        let class_held = |class: usize| -> &[Held] {
+            match &held_many[class] {
+                Some(v) => v.as_slice(),
+                None => std::slice::from_ref(&self.classes[class].held),
+            }
+        };
         // How often an exchange of `class` that takes `seconds` is waited for, where it is done `times` times.
         let waited = |class: &Class, times: f64, seconds: f64| match class.ahead {
             Some((turn, count)) if seconds > 0.0 => {
@@ -675,27 +763,46 @@ impl Layout {
             _ => times,
         };
         let mut overs = Vec::with_capacity(self.sites.len());
+        let mut site_current = Vec::with_capacity(self.sites.len());
+        let mut scratch_own: Vec<Held> = Vec::new();
         for site in &self.sites {
-            let can = |factor: &usize| {
-                let has = |(class, dims): (&usize, &Dims)| {
-                    let with = dims.iter().enumerate().filter(|(_, factors)| factors.contains(factor));
-                    with.into_iter().any(|(dim, _)| reach[*class].contains(&(At::Dim(dim), axis)))
+            let at = site.division.along.iter().position(|axes| axes.contains(&axis)).map(Over::Factor)
+                .or_else(|| site.division.shares.get(&axis).copied().map(Over::Shares));
+            site_current.push(at);
+            let all: Vec<Option<Over>> = if site.barred.contains(&axis)
+                || !site.tensors.iter().any(|&c| reach.has_axis(c, axis))
+            {
+                vec![None]
+            } else {
+                let can = |factor: &usize| {
+                    let has = |(class, dims): (&usize, &Dims)| {
+                        let with = dims.iter().enumerate().filter(|(_, factors)| factors.contains(factor));
+                        with.into_iter().any(|(dim, _)| reach.has_dim(*class, dim, axis))
+                    };
+                    site.tensors.iter().zip(site.rule.tensors()).any(has)
                 };
-                !site.barred.contains(&axis) && site.tensors.iter().zip(site.rule.tensors()).any(has)
+                let shares = |nth: &usize| site.sharing(*nth).any(|class| reach.has_shares(class, axis));
+                let factors = (0..site.rule.factors.len()).filter(can).map(Over::Factor);
+                let shares = (0..site.rule.shares.len()).filter(shares).map(Over::Shares);
+                factors.chain(shares).map(Some).chain([None]).collect()
             };
-            let shares = |nth: &usize| {
-                !site.barred.contains(&axis) && site.sharing(*nth).any(|class| reach[class].contains(&(At::Shares, axis)))
+            let owned_divisions: Vec<Division>;
+            let divisions: &[Division] = if all.len() == 1 && at.is_none() {
+                std::slice::from_ref(&site.division)
+            } else {
+                owned_divisions = all.iter().map(|over| self.divided(site, axis, *over)).collect();
+                &owned_divisions
             };
-            let factors = (0..site.rule.factors.len()).filter(can).map(Over::Factor);
-            let shares = (0..site.rule.shares.len()).filter(shares).map(Over::Shares);
-            let all: Vec<Option<Over>> = factors.chain(shares).map(Some).chain([None]).collect();
-            let divisions: Vec<Division> = all.iter().map(|over| self.divided(site, axis, *over)).collect();
             let inputs = site.rule.operands.len();
+            if scratch_own.len() < divisions.len() {
+                scratch_own.resize_with(divisions.len(), Held::default);
+            }
             let one = choices.add(divisions.iter().map(|division| {
                 let scale = if site.widen_folded.is_some() && site.rule.results.len() == 1 {
+                    site.makes_into(0, division, &mut scratch_own[0]);
                     site.folded_result_scale(
                         division,
-                        &site.makes(0, division),
+                        &scratch_own[0],
                         &self.classes[site.tensors[inputs]].held,
                     )
                 } else {
@@ -703,25 +810,24 @@ impl Layout {
                 };
                 site.times * costs.work(site, &division.along, scale)
             }));
-            let at = site.division.along.iter().position(|axes| axes.contains(&axis)).map(Over::Factor);
-            let at = at.or_else(|| site.division.shares.get(&axis).copied().map(Over::Shares));
-            now.push(all.iter().position(|over| *over == at).unwrap_or_default());
+            now.push(if all.len() == 1 && at.is_none() {
+                0
+            } else {
+                all.iter().position(|over| *over == at).unwrap_or_default()
+            });
             for (nth, class) in site.tensors.iter().enumerate() {
                 let bytes = self.classes[*class].shape.bytes() as f64;
-                let side_held = |division: &Division| {
-                    if nth < inputs { site.needs(nth, division) } else { site.makes(nth - inputs, division) }
-                };
-                let single_own;
-                let multi_own: Vec<Held>;
-                let own_slice: &[Held] = if divisions.len() == 1 {
-                    single_own = side_held(&divisions[0]);
-                    std::slice::from_ref(&single_own)
-                } else {
-                    multi_own = divisions.iter().map(side_held).collect();
-                    &multi_own
-                };
+                for (slot, division) in scratch_own[..divisions.len()].iter_mut().zip(divisions) {
+                    if nth < inputs {
+                        site.needs_into(nth, division, slot);
+                    } else {
+                        site.makes_into(nth - inputs, division, slot);
+                    }
+                }
+                let own_slice = &scratch_own[..divisions.len()];
+                let class_options = class_held(*class);
                 choices.pair(one, *class, |by, to| {
-                    let theirs = &held[*class][to];
+                    let theirs = &class_options[to];
                     let own_held = &own_slice[by];
                     let (from, to) = if nth < inputs { (theirs, own_held) } else { (own_held, theirs) };
                     // What is made before a loop is exchanged there once for all its turns, if that may be.
@@ -738,18 +844,30 @@ impl Layout {
             overs.push(all);
         }
         for Flow { from: (from, before), to: (to, after), hoistable } in &self.flows {
+            if from == to {
+                continue;
+            }
             let times = if *hoistable {
                 self.classes[*from].times.min(self.classes[*to].times)
             } else {
                 self.classes[*to].times
             };
-            let bytes = self.classes[*from].shape.bytes() as f64 * costs.grid.count(&before.dims.concat()) as f64;
-            let cost = |a: usize, b: usize| {
-                times * costs.exchange(bytes, &held[*from][a].inside(before), &held[*to][b].inside(after))
+            let before_whole = before.is_whole();
+            let after_whole = after.is_whole();
+            let before_count: u64 = if before_whole {
+                1
+            } else {
+                before.dims.iter().flatten().map(|&a| costs.grid.layout.modes[a].shape).product()
             };
-            if from != to {
-                choices.pair(*from, *to, cost);
-            }
+            let bytes = self.classes[*from].shape.bytes() as f64 * before_count as f64;
+            let from_options = class_held(*from);
+            let to_options = class_held(*to);
+            let cost = |a: usize, b: usize| {
+                let fa = if before_whole { Cow::Borrowed(&from_options[a]) } else { Cow::Owned(from_options[a].inside(before)) };
+                let tb = if after_whole { Cow::Borrowed(&to_options[b]) } else { Cow::Owned(to_options[b].inside(after)) };
+                times * costs.exchange(bytes, &fa, &tb)
+            };
+            choices.pair(*from, *to, cost);
         }
         let before = choices.total(&now);
         let (taken, after) = choices.solve_and_total();
@@ -758,11 +876,16 @@ impl Layout {
             return false;
         }
         let (of_classes, of_sites) = taken.split_at(self.classes.len());
-        for ((class, choice), held) in self.classes.iter_mut().zip(of_classes).zip(held) {
-            class.held.clone_from(&held[*choice]);
+        for ((class, choice), held) in self.classes.iter_mut().zip(of_classes).zip(held_many) {
+            if let Some(options) = held {
+                class.held.clone_from(&options[*choice]);
+            }
         }
         for nth in 0..self.sites.len() {
-            self.sites[nth].division = self.divided(&self.sites[nth], axis, overs[nth][of_sites[nth]]);
+            let chosen = overs[nth][of_sites[nth]];
+            if chosen != site_current[nth] {
+                self.sites[nth].division = self.divided(&self.sites[nth], axis, chosen);
+            }
         }
         true
     }
@@ -777,15 +900,38 @@ const fn common(mut a: u64, mut b: u64) -> u64 {
 
 /// How a tensor whose dimensions are the factors `dims` is split where each of those is along `along`.
 pub(super) fn spec(dims: &Dims, along: &[Vec<usize>]) -> Spec {
-    dims.iter().map(|factors| factors.iter().flat_map(|factor| along[*factor].iter().copied()).collect()).collect()
+    let mut out = Vec::with_capacity(dims.len());
+    spec_into(dims, along, &mut out);
+    out
+}
+
+fn spec_into(dims: &Dims, along: &[Vec<usize>], out: &mut Spec) {
+    out.resize_with(dims.len(), Vec::new);
+    out.truncate(dims.len());
+    for (dst, factors) in out.iter_mut().zip(dims) {
+        dst.clear();
+        for &factor in factors {
+            dst.extend_from_slice(&along[factor]);
+        }
+    }
 }
 
 impl Site {
+    fn needs_into(&self, nth: usize, division: &Division, out: &mut Held) {
+        spec_into(&self.rule.operands[nth], &division.along, &mut out.dims);
+        out.shares.clear();
+        for (&axis, &of) in &division.shares {
+            if self.rule.shares[of].contains(&nth) {
+                out.shares.insert(axis, Binary::Add);
+            }
+        }
+    }
+
     /// What a device needs of the operand `nth` in `division`.
     pub(super) fn needs(&self, nth: usize, division: &Division) -> Held {
-        let own = division.shares.iter().filter(|(_, of)| self.rule.shares[**of].contains(&nth));
-        let shares = own.map(|(axis, _)| (*axis, Binary::Add)).collect();
-        Held { dims: spec(&self.rule.operands[nth], &division.along), shares }
+        let mut out = Held::default();
+        self.needs_into(nth, division, &mut out);
+        out
     }
 
     /// The axes over which devices have only a part of each result's elements to fold or to look up.
@@ -801,7 +947,7 @@ impl Site {
     }
 
     fn folded_result_pair(&self, division: &Division, from: &Held, to: &Held) -> Option<(Element, Element)> {
-        self.widen_folded.filter(|_| self.folds(division) && from.kept(to).is_empty())
+        self.widen_folded.filter(|_| self.folds(division) && !from.has_kept_shares(to))
     }
 
     /// Wider element type (`F32`) used by a narrow (`Bf16`/`F16`) `Op::Grouped` when `division`
@@ -816,11 +962,22 @@ impl Site {
             .map_or(1.0, |(wide, narrow)| wide.bytes() as f64 / narrow.bytes() as f64)
     }
 
+    fn makes_into(&self, nth: usize, division: &Division, out: &mut Held) {
+        spec_into(&self.rule.results[nth], &division.along, &mut out.dims);
+        out.shares.clear();
+        for axis in self.folded(division) {
+            out.shares.insert(axis, self.rule.by[nth]);
+        }
+        for &axis in division.shares.keys() {
+            out.shares.insert(axis, Binary::Add);
+        }
+    }
+
     /// What a device makes of the result `nth` in `division`.
     pub(super) fn makes(&self, nth: usize, division: &Division) -> Held {
-        let folded = self.folded(division).map(|axis| (axis, self.rule.by[nth]));
-        let given = division.shares.keys().map(|axis| (*axis, Binary::Add));
-        Held { dims: spec(&self.rule.results[nth], &division.along), shares: folded.chain(given).collect() }
+        let mut out = Held::default();
+        self.makes_into(nth, division, &mut out);
+        out
     }
 
     /// The classes of the operands that are shares together by the choice `nth` of the rule, and those of all results.
@@ -1049,24 +1206,38 @@ struct Costs<'c> {
 impl Costs<'_> {
     /// The seconds that `site` takes with its factors along `along`, or no time where that cannot be.
     fn work(&self, site: &Site, along: &[Vec<usize>], result_scale: f64) -> f64 {
-        let parts: Vec<u64> = along.iter().map(|axes| self.grid.count(axes)).collect();
-        let sizes: Vec<u64> = site.rule.factors.iter().map(|factor| factor.size).collect();
-        // What is next to each other in a dimension is so only if all before it is split up.
-        let is_whole = |factors: &Vec<usize>| {
-            let split = factors.iter().rposition(|factor| parts[*factor] > 1).unwrap_or(0);
-            factors.iter().take(split).all(|factor| parts[*factor] == sizes[*factor])
+        let mut stack_parts = [1u64; 16];
+        let mut heap_parts = Vec::new();
+        let parts: &mut [u64] = if along.len() <= stack_parts.len() {
+            &mut stack_parts[..along.len()]
+        } else {
+            heap_parts.resize(along.len(), 1);
+            &mut heap_parts
         };
-        let fits = parts.iter().zip(&sizes).all(|(parts, size)| size.is_multiple_of(*parts));
-        if !fits || !site.rule.tensors().flatten().all(is_whole) {
+        let factors = &site.rule.factors;
+        for (dst, (axes, factor)) in parts.iter_mut().zip(along.iter().zip(factors)) {
+            let p = self.grid.count(axes);
+            if !factor.size.is_multiple_of(p) {
+                return f64::INFINITY;
+            }
+            *dst = p;
+        }
+        // What is next to each other in a dimension is so only if all before it is split up.
+        let is_whole = |dims: &Vec<usize>| {
+            let split = dims.iter().rposition(|&factor| parts[factor] > 1).unwrap_or(0);
+            dims.iter().take(split).all(|&factor| parts[factor] == factors[factor].size)
+        };
+        if !site.rule.tensors().flatten().all(is_whole) {
             return f64::INFINITY;
         }
-        let part = |factors: &mut dyn Iterator<Item = usize>| factors.map(|factor| parts[factor] as f64).product::<f64>();
         let inputs = site.rule.operands.len();
         let bytes: f64 = site.bytes.iter().zip(site.rule.tensors()).enumerate().map(|(nth, (bytes, dims))| {
             let scale = if nth == inputs { result_scale } else { 1.0 };
-            bytes * scale / part(&mut dims.iter().flatten().copied())
+            let divisor: f64 = dims.iter().flatten().map(|&factor| parts[factor] as f64).product();
+            bytes * scale / divisor
         }).sum();
-        let products = site.products / part(&mut (0..parts.len()));
+        let all_parts: f64 = parts.iter().map(|&p| p as f64).product();
+        let products = site.products / all_parts;
         let tensor = site.matrix.as_ref().is_some_and(|matrix| {
             let result = &site.rule.results[0];
             let span = |dims: std::ops::Range<usize>| -> u64 {
@@ -1074,7 +1245,7 @@ impl Costs<'_> {
                     if result[d].is_empty() {
                         matrix.result_dims[d]
                     } else {
-                        result[d].iter().map(|&i| sizes[i] / parts[i]).product()
+                        result[d].iter().map(|&i| factors[i].size / parts[i]).product()
                     }
                 })
                 .product()
@@ -1096,8 +1267,13 @@ impl Costs<'_> {
         let wide_bytes = bytes * scale;
         let between = Held { dims: to.dims.clone(), shares: from.kept(to) };
         let reduce_s = self.exchange(wide_bytes, from, &between);
-        let local_parts = self.grid.count(&between.dims.concat()) as f64;
-        let convert_s = (wide_bytes + bytes) / local_parts / self.speeds.memory;
+        let local_parts: u64 = between
+            .dims
+            .iter()
+            .flatten()
+            .map(|&axis| self.grid.layout.modes[axis].shape)
+            .product();
+        let convert_s = (wide_bytes + bytes) / (local_parts as f64) / self.speeds.memory;
         reduce_s + convert_s + self.exchange(bytes, &between, to)
     }
 
@@ -1106,36 +1282,65 @@ impl Costs<'_> {
         if from == to {
             return 0.0;
         }
-        let kept = from.kept(to);
-        let folded: Vec<usize> = from.shares.keys().copied().filter(|axis| !kept.contains_key(axis)).collect();
-        let folded = &folded[..];
-        let (mut gone, mut new) = (Vec::new(), Vec::new());
-        for (from, to) in from.dims.iter().zip(&to.dims) {
-            let same = from.iter().zip(to).take_while(|(a, b)| a == b).count();
-            gone.extend(&from[same..]);
-            new.extend(&to[same..]);
+        let modes = &self.grid.layout.modes;
+        debug_assert!(modes.len() <= 32);
+        let mut folded_mask = 0u32;
+        for (&axis, &by) in &from.shares {
+            if to.shares.get(&axis) != Some(&by) {
+                folded_mask |= 1u32 << axis;
+            }
         }
-        let count = |axes: Vec<usize>| self.grid.count(&axes) as f64;
-        let among = |some: &[usize], others: &[usize], both: bool| -> Vec<usize> {
-            some.iter().copied().filter(|axis| others.contains(axis) == both).collect()
+        let mut from_count = 1u64;
+        let mut gone_mask = 0u32;
+        let mut new_mask = 0u32;
+        for (f, t) in from.dims.iter().zip(&to.dims) {
+            for &axis in f {
+                from_count *= modes[axis].shape;
+            }
+            let same = f.iter().zip(t).take_while(|(a, b)| a == b).count();
+            for &axis in &f[same..] {
+                gone_mask |= 1u32 << axis;
+            }
+            for &axis in &t[same..] {
+                new_mask |= 1u32 << axis;
+            }
+        }
+        let count_mask = |mut mask: u32| -> f64 {
+            let mut prod = 1u64;
+            while mask != 0 {
+                let axis = mask.trailing_zeros() as usize;
+                prod *= modes[axis].shape;
+                mask &= mask - 1;
+            }
+            prod as f64
         };
         let Speeds { start, memory, .. } = *self.speeds;
         // Taking a part of what is there costs nothing, and first.
-        let known = [&gone[..], folded].concat();
-        let mut held = bytes / count(from.dims.concat()) / count(among(&new, &known, false));
+        let known_mask = gone_mask | folded_mask;
+        let mut held = bytes / (from_count as f64) / count_mask(new_mask & !known_mask);
         let mut seconds = 0.0;
-        let mut send = |axes: Vec<usize>, share: fn(f64) -> f64, held: f64| {
-            let devices = self.grid.count(&axes) as f64;
+        let mut send = |mut mask: u32, share: fn(f64) -> f64, held: f64| -> f64 {
+            if mask == 0 {
+                return 1.0;
+            }
+            let mut prod = 1u64;
+            let mut link = f64::INFINITY;
+            while mask != 0 {
+                let axis = mask.trailing_zeros() as usize;
+                prod *= modes[axis].shape;
+                link = link.min(self.links[axis]);
+                mask &= mask - 1;
+            }
+            let devices = prod as f64;
             if devices > 1.0 {
-                let link = axes.iter().map(|&axis| self.links[axis]).fold(f64::INFINITY, f64::min);
                 seconds += start + held * share(devices) / link;
             }
             devices
         };
-        held /= send(among(folded, &new, true), Speeds::remote, held);
-        send(among(folded, &new, false), |devices| 2.0 * Speeds::remote(devices), held);
-        send(among(&gone, &new, true), Speeds::remote, held);
-        held *= send(among(&gone, &new, false), |devices| devices - 1.0, held);
+        held /= send(folded_mask & new_mask, Speeds::remote, held);
+        send(folded_mask & !new_mask, |devices| 2.0 * Speeds::remote(devices), held);
+        send(gone_mask & new_mask, Speeds::remote, held);
+        held *= send(gone_mask & !new_mask, |devices| devices - 1.0, held);
         seconds + held / memory
     }
 }
@@ -1205,5 +1410,66 @@ mod tests {
             costs.result_exchange(site, &split_n, narrow_bytes, &made_split, &replicated),
             costs.exchange(narrow_bytes, &made_split, &replicated)
         );
+    }
+
+    #[test]
+    fn bitmask_exchange_cost_matches_axis_formula_across_all_collective_arms() {
+        let a0 = Axis { stride: 4, size: 2 };
+        let a1 = Axis { stride: 2, size: 2 };
+        let a2 = Axis { stride: 1, size: 2 };
+        let grid = Grid::new(8, std::iter::empty(), [a0, a1, a2]).expect("2x2x2 grid");
+        let full_b200 = rime_xla::wire::DeviceTarget { sm_count: 148, ..B200 };
+        let target = Target { device: Some(full_b200), devices: (0..8).collect(), ..Target::default() };
+        let speeds = Speeds::of(&target, &[]);
+        let links = vec![1e10, 4e10, 1.6e11];
+        let costs = Costs { grid: &grid, speeds: &speeds, links: links.clone(), hoist: false, hidden: HashMap::new() };
+        let bytes = 65536.0;
+        let s = speeds.start;
+        let mem = speeds.memory;
+
+        // 1. Simultaneous:
+        //    - axis 0: in `from.shares` and `to.dims[0]` (`folded & new`, ReduceScatter on link[0])
+        //    - axis 1: in `from.dims[0]` and `to.dims[1]` (`gone & new`, AllToAll on link[1])
+        //    - axis 2: only in `to.dims[1]` (`new & !known`, free local slice by 2)
+        let from = Held {
+            dims: vec![vec![1], vec![]],
+            shares: BTreeMap::from([(0, Binary::Add)]),
+        };
+        let to = Held {
+            dims: vec![vec![0], vec![1, 2]],
+            shares: BTreeMap::new(),
+        };
+        // held starts at bytes / 2 (from_count=2) / 2 (local slice axis 2) = bytes / 4 = 16384.
+        // ReduceScatter (axis 0, d=2, link[0]): +s + held * 0.5 / link[0]; held /= 2 -> 8192.
+        // AllToAll (axis 1, d=2, link[1]): +s + held * 0.5 / link[1].
+        // Tail memory: +held / mem.
+        let want_1 = (s + 16384.0 * 0.5 / links[0]) + (s + 8192.0 * 0.5 / links[1]) + 8192.0 / mem;
+        let got_1 = costs.exchange(bytes, &from, &to);
+        assert!((got_1 - want_1).abs() <= want_1 * 1e-12, "case 1: got {got_1} want {want_1}");
+
+        // 2. Simultaneous AllReduce (`folded & !new`, axis 0) + AllGather (`gone & !new`, axis 2),
+        //    while keeping axis 1 prefix unchanged on dim 0.
+        let from2 = Held {
+            dims: vec![vec![1, 2], vec![]],
+            shares: BTreeMap::from([(0, Binary::Add)]),
+        };
+        let to2 = Held {
+            dims: vec![vec![1], vec![]],
+            shares: BTreeMap::new(),
+        };
+        // from_count = 4, held = 16384.
+        // AllReduce (axis 0, d=2, link[0]): +s + 16384 * (2 * 0.5) / link[0].
+        // AllGather (axis 2, d=2, link[2]): +s + 16384 * (2 - 1) / link[2]; held *= 2 -> 32768.
+        let want_2 = (s + 16384.0 / links[0]) + (s + 16384.0 / links[2]) + 32768.0 / mem;
+        let got_2 = costs.exchange(bytes, &from2, &to2);
+        assert!((got_2 - want_2).abs() <= want_2 * 1e-12, "case 2: got {got_2} want {want_2}");
+
+        // 3. Reordered axes `[0, 1] -> [1, 0]` on one dim triggers 4-rank AllToAll at min(link[0], link[1]).
+        let from3 = Held { dims: vec![vec![0, 1], vec![]], shares: BTreeMap::new() };
+        let to3 = Held { dims: vec![vec![1, 0], vec![]], shares: BTreeMap::new() };
+        // from_count = 4, held = 16384, gone & new = {0, 1} -> d=4, remote(4)=0.75, min link = links[0].
+        let want_3 = (s + 16384.0 * 0.75 / links[0]) + 16384.0 / mem;
+        let got_3 = costs.exchange(bytes, &from3, &to3);
+        assert!((got_3 - want_3).abs() <= want_3 * 1e-12, "case 3: got {got_3} want {want_3}");
     }
 }

@@ -217,6 +217,23 @@ impl Default for GroupedMatmulExtras {
     }
 }
 
+impl GroupedMatmulExtras {
+    pub(crate) fn push_attrs(&self, attrs: &mut Vec<(String, AttrVal)>) {
+        if self.scale_mode != GemmScaleMode::None {
+            attrs.push(("scale_mode".to_owned(), AttrVal::Str(self.scale_mode.tag().to_owned())));
+        }
+        if self.gather_mode != GemmGatherMode::None {
+            attrs.push((
+                "gather_mode".to_owned(),
+                AttrVal::Str(gather_mode_wire_name(self.gather_mode).to_owned()),
+            ));
+        }
+        if self.first_val.is_some() {
+            attrs.push(("first".to_owned(), AttrVal::Bool(true)));
+        }
+    }
+}
+
 /// Parsed 2D dense or ragged grouped matrix multiplication geometry extracted from `Op::Dot`,
 /// plain `rime.gemm`, or plain / weight-only / gathered `rime.grouped_gmm`.
 #[derive(Clone)]
@@ -253,6 +270,14 @@ impl DenseMatmul {
         Self {
             a_val, b_val, out_val, grouped: None, grouped_extras: GroupedMatmulExtras::default(),
             m, n, k, row_dims, b_kn, mma_dtype, controls,
+        }
+    }
+
+    pub(crate) fn a_rows(&self, graph: &Graph) -> u64 {
+        if self.grouped_extras.gather_mode == GemmGatherMode::GatheredRows {
+            graph.value_shape(self.a_val).dims[0]
+        } else {
+            self.m
         }
     }
 
@@ -1171,7 +1196,7 @@ fn parse_plain_product_attrs(
     })
 }
 
-pub(crate) const fn gather_mode_wire_name(mode: GemmGatherMode) -> &'static str {
+const fn gather_mode_wire_name(mode: GemmGatherMode) -> &'static str {
     match mode {
         GemmGatherMode::None => "none",
         GemmGatherMode::GatheredRows => "gathered_rows",
@@ -1547,15 +1572,21 @@ fn try_fuse_matmul_inner(
     require_hook: bool,
     synthetic_a: Option<PrologueCapture>,
 ) -> Option<SyntheticGemmCandidate> {
-    let a_grid = TileGrid { groups: None, rows: mm.m, cols: mm.k, row_dims: mm.row_dims.clone() };
+    let a_rows = mm.a_rows(graph);
     let out_grid = TileGrid { groups: None, rows: mm.m, cols: mm.n, row_dims: mm.row_dims.clone() };
 
     let has_synthetic_a = synthetic_a.is_some();
-    let pro_a = synthetic_a
-        .or_else(|| capture_prologue(graph, index, claimed, dot_id, mm.a_val, &a_grid, mm.mma_dtype));
+    let pro_a = synthetic_a.or_else(|| {
+        let a_grid = if mm.grouped_extras.gather_mode == GemmGatherMode::GatheredRows {
+            TileGrid::from_2d(a_rows, mm.k)
+        } else {
+            TileGrid { groups: None, rows: mm.m, cols: mm.k, row_dims: mm.row_dims.clone() }
+        };
+        capture_prologue(graph, index, claimed, dot_id, mm.a_val, &a_grid, mm.mma_dtype)
+    });
     let pro_b = capture_b_prologue(
         graph, index, claimed, dot_id, mm.b_val,
-        mm.grouped.map(|(_, g)| u64::from(g)), mm.n, mm.k, mm.b_kn, mm.mma_dtype,
+        mm.grouped.map(|_| graph.value_shape(mm.b_val).dims[0]), mm.n, mm.k, mm.b_kn, mm.mma_dtype,
     );
     let epi = capture_epilogue(graph, index, claimed, dot_id, mm.out_val, &out_grid);
 
@@ -1593,10 +1624,12 @@ fn try_fuse_matmul_inner(
         if let Some(e) = ce {
             acc_region.extend(&e.nodes);
         }
-        let acc_blocked: [Option<ValueId>; 3] = [
+        let acc_blocked: [Option<ValueId>; 5] = [
             Some(ca.map_or(mm.a_val, |a| a.root_val)),
             Some(cb.map_or(mm.b_val, |b| b.root_val)),
             mm.grouped.map(|(off, _)| off),
+            mm.grouped_extras.gather_val,
+            mm.grouped_extras.first_val,
         ];
         let inplace_acc_slot = ce.and_then(|e| {
             match_inplace_accumulate(
@@ -1656,6 +1689,8 @@ fn try_fuse_matmul_inner(
                 let aliased = b_root == a_root
                     || inplace_acc_slot.as_ref().is_some_and(|s| s.value == Some(ub_val))
                     || mm.grouped.is_some_and(|(off, _)| off == b_root)
+                    || mm.grouped_extras.gather_val == Some(b_root)
+                    || mm.grouped_extras.first_val == Some(b_root)
                     || ce.is_some_and(|e| e.hook.sides.iter().any(|s| s.value == Some(b_root)))
                     || ca.is_some_and(|a| a.hook.sides.iter().any(|s| s.value == Some(b_root)));
                 if !aliased && !index.escapes(b_root, &check_set) {
@@ -1670,8 +1705,13 @@ fn try_fuse_matmul_inner(
             (b_root, mm.b_kn, None)
         };
 
+        let first = mm.grouped_extras.first_val.is_some();
+        let launch_opts = |plan_b_kn: bool| GemmLaunchOptions {
+            first,
+            ..GemmLaunchOptions::plain(plan_b_kn)
+        };
         let try_plan = |plan_req: GemmPlanRequest, plan_b_kn: bool, plan_hooks: Hooks<'_>| {
-            plan_gemm_launch(target, plan_req, GemmLaunchOptions::plain(plan_b_kn), plan_hooks)
+            plan_gemm_launch(target, plan_req, launch_opts(plan_b_kn), plan_hooks)
         };
 
         let Some(PlannedHookedGemm {
@@ -1683,7 +1723,7 @@ fn try_fuse_matmul_inner(
         }) = plan_hooked_or_acc_gemm(
             target,
             base_req,
-            GemmLaunchOptions::plain(eff_b_kn),
+            launch_opts(eff_b_kn),
             read_a,
             read_b,
             ce,
@@ -1695,16 +1735,17 @@ fn try_fuse_matmul_inner(
 
         // Exact operand order:
         // - `rime.gemm`: [A, B, epilogue_sides..., a_sides..., b_sides...]
-        // - `rime.grouped_gmm`: [A, W, offsets, epilogue_sides..., a_sides..., b_sides...]
+        // - `rime.grouped_gmm`: [A, W, offsets, (gather?), epilogue_sides..., a_sides..., b_sides..., (first?)]
         let a_val = ca.map_or(mm.a_val, |a| a.root_val);
         let b_val = eff_b_val;
-        let a_operand = SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![mm.m, mm.k]);
+        let a_operand = SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![a_rows, mm.k]);
         let b_dims = match mm.grouped {
-            Some((_, g)) => {
+            Some(_) => {
+                let bank = graph.value_shape(mm.b_val).dims[0];
                 if eff_b_kn {
-                    vec![u64::from(g), mm.k, mm.n]
+                    vec![bank, mm.k, mm.n]
                 } else {
-                    vec![u64::from(g), mm.n, mm.k]
+                    vec![bank, mm.n, mm.k]
                 }
             }
             None => {
@@ -1724,6 +1765,9 @@ fn try_fuse_matmul_inner(
                 vec![u64::from(g) + 1],
             ));
         }
+        if let Some(gv) = mm.grouped_extras.gather_val {
+            operands.push(graph.bound_slot(gv));
+        }
         if let Some(acc_slot) = inplace_acc_slot.as_ref().filter(|_| use_inplace_acc) {
             operands.push(acc_slot.clone());
         } else if let Some(e) = ce {
@@ -1734,6 +1778,9 @@ fn try_fuse_matmul_inner(
         }
         if let Some(b) = cb {
             operands.extend(b.hook.sides.iter().cloned());
+        }
+        if let Some(fv) = mm.grouped_extras.first_val {
+            operands.push(graph.bound_slot(fv));
         }
 
         let mut region_set: HashSet<NodeId> = HashSet::new();
@@ -1819,6 +1866,7 @@ fn try_fuse_matmul_inner(
             ("b_layout".to_owned(), AttrVal::Str(if eff_b_kn { "kn" } else { "nk" }.to_owned())),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
         ];
+        mm.grouped_extras.push_attrs(&mut attrs);
         mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
         push_product_hook_attrs(
             &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,

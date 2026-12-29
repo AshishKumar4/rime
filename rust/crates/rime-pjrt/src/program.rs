@@ -535,31 +535,6 @@ impl Program {
         }
     }
 
-    /// The body and node index of a reachable `Op::While` loop whose turn body is not in `tried`.
-    pub(crate) fn untried_loop(&self, tried: &BTreeSet<usize>) -> Option<(usize, usize)> {
-        let mut open = vec![self.main().body];
-        let mut seen = HashSet::new();
-        while let Some(body) = open.pop() {
-            if !seen.insert(body) {
-                continue;
-            }
-            for (nth, node) in self.bodies[body].nodes.iter().enumerate() {
-                if let Op::While { body: turn, .. } = node.op
-                    && !tried.contains(&turn)
-                {
-                    return Some((body, nth));
-                }
-                open.extend(node.op.bodies());
-                if let Op::Composite(composite) = &node.op
-                    && !composite.name.starts_with("rime.")
-                {
-                    open.push(self.functions[composite.function].body);
-                }
-            }
-        }
-        None
-    }
-
     /// The names of the operations that have no meaning here, each once.
     pub fn unknown(&self) -> Vec<&str> {
         let nodes = self.bodies.iter().flat_map(|body| &body.nodes);

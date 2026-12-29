@@ -4312,8 +4312,24 @@ fn attention_work_with_grid(
         req.staged_key_bytes,
         plan.stages,
     );
-    let hopper_overlapped = plan.family == NvidiaIsaFamily::HopperWgmmaTma
-        && (plan.stages >= 3 || (values_ring && plan.stages >= 2));
+    let hopper_consumer_wgs = crate::codegen::attention::hopper_value_warpgroups(
+        plan.family == NvidiaIsaFamily::HopperWgmmaTma,
+        shares,
+        req.dtype,
+        plan.block_q,
+        plan.block_kv,
+        value_cols,
+    )
+    .unwrap_or((plan.block_q / 64).max(1));
+    let hopper_overlapped = crate::codegen::attention::hopper_fwd_overlapped(
+        plan.family,
+        req.dtype,
+        plan.block_kv,
+        value_cols,
+        plan.stages,
+        values_ring,
+        hopper_consumer_wgs,
+    );
     let cta_div_f = f64::from(cta_div);
     let cta_stage_bytes = stage_bytes / cta_div_f;
     let q_cta_bytes = (block_q / cta_div_f) * head_cols * element;
@@ -11569,5 +11585,36 @@ mod tests {
                 );
             }
         }
+
+        // 8. Hopper WGMMA forward cost chain matches emitter `hopper_fwd_overlapped`: multi-tile `64x128 D=64 st=2`
+        //    overlaps QK/PV (`products = longest + 1`, `barriers = longest`) while register-bound `64x256 D=64 st=2`
+        //    serializes QK -> softmax -> PV (`products = 2 * longest`, `barriers = 2 * longest`).
+        let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let h_req = |bkv: u32| AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            batch: 1,
+            seq_q: 64,
+            seq_kv: 1024,
+            num_q_heads: 4,
+            num_kv_heads: 4,
+            head_dim: 64,
+            value_dim: 64,
+            mask: AttentionMask::Full,
+            requested_block_q: 64,
+            requested_block_kv: bkv,
+            requested_stages: 2,
+            ..prefill(1024, 64, AttentionMask::Full)
+        };
+        let h128_req = h_req(128);
+        let h128_plan = derive_attention_plan(h128_req, sm90).unwrap();
+        let h128_work = attention_work(&h128_req, &h128_plan).unwrap();
+        assert_eq!(h128_work.chains[0].products, 9.0, "Hopper 64x128 st=2 must price overlapped longest+1 products");
+        assert_eq!(h128_work.chains[0].barriers, 8.0, "Hopper 64x128 st=2 must price overlapped longest barriers");
+
+        let h256_req = h_req(256);
+        let h256_plan = derive_attention_plan(h256_req, sm90).unwrap();
+        let h256_work = attention_work(&h256_req, &h256_plan).unwrap();
+        assert_eq!(h256_work.chains[0].products, 8.0, "Hopper 64x256 st=2 must price serialized 2*longest products");
+        assert_eq!(h256_work.chains[0].barriers, 8.0, "Hopper 64x256 st=2 must price serialized 2*longest barriers");
     }
 }
