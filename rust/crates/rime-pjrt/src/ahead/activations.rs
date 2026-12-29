@@ -598,14 +598,7 @@ impl Releases {
                     peak.peak_bytes,
                 );
                 if selected.is_empty() { break; }
-                let all_subsumed: HashSet<usize> = selected
-                    .iter()
-                    .flat_map(|&(i, v_idx)| self.cuts[i].variants[v_idx].subsumed_cuts.iter().copied())
-                    .collect();
-                for (i, v_idx) in selected {
-                    if all_subsumed.contains(&i) {
-                        continue;
-                    }
+                for (i, v_idx) in surviving_active(&self.cuts, &selected) {
                     self.cuts[i].active_variant = v_idx;
                     self.cuts[i].proposal = Some(proposal);
                 }
@@ -1142,34 +1135,41 @@ fn solve_cover(
     Some(CoverPlan { saved: saving as u64, cost, max_replay, selected })
 }
 
-/// Filters `active` `(cut_idx, variant_idx)` pairs down to cuts not subsumed by another active
-/// cut's `moved` set, shared by both `advance` (problem rebuild) and `install`.
+/// Filters `active` `(cut_idx, variant_idx)` pairs in descending `producer` order so ONLY
+/// surviving cuts mark their moved ancestors as subsumed (a superseded cut cannot suppress
+/// a restored ancestor cut left in place by its superseding cut).
 fn surviving_active(cuts: &[Cut], active: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let subsumed_producers: HashSet<usize> = active
-        .iter()
-        .flat_map(|&(i, v_idx)| {
-            let producer = cuts[i].producer;
+    let mut ordered = active.to_vec();
+    ordered.sort_by_key(|&(i, _)| Reverse(cuts[i].producer));
+    let mut subsumed_producers = HashSet::new();
+    let mut surviving = Vec::with_capacity(ordered.len());
+    for (i, v_idx) in ordered {
+        let producer = cuts[i].producer;
+        if subsumed_producers.contains(&producer) {
+            continue;
+        }
+        surviving.push((i, v_idx));
+        subsumed_producers.extend(
             cuts[i].variants[v_idx]
                 .moved
                 .iter()
                 .copied()
-                .filter(move |&s| s != producer)
-        })
-        .collect();
-    active
-        .iter()
-        .copied()
-        .filter(|&(i, _)| !subsumed_producers.contains(&cuts[i].producer))
+                .filter(|&s| s != producer),
+        );
+    }
+    surviving.reverse();
+    surviving
+}
+
+fn raw_active_since(cuts: &[Cut], since: usize) -> Vec<(usize, usize)> {
+    cuts.iter()
+        .enumerate()
+        .filter_map(|(i, cut)| cut.proposal.is_some_and(|p| p >= since).then_some((i, cut.active_variant)))
         .collect()
 }
 
 fn active_since(cuts: &[Cut], since: usize) -> Vec<(usize, usize)> {
-    let raw: Vec<(usize, usize)> = cuts
-        .iter()
-        .enumerate()
-        .filter_map(|(i, cut)| cut.proposal.is_some_and(|p| p >= since).then_some((i, cut.active_variant)))
-        .collect();
-    surviving_active(cuts, &raw)
+    surviving_active(cuts, &raw_active_since(cuts, since))
 }
 
 /// Rebuilds the exact `RematProblem` and `dropped` mask from immutable `base_spans` and the
@@ -1237,7 +1237,8 @@ impl Releases {
             }
         }
 
-        let active_now = active_since(&self.cuts, 0);
+        let raw_now = raw_active_since(&self.cuts, 0);
+        let active_now = surviving_active(&self.cuts, &raw_now);
         let active_map: HashMap<usize, usize> = active_now.iter().copied().collect();
         let mut cut_options = Vec::with_capacity(candidate_cuts.len());
         for cut_idx in candidate_cuts {
@@ -1258,17 +1259,21 @@ impl Releases {
                 } else {
                     // Re-evaluate both replay ticks and any spans restored by un-moving an
                     // ancestor of an already-active subsumed cut from immutable `base_spans`.
-                    let mut temp_active = active_now.clone();
+                    let mut temp_active = raw_now.clone();
                     temp_active.push((cut_idx, v_idx));
+                    let temp_surviving = surviving_active(&self.cuts, &temp_active);
                     let (temp_problem, temp_dropped) =
-                        build_problem_for(&self.base_spans, &self.cuts, &temp_active);
+                        build_problem_for(&self.base_spans, &self.cuts, &temp_surviving);
                     let start_tick = cut.replay_finish + 1 - variant.chain.len() as u32;
                     let mut peak = 0u64;
                     for t in start_tick..=cut.replay_finish {
                         let (g, sc) = live_state_at(&temp_problem, &temp_dropped, t, None);
                         peak = peak.max(g.values().copied().fold(sc, u64::saturating_add));
                     }
-                    let new_moved: HashSet<usize> = variant.moved_spans.iter().copied().collect();
+                    let new_moved: HashSet<usize> = temp_surviving
+                        .iter()
+                        .flat_map(|&(i, vi)| self.cuts[i].variants[vi].moved_spans.iter().copied())
+                        .collect();
                     let mut check_ticks = BTreeSet::new();
                     for sub in subsumed_active {
                         for &si in &self.cuts[sub].variants[active_map[&sub]].moved_spans {
@@ -2214,6 +2219,83 @@ mod tests {
                 "sub_u must stay moved once, not restored beside X"
             );
             check_subsumed_installed(&su, &tu, &mu, 1);
+        }
+        // 10d: superseded cut (`B` moving `T`) must NOT suppress restored ancestor cut `T` once
+        //      `D` supersedes `B` with shorter `[B, A, M, C, D]` leaving `T` in place:
+        //      Q 3, early(Q)->ext, X 16.5, T 0.5, V 0.5 + unused 3, drain(X), U(T,V) 1, Z 19,
+        //      z=drain(Z)->4K, use(Q,z)->ext, B(U) 2, Y 18, A 3.5, drain(Y), M 4, C(B,A) 6,
+        //      fwd(M)->ext, D(C,M) 8, anc 1, late(D,anc)->ext (in MiB).
+        //      `advance(2.5 MiB, 0)` reaches 20.5 MiB with `B` superseded by `D` (`[B,A,M,C,D]`);
+        //      `advance(0.5 MiB, 1)` must then move `T -> U` and reach 20 MiB without looping.
+        {
+            const HALF_MIB: u64 = 512 << 10;
+            let specs_t = [
+                (4096, false),         // t0 = ext
+                (6 * HALF_MIB, true),  // t1 = Q (3 MiB)
+                (4096, false),         // t2 = early(Q) out
+                (33 * HALF_MIB, true), // t3 = X (16.5 MiB)
+                (HALF_MIB, true),      // t4 = T (0.5 MiB)
+                (HALF_MIB, true),      // t5 = V (0.5 MiB)
+                (6 * HALF_MIB, true),  // t6 = V unused scratch (3 MiB)
+                (4096, false),         // t7 = drain(X) out
+                (2 * HALF_MIB, true),  // t8 = U(T, V) (1 MiB)
+                (38 * HALF_MIB, true), // t9 = Z (19 MiB)
+                (4096, false),         // t10 = z = drain(Z) -> ext (4 KiB anchor for Q)
+                (4096, false),         // t11 = use(Q, z) out
+                (4 * HALF_MIB, true),  // t12 = B(U) (2 MiB)
+                (36 * HALF_MIB, true), // t13 = Y (18 MiB)
+                (7 * HALF_MIB, true),  // t14 = A (3.5 MiB)
+                (4096, false),         // t15 = drain(Y) out
+                (8 * HALF_MIB, true),  // t16 = M (4 MiB)
+                (12 * HALF_MIB, true), // t17 = C(B, A) (6 MiB)
+                (4096, false),         // t18 = fwd(M) out
+                (16 * HALF_MIB, true), // t19 = D(C, M) (8 MiB)
+                (2 * HALF_MIB, true),  // t20 = anc (1 MiB)
+                (4096, false),         // t21 = late(D, anc) out
+            ];
+            let (mut tt, mut mt): (Vec<_>, Vec<_>) = specs_t.into_iter().map(|(b, ws)| make_tensor(b, ws)).unzip();
+            let mut st = vec![
+                launch_step("t10d_q", vec![0], vec![1]),
+                launch_step("t10d_early_q", vec![1], vec![2]),
+                launch_step("t10d_x", vec![0], vec![3]),
+                launch_step("t10d_t", vec![0], vec![4]),
+                launch_step("t10d_v", vec![0], vec![5, 6]),
+                launch_step("t10d_drain_x", vec![3], vec![7]),
+                launch_step("t10d_u", vec![4, 5], vec![8]),
+                launch_step("t10d_z", vec![0], vec![9]),
+                launch_step("t10d_drain_z", vec![9], vec![10]),
+                launch_step("t10d_use_q", vec![1, 10], vec![11]),
+                launch_step("t10d_b", vec![8], vec![12]),
+                launch_step("t10d_y", vec![0], vec![13]),
+                launch_step("t10d_a", vec![0], vec![14]),
+                launch_step("t10d_drain_y", vec![13], vec![15]),
+                launch_step("t10d_m", vec![0], vec![16]),
+                launch_step("t10d_c", vec![12, 14], vec![17]),
+                launch_step("t10d_fwd_m", vec![16], vec![18]),
+                launch_step("t10d_d", vec![17, 16], vec![19]),
+                launch_step("t10d_anc", vec![0], vec![20]),
+                launch_step("t10d_late", vec![19, 20], vec![21]),
+            ];
+            let mut rel = Releases::new(&st, &tt, &mt, &speeds).expect("10d releases");
+            let before = evaluate_peak(&rel.problem, &vec![false; rel.cuts.len()]).expect("before 10d peak");
+            assert_eq!(before.peak_bytes, 47 * HALF_MIB); // 23.5 MiB: Q(3)+X(16.5)+T(0.5)+V(0.5)+scr(3)
+            assert!(rel.advance(5 * HALF_MIB, 0).expect("10d proposal 0"));
+            let after_p0_surv: Vec<usize> = active_since(&rel.cuts, 0)
+                .into_iter()
+                .map(|(i, _)| rel.cuts[i].producer)
+                .collect();
+            assert_eq!(after_p0_surv, vec![0, 17], "Q and D must survive after proposal 0 (B superseded)");
+            assert!(rel.advance(HALF_MIB, 1).expect("10d proposal 1 moves restored T -> U"));
+            let after_p1_surv: Vec<usize> = active_since(&rel.cuts, 0)
+                .into_iter()
+                .map(|(i, _)| rel.cuts[i].producer)
+                .collect();
+            assert_eq!(after_p1_surv, vec![0, 3, 17], "superseded B must not suppress restored cut T");
+            rel.install(&mut st, &mut tt, &mut mt, 0);
+            assert_no_use_before_def(&st, &tt, &[0]);
+            let after_rel = Releases::new(&st, &tt, &mt, &speeds).expect("after 10d releases");
+            let after = evaluate_peak(&after_rel.problem, &vec![false; after_rel.cuts.len()]).expect("after 10d peak");
+            assert_eq!(after.peak_bytes, 40 * HALF_MIB, "10d realized peak must drop to 20.0 MiB");
         }
     }
 }
