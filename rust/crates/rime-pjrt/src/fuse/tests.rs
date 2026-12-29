@@ -10366,4 +10366,60 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
         let want = run(&host_flat, &inputs);
         near(&found, &want, &dev_loop);
     }
+
+    // 16. Structured CSE keys in `simplify.rs`: structurally identical composites across distinct
+    //     function IDs deduplicate within a barrier region, do not cross `Op::Barrier`, and
+    //     distinguish signed-zero float attributes (`+0.0` vs `-0.0`) as well as distinct bodies.
+    {
+        let mut m = Maker::new(207460);
+        let x = m.param(Element::F32, &[16, 16]);
+        let make_fn = |m: &mut Maker, op: Op| {
+            let body = m.body(&[x]);
+            let arg = m.program.bodies[body].args[0];
+            let res = m.op(body, op, &[arg], (Element::F32, &[16, 16]));
+            m.program.bodies[body].results = vec![res];
+            m.program.functions.push(crate::program::Function {
+                name: format!("fn_{}", m.program.functions.len()),
+                body,
+                params: vec![crate::program::Param::default()],
+                results: vec![None],
+                spaces: vec![Space::Device],
+            });
+            m.program.functions.len() - 1
+        };
+        let f_neg1 = make_fn(&mut m, Op::Unary(Unary::Negate));
+        let f_neg2 = make_fn(&mut m, Op::Unary(Unary::Negate));
+        let f_abs = make_fn(&mut m, Op::Unary(Unary::Abs));
+        let call_comp = |m: &mut Maker, func: usize, scale: f64| {
+            m.op(
+                0,
+                Op::Composite(crate::program::Composite {
+                    name: "custom.unary".into(),
+                    version: 1,
+                    attrs: vec![("scale".into(), crate::program::Setting::Float(scale))],
+                    function: func,
+                }),
+                &[x],
+                (Element::F32, &[16, 16]),
+            )
+        };
+        let c0 = call_comp(&mut m, f_neg1, 0.0);
+        let c1 = call_comp(&mut m, f_neg2, 0.0); // structurally identical to c0 -> must CSE
+        let c_neg0 = call_comp(&mut m, f_neg1, -0.0); // distinct float bits -> must NOT CSE with c0
+        let c_abs = call_comp(&mut m, f_abs, 0.0); // distinct body -> must NOT CSE with c0
+        let bar = m.value(Element::F32, &[16, 16]);
+        m.node(0, Op::Barrier, &[c0], vec![bar]);
+        let c2 = call_comp(&mut m, f_neg1, 0.0); // post-barrier -> must NOT CSE with c0
+        let c3 = call_comp(&mut m, f_neg2, 0.0); // post-barrier duplicate -> must CSE with c2
+        let mut prog = m.returns(&[c0, c1, c_neg0, c_abs, bar, c2, c3]);
+        crate::simplify::simplify(&mut prog).expect("structured CSE simplifies");
+        let main = prog.body_of(prog.main);
+        assert_eq!(main.results[0], main.results[1], "identical composite bodies must CSE");
+        assert_ne!(main.results[0], main.results[2], "+0.0 and -0.0 float attrs must not CSE");
+        assert_ne!(main.results[0], main.results[3], "distinct composite bodies must not CSE");
+        assert_ne!(main.results[0], main.results[5], "CSE must not cross Op::Barrier");
+        assert_eq!(main.results[5], main.results[6], "post-barrier identical composites must CSE");
+        let live_comps = main.nodes.iter().filter(|n| matches!(n.op, Op::Composite(_))).count();
+        assert_eq!(live_comps, 4, "expected 4 surviving composites after structured CSE (c0, c_neg0, c_abs, c2)");
+    }
 }
