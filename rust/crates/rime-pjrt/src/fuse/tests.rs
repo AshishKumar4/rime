@@ -2282,7 +2282,8 @@ fn what_is_made_of_a_fold_is_made_where_it_is_folded() {
     let program = maker.returns(&[y]);
     let (compiled, found, want) = both(&program, &mut maker.random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
-    assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert_eq!(compiled.workspace, 0, "dead intermediate fold output tanh must be elided");
     near(&found, &want, &compiled);
 }
 

@@ -1174,7 +1174,7 @@ impl Fuser<'_> {
         }
         let mut groups: Vec<Option<Group>> = pass.groups.into_iter().map(Some).collect();
         let items: Vec<Result<Work, usize>> = found.into_iter().rev().collect();
-        self.fuse_fold_into_consumers(&items, &mut groups);
+        self.fuse_fold_into_consumers(&items, &results, &mut groups);
         let mut frame_defined: HashSet<Value> = HashSet::new();
         let mut mutated_in_frame: HashSet<Value> = HashSet::new();
         let mut reads_by_value: HashMap<Value, Vec<usize>> = HashMap::new();
@@ -1316,7 +1316,12 @@ impl Fuser<'_> {
     /// emits the row-level stores once on lane 0 (`emit_stores_once`) and replays shared fold
     /// inputs from `FoldCache` across `then`, eliminating a launch and a full HBM reread without
     /// extending any input tensor lifetime.
-    fn fuse_fold_into_consumers(&self, items: &[Result<Work, usize>], groups: &mut [Option<Group>]) {
+    fn fuse_fold_into_consumers(
+        &self,
+        items: &[Result<Work, usize>],
+        frame_results: &[Value],
+        groups: &mut [Option<Group>],
+    ) {
         for fold_pos in 0..items.len() {
             let Err(g_fold) = items[fold_pos] else {
                 continue;
@@ -1381,8 +1386,9 @@ impl Fuser<'_> {
                 fold_grp.asks.iter().map(|&v| self.views.viewed(v).0).collect();
 
             let mut intervening = false;
-            let mut target: Option<(usize, Vec<At>)> = None;
-            for item in &items[(fold_pos + 1)..] {
+            let mut target: Option<(usize, usize, Vec<At>)> = None;
+            for (rel_pos, item) in items[(fold_pos + 1)..].iter().enumerate() {
+                let pos = fold_pos + 1 + rel_pos;
                 match item {
                     Ok(w) => {
                         if w.is_fence()
@@ -1451,7 +1457,7 @@ impl Fuser<'_> {
                                 && let Some(refs) = use_part.collect_target_refs(&fold_result_set, &expected_at)
                                 && !refs.is_empty()
                             {
-                                target = Some((*g_use, refs));
+                                target = Some((pos, *g_use, refs));
                             }
                         }
                         break;
@@ -1459,7 +1465,34 @@ impl Fuser<'_> {
                 }
             }
 
-            if let Some((g_use, refs)) = target {
+            if let Some((use_pos, g_use, refs)) = target {
+                let mut live_after: HashSet<Value> = frame_results
+                    .iter()
+                    .map(|&v| self.views.viewed(v).0)
+                    .filter(|r| fold_result_roots.contains(r))
+                    .collect();
+                for later in &items[(use_pos + 1)..] {
+                    match later {
+                        Ok(w) => {
+                            for &r in &w.reads {
+                                let root = self.views.viewed(r).0;
+                                if fold_result_roots.contains(&root) {
+                                    live_after.insert(root);
+                                }
+                            }
+                        }
+                        Err(g_later) => {
+                            if let Some(later_grp) = groups[*g_later].as_ref() {
+                                for &r in later_grp.asks.iter().chain(later_grp.updates.iter()) {
+                                    let root = self.views.viewed(r).0;
+                                    if fold_result_roots.contains(&root) {
+                                        live_after.insert(root);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut fold_grp = groups[g_fold].take().expect("fold group present");
                 let mut fold_part = fold_grp.parts.pop().expect("single fold part");
                 let use_grp = groups[g_use].as_mut().expect("use group present");
@@ -1475,22 +1508,32 @@ impl Fuser<'_> {
                 ofold.then = then;
                 use_part.fold = Some(ofold);
                 use_part.known.extend(fold_part.known);
-                let result_base = use_grp.results.len();
+                let mut new_result_slot: Vec<Option<usize>> = Vec::with_capacity(fold_grp.results.len());
+                for &r in &fold_grp.results {
+                    let root = self.views.viewed(r).0;
+                    if live_after.contains(&root) || !eligible_results.contains(&r) {
+                        new_result_slot.push(Some(use_grp.results.len()));
+                        use_grp.results.push(r);
+                    } else {
+                        new_result_slot.push(None);
+                    }
+                }
                 let mut stored_of: HashMap<Value, At> = HashMap::with_capacity(fold_part.stores.len());
                 for mut put in fold_part.stores {
                     let r = fold_grp.results[put.result];
                     if eligible_results.contains(&r) {
                         stored_of.insert(r, put.of.clone());
                     }
-                    put.result += result_base;
-                    use_part.stores.push(put);
+                    if let Some(slot) = new_result_slot[put.result] {
+                        put.result = slot;
+                        use_part.stores.push(put);
+                    }
                 }
                 for key in refs {
                     if let Some(fold_of) = stored_of.get(&key.0) && *fold_of != key {
                         use_part.known.insert(key, Made::Same(fold_of.clone()));
                     }
                 }
-                use_grp.results.extend(&fold_grp.results);
                 for r in &fold_grp.results {
                     use_grp.asks.remove(r);
                 }
