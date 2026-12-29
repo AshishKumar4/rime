@@ -713,25 +713,25 @@ impl Placer<'_> {
     /// The tensor that `value` is in. One of no bytes is computed by nothing.
     fn tensor(&mut self, value: Value) -> usize {
         let value = self.views.is(value);
-        if let Some(tensor) = self.of.get(&value) {
-            return *tensor;
+        if let Some((of, from)) = self.views.within.get(&value).copied() {
+            let of = self.tensor(of);
+            let (of, from) = self.tensors[of].within.map_or((of, from), |(within, at)| (within, at + from));
+            if let Some(&cached) = self.of.get(&value)
+                && self.tensors[cached].within == Some((of, from))
+            {
+                return cached;
+            }
+            let shape = self.program.values[value].clone();
+            let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
+            self.tensors[tensor].within = Some((of, from));
+            self.of.insert(value, tensor);
+            return tensor;
         }
-        let tensor = match self.views.within.get(&value).copied() {
-            Some((of, from)) => self.view(value, of, from),
-            None => self.fresh(value),
-        };
+        if let Some(&tensor) = self.of.get(&value) {
+            return tensor;
+        }
+        let tensor = self.fresh(value);
         self.of.insert(value, tensor);
-        tensor
-    }
-
-    /// A tensor for `value`, which is the bytes of `of` from byte `from`: of those of the tensor whose bytes they are,
-    /// which the caller gives where it gives that one.
-    fn view(&mut self, value: Value, of: Value, from: u64) -> usize {
-        let of = self.tensor(of);
-        let (of, from) = self.tensors[of].within.map_or((of, from), |(within, at)| (within, at + from));
-        let shape = self.program.values[value].clone();
-        let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
-        self.tensors[tensor].within = Some((of, from));
         tensor
     }
 
@@ -801,10 +801,13 @@ impl Placer<'_> {
 
     /// Gives the constants of `frame` tensors, and has nothing else of it computed anywhere yet.
     fn open(&mut self, frame: &Frame) {
-        // One that is written out more than once has new tensors each time.
-        for value in frame.work.iter().flat_map(|work| &work.writes) {
-            self.of.remove(value);
-        }
+        // One that is written out more than once has new tensors each time, including elided
+        // `within` / `same` views rooted in any value redefined by this frame.
+        let redefined: HashSet<Value> = frame.work.iter().flat_map(|work| &work.writes).copied().collect();
+        self.of.retain(|value, _| {
+            let root = self.views.viewed(*value).0;
+            !redefined.contains(value) && !redefined.contains(&root)
+        });
         for (value, constant) in frame.constants() {
             let shape = self.program.values[value].clone();
             let tensor = self.add(&shape, Some(constant), Memory::Elsewhere, Space::Device);

@@ -70,7 +70,8 @@ fn named(program: &Program, viewable: &HashSet<Value>) -> HashSet<Value> {
 }
 
 /// Whether a product of `turn`, whose counter is its argument `counter`, takes an operand that is a slice, at a place
-/// that depends on the count, of one of `viewable` (or a loop-invariant device workspace tensor feeding a hardware
+/// that resolves statically from the count (and constants) on every sliced axis and varies with the count on at least
+/// one sliced axis, of one of `viewable` (or a loop-invariant device workspace tensor feeding a hardware
 /// tensor-core/composite product), where nothing of the turn exchanges what depends on the count alone.
 fn takes_layers(
     program: &Program,
@@ -78,6 +79,7 @@ fn takes_layers(
     turn: &Body,
     counter: usize,
     viewable: &HashSet<Value>,
+    fixed: &HashMap<Value, i128>,
 ) -> bool {
     let values = &program.values;
     let counted_on = counted_on(turn, counter);
@@ -95,6 +97,34 @@ fn takes_layers(
         .flat_map(|n| n.results.iter().copied())
         .collect();
     let constants = named(program, &constants);
+    // Values in `turn` that fold to compile-time constants once `turn.args[counter]` is substituted
+    // with each iteration's literal, and the subset that actually depends on the loop counter.
+    let mut known: HashSet<Value> = fixed.keys().copied().collect();
+    known.insert(turn.args[counter]);
+    let mut varies: HashSet<Value> = HashSet::from([turn.args[counter]]);
+    for n in &turn.nodes {
+        if n.captures.is_empty()
+            && !matches!(
+                n.op,
+                Op::Exchange(_)
+                    | Op::Barrier
+                    | Op::After
+                    | Op::Send { .. }
+                    | Op::Recv { .. }
+                    | Op::PartitionId
+                    | Op::While { .. }
+                    | Op::Case { .. }
+                    | Op::Manual { .. }
+                    | Op::Composite(_)
+            )
+            && n.operands.iter().all(|of| known.contains(of))
+        {
+            known.extend(&n.results);
+            if n.operands.iter().any(|of| varies.contains(of)) {
+                varies.extend(&n.results);
+            }
+        }
+    }
     // What a value is the bytes of, through what only names them otherwise (including `Op::Barrier`
     // for provenance only; the barrier node and its ordering stay intact).
     let source = |mut value: Value| {
@@ -133,9 +163,21 @@ fn takes_layers(
     let layer = |value: Value, hw_prod: bool| match made.get(&source(value)) {
         Some(Node { op: Op::DynamicSlice, operands, results, .. }) => {
             let (of, starts) = (operands[0], &operands[1..]);
-            if !viewed_slice(&values[of], &values[results[0]].dims)
-                || !starts.iter().any(|start| counted_on.contains(start))
-            {
+            let of_dims = &values[of].dims;
+            let res_dims = &values[results[0]].dims;
+            if !viewed_slice(&values[of], res_dims) {
+                return false;
+            }
+            let mut any_varying = false;
+            for (dim, &start) in starts.iter().enumerate() {
+                if res_dims[dim] != of_dims[dim] {
+                    if !known.contains(&start) {
+                        return false;
+                    }
+                    any_varying |= varies.contains(&start);
+                }
+            }
+            if !any_varying {
                 return false;
             }
             if viewable.contains(&of) {
@@ -162,7 +204,7 @@ fn takes_layers(
 /// stack is. Its extents are the whole of `of`'s past the innermost one that is not, and one before that.
 fn viewed_slice(of: &Shape, sizes: &[u64]) -> bool {
     let Some(cut) = (0..of.dims.len()).rfind(|dim| sizes[*dim] != of.dims[*dim]) else {
-        return true;
+        return false;
     };
     // A nonempty row-major slice preserves order. Its layout must cover
     // consecutive elements, and every shift of the innermost variable
@@ -258,13 +300,14 @@ fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Valu
     let Op::While { condition, body } = node.op else {
         return false;
     };
-    let Some(Counted { nth: slot, first, step, turns }) = counted(program, (condition, body), &node.operands, &constants(program))
+    let fixed = constants(program);
+    let Some(Counted { nth: slot, first, step, turns }) = counted(program, (condition, body), &node.operands, &fixed)
     else {
         return false;
     };
     let turn = &program.bodies[body];
     if turns != 1
-        && !takes_layers(program, &node, turn, slot, viewable)
+        && !takes_layers(program, &node, turn, slot, viewable, &fixed)
         && !builds_sliced_stacks(program, at, &node, turn, slot, u64::from(turns))
     {
         return false;
