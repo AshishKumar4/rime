@@ -515,6 +515,15 @@ pub fn emit_gated_read_ptx_with_facts(
     );
 
     let mut body = Vec::with_capacity(256);
+    let emit_streams_prologue_reg = |body: &mut Vec<String>, prog: &Program, reg: &str| {
+        let outs = emit_program_at(
+            body, prog, RowHookRole::Formed, &[reg], "%r_row", "%r_cflat", "%r_rows", "%r_wcols",
+            spec.accurate,
+        );
+        if let Some(res_reg) = outs.first() {
+            crate::codegen::hooks::emit::emit_round(body, prog.outputs()[0].dtype, res_reg, reg);
+        }
+    };
     body.push("// Stage 4 fused hyper-connection gated read".into());
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -699,25 +708,7 @@ pub fn emit_gated_read_ptx_with_facts(
                         body.push("add.u32 %r_cflat, %r_cflat, 1;".into());
                     }
                     let reg = format!("%f_vs{e}");
-                    let outs = emit_program_at(
-                        body,
-                        prog,
-                        RowHookRole::Formed,
-                        &[reg.as_str()],
-                        "%r_row",
-                        "%r_cflat",
-                        "%r_rows",
-                        "%r_wcols",
-                        spec.accurate,
-                    );
-                    if let Some(res_reg) = outs.first() {
-                        crate::codegen::hooks::emit::emit_round(
-                            body,
-                            prog.outputs()[0].dtype,
-                            res_reg,
-                            &reg,
-                        );
-                    }
+                    emit_streams_prologue_reg(body, prog, &reg);
                 }
             }
         };
@@ -988,25 +979,7 @@ pub fn emit_gated_read_ptx_with_facts(
     let emit_streams_prologue = |body: &mut Vec<String>| {
         if let Some(prog) = hooks.streams_prologue {
             body.push("mad.lo.u32 %r_cflat, %r_s, %r_cols, %r_col;".into());
-            let outs = emit_program_at(
-                body,
-                prog,
-                RowHookRole::Formed,
-                &["%f_st"],
-                "%r_row",
-                "%r_cflat",
-                "%r_rows",
-                "%r_wcols",
-                spec.accurate,
-            );
-            if let Some(res_reg) = outs.first() {
-                crate::codegen::hooks::emit::emit_round(
-                    body,
-                    prog.outputs()[0].dtype,
-                    res_reg,
-                    "%f_st",
-                );
-            }
+            emit_streams_prologue_reg(body, prog, "%f_st");
         }
     };
 

@@ -3742,7 +3742,7 @@ mod tests {
         assert!(matches!(norm.payload, CompiledKernelPayload::Ptx(ref p) if p.contains(&norm.entry_symbol)));
 
         // 1b. Narrow gated RMSNorm forward (BF16 [133120, 128], weight BF16 [128], gate BF16 [133120, 128])
-        //     must lower to the zero-SMEM multi-row warp-per-row kernel (<= 256 threads, zero bar.sync).
+        //     must lower to the zero-SMEM multi-row warp-per-row kernel (64..=512 threads, zero bar.sync).
         let narrow_gated = plan_and_compile(
             COMPOSITE_ROW_NORM_FWD,
             vec![
@@ -3764,7 +3764,7 @@ mod tests {
         assert!(narrow_gated.entry_symbol.starts_with("rime_rows_rmsnorm_fwd_bf16_"), "{}", narrow_gated.entry_symbol);
         assert_ne!(narrow_gated.entry_symbol, norm.entry_symbol);
         assert_eq!(narrow_gated.shared_memory_bytes, 0);
-        assert!((32..=256).contains(&narrow_gated.block_dims[0]), "{:?}", narrow_gated.block_dims);
+        assert!((64..=512).contains(&narrow_gated.block_dims[0]), "{:?}", narrow_gated.block_dims);
         let warps = narrow_gated.block_dims[0] / 32;
         assert_eq!(narrow_gated.grid_dims, [133_120u32.div_ceil(warps), 1, 1]);
         assert!(matches!(narrow_gated.payload, CompiledKernelPayload::Ptx(ref p) if !p.contains("bar.sync")));

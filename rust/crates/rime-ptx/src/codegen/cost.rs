@@ -14,7 +14,7 @@ use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
 use rime_facts::quote::{quote, rank_key, sku_of};
 use rime_facts::work::{
-    Chain, PricedTarget, Work, launch_seconds, launch_seconds_with_grid, mode_work_field,
+    Chain, PricedTarget, Work, launch_seconds, launch_seconds_with_slots, mode_work_field,
     multiplied, nvfp4_product_depths, units,
 };
 
@@ -138,7 +138,6 @@ type LaunchScoreEntry = (
     Option<rime_facts::work::Serial>,
     f64,
     Option<i64>,
-    Option<i64>,
 );
 
 fn score_launches_with_slots<F, E>(
@@ -154,18 +153,9 @@ where
     let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
     let mut analytic = 0.0;
     let mut launches = Vec::with_capacity(entries.len());
-    for (work, (programs, resident, threads, shared), live_regs, feature_programs, serial, issue_ilp, wave_slots, dispatched_ctas) in entries {
+    for (work, (programs, resident, threads, shared), live_regs, feature_programs, serial, issue_ilp, wave_slots) in entries {
         let warps = f64::from(*threads) / 32.0;
-        analytic += launch_seconds_with_grid(
-            work,
-            *programs,
-            &target,
-            *resident,
-            warps * *issue_ilp,
-            *serial,
-            *wave_slots,
-            *dispatched_ctas,
-        );
+        analytic += launch_seconds_with_slots(work, *programs, &target, *resident, warps * *issue_ilp, *serial, *wave_slots);
         let (programs, resident) = (feature_programs.unsigned_abs(), resident.unsigned_abs());
         launches.push(LaunchFeatureInput {
             work: work.clone(),
@@ -191,7 +181,7 @@ where
 {
     let expanded: Vec<_> = entries
         .iter()
-        .map(|(w, g, regs, fp, ser, ilp)| (w.clone(), *g, *regs, *fp, *ser, *ilp, None, None))
+        .map(|(w, g, regs, fp, ser, ilp)| (w.clone(), *g, *regs, *fp, *ser, *ilp, None))
         .collect();
     score_launches_with_slots(facts, family, &expanded, scorer)
 }
@@ -207,9 +197,9 @@ where
 {
     let expanded: Vec<_> = entries
         .iter()
-        .map(|(w, g, regs)| (w.clone(), *g, *regs, g.0, None, 1.0, None, Some(g.0)))
+        .map(|(w, g, regs)| (w.clone(), *g, *regs, g.0, None, 1.0))
         .collect();
-    score_launches_with_slots(facts, family, &expanded, scorer)
+    score_launches_with_features(facts, family, &expanded, scorer)
 }
 
 fn zero_fill_launch(bytes: f64, facts: &NvidiaTargetFacts) -> (Work, LaunchGeometry, u32) {
@@ -2984,7 +2974,7 @@ fn product_price_inner<E>(
     let seconds = score_launches_with_slots(
         facts,
         "gemm",
-        &[(work, geometry, 0, geometry.0, None, 1.0, wave_slots, None)],
+        &[(work, geometry, 0, geometry.0, None, 1.0, wave_slots)],
         scorer,
     )
     .map_err(GemmPlanError::Legalize)?;
@@ -7345,7 +7335,6 @@ mod tests {
         GemmEpilogue, GemmGatherMode, GemmOutputDType, derive_gemm_plan,
     };
     use rime_facts::TargetSm;
-    use rime_facts::work::launch_seconds_with_slots;
 
     fn request(m: u32, n: u32, k: u32) -> GemmPlanRequest {
         GemmPlanRequest {
@@ -9196,18 +9185,10 @@ mod tests {
         assert!(bias_fwd.single_reg_at_cols(132));
         assert!(!bias_fwd.single_reg_at_cols(130));
         let gr_spec = GatedReadSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::Bf16,
-            up_dtype: ReductionIoDType::Bf16,
-            out_dtype: ReductionIoDType::Bf16,
-            ways: 4,
-            run_cols: 0,
-            backward: false,
-            has_other: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block: 0,
-            row_width_hint: 0,
+            target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16, out_dtype: ReductionIoDType::Bf16,
+            ways: 4, run_cols: 0, backward: false, has_other: false,
+            accurate: false, uses_pdl: false, threads_per_block: 0, row_width_hint: 0,
         };
         let gr_bwd_spec = GatedReadSpec { backward: true, ..gr_spec };
         let gr_bare_opts = GatedReadPriceOpts::default();
