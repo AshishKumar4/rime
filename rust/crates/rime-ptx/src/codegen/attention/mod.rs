@@ -7300,7 +7300,6 @@ fn build_blackwell_tcgen05_attn_kernel(
             ]);
         }
     } else if in_regs {
-        surface::emit_span_bits(&mut body, spec, "0", "%r_kv", None);
         for chunk in 0..chunks {
             body.extend([
                 format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * 16),
@@ -7310,6 +7309,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 ),
             ]);
         }
+        surface::emit_span_bits(&mut body, spec, "0", "%r_kv", None);
         body.push("tcgen05.wait::ld.sync.aligned;".into());
         if fused_scale {
             body.push("@%p_pos_scale bra L_SM_PS_DONE;".into());
@@ -7350,13 +7350,13 @@ fn build_blackwell_tcgen05_attn_kernel(
             "L_SM_P1_LOOP:".into(),
             ".pragma \"nounroll\";".into(),
         ]);
-        surface::emit_key_terms_ahead_words(&mut body, spec, "%r_chunk_kv", 1);
-        surface::emit_span_bits_words(&mut body, spec, "0", "%r_chunk_kv", None, 1);
         body.extend([
             "tcgen05.wait::st.sync.aligned;".into(),
             format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_s")),
-            "tcgen05.wait::ld.sync.aligned;".into(),
         ]);
+        surface::emit_key_terms_ahead_words(&mut body, spec, "%r_chunk_kv", 1);
+        surface::emit_span_bits_words(&mut body, spec, "0", "%r_chunk_kv", None, 1);
+        body.push("tcgen05.wait::ld.sync.aligned;".into());
         for c in 0..16 {
             score(&mut body, &format!("%f_s{c}"), "%r_chunk_kv", c, true, false);
         }
