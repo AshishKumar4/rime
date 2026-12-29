@@ -1229,7 +1229,8 @@ fn value_feeds_only_region(
 
 /// Returns whether `sv` is a private external side operand whose unabsorbed producer would stay
 /// register-fused inside XLA's elementwise fusion rather than being materialized in DRAM (an
-/// elementwise compute op, or an expanding broadcast, reachable through private view ops whose
+/// elementwise compute op, expanding broadcast, non-identity slice, multi-input concatenate, iota,
+/// or loop-fusable gather/dynamic-slice/pad/reverse reachable through private view ops whose
 /// values feed ONLY `replaced_set`).
 fn is_private_fusable_side(
     graph: &Graph,
@@ -1270,6 +1271,43 @@ fn is_private_fusable_side(
                     return false;
                 }
                 cur = src;
+            }
+            Op::Slice { starts, limits, strides } => {
+                let src = node.operands[0];
+                let is_identity = starts.iter().all(|&s| s == 0)
+                    && strides.iter().all(|&s| s == 1)
+                    && limits == &graph.value_shape(src).dims;
+                if !is_identity {
+                    return true;
+                }
+                if !value_feeds_only_region(graph, index, src, replaced_set, only_region_memo) {
+                    return false;
+                }
+                cur = src;
+            }
+            Op::Concatenate { .. } => {
+                let mut nonempty = node
+                    .operands
+                    .iter()
+                    .copied()
+                    .filter(|&op| graph.value_shape(op).num_elements() != Some(0));
+                let first = nonempty.next();
+                if nonempty.next().is_some() {
+                    return true;
+                }
+                let Some(src) = first else {
+                    return false;
+                };
+                if !value_feeds_only_region(graph, index, src, replaced_set, only_region_memo) {
+                    return false;
+                }
+                cur = src;
+            }
+            Op::Iota { .. } => return true,
+            Op::Opaque { opcode }
+                if matches!(opcode.as_str(), "gather" | "dynamic-slice" | "pad" | "reverse") =>
+            {
+                return true;
             }
             Op::Constant(_) => return false,
             op if op.is_elementwise() => return true,
