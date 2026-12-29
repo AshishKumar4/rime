@@ -2135,6 +2135,7 @@ mod tests {
             ("slice", false),
             ("concat", false),
             ("iota", false),
+            ("identity_slice_over_gather", false),
             ("identity_slice", true),
             ("singleton_concat", true),
             ("param", true),
@@ -2191,6 +2192,20 @@ mod tests {
                         ).1[0]
                     }
                     "iota" => g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(Dtype::F32, [128, 256])]).1[0],
+                    "identity_slice_over_gather" => {
+                        let tbl = param(&[4, 256], Dtype::F32);
+                        let idx = param(&[128], Dtype::S32);
+                        let raw = g.push_node(
+                            Op::Opaque { opcode: "gather".into() },
+                            vec![tbl, idx],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0];
+                        g.push_node(
+                            Op::Slice { starts: vec![0, 0], limits: vec![128, 256], strides: vec![1, 1] },
+                            vec![raw],
+                            vec![Shape::new(Dtype::F32, [128, 256])],
+                        ).1[0]
+                    }
                     "identity_slice" => {
                         let src = param(&[128, 256], Dtype::F32);
                         g.push_node(
