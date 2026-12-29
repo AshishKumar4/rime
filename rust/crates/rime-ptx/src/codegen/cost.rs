@@ -4735,9 +4735,9 @@ fn rank_dense_gemm_tiles_pass(
                     if req.requested_tile_k > 0 {
                         vec![req.requested_tile_k]
                     } else if req.k >= 128 {
-                        vec![32, 64, 128]
+                        vec![64, 128]
                     } else if req.k >= 64 {
-                        vec![32, 64]
+                        vec![64]
                     } else {
                         vec![32]
                     }
