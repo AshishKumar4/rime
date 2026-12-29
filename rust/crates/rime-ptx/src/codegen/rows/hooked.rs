@@ -504,11 +504,45 @@ pub(crate) fn emit_store_rowsum_output(
     slot: u32,
     streams: u32,
 ) {
+    emit_store_rowsum_at(body, out_idx, value, dtype, row, slot, None, streams);
+}
+
+/// Stores `value` as `dtype` to extra output `out_idx` at `(row, base_slot + lane_reg)` in a
+/// `[_, streams]` buffer, letting warp-0 lanes write up to 32 contiguous row-sums convergently.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_store_rowsum_lane(
+    body: &mut Vec<String>,
+    out_idx: usize,
+    value: &str,
+    dtype: Dtype,
+    row: &str,
+    base_slot: u32,
+    lane_reg: &str,
+    streams: u32,
+) {
+    emit_store_rowsum_at(body, out_idx, value, dtype, row, base_slot, Some(lane_reg), streams);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_store_rowsum_at(
+    body: &mut Vec<String>,
+    out_idx: usize,
+    value: &str,
+    dtype: Dtype,
+    row: &str,
+    slot: u32,
+    lane_reg: Option<&str>,
+    streams: u32,
+) {
     let base = format!("{OUTPUT_REG}{out_idx}");
     body.push(format!("cvt.u64.u32 %hkd0, {row};"));
     body.push(format!("mul.lo.u64 %hkd0, %hkd0, {streams};"));
     if slot > 0 {
         body.push(format!("add.u64 %hkd0, %hkd0, {slot};"));
+    }
+    if let Some(lane) = lane_reg {
+        body.push(format!("cvt.u64.u32 %hkd1, {lane};"));
+        body.push("add.u64 %hkd0, %hkd0, %hkd1;".into());
     }
     body.push(format!("mul.lo.u64 %hkd0, %hkd0, {};", dtype.bytes()));
     body.push(format!("add.u64 %hkd0, %hkd0, {base};"));
