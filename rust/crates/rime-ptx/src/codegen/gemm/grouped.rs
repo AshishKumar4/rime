@@ -1477,7 +1477,10 @@ fn build_gmm_hopper(
     body.push("L_CONSUMER:".into());
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
-    body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
+    let a_cwg_reg = (consumer_wgs > 1 && cwg_a_stride_bytes > 0).then_some("%r_cwg_a");
+    if a_cwg_reg.is_some() {
+        body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
+    }
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -1577,7 +1580,7 @@ fn build_gmm_hopper(
             })
             .collect();
         crate::codegen::ir::emit_smem_desc_steps(
-            body, sbase, Some("%r_cwg_a"), (desc_a, desc_w), &offsets, |body, _, da, db| {
+            body, sbase, a_cwg_reg, (desc_a, desc_w), &offsets, |body, _, da, db| {
                 body.push(format_hopper_wgmma_ss_inst_major(
                     req.dtype, tile_n, wk, &acc_tuple, da, db, (false, b_kn_swz.is_some()),
                 ));
@@ -5762,7 +5765,10 @@ fn build_tgmm_hopper(
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
     body.push("sub.u32 %r_tid, %r_tid, 128;".into());
     body.push("shr.u32 %r_cwg, %r_tid, 7;".into());
-    body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
+    let a_cwg_reg = (consumer_wgs > 1 && cwg_a_stride_bytes > 0).then_some("%r_cwg_a");
+    if a_cwg_reg.is_some() {
+        body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
+    }
     if let Some(ep) = tgmm_ep {
         body.push("shr.u32 %r_w4, %r_twg, 5;".into());
         body.push("and.b32 %r_ln, %r_twg, 31;".into());
@@ -5813,7 +5819,7 @@ fn build_tgmm_hopper(
                 })
                 .collect();
             crate::codegen::ir::emit_smem_desc_steps(
-                body, sbase, Some("%r_cwg_a"), (desc_a, desc_b), &offsets, |body, _, da, db| {
+                body, sbase, a_cwg_reg, (desc_a, desc_b), &offsets, |body, _, da, db| {
                     body.push(format_hopper_wgmma_ss_inst_major(
                         req.dtype, tile_n, wk, &acc_tuple, da, db, (mn, mn),
                     ));

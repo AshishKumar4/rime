@@ -580,9 +580,11 @@ pub(crate) fn emit_smem_desc_offset<'a>(
     }
 }
 
-/// Builds uniform stage-base descriptors (`%rd_da_base`, `%rd_db_base`) once from `base_reg`
-/// (+ optional `a_extra`, e.g. `%r_cwg_a`), then calls `emit_step(body, idx, da_reg, db_reg)`
-/// for every `(a_off, b_off)` pair using one uniform `add.u64` offset per distinct operand offset.
+/// Builds uniform stage-base descriptors once from `base_reg` (+ optional `a_extra`, e.g.
+/// `%r_cwg_a`), then calls `emit_step(body, idx, da_reg, db_reg)` for every `(a_off, b_off)` pair.
+/// Monotonically non-decreasing operand sequences step `%rd_da`/`%rd_db` in place (`add.u64`)
+/// without holding separate `%rd_da_base`/`%rd_db_base` live across the MMA loop; non-monotonic
+/// multi-panel sequences retain the stage base register and offset from it.
 pub(crate) fn emit_smem_desc_steps(
     body: &mut Vec<String>,
     base_reg: &str,
@@ -591,29 +593,48 @@ pub(crate) fn emit_smem_desc_steps(
     offsets: &[(u32, u32)],
     mut emit_step: impl FnMut(&mut Vec<String>, u32, &str, &str),
 ) {
+    let a_mono = offsets.windows(2).all(|w| w[1].0 >= w[0].0);
+    let b_mono = offsets.windows(2).all(|w| w[1].1 >= w[0].1);
     let a_base = offsets.iter().map(|&(a, _)| a).min().unwrap_or(0);
     let b_base = offsets.iter().map(|&(_, b)| b).min().unwrap_or(0);
-    emit_smem_desc_base(body, "%rd_da_base", "%r_da", base_reg, a_extra, a_base, templates.0);
-    emit_smem_desc_base(body, "%rd_db_base", "%r_db", base_reg, None, b_base, templates.1);
+    let a_reg_base = if a_mono { "%rd_da" } else { "%rd_da_base" };
+    let b_reg_base = if b_mono { "%rd_db" } else { "%rd_db_base" };
+    emit_smem_desc_base(body, a_reg_base, "%r_da", base_reg, a_extra, a_base, templates.0);
+    emit_smem_desc_base(body, b_reg_base, "%r_db", base_reg, None, b_base, templates.1);
+    let (mut cur_a, mut cur_b) = (a_base, b_base);
     let (mut prev_da, mut prev_db) = (None, None);
+    let step_desc = |body: &mut Vec<String>,
+                     mono: bool,
+                     off: u32,
+                     base: u32,
+                     cur: &mut u32,
+                     prev: &mut Option<u32>,
+                     reg: &'static str,
+                     base_reg: &'static str|
+     -> &'static str {
+        if mono {
+            let step = off - *cur;
+            if step != 0 {
+                *cur = off;
+                emit_smem_desc_offset(body, reg, reg, step)
+            } else {
+                reg
+            }
+        } else {
+            let delta = off - base;
+            if delta == 0 {
+                base_reg
+            } else if *prev == Some(delta) {
+                reg
+            } else {
+                *prev = Some(delta);
+                emit_smem_desc_offset(body, reg, base_reg, delta)
+            }
+        }
+    };
     for (idx, &(a_off, b_off)) in offsets.iter().enumerate() {
-        let (a_delta, b_delta) = (a_off - a_base, b_off - b_base);
-        let da = if a_delta == 0 {
-            "%rd_da_base"
-        } else if prev_da == Some(a_delta) {
-            "%rd_da"
-        } else {
-            prev_da = Some(a_delta);
-            emit_smem_desc_offset(body, "%rd_da", "%rd_da_base", a_delta)
-        };
-        let db = if b_delta == 0 {
-            "%rd_db_base"
-        } else if prev_db == Some(b_delta) {
-            "%rd_db"
-        } else {
-            prev_db = Some(b_delta);
-            emit_smem_desc_offset(body, "%rd_db", "%rd_db_base", b_delta)
-        };
+        let da = step_desc(body, a_mono, a_off, a_base, &mut cur_a, &mut prev_da, "%rd_da", "%rd_da_base");
+        let db = step_desc(body, b_mono, b_off, b_base, &mut cur_b, &mut prev_db, "%rd_db", "%rd_db_base");
         emit_step(body, idx as u32, da, db);
     }
 }
