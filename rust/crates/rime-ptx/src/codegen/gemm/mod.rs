@@ -17827,6 +17827,293 @@ mod tests {
     }
 
     #[test]
+    fn smem_descriptors_advance_via_add_u64_and_acc_pred_is_uniform() {
+        use std::collections::{HashMap, HashSet};
+        use crate::codegen::inst::{Operand, PtxInst, PtxStmt, Reg, ScalarOp, SpecialReg, Tcgen05A, WgmmaA};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid, run_ptx_grid_3d,
+        };
+
+        // Trace actual MMA descriptor operands to their defining base `or.b64` + literal `add.u64`
+        // deltas, and transitively taint registers from `%tid.*` to verify `tcgen05` `%p_acc`
+        // predicates are non-empty and lane-uniform.
+        let assert_u64_step_and_uniform_acc = |label: &str, kern: &GeneratedKernel, expect_delta_16b: &[(u64, u64)]| {
+            let stmts = kern.module.kernels[0]
+                .body
+                .stmts()
+                .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
+            let mut tid_dep: HashSet<Reg> = HashSet::new();
+            let mut desc_def: HashMap<Reg, (Reg, u64)> = HashMap::new();
+            let mut base_builds = 0usize;
+            let mut observed_deltas: Vec<(u64, u64)> = Vec::new();
+            let mut acc_pred_defs: HashMap<Reg, Vec<bool>> = HashMap::new();
+            let mut mma_acc_preds: Vec<Reg> = Vec::new();
+
+            for stmt in stmts {
+                let PtxStmt::Op { inst, .. } = stmt else { continue };
+                match inst {
+                    PtxInst::Scalar { op, dst, srcs } => {
+                        let reads_tid = srcs.iter().any(|s| match s {
+                            Operand::Special(SpecialReg::Tid(_)) => true,
+                            Operand::Reg(r) => tid_dep.contains(r),
+                            _ => false,
+                        });
+                        if reads_tid {
+                            tid_dep.insert(dst.clone());
+                        }
+                        if matches!(op, ScalarOp::SetpEqU32 | ScalarOp::SetpNeU32) {
+                            acc_pred_defs.entry(dst.clone()).or_default().push(reads_tid);
+                        }
+                        match (op, srcs.as_slice()) {
+                            (ScalarOp::OrB64, [_, Operand::Imm(imm)]) if imm.bits() > 0xFFFF => {
+                                base_builds += 1;
+                                desc_def.insert(dst.clone(), (dst.clone(), 0));
+                            }
+                            (ScalarOp::AddU64, [Operand::Reg(base), Operand::Imm(imm)]) => {
+                                if let Some((root, prev)) = desc_def.get(base).cloned() {
+                                    desc_def.insert(dst.clone(), (root, prev + imm.bits()));
+                                }
+                            }
+                            _ => {
+                                desc_def.remove(dst);
+                            }
+                        }
+                    }
+                    PtxInst::Tcgen05Mma { a: Tcgen05A::Desc(a_reg), b: b_reg, accumulate, .. } => {
+                        let (_, da) = desc_def
+                            .get(a_reg)
+                            .unwrap_or_else(|| panic!("{label}: tcgen05 A desc {a_reg} lacks base+add.u64 def"));
+                        let (_, db) = desc_def
+                            .get(b_reg)
+                            .unwrap_or_else(|| panic!("{label}: tcgen05 B desc {b_reg} lacks base+add.u64 def"));
+                        observed_deltas.push((*da, *db));
+                        let Operand::Reg(pred) = accumulate else {
+                            panic!("{label}: tcgen05 accumulate must be a predicate register");
+                        };
+                        mma_acc_preds.push(pred.clone());
+                    }
+                    PtxInst::WgmmaMma { a: WgmmaA::Desc(a_reg), b: b_reg, .. } => {
+                        let (_, da) = desc_def
+                            .get(a_reg)
+                            .unwrap_or_else(|| panic!("{label}: wgmma A desc {a_reg} lacks base+add.u64 def"));
+                        let (_, db) = desc_def
+                            .get(b_reg)
+                            .unwrap_or_else(|| panic!("{label}: wgmma B desc {b_reg} lacks base+add.u64 def"));
+                        observed_deltas.push((*da, *db));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                observed_deltas.as_slice(),
+                expect_delta_16b,
+                "{label}: MMA descriptor 16B-unit offsets mismatch"
+            );
+            assert!(
+                base_builds == 2,
+                "{label}: expected 2 stage-base descriptor builds (A and B), got {base_builds}"
+            );
+            if !mma_acc_preds.is_empty() {
+                for pred in &mma_acc_preds {
+                    let defs = acc_pred_defs
+                        .get(pred)
+                        .unwrap_or_else(|| panic!("{label}: missing setp definition for {pred}"));
+                    assert!(
+                        !defs.is_empty() && defs.iter().all(|&d| !d),
+                        "{label}: accumulate predicate {pred} transitively depends on %tid.*: {defs:?}"
+                    );
+                }
+            }
+        };
+
+        let base = base_stage4_req();
+        // BF16 `tile_k=64` (128B row, B128 swizzle): 4 K-subtiles of 16 elems (32B = 2 units of 16B).
+        let bf16_k64_deltas = [(0u64, 0u64), (2, 2), (4, 4), (6, 6)];
+        for (tag, target) in [("sm103", TargetSm::Sm103a), ("sm90", TargetSm::Sm90a)] {
+            let mut facts = NvidiaTargetFacts::for_sm(target).unwrap();
+            facts.multiprocessors = 4;
+            let dense_req = GemmPlanRequest {
+                m: 128, n: 64, k: 192, persistent: true,
+                requested_tile_m: if target == TargetSm::Sm90a { 64 } else { 128 },
+                requested_tile_n: 64, requested_tile_k: 64, requested_stages: 2, requested_splits: 1,
+                ..base
+            };
+            let dspec = Stage4GemmSpec {
+                target_sm: target, req: dense_req, b_kn: false, b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false,
+            };
+            let dplan = plan_stage4_gemm_with_facts(dspec, facts).unwrap().launch_plan.unwrap();
+            let dkern = emit_stage4_gemm_ptx_with_facts(dspec, facts).unwrap();
+            assert_u64_step_and_uniform_acc(&format!("{tag}_dense"), &dkern, &bf16_k64_deltas);
+
+            // Real multi-stage (`K=192 > 2*64`) execution with distinct weights per 16-elem K-subtile
+            // and stage so any miscomputed descriptor delta or stage wrap fails exact output equality.
+            let (m, n, k) = (128usize, 64usize, 192usize);
+            let mut a = vec![0.0f32; m * k];
+            let mut b = vec![0.0f32; n * k];
+            for r in 0..m {
+                for kk in 0..k {
+                    let sub = (kk / 16) as f32;
+                    a[r * k + kk] = if (r + kk) % 7 == 0 { (sub + 1.0) * 0.125 } else { 0.0 };
+                }
+            }
+            for c in 0..n {
+                for kk in 0..k {
+                    let st = (kk / 64) as f32;
+                    let sub = ((kk / 16) % 4) as f32;
+                    b[c * k + kk] = if (c * 3 + kk) % 5 == 0 { (st * 2.0 + sub - 3.0) * 0.25 } else { 0.0 };
+                }
+            }
+            let dres = run_ptx_grid(
+                &dkern.ptx_text, [dplan.active_ctas, 1], dkern.threads_per_block, dkern.smem_bytes,
+                &[
+                    ("tmap_a", tma_in_bound(&dkern, 0, 0, m as u32, k as u32, 2)),
+                    ("tmap_b", tma_in_bound(&dkern, 1, 1, n as u32, k as u32, 2)),
+                    out_bound(&dkern, 2, m as u32, n as u32, 2),
+                    ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
+            );
+            let dgot = read_bf16s(&dres.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let want = bf16_to_f32(f32_to_bf16((0..k).map(|kk| a[r * k + kk] * b[c * k + kk]).sum()));
+                    assert_eq!(dgot[r * n + c].to_bits(), want.to_bits(), "{tag}_dense ({r},{c})");
+                }
+            }
+
+            let gmm_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm, m: 256, n: 256, k: 256, groups: 4,
+                requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
+                requested_stages: 2, requested_splits: 1, ..base
+            };
+            assert_u64_step_and_uniform_acc(
+                &format!("{tag}_gmm"),
+                &emit_grouped_gmm_ptx_with_facts(
+                    GroupedGemmSpec {
+                        target_sm: target, req: gmm_req, b_kn: false, b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false, round_pre_act: false,
+                    },
+                    facts,
+                ).unwrap(),
+                &bf16_k64_deltas,
+            );
+            let tgmm_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm, output_dtype: GemmOutputDType::F32, ..gmm_req
+            };
+            // MN-major TGMM BF16 (`tile_m=128, tile_n=128, tile_k=64`, B128 `128B` atoms):
+            // each `k_unit=16` subtile advances `16 * 128 / 16 = 128` 16B-units.
+            let tgmm_mn_deltas = [(0u64, 0u64), (128, 128), (256, 256), (384, 384)];
+            assert_u64_step_and_uniform_acc(
+                &format!("{tag}_tgmm"),
+                &emit_grouped_tgmm_ptx_with_facts(
+                    GroupedGemmSpec {
+                        target_sm: target, req: tgmm_req, b_kn: false, b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false, round_pre_act: false,
+                    },
+                    facts,
+                ).unwrap(),
+                &tgmm_mn_deltas,
+            );
+            assert_u64_step_and_uniform_acc(
+                &format!("{tag}_linear_ce"),
+                &super::linear_ce::emit_linear_ce_fwd_ptx_with_facts(
+                    super::linear_ce::LinearCeSpec {
+                        target_sm: target,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::LinearCe, output_dtype: GemmOutputDType::F32,
+                            m: 128, n: 256, k: 256, persistent: false,
+                            requested_tile_k: 64, requested_stages: 2, requested_splits: 1, ..base
+                        },
+                        round_logits: false, emit_best: false, keep_oob_logsumexp: false, store_logits: false,
+                    },
+                    facts,
+                ).unwrap(),
+                &bf16_k64_deltas,
+            );
+            let bspec = super::specialized::BatchedGemmSpec {
+                target_sm: target, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain, batch: 2, m: 128, n: 64, k: 192,
+                a_km: false, b_kn: false, accumulate: false, uses_pdl: false, accurate: false,
+            };
+            let bplan = super::specialized::plan_batched_gemm_with_facts(bspec, facts).unwrap().launch_plan.unwrap();
+            let bkern = super::specialized::emit_batched_gemm_ptx_with_facts(bspec, facts).unwrap();
+            let b_atom = super::staging::stage_atom_bytes(MmaDType::Bf16, bplan.swizzle, bplan.tile_k);
+            let b_ksubs = bplan.tile_k / 16;
+            let batched_deltas: Vec<(u64, u64)> = (0..b_ksubs)
+                .map(|ks| {
+                    let da = crate::codegen::tma::tma_atom_subtile_offset(bplan.tile_m, b_atom, 32, ks) / 16;
+                    let db = crate::codegen::tma::tma_atom_subtile_offset(bplan.tile_n, b_atom, 32, ks) / 16;
+                    (u64::from(da), u64::from(db))
+                })
+                .collect();
+            assert_u64_step_and_uniform_acc(&format!("{tag}_batched"), &bkern, &batched_deltas);
+            let (bm, bn, bk, batch) = (128usize, 64usize, 192usize, 2usize);
+            let ba: Vec<f32> = (0..batch * bm * bk)
+                .map(|i| if i % 7 == 0 { (((i / 16) % 5) as f32 - 2.0) * 0.25 } else { 0.0 })
+                .collect();
+            let bb: Vec<f32> = (0..batch * bn * bk)
+                .map(|i| if i % 5 == 0 { (((i / 16) % 7) as f32 - 3.0) * 0.25 } else { 0.0 })
+                .collect();
+            let a_exp = bkern.formal_abi.tma_expectations[0];
+            let b_exp = bkern.formal_abi.tma_expectations[1];
+            let bres = run_ptx_grid_3d(
+                &bkern.ptx_text,
+                [bn.div_ceil(bplan.tile_n as usize) as u32, bm.div_ceil(bplan.tile_m as usize) as u32, batch as u32],
+                bkern.threads_per_block,
+                bkern.smem_bytes,
+                &[
+                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle)),
+                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: b_exp.box_dim[1], box_cols: b_exp.box_dim[0], elem_bytes: 2 }), b_exp.swizzle)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_batch", ParamVal::U32(batch as u32)), ("p_m", ParamVal::U32(bm as u32)),
+                    ("p_n", ParamVal::U32(bn as u32)), ("p_k", ParamVal::U32(bk as u32)),
+                ],
+                vec![bf16_bytes(&ba), bf16_bytes(&bb), vec![0u8; batch * bm * bn * 2]],
+            );
+            let bgot = read_bf16s(&bres.buffers[2]);
+            for bi in 0..batch {
+                for r in 0..bm {
+                    for c in 0..bn {
+                        let dot: f32 = (0..bk)
+                            .map(|kk| ba[(bi * bm + r) * bk + kk] * bb[(bi * bn + c) * bk + kk])
+                            .sum();
+                        let want = bf16_to_f32(f32_to_bf16(dot));
+                        let idx = (bi * bm + r) * bn + c;
+                        assert_eq!(bgot[idx].to_bits(), want.to_bits(), "{tag}_batched b={bi} ({r},{c})");
+                    }
+                }
+            }
+        }
+        // Blackwell `tcgen05` weight-only NVFP4 (`tile_k=128` -> 8 K-subtiles of 16 elems, 2-atom B128).
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let wo_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm, scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                m: 128, n: 128, k: 256, groups: 4, persistent: true,
+                requested_tile_n: 128, requested_tile_k: 128, requested_stages: 2, ..base
+            },
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false, round_pre_act: false,
+        };
+        let wo_plan = plan_grouped_gmm_with_facts(wo_spec, sm103).unwrap().launch_plan.unwrap();
+        let wo_kern = emit_grouped_gmm_ptx_with_facts(wo_spec, sm103).unwrap();
+        let wo_a_atom = u64::from(wo_plan.tile_n * 128 / 16);
+        let wo_b_atom = u64::from(wo_plan.tile_m * 128 / 16);
+        let wo_deltas: Vec<(u64, u64)> = (0..8u64)
+            .map(|ks| {
+                let atom = ks / 4;
+                let sub = (ks % 4) * 2;
+                (atom * wo_a_atom + sub, atom * wo_b_atom + sub)
+            })
+            .collect();
+        assert_u64_step_and_uniform_acc("sm103_weight_only_nvfp4", &wo_kern, &wo_deltas);
+    }
+
+    #[test]
     fn hooked_epilogue_element_side_aliases_in_place_and_preserves_bf16_rounding() {
         use crate::codegen::abi::AliasRule;
         use crate::codegen::gemm::hooked::Hooks;
