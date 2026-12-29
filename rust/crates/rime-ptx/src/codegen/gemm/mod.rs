@@ -15546,27 +15546,16 @@ mod tests {
         let spec = Stage4GemmSpec {
             target_sm: TargetSm::Sm80,
             req: GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
-                gather_mode: GemmGatherMode::None,
                 m: m as u32,
                 n: n as u32,
                 k: k as u32,
-                groups: 1,
-                accumulate: false,
-                tiled_scales: false,
                 persistent: false,
                 uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
                 requested_tile_m: 64,
                 requested_tile_n: 32,
                 requested_tile_k: 32,
-                requested_stages: 0,
                 requested_splits: 1,
+                ..base_stage4_req()
             },
             b_kn: false,
             b_parts: 1,
@@ -15587,37 +15576,22 @@ mod tests {
 
         // Even rows dot to `1.0 + 2^-9` (`bf16(1 + 2^-9) + (-1) == 0.0`, while FP32 accumulate
         // would leave `2^-9`); odd rows dot to `2.5` (`2.5 + (-1) == 1.5`).
-        let mut a = vec![0.0f32; m * k];
-        let mut b_mat = vec![0.0f32; n * k];
+        let (mut a, mut b_mat) = (vec![0.0f32; m * k], vec![0.0f32; n * k]);
         for r in 0..m {
-            if r % 2 == 0 {
-                a[r * k] = 1.0;
-                a[r * k + 1] = 2.0f32.powi(-9);
-            } else {
-                a[r * k] = 2.5;
-            }
+            (a[r * k], a[r * k + 1]) = if r % 2 == 0 { (1.0, 2.0f32.powi(-9)) } else { (2.5, 0.0) };
         }
         for c in 0..n {
-            b_mat[c * k] = 1.0;
-            b_mat[c * k + 1] = 1.0;
+            (b_mat[c * k], b_mat[c * k + 1]) = (1.0, 1.0);
         }
-        let residual = vec![-1.0f32; m * n];
         // Pass the EXACT SAME buffer slot (`Buf(2)`) as both `p_hook_s0` and `p_out`.
+        let params = [
+            ("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1)), ("p_out", ParamVal::Buf(2)),
+            ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)),
+            ("p_k", ParamVal::U32(k as u32)), ("p_hook_s0", ParamVal::Buf(2)),
+        ];
         let res = run_ptx_grid(
-            &kernel.ptx_text,
-            [1, 1],
-            kernel.threads_per_block,
-            kernel.smem_bytes,
-            &[
-                ("p_a", ParamVal::Buf(0)),
-                ("p_b", ParamVal::Buf(1)),
-                ("p_out", ParamVal::Buf(2)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
-                ("p_hook_s0", ParamVal::Buf(2)),
-            ],
-            vec![bf16_bytes(&a), bf16_bytes(&b_mat), bf16_bytes(&residual)],
+            &kernel.ptx_text, [1, 1], kernel.threads_per_block, kernel.smem_bytes,
+            &params, vec![bf16_bytes(&a), bf16_bytes(&b_mat), bf16_bytes(&vec![-1.0f32; m * n])],
         );
         let got = read_bf16s(&res.buffers[2]);
         for r in 0..m {

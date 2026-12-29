@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
-use rime_ptx::codegen::abi::{AliasRule, FormalKernelAbi};
+use rime_ptx::codegen::abi::{AliasRule, FormalKernelAbi, FormalParamRole};
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
@@ -2320,8 +2320,18 @@ fn aliases_of(
             req.attrs.iter().find(|(k, _)| k == "inplace").map(|(_, v)| v),
             Some(crate::wire::AttrValue::Bool(true))
         );
+    let conflicts_with_tma = |rule: &AliasRule| {
+        (abi.param_roles.contains(&FormalParamRole::TmaOutput(rule.ret_index))
+            && abi.param_roles.contains(&FormalParamRole::DeviceArg(rule.arg_index)))
+            || (abi.param_roles.contains(&FormalParamRole::TmaInput(rule.arg_index))
+                && abi.param_roles.contains(&FormalParamRole::DeviceRet(rule.ret_index)))
+    };
     if want_acc_alias && !aliases.iter().any(|a| a.result_index == 0) {
-        let Some(rule) = abi.allowed_aliases.iter().find(|rule| rule.ret_index == 0) else {
+        let Some(rule) = abi
+            .allowed_aliases
+            .iter()
+            .find(|rule| rule.ret_index == 0 && !conflicts_with_tma(rule))
+        else {
             return Err(format!("in-place accumulator aliasing unsupported for {name} with current launch plan"));
         };
         aliases.push(alias(rule));
@@ -2353,7 +2363,7 @@ fn aliases_of(
         let Some(rule) = abi
             .allowed_aliases
             .iter()
-            .find(|rule| rule.ret_index == 0 && rule.arg_index == target_arg)
+            .find(|rule| rule.ret_index == 0 && rule.arg_index == target_arg && !conflicts_with_tma(rule))
         else {
             return Err(format!(
                 "in-place epilogue side {side} aliasing unsupported for {name} with current launch plan"

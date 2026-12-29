@@ -102,7 +102,12 @@ impl Work {
     /// Each of what it writes that takes the memory of something it reads.
     pub(crate) fn updates(&self) -> Vec<(usize, usize)> {
         match &self.doing {
-            Doing::Kernel(kernel) => kernel.updates.clone(),
+            Doing::Kernel(kernel) => kernel
+                .updates
+                .iter()
+                .chain(&kernel.optional_updates)
+                .copied()
+                .collect(),
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Phases(phases) => phases.in_place(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
@@ -114,6 +119,14 @@ impl Work {
             | Doing::Choose { .. }
             | Doing::Transfer { .. }
             | Doing::Zero => Vec::new(),
+        }
+    }
+
+    /// Updates that MUST alias in place (requiring a pre-copy if placement could not share storage).
+    pub(crate) fn required_updates(&self) -> Vec<(usize, usize)> {
+        match &self.doing {
+            Doing::Kernel(kernel) => kernel.updates.clone(),
+            _ => self.updates(),
         }
     }
 

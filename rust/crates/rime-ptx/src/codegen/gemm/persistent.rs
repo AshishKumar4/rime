@@ -1146,15 +1146,13 @@ fn build_stage4_gemm_abi_and_params(
     let groups = DimConstraint::Fixed(1);
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M, N_out]`.
-        let side_arg_start = declared.arg_specs.len() as u8;
         let cols = Extent { arg: 1, dim: b_n_dim, div: halved };
-        hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups })?;
-        allowed_aliases.extend(hooked.element_aliases(
-            side_arg_start,
-            declared.arg_specs,
-            declared.ret_specs,
+        hooked.declare_epilogue(
+            &mut declared,
+            Extents { rows: Extent::of(0, 0), cols, groups },
+            &mut allowed_aliases,
             false,
-        ));
+        )?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`), K A's,
     // however B lies (packed words, or as [K, N]). The last arguments, which a finish does not take.

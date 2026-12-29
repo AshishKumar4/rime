@@ -610,20 +610,45 @@ impl<'a> Hooked<'a> {
         Ok(())
     }
 
+    /// Declares an epilogue hook's sides and further outputs and records optional 1:1 element
+    /// in-place alias rules whenever `ret[0]` is a raw `DeviceRet(0)` pointer and `!scatter`.
+    pub fn declare_epilogue(
+        &self,
+        declared: &mut Declared<'_>,
+        extents: Extents,
+        allowed_aliases: &mut Vec<AliasRule>,
+        scatter: bool,
+    ) -> Result<(), GemmPlanError> {
+        let side_arg_start = declared.arg_specs.len() as u8;
+        self.declare(declared, extents)?;
+        allowed_aliases.extend(self.element_aliases(
+            side_arg_start,
+            declared.param_roles,
+            declared.arg_specs,
+            declared.ret_specs,
+            scatter,
+        ));
+        Ok(())
+    }
+
     /// Optional in-place alias rules (`ret[0]` onto epilogue `side[s]`) for sides whose elements
     /// map 1:1 to `ret[0]` with identical rank, dimensions, and dtype.
     ///
     /// Safe whenever each element is stored at its own coordinates (`!scatter`) and `ret[0]` is a
-    /// direct non-summed, non-quantized store of output 0: every kernel evaluates an element's
-    /// hook (including all side reads) before storing `ret[0]` at that coordinate.
+    /// direct raw `DeviceRet(0)` store of output 0 (excluding `TmaOutput(0)`, which XLA's single-slot
+    /// `KernelArguments` cannot bind simultaneously as a descriptor and a raw `DeviceArg` pointer).
     pub fn element_aliases(
         &self,
         side_arg_start: u8,
+        param_roles: &[FormalParamRole],
         arg_specs: &[FormalBufferSpec],
         ret_specs: &[FormalBufferSpec],
         scatter: bool,
     ) -> Vec<AliasRule> {
-        if self.role != Role::Epilogue || scatter {
+        if self.role != Role::Epilogue
+            || scatter
+            || !param_roles.contains(&FormalParamRole::DeviceRet(0))
+        {
             return Vec::new();
         }
         let Some(ret0) = ret_specs.first() else {

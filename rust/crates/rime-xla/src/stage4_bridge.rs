@@ -673,8 +673,7 @@ impl<'a> AttrMap<'a> {
         }
     }
 
-    pub(crate) fn take_opt_u32(&mut self, key: &str) -> Result<Option<u32>, XlaError> {
-        self.debug_assert_declared(key, None);
+    fn parse_opt_u32(&mut self, key: &str) -> Result<Option<u32>, XlaError> {
         match self.entries.remove(key) {
             None => Ok(None),
             Some(AttrValue::I64(v)) => u32::try_from(*v).map(Some).map_err(|_| XlaError::InvalidContract {
@@ -688,19 +687,14 @@ impl<'a> AttrMap<'a> {
         }
     }
 
+    pub(crate) fn take_opt_u32(&mut self, key: &str) -> Result<Option<u32>, XlaError> {
+        self.debug_assert_declared(key, None);
+        self.parse_opt_u32(key)
+    }
+
     pub(crate) fn take_u32(&mut self, key: &str, default: u32) -> Result<u32, XlaError> {
         self.debug_assert_declared(key, Some(AttrDefault::I64(i64::from(default))));
-        match self.entries.remove(key) {
-            None => Ok(default),
-            Some(AttrValue::I64(v)) => u32::try_from(*v).map_err(|_| XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} value {v} out of u32 range"),
-            }),
-            Some(_) => Err(XlaError::InvalidContract {
-                composite: self.composite.into(),
-                detail: format!("attribute {key:?} must be integer"),
-            }),
-        }
+        Ok(self.parse_opt_u32(key)?.unwrap_or(default))
     }
 
     pub(crate) fn take_f32(&mut self, key: &str, default: f32) -> Result<f32, XlaError> {

@@ -2976,6 +2976,7 @@ pub fn hopper_epilogue_tma_box(
     persistent: bool,
 ) -> (u32, u32, u32) {
     if !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
+        || req.accumulate
         || req.output_dtype.is_block_quant()
         || warpgroups == 0
         || warpgroups > 2

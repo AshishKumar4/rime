@@ -2992,20 +2992,20 @@ mod tests {
     #[test]
     fn hooked_inplace_side_selects_dead_element_side_and_declines_unsafe_cases() {
         let target = sm103_target();
-        let compile_admitted = |rep: &rime_fusion::ir::Replacement| {
-            let plan_req = replacement_request(target, rep).unwrap();
-            let planned = plan_replacement_for(target, rep, false).unwrap().unwrap();
-            compile_kernel(&CompileKernelRequest {
-                target,
+        let compile_admitted = |dev: DeviceTarget, rep: &rime_fusion::ir::Replacement| {
+            let plan_req = replacement_request(dev, rep).unwrap();
+            let planned = plan_replacement_for(dev, rep, false).unwrap().unwrap();
+            let compiled = compile_kernel(&CompileKernelRequest {
+                target: dev,
                 backend_config: planned.backend_config.clone(),
-                operands: plan_req.operands,
-                results: plan_req.results,
+                operands: plan_req.operands.clone(),
+                results: plan_req.results.clone(),
                 output_aliases: planned.output_aliases.clone(),
                 ptxas_path: None,
                 scratch_dir: None,
             })
-            .expect("admitted hooked GEMM with inplace_side alias must compile");
-            planned
+            .expect("admitted hooked GEMM must compile");
+            (plan_req, planned, compiled)
         };
 
         // 1. Multi-side hook: side 0 is `Index::COL` bias `[N]`, side 1 is dead `Index::ELEMENT`
@@ -3044,7 +3044,7 @@ mod tests {
             "must skip COL side 0 and select ELEMENT side 1: {:?}",
             rep.attrs
         );
-        let planned = compile_admitted(rep);
+        let (_, planned, _) = compile_admitted(target, rep);
         assert_eq!(planned.output_aliases, vec![crate::wire::OutputAlias { result_index: 0, operand_index: 3 }]);
 
         let mut bad_col_req = replacement_request(target, rep).unwrap();
@@ -3126,6 +3126,198 @@ mod tests {
             matches!(scatter_outcome, PlanOutcome::Declined(_)),
             "scattered grouped_gmm must decline inplace_side=0, got {scatter_outcome:?}"
         );
+
+        // 5. Hopper (`sm_90a`) and Blackwell (`sm_103a`) dense hooked BF16 residuals whose launch
+        //    binds `ret[0]` as `TmaOutput(0)` (`4096x1024x4096`): fusion must keep `TmaOutput(0)`
+        //    cleanly without emitting `inplace_side`, plan + compile cleanly with `is_result` TMA,
+        //    and explicitly passing `inplace_side=0` on that `TmaOutput` launch must decline
+        //    cleanly rather than hitting `binds one buffer two ways` verification failure.
+        let h100 = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            sm_count: 132,
+            ..target
+        };
+        for (tag, dev) in [("sm103a", target), ("sm90a", h100)] {
+            let mut gt = Graph::default();
+            let (_, ta) = gt.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 1024])]);
+            let (_, tb) = gt.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 1024])]);
+            let (_, tres) = gt.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 4096])]);
+            let (_, tdot) = gt.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] }),
+                vec![ta[0], tb[0]],
+                vec![Shape::new(FusionDtype::Bf16, [4096, 4096])],
+            );
+            let (_, tsum) = gt.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![tdot[0], tres[0]],
+                vec![Shape::new(FusionDtype::Bf16, [4096, 4096])],
+            );
+            gt.outputs = vec![tsum[0]];
+            let tplan = rewrite_graph_admitted(&gt, dev, &RewriteOptions::default()).unwrap();
+            assert_eq!(tplan.replacements.len(), 1, "{tag}: dense TMA residual must fuse");
+            let trep = &tplan.replacements[0];
+            assert!(
+                !trep.attrs.iter().any(|(k, _)| k == "inplace_side"),
+                "{tag}: TmaOutput dense residual must not set inplace_side: {:?}",
+                trep.attrs
+            );
+            let (mut forced, tpl, tcomp) = compile_admitted(dev, trep);
+            assert!(tpl.output_aliases.is_empty(), "{tag}");
+            assert!(
+                tcomp.launches[0].tma_descriptors.iter().any(|d| d.is_result),
+                "{tag}: expected TmaOutput(0) descriptor in {:?}",
+                tcomp.launches[0].tma_descriptors
+            );
+            forced.attrs.push(("inplace_side".into(), AttrValue::I64(0)));
+            let forced_out = plan_region(&forced).unwrap();
+            assert!(
+                matches!(forced_out, PlanOutcome::Declined(_)),
+                "{tag}: explicit inplace_side=0 on TmaOutput must decline cleanly, got {forced_out:?}"
+            );
+        }
+
+        // 6. `boundary_fusion` weight-transpose unwrapping (`gemm(A, transpose(B), B)` with
+        //    `inplace_side=0`) must strip `inplace_side` when unwrapping creates duplicate `B`.
+        let mut g_tr = Graph::default();
+        let (_, ta) = g_tr.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+        let (_, tb) = g_tr.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+        let (_, tb_t) = g_tr.push_node(
+            Op::Transpose { perm: vec![1, 0] },
+            vec![tb[0]],
+            vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+        );
+        let (_, tgm) = g_tr.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("hook".into(), AttrVal::Str(scatter_hook.clone())),
+                    ("inplace_side".into(), AttrVal::I64(0)),
+                ],
+            },
+            vec![ta[0], tb_t[0], tb[0]],
+            vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+        );
+        g_tr.outputs = vec![tgm[0]];
+        let tr_plan = rewrite_graph_admitted(&g_tr, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(tr_plan.replacements.len(), 1);
+        let tr_rep = &tr_plan.replacements[0];
+        assert!(tr_rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("nk".into())));
+        assert!(
+            !tr_rep.attrs.iter().any(|(k, _)| k == "inplace_side"),
+            "gemm(A, transpose(B), B) -> gemm(A, B, B) must strip inplace_side: {:?}",
+            tr_rep.attrs
+        );
+
+        // 7. `rms_split_fusion` on existing hooked GEMM carrying `inplace_side=0`: preserves
+        //    `inplace_side=0` when side != norm_input, and strips it when side == norm_input.
+        let a100 = DeviceTarget { sm_major: 8, sm_minor: 0, arch_suffix: ArchSuffix::None, sm_count: 108, smem_per_block_optin: 163 * 1024, ..target };
+        for self_residual in [false, true] {
+            let mut g_rms = Graph::default();
+            let (_, rx) = g_rms.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, rw) = g_rms.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+            let (_, rb) = g_rms.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, rres) = g_rms.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, rnorm) = g_rms.push_node(
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("has_weight".into(), AttrVal::Bool(true)),
+                        ("eps".into(), AttrVal::F64(1e-6)),
+                    ],
+                },
+                vec![rx[0], rw[0]],
+                vec![Shape::new(FusionDtype::Bf16, [256, 256]), Shape::new(FusionDtype::F32, [256])],
+            );
+            let side_val = if self_residual { rx[0] } else { rres[0] };
+            let (_, rgm) = g_rms.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                        ("hook".into(), AttrVal::Str(scatter_hook.clone())),
+                        ("inplace_side".into(), AttrVal::I64(0)),
+                    ],
+                },
+                vec![rnorm[0], rb[0], side_val],
+                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+            );
+            g_rms.outputs = vec![rgm[0], rnorm[1]];
+            let rms_plan = rewrite_graph_admitted(
+                &g_rms,
+                a100,
+                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+            )
+            .unwrap();
+            let gm_rep = rms_plan
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.gemm")
+                .expect("rms_split_fusion must fuse hooked GEMM carrying inplace_side");
+            assert!(gm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+            assert_eq!(
+                gm_rep.attrs.iter().any(|(k, v)| k == "inplace_side" && *v == AttrVal::I64(0)),
+                !self_residual,
+                "self_residual={self_residual}: {:?}",
+                gm_rep.attrs
+            );
+        }
+
+        // 8. `reuse_add_operand` must NOT silently rewrite invalid `inplace_side` (`1` or `-1`)
+        //    into accumulator 0; leave it for normal contract validation.
+        for bad_side in [1i64, -1i64] {
+            let mut g_bad = Graph::default();
+            let (_, ba) = g_bad.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, bb) = g_bad.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, bacc) = g_bad.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [256, 256])]);
+            let (_, bgm) = g_bad.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                        ("output_dtype".into(), AttrVal::Str("f32".into())),
+                        ("hook".into(), AttrVal::Str("h1 l1;s f32 * *;lane 0;side 0;add 0 1;o 2 f32".into())),
+                        ("inplace_side".into(), AttrVal::I64(bad_side)),
+                    ],
+                },
+                vec![ba[0], bb[0], bacc[0]],
+                vec![Shape::new(FusionDtype::F32, [256, 256])],
+            );
+            g_bad.outputs = vec![bgm[0]];
+            let bad_plan = rewrite_graph_admitted(&g_bad, target, &RewriteOptions::default()).unwrap();
+            assert!(
+                bad_plan.replacements.is_empty(),
+                "invalid inplace_side={bad_side} must not be silently rewritten to accumulate=true: {bad_plan:?}"
+            );
+            let bad_err = plan_region(&RegionPlanRequest {
+                composite_name: "rime.gemm".into(),
+                composite_version: 1,
+                target,
+                operands: vec![
+                    TensorDesc { dtype: WireDtype::Bf16, dims: vec![256, 256], minor_to_major: vec![1, 0] },
+                    TensorDesc { dtype: WireDtype::Bf16, dims: vec![256, 256], minor_to_major: vec![1, 0] },
+                    TensorDesc { dtype: WireDtype::F32, dims: vec![256, 256], minor_to_major: vec![1, 0] },
+                ],
+                results: vec![TensorDesc { dtype: WireDtype::F32, dims: vec![256, 256], minor_to_major: vec![1, 0] }],
+                attrs: vec![
+                    ("b_layout".into(), AttrValue::Str("nk".into())),
+                    ("output_dtype".into(), AttrValue::Str("f32".into())),
+                    ("hook".into(), AttrValue::Str("h1 l1;s f32 * *;lane 0;side 0;add 0 1;o 2 f32".into())),
+                    ("inplace_side".into(), AttrValue::I64(bad_side)),
+                ],
+                has_inplace_accumulator: false,
+            });
+            assert!(
+                matches!(bad_err, Err(XlaError::InvalidContract { .. })),
+                "invalid inplace_side={bad_side} must fail contract validation, got {bad_err:?}"
+            );
+        }
     }
 
     /// Hooked single-launch `rime.grouped_tgmm` epilogue fusion pins `requested_splits = 1` so
