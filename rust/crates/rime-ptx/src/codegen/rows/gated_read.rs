@@ -148,12 +148,21 @@ pub(crate) fn gated_read_launch_plan(
     } else {
         plan.warps_per_block
     };
+    let threads = warps * 32;
+    let reg_budget = if !has_hooks && spec.ways <= 4 && !spec.accurate { 48 } else { 64 };
+    let max_by_regs = facts.block_registers / (reg_budget * threads);
+    let max_by_thr = facts.resident_threads / threads;
+    let target_min_cta = max_by_regs
+        .min(max_by_thr)
+        .min(facts.resident_blocks)
+        .max(plan.min_cta_per_sm);
     Ok(RowLaunchPlan {
-        threads_per_block: warps * 32,
+        threads_per_block: threads,
         warps_per_block: warps,
         reduce_scratch_bytes: 0,
         stage_smem_bytes: 0,
         total_smem_bytes: 0,
+        min_cta_per_sm: target_min_cta,
         ..plan
     })
 }
@@ -405,7 +414,7 @@ pub fn emit_gated_read_ptx_with_facts(
         hooks.cotangent.map_or(&[], |(_, o)| o),
     );
     let spec_key = format!(
-        "rime_rows_gated_read_{}_{}_{}_{}_w{}_rc{}_o{}_{}{}{}_{}",
+        "rime_rows_gated_read_{}_{}_{}_{}_w{}_rc{}_o{}_t{}_mc{}_{}{}{}_{}",
         if spec.backward { "bwd" } else { "fwd" },
         spec.io_dtype.tag(),
         spec.up_dtype.tag(),
@@ -413,6 +422,8 @@ pub fn emit_gated_read_ptx_with_facts(
         ways,
         run_cols,
         u8::from(spec.has_other),
+        stride,
+        plan.min_cta_per_sm,
         if spec.accurate { "acc" } else { "fast" },
         if spec.uses_pdl { "_pdl" } else { "" },
         hook_tag,

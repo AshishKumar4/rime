@@ -2692,6 +2692,18 @@ fn plan_gather_row_inner(
         grid_rules: [GridDimRule::EqArgDim { arg: 1, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
     });
+    let mut plan = plan;
+    if !is_dot && routes <= 8 && smem_bytes <= 1024 && plan.threads_per_block <= 256 {
+        let per_cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
+        let max_by_smem = facts.smem_per_sm / per_cta_smem;
+        let max_by_regs = facts.block_registers / (64 * plan.threads_per_block);
+        let max_by_thr = facts.resident_threads / plan.threads_per_block;
+        plan.min_cta_per_sm = max_by_regs
+            .min(max_by_thr)
+            .min(max_by_smem)
+            .min(facts.resident_blocks)
+            .max(plan.min_cta_per_sm);
+    }
     let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.out_dtype]);
     let planned = plan_row_kernel(
         spec.target_sm,
@@ -2734,13 +2746,15 @@ pub fn emit_gather_row_ptx_with_facts(
         String::new()
     };
     let spec_key = format!(
-        "rime_rows_{}_{}{}_k{}_w{}_i{}{}_{}",
+        "rime_rows_{}_{}{}_k{}_w{}_i{}_t{}_mc{}{}_{}",
         if is_dot { "gather_dot" } else { "gather_sum" },
         spec.io_dtype.tag(),
         out_tag,
         routes,
         u8::from(spec.has_weights),
         u8::from(spec.has_initial),
+        stride,
+        plan.min_cta_per_sm,
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );

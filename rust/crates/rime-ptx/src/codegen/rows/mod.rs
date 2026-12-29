@@ -7283,8 +7283,9 @@ mod tests {
             let kern = emit_mixed_sources_ptx_with_options(spec, opts, facts).unwrap();
             if r_knots == 1 && cols % 4 == 0 {
                 assert!(
-                    kern.ptx_text.contains("L_f1_entry:") && kern.ptx_text.contains("L_f1_cot:"),
-                    "expected fast_r1 cached path emitted for r_knots=1 cols={cols}"
+                    kern.ptx_text.contains("L_f1_entry:")
+                        && (kern.ptx_text.contains("L_f1r_row:") || kern.ptx_text.contains("L_f1_cot:")),
+                    "expected fast_r1 or fast_r1_reg path emitted for r_knots=1 cols={cols}"
                 );
             }
 

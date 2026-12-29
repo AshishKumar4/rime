@@ -401,6 +401,23 @@ fn plan_row_map_inner(
         smem_bytes,
     });
     formal_abi.allowed_aliases = allowed_aliases;
+    let mut plan = plan;
+    if smem_bytes <= 1024 && plan.threads_per_block <= 256 {
+        let per_cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
+        let max_by_smem = facts.smem_per_sm / per_cta_smem;
+        let reg_budget = if !spec.accurate && outputs.len() <= 4 && program.nodes().len() <= 64 {
+            48
+        } else {
+            64
+        };
+        let max_by_regs = facts.block_registers / (reg_budget * plan.threads_per_block);
+        let max_by_thr = facts.resident_threads / plan.threads_per_block;
+        plan.min_cta_per_sm = max_by_regs
+            .min(max_by_thr)
+            .min(max_by_smem)
+            .min(facts.resident_blocks)
+            .max(plan.min_cta_per_sm);
+    }
     let planned = plan_row_kernel(
         spec.target_sm,
         row_map_legalize_dtype(program),
@@ -441,10 +458,11 @@ pub fn emit_row_map_ptx_with_facts(
         sig.push_str(&out.tag_string());
     }
     let spec_key = format!(
-        "rime_rows_map_{}{}_t{}_{}_{}",
+        "rime_rows_map_{}{}_t{}_mc{}_{}_{}",
         if spec.accurate { "acc" } else { "fast" },
         if spec.uses_pdl { "_pdl" } else { "" },
         stride,
+        plan.min_cta_per_sm,
         sig,
         arch,
     );

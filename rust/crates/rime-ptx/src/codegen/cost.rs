@@ -58,7 +58,7 @@ use crate::codegen::rows::plan::{
     validate_gather_row_spec,
     validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
     validate_row_chain_spec, validate_sinkhorn_spec,
-    validate_swiglu_spec, validate_top_k_mask_spec,
+    validate_swiglu_spec,
 };
 use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
@@ -5049,7 +5049,12 @@ fn row_launch_work(
                 } else {
                     0.0
                 };
-                let reread = if fast_r1 {
+                let fast_r1_reg = layout.fast_r1_reg
+                    && cols <= layout.fast_r1_cols
+                    && cols.is_multiple_of(4);
+                let reread = if fast_r1_reg {
+                    0.0
+                } else if fast_r1 {
                     (if layout.has_v_cache { 0.0 } else { elems * elem * src_io_tensors })
                         + (if layout.has_cot_cache { 0.0 } else { dout_bytes * s })
                         + (if !need_dsd_red || layout.has_dstr_cache { 0.0 } else { dstr_bytes * s })
@@ -5061,7 +5066,13 @@ fn row_launch_work(
                 let active_per_s = f64::from(u8::from(need_dv_red) + u8::from(need_dsh_red) + u8::from(need_dsd_red));
                 let shuf_passes = (if need_score_red { 2.0 * scored_s } else { 0.0 }) + s * active_per_s;
                 let sync_passes = if fast_r1 { 2.0 } else { shuf_passes };
-                let cache_smem = if fast_r1 {
+                let cache_smem = if fast_r1_reg {
+                    if is_anchored {
+                        elems * 4.0 * s * (3.0 + f64::from(u8::from(need_dsh_red)))
+                    } else {
+                        0.0
+                    }
+                } else if fast_r1 {
                     elems * 4.0 * (if need_score_red { scored_s + 1.0 } else if scored_s > 0.0 { 1.0 } else { 0.0 })
                         + elems * 4.0 * 2.0 * (if scored_s > 0.0 { 1.0 } else { 0.0 } + if layout.has_db_acc { s } else { 0.0 })
                         + if layout.has_cot_cache { dout_bytes * (s + 2.0) } else { 0.0 }
@@ -5109,7 +5120,7 @@ fn row_launch_work(
                 programs,
                 plan.threads_per_block,
                 plan.total_smem_bytes,
-                mixed_sources_est_regs(opts),
+                if layout.fast_r1_reg { 64 } else { mixed_sources_est_regs(opts) },
             ))
         }
         RowPriceSpec::GatedRead(spec, opts) => {
@@ -5584,7 +5595,9 @@ fn row_candidate_warps(
         RowPriceSpec::GatedRead(gr, opts) => {
             let vlen = gated_read_vec_elems(gr, opts.has_hooks);
             let width = if cols.is_multiple_of(vlen) { vlen } else { 1 };
-            pow2(cols.div_ceil(width * 32))
+            let need_warps = cols.div_ceil(width * 32);
+            let min_w = if need_warps >= 4 { 4 } else { 1 };
+            pow2(need_warps).into_iter().filter(|&w| w >= min_w).collect()
         }
         RowPriceSpec::BlockQuantize { .. } => pow2(cols.div_ceil(16)),
         RowPriceSpec::GatherRow(gr) => {
@@ -5606,8 +5619,31 @@ fn row_candidate_warps(
             let width = if cols >= 8 { 8 } else { 1 };
             pow2(cols.div_ceil(width * 32))
         }
-        RowPriceSpec::MixedSources(..)
-        | RowPriceSpec::Router(..)
+        RowPriceSpec::MixedSources(ms, opts) => {
+            let mut all = pow2(cols.div_ceil(32));
+            if opts.backward
+                && opts.table_rows == 1
+                && !opts.want_dweights
+                && cols > 0
+                && cols.is_multiple_of(4)
+                && ms.sources <= 6
+            {
+                let reg_w = cols.div_ceil(4 * 32).next_power_of_two();
+                let reg_t = reg_w * 32;
+                if reg_w <= max_warps
+                    && validate_mixed_sources_layout(
+                        MixedSourcesSpec { threads_per_block: reg_t, ..ms },
+                        opts,
+                        *facts,
+                    )
+                    .is_ok_and(|(_, l)| l.fast_r1_reg)
+                {
+                    all.retain(|&w| w >= reg_w);
+                }
+            }
+            all
+        }
+        RowPriceSpec::Router(..)
         | RowPriceSpec::RowChain(_)
         | RowPriceSpec::TopKMask(_) => pow2(cols.div_ceil(32)),
     }
@@ -6909,9 +6945,9 @@ mod tests {
             &sm103,
         )
         .unwrap();
-        assert_eq!(chosen_saved.requested_threads(), 256);
+        assert_eq!(chosen_saved.requested_threads(), 512);
         assert_eq!(w_saved.exponentials, 0.0);
-        assert!(w_saved.shuffles < w_recomp.shuffles && w_saved.shared_bytes < w_recomp.shared_bytes);
+        assert!(w_saved.shuffles < w_recomp.shuffles && w_saved.shared_bytes <= w_recomp.shared_bytes);
 
         // 2048-col persistent RMSNorm backward with `has_dy_add` prefers register-resident
         // (`threads >= 128`, 0 staging SMEM) over the 2-pass SMEM-RMW 64-thread schedule.
@@ -6966,11 +7002,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            chosen_r1.requested_threads() == 256
+            chosen_r1.requested_threads() == 512
                 && plan_r1.min_cta_per_sm >= 2
-                && layout_r1.has_cot_cache
-                && layout_r1.has_v_cache,
-            "B300 fast_r1 must pick 256-thread 2-CTA/SM cached layout, got tpb={} min_cta={} smem={}",
+                && layout_r1.fast_r1_reg
+                && layout_r1.has_db_acc,
+            "B300 fast_r1 must pick 512-thread 2-CTA/SM fast_r1_reg layout, got tpb={} min_cta={} smem={}",
             chosen_r1.requested_threads(),
             plan_r1.min_cta_per_sm,
             plan_r1.total_smem_bytes,

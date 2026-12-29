@@ -6777,4 +6777,214 @@ mod tests {
         .expect("backward gated_read with streams_prologue + cotangent hook must compile");
         assert_eq!(gr_comp.launches.len(), 1);
     }
+
+    #[test]
+    fn stage4_blackwell_row_kernels_select_high_occupancy_geometries() {
+        let b300 = DeviceTarget {
+            sm_major: 10,
+            sm_minor: 3,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 148,
+            clock_mhz: 1965,
+            smem_per_block_optin: 227 * 1024,
+            l2_bytes: 126 * 1024 * 1024,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 0,
+        };
+        let ptxas_probe = std::env::var("RIME_PROBE_PTXAS").ok();
+        let compile_and_probe = |label: &str, req: RegionPlanRequest| -> (Stage4RowsPlan, crate::wire::CompileKernelResponse, String) {
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap_or_else(|e| panic!("{label}: {e}")) else {
+                panic!("{label}: declined");
+            };
+            let (dec, _, _) = Stage4RowsPlan::decode(&plan.backend_config).unwrap();
+            let comp = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands: req.operands.iter().map(|t| tensor(t.dtype, &t.dims, true)).collect(),
+                results: req.results.iter().map(|t| tensor(t.dtype, &t.dims, true)).collect(),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap_or_else(|e| panic!("{label} compile: {e}"));
+            let CompiledKernelPayload::Ptx(ptx) = comp.launches[0].payload.clone() else {
+                panic!("{label}: expected PTX payload");
+            };
+            let tpb = comp.launches[0].block_dims[0];
+            let smem = comp.launches[0].shared_memory_bytes;
+            if let (Some(ptxas), Some(dir)) = (ptxas_probe.as_ref(), std::env::var("RIME_PROBE_DIR").ok()) {
+                let ptx_path = format!("{dir}/probe_{label}.ptx");
+                let cubin_path = format!("{dir}/probe_{label}.cubin");
+                std::fs::write(&ptx_path, &ptx).unwrap();
+                let out = std::process::Command::new(ptxas)
+                    .args(["-v", "--gpu-name", "sm_103a", &ptx_path, "-o", &cubin_path])
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                eprintln!("[ptxas {label}] tpb={tpb} smem={smem} sym={}\n{stderr}", comp.launches[0].entry_symbol);
+                assert!(out.status.success(), "{label} ptxas failed:\n{stderr}");
+                assert!(
+                    stderr.contains("0 bytes spill stores, 0 bytes spill loads"),
+                    "{label} spilled registers on sm_103a:\n{stderr}"
+                );
+            }
+            (dec, comp, ptx)
+        };
+
+        // 1. 6-source D=2048 table_rows=1 backward mixed_sources selects 512-thread register-resident path.
+        let ms_ops = vec![
+            tensor(Dtype::Bf16, &[131072, 10240], false),
+            tensor(Dtype::F32, &[1, 1], false),
+            tensor(Dtype::F32, &[1, 2048], false),
+            tensor(Dtype::F32, &[6], false),
+            tensor(Dtype::F32, &[1, 12288], false),
+            tensor(Dtype::F32, &[1, 6], false),
+            tensor(Dtype::Bf16, &[131072, 2048], false),
+            tensor(Dtype::Bf16, &[131072, 2048], false),
+            tensor(Dtype::Bf16, &[131072, 2048], false),
+            tensor(Dtype::F32, &[131072, 2048], false),
+            tensor(Dtype::F32, &[131072, 6], false),
+            tensor(Dtype::F32, &[131072, 2], false),
+            tensor(Dtype::F32, &[131072, 2], false),
+        ];
+        let ms_res = vec![
+            tensor(Dtype::Bf16, &[131072, 10240], false),
+            tensor(Dtype::F32, &[296, 1, 2048], false),
+            tensor(Dtype::F32, &[296, 1, 12288], false),
+            tensor(Dtype::F32, &[131072, 6], false),
+            tensor(Dtype::Bf16, &[131072, 2048], false),
+            tensor(Dtype::Bf16, &[131072, 2048], false),
+            tensor(Dtype::F32, &[131072, 4], false),
+        ];
+        let (_, ms_c, ms_ptx) = compile_and_probe(
+            "mixed_sources_6x2048",
+            RegionPlanRequest {
+                composite_name: COMPOSITE_MIXED_SOURCES.into(),
+                composite_version: 1,
+                target: b300,
+                operands: ms_ops,
+                results: ms_res,
+                attrs: vec![
+                    ("kind".into(), AttrValue::Str("anchored".into())),
+                    ("sources".into(), AttrValue::I64(6)),
+                    ("table_rows".into(), AttrValue::I64(1)),
+                    ("scaled".into(), AttrValue::Bool(true)),
+                    ("backward".into(), AttrValue::Bool(true)),
+                    ("last_partial".into(), AttrValue::Bool(true)),
+                    ("emit_stream".into(), AttrValue::Bool(true)),
+                    ("want_dweights".into(), AttrValue::Bool(false)),
+                    ("fixed_scores_cols".into(), AttrValue::I64(4)),
+                    ("stream_f32".into(), AttrValue::Bool(true)),
+                    ("saved_stats".into(), AttrValue::Bool(true)),
+                    ("skip_dstarts".into(), AttrValue::Bool(true)),
+                    ("has_known".into(), AttrValue::Bool(true)),
+                    ("has_valid".into(), AttrValue::Bool(false)),
+                    ("shifted".into(), AttrValue::Bool(true)),
+                    ("eps".into(), AttrValue::F64(1e-6)),
+                ],
+                has_inplace_accumulator: false,
+            },
+        );
+        assert_eq!(ms_c.launches[0].block_dims[0], 512, "D=2048 mixed_sources bwd must select 512-thread fast_r1_reg");
+        assert!(ms_ptx.contains("L_f1r_row:"));
+        assert!(ms_ptx.contains(".minnctapersm 2"));
+
+        // 2 & 3. Wide gated_read fwd & bwd (`32768 x 2048, ways=4`) must use >= 128 threads.
+        let (_, gf_c, _) = compile_and_probe(
+            "gated_read_fwd_2048",
+            RegionPlanRequest {
+                composite_name: COMPOSITE_GATED_READ.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[32768, 8192], false),
+                    tensor(Dtype::Bf16, &[32768, 8192], false),
+                ],
+                results: vec![tensor(Dtype::Bf16, &[32768, 2048], false)],
+                attrs: vec![
+                    ("ways".into(), AttrValue::I64(4)),
+                    ("backward".into(), AttrValue::Bool(false)),
+                ],
+                has_inplace_accumulator: false,
+            },
+        );
+        assert!(gf_c.launches[0].block_dims[0] >= 128, "wide gated_read fwd must not collapse to 1 warp: got {}", gf_c.launches[0].block_dims[0]);
+
+        let (_, gb_c, _) = compile_and_probe(
+            "gated_read_bwd_2048",
+            RegionPlanRequest {
+                composite_name: COMPOSITE_GATED_READ.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[32768, 8192], false),
+                    tensor(Dtype::Bf16, &[32768, 8192], false),
+                    tensor(Dtype::Bf16, &[32768, 2048], false),
+                ],
+                results: vec![
+                    tensor(Dtype::Bf16, &[32768, 8192], false),
+                    tensor(Dtype::Bf16, &[32768, 8192], false),
+                ],
+                attrs: vec![
+                    ("ways".into(), AttrValue::I64(4)),
+                    ("backward".into(), AttrValue::Bool(true)),
+                ],
+                has_inplace_accumulator: false,
+            },
+        );
+        assert!(gb_c.launches[0].block_dims[0] >= 128, "wide gated_read bwd must not collapse to 1 warp: got {}", gb_c.launches[0].block_dims[0]);
+
+        // 4. row_map SwiGLU pullback (`262144 x 512`, 3 BF16 outputs + 1 rowsum).
+        let rm_prog = "h1 l0;s f32 * *;s bf16 * *;s bf16 * *;s f32 * -;s u8 * -;side 0;side 1;side 2;side 3;side 4;round bf16 1;round bf16 2;neg 5;exp 7;const 3f800000;add 9 8;div 9 10;sub 9 11;mul 11 12;mul 5 11;round bf16 14;mul 15 6;round bf16 16;round bf16 17;mul 0 3;round bf16 19;round bf16 20;mul 15 21;mul 21 6;round bf16 23;mul 5 24;mul 24 11;mul 13 25;add 26 27;round bf16 22;round bf16 29;round bf16 28;round bf16 31;mul 18 3;round bf16 33;mul 0 18;int 00000000;ne 4 36;const 00000000;round bf16 38;select 37 32 39;round bf16 40;select 37 30 39;round bf16 42;select 37 34 39;round bf16 44;select 37 35 38;o 41 bf16;o 43 bf16;o 45 bf16;o 46 f32";
+        let (_, _, rm_ptx) = compile_and_probe(
+            "row_map_swiglu_bwd",
+            RegionPlanRequest {
+                composite_name: COMPOSITE_ROW_MAP.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::F32, &[262144, 512], false),
+                    tensor(Dtype::Bf16, &[262144, 512], false),
+                    tensor(Dtype::Bf16, &[262144, 512], false),
+                    tensor(Dtype::F32, &[262144], false),
+                    tensor(Dtype::U8, &[262144], false),
+                ],
+                results: vec![
+                    tensor(Dtype::Bf16, &[262144, 512], false),
+                    tensor(Dtype::Bf16, &[262144, 512], false),
+                    tensor(Dtype::Bf16, &[262144, 512], false),
+                    tensor(Dtype::F32, &[262144, 1], false),
+                ],
+                attrs: vec![
+                    ("program".into(), AttrValue::Str(rm_prog.into())),
+                    ("outputs".into(), AttrValue::Str("row,row,row,rowsums:1".into())),
+                ],
+                has_inplace_accumulator: false,
+            },
+        );
+        assert!(rm_ptx.contains(".minnctapersm "));
+
+        // 5. gather_sum F32 routes=8 has_weights=true (`32768 x 2048`).
+        let (_, _, gs_ptx) = compile_and_probe(
+            "gather_sum_f32_k8",
+            RegionPlanRequest {
+                composite_name: COMPOSITE_GATHER_ROW.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::F32, &[262144, 2048], false),
+                    tensor(Dtype::S32, &[32768, 8], false),
+                    tensor(Dtype::F32, &[32768, 8], false),
+                ],
+                results: vec![tensor(Dtype::F32, &[32768, 2048], false)],
+                attrs: vec![
+                    ("kind".into(), AttrValue::Str("gather_sum".into())),
+                    ("routes".into(), AttrValue::I64(8)),
+                    ("has_weights".into(), AttrValue::Bool(true)),
+                ],
+                has_inplace_accumulator: false,
+            },
+        );
+        assert!(gs_ptx.contains(".minnctapersm "));
+    }
 }
