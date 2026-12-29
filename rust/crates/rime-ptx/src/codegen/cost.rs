@@ -14,7 +14,8 @@ use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
 use rime_facts::quote::{quote, rank_key, sku_of};
 use rime_facts::work::{
-    Chain, PricedTarget, Work, launch_seconds, launch_seconds_with_slots, mode_work_field,
+    Chain, PricedTarget, Work, launch_seconds, launch_seconds_with_grid, launch_seconds_with_slots,
+    mode_work_field,
     multiplied, nvfp4_product_depths, units,
 };
 
@@ -137,6 +138,7 @@ type LaunchScoreEntry = (
     Option<rime_facts::work::Serial>,
     f64,
     Option<i64>,
+    Option<i64>,
 );
 
 fn score_launches_with_slots<F, E>(
@@ -152,9 +154,18 @@ where
     let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
     let mut analytic = 0.0;
     let mut launches = Vec::with_capacity(entries.len());
-    for (work, (programs, resident, threads, shared), live_regs, feature_programs, serial, issue_ilp, wave_slots) in entries {
+    for (work, (programs, resident, threads, shared), live_regs, feature_programs, serial, issue_ilp, wave_slots, dispatched_ctas) in entries {
         let warps = f64::from(*threads) / 32.0;
-        analytic += launch_seconds_with_slots(work, *programs, &target, *resident, warps * *issue_ilp, *serial, *wave_slots);
+        analytic += launch_seconds_with_grid(
+            work,
+            *programs,
+            &target,
+            *resident,
+            warps * *issue_ilp,
+            *serial,
+            *wave_slots,
+            *dispatched_ctas,
+        );
         let (programs, resident) = (feature_programs.unsigned_abs(), resident.unsigned_abs());
         launches.push(LaunchFeatureInput {
             work: work.clone(),
@@ -180,7 +191,7 @@ where
 {
     let expanded: Vec<_> = entries
         .iter()
-        .map(|(w, g, regs, fp, ser, ilp)| (w.clone(), *g, *regs, *fp, *ser, *ilp, None))
+        .map(|(w, g, regs, fp, ser, ilp)| (w.clone(), *g, *regs, *fp, *ser, *ilp, None, None))
         .collect();
     score_launches_with_slots(facts, family, &expanded, scorer)
 }
@@ -196,9 +207,9 @@ where
 {
     let expanded: Vec<_> = entries
         .iter()
-        .map(|(w, g, regs)| (w.clone(), *g, *regs, g.0, None, 1.0))
+        .map(|(w, g, regs)| (w.clone(), *g, *regs, g.0, None, 1.0, None, Some(g.0)))
         .collect();
-    score_launches_with_features(facts, family, &expanded, scorer)
+    score_launches_with_slots(facts, family, &expanded, scorer)
 }
 
 fn zero_fill_launch(bytes: f64, facts: &NvidiaTargetFacts) -> (Work, LaunchGeometry, u32) {
@@ -2963,7 +2974,7 @@ fn product_price_inner<E>(
     let seconds = score_launches_with_slots(
         facts,
         "gemm",
-        &[(work, geometry, 0, geometry.0, None, 1.0, wave_slots)],
+        &[(work, geometry, 0, geometry.0, None, 1.0, wave_slots, None)],
         scorer,
     )
     .map_err(GemmPlanError::Legalize)?;
@@ -7120,7 +7131,7 @@ fn row_candidate_warps(
                 .min(16)
                 .min(max_warps);
             let full_gpu = u64::from(rows)
-                >= u64::from(facts.sm_count).saturating_mul(u64::from(min_occ_warps));
+                >= u64::from(facts.multiprocessors).saturating_mul(u64::from(min_occ_warps));
             [16u32, 8, 4, 2, 1]
                 .into_iter()
                 .filter(|&w| {
@@ -7222,26 +7233,56 @@ pub fn cheapest_row_spec(
         return Ok(spec);
     }
     let candidates = row_candidate_warps(spec, rows, cols, facts);
-    let own = row_launch_work(spec, rows, cols, facts).and_then(|(work, programs, threads, shared, live_regs)| {
-        let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
-        let key = score_launch(facts, "rows", work, (programs, resident, threads, shared), live_regs, rank_key)
-            .map_err(RowSpecError::Legalize)?;
-        Ok((threads, key))
-    });
-    let (mut least, mut best) = match own {
-        Ok((threads, key)) if candidates.is_empty() || candidates.contains(&(threads / 32)) => {
-            (key, Ok(spec.with_threads(threads)))
+    let prefer_candidate_order = matches!(
+        spec,
+        RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
+            if row_norm_fwd_warp_per_row(rn, opts)
+    ) && !candidates.is_empty();
+    let (mut least, mut best) = if prefer_candidate_order {
+        (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock))
+    } else {
+        let own = row_launch_work(spec, rows, cols, facts).and_then(
+            |(work, programs, threads, shared, live_regs)| {
+                let resident =
+                    rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
+                let key = score_launch(
+                    facts,
+                    "rows",
+                    work,
+                    (programs, resident, threads, shared),
+                    live_regs,
+                    rank_key,
+                )
+                .map_err(RowSpecError::Legalize)?;
+                Ok((threads, key))
+            },
+        );
+        match own {
+            Ok((threads, key)) if candidates.is_empty() || candidates.contains(&(threads / 32)) => {
+                (key, Ok(spec.with_threads(threads)))
+            }
+            Ok(_) => (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock)),
+            Err(err) => (f64::INFINITY, Err(err)),
         }
-        Ok(_) => (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock)),
-        Err(err) => (f64::INFINITY, Err(err)),
     };
+    let mut first_err = None;
     for warps in candidates {
         let threads = warps * 32;
         let candidate = spec.with_threads(threads);
-        let Ok(key) = row_plan_rank_key(candidate, rows, cols, facts) else { continue };
-        if key < least {
-            (least, best) = (key, Ok(candidate));
+        match row_plan_rank_key(candidate, rows, cols, facts) {
+            Ok(key) if key < least => (least, best) = (key, Ok(candidate)),
+            Ok(_) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
+    }
+    if best.is_err() && prefer_candidate_order
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
     best
 }
@@ -9412,6 +9453,19 @@ mod tests {
             }
             let decode = cheapest_row_spec(qk_spec, 32, 128, &sm_facts).unwrap();
             assert_eq!(decode.requested_threads(), 32, "{sm:?} 32-row decode must keep 1 warp/CTA");
+            // Even when the planner default (`64t` for `cols=256`) is eligible, largest-first tie
+            // breaking packs 16 warps/CTA to minimize CTA dispatch count.
+            let qk256 = RowPriceSpec::RowNorm {
+                spec: rms_norm_spec(sm, 256),
+                backward: false,
+                fixed_ctas: None,
+                opts: RowNormPriceOpts::default(),
+            };
+            assert_eq!(
+                cheapest_row_spec(qk256, 32_768, 256, &sm_facts).unwrap().requested_threads(),
+                512,
+                "{sm:?} 256-col WPR must break ties toward 512t even when default 64t is eligible"
+            );
         }
 
         let bwd_narrow = cheapest_row_spec(

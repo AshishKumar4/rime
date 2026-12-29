@@ -1921,6 +1921,24 @@ pub fn launch_seconds_with_slots(
     serial: Option<Serial>,
     wave_slots: Option<i64>,
 ) -> f64 {
+    launch_seconds_with_grid(work, programs, priced, resident, warps, serial, wave_slots, None)
+}
+
+/// [`launch_seconds_with_slots`] with an optional actual hardware dispatched CTA grid count
+/// (`dispatched_ctas`). Supply `Some(grid_ctas)` only when the caller knows the real launched CTA
+/// count (not logical tiles looped inside a persistent kernel) so the ~1 CTA/clock GigaThread
+/// dispatch ceiling applies only to real grids.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_seconds_with_grid(
+    work: &Work,
+    programs: i64,
+    priced: &PricedTarget,
+    resident: i64,
+    warps: f64,
+    serial: Option<Serial>,
+    wave_slots: Option<i64>,
+    dispatched_ctas: Option<i64>,
+) -> f64 {
     let target = priced.spec();
     let count = programs.max(1);
     let per_program = work.scaled_per_program(at_least_one(count));
@@ -1997,11 +2015,13 @@ pub fn launch_seconds_with_slots(
         } else {
             0.0
         };
-    // Hardware GigaThread CTA dispatch ceiling (~1 CTA per SM clock chip-wide) dominates tiny
-    // high-grid launches (e.g. hundreds of thousands of 1-warp CTAs) while staying negligible on
-    // normal grids.
-    let cta_dispatch = match target.loaded_clock_hz().filter(|&hz| hz.is_finite() && hz > 0.0) {
-        Some(hz) if !target.is_tpu() => (count as f64) / hz,
+    // Hardware GigaThread CTA dispatch ceiling (~1 CTA per SM clock chip-wide) applies only when
+    // the caller supplies the real dispatched hardware CTA count (never persistent logical tiles).
+    let cta_dispatch = match (
+        dispatched_ctas.filter(|&c| c > 0),
+        target.loaded_clock_hz().filter(|&hz| hz.is_finite() && hz > 0.0),
+    ) {
+        (Some(ctas), Some(hz)) if !target.is_tpu() => (ctas as f64) / hz,
         _ => 0.0,
     };
     let wave_secs = busiest
@@ -2641,8 +2661,9 @@ mod tests {
         let s_8w = launch_seconds(&lone_w, 132, &priced_h100, 1, 8.0, None);
         assert!(s_4w > s_8w);
 
-        // GigaThread CTA dispatch rate (~1 CTA/clock) separates huge 1-warp grids from packed
-        // multi-warp grids on the exact same byte volume while leaving small grids unaffected.
+        // GigaThread CTA dispatch rate (~1 CTA/clock) separates huge real 1-warp grids from packed
+        // multi-warp grids on the exact same byte volume while leaving persistent logical-tile
+        // calls (`dispatched_ctas = None`) unaffected.
         let b300 = PricedTarget::new(target_by_generation("sm103").unwrap()).unwrap();
         let narrow_w = Work {
             device_bytes: 270_336.0 * 516.0,
@@ -2651,11 +2672,16 @@ mod tests {
             kernels: 1.0,
             ..Work::default()
         };
-        let s_1w = launch_seconds(&narrow_w, 270_336, &b300, 32, 1.0, None);
-        let s_16w = launch_seconds(&narrow_w, 16_896, &b300, 4, 16.0, None);
+        let s_1w = launch_seconds_with_grid(&narrow_w, 270_336, &b300, 32, 1.0, None, None, Some(270_336));
+        let s_16w = launch_seconds_with_grid(&narrow_w, 16_896, &b300, 4, 16.0, None, None, Some(16_896));
+        let s_logical = launch_seconds(&narrow_w, 270_336, &b300, 32, 1.0, None);
         assert!(
             s_1w > s_16w * 4.0,
             "270k 1-warp CTAs ({s_1w:.3e}s) must reflect CTA dispatch overhead vs 16.9k 16-warp CTAs ({s_16w:.3e}s)"
+        );
+        assert!(
+            s_logical < s_1w * 0.25,
+            "persistent logical-tile pricing ({s_logical:.3e}s) must not pay per-tile CTA dispatch ({s_1w:.3e}s)"
         );
     }
 
