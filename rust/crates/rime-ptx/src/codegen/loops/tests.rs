@@ -2261,14 +2261,18 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
             }
         }
 
-        // Dyadic fixture whose squared terms (`0.25, 1.0, 2.25, 4.0`) sum identically in FP32
-        // regardless of warp-vector vs scalar reduction order, proving exact raw-byte parity across
-        // aligned and independently misaligned (`x`-only, `w`-only, `y`-only, and all-shifted) runs.
-        let dyadic = [-1.5f32, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, -2.0];
+        // Prime-period dyadic fixture (`11` for `x`, `13` for `w`, coprime to `32..1024`) whose
+        // squared terms (`0.25, 1.0, 2.25, 4.0`) vary across every unrolled turn (so freezing
+        // `cache.turn = 0` fails) while still summing identically in FP32 regardless of reduction
+        // order, proving exact raw-byte parity across aligned and independently misaligned runs.
+        let dyadic = [-2.0f32, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, -1.5, 0.5, -0.5];
+        let w_dyadic = [0.5f32, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.375, 1.5, 0.625, 1.125, 0.75, 1.25];
         let x_f: Vec<f32> = (0..(rows * cols) as usize)
-            .map(|i| dyadic[(i * 7 + i / cols as usize) % dyadic.len()])
+            .map(|i| dyadic[(i * 7 + (i / 32) * 3 + i / cols as usize) % dyadic.len()])
             .collect();
-        let w_f: Vec<f32> = (0..cols as usize).map(|i| 0.5 + (i % 8) as f32 * 0.125).collect();
+        let w_f: Vec<f32> = (0..cols as usize)
+            .map(|i| w_dyadic[(i * 5 + i / 32) % w_dyadic.len()])
+            .collect();
         let (x_bytes, w_bytes) = if io_ty == Ty::Bf16 {
             (to_bf16(&x_f), to_bf16(&w_f))
         } else {
@@ -2518,11 +2522,11 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
     let mask10: Vec<u8> = (0..200).map(|i| u8::from(i % 3 == 0)).collect();
     let (a10_b, b10_b) = (floats(&a10), floats(&b10));
     let mut want10 = vec![-1e9f32; 20];
-    for r in 0..20 {
+    for (r, slot) in want10.iter_mut().enumerate() {
         for c in 0..10 {
             let i = r * 10 + c;
             let v = if mask10[i] != 0 { a10[i] } else { b10[i] };
-            want10[r] = want10[r].max(v);
+            *slot = slot.max(v);
         }
     }
     let base10 = run_shifted(&mixed_fold, &[a10_b.clone(), b10_b.clone(), mask10.clone()], &[0, 0, 0, 0]);
@@ -2602,5 +2606,188 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
     for shifts in [[0u64, 0], [1, 0], [0, 1], [1, 1]] {
         let out = run_shifted(&pred_fold, std::slice::from_ref(&pred_in), &shifts);
         assert_eq!(out[0], want_pred, "64-elem Pred OR warp fold at shifts={shifts:?}");
+    }
+
+    // 6. Held-dependent indirect load inside a fold (`lut[clamp(Held, 0, 1)] | x[k]`) must NOT
+    //    be preloaded ahead of `fold_once` in either unrolled `FoldCache` (`D = 256`, 2 turns) or
+    //    `turns_ahead` (`D = 1024`, 8 turns): only `x[0] = 1` sets `Held = 1` on turn 0, and every
+    //    subsequent turn must observe `lut[1] = 1` rather than a stale preloaded `lut[0] = 0`.
+    for cols in [256u64, 1024u64] {
+        let rows = 4u64;
+        let x_fold_at = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
+        let x_then_at = Index::ravel(&[Index::dim(0), Index::dim(2)], &[rows, cols]);
+        let held_part = Part {
+            dims: vec![rows],
+            nodes: vec![
+                Node::Const(Ty::U32, 0),                             // 0: init 0
+                Node::Held(0),                                       // 1: Held
+                Node::Start { of: 1, most: 1 },                      // 2: clamp(Held, 0, 1)
+                load(1, Index::start(2, 1)),                         // 3: lut[clamp(Held, 0, 1)]
+                load(0, x_fold_at),                                  // 4: x[row, k]
+                Node::Binary(Binary::Or, 3, 4),                      // 5: lut[Held] | x[k]
+                Node::Beside(0),                                     // 6: Beside(0)
+                Node::Binary(Binary::Or, 1, 6),                      // 7: Held | Beside(0)
+                load(0, x_then_at.clone()),                          // 8: x[row, k_then]
+                Node::Binary(Binary::Or, 1, 8),                      // 9: Held | x[k_then]
+            ],
+            fold: Some(Fold {
+                dims: vec![cols],
+                inits: vec![0],
+                next: vec![5],
+                joined: vec![7],
+                then: vec![cols],
+            }),
+            stores: vec![Store::new(0, x_then_at, 9)],
+        };
+        let held_loops = Loops {
+            inputs: vec![buffer(Ty::U32, rows * cols), buffer(Ty::U32, 2)],
+            outputs: vec![buffer(Ty::U32, rows * cols)],
+            parts: vec![held_part],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let mut x_u32 = vec![0u32; (rows * cols) as usize];
+        // Set x[row, 0] = 1 on rows 0 and 2; rows 1 and 3 stay all-zero.
+        x_u32[0] = 1;
+        x_u32[2 * cols as usize] = 1;
+        let x_b: Vec<u8> = x_u32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let lut_b: Vec<u8> = [0u32, 1u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut want_u32 = vec![0u32; (rows * cols) as usize];
+        want_u32[0..cols as usize].fill(1);
+        want_u32[2 * cols as usize..3 * cols as usize].fill(1);
+        let want_b: Vec<u8> = want_u32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for shifts in [[0u64, 0, 0], [4, 0, 0], [0, 0, 4], [4, 4, 4]] {
+            let out = run_shifted(&held_loops, &[x_b.clone(), lut_b.clone()], &shifts);
+            assert_eq!(out[0], want_b, "Held-dependent lut fold D={cols} at shifts={shifts:?}");
+        }
+    }
+
+    // 7. Representation-aware register budget declines `U8` `D = 2048` (`4 * 16 = 64` live `B32`
+    //    registers > SM full-occupancy budget) instead of caching all 64 registers across `fold -> then`.
+    let u8_cols = 2048u64;
+    let u8_rows = 2u64;
+    let u8_fold_at = Index::ravel(&[Index::dim(0), Index::dim(1)], &[u8_rows, u8_cols]);
+    let u8_then_at = Index::ravel(&[Index::dim(0), Index::dim(2)], &[u8_rows, u8_cols]);
+    let u8_part = Part {
+        dims: vec![u8_rows],
+        nodes: vec![
+            Node::Const(Ty::U8, 0),
+            Node::Held(0),
+            load(0, u8_fold_at),
+            Node::Binary(Binary::Or, 1, 2),
+            Node::Beside(0),
+            Node::Binary(Binary::Or, 1, 4),
+            load(0, u8_then_at.clone()),
+            Node::Binary(Binary::Xor, 6, 1),
+        ],
+        fold: Some(Fold {
+            dims: vec![u8_cols],
+            inits: vec![0],
+            next: vec![3],
+            joined: vec![5],
+            then: vec![u8_cols],
+        }),
+        stores: vec![Store::new(0, u8_then_at, 7)],
+    };
+    let u8_loops = Loops {
+        inputs: vec![buffer(Ty::U8, u8_rows * u8_cols)],
+        outputs: vec![buffer(Ty::U8, u8_rows * u8_cols)],
+        parts: vec![u8_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let (loads, stores) = count_global_mem(&u8_loops, target);
+        // Declining `FoldCache` uses `turns_ahead` (4) + tail (1) + `then_ahead` (4) + tail (1)
+        // rather than caching 64 `B32` regs across `fold -> then` (which would have 4 loads, 0 in `then`).
+        assert!(
+            loads.iter().filter(|&&w| w == 4).count() >= 6 && stores.iter().filter(|&&w| w == 4).count() >= 2,
+            "{target:?}: U8 D=2048 must decline 64-reg FoldCache and stay on streaming loops, got loads={loads:?} stores={stores:?}"
+        );
+    }
+    let u8_in: Vec<u8> = (0..(u8_rows * u8_cols) as usize)
+        .map(|i| ((i * 13 + i / 2048 * 7) % 251) as u8)
+        .collect();
+    let base_u8 = run_shifted(&u8_loops, std::slice::from_ref(&u8_in), &[0, 0]);
+    assert_eq!(
+        run_shifted(&u8_loops, std::slice::from_ref(&u8_in), &[1, 1]),
+        base_u8,
+        "U8 D=2048 aligned vs misaligned parity"
+    );
+
+    // 8. Unrelated fold input pushing `fold_preissue_regs > reg_budget` (`BF16` `x` = 8 regs +
+    //    unrelated `F32` `u` = 16 regs = 24 > 16/21 across 4 turns at `lanes = 4`) disables fold
+    //    pre-issue while still keeping `FoldCache` for `x` (`8 <= 16`) with exact raw-byte parity.
+    let mix_rows = 4u64;
+    let mix_cols = 512u64;
+    let mix_fold_at = Index::ravel(&[Index::dim(0), Index::dim(1)], &[mix_rows, mix_cols]);
+    let mix_then_at = Index::ravel(&[Index::dim(0), Index::dim(2)], &[mix_rows, mix_cols]);
+    let mix_part = Part {
+        dims: vec![mix_rows],
+        nodes: vec![
+            Node::Const(Ty::F32, 0),                             // 0: init 0.0
+            Node::Held(0),                                       // 1: Held
+            load(0, mix_fold_at.clone()),                        // 2: x[row, k] (BF16, cached)
+            Node::Convert(Ty::F32, 2),                           // 3: F32(x)
+            load(1, mix_fold_at),                                // 4: u[row, k] (F32, fold-only)
+            Node::Binary(Binary::Multiply, 3, 4),                // 5: x * u (F32)
+            Node::Binary(Binary::Add, 1, 5),                     // 6: Held + x * u
+            Node::Beside(0),                                     // 7: Beside
+            Node::Binary(Binary::Add, 1, 7),                     // 8: Held + Beside
+            load(0, mix_then_at.clone()),                        // 9: x[row, k_then] (FoldCache hit)
+            Node::Convert(Ty::F32, 9),                           // 10: F32(x)
+            Node::Binary(Binary::Add, 10, 1),                    // 11: F32(x) + sum
+        ],
+        fold: Some(Fold {
+            dims: vec![mix_cols],
+            inits: vec![0],
+            next: vec![6],
+            joined: vec![8],
+            then: vec![mix_cols],
+        }),
+        stores: vec![Store::new(0, mix_then_at, 11)],
+    };
+    let mix_loops = Loops {
+        inputs: vec![buffer(Ty::Bf16, mix_rows * mix_cols), buffer(Ty::F32, mix_rows * mix_cols)],
+        outputs: vec![buffer(Ty::F32, mix_rows * mix_cols)],
+        parts: vec![mix_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let (loads, stores) = count_global_mem(&mix_loops, target);
+        // `lanes = 4`, 4 turns: `x` emits 4 `v2.b32` (width 2) loads in `fold` (0 in `then` via
+        // `FoldCache`), `u` emits 4 `v4.b32` (width 4) loads, and `y` emits 4 `v4.b32` stores.
+        assert_eq!(
+            loads.iter().filter(|&&w| w == 2).count(),
+            4,
+            "{target:?}: BF16+F32 D=512 must keep FoldCache for x (4 v2.b32 loads total), got {loads:?}"
+        );
+        assert_eq!(
+            loads.iter().filter(|&&w| w == 4).count(),
+            4,
+            "{target:?}: BF16+F32 D=512 must emit 4 v4.b32 loads for u, got {loads:?}"
+        );
+        assert_eq!(
+            stores.iter().filter(|&&w| w == 4).count(),
+            4,
+            "{target:?}: BF16+F32 D=512 must emit 4 v4.b32 stores, got {stores:?}"
+        );
+    }
+    let mix_x_f: Vec<f32> = (0..(mix_rows * mix_cols) as usize)
+        .map(|i| [-1.5f32, -0.5, 0.5, 1.0, 1.5, -1.0, 2.0][(i * 3 + i / 32) % 7])
+        .collect();
+    let mix_u_f: Vec<f32> = (0..(mix_rows * mix_cols) as usize)
+        .map(|i| [0.25f32, -0.5, 0.5, 1.0, -0.25][(i * 2 + i / 32) % 5])
+        .collect();
+    let mix_x_b = to_bf16(&mix_x_f);
+    let mix_u_b = floats(&mix_u_f);
+    let base_mix = run_shifted(&mix_loops, &[mix_x_b.clone(), mix_u_b.clone()], &[0, 0, 0]);
+    for shifts in [[2u64, 0, 0], [0, 4, 0], [0, 0, 4], [2, 4, 4]] {
+        assert_eq!(
+            run_shifted(&mix_loops, &[mix_x_b.clone(), mix_u_b.clone()], &shifts),
+            base_mix,
+            "BF16+F32 D=512 FoldCache parity at shifts={shifts:?}"
+        );
     }
 }
