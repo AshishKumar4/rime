@@ -2708,6 +2708,30 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     ..Default::default()
                 },
             ),
+            (
+                "rows_mixed_sources_fast_r1_7src_snb",
+                MixedSourcesSpec {
+                    sources: 7,
+                    threads_per_block: 256,
+                    row_width_hint: 2048,
+                    ..ms_base
+                },
+                MixedSourcesOptions {
+                    backward: true,
+                    last_partial: true,
+                    emit_stream: true,
+                    table_rows: 1,
+                    want_dweights: false,
+                    fixed_scores_cols: 0,
+                    stream_f32: false,
+                    saved_stats: true,
+                    skip_dstarts: true,
+                    emit_stats: false,
+                    split_sources: true,
+                    stream_norm_bwd: true,
+                    emit_normed: true,
+                },
+            ),
         ] {
             let ms = emit_mixed_sources_ptx_with_options(spec, opts, row_facts).unwrap();
             check_clean_cubin(
