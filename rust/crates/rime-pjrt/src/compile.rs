@@ -313,7 +313,7 @@ impl Target {
     }
 
     /// Minimum memory budget across `assigned` global device ids and the limiting local device
-    /// ordinal (or `-1` if none of the assigned devices is local).
+    /// ordinal (or `-1` if no local assigned device attains the global minimum).
     pub(crate) fn memory_for(&self, assigned: &[i64]) -> (Option<u64>, i64) {
         let mut limit: Option<u64> = None;
         let mut limiting_local: Option<(u64, i64)> = None;
@@ -331,9 +331,8 @@ impl Target {
         }
         let limit = limit.or(self.memory);
         let ordinal = limiting_local
-            .map(|(_, ord)| ord)
-            .or_else(|| assigned.iter().find_map(|&id| self.topology.local(id).ok().map(|ord| ord as i64)))
-            .unwrap_or(-1);
+            .filter(|&(bytes, _)| Some(bytes) == limit)
+            .map_or(-1, |(_, ord)| ord);
         (limit, ordinal)
     }
 

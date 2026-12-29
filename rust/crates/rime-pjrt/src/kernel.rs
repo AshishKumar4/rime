@@ -396,7 +396,7 @@ pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<(bool, bool)
 /// Whether `dot` is an unbatched K-major `[K, M] × [K, N]` contraction that `composed.rs`
 /// promotes directly to 1-group `Grouped::Weight` (`rime.grouped_tgmm`) without transposing `A`.
 pub(crate) fn unbatched_k_major_dot(dot: &Dot, a: &Shape, b: &Shape) -> bool {
-    if !dot.batch.is_empty() || !matches!(a.element, Element::Bf16 | Element::F16) {
+    if !dot.batch.is_empty() {
         return false;
     }
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());

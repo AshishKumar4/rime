@@ -2533,7 +2533,7 @@ impl Maker<'_> {
         deterministic: bool,
         origins: &mut Origins,
     ) -> Result<bool, Error> {
-        if !crate::kernel::unbatched_k_major_dot(info.dot, info.x, info.y) {
+        if !crate::kernel::unbatched_k_major_dot(info.dot, &info.x, &info.y) {
             return Ok(false);
         }
         let extent = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|&d| shape.dims[d]).product() };

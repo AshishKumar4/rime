@@ -39,7 +39,10 @@ fn distributed_owners_match_turns_and_release_failed_ranks() {
                 assert_eq!(target.memory_of(0), Some(1024));
                 assert_eq!(target.memory_of(1), Some(2048));
                 assert_eq!(target.memory_of(2), Some(3072));
-                assert_eq!(target.memory_for(&[1, 2]).0, Some(2048));
+                // Only process 1's local device attains the [1, 2] subset minimum (2048);
+                // process 2 has 3072 locally so it must not blame its own ordinal 0.
+                let want_ord = if process == 1 { 0 } else { -1 };
+                assert_eq!(target.memory_for(&[1, 2]), (Some(2048), want_ord));
                 let team = Team::new(&[1, 0], &target.topology, Some(&cluster), "program").unwrap();
                 (team, cluster)
             }));
