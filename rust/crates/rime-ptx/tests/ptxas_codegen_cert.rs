@@ -49,6 +49,7 @@ use rime_ptx::codegen::recurrence::{
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
+use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     GateActivation, GateForm, GatedReadHooks, GatedReadSpec, GatherRowKind, GatherRowSpec,
@@ -595,13 +596,28 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 target_sm,
                 dtype,
                 output_dtype,
+                batch: None,
                 m: 256,
                 k: 256,
+                a_km: false,
                 accumulate,
                 uses_pdl: false,
                 requested_tile: 0,
             };
             kernels.push(("syrk", emit_syrk_ptx(syrk).expect("syrk")));
+            let syrk_batched_km = SyrkSpec {
+                target_sm,
+                dtype,
+                output_dtype,
+                batch: Some(3),
+                m: 256,
+                k: 256,
+                a_km: true,
+                accumulate,
+                uses_pdl: false,
+                requested_tile: 0,
+            };
+            kernels.push(("syrk_batched_km", emit_syrk_ptx(syrk_batched_km).expect("syrk_batched_km")));
             let batched = BatchedGemmSpec {
                 target_sm,
                 dtype,
@@ -611,6 +627,8 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 m: 256,
                 n: 256,
                 k: 256,
+                a_km: false,
+                b_kn: false,
                 accumulate,
                 uses_pdl: false,
                 accurate: false,
@@ -4836,19 +4854,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // much shared memory that some of these hold one chunk.
         for decay in [DecayKind::PerHead, DecayKind::PerKeyDim] {
             let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 2,
-                requested_chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                req: RecurrencePlanRequest { decay, ..cbwd_base },
+                ..ChunkRecurrenceBwdSpec::plain(
+                    sm,
+                    ReductionIoDType::Bf16,
+                    RecurrencePlanRequest { decay, ..cbwd_base },
+                )
             })
             .unwrap();
             check_clean_cubin(
@@ -4863,23 +4874,16 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         }
 
         let wykey_k = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
-            requested_chunks: 0,
-            reads: false,
-            slots: ChunkSlots::NONE,
-            gated: false,
-            readout: ChunkReadout::After,
-            token_tape: false,
-            score_tape: false,
-            wide: false,
-            own: false,
-            req: RecurrencePlanRequest {
-                kind: RecurrenceKernelKind::ChunkBwdWyKey,
-                has_state_out: false,
-                ..cbwd_base
-            },
+            ..ChunkRecurrenceBwdSpec::plain(
+                sm,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                    has_state_out: false,
+                    ..cbwd_base
+                },
+            )
         })
         .unwrap();
         check_clean_cubin(
@@ -4895,19 +4899,13 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // Every chunked launch of a packed row's chunk table: nine chunks for a row of 256 tokens, its documents
         // each starting a chunk of its own.
         let tabled = |kind, states: bool| ChunkRecurrenceBwdSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
             requested_chunks: 9,
-            reads: false,
-            slots: ChunkSlots::NONE,
-            gated: false,
-            readout: ChunkReadout::After,
-            token_tape: false,
-            score_tape: false,
-            wide: false,
-            own: false,
-            req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
+            ..ChunkRecurrenceBwdSpec::plain(
+                sm,
+                ReductionIoDType::Bf16,
+                RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
+            )
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
         // A forked call's walks over a table of two given memories and three held (`ChunkSlots`).
@@ -4938,6 +4936,15 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
         let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
+        let f32_linear = |kind, gated, dk, dv| {
+            let mut s = linear(tabled(kind, gated));
+            s.io_dtype = ReductionIoDType::F32;
+            s.req.dtype = MmaDType::Tf32;
+            s.req.key_dim = dk;
+            s.req.value_dim = dv;
+            s.requested_chunks = 0;
+            s
+        };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
@@ -4946,6 +4953,26 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
             ("rec_s4_chunk_fwd_h_forked", emit_recurrence_chunk_fwd_h_ptx(forked(tabled(ChunkState, true)))),
             ("rec_s4_chunk_fwd_h_linear", emit_recurrence_chunk_fwd_h_ptx(linear(tabled(ChunkState, true)))),
+            // Pre-scaled KDA (`PerKeyDim` with `key_tape` + `query_tape` + `score_tape`) dense.
+            ("rec_s4_chunk_fwd_wu_kda_kg", emit_recurrence_chunk_fwd_wu_ptx(ChunkRecurrenceBwdSpec {
+                token_tape: false, key_tape: true, requested_chunks: 0,
+                ..taped(ChunkIntra, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_fwd_h_kda_kg", emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec {
+                key_tape: true, requested_chunks: 0,
+                req: RecurrencePlanRequest {
+                    decay: DecayKind::PerKeyDim, has_state_in: true, has_state_out: true, ..tabled(ChunkState, true).req
+                },
+                ..taped(ChunkState, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_fwd_o_kda_qg", emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                score_tape: true, query_tape: true, requested_chunks: 0,
+                ..taped(ChunkOutput, DecayKind::PerKeyDim)
+            })),
+            ("rec_s4_chunk_bwd_dqdh_kda_taped", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
+                score_tape: true, key_tape: true, query_tape: true, requested_chunks: 0,
+                ..taped(ChunkBwdDqDh, DecayKind::PerKeyDim)
+            })),
             ("rec_s4_chunk_bwd_dq_dh_forked", emit_recurrence_chunk_bwd_dq_dh_ptx(forked(tabled(ChunkBwdDqDh, false)))),
             ("rec_s4_chunk_fwd_h_entries", emit_recurrence_chunk_fwd_h_ptx(entered(tabled(ChunkState, true)))),
             ("rec_s4_chunk_bwd_dq_dh_entries",
@@ -4961,6 +4988,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerHead))),
             ("rec_s4_chunk_bwd_wy_key_taped_pkd",
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
+            ("rec_s4_chunk_fwd_h_f32_linear",
+             emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64))),
+            ("rec_s4_chunk_fwd_o_f32_dk256",
+             emit_recurrence_chunk_fwd_o_ptx(f32_linear(ChunkOutput, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk256",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 256, 64))),
+            ("rec_s4_chunk_bwd_dq_dh_f32_dk64_dv128",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(f32_linear(ChunkBwdDqDh, false, 64, 128))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk256",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 256, 64))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv32",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32))),
+            ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv128",
+             emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 128))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
@@ -5064,6 +5105,42 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 &sc_k,
                 sm,
                 &sc_k.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
+
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let paired_terms = ScanTerms::new(std::f32::consts::LOG2_E, true, true).unwrap();
+        for (tag, op, rev, chunked, terms) in [
+            ("rows_s4_channel_scan_add_fwd", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(512)),
+            ("rows_s4_channel_scan_add_fwd_v2", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(510)),
+            ("rows_s4_channel_scan_add_fwd_v1", PrefixScanOp::Add, false, false, ScanTerms::default().for_channels(511)),
+            ("rows_s4_channel_scan_add_rev_terms", PrefixScanOp::Add, true, false, paired_terms.for_channels(512)),
+            ("rows_s4_channel_scan_affine_rev_terms", PrefixScanOp::Affine, true, true, paired_terms.for_channels(512)),
+            ("rows_s4_channel_scan_affine_rev_terms_v1", PrefixScanOp::Affine, true, true, paired_terms.for_channels(511)),
+        ] {
+            let cs_k = emit_channel_scan_with_terms(
+                ChunkedPrefixScanSpec {
+                    target_sm: sm,
+                    op,
+                    exclusive: false,
+                    reverse: rev,
+                    emit_chunk_totals: chunked,
+                    has_carry_in: chunked,
+                    uses_pdl: pdl,
+                    threads_per_block: 32,
+                },
+                facts,
+                terms,
+            )
+            .unwrap();
+            check_clean_cubin(
+                tag,
+                &cs_k,
+                sm,
+                &cs_k.module.kernels[0].name,
                 ptxas,
                 &scratch,
                 &mut report,

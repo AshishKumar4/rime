@@ -566,7 +566,7 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     d_global = w_global.digest((live_mesh, live_sh, jax.devices()[0], arr, closed), "v", ROOT)[0]
     assert d_here != d_global
 
-    # `own=False` refuses top-level jax.Array (while still allowing ClosedJaxpr constants).
+    # `own=False` refuses top-level jax.Array (while still allowing portable ClosedJaxpr programs).
     w_no_own = rime.StatedWalk(named, records, {}, Refused, jax_values=True, own=False)
     with pytest.raises(Refused, match=r"^v: an array on a device, which naming it would read whole$"):
         w_no_own.digest(arr, "v", ROOT)
@@ -858,12 +858,51 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     assert d_pure != d_pure_diff
     with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
         w_cb.digest(cb_closed, "prog", ROOT)
-    # Pure programs (including repeated occurrences and distinct captured constants) stay stated.
-    d_c1 = w_cb.digest((with_c1, with_c1), "prog", ROOT)[0]
-    d_c2 = w_cb.digest((with_c2, with_c2), "prog", ROOT)[0]
-    assert d_c1 != d_c2
-    assert w_cb.digest(closed, "prog", ROOT)[0] == w_cb.digest(closed2, "prog", ROOT)[0]
-    assert w_cb.digest(closed, "prog", ROOT)[0] != w_cb.digest(closed_diff, "prog", ROOT)[0]
+    # Programs holding a device `jax.Array` (either in `consts` or as a `Literal`) are refused as
+    # local dependencies without triggering any device-to-host transfer, while NumPy constants and
+    # literals stay portable and top-level `jax.Array`s outside programs stay readable under `own=True`.
+    from jax.extend import core as jex_core
+
+    np_c1 = np.asarray([1.0, 2.0, 3.0, 4.0], np.float32)
+    np_c2 = np.asarray([1.0, 2.0, 3.0, 5.0], np.float32)
+    with_np1 = jax.make_jaxpr(lambda x: x + np_c1)(jnp.ones((4,), jnp.float32))
+    with_np2 = jax.make_jaxpr(lambda x: x + np_c2)(jnp.ones((4,), jnp.float32))
+    # Build fresh untouched device arrays (never read by `canonical_parameter_key` / `np.asarray`)
+    # so JAX's host `_value` cache cannot mask a D2H transfer under `disallow`.
+    fresh_const = jnp.arange(4, dtype=jnp.float32) + 1.0
+    fresh_const_prog = jax.make_jaxpr(lambda x: x + fresh_const)(jnp.ones((4,), jnp.float32))
+    fresh_lit_val = jnp.ones((), jnp.float32) + 2.0
+    dev_lit = jex_core.Literal(fresh_lit_val, jax.core.ShapedArray((), jnp.float32))
+    eqns_with_dev_lit = [
+        eqn.replace(invars=[dev_lit if isinstance(v, jex_core.Literal) else v for v in eqn.invars])
+        for eqn in closed.jaxpr.eqns
+    ]
+    dev_lit_jaxpr = closed.jaxpr.replace(eqns=eqns_with_dev_lit)
+    dev_lit_closed = dev_lit_jaxpr if closed.jaxpr is closed else closed.replace(jaxpr=dev_lit_jaxpr)
+    assert any(
+        isinstance(v, jex_core.Literal) and isinstance(v.val, jax.Array)
+        for eqn in dev_lit_jaxpr.eqns
+        for v in eqn.invars
+    )
+    with jax.transfer_guard_device_to_host("disallow"):
+        for local_prog in (fresh_const_prog, dev_lit_closed, dev_lit_jaxpr):
+            with pytest.raises(Refused):
+                w_cb.digest(local_prog, "prog", ROOT)
+            with pytest.raises(Refused):
+                w_no_own.digest(local_prog, "prog", ROOT)
+        # Confirm both device arrays are genuinely uncached and guarded against D2H.
+        for guarded in (fresh_const, fresh_lit_val):
+            with pytest.raises(jax.errors.JaxRuntimeError):
+                np.asarray(guarded)
+        d_np1 = w_cb.digest((with_np1, with_np1), "prog", ROOT)[0]
+        d_np2 = w_cb.digest((with_np2, with_np2), "prog", ROOT)[0]
+        assert d_np1 != d_np2
+        assert w_cb.digest(closed, "prog", ROOT)[0] == w_cb.digest(closed2, "prog", ROOT)[0]
+        assert w_cb.digest(closed, "prog", ROOT)[0] != w_cb.digest(closed_diff, "prog", ROOT)[0]
+    # Outside the guard, both device arrays read cleanly and top-level `own=True` arrays stay readable.
+    assert np.array_equal(np.asarray(fresh_const), np.arange(4, dtype=np.float32) + 1.0)
+    assert float(np.asarray(fresh_lit_val)) == 3.0
+    assert w_cb.digest(c1, "arr", ROOT)[0] != w_cb.digest(c2, "arr", ROOT)[0]
 
 
 

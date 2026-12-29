@@ -956,6 +956,51 @@ pub struct ChunkBwdSmemLayout {
     pub sb_off: u32,
 }
 
+/// Token element size in bytes for chunked recurrence tiles (`4` for TF32/FP32, `2` for BF16/F16).
+pub(super) const fn chunk_elem_bytes(dtype: MmaDType) -> u32 {
+    if matches!(dtype, MmaDType::Tf32) { 4 } else { 2 }
+}
+
+const fn chunk_bwd_max_vb(is_wy_key: bool, striped: bool) -> u32 {
+    if !is_wy_key && striped { 64 } else { 128 }
+}
+
+const fn chunk_bwd_dtype_ok(dtype: MmaDType, decay: DecayKind) -> bool {
+    match dtype {
+        MmaDType::Bf16 | MmaDType::F16 => true,
+        MmaDType::Tf32 => !matches!(decay, DecayKind::PerKeyDim),
+        _ => false,
+    }
+}
+
+const fn chunk_bwd_striped_ok(
+    is_wy_key: bool,
+    striped: bool,
+    dtype: MmaDType,
+    decay: DecayKind,
+    key_dim: u32,
+) -> bool {
+    if is_wy_key || !striped {
+        true
+    } else {
+        matches!(dtype, MmaDType::Tf32) && !matches!(decay, DecayKind::PerKeyDim) && key_dim > 64
+    }
+}
+
+fn bwd_gate_columns(
+    is_wy_key: bool,
+    striped: bool,
+    elem_bytes: u32,
+    decay: DecayKind,
+    key_dim: u32,
+) -> u32 {
+    if is_wy_key && striped && elem_bytes == 4 && matches!(decay, DecayKind::PerHead) {
+        key_dim / 16
+    } else {
+        gate_columns(decay, key_dim, 1)
+    }
+}
+
 /// Derives checked SMEM offsets and total bytes for chunked GDN/KDA/SSD backward
 /// (`ChunkBwdDqDh` when `!is_wy_key`, or `ChunkBwdWyKey` with `vq = value_block` held-sum).
 pub fn derive_chunk_bwd_smem_layout(
@@ -966,7 +1011,7 @@ pub fn derive_chunk_bwd_smem_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
-    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, true, false)
+    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0, false, false, true, false, 2, false)
 }
 
 /// Count the registers still available beside the largest live row and product
@@ -977,13 +1022,18 @@ pub fn derive_chunk_bwd_smem_layout(
 /// carry, so charge two fp32 registers per owned element. The warp-issued
 /// head-decayed Gram product loads four A and two B registers alongside
 /// the carried state, one more warp allocation quantum.
-pub(super) fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, bytes: u32) -> u32 {
+pub(super) fn carry_register_bytes(
+    facts: NvidiaTargetFacts,
+    decay: DecayKind,
+    bytes: u32,
+    extra_fixed: u32,
+) -> u32 {
     let owners = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 64 } else { 128 };
     let fixed = match (facts.family, decay) {
         (NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma, DecayKind::PerHead) => 128,
         _ => 120,
     };
-    let registers = fixed + bytes / (2 * owners);
+    let registers = fixed + extra_fixed + bytes / (2 * owners);
     if registers <= facts.thread_registers && registers <= facts.block_registers / 128 { bytes } else { 0 }
 }
 
@@ -991,45 +1041,50 @@ pub(super) fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, b
 /// of its state's products: on warp tensor cores over one value block (`value_block` the value width), so each
 /// is copied once a key stripe. A warpgroup's products (Hopper's) hold their accumulators in the registers the
 /// copies' addressing would take, and a streamed value block would copy the output's adjoint once a block.
-pub(super) fn wy_copies_ahead(facts: NvidiaTargetFacts, value_block: u32, value_dim: u32) -> bool {
-    !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && value_block == value_dim
+pub(super) fn wy_copies_ahead(
+    facts: NvidiaTargetFacts,
+    value_block: u32,
+    value_dim: u32,
+    elem_bytes: u32,
+) -> bool {
+    !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
+        && value_block == value_dim
+        && elem_bytes == 2
 }
 
 /// Keep all loads in flight when they fit. Only a walk whose inputs and carry exceed the
 /// device budget reuses a retired tile, as does a `ChunkBwdWyKey` launch that copies nothing ahead
 /// (`wy_copies_ahead`). The next stage prefetches the same inputs as the first.
-pub(super) fn resident_backward_tiles(
-    req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32,
-) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
-    resident_backward_tiles_mode(req, facts, is_wy_key, chunk, vb, false)
-}
-
 pub(super) fn resident_backward_tiles_mode(
     req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32, striped: bool,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
+    let elem_bytes = chunk_elem_bytes(req.dtype);
     let single = is_wy_key && vb == req.value_dim;
     let overlay_h_ds = single && !striped;
     let uses_tmem = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let align_1024 = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma);
+    let align_1024 = matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && elem_bytes == 2;
     let full = backward_tiles(
-        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, false, 0, overlay_h_ds, single, uses_tmem, align_1024,
+        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, false, 0, overlay_h_ds, single, uses_tmem, align_1024, elem_bytes, striped,
     )?;
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
-    let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off);
-    let ahead = wy_copies_ahead(facts, vb, req.value_dim);
+    // TF32 backward holds 32 unpacked fp32 Gram accumulators plus `ld.shared.b32`
+    // operand regs beside the carry (+72 fixed regs vs packed 16-bit).
+    let extra_fixed = if elem_bytes == 4 { 72 } else { 0 };
+    let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off, extra_fixed);
+    let ahead = wy_copies_ahead(facts, vb, req.value_dim, elem_bytes);
     let two_cta_cap = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     let compact_unlocks_2cta = is_wy_key
         && ahead
         && two_cta_cap > 0
         && full.total_bytes > two_cta_cap
         && backward_tiles(
-            is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, true, registers, overlay_h_ds, single, uses_tmem, align_1024,
+            is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, true, registers, overlay_h_ds, single, uses_tmem, align_1024, elem_bytes, striped,
         )
         .is_ok_and(|c| c.total_bytes <= two_cta_cap);
     let reuse = full.total_bytes > facts.max_smem_bytes || (is_wy_key && (!ahead || compact_unlocks_2cta));
     backward_tiles(
-        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem, align_1024,
+        is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers, overlay_h_ds, single, uses_tmem, align_1024, elem_bytes, striped,
     )
 }
 
@@ -1051,6 +1106,8 @@ fn backward_tiles(
     single: bool,
     uses_tmem: bool,
     align_1024: bool,
+    elem_bytes: u32,
+    striped: bool,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
     let dk_pad = match checked_align_up(key_dim, 64) {
         Some(v) => v,
@@ -1064,22 +1121,35 @@ fn backward_tiles(
     if need_header {
         tiles.tile(1, 1024, 1)?;
     }
-    let g_off = tiles.tile(chunk_size, gate_columns(decay, key_dim, 1), 4)?;
+    let g_cols = bwd_gate_columns(is_wy_key, striped, elem_bytes, decay, key_dim);
+    let g_off = tiles.tile(chunk_size, g_cols, 4)?;
     if !is_wy_key {
         let g_bytes = tiles.bytes() - g_off;
-        let q_off = tiles.tile(chunk_size, dk_pad, 2)?;
-        let k_off = tiles.tile(chunk_size, dk_pad, 2)?;
-        let qk = k_off - q_off;
-        let dh_16 = chunk_tile_bytes(dk_pad, value_block, 2)?;
-        let output = chunk_tile_bytes(chunk_size, value_block, 2)?;
-        let do_off = tiles.tile(1, prefetched_bytes(reuse, output, g_bytes), 1)?;
-        let separate = if delta_rule { qk } else { 0 };
-        let (w, gram) = match decay {
-            DecayKind::PerKeyDim => (0, chunk_size),
-            DecayKind::None | DecayKind::PerHead => (separate, 0),
+        let dh_16 = chunk_tile_bytes(dk_pad, value_block, elem_bytes)?;
+        let output = chunk_tile_bytes(chunk_size, value_block, elem_bytes)?;
+        let (q_off, k_off, do_off, w_off, s_off) = if striped {
+            // Streamed key tiles sit after `s_off` outside the per-chunk ring so 2-stage async
+            // prefetch of `g` + `dO` fits cleanly inside 99 KiB SMEM.
+            let do_off = tiles.tile(1, prefetched_bytes(reuse, output, g_bytes), 1)?;
+            let w_off = tiles.bytes();
+            let s_off = tiles.bytes();
+            let q_off = tiles.tile(chunk_size, chunk_size, elem_bytes)?;
+            let k_off = tiles.tile(chunk_size, chunk_size, elem_bytes)?;
+            (q_off, k_off, do_off, w_off, s_off)
+        } else {
+            let q_off = tiles.tile(chunk_size, dk_pad, elem_bytes)?;
+            let k_off = tiles.tile(chunk_size, dk_pad, elem_bytes)?;
+            let qk = k_off - q_off;
+            let do_off = tiles.tile(1, prefetched_bytes(reuse, output, g_bytes), 1)?;
+            let separate = if delta_rule { qk } else { 0 };
+            let (w, gram) = match decay {
+                DecayKind::PerKeyDim => (0, chunk_size),
+                DecayKind::None | DecayKind::PerHead => (separate, 0),
+            };
+            let w_off = tiles.tile(1, prefetched_bytes(reuse, w, dh_16), 1)?;
+            let s_off = tiles.tile(chunk_size, gram, elem_bytes)?;
+            (q_off, k_off, do_off, w_off, s_off)
         };
-        let w_off = tiles.tile(1, prefetched_bytes(reuse, w, dh_16), 1)?;
-        let s_off = tiles.tile(chunk_size, gram, 2)?;
         let carry = chunk_tile_bytes(dk_pad, value_block, 4)?;
         let dh_f32_off = tiles.tile(1, prefetched_bytes(true, carry, register_bytes), 1)?;
         let dh_16_off = tiles.tile(1, dh_16, 1)?;
@@ -1094,12 +1164,12 @@ fn backward_tiles(
         let dw_cols = if delta_rule && !single { key_dim } else { 0 };
         let dw_off = if dw_cols > 0 { tiles.tile(chunk_size, dw_cols, 4)? } else { 0 };
         let a_cols = if value_block > key_dim { value_block } else { key_dim };
-        let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
+        let sa_off = tiles.tile(chunk_size, a_cols, elem_bytes)?;
         let mut h_tile = tiles;
-        let sb_off = tiles.tile(chunk_size, a_cols, 2)?;
+        let sb_off = tiles.tile(chunk_size, a_cols, elem_bytes)?;
         let ds_off = tiles.tile(chunk_size, chunk_size, 4)?;
         let b_rows = if chunk_size > key_dim { chunk_size } else { key_dim };
-        h_tile.tile(b_rows, value_block, 2)?;
+        h_tile.tile(b_rows, value_block, elem_bytes)?;
         tiles.overlay(h_tile)?;
         Ok(ChunkBwdSmemLayout {
             total_bytes: tiles.bytes(),
@@ -1113,20 +1183,20 @@ fn backward_tiles(
         let dw_cols = if delta_rule && !single { key_dim } else { 0 };
         let dw_off = if dw_cols > 0 { tiles.tile(chunk_size, dw_cols, 4)? } else { 0 };
         let a_cols = if value_block > key_dim { value_block } else { key_dim };
-        let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
+        let sa_off = tiles.tile(chunk_size, a_cols, elem_bytes)?;
         // Stage B holds the state or token values first, then the key rows.
         let mut keys = tiles;
         let b_rows = if chunk_size > key_dim { chunk_size } else { key_dim };
-        let sb_off = tiles.tile(b_rows, value_block, 2)?;
-        keys.tile(chunk_size, key_dim, 2)?;
+        let sb_off = tiles.tile(b_rows, value_block, elem_bytes)?;
+        keys.tile(chunk_size, key_dim, elem_bytes)?;
         tiles.overlay(keys)?;
         // Where every input fits beside the products, the queries, the keys and the output's adjoint each
         // have a tile of their own, which their copies fill while the state's products run; where they do
         // not, they follow the products into the stages (`reuse`, an empty tile each).
-        let qk = chunk_tile_bytes(chunk_size, key_dim, 2)?;
+        let qk = chunk_tile_bytes(chunk_size, key_dim, elem_bytes)?;
         let q_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
         let k_off = tiles.tile(1, prefetched_bytes(reuse, qk, qk), 1)?;
-        let output = chunk_tile_bytes(chunk_size, value_block, 2)?;
+        let output = chunk_tile_bytes(chunk_size, value_block, elem_bytes)?;
         let do_off = tiles.tile(1, prefetched_bytes(reuse, output, output), 1)?;
         Ok(ChunkBwdSmemLayout {
             total_bytes: tiles.bytes(),
@@ -1181,7 +1251,8 @@ fn chunk_bwd_tmem_cols(
     stages: u32,
     striped: bool,
 ) -> Result<(u32, u32, u32), RecurrencePlanError> {
-    if vb < 16 || vb > 128 || !vb.is_multiple_of(16) || !req.value_dim.is_multiple_of(vb) {
+    let max_vb = chunk_bwd_max_vb(is_wy_key, striped);
+    if vb < 16 || vb > max_vb || !vb.is_multiple_of(16) || !req.value_dim.is_multiple_of(vb) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     let layout = resident_backward_tiles_mode(req, facts, is_wy_key, chunk_size, vb, striped)?;
@@ -1247,6 +1318,14 @@ fn pick_chunk_bwd_stages(
     Ok((1, vb, smem, tmem))
 }
 
+pub(super) fn plan_chunk_bwd_dq_dh(
+    req: RecurrencePlanRequest,
+    facts: NvidiaTargetFacts,
+    striped: bool,
+) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
+    derive_recurrence_plan_mode(req, facts, striped)
+}
+
 pub(super) fn plan_chunk_bwd_wy_key(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
@@ -1262,7 +1341,7 @@ fn plan_chunk_bwd_mode(
     is_wy_key: bool,
     striped: bool,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
-    if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) {
+    if !chunk_bwd_dtype_ok(req.dtype, req.decay) {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
     }
     if req.num_heads == 0 || req.key_dim == 0 || req.value_dim == 0 {
@@ -1275,6 +1354,9 @@ fn plan_chunk_bwd_mode(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if is_wy_key && req.has_state_out {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if !chunk_bwd_striped_ok(is_wy_key, striped, req.dtype, req.decay, req.key_dim) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if req.key_dim < 16 || req.key_dim > 256 || !req.key_dim.is_multiple_of(16) {
@@ -1512,7 +1594,7 @@ fn derive_recurrence_plan_mode(
             let (plan, _) = derive_staged_step_plan(req, 4, 2, facts)?;
             Ok(plan)
         }
-        RecurrenceKernelKind::ChunkBwdDqDh => plan_chunk_bwd_mode(req, facts, false, false),
+        RecurrenceKernelKind::ChunkBwdDqDh => plan_chunk_bwd_mode(req, facts, false, striped),
         RecurrenceKernelKind::ChunkBwdWyKey => plan_chunk_bwd_mode(req, facts, true, striped),
         RecurrenceKernelKind::ChunkIntra => plan_chunked(req, facts, RecurrenceStage::IntraChunkSolve),
         RecurrenceKernelKind::ChunkState => plan_chunked(req, facts, RecurrenceStage::InterChunkState),

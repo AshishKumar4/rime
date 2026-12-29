@@ -296,15 +296,6 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
     // One index goes through all of a dimension of size 1, or none.
     let splits = |size: u64| size > 1;
     match &node.op {
-        Op::Barrier => {
-            for (nth, of) in ins.iter().enumerate() {
-                for (dim, &size) in of.dims.iter().enumerate().filter(|(_, size)| splits(**size)) {
-                    let factor = rule.factor(size, Role::Each);
-                    rule.operands[nth][dim].push(factor);
-                    rule.results[nth][dim].push(factor);
-                }
-            }
-        }
         Op::BitcastBytes => {
             // A cross-width bitcast adds or removes a trailing packed axis that must stay whole on each device.
             let shared = ins[0].dims.len().min(outs[0].dims.len());

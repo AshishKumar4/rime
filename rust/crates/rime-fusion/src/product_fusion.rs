@@ -26,7 +26,9 @@ use rime_ptx::codegen::gemm::persistent::{
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
 };
-use rime_ptx::codegen::gemm::specialized::{BatchedGemmSpec, plan_batched_gemm_with_facts};
+use rime_ptx::codegen::gemm::specialized::{
+    BatchedGemmSpec, SyrkSpec, plan_batched_gemm_with_facts, plan_syrk_with_facts,
+};
 use rime_ptx::codegen::hooks::{
     Axis as HookAxis, Binary as HookBinary, Index as HookIndex, Node as HookNode,
     Program as HookProgram,
@@ -169,6 +171,8 @@ struct BatchedMatmul {
     m: u64,
     n: u64,
     k: u64,
+    a_km: bool,
+    b_kn: bool,
     mma_dtype: MmaDType,
 }
 
@@ -316,7 +320,7 @@ fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option
     if b_rank == 0 || dims.lhs_batch != dims.rhs_batch {
         return None;
     }
-    // Require contiguous leading batch axes `[0..b_rank]`, K-minor RHS `A[*B, M, K] @ B[*B, N, K]^T`.
+    // Require contiguous leading batch axes `[0..b_rank]` with any combination of `mk`/`km` and `nk`/`kn`.
     if !dims.lhs_batch.iter().enumerate().all(|(i, &ax)| ax == i) {
         return None;
     }
@@ -333,15 +337,28 @@ fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option
     {
         return None;
     }
-    if dims.lhs_contract.as_slice() != [b_rank + 1] || dims.rhs_contract.as_slice() != [b_rank + 1] {
-        return None;
-    }
+    let a_km = match dims.lhs_contract.as_slice() {
+        [ax] if *ax == b_rank + 1 => false,
+        [ax] if *ax == b_rank => true,
+        _ => return None,
+    };
+    let b_kn = match dims.rhs_contract.as_slice() {
+        [ax] if *ax == b_rank + 1 => false,
+        [ax] if *ax == b_rank => true,
+        _ => return None,
+    };
     let mma_dtype = a_shape.dtype.to_mma_dtype()?;
     let batch = a_shape.dims[..b_rank].iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
-    let m = a_shape.dims[b_rank];
-    let k = a_shape.dims[b_rank + 1];
-    let n = b_shape.dims[b_rank];
-    let bk = b_shape.dims[b_rank + 1];
+    let (m, k) = if a_km {
+        (a_shape.dims[b_rank + 1], a_shape.dims[b_rank])
+    } else {
+        (a_shape.dims[b_rank], a_shape.dims[b_rank + 1])
+    };
+    let (n, bk) = if b_kn {
+        (b_shape.dims[b_rank + 1], b_shape.dims[b_rank])
+    } else {
+        (b_shape.dims[b_rank], b_shape.dims[b_rank + 1])
+    };
     if batch == 0 || m == 0 || n == 0 || k == 0 || bk != k {
         return None;
     }
@@ -349,7 +366,7 @@ fn match_batched_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option
     if out_shape.num_elements() != Some(expected) {
         return None;
     }
-    Some(BatchedMatmul { a_val, b_val, out_val, batch, m, n, k, mma_dtype })
+    Some(BatchedMatmul { a_val, b_val, out_val, batch, m, n, k, a_km, b_kn, mma_dtype })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -372,6 +389,54 @@ fn try_fuse_batched_matmul(
         return None;
     };
     let mut candidates: Vec<(f64, usize, usize, Replacement)> = Vec::new();
+    // Candidate 0 (lowest ord tie-breaker among bare 1-node replacements): symmetric `rime.syrk`
+    // halves FLOPs & TMA reads on `X @ X^T` / `X^T @ X`; any multi-node residual fusion (`saved_s > 0`)
+    // still outranks it cleanly.
+    if bm.a_val == bm.b_val && bm.a_km == bm.b_kn && m == n && !options.accurate {
+        let out_shape = graph.value_shape(bm.out_val);
+        if let Some(output_dtype) = wire_to_gemm_out_dtype(out_shape.dtype)
+            && matches!(output_dtype, GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16)
+            && plan_syrk_with_facts(
+                SyrkSpec {
+                    target_sm: target.target_sm,
+                    dtype: bm.mma_dtype,
+                    output_dtype,
+                    batch: Some(batch),
+                    m,
+                    k,
+                    a_km: bm.a_km,
+                    accumulate: false,
+                    uses_pdl: false,
+                    requested_tile: 0,
+                },
+                target,
+            )
+            .is_ok()
+        {
+            let a_dims = if bm.a_km { vec![bm.batch, bm.k, bm.m] } else { vec![bm.batch, bm.m, bm.k] };
+            let mut attrs = vec![("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned()))];
+            if bm.a_km {
+                attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
+            }
+            let ord = candidates.len();
+            candidates.push((
+                0.0,
+                1,
+                ord,
+                Replacement {
+                    anchor: dot_id,
+                    replaced_nodes: vec![dot_id],
+                    composite_name: "rime.syrk".to_owned(),
+                    attrs,
+                    operands: vec![SlotShape::bound(bm.a_val, graph.value_shape(bm.a_val).dtype, a_dims)],
+                    results: vec![SlotShape::bound(bm.out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.m])],
+                    estimated_saved_seconds: 0.0,
+                    model_flops: 0.0,
+                    hardware_flops: 0.0,
+                },
+            ));
+        }
+    }
     let mut consider = |epilogue: GemmEpilogue,
                         extra_ops: Vec<SlotShape>,
                         out_val: ValueId,
@@ -393,6 +458,8 @@ fn try_fuse_batched_matmul(
             m,
             n,
             k,
+            a_km: bm.a_km,
+            b_kn: bm.b_kn,
             accumulate: false,
             uses_pdl: false,
             accurate: options.accurate,
@@ -400,9 +467,11 @@ fn try_fuse_batched_matmul(
         if plan_batched_gemm_with_facts(spec, target).is_err() {
             return;
         }
+        let a_dims = if bm.a_km { vec![bm.batch, bm.k, bm.m] } else { vec![bm.batch, bm.m, bm.k] };
+        let b_dims = if bm.b_kn { vec![bm.batch, bm.k, bm.n] } else { vec![bm.batch, bm.n, bm.k] };
         let mut operands = vec![
-            SlotShape::bound(bm.a_val, graph.value_shape(bm.a_val).dtype, vec![bm.batch, bm.m, bm.k]),
-            SlotShape::bound(bm.b_val, graph.value_shape(bm.b_val).dtype, vec![bm.batch, bm.n, bm.k]),
+            SlotShape::bound(bm.a_val, graph.value_shape(bm.a_val).dtype, a_dims),
+            SlotShape::bound(bm.b_val, graph.value_shape(bm.b_val).dtype, b_dims),
         ];
         operands.extend(extra_ops);
         let results = vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.n])];
@@ -411,11 +480,17 @@ fn try_fuse_batched_matmul(
             GemmEpilogue::ResidualAdd => "residual",
             _ => epilogue.tag(),
         };
-        let attrs = vec![
+        let mut attrs = vec![
             ("epilogue".to_owned(), AttrVal::Str(ep_attr.to_owned())),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
             ("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned())),
         ];
+        if bm.a_km {
+            attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
+        }
+        if bm.b_kn {
+            attrs.push(("b_layout".to_owned(), AttrVal::Str("kn".to_owned())));
+        }
         let ord = candidates.len();
         let n_rep = replaced_nodes.len();
         let candidate = Replacement {

@@ -23,7 +23,7 @@ use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4Attenti
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite};
 use rime_xla::stage4_gemm_ext::{
-    COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
+    COMPOSITE_BATCHED_GEMM, COMPOSITE_SYRK, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
 };
 use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
@@ -290,7 +290,7 @@ type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
 /// per-layer variants to a few dozen distinct entries per model/bucket.
 #[derive(Clone, Debug, Default)]
 pub struct Kernels {
-    nodes: Arc<Cache<Vec<u8>, Found, Error>>,
+    nodes: Arc<Cache<(Vec<u8>, bool), Found, Error>>,
     plains: Arc<PlainCache>,
     narrowed: Arc<NarrowCache>,
 }
@@ -379,23 +379,25 @@ pub(crate) fn matrix_product(rows: u64, columns: u64) -> bool {
 }
 
 /// Whether the dimensions of the operands of `dot`, of ranks `a` and `b`, are in the order the kernels for products read
-/// them, each its batch, then its rows or columns, then what is summed over, or for the second where there is no batch,
-/// what is summed over first: then whether the second has its columns first.
-pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<bool> {
+/// them: each operand its batch, then `(rows, contract)` or `(contract, rows)` (K-major A supported on batched dots),
+/// and `(columns, contract)` or `(contract, columns)`. Returns `(a_km, b_kn)`.
+pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<(bool, bool)> {
     let (rows, columns) = dot.free(a, b);
     let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
     let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
     let order = |parts: &[&[usize]]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
-    let columns_first = order(&[&b_batch, &columns, &by]);
-    let over_first = dot.batch.is_empty() && order(&[&by, &columns]);
-    (order(&[&a_batch, &rows, &over]) && (columns_first || over_first)).then_some(columns_first)
+    let a_mk = order(&[&a_batch, &rows, &over]);
+    let a_km = !dot.batch.is_empty() && order(&[&a_batch, &over, &rows]);
+    let b_nk = order(&[&b_batch, &columns, &by]);
+    let b_kn = order(&[&b_batch, &by, &columns]);
+    ((a_mk || a_km) && (b_nk || b_kn)).then_some((a_km, b_kn))
 }
 
 /// The matrices that product `dot` of `a` and `b` into `to` is of, where tensor cores compute it and its operands are in
 /// the order their kernels read them, as the operands and the result, each with its batch first where it has one; and
-/// whether the second has its columns as rows. Neighbouring dimensions that go the same way are one.
-fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool)> {
-    let columns_first = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
+/// `(a_km, b_kn)` indicating whether A is `[..., K, M]` and/or B is `[..., K, N]`.
+fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool, bool)> {
+    let (a_km, b_kn) = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let firsts = |pairs: &[(usize, usize)]| -> Vec<usize> { pairs.iter().map(|pair| pair.0).collect() };
     let (a_batch, over) = (firsts(&dot.batch), firsts(&dot.contract));
@@ -405,8 +407,9 @@ fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], 
         let dims = if dot.batch.is_empty() { vec![first, second] } else { vec![batch, first, second] };
         Shape { element, dims }
     };
-    let second = matrix(b.element, if columns_first { [n, k] } else { [k, n] });
-    Some(([matrix(a.element, [m, k]), second, matrix(to.element, [m, n])], columns_first))
+    let first = matrix(a.element, if a_km { [k, m] } else { [m, k] });
+    let second = matrix(b.element, if b_kn { [k, n] } else { [n, k] });
+    Some(([first, second, matrix(to.element, [m, n])], a_km, b_kn))
 }
 
 /// A contraction whose layer can be read directly from an input bank.
@@ -448,6 +451,87 @@ pub(crate) fn is_work_op(op: &Op) -> bool {
     }
 }
 
+/// Whether a tensor-core `Op::Dot` is a symmetric self-contraction (`a == b`, same batch and
+/// contracting axes in matching order) in canonical `mk` (`A @ A^T`) or `km` (`A^T @ A`) layout.
+/// Returns `Some(a_km)`.
+pub(crate) fn symmetric_dot_layout(dot: &Dot, a: Value, b: Value, rank: usize) -> Option<bool> {
+    if a != b
+        || !dot.batch.iter().all(|&(i, j)| i == j)
+        || !dot.contract.iter().all(|&(i, j)| i == j)
+    {
+        return None;
+    }
+    let (rows, _) = dot.free(rank, rank);
+    let batch: Vec<usize> = dot.batch.iter().map(|&(i, _)| i).collect();
+    let over: Vec<usize> = dot.contract.iter().map(|&(i, _)| i).collect();
+    let order = |parts: &[&[usize]]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
+    if order(&[&batch, &rows, &over]) {
+        Some(false)
+    } else if order(&[&batch, &over, &rows]) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Builds a `rime.syrk` [`Wanted`] for a symmetric tensor-core `Op::Dot` (`A @ A^T` or `A^T @ A`,
+/// 2D or 3D batched).
+fn syrk_wanted(program: &Program, node: &Node) -> Option<Wanted> {
+    let (Op::Dot(dot), &[a_val, b_val], &[to_val]) = (&node.op, &node.operands[..], &node.results[..]) else {
+        return None;
+    };
+    let (a, b, to) = (&program.values[a_val], &program.values[b_val], &program.values[to_val]);
+    let a_km = symmetric_dot_layout(dot, a_val, b_val, a.dims.len())
+        .filter(|_| on_tensor_cores(dot, a, b, to))?;
+    let (rows, _) = dot.free(a.dims.len(), b.dims.len());
+    let batch_dims: Vec<usize> = dot.batch.iter().map(|&(i, _)| i).collect();
+    let over_dims: Vec<usize> = dot.contract.iter().map(|&(i, _)| i).collect();
+    let prod = |dims: &[usize]| -> u64 { dims.iter().map(|&d| a.dims[d]).product() };
+    let (batch, m, k) = (prod(&batch_dims), prod(&rows), prod(&over_dims));
+    let (in_dims, out_dims) = if dot.batch.is_empty() {
+        (if a_km { vec![k, m] } else { vec![m, k] }, vec![m, m])
+    } else {
+        (if a_km { vec![batch, k, m] } else { vec![batch, m, k] }, vec![batch, m, m])
+    };
+    let attrs = if a_km {
+        vec![("a_layout".to_owned(), AttrValue::Str("km".into()))]
+    } else {
+        Vec::new()
+    };
+    Some(Wanted {
+        name: COMPOSITE_SYRK.into(),
+        version: COMPOSITE_VERSION,
+        attrs,
+        operands: vec![Shape { element: a.element, dims: in_dims }],
+        results: vec![Shape { element: to.element, dims: out_dims }],
+    })
+}
+
+/// Whether an unbatched `Op::Dot` routed to `rime.syrk` is L2-resident and under-occupied so it
+/// should stay folded in `rime_loops`, using the admitted launch tile directly from `rime-ptx`.
+fn syrk_dot_folded(
+    request: &RegionPlanRequest,
+    launch: rime_ptx::codegen::gemm::GemmLaunchPlan,
+) -> bool {
+    let ([a], [out]) = (&request.operands[..], &request.results[..]) else {
+        return false;
+    };
+    if a.dims.len() != 2 || out.dims.len() != 2 {
+        return false;
+    }
+    let Some(target_sm) = request.target.to_target_sm() else {
+        return false;
+    };
+    let m = out.dims[0];
+    let k = if a.dims[0] == m { a.dims[1] } else { a.dims[0] };
+    let tiles = m.div_ceil(u64::from(launch.tile_m));
+    let blocks = tiles.saturating_mul(tiles + 1) / 2;
+    let products = u128::from(m) * u128::from(m) * u128::from(k);
+    let rereads = u64::try_from(products * (a.dtype.byte_width() as u128) * 2).unwrap_or(u64::MAX);
+    let work = GemmWork { blocks, processors: request.target.sm_count, rereads, target_sm };
+    folded(&work, request)
+}
+
 /// The composite that `node` is, or that computes the same.
 fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     let shapes = |values: &[Value]| values.iter().map(|value| program.values[*value].clone()).collect::<Vec<_>>();
@@ -477,13 +561,19 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
             let ([a, b], [to]) = (&operands[..], &results[..]) else {
                 return None;
             };
-            let ([a, b, to], columns_first) = matrices(dot, a, b, to)?;
-            // Batches of products take the second with its columns first, as `kernel_order` has it.
+            let ([a, b, to], a_km, b_kn) = matrices(dot, a, b, to)?;
+            let b_layout = AttrValue::Str(if b_kn { "kn" } else { "nk" }.into());
             let (name, attrs) = if dot.batch.is_empty() {
-                let layout = AttrValue::Str(if columns_first { "nk" } else { "kn" }.into());
-                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), layout)])
+                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), b_layout)])
             } else {
-                (COMPOSITE_BATCHED_GEMM, Vec::new())
+                let mut attrs = Vec::new();
+                if a_km {
+                    attrs.push(("a_layout".to_owned(), AttrValue::Str("km".into())));
+                }
+                if b_kn {
+                    attrs.push(("b_layout".to_owned(), b_layout));
+                }
+                (COMPOSITE_BATCHED_GEMM, attrs)
             };
             Some(Wanted { name: name.into(), version: 1, attrs, operands: vec![a, b], results: vec![to] })
         }
@@ -601,7 +691,11 @@ pub(crate) fn narrowed_composite_node(program: &Program, node: &Node, narrow: Va
         Op::Composite(comp) => {
             if !matches!(
                 comp.name.as_str(),
-                COMPOSITE_GROUPED_TGMM | COMPOSITE_STAGE4_GEMM | COMPOSITE_GROUPED_GMM
+                COMPOSITE_GROUPED_TGMM
+                    | COMPOSITE_STAGE4_GEMM
+                    | COMPOSITE_GROUPED_GMM
+                    | COMPOSITE_BATCHED_GEMM
+                    | COMPOSITE_SYRK
             ) {
                 return None;
             }
@@ -652,7 +746,7 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
     // Treat a plain dense composite like the bare dot in its definition. Preserve a requested launch
     // configuration and composite epilogues, which have their own kernels.
     let plain = request.attrs.iter().all(|(name, value)| match name.as_str() {
-        "b_layout" => true,
+        "a_layout" | "b_layout" => true,
         // Product recognition spells these two defaults out even on a
         // bare dot. Explicit changes to either stay with its kernel.
         "accurate" | "explicit" => matches!(value, AttrValue::Bool(false)),
@@ -732,6 +826,17 @@ impl Kernel {
         (target, deterministic): (&DeviceTarget, bool),
         kernels: &Kernels,
     ) -> Result<Found, Error> {
+        if let Some(syrk) = syrk_wanted(program, node)
+            && let Ok(request) = plan_request(syrk, (target, deterministic))?
+        {
+            let key = request
+                .encode()
+                .map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
+            match kernels.nodes.get_or_build((key, true), move || Self::planned(request, true))? {
+                found @ (Found::Kernel(_) | Found::Loops) => return Ok(found),
+                Found::Nothing(_) => {}
+            }
+        }
         let Some(wanted) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
@@ -740,7 +845,7 @@ impl Kernel {
             Err(why) => return Ok(Found::Nothing(Some(why))),
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-        kernels.nodes.get_or_build(key, move || Self::planned(request))
+        kernels.nodes.get_or_build((key, false), move || Self::planned(request, false))
     }
 
     /// Attempts to absorb a single-use `Convert(f32 -> bf16|f16)` directly into a plain `f32`-output
@@ -758,13 +863,15 @@ impl Kernel {
         let Some(candidate) = narrowed_composite_node(program, node, narrow) else {
             return Ok(None);
         };
-        let Some(wide_wanted) = wanted(program, node) else {
+        let fold_syrk = matches!(node.op, Op::Dot(_));
+        let pick_wanted = |n: &Node| syrk_wanted(program, n).or_else(|| wanted(program, n));
+        let Some(wide_wanted) = pick_wanted(node) else {
             return Ok(None);
         };
         let Ok(wide_req) = plan_request(wide_wanted, (target, deterministic))? else {
             return Ok(None);
         };
-        let Some(narrow_wanted) = wanted(program, &candidate) else {
+        let Some(narrow_wanted) = pick_wanted(&candidate) else {
             return Ok(None);
         };
         let Ok(narrow_req) = plan_request(narrow_wanted, (target, deterministic))? else {
@@ -784,7 +891,7 @@ impl Kernel {
                 return Ok(false);
             };
             if !stored_by_rows(wide_plan)
-                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan)?
+                || Self::is_folded(&wide_req, wide_admitted.gemm_launch, wide_plan, fold_syrk)?
             {
                 return Ok(false);
             }
@@ -794,7 +901,7 @@ impl Kernel {
                 return Ok(false);
             };
             if !stored_by_rows(narrow_plan)
-                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan)?
+                || Self::is_folded(&narrow_req, narrow_admitted.gemm_launch, narrow_plan, fold_syrk)?
             {
                 return Ok(false);
             }
@@ -858,19 +965,24 @@ impl Kernel {
         request: &RegionPlanRequest,
         gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
         plan: &RegionPlanResponse,
+        fold_syrk: bool,
     ) -> Result<bool, Error> {
-        if request.composite_name == COMPOSITE_STAGE4_GEMM
-            && let Some(tile) = gemm_launch
-        {
+        let Some(tile) = gemm_launch else {
+            return Ok(false);
+        };
+        if request.composite_name == COMPOSITE_STAGE4_GEMM {
             let product = Stage4GemmPlan::decode(&plan.backend_config)
                 .map_err(|why| Error::internal(format!("{}: {why}", request.composite_name)))?;
             return Ok(folded(&product.dense_work(tile), request));
+        }
+        if fold_syrk && request.composite_name == COMPOSITE_SYRK {
+            return Ok(syrk_dot_folded(request, tile));
         }
         Ok(false)
     }
 
     /// The kernel that `request` is planned and compiled into, or why there is none.
-    fn planned(request: RegionPlanRequest) -> Result<Found, Error> {
+    fn planned(request: RegionPlanRequest, fold_syrk: bool) -> Result<Found, Error> {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let admitted = plan_region_standalone_with_output_dims(&request)
@@ -883,7 +995,7 @@ impl Kernel {
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
-        if Self::is_folded(&request, gemm_launch, &plan)? {
+        if Self::is_folded(&request, gemm_launch, &plan, fold_syrk)? {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
@@ -993,8 +1105,8 @@ fn work_of(
             let products = match Stage4GemmExtPlan::decode(config)?.kind {
                 Stage4GemmExtKind::BatchedGemm { batch, m, n, k, .. } =>
                     f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k),
-                Stage4GemmExtKind::Syrk { m, k, .. } =>
-                    f64::from(m) * (f64::from(m) + 1.0) * f64::from(k) / 2.0,
+                Stage4GemmExtKind::Syrk { batch, m, k, .. } =>
+                    f64::from(batch.unwrap_or(1)) * f64::from(m) * (f64::from(m) + 1.0) * f64::from(k) / 2.0,
                 Stage4GemmExtKind::ChainedGemm { m, k, num_outputs, n_dims, .. } => {
                     let columns: f64 = n_dims[..usize::from(num_outputs)].iter().copied().map(f64::from).sum();
                     f64::from(m) * f64::from(k) * columns
@@ -1235,7 +1347,7 @@ fn replay_keeps_unordered_products_at_their_first_execution() {
             attrs: vec![("requested_splits".into(), AttrValue::I64(4))],
             has_inplace_accumulator: false,
         };
-        let Found::Kernel(kernel) = Kernel::planned(request).unwrap() else { panic!("requested split product was lost") };
+        let Found::Kernel(kernel) = Kernel::planned(request, false).unwrap() else { panic!("requested split product was lost") };
         assert!(!kernel.repeatable());
     }
 }
@@ -1279,7 +1391,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         tensor(Dtype::F32, &[2, 2, 2, 128, 128]), tensor(Dtype::F32, &[2, 2, 128, 128]), tokens(128),
     ];
     let launched_kernel = |req: &RegionPlanRequest| {
-        let Found::Kernel(kernel) = Kernel::planned(req.clone()).unwrap() else { panic!("missing walk") };
+        let Found::Kernel(kernel) = Kernel::planned(req.clone(), false).unwrap() else { panic!("missing walk") };
         kernel
     };
     let state_and_values = 400.0 * (4.0 * 128.0 * 128.0 + 64.0 * 128.0);

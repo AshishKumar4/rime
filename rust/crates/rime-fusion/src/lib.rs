@@ -2337,6 +2337,67 @@ mod tests {
             assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
         }
 
+        // 2b. Multi-dim K-major batched dot (`[2, 3, 128, 64]^T @ [2, 3, 128, 96]`) maps to
+        //     `rime.batched_gemm(a_layout="km", b_layout="kn")` with zero transposes.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 128, 64])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 128, 96])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0, 1],
+                    rhs_batch: vec![0, 1],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [2, 3, 64, 96])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert_eq!(rep.operands[0].composite_dims, vec![6, 128, 64]);
+            assert_eq!(rep.operands[1].composite_dims, vec![6, 128, 96]);
+            assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
+            assert!(rep.attrs.iter().any(|(k, v)| k == "a_layout" && *v == AttrVal::Str("km".into())));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("kn".into())));
+        }
+
+        // 2c. Symmetric batched self-dots (`X^T @ X` and `X @ X^T`) map to 1-operand `rime.syrk`,
+        //     while non-symmetric `X @ X` stays `rime.batched_gemm`.
+        for (dims, contract, expect_name, expect_km) in [
+            ([2u64, 3, 128, 64], (2usize, 2usize), "rime.syrk", true),
+            ([2, 3, 64, 128], (3, 3), "rime.syrk", false),
+            ([2, 3, 64, 64], (3, 2), "rime.batched_gemm", false),
+        ] {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, dims)]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0, 1],
+                    rhs_batch: vec![0, 1],
+                    lhs_contract: vec![contract.0],
+                    rhs_contract: vec![contract.1],
+                }),
+                vec![x[0], x[0]],
+                vec![Shape::new(Dtype::F32, [2, 3, 64, 64])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, expect_name);
+            if expect_name == "rime.syrk" {
+                assert_eq!(rep.operands.len(), 1);
+                assert_eq!(
+                    rep.attrs.iter().any(|(k, v)| k == "a_layout" && *v == AttrVal::Str("km".into())),
+                    expect_km
+                );
+            }
+        }
+
         // A private A prologue can save the input pass or cost more
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.

@@ -106,6 +106,7 @@ impl Work {
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Phases(phases) => phases.in_place(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
+            Doing::Exchange(what) if what.kind == Kind::RaggedAllToAll => vec![(0, 1)],
             Doing::Node(_)
             | Doing::Sort(_)
             | Doing::Exchange(_)
@@ -501,12 +502,22 @@ impl Writer<'_> {
                     } else {
                         skipped_converts.insert(target.convert_dst);
                     }
-                    work.push(Work::new(node.operands, vec![target.narrow_out], Doing::Kernel(kernel)));
+                    let reads = if matches!(node.op, Op::Dot(_)) && kernel.name == rime_xla::schema::COMPOSITE_SYRK {
+                        node.operands[..1].to_vec()
+                    } else {
+                        node.operands
+                    };
+                    work.push(Work::new(reads, vec![target.narrow_out], Doing::Kernel(kernel)));
                     continue;
                 }
                 match Kernel::for_node(self.program, &node, (device, self.deterministic), self.kernels)? {
                     Found::Kernel(kernel) => {
-                        let Node { operands: reads, results: writes, .. } = node;
+                        let Node { op, operands, results: writes, .. } = node;
+                        let reads = if matches!(op, Op::Dot(_)) && kernel.name == rime_xla::schema::COMPOSITE_SYRK {
+                            operands[..1].to_vec()
+                        } else {
+                            operands
+                        };
                         work.push(Work::new(reads, writes, Doing::Kernel(kernel)));
                         continue;
                     }

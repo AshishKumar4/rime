@@ -899,6 +899,8 @@ mod tests {
                     m: 256,
                     n: 256,
                     k: 256,
+                    a_km: false,
+                    b_kn: false,
                     accumulate,
                     accurate: false,
                 },

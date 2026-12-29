@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar
+from typing import Any, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar, overload
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -670,12 +670,26 @@ class LaunchFeatureDict(TypedDict):
     live_regs: NotRequired[float]
     shared_bytes_cta: NotRequired[int]
 
-class QuoteEmittedDict(TypedDict):
+class QuoteEmittedBaseDict(TypedDict):
     total: float
     calibrated: float | None
     launch_inputs: list[LaunchFeatureDict]
-    per_kernel: NotRequired[list[tuple[str, float]]]
-    by_kernel: NotRequired[dict[str, float]]
+
+class QuoteEmittedByKernelDict(QuoteEmittedBaseDict):
+    by_kernel: dict[str, float]
+
+class QuoteEmittedPerKernelDict(QuoteEmittedBaseDict):
+    per_kernel: list[tuple[str, float]]
+
+class QuoteEmittedFullDict(QuoteEmittedByKernelDict):
+    per_kernel: list[tuple[str, float]]
+
+QuoteEmittedDict = (
+    QuoteEmittedBaseDict
+    | QuoteEmittedByKernelDict
+    | QuoteEmittedPerKernelDict
+    | QuoteEmittedFullDict
+)
 
 class FusedPriceDict(TypedDict):
     work: Work
@@ -1295,6 +1309,47 @@ def facts_calibrated_seconds(
     *,
     profile: NodeSiliconProfile | None = None,
 ) -> float: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[True] = True,
+    per_kernel: Literal[False] = False,
+) -> QuoteEmittedByKernelDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[True] = True,
+    per_kernel: Literal[True],
+) -> QuoteEmittedFullDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[False],
+    per_kernel: Literal[True],
+) -> QuoteEmittedPerKernelDict: ...
+@overload
+def facts_quote_emitted(
+    launches: Sequence[object],
+    target: object,
+    *,
+    family: str | None = None,
+    profile: NodeSiliconProfile | None = None,
+    by_kernel: Literal[False],
+    per_kernel: Literal[False] = False,
+) -> QuoteEmittedBaseDict: ...
+@overload
 def facts_quote_emitted(
     launches: Sequence[object],
     target: object,
@@ -3380,6 +3435,8 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     slots_entries: int = 0,
     slots_turns: int = 0,
     score_tape: bool = False,
+    key_tape: bool = False,
+    query_tape: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,
@@ -3408,6 +3465,8 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     independent: bool = False,
     token_tape: bool = False,
     score_tape: bool = False,
+    key_tape: bool = False,
+    query_tape: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,
