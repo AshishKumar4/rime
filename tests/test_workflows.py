@@ -51,17 +51,18 @@ def _cells(job: str) -> set[str]:
 
 
 def test_main_runs_a_job_that_keeps_each_cache_a_merge_gives_a_new_key():
-    """A cache main alone saves, by the files its key is made of: with any of them changed main runs a job that saves it,
-    though the branch it merges passed them all. No branch could start from it otherwise. A key of globs is of contents
-    that move with every merge, whose entries are rolled forward from the last."""
+    """What main alone keeps, as a cache or as an artifact (a step's KEPT), by the files its key is made of: with any of
+    them changed main runs a job that keeps it, though the branch it merges passed them all. No branch could start from
+    it otherwise. A key of globs is of contents that move with every merge, whose entries are rolled forward from the last."""
     held = Path(__file__).resolve().parents[1] / ".github/workflows"
     savers: dict[tuple[str, str], set[str]] = defaultdict(set)
     for name in ("ci.yml", "runtime.yml"):
         for job in yaml.safe_load((held / name).read_text())["jobs"].values():
-            restored = {step.get("id"): step["with"]["key"] for step in job.get("steps", ()) if "cache/restore@" in step.get("uses", "")}
+            restored = {step.get("id"): step["with"]["key"] if "cache/restore@" in step.get("uses", "") else step["env"]["KEPT"]
+                        for step in job.get("steps", ()) if "cache/restore@" in step.get("uses", "") or "KEPT" in step.get("env", {})}
             for step in job.get("steps", ()):
-                if "cache/save@" in step.get("uses", "") and "refs/heads/main" in step.get("if", ""):
-                    key = restored[re.search(r"steps\.([\w-]+)\.outputs\.cache-hit", step["if"])[1]]
+                if re.search("cache/save@|upload-artifact@", step.get("uses", "")) and "refs/heads/main" in step.get("if", ""):
+                    key = restored[re.search(r"steps\.([\w-]+)\.outputs\.(?:cache-)?hit", step["if"])[1]]
                     paths = re.findall(r"'([^']+)'", " ".join(re.findall(r"hashFiles\(([^)]*)\)", key)))
                     named = job["name"]
                     for of, value in re.findall(r"matrix\.(\w+) == '([^']+)'", step["if"]):
