@@ -17028,75 +17028,6 @@ mod tests {
             }
         }
     }
-}
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-    use crate::codegen::legalize::{
-        NvidiaIsaFamily, kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
-    };
-
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn verify_gemm_spec_to_isa_request_and_legalizer_no_panic_or_overflow() {
-        let (target_sm, dtype, swizzle, facts) = kani_any_nvidia_target_and_facts();
-        let spec = GemmCodegenSpec {
-            symbol: String::new(),
-            target_sm,
-            dtype,
-            tile_m: kani::any(),
-            tile_n: kani::any(),
-            tile_k: kani::any(),
-            stages: kani::any(),
-            cluster_ctas: kani::any(),
-            allow_nonportable_cluster: kani::any(),
-            uses_cta_group_2: kani::any(),
-            uses_pdl: kani::any(),
-            swizzle,
-        };
-        let legalized = spec
-            .to_isa_request()
-            .and_then(|(req, smem, tmem, threads, _)| {
-                legalize_nvidia_request_with_facts(req, facts)
-                    .map(|plan| (plan, smem, tmem, threads))
-            });
-        if let Ok((plan, smem, tmem, threads)) = legalized {
-            assert!(smem <= plan.max_smem_bytes);
-            assert!(tmem <= plan.max_tmem_columns);
-            assert!(threads >= 32 && threads <= 1024 && threads % 32 == 0);
-            if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-                assert!(tmem >= 32 && tmem.is_power_of_two());
-                assert!(spec.tile_n <= 256);
-                if spec.dtype.is_block_scaled_fp4() {
-                    assert!(tmem >= spec.tile_n + 8);
-                } else {
-                    assert!(tmem >= spec.tile_n);
-                }
-            } else {
-                assert_eq!(tmem, 0);
-                if matches!(
-                    plan.family,
-                    NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
-                ) {
-                    assert!((spec.tile_m as u64) * (spec.tile_n as u64) <= 192 * 128);
-                }
-            }
-        } else if target_sm == TargetSm::Sm100a
-            && dtype == MmaDType::Bf16
-            && spec.tile_m == 256
-            && spec.tile_n == 128
-            && spec.tile_k == 64
-            && spec.stages == 2
-            && spec.cluster_ctas == 2
-            && !spec.allow_nonportable_cluster
-            && spec.uses_cta_group_2
-            && spec.uses_pdl
-            && swizzle == SwizzleMode::B128
-        {
-            panic!("valid Blackwell 2-CTA BF16 GEMM spec must legalize (non-vacuity witness)");
-        }
-    }
 
     #[test]
     fn nvfp4_hopper_prmt_splitk_and_ampere_group_hoist_behavioral() {
@@ -17178,25 +17109,13 @@ mod kani_proofs {
             )),
             "Hopper NVFP4 dense kernel must emit prmt.b32"
         );
-        let a_exp = hkern.formal_abi.tma_expectations[0];
-        let tmap_a = ParamVal::Swizzled(
-            Box::new(ParamVal::Tma2d {
-                buf: 0,
-                rows: hm as u32,
-                cols: hk as u32,
-                box_rows: a_exp.box_dim[1],
-                box_cols: a_exp.box_dim[0],
-                elem_bytes: 2,
-            }),
-            a_exp.swizzle,
-        );
         let hres = run_ptx_grid(
             &hkern.ptx_text,
             [hplan.active_ctas, 1],
             hkern.threads_per_block,
             hkern.smem_bytes,
             &[
-                ("tmap_a", tmap_a),
+                ("tmap_a", tma_in_bound(&hkern, 0, 0, hm as u32, hk as u32, 2)),
                 ("p_b", ParamVal::Buf(1)),
                 out_bound(&hkern, 2, hm as u32, hn as u32, 4),
                 ("p_m", ParamVal::U32(hm as u32)),
@@ -17265,6 +17184,75 @@ mod kani_proofs {
                 let want: f64 = (0..ak).map(|kk| f64::from(aa[r * ak + kk]) * f64::from(aref_w[c * ak + kk])).sum();
                 assert_eq!(aout[r * an + c].to_bits(), (want as f32).to_bits(), "sm86 ({r},{c})");
             }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::codegen::legalize::{
+        NvidiaIsaFamily, kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
+    };
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_gemm_spec_to_isa_request_and_legalizer_no_panic_or_overflow() {
+        let (target_sm, dtype, swizzle, facts) = kani_any_nvidia_target_and_facts();
+        let spec = GemmCodegenSpec {
+            symbol: String::new(),
+            target_sm,
+            dtype,
+            tile_m: kani::any(),
+            tile_n: kani::any(),
+            tile_k: kani::any(),
+            stages: kani::any(),
+            cluster_ctas: kani::any(),
+            allow_nonportable_cluster: kani::any(),
+            uses_cta_group_2: kani::any(),
+            uses_pdl: kani::any(),
+            swizzle,
+        };
+        let legalized = spec
+            .to_isa_request()
+            .and_then(|(req, smem, tmem, threads, _)| {
+                legalize_nvidia_request_with_facts(req, facts)
+                    .map(|plan| (plan, smem, tmem, threads))
+            });
+        if let Ok((plan, smem, tmem, threads)) = legalized {
+            assert!(smem <= plan.max_smem_bytes);
+            assert!(tmem <= plan.max_tmem_columns);
+            assert!(threads >= 32 && threads <= 1024 && threads % 32 == 0);
+            if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+                assert!(tmem >= 32 && tmem.is_power_of_two());
+                assert!(spec.tile_n <= 256);
+                if spec.dtype.is_block_scaled_fp4() {
+                    assert!(tmem >= spec.tile_n + 8);
+                } else {
+                    assert!(tmem >= spec.tile_n);
+                }
+            } else {
+                assert_eq!(tmem, 0);
+                if matches!(
+                    plan.family,
+                    NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+                ) {
+                    assert!((spec.tile_m as u64) * (spec.tile_n as u64) <= 192 * 128);
+                }
+            }
+        } else if target_sm == TargetSm::Sm100a
+            && dtype == MmaDType::Bf16
+            && spec.tile_m == 256
+            && spec.tile_n == 128
+            && spec.tile_k == 64
+            && spec.stages == 2
+            && spec.cluster_ctas == 2
+            && !spec.allow_nonportable_cluster
+            && spec.uses_cta_group_2
+            && spec.uses_pdl
+            && swizzle == SwizzleMode::B128
+        {
+            panic!("valid Blackwell 2-CTA BF16 GEMM spec must legalize (non-vacuity witness)");
         }
     }
 }

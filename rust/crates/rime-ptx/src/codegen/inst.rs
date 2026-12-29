@@ -540,7 +540,6 @@ impl ScalarOp {
             | Self::NotPred
             | Self::PopcB32
             | Self::PopcB64
-            | Self::PrmtB32
             | Self::RcpF32
             | Self::RcpFtzF32
             | Self::RoundF32
