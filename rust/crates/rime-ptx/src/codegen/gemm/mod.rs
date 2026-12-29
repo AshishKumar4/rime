@@ -11504,14 +11504,25 @@ mod tests {
             ..base_stage4_req()
         };
         let (k, plan, bufs) = run_wo_gmm(
-            TargetSm::Sm103a, facts, req, false, (&a, w_codes, &offsets, w_scales.clone()), Some(&gather),
+            TargetSm::Sm103a, facts, req, false, (&a, w_codes.clone(), &offsets, w_scales.clone()), Some(&gather),
         );
-        assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (16, 64, 128));
+        assert_eq!((plan.tile_m, plan.tile_n), (16, 64));
+        assert!(matches!(plan.tile_k, 64 | 128), "unexpected weight-only tile_k: {}", plan.tile_k);
         assert_eq!(plan.tmem_columns, 32);
         assert_eq!(plan.threads_per_block, super::plan::WEIGHT_ONLY_TCGEN05_THREADS);
         assert!(k.ptx_text.contains("tcgen05.mma.cta_group::1.kind::f16"));
         assert!(k.ptx_text.contains("cvt.rn.f16x2.e2m1x2"));
         assert!(!k.ptx_text.contains("mma.sync"));
+        // Explicit `requested_tile_k = 128` also stays admitted and matches numerics.
+        let (_, plan_k128, _) = run_wo_gmm(
+            TargetSm::Sm103a,
+            facts,
+            GemmPlanRequest { requested_tile_k: 128, ..req },
+            false,
+            (&a, w_codes, &offsets, w_scales.clone()),
+            Some(&gather),
+        );
+        assert_eq!((plan_k128.tile_m, plan_k128.tile_n, plan_k128.tile_k), (16, 64, 128));
         let got = read_f32s(&bufs[5]);
         for row in [0usize, 1, 2, 6, 7, 15, 16, 21, 22, 25] {
             let grp = (0..g).find(|&eg| (row as i32) >= offsets[eg] && (row as i32) < offsets[eg + 1]);
@@ -16981,10 +16992,23 @@ mod tests {
             input_tiled_scales: false,
             round_pre_act: false,
         };
+        // Verify Inkling weight-only NVFP4 (`M=4096, G=128`) now unlocks 2-CTA/SM `tile_m=64, tile_k=64`
+        // (halving repeated weight reads on >32-route experts), while explicit `tile_m=32, tile_k=128`
+        // retains the `_cutlass` scheduler suffix.
         let ink_planned = plan_grouped_gmm_with_facts(ink_spec, b300_full).unwrap();
         let ink_plan = ink_planned.launch_plan.unwrap();
-        assert_eq!((ink_plan.tile_m, ink_plan.tile_n, ink_plan.tile_k), (32, 128, 128));
-        assert!(ink_planned.kernel_name.ends_with("_cutlass"));
+        assert_eq!((ink_plan.tile_m, ink_plan.tile_n, ink_plan.tile_k), (64, 128, 64));
+        let ink_m32_planned = plan_grouped_gmm_with_facts(
+            GroupedGemmSpec {
+                req: GemmPlanRequest { requested_tile_m: 32, requested_tile_k: 128, ..ink_spec.req },
+                ..ink_spec
+            },
+            b300_full,
+        )
+        .unwrap();
+        let ink_m32_plan = ink_m32_planned.launch_plan.unwrap();
+        assert_eq!((ink_m32_plan.tile_m, ink_m32_plan.tile_n, ink_m32_plan.tile_k), (32, 128, 128));
+        assert!(ink_m32_planned.kernel_name.ends_with("_cutlass"));
 
         // Verify Blackwell transposed W-as-A native block-scaled (`BlockScaledNvFp4` & `BlockScaledMxFp8`)
         // grouped GEMM: CM02 selects `tile_m < 128` on Inkling bare (`M=512, G=128`) & DSpark8 (`M=4096, G=128`),
@@ -17064,29 +17088,33 @@ mod tests {
                 -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
             ];
             let sf_pool: [u8; 5] = [0.25f32, 0.5, 1.0, 1.5, 2.0].map(f32_to_e4m3fn_satfinite);
-            for &(tile_m, tile_k, k_val) in &[(16u32, 128u32, 128usize), (32u32, 256u32, 256usize)] {
-                let (groups, m_src, m_out, n_val) = (3usize, 10usize, 14usize, 128usize);
+            for &(tile_m, tile_k, k_val, gathered, first_off) in &[
+                (16u32, 128u32, 384usize, true, 0u32),
+                (32u32, 256u32, 768usize, false, 2u32),
+            ] {
+                let (groups, bank_groups, m_src, m_out, n_val) = (3usize, 3usize + first_off as usize, 10usize, 14usize, 128usize);
                 // Group 0: rows 0..5, Group 1: empty (5..5), Group 2: rows 5..12, Unrouted tail: 12..14.
                 let offsets: [u32; 4] = [0, 5, 5, 12];
+                let a_rows = if gathered { m_src } else { m_out };
                 let gather: Vec<i32> = (0..m_out).map(|i| ((i * 3 + 1) % m_src) as i32).collect();
-                let mut a_codes = vec![0u8; m_src * (k_val / 2)];
-                let mut a_sf = vec![0u8; m_src * (k_val / 16)];
-                for r in 0..m_src {
+                let mut a_codes = vec![0u8; a_rows * (k_val / 2)];
+                let mut a_sf = vec![0u8; a_rows * (k_val / 16)];
+                for r in 0..a_rows {
                     for kb in 0..(k_val / 16) {
-                        a_sf[r * (k_val / 16) + kb] = sf_pool[(r * 3 + kb) % sf_pool.len()];
+                        a_sf[r * (k_val / 16) + kb] = sf_pool[(r * 3 + kb * 2 + 1) % sf_pool.len()];
                     }
                     for kk in 0..k_val {
                         let nib = ((r * 7 + kk * 5 + 1) & 15) as u8;
                         a_codes[r * (k_val / 2) + (kk >> 1)] |= nib << ((kk & 1) * 4);
                     }
                 }
-                let mut w_codes = vec![0u8; groups * n_val * (k_val / 2)];
-                let mut w_sf = vec![0u8; groups * n_val * (k_val / 16)];
-                for g in 0..groups {
+                let mut w_codes = vec![0u8; bank_groups * n_val * (k_val / 2)];
+                let mut w_sf = vec![0u8; bank_groups * n_val * (k_val / 16)];
+                for g in 0..bank_groups {
                     for r in 0..n_val {
                         for kb in 0..(k_val / 16) {
                             w_sf[(g * n_val + r) * (k_val / 16) + kb] =
-                                sf_pool[(g * 2 + r * 5 + kb * 3 + 1) % sf_pool.len()];
+                                sf_pool[(g * 2 + r * 3 + kb * 4 + 1) % sf_pool.len()];
                         }
                         for kk in 0..k_val {
                             let nib = ((g * 11 + r * 3 + kk * 7 + 2) & 15) as u8;
@@ -17106,7 +17134,7 @@ mod tests {
                         output_dtype: GemmOutputDType::Bf16,
                         epilogue: GemmEpilogue::Plain,
                         scale_mode: GemmScaleMode::BlockScaledNvFp4,
-                        gather_mode: GemmGatherMode::GatheredRows,
+                        gather_mode: if gathered { GemmGatherMode::GatheredRows } else { GemmGatherMode::None },
                         m: m_out as u32,
                         n: n_val as u32,
                         k: k_val as u32,
@@ -17131,9 +17159,151 @@ mod tests {
                 };
                 let call = GroupedCall {
                     hooks: Hooks { epilogue: Some(&scale_hook), ..Hooks::default() },
-                    ..GroupedCall::default()
+                    first: first_off > 0,
+                    scatter: false,
                 };
                 let kern = emit_grouped_gmm_ptx_called(wasa_spec, sm103_2, call).unwrap();
+                let grid_x = match kern.formal_abi.grid_rules[0] {
+                    crate::codegen::abi::GridDimRule::Fixed(c) => c,
+                    _ => 1,
+                };
+                let mut param_list: Vec<(&str, ParamVal)> = vec![
+                    ("p_a", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_sfa", ParamVal::Buf(3)),
+                    ("p_sfb", ParamVal::Buf(4)),
+                ];
+                let mut bufs: Vec<Vec<u8>> = vec![
+                    a_codes.clone(),
+                    w_codes.clone(),
+                    offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    a_sf.clone(),
+                    w_sf.clone(),
+                ];
+                if gathered {
+                    param_list.push(("p_gather", ParamVal::Buf(bufs.len())));
+                    bufs.push(gather.iter().flat_map(|v| v.to_le_bytes()).collect());
+                }
+                let out_idx = bufs.len();
+                param_list.push(("p_out", ParamVal::Buf(out_idx)));
+                bufs.push(vec![0xABu8; m_out * n_val * 2]);
+                param_list.extend([
+                    ("p_groups", ParamVal::U32(groups as u32)),
+                    ("p_n", ParamVal::U32(n_val as u32)),
+                    ("p_k", ParamVal::U32(k_val as u32)),
+                    ("p_m_src", ParamVal::U32(a_rows as u32)),
+                    ("p_m_out", ParamVal::U32(m_out as u32)),
+                ]);
+                param_list.push(("p_hook_s0", ParamVal::Buf(bufs.len())));
+                bufs.push(row_scales.iter().flat_map(|v| v.to_le_bytes()).collect());
+                param_list.push(("p_hook_s1", ParamVal::Buf(bufs.len())));
+                bufs.push(exp_scales.iter().flat_map(|v| v.to_le_bytes()).collect());
+                if first_off > 0 {
+                    param_list.push(("p_first", ParamVal::Buf(bufs.len())));
+                    bufs.push(first_off.to_le_bytes().to_vec());
+                    param_list.push(("p_bank", ParamVal::U32(bank_groups as u32)));
+                }
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [grid_x, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &param_list,
+                    bufs,
+                );
+                let got = read_bf16s(&res.buffers[out_idx]);
+                for r in 0..m_out {
+                    let grp = if r < 5 { Some(0usize) } else if r < 12 { Some(2usize) } else { None };
+                    for c in 0..n_val {
+                        let want = if let Some(g) = grp {
+                            let bg = g + first_off as usize;
+                            let sr = if gathered { gather[r] as usize } else { r };
+                            let mut acc = 0.0f64;
+                            for kk in 0..k_val {
+                                let an = (a_codes[sr * (k_val / 2) + (kk >> 1)] >> ((kk & 1) * 4)) & 15;
+                                let asf = e4m3fn_to_f32(a_sf[sr * (k_val / 16) + kk / 16]) as f64;
+                                let wn = (w_codes[(bg * n_val + c) * (k_val / 2) + (kk >> 1)] >> ((kk & 1) * 4)) & 15;
+                                let wsf = e4m3fn_to_f32(w_sf[(bg * n_val + c) * (k_val / 16) + kk / 16]) as f64;
+                                acc += e2m1_lut[an as usize] * asf * e2m1_lut[wn as usize] * wsf;
+                            }
+                            bf16_to_f32(f32_to_bf16((acc as f32) * (row_scales[r] * exp_scales[g]))) as f64
+                        } else {
+                            0.0
+                        };
+                        let gv = got[r * n_val + c] as f64;
+                        assert!(
+                            (gv - want).abs() <= 2e-2 * want.abs().max(1.0),
+                            "W-as-A NVFP4 {tile_m}x128x{tile_k} gath={gathered} first={first_off} ({r},{c}): got {gv} want {want}"
+                        );
+                    }
+                }
+            }
+            // MXFP4 W-as-A behavioral witness (`MmaDType::MxFp4`, `scale_vec::2X`, 32-elem E8M0 scales, K=256 multi-stage).
+            {
+                let (groups, m_out, n_val, k_val) = (2usize, 8usize, 128usize, 256usize);
+                let offsets: [u32; 3] = [0, 3, 8];
+                let e8m0_vals: [u8; 5] = [125, 126, 127, 128, 129];
+                let mut a_codes = vec![0u8; m_out * (k_val / 2)];
+                let mut a_sf = vec![0u8; m_out * (k_val / 32)];
+                for r in 0..m_out {
+                    for kb in 0..(k_val / 32) {
+                        a_sf[r * (k_val / 32) + kb] = e8m0_vals[(r * 2 + kb * 3 + 1) % e8m0_vals.len()];
+                    }
+                    for kk in 0..k_val {
+                        let nib = ((r * 5 + kk * 3 + 2) & 15) as u8;
+                        a_codes[r * (k_val / 2) + (kk >> 1)] |= nib << ((kk & 1) * 4);
+                    }
+                }
+                let mut w_codes = vec![0u8; groups * n_val * (k_val / 2)];
+                let mut w_sf = vec![0u8; groups * n_val * (k_val / 32)];
+                for g in 0..groups {
+                    for r in 0..n_val {
+                        for kb in 0..(k_val / 32) {
+                            w_sf[(g * n_val + r) * (k_val / 32) + kb] =
+                                e8m0_vals[(g * 3 + r * 2 + kb * 4 + 1) % e8m0_vals.len()];
+                        }
+                        for kk in 0..k_val {
+                            let nib = ((g * 7 + r * 5 + kk * 3 + 1) & 15) as u8;
+                            w_codes[(g * n_val + r) * (k_val / 2) + (kk >> 1)] |= nib << ((kk & 1) * 4);
+                        }
+                    }
+                }
+                let mut sm103_1 = b300_full;
+                sm103_1.multiprocessors = 1;
+                let mxf4_spec = GroupedGemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm,
+                        dtype: MmaDType::MxFp4,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                        gather_mode: GemmGatherMode::None,
+                        m: m_out as u32,
+                        n: n_val as u32,
+                        k: k_val as u32,
+                        groups: groups as u32,
+                        persistent: true,
+                        uses_pdl: false,
+                        uses_clc: false,
+                        accumulate: false,
+                        accurate: false,
+                        tiled_scales: false,
+                        requested_tile_m: 16,
+                        requested_tile_n: 128,
+                        requested_tile_k: 128,
+                        requested_stages: 2,
+                        requested_splits: 1,
+                    },
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                let kern = emit_grouped_gmm_ptx_with_facts(mxf4_spec, sm103_1).unwrap();
+                assert!(kern.ptx_text.contains("kind::mxf4.block_scale.scale_vec::2X"));
                 let grid_x = match kern.formal_abi.grid_rules[0] {
                     crate::codegen::abi::GridDimRule::Fixed(c) => c,
                     _ => 1,
@@ -17149,15 +17319,12 @@ mod tests {
                         ("p_offsets", ParamVal::Buf(2)),
                         ("p_sfa", ParamVal::Buf(3)),
                         ("p_sfb", ParamVal::Buf(4)),
-                        ("p_gather", ParamVal::Buf(5)),
-                        ("p_out", ParamVal::Buf(6)),
+                        ("p_out", ParamVal::Buf(5)),
                         ("p_groups", ParamVal::U32(groups as u32)),
                         ("p_n", ParamVal::U32(n_val as u32)),
                         ("p_k", ParamVal::U32(k_val as u32)),
-                        ("p_m_src", ParamVal::U32(m_src as u32)),
+                        ("p_m_src", ParamVal::U32(m_out as u32)),
                         ("p_m_out", ParamVal::U32(m_out as u32)),
-                        ("p_hook_s0", ParamVal::Buf(7)),
-                        ("p_hook_s1", ParamVal::Buf(8)),
                     ],
                     vec![
                         a_codes.clone(),
@@ -17165,48 +17332,61 @@ mod tests {
                         offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
                         a_sf.clone(),
                         w_sf.clone(),
-                        gather.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        vec![0xABu8; m_out * n_val * 2],
-                        row_scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        exp_scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        vec![0u8; m_out * n_val * 2],
                     ],
                 );
-                let got = read_bf16s(&res.buffers[6]);
+                let got = read_bf16s(&res.buffers[5]);
+                let ue8m0 = |b: u8| 2.0f64.powi(b as i32 - 127);
                 for r in 0..m_out {
-                    let grp = if r < 5 { Some(0usize) } else if r < 12 { Some(2usize) } else { None };
+                    let g = if r < 3 { 0usize } else { 1usize };
                     for c in 0..n_val {
-                        let want = if let Some(g) = grp {
-                            let sr = gather[r] as usize;
-                            let mut acc = 0.0f64;
-                            for kk in 0..k_val {
-                                let an = (a_codes[sr * (k_val / 2) + (kk >> 1)] >> ((kk & 1) * 4)) & 15;
-                                let asf = e4m3fn_to_f32(a_sf[sr * (k_val / 16) + kk / 16]) as f64;
-                                let wn = (w_codes[(g * n_val + c) * (k_val / 2) + (kk >> 1)] >> ((kk & 1) * 4)) & 15;
-                                let wsf = e4m3fn_to_f32(w_sf[(g * n_val + c) * (k_val / 16) + kk / 16]) as f64;
-                                acc += e2m1_lut[an as usize] * asf * e2m1_lut[wn as usize] * wsf;
-                            }
-                            bf16_to_f32(f32_to_bf16((acc as f32) * (row_scales[r] * exp_scales[g]))) as f64
-                        } else {
-                            0.0
-                        };
+                        let mut acc = 0.0f64;
+                        for kk in 0..k_val {
+                            let an = (a_codes[r * (k_val / 2) + (kk >> 1)] >> ((kk & 1) * 4)) & 15;
+                            let asf = ue8m0(a_sf[r * (k_val / 32) + kk / 32]);
+                            let wn = (w_codes[(g * n_val + c) * (k_val / 2) + (kk >> 1)] >> ((kk & 1) * 4)) & 15;
+                            let wsf = ue8m0(w_sf[(g * n_val + c) * (k_val / 32) + kk / 32]);
+                            acc += e2m1_lut[an as usize] * asf * e2m1_lut[wn as usize] * wsf;
+                        }
+                        let want = bf16_to_f32(f32_to_bf16(acc as f32)) as f64;
                         let gv = got[r * n_val + c] as f64;
                         assert!(
                             (gv - want).abs() <= 2e-2 * want.abs().max(1.0),
-                            "W-as-A NVFP4 {tile_m}x128x{tile_k} ({r},{c}): got {gv} want {want}"
+                            "W-as-A MXFP4 ({r},{c}): got {gv} want {want}"
                         );
                     }
                 }
             }
-            // MXFP8 W-as-A behavioral PTX witness (`tile_m=32, tile_n=128, tile_k=128`, ungathered).
+            // MXFP8 W-as-A behavioral PTX witness (`tile_m=32, tile_n=128, tile_k=128`, K=384 multi-stage wrap).
             {
-                let (groups, m_out, n_val, k_val) = (2usize, 10usize, 128usize, 128usize);
+                let (groups, m_out, n_val, k_val) = (2usize, 10usize, 128usize, 384usize);
                 let offsets: [u32; 3] = [0, 4, 10];
                 let e4m3_vals: [u8; 7] = [0x38, 0x3C, 0x34, 0x40, 0xB8, 0xBC, 0x30]; // 1, 1.5, 0.75, 2, -1, -1.5, 0.5
-                let e8m0_vals: [u8; 4] = [126, 127, 128, 127]; // 0.5, 1.0, 2.0, 1.0
-                let a_codes: Vec<u8> = (0..m_out * k_val).map(|i| e4m3_vals[(i * 5 + 1) % e4m3_vals.len()]).collect();
-                let a_sf: Vec<u8> = (0..m_out * (k_val / 32)).map(|i| e8m0_vals[(i * 3) % e8m0_vals.len()]).collect();
-                let w_codes: Vec<u8> = (0..groups * n_val * k_val).map(|i| e4m3_vals[(i * 7 + 3) % e4m3_vals.len()]).collect();
-                let w_sf: Vec<u8> = (0..groups * n_val * (k_val / 32)).map(|i| e8m0_vals[(i * 5 + 1) % e8m0_vals.len()]).collect();
+                let e8m0_vals: [u8; 5] = [125, 126, 127, 128, 129];
+                let mut a_codes = vec![0u8; m_out * k_val];
+                let mut a_sf = vec![0u8; m_out * (k_val / 32)];
+                for r in 0..m_out {
+                    for kb in 0..(k_val / 32) {
+                        a_sf[r * (k_val / 32) + kb] = e8m0_vals[(r * 2 + kb * 3 + 1) % e8m0_vals.len()];
+                    }
+                    for kk in 0..k_val {
+                        a_codes[r * k_val + kk] = e4m3_vals[(r * 3 + kk * 5 + 1) % e4m3_vals.len()];
+                    }
+                }
+                let mut w_codes = vec![0u8; groups * n_val * k_val];
+                let mut w_sf = vec![0u8; groups * n_val * (k_val / 32)];
+                for g in 0..groups {
+                    for r in 0..n_val {
+                        for kb in 0..(k_val / 32) {
+                            w_sf[(g * n_val + r) * (k_val / 32) + kb] =
+                                e8m0_vals[(g * 3 + r * 2 + kb * 4 + 1) % e8m0_vals.len()];
+                        }
+                        for kk in 0..k_val {
+                            w_codes[(g * n_val + r) * k_val + kk] =
+                                e4m3_vals[(g * 2 + r * 3 + kk * 5 + 1) % e4m3_vals.len()];
+                        }
+                    }
+                }
                 let mut sm103_1 = b300_full;
                 sm103_1.multiprocessors = 1;
                 let mx_spec = GroupedGemmSpec {

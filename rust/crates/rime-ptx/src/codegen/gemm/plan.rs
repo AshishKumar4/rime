@@ -4128,8 +4128,8 @@ pub fn block_scaled_was_a_tmem_cols(
     next_tmem_pow2(raw)
 }
 
-/// Reservation- and TMEM-aware resident CTA occupancy (`1..=2`, 256 threads/CTA -> >=128 regs/thr
-/// for guaranteed 0 B spill) for Blackwell transposed `W`-as-`A` block-scaled grouped GEMM.
+/// Reservation-, TMEM-, register-, and thread-aware resident CTA occupancy for Blackwell
+/// transposed `W`-as-`A` block-scaled grouped GEMM (256 threads/CTA, >=128 regs/thread budget).
 pub const fn block_scaled_was_a_occupancy(
     facts: NvidiaTargetFacts,
     smem_bytes: u32,
@@ -4142,9 +4142,14 @@ pub const fn block_scaled_was_a_occupancy(
     let by_smem = if cta_smem > 0 { facts.smem_per_sm / cta_smem } else { 1 };
     let by_tmem = facts.max_tmem_columns / tmem_columns;
     let by_thr = facts.resident_threads / 256;
-    let m1 = if by_smem < by_tmem { by_smem } else { by_tmem };
-    let m2 = if m1 < by_thr { m1 } else { by_thr };
-    if m2 >= 2 { 2 } else { 1 }
+    let by_regs = facts.block_registers / (256 * 128);
+    let by_blks = facts.resident_blocks;
+    let mut occ = by_smem;
+    if by_tmem < occ { occ = by_tmem; }
+    if by_thr < occ { occ = by_thr; }
+    if by_regs < occ { occ = by_regs; }
+    if by_blks < occ { occ = by_blks; }
+    if occ >= 1 { occ } else { 1 }
 }
 
 /// Resolved `(ep_rows, ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)` for Blackwell
@@ -4204,15 +4209,15 @@ fn plan_block_scaled_was_a_gmm(
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let tile_n = 128u32;
-    let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4);
+    let is_fp4 = req.dtype.is_block_scaled_fp4();
     let tile_k = if req.requested_tile_k > 0 {
         req.requested_tile_k
-    } else if is_nvfp4 {
+    } else if is_fp4 {
         if req.k >= 256 && req.k.is_multiple_of(256) { 256 } else { 128 }
     } else {
         128
     };
-    let legal_k = if is_nvfp4 {
+    let legal_k = if is_fp4 {
         tile_k == 128 || tile_k == 256
     } else {
         tile_k == 128
@@ -4227,8 +4232,9 @@ fn plan_block_scaled_was_a_gmm(
         return Err(GemmPlanError::TmemBudgetExceeded);
     }
     let k_steps = req.k.div_ceil(tile_k).max(1);
-    let max_auto = k_steps.min(6).max(2);
-    let cap2 = weight_only_cta_smem_cap(facts, 2);
+    let max_fit_stages = (facts.max_smem_bytes / stage_stride_bytes).max(1);
+    let max_auto = k_steps.min(max_fit_stages).max(2);
+    let max_occ = block_scaled_was_a_occupancy(facts, 1, tmem_columns);
     let try_stages = |s: u32, cap: u32| -> Option<u32> {
         let (_, _, _, _, _, tr) =
             block_scaled_was_a_resolved_layout(tile_m, s, stage_stride_bytes, req.groups, tmem_columns, facts)
@@ -4243,15 +4249,20 @@ fn plan_block_scaled_was_a_gmm(
         (req.requested_stages, smem)
     } else {
         let mut chosen = None;
-        if cap2 > 0 && tmem_columns.saturating_mul(2) <= facts.max_tmem_columns {
-            let mut s = max_auto;
-            while s >= 2 {
-                if let Some(smem) = try_stages(s, cap2) {
-                    chosen = Some((s, smem));
-                    break;
+        let mut occ = max_occ;
+        while occ >= 2 && chosen.is_none() {
+            let cap = weight_only_cta_smem_cap(facts, occ);
+            if cap > 0 {
+                let mut s = max_auto;
+                while s >= 2 {
+                    if let Some(smem) = try_stages(s, cap) {
+                        chosen = Some((s, smem));
+                        break;
+                    }
+                    s -= 1;
                 }
-                s -= 1;
             }
+            occ -= 1;
         }
         if chosen.is_none() {
             let mut s = max_auto;

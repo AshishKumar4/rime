@@ -86,7 +86,7 @@ impl<'a> BlockQuantizeOptions<'a> {
         };
         let cache_bytes = align_up(raw, 16);
         let total = warp_smem.saturating_add(cache_bytes);
-        if total <= facts.max_smem_bytes / 4 {
+        if total <= facts.max_smem_bytes {
             self.row_width_hint
         } else {
             0
@@ -1426,8 +1426,9 @@ fn emit_block_quantize_per_row_46_ptx(
         }
     };
 
-    // Pass 1: single-pass row amax (+ optional SMEM cache and kept-activation write).
-    body.push("mov.f32 %f_rmax, 0f00000000;".into());
+    // Pass 1: single-pass row amax via unsigned bit-max (propagates NaN identically to Pass 2
+    // `emit_subwarp_max_u32` and JAX `jnp.max(jnp.abs(x))`), plus optional SMEM cache and kept write.
+    body.push("mov.u32 %r_rmax, 0;".into());
     body.push("mov.u32 %r_col, %r_tid;".into());
     body.push("L_P1:".into());
     body.push("setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_P1_DONE;".into());
@@ -1443,11 +1444,40 @@ fn emit_block_quantize_per_row_46_ptx(
         body.push("st.shared.f32 [%r_tmp], %f_val;".into());
         body.push("L_P1_NC:".into());
     }
-    body.push("abs.f32 %f_abs, %f_val; max.f32 %f_rmax, %f_rmax, %f_abs;".into());
+    body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff; max.u32 %r_rmax, %r_rmax, %r_abs;".into());
     body.push(format!("add.u32 %r_col, %r_col, {threads}; bra L_P1;"));
     body.push("L_P1_DONE:".into());
 
-    emit_block_reduce_f32_disjoint(&mut body, "%f_rmax", "%f_rmax", ReduceOp::Max, warps, 0, "PR46");
+    for delta in [16u32, 8, 4, 2, 1] {
+        body.push("mov.b32 %b_shfl_in, %r_rmax;".into());
+        body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+        body.push("mov.b32 %r_shfl_u, %b_shfl_out; max.u32 %r_rmax, %r_rmax, %r_shfl_u;".into());
+    }
+    if warps > 1 {
+        body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_PR46_WST;".into());
+        body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.push("st.shared.u32 [%r_saddr], %r_rmax;".into());
+        body.push("L_PR46_WST:".into());
+        body.push("bar.sync 0;".into());
+        body.push("setp.eq.u32 %p_inw, %r_warp, 0; @!%p_inw bra L_PR46_WLD;".into());
+        body.push(format!("setp.lt.u32 %p_in, %r_lane, {warps}; mov.u32 %r_rmax, 0;"));
+        body.push("@!%p_in bra L_PR46_WRD;".into());
+        body.push("shl.b32 %r_soff, %r_lane, 2; add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
+        body.push("ld.shared.u32 %r_rmax, [%r_saddr];".into());
+        body.push("L_PR46_WRD:".into());
+        for delta in [16u32, 8, 4, 2, 1] {
+            if delta < warps.next_power_of_two() {
+                body.push("mov.b32 %b_shfl_in, %r_rmax;".into());
+                body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+                body.push("mov.b32 %r_shfl_u, %b_shfl_out; max.u32 %r_rmax, %r_rmax, %r_shfl_u;".into());
+            }
+        }
+        body.push("@%p_lane0 st.shared.u32 [%r_smem_base], %r_rmax;".into());
+        body.push("L_PR46_WLD:".into());
+        body.push("bar.sync 0;".into());
+        body.push("ld.shared.u32 %r_rmax, [%r_smem_base];".into());
+    }
+    body.push("mov.b32 %f_rmax, %r_rmax;".into());
 
     let inv_1536_bits = (1.0_f32 / 1536.0_f32).to_bits();
     let inv_6_bits = (1.0_f32 / 6.0_f32).to_bits();
@@ -1509,7 +1539,7 @@ fn emit_block_quantize_per_row_46_ptx(
         body.push(format!("cvt.rn.f16x2.e2m1x2 %b_f16x2, {p_reg};"));
         body.push("mov.b32 {%h0, %h1}, %b_f16x2; cvt.f32.f16 %f_q, %h0;".into());
         body.push("mul.rn.f32 %f_q, %f_q, %f_cand; mul.rn.f32 %f_q, %f_q, %f_outer;".into());
-        body.push(format!("sub.rn.f32 {err_reg}, %f_q, %f_val; abs.f32 {err_reg}, {err_reg};"));
+        body.push(format!("sub.f32 {err_reg}, %f_q, %f_val; abs.f32 {err_reg}, {err_reg};"));
     };
     emit_cand(&mut body, "%f_enc6", "%r_s6", "%b8_p6", "%f_err6");
     emit_cand(&mut body, "%f_enc4", "%r_s4", "%b8_p4", "%f_err4");
@@ -1518,10 +1548,10 @@ fn emit_block_quantize_per_row_46_ptx(
     for delta in [1u32, 2, 4, 8] {
         body.push("mov.b32 %b_shfl_in, %f_err6;".into());
         body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
-        body.push("mov.b32 %f_shfl, %b_shfl_out; add.rn.f32 %f_err6, %f_err6, %f_shfl;".into());
+        body.push("mov.b32 %f_shfl, %b_shfl_out; add.f32 %f_err6, %f_err6, %f_shfl;".into());
         body.push("mov.b32 %b_shfl_in, %f_err4;".into());
         body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
-        body.push("mov.b32 %f_shfl, %b_shfl_out; add.rn.f32 %f_err4, %f_err4, %f_shfl;".into());
+        body.push("mov.b32 %f_shfl, %b_shfl_out; add.f32 %f_err4, %f_err4, %f_shfl;".into());
     }
     body.push("setp.lt.f32 %p_c4, %f_err4, %f_err6;".into());
     body.push("mov.b32 %b_pair, {%b8_p6, %b8_p6, %b8_p6, %b8_p6}; mov.b32 %r_p6, %b_pair;".into());
@@ -1569,9 +1599,9 @@ fn emit_block_quantize_per_row_46_ptx(
             &[
                 "%r_live", "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_lane", "%r_warp",
                 "%r_blane", "%r_nblks", "%r_hlen", "%r_smem_base", "%r_cache_base", "%r_soff",
-                "%r_saddr", "%r_col", "%r_base", "%r_stride2", "%r_abs", "%r_peak", "%r_tmp",
-                "%r_s6", "%r_s4", "%r_p6", "%r_p4", "%r_cvt", "%r_stored", "%r_hidx", "%r_blk",
-                "%r_st0", "%r_st1",
+                "%r_saddr", "%r_col", "%r_base", "%r_stride2", "%r_abs", "%r_rmax", "%r_shfl_u",
+                "%r_peak", "%r_tmp", "%r_s6", "%r_s4", "%r_p6", "%r_p4", "%r_cvt", "%r_stored",
+                "%r_hidx", "%r_blk", "%r_st0", "%r_st1",
             ],
         ),
         PtxRegDecl::named(

@@ -3617,6 +3617,10 @@ fn build_ws_tcgen05_kernel(
     let a_box_rows = if is_gmm { local_m } else { dense_a_box_rows(&req, &plan) };
     let a_tx_bytes = req.dtype.checked_tile_bytes(a_box_rows * plan.tile_k).unwrap_or(0);
     let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
+    let a_copied_b128 = a_copied
+        && matches!(plan.swizzle, SwizzleMode::B128)
+        && row_bytes.is_multiple_of(128)
+        && local_m.is_multiple_of(8);
     let tx_bytes = u32::from(a_uses_tma) * a_tx_bytes + u32::from(b_uses_tma) * b_bytes;
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
@@ -3748,7 +3752,7 @@ fn build_ws_tcgen05_kernel(
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
     };
-    let desc_a_template = if a_copied {
+    let desc_a_template = if a_copied && !a_copied_b128 {
         let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
     } else {
@@ -4622,9 +4626,6 @@ fn build_ws_tcgen05_kernel(
 
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if a_copied {
-            let a_copied_b128 = matches!(plan.swizzle, SwizzleMode::B128)
-                && row_bytes.is_multiple_of(128)
-                && local_m.is_multiple_of(8);
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
             if a_copied_b128 {
                 emit_stage_cached_gathered_rows_b128(
@@ -4834,7 +4835,7 @@ fn build_ws_tcgen05_kernel(
             desc_a_template, desc_b_template,
         },
         |ks| {
-            let a_off = if a_copied {
+            let a_off = if a_copied && !a_copied_b128 {
                 ks * (k_sub_stride_bytes / 16) * 128
             } else {
                 tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)

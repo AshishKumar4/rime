@@ -1663,7 +1663,8 @@ fn gemm_work(
     let area = rows.checked_mul(columns)?;
     let mut tensor = match req.dtype {
         MmaDType::NvFp4 | MmaDType::MxFp4 => {
-            let wide = crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
+            let wide = !tcgen05_wasa
+                && crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
             let extended = if wide {
                 // Each split gets floor(steps/splits) steps, plus one
                 // for the first remainder splits. Tails cannot combine
@@ -1814,9 +1815,16 @@ fn gemm_work(
         let sf_b = f64::from(crate::codegen::gemm::plan::block_scaled_was_a_sf_slots(req.dtype, plan.tile_k))
             * 1024.0;
         let row_b = f64::from(plan.tile_k) * element;
+        let sf_blk = if matches!(req.dtype, MmaDType::NvFp4) { 16.0 } else { 32.0 };
+        let k_blks = f64::from(req.k) / sf_blk;
+        // Actual global/L2 scale-plane traffic (1 B per block per active row/col, not padded 512 B SMEM panels).
+        let sf_l2 = (tiles_n as f64 * f64::from(req.m) + tiles_m as f64 * f64::from(req.n)) * k_blks;
+        // Coalesced FP32 SMEM transpose epilogue: 4 B write + 4 B read per tile element.
+        let ep_transpose_smem = 2.0 * area as f64 * 4.0;
         copier_threads = 64;
-        producer_work.shared_bytes = steps * (f64::from(plan.tile_m + plan.tile_n) * row_b + sf_b);
-        producer_work.l2_bytes = producer_work.shared_bytes;
+        producer_work.shared_bytes =
+            steps * (f64::from(plan.tile_m + plan.tile_n) * row_b + sf_b) + ep_transpose_smem;
+        producer_work.l2_bytes = a_lying + b_lying + sf_l2;
     } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
         let codes = steps * f64::from(plan.tile_n * plan.tile_k * warps_m);
@@ -3445,6 +3453,9 @@ fn rank_dense_gemm_tiles_pass(
         0
     };
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
+        if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(req, *plan) {
+            return false;
+        }
         if !hopper_or_blackwell {
             if ampere_dense_clean && !plan.uses_tma {
                 let row_b = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
@@ -3761,7 +3772,7 @@ fn rank_dense_gemm_tiles_pass(
                 {
                     if req.requested_tile_k > 0 {
                         vec![req.requested_tile_k]
-                    } else if matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4) {
+                    } else if req.dtype.is_block_scaled_fp4() {
                         vec![128, 256]
                     } else {
                         vec![128]

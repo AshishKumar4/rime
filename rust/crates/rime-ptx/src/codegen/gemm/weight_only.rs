@@ -1977,9 +1977,17 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
 ) -> PtxKernel {
     let first = call.first;
     let req = spec.req;
-    let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4);
-    let block_shift: u32 = if is_nvfp4 { 4 } else { 5 };
-    let unit_byte: u8 = if is_nvfp4 { 0x38 } else { 0x7F };
+    let is_fp4 = req.dtype.is_block_scaled_fp4();
+    let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
+    let is_mxfp4 = matches!(req.dtype, MmaDType::MxFp4);
+    let (block_shift, unit_byte, scale_vec, tc_kind) = if is_nvfp4 {
+        (4u32, 0x38u8, 4u32, "kind::mxf4nvf4.block_scale.scale_vec::4X")
+    } else if is_mxfp4 {
+        (5u32, 0x7Fu8, 2u32, "kind::mxf4.block_scale.scale_vec::2X")
+    } else {
+        (5u32, 0x7Fu8, 1u32, "kind::mxf8f6f4.block_scale.scale_vec::1X")
+    };
+    let subtiles_per_slot = (4 / scale_vec).max(1);
     let unit_word: u32 = u32::from_le_bytes([unit_byte; 4]);
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let tile_m = plan.tile_m;
@@ -2017,11 +2025,6 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     let k_subtiles = tile_k / k_unit; // 2 or 4 (NVFP4), 4 (MXFP8)
     let sf_tmem_off = turns * tile_m;
     let sfb_tmem_off = sf_tmem_off + 4 * sf_slots;
-    let tc_kind = if is_nvfp4 {
-        "kind::mxf4nvf4.block_scale.scale_vec::4X"
-    } else {
-        "kind::mxf8f6f4.block_scale.scale_vec::1X"
-    };
     let base_idesc = encode_tcgen05_idesc_scaled(req.dtype, tile_n, tile_m, false, false);
     let ctas_per_sm =
         super::plan::block_scaled_was_a_occupancy(facts, plan.smem_bytes, plan.tmem_columns);
@@ -2108,7 +2111,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
         body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
     }
-    if is_nvfp4 {
+    if is_fp4 {
         body.push("shr.u32 %r_kbytes, %r_K, 1;".into());
     } else {
         body.push("mov.u32 %r_kbytes, %r_K;".into());
@@ -2300,7 +2303,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
     body.push("ld.param.u64 %rd_sfb_all, [p_sfb];".into());
     body.push("cvta.to.global.u64 %rd_sfb_all, %rd_sfb_all;".into());
-    if is_nvfp4 {
+    if is_fp4 {
         body.push("shr.u32 %r_wkbytes, %r_K, 1;".into());
     } else {
         body.push("mov.u32 %r_wkbytes, %r_K;".into());
@@ -2502,16 +2505,15 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             } else if ks == 1 {
                 body.push("setp.eq.u32 %p_acc, %r_kidx, %r_kidx;".into());
             }
-            if is_nvfp4 {
-                body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {};", sf_tmem_off + ks * 4));
-                body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {};", sfb_tmem_off + ks * 4));
-            } else {
-                let idesc_k = base_idesc | ((ks & 3) << 29) | ((ks & 3) << 4);
+            if !is_nvfp4 {
+                let sf_id = ((ks % subtiles_per_slot) * scale_vec) & 3;
+                let idesc_k = base_idesc | (sf_id << 29) | (sf_id << 4);
                 body.push(format!("mov.u32 %r_idesc, {idesc_k};"));
-                if ks == 0 {
-                    body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {sf_tmem_off};"));
-                    body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {sfb_tmem_off};"));
-                }
+            }
+            let slot = ks / subtiles_per_slot;
+            if ks % subtiles_per_slot == 0 {
+                body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {};", sf_tmem_off + slot * 4));
+                body.push(format!("add.u32 %r_tmem_sfb, %r_tmem_base, {};", sfb_tmem_off + slot * 4));
             }
             body.push(format!(
                 "tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem_cur], {da}, {db}, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
@@ -2584,9 +2586,12 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
                 "%p_w0", "%p_t0", "%p_l0", "%p_v", "%p_empty",
                 "%p_tdone", "%p_kdone", "%p_wait", "%p_wait_t", "%p_wrap", "%p_acc", "%p_last_k",
                 "%p_row_base", "%p_r_in", "%p_k_in", "%p_kb_ok", "%p_col_ok", "%p_store",
-                "%p_sig_zero",
+                "%p_sig_zero", "%p_ps0",
             ],
         ),
+        PtxRegDecl::named(PtxType::B8, &["%b8_0", "%b8_1", "%b8_2", "%b8_3"]),
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1", "%h2", "%h3"]),
         PtxRegDecl::named(
             PtxType::B32,
             &[
@@ -2605,7 +2610,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
                 "%r_tempty_bars", "%r_taddr", "%r_tmem_base", "%r_tcol",
                 "%r_ep_base", "%r_pfx_base", "%r_gath_base", "%r_total_tiles", "%r_bs_i",
                 "%r_bs_lo", "%r_bs_hi", "%r_bs_mid", "%r_my_tile", "%r_g", "%r_gtile_base",
-                "%r_gstart", "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles",
+                "%r_gtile_end", "%r_gstart", "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles",
                 "%r_ltile", "%r_mt", "%r_nt", "%r_arow", "%r_bcol", "%r_stage", "%r_par",
                 "%r_epar", "%r_turn", "%r_tpar", "%r_tcnt", "%r_di", "%r_kidx", "%r_boff",
                 "%r_bar", "%r_sbase", "%r_xbase", "%r_kbyte", "%r_kblk",
@@ -2614,6 +2619,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
                 "%r_wrow", "%r_sf_r16", "%r_sf_q", "%r_sf_q4", "%r_sb_acc", "%r_sb_u", "%r_sb_k",
                 "%r_da", "%r_db", "%r_lrow", "%r_grow", "%r_gcol", "%r_ep_c", "%r_ep_col",
                 "%r_ep_m0", "%r_dst", "%r_cvt", "%r_tmp", "%r_arow_cur",
+                "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
