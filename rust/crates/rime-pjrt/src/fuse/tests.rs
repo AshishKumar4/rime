@@ -10765,20 +10765,22 @@ fn stage5_col_factorized_shared_transpose_and_prenorm_add_splice_and_match_host(
 fn warp_fold_loops_deduplicate_deterministically_across_identical_layers() {
     let layers = 12usize;
     let opts = Options::default();
-    let loop_launch_abis = |c: &Compiled| -> (usize, BTreeSet<Vec<u8>>) {
-        let mut abis = BTreeSet::new();
+    let loop_launches_info = |c: &Compiled| -> (usize, BTreeSet<[u8; 32]>, HashSet<*const Code>) {
+        let mut hashes = BTreeSet::new();
+        let mut ptrs = HashSet::new();
         let mut count = 0usize;
         for step in &c.steps {
             if let Action::Launch(k) = &step.action
                 && k.name == "loops"
             {
-                count += 1;
                 for l in &k.launches {
-                    abis.insert(l.code.abi.clone());
+                    count += 1;
+                    hashes.insert(l.code.abi.ptx_blake3);
+                    ptrs.insert(std::sync::Arc::as_ptr(&l.code));
                 }
             }
         }
-        (count, abis)
+        (count, hashes, ptrs)
     };
 
     // Case A: 12 identical 2-accumulator `(Add, Maximum)` warp reductions (`Held(0..2)` +
@@ -10796,12 +10798,7 @@ fn warp_fold_loops_deduplicate_deterministically_across_identical_layers() {
     let mut cur_x = x0;
     let mut cur_y = y0;
     for _ in 0..layers {
-        let rbody = m.body(&[
-            (Element::F32, &[]),
-            (Element::F32, &[]),
-            (Element::F32, &[]),
-            (Element::F32, &[]),
-        ]);
+        let rbody = m.body(&[z; 4]);
         let rargs = m.program.bodies[rbody].args.clone();
         let next_s = m.op(rbody, Op::Binary(Binary::Add), &[rargs[0], rargs[2]], (Element::F32, &[]));
         let next_m = m.op(rbody, Op::Binary(Binary::Maximum), &[rargs[1], rargs[3]], (Element::F32, &[]));
@@ -10827,15 +10824,19 @@ fn warp_fold_loops_deduplicate_deterministically_across_identical_layers() {
     let c1 = compile(prog_a.clone(), &opts, &t1).expect("compile A1");
     let c2 = compile(prog_a, &opts, &t2).expect("compile A2");
     c1.program.clone().checked().expect("A1 checked");
-    let (launch_count_a, abis_a) = loop_launch_abis(&c1);
+    let (launch_count_a, hashes_a, ptrs_a) = loop_launches_info(&c1);
     assert_eq!(launch_count_a, layers * 2, "expected 2 launches (reduce + add) per barrier-separated layer");
-    assert_eq!(abis_a.len(), 2, "all {layers} identical 2-accumulator warp-fold layers must share 1 reduce + 1 add ABI");
+    assert_eq!(hashes_a.len(), 2, "all {layers} identical 2-accumulator warp-fold layers must share 1 reduce + 1 add hash");
+    assert_eq!(ptrs_a.len(), 2, "all {layers} identical 2-accumulator warp-fold layers must reuse 2 Arc<Code> objects");
     let b1 = crate::serial::write(&c1, (&[], &[]), &t1.devices, t1.device.as_ref()).expect("serialize 1");
     let b2 = crate::serial::write(&c2, (&[], &[]), &t2.devices, t2.device.as_ref()).expect("serialize 2");
     assert_eq!(b1, b2, "independent offline compiles of identical warp-fold layers must serialize identically");
+    let (reloaded, _) = crate::serial::read(&b1, t1.device.as_ref()).expect("deserialize A1");
+    let (r_count, r_hashes, r_ptrs) = loop_launches_info(&reloaded);
+    assert_eq!((r_count, r_hashes.len(), r_ptrs.len()), (layers * 2, 2, 2));
 
     // Case B: 12 identical layers of paired `beside`-packed `[64, 32, 128]` + `[64, 8, 128]` BF16
-    // warp-shared `x - max(x)` reductions (4 random permutations before fix -> 1 ABI after).
+    // warp-shared `x - max(x)` reductions (4 random permutations before fix -> 1 kernel after).
     let mut mk = Maker::new(42002);
     let q0 = mk.param(Element::Bf16, &[64, 32, 128]);
     let k0 = mk.param(Element::Bf16, &[64, 8, 128]);
@@ -10850,10 +10851,7 @@ fn warp_fold_loops_deduplicate_deterministically_across_identical_layers() {
     let mut outs_b = Vec::with_capacity(layers * 2);
     let add_shift_max = |mk: &mut Maker, x: Value, heads: u64| -> Value {
         let xf = mk.op(0, Op::Convert, &[x], (Element::F32, &[64, heads, 128]));
-        let rb = mk.body(&[(Element::F32, &[]), (Element::F32, &[])]);
-        let ra = mk.program.bodies[rb].args.clone();
-        let rm = mk.op(rb, Op::Binary(Binary::Maximum), &[ra[0], ra[1]], (Element::F32, &[]));
-        mk.program.bodies[rb].results = vec![rm];
+        let rb = mk.combine(Element::F32, Binary::Maximum);
         let mx = mk.op(0, Op::Reduce { dims: vec![2], body: rb }, &[xf, ninf_f], (Element::F32, &[64, heads]));
         let mxb = mk.op(0, Op::Broadcast { dims: vec![0, 1] }, &[mx], (Element::F32, &[64, heads, 128]));
         let sub = mk.op(0, Op::Binary(Binary::Subtract), &[xf, mxb], (Element::F32, &[64, heads, 128]));
@@ -10873,7 +10871,8 @@ fn warp_fold_loops_deduplicate_deterministically_across_identical_layers() {
     let prog_b = mk.returns(&outs_b);
     let cb = compile(prog_b, &opts, &t1).expect("compile B");
     cb.program.clone().checked().expect("B checked");
-    let (launch_count_b, abis_b) = loop_launch_abis(&cb);
+    let (launch_count_b, hashes_b, ptrs_b) = loop_launches_info(&cb);
     assert_eq!(launch_count_b, layers, "paired warp-fold layers must pack into 1 launch per layer");
-    assert_eq!(abis_b.len(), 1, "all {layers} identical paired warp-fold layers must share 1 ABI");
+    assert_eq!(hashes_b.len(), 1, "all {layers} identical paired warp-fold layers must share 1 PTX hash");
+    assert_eq!(ptrs_b.len(), 1, "all {layers} identical paired warp-fold layers must reuse 1 Arc<Code>");
 }
