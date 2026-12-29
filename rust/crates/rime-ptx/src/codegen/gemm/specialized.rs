@@ -407,32 +407,35 @@ fn emit_spec_prologue_tail(
     body.push("mov.u32 %r_tid, %tid.x;".into());
 }
 
-/// Precomputes the `(a_off, b_sub)` SMEM subtile byte offsets for `k_subtiles` specialized K-steps.
-fn spec_ab_subtiles(
+/// Precomputes the `(a_off, b_off)` SMEM byte offsets for every `(ks, panel)` step of a
+/// specialized K-subtile loop so `build_spec_blackwell` and `build_spec_hopper` share
+/// `ir::emit_smem_desc_steps` directly.
+#[allow(clippy::too_many_arguments)]
+fn spec_ab_offsets(
     k_subtiles: u32,
+    p_cnt: usize,
     k_step: u32,
     tile_mn: (u32, u32),
+    ab_bytes: (u32, u32),
     atom_bytes: u32,
     k_sub_stride_bytes: u32,
     mn_atoms: (Option<u32>, Option<u32>),
-) -> (Vec<u32>, Vec<u32>) {
-    let a_offs = (0..k_subtiles)
-        .map(|ks| {
-            mn_atoms.0.map_or_else(
-                || tma_atom_subtile_offset(tile_mn.0, atom_bytes, k_sub_stride_bytes, ks),
-                |ab| ks * k_step * ab,
-            )
-        })
-        .collect();
-    let b_subs = (0..k_subtiles)
-        .map(|ks| {
-            mn_atoms.1.map_or_else(
-                || tma_atom_subtile_offset(tile_mn.1, atom_bytes, k_sub_stride_bytes, ks),
-                |ab| ks * k_step * ab,
-            )
-        })
-        .collect();
-    (a_offs, b_subs)
+) -> Vec<(u32, u32)> {
+    let mut offsets = Vec::with_capacity((k_subtiles as usize) * p_cnt);
+    for ks in 0..k_subtiles {
+        let a_off = mn_atoms.0.map_or_else(
+            || tma_atom_subtile_offset(tile_mn.0, atom_bytes, k_sub_stride_bytes, ks),
+            |ab| ks * k_step * ab,
+        );
+        let b_sub = mn_atoms.1.map_or_else(
+            || tma_atom_subtile_offset(tile_mn.1, atom_bytes, k_sub_stride_bytes, ks),
+            |ab| ks * k_step * ab,
+        );
+        for p in 0..p_cnt {
+            offsets.push((a_off, ab_bytes.0 + (p as u32) * ab_bytes.1 + b_sub));
+        }
+    }
+    offsets
 }
 
 /// Shared Blackwell `tcgen05` 1-CTA tile-contraction harness for SYRK, Chained, and Batched GEMMs.
@@ -532,32 +535,21 @@ fn build_spec_blackwell(
     };
     let product = |body: &mut Vec<String>| {
         body.push(format!("mov.u32 %r_idesc, {idesc};"));
-        let (a_offs, b_subs) = spec_ab_subtiles(
-            k_subtiles, k_unit, (tile_m, tile_n), atom_bytes, k_sub_stride_bytes,
-            (a_mn_atom_bytes, b_mn_atom_bytes),
+        let offsets = spec_ab_offsets(
+            k_subtiles, p_cnt, k_unit, (tile_m, tile_n), (a_bytes, b_bytes), atom_bytes,
+            k_sub_stride_bytes, (a_mn_atom_bytes, b_mn_atom_bytes),
         );
-        let a_base_off = a_offs.iter().copied().min().unwrap_or(0);
-        let b_base_off = a_bytes + b_subs.iter().copied().min().unwrap_or(0);
-        crate::codegen::ir::emit_smem_desc_base(
-            body, "%rd_da_base", "%r_da", "%r_sbase", None, a_base_off, desc_a,
-        );
-        crate::codegen::ir::emit_smem_desc_base(
-            body, "%rd_db_base", "%r_db", "%r_sbase", None, b_base_off, desc_b,
-        );
-        for ks in 0..k_subtiles {
-            let da = crate::codegen::ir::emit_smem_desc_offset(
-                body, "%rd_da", "%rd_da_base", a_offs[ks as usize] - a_base_off,
-            );
-            if ks == 0 {
-                body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
-            } else if ks == 1 {
-                body.push("setp.eq.u32 %p_acc, %r_kidx, %r_kidx;".into());
-            }
-            for p in 0..p_cnt {
-                let b_off = a_bytes + (p as u32) * b_bytes + b_subs[ks as usize];
-                let db = crate::codegen::ir::emit_smem_desc_offset(
-                    body, "%rd_db", "%rd_db_base", b_off - b_base_off,
-                );
+        crate::codegen::ir::emit_smem_desc_steps(
+            body, "%r_sbase", None, (desc_a, desc_b), &offsets, |body, idx, da, db| {
+                let ks = idx / (p_cnt as u32);
+                let p = (idx as usize) % p_cnt;
+                if p == 0 {
+                    if ks == 0 {
+                        body.push("setp.ne.u32 %p_acc, %r_kidx, 0;".into());
+                    } else if ks == 1 {
+                        body.push("setp.eq.u32 %p_acc, %r_kidx, %r_kidx;".into());
+                    }
+                }
                 let tmem_dst = if p_cnt == 1 {
                     "%r_tmem_base"
                 } else {
@@ -572,8 +564,8 @@ fn build_spec_blackwell(
                 body.push(format!(
                     "tcgen05.mma.cta_group::1.{tc_kind} [{tmem_dst}], {da}, {db}, %r_idesc, %p_acc;"
                 ));
-            }
-        }
+            },
+        );
     };
     emit_split_ring(&mut body, ring, bars, &staging, &load, &product);
 
@@ -725,38 +717,24 @@ fn build_spec_hopper(
         .collect();
     WsRing::start(&mut body);
     let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
-        let (a_offs, b_subs) = spec_ab_subtiles(
-            k_subtiles, wk, (tile_m, tile_n), atom_bytes, k_sub_stride_bytes,
-            (a_mn_atom_bytes, b_mn_atom_bytes),
+        let offsets = spec_ab_offsets(
+            k_subtiles, p_cnt, wk, (tile_m, tile_n), (a_bytes, b_bytes), atom_bytes,
+            k_sub_stride_bytes, (a_mn_atom_bytes, b_mn_atom_bytes),
         );
-        let a_base_off = a_offs.iter().copied().min().unwrap_or(0);
-        let b_base_off = a_bytes + b_subs.iter().copied().min().unwrap_or(0);
-        crate::codegen::ir::emit_smem_desc_base(
-            body, "%rd_da_base", "%r_da", "%r_sbase", Some("%r_cwg_a"), a_base_off, desc_a,
-        );
-        crate::codegen::ir::emit_smem_desc_base(
-            body, "%rd_db_base", "%r_db", "%r_sbase", None, b_base_off, desc_b,
-        );
-        for ks in 0..k_subtiles {
-            let da = crate::codegen::ir::emit_smem_desc_offset(
-                body, "%rd_da", "%rd_da_base", a_offs[ks as usize] - a_base_off,
-            );
-            for (p, acc_tuple) in acc_tuples.iter().enumerate() {
-                let b_off = a_bytes + (p as u32) * b_bytes + b_subs[ks as usize];
-                let db = crate::codegen::ir::emit_smem_desc_offset(
-                    body, "%rd_db", "%rd_db_base", b_off - b_base_off,
-                );
+        crate::codegen::ir::emit_smem_desc_steps(
+            body, "%r_sbase", Some("%r_cwg_a"), (desc_a, desc_b), &offsets, |body, idx, da, db| {
+                let p = (idx as usize) % p_cnt;
                 body.push(format_hopper_wgmma_ss_inst_major(
                     cfg.dtype,
                     tile_n,
                     wk,
-                    acc_tuple,
+                    &acc_tuples[p],
                     da,
                     db,
                     (cfg.a_km_swz.is_some(), cfg.b_kn_swz.is_some()),
                 ));
-            }
-        }
+            },
+        );
     };
     rings.push(ws.consume_wgmma(&mut body, false, None, multiply));
 
