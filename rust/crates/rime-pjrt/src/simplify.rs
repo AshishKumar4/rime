@@ -1189,9 +1189,28 @@ fn can_fold_op(program: &Program, node: &Node) -> bool {
             .all(|value| program.values[*value].element.is_number())
 }
 
-/// Abstract counterpart of [`folded`]: given `known` values with `(is_splat, held_bytes)`, returns
-/// the `(is_splat, held_bytes)` of `node`'s results when `folded` is guaranteed to fold `node` to
-/// compile-time literals (e.g. after loop-counter substitution in `apart`), or `None` otherwise.
+#[derive(Clone, Copy)]
+enum FoldKind {
+    SplatEach,
+    WithinBudget,
+}
+
+/// Shared splat and byte-budget eligibility rule for [`folded`] and [`folds_to_literals`].
+fn fold_eligibility(op: &Op, all_splat: bool, held: usize, made: usize) -> Option<FoldKind> {
+    if all_splat && is_each(op) {
+        Some(FoldKind::SplatEach)
+    } else if made <= held {
+        Some(FoldKind::WithinBudget)
+    } else {
+        None
+    }
+}
+
+/// Abstract counterpart of [`folded`]: given `known` values with `(guaranteed_splat, min_held_bytes)`,
+/// returns the sound `(guaranteed_splat, min_held_bytes)` lower bound of `node`'s results when
+/// [`folded`] is guaranteed to fold `node` to compile-time literals (e.g. after loop-counter
+/// substitution in `apart`), accounting for [`literal`] compressing multi-element all-equal outputs
+/// to a single element.
 pub(crate) fn folds_to_literals(
     program: &Program,
     node: &Node,
@@ -1206,25 +1225,26 @@ pub(crate) fn folds_to_literals(
         .chain(&node.captures)
         .map(|value| known.get(value).copied())
         .collect::<Option<_>>()?;
-    if inputs.iter().all(|(splat, _)| *splat) && is_each(&node.op) {
-        return Some(
+    let all_splat = inputs.iter().all(|(splat, _)| *splat);
+    let min_held: usize = inputs.iter().map(|(_, bytes)| *bytes).sum();
+    let made: usize = node.results.iter().map(|&r| program.values[r].bytes()).sum();
+    match fold_eligibility(&node.op, all_splat, min_held, made)? {
+        FoldKind::SplatEach => Some(
             node.results
                 .iter()
                 .map(|&r| (true, program.values[r].element.bytes()))
                 .collect(),
-        );
+        ),
+        FoldKind::WithinBudget => Some(
+            node.results
+                .iter()
+                .map(|&r| {
+                    let s = &program.values[r];
+                    (s.count() == 1, s.bytes().min(s.element.bytes()))
+                })
+                .collect(),
+        ),
     }
-    let held: usize = inputs.iter().map(|(_, bytes)| *bytes).sum();
-    let made: usize = node.results.iter().map(|&r| program.values[r].bytes()).sum();
-    (made <= held).then(|| {
-        node.results
-            .iter()
-            .map(|&r| {
-                let s = &program.values[r];
-                (s.count() <= 1, s.bytes())
-            })
-            .collect()
-    })
 }
 
 /// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
@@ -1239,7 +1259,10 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
     };
     let shapes: Vec<&Shape> = read.iter().map(|value| &program.values[*value]).collect();
     let made: Vec<&Shape> = node.results.iter().map(|value| &program.values[*value]).collect();
-    if literals.iter().all(|literal| literal.splat) && is_each(&node.op) {
+    let all_splat = literals.iter().all(|literal| literal.splat);
+    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
+    let made_bytes = made.iter().map(|shape| shape.bytes()).sum::<usize>();
+    if matches!(fold_eligibility(&node.op, all_splat, held, made_bytes), Some(FoldKind::SplatEach)) {
         let one = |shape: &Shape| Shape { element: shape.element, dims: Vec::new() };
         let bytes = if node.op.is_move() {
             literals[0].bytes.clone()
@@ -1267,8 +1290,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
     {
         return Ok(Some(vec![Literal { bytes: literals[1].bytes.clone(), splat: true }]));
     }
-    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
-    if made.iter().map(|shape| shape.bytes()).sum::<usize>() > held {
+    if fold_eligibility(&node.op, false, held, made_bytes).is_none() {
         return Ok(None);
     }
     let ins: Vec<Bytes> = (literals.iter().zip(&shapes))

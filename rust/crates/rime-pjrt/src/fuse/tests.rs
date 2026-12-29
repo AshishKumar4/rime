@@ -8792,9 +8792,10 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
 
     // 7. Negative unroll controls: a counted loop whose `DynamicSlice` (a) uses a runtime start on
     //    the only sliced axis while an unsliced full-size axis passes `ti`, (b) takes a full-size
-    //    slice, or (c) offsets `ti` by an unfoldable operand-free op (`reduce_add(iota<s32>[2])`)
+    //    slice, (c) offsets `ti` by an unfoldable operand-free op (`reduce_add(iota<s32>[2])`), or
+    //    (d) reduces a multi-element splat-compressed concat (`concat(6x[1] ti) -> [3,2] -> reduce`)
     //    must stay rolled instead of unrolling without resolvable static views.
-    for (seed, kind) in [(207330u64, 0u8), (207331u64, 1u8), (207332u64, 2u8)] {
+    for (seed, kind) in [(207330u64, 0u8), (207331u64, 1u8), (207332u64, 2u8), (207333u64, 3u8)] {
         let mut m = Maker::new(seed);
         let raw = m.param(Element::Bf16, &[2, 128, 128]);
         let runtime_layer = m.param(Element::S32, &[]);
@@ -8825,11 +8826,23 @@ fn batched_gemm_syrk_narrowing_and_workspace_within_views() {
                 let p = m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[2, 128, 128]));
                 m.op(turn, Op::Slice { start: vec![0, 0, 0], stride: vec![1, 1, 1] }, &[p], (Element::F32, &[1, 128, 128]))
             }
-            _ => {
+            2 => {
                 // `j = ti + reduce_add(iota<s32>[2], 0)`: `iota` does not fold in `simplify::folded`.
                 let iota = m.op(turn, Op::Iota { dim: 0 }, &[], (Element::S32, &[2]));
                 let red = m.reduce(turn, iota, &[0], Binary::Add, 0);
                 let j = m.op(turn, Op::Binary(Binary::Add), &[ti, red], (Element::S32, &[]));
+                let sl = m.op(turn, Op::DynamicSlice, &[bank, j, zero, zero], (Element::Bf16, &[1, 128, 128]));
+                let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
+                m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
+            }
+            _ => {
+                // `concat(6x[1] ti) -> [3,2]` compresses to a 4B splat in `simplify::folded`, so
+                // reducing axis 1 (`12B > 4B+4B held`) cannot fold and `j` remains dynamic.
+                let ti1 = m.op(turn, Op::Reshape, &[ti], (Element::S32, &[1]));
+                let cat = m.op(turn, Op::Concatenate { dim: 0 }, &[ti1, ti1, ti1, ti1, ti1, ti1], (Element::S32, &[6]));
+                let mat = m.op(turn, Op::Reshape, &[cat], (Element::S32, &[3, 2]));
+                let r1 = m.reduce(turn, mat, &[1], Binary::Add, 0);
+                let j = m.reduce(turn, r1, &[0], Binary::Add, 0);
                 let sl = m.op(turn, Op::DynamicSlice, &[bank, j, zero, zero], (Element::Bf16, &[1, 128, 128]));
                 let dot = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], ..Dot::default() };
                 m.op(turn, Op::Dot(dot), &[sl, sl], (Element::F32, &[1, 128, 128]))
