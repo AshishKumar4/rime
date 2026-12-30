@@ -2755,8 +2755,10 @@ pub fn plan_batched_gemm_pair_with_facts(
         spec.dtype,
         spec.output_dtype,
     )?;
+    let work_cols = if vec4 { spec.n / 4 } else { spec.n };
+    let col_exact = !col_loop && col_blocks.saturating_mul(col_threads) == work_cols;
     let finish_key = format!(
-        "rime_bgemm_finish_{}_{}_sp{}_gx{}_t{}_c{}{}_{}",
+        "rime_bgemm_finish_{}_{}_sp{}_gx{}_t{}_c{}{}{}_{}",
         spec.output_dtype.tag(),
         if vec4 { "v4" } else { "s1" },
         plan.splits,
@@ -2764,6 +2766,7 @@ pub fn plan_batched_gemm_pair_with_facts(
         finish_threads,
         col_threads,
         if col_loop { "_cl" } else { "" },
+        if col_exact { "" } else { "_tail" },
         arch,
     );
     let finish_name = crate::codegen::ir::kernel_symbol(
@@ -4917,54 +4920,94 @@ mod tests {
             }
         }
 
-        // Exercise >32-split looped `L_SP` finish (both exact `vec4` 64x64 and odd/unaligned scalar
-        // 63x62 with thread-only tail guard) plus strided `col_loop` (`N=1030`), certifying both
-        // launches through `machine/affine` and validating exact ascending `0..splits` reduction.
-        for &(m, n, k, expect_gt_32) in &[(64usize, 64usize, 20_480usize, true), (63, 62, 20_480, true), (65, 1030, 512, false)] {
-            let spec = BatchedGemmSpec {
-                target_sm: sm,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::F32,
-                epilogue: GemmEpilogue::Plain,
-                batch: 1,
-                m: m as u32,
-                n: n as u32,
-                k: k as u32,
-                a_km: false,
-                b_kn: false,
-                accumulate: false,
-                uses_pdl: false,
-                accurate: false,
-                deterministic: true,
-            };
+        // Distinct symbols when `col_exact` toggles the column tail guard (`N=124` vs `N=128`).
+        let mk_pair_spec = |batch: u32, m: u32, n: u32, k: u32| BatchedGemmSpec {
+            target_sm: sm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            batch,
+            m,
+            n,
+            k,
+            a_km: false,
+            b_kn: false,
+            accumulate: false,
+            uses_pdl: false,
+            accurate: false,
+            deterministic: true,
+        };
+        let p124 = plan_batched_gemm_pair_with_facts(mk_pair_spec(1, 65, 124, 512), facts).unwrap().unwrap();
+        let p128 = plan_batched_gemm_pair_with_facts(mk_pair_spec(1, 65, 128, 512), facts).unwrap().unwrap();
+        assert_ne!(
+            p124.finish.kernel_name, p128.finish.kernel_name,
+            "col_exact=false (N=124) and col_exact=true (N=128) must not share a finish symbol"
+        );
+
+        // Exercise >32-split looped `L_SP` finish AND >64 finish CTAs (so `verify_launch_scratch_coverage`
+        // actually runs `machine/affine`, not the <=64 CTA exhaustive path):
+        // - `(2, 128, 128, 32_768)`: `splits > 32`, `vec4`, `col_exact`, 128 finish CTAs
+        // - `(1, 65, 62, 32_768)`: `splits > 32`, scalar, thread-only tail guard, 65 finish CTAs
+        // - `(1, 65, 1030, 512)`: `col_loop`, odd `M`, 65 finish CTAs
+        for &(batch, m, n, k, expect_gt_32, run_emu) in &[
+            (2usize, 128usize, 128usize, 32_768usize, true, false),
+            (1, 65, 62, 32_768, true, true),
+            (1, 65, 1030, 512, false, true),
+        ] {
+            let spec = mk_pair_spec(batch as u32, m as u32, n as u32, k as u32);
             let planned = plan_batched_gemm_pair_with_facts(spec, facts).unwrap().unwrap();
             let splits = planned.sums.launch_plan.unwrap().splits as usize;
             if expect_gt_32 {
-                assert!(splits > 32, "{m}x{n}x{k} must exercise >32-split loop, got splits={splits}");
+                assert!(splits > 32, "{batch}x{m}x{n}x{k} must exercise >32-split loop, got splits={splits}");
             } else {
-                assert!(splits > 1, "{m}x{n}x{k} must split K, got splits={splits}");
+                assert!(splits > 1, "{batch}x{m}x{n}x{k} must split K, got splits={splits}");
             }
             let pair = emit_batched_gemm_pair_with_facts(spec, facts).unwrap().unwrap();
             let ops = [
-                BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [1, m as u64, k as u64, 1, 1] },
-                BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [1, n as u64, k as u64, 1, 1] },
+                BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [batch as u64, m as u64, k as u64, 1, 1] },
+                BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [batch as u64, n as u64, k as u64, 1, 1] },
             ];
-            let rets = [BufferContract { dtype: BufferDType::F32, rank: 3, dims: [1, m as u64, n as u64, 1, 1] }];
+            let rets = [BufferContract { dtype: BufferDType::F32, rank: 3, dims: [batch as u64, m as u64, n as u64, 1, 1] }];
             let finish_grid = pair.finish.formal_abi.eval_launch(sm, &ops, &rets, &[], None).unwrap().grid();
+            let finish_ctas = u64::from(finish_grid[0]) * u64::from(finish_grid[1]) * u64::from(finish_grid[2]);
+            assert!(finish_ctas > 64, "{batch}x{m}x{n}x{k} finish must exceed 64 CTAs to exercise affine, got {finish_ctas}");
+            crate::codegen::protocol::verify_launch_scratch_coverage(
+                &pair.sums.module.kernels[0],
+                &pair.sums.formal_abi,
+                sm,
+                &ops,
+                &[],
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("sums affine scratch coverage failed on {batch}x{m}x{n}x{k}: {e}"));
+            crate::codegen::protocol::verify_launch_scratch_coverage(
+                &pair.finish.module.kernels[0],
+                &pair.finish.formal_abi,
+                sm,
+                &ops,
+                &rets,
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("finish affine scratch coverage failed on {batch}x{m}x{n}x{k}: {e}"));
+            if !run_emu {
+                continue;
+            }
             // Verify finish kernel reduces synthetic partial planes in exact ascending `0..splits` order.
-            let mut sums_buf = vec![0u8; splits * m * n * 4];
-            let mut expected = vec![0.0f32; m * n];
-            for sp in 0..splits {
-                for r in 0..m {
-                    for c in 0..n {
-                        let v = if sp == 0 {
-                            16_777_216.0f32
-                        } else {
-                            (((sp * 7 + r * 3 + c * 5) % 11) as f32 - 5.0) * 0.25
-                        };
-                        let idx = (sp * m + r) * n + c;
-                        sums_buf[idx * 4..(idx + 1) * 4].copy_from_slice(&v.to_le_bytes());
-                        expected[r * n + c] += v;
+            let mut sums_buf = vec![0u8; batch * splits * m * n * 4];
+            let mut expected = vec![0.0f32; batch * m * n];
+            for bi in 0..batch {
+                for sp in 0..splits {
+                    for r in 0..m {
+                        for c in 0..n {
+                            let v = if sp == 0 {
+                                16_777_216.0f32
+                            } else {
+                                (((bi * 13 + sp * 7 + r * 3 + c * 5) % 11) as f32 - 5.0) * 0.25
+                            };
+                            let idx = ((bi * splits + sp) * m + r) * n + c;
+                            sums_buf[idx * 4..(idx + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                            expected[(bi * m + r) * n + c] += v;
+                        }
                     }
                 }
             }
@@ -4980,14 +5023,14 @@ mod tests {
                 pair.finish.threads_per_block,
                 pair.finish.smem_bytes,
                 &finish_params,
-                vec![sums_buf, vec![0u8; m * n * 4]],
+                vec![sums_buf, vec![0u8; batch * m * n * 4]],
             );
             let got = read_f32s(&res.buffers[1]);
-            for idx in 0..m * n {
+            for idx in 0..batch * m * n {
                 assert_eq!(
                     got[idx].to_bits(),
                     expected[idx].to_bits(),
-                    "finish exact ascending sum mismatch on {m}x{n} splits={splits} at {idx}: {} vs {}",
+                    "finish exact ascending sum mismatch on {batch}x{m}x{n} splits={splits} at {idx}: {} vs {}",
                     got[idx],
                     expected[idx]
                 );
