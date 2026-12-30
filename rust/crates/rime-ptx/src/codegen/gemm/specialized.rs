@@ -361,7 +361,7 @@ fn finish_spec_kernel(
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::Named { ty: PtxType::B32, names: b32s },
         PtxRegDecl::Named { ty: PtxType::U32, names: u32s },
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::Named { ty: PtxType::U64, names: u64s },
         PtxRegDecl::bank(PtxType::F32, "%f", f_acc_count),
         PtxRegDecl::Named { ty: PtxType::F32, names: f32s },
@@ -603,7 +603,7 @@ fn build_spec_blackwell(
         "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_tid", "%r_warp", "%r_smem",
         "%r_tma_bars", "%r_mma_bars", "%r_taddr", "%r_arow", "%r_bcol",
         "%r_stage", "%r_par", "%r_kidx", "%r_sbase", "%r_boff", "%r_tma_bar",
-        "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_lrow",
+        "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow",
         "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
     ];
     finish_spec_kernel(cfg, kernel_name, params, preds, b32s, BW_U32S, extra_tail, 16, &staging, true, body.into())
@@ -768,7 +768,7 @@ fn build_spec_hopper(
         "%r_wg", "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_stage", "%r_epar",
         "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar",
         "%r_sbase", "%r_kcoord", "%r_kcur", "%r_cwg", "%r_cwg_a", "%r_twg", "%r_w4",
-        "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_gr0", "%r_gr1",
+        "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_gr0", "%r_gr1",
         "%r_gc0", "%r_gcol", "%r_cvt",
     ];
     let checked = crate::codegen::sync_check::checked(body, &rings);

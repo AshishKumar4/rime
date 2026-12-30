@@ -360,7 +360,9 @@ impl Gpu {
     pub fn pinned(&self, dtype: BufferDType, dims: &[u64]) -> Result<Tensor, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
         let memory = Self::pinned_memory(&self.context, bytes, Weak::new(), true)?;
+        let host = memory.host.cast::<u8>();
         let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        tensor.set_host(host);
         tensor.portable = true;
         Ok(tensor)
     }
@@ -377,10 +379,12 @@ impl Gpu {
         let (contract, bytes) = contract(dtype, dims)?;
         check_bytes(contract, bytes, size_of_val(data))?;
         let memory = Self::pinned_memory(&self.context, bytes, Weak::new(), false)?;
+        let host = memory.host.cast::<u8>();
         let src = cast_slice(data);
         // SAFETY: `memory` is freshly allocated with `bytes == src.len()` bytes and not yet shared.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), memory.host.cast::<u8>(), bytes) };
         let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        tensor.set_host(host);
         tensor.portable = true;
         Ok(tensor)
     }

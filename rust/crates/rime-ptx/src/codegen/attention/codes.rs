@@ -359,17 +359,7 @@ pub(super) fn emit_code_convert(
             format!("setp.ge.u32 %p_cc, %r_cc, {};", rows * chunks),
             format!("@%p_cc bra L_CC_DONE_{tag}_{what};"),
         ]);
-        if chunks.is_power_of_two() {
-            body.extend([
-                format!("shr.u32 %r_cc_row, %r_cc, {};", chunks.trailing_zeros()),
-                format!("and.b32 %r_cc_col, %r_cc, {};", chunks - 1),
-            ]);
-        } else {
-            body.extend([
-                format!("div.u32 %r_cc_row, %r_cc, {chunks};"),
-                format!("rem.u32 %r_cc_col, %r_cc, {chunks};"),
-            ]);
-        }
+        surface::emit_div_rem_const(body, ("%r_cc_row", "%r_cc_col"), "%r_cc", chunks);
         body.extend([
             // The 16 codes.
             format!("mad.lo.u32 %r_cc_x, %r_cc_row, {pitch}, {base};"),
