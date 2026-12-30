@@ -3059,15 +3059,29 @@ fn gemm_work_slices(
     {
         // On targets without an analytic L2 rate (H100, B300, A10), charge physically unavoidable
         // L2-capacity evictions into `device_bytes` equally for quoting and tile ranking:
-        // - Dense planar-snake sweeps `grid_block_n` N-columns per strip, reusing B within a strip
-        //   (`b_strip`) while re-reading A across `n_bands` strips when `a_distinct + b_strip > l2_cap`.
+        // - Dense planar-snake sweeps `grid_block_n` N cluster-columns per strip (`tiles_n / bw_a_peers`
+        //   columns total on Blackwell 4-CTA A-multicast), reusing B within a strip (`b_strip`)
+        //   while re-reading A across `n_bands` strips when `a_distinct + b_strip > l2_cap`.
+        //   Non-persistent Ampere/Blackwell and CLC launches walk row-major across all N
+        //   cluster-columns per M-row (`band_clusters = tn_clusters`, `n_bands = 1`).
         // - Grouped GEMM spills excess tiled L2 reads when total working set exceeds `l2_cap`.
         match req.kind {
             GemmKernelKind::Dense => {
-                let tn_u64 = u64::try_from(tiles_n.max(1)).unwrap_or(1);
-                let band_n = u64::from(plan.grid_block_n.max(1)).min(tn_u64);
-                let n_bands = tn_u64.div_ceil(band_n.max(1)).max(1) as f64;
-                let b_strip = (b_distinct * (band_n as f64 / tn_u64 as f64)).min(b_distinct);
+                let tn_clusters = (u64::try_from(tiles_n.max(1)).unwrap_or(1)
+                    / u64::try_from(bw_a_peers.max(1)).unwrap_or(1))
+                .max(1);
+                let uses_planar_snake = match family {
+                    NvidiaIsaFamily::HopperWgmmaTma => true,
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem => plan.persistent && !plan.uses_clc,
+                    _ => plan.persistent,
+                };
+                let band_clusters = if uses_planar_snake {
+                    u64::from(plan.grid_block_n.max(1)).min(tn_clusters)
+                } else {
+                    tn_clusters
+                };
+                let n_bands = tn_clusters.div_ceil(band_clusters.max(1)).max(1) as f64;
+                let b_strip = (b_distinct * (band_clusters as f64 / tn_clusters as f64)).min(b_distinct);
                 let strip_ws = a_distinct + b_strip;
                 if strip_ws > l2_cap && a_lying > a_distinct {
                     let a_spill_frac = (1.0 - l2_cap / strip_ws).clamp(0.0, 1.0);
@@ -15937,5 +15951,78 @@ mod tests {
                 );
             }
         }
+
+        // 4. Dense L2-capacity spill normalizes Blackwell 4-CTA planar-snake columns by
+        //    `bw_a_peers = 2` (32 cluster columns vs 64 physical N tiles on 8192x16384x12288)
+        //    and treats non-persistent and CLC launches as row-major (`n_bands = 1`).
+        let big_cl4_req = GemmPlanRequest {
+            persistent: true,
+            requested_tile_m: 256,
+            requested_tile_n: 256,
+            requested_tile_k: 64,
+            ..request(8192, 16384, 12288)
+        };
+        let (big_cl4_plan, _) = derive_gemm_plan_for_destination(
+            big_cl4_req,
+            b300,
+            (false, 1),
+            GemmReads::NONE,
+            DenseDestination::WHOLE,
+            4,
+        )
+        .unwrap();
+        assert_eq!(big_cl4_plan.blackwell_a_mcast_peers(), 2);
+        let (big_cl4_w, _) =
+            gemm_launch_geometry(&big_cl4_req, &big_cl4_plan, &b300, GemmReads::NONE).unwrap();
+        let a_dist = 8192.0 * 12288.0 * 2.0;
+        let b_dist = 16384.0 * 12288.0 * 2.0;
+        let out_dist = 8192.0 * 16384.0 * 2.0;
+        let l2_cap = priced_target(&b300).unwrap().spec().l2_bytes.unwrap() as f64;
+        let tn_clusters = 32u64;
+        let band_clusters = u64::from(big_cl4_plan.grid_block_n).min(tn_clusters);
+        let n_bands = tn_clusters.div_ceil(band_clusters) as f64;
+        let b_strip = b_dist * (band_clusters as f64 / tn_clusters as f64);
+        assert!(b_strip <= l2_cap && a_dist + b_strip > l2_cap);
+        let expected_cl4 = (a_dist + b_dist + out_dist)
+            + (n_bands - 1.0) * a_dist * (1.0 - l2_cap / (a_dist + b_strip));
+        assert!(
+            (big_cl4_w.device_bytes - expected_cl4).abs() <= 1.0,
+            "4-CTA persistent L2 spill must normalize by bw_a_peers=2 (32 cluster cols): got {}, expected {}",
+            big_cl4_w.device_bytes,
+            expected_cl4,
+        );
+
+        let big_cl2_clc_req = GemmPlanRequest { uses_clc: true, ..big_cl4_req };
+        let big_cl2_np_req = GemmPlanRequest { persistent: false, ..big_cl4_req };
+        let (big_cl2_p_plan, _) = derive_gemm_plan_for_destination(
+            big_cl4_req, b300, (false, 1), GemmReads::NONE, DenseDestination::WHOLE, 2,
+        )
+        .unwrap();
+        let (big_cl2_clc_plan, _) = derive_gemm_plan_for_destination(
+            big_cl2_clc_req, b300, (false, 1), GemmReads::NONE, DenseDestination::WHOLE, 2,
+        )
+        .unwrap();
+        let (big_cl2_np_plan, _) = derive_gemm_plan_for_destination(
+            big_cl2_np_req, b300, (false, 1), GemmReads::NONE, DenseDestination::WHOLE, 2,
+        )
+        .unwrap();
+        let (big_cl2_p_w, _) =
+            gemm_launch_geometry(&big_cl4_req, &big_cl2_p_plan, &b300, GemmReads::NONE).unwrap();
+        let (big_cl2_clc_w, _) =
+            gemm_launch_geometry(&big_cl2_clc_req, &big_cl2_clc_plan, &b300, GemmReads::NONE).unwrap();
+        let (big_cl2_np_w, _) =
+            gemm_launch_geometry(&big_cl2_np_req, &big_cl2_np_plan, &b300, GemmReads::NONE).unwrap();
+        let expected_row_major = (a_dist + b_dist + out_dist)
+            + (32.0 - 1.0) * b_dist * (1.0 - l2_cap / b_dist);
+        assert!(
+            (big_cl2_clc_w.device_bytes - expected_row_major).abs() <= 1.0
+                && (big_cl2_np_w.device_bytes - expected_row_major).abs() <= 1.0
+                && big_cl2_p_w.device_bytes < expected_row_major,
+            "CLC and non-persistent Blackwell launches must bypass planar-snake: persist={} clc={} np={} expected={}",
+            big_cl2_p_w.device_bytes,
+            big_cl2_clc_w.device_bytes,
+            big_cl2_np_w.device_bytes,
+            expected_row_major,
+        );
     }
 }
