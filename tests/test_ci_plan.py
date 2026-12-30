@@ -373,6 +373,21 @@ class CiMatrixDerivationTests(TestCase):
             self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
             self.assertNotIn(str(base_bin), path_entries)
 
+            ptxas = root / "cu13" / "bin" / "ptxas"
+            nvdisasm = root / "cu13" / "bin" / "nvdisasm"
+            run_env, run_path = build_env_and_path(
+                mode="test-run",
+                venv_python=venv_py,
+                rust_home=root / "rust-home",
+                ptxas=ptxas,
+                nvdisasm=nvdisasm,
+            )
+            self.assertIn(f"DEW_PTXAS={ptxas}", run_env)
+            self.assertIn("DEW_REQUIRE_PTXAS=1", run_env)
+            self.assertIn(f"DEW_NVDISASM={nvdisasm}", run_env)
+            self.assertIn("DEW_REQUIRE_NVDISASM=1", run_env)
+            self.assertEqual(run_path, [str(venv_bin)])
+
 
 class TestBundleTests(TestCase):
     def _write_fake_test_bin(

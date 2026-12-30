@@ -117,6 +117,13 @@ class SassAuditDict(TypedDict):
     uses_tmem: bool
     setmaxnreg_ops: int
     wgmma_ops: int
+    wgmma_mma_ops: int
+    warpgroup_depbars: int
+    warpgroup_depbar_zero: int
+    is_wgmma_serialized: bool
+    uniform_spills: int
+    uniform_fills: int
+    has_uniform_spills: bool
     tcgen05_ops: int
 
 class AssembledCubinDict(TypedDict):

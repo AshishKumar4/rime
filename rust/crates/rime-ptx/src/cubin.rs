@@ -74,12 +74,33 @@ pub struct SassAudit {
     pub uses_tmem: bool,
     pub setmaxnreg_ops: u32,
     pub wgmma_ops: u32,
+    /// Hopper warpgroup MMA instructions (`HGMMA`, `QGMMA`, `IGMMA`, `BGMMA`, `GMMA`), excluding
+    /// synchronization instructions (`WARPGROUP.ARRIVE`, `WARPGROUP.DEPBAR`).
+    pub wgmma_mma_ops: u32,
+    /// `WARPGROUP.DEPBAR` wait instructions draining asynchronous warpgroup MMA groups.
+    pub warpgroup_depbars: u32,
+    /// `WARPGROUP.DEPBAR` instructions draining pending warpgroup MMA groups to zero (`0x0`).
+    pub warpgroup_depbar_zero: u32,
+    /// Uniform-register spills into general-purpose registers (`MOV.SPILL`).
+    pub uniform_spills: u32,
+    /// Uniform-register fills from general-purpose registers (`R2UR.FILL`).
+    pub uniform_fills: u32,
     pub tcgen05_ops: u32,
 }
 
 impl SassAudit {
     pub const fn has_spills(&self) -> bool {
         self.local_loads > 0 || self.local_stores > 0
+    }
+
+    pub const fn has_uniform_spills(&self) -> bool {
+        self.uniform_spills > 0 || self.uniform_fills > 0
+    }
+
+    /// Returns true when a Hopper WGMMA kernel drains pending warpgroup MMA groups to zero at
+    /// least once per WGMMA instruction (1:1 serialization instead of pipelined groups).
+    pub const fn is_wgmma_serialized(&self) -> bool {
+        self.wgmma_mma_ops >= 2 && self.warpgroup_depbar_zero >= self.wgmma_mma_ops
     }
 }
 
@@ -436,7 +457,41 @@ pub fn audit_sass(
     Ok(parse_sass_listing(&listing))
 }
 
-/// Scans decoded SASS instruction text for spills and Hopper/Blackwell tensor ops.
+fn sass_instruction_body(line: &str) -> Option<&str> {
+    let mut s = line.trim();
+    while let Some(rest) = s.strip_prefix("/*") {
+        let end = rest.find("*/")?;
+        s = rest[end + 2..].trim_start();
+    }
+    if let Some(idx) = s.find("//") {
+        s = s[..idx].trim_end();
+    }
+    if let Some(idx) = s.find("/*") {
+        s = s[..idx].trim_end();
+    }
+    let s = s
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if s.is_empty() || s.starts_with('.') || s.ends_with(':') {
+        return None;
+    }
+    Some(s)
+}
+
+fn parse_sass_imm(tok: &str) -> Option<u32> {
+    let t = tok.trim().trim_matches(',');
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+/// Scans decoded SASS instruction text for local/uniform spills and Hopper/Blackwell tensor ops.
 pub fn parse_sass_listing(listing: &str) -> SassAudit {
     let mut audit = SassAudit {
         local_loads: 0,
@@ -444,25 +499,60 @@ pub fn parse_sass_listing(listing: &str) -> SassAudit {
         uses_tmem: false,
         setmaxnreg_ops: 0,
         wgmma_ops: 0,
+        wgmma_mma_ops: 0,
+        warpgroup_depbars: 0,
+        warpgroup_depbar_zero: 0,
+        uniform_spills: 0,
+        uniform_fills: 0,
         tcgen05_ops: 0,
     };
     for line in listing.lines() {
-        let trimmed = line.trim();
-        // SASS instruction lines contain an opcode token (possibly preceded by `@P0` predicate).
-        for token in trimmed.split_whitespace() {
-            let op = token.trim_end_matches(';');
-            if op == "LDL" || op.starts_with("LDL.") {
-                audit.local_loads += 1;
-            } else if op == "STL" || op.starts_with("STL.") {
-                audit.local_stores += 1;
-            } else if op.starts_with("USETMAXREG") || op.starts_with("SETMAXREG") {
-                audit.setmaxnreg_ops += 1;
-            } else if op.starts_with("GMMA") || op.starts_with("HGMMA") || op.starts_with("QGMMA") || op.starts_with("WARPGROUP.") {
-                audit.wgmma_ops += 1;
-            } else if op.starts_with("UTC") || op.starts_with("LDTM") || op.starts_with("STTM") {
-                audit.tcgen05_ops += 1;
-                audit.uses_tmem = true;
+        let Some(body) = sass_instruction_body(line) else {
+            continue;
+        };
+        let mut parts = body.split_whitespace();
+        let Some(mut op) = parts.next() else {
+            continue;
+        };
+        while op.starts_with('@') {
+            let Some(next) = parts.next() else {
+                op = "";
+                break;
+            };
+            op = next;
+        }
+        if op.is_empty() {
+            continue;
+        }
+        let base = op.split('.').next().unwrap_or(op);
+        if base == "LDL" {
+            audit.local_loads += 1;
+        } else if base == "STL" {
+            audit.local_stores += 1;
+        } else if matches!(base, "USETMAXREG" | "SETMAXREG") {
+            audit.setmaxnreg_ops += 1;
+        } else if matches!(base, "GMMA" | "HGMMA" | "QGMMA" | "IGMMA" | "BGMMA") {
+            audit.wgmma_mma_ops += 1;
+            audit.wgmma_ops += 1;
+        } else if base == "WARPGROUP" {
+            audit.wgmma_ops += 1;
+            if op == "WARPGROUP.DEPBAR" || op.starts_with("WARPGROUP.DEPBAR.") {
+                audit.warpgroup_depbars += 1;
+                let last_operand = parts
+                    .flat_map(|tok| tok.split(','))
+                    .filter(|t| !t.is_empty())
+                    .next_back();
+                if last_operand.and_then(parse_sass_imm) == Some(0) {
+                    audit.warpgroup_depbar_zero += 1;
+                }
             }
+        } else if op == "MOV.SPILL" || op.starts_with("MOV.SPILL.") {
+            audit.uniform_spills += 1;
+        } else if op == "R2UR.FILL" || op.starts_with("R2UR.FILL.") {
+            audit.uniform_fills += 1;
+        } else if base.starts_with("UTC") || matches!(base, "LDTM" | "STTM") {
+            audit.tcgen05_ops += 1;
+            audit.uses_tmem = true;
         }
     }
     audit
@@ -712,7 +802,63 @@ mod tests {
         assert_eq!(audit.local_loads, 1);
         assert_eq!(audit.local_stores, 1);
         assert!(audit.has_spills());
+        assert!(!audit.has_uniform_spills());
+        assert!(!audit.is_wgmma_serialized());
         assert!(audit.uses_tmem);
         assert_eq!(audit.tcgen05_ops, 1);
+    }
+
+    #[test]
+    fn sass_parser_detects_uniform_spills_and_ignores_comments_and_labels() {
+        let sample = "\
+            .section .text.MOV.SPILL,\"ax\",@progbits\n\
+            MOV.SPILL_entry:\n\
+            // MOV.SPILL R0, UR0 ;\n\
+            /* R2UR.FILL UR0, R0 ; */\n\
+            /*0d40*/ { MOV.SPILL R10, UR63 ; /* 0x0000003f000a7c02 */\n\
+            /*0d50*/   @P0 MOV.SPILL R11, UR62 ; }\n\
+            /*0ed0*/   @!UP0 R2UR.FILL UR63, R10 ; /* 0x000000000a3f72ca */\n\
+            /*0ee0*/   MOV R12, UR10 ;\n";
+        let audit = parse_sass_listing(sample);
+        assert_eq!(audit.uniform_spills, 2);
+        assert_eq!(audit.uniform_fills, 1);
+        assert!(audit.has_uniform_spills());
+        assert!(!audit.has_spills());
+    }
+
+    #[test]
+    fn sass_parser_distinguishes_pipelined_and_serialized_wgmma() {
+        let pipelined = "\
+            /*18e0*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ, !UPT ;\n\
+            /*1930*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24 ;\n\
+            /*1980*/ WARPGROUP.ARRIVE ;\n\
+            /*19a0*/ WARPGROUP.DEPBAR.LE gsb0, 0x1 ; /* 0x00008000000079c5 */\n\
+            /*19c0*/ QGMMA.64x64x32.F32.E4M3.E4M3 R56, gdesc[UR8], RZ ;\n\
+            /*1a00*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let p = parse_sass_listing(pipelined);
+        assert_eq!(p.wgmma_mma_ops, 3);
+        assert_eq!(p.warpgroup_depbars, 2);
+        assert_eq!(p.warpgroup_depbar_zero, 1);
+        assert_eq!(p.wgmma_ops, 6);
+        assert!(!p.is_wgmma_serialized());
+
+        let serialized = "\
+            /*18e0*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ, gsb0 ;\n\
+            /*1930*/ WARPGROUP.DEPBAR.LE gsb0,0x0 ;\n\
+            /*1950*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], R24, gsb0 ;\n\
+            /*19a0*/ @P0 WARPGROUP.DEPBAR.LE gsb0, 0 ;\n";
+        let s = parse_sass_listing(serialized);
+        assert_eq!(s.wgmma_mma_ops, 2);
+        assert_eq!(s.warpgroup_depbars, 2);
+        assert_eq!(s.warpgroup_depbar_zero, 2);
+        assert!(s.is_wgmma_serialized());
+
+        let single = "\
+            /*0010*/ HGMMA.64x64x16.F32.BF16 R24, gdesc[UR8], RZ, gsb0 ;\n\
+            /*0020*/ WARPGROUP.DEPBAR.LE gsb0, 0x0 ;\n";
+        let one = parse_sass_listing(single);
+        assert_eq!(one.wgmma_mma_ops, 1);
+        assert_eq!(one.warpgroup_depbar_zero, 1);
+        assert!(!one.is_wgmma_serialized());
     }
 }
