@@ -1211,9 +1211,9 @@ fn a_deterministic_call_sums_a_shared_bias_gradient_in_order() {
     let forms = [
         Bias::Key { rows: false, heads: true },
         Bias::Dense { rows: true, heads: false },
-        Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false },
-        Bias::Band { width: BAND as u32, rows: false, heads: true, queries: false, origin_rows: false },
-        Bias::Band { width: BAND as u32, rows: true, heads: true, queries: false, origin_rows: true },
+        Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false, bf16: false },
+        Bias::Band { width: BAND as u32, rows: false, heads: true, queries: false, origin_rows: false, bf16: false },
+        Bias::Band { width: BAND as u32, rows: true, heads: true, queries: false, origin_rows: true, bf16: false },
     ];
     for form in forms {
         let bias = BiasCase::new(form, call);
@@ -1493,7 +1493,7 @@ impl BiasCase {
             Bias::Key { .. } => (vec![eighths(vec![1, h, sk], 11, 0.5)], None),
             Bias::Dense { .. } => (vec![eighths(vec![b, 1, sq, sk], 13, 0.75)], None),
             Bias::Separable => (vec![eighths(vec![b, h, sq], 9, 1.0), eighths(vec![b, h, sk], 7, 0.0)], None),
-            Bias::Band { width, rows, heads, queries, origin_rows } => {
+            Bias::Band { width, rows, heads, queries, origin_rows, .. } => {
                 let w = width as usize;
                 let dims = vec![if rows { b } else { 1 }, if heads { h } else { 1 }, if queries { sq } else { 1 }, w];
                 let orows = if origin_rows { b } else { 1 };
@@ -1620,7 +1620,7 @@ impl DropCase {
 fn attention_takes_its_whole_surface() {
     let (gpu, mut stream, target_sm) = device();
     let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 160, keys: 160, width: 64, value_width: 32 };
-    let band = Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false };
+    let band = Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false, bf16: false };
     // Each call with its bias, fill, cap, dropout (its rate, and whether it reads places of the queries and keys),
     // whether it carries query/key scales (`quantized`, exercising rolled `!in_regs` on Blackwell), and optional rounding.
     let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)), false, None);
@@ -2228,7 +2228,7 @@ fn decoding_reads_every_cache_on_the_forward() {
             queries: 4,
             spans: true,
             sinks: Some(Sinks::Query),
-            bias: Some(Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false }),
+            bias: Some(Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false, bf16: false }),
             cap: Some(20.0),
             ..base
         },

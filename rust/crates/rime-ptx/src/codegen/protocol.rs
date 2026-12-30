@@ -7084,7 +7084,7 @@ mod tests {
             surface: AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 4,
-                bias: Some(Bias::Band { width: 48, rows: false, heads: true, queries: false, origin_rows: false }),
+                bias: Some(Bias::Band { width: 48, rows: false, heads: true, queries: false, origin_rows: false, bf16: false }),
                 bias_grads: true,
                 deterministic: true,
                 ..AttentionSurface::default()

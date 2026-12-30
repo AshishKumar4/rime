@@ -796,7 +796,7 @@ ptxas: &Path, version: Version) -> Report {
                     layout: AttentionLayout::Bshd,
                     heads: 8,
                     spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                     fill: true,
                     ..AttentionSurface::default()
                 },
@@ -896,7 +896,7 @@ ptxas: &Path, version: Version) -> Report {
                     cache: Some(KeyCache { pages: None, sources: true, partials: false, codes: None }),
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
                     sinks: Some(Sinks::Query),
-                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                     ..decoding
                 },
                 1,
@@ -1185,49 +1185,61 @@ ptxas: &Path, version: Version) -> Report {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
-        let dspec = AttentionCodegenSpec {
-            symbol: format!("rime_attn_fwd_decode_band_carried_{sm:?}"),
-            target_sm: sm,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 64,
-            block_kv: 64,
-            head_dim: 128,
-            value_dim: 128,
-            stages: 3,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: true,
-            mask: AttentionMask::Causal,
-            softcap: false,
-            gqa_ratio: 4,
-            swizzle: SwizzleMode::B128,
-            surface: AttentionSurface {
-                layout: AttentionLayout::Bshd,
-                heads: 16,
-                cache: Some(KeyCache {
-                    pages: Some(Pages { size: 64, head_major: true }),
-                    sources: false,
-                    partials: false,
-                    codes: None,
-                }),
-                spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
-                bias: Some(Bias::Band {
-                    width: 64,
-                    rows: true,
-                    heads: true,
-                    queries: true,
-                    origin_rows: true,
-                }),
-                carried: Some(Carried { values: true }),
-                ..AttentionSurface::default()
-            },
-            kv_splits: 1,
-            packed_heads: 4,
-        };
-        let dgen = emit_attention_ptx(&dspec).unwrap_or_else(|e| panic!("emit decode band carried {sm:?}: {e}"));
-        check_clean_cubin("attn_fwd_decode_band_carried_cutlass", &dgen, sm, &dspec.symbol, ptxas, &scratch, &mut report);
+            for bf16 in [false, true] {
+                let dspec = AttentionCodegenSpec {
+                    symbol: format!(
+                        "rime_attn_fwd_decode_band{}_carried_{sm:?}",
+                        if bf16 { "_bf16" } else { "" }
+                    ),
+                    target_sm: sm,
+                    direction: AttentionDirection::Forward,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: 128,
+                    value_dim: 128,
+                    stages: 3,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: true,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        cache: Some(KeyCache {
+                            pages: Some(Pages { size: 64, head_major: true }),
+                            sources: false,
+                            partials: false,
+                            codes: None,
+                        }),
+                        spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                        bias: Some(Bias::Band {
+                            width: 64,
+                            rows: true,
+                            heads: true,
+                            queries: true,
+                            origin_rows: true,
+                            bf16,
+                        }),
+                        carried: Some(Carried { values: true }),
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 4,
+                };
+                let dgen = emit_attention_ptx(&dspec)
+                    .unwrap_or_else(|e| panic!("emit decode band bf16={bf16} carried {sm:?}: {e}"));
+                let label = if bf16 {
+                    "attn_fwd_decode_band_bf16_carried_cutlass"
+                } else {
+                    "attn_fwd_decode_band_carried_cutlass"
+                };
+                check_clean_cubin(label, &dgen, sm, &dspec.symbol, ptxas, &scratch, &mut report);
+            }
     }
 
     let bwd_cases = [

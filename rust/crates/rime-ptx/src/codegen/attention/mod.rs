@@ -1288,6 +1288,7 @@ pub fn plan_attention_with_facts(
         || surface.delta_products && !surface.delta
         || surface.delta && surface.dropout.is_some() && !surface.delta_products
         || matches!(surface.bias, Some(Bias::Band { width: 0, .. }))
+        || matches!(surface.bias, Some(Bias::Band { bf16: true, .. })) && surface.bias_grads
         || surface.bias_grads && (forward || surface.bias.is_none())
         // A quantized call's forward alone; its rounded weights are every key's, which no dropout takes, a bound below
         // 1 would round every weight to nothing, and every code has to stay exact through the product with the values.
@@ -1880,8 +1881,8 @@ fn build_attention_formal_abi(
             buffer(f32_mask, &[batch, Dim::Fixed(heads.into()), seq_q], None),
             buffer(f32_mask, &[batch, Dim::Fixed(heads.into()), seq_kv], None),
         ],
-        Some(Bias::Band { width, rows, heads: by_head, queries, .. }) => vec![buffer(
-            f32_mask,
+        Some(Bias::Band { width, rows, heads: by_head, queries, bf16, .. }) => vec![buffer(
+            if bf16 { dtype_bit(BufferDType::Bf16) } else { f32_mask },
             &[own(rows, batch), own(by_head, Dim::Fixed(heads.into())), own(queries, seq_q), Dim::Fixed(width.into())],
             None,
         )],
@@ -16319,7 +16320,7 @@ pub(crate) mod tests {
             (Bias::Key { rows: false, heads: true }, seq_kv),
             (Bias::Key { rows: true, heads: false }, seq_kv),
             (Bias::Dense { rows: false, heads: false }, seq_q * seq_kv),
-            (Bias::Band { width: 48, rows: false, heads: true, queries: true, origin_rows: false }, seq_q * 48),
+            (Bias::Band { width: 48, rows: false, heads: true, queries: true, origin_rows: false, bf16: false }, seq_q * 48),
         ];
         for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
             for (bias, terms) in forms {
@@ -16334,7 +16335,7 @@ pub(crate) mod tests {
                     assert_eq!(span, Ok(4 * batch * 4 * terms), "{what}");
                 }
             }
-            let band = Bias::Band { width: 48, rows: true, heads: true, queries: false, origin_rows: false };
+            let band = Bias::Band { width: 48, rows: true, heads: true, queries: false, origin_rows: false, bf16: false };
             for (direction, results) in [(AttentionDirection::BackwardDq, 1), (AttentionDirection::BackwardDkvDq, 2)] {
                 let spec = deterministic_of(target_sm, direction, band);
                 let kv_tiles = seq_kv.div_ceil(u64::from(spec.block_kv));
@@ -16404,7 +16405,7 @@ pub(crate) mod tests {
                     zeros[at] + sum
                 })
                 .collect();
-            let bias = Bias::Band { width: terms as u32, rows, heads: by_head, queries: false, origin_rows: false };
+            let bias = Bias::Band { width: terms as u32, rows, heads: by_head, queries: false, origin_rows: false, bf16: false };
             let dims = [own_rows, own_heads, terms].map(|extent| extent as u64);
             let kernel = emit_gathered_bias_sum(bias, (batch as u32, heads as u32), (1, slices as u32, terms as u32), &dims, TargetSm::Sm90a).unwrap();
             let arguments = [
@@ -16869,7 +16870,7 @@ pub(crate) mod tests {
             AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 8,
-                bias: Some(Bias::Band { width: 128, rows: true, heads: true, queries: true, origin_rows: true }),
+                bias: Some(Bias::Band { width: 128, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                 ..AttentionSurface::default()
             },
         );
@@ -16906,6 +16907,7 @@ pub(crate) mod tests {
                         heads: true,
                         queries: true,
                         origin_rows: true,
+                        bf16: false,
                     }),
                     carried: Some(Carried { values: true }),
                     ..AttentionSurface::default()
@@ -16919,6 +16921,144 @@ pub(crate) mod tests {
             (256, Some(2)),
             "Blackwell 64x64 D=128 stages=3 paged decode must promote to 256 threads at 2 CTAs/SM"
         );
+
+        // Behavioral float64 witness for BF16 `Bias::Band` across all 8 two-byte pointer alignments
+        // (`al ∈ {0, 2, 4, 6, 8, 10, 12, 14}`), partial-band boundary, and fully out-of-band tiles.
+        {
+            use crate::codegen::machine::launch::{
+                ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid_3d,
+                s32_bytes,
+            };
+            let (sq, skv, hd, band_w) = (16usize, 64usize, 64usize, 80usize);
+            let scale = 1.0f64 / (hd as f64).sqrt();
+            let scale_log2e = (scale * std::f64::consts::LOG2_E) as f32;
+            let bf16_round = |x: f32| bf16_to_f32(f32_to_bf16(x));
+            let q: Vec<f32> = (0..sq * hd)
+                .map(|i| bf16_round((((i * 7 + 3) % 13) as f32 - 6.0) * 0.0625))
+                .collect();
+            let k: Vec<f32> = (0..skv * hd)
+                .map(|i| bf16_round((((i * 11 + 5) % 17) as f32 - 8.0) * 0.0625))
+                .collect();
+            let v: Vec<f32> = (0..skv * hd)
+                .map(|i| bf16_round((((i * 5 + 1) % 19) as f32 - 9.0) * 0.0625))
+                .collect();
+            let band: Vec<f32> = (0..sq * band_w)
+                .map(|i| bf16_round((((i * 13 + 7) % 29) as f32 - 14.0) * 0.0625))
+                .collect();
+            // Origins cover all 8 interior two-byte alignments (0..=7 => -origin = 0..-7 mod 8),
+            // partial left/right band boundaries (+3, -20, +60), and completely out-of-band (-100, +100).
+            let origins: Vec<i32> = vec![
+                0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -15, 3, -20, 60, -100, 100,
+            ];
+            let bf16_spec = AttentionCodegenSpec {
+                symbol: "rime_test_bw_bf16_band_all_align".into(),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: 64,
+                head_dim: hd as u32,
+                value_dim: hd as u32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 1,
+                    bias: Some(Bias::Band {
+                        width: band_w as u32,
+                        rows: true,
+                        heads: true,
+                        queries: true,
+                        origin_rows: true,
+                        bf16: true,
+                    }),
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let emitted = emit_attention_ptx(&bf16_spec)
+                .expect("Blackwell BF16 Bias::Band forward must certify");
+            assert!(emitted.ptx_text.contains("ld.global.v4.b32"));
+            assert!(emitted.ptx_text.contains("ld.global.u16 %uh_bias"));
+            let tma_qkv = |buf: usize, rows: usize| ParamVal::Tma3d {
+                buf,
+                batches: 1,
+                rows: rows as u32,
+                cols: hd as u32,
+                box_rows: 64,
+                box_cols: hd as u32,
+                elem_bytes: 2,
+            };
+            let res = run_ptx_grid_3d(
+                &emitted.ptx_text,
+                [1, 1, 1],
+                emitted.threads_per_block,
+                emitted.smem_bytes,
+                &[
+                    ("tmap_q", tma_qkv(0, sq)),
+                    ("tmap_k", tma_qkv(1, skv)),
+                    ("tmap_v", tma_qkv(2, skv)),
+                    ("ptr_o", ParamVal::Buf(3)),
+                    ("ptr_lse", ParamVal::Buf(4)),
+                    ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("ptr_bias", ParamVal::Buf(6)),
+                    ("ptr_band_origins", ParamVal::Buf(7)),
+                    ("seq_q", ParamVal::U32(sq as u32)),
+                    ("seq_kv", ParamVal::U32(skv as u32)),
+                    ("scale_log2e", ParamVal::F32(scale_log2e)),
+                ],
+                vec![
+                    bf16_bytes(&q),
+                    bf16_bytes(&k),
+                    bf16_bytes(&v),
+                    vec![0xAAu8; sq * hd * 4],
+                    vec![0xAAu8; sq * 4],
+                    vec![0xAAu8; sq * 4],
+                    bf16_bytes(&band),
+                    s32_bytes(&origins),
+                ],
+            );
+            let got = read_f32s(&res.buffers[3]);
+            for qi in 0..sq {
+                let orig = origins[qi];
+                let mut scores = Vec::with_capacity(skv);
+                let mut max_s = f64::NEG_INFINITY;
+                for ki in 0..skv {
+                    let mut dot = 0.0f64;
+                    for d in 0..hd {
+                        dot += f64::from(q[qi * hd + d]) * f64::from(k[ki * hd + d]);
+                    }
+                    let mut s = dot * scale;
+                    let col = (ki as i32) - orig;
+                    if col >= 0 && (col as usize) < band_w {
+                        s += f64::from(band[qi * band_w + (col as usize)]);
+                    }
+                    max_s = max_s.max(s);
+                    scores.push(s);
+                }
+                let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                let denom: f64 = exps.iter().sum();
+                for d in 0..hd {
+                    let mut want = 0.0f64;
+                    for ki in 0..skv {
+                        want += (exps[ki] / denom) * f64::from(v[ki * hd + d]);
+                    }
+                    let g = f64::from(got[qi * hd + d]);
+                    assert!(
+                        (g - want).abs() < 5e-3 * want.abs().max(1.0),
+                        "BF16 BandBias mismatch q={qi} orig={orig} d={d}: got={g} want={want}"
+                    );
+                }
+            }
+        }
 
         // Persistent Blackwell `tcgen05` decode (paged single/multi/carry/16-page, sourced & unpaged, Full & Causal)
         // certifies multi-item prefetch and handoff cleanly.
