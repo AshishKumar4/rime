@@ -151,6 +151,24 @@
         "verify_slab_bump_and_transfer_params",
         "verify_vmm_workspace_bounds"
       ]
+    },
+    "rust/verus/rime_pjrt_cuda_abi.rs": {
+      "sources": [
+        "rust/crates/rime-pjrt-cuda/src/cuda_abi.rs",
+        "rust/verus/rime_pjrt_cuda_abi.rs"
+      ],
+      "required_verified": [
+        "cuda_abi::check_driver_floor_ok",
+        "cuda_abi::checked_row_bytes",
+        "cuda_abi::collective_element_count",
+        "cuda_abi::comm_id_byte_range",
+        "cuda_abi::driver_ptx_for_cuda_version",
+        "cuda_abi::min_cuda_driver_version",
+        "cuda_abi::validate_foreign_device_span",
+        "verify_comm_ranges_collective_counts_and_row_bytes",
+        "verify_driver_floor_and_ptx_monotonicity",
+        "verify_foreign_device_span"
+      ]
     }
   },
   "external_body": {

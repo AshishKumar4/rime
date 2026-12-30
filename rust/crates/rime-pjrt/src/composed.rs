@@ -1816,26 +1816,28 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
     fn peel(
         value: Value,
         defs: &HashMap<Value, &Node>,
-        values: &[Shape],
+        program: &Program,
     ) -> Option<(Value, Element, Vec<Move>)> {
         let mut moves = Vec::new();
         let mut cur = value;
-        for _ in 0..8 {
-            let node = defs.get(&cur)?;
+        while let Some(node) = defs.get(&cur) {
+            if program.is_no_fusion(node) {
+                return None;
+            }
             match (&node.op, &node.operands[..]) {
                 (Op::Convert, &[src])
-                    if matches!(values[src].element, Element::Bf16 | Element::F16)
-                        && values[cur].element == Element::F32 =>
+                    if matches!(program.values[src].element, Element::Bf16 | Element::F16)
+                        && program.values[cur].element == Element::F32 =>
                 {
                     moves.reverse();
-                    return Some((src, values[src].element, moves));
+                    return Some((src, program.values[src].element, moves));
                 }
                 (Op::Reshape, &[src]) => {
-                    moves.push(Move::Reshape(values[cur].dims.clone()));
+                    moves.push(Move::Reshape(program.values[cur].dims.clone()));
                     cur = src;
                 }
                 (Op::Transpose { dims }, &[src]) => {
-                    moves.push(Move::Transpose(dims.clone(), values[cur].dims.clone()));
+                    moves.push(Move::Transpose(dims.clone(), program.values[cur].dims.clone()));
                     cur = src;
                 }
                 _ => return None,
@@ -1876,7 +1878,7 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
                 && matches!(dot.accumulator, None | Some(Element::F32))
                 && matches!(program.values[out].element, Element::F32 | Element::Bf16 | Element::F16)
                 && let (Some((a_src, a_el, a_moves)), Some((b_src, b_el, b_moves))) =
-                    (peel(a, &defs, &program.values), peel(b, &defs, &program.values))
+                    (peel(a, &defs, program), peel(b, &defs, program))
                 && a_el == b_el
             {
                 let (rank_a, rank_b) = (program.values[a].dims.len(), program.values[b].dims.len());
@@ -1933,31 +1935,37 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
 /// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
 /// A sort that the device has too little memory for stays one. Where runs are to agree to the bit (`deterministic`), the
 /// updates of a scatter that go to one place are combined in the order they are given (`orderly`).
-/// Promotes eligible unbatched K-major `Op::Dot` (`[K, M] × [K, N]` -> `A^T @ B`) to 1-group
-/// `Op::Grouped(Grouped::Weight)` before `fusion::recognize` so epilogue hooks (e.g. scalar scaling
-/// and `f32 -> bf16` narrowing) fuse directly into the single-launch TGMM kernel.
-pub(crate) fn promote_tgmm_dots(
+/// Prepares tensor-core `Op::Dot` operations before `fusion::recognize`: promotes eligible
+/// unbatched K-major `[K, M] × [K, N]` dots (`A^T @ B`) to 1-group
+/// `Op::Grouped(Grouped::Weight)` (`rime.grouped_tgmm`) and swaps matrix-first off-order dots
+/// whose sole consumer is an exact inverse fusible `Op::Transpose`. Returns `true` when any dot
+/// was swapped so the caller can cancel the adjacent transposes via `simplify` before recognition.
+pub(crate) fn prepare_dots_for_fusion(
     program: &mut Program,
     device: &DeviceTarget,
     deterministic: bool,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
+    let mut swapped_any = false;
     try_rewrite_if(
         program,
         true,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
-        |_, _| (),
-        |maker, (), origins, node| {
-            let promoted = maker
-                .off_order_dot(&node)
-                .map(|dot| maker.try_single_group_tgmm(&dot, device, deterministic, origins))
-                .transpose()?
-                .unwrap_or(false);
-            if !promoted {
-                maker.nodes.push(node);
+        sole_transpose_consumers,
+        |maker, sole_transpose, origins, node| {
+            if let Some(info) = maker.off_order_dot(&node) {
+                if maker.try_single_group_tgmm(&info, device, deterministic, origins)? {
+                    return Ok(());
+                }
+                if maker.try_swap_canceling_transpose(&info, sole_transpose, origins) {
+                    swapped_any = true;
+                    return Ok(());
+                }
             }
+            maker.nodes.push(node);
             Ok(())
         },
-    )
+    )?;
+    Ok(swapped_any)
 }
 
 pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
@@ -2017,7 +2025,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         program,
         true,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
-        |body, _| sole_transpose_consumers(body),
+        sole_transpose_consumers,
         |maker, sole_transpose, origins, node| {
             if !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
                 maker.nodes.push(node);
@@ -2069,9 +2077,10 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         program,
         false,
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Sort { .. } | Op::Scatter(_))),
-        |body, values| {
+        |program, body| {
+            let body = &program.bodies[body];
             if body.nodes.iter().any(|node| matches!(node.op, Op::Sort { .. })) {
-                read_to(body, values)
+                read_to(body, &program.values)
             } else {
                 Ends::new()
             }
@@ -2490,14 +2499,14 @@ fn try_rewrite_if<C>(
     program: &mut Program,
     skip_no_fusion: bool,
     matches: impl Fn(&Body, &[Shape]) -> bool,
-    mut prepare: impl FnMut(&Body, &[Shape]) -> C,
+    mut prepare: impl FnMut(&Program, usize) -> C,
     mut each: impl FnMut(&mut Maker<'_>, &C, &mut Origins, Node) -> Result<(), Error>,
 ) -> Result<(), Error> {
     for body in 0..program.bodies.len() {
         if !matches(&program.bodies[body], &program.values) {
             continue;
         }
-        let ctx = prepare(&program.bodies[body], &program.values);
+        let ctx = prepare(program, body);
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         let mut maker = Maker {
             values: &mut program.values,
@@ -2523,10 +2532,12 @@ fn try_rewrite_if<C>(
 }
 
 /// Values in `body` that do not escape as results or captures and have a single consumer that is
-/// an `Op::Transpose`, so swapping a dot's operands can cancel or compose with that transpose.
-fn sole_transpose_consumers(body: &Body) -> HashSet<Value> {
+/// a fusible `Op::Transpose`, mapped to that consumer's permutation so swapping a dot's operands
+/// can cancel or compose with that transpose.
+fn sole_transpose_consumers(program: &Program, body: usize) -> HashMap<Value, Vec<usize>> {
+    let body = &program.bodies[body];
     let mut uses: HashMap<Value, usize> = HashMap::new();
-    let mut transpose_user: HashSet<Value> = HashSet::new();
+    let mut transpose_user: HashMap<Value, Vec<usize>> = HashMap::new();
     for &value in &body.results {
         *uses.entry(value).or_insert(0) += 2;
     }
@@ -2537,15 +2548,15 @@ fn sole_transpose_consumers(body: &Body) -> HashSet<Value> {
         for &value in &node.operands {
             *uses.entry(value).or_insert(0) += 1;
         }
-        if matches!(node.op, Op::Transpose { .. })
-            && let [operand] = node.operands.as_slice()
+        if let (Op::Transpose { dims }, [operand]) = (&node.op, node.operands.as_slice())
+            && !program.is_no_fusion(node)
         {
-            transpose_user.insert(*operand);
+            transpose_user.insert(*operand, dims.clone());
         }
     }
     transpose_user
         .into_iter()
-        .filter(|value| uses.get(value) == Some(&1))
+        .filter(|(value, _)| uses.get(value) == Some(&1))
         .collect()
 }
 
@@ -2650,6 +2661,75 @@ impl Maker<'_> {
         Ok(true)
     }
 
+    /// Returns `(swapped_dot, swapped_dims, output_perm)` when exchanging `(a, b) -> (b, a)` puts
+    /// `info` directly into native kernel order (`kernel_order(...) == Some(...)`), where
+    /// `output_perm` maps `swapped_dims` back to `info.out.dims`.
+    fn swapped_dot_plan(info: &OffOrderDot<'_>) -> Option<(Dot, Vec<u64>, Vec<usize>)> {
+        let swapped = Dot {
+            batch: info.dot.batch.iter().map(|&(i, j)| (j, i)).collect(),
+            contract: info.dot.contract.iter().map(|&(i, j)| (j, i)).collect(),
+            tf32: info.dot.tf32,
+            accumulator: info.dot.accumulator,
+        };
+        kernel_order(&swapped, info.y.dims.len(), info.x.dims.len())?;
+        let nb = info.dot.batch.len();
+        let (nr, nc) = (info.rows.len(), info.columns.len());
+        let mut swapped_dims = Vec::with_capacity(nb + nc + nr);
+        swapped_dims.extend(info.dot.batch.iter().map(|&(i, _)| info.x.dims[i]));
+        swapped_dims.extend(info.columns.iter().map(|&j| info.y.dims[j]));
+        swapped_dims.extend(info.rows.iter().map(|&i| info.x.dims[i]));
+        let mut perm = Vec::with_capacity(nb + nr + nc);
+        perm.extend(0..nb);
+        perm.extend(nb + nc..nb + nc + nr);
+        perm.extend(nb..nb + nc);
+        Some((swapped, swapped_dims, perm))
+    }
+
+    fn emit_swapped_dot(
+        &mut self,
+        info: &OffOrderDot<'_>,
+        swapped: Dot,
+        swapped_dims: Vec<u64>,
+        perm: Vec<usize>,
+        origins: &mut Origins,
+    ) {
+        let swapped_out = self.op(Op::Dot(swapped), &[info.b, info.a], info.out.element, &swapped_dims);
+        if let Some(origin) = origins.get(&info.result).cloned() {
+            origins.insert(swapped_out, origin);
+        }
+        self.nodes.push(Node {
+            op: Op::transpose(perm, &swapped_dims),
+            operands: vec![swapped_out],
+            results: vec![info.result],
+            captures: Vec::new(),
+        });
+    }
+
+    /// Swaps an off-order matrix-first `Op::Dot` before `fusion::recognize` when its sole consumer
+    /// is an exact inverse fusible `Op::Transpose`, so `simplify` cancels both transposes and
+    /// exposes the kernel-order dot to prologue and epilogue fusion.
+    fn try_swap_canceling_transpose(
+        &mut self,
+        info: &OffOrderDot<'_>,
+        sole_transpose: &HashMap<Value, Vec<usize>>,
+        origins: &mut Origins,
+    ) -> bool {
+        let Some(consumer_perm) = sole_transpose.get(&info.result) else {
+            return false;
+        };
+        let Some((swapped, swapped_dims, perm)) = Self::swapped_dot_plan(info) else {
+            return false;
+        };
+        if !matches!(Op::transpose(perm.clone(), &swapped_dims), Op::Transpose { .. })
+            || consumer_perm.len() != perm.len()
+            || !consumer_perm.iter().enumerate().all(|(i, &d)| perm.get(d).copied() == Some(i))
+        {
+            return false;
+        }
+        self.emit_swapped_dot(info, swapped, swapped_dims, perm, origins);
+        true
+    }
+
     /// Whether `node` is a product that tensor cores compute (`kernel::on_tensor_cores`) of operands whose dimensions are
     /// not in the order their kernels read them (`kernel::kernel_order`); then it is lowered to 1-group `Grouped::Weight`
     /// (`rime.grouped_tgmm`) when both operands are K-major (`[K, M] × [K, N]`), swapped when that avoids transposes, or
@@ -2657,7 +2737,7 @@ impl Maker<'_> {
     fn in_kernel_order(
         &mut self,
         node: &Node,
-        sole_transpose: &HashSet<Value>,
+        sole_transpose: &HashMap<Value, Vec<usize>>,
         device: &DeviceTarget,
         deterministic: bool,
         origins: &mut Origins,
@@ -2668,18 +2748,19 @@ impl Maker<'_> {
         if self.try_single_group_tgmm(&info, device, deterministic, origins)? {
             return Ok(true);
         }
-        let OffOrderDot {
-            dot, a, b, result, x, y, out, rows, columns, over, by, a_km_order, a_k_major, b_kn_order, b_k_major,
-        } = info;
-        let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
-        let a_order = [&a_batch[..], &rows, &over].concat();
-        let b_order = [&b_batch[..], &columns, &by].concat();
-        let operand_tx_bytes = (if !a_k_major && matches!(Op::transpose(a_order.clone(), &x.dims), Op::Transpose { .. }) {
-            x.bytes()
+        let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = info.dot.batch.iter().copied().unzip();
+        let a_order = [&a_batch[..], &info.rows, &info.over].concat();
+        let b_order = [&b_batch[..], &info.columns, &info.by].concat();
+        let operand_tx_bytes = (if !info.a_k_major
+            && matches!(Op::transpose(a_order.clone(), &info.x.dims), Op::Transpose { .. })
+        {
+            info.x.bytes()
         } else {
             0
-        }) + (if !b_k_major && matches!(Op::transpose(b_order.clone(), &y.dims), Op::Transpose { .. }) {
-            y.bytes()
+        }) + (if !info.b_k_major
+            && matches!(Op::transpose(b_order.clone(), &info.y.dims), Op::Transpose { .. })
+        {
+            info.y.bytes()
         } else {
             0
         });
@@ -2687,37 +2768,18 @@ impl Maker<'_> {
         // matrix-first weight operand (for example `einsum("dv,bd->bv", w, x)`). Take the swap only
         // when a sole consumer transpose cancels/absorbs the output transpose or when transposing
         // the output moves no more bytes than transposing the operands.
-        let swapped = Dot {
-            batch: dot.batch.iter().map(|&(i, j)| (j, i)).collect(),
-            contract: dot.contract.iter().map(|&(i, j)| (j, i)).collect(),
-            tf32: dot.tf32,
-            accumulator: dot.accumulator,
-        };
-        if kernel_order(&swapped, y.dims.len(), x.dims.len()).is_some()
-            && (sole_transpose.contains(&result) || out.bytes() <= operand_tx_bytes)
-        {
-            let nb = dot.batch.len();
-            let (nr, nc) = (rows.len(), columns.len());
-            let mut swapped_dims = Vec::with_capacity(nb + nc + nr);
-            swapped_dims.extend(dot.batch.iter().map(|&(i, _)| x.dims[i]));
-            swapped_dims.extend(columns.iter().map(|&j| y.dims[j]));
-            swapped_dims.extend(rows.iter().map(|&i| x.dims[i]));
-            let swapped_out = self.op(Op::Dot(swapped), &[b, a], out.element, &swapped_dims);
-            if let Some(origin) = origins.get(&result).cloned() {
-                origins.insert(swapped_out, origin);
+        if let Some((swapped, swapped_dims, perm)) = Self::swapped_dot_plan(&info) {
+            let out_tx_bytes = if matches!(Op::transpose(perm.clone(), &swapped_dims), Op::Transpose { .. }) {
+                info.out.bytes()
+            } else {
+                0
+            };
+            if sole_transpose.contains_key(&info.result) || out_tx_bytes <= operand_tx_bytes {
+                self.emit_swapped_dot(&info, swapped, swapped_dims, perm, origins);
+                return Ok(true);
             }
-            let mut perm = Vec::with_capacity(nb + nr + nc);
-            perm.extend(0..nb);
-            perm.extend(nb + nc..nb + nc + nr);
-            perm.extend(nb..nb + nc);
-            self.nodes.push(Node {
-                op: Op::transpose(perm, &swapped_dims),
-                operands: vec![swapped_out],
-                results: vec![result],
-                captures: Vec::new(),
-            });
-            return Ok(true);
         }
+        let OffOrderDot { dot, a, b, rows, columns, over, a_km_order, a_k_major, b_kn_order, b_k_major, .. } = info;
         let count = dot.batch.len();
         let (a, a_c0) = if a_k_major {
             (self.transpose(a, a_km_order), count)
