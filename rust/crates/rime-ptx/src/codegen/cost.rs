@@ -3419,17 +3419,33 @@ fn plain_bf16_dense_reference_seconds(
     let k = f64::from(req.k);
     let flops = 2.0 * m * n * k;
     let out_eb = f64::from(req.output_dtype.element_bytes());
-    let bytes = 2.0 * (m * k + n * k) + out_eb * (m * n);
+    let base_bytes = 2.0 * (m * k + n * k) + out_eb * (m * n);
     let mut work = products_of(MmaDType::Bf16, flops)?;
-    work.device_bytes = bytes;
-    work.l2_bytes = bytes;
+    work.device_bytes = base_bytes;
+    work.l2_bytes = base_bytes;
     work.kernels = 1.0;
     let target = priced_target(facts).ok()?;
     let sms = i64::from(facts.multiprocessors.max(1));
-    let tiles = i64::from(req.m.div_ceil(128).saturating_mul(req.n.div_ceil(128)).max(1));
-    let programs = tiles.max(sms);
-    let secs = launch_seconds(&work, programs, &target, 1, 8.0, None);
-    secs.is_finite().then_some(secs)
+    let tile_m = if req.m <= 64 { 64 } else { 128 };
+    let tiles = i64::from(req.m.div_ceil(tile_m).saturating_mul(req.n.div_ceil(128)).max(1));
+    let mut best_s = launch_seconds(&work, tiles, &target, 1, 8.0, None);
+    if tiles < sms && req.k >= 512 {
+        let max_splits = i64::from(req.k / 256).max(1);
+        let splits = (sms / tiles).max(1).min(max_splits);
+        if splits > 1 {
+            // Split-K fills idle SMs at the cost of FP32 partial write+read and a finish launch.
+            let reduce_bytes = 2.0 * (splits as f64) * m * n * 4.0;
+            let mut split_work = work;
+            split_work.device_bytes = base_bytes + reduce_bytes;
+            split_work.l2_bytes = base_bytes + reduce_bytes;
+            split_work.kernels = 2.0;
+            let split_s = launch_seconds(&split_work, tiles * splits, &target, 1, 8.0, None);
+            if split_s.is_finite() {
+                best_s = best_s.min(split_s);
+            }
+        }
+    }
+    best_s.is_finite().then_some(best_s)
 }
 
 /// Effective unfused runtime in seconds for a bare product baseline: calls

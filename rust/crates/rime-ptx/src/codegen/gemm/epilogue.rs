@@ -2078,51 +2078,27 @@ pub(crate) fn emit_stage_cached_gathered_rows_b128(
     body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
     body.push(format!("add.u32 %r_dst, %r_dst, {sbase};"));
     body.push("shl.b32 %r_ep_gv, %r_ep_gv, 4;".into());
-    if n_atoms == 1 {
-        // Loop-invariant K column and clamped 16 B vector length hoisted once before the row walk.
-        body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
-        body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-        body.push(format!("sub.u32 %r_st0, {k_bytes}, %r_lc;"));
-        body.push("min.u32 %r_st0, %r_st0, 16;".into());
-        body.push("selp.u32 %r_st0, %r_st0, 0, %p_k_in;".into());
-        body.push("selp.u32 %r_lc, %r_lc, 0, %p_k_in;".into());
+    if n_atoms <= 2 {
+        // Loop-invariant K columns, clamped 16 B vector lengths, and pre-biased global base
+        // pointers hoisted once before the row walk (`n_atoms = 1` or `2`).
+        let len_regs = ["%r_st0", "%r_st1"];
+        let ptr_regs = ["%rd_ep_ptr0", "%rd_ep_ptr1"];
+        for atom in 0..n_atoms as usize {
+            if atom == 0 {
+                body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
+            } else {
+                body.push("add.u32 %r_lc, %r_lc, 128;".into());
+            }
+            body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+            body.push(format!("sub.u32 {}, {k_bytes}, %r_lc;", len_regs[atom]));
+            body.push(format!("min.u32 {}, {}, 16;", len_regs[atom], len_regs[atom]));
+            body.push(format!("selp.u32 {}, {}, 0, %p_k_in;", len_regs[atom], len_regs[atom]));
+            body.push("selp.u32 %r_tmp, %r_lc, 0, %p_k_in;".into());
+            body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
+            body.push(format!("add.u64 {}, {gptr}, %rd_ep_off;", ptr_regs[atom]));
+        }
     }
     body.push(format!("@!{aligned} bra L_B128_SCAL_{tag};"));
-    if n_atoms > 1 {
-        // Interior K-steps (`k_off + row_bytes <= k_bytes`) guarantee every atom's 16 B vector
-        // lies strictly inside the row, hoisting the K-column offset once before the row loop.
-        body.push(format!("setp.le.u32 %p_k_in, {k_off}, {k_bytes};"));
-        body.push(format!("sub.u32 %r_tmp, {k_bytes}, {k_off};"));
-        body.push(format!("setp.ge.u32 %p_v, %r_tmp, {row_bytes};"));
-        body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
-        body.push(format!("@!%p_k_in bra L_B128_VEC_{tag};"));
-        body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
-        body.push("cvt.u64.u32 %rd_ep_off, %r_lc;".into());
-        body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-        body.push(format!("L_B128_FULLK_{tag}:"));
-        body.push("shl.b32 %r_remk, %r_off, 2;".into());
-        body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
-        body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
-        body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
-        body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
-        body.push("selp.u32 %r_remk, 16, 0, %p_r_in;".into());
-        body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
-        body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
-        for atom in 0..n_atoms {
-            let dst_off = atom * atom_stride;
-            let src_off = atom * 128;
-            body.push(format!(
-                "cp.async.cg.shared.global {}, {}, 16, %r_remk;",
-                at("%r_dst", dst_off),
-                at("%rd_st_tmp", src_off),
-            ));
-        }
-        body.push(format!("add.u32 %r_off, %r_off, {row_step};"));
-        body.push(format!("add.u32 %r_dst, %r_dst, {dst_step};"));
-        body.push("setp.lt.u32 %p_v, %r_off, %r_ep_rb;".into());
-        body.push(format!("@%p_v bra L_B128_FULLK_{tag};"));
-        body.push(format!("bra L_B128_DONE_{tag};"));
-    }
 
     for whole in [true, false] {
         let walk = if whole { format!("L_B128_VEC_{tag}") } else { format!("L_B128_SCAL_{tag}") };
@@ -2136,23 +2112,29 @@ pub(crate) fn emit_stage_cached_gathered_rows_b128(
         body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
         body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
         body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
-        body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-        if n_atoms == 1 {
-            body.push("selp.u32 %r_remk, %r_st0, 0, %p_r_in;".into());
-            body.push("selp.u32 %r_tmp, %r_lc, 0, %p_r_in;".into());
-            body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
-            body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
-            if whole {
-                body.push("cp.async.cg.shared.global [%r_dst], [%rd_st_tmp], 16, %r_remk;".into());
-            } else {
-                for byte in (0..16).step_by(elem_bytes as usize) {
-                    body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
-                    body.push(format!("mov.{zero} {elem}, 0;"));
-                    body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_st_tmp", byte)));
-                    body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
+        if n_atoms <= 2 {
+            let len_regs = ["%r_st0", "%r_st1"];
+            let ptr_regs = ["%rd_ep_ptr0", "%rd_ep_ptr1"];
+            for atom in 0..n_atoms as usize {
+                let dst_off = atom as u32 * atom_stride;
+                body.push(format!("selp.u32 %r_remk, {}, 0, %p_r_in;", len_regs[atom]));
+                body.push(format!("add.u64 %rd_st_tmp, {}, %rd_ep_off;", ptr_regs[atom]));
+                if whole {
+                    body.push(format!(
+                        "cp.async.cg.shared.global {}, [%rd_st_tmp], 16, %r_remk;",
+                        at("%r_dst", dst_off)
+                    ));
+                } else {
+                    for byte in (0..16).step_by(elem_bytes as usize) {
+                        body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
+                        body.push(format!("mov.{zero} {elem}, 0;"));
+                        body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_st_tmp", byte)));
+                        body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", dst_off + byte)));
+                    }
                 }
             }
         } else {
+            body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
             for atom in 0..n_atoms {
                 if atom == 0 {
                     body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));

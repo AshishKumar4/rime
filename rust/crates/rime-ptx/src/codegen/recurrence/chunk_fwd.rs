@@ -6688,7 +6688,7 @@ mod tests {
         for sm in [TargetSm::Sm90a, TargetSm::Sm103a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let mut h_req = h_spec(sm, DecayKind::PerKeyDim, 4096, 128, 128);
-            h_req.req.batch = 2;
+            h_req.req.batch = 4;
             h_req.req.num_heads = 32;
             h_req.requested_key_heads = 32;
             h_req.token_tape = true;
