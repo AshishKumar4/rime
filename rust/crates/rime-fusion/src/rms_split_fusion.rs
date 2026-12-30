@@ -443,7 +443,7 @@ fn try_split_row_norm(
                 && u.results.len() == 1
                 && matches!(
                     graph.value_shape(u.results[0]).dtype,
-                    Dtype::F32 | Dtype::Bf16 | Dtype::F16 | Dtype::F8E4M3Fn
+                    Dtype::F32 | Dtype::Bf16 | Dtype::F16 | Dtype::F8E4M3Fn | Dtype::F8E5M2
                 );
             if is_identity_view || is_float_cast {
                 let res = u.results[0];

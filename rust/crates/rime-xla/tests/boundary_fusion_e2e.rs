@@ -3354,16 +3354,27 @@ fn eval_1lane_hook_ptx(
         "add.u64 %rd_p, %rd_out, %rd_off;".into(),
         format!("st.global.f32 [%rd_p], {out_reg};"),
     ]);
-    if prog.outputs()[0].dtype == rime_ptx::codegen::hooks::Dtype::F8E4M3 {
-        body.extend([
-            format!("cvt.rn.satfinite.e4m3x2.f32 %h_e8, 0f00000000, {out_reg};"),
-            "mov.b16 %uh_e8, %h_e8;".into(),
-            "cvt.u32.u16 %r_e8, %uh_e8;".into(),
-            "and.b32 %r_e8, %r_e8, 255;".into(),
-            "cvt.u64.u32 %rd_p, %r_col;".into(),
-            "add.u64 %rd_p, %rd_out8, %rd_p;".into(),
-            "st.global.u8 [%rd_p], %r_e8;".into(),
-        ]);
+    match prog.outputs()[0].dtype {
+        rime_ptx::codegen::hooks::Dtype::F8E4M3 => {
+            body.extend([
+                format!("cvt.rn.satfinite.e4m3x2.f32 %h_e8, 0f00000000, {out_reg};"),
+                "mov.b16 %uh_e8, %h_e8;".into(),
+                "cvt.u32.u16 %r_e8, %uh_e8;".into(),
+                "and.b32 %r_e8, %r_e8, 255;".into(),
+                "cvt.u64.u32 %rd_p, %r_col;".into(),
+                "add.u64 %rd_p, %rd_out8, %rd_p;".into(),
+                "st.global.u8 [%rd_p], %r_e8;".into(),
+            ]);
+        }
+        rime_ptx::codegen::hooks::Dtype::F8E5M2 => {
+            rime_ptx::codegen::hooks::emit::emit_e5m2_nonsat_byte(&mut body, out_reg, "%r_e8");
+            body.extend([
+                "cvt.u64.u32 %rd_p, %r_col;".into(),
+                "add.u64 %rd_p, %rd_out8, %rd_p;".into(),
+                "st.global.u8 [%rd_p], %r_e8;".into(),
+            ]);
+        }
+        _ => {}
     }
     body.extend(["L_END:".into(), "ret;".into()]);
     let mut u64_regs: Vec<&str> = vec!["%rd_in", "%rd_out", "%rd_out8", "%rd_off", "%rd_p"];
@@ -3956,8 +3967,9 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
     //        (`rime.gemm(prologue_a)`), as well as ordinary `capture_prologue`;
     //    (b) Explicitly clamped `Clamp(-448, y, 448) -> Convert(f8_e4m3fn)` MUST saturate
     //        `512 -> +448 (0x7e)` and `-512 -> -448 (0xfe)` cleanly;
-    //    (c) Unclamped `Convert -> F8E5M2` is declined (never saturating `±Inf` to `±57344`),
-    //        while clamped `Clamp(-57344, x, 57344) -> Convert(f8_e5m2)` is admitted.
+    //    (c) Both unclamped `Convert -> F8E5M2` (non-saturating `|x| >= 61440 -> ±Inf`, NaN -> NaN)
+    //        and clamped `Clamp(-57344, x, 57344) -> Convert(f8_e5m2)` (saturating `±57344`) are
+    //        admitted cleanly across `capture_prologue` and `row_norm_fwd` epilogue.
     {
         // 7a-i. Live compiled `rime.row_norm_fwd(bf16) -> Convert(bf16 -> f8_e4m3fn) -> Convert(f32)`
         //       vs explicitly clamped `Clamp(-448, y, 448) -> Convert(bf16 -> f8_e4m3fn) -> Convert(f32)`.
@@ -4089,9 +4101,19 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
             compile_admitted_replacement(target, rep);
         }
 
-        // 7c. Unclamped `Convert -> F8E5M2` must be declined across both `capture_prologue` and
-        //     `rms_split_fusion`, while explicitly clamped `Clamp(-57344, x, 57344) -> Convert(F8E5M2)`
-        //     is admitted cleanly.
+        // 7c. Admitted `Convert -> F8E5M2` (both unclamped non-saturating `|x| >= 61440 -> ±Inf`
+        //     and explicitly clamped saturating `[-57344, +57344] -> ±57344`): verified on BOTH
+        //     ordinary `capture_prologue` (`bf16 -> f8_e5m2 -> Op::Dot`) and live compiled
+        //     `rime.row_norm_fwd(bf16) -> Convert(f8_e5m2) -> Convert(f32)` PTX execution.
+        let mut e5_inputs = vec![1.0f32; cols as usize];
+        e5_inputs[0] = 65536.0;
+        e5_inputs[1] = -65536.0;
+        e5_inputs[2] = 61440.0; // exact odd-LSB RNE tie -> +Inf (`0x7c`)
+        e5_inputs[3] = 61439.5; // strictly below tie -> max finite `57344.0` (`0x7b`)
+        e5_inputs[4] = 57344.0; // max finite E5M2 (`0x7b`)
+        e5_inputs[5] = 1.0;
+        e5_inputs[6] = f32::NAN; // NaN must stay NaN, never overwritten by ±Inf
+
         for clamped in [false, true] {
             let (m, k, n) = (256u64, 256u64, 256u64);
             let mut g = Graph::default();
@@ -4111,14 +4133,80 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
             let out = add_node(&mut g, Op::Dot(ddims), vec![a_e5m2, b_e5m2], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
             g.outputs = vec![out];
             let plan = rewrite_graph_admitted(&g, target, &opts).expect("e5m2 prologue test");
-            let has_pro_a = plan
-                .replacements
+            let [rep] = &plan.replacements[..] else { panic!("e5m2 prologue clamped={clamped}: {plan:?}") };
+            let pro_text = rep
+                .attrs
                 .iter()
-                .any(|r| r.attrs.iter().any(|(k, _)| k == "prologue_a"));
-            assert_eq!(
-                has_pro_a, clamped,
-                "F8E5M2 prologue must be admitted iff explicitly clamped (clamped={clamped})"
+                .find_map(|(k, v)| match (k.as_str(), v) {
+                    ("prologue_a", AttrVal::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .expect("e5m2 prologue_a");
+            let prog = rime_ptx::codegen::hooks::Program::parse(pro_text).expect("valid e5m2 prologue_a");
+            let (out_f32, out_u8) = eval_1lane_hook_ptx(&prog, &e5_inputs, vec![]);
+            if clamped {
+                assert_eq!(out_u8[0], 0x7b, "clamped +65536 must saturate to +57344 (0x7b)");
+                assert_eq!(out_u8[1], 0xfb, "clamped -65536 must saturate to -57344 (0xfb)");
+                assert_eq!(out_u8[2], 0x7b, "clamped +61440 must saturate to +57344 (0x7b)");
+            } else {
+                assert!(out_f32[0].is_infinite() && out_f32[0].is_sign_positive() && out_u8[0] == 0x7c, "unclamped +65536 -> +Inf (0x7c)");
+                assert!(out_f32[1].is_infinite() && out_f32[1].is_sign_negative() && out_u8[1] == 0xfc, "unclamped -65536 -> -Inf (0xfc)");
+                assert!(out_f32[2].is_infinite() && out_f32[2].is_sign_positive() && out_u8[2] == 0x7c, "unclamped 61440 RNE tie -> +Inf (0x7c)");
+                assert!(out_f32[6].is_nan() && (out_u8[6] & 0x7f) > 0x7c, "unclamped NaN must stay NaN (0x{:02x})", out_u8[6]);
+            }
+            assert_eq!(out_u8[3], 0x7b, "61439.5 below tie must round to 57344 (0x7b)");
+            assert_eq!(out_u8[4], 0x7b, "57344 must stay 57344 (0x7b)");
+            assert_eq!(out_u8[5], 0x3c, "1.0 must stay 1.0 (0x3c)");
+            compile_admitted_replacement(target, rep);
+        }
+
+        // 7d. Live compiled `rime.row_norm_fwd(bf16) -> Convert(f8_e5m2) -> Convert(f32)` PTX
+        //     execution witness verifying non-saturating E5M2 overflow inside a fused norm epilogue.
+        {
+            let mut e5_weights = vec![1.0f32; cols as usize];
+            e5_weights[0] = 65536.0;
+            e5_weights[1] = -65536.0;
+            e5_weights[2] = 61440.0; // exact odd-LSB RNE tie -> +Inf
+            e5_weights[3] = 61184.0; // BF16-exact value strictly below 61440 -> +57344.0
+            e5_weights[4] = 57344.0;
+            let mut g = Graph::default();
+            let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [rows, cols]));
+            let w = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [cols]));
+            let norm_out = add_node(
+                &mut g,
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("has_weight".into(), AttrVal::Bool(true)),
+                        ("eps".into(), AttrVal::F64(0.0)),
+                    ],
+                },
+                vec![x, w],
+                vec![Shape::new(FusionDtype::Bf16, [rows, cols]), Shape::new(FusionDtype::F32, [rows])],
             );
+            let y_e5m2 = add_node(&mut g, Op::Convert, vec![norm_out[0]], vec![Shape::new(FusionDtype::F8E5M2, [rows, cols])])[0];
+            let y_f32 = add_node(&mut g, Op::Convert, vec![y_e5m2], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
+            g.outputs = vec![y_f32, norm_out[1]];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect("norm -> e5m2 -> f32");
+            let [rep] = &plan.replacements[..] else { panic!("norm->e5m2->f32: {plan:?}") };
+            let launches = compile_admitted_replacement(target, rep);
+            let outs = run_compiled_launch(
+                &launches[0],
+                vec![bf16_bytes(&x_unit), bf16_bytes(&e5_weights)],
+                &[(cols as usize) * 4, 4],
+            );
+            let got: Vec<f32> = outs[0]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert!(got[0].is_infinite() && got[0].is_sign_positive(), "norm+65536 -> +Inf, got {}", got[0]);
+            assert!(got[1].is_infinite() && got[1].is_sign_negative(), "norm-65536 -> -Inf, got {}", got[1]);
+            assert!(got[2].is_infinite() && got[2].is_sign_positive(), "norm+61440 tie -> +Inf, got {}", got[2]);
+            assert_eq!(got[3], 57344.0, "norm+61184 -> 57344.0");
+            assert_eq!(got[4], 57344.0, "norm+57344 -> 57344.0");
+            assert_eq!(got[5], 1.0, "norm+1.0 -> 1.0");
         }
     }
 }

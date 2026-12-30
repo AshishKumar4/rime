@@ -650,9 +650,8 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
     None
 }
 
-/// Maximum finite magnitudes for OCP FP8 formats (`E4M3Fn` and `E5M2`).
+/// Maximum finite magnitude for OCP `E4M3Fn`.
 const F8E4M3_MAX_FINITE: f64 = 448.0;
-const F8E5M2_MAX_FINITE: f64 = 57_344.0;
 /// Exact round-to-nearest-even overflow cutoff for OCP `E4M3Fn`: `448 = 1.75 * 2^8` has an even
 /// significand (`110_2`), so `|x| <= 464.0` rounds to finite `<= 448.0` and `|x| > 464.0` (or
 /// `±Inf`) overflows to `NaN` (`0x7f`/`0xff`), never saturating to `±448.0`.
@@ -725,13 +724,10 @@ fn emit_elementwise_op(
                         }
                     }
                     Dtype::F8E5M2 => {
-                        // Hardware `cvt.rn.satfinite.e5m2x2.f32` saturates `±Inf` to `±57344.0`, so
-                        // admit `Op::Convert -> F8E5M2` only when explicitly clamped in range.
-                        if is_clamped_within(graph, index, node.operands[0], F8E5M2_MAX_FINITE) {
-                            builder.round(HookDtype::F8E5M2, a).ok()
-                        } else {
-                            None
-                        }
+                        // `hooks/emit.rs` + `staging.rs` + `grouped.rs` encode `F8E5M2` with exact
+                        // non-saturating overflow (`|x| >= 61440 -> ±Inf`), so both unclamped
+                        // converts and clamped saturating quantize lower directly to `F8E5M2`.
+                        builder.round(HookDtype::F8E5M2, a).ok()
                     }
                     _ => None,
                 }
@@ -775,9 +771,6 @@ fn emit_elementwise_op(
             match res_dtype {
                 Dtype::F8E4M3Fn if is_clamped_within(graph, index, node.results[0], F8E4M3_MAX_FINITE) => {
                     builder.round(HookDtype::F8E4M3, clamped).ok()
-                }
-                Dtype::F8E5M2 if is_clamped_within(graph, index, node.results[0], F8E5M2_MAX_FINITE) => {
-                    builder.round(HookDtype::F8E5M2, clamped).ok()
                 }
                 _ => maybe_round_io(builder, clamped, res_dtype),
             }
@@ -1194,19 +1187,6 @@ pub fn compile_hook_subgraph(
     for &out_v in output_values {
         let hv = *env.get(&out_v)?;
         let out_shape = graph.value_shape(out_v);
-        if out_shape.dtype == Dtype::F8E5M2 {
-            // `hooks/emit.rs` stores `F8E5M2` via `cvt.rn.satfinite.e5m2x2.f32`, which saturates
-            // `±Inf` to `±57344.0`; admit only explicitly clamped `F8E5M2` outputs.
-            let clamped_out = is_clamped_within(graph, index, out_v, F8E5M2_MAX_FINITE)
-                || index.producer_of(out_v).is_some_and(|(pid, _)| {
-                    matches!(graph.node(pid).op, Op::Convert)
-                        && graph.node(pid).operands.len() == 1
-                        && is_clamped_within(graph, index, graph.node(pid).operands[0], F8E5M2_MAX_FINITE)
-                });
-            if !clamped_out {
-                return None;
-            }
-        }
         let hdt = out_shape.dtype.to_hook_dtype()?;
         builder.output(hv, hdt).ok()?;
         outputs.push(SlotShape::bound(out_v, out_shape.dtype, out_dims.clone()));
@@ -1219,7 +1199,7 @@ pub fn compile_hook_subgraph(
 fn maybe_round_io(builder: &mut Builder, val: HookVal, dtype: Dtype) -> Option<HookVal> {
     match dtype {
         Dtype::F32 | Dtype::Pred => Some(val),
-        Dtype::Bf16 | Dtype::F16 => builder.round(dtype.to_hook_dtype()?, val).ok(),
+        Dtype::Bf16 | Dtype::F16 | Dtype::F8E5M2 => builder.round(dtype.to_hook_dtype()?, val).ok(),
         Dtype::F8E4M3Fn => emit_non_saturating_e4m3_round(builder, val),
         _ => None,
     }
