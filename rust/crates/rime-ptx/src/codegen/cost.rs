@@ -4485,11 +4485,14 @@ fn rank_dense_gemm_tiles_pass(
         let ring_starved = hopper_drains_each_step(&req, plan, plan.exec_family())
             || bw_ring_starved
             || ampere_ring_starved;
-        // On Blackwell `tcgen05`, one stage is actively consumed by the MMA, so the buffered
-        // stages hiding TMA latency ahead of the consumer are `(stages.min(k_steps) - 1) * tile_k`.
-        // Hopper keeps full `stages * tile_k` so high-stage decode ties keep wider `tile_k` (fewer steps).
-        let eff_stages = if matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-            plan.stages.min(k_steps).saturating_sub(1)
+        // On Blackwell `tcgen05`, when the K loop wraps (`stages < k_steps`), one stage is
+        // actively consumed by the MMA, so only `(stages - 1) * tile_k` buffers ahead of it.
+        // When the entire K loop fits in the ring (`stages >= k_steps`), no wrap stall occurs so
+        // all `k_steps * tile_k` are in flight and ties prefer fewer K steps (wider `tile_k`).
+        let eff_stages = if matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && plan.stages < k_steps
+        {
+            plan.stages.saturating_sub(1)
         } else {
             plan.stages.min(k_steps)
         };
