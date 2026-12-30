@@ -35,6 +35,7 @@ use crate::codegen::ir::{GeneratedKernel, MmaDType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::rows::row_map::{
     RowMapOut, RowMapSpec, emit_row_map_ptx_with_facts, plan_row_map_with_facts,
+    row_map_price_opts,
 };
 
 /// Unimodular alternative-basis mode for 2×2×2 → 7 bilinear GEMM.
@@ -345,12 +346,7 @@ pub fn plan_bilinear_gemm(
     )?
     .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
 
-    // 2. Basis `row_map` stages (`phi_A` and `phi_B`) priced through CM02 `RowPriceSpec::RowMap`.
-    let (io_tensors, basis_ops) = match spec.basis {
-        BilinearBasisMode::KarstadtSchwartz => (4u32, 2u32),
-        BilinearBasisMode::KarstadtSchwartzH2 => (8u32, 8u32),
-    };
-    let io_bytes = io_tensors * in_hdt.bytes();
+    // 2. Basis `row_map` stages (`phi_A` and `phi_B`) priced through `RowPriceSpec::RowMap`.
     let build_stage = |is_a: bool, rows: u32| -> Result<BilinearStage, EmitError<GemmPlanError>> {
         let (program, outputs) = build_basis_program(spec.basis, is_a, in_hdt)?;
         let rm_spec = RowMapSpec {
@@ -361,7 +357,7 @@ pub fn plan_bilinear_gemm(
             row_width_hint: kh,
         };
         let (chosen, estimated_seconds) = resolve_row_plan_seconds(
-            RowPriceSpec::RowMap { spec: rm_spec, io_bytes, row_sums: 0, ops: basis_ops },
+            RowPriceSpec::RowMap { spec: rm_spec, opts: row_map_price_opts(&program, &outputs) },
             rows,
             kh,
             &facts,
