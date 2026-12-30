@@ -7723,7 +7723,6 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
     let p_swizzle = effective_local_swizzle(spec.dtype, spec.block_kv, spec.swizzle);
     let d_swizzle = effective_local_swizzle(spec.dtype, head_cols, spec.swizzle);
     let halves = spec.surface.split_grads;
-    let grad_addr = if halves { "%r_dhi_addr" } else { "%r_do_addr" };
     let rows = surface::bias_sums_rows(spec);
     // Shared memory: the barriers (the held tiles', the scores', `dP`'s, `dQ`'s; the ring's from `q_bars_off`), the
     // tensor memory's slot, the spans' reach and the skipped tiles' words; the held query tile and output gradient; the
@@ -7847,14 +7846,13 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         ]);
         emit_halves_tiles(&mut body, spec, ("%r_do_addr", "%r_dhi_addr", LO_HALF), threads, "DQH", (false, true));
     }
-    let dq_dp_family = DpFamily::Tcgen05 {
+    let dq_dp_family = |b_off| DpFamily::Tcgen05 {
         bar_off: dp_bar,
         a_off: held_do_off,
         a_lo_off: if halves { held_do_off + half_tile } else { 0 },
-        b_off: 0,
+        b_off,
         dst_off: dp_tmem_off,
     };
-    let _ = grad_addr;
     // A tile's scores and `dP`, side by side, from thread 32, of the keys and values at `k` and `v`.
     let score = |body: &mut Vec<String>, (k, v): (&str, &str)| {
         emit_tcgen05_gemm_issue(
@@ -7872,7 +7870,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             "%p_acc_zero",
             s_bar,
         );
-        emit_dp_product(body, spec, dq_dp_family, ("%r_smem32", v), "%r_tmem_base", (0, spec.block_kv));
+        emit_dp_product(body, spec, dq_dp_family(0), ("%r_smem32", v), "%r_tmem_base", (0, spec.block_kv));
     };
     // The ring of tiles of keys and values: thread 0 loads, thread 32 multiplies, and no meeting of the CTA comes between
     // a stage's refill and the next tile's scores, so that neither waits for what only the other needs (as the walk of
@@ -8195,8 +8193,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
                 format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {v_bar_off}], %r_v_par;"),
                 format!("@!%p_done bra L_DQA_WV_{tag};"),
             ]);
-            let dqa_dp_family = DpFamily::Tcgen05 { b_off: v_off, ..dq_dp_family };
-            emit_dp_product(body, spec, dqa_dp_family, ("%r_smem32", "%r_smem32"), "%r_tmem_base", (0, spec.block_kv));
+            emit_dp_product(body, spec, dq_dp_family(v_off), ("%r_smem32", "%r_smem32"), "%r_tmem_base", (0, spec.block_kv));
             body.extend([format!("L_DQA_SC_{tag}:"), "bar.warp.sync 0xffffffff;".into()]);
         };
         body.extend([

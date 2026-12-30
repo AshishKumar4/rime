@@ -14202,6 +14202,7 @@ mod tests {
             false,
             Some(3),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(odd_kf_w.chains[0].barriers, 2.0, "3-tile GQA=1 KeysFirst walk must charge ceil(3/2)=2 WG0 turns");

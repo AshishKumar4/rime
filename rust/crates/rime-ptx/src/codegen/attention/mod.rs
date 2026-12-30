@@ -4454,6 +4454,11 @@ fn key_load_registers(spec: &AttentionCodegenSpec, page_prefetch: KeyPagePrefetc
     let gathers = spec.gathers_keys() || !target_supports_tma(spec.target_sm);
     let (mut u32s, mut u64s, mut preds) = (Vec::new(), Vec::new(), Vec::new());
     let mut decls = Vec::new();
+    if target_supports_tma(spec.target_sm) {
+        // Queries still load via TMA (`emit_query_tile_copy`) even when keys/values gather (`page_size == 1`),
+        // so wide narrow-swizzle tiles (`D=80, B32` -> 5 atoms) need rolled atom loop scratch for every TMA target.
+        decls.extend(tma_atom_loop_registers());
+    }
     if gathers {
         u32s.extend(["%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size", "%r_cp_lim"]);
         u64s.extend(["%rd_k", "%rd_v", "%rd_ptr", "%rd_tmp"]);
@@ -4462,7 +4467,6 @@ fn key_load_registers(spec: &AttentionCodegenSpec, page_prefetch: KeyPagePrefetc
             preds.push("%p_cp_pg");
         }
     } else {
-        decls.extend(tma_atom_loop_registers());
         if pages.is_some_and(|pages| pages.size < spec.block_kv) {
             u32s.extend(["%r_kv_at", "%r_kv_dst"]);
         }
@@ -15011,6 +15015,47 @@ pub(crate) mod tests {
             );
             let k128 = emit_attention_ptx(&sp512_128).expect("pair 512x128 D=128 emit");
             assert_eq!((k128.threads_per_block, k128.tmem_columns), (512, 512));
+            // Wide narrow-swizzle (`D=80, B32` -> 5 TMA atoms) gathered-KV (`page_size == 1`) forward still
+            // loads Q via rolled TMA atoms and must declare `%p_tma_a`/`%r_tma_a_*` across TMA families.
+            for (tag, sm, bq, bkv) in [
+                ("bw_d80_b32_pg1", TargetSm::Sm100a, 64u32, 64u32),
+                ("hp_d80_b32_pg1", TargetSm::Sm90a, 64, 64),
+            ] {
+                let gspec = AttentionCodegenSpec {
+                    symbol: format!("rime_c7_{tag}"),
+                    target_sm: sm,
+                    direction: AttentionDirection::Forward,
+                    dtype: MmaDType::Bf16,
+                    block_q: bq,
+                    block_kv: bkv,
+                    head_dim: 80,
+                    value_dim: 80,
+                    stages: 2,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: false,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    gqa_ratio: 1,
+                    swizzle: SwizzleMode::B32,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 4,
+                        cache: Some(KeyCache {
+                            pages: Some(Pages { size: 1, head_major: true }),
+                            sources: false,
+                            partials: false,
+                            codes: None,
+                        }),
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let g_em = emit_attention_ptx(&gspec).unwrap_or_else(|e| panic!("{tag} emit: {e}"));
+                assert!(g_em.ptx_text.contains("L_TMA_ATOM_"), "{tag} must roll 5-atom B32 Q TMA");
+            }
             let (q5, k5, v5, sc5_l2e, ref_o5, ref_lse5) = full_fwd_ref(512, 256, 64, (331, 337, 347), 128);
             run_c7_fwd(
                 "pair_512x128_d64",
