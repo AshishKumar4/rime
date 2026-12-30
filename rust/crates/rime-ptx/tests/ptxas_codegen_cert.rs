@@ -23,7 +23,8 @@ use rime_ptx::codegen::gemm::{
     BilinearBasisMode, BilinearGemmSpec, GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales,
     GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, emit_bilinear_gemm_kernels,
-    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx,
+    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called,
+    emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_called, GroupedCall,
     emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_residual2_with_facts, Hooks,
     emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
@@ -3862,6 +3863,61 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (label, dt, sc, gm, m_val, k_val, tm, tk, its) in [
+                ("gmm_wasa_nvfp4_32x128x256_gath", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 32u32, 256u32, false),
+                ("gmm_wasa_nvfp4_16x128x256_c1_tiled", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 8u32, 1152u32, 16u32, 256u32, true),
+                ("gmm_wasa_nvfp4_16x128x128_seq", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 4096u32, 2304u32, 16u32, 128u32, false),
+                ("gmm_wasa_mxfp8_32x128x128_gath", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 32u32, 128u32, false),
+            ] {
+                let k = emit_grouped_gmm_ptx_with_facts(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedGmm,
+                            dtype: dt,
+                            output_dtype: GemmOutputDType::Bf16,
+                            epilogue: GemmEpilogue::Plain,
+                            scale_mode: sc,
+                            gather_mode: gm,
+                            m: m_val,
+                            n: 2304,
+                            k: k_val,
+                            groups: 128,
+                            persistent: true,
+                            uses_pdl: pdl,
+                            uses_clc: false,
+                            accumulate: false,
+                            accurate: false,
+                            tiled_scales: false,
+                            requested_tile_m: tm,
+                            requested_tile_n: 128,
+                            requested_tile_k: tk,
+                            requested_stages: 0,
+                            requested_splits: 1,
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: its,
+                        round_pre_act: false,
+                    },
+                    facts,
+                )
+                .unwrap();
+                check_clean_cubin(
+                    label,
+                    &k,
+                    sm,
+                    &k.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+        }
 
         let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
         req: GemmPlanRequest {
