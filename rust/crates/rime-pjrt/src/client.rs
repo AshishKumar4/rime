@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::compile::{Compiled, Target, compile, fit};
 use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
@@ -226,8 +226,11 @@ struct State {
     outcome: Option<Result<(), Error>>,
     callbacks: Vec<Callback>,
     producer: Option<Arc<dyn Producer>>,
-    /// Downstream events forwarding from `self` that should receive a late-arriving `producer`.
-    producer_waiters: Vec<Weak<Pending>>,
+    /// Downstream events forwarded from `self`. Outcomes and late stream producers propagate
+    /// iteratively to every transitive forwarder before any external `callbacks` execute.
+    forwarders: Vec<Event>,
+    #[cfg(test)]
+    stream_waiters: usize,
 }
 
 impl Event {
@@ -265,12 +268,30 @@ impl Event {
                 drop(state);
                 return producer.wait_on(stream);
             }
+            #[cfg(test)]
+            {
+                state.stream_waiters += 1;
+                self.0.over.notify_all();
+            }
             state = self.0.over.wait(state).unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            {
+                state.stream_waiters -= 1;
+            }
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_until_stream_waiter_blocked(&self) {
+        let mut state = lock(&self.0.state);
+        while state.stream_waiters == 0 && state.outcome.is_none() && state.producer.is_none() {
+            state = self.0.over.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        assert!(state.stream_waiters > 0, "expected a stream waiter blocked inside Event::wait_on");
+    }
+
     /// Attaches `producer` to `self` (if still pending without one) and propagates it iteratively
-    /// to any downstream forwarded events, waking `wait_on` callers immediately.
+    /// to every transitive forwarder, waking `wait_on` callers immediately.
     fn set_producer(&self, producer: Arc<dyn Producer>) {
         let mut pending = vec![self.clone()];
         while let Some(ev) = pending.pop() {
@@ -279,38 +300,42 @@ impl Event {
                 continue;
             }
             state.producer = Some(Arc::clone(&producer));
-            let waiters = std::mem::take(&mut state.producer_waiters);
+            let forwarders = state.forwarders.clone();
             drop(state);
             ev.0.over.notify_all();
-            for weak in waiters {
-                if let Some(next) = weak.upgrade() {
-                    pending.push(Self(next));
-                }
-            }
+            pending.extend(forwarders);
         }
     }
 
     /// Forwards `source`'s stream producer (immediately if attached, or when it later attaches)
-    /// and completion outcome to `self`.
+    /// and completion outcome to `self` before any external `source` callbacks run.
     fn forward_from(&self, source: &Self) {
-        let existing = {
+        enum ForwardInit {
+            Done(Result<(), Error>),
+            Producer(Arc<dyn Producer>),
+            Pending,
+        }
+        let init = {
             let mut src = lock(&source.0.state);
-            if let Some(producer) = src.producer.clone() {
-                Some(producer)
-            } else if src.outcome.is_none() {
-                src.producer_waiters.push(Arc::downgrade(&self.0));
-                None
+            if let Some(outcome) = src.outcome.clone() {
+                ForwardInit::Done(outcome)
             } else {
-                None
+                src.forwarders.push(self.clone());
+                match src.producer.clone() {
+                    Some(producer) => ForwardInit::Producer(producer),
+                    None => ForwardInit::Pending,
+                }
             }
         };
-        if let Some(producer) = existing {
-            self.set_producer(producer);
+        match init {
+            ForwardInit::Done(outcome) => {
+                self.set(outcome);
+            }
+            ForwardInit::Producer(producer) => {
+                self.set_producer(producer);
+            }
+            ForwardInit::Pending => {}
         }
-        let dst = self.clone();
-        source.on_over(move |res| {
-            dst.set(res);
-        });
     }
 
     /// Creates a cancellable wrapper event preserving any stream producer so `Device_PoisonExecution`
@@ -340,28 +365,41 @@ impl Event {
         self.dispatch(outcome, |call| call())
     }
 
-    /// Notify waiters before dispatching each callback independently.
-    /// A callback may itself depend on other device work or callbacks.
+    /// Notify waiters and publish forwarded outcomes transitively before dispatching each
+    /// external callback independently. A callback may itself await or wait_on a downstream
+    /// forwarded event without deadlocking.
     pub fn dispatch(&self, outcome: Result<(), Error>, mut send: impl FnMut(Release)) -> bool {
-        let mut state = lock(&self.0.state);
-        if state.outcome.is_some() {
-            return false;
+        let mut pending = vec![self.clone()];
+        let mut all_callbacks = Vec::new();
+        let mut root_changed = false;
+        let mut first = true;
+        while let Some(ev) = pending.pop() {
+            let mut state = lock(&ev.0.state);
+            if state.outcome.is_some() {
+                first = false;
+                continue;
+            }
+            if first {
+                root_changed = true;
+                first = false;
+            }
+            state.outcome = Some(outcome.clone());
+            let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
+            ev.0.done.store(done, Ordering::Release);
+            let producer = state.producer.take();
+            let forwarders = std::mem::take(&mut state.forwarders);
+            let callbacks = std::mem::take(&mut state.callbacks);
+            drop(state);
+            ev.0.over.notify_all();
+            drop(producer);
+            all_callbacks.extend(callbacks);
+            pending.extend(forwarders);
         }
-        state.outcome = Some(outcome.clone());
-        let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
-        self.0.done.store(done, Ordering::Release);
-        let producer = state.producer.take();
-        let waiters = std::mem::take(&mut state.producer_waiters);
-        let callbacks = std::mem::take(&mut state.callbacks);
-        drop(state);
-        self.0.over.notify_all();
-        drop(producer);
-        drop(waiters);
-        for callback in callbacks {
+        for callback in all_callbacks {
             let result = outcome.clone();
             send(Box::new(move || callback(result)));
         }
-        true
+        root_changed
     }
 
     /// How it ended, if it did.
@@ -2763,7 +2801,7 @@ mod tests {
                 Ok::<(), Error>(())
             }
         });
-        std::thread::yield_now();
+        outer.wait_until_stream_waiter_blocked();
         attached.store(true, Ordering::Release);
         mid.forward_from(&late_src);
         waiter.join().expect("no panic").expect("forwarded producer must satisfy wait_on");
@@ -2777,9 +2815,30 @@ mod tests {
             let failing = failing.clone();
             move || failing.wait_on(ExternalStream(&99))
         });
-        std::thread::yield_now();
+        failing.wait_until_stream_waiter_blocked();
         assert!(failing.set(Err(Error::invalid("dep failed"))));
         assert_eq!(fail_waiter.join().expect("no panic"), Err(Error::invalid("dep failed")));
+
+        // Reentrancy: register an external `on_over` on `root` BEFORE forwarding `root -> hop1 -> hop2`.
+        // When `root` fails, `root`'s callback calling `wait_on` on `hop1` and `hop2` must observe the
+        // error immediately without deadlocking behind queued forwarding callbacks.
+        let root = Event::default();
+        let hop1 = Event::default();
+        let hop2 = Event::default();
+        let reentrant_seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&reentrant_seen);
+        let (hop1_cb, hop2_cb) = (hop1.clone(), hop2.clone());
+        root.on_over(move |_| {
+            lock(&seen_cb).push(hop1_cb.wait_on(ExternalStream(&7)));
+            lock(&seen_cb).push(hop2_cb.wait_on(ExternalStream(&8)));
+        });
+        hop1.forward_from(&root);
+        hop2.forward_from(&hop1);
+        assert!(root.set(Err(Error::invalid("reentrant err"))));
+        assert_eq!(
+            *lock(&reentrant_seen),
+            vec![Err(Error::invalid("reentrant err")), Err(Error::invalid("reentrant err"))]
+        );
     }
 
     #[test]

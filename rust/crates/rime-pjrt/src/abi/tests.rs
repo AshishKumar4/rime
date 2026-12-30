@@ -3610,13 +3610,22 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     };
     #[derive(Clone, Copy)]
     struct SendBuf(*mut PJRT_Buffer);
+    impl SendBuf {
+        fn into_ptr(self) -> *mut PJRT_Buffer {
+            self.0
+        }
+    }
     // SAFETY: `PJRT_Buffer` handles are thread-safe `Arc`-backed handles kept alive until joined.
     unsafe impl Send for SendBuf {}
+    let wait_until_parked = |buf: *mut PJRT_Buffer| {
+        // SAFETY: `buf` is a live `BufferHandle` owned by this test until after the waiter joins.
+        unsafe { behind::<_, BufferHandle>(buf).unwrap().buffer.ready() }.wait_until_stream_waiter_blocked();
+    };
     let spawn_wait_stream = |buf: *mut PJRT_Buffer, fired: &std::sync::Arc<std::sync::atomic::AtomicBool>| {
         let send_buf = SendBuf(buf);
         let fired = std::sync::Arc::clone(fired);
         std::thread::spawn(move || {
-            let SendBuf(ptr) = send_buf;
+            let ptr = send_buf.into_ptr();
             let mut args = PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
                 struct_size: size_of::<PJRT_Wait_Until_Buffer_Ready_On_Stream_Args>(),
                 stream: 0x1234,
@@ -3640,7 +3649,7 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: src }));
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let waiter = spawn_wait_stream(dep.out_buffer, &fired);
-        std::thread::yield_now();
+        wait_until_parked(dep.out_buffer);
         fired.store(true, std::sync::atomic::Ordering::Release);
         fire_dep(&dep, dep_code);
         let res = waiter.join().expect("no panic");
@@ -3652,8 +3661,9 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: dep.out_buffer }));
     }
 
-    // 6b. AsyncHostToDeviceTransferManager: multi-chunk final transfer and SetBufferError propagation.
-    let mut stream_specs = [make_spec(&dims4), make_spec(&dims2)];
+    // 6b. AsyncHostToDeviceTransferManager: multi-chunk final transfer, SetBufferError propagation,
+    //     and reentrant OnReady(A) -> wait_stream(B) when B was control-donated from pending H2D A.
+    let mut stream_specs = [make_spec(&dims4), make_spec(&dims2), make_spec(&dims2)];
     let stream_mgr = get!(Client_CreateBuffersForAsyncHostToDevice(
         PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
             client,
@@ -3677,10 +3687,69 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
         }
     ))
     .buffer_out;
+    let h2d_reent_a = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 2,
+        }
+    ))
+    .buffer_out;
+    // Register Event_OnReady on A BEFORE donating A -> B and completing the control dependency.
+    let h2d_reent_a_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: h2d_reent_a })).event;
+    let h2d_reent_dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
+        buffer: h2d_reent_a,
+    }));
+    struct ReentWaitCtx {
+        wait_fn: unsafe extern "C" fn(*mut PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) -> *mut PJRT_Error,
+        buf_b: *mut PJRT_Buffer,
+        code_out: *mut Option<c_int>,
+    }
+    let mut reent_code: Option<c_int> = None;
+    let mut reent_ctx = ReentWaitCtx {
+        wait_fn: wait_stream_fn,
+        buf_b: h2d_reent_dep.out_buffer,
+        code_out: &raw mut reent_code,
+    };
+    unsafe extern "C" fn on_h2d_reent_wait(err: *mut PJRT_Error, user: *mut c_void) {
+        let _ = outcome(err);
+        // SAFETY: `user` points to `reent_ctx` on stack through `SetBufferError`.
+        let ctx = unsafe { &*user.cast::<ReentWaitCtx>() };
+        let mut args = PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
+            struct_size: size_of::<PJRT_Wait_Until_Buffer_Ready_On_Stream_Args>(),
+            stream: 0x5678,
+            buffer: ctx.buf_b,
+        };
+        let code = outcome(unsafe { (ctx.wait_fn)(&raw mut args) }).unwrap_err().0;
+        // SAFETY: `code_out` points to `reent_code` on stack through `SetBufferError`.
+        unsafe {
+            *ctx.code_out = Some(code);
+        }
+    }
+    get!(Event_OnReady(PJRT_Event_OnReady_Args {
+        event: h2d_reent_a_ev,
+        callback: Some(on_h2d_reent_wait),
+        user_arg: (&raw mut reent_ctx).cast(),
+    }));
+    fire_dep(&h2d_reent_dep, PJRT_Error_Code_OK);
+    get!(AsyncHostToDeviceTransferManager_SetBufferError(
+        PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 2,
+            error_code: PJRT_Error_Code_ABORTED,
+            error_message: err_msg.as_ptr().cast(),
+            error_message_size: err_msg.len(),
+        }
+    ));
+    assert_eq!(reent_code, Some(PJRT_Error_Code_ABORTED));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: h2d_reent_a_ev }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_reent_a }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_reent_dep.out_buffer }));
     let h2d_ok_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let h2d_ok_waiter = spawn_wait_stream(h2d_ok_buf, &h2d_ok_fired);
     let h2d_err_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let h2d_err_waiter = spawn_wait_stream(h2d_err_buf, &h2d_err_fired);
+    wait_until_parked(h2d_ok_buf);
+    wait_until_parked(h2d_err_buf);
     let send_stream_chunk = |data: &[f32], offset: i64, is_last: bool| {
         let td = get!(AsyncHostToDeviceTransferManager_TransferData(
             PJRT_AsyncHostToDeviceTransferManager_TransferData_Args {
@@ -3695,7 +3764,6 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
         get!(Event_Destroy(PJRT_Event_Destroy_Args { event: td.done_with_h2d_transfer }));
     };
     send_stream_chunk(&[1.0, 2.0], 0, false);
-    std::thread::yield_now();
     h2d_ok_fired.store(true, std::sync::atomic::Ordering::Release);
     send_stream_chunk(&[3.0, 4.0], 8, true);
     h2d_err_fired.store(true, std::sync::atomic::Ordering::Release);

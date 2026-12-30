@@ -1832,12 +1832,13 @@ mod tests {
         assert_eq!(upgraded.format, FORMAT);
         assert_eq!(upgraded.tensors, v1_decoded.tensors);
 
-        // Wrong format versions (0 and FORMAT + 1) are refused explicitly.
+        // Wrong format versions (0 and FORMAT + 1) are refused explicitly in both decoding and validation.
         for bad_ver in [0u32, FORMAT + 1] {
             let mut raw_bad = encode_report_bytes(&rich);
             raw_bad[4..8].copy_from_slice(&bad_ver.to_le_bytes());
             let err = decode_report_bytes(&raw_bad).unwrap_err();
             assert!(err.message.contains("unsupported memory plan report format"), "got: {}", err.message);
+            assert!(validate_plan(&Plan { format: bad_ver, ..rich.clone() }).is_err());
         }
 
         // Structurally invalid references, intervals, paired lengths, loop markers, and collective metadata are refused.
@@ -1906,7 +1907,6 @@ mod tests {
         assert!(step_reads_data("kernel"));
         assert_eq!(tensor_kind("temporary"), Some("temporary"));
         assert_eq!(tensor_kind("unknown"), None);
-        assert!(validate_plan(&wrong_fmt).is_err());
     }
 
     #[test]
