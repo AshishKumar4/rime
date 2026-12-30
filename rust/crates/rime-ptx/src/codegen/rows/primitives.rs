@@ -1257,6 +1257,16 @@ pub fn plan_row_kernel(
     })
 }
 
+/// Shared row-kernel exit epilogue (`L_exit:`, optional PDL launch-dependents, `ret;`).
+pub(crate) fn emit_row_exit(body: &mut Vec<String>, uses_pdl: bool) {
+    body.push("L_exit:".into());
+    if uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+}
+
 /// Certifies an assembled `rows` kernel body using the [`PlannedRowKernel`] built by its
 /// corresponding `plan_*_with_facts` planner.
 #[allow(clippy::too_many_arguments)]

@@ -187,13 +187,23 @@ pub(super) fn emit_lanes_store(body: &mut Vec<String>, srcs: &[String], dtype: R
     }
 }
 
+/// `%rd_el`: element index `(%rd_row + tk) * stride + channel` for the first token of a turn.
+pub(super) fn emit_turn_base_el(body: &mut Vec<String>, tk: &str, stride: u32, channel: &str) {
+    body.push(format!("cvt.u64.u32 %rd_el, {tk};"));
+    body.push("add.u64 %rd_el, %rd_el, %rd_row;".into());
+    body.push(format!("mad.lo.u64 %rd_el, %rd_el, {stride}, {channel};"));
+}
+
+/// `%rd_ptr`: byte address `base + %rd_el * eb`.
+pub(super) fn emit_el_ptr(body: &mut Vec<String>, base: &str, eb: u32) {
+    body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {eb}, {base};"));
+}
+
 /// `%rd_ptr`: a `[B, T, stride]` tensor's element at the program's row (`%rd_row`, `b T`), token `t` (a u32
 /// register) and `channel` (a u64 register), of `eb` bytes.
 pub(super) fn emit_token_ptr(body: &mut Vec<String>, base: &str, t: &str, stride: u32, channel: &str, eb: u32) {
-    body.push(format!("cvt.u64.u32 %rd_el, {t};"));
-    body.push("add.u64 %rd_el, %rd_el, %rd_row;".into());
-    body.push(format!("mad.lo.u64 %rd_el, %rd_el, {stride}, {channel};"));
-    body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {eb}, {base};"));
+    emit_turn_base_el(body, t, stride, channel);
+    emit_el_ptr(body, base, eb);
 }
 
 /// `%rd_ptr`: a `[B, T]` S32 mask's element at the program's row and token `t` (a u32 register).

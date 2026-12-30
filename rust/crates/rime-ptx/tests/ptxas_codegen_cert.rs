@@ -2260,10 +2260,36 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
             uses_pdl: false,
             span_tokens: 0,
         };
-        let walk = emit_channel_walk_with_facts(forked, NvidiaTargetFacts::for_sm(sm).unwrap(), true).unwrap();
-        for launch in walk.launches {
-            let kernel = launch.kernel;
-            check_clean_cubin("selective_fork_bwd", &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+        let walk_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        for (tag, spec, bwd) in [
+            ("selective_fork_bwd", forked, true),
+            (
+                "walk_diag_bf16_bwd",
+                ChannelWalkSpec {
+                    kind: WalkKind::Diagonal,
+                    gate_dtype: ReductionIoDType::F32,
+                    gate_group: 4,
+                    has_starts: true,
+                    ..forked
+                },
+                true,
+            ),
+            (
+                "walk_wkv4_bf16_bwd",
+                ChannelWalkSpec {
+                    kind: WalkKind::Wkv4,
+                    gate_dtype: ReductionIoDType::F32,
+                    has_starts: true,
+                    ..forked
+                },
+                true,
+            ),
+        ] {
+            let walk = emit_channel_walk_with_facts(spec, walk_facts, bwd).unwrap();
+            for launch in walk.launches {
+                let kernel = launch.kernel;
+                check_clean_cubin(tag, &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+            }
         }
     }
     report
@@ -3088,6 +3114,56 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     &scratch,
                     &mut report,
                 );
+            }
+            // Per-row 4/6 MAE NVFP4 quantizer (cached plain + 2-part gated prologue with row side).
+            let pr46_pro = {
+                use rime_ptx::codegen::hooks::{
+                    Binary as HookBinary, Builder as HookBuilder, Dtype as HookDtype,
+                    Index as HookIndex, Unary as HU,
+                };
+                let mut b = HookBuilder::new(2);
+                let g = b.lane(0).unwrap();
+                let u = b.lane(1).unwrap();
+                let gs = b.declare(HookDtype::F32, HookIndex::ROW).unwrap();
+                let gv = b.read(gs).unwrap();
+                let act = b.unary(HU::Silu, g).unwrap();
+                let gu = b.binary(HookBinary::Mul, act, u).unwrap();
+                let out = b.binary(HookBinary::Mul, gu, gv).unwrap();
+                b.output(out, HookDtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let pr46_spec = BlockQuantizeSpec {
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::NvFp4,
+                transpose: false,
+                tiled_scales: true,
+                ..bq_base
+            };
+            let pr46_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (label, pro, parts, hint, tpb, keep) in [
+                ("rows_nvfp4_pr46_cached", None, 1u32, 2304u32, 128u32, false),
+                ("rows_nvfp4_pr46_pro2_cached", Some(&pr46_pro), 2u32, 2304u32, 128u32, false),
+                ("rows_nvfp4_pr46_reg_fast", None, 1u32, 1152u32, 128u32, false),
+                ("rows_nvfp4_pr46_pro2_reg_fast", Some(&pr46_pro), 2u32, 1152u32, 128u32, true),
+                ("rows_nvfp4_pr46_pro2_256t_reg", Some(&pr46_pro), 2u32, 2304u32, 256u32, false),
+            ] {
+                let k = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        threads_per_block: tpb,
+                        keep_activation: keep,
+                        ..pr46_spec
+                    },
+                    BlockQuantizeOptions {
+                        prologue: pro,
+                        input_parts: parts,
+                        per_row_46_mae: true,
+                        row_width_hint: hint,
+                        ..Default::default()
+                    },
+                    pr46_facts,
+                )
+                .unwrap();
+                check_clean_cubin(label, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
         }
     }
