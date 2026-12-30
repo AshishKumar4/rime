@@ -7991,11 +7991,14 @@ def codegen.attention.plan.backward_kv_ok
   := do
   if is_hopper
   then
-    if block_kv = 64#u32
-    then ok true
-    else if block_kv = 128#u32
-         then ok (¬ wide)
-         else ok false
+    if local_q = 128#u32
+    then ok (block_kv = 128#u32)
+    else
+      if block_kv = 64#u32
+      then ok true
+      else if block_kv = 128#u32
+           then ok (¬ wide)
+           else ok false
   else
     if block_kv = local_q
     then ok true
@@ -8022,31 +8025,48 @@ def codegen.attention.plan.warp_mma_takes
 /-- [rime_ptx::codegen::attention::plan::warpgroups_hold]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.warpgroups_hold
-  (is_hopper : Bool) (is_bwd : Bool) (wide : Bool) (rows : Std.U32) :
+  (is_hopper : Bool) (is_bwd : Bool) (wide : Bool) (narrow_d64 : Bool)
+  (dtype : codegen.ir.MmaDType) (rows : Std.U32) :
   Result Bool
   := do
   if rows = 64#u32
   then
     if is_hopper
     then ok true
-    else let wide1 ← if is_bwd
-                       then ok wide
-                       else ok false
-         ok (¬ wide1)
+    else
+      if is_bwd
+      then
+        if wide
+        then
+          match dtype with
+          | codegen.ir.MmaDType.Bf16 => ok true
+          | codegen.ir.MmaDType.F16 => ok true
+          | codegen.ir.MmaDType.Tf32 => ok false
+          | codegen.ir.MmaDType.F8E4M3 => ok true
+          | codegen.ir.MmaDType.F8E5M2 => ok true
+          | codegen.ir.MmaDType.NvFp4 => ok true
+          | codegen.ir.MmaDType.MxFp4 => ok true
+        else ok true
+      else ok true
   else
     if rows = 128#u32
     then
       if is_bwd
       then if is_hopper
-           then ok false
+           then ok narrow_d64
            else ok (¬ wide)
       else ok true
     else
-      if rows = 32#u32
-      then if is_bwd
-           then ok (¬ is_hopper)
+      if rows = 192#u32
+      then if is_hopper
+           then ok (¬ is_bwd)
            else ok false
-      else ok false
+      else
+        if rows = 32#u32
+        then if is_bwd
+             then ok (¬ is_hopper)
+             else ok false
+        else ok false
 
 /-- [rime_ptx::codegen::attention::plan::blackwell_rows_hold]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -8325,13 +8345,18 @@ def codegen.attention.plan.validate_prefill_tiles
     if b
     then
       let wide ← codegen.attention.plan.wide_heads dtype head_dim value_dim
+      let narrow_d64 ←
+        if head_dim <= 64#u32
+        then ok (value_dim <= 64#u32)
+        else ok false
       if uses_cta_group_2
       then
         ok (core.result.Result.Err
           codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
       else
         let b1 ←
-          codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide local_q
+          codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide
+            narrow_d64 dtype local_q
         if b1
         then
           let max_kv ← if is_hopper
@@ -10057,15 +10082,20 @@ def codegen.attention.plan.compute_prefill_smem_for_cfg
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.hopper_bwd_consumers
-  (walks_keys : Bool) (wide : Bool) (block_kv : Std.U32) : Result Std.U32 := do
+  (walks_keys : Bool) (wide : Bool) (local_q : Std.U32) (block_kv : Std.U32) :
+  Result Std.U32
+  := do
   if wide
   then ok 2#u32
   else
-    if walks_keys
-    then ok 1#u32
-    else if block_kv = 128#u32
-         then ok 2#u32
-         else ok 1#u32
+    if local_q = 128#u32
+    then ok 2#u32
+    else
+      if walks_keys
+      then ok 1#u32
+      else if block_kv = 128#u32
+           then ok 2#u32
+           else ok 1#u32
 
 /-- [rime_ptx::codegen::attention::plan::backward_columns]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
@@ -10695,7 +10725,8 @@ def codegen.attention.plan.derive_prefill_resources
                                     then
                                       let i2 ←
                                         codegen.attention.plan.hopper_bwd_consumers
-                                          cfg.walks_keys wide cfg.block_kv
+                                          cfg.walks_keys wide local_q
+                                          cfg.block_kv
                                       let i3 ← 1#u32 + i2
                                       let threads_per_block ← 128#u32 * i3
                                       ok (core.result.Result.Ok
@@ -10758,23 +10789,33 @@ def codegen.attention.plan.derive_prefill_resources
                                     then
                                       match value_warpgroups with
                                       | none =>
-                                        if local_q = 128#u32
+                                        if local_q = 192#u32
                                         then
                                           ok (core.result.Result.Ok
                                             {
                                               smem_bytes := val2,
                                               tmem_columns := val3,
-                                              threads_per_block := 384#u32,
+                                              threads_per_block := 512#u32,
                                               pv_k := val
                                             })
                                         else
-                                          ok (core.result.Result.Ok
-                                            {
-                                              smem_bytes := val2,
-                                              tmem_columns := val3,
-                                              threads_per_block := 256#u32,
-                                              pv_k := val
-                                            })
+                                          if local_q = 128#u32
+                                          then
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 384#u32,
+                                                pv_k := val
+                                              })
+                                          else
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 256#u32,
+                                                pv_k := val
+                                              })
                                       | some warpgroups =>
                                         let i2 ← 1#u32 + warpgroups
                                         let threads_per_block ← 128#u32 * i2
@@ -10982,7 +11023,8 @@ def codegen.attention.plan.derive_prefill_resources
                                   then
                                     let i2 ←
                                       codegen.attention.plan.hopper_bwd_consumers
-                                        cfg.walks_keys wide cfg.block_kv
+                                        cfg.walks_keys wide local_q
+                                        cfg.block_kv
                                     let i3 ← 1#u32 + i2
                                     let threads_per_block ← 128#u32 * i3
                                     ok (core.result.Result.Ok
@@ -11327,7 +11369,8 @@ def codegen.attention.plan.derive_prefill_resources
                                   then
                                     let i2 ←
                                       codegen.attention.plan.hopper_bwd_consumers
-                                        cfg.walks_keys wide cfg.block_kv
+                                        cfg.walks_keys wide local_q
+                                        cfg.block_kv
                                     let i3 ← 1#u32 + i2
                                     let threads_per_block ← 128#u32 * i3
                                     ok (core.result.Result.Ok
@@ -11602,7 +11645,7 @@ def codegen.attention.plan.derive_prefill_resources
                                 then
                                   let i2 ←
                                     codegen.attention.plan.hopper_bwd_consumers
-                                      cfg.walks_keys wide cfg.block_kv
+                                      cfg.walks_keys wide local_q cfg.block_kv
                                   let i3 ← 1#u32 + i2
                                   let threads_per_block ← 128#u32 * i3
                                   ok (core.result.Result.Ok
@@ -12316,13 +12359,20 @@ def codegen.attention.plan.hopper_rows_hold_values
   (block_q : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32) :
   Result Bool
   := do
-  if block_q <= 64#u32
-  then ok true
-  else
+  if block_q > 128#u32
+  then
     let i ← codegen.attention.plan.value_part false value_dim
-    if i <= 128#u32
+    if i <= 64#u32
+    then ok (block_kv <= 128#u32)
+    else ok false
+  else
+    if block_q <= 64#u32
     then ok true
-    else ok (block_kv <= 64#u32)
+    else
+      let i ← codegen.attention.plan.value_part false value_dim
+      if i <= 128#u32
+      then ok true
+      else ok (block_kv <= 64#u32)
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_for_stages]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -12645,7 +12695,9 @@ def codegen.attention.plan.pick_decode_tile_occupancy
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (stages, block_q, block_kv, res) := val
-    let half_smem ← facts.max_smem_bytes / 2#u32
+    let i ← facts.smem_per_sm / 2#u32
+    let half_smem ←
+      lift (core.num.U32.saturating_sub i facts.reserved_smem_per_cta)
     if tile_req.requested_stages = 0#u32
     then
       if res.smem_bytes > half_smem

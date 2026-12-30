@@ -24,11 +24,11 @@ use crate::codegen::attention::decode::{PlannedAttentionKernel, legalize_attenti
 use crate::codegen::attention::plan::{AttentionLaunchPlan, AttentionPlanError, CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ};
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::cost;
+use crate::codegen::cute;
 use crate::codegen::gemm::derive_gemm_swizzle;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
-    align_up, checked_align_up, emit_smem_desc_step, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo,
+    align_up, checked_align_up, emit_smem_desc_step, emit_tcgen05_local_row_map, hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
@@ -1045,10 +1045,8 @@ fn emit_stage_tile(
         ]);
     }
     if vec8 {
-        body.extend([
-            "selp.u32 %r_src, 16, 0, %p_ok;".into(),
-            "cp.async.cg.shared.global [%r_smem], [%rd_ptr], 16, %r_src;".into(),
-        ]);
+        body.push("selp.u32 %r_src, 16, 0, %p_ok;".into());
+        cute::emit_cp_async(body, cute::CopyAtom::CpAsync { bytes: 16, cache_global: true }, "%r_smem", "%rd_ptr", Some("%r_src"));
     } else {
         body.push("st.shared.u16 [%r_smem], %h_v;".into());
     }
@@ -1552,13 +1550,13 @@ fn emit_ws_q_empty(
             format!("@!%p_pf bra {skip_lbl};"),
             "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {};", lay.q_empty_off),
-            if tcgen05_commit {
-                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];".into()
-            } else {
-                "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into()
-            },
-            format!("{skip_lbl}:"),
         ]);
+        if tcgen05_commit {
+            cute::emit_tcgen05_commit(body, 1, None, "%r_bar", None);
+        } else {
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
+        }
+        body.push(format!("{skip_lbl}:"));
     }
 }
 
@@ -1782,7 +1780,6 @@ fn emit_mma_chunk(
     q_base_reg: &str,
     k_base_reg: &str,
 ) {
-    let mma_ty = if spec.dtype == MmaDType::Bf16 { "bf16" } else { "f16" };
     let k_steps = lay.k_chunk / 16;
     for ks in 0..k_steps {
         let k_byte_off = ks * 32;
@@ -1793,31 +1790,39 @@ fn emit_mma_chunk(
                 format!("mad.lo.u32 %r_smem, %r_sm_r, {}, {q_base_reg};", lay.stride_bytes),
                 format!("add.u32 %r_smem, %r_smem, {k_byte_off};"),
                 "add.u32 %r_smem, %r_smem, %r_lm_ac;".into(),
-                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_smem];".into(),
             ]);
+            cute::emit_ldmatrix(
+                body,
+                cute::CopyAtom::LdMatrix { matrices: 4, transpose: false },
+                &["%r_a0", "%r_a1", "%r_a2", "%r_a3"],
+                "%r_smem",
+            );
             for nt in 0..lay.n_tiles {
                 let d0 = (mt * lay.n_tiles + nt) * 4;
+                let ds = [format!("%f_d{d0}"), format!("%f_d{}", d0 + 1), format!("%f_d{}", d0 + 2), format!("%f_d{}", d0 + 3)];
+                let d_refs = [ds[0].as_str(), ds[1].as_str(), ds[2].as_str(), ds[3].as_str()];
                 body.extend([
                     format!("mad.lo.u32 %r_sm_r, %r_nw, {}, {};", lay.n_tiles * 8, nt * 8),
                     "add.u32 %r_sm_r, %r_sm_r, %r_lm_br;".into(),
                     format!("mad.lo.u32 %r_smem, %r_sm_r, {}, {k_base_reg};", lay.stride_bytes),
                     format!("add.u32 %r_smem, %r_smem, {k_byte_off};"),
                     "add.u32 %r_smem, %r_smem, %r_lm_bc;".into(),
-                    "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_smem];".into(),
-                    format!(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.{mma_ty}.{mma_ty}.f32 \
-                         {{%f_d{d0}, %f_d{}, %f_d{}, %f_d{}}}, \
-                         {{%r_a0, %r_a1, %r_a2, %r_a3}}, \
-                         {{%r_b0, %r_b1}}, \
-                         {{%f_d{d0}, %f_d{}, %f_d{}, %f_d{}}};",
-                        d0 + 1,
-                        d0 + 2,
-                        d0 + 3,
-                        d0 + 1,
-                        d0 + 2,
-                        d0 + 3,
-                    ),
                 ]);
+                cute::emit_ldmatrix(
+                    body,
+                    cute::CopyAtom::LdMatrix { matrices: 2, transpose: false },
+                    &["%r_b0", "%r_b1"],
+                    "%r_smem",
+                );
+                cute::emit_mma_sync_atom(
+                    body,
+                    spec.dtype,
+                    &d_refs,
+                    &["%r_a0", "%r_a1", "%r_a2", "%r_a3"],
+                    &["%r_b0", "%r_b1"],
+                    &d_refs,
+                    cute::MmaSyncScale::None,
+                );
             }
         }
     }
@@ -1891,10 +1896,15 @@ fn build_blackwell_tcgen05_indexer_kernel(
     let need_k_full = lay.k_resident && (q_tma || lay.head_iters > 1);
     let k_stream_bar = q_tma && !lay.k_resident;
     let q_full_arrivals = if q_tma { 1u32 } else { prod_threads };
-    let idesc = encode_tcgen05_idesc(spec.dtype, lay.block_m, lay.block_k);
-    let (lbo, sbo) = swizzle_lbo_sbo(lay.swizzle);
-    let desc_hi = encode_tcgen05_smem_desc(0, lbo, sbo, 0, lay.swizzle);
     let k_steps = lay.k_chunk / 16;
+    let mma = cute::TiledMma::new(
+        cute::MmaAtom::tcgen05(cute::mma_operand_type(spec.dtype), 1, lay.block_m, lay.block_k, 16, false),
+        [1, 1, 1],
+        [1, 1, k_steps],
+    )
+    .expect("indexer tcgen05 tiled mma");
+    let idesc = cute::tcgen05_idesc(mma.atom, spec.dtype, false, false, None);
+    let desc_hi = cute::smem_desc_template(lay.swizzle, 0, false, true);
 
     let mut body: Vec<String> = Vec::with_capacity(768);
     emit_indexer_prologue(&mut body, spec, lay, Some("%r_smem32"), "L_ZERO_OUT");
@@ -1954,9 +1964,21 @@ fn build_blackwell_tcgen05_indexer_kernel(
             emit_smem_desc_step(body, ("%rd_desc_b", &desc_expr), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
             prev_q = Some(q_off_s);
             prev_k = Some(k_off_s);
-            body.push(format!(
-                "tcgen05.mma.cta_group::1.kind::f16 [%r_mma_out], %rd_desc_a, %rd_desc_b, %r_idesc, {acc};"
-            ));
+            cute::emit_tcgen05_mma(
+                body,
+                mma,
+                cute::Tcgen05Operands {
+                    pred: None,
+                    d_tmem: "%r_mma_out",
+                    a: cute::Tcgen05A::SmemDesc("%rd_desc_a"),
+                    b_desc: "%rd_desc_b",
+                    idesc_reg: "%r_idesc",
+                    acc_pred: acc,
+                    scale_tmem: None,
+                    kind: cute::Tcgen05Kind::F16,
+                    collector: None,
+                },
+            );
         }
     };
     let emit_tc5_s_empty_wait = |body: &mut Vec<String>| {
@@ -1998,8 +2020,8 @@ fn build_blackwell_tcgen05_indexer_kernel(
         body.extend([
             "mad.lo.u32 %r_bar, %r_sb, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {};", lay.s_full_off),
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];".into(),
         ]);
+        cute::emit_tcgen05_commit(&mut body, 1, None, "%r_bar", None);
         emit_ws_q_empty(&mut body, lay, q_refills, "%r_h", lay.head_iters, "L_MMA_Q_KEPT", true);
         if lay.head_iters > 1 {
             body.extend([
@@ -2052,8 +2074,8 @@ fn build_blackwell_tcgen05_indexer_kernel(
             "@%p_loop bra L_MMA_D;".into(),
             "mad.lo.u32 %r_bar, %r_sb, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {};", lay.s_full_off),
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];".into(),
         ]);
+        cute::emit_tcgen05_commit(&mut body, 1, None, "%r_bar", None);
         if lay.head_iters > 1 {
             body.extend([
                 "add.u32 %r_h, %r_h, 1;".into(),
@@ -2083,8 +2105,12 @@ fn build_blackwell_tcgen05_indexer_kernel(
     for c in 0..lay.block_k {
         body.push(format!("mov.f32 %f_s{c}, 0f00000000;"));
     }
-    let d16_buf = |b: u32| (0..16).map(|i| format!("%f_d{}", b * 16 + i)).collect::<Vec<_>>().join(", ");
-    let d16_lists = [d16_buf(0), d16_buf(1)];
+    let d16_buf = |b: u32| -> Vec<String> { (0..16).map(|i| format!("%f_d{}", b * 16 + i)).collect() };
+    let d16_vecs = [d16_buf(0), d16_buf(1)];
+    let d16_refs: [Vec<&str>; 2] = [
+        d16_vecs[0].iter().map(String::as_str).collect(),
+        d16_vecs[1].iter().map(String::as_str).collect(),
+    ];
     let chunks = lay.block_k / 16;
     body.extend([
         "L_CONS_H:".into(),
@@ -2095,19 +2121,17 @@ fn build_blackwell_tcgen05_indexer_kernel(
     body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
         format!("mad.lo.u32 %r_scol, %r_sb, {}, %r_tmem_row;", lay.block_k),
-        // Double-buffered `tcgen05.ld.x16`: overlap chunk `ch+1` TMEM read latency with chunk `ch` ReLU+sum ALU.
-        format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_scol];", d16_lists[0]),
     ]);
+    // Double-buffered `tcgen05.ld.x16`: overlap chunk `ch+1` TMEM read latency with chunk `ch` ReLU+sum ALU.
+    cute::emit_tcgen05_ld(&mut body, cute::Tcgen05LdShape::S32x32b, &d16_refs[0], "%r_scol");
     for ch in 0..chunks {
         let cur_b = (ch & 1) as usize;
         let base = ch * 16;
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        cute::emit_tcgen05_wait_ld(&mut body);
         if ch + 1 < chunks {
             let next_b = ((ch + 1) & 1) as usize;
-            body.extend([
-                format!("add.u32 %r_tmem_col, %r_scol, {};", (ch + 1) * 16),
-                format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", d16_lists[next_b]),
-            ]);
+            body.push(format!("add.u32 %r_tmem_col, %r_scol, {};", (ch + 1) * 16));
+            cute::emit_tcgen05_ld(&mut body, cute::Tcgen05LdShape::S32x32b, &d16_refs[next_b], "%r_tmem_col");
         }
         for i in 0..16 {
             let d_reg = cur_b as u32 * 16 + i;
@@ -2266,13 +2290,11 @@ fn build_hopper_wgmma_indexer_kernel(
     let need_k_full = lay.k_resident && (q_tma || lay.head_iters > 1);
     let k_stream_bar = q_tma && !lay.k_resident;
     let q_full_arrivals = if q_tma { 1u32 } else { prod_threads };
-    let (lbo, sbo) = swizzle_lbo_sbo(lay.swizzle);
-    let desc_base = encode_smem_matrix_desc(0, lbo, sbo, 0, lay.swizzle);
-    let dtype_ptx = spec.dtype.ptx_elem();
+    let desc_base = cute::smem_desc_template(lay.swizzle, 0, false, false);
     let s_groups = lay.block_k / 8;
     let s_regs = s_groups * 4;
     let k_steps = lay.k_chunk / 16;
-    let d_list = (0..s_regs).map(|i| format!("%f_d{i}")).collect::<Vec<_>>().join(", ");
+    let wg_atom = cute::MmaAtom::wgmma(cute::mma_operand_type(spec.dtype), lay.block_k, 16);
 
     let mut body: Vec<String> = Vec::with_capacity(768);
     emit_indexer_prologue(&mut body, spec, lay, Some("%r_smem32"), "L_ZERO_OUT");
@@ -2312,13 +2334,12 @@ fn build_hopper_wgmma_indexer_kernel(
         body.push(format!("mov.f32 %f_s{i}, 0f00000000;"));
     }
     let emit_wgmma_steps = |body: &mut Vec<String>, zero_first: bool| {
-        body.push("wgmma.fence.sync.aligned;".into());
+        cute::emit_wgmma_fence(body);
         let desc_expr = format!("{desc_base}");
         let (mut prev_q, mut prev_k) = (None, None);
         for step in 0..k_steps {
             let q_off_s = tma_atom_subtile_offset(lay.block_m, lay.atom_bytes, 32, step);
             let k_off_s = tma_atom_subtile_offset(lay.block_k, lay.atom_bytes, 32, step);
-            let scale_d = if zero_first && step == 0 { 0 } else { 1 };
             if step == 0 {
                 body.push("add.u32 %r_step_a, %r_qbase, %r_q_wg_off;".into());
             }
@@ -2326,15 +2347,21 @@ fn build_hopper_wgmma_indexer_kernel(
             emit_smem_desc_step(body, ("%rd_desc_b", &desc_expr), ("%r_kbase", k_off_s, prev_k), ("%r_step_b", "%rd_tmp"));
             prev_q = Some(q_off_s);
             prev_k = Some(k_off_s);
-            body.push(format!(
-                "wgmma.mma_async.sync.aligned.m64n{}k16.f32.{dtype_ptx}.{dtype_ptx} {{{d_list}}}, %rd_desc_a, %rd_desc_b, {scale_d}, 1, 1, 0, 0;",
-                lay.block_k
-            ));
+            cute::emit_wgmma_atom(
+                body,
+                wg_atom,
+                spec.dtype,
+                cute::WgmmaA::SmemDesc("%rd_desc_a"),
+                "%rd_desc_b",
+                "%f_d",
+                0,
+                !(zero_first && step == 0),
+                false,
+                false,
+            );
         }
-        body.extend([
-            "wgmma.commit_group.sync.aligned;".into(),
-            "wgmma.wait_group.sync.aligned 0;".into(),
-        ]);
+        cute::emit_wgmma_commit(body);
+        cute::emit_wgmma_wait(body, 0);
     };
     if need_k_full {
         body.push(format!("add.u32 %r_bar, %r_smem32, {};", lay.k_full_off));

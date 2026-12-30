@@ -949,10 +949,14 @@ pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
 
 /// Whether a Hopper forward's tile of `block_q` rows and `block_kv` keys holds its part of the values (`value_part`)
 /// in its consumer warpgroups' registers: one warpgroup's 64 rows any part (255 registers a thread beside the loader),
-/// or two warpgroups' 128 rows either a part of at most 128 columns or `block_kv <= 64` (where `S` takes 32 registers
-/// and `O` takes 128 under `setmaxnreg 232` with zero spill; `128x128` at `Dv=256` spilled 552 bytes a thread).
+/// two warpgroups' 128 rows either a part of at most 128 columns or `block_kv <= 64` (under `setmaxnreg 232`),
+/// and three warpgroups' 192 rows a part of at most 64 columns and `block_kv <= 128` (under `setmaxnreg 152`).
 pub const fn hopper_rows_hold_values(block_q: u32, block_kv: u32, value_dim: u32) -> bool {
-    block_q <= 64 || value_part(false, value_dim) <= 128 || block_kv <= 64
+    if block_q > 128 {
+        value_part(false, value_dim) <= 64 && block_kv <= 128
+    } else {
+        block_q <= 64 || value_part(false, value_dim) <= 128 || block_kv <= 64
+    }
 }
 
 /// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`:
@@ -1030,16 +1034,16 @@ fn try_decode_stage(
     None
 }
 
-/// Picks a decode tile via `pick_prefill`, preserving 2-CTA/SM SMEM residency (`<= max_smem_bytes / 2`)
-/// at the deepest ring that fits: tries 3 stages first (keeping `lookahead = 2` on Blackwell `64x64`
-/// at `115.7 KiB <= 116.2 KiB`), then 2 stages (`128x64` at `99.3 KiB`), else keeps `pick_prefill`'s tile.
+/// Picks a decode tile via `pick_prefill`, preserving 2-CTA/SM SMEM residency
+/// (`smem_bytes + reserved_smem_per_cta <= smem_per_sm / 2`, matching `blackwell_fwd_fits_2cta`)
+/// at the deepest ring that fits: tries 3 stages first, then 2 stages, else keeps `pick_prefill`'s tile.
 fn pick_decode_tile_occupancy(
     tile_req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
     let tile = pick_prefill(tile_req, facts, false)?;
     let (stages, block_q, block_kv, res) = tile;
-    let half_smem = facts.max_smem_bytes / 2;
+    let half_smem = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     if tile_req.requested_stages == 0 && res.smem_bytes > half_smem {
         if stages > 3
             && let Some(alt) = try_decode_stage(tile_req, facts, block_q, block_kv, 3, half_smem)
@@ -1713,16 +1717,42 @@ pub const fn wide_heads(dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool 
     head_dim > widest || value_dim > widest
 }
 
-/// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values;
-/// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where its heads are wide
-/// (`wide_heads`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
-/// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers. Hopper's warpgroups, whose
-/// products take 64 rows, split wide heads across two consumer warpgroups (`hopper_bwd_consumers`) under `setmaxnreg`.
-const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
+/// Whether warpgroups hold `rows` of queries: 64 each, with Hopper forward supporting 1, 2, or 3 consumer warpgroups
+/// (`64`, `128`, or `192` rows sharing keys and values); a backward on Hopper holds 64 rows or (when both heads are
+/// at most 64 columns) 128 rows (`q_split` `128x128` across 2 consumer warpgroups); a backward with `mma.sync` holds
+/// 32 or 64 (keeping 32 only for wide TF32 heads whose 8-col K-steps double operand loads, while 16-bit wide `D=256`
+/// fits `64x64` across 2 column groups on A100 with `split_sdp`), and 128 when `!wide`.
+const fn warpgroups_hold(
+    is_hopper: bool,
+    is_bwd: bool,
+    wide: bool,
+    narrow_d64: bool,
+    dtype: MmaDType,
+    rows: u32,
+) -> bool {
     if rows == 64 {
-        is_hopper || !(is_bwd && wide)
+        if is_hopper {
+            true
+        } else if is_bwd {
+            if wide {
+                match dtype {
+                    MmaDType::Tf32 => false,
+                    _ => true,
+                }
+            } else {
+                true
+            }
+        } else {
+            true
+        }
     } else if rows == 128 {
-        !is_bwd || (!is_hopper && !wide)
+        if is_bwd {
+            if is_hopper { narrow_d64 } else { !wide }
+        } else {
+            true
+        }
+    } else if rows == 192 {
+        is_hopper && !is_bwd
     } else {
         rows == 32 && is_bwd && !is_hopper
     }
@@ -1740,18 +1770,22 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
 }
 
 /// Consumer warpgroups of a Hopper backward CTA (`1` or `2`), beside its dedicated TMA producer warpgroup:
-/// two for wide heads (splitting head columns in half so `D=256` runs in a single pass under `setmaxnreg 232`) or
-/// for `block_kv == 128` query-walks (splitting keys 64 per warpgroup with zero cross-WG sync), and one otherwise.
-pub const fn hopper_bwd_consumers(walks_keys: bool, wide: bool, block_kv: u32) -> u32 {
-    if wide || (!walks_keys && block_kv == 128) { 2 } else { 1 }
+/// two for wide heads (splitting head columns in half so `D=256` runs in a single pass under `setmaxnreg 232`),
+/// `local_q == 128` (`q_split` `128x128` for `D<=64`), or `block_kv == 128` query-walks (splitting keys 64 per
+/// warpgroup with zero cross-WG sync), and one otherwise.
+pub const fn hopper_bwd_consumers(walks_keys: bool, wide: bool, local_q: u32, block_kv: u32) -> u32 {
+    if wide || local_q == 128 || (!walks_keys && block_kv == 128) { 2 } else { 1 }
 }
 
 /// Whether a non-Blackwell backward key tile `block_kv` is legal for `local_q` query rows:
-/// Hopper supports `64` (1 WG, or 2 col-split WGs for wide heads) and `128` (2 KV-split WGs when `!wide`);
+/// Hopper supports `64` (1 WG, or 2 col-split WGs for wide heads) and `128` (2 KV-split WGs at `local_q == 64`
+/// when `!wide`, or 2 Q-split WGs at `local_q == 128` for `D <= 64`);
 /// `mma.sync` supports square tiles (`block_kv == local_q`) and rectangular `64x128` when `!wide` (8 warps).
 const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32) -> bool {
     if is_hopper {
-        if block_kv == 64 {
+        if local_q == 128 {
+            block_kv == 128
+        } else if block_kv == 64 {
             true
         } else if block_kv == 128 {
             !wide
@@ -1817,7 +1851,8 @@ const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
         let wide = wide_heads(dtype, head_dim, value_dim);
-        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide, local_q) {
+        let narrow_d64 = head_dim <= 64 && value_dim <= 64;
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide, narrow_d64, dtype, local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
@@ -2263,7 +2298,7 @@ pub fn derive_prefill_resources(
     let wide = wide_heads(cfg.dtype, cfg.head_dim, cfg.value_dim);
     let threads_per_block = if cfg.is_bwd {
         if is_hopper {
-            128 * (1 + hopper_bwd_consumers(cfg.walks_keys, wide, cfg.block_kv))
+            128 * (1 + hopper_bwd_consumers(cfg.walks_keys, wide, local_q, cfg.block_kv))
         } else if !is_blackwell_dc && (wide || local_q == 128 || cfg.block_kv == 128) {
             256
         } else {
@@ -2273,7 +2308,13 @@ pub fn derive_prefill_resources(
         match value_warpgroups {
             Some(warpgroups) => 128 * (1 + warpgroups),
             None => {
-                if local_q == 128 { 384 } else { 256 }
+                if local_q == 192 {
+                    512
+                } else if local_q == 128 {
+                    384
+                } else {
+                    256
+                }
             }
         }
     } else if is_blackwell_dc {
