@@ -1195,13 +1195,18 @@ pub fn emit_elected_tma_issue(
     body.push(format!("{done_label}:"));
 }
 
-/// Emits unpredicated contiguous swizzle-atom `cp.async.bulk.tensor` copies (`copy`) covering `inner_elems` elements
-/// across `rows` rows at `at`, starting at optional runtime column register `col_base_reg`, between the tensor and the
-/// shared memory at `dst_reg`. Callers must already be inside a single-lane elected region (see
-/// [`emit_elected_tma_issue`]). A box of a head's rows lies in shared memory as a box of `[BH, S, D]` does: its unit
-/// dimensions add nothing.
+/// Registers reserved by [`emit_tma_tile_atoms_rolled`] when rolling multi-atom (`num_atoms >= 5`) TMA copies.
+#[cfg(not(rime_auditor))]
+pub(crate) fn tma_atom_loop_registers() -> Vec<crate::codegen::ir::PtxRegDecl> {
+    use crate::codegen::ir::{PtxRegDecl, PtxType};
+    vec![
+        PtxRegDecl::named(PtxType::Pred, &["%p_tma_a"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_tma_a_dst", "%r_tma_a_col", "%r_tma_a_cnt"]),
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn emit_tma_tile_atoms_offset(
+fn emit_tma_tile_atoms_inner(
     body: &mut Vec<String>,
     dtype: crate::codegen::ir::MmaDType,
     swizzle: crate::codegen::ir::SwizzleMode,
@@ -1213,6 +1218,7 @@ pub fn emit_tma_tile_atoms_offset(
     tmp_col_reg: &str,
     at: TileRows<'_>,
     copy: TmaCopy<'_>,
+    roll_many: bool,
 ) {
     let row_bytes = dtype.checked_tile_bytes(inner_elems).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, inner_elems);
@@ -1226,30 +1232,18 @@ pub fn emit_tma_tile_atoms_offset(
     let row_reg = match at {
         TileRows::Heads { row, .. } | TileRows::Tokens { row, .. } | TileRows::Pages { row, .. } => row,
     };
-    for atom in 0..num_atoms {
-        let col_off = atom * atom_elems;
-        let col_expr = match col_base_reg {
-            None => format!("{col_off}"),
-            Some(base) if col_off == 0 => base.to_string(),
-            Some(base) => {
-                body.push(format!("add.u32 {tmp_col_reg}, {base}, {col_off};"));
-                tmp_col_reg.to_string()
-            }
-        };
+    let emit_outer = |body: &mut Vec<String>, dst_base: &str, base_off: u32, col_expr: &str| {
         for os in 0..outer_subtiles {
-            let smem_off = atom * atom_tile_bytes + os * outer_tile_bytes;
+            let smem_off = base_off + os * outer_tile_bytes;
             let dst = if smem_off == 0 {
-                format!("[{dst_reg}]")
+                format!("[{dst_base}]")
             } else {
-                format!("[{dst_reg} + {smem_off}]")
+                format!("[{dst_base} + {smem_off}]")
             };
             let row_expr = if os == 0 {
                 row_reg.to_string()
             } else {
-                body.push(format!(
-                    "add.u32 %r_tma_row, {row_reg}, {};",
-                    os * outer_box
-                ));
+                body.push(format!("add.u32 %r_tma_row, {row_reg}, {};", os * outer_box));
                 "%r_tma_row".to_string()
             };
             let (rank, coords) = match at {
@@ -1269,7 +1263,89 @@ pub fn emit_tma_tile_atoms_offset(
                 ),
             });
         }
+    };
+    if roll_many && num_atoms >= 5 {
+        let tag = body.len();
+        body.push(format!("mov.u32 %r_tma_a_dst, {dst_reg};"));
+        match col_base_reg {
+            None => body.push("mov.u32 %r_tma_a_col, 0;".into()),
+            Some(base) => body.push(format!("mov.u32 %r_tma_a_col, {base};")),
+        }
+        body.extend([
+            format!("mov.u32 %r_tma_a_cnt, {num_atoms};"),
+            format!("L_TMA_ATOM_{tag}:"),
+            ".pragma \"nounroll\";".into(),
+        ]);
+        emit_outer(body, "%r_tma_a_dst", 0, "%r_tma_a_col");
+        body.extend([
+            format!("add.u32 %r_tma_a_dst, %r_tma_a_dst, {atom_tile_bytes};"),
+            format!("add.u32 %r_tma_a_col, %r_tma_a_col, {atom_elems};"),
+            "sub.u32 %r_tma_a_cnt, %r_tma_a_cnt, 1;".into(),
+            "setp.ne.u32 %p_tma_a, %r_tma_a_cnt, 0;".into(),
+            format!("@%p_tma_a bra L_TMA_ATOM_{tag};"),
+        ]);
+        return;
     }
+    for atom in 0..num_atoms {
+        let col_off = atom * atom_elems;
+        let col_expr = match col_base_reg {
+            None => format!("{col_off}"),
+            Some(base) if col_off == 0 => base.to_string(),
+            Some(base) => {
+                body.push(format!("add.u32 {tmp_col_reg}, {base}, {col_off};"));
+                tmp_col_reg.to_string()
+            }
+        };
+        emit_outer(body, dst_reg, atom * atom_tile_bytes, &col_expr);
+    }
+}
+
+/// Emits unpredicated contiguous swizzle-atom `cp.async.bulk.tensor` copies (`copy`) covering `inner_elems` elements
+/// across `rows` rows at `at`, starting at optional runtime column register `col_base_reg`, between the tensor and the
+/// shared memory at `dst_reg`. Callers must already be inside a single-lane elected region (see
+/// [`emit_elected_tma_issue`]). A box of a head's rows lies in shared memory as a box of `[BH, S, D]` does: its unit
+/// dimensions add nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_tma_tile_atoms_offset(
+    body: &mut Vec<String>,
+    dtype: crate::codegen::ir::MmaDType,
+    swizzle: crate::codegen::ir::SwizzleMode,
+    inner_elems: u32,
+    (pitch, rows, outer_box): (u32, u32, u32),
+    dst_reg: &str,
+    tmap_reg: &str,
+    col_base_reg: Option<&str>,
+    tmp_col_reg: &str,
+    at: TileRows<'_>,
+    copy: TmaCopy<'_>,
+) {
+    emit_tma_tile_atoms_inner(
+        body, dtype, swizzle, inner_elems, (pitch, rows, outer_box),
+        dst_reg, tmap_reg, col_base_reg, tmp_col_reg, at, copy, false,
+    );
+}
+
+/// Like [`emit_tma_tile_atoms_offset`], rolling `num_atoms >= 5` into a `.pragma "nounroll"` loop
+/// (using [`tma_atom_loop_registers`]) so wide narrow-swizzle tiles (`B32`/`MLA`) stay free of uniform spills.
+#[cfg(not(rime_auditor))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_tma_tile_atoms_rolled(
+    body: &mut Vec<String>,
+    dtype: crate::codegen::ir::MmaDType,
+    swizzle: crate::codegen::ir::SwizzleMode,
+    inner_elems: u32,
+    (pitch, rows, outer_box): (u32, u32, u32),
+    dst_reg: &str,
+    tmap_reg: &str,
+    col_base_reg: Option<&str>,
+    tmp_col_reg: &str,
+    at: TileRows<'_>,
+    copy: TmaCopy<'_>,
+) {
+    emit_tma_tile_atoms_inner(
+        body, dtype, swizzle, inner_elems, (pitch, rows, outer_box),
+        dst_reg, tmap_reg, col_base_reg, tmp_col_reg, at, copy, true,
+    );
 }
 
 /// Emits contiguous swizzle-atom `cp.async.bulk.tensor` copies covering `inner_elems` elements across `rows` rows.
@@ -1282,7 +1358,7 @@ pub(crate) fn emit_tma_tile_atoms_copy(
     at: TileRows<'_>,
     copy: TmaCopy<'_>,
 ) {
-    emit_tma_tile_atoms_offset(
+    emit_tma_tile_atoms_rolled(
         body,
         dtype,
         swizzle,

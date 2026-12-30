@@ -2471,7 +2471,10 @@ fn build_family_plan(
                                         derive_gemm_swizzle(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, tile_head)
                                     });
                                     for &(bq, bkv, st) in &[
-                                        (256u32, 128u32, 4u32),
+                                        (512u32, 128u32, 4u32),
+                                        (512, 128, 3),
+                                        (512, 128, 2),
+                                        (256, 128, 4),
                                         (256, 128, 3),
                                         (256, 128, 2),
                                         (256, 64, 4),

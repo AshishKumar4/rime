@@ -6259,7 +6259,7 @@ fn backward_attention_work_with_grid(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
 ) -> Option<(Work, f64)> {
-    let (w, z, _) = backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, (0, 0), false, None, false)?;
+    let (w, z, _) = backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, (0, 0), false, None, false, None)?;
     Some((w, z))
 }
 
@@ -6274,6 +6274,7 @@ fn backward_attention_work_with_grid_waves(
     asym_q_ring: bool,
     keys_first_stages: Option<u32>,
     pair_ws_3wg: bool,
+    uncalibrated_l2_cap: Option<f64>,
 ) -> Option<(Work, f64, Option<f64>)> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
@@ -6517,6 +6518,40 @@ fn backward_attention_work_with_grid_waves(
         + dk_dv_l2
         + dq_l2_bytes;
     work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
+    if !walks_keys
+        && let Some(l2_cap) = uncalibrated_l2_cap
+        && l2_cap > 0.0
+    {
+        // On unpinned targets without calibrated L2 bandwidth (e.g. A10, 6 MiB L2), concurrent KV-stationary
+        // head bands whose active `Q + dO + dQ` working set exceeds `l2_cap` spill repeated stage reads and
+        // `dQ` atomics to DRAM; `gqa_splits > 1` shrinks the per-band query working set proportionally to `gqa`.
+        let active_l2_heads = if wave_slots > 0 {
+            bwd_band_heads.min(wave_slots).max(1)
+        } else {
+            sms.max(1)
+                .div_ceil(tiles.len().max(1) as u64)
+                .min(copies_per_tile.max(1))
+                .max(1)
+        };
+        let dq_row_bytes = if makes.query_grads && makes.adds_query_grads {
+            f64::from(req.head_dim) * 4.0
+        } else {
+            0.0
+        };
+        let band_q_ws = (active_l2_heads as f64)
+            * (gqa as f64)
+            * f64::from(req.seq_q)
+            * (head_cols * element + value_cols * grad_elem + dq_row_bytes);
+        if band_q_ws > l2_cap {
+            let q_reuse_l2 = (split_ctas * pair_stage_l2_mult * walked * stage_bytes * active_heads
+                + dq_l2_bytes
+                - q_bytes
+                - dq_dram_bytes)
+                .max(0.0);
+            let overflow_frac = (1.0 - l2_cap / band_q_ws).clamp(0.0, 1.0);
+            work.device_bytes += q_reuse_l2 * overflow_frac;
+        }
+    }
     let base_red = default_bwd_global_reduction(plan.family);
     if !walks_keys && makes.query_grads && makes.adds_query_grads {
         let dq_route = if dq_bulk { BwdGlobalReduction::Bulk } else { base_red };
@@ -7172,6 +7207,16 @@ fn attention_launch_entries_with_grid_and_balance(
                 } else {
                     0
                 };
+                let uncalibrated_l2_cap = if sku_of(facts.target_sm)
+                    .and_then(rime_facts::catalog::pinned_facts_for)
+                    .is_none()
+                    && let Ok(target) = priced_target(facts)
+                    && target.spec().l2_rate().is_none()
+                {
+                    target.spec().l2_bytes.map(|b| b as f64)
+                } else {
+                    None
+                };
                 let copies_per_tile = (programs as u64) / (tile_axis_n.max(1) as u64);
                 let Some((work, zero_dkv_bytes, tail_imbalance)) = backward_attention_work_with_grid_waves(
                     req,
@@ -7183,6 +7228,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     asym_flag,
                     bw_kf_smem.map(|_| plan.stages),
                     bw_pair_3wg,
+                    uncalibrated_l2_cap,
                 ) else {
                     return Ok(None);
                 };
@@ -14819,6 +14865,89 @@ mod tests {
         assert_eq!((p_a86_d256.block_q, p_a86_d256.block_kv), (32, 32), "A10 sm_86 99 KiB D=256 bwd must keep 32x32");
         let (_, p_a80_tf32) = cheapest_attention_request_with_admit(AttentionPlanRequest { dtype: MmaDType::Tf32, ..a_bwd_d256 }, (1, 1), &sm80, |_| Ok(())).unwrap();
         assert_eq!((p_a80_tf32.block_q, p_a80_tf32.block_kv), (32, 32), "A100 sm_80 D=256 TF32 bwd must keep 32x32");
+
+        // 10. A10 (`sm_86`, 6 MiB L2) per-band L2 capacity overflow prefers `gqa_splits > 1` on `1x4096`
+        //     `Hq=32, Hkv=8` causal backward (`D=64` & `D=256`), and Blackwell `Q512xKV128` 2-CTA pair forward
+        //     admits and prices cleanly at 512 threads/CTA (`D=64` & `D=128`).
+        for hd in [64u32, 256u32] {
+            let a10_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillBackward,
+                batch: 1,
+                seq_q: 4096,
+                seq_kv: 4096,
+                num_q_heads: 32,
+                num_kv_heads: 8,
+                head_dim: hd,
+                value_dim: hd,
+                mask: AttentionMask::Causal,
+                ..prefill(4096, hd, AttentionMask::Causal)
+            };
+            let s1 = AttentionCostSurface::from_surface(
+                &AttentionSurface { layout: crate::codegen::attention::AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() },
+                MmaDType::Bf16,
+                1,
+            );
+            let s4 = AttentionCostSurface { gqa_splits: 4, ..s1 };
+            let (r1, p1) = cheapest_attention_request_with_surface_admit(a10_req, (1, 1), s1, &sm86, |_| Ok(())).unwrap();
+            let (r4, p4) = cheapest_attention_request_with_surface_admit(a10_req, (1, 1), s4, &sm86, |_| Ok(())).unwrap();
+            let t1 = attention_analytic_seconds_with_grid(&r1, &p1, (1, 1), s1, &sm86).unwrap().unwrap();
+            let t4 = attention_analytic_seconds_with_grid(&r4, &p4, (1, 1), s4, &sm86).unwrap().unwrap();
+            assert!(
+                t4 < t1,
+                "A10 6 MiB L2 1x4096 D={hd} causal bwd must prefer gqa_splits=4 ({t4:.4e}s) over gqa_splits=1 ({t1:.4e}s)"
+            );
+        }
+        for hd in [64u32, 128u32] {
+            let pair512_spec = AttentionCodegenSpec {
+                symbol: format!("bw_pair_512x128_d{hd}"),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: 512,
+                block_kv: 128,
+                head_dim: hd,
+                value_dim: hd,
+                stages: 3,
+                cluster_ctas: 2,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: true,
+                uses_pdl: true,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface { layout: crate::codegen::attention::AttentionLayout::Bshd, heads: 32, narrow_output: true, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let pair512_plan = plan_attention_with_facts(&pair512_spec, sm103).expect("Q512xKV128 pair fwd must plan").to_launch_plan();
+            assert_eq!((pair512_plan.block_q, pair512_plan.block_kv, pair512_plan.threads_per_block), (512, 128, 512));
+            let pair512_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                batch: 2,
+                seq_q: 8192,
+                seq_kv: 8192,
+                num_q_heads: 32,
+                num_kv_heads: 8,
+                head_dim: hd,
+                value_dim: hd,
+                mask: AttentionMask::Causal,
+                requested_block_q: 512,
+                requested_block_kv: 128,
+                requested_stages: 3,
+                ..prefill(8192, hd, AttentionMask::Causal)
+            };
+            let pair512_secs = attention_analytic_seconds_with_grid(
+                &pair512_req,
+                &pair512_plan,
+                (1, 1),
+                AttentionCostSurface::from_surface(&pair512_spec.surface, MmaDType::Bf16, 1),
+                &sm103,
+            )
+            .unwrap()
+            .expect("Q512xKV128 pair fwd must price");
+            assert!(pair512_secs > 0.0 && pair512_secs.is_finite());
+        }
     }
 
     /// CM02 ranking witnesses covering Hopper dead-WG ping-pong deferral, Hopper ring-starved
