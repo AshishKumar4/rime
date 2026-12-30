@@ -674,6 +674,55 @@ const fn bias_terms(bias: Option<BiasForm>) -> usize {
     }
 }
 
+/// Validates and extracts a [`BandBias`] descriptor from `[values, origins]` operands (`f32` or `bf16`
+/// values `[B|1, H|1, Sq|1, width]` and `s32` origins `[B|1, Sq]`). Shared by `stage4_families` (`rime.attention`)
+/// and `stage4_attention` (vector FlashDecoding) so both enforce the exact same operand contract.
+pub(crate) fn parse_band_bias_operands(
+    operands: &[TensorDesc],
+    (batch, heads, seq_q): (u64, u64, u64),
+    context: &str,
+) -> Result<rime_ptx::codegen::attention::BandBias, String> {
+    if operands.len() < 2 {
+        return Err(format!("{context}: bias=\"band\" requires values and origins operands"));
+    }
+    let (v_op, o_op) = (&operands[0], &operands[1]);
+    if v_op.dims.len() != 4 || o_op.dims.len() != 2 {
+        return Err(format!("{context}: bias=\"band\" requires rank-4 values and rank-2 origins"));
+    }
+    if o_op.dtype != Dtype::S32 {
+        return Err(format!("{context}: bias=\"band\" origins dtype {:?} must be s32", o_op.dtype));
+    }
+    let bf16 = match v_op.dtype {
+        Dtype::F32 => false,
+        Dtype::Bf16 => true,
+        other => return Err(format!("{context}: bias=\"band\" dtype {other:?} must be f32 or bf16")),
+    };
+    if o_op.dims[1] != seq_q {
+        return Err(format!("{context}: band origins hold {} queries, not {seq_q}", o_op.dims[1]));
+    }
+    let own = |extent: u64, full: u64, what: &str| -> Result<bool, String> {
+        if extent == full {
+            Ok(true)
+        } else if extent == 1 {
+            Ok(false)
+        } else {
+            Err(format!("{context}: band bias {what} extent {extent} is neither {full} nor 1"))
+        }
+    };
+    let width = u32::try_from(v_op.dims[3]).map_err(|_| format!("{context}: band too wide"))?;
+    if width == 0 {
+        return Err(format!("{context}: band width must be positive"));
+    }
+    Ok(rime_ptx::codegen::attention::BandBias {
+        width,
+        rows: own(v_op.dims[0], batch, "batch")?,
+        heads: own(v_op.dims[1], heads, "head")?,
+        queries: own(v_op.dims[2], seq_q, "query")?,
+        origin_rows: own(o_op.dims[0], batch, "origin batch")?,
+        bf16,
+    })
+}
+
 /// The bias of form `form` that `operands` (its terms, then a band's origins) hold for a call of `batch` rows of `heads`
 /// query heads, `seq_q` queries and `seq_kv` keys: an extent of 1 shares its terms over that axis.
 fn bias_of(form: BiasForm, operands: &[TensorDesc], (batch, heads, seq_q, seq_kv): (u32, u32, u32, u32)) -> Result<Bias, String> {
@@ -714,18 +763,7 @@ fn bias_of(form: BiasForm, operands: &[TensorDesc], (batch, heads, seq_q, seq_kv
             Ok(Bias::Separable)
         }
         BiasForm::Band => {
-            let (v, o) = (ranked(0, 4)?, ranked(1, 2)?);
-            if o[1] != q {
-                return Err(format!("rime.attention band origins hold {} queries, not {q}", o[1]));
-            }
-            let width = u32::try_from(v[3]).map_err(|_| "rime.attention band too wide".to_string())?;
-            Ok(Bias::Band {
-                width,
-                rows: own(v[0], b, "batch")?,
-                heads: own(v[1], h, "head")?,
-                queries: own(v[2], q, "query")?,
-                origin_rows: own(o[0], b, "origin batch")?,
-            })
+            Ok(parse_band_bias_operands(operands, (b, h, q), "rime.attention")?.into_bias())
         }
     }
 }
@@ -777,8 +815,9 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
         Some(Bias::Key { rows, heads }) => out.extend([1, own(rows, heads, false, false)]),
         Some(Bias::Dense { rows, heads }) => out.extend([2, own(rows, heads, false, false)]),
         Some(Bias::Separable) => out.extend([3, 0]),
-        Some(Bias::Band { width, rows, heads, queries, origin_rows }) => {
-            out.extend([4, own(rows, heads, queries, origin_rows)]);
+        Some(Bias::Band { width, rows, heads, queries, origin_rows, bf16 }) => {
+            let axes = rime_ptx::codegen::attention::BandBias { width, rows, heads, queries, origin_rows, bf16 }.encode_axes();
+            out.extend([4, axes]);
             out.extend_from_slice(&width.to_le_bytes());
         }
     }
@@ -996,16 +1035,21 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
     let flags = cur.read_u8()?;
     let form = cur.read_u8()?;
     let axes = if form == 0 { 0 } else { cur.read_u8()? };
-    if axes >> 4 != 0 {
+    if form != 4 && axes >> 4 != 0 {
         return Err(wire("bias axes", axes));
     }
-    let (rows, heads_own, queries, origin_rows) = (axes & 1 != 0, axes & 2 != 0, axes & 4 != 0, axes & 8 != 0);
+    let (rows, heads_own) = (axes & 1 != 0, axes & 2 != 0);
     let bias = match form {
         0 => None,
         1 => Some(Bias::Key { rows, heads: heads_own }),
         2 => Some(Bias::Dense { rows, heads: heads_own }),
         3 => Some(Bias::Separable),
-        4 => Some(Bias::Band { width: cur.read_u32()?, rows, heads: heads_own, queries, origin_rows }),
+        4 => {
+            let width = cur.read_u32()?;
+            let bb = rime_ptx::codegen::attention::BandBias::decode_axes(axes, width)
+                .map_err(|bad| wire("bias axes", bad))?;
+            Some(bb.into_bias())
+        }
         v => return Err(wire("bias", v)),
     };
     let dropout = if flags & 32 != 0 {
@@ -6103,7 +6147,7 @@ mod tests {
             surface: AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 4,
-                bias: Some(Bias::Band { width: 32, rows: true, heads: true, queries: false, origin_rows: true }),
+                bias: Some(Bias::Band { width: 32, rows: true, heads: true, queries: false, origin_rows: true, bf16: false }),
                 bias_grads: true,
                 deterministic: true,
                 ..AttentionSurface::default()
@@ -6130,6 +6174,21 @@ mod tests {
         assert_eq!(mb_passes.len(), 2);
         let mb_dq_abi = plan_attention_with_facts(&mb_passes[0].0, mb_facts).unwrap().formal_abi;
         let mb_dkv_abi = plan_attention_with_facts(&mb_passes[1].0, mb_facts).unwrap().formal_abi;
+        // Wire round-trip for BF16 `Bias::Band` (bit 4 of bias axes, zero new HLO attributes).
+        let bf16_band = Stage4FamilyPlan::Attention {
+            target_sm: TargetSm::Sm103a, direction: AttentionDirection::Forward, dtype: MmaDType::Bf16,
+            block_q: 64, block_kv: 64, head_dim: 128, value_dim: 128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: 24,
+                bias: Some(Bias::Band { width: 1024, rows: true, heads: true, queries: true, origin_rows: true, bf16: true }),
+                ..AttentionSurface::default()
+            },
+            stages: 2, cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false,
+            uses_pdl: true, mask: AttentionMask::Full, softcap: false, gqa_ratio: 3,
+            swizzle: SwizzleMode::B128, scale_log2e_bits: (0.08838835f32 * std::f32::consts::LOG2_E).to_bits(),
+            softcap_val_bits: None, fill_bits: None, kv_splits: 1, packed_heads: 3, dq_tile: None,
+        };
+        assert_eq!(Stage4FamilyPlan::decode(&bf16_band.encode()).unwrap(), bf16_band);
         assert!(mb_dq_abi.scratch_specs.is_empty(), "Pass 0 BackwardDq must bind no gathered-bias scratch");
         assert_eq!(mb_dkv_abi.scratch_specs.len(), 1);
         let mb_gathered = mb_gathered.expect("ordered band gathers bias grads");
