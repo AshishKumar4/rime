@@ -2127,6 +2127,8 @@ const fn same_scatter_region_op(op: &Op) -> bool {
             | Op::Call { .. }
             | Op::Composite(_)
             | Op::Manual { .. }
+            | Op::Constrain(_)
+            | Op::PropagationBarrier { .. }
             | Op::Place(_)
             | Op::Unknown(_)
     )

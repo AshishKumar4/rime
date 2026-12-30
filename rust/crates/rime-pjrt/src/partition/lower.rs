@@ -388,7 +388,7 @@ impl Writer<'_> {
             }
             match &node.op {
                 // The value itself is split so, and what uses it gets it.
-                Op::Constrain(_) => {
+                Op::Constrain(_) | Op::PropagationBarrier { .. } => {
                     let held = self.held(node.results[0]).clone();
                     let own = self.get(node.operands[0], &held)?;
                     self.know(node.results[0], held, own);

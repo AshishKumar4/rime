@@ -6734,6 +6734,7 @@ mod tests {
             accumulate: false,
             uses_pdl: false,
             accurate: false,
+            deterministic: false,
         })
         .expect("legal split-ring Blackwell GEMM")
     }

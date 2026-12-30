@@ -380,7 +380,7 @@ pub(crate) fn compute(
     ins: &[&[u8]],
     to: &[&Shape],
 ) -> Result<Vec<Vec<u8>>, Error> {
-    if matches!(op, Op::Same | Op::Barrier | Op::Constrain(_) | Op::Place(_)) {
+    if matches!(op, Op::Same | Op::Barrier | Op::Constrain(_) | Op::PropagationBarrier { .. } | Op::Place(_)) {
         return Ok(ins.iter().map(|bytes| bytes.to_vec()).collect());
     }
     // A token holds nothing.

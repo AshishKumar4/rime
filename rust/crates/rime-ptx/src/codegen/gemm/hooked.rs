@@ -361,11 +361,22 @@ impl<'a> Hooks<'a> {
     /// Each program's sides' addresses, and an epilogue's further outputs', loaded once where the kernel loads
     /// its own.
     pub fn loads(&self, body: &mut Vec<String>) {
-        let reads = [(self.a, Role::A), (self.b, Role::B)];
-        let operands = reads
-            .into_iter()
-            .filter_map(|(read, role)| read.map(|read| Hooked::of(read.program, role)));
-        for hooked in self.epilogue().into_iter().chain(operands) {
+        self.loads_epilogue(body);
+        self.loads_operands(body);
+    }
+
+    /// Operand-read (`Role::A` / `Role::B`) side buffer pointer loads, sinkable into the staging role.
+    pub fn loads_operands(&self, body: &mut Vec<String>) {
+        for (read, role) in [(self.a, Role::A), (self.b, Role::B)] {
+            if let Some(read) = read {
+                Hooked::of(read.program, role).loads(body);
+            }
+        }
+    }
+
+    /// Epilogue side and extra-output pointer loads, sinkable into the epilogue role.
+    pub fn loads_epilogue(&self, body: &mut Vec<String>) {
+        if let Some(hooked) = self.epilogue() {
             hooked.loads(body);
         }
     }

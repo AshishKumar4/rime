@@ -604,40 +604,66 @@ mod tests {
             assert!(generated.ptx_text.contains(&format!(".target {}", sm.ptx_arch_name().unwrap())));
         }
 
-        // Block-scaled FP4 (`NvFp4` & `MxFp4`) on both `sm_100a` (tcgen05) and `sm_120a` (mma.sync).
-        for (sm, dtype, swizzle, needle) in [
+        // Block-scaled FP4 (`NvFp4` & `MxFp4`) on both `sm_100a` (tcgen05) and `sm_120a` (mma.sync,
+        // exercising both direct `m_atoms=4, k_subtiles=1` and double-buffered `m_atoms=2, k_subtiles=2`
+        // unit-scale paths).
+        for (sm, dtype, tile_m, tile_k, swizzle, needle) in [
             (
                 TargetSm::Sm100a,
                 MmaDType::NvFp4,
+                128,
+                64,
                 SwizzleMode::B32,
                 "kind::mxf4nvf4.block_scale.scale_vec::4X",
             ),
             (
                 TargetSm::Sm100a,
                 MmaDType::MxFp4,
+                128,
+                64,
                 SwizzleMode::B32,
                 "kind::mxf4.block_scale.scale_vec::2X",
             ),
             (
                 TargetSm::Sm120a,
                 MmaDType::NvFp4,
+                128,
+                64,
                 SwizzleMode::None,
                 "kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3",
             ),
             (
                 TargetSm::Sm120a,
                 MmaDType::MxFp4,
+                128,
+                64,
+                SwizzleMode::None,
+                "kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0",
+            ),
+            (
+                TargetSm::Sm120a,
+                MmaDType::NvFp4,
+                64,
+                128,
+                SwizzleMode::None,
+                "kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3",
+            ),
+            (
+                TargetSm::Sm120a,
+                MmaDType::MxFp4,
+                64,
+                128,
                 SwizzleMode::None,
                 "kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0",
             ),
         ] {
             let fp4 = GemmCodegenSpec {
-                symbol: format!("rime_gemm_fp4_{}", sm.ptx_arch_name().unwrap()),
+                symbol: format!("rime_gemm_fp4_{}_{tile_m}_{tile_k}", sm.ptx_arch_name().unwrap()),
                 target_sm: sm,
                 dtype,
-                tile_m: 128,
+                tile_m,
                 tile_n: 64,
-                tile_k: 64,
+                tile_k,
                 stages: 2,
                 cluster_ctas: 1,
                 allow_nonportable_cluster: false,
@@ -13278,6 +13304,7 @@ mod tests {
             accumulate: true,
             uses_pdl: false,
             accurate: false,
+            deterministic: false,
         };
         assert_planned_gemm_matches_emitted(
             "batched_gemm",
@@ -18530,7 +18557,7 @@ mod tests {
             let bspec = super::specialized::BatchedGemmSpec {
                 target_sm: target, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
                 epilogue: GemmEpilogue::Plain, batch: 2, m: 128, n: 64, k: 192,
-                a_km: false, b_kn: false, accumulate: false, uses_pdl: false, accurate: false,
+                a_km: false, b_kn: false, accumulate: false, uses_pdl: false, accurate: false, deterministic: false,
             };
             let bplan = super::specialized::plan_batched_gemm_with_facts(bspec, facts).unwrap().launch_plan.unwrap();
             let bkern = super::specialized::emit_batched_gemm_ptx_with_facts(bspec, facts).unwrap();
@@ -20320,6 +20347,512 @@ mod tests {
                             "shared_matrix {target_sm:?} b_kn={b_kn} ({r},{c}) grp={grp:?}: got {gv} want {want}",
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ampere_single_barrier_smem_v4_epilogue_and_blackwell_role_sink_witness() {
+        use crate::codegen::gemm::hooked::{Read as HookRead, Stored as HookStored};
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index as HookIdx};
+        use crate::codegen::inst::{Operand, PtxInst, PtxStmt, Space};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
+        };
+
+        let grid_x_of = |kern: &GeneratedKernel| match kern.formal_abi.grid_rules[0] {
+            crate::codegen::abi::GridDimRule::Fixed(c) => c,
+            _ => 1,
+        };
+        // 1. Ampere (Sm80/Sm86) persistent mma.sync: single-barrier S-1 overlapped ring +
+        //    warp-local SMEM-coalesced `st.global.v4.b32` epilogue (aligned fast path, narrow
+        //    `64x16` `rows_per_pass > 16` tile, and unaligned tail fallback).
+        for &(sm, out_dt, m, n, k, tm, tn) in &[
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 192usize, 192usize, 128usize, 128u32, 128u32),
+            (TargetSm::Sm86, GemmOutputDType::F32, 192, 192, 128, 128, 128),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, 64, 16, 96, 64, 16),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 135, 135, 96, 128, 128),
+        ] {
+            let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            facts.multiprocessors = 2;
+            let spec = Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                    epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: m as u32, n: n as u32, k: k as u32, groups: 1,
+                    accumulate: false, tiled_scales: false, persistent: true,
+                    uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: 32,
+                    requested_stages: 3, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            let stmts = kern.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                )),
+                "{sm:?} {out_dt:?} must emit 16 B st.global.v4.b32 warp-local SMEM epilogue",
+            );
+            let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+            let a: Vec<f32> = (0..m * k).map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625)).collect();
+            let b: Vec<f32> = (0..n * k).map(|i| r_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.0625)).collect();
+            let out_bytes = m * n * (out_dt.element_bytes() as usize);
+            let params = [
+                ("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1)), ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+            ];
+            let res = run_ptx_grid(
+                &kern.ptx_text, [grid_x_of(&kern), 1],
+                kern.threads_per_block, kern.smem_bytes, &params,
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; out_bytes]],
+            );
+            for r in [0usize, 7, 15, m / 2, m - 1] {
+                for c in [0usize, 1, 7, n / 2, n - 1] {
+                    let exp: f64 = (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b[c * k + kk])).sum();
+                    let got = if matches!(out_dt, GemmOutputDType::Bf16) {
+                        f64::from(read_bf16s(&res.buffers[2])[r * n + c])
+                    } else {
+                        f64::from(read_f32s(&res.buffers[2])[r * n + c])
+                    };
+                    let tol = if matches!(out_dt, GemmOutputDType::Bf16) { 2e-2 } else { 2e-3 };
+                    assert!((got - exp).abs() <= tol * exp.abs().max(1.0), "{sm:?} {out_dt:?} ({m}x{n}) ({r},{c}): {got} vs {exp}");
+                }
+            }
+        }
+
+        // 2. Blackwell role-private param sinking (epilogue params stay out of pre-dispatch header)
+        //    and single-fence `L_AUX_K` under hooked prologue staging.
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let gmm = emit_grouped_gmm_ptx_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::SwigluPacked,
+                    scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::GatheredRows,
+                    m: 1024, n: 256, k: 256, groups: 8, accumulate: false, tiled_scales: false,
+                    persistent: true, uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
+                    requested_stages: 0, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            b300,
+            GroupedCall::default(),
+        )
+        .unwrap();
+        let gmm_stmts = gmm.module.kernels[0].body.stmts().unwrap();
+        let init_bar = gmm_stmts
+            .iter()
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .expect("init bar.sync 0 before role dispatch");
+        assert!(
+            !gmm_stmts[..init_bar].iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Param, addr, .. }, .. }
+                    if matches!(&addr.base, Operand::Symbol(sym) if matches!(sym.as_str(), "p_out" | "p_gather"))
+            )),
+            "epilogue/TMA pointers must be sunk past init bar.sync 0 / role dispatch",
+        );
+
+        let scale_a = {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let s = b.side(HookDtype::F32, HookIdx { group: false, row: Axis::EACH, col: Axis::Broadcast }).unwrap();
+            let y = b.binary(Binary::Mul, x, s).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let mut b300_1 = b300;
+        b300_1.multiprocessors = 1;
+        let hooked_k = emit_stage4_gemm_ptx_hooked(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                    m: 128, n: 128, k: 128, groups: 1, accumulate: false, tiled_scales: false,
+                    persistent: true, uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
+                    requested_stages: 2, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            b300_1,
+            Hooks {
+                a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
+                ..Hooks::default()
+            },
+        )
+        .unwrap();
+        let hstmts = hooked_k.module.kernels[0].body.stmts().unwrap();
+        // Verify zero redundant proxy fence after settle release (no second ProxyFence without an
+        // intervening shared-memory write or barrier/branch reset).
+        let mut seen_fence_since_write = false;
+        for s in hstmts {
+            match s {
+                PtxStmt::Label(_) => seen_fence_since_write = false,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Shared, .. } | PtxInst::CpAsync { .. }, .. } => {
+                    seen_fence_since_write = false;
+                }
+                PtxStmt::Op { inst: PtxInst::ProxyFence { cluster: false }, .. } => {
+                    assert!(
+                        !seen_fence_since_write,
+                        "redundant consecutive fence.proxy.async.shared::cta with no intervening SMEM write",
+                    );
+                    seen_fence_since_write = true;
+                }
+                _ => {}
+            }
+        }
+        let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let a: Vec<f32> = (0..128 * 128).map(|i| r_bf16((((i * 3 + 1) % 9) as f32 - 4.0) * 0.125)).collect();
+        let b: Vec<f32> = (0..128 * 128).map(|i| r_bf16((((i * 5 + 2) % 7) as f32 - 3.0) * 0.125)).collect();
+        let row_s: Vec<f32> = (0..128).map(|r| 0.5 + (r % 4) as f32 * 0.25).collect();
+        let tma_for = |pname: &str, buf: usize| {
+            let idx = hooked_k.module.kernels[0].params.iter().position(|p| p.name == pname).unwrap();
+            let exp = hooked_k.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == idx).unwrap();
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf, rows: 128, cols: 128, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: 2,
+                }),
+                exp.swizzle,
+            )
+        };
+        let has_tmap_out = hooked_k.module.kernels[0].params.iter().any(|p| p.name == "tmap_out");
+        let params = [
+            ("p_a", ParamVal::Buf(0)),
+            ("tmap_b", tma_for("tmap_b", 1)),
+            if has_tmap_out { ("tmap_out", tma_for("tmap_out", 2)) } else { ("p_out", ParamVal::Buf(2)) },
+            ("p_m", ParamVal::U32(128)), ("p_n", ParamVal::U32(128)), ("p_k", ParamVal::U32(128)),
+            ("p_hook_a0", ParamVal::Buf(3)),
+        ];
+        let res = run_ptx_grid(
+            &hooked_k.ptx_text, [1, 1], hooked_k.threads_per_block, hooked_k.smem_bytes, &params,
+            vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; 128 * 128 * 2], row_s.iter().flat_map(|v| v.to_le_bytes()).collect()],
+        );
+        let got = read_bf16s(&res.buffers[2]);
+        for r in [0usize, 31, 64, 127] {
+            for c in [0usize, 17, 63, 127] {
+                let exp: f64 = (0..128).map(|kk| f64::from(r_bf16(a[r * 128 + kk] * row_s[r])) * f64::from(b[c * 128 + kk])).sum();
+                let gv = f64::from(got[r * 128 + c]);
+                assert!((gv - exp).abs() <= 2e-2 * exp.abs().max(1.0), "hooked L_AUX_K ({r},{c}): {gv} vs {exp}");
+            }
+        }
+
+        // 3. Blackwell gathered GroupedGmm with an A prologue hook (stages non-TMA gathered A):
+        //    verifies `%rd_gath` is initialized inside `L_ROLE_AUX` for `staging.emit_settle`.
+        let gath_hooked = emit_grouped_gmm_ptx_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::GatheredRows,
+                    m: 20, n: 64, k: 64, groups: 2, accumulate: false, tiled_scales: false,
+                    persistent: true, uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 64,
+                    requested_stages: 2, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            b300_1,
+            GroupedCall {
+                hooks: Hooks {
+                    a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
+                    ..Hooks::default()
+                },
+                ..GroupedCall::default()
+            },
+        )
+        .unwrap();
+        let (gm_src, gm_out, gn, gk_d) = (16usize, 20usize, 64usize, 64usize);
+        let ga: Vec<f32> = (0..gm_src * gk_d).map(|i| r_bf16((((i * 3 + 2) % 9) as f32 - 4.0) * 0.125)).collect();
+        let gw: Vec<f32> = (0..2 * gn * gk_d).map(|i| r_bf16((((i * 5 + 1) % 7) as f32 - 3.0) * 0.125)).collect();
+        let goff: [u32; 3] = [0, 9, 18];
+        let ggath: Vec<i32> = (0..gm_out).map(|r| ((r * 5 + 3) % gm_src) as i32).collect();
+        let gsc: Vec<f32> = (0..gm_src).map(|r| 0.5 + (r % 4) as f32 * 0.25).collect();
+        let tw = gath_hooked.formal_abi.tma_expectations[0];
+        let gparams = [
+            ("p_a", ParamVal::Buf(0)),
+            ("tmap_w", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: 2, rows: gn as u32, cols: gk_d as u32, box_rows: tw.box_dim[1], box_cols: tw.box_dim[0], elem_bytes: 2 }), tw.swizzle)),
+            ("p_offsets", ParamVal::Buf(2)), ("p_gather", ParamVal::Buf(3)), ("p_out", ParamVal::Buf(4)),
+            ("p_groups", ParamVal::U32(2)), ("p_n", ParamVal::U32(gn as u32)), ("p_k", ParamVal::U32(gk_d as u32)),
+            ("p_m_src", ParamVal::U32(gm_src as u32)), ("p_m_out", ParamVal::U32(gm_out as u32)),
+            ("p_hook_a0", ParamVal::Buf(5)),
+        ];
+        let gres = run_ptx_grid(
+            &gath_hooked.ptx_text, [1, 1], gath_hooked.threads_per_block, gath_hooked.smem_bytes, &gparams,
+            vec![
+                bf16_bytes(&ga), bf16_bytes(&gw),
+                goff.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ggath.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                vec![0u8; gm_out * gn * 2],
+                gsc.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ],
+        );
+        let ggot = read_bf16s(&gres.buffers[4]);
+        for r in [0usize, 8, 9, 17] {
+            let grp = usize::from(r >= 9);
+            let sr = ggath[r] as usize;
+            for c in [0usize, 13, 63] {
+                let exp: f64 = (0..gk_d).map(|kk| f64::from(r_bf16(ga[sr * gk_d + kk] * gsc[sr])) * f64::from(gw[(grp * gn + c) * gk_d + kk])).sum();
+                let gv = f64::from(ggot[r * gn + c]);
+                assert!((gv - exp).abs() <= 2e-2 * exp.abs().max(1.0), "gathered hooked GMM ({r},{c}): {gv} vs {exp}");
+            }
+        }
+
+        // 4. Ampere/Ada grouped mma.sync (`build_gmm_mma_sync`, shared `emit_mma_sync_dbl_k_subtiles`
+        //    A/B register double-buffering across dense & grouped builders): verifies bank-1 ping-pong
+        //    `ldmatrix` loads (`%r_fa8`, `%r_fb2`) and exact `f64` accuracy across ragged groups.
+        for &(sm, out_dt, n_cols) in &[
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 128usize),
+            (TargetSm::Sm86, GemmOutputDType::F32, 64usize),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 88usize),
+        ] {
+            let mut f = NvidiaTargetFacts::for_sm(sm).unwrap();
+            f.multiprocessors = 2;
+            let (m_tot, k_dim) = (40usize, 64usize);
+            let offs: [u32; 4] = [0, 13, 13, 35];
+            let gspec = GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                    epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: m_tot as u32, n: n_cols as u32, k: k_dim as u32, groups: 3,
+                    accumulate: false, tiled_scales: false, persistent: true,
+                    uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 32,
+                    requested_stages: 3, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let gplanned = plan_grouped_gmm_called(gspec, f, GroupedCall::default()).unwrap();
+            let gk = emit_grouped_gmm_ptx_called(gspec, f, GroupedCall::default()).unwrap();
+            assert_eq!(gplanned.formal_abi.smem_bytes, gk.smem_bytes);
+            assert_eq!(gplanned.launch_plan.unwrap().smem_bytes, gk.smem_bytes);
+            let gstmts = gk.module.kernels[0].body.stmts().unwrap();
+            let (mut ld_a_banks, mut ld_b_banks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            let (mut mma_a_banks, mut mma_b_banks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            let (mut prev_a_ld, mut prev_b_ld): (Option<&[crate::codegen::inst::Reg]>, Option<&[crate::codegen::inst::Reg]>) = (None, None);
+            let (mut a_overlap, mut b_overlap) = (false, false);
+            for s in gstmts {
+                match s {
+                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 4 => {
+                        ld_a_banks.insert(dst.as_slice());
+                        prev_a_ld = Some(dst.as_slice());
+                    }
+                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 2 => {
+                        ld_b_banks.insert(dst.as_slice());
+                        prev_b_ld = Some(dst.as_slice());
+                    }
+                    PtxStmt::Op { inst: PtxInst::MmaSync { a, b, .. }, .. } => {
+                        mma_a_banks.insert(a.as_slice());
+                        mma_b_banks.insert(b.as_slice());
+                        if prev_a_ld.is_some_and(|p| p.iter().all(|r| !a.contains(r))) {
+                            a_overlap = true;
+                        }
+                        if prev_b_ld.is_some_and(|p| p.iter().all(|r| !b.contains(r))) {
+                            b_overlap = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                ld_a_banks.len() >= 4
+                    && ld_b_banks.len() >= 2
+                    && mma_a_banks == ld_a_banks
+                    && mma_b_banks == ld_b_banks
+                    && a_overlap
+                    && b_overlap,
+                "{sm:?} {out_dt:?} N={n_cols} grouped mma.sync must ping-pong disjoint A/B ldmatrix banks (a={} b={} ov={a_overlap}/{b_overlap})",
+                ld_a_banks.len(),
+                ld_b_banks.len(),
+            );
+            let ga: Vec<f32> = (0..m_tot)
+                .flat_map(|r| (0..k_dim).map(move |kk| r_bf16((((r * 17 + kk * 5 + 1) % 13) as f32 - 6.0) * 0.0625)))
+                .collect();
+            let gw: Vec<f32> = (0..3)
+                .flat_map(|g| (0..n_cols).flat_map(move |c| (0..k_dim).map(move |kk| r_bf16((((g * 31 + c * 7 + kk * 3 + 2) % 11) as f32 - 5.0) * 0.0625))))
+                .collect();
+            let gp = [
+                ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)), ("p_offsets", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)), ("p_groups", ParamVal::U32(3)),
+                ("p_n", ParamVal::U32(n_cols as u32)), ("p_k", ParamVal::U32(k_dim as u32)),
+                ("p_m_src", ParamVal::U32(m_tot as u32)), ("p_m_out", ParamVal::U32(m_tot as u32)),
+            ];
+            let gr = run_ptx_grid(
+                &gk.ptx_text, [grid_x_of(&gk), 1], gk.threads_per_block, gk.smem_bytes, &gp,
+                vec![
+                    bf16_bytes(&ga), bf16_bytes(&gw),
+                    offs.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![0xCDu8; m_tot * n_cols * (out_dt.element_bytes() as usize)],
+                ],
+            );
+            for r in [0usize, 12, 13, 34, 35, 39] {
+                let grp = if r < 13 { Some(0usize) } else if r < 35 { Some(2usize) } else { None };
+                for c in [0usize, 7, n_cols / 2, n_cols - 1] {
+                    let want = grp.map_or(0.0, |g| {
+                        (0..k_dim).map(|kk| f64::from(ga[r * k_dim + kk]) * f64::from(gw[(g * n_cols + c) * k_dim + kk])).sum()
+                    });
+                    let got = if matches!(out_dt, GemmOutputDType::Bf16) {
+                        f64::from(read_bf16s(&gr.buffers[3])[r * n_cols + c])
+                    } else {
+                        f64::from(read_f32s(&gr.buffers[3])[r * n_cols + c])
+                    };
+                    let tol = if matches!(out_dt, GemmOutputDType::Bf16) { 2e-2 } else { 2e-3 };
+                    assert!((got - want).abs() <= tol * want.abs().max(1.0), "gmm smem_v4 {sm:?} {out_dt:?} n={n_cols} ({r},{c}): {got} vs {want}");
+                }
+            }
+        }
+
+        // 5. Blackwell TGMM role-private param sinking: `p_dw`/`p_acc_in` stay out of pre-dispatch header.
+        let tgmm = emit_grouped_tgmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedTgmm, dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::F32, epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                    m: 256, n: 128, k: 128, groups: 2, accumulate: true, tiled_scales: false,
+                    persistent: true, uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
+                    requested_stages: 2, requested_splits: 1,
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            },
+            b300_1,
+        )
+        .unwrap();
+        let tstmts = tgmm.module.kernels[0].body.stmts().unwrap();
+        let tg_bar = tstmts
+            .iter()
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .expect("TGMM init bar.sync 0");
+        assert!(
+            !tstmts[..tg_bar].iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Param, addr, .. }, .. }
+                    if matches!(&addr.base, Operand::Symbol(sym) if matches!(sym.as_str(), "p_dw" | "p_acc_in"))
+            )),
+            "TGMM epilogue pointers must be sunk past init bar.sync 0 / role dispatch",
+        );
+
+        // 6. Vectorized `Launch::Finish` for `GemmEpilogue::ResidualAdd` across `Bf16` (ordered
+        //    2-split `ld.global.v2.b32` + `st.global.v2.b32`) and `F32` (1-plane `ld/st.global.v4.f32`).
+        for &(out_dt, det, want_vec) in &[
+            (GemmOutputDType::Bf16, true, 2usize),
+            (GemmOutputDType::F32, false, 4usize),
+        ] {
+            let (fm, fn_, fk) = (4usize, 16usize, 256usize);
+            let pair = emit_stage4_gemm_pair_for(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                        epilogue: GemmEpilogue::ResidualAdd, scale_mode: GemmScaleMode::None,
+                        gather_mode: GemmGatherMode::None, m: fm as u32, n: fn_ as u32, k: fk as u32,
+                        groups: 1, accumulate: false, tiled_scales: false, persistent: false,
+                        uses_pdl: false, uses_clc: false, accurate: false,
+                        requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 64,
+                        requested_stages: 2, requested_splits: 2,
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
+                },
+                b300_1,
+                Hooks::default(),
+                det,
+            )
+            .unwrap()
+            .expect("ResidualAdd split pair");
+            let fstmts = pair.finish.module.kernels[0].body.stmts().unwrap();
+            let v_loads = fstmts.iter().filter(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. }
+                    if dst.len() == want_vec
+            )).count();
+            let scalar_globs = fstmts.iter().filter(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() == 1
+            ) || matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 1
+            )).count();
+            let min_loads = if matches!(out_dt, GemmOutputDType::F32) { 2 } else { 1 };
+            assert!(
+                v_loads >= min_loads
+                    && scalar_globs == 0
+                    && fstmts.iter().any(|s| matches!(
+                        s,
+                        PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. }
+                            if src.len() == want_vec
+                    )),
+                "ResidualAdd finish {out_dt:?} det={det} must vectorize residual load+store (v_loads={v_loads}, scalar_globs={scalar_globs})",
+            );
+            let planes = if det { 2usize } else { 1usize };
+            let sums: Vec<f32> = (0..planes * fm * fn_)
+                .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.25)
+                .collect();
+            let res_vals: Vec<f32> = (0..fm * fn_)
+                .map(|i| {
+                    let v = (((i * 5 + 1) % 13) as f32 - 6.0) * 0.5;
+                    if matches!(out_dt, GemmOutputDType::Bf16) { r_bf16(v) } else { v }
+                })
+                .collect();
+            let res_buf = if matches!(out_dt, GemmOutputDType::Bf16) {
+                bf16_bytes(&res_vals)
+            } else {
+                res_vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+            };
+            let fgrid = [
+                fm as u32,
+                match pair.finish.formal_abi.grid_rules[1] {
+                    crate::codegen::abi::GridDimRule::Fixed(c) => c,
+                    _ => 1,
+                },
+            ];
+            let fr = run_ptx_grid(
+                &pair.finish.ptx_text,
+                fgrid,
+                pair.finish.threads_per_block,
+                pair.finish.smem_bytes,
+                &[
+                    ("p_sums", ParamVal::Buf(0)),
+                    ("p_residual", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m", ParamVal::U32(fm as u32)),
+                    ("p_n", ParamVal::U32(fn_ as u32)),
+                    ("p_k", ParamVal::U32(fk as u32)),
+                ],
+                vec![
+                    sums.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    res_buf,
+                    vec![0x55u8; fm * fn_ * usize::try_from(out_dt.element_bytes()).unwrap()],
+                ],
+            );
+            for i in 0..fm * fn_ {
+                let s = if det { sums[i] + sums[fm * fn_ + i] } else { sums[i] };
+                let sum_res = s + res_vals[i];
+                if matches!(out_dt, GemmOutputDType::Bf16) {
+                    assert_eq!(read_bf16s(&fr.buffers[2])[i], r_bf16(sum_res), "bf16 res finish idx={i}");
+                } else {
+                    assert_eq!(read_f32s(&fr.buffers[2])[i], sum_res, "f32 res finish idx={i}");
                 }
             }
         }

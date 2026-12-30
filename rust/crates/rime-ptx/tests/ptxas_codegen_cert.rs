@@ -662,6 +662,7 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 accumulate,
                 uses_pdl: false,
                 accurate: false,
+                deterministic: false,
             };
             kernels.push(("batched", emit_batched_gemm_ptx(batched).expect("batched")));
         }
