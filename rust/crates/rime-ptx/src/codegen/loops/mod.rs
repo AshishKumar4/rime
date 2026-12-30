@@ -390,30 +390,55 @@ enum Zone {
 
 impl Part {
     /// Evaluate equal pointwise or fold reads once, before any store, when several results
-    /// share a grid and fold contract (including multi-accumulator reductions via `Held`/`Beside`
-    /// offset remapping). Node indices, including starts embedded in addresses, belong to the
-    /// part that originally computed them.
+    /// share a grid and fold contract (including multi-stage multi-accumulator reductions via
+    /// stage-interleaved `Held`/`Beside` remapping). Node indices, including starts embedded in
+    /// addresses, belong to the part that originally computed them.
     fn together(parts: &[&Self]) -> Self {
         let first_fold_warp = parts[0].fold.as_ref().map(|f| f.joined.is_empty());
-        let fold = parts[0].fold.as_ref().map(|first| Fold {
-            dims: first.dims.clone(),
-            inits: Vec::new(),
-            next: Vec::new(),
-            joined: Vec::new(),
-            then: first.then.clone(),
-            stages: Vec::new(),
+        let mut held_maps: Vec<Vec<usize>> = parts
+            .iter()
+            .map(|p| vec![0; p.fold.as_ref().map_or(0, |f| f.inits.len())])
+            .collect();
+        let fold = parts[0].fold.as_ref().map(|first| {
+            let num_stages = first.stage_count();
+            let all_ranges: Vec<Vec<std::ops::Range<usize>>> = parts
+                .iter()
+                .map(|p| p.fold.as_ref().expect("matching fold").stage_ranges().expect("valid stages"))
+                .collect();
+            let mut merged_stages = Vec::with_capacity(num_stages);
+            let mut total = 0usize;
+            for s in 0..num_stages {
+                for (p, ranges) in all_ranges.iter().enumerate() {
+                    for h in ranges[s].clone() {
+                        held_maps[p][h] = total;
+                        total += 1;
+                    }
+                }
+                merged_stages.push(total);
+            }
+            if num_stages <= 1 {
+                merged_stages.clear();
+            }
+            Fold {
+                dims: first.dims.clone(),
+                inits: vec![0; total],
+                next: vec![0; total],
+                joined: if first.joined.is_empty() { Vec::new() } else { vec![0; total] },
+                then: first.then.clone(),
+                stages: merged_stages,
+            }
         });
         let mut joined = Self { dims: parts[0].dims.clone(), fold, ..Self::default() };
         let mut known = std::collections::HashMap::new();
-        for part in parts {
-            let held_offset = joined.fold.as_ref().map_or(0, |f| f.inits.len());
+        for (p, part) in parts.iter().enumerate() {
+            let held_map = &held_maps[p];
             let mut ids = Vec::with_capacity(part.nodes.len());
             for node in &part.nodes {
                 let mut next = node.clone();
                 let id = |i: usize| ids[i];
                 match &mut next {
                     Node::Const(..) | Node::Param(_) => {}
-                    Node::Held(h) | Node::Beside(h) => *h += held_offset,
+                    Node::Held(h) | Node::Beside(h) => *h = held_map[*h],
                     Node::Count(at) | Node::Load { at, .. } => *at = at.with_starts(&id),
                     Node::Start { of: a, .. } | Node::Unary(_, a) | Node::Convert(_, a) | Node::Bitcast(_, a) => *a = id(*a),
                     Node::Binary(_, a, b) | Node::Compare(_, a, b) => (*a, *b) = (id(*a), id(*b)),
@@ -430,9 +455,15 @@ impl Part {
                 debug_assert_eq!(dst_fold.dims, src_fold.dims);
                 debug_assert_eq!(dst_fold.then, src_fold.then);
                 debug_assert_eq!(first_fold_warp, Some(src_fold.joined.is_empty()));
-                dst_fold.inits.extend(src_fold.inits.iter().map(|&i| id(i)));
-                dst_fold.next.extend(src_fold.next.iter().map(|&i| id(i)));
-                dst_fold.joined.extend(src_fold.joined.iter().map(|&i| id(i)));
+                for (h, &i) in src_fold.inits.iter().enumerate() {
+                    dst_fold.inits[held_map[h]] = id(i);
+                }
+                for (h, &i) in src_fold.next.iter().enumerate() {
+                    dst_fold.next[held_map[h]] = id(i);
+                }
+                for (h, &i) in src_fold.joined.iter().enumerate() {
+                    dst_fold.joined[held_map[h]] = id(i);
+                }
             }
             joined.stores.extend(part.stores.iter().map(|store| Store {
                 at: store.at.with_starts(&id), of: id(store.of), when: store.when.map(id), ..store.clone()
@@ -812,8 +843,9 @@ impl Loops {
                 fa.dims == fb.dims
                     && fa.then == fb.then
                     && fa.joined.is_empty() == fb.joined.is_empty()
-                    && fa.stages.len() <= 1
-                    && fb.stages.len() <= 1
+                    && fa.stage_count() == fb.stage_count()
+                    && fa.stage_ranges().is_ok()
+                    && fb.stage_ranges().is_ok()
             }
             _ => false,
         }

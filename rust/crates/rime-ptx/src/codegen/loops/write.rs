@@ -653,18 +653,12 @@ fn paired_sincos(part: &Part, uses: &[u32]) -> Vec<bool> {
     mask.into_iter().map(|m| m == 3).collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CacheMode {
-    RecordFold,
-    ReplayFold,
-    ReplayThen,
-}
-
 /// Register cache carrying unrolled warp-fold loads (1-D or flattened multi-dim full-warp turns
-/// plus optional partial-warp tail turn) from stage 0 into later fold stages and/or a matching
-/// unrolled `then` epilogue (e.g. 1-launch Softmax `max -> sum_exp -> div`, LayerNorm
-/// `mean -> var -> norm`, or `[4, 64] <-> [256]`) so shared inputs are read from HBM once within
-/// the target SM's occupancy register budget.
+/// plus optional partial-warp tail turn) from their first fold stage into later fold stages and/or
+/// a matching unrolled `then` epilogue (e.g. 1-launch Softmax `max -> sum_exp -> div`, masked
+/// Softmax caching both `x` from stage 0 and `mask` from stage 1, LayerNorm `mean -> var -> norm`,
+/// or `[4, 64] <-> [256]`) so every reused input is read from HBM once within the SM's occupancy
+/// register budget.
 struct FoldCache {
     fold_first: usize,
     fold_len: usize,
@@ -676,12 +670,14 @@ struct FoldCache {
     full_turns: u64,
     tail_lanes: u64,
     turn: u64,
-    mode: CacheMode,
-    preissue_fold: bool,
-    preissue_replay: bool,
+    /// Active fold stage (`Some(s)`), or `None` when replaying inside the `then` epilogue.
+    stage_idx: Option<usize>,
+    preissue_stages: Vec<bool>,
     preissue_then: bool,
     cached_half_regs: u64,
-    allowed: HashSet<(usize, Index)>,
+    /// First fold stage `s` where each cached `(input, canonical_index)` is recorded; every later
+    /// stage (`> s`) and `then` (`stage_idx == None`) replays from `regs`.
+    first_stage: HashMap<(usize, Index), usize>,
     regs: HashMap<(u64, usize, Index, u64), String>,
 }
 
@@ -726,11 +722,15 @@ fn canonicalize_flat_index(
 
 impl FoldCache {
     fn canonicalize(&self, at: &Index) -> Index {
-        let (start, len, map) = match self.mode {
-            CacheMode::RecordFold | CacheMode::ReplayFold => (self.fold_first, self.fold_len, &self.fold_map),
-            CacheMode::ReplayThen => (self.then_first, self.then_len, &self.then_map),
+        let (start, len, map) = match self.stage_idx {
+            Some(_) => (self.fold_first, self.fold_len, &self.fold_map),
+            None => (self.then_first, self.then_len, &self.then_map),
         };
         canonicalize_flat_index(at, start, len, map, &self.flat_extents)
+    }
+
+    fn records_in_stage(&self, stage: usize) -> bool {
+        self.first_stage.values().any(|&s| s == stage)
     }
 }
 
@@ -1499,7 +1499,6 @@ impl<'a> Body<'a> {
         let tail_lanes = whole % WARP;
         let total_turns = full_turns + u64::from(tail_lanes > 0);
         let reg_budget = self.fold_reg_budget;
-        let fold_needs = needs_of(part, Some(fold_axis), Some(stages[0].start), cache_lanes);
         let mut mutated_in_place = vec![false; self.loops.inputs.len()];
         for &(out, inp) in &self.loops.in_place {
             if part.stores.iter().any(|s| s.output == out) {
@@ -1515,78 +1514,123 @@ impl<'a> Body<'a> {
         } else {
             Vec::new()
         };
-        let stage0_held = depends_on_held_from(part, stages[0].start);
-        let stage0_loads = fold_preissue_loads_for(part, &fold.next[stages[0].clone()], &stage0_held);
-        let mut fold_preissue_half_regs = 0u64;
-        let mut cacheable: HashMap<(usize, Index, bool), u64> = HashMap::new();
-        for &nth in &stage0_loads {
-            let per_turn = self.load_half_regs(nth, &fold_needs, cache_lanes);
-            fold_preissue_half_regs =
-                fold_preissue_half_regs.saturating_add(full_turns.saturating_mul(per_turn));
-            if let Node::Load { input, at } = &part.nodes[nth]
-                && !mutated_in_place[*input]
-                && !at.depends(&|atom| matches!(atom, Atom::Start(..)))
-                && at.depends(&|atom| matches!(atom, Atom::Dim(d) if *d >= fold_first && *d < fold_first + fold_len))
-            {
-                let canon = canonicalize_flat_index(at, fold_first, fold_len, &fold_map, &flat_extents);
-                cacheable.entry((*input, canon, fold_needs[nth].axis)).or_insert(per_turn);
+        let stage_plans: Vec<(Vec<Needs>, Vec<usize>)> = stages
+            .iter()
+            .map(|stage| {
+                let needs = needs_of(part, Some(fold_axis), Some(stage.start), cache_lanes);
+                let held_dep = depends_on_held_from(part, stage.start);
+                let loads = fold_preissue_loads_for(part, &fold.next[stage.clone()], &held_dep);
+                (needs, loads)
+            })
+            .collect();
+        let then_plan = has_then.then(|| {
+            let then_axis = then_first + then_len - 1;
+            let needs = needs_of(part, Some(then_axis), None, cache_lanes);
+            let loads = then_preissue_loads(part, then_roots, &needs);
+            (needs, loads)
+        });
+        // Track the first fold stage where each cacheable `(input, canon, axis)` load appears, and
+        // promote any candidate reused by a later fold stage or `then` into `promoted`.
+        let mut seen_candidate: HashMap<(usize, Index, bool), (usize, u64)> = HashMap::new();
+        let mut promoted: HashMap<(usize, Index), (usize, u64)> = HashMap::new();
+        for (s, (stage_needs, stage_loads)) in stage_plans.iter().enumerate() {
+            for &nth in stage_loads {
+                if let Node::Load { input, at } = &part.nodes[nth]
+                    && !mutated_in_place[*input]
+                    && !at.depends(&|atom| matches!(atom, Atom::Start(..)))
+                    && at.depends(&|atom| matches!(atom, Atom::Dim(d) if *d >= fold_first && *d < fold_first + fold_len))
+                {
+                    let canon = canonicalize_flat_index(at, fold_first, fold_len, &fold_map, &flat_extents);
+                    let axis = stage_needs[nth].axis;
+                    if let Some(&(first_s, per_turn)) = seen_candidate.get(&(*input, canon.clone(), axis)) {
+                        if first_s < s {
+                            promoted.entry((*input, canon)).or_insert((first_s, per_turn));
+                        }
+                    } else {
+                        let per_turn = self.load_half_regs(nth, stage_needs, cache_lanes);
+                        seen_candidate.insert((*input, canon, axis), (s, per_turn));
+                    }
+                }
             }
         }
-        let mut allowed: HashSet<(usize, Index)> = HashSet::new();
-        let mut allowed_costs: HashMap<(usize, Index), u64> = HashMap::new();
-        let mut collect_consumer_uncached = |loads: &[usize],
-                                             needs: &[Needs],
-                                             start: usize,
-                                             len: usize,
-                                             map: &[Index]|
-         -> u64 {
-            let mut uncached = 0u64;
-            for &nth in loads {
+        if let Some((then_needs, then_loads)) = &then_plan {
+            for &nth in then_loads {
+                if let Node::Load { input, at } = &part.nodes[nth]
+                    && !at.depends(&|atom| matches!(atom, Atom::Start(..)))
+                {
+                    let canon = canonicalize_flat_index(at, then_first, then_len, &then_map, &flat_extents);
+                    if let Some(&(first_s, per_turn)) = seen_candidate.get(&(*input, canon.clone(), then_needs[nth].axis)) {
+                        promoted.entry((*input, canon)).or_insert((first_s, per_turn));
+                    }
+                }
+            }
+        }
+        if promoted.is_empty() {
+            return None;
+        }
+        // Admit cached loads in deterministic `(first_stage, input, cost)` order within `reg_budget`
+        // so earlier-stage primary inputs are always prioritized and extra later-stage loads never
+        // disable Stage-0 caching.
+        let mut ordered: Vec<((usize, Index), usize, u64)> = promoted
+            .into_iter()
+            .map(|(key, (first_s, per_turn))| (key, first_s, total_turns.saturating_mul(per_turn)))
+            .collect();
+        ordered.sort_by_key(|(key, first_s, cost)| (*first_s, key.0, *cost));
+        let mut first_stage: HashMap<(usize, Index), usize> = HashMap::new();
+        let mut stage_cached_half_regs = vec![0u64; stages.len()];
+        let mut cached_half_regs = 0u64;
+        for (key, first_s, cost) in ordered {
+            let next_total = cached_half_regs.saturating_add(cost);
+            if next_total.div_ceil(2) <= reg_budget {
+                cached_half_regs = next_total;
+                stage_cached_half_regs[first_s] = stage_cached_half_regs[first_s].saturating_add(cost);
+                first_stage.insert(key, first_s);
+            }
+        }
+        if first_stage.is_empty() {
+            return None;
+        }
+        let mut preissue_stages = Vec::with_capacity(stages.len());
+        let mut prior_cached = 0u64;
+        for (s, (stage_needs, stage_loads)) in stage_plans.iter().enumerate() {
+            let mut stage_issued = 0u64;
+            for &nth in stage_loads {
                 if let Node::Load { input, at } = &part.nodes[nth] {
-                    let canon = canonicalize_flat_index(at, start, len, map, &flat_extents);
-                    if !at.depends(&|atom| matches!(atom, Atom::Start(..)))
-                        && let Some(&per_turn) = cacheable.get(&(*input, canon.clone(), needs[nth].axis))
-                    {
-                        allowed.insert((*input, canon.clone()));
-                        allowed_costs.entry((*input, canon)).or_insert(per_turn);
-                    } else {
-                        let per_turn = self.load_half_regs(nth, needs, cache_lanes);
+                    let replayed = !at.depends(&|atom| matches!(atom, Atom::Start(..))) && {
+                        let canon = canonicalize_flat_index(at, fold_first, fold_len, &fold_map, &flat_extents);
+                        first_stage.get(&(*input, canon)).is_some_and(|&fs| fs < s)
+                    };
+                    if !replayed {
+                        let per_turn = self.load_half_regs(nth, stage_needs, cache_lanes);
+                        stage_issued = stage_issued.saturating_add(full_turns.saturating_mul(per_turn));
+                    }
+                }
+            }
+            let preissue = full_turns > 1
+                && full_turns <= AHEAD
+                && stage_issued > 0
+                && prior_cached.saturating_add(stage_issued).div_ceil(2) <= reg_budget;
+            preissue_stages.push(preissue);
+            prior_cached = prior_cached.saturating_add(stage_cached_half_regs[s]);
+        }
+        let uncached_then_half_regs = if let Some((then_needs, then_loads)) = &then_plan {
+            let mut uncached = 0u64;
+            for &nth in then_loads {
+                if let Node::Load { input, at } = &part.nodes[nth] {
+                    let replayed = !at.depends(&|atom| matches!(atom, Atom::Start(..))) && {
+                        let canon = canonicalize_flat_index(at, then_first, then_len, &then_map, &flat_extents);
+                        first_stage.contains_key(&(*input, canon))
+                    };
+                    if !replayed {
+                        let per_turn = self.load_half_regs(nth, then_needs, cache_lanes);
                         uncached = uncached.saturating_add(full_turns.saturating_mul(per_turn));
                     }
                 }
             }
             uncached
-        };
-        let mut max_replay_uncached_half_regs = 0u64;
-        for stage in &stages[1..] {
-            let stage_needs = needs_of(part, Some(fold_axis), Some(stage.start), cache_lanes);
-            let stage_held = depends_on_held_from(part, stage.start);
-            let stage_loads = fold_preissue_loads_for(part, &fold.next[stage.clone()], &stage_held);
-            let stage_uncached =
-                collect_consumer_uncached(&stage_loads, &stage_needs, fold_first, fold_len, &fold_map);
-            max_replay_uncached_half_regs = max_replay_uncached_half_regs.max(stage_uncached);
-        }
-        let uncached_then_half_regs = if has_then {
-            let then_axis = then_first + then_len - 1;
-            let then_needs = needs_of(part, Some(then_axis), None, cache_lanes);
-            let then_loads = then_preissue_loads(part, then_roots, &then_needs);
-            collect_consumer_uncached(&then_loads, &then_needs, then_first, then_len, &then_map)
         } else {
             0
         };
-        let cached_half_regs: u64 = allowed
-            .iter()
-            .map(|key| total_turns.saturating_mul(allowed_costs[key]))
-            .fold(0u64, u64::saturating_add);
-        let cached_regs = cached_half_regs.div_ceil(2);
-        if cached_regs > reg_budget || allowed.is_empty() {
-            return None;
-        }
-        let preissue_fold = full_turns > 1 && full_turns <= AHEAD && fold_preissue_half_regs.div_ceil(2) <= reg_budget;
-        let preissue_replay = full_turns > 1
-            && full_turns <= AHEAD
-            && max_replay_uncached_half_regs > 0
-            && cached_half_regs.saturating_add(max_replay_uncached_half_regs).div_ceil(2) <= reg_budget;
         let preissue_then = has_then
             && full_turns > 1
             && full_turns <= AHEAD
@@ -1604,24 +1648,29 @@ impl<'a> Body<'a> {
                 full_turns,
                 tail_lanes,
                 turn: 0,
-                mode: CacheMode::RecordFold,
-                preissue_fold,
-                preissue_replay,
+                stage_idx: Some(0),
+                preissue_stages,
                 preissue_then,
                 cached_half_regs,
-                allowed,
+                first_stage,
                 regs: HashMap::new(),
             },
             cache_lanes,
         ))
     }
 
-    /// Assigns `0` to cached registers in `cache.regs` (all turns when `only_turn` is `None`, or a
-    /// single partial-warp tail turn on inactive lanes) to preserve strict CFG definite-assignment.
-    fn zero_init_fold_cache(&mut self, cache: &FoldCache, only_turn: Option<u64>) {
+    /// Assigns `0` to cached registers in `cache.regs` (all turns/stages when `None`, or a single
+    /// partial-warp tail turn recorded in `only_stage` on inactive lanes) to preserve strict CFG
+    /// definite-assignment.
+    fn zero_init_fold_cache(&mut self, cache: &FoldCache, only_turn: Option<u64>, only_stage: Option<usize>) {
         let mut regs: BTreeMap<&str, Bank> = BTreeMap::new();
-        for ((turn, input, _, _), reg) in &cache.regs {
+        for ((turn, input, canon, _), reg) in &cache.regs {
             if only_turn.is_some_and(|want| *turn != want) {
+                continue;
+            }
+            if let Some(want_stage) = only_stage
+                && cache.first_stage.get(&(*input, canon.clone())) != Some(&want_stage)
+            {
                 continue;
             }
             let ty = self.loops.inputs[*input].ty;
@@ -1694,14 +1743,14 @@ impl<'a> Body<'a> {
             self.needs = needs_of(part, self.axis, Some(0), 1);
             self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, 1);
             if let Some(cache) = &cache {
-                self.zero_init_fold_cache(cache, None);
+                self.zero_init_fold_cache(cache, None, None);
             }
             self.out.put(format!("{done}:"));
             self.known = before;
             self.fold_end(fold, stage, &banks, sums);
             self.needs = needs_of(part, self.axis, None, 1);
             if let Some(cache) = &mut cache {
-                cache.mode = CacheMode::ReplayThen;
+                cache.stage_idx = None;
                 cache.turn = 0;
             }
             self.stores(1, cache);
@@ -1717,7 +1766,7 @@ impl<'a> Body<'a> {
         let mut stage_regs: Vec<Vec<String>> = vec![Vec::new(); fold.inits.len()];
         for (s, stage) in stages.iter().enumerate() {
             if let Some(cache) = &mut self.fold_cache {
-                cache.mode = if s == 0 { CacheMode::RecordFold } else { CacheMode::ReplayFold };
+                cache.stage_idx = Some(s);
                 cache.turn = 0;
             }
             let (banks, sums) = self.fold_start(fold, stage.clone(), 1);
@@ -1745,14 +1794,14 @@ impl<'a> Body<'a> {
             self.set(stage_banks[h], &dst[0], &src[0]);
         }
         if let Some(cache) = &cache {
-            self.zero_init_fold_cache(cache, None);
+            self.zero_init_fold_cache(cache, None, None);
         }
         self.out.put(format!("{done}:"));
         self.known = before;
         self.held = stage_regs;
         self.needs = needs_of(part, self.axis, None, 1);
         if let Some(cache) = &mut cache {
-            cache.mode = CacheMode::ReplayThen;
+            cache.stage_idx = None;
             cache.turn = 0;
         }
         self.stores(1, cache);
@@ -1995,7 +2044,7 @@ impl<'a> Body<'a> {
         let cached = self
             .fold_cache
             .as_ref()
-            .filter(|c| c.mode == CacheMode::ReplayThen && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
+            .filter(|c| c.stage_idx.is_none() && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
             .map(|c| (c.full_turns, c.tail_lanes, c.preissue_then));
         if let Some((full_turns, tail_lanes, preissue)) = cached {
             let stride = WARP * lanes;
@@ -2378,16 +2427,12 @@ impl<'a> Body<'a> {
             let cached = self
                 .fold_cache
                 .as_ref()
-                .filter(|c| {
-                    matches!(c.mode, CacheMode::RecordFold | CacheMode::ReplayFold)
-                        && rest == 0
-                        && whole == c.full_turns * WARP + c.tail_lanes
-                })
-                .map(|c| {
-                    let pre = if c.mode == CacheMode::RecordFold { c.preissue_fold } else { c.preissue_replay };
-                    (c.mode == CacheMode::RecordFold, c.full_turns, c.tail_lanes, pre)
+                .and_then(|c| {
+                    let s = c.stage_idx?;
+                    (rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
+                        .then(|| (s, c.records_in_stage(s), c.full_turns, c.tail_lanes, c.preissue_stages[s]))
                 });
-            if let Some((recording, full_turns, tail_lanes, preissue)) = cached {
+            if let Some((stage_idx, recording, full_turns, tail_lanes, preissue)) = cached {
                 let start = self.index_op("mul.lo", &[lane, &lanes.to_string()]);
                 let at = self.copy(self.bank(), &start);
                 let stride = WARP * lanes;
@@ -2423,7 +2468,7 @@ impl<'a> Body<'a> {
                         self.out.put(format!("bra {done_tail};"));
                         self.out.put(format!("{else_tail}:"));
                         if let Some(cache) = self.fold_cache.take() {
-                            self.zero_init_fold_cache(&cache, Some(full_turns));
+                            self.zero_init_fold_cache(&cache, Some(full_turns), Some(stage_idx));
                             self.fold_cache = Some(cache);
                         }
                     }
@@ -2812,22 +2857,25 @@ impl<'a> Body<'a> {
         (self.out.op(Bank::B64, op, &[&address, &offset.unsigned_abs().to_string()]), 0)
     }
 
-    fn fold_cache_key(cache: &FoldCache, input: usize, at: &Index, step: u64) -> Option<(u64, usize, Index, u64)> {
+    fn fold_cache_entry(
+        cache: &FoldCache,
+        input: usize,
+        at: &Index,
+        step: u64,
+    ) -> Option<((u64, usize, Index, u64), usize)> {
         if at.depends(&|atom| matches!(atom, Atom::Start(..))) {
             return None;
         }
         let canon = cache.canonicalize(at);
-        if !cache.allowed.contains(&(input, canon.clone())) {
-            return None;
-        }
-        Some((cache.turn, input, canon, step))
+        let &first_s = cache.first_stage.get(&(input, canon.clone()))?;
+        Some(((cache.turn, input, canon, step), first_s))
     }
 
     /// The register with an element, or with its bits where it is a float of 16.
     fn load(&mut self, node: usize, input: usize, at: &Index, step: u64) -> String {
         if let Some(cache) = &self.fold_cache
-            && cache.mode != CacheMode::RecordFold
-            && let Some(key) = Self::fold_cache_key(cache, input, at, step)
+            && let Some((key, first_s)) = Self::fold_cache_entry(cache, input, at, step)
+            && cache.stage_idx.is_none_or(|cur| cur >= first_s)
             && let Some(reg) = cache.regs.get(&key)
         {
             return reg.clone();
@@ -2845,8 +2893,8 @@ impl<'a> Body<'a> {
             let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), step);
             let reg = self.load_element(ty, &place(&address, offset));
             if let Some(cache) = &mut self.fold_cache
-                && cache.mode == CacheMode::RecordFold
-                && let Some(key) = Self::fold_cache_key(cache, input, at, step)
+                && let Some((key, first_s)) = Self::fold_cache_entry(cache, input, at, step)
+                && cache.stage_idx == Some(first_s)
             {
                 cache.regs.insert(key, reg.clone());
             }
@@ -2861,8 +2909,8 @@ impl<'a> Body<'a> {
         for (at_step, element) in (first..).zip(elements) {
             self.know(known(at_step), &element);
             if let Some(cache) = &mut self.fold_cache
-                && cache.mode == CacheMode::RecordFold
-                && let Some(key) = Self::fold_cache_key(cache, input, at, at_step)
+                && let Some((key, first_s)) = Self::fold_cache_entry(cache, input, at, at_step)
+                && cache.stage_idx == Some(first_s)
             {
                 cache.regs.insert(key, element);
             }

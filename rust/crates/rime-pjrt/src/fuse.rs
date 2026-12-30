@@ -834,6 +834,51 @@ impl Open {
         Some(refs)
     }
 
+    /// Whether any `At` in `roots` transitively references a value in `targets` through
+    /// `self.known` or `self.starts`.
+    fn reaches_any(&self, roots: &[At], targets: &HashSet<Value>) -> bool {
+        let mut seen: HashSet<At> = HashSet::new();
+        let mut seen_starts: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<At> = roots.to_vec();
+        let push_starts = |idx: &Index, stack: &mut Vec<At>, seen_starts: &mut HashSet<usize>| {
+            let mut s_stack = idx.starts();
+            while let Some(s) = s_stack.pop() {
+                if !seen_starts.insert(s) {
+                    continue;
+                }
+                match &self.starts[s].0 {
+                    Start::Element(at) => stack.push(at.clone()),
+                    Start::Padded(inside) => s_stack.extend(inside.at.starts()),
+                }
+            }
+        };
+        while let Some(at) = stack.pop() {
+            if targets.contains(&at.0) {
+                return true;
+            }
+            if !seen.insert(at.clone()) {
+                continue;
+            }
+            for ix in &at.1 {
+                push_starts(ix, &mut stack, &mut seen_starts);
+            }
+            match self.known.get(&at) {
+                Some(Made::Same(from)) => stack.push(from.clone()),
+                Some(Made::Op(_, args)) => stack.extend(args.iter().cloned()),
+                Some(Made::Count(idx)) => push_starts(idx, &mut stack, &mut seen_starts),
+                Some(Made::Inside(insides, yes, no)) => {
+                    for inside in insides {
+                        push_starts(&inside.at, &mut stack, &mut seen_starts);
+                    }
+                    stack.push(yes.clone());
+                    stack.push(no.clone());
+                }
+                Some(Made::Held(_) | Made::Beside(_)) | None => {}
+            }
+        }
+        false
+    }
+
     /// Sub-part restricting own counter `axis` (`axis < self.dims.len()`) of `Open` to `[shift, shift + size)`.
     fn split_along(&self, axis: usize, shift: u64, size: u64) -> Self {
         let mut sub = self.clone();
@@ -2180,18 +2225,34 @@ impl Fuser<'_> {
                 let mut ofold = fold_part.fold.take().expect("fold present");
                 if chain_fold {
                     let k1 = ofold.inits.len();
+                    let parallel_stage0 = ofold.stages.len() <= 1 && {
+                        let ufold = use_part.fold.as_ref().expect("consumer fold present");
+                        let u0 = ufold.stages.first().copied().unwrap_or(ufold.inits.len());
+                        let stage0_roots: Vec<At> = ufold.inits[..u0]
+                            .iter()
+                            .chain(&ufold.next[..u0])
+                            .chain(&ufold.joined[..u0])
+                            .cloned()
+                            .collect();
+                        !use_part.reaches_any(&stage0_roots, &fold_result_set)
+                    };
                     let ufold = use_part.fold.take().expect("consumer fold present");
                     use_part.shift_held(k1);
-                    let mut stages = if ofold.stages.is_empty() {
-                        vec![k1]
+                    let stages = if parallel_stage0 {
+                        if ufold.stages.len() <= 1 {
+                            Vec::new()
+                        } else {
+                            ufold.stages.into_iter().map(|end| k1 + end).collect()
+                        }
                     } else {
-                        ofold.stages
+                        let mut stages = if ofold.stages.is_empty() { vec![k1] } else { ofold.stages };
+                        if ufold.stages.is_empty() {
+                            stages.push(k1 + ufold.inits.len());
+                        } else {
+                            stages.extend(ufold.stages.into_iter().map(|end| k1 + end));
+                        }
+                        stages
                     };
-                    if ufold.stages.is_empty() {
-                        stages.push(k1 + ufold.inits.len());
-                    } else {
-                        stages.extend(ufold.stages.into_iter().map(|end| k1 + end));
-                    }
                     ofold.inits.extend(ufold.inits);
                     ofold.next.extend(ufold.next);
                     ofold.joined.extend(ufold.joined);
