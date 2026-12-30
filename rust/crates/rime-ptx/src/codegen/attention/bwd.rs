@@ -13758,15 +13758,15 @@ fn emit_halves_tiles_bar(
     if meets_first {
         body.push(bar.into());
     }
-    let emit_read_pass = |body: &mut Vec<String>, pass: u32, chunks: u32, row_chunks: u32, col8_base: u32, label: &str| {
+    let emit_read_pass = |body: &mut Vec<String>, pass: u32, chunks: u32, row_chunks: u32, col8_base: Option<&str>, label: &str| {
         body.extend([
             format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
             format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
             format!("@%p_hf bra {label};"),
         ]);
         surface::emit_div_rem_const(body, ("%r_hf_r", "%r_hf_c"), "%r_hf_c", row_chunks);
-        if col8_base > 0 {
-            body.push(format!("add.u32 %r_hf_c, %r_hf_c, {col8_base};"));
+        if let Some(base_reg) = col8_base {
+            body.push(format!("add.u32 %r_hf_c, %r_hf_c, {base_reg};"));
         }
         for half in 0..2u32 {
             body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
@@ -13791,53 +13791,63 @@ fn emit_halves_tiles_bar(
         body.push(format!("{label}:"));
     };
     if per_atom {
-        // Per-atom in-place conversion: each 16-bit atom `k in 0..n` occupies exactly two contiguous FP32 atoms
-        // `[2k, 2k+2) * atom_tile_bytes`. Converting one atom at a time holds `1/n` the live registers (16 vs 64
-        // regs on Hopper D=256), writing `[hi_k, lo_k]` into `[2k, 2k+1]`, followed by minimal in-place block swaps
-        // to produce `[hi_0..hi_{n-1}, lo_0..lo_{n-1}]` at `(hi, lo)`.
+        // Per-atom in-place conversion in a rolled `.pragma "nounroll"` loop over `k in 0..n`:
+        // each 16-bit atom occupies two contiguous FP32 atoms `[2k, 2k+2) * atom_tile_bytes`, holding
+        // `1/n` live registers and preventing cross-atom address hoisting under tight `setmaxnreg` budgets,
+        // followed by minimal in-place block swaps to produce `[hi_0..hi_{n-1}, lo_0..lo_{n-1}]` at `(hi, lo)`.
         let v_atom_bytes = composed_atom_bytes(&halves);
         let num_v_atoms = composed_row_bytes(&halves) / v_atom_bytes;
         let v_atom_cols = cols / num_v_atoms;
         let atom_tile_bytes = rows * v_atom_bytes;
         let atom_chunks = rows * v_atom_cols / 8;
         let single_atom = cute_tile_layout(v_atom_bytes, v_swz, v_atom_bytes, rows, true);
-        for k in 0..num_v_atoms {
-            let col8_base = k * (v_atom_cols / 8);
-            for pass in 0..passes {
-                emit_read_pass(body, pass, atom_chunks, v_atom_cols / 8, col8_base, &format!("L_HALVES_RD_{tag}_{k}_{pass}"));
-            }
-            body.push(bar.into());
-            let hi_off = 2 * k * atom_tile_bytes;
-            let lo_off = (2 * k + 1) * atom_tile_bytes;
-            for pass in 0..passes {
-                let base = pass * 4;
-                body.extend([
-                    format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
-                    format!("setp.ge.u32 %p_hf, %r_hf_c, {atom_chunks};"),
-                    format!("@%p_hf bra L_HALVES_WR_{tag}_{k}_{pass};"),
-                ]);
-                surface::emit_div_rem_const(body, ("%r_hf_r", "%r_hf_c"), "%r_hf_c", v_atom_cols / 8);
-                body.push("shl.b32 %r_hf_col, %r_hf_c, 4;".into());
-                emit_composed_place(body, &single_atom, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
-                body.extend([
-                    format!(
-                        "st.shared.v4.b32 [%r_hf_addr + {hi_off}], {{%r_hf_hi{}, %r_hf_hi{}, %r_hf_hi{}, %r_hf_hi{}}};",
-                        base,
-                        base + 1,
-                        base + 2,
-                        base + 3
-                    ),
-                    format!(
-                        "st.shared.v4.b32 [%r_hf_addr + {lo_off}], {{%r_hf_lo{}, %r_hf_lo{}, %r_hf_lo{}, %r_hf_lo{}}};",
-                        base,
-                        base + 1,
-                        base + 2,
-                        base + 3
-                    ),
-                    format!("L_HALVES_WR_{tag}_{k}_{pass}:"),
-                ]);
-            }
+        body.extend([
+            "mov.u32 %r_hf_k, 0;".into(),
+            format!("L_HALVES_K_{tag}:"),
+            ".pragma \"nounroll\";".into(),
+            format!("mul.lo.u32 %r_hf_base, %r_hf_k, {};", v_atom_cols / 8),
+        ]);
+        for pass in 0..passes {
+            emit_read_pass(body, pass, atom_chunks, v_atom_cols / 8, Some("%r_hf_base"), &format!("L_HALVES_RD_{tag}_{pass}"));
         }
+        body.extend([
+            bar.into(),
+            format!("mul.lo.u32 %r_hf_base, %r_hf_k, {};", 2 * atom_tile_bytes),
+            format!("add.u32 %r_hf_base, {src}, %r_hf_base;"),
+        ]);
+        for pass in 0..passes {
+            let base = pass * 4;
+            body.extend([
+                format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
+                format!("setp.ge.u32 %p_hf, %r_hf_c, {atom_chunks};"),
+                format!("@%p_hf bra L_HALVES_WR_{tag}_{pass};"),
+            ]);
+            surface::emit_div_rem_const(body, ("%r_hf_r", "%r_hf_c"), "%r_hf_c", v_atom_cols / 8);
+            body.push("shl.b32 %r_hf_col, %r_hf_c, 4;".into());
+            emit_composed_place(body, &single_atom, ("%r_hf_addr", "%r_hf_base"), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+            body.extend([
+                format!(
+                    "st.shared.v4.b32 [%r_hf_addr], {{%r_hf_hi{}, %r_hf_hi{}, %r_hf_hi{}, %r_hf_hi{}}};",
+                    base,
+                    base + 1,
+                    base + 2,
+                    base + 3
+                ),
+                format!(
+                    "st.shared.v4.b32 [%r_hf_addr + {atom_tile_bytes}], {{%r_hf_lo{}, %r_hf_lo{}, %r_hf_lo{}, %r_hf_lo{}}};",
+                    base,
+                    base + 1,
+                    base + 2,
+                    base + 3
+                ),
+                format!("L_HALVES_WR_{tag}_{pass}:"),
+            ]);
+        }
+        body.extend([
+            "add.u32 %r_hf_k, %r_hf_k, 1;".into(),
+            format!("setp.lt.u32 %p_hf, %r_hf_k, {num_v_atoms};"),
+            format!("@%p_hf bra L_HALVES_K_{tag};"),
+        ]);
         // Permute `[hi_0, lo_0, ..., hi_{n-1}, lo_{n-1}]` in-place to `[hi_0..hi_{n-1}, lo_0..lo_{n-1}]`.
         let n = num_v_atoms as usize;
         let mut cur: Vec<usize> = (0..n).flat_map(|k| [k, n + k]).collect();
@@ -13878,7 +13888,7 @@ fn emit_halves_tiles_bar(
     let chunks = rows * cols / 8;
     // Phase 1: read all fp32 chunks out of `src` into per-pass registers before overwriting `src` in-place.
     for pass in 0..passes {
-        emit_read_pass(body, pass, chunks, cols / 8, 0, &format!("L_HALVES_RD_{tag}_{pass}"));
+        emit_read_pass(body, pass, chunks, cols / 8, None, &format!("L_HALVES_RD_{tag}_{pass}"));
     }
     // Barrier ensures every thread finished reading fp32 `src` before in-place `(dhi, dlo)` stores begin.
     body.push(bar.into());
@@ -13924,7 +13934,7 @@ fn halves_registers(spec: &AttentionCodegenSpec, threads: u32) -> Vec<PtxRegDecl
         PtxRegDecl::named(PtxType::B32, &["%r_ga0", "%r_ga1", "%r_ga2", "%r_ga3", "%r_gb0", "%r_gb1"]),
         PtxRegDecl::bank(PtxType::B32, "%r_hf_hi", 4 * passes),
         PtxRegDecl::bank(PtxType::B32, "%r_hf_lo", 4 * passes),
-        PtxRegDecl::named(PtxType::U32, &["%r_gk", "%r_hf_c", "%r_hf_r", "%r_hf_col", "%r_hf_addr", "%r_hf_atom", "%r_dhi_addr", "%r_dlo_addr"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_gk", "%r_hf_k", "%r_hf_base", "%r_hf_c", "%r_hf_r", "%r_hf_col", "%r_hf_addr", "%r_hf_atom", "%r_dhi_addr", "%r_dlo_addr"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_hf"]),
         PtxRegDecl::named(PtxType::F32, &["%f_gx0", "%f_gx1", "%f_gh0", "%f_gh1"]),
         PtxRegDecl::bank(PtxType::F32, "%f_hf", 8),
