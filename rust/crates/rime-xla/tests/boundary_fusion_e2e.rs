@@ -3959,8 +3959,8 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
     //    (c) Unclamped `Convert -> F8E5M2` is declined (never saturating `±Inf` to `±57344`),
     //        while clamped `Clamp(-57344, x, 57344) -> Convert(f8_e5m2)` is admitted.
     {
-        // 7a-i. Live compiled `rime.row_norm_fwd(bf16) -> Convert(bf16 -> f8_e4m3fn)` vs
-        //       explicitly clamped `Clamp(-448, y, 448) -> Convert(bf16 -> f8_e4m3fn)`.
+        // 7a-i. Live compiled `rime.row_norm_fwd(bf16) -> Convert(bf16 -> f8_e4m3fn) -> Convert(f32)`
+        //       vs explicitly clamped `Clamp(-448, y, 448) -> Convert(bf16 -> f8_e4m3fn) -> Convert(f32)`.
         let (rows, cols) = (1u64, 32u64);
         let mut weights = vec![1.0f32; cols as usize];
         weights[0] = 512.0;
@@ -3998,26 +3998,30 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
                 norm_out[0]
             };
             let fp8 = add_node(&mut g, Op::Convert, vec![pre_cvt], vec![Shape::new(FusionDtype::F8E4M3Fn, [rows, cols])])[0];
-            g.outputs = vec![fp8, norm_out[1]];
-            let plan = rewrite_graph_admitted(&g, target, &opts).expect("norm -> fp8 hook");
-            let [rep] = &plan.replacements[..] else { panic!("norm->fp8 clamped={clamped}: {plan:?}") };
+            let out_f32 = add_node(&mut g, Op::Convert, vec![fp8], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
+            g.outputs = vec![out_f32, norm_out[1]];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect("norm -> fp8 -> f32 hook");
+            let [rep] = &plan.replacements[..] else { panic!("norm->fp8->f32 clamped={clamped}: {plan:?}") };
             let launches = compile_admitted_replacement(target, rep);
             let outs = run_compiled_launch(
                 &launches[0],
                 vec![bf16_bytes(&x_unit), bf16_bytes(&weights)],
-                &[cols as usize, 4],
+                &[(cols as usize) * 4, 4],
             );
-            let got = &outs[0];
+            let got: Vec<f32> = outs[0]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
             if clamped {
-                assert_eq!(got[0], 0x7e, "clamped +512 must saturate to +448 (0x7e)");
-                assert_eq!(got[1], 0xfe, "clamped -512 must saturate to -448 (0xfe)");
+                assert_eq!(got[0], 448.0, "clamped +512 must saturate to +448.0");
+                assert_eq!(got[1], -448.0, "clamped -512 must saturate to -448.0");
             } else {
-                assert_eq!(got[0] & 0x7f, 0x7f, "unclamped +512 must overflow to E4M3Fn NaN, got 0x{:02x}", got[0]);
-                assert_eq!(got[1] & 0x7f, 0x7f, "unclamped -512 must overflow to E4M3Fn NaN, got 0x{:02x}", got[1]);
+                assert!(got[0].is_nan(), "unclamped +512 must overflow to E4M3Fn NaN, got {}", got[0]);
+                assert!(got[1].is_nan(), "unclamped -512 must overflow to E4M3Fn NaN, got {}", got[1]);
             }
-            assert_eq!(got[2], 0x7e, "464.0 RNE tie must round to 448.0 (0x7e)");
-            assert_eq!(got[3], 0x7e, "448.0 must stay 448.0 (0x7e)");
-            assert_eq!(got[4], 0x38, "1.0 must stay 1.0 (0x38)");
+            assert_eq!(got[2], 448.0, "464.0 RNE tie must round to 448.0");
+            assert_eq!(got[3], 448.0, "448.0 must stay 448.0");
+            assert_eq!(got[4], 1.0, "1.0 must stay 1.0");
         }
 
         // 7a-ii. `rms_split_fusion` (`rime.row_norm_fwd(bf16) -> Convert(f8_e4m3fn) -> Op::Dot`)
