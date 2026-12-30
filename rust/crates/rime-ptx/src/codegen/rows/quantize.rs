@@ -360,7 +360,7 @@ fn plan_block_quantize_single_inner(
             ret_specs: &mut ret_specs,
         };
         let rows_ext = Extent::of(0, row_dim);
-        let cols_ext = Extent { arg: 0, dim: col_dim, div: parts_u16 };
+        let cols_ext = Extent::divided(0, col_dim, parts_u16);
         declare_sides(&mut tables, prog, RowHookRole::Formed, rows_ext, cols_ext)?;
     }
 

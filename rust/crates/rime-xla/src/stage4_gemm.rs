@@ -1456,9 +1456,12 @@ fn build_gemm_plan(
                     );
                     let is_w_only = scale_mode.is_weight_only();
                     // The gather table after the offsets and the scales the mode reads: blockwise FP8's rows' and
-                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two; parted
-                    // weight-only (`b_parts == 2`) carries `sfb1` immediately after `sfb`.
-                    let gather_op_idx = past + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
+                    // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`), block-scaled inputs' `(sfA, sfw0, [sfw1])`,
+                    // or weight-only `(sfb0, [sfb1])` (`b_parts == 2` carries the second half's scales immediately
+                    // after the first's).
+                    let gather_op_idx = past + if is_bs_in {
+                        5usize + past
+                    } else if matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                         5usize
                     } else if is_w_only {
                         4usize + past
@@ -3491,6 +3494,68 @@ mod tests {
                 let mut bad = decoded.clone();
                 bad.first = true;
                 assert!(bad.encode().is_err());
+            }
+        }
+
+        // Plain `b_parts = 2` block-scaled NVFP4/MXFP8 `rime.grouped_gmm` (`w0, w1` + `sfw0, sfw1`
+        // -> `[M, 2I]`) with `gathered_rows`, `first`, and `[M]`/`[G]`/`[G]`/`[2I]` epilogue hook.
+        let split_hook = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let mut b = Builder::new(1);
+            let acc = b.lane(0).unwrap();
+            let rs = b.side(HookDtype::F32, Index::ROW).unwrap();
+            let ts0 = b.side(HookDtype::F32, Index { group: true, row: Axis::Broadcast, col: Axis::Broadcast }).unwrap();
+            let ts1 = b.side(HookDtype::F32, Index { group: true, row: Axis::Broadcast, col: Axis::Broadcast }).unwrap();
+            let sel = b.side(HookDtype::F32, Index::COL).unwrap();
+            let diff = b.binary(Binary::Sub, ts1, ts0).unwrap();
+            let step = b.binary(Binary::Mul, sel, diff).unwrap();
+            let gts = b.binary(Binary::Add, ts0, step).unwrap();
+            let sc = b.binary(Binary::Mul, rs, gts).unwrap();
+            let y = b.binary(Binary::Mul, acc, sc).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        for (scale_mode, code_dt, sf_dt, k_codes, k_blks) in [
+            ("nvfp4", Dtype::U8, Dtype::F8E4M3Fn, 256u64, 32u64),
+            ("mxfp8", Dtype::F8E4M3Fn, Dtype::F8E8M0Fnu, 512u64, 16u64),
+        ] {
+            for m_out in [32u64, 1024u64] {
+                let (plan_resp, compiled) = plan_and_compile(
+                    COMPOSITE_GROUPED_GMM,
+                    b300,
+                    vec![
+                        tensor(code_dt, &[m_out, k_codes], false),       // 0: A
+                        tensor(code_dt, &[16, 128, k_codes], false),     // 1: w0 [E=16, I=128, K/div]
+                        tensor(code_dt, &[16, 128, k_codes], false),     // 2: w1
+                        tensor(Dtype::S32, &[9], false),                 // 3: offsets [G+1=9]
+                        tensor(sf_dt, &[m_out, k_blks], false),          // 4: sfA
+                        tensor(sf_dt, &[16, 128, k_blks], false),        // 5: sfw0
+                        tensor(sf_dt, &[16, 128, k_blks], false),        // 6: sfw1
+                        tensor(Dtype::S32, &[m_out], false),             // 7: gather
+                        tensor(Dtype::F32, &[m_out], false),             // 8: row_scale[M]
+                        tensor(Dtype::F32, &[8], false),                 // 9: ts_w0[G]
+                        tensor(Dtype::F32, &[8], false),                 // 10: ts_w1[G]
+                        tensor(Dtype::F32, &[256], false),               // 11: col_sel[2I]
+                        tensor(Dtype::S32, &[1], false),                 // 12: first
+                    ],
+                    vec![tensor(Dtype::Bf16, &[m_out, 256], false)],
+                    vec![
+                        ("b_layout".into(), AttrValue::Str("nk".into())),
+                        ("b_parts".into(), AttrValue::I64(2)),
+                        ("scale_mode".into(), AttrValue::Str(scale_mode.into())),
+                        ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                        ("output_dtype".into(), AttrValue::Str("bfloat16".into())),
+                        ("hook".into(), AttrValue::Str(split_hook.clone())),
+                        ("first".into(), AttrValue::Bool(true)),
+                    ],
+                    false,
+                );
+                let decoded = Stage4GemmPlan::decode(&plan_resp.backend_config).unwrap();
+                assert_eq!((decoded.b_parts, decoded.req.n, decoded.req.groups, decoded.first), (2, 256, 8, true));
+                assert_eq!(Stage4GemmPlan::decode(&decoded.encode().unwrap()).unwrap(), decoded);
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(6)));
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(11)));
+                assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(12)));
             }
         }
     }

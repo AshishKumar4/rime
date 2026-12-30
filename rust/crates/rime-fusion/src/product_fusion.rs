@@ -3266,7 +3266,7 @@ fn score_existing_saved_seconds(
     (saved > 0.0).then_some(saved)
 }
 
-/// Validates block-scaled `(sfa, sfb)` operands at `operands[idx..idx+2]`, returning
+/// Validates block-scaled `(sfa, sfb0, [sfb1])` operands starting at `operands[idx]`, returning
 /// `(input_tiled_scales, next_idx)`.
 fn parse_block_scaled_operands(
     graph: &Graph,
@@ -3274,6 +3274,7 @@ fn parse_block_scaled_operands(
     idx: usize,
     scale_mode: GemmScaleMode,
     sfb_rank_delta: usize,
+    b_parts: u8,
 ) -> Option<(bool, usize)> {
     let sfa_sh = graph.value_shape(*operands.get(idx)?);
     let sfb_sh = graph.value_shape(*operands.get(idx + 1)?);
@@ -3290,7 +3291,10 @@ fn parse_block_scaled_operands(
     if sfa_sh.rank() != expected_sfa_rank || sfb_sh.rank() != expected_sfa_rank + sfb_rank_delta {
         return None;
     }
-    Some((tiled, idx + 2))
+    if b_parts == 2 && graph.value_shape(*operands.get(idx + 2)?) != sfb_sh {
+        return None;
+    }
+    Some((tiled, idx + 1 + usize::from(b_parts)))
 }
 
 /// Validates optional epilogue tensor/column scale operands at `operands[idx..]`, returning `next_idx`.
@@ -3719,7 +3723,14 @@ fn try_fuse_existing_product(
     }
     let scale_mode = common.scale_mode;
     let tiled_scales_attr = common.tiled_scales_attr;
-    if launch_opts.b_parts == 2 && !epilogue.is_gated_packed() {
+    let is_bs_in = matches!(
+        scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    if launch_opts.b_parts == 2
+        && !epilogue.is_gated_packed()
+        && !(grouped && matches!(epilogue, GemmEpilogue::Plain) && is_bs_in)
+    {
         return None;
     }
     let past = usize::from(launch_opts.b_parts) - 1;
@@ -3739,11 +3750,6 @@ fn try_fuse_existing_product(
     let bare_out_dtype = validate_explicit_output_dtype(common.explicit_output_dtype, out_sh.dtype)?;
     let (read_a_owned, read_b_owned, mma_dtype) =
         resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
-
-    let is_bs_in = matches!(
-        scale_mode,
-        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
-    );
     let raw_k = if mma_dtype.is_block_scaled_fp4() && a_sh.dtype == Dtype::U8 {
         a_sh.dims.get(1)?.checked_mul(2)?
     } else {
@@ -3804,7 +3810,7 @@ fn try_fuse_existing_product(
             .is_some_and(|cols| cols != n_raw && cols == n_raw.div_ceil(128));
     } else if is_bs_in {
         let (tiled, next_idx) = parse_block_scaled_operands(
-            graph, &node.operands, idx, scale_mode, usize::from(grouped),
+            graph, &node.operands, idx, scale_mode, usize::from(grouped), launch_opts.b_parts,
         )?;
         launch_opts.input_tiled_scales = tiled;
         idx = next_idx;
@@ -4079,7 +4085,7 @@ fn try_fuse_grouped_tgmm(
         } else {
             a_sh.dims[1]
         };
-        let (tiled, next_idx) = parse_block_scaled_operands(graph, &node.operands, idx, scale_mode, 0)?;
+        let (tiled, next_idx) = parse_block_scaled_operands(graph, &node.operands, idx, scale_mode, 0, 1)?;
         input_tiled_scales = tiled;
         idx = next_idx;
         (m_val, a_sh.dims[0], b_sh.dims[0])

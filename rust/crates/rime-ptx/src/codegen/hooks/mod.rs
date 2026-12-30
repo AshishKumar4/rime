@@ -281,51 +281,78 @@ impl Index {
     }
 }
 
-/// One of a family's extents as its own buffers state it: dimension `dim` of argument `arg`, over `div`
-/// (a gated pair's output columns half its matrix's).
+/// One of a family's extents as its own buffers state it: dimension `dim` of argument `arg`, scaled
+/// by `mul / div` (e.g., `1 / 2` for a gated pair's halved output columns, or `2 / 1` for a plain
+/// two-part B whose concatenated output has `2 * W.dims[1]` columns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Extent {
     pub arg: u8,
     pub dim: u8,
+    pub mul: u16,
     pub div: u16,
+}
+
+const fn reduce_extent_ratio(num: u16, den: u16) -> (u16, u16) {
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    (num / a, den / a)
 }
 
 impl Extent {
     pub const fn of(arg: u8, dim: u8) -> Self {
-        Self { arg, dim, div: 1 }
+        Self { arg, dim, mul: 1, div: 1 }
+    }
+
+    pub const fn divided(arg: u8, dim: u8, div: u16) -> Self {
+        Self { arg, dim, mul: 1, div }
+    }
+
+    pub const fn scaled(arg: u8, dim: u8, mul: u16, div: u16) -> Self {
+        Self { arg, dim, mul, div }
     }
 
     /// The extent itself as a formal dimension.
     pub const fn whole(self) -> DimConstraint {
         let (arg, dim) = (self.arg, self.dim);
-        match self.div {
-            1 => DimConstraint::EqArgDim { arg, dim },
-            div => DimConstraint::DivArgDim { arg, dim, div },
+        let (mul, div) = reduce_extent_ratio(self.mul, self.div);
+        match (mul, div) {
+            (1, 1) => DimConstraint::EqArgDim { arg, dim },
+            (1, d) => DimConstraint::DivArgDim { arg, dim, div: d },
+            (m, d) => DimConstraint::MulDivArgDim { arg, dim, mul: m, div: d },
         }
     }
 
     /// Its runs of `span`, each one value (`ceil(extent / span)`): none where the ABI states no such divisor
-    /// (`div * span` past 16 bits).
+    /// (`div * span` past 16 bits, or an unreduced numerator `> 1`).
     pub fn runs(self, span: u16) -> Option<DimConstraint> {
         let (arg, dim) = (self.arg, self.dim);
-        match span {
-            1 => Some(self.whole()),
-            span => Some(DimConstraint::CeilDivArgDim { arg, dim, div: self.div.checked_mul(span)? }),
+        if span == 1 {
+            return Some(self.whole());
         }
-    }
-
-    /// `count` contiguous parts of this extent (`count * (arg_dim / div)`), reduced by `gcd(count, div)`.
-    pub const fn parts(self, count: u16) -> Option<DimConstraint> {
-        if count == 0 || self.div == 0 {
+        let den = self.div.checked_mul(span)?;
+        let (mul, div) = reduce_extent_ratio(self.mul, den);
+        if mul != 1 {
             return None;
         }
-        let (mut a, mut b) = (count, self.div);
-        while b != 0 {
-            let r = a % b;
-            a = b;
-            b = r;
+        Some(match div {
+            1 => DimConstraint::EqArgDim { arg, dim },
+            d => DimConstraint::CeilDivArgDim { arg, dim, div: d },
+        })
+    }
+
+    /// `count` contiguous parts of this extent (`count * mul * arg_dim / div`), reduced by gcd.
+    pub const fn parts(self, count: u16) -> Option<DimConstraint> {
+        if count == 0 || self.mul == 0 || self.div == 0 {
+            return None;
         }
-        let (mul, div) = (count / a, self.div / a);
+        let Some(num) = self.mul.checked_mul(count) else {
+            return None;
+        };
+        let (mul, div) = reduce_extent_ratio(num, self.div);
         let (arg, dim) = (self.arg, self.dim);
         Some(match (mul, div) {
             (1, 1) => DimConstraint::EqArgDim { arg, dim },
@@ -1633,7 +1660,7 @@ mod tests {
         let specs_div = program
             .side_specs(
                 Extent::of(0, 0),
-                Extent { arg: 0, dim: 1, div: 4 },
+                Extent::divided(0, 1, 4),
                 DimConstraint::AnyPos,
             )
             .unwrap();

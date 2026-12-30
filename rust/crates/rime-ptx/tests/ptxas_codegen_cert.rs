@@ -4747,6 +4747,74 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         &mut report,
                     );
                 }
+                if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                    use rime_ptx::codegen::hooks::{Axis as HAxis, Binary as HBinary, Builder as HBuilder, Dtype as HDtype, Index as HIndex};
+                    let mut hb = HBuilder::new(1);
+                    let acc = hb.lane(0).unwrap();
+                    let rs = hb.side(HDtype::F32, HIndex::ROW).unwrap();
+                    let ts0 = hb.side(HDtype::F32, HIndex { group: true, row: HAxis::Broadcast, col: HAxis::Broadcast }).unwrap();
+                    let ts1 = hb.side(HDtype::F32, HIndex { group: true, row: HAxis::Broadcast, col: HAxis::Broadcast }).unwrap();
+                    let sel = hb.side(HDtype::F32, HIndex { group: false, row: HAxis::Broadcast, col: HAxis::EACH }).unwrap();
+                    let d = hb.binary(HBinary::Sub, ts1, ts0).unwrap();
+                    let st = hb.binary(HBinary::Mul, sel, d).unwrap();
+                    let gts = hb.binary(HBinary::Add, ts0, st).unwrap();
+                    let sc = hb.binary(HBinary::Mul, rs, gts).unwrap();
+                    let y = hb.binary(HBinary::Mul, acc, sc).unwrap();
+                    hb.output(y, HDtype::Bf16).unwrap();
+                    let bparts_hook = hb.finish().unwrap();
+                    let facts_bs = NvidiaTargetFacts::for_sm(sm).unwrap();
+                    for (tag, dt, scale_mode, m_rows, req_tm, req_tn, tiled_in) in [
+                        ("gmm_nvfp4_bparts2_wasa", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 64u32, 16u32, 128u32, true),
+                        ("gmm_nvfp4_bparts2_std", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 4096u32, 128u32, 128u32, true),
+                        ("gmm_nvfp4_bparts2_2cta", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 4096u32, 256u32, 256u32, true),
+                        ("gmm_mxfp8_bparts2_std", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 4096u32, 128u32, 128u32, false),
+                    ] {
+                        let k_bp = emit_grouped_gmm_ptx_called(
+                            GroupedGemmSpec {
+                                target_sm: sm,
+                                req: GemmPlanRequest {
+                                    kind: GemmKernelKind::GroupedGmm,
+                                    dtype: dt,
+                                    output_dtype: GemmOutputDType::Bf16,
+                                    epilogue: GemmEpilogue::Plain,
+                                    scale_mode,
+                                    gather_mode: GemmGatherMode::GatheredRows,
+                                    m: m_rows,
+                                    n: 1024,
+                                    k: 2048,
+                                    groups: 128,
+                                    persistent: true,
+                                    requested_tile_m: req_tm,
+                                    requested_tile_n: req_tn,
+                                    requested_tile_k: 128,
+                                    ..base_req
+                                },
+                                b_kn: false,
+                                b_parts: 2,
+                                epilogue_scales: GemmEpilogueScales::default(),
+                                input_tiled_scales: tiled_in,
+                                round_pre_act: false,
+                            },
+                            facts_bs,
+                            GroupedCall {
+                                hooks: Hooks { epilogue: Some(&bparts_hook), ..Hooks::default() },
+                                first: true,
+                                scatter: false,
+                                shared_matrix: false,
+                            },
+                        )
+                        .unwrap();
+                        check_clean_cubin(
+                            tag,
+                            &k_bp,
+                            sm,
+                            &k_bp.module.kernels[0].name,
+                            ptxas,
+                            &scratch,
+                            &mut report,
+                        );
+                    }
+                }
                 for (tag, dt, scale_mode, tiled_in) in [
                     ("tgmm_mxfp8_tiled", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true),
                     ("tgmm_nvfp4_tiled", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, true),

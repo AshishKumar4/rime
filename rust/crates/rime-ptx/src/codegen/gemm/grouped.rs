@@ -263,6 +263,7 @@ pub(crate) fn emit_gmm_tma_atoms(
     m_reg: &str,
     n_reg: &str,
     g_reg: &str,
+    b_map: &str,
     (up_map, up_rows): (&str, &str),
     bar_reg: &str,
     a_bytes: u32,
@@ -290,7 +291,7 @@ pub(crate) fn emit_gmm_tma_atoms(
             b_swz,
             tile_k,
             rows_b,
-            "%rd_tmap_w",
+            b_map,
             b_base_reg,
             n_reg,
             k_reg,
@@ -336,7 +337,7 @@ pub(crate) fn emit_gmm_tma_atoms(
             };
             let dst1 = format!("[{b_base_reg} + {}]", b_off + seg_bytes);
             body.push(format!(
-                "cp.async.bulk.tensor.3d.{scope} {dst0}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}]{tail};"
+                "cp.async.bulk.tensor.3d.{scope} {dst0}, [{b_map}, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}]{tail};"
             ));
             body.push(format!(
                 "cp.async.bulk.tensor.3d.{scope} {dst1}, [{up_map}, {{{k_reg}, %r_bcol_u, {g_reg}}}], [{bar_reg}]{tail};"
@@ -344,9 +345,9 @@ pub(crate) fn emit_gmm_tma_atoms(
         } else if swiglu_b_segments == 4 {
             let q_bytes = (rows_b / 4) * atom_bytes;
             for (sidx, row_r, map) in [
-                (0u32, n_reg, "%rd_tmap_w"),
+                (0u32, n_reg, b_map),
                 (1, "%r_bcol_u", up_map),
-                (2, "%r_bcol_g1", "%rd_tmap_w"),
+                (2, "%r_bcol_g1", b_map),
                 (3, "%r_bcol_u1", up_map),
             ] {
                 let off = b_off + sidx * q_bytes;
@@ -366,7 +367,7 @@ pub(crate) fn emit_gmm_tma_atoms(
                 format!("[{b_base_reg} + {b_off}]")
             };
             body.push(format!(
-                "cp.async.bulk.tensor.3d.{scope} {b_dst}, [%rd_tmap_w, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}]{tail};"
+                "cp.async.bulk.tensor.3d.{scope} {b_dst}, [{b_map}, {{{k_reg}, {n_reg}, {g_reg}}}], [{bar_reg}]{tail};"
             ));
         }
     }
@@ -651,7 +652,7 @@ fn build_gmm_abi_and_params(
         let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
         params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        if spec.input_tiled_scales {
+        let sfb_spec = if spec.input_tiled_scales {
             let k_scale_tiles =
                 DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
@@ -667,8 +668,7 @@ fn build_gmm_abi_and_params(
                 ],
                 same_dtype_as_arg: None,
             });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
+            FormalBufferSpec {
                 dtype_mask: sf_mask,
                 rank: Some(5),
                 dims: [
@@ -679,9 +679,14 @@ fn build_gmm_abi_and_params(
                     DimConstraint::Fixed(16),
                 ],
                 same_dtype_as_arg: None,
-            });
+            }
         } else {
             let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
+            let sfb_n = if parted {
+                DimConstraint::EqArgDim { arg: 1, dim: w_n_dim }
+            } else {
+                eq_n
+            };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
                 dtype_mask: sf_mask,
@@ -689,21 +694,32 @@ fn build_gmm_abi_and_params(
                 dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, k_blocks, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
+            FormalBufferSpec {
                 dtype_mask: sf_mask,
                 rank: Some(3),
                 dims: [
                     DimConstraint::EqArgDim { arg: 1, dim: 0 },
-                    eq_n,
+                    sfb_n,
                     k_blocks,
                     d_any,
                     d_any,
                 ],
                 same_dtype_as_arg: None,
-            });
-        }
+            }
+        };
+        let sfb0_idx = arg_specs.len() as u8;
+        param_roles.push(FormalParamRole::DeviceArg(sfb0_idx));
+        arg_specs.push(sfb_spec);
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
+        if parted {
+            params.push(PtxParam { name: "p_sfb1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            arg_specs.push(FormalBufferSpec {
+                same_dtype_as_arg: Some(sfb0_idx),
+                ..sfb_spec
+            });
+            scalar_rules.push(ScalarParamRule::Any);
+        }
     }
 
     let gather_arg_idx = arg_specs.len() as u8;
@@ -852,7 +868,7 @@ fn build_gmm_abi_and_params(
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M_out, N_out]` and the groups.
         let rows = Extent::of(if has_gather { gather_arg_idx } else { 0 }, 0);
-        let cols = Extent { arg: 1, dim: w_n_dim, div: halved };
+        let cols = Extent::scaled(1, w_n_dim, if !is_gated && parted { 2 } else { 1 }, halved);
         hooked.declare_epilogue(
             &mut declared,
             Extents { rows, cols, groups },
@@ -1312,6 +1328,7 @@ fn build_gmm_hopper(
             "%r_arow",
             "%r_bcol",
             gw,
+            "%rd_tmap_w",
             tma_up(spec.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
             bar,
             a_bytes,
@@ -2823,6 +2840,7 @@ fn build_gmm_mma_sync(
                 "%r_arow",
                 "%r_bcol",
                 gw,
+                "%rd_tmap_w",
                 tma_up(spec.b_parts, "%rd_tmap_w", "%rd_tmap_w1"),
                 pbar,
                 a_region,
@@ -4127,6 +4145,15 @@ pub fn plan_grouped_gmm_called(
         if is_weight_only
             && spec.b_parts == 2
             && (!req.epilogue.is_gated_packed() || !super::plan::is_weight_only_tcgen05(req, *plan))
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        if is_block_scaled_in
+            && spec.b_parts == 2
+            && (!matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                || !matches!(req.epilogue, GemmEpilogue::Plain)
+                || !req.n.is_multiple_of(2)
+                || !(req.n / 2).is_multiple_of(plan.tile_n))
         {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
