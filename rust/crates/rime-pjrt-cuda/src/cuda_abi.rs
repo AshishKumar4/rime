@@ -340,6 +340,7 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
     ))]
     while j < dims.len() {
         let d = dims[j];
+        let limit = u64::MAX / d;
         proof! {
             assert(dims@.take((j + 1) as int).drop_last() =~= dims@.take(j as int));
             assert(dims@.take((j + 1) as int).last() == d);
@@ -353,11 +354,21 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
             ;
             lemma_product_prefix_le(dims@, (j + 1) as int);
             lemma_mul_le_monotone(p_next, dims_product_spec(dims@), elem_bytes as nat);
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(u64::MAX as int, d as int);
+            assert(
+                (acc > limit ==> (acc as nat) * (d as nat) > u64::MAX as nat)
+                    && (acc <= limit ==> (acc as nat) * (d as nat) <= u64::MAX as nat)
+            ) by (nonlinear_arith)
+                requires
+                    d > 0,
+                    u64::MAX as int == (d as int) * (limit as int) + (u64::MAX as int) % (d as int),
+                    0 <= (u64::MAX as int) % (d as int) < d as int,
+            ;
         }
-        let Some(v) = acc.checked_mul(d) else {
+        if acc > limit {
             return None;
-        };
-        acc = v;
+        }
+        acc *= d;
         j += 1;
     }
     proof! {
