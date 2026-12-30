@@ -13912,6 +13912,42 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         c_fsfu.workspace
     );
 
+    //    (b2) Even a SINGLE F32 `Exp` consumer after an independent `Op::Barrier` fence must not
+    //         sink past the fence (`is_sfu` returns directly on failed safety checks).
+    let mut m_f1 = Maker::new(207351);
+    let f1x = m_f1.param(Element::F32, &[32, 256]);
+    let f1w = m_f1.param(Element::F32, &[32, 256]);
+    let f1side = m_f1.param(Element::F32, &[32, 256]);
+    let f1exp = m_f1.op(0, Op::Unary(Unary::Exp), &[f1x], (Element::F32, &[32, 256]));
+    let f1bar = m_f1.op(0, Op::Barrier, &[f1side], (Element::F32, &[32, 256]));
+    let f1y = m_f1.op(0, Op::Binary(Binary::Multiply), &[f1exp, f1w], (Element::F32, &[32, 256]));
+    let (c_f1, f_f1, w_f1) = both_on(&m_f1.returns(&[f1y, f1bar]), &mut Random(207352), B200);
+    near(&f_f1, &w_f1, &c_f1);
+    assert!(
+        c_f1.workspace >= 32 * 256 * 4,
+        "single F32 Exp consumer after an independent fence must stay before the fence; workspace={} B",
+        c_f1.workspace
+    );
+
+    //    (b3) Axis-0 column reduction `[256, 16] -> sum[16] -> exp[16] -> broadcast[16, 256] * w`
+    //         picks `!shared` in `fold_plan` (unit-stride output rows), so `exp[16]` must stay
+    //         folded with `sum` rather than amplifying 256x into `[16, 256]`.
+    let mut m_col = Maker::new(207353);
+    let col_x = m_col.param(Element::F32, &[256, 16]);
+    let col_w = m_col.param(Element::F32, &[16, 256]);
+    let col_sum = m_col.reduce(0, col_x, &[0], Binary::Add, 0);
+    let col_exp = m_col.op(0, Op::Unary(Unary::Exp), &[col_sum], (Element::F32, &[16]));
+    let col_exp_b = m_col.op(0, Op::Broadcast { dims: vec![0] }, &[col_exp], (Element::F32, &[16, 256]));
+    let col_y = m_col.op(0, Op::Binary(Binary::Multiply), &[col_exp_b, col_w], (Element::F32, &[16, 256]));
+    let (c_col, f_col, w_col) = both_on(&m_col.returns(&[col_y]), &mut Random(207354), B200);
+    near(&f_col, &w_col, &c_col);
+    assert_eq!(
+        launch_names(&c_col),
+        vec!["loops", "loops"],
+        "axis-0 !shared fold epilogue exp[16] must stay in the reduction launch rather than amplifying 256x; got {:?}",
+        launch_names(&c_col)
+    );
+
     //    (c) Returned output after a workspace producer with an intervening GEMM must NOT hoist
     //        past the GEMM (would extend the dead workspace producer across the GEMM).
     let mut m_ret = Maker::new(207343);
@@ -13963,6 +13999,39 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         2,
         "y = sin(Slice(big)) must not hoist across intervening GEMM and extend big; got {:?}",
         launch_names(&c_tr)
+    );
+
+    //    (d2) Earlier non-loop GEMM consumer of a light intermediate (`H = x * x [256, 256]`,
+    //         `A = GEMM(H, u)`, `s = Slice(H) [32, 256]`, `y = sin(s)`, intervening `B = GEMM2`,
+    //         `z = y * scale`, `C = GEMM(y, v)`): pre-indexed `pre_needed` marks `H` materialized
+    //         before `A` is reached in the reverse walk so `y` does not sink past `B` and pin `H`.
+    let mut m_eh = Maker::new(207355);
+    let eh_x = m_eh.param(Element::Bf16, &[256, 256]);
+    let eh_u = m_eh.param(Element::Bf16, &[256, 256]);
+    let eh_u2 = m_eh.param(Element::Bf16, &[256, 256]);
+    let eh_v2 = m_eh.param(Element::Bf16, &[256, 256]);
+    let eh_v = m_eh.param(Element::Bf16, &[256, 128]);
+    let eh_scale = m_eh.param(Element::Bf16, &[32, 256]);
+    let eh_h = m_eh.op(0, Op::Binary(Binary::Multiply), &[eh_x, eh_x], (Element::Bf16, &[256, 256]));
+    m_eh.program.no_fusion.insert(eh_h);
+    let eh_a = m_eh.op(0, Op::Dot(rdot.clone()), &[eh_h, eh_u], (Element::Bf16, &[256, 256]));
+    let eh_s = m_eh.op(
+        0,
+        Op::Slice { start: vec![0, 0], stride: vec![1, 1] },
+        &[eh_h],
+        (Element::Bf16, &[32, 256]),
+    );
+    let eh_y = m_eh.op(0, Op::Unary(Unary::Sine), &[eh_s], (Element::Bf16, &[32, 256]));
+    let eh_b = m_eh.op(0, Op::Dot(rdot.clone()), &[eh_u2, eh_v2], (Element::Bf16, &[256, 256]));
+    let eh_z = m_eh.op(0, Op::Binary(Binary::Multiply), &[eh_y, eh_scale], (Element::Bf16, &[32, 256]));
+    let eh_c = m_eh.op(0, Op::Dot(rdot.clone()), &[eh_y, eh_v], (Element::Bf16, &[32, 128]));
+    let (c_eh, f_eh, w_eh) = both_on(&m_eh.returns(&[eh_a, eh_b, eh_z, eh_c]), &mut Random(207356), B200);
+    near(&f_eh, &w_eh, &c_eh);
+    let eh_loops = launch_names(&c_eh).into_iter().filter(|&n| n == "loops").count();
+    assert!(
+        eh_loops >= 3,
+        "y = sin(Slice(H)) must not sink past intervening GEMM B when earlier GEMM A forces H stored; got {:?}",
+        launch_names(&c_eh)
     );
 
     //    (e) Donated alias zero-copy preservation:

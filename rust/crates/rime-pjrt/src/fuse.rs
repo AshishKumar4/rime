@@ -86,6 +86,7 @@ type At = (Value, Vec<Index>);
 type Place<'a> = dyn Fn(&[Index], &[Index]) -> Vec<Vec<Index>> + 'a;
 
 /// Loops that become one kernel.
+#[derive(Clone)]
 struct Group {
     parts: Vec<Open>,
     results: Vec<Value>,
@@ -177,17 +178,34 @@ struct Reduction {
     inputs: usize,
 }
 
+/// Single-output `Op::Reduce` provenance for checking actual `fold_plan` eligibility on
+/// elementwise fold epilogues (`rsqrt(sum(x^2)/N + eps)`).
+#[derive(Clone, PartialEq, Eq)]
+struct ReduceSource {
+    result: Value,
+    input: Value,
+    init: Value,
+    kept: Vec<usize>,
+    dims: Vec<usize>,
+    over: Vec<u64>,
+    input_rank: usize,
+}
+
 impl Reduction {
     /// The extents of the inputs' dimensions `dims`.
     fn size(&self, dims: &[usize]) -> Vec<u64> {
         dims.iter().map(|dim| self.input[*dim]).collect()
     }
 
+    fn place_one(rank: usize, kept: &[usize], dims: &[usize], at: &[Index], turn: &[Index]) -> Vec<Index> {
+        let mut own = vec![Index::default(); rank];
+        kept.iter().zip(at).chain(dims.iter().zip(turn)).for_each(|(dim, at)| own[*dim].clone_from(at));
+        own
+    }
+
     /// Where the element of each input is, by the counters of its loop, `at`, and of its fold, `turn`.
     fn place(&self, at: &[Index], turn: &[Index]) -> Vec<Vec<Index>> {
-        let mut own = vec![Index::default(); self.input.len()];
-        self.kept.iter().zip(at).chain(self.dims.iter().zip(turn)).for_each(|(dim, at)| own[*dim].clone_from(at));
-        vec![own; self.inputs]
+        vec![Self::place_one(self.input.len(), &self.kept, &self.dims, at, turn); self.inputs]
     }
 }
 
@@ -1387,67 +1405,123 @@ impl Fuser<'_> {
             rev_pos: 0,
             makes: HashMap::new(),
             fold_source: HashMap::new(),
+            pre_needed: HashSet::new(),
+            use_counts: HashMap::new(),
             splats,
             fuser: self,
         };
-        let nodes = work.iter().filter_map(|work| if let Doing::Node(node) = &work.doing { Some(node) } else { None });
         let mut makes: Vec<(Value, Making)> = Vec::new();
-        let mut fold_source: HashMap<Value, (Value, u64)> = HashMap::new();
-        for node in nodes {
-            if let (Op::Reduce { .. }, &[result]) = (&node.op, &node.results[..])
-                && let Some(&in0) = node.operands.first()
-            {
-                let res_count = pass.shape(result).count() as u64;
-                let in_count = pass.shape(in0).count() as u64;
-                if res_count > 0 && in_count > res_count && in_count.is_multiple_of(res_count) {
-                    fold_source.insert(result, (result, in_count / res_count));
-                }
-            } else if let &[result] = &node.results[..]
-                && !pass.is_tensor(node)
-                && {
-                    let sh = pass.shape(result);
-                    is_cheap(&node.op)
-                        || is_sfu(&node.op, sh.element)
-                        || matches!(node.op, Op::Convert | Op::Bitcast)
-                }
-            {
-                let res_count = pass.shape(result).count();
-                let mut src: Option<(Value, u64)> = None;
-                let mut ok = true;
-                for &op_v in &node.operands {
-                    let op_count = pass.shape(op_v).count();
-                    if op_count > res_count {
-                        ok = false;
-                        break;
+        let mut fold_source: HashMap<Value, ReduceSource> = HashMap::new();
+        let mut pre_needed: HashSet<Value> = results.iter().copied().collect();
+        let mut use_counts: HashMap<Value, usize> = HashMap::new();
+        for &r in &results {
+            *use_counts.entry(r).or_default() += 1;
+        }
+        for item in &work {
+            match &item.doing {
+                Doing::Node(node) if !pass.is_tensor(node) && !matches!(node.op, Op::Barrier) => {
+                    for &op_v in &node.operands {
+                        *use_counts.entry(op_v).or_default() += 1;
                     }
-                    if let Some(&s) = fold_source.get(&op_v) {
-                        if op_count != res_count || src.is_some_and(|prev| prev != s) {
-                            ok = false;
-                            break;
+                    if matches!(node.op, Op::Place(Space::Device)) {
+                        pre_needed.extend(&node.results);
+                    }
+                    if let (Op::Reshape | Op::Bitcast | Op::BitcastBytes, [source], [result]) =
+                        (&node.op, &node.operands[..], &node.results[..])
+                        && (matches!(node.op, Op::BitcastBytes)
+                            || pass.shape(*source).element == Element::C128
+                            || pass.shape(*result).element == Element::C128
+                            || (matches!(node.op, Op::Reshape)
+                                && pass.shape(*source).element != pass.shape(*result).element))
+                    {
+                        pre_needed.insert(*source);
+                    }
+                    if let (Op::Reduce { dims, .. }, &[input, init], &[result]) =
+                        (&node.op, &node.operands[..], &node.results[..])
+                    {
+                        let in_dims = &pass.shape(input).dims;
+                        let kept: Vec<usize> = (0..in_dims.len()).filter(|d| !dims.contains(d)).collect();
+                        let over: Vec<u64> = dims.iter().map(|&d| in_dims[d]).collect();
+                        if over.iter().copied().product::<u64>() > 0 {
+                            fold_source.insert(
+                                result,
+                                ReduceSource {
+                                    result,
+                                    input,
+                                    init,
+                                    kept,
+                                    dims: dims.clone(),
+                                    over,
+                                    input_rank: in_dims.len(),
+                                },
+                            );
                         }
-                        src = Some(s);
+                    } else if let &[result] = &node.results[..]
+                        && preserves_element_index(&node.op)
+                        && {
+                            let sh = pass.shape(result);
+                            is_cheap(&node.op)
+                                || is_sfu(&node.op, sh.element)
+                                || matches!(node.op, Op::Convert | Op::Bitcast)
+                        }
+                    {
+                        let res_count = pass.shape(result).count();
+                        let mut src: Option<&ReduceSource> = None;
+                        let mut ok = true;
+                        for &op_v in &node.operands {
+                            let op_count = pass.shape(op_v).count();
+                            if op_count > res_count {
+                                ok = false;
+                                break;
+                            }
+                            if let Some(s) = fold_source.get(&op_v) {
+                                if op_count != res_count || src.is_some_and(|prev| prev != s) {
+                                    ok = false;
+                                    break;
+                                }
+                                src = Some(s);
+                            }
+                        }
+                        if ok && let Some(s) = src.cloned() {
+                            fold_source.insert(result, s);
+                        }
+                    }
+                    let reindexes = !preserves_element_index(&node.op);
+                    let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op);
+                    for &value in &node.results {
+                        let making = if light {
+                            Making::Light { operands: node.operands.clone(), reindexes }
+                        } else if is_root(&node.op) {
+                            Making::Stored
+                        } else {
+                            Making::Heavy { operands: node.operands.clone(), reindexes }
+                        };
+                        makes.push((value, making));
                     }
                 }
-                if ok && let Some(s) = src {
-                    fold_source.insert(result, s);
+                Doing::Node(node) => {
+                    for &op_v in &node.operands {
+                        *use_counts.entry(op_v).or_default() += 1;
+                    }
+                    if matches!(node.op, Op::Barrier) {
+                        pre_needed.extend(&item.reads);
+                    }
+                    for &value in &node.results {
+                        makes.push((value, Making::Stored));
+                    }
                 }
-            }
-            let reindexes = !preserves_element_index(&node.op);
-            let tensor = pass.is_tensor(node);
-            let light = !tensor && (is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op));
-            for &value in &node.results {
-                let making = if light {
-                    Making::Light { operands: node.operands.clone(), reindexes }
-                } else if tensor || is_root(&node.op) {
-                    Making::Stored
-                } else {
-                    Making::Heavy { operands: node.operands.clone(), reindexes }
-                };
-                makes.push((value, making));
+                _ => {
+                    for &r in &item.reads {
+                        *use_counts.entry(r).or_default() += 1;
+                        pre_needed.insert(r);
+                    }
+                }
             }
         }
         pass.makes.extend(makes);
         pass.fold_source = fold_source;
+        pass.pre_needed = pre_needed;
+        pass.use_counts = use_counts;
         // A view of an offloaded bank is a base and indices. Preserve all
         // those dependencies at a barrier without copying a slice into a
         // second host allocation just to bring it back to the device.
@@ -3334,8 +3408,13 @@ struct Pass<'f, 'p> {
     rev_pos: usize,
     /// How each value that a node of the frame computes is made: see [`Making`].
     makes: HashMap<Value, Making>,
-    /// Single-reduce source `(reduce_result, over_count)` for elementwise fold-epilogue chains.
-    fold_source: HashMap<Value, (Value, u64)>,
+    /// Single-reduce source for elementwise fold-epilogue chains.
+    fold_source: HashMap<Value, ReduceSource>,
+    /// Values pre-indexed as forced into memory by any non-loop consumer (including earlier ones
+    /// not yet reached during the reverse walk), barrier, or layout-changing bitcast.
+    pre_needed: HashSet<Value>,
+    /// Forward consumer count per value across the frame (used to detect multi-use heavy boundaries).
+    use_counts: HashMap<Value, usize>,
     /// 0-D scalar splat constant bytes for O(1) neutral-initializer checks on parallel reductions.
     splats: &'f mut HashMap<Value, Vec<u8>>,
 }
@@ -3994,7 +4073,8 @@ impl Pass<'_, '_> {
     }
 
     /// Collects transitive stored leaves reachable from `roots` through non-stored operations
-    /// (stopping at `needed`, `Making::Stored`, or unknown values). Returns `(leaves, visited,
+    /// (stopping at `needed`, pre-indexed non-loop reads `pre_needed`, `Making::Stored`, multi-use
+    /// `Making::Heavy` materialization boundaries, or unknown values). Returns `(leaves, visited,
     /// reindexed_roots)` where `reindexed_roots` holds viewed roots reachable through at least one
     /// non-coordinate-preserving unvisited op (`reindexes == true`).
     fn trace_operand_leaves(&self, roots: &[Value]) -> (Vec<Value>, HashSet<Value>, HashSet<Value>) {
@@ -4012,14 +4092,26 @@ impl Pass<'_, '_> {
             if reindexed {
                 reindexed_roots.insert(self.fuser.views.viewed(value).0);
             }
-            if self.needed.contains(&value) {
+            if self.needed.contains(&value) || self.pre_needed.contains(&value) {
                 if leaf_seen.insert(value) {
                     leaves.push(value);
                 }
                 continue;
             }
             match self.makes.get(&value) {
-                Some(Making::Light { operands, reindexes } | Making::Heavy { operands, reindexes }) => {
+                Some(Making::Light { operands, reindexes }) => {
+                    let next_reindexed = reindexed || *reindexes;
+                    for &op_v in operands {
+                        stack.push((op_v, next_reindexed));
+                    }
+                }
+                Some(Making::Heavy { operands, reindexes }) => {
+                    if self.use_counts.get(&value).copied().unwrap_or(0) > 1 {
+                        if leaf_seen.insert(value) {
+                            leaves.push(value);
+                        }
+                        continue;
+                    }
                     let next_reindexed = reindexed || *reindexes;
                     for &op_v in operands {
                         stack.push((op_v, next_reindexed));
@@ -4219,50 +4311,45 @@ impl Pass<'_, '_> {
         !is_cheap(&node.op) || !self.light(&node.operands)
     }
 
-    /// Whether `value` is an elementwise epilogue of an un-needed `Op::Reduce` whose fold will
-    /// inline into every asking consumer part (hoisting `value` out of `then` so each element
-    /// evaluates once per reduced row rather than once per broadcast element).
+    /// Whether `node`'s result is an elementwise epilogue of an un-needed `Op::Reduce` whose
+    /// actual [`Self::fold_within_part_plan`] (`fold_plan`, `MOST_BUFFERS`, `!split`, warp-shared
+    /// `then`) succeeds on every asking consumer part so the fold will inline and hoist `node` out
+    /// of `then` (1× per reduced row rather than once per broadcast element).
     fn is_hoistable_fold_epilogue(
         &self,
-        value: Value,
+        node: &Node,
         asked: &[(usize, usize, Vec<Index>)],
         of: &Shape,
     ) -> bool {
-        let Some(&(src_reduce, over_count)) = self.fold_source.get(&value) else {
+        let Some(src) = self.fold_source.get(&node.results[0]) else {
             return false;
         };
-        if self.needed.contains(&src_reduce)
-            || self.asked.contains_key(&src_reduce)
-            || self.shape(src_reduce).count() != of.count()
+        if self.needed.contains(&src.result)
+            || self.asked.contains_key(&src.result)
+            || self.shape(src.result).count() != of.count()
         {
             return false;
         }
+        let count: u64 = src.over.iter().product();
+        let inputs = [src.input];
+        let inits = [src.init];
+        let place = |at: &[Index], turn: &[Index]| {
+            vec![Reduction::place_one(src.input_rank, &src.kept, &src.dims, at, turn)]
+        };
         let mut total_rows = 0u64;
         for (group, part, at) in asked {
-            let open = &self.groups[*group].parts[*part];
-            if open.fold.is_some() {
-                return false;
-            }
-            let rows = open.moved_by(at).last().map_or(0, |dim| dim + 1);
-            let Some(own_steps) = open.dims[..rows]
+            let asks = &self.groups[*group].asks;
+            let extra = node
+                .operands
                 .iter()
-                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                .filter(|v| **v != src.result && !asks.contains(v))
+                .count();
+            let Some((_, _, _, steps, _)) =
+                self.fold_within_part_plan((*group, *part, at), (&inputs, &inits), &src.over, &place, count, extra)
             else {
                 return false;
             };
-            let Some(after) = open.dims[rows..]
-                .iter()
-                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-            else {
-                return false;
-            };
-            if after > 1
-                && !warp_fold_unsplit_limit(self.fuser.parallel, over_count, own_steps)
-                    .is_some_and(|limit| over_count <= limit && after <= limit)
-            {
-                return false;
-            }
-            let Some(next_total) = total_rows.checked_add(own_steps) else {
+            let Some(next_total) = total_rows.checked_add(steps) else {
                 return false;
             };
             total_rows = next_total;
@@ -4353,15 +4440,23 @@ impl Pass<'_, '_> {
             asks_by_part.entry((*group, *part)).or_default().push(at.as_slice());
         }
         let once_each = asks_by_part.len() == asked.len();
-        let safe_asks = || {
+        let operands_safe = || {
             let (_, visited, _) = self.trace_operand_leaves(&node.operands);
             !visited.iter().any(|&v| {
-                self.updated_in_frame.contains(&self.fuser.views.is(v))
-                    || self.updated_in_frame.contains(&self.fuser.views.viewed(v).0)
-            }) && asks_by_part.keys().all(|&(group, _)| {
-                self.groups[group].updates.is_none()
-                    && self.group_fence_epoch[group] == self.fences_seen
+                let canon = self.fuser.views.is(v);
+                let root = self.fuser.views.viewed(v).0;
+                asks_by_part.keys().any(|&(group, _)| {
+                    let rev = self.group_rev_pos[group];
+                    self.earliest_update_rev.get(&canon).is_some_and(|&u| u > rev)
+                        || self.earliest_update_rev.get(&root).is_some_and(|&u| u > rev)
+                })
             })
+        };
+        let same_fence = || asks_by_part.keys().all(|&(group, _)| self.group_fence_epoch[group] == self.fences_seen);
+        let safe_asks = || {
+            same_fence()
+                && asks_by_part.keys().all(|&(group, _)| self.groups[group].updates.is_none())
+                && operands_safe()
         };
         let all_bijective = || {
             asks_by_part.iter().all(|(&(group, part), part_asks)| {
@@ -4369,18 +4464,21 @@ impl Pass<'_, '_> {
             })
         };
         // Unify SFU classification (`Divide`, `Exp`, `Exp2`, `Log`, `Log2`, `Logistic`, `Tanh`,
-        // `Sqrt`, `Rsqrt`, `Sine`, `Cosine` on f32/f16/bf16) before cheap ALU handling so no SFU
-        // amplifies across arbitrary broadcasts, crosses a fence, or reads an updated operand.
+        // `Sqrt`, `Rsqrt`, `Sine`, `Cosine` on f32/f16/bf16) before cheap ALU handling and return
+        // directly so failed SFU safety checks (fence crossing, operand mutation, or broadcast
+        // amplification) can never fall through to `alone`.
         if is_sfu(&node.op, of.element) {
-            if few && safe_asks() {
-                if all_bijective() {
-                    return true;
-                }
-                if once_each && self.is_hoistable_fold_epilogue(node.results[0], asked, of) {
-                    return true;
-                }
+            if of.count() == 1 {
+                return few && once_each && same_fence() && operands_safe();
             }
-        } else if is_cheap(&node.op) {
+            if !few || !safe_asks() {
+                return false;
+            }
+            return all_bijective()
+                || (once_each && single_group && all <= of.count() as u64)
+                || (once_each && self.is_hoistable_fold_epilogue(node, asked, of));
+        }
+        if is_cheap(&node.op) {
             // Non-SFU ALU ops fuse across `once_each` asks, safe bijective `(fold, then)` pairs,
             // or tiny prefix-sum/scan loops (`all <= FOLD`) over light operands.
             let fold_then = !once_each && safe_asks() && all_bijective();
@@ -4926,6 +5024,39 @@ impl Pass<'_, '_> {
         (!self.needed.contains(&result) && parts.len() == asked.len()).then(|| asked.clone())
     }
 
+    /// Shared per-consumer fold eligibility check used by both [`Self::folded_within`] and
+    /// [`Self::is_hoistable_fold_epilogue`]: verifies that folding `(inputs, inits, over, place)`
+    /// into `(group, part, at)` fits `MOST_BUFFERS`, does not split, and uses warp-shared
+    /// `fold_plan` whenever `then` is non-empty.
+    fn fold_within_part_plan(
+        &self,
+        (group, part, at): (usize, usize, &[Index]),
+        (inputs, inits): (&[Value], &[Value]),
+        over: &[u64],
+        place: &Place<'_>,
+        count: u64,
+        extra_buffers: usize,
+    ) -> Option<(usize, Vec<u64>, Vec<u64>, u64, bool)> {
+        let open = &self.groups[group].parts[part];
+        if open.fold.is_some() || count == 0 {
+            return None;
+        }
+        let rows = open.moved_by(at).last().map_or(0, |dim| dim + 1);
+        let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
+        let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
+        let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
+        let FoldPlan { shared, limit, split } =
+            self.fold_plan(inputs, &place(at, &turn), (&own, over), (count, steps));
+        let Group { asks, results, updates, .. } = &self.groups[group];
+        let more = inputs.iter().chain(inits).filter(|value| !asks.contains(value)).count();
+        let few = asks.len().saturating_sub(1) + more + extra_buffers + results.len() <= MOST_BUFFERS;
+        // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
+        // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
+        // are not.
+        let later = then.is_empty() || (shared && updates.is_none() && after <= limit);
+        (split.is_none() && few && later).then_some((rows, own, then, steps, shared))
+    }
+
     /// Has `folds`, which make `result`, folded in the steps of the parts that ask for it, as [`Self::within`] has a
     /// node's; whether they are. When `dot_mac > 0.0` (original `Op::Dot` folded directly into consumer parts, never
     /// partial-sum combines), records each consumer part's actual `dot_mac * steps * count` FLOPs on its group.
@@ -4941,26 +5072,11 @@ impl Pass<'_, '_> {
         let count = over.iter().product::<u64>();
         let mut within = Vec::with_capacity(asked.len());
         for (group, part, at) in asked {
-            let open = &self.groups[group].parts[part];
-            if open.fold.is_some() {
+            let Some((rows, own, then, steps, shared)) =
+                self.fold_within_part_plan((group, part, &at), (&inputs, &inits), &over, &*place, count, 0)
+            else {
                 return false;
-            }
-            let rows = open.moved_by(&at).last().map_or(0, |dim| dim + 1);
-            let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
-            let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
-            let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
-            let FoldPlan { shared, limit, split } =
-                self.fold_plan(&inputs, &place(&at, &turn), (&own, &over), (count, steps));
-            let Group { asks, results, updates, .. } = &self.groups[group];
-            let more = inputs.iter().chain(&inits).filter(|value| !asks.contains(value)).count();
-            let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
-            // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
-            // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
-            // are not.
-            let later = then.is_empty() || (shared && updates.is_none() && after <= limit);
-            if count == 0 || split.is_some() || !few || !later {
-                return false;
-            }
+            };
             within.push(((group, part, at), (rows, own, then), (steps, shared)));
         }
         let steps: u64 = within.iter().map(|(_, _, (steps, _))| steps).sum();
