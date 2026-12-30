@@ -1,5 +1,6 @@
 //! A PJRT client: devices, buffers on them, and programs compiled to run there.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
@@ -224,8 +225,141 @@ struct Pending {
 #[derive(Default)]
 struct State {
     outcome: Option<Result<(), Error>>,
+    /// Internal runtime continuations (alias fulfillment, pending copy/read, deferred execute,
+    /// in-flight deregistration) drained transitively before any external user `callbacks` run.
+    internal: Vec<Callback>,
+    /// External caller callbacks (`Event::on_over` / `PJRT_Event_OnReady`), dispatched only after
+    /// all transitive `forwarders` and `internal` continuations have published their outcomes.
     callbacks: Vec<Callback>,
     producer: Option<Arc<dyn Producer>>,
+    /// Downstream events forwarded from `self`. Outcomes and late stream producers propagate
+    /// iteratively to every transitive forwarder before any external `callbacks` execute.
+    forwarders: Vec<Event>,
+    #[cfg(test)]
+    stream_waiters: usize,
+}
+
+#[derive(Default)]
+struct DispatchQueues {
+    /// Non-blocking internal state/error/alias/deregistration continuations.
+    internal: VecDeque<(Callback, Result<(), Error>)>,
+    /// Potentially blocking deferred submissions (`duplicate`, `loaded.run`) routed off `Ends` via
+    /// the caller's executor on `Event::dispatch`, or drained before deliveries/user callbacks on `Event::set`.
+    submit: VecDeque<Release>,
+    /// Host-read deliveries (`read_then`), drained after `submit` and before `user` `on_over`
+    /// callbacks on `Event::set` (or routed off `Ends` via `send` on `Event::dispatch`).
+    deliver: VecDeque<Release>,
+    /// External user callbacks (`Event::on_over` / `PJRT_Event_OnReady`), always dispatched last.
+    user: VecDeque<Release>,
+}
+
+thread_local! {
+    /// Active top-level `Event::dispatch` frame so nested `Event::set` / `Event::dispatch` calls
+    /// from internal continuations publish outcomes and drain all transitive and sibling work
+    /// before any external user callback executes.
+    static ACTIVE_DISPATCH: RefCell<Option<DispatchQueues>> = const { RefCell::new(None) };
+}
+
+struct ClearDispatch;
+impl Drop for ClearDispatch {
+    fn drop(&mut self) {
+        ACTIVE_DISPATCH.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+struct RestoreDispatch(Option<DispatchQueues>);
+impl Drop for RestoreDispatch {
+    fn drop(&mut self) {
+        ACTIVE_DISPATCH.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Suspends the current thread-local dispatch frame across an external callout (`then`,
+/// `loaded.run`, `backend.duplicate`, or a custom-executor `Event::dispatch`) so independent
+/// completions triggered inside it run their own complete frame without queuing behind the callout.
+fn with_suspended_dispatch<R>(f: impl FnOnce() -> R) -> R {
+    let saved = ACTIVE_DISPATCH.with(|slot| slot.borrow_mut().take());
+    let _restore = RestoreDispatch(saved);
+    f()
+}
+
+/// Schedules deferred submission work (`duplicate` / `loaded.run`): inside an active dispatch
+/// frame, queues it in `submit` (keeping it off CUDA `Ends` and before inline user callbacks);
+/// outside a dispatch frame, runs it immediately on the caller thread.
+fn enqueue_submit(work: Release) {
+    let mut pending = Some(work);
+    ACTIVE_DISPATCH.with(|slot| {
+        if let Some(queues) = slot.borrow_mut().as_mut()
+            && let Some(job) = pending.take()
+        {
+            queues.submit.push_back(job);
+        }
+    });
+    if let Some(job) = pending {
+        job();
+    }
+}
+
+/// Schedules host-read delivery work (`read_then`'s `then` callback): inside an active dispatch
+/// frame, queues it in `deliver` so it stays off CUDA `Ends`, runs after sibling `submit` work,
+/// and settles before external `Event::on_over` callbacks run.
+fn enqueue_delivery(work: Release) {
+    let mut pending = Some(work);
+    ACTIVE_DISPATCH.with(|slot| {
+        if let Some(queues) = slot.borrow_mut().as_mut()
+            && let Some(job) = pending.take()
+        {
+            queues.deliver.push_back(job);
+        }
+    });
+    if let Some(job) = pending {
+        job();
+    }
+}
+
+fn publish_chain(
+    root: &Event,
+    outcome: Result<(), Error>,
+    internal_out: &mut VecDeque<(Callback, Result<(), Error>)>,
+    user_out: &mut VecDeque<Release>,
+) -> bool {
+    let mut pending = vec![root.clone()];
+    let mut root_changed = false;
+    let mut first = true;
+    while let Some(ev) = pending.pop() {
+        let mut state = lock(&ev.0.state);
+        if state.outcome.is_some() {
+            first = false;
+            continue;
+        }
+        if first {
+            root_changed = true;
+            first = false;
+        }
+        state.outcome = Some(outcome.clone());
+        let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
+        ev.0.done.store(done, Ordering::Release);
+        let producer = state.producer.take();
+        let forwarders = std::mem::take(&mut state.forwarders);
+        let internal = std::mem::take(&mut state.internal);
+        let callbacks = std::mem::take(&mut state.callbacks);
+        drop(state);
+        ev.0.over.notify_all();
+        drop(producer);
+        for cont in internal {
+            internal_out.push_back((cont, outcome.clone()));
+        }
+        for cb in callbacks {
+            let result = outcome.clone();
+            user_out.push_back(Box::new(move || cb(result)));
+        }
+        pending.extend(forwarders);
+    }
+    root_changed
 }
 
 impl Event {
@@ -245,29 +379,92 @@ impl Event {
         self.0.done.load(Ordering::Acquire) == EVENT_OK
     }
 
+    /// Orders `stream` after this event's completion. When a GPU stream producer marker is already
+    /// attached, enqueues a non-blocking stream wait immediately; when the event is still gated on
+    /// an unsatisfied host dependency (e.g. `Buffer_DonateWithControlDependency`, pending async H2D,
+    /// or a deferred launch), waits until either a stream producer attaches or the event finishes
+    /// and propagates any completion error.
     pub(crate) fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error> {
         if self.is_ok() {
             return Ok(());
         }
-        let state = lock(&self.0.state);
-        if let Some(outcome) = &state.outcome { return outcome.clone(); }
-        let producer = state.producer.clone().ok_or_else(|| Error::precondition("the buffer has no stream marker"))?;
-        drop(state);
-        producer.wait_on(stream)
-    }
-
-    /// Forwards `source`'s stream producer (if pending) and completion outcome to `self`.
-    fn forward_from(&self, source: &Self) {
-        if let Some(producer) = lock(&source.0.state).producer.clone() {
-            let mut dst = lock(&self.0.state);
-            if dst.outcome.is_none() && dst.producer.is_none() {
-                dst.producer = Some(producer);
+        let mut state = lock(&self.0.state);
+        loop {
+            if let Some(outcome) = &state.outcome {
+                return outcome.clone();
+            }
+            if let Some(producer) = state.producer.clone() {
+                drop(state);
+                return producer.wait_on(stream);
+            }
+            #[cfg(test)]
+            {
+                state.stream_waiters += 1;
+                self.0.over.notify_all();
+            }
+            state = self.0.over.wait(state).unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            {
+                state.stream_waiters -= 1;
             }
         }
-        let dst = self.clone();
-        source.on_over(move |res| {
-            dst.set(res);
-        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_until_stream_waiter_blocked(&self) {
+        let mut state = lock(&self.0.state);
+        while state.stream_waiters == 0 && state.outcome.is_none() && state.producer.is_none() {
+            state = self.0.over.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        assert!(state.stream_waiters > 0, "expected a stream waiter blocked inside Event::wait_on");
+    }
+
+    /// Attaches `producer` to `self` (if still pending without one) and propagates it iteratively
+    /// to every transitive forwarder, waking `wait_on` callers immediately.
+    fn set_producer(&self, producer: Arc<dyn Producer>) {
+        let mut pending = vec![self.clone()];
+        while let Some(ev) = pending.pop() {
+            let mut state = lock(&ev.0.state);
+            if state.outcome.is_some() || state.producer.is_some() {
+                continue;
+            }
+            state.producer = Some(Arc::clone(&producer));
+            let forwarders = state.forwarders.clone();
+            drop(state);
+            ev.0.over.notify_all();
+            pending.extend(forwarders);
+        }
+    }
+
+    /// Forwards `source`'s stream producer (immediately if attached, or when it later attaches)
+    /// and completion outcome to `self` before any external `source` callbacks run.
+    fn forward_from(&self, source: &Self) {
+        enum ForwardInit {
+            Done(Result<(), Error>),
+            Producer(Arc<dyn Producer>),
+            Pending,
+        }
+        let init = {
+            let mut src = lock(&source.0.state);
+            if let Some(outcome) = src.outcome.clone() {
+                ForwardInit::Done(outcome)
+            } else {
+                src.forwarders.push(self.clone());
+                match src.producer.clone() {
+                    Some(producer) => ForwardInit::Producer(producer),
+                    None => ForwardInit::Pending,
+                }
+            }
+        };
+        match init {
+            ForwardInit::Done(outcome) => {
+                self.set(outcome);
+            }
+            ForwardInit::Producer(producer) => {
+                self.set_producer(producer);
+            }
+            ForwardInit::Pending => {}
+        }
     }
 
     /// Creates a cancellable wrapper event preserving any stream producer so `Device_PoisonExecution`
@@ -294,29 +491,116 @@ impl Event {
 
     /// Ends it and calls everyone who asked to be. Whether it was not over before.
     pub fn set(&self, outcome: Result<(), Error>) -> bool {
-        self.dispatch(outcome, |call| call())
+        self.dispatch_inner(outcome, |call| call(), true)
     }
 
-    /// Notify waiters before dispatching each callback independently.
-    /// A callback may itself depend on other device work or callbacks.
-    pub fn dispatch(&self, outcome: Result<(), Error>, mut send: impl FnMut(Release)) -> bool {
-        let mut state = lock(&self.0.state);
-        if state.outcome.is_some() {
-            return false;
+    /// Notify waiters, publish forwarded outcomes transitively, and drain non-blocking internal
+    /// continuations before handing deferred submissions and external user callbacks to `send`.
+    pub fn dispatch(&self, outcome: Result<(), Error>, send: impl FnMut(Release)) -> bool {
+        // Suspend any outer inline dispatch frame so a custom `send` executor is always honored.
+        with_suspended_dispatch(|| self.dispatch_inner(outcome, send, false))
+    }
+
+    fn dispatch_inner(
+        &self,
+        outcome: Result<(), Error>,
+        mut send: impl FnMut(Release),
+        inline_submit: bool,
+    ) -> bool {
+        let mut local_internal = VecDeque::new();
+        let mut local_user = VecDeque::new();
+        let root_changed = publish_chain(self, outcome, &mut local_internal, &mut local_user);
+
+        let nested = ACTIVE_DISPATCH.with(|slot| {
+            if let Some(queues) = slot.borrow_mut().as_mut() {
+                queues.internal.extend(local_internal);
+                queues.user.extend(local_user);
+                true
+            } else {
+                *slot.borrow_mut() = Some(DispatchQueues {
+                    internal: local_internal,
+                    submit: VecDeque::new(),
+                    deliver: VecDeque::new(),
+                    user: local_user,
+                });
+                false
+            }
+        });
+        if nested {
+            return root_changed;
         }
-        state.outcome = Some(outcome.clone());
-        let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
-        self.0.done.store(done, Ordering::Release);
-        let producer = state.producer.take();
-        let callbacks = std::mem::take(&mut state.callbacks);
-        drop(state);
-        self.0.over.notify_all();
-        drop(producer);
-        for callback in callbacks {
-            let result = outcome.clone();
-            send(Box::new(move || callback(result)));
+        let guard = ClearDispatch;
+        loop {
+            let next = ACTIVE_DISPATCH.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                let q = borrow.as_mut()?;
+                if let Some((cont, res)) = q.internal.pop_front() {
+                    Some(Box::new(move || cont(res)) as Release)
+                } else if inline_submit {
+                    q.submit.pop_front().or_else(|| q.deliver.pop_front())
+                } else {
+                    None
+                }
+            });
+            let Some(step) = next else {
+                break;
+            };
+            step();
         }
-        true
+        let (submit_work, deliver_work, user_callbacks) = ACTIVE_DISPATCH.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(|q| {
+                    (
+                        std::mem::take(&mut q.submit),
+                        std::mem::take(&mut q.deliver),
+                        std::mem::take(&mut q.user),
+                    )
+                })
+                .unwrap_or_default()
+        });
+        // Clear the thread-local frame before dispatching through `send` so any re-entrant
+        // `Event::set` / `Device_PoisonExecution` starts its own clean frame and nothing
+        // potentially blocking runs on a completion-polling thread like CUDA `Ends`.
+        drop(guard);
+        for work in submit_work {
+            send(work);
+        }
+        for work in deliver_work {
+            send(work);
+        }
+        for callback in user_callbacks {
+            send(callback);
+        }
+        root_changed
+    }
+
+    /// Registers an internal runtime continuation drained iteratively before any external
+    /// `on_over` callback runs.
+    fn on_internal(&self, callback: impl FnOnce(Result<(), Error>) + Send + 'static) {
+        let outcome = if self.is_ok() {
+            Ok(())
+        } else {
+            let mut state = lock(&self.0.state);
+            match state.outcome.clone() {
+                Some(outcome) => outcome,
+                None => {
+                    state.internal.push(Box::new(callback));
+                    return;
+                }
+            }
+        };
+        let mut pending: Option<Callback> = Some(Box::new(callback));
+        ACTIVE_DISPATCH.with(|slot| {
+            if let Some(queues) = slot.borrow_mut().as_mut()
+                && let Some(cb) = pending.take()
+            {
+                queues.internal.push_back((cb, outcome.clone()));
+            }
+        });
+        if let Some(cb) = pending {
+            cb(outcome);
+        }
     }
 
     /// How it ended, if it did.
@@ -945,7 +1229,7 @@ impl AliasFulfill {
                 // Move the counted `AliasRef` into the callback so `other`'s handle count stays
                 // >= 2 until this chained fulfillment completes, preventing racy in-place donation.
                 let target = Arc::clone(&self.slot);
-                source_ready.on_over(move |res| {
+                source_ready.on_internal(move |res| {
                     match res {
                         Ok(()) => match other_ref.slot().resolved() {
                             Ok(shared) => target.set_live(shared, Event::over(Ok(())), other_gated),
@@ -1050,10 +1334,7 @@ impl CopyRawFuture {
                     Ok(ev) => ev,
                     Err(err) => Event::over(Err(err)),
                 };
-                let done = self.done.clone();
-                ev.on_over(move |res| {
-                    done.set(res);
-                });
+                self.done.forward_from(&ev);
             }
         }
     }
@@ -1225,7 +1506,7 @@ fn start_backing_read(
             let pending = shared.memory().start_read(at, len, &ready)?;
             let ev = pending(then);
             if !ev.is_ok() {
-                ev.on_over(move |_| {
+                ev.on_internal(move |_| {
                     drop(shared);
                     drop(backing);
                 });
@@ -1235,18 +1516,18 @@ fn start_backing_read(
         Gate::Pending(gate) => {
             let out = Event::default();
             let out_done = out.clone();
-            gate.on_over(move |res| match res {
+            gate.on_internal(move |res| match res {
                 Err(err) => {
                     out_done.set(Err(err));
                 }
-                Ok(()) => match backing.resolved_handle() {
+                Ok(()) => enqueue_delivery(Box::new(move || match backing.resolved_handle() {
                     Err(err) => {
                         out_done.set(Err(err));
                     }
-                    Ok(shared) => match shared.memory().start_read(at, len, &Event::over(Ok(()))) {
+                    Ok(shared) => match with_suspended_dispatch(|| shared.memory().start_read(at, len, &Event::over(Ok(())))) {
                         Ok(pending) => {
-                            let ev = pending(then);
-                            ev.on_over(move |r| {
+                            let ev = with_suspended_dispatch(|| pending(then));
+                            ev.on_internal(move |r| {
                                 drop(shared);
                                 drop(backing);
                                 out_done.set(r);
@@ -1256,7 +1537,7 @@ fn start_backing_read(
                             out_done.set(Err(err));
                         }
                     },
-                },
+                })),
             });
             Ok(out)
         }
@@ -1499,21 +1780,26 @@ impl Buffer {
             Gate::Pending(gate) => {
                 let backend = Arc::clone(&self.backend);
                 let (out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
-                gate.on_over(move |res| match res {
+                gate.on_internal(move |res| match res {
                     Err(err) => fulfill.fulfill_error(err),
-                    Ok(()) => match backing.resolved_handle().and_then(|shared| {
-                        Ok((backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))?, shared))
-                    }) {
-                        Ok(((copy, ev), shared)) => {
-                            let ev_drop = ev.clone();
-                            fulfill.fulfill_raw(copy, ev);
-                            ev_drop.on_over(move |_| {
-                                drop(shared);
-                                drop(backing);
-                            });
+                    Ok(()) => enqueue_submit(Box::new(move || {
+                        match backing.resolved_handle().and_then(|shared| {
+                            let dup = with_suspended_dispatch(|| {
+                                backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))
+                            })?;
+                            Ok((dup, shared))
+                        }) {
+                            Ok(((copy, ev), shared)) => {
+                                let ev_drop = ev.clone();
+                                fulfill.fulfill_raw(copy, ev);
+                                ev_drop.on_internal(move |_| {
+                                    drop(shared);
+                                    drop(backing);
+                                });
+                            }
+                            Err(err) => fulfill.fulfill_error(err),
                         }
-                        Err(err) => fulfill.fulfill_error(err),
-                    },
+                    })),
                 });
                 Ok(out_buf)
             }
@@ -1521,7 +1807,7 @@ impl Buffer {
                 let shared = backing.resolved_handle()?;
                 let (copy, ev) = self.backend.duplicate(shared.memory(), (device, space), &ready)?;
                 if !ev.is_ok() {
-                    ev.on_over(move |_| {
+                    ev.on_internal(move |_| {
                         drop(shared);
                         drop(backing);
                     });
@@ -2006,7 +2292,7 @@ impl Executable {
             let job = Arc::clone(&job);
             let remaining = Arc::clone(&remaining);
             let first_err = Arc::clone(&first_err);
-            gate.on_over(move |res| {
+            gate.on_internal(move |res| {
                 if let Err(err) = res {
                     lock(&first_err).get_or_insert(err);
                 }
@@ -2014,7 +2300,11 @@ impl Executable {
                     && let Some(job) = lock(&job).take()
                 {
                     let err = lock(&first_err).clone();
-                    job.finish(err);
+                    if err.is_some() {
+                        job.finish(err);
+                    } else {
+                        enqueue_submit(Box::new(move || job.finish(None)));
+                    }
                 }
             });
         }
@@ -2112,7 +2402,7 @@ impl DeferredJob {
             Ok(pair) => pair,
             Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
         };
-        let ends = match loaded.run(runs, invocation) {
+        let ends = match with_suspended_dispatch(|| loaded.run(runs, invocation)) {
             Ok(ends) => ends,
             Err(err) => return Self::fail_outputs(out_fulfills, done_events, err),
         };
@@ -2139,7 +2429,7 @@ fn register_in_flight(launches: &DeviceLaunches, device: i64, launch_id: i32, do
         queue.push_back(InFlightLaunch { seq, launch_id, done: done.clone() });
     }
     let launches_cb = Arc::clone(launches);
-    done.on_over(move |_| {
+    done.on_internal(move |_| {
         let mut by_dev = lock(&launches_cb);
         if let Some(queue) = by_dev.get_mut(&device) {
             queue.retain(|entry| entry.seq != seq);
@@ -2699,6 +2989,176 @@ mod tests {
         note(&event);
         assert!(waiting.join().expect("no panic").is_err());
         assert_eq!(*calls.lock().expect("no panic"), [false, false]);
+
+        // Chained pending events (`outer <- mid <- late_producer`) block `wait_on` until a stream
+        // producer attaches, then immediately forward to the producer without awaiting GPU completion;
+        // a failed pending event propagates its error to waiting stream consumers.
+        let mid = Event::default();
+        let outer = Event::default();
+        outer.forward_from(&mid);
+        let late_rec = Arc::new(Recording(Mutex::default()));
+        let late_src = Event::from_producer(late_rec.clone());
+        let attached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = std::thread::spawn({
+            let outer = outer.clone();
+            let attached = Arc::clone(&attached);
+            move || {
+                outer.wait_on(ExternalStream(&42))?;
+                assert!(attached.load(Ordering::Acquire), "wait_on must wait until producer attaches");
+                Ok::<(), Error>(())
+            }
+        });
+        outer.wait_until_stream_waiter_blocked();
+        attached.store(true, Ordering::Release);
+        mid.forward_from(&late_src);
+        waiter.join().expect("no panic").expect("forwarded producer must satisfy wait_on");
+        assert_eq!(*lock(&late_rec.0), [42]);
+        assert!(late_src.outcome().is_none(), "wait_on must not block on GPU completion once producer attaches");
+        assert!(late_src.set(Ok(())));
+        assert_eq!(outer.wait(), Ok(()));
+
+        let failing = Event::default();
+        let fail_waiter = std::thread::spawn({
+            let failing = failing.clone();
+            move || failing.wait_on(ExternalStream(&99))
+        });
+        failing.wait_until_stream_waiter_blocked();
+        assert!(failing.set(Err(Error::invalid("dep failed"))));
+        assert_eq!(fail_waiter.join().expect("no panic"), Err(Error::invalid("dep failed")));
+
+        // Reentrancy: register an external `on_over` on `root` BEFORE forwarding `root -> hop1 -> hop2`.
+        // When `root` fails, `root`'s callback calling `wait_on` on `hop1` and `hop2` must observe the
+        // error immediately without deadlocking behind queued forwarding callbacks.
+        let root = Event::default();
+        let hop1 = Event::default();
+        let hop2 = Event::default();
+        let reentrant_seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&reentrant_seen);
+        let (hop1_cb, hop2_cb) = (hop1.clone(), hop2.clone());
+        root.on_over(move |_| {
+            lock(&seen_cb).push(hop1_cb.wait_on(ExternalStream(&7)));
+            lock(&seen_cb).push(hop2_cb.wait_on(ExternalStream(&8)));
+        });
+        hop1.forward_from(&root);
+        hop2.forward_from(&hop1);
+        assert!(root.set(Err(Error::invalid("reentrant err"))));
+        assert_eq!(
+            *lock(&reentrant_seen),
+            vec![Err(Error::invalid("reentrant err")), Err(Error::invalid("reentrant err"))]
+        );
+
+        // Non-inline `Event::dispatch` (CUDA `Ends` model): deferred submissions and host-read
+        // deliveries must NOT execute on the `dispatch` thread — they route through `send` in
+        // submit -> delivery -> user order, while inline `Event::set` drains submit + delivery
+        // (and their nested completions) before external `on_over` callbacks can await them.
+        let ends_ev = Event::default();
+        let submit_done = Event::default();
+        let deliver_done = Event::default();
+        let on_over_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let submit_done_cb = submit_done.clone();
+        let deliver_done_cb = deliver_done.clone();
+        let on_over_ran_cb = Arc::clone(&on_over_ran);
+        ends_ev.on_over(move |_| {
+            on_over_ran_cb.store(true, Ordering::Release);
+        });
+        ends_ev.on_internal(move |_| {
+            let s = submit_done_cb.clone();
+            let d = deliver_done_cb.clone();
+            enqueue_submit(Box::new(move || {
+                s.set(Ok(()));
+            }));
+            enqueue_delivery(Box::new(move || {
+                assert!(submit_done_cb.is_ok(), "submit must be dispatched ahead of delivery");
+                d.set(Ok(()));
+            }));
+        });
+        let mut dispatched: Vec<Release> = Vec::new();
+        assert!(ends_ev.dispatch(Ok(()), |call| dispatched.push(call)));
+        // Neither submission, delivery, nor external callback ran on the `dispatch` thread.
+        assert!(submit_done.outcome().is_none());
+        assert!(deliver_done.outcome().is_none());
+        assert!(!on_over_ran.load(Ordering::Acquire));
+        assert_eq!(dispatched.len(), 3);
+        for job in dispatched {
+            job();
+        }
+        assert!(submit_done.is_ok() && deliver_done.is_ok() && on_over_ran.load(Ordering::Acquire));
+
+        // Inline `Event::set(Ok)`: external `on_over` registered FIRST awaits both the deferred
+        // submission event AND the host-read delivery event without deadlocking.
+        let inline_ev = Event::default();
+        let inline_sub = Event::default();
+        let inline_del = Event::default();
+        let awaited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sub_wait, del_wait, awaited_cb) = (inline_sub.clone(), inline_del.clone(), Arc::clone(&awaited));
+        inline_ev.on_over(move |_| {
+            sub_wait.wait().expect("deferred submission must finish before OnReady");
+            del_wait.wait().expect("delivery must finish before OnReady");
+            awaited_cb.store(true, Ordering::Release);
+        });
+        inline_ev.on_internal(move |_| {
+            let s = inline_sub.clone();
+            let d = inline_del.clone();
+            enqueue_submit(Box::new(move || {
+                s.set(Ok(()));
+            }));
+            enqueue_delivery(Box::new(move || {
+                assert!(inline_sub.is_ok(), "sibling submit must finish before delivery");
+                d.set(Ok(()));
+            }));
+        });
+        assert!(inline_ev.set(Ok(())));
+        assert!(awaited.load(Ordering::Acquire));
+
+        // Suspended-frame isolation: inside a synchronous host `read_then(A)` callback triggered
+        // by completing pending H2D `A`, completing an independent pending H2D `B` with a pending
+        // `C = copy_to(B)` must publish `C` immediately (not queue `C` behind the active `then`),
+        // and a nested `Event::dispatch` with its own `send` executor must honor that executor.
+        let c = client();
+        let dev0 = c.devices()[0];
+        let dev1 = c.devices()[1];
+        let shape = Shape { element: Element::F32, dims: vec![2] };
+        let mgr_a = c.create_async_h2d_manager(dev0, Space::Device, vec![shape.clone()]);
+        let buf_a = mgr_a.retrieve_buffer(0).unwrap();
+        let mgr_b = c.create_async_h2d_manager(dev0, Space::Device, vec![shape]);
+        let buf_b = mgr_b.retrieve_buffer(0).unwrap();
+        let buf_c = buf_b.copy_to(dev1, Space::Device).unwrap();
+        let c_ready = buf_c.ready();
+        let seen_outcome = Arc::new(Mutex::new(None));
+        let seen_nested_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_outcome_cb = Arc::clone(&seen_outcome);
+        let seen_nested_cb = Arc::clone(&seen_nested_send);
+        let bytes_a: Vec<u8> = [1.0f32, 2.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let bytes_a_want = bytes_a.clone();
+        let bytes_b: Vec<u8> = [3.0f32, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let read_ev = buf_a
+            .read_then(
+                0,
+                8,
+                Box::new(move |got| {
+                    assert_eq!(got, bytes_a_want.as_slice());
+                    mgr_b.transfer_data(0, 0, &bytes_b, true).unwrap();
+                    *lock(&seen_outcome_cb) = c_ready.outcome();
+                    assert_eq!(c_ready.wait(), Ok(()));
+                    // Nested custom-executor `dispatch` honors its own `send` even during a callback.
+                    let custom = Event::default();
+                    let custom_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let custom_ran_cb = Arc::clone(&custom_ran);
+                    custom.on_over(move |_| custom_ran_cb.store(true, Ordering::Release));
+                    let mut custom_jobs = Vec::new();
+                    custom.dispatch(Ok(()), |job| custom_jobs.push(job));
+                    assert!(!custom_ran.load(Ordering::Acquire));
+                    assert_eq!(custom_jobs.len(), 1);
+                    custom_jobs.pop().unwrap()();
+                    seen_nested_cb.store(custom_ran.load(Ordering::Acquire), Ordering::Release);
+                }),
+            )
+            .unwrap();
+        mgr_a.transfer_data(0, 0, &bytes_a, true).unwrap();
+        assert_eq!(read_ev.wait(), Ok(()));
+        assert_eq!(*lock(&seen_outcome), Some(Ok(())));
+        assert!(seen_nested_send.load(Ordering::Acquire));
+        assert_eq!(numbers(&buf_c), vec![3.0, 4.0]);
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
         from_ordered: Some(&from_ordered),
         order_dependent: &mut order_dependent,
         force_no_fusion: false,
+        in_scalar_combiner: false,
     };
     // The function comes first, and its body once it is written.
     writer.to.functions.push(Function { body: 0, ..main.clone() });
@@ -87,6 +88,7 @@ impl Copier {
             from_ordered: None,
             order_dependent: &mut self.order_dependent,
             force_no_fusion,
+            in_scalar_combiner: false,
         };
         let mut copied = Vec::with_capacity(nodes.len());
         writer.write(nodes, &mut copied);
@@ -138,6 +140,9 @@ struct Writer<'p> {
     order_dependent: &'p mut HashSet<Value>,
     /// Marks every newly defined value as `no_fusion` when inlining a `rime_no_fusion = "1"` call/composite.
     force_no_fusion: bool,
+    /// True while flattening a scalar `reduce`/`sort` combiner body, allowing trivial empty rank-0
+    /// `Op::Constrain` nodes inlined from helper `func.call`s to elide cleanly.
+    in_scalar_combiner: bool,
 }
 
 impl Writer<'_> {
@@ -194,11 +199,27 @@ impl Writer<'_> {
         new
     }
 
+    /// Writes body `of` inside a scalar `reduce`/`sort` combiner context.
+    fn scalar_body(&mut self, of: usize) -> usize {
+        let prev = std::mem::replace(&mut self.in_scalar_combiner, true);
+        let new = self.body(of);
+        self.in_scalar_combiner = prev;
+        new
+    }
+
     /// Adds `these`, whose operands have names, to `nodes`.
     fn write(&mut self, these: &[Node], nodes: &mut Vec<Node>) {
         for node in these {
             let mut operands = self.named(&node.operands);
-            if matches!(node.op, Op::Same) || matches!(&node.op, Op::Exchange(what) if what.identity()) {
+            if matches!(node.op, Op::Same)
+                || matches!(&node.op, Op::Exchange(what) if what.identity())
+                || (self.in_scalar_combiner
+                    && matches!(
+                        &node.op,
+                        Op::Constrain(s)
+                            if crate::program::is_trivial_scalar_sharding(&self.source().values[node.results[0]], s)
+                    ))
+            {
                 self.names.extend(node.results.iter().copied().zip(operands));
                 continue;
             }
@@ -257,8 +278,8 @@ impl Writer<'_> {
                     continue;
                 }
                 Op::Case { bodies } => Op::Case { bodies: bodies.iter().map(|body| self.body(*body)).collect() },
-                Op::Reduce { dims, body } => Op::Reduce { dims: dims.clone(), body: self.body(*body) },
-                Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.body(*body) },
+                Op::Reduce { dims, body } => Op::Reduce { dims: dims.clone(), body: self.scalar_body(*body) },
+                Op::Sort { dim, body } => Op::Sort { dim: *dim, body: self.scalar_body(*body) },
                 Op::Manual { body, inputs, outputs, manual } => {
                     let (inputs, outputs, manual) = (inputs.clone(), outputs.clone(), manual.clone());
                     Op::Manual { body: self.body(*body), inputs, outputs, manual }

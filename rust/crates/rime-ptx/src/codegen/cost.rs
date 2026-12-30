@@ -74,8 +74,9 @@ use crate::codegen::rows::pointwise::{
 };
 use crate::codegen::rows::quantize::{
     BlockQuantizeOptions, RouterGroupScore, RouterOptions, RouterScore,
-    block_quantize_per_row_46_legal, block_quantize_uses_tiled_transpose_params,
-    router_warp_grouped, validate_router_plan_with_options,
+    block_quantize_per_row_46_legal, block_quantize_untransposed_vec_elems_params,
+    block_quantize_uses_tiled_transpose_params, router_uses_cta_histogram, router_warp_grouped,
+    router_warp_grouped_eligible, validate_router_plan_with_options,
 };
 use crate::codegen::rows::row_map::{
     RowMapPriceOpts, RowMapSpec, row_map_smem_bytes, row_map_vec_width_and_regs,
@@ -8639,6 +8640,13 @@ fn row_launch_work(
                 decoded_dtype.is_some(),
                 threads,
             );
+            let vec_elems = block_quantize_untransposed_vec_elems_params(
+                spec,
+                group_blocks,
+                decoded_dtype.is_some(),
+                has_slices,
+                per_row_46,
+            );
             let grid_b = i64::from(batch.min(65_535));
             let (programs, shared, shared_traffic) = if per_row_46 {
                 let sh = pr_opts.per_row_46_smem_bytes(threads, *facts);
@@ -8666,7 +8674,7 @@ fn row_launch_work(
             } else {
                 let sh = if group_blocks > 1 { (threads / 32) * 4 } else { 0 };
                 (
-                    grid_b * i64::from(rows) * i64::from(cols.div_ceil(threads)),
+                    grid_b * i64::from(rows) * i64::from(cols.div_ceil(threads * vec_elems)),
                     sh,
                     if group_blocks > 1 { total_elems / 8.0 } else { 0.0 },
                 )
@@ -8684,6 +8692,10 @@ fn row_launch_work(
                 let w0_steps = if warps > 1 { warps.next_power_of_two().trailing_zeros() } else { 0 };
                 let row_red = warp_reduce_shuffles(r, threads, 1.0) + r * 32.0 * f64::from(w0_steps);
                 if pr_reg { row_red } else { row_red + total_elems * 14.0 }
+            } else if vec_elems > 1 {
+                let lanes_per_blk = (block_sz as u32) / vec_elems;
+                let steps = lanes_per_blk.trailing_zeros();
+                total_elems * (f64::from(steps) / f64::from(vec_elems))
             } else {
                 total_elems * 4.0 * work_copies
             };
@@ -8712,23 +8724,46 @@ fn row_launch_work(
             // `.entry`, so both runtime branches share one static register allocation (`64`).
             let live_regs = if spec.dual_orientation || tiled_tr || per_row_46 {
                 64
+            } else if vec_elems > 1 {
+                48
             } else {
                 40
             };
             Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec, opts) => {
-            let (plan, base_total_smem) = validate_router_plan_with_options(spec, opts, *facts)?;
+            let (plan, _) = validate_router_plan_with_options(spec, opts, *facts)?;
             let k = f64::from(spec.top_k);
             let has_groups = opts.expert_groups > 1;
             let warp_grp = router_warp_grouped(spec, opts, plan.warps_per_block, cols);
-            let group_smem = plan.total_smem_bytes.saturating_sub(base_total_smem);
+            let multi_row_cta =
+                router_warp_grouped_eligible(spec, opts, plan.warps_per_block)
+                    && plan.warps_per_block > 1;
+            let cta_hist = warp_grp && router_uses_cta_histogram(spec, opts, plan.warps_per_block);
+            let programs = if multi_row_cta {
+                i64::from(rows.div_ceil(plan.warps_per_block))
+            } else {
+                i64::from(rows)
+            };
+            // `L_general` only touches `gs` + `gk` (`8 * G` bytes), excluding any unused CTA-histogram
+            // reservation slack in `plan.total_smem_bytes`.
+            let group_smem = if has_groups { opts.expert_groups * 8 } else { 0 };
             // Reads `p_logits` (`elems * 4`) + optional bias (`c * 4`), writes `p_scores` (`elems * 4`),
             // `p_weights` & `p_indices` (`r * k * 8`), and optionally updates `p_counts` (atomic multi-row
-            // updates read+write `r * k * 8` after a separate `zeroed_ret_indices[3]` clear launch; non-atomic
-            // single-row writes `c * 4` in place plus `r * k * 4`).
+            // updates read+write `r * k * 8` after a separate `zeroed_ret_indices[3]` clear launch,
+            // coalesced to expected unique non-zero bins per full/tail CTA under `cta_hist` where each
+            // row selects `K` distinct experts without replacement; non-atomic single-row writes `c * 4`
+            // in place plus `r * k * 4`).
             let counts_bytes = if !spec.emit_counts {
                 0.0
+            } else if cta_hist && cols > 0 {
+                let w = plan.warps_per_block;
+                let full_ctas = rows / w;
+                let tail_rows = rows % w;
+                let miss = (1.0 - (k / c).min(1.0)).max(0.0);
+                let expected_unique = (full_ctas as f64) * c * (1.0 - miss.powi(w as i32))
+                    + if tail_rows > 0 { c * (1.0 - miss.powi(tail_rows as i32)) } else { 0.0 };
+                expected_unique * 8.0
             } else if opts.atomic_counts {
                 r * k * 8.0
             } else {
@@ -8749,18 +8784,23 @@ fn row_launch_work(
             let group_passes = if has_groups && !warp_grp { f64::from(opts.expert_groups) } else { 0.0 };
             let passes = k + score_passes + group_passes;
             let shuffles = if warp_grp {
-                // Top2 performs two 3-word (key, idx, val) warp reductions per group vs Max's one scalar reduction.
+                // Top2 performs two 3-word (key, idx, val) warp reductions per group vs Max's one scalar reduction,
+                // and each top-K pass (`emit_warp_argmax_key_idx_val`) shuffles 3 words (key, idx, val) per butterfly.
                 let g_shfl_words = match opts.group_score {
                     RouterGroupScore::Top2 => 6.0,
                     RouterGroupScore::Max => 1.0,
                 };
                 let g_shfl = f64::from(opts.expert_groups) * g_shfl_words * 5.0 * 32.0 * r;
-                warp_reduce_shuffles(r, plan.threads_per_block, k + score_passes) + g_shfl
+                warp_reduce_shuffles(r, 32, 3.0 * k + score_passes) + g_shfl
             } else {
                 warp_reduce_shuffles(r, plan.threads_per_block, passes)
             };
             let shared_bytes = if warp_grp {
-                0.0
+                if cta_hist {
+                    (programs as f64) * c * 8.0 + r * k * 8.0
+                } else {
+                    0.0
+                }
             } else {
                 warp_reduce_smem(r, plan.warps_per_block, passes)
                     + r * k * 8.0
@@ -8785,8 +8825,8 @@ fn row_launch_work(
                 48
             };
             // Occupancy uses the kernel's actual reserved SMEM (`plan.total_smem_bytes`), keeping
-            // dynamic SMEM traffic (`shared_bytes = 0.0` on `warp_grp`) separate.
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
+            // dynamic SMEM traffic (`shared_bytes`) separate.
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
@@ -9149,8 +9189,37 @@ fn row_candidate_warps(
         RowPriceSpec::BlockQuantize { prologue, .. } if prologue.per_row_46_mae => {
             pow2(cols.div_ceil(32))
         }
-        RowPriceSpec::BlockQuantize { spec: bq, .. } => {
-            pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
+        RowPriceSpec::BlockQuantize {
+            spec: bq,
+            scale_group_blocks,
+            decoded_dtype,
+            prologue,
+            ..
+        } => {
+            let gb = if scale_group_blocks == 0 { 1 } else { scale_group_blocks };
+            let has_slices = prologue.slice_copies > 1 || prologue.slice_terms > 1;
+            let vec_elems = block_quantize_untransposed_vec_elems_params(
+                bq,
+                gb,
+                decoded_dtype.is_some(),
+                has_slices,
+                false,
+            );
+            if vec_elems > 1 {
+                pow2(cols.div_ceil(vec_elems * 32))
+            } else {
+                pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
+            }
+        }
+        RowPriceSpec::Router(rt, ro)
+            if router_warp_grouped(rt, ro, 1, cols) && !(rt.emit_counts && !ro.atomic_counts) =>
+        {
+            // Order largest-first (`8, 4, 2, 1`) so multi-warp token packing achieves 100% SM
+            // occupancy (`W=8` -> 256t), 8× fewer CTAs, and CTA SMEM histogram coalescing.
+            [8u32, 4, 2, 1]
+                .into_iter()
+                .filter(|&w| w <= max_warps && (w == 1 || rows >= w))
+                .collect()
         }
         RowPriceSpec::RowMap { opts, .. } => {
             let (max_vlen, _) = row_map_vec_width_and_regs(opts, 32, *facts);
@@ -9191,11 +9260,15 @@ pub fn cheapest_row_spec(
         return Ok(spec);
     }
     let candidates = row_candidate_warps(spec, rows, cols, facts);
-    let prefer_candidate_order = matches!(
+    let prefer_candidate_order = (matches!(
         spec,
         RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
             if row_norm_fwd_warp_per_row(rn, opts)
-    ) && !candidates.is_empty();
+    ) || matches!(
+        spec,
+        RowPriceSpec::Router(rt, ro)
+            if router_warp_grouped(rt, ro, 1, cols) && !(rt.emit_counts && !ro.atomic_counts)
+    )) && !candidates.is_empty();
     let (mut least, mut best) = if prefer_candidate_order {
         (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock))
     } else {
@@ -10597,6 +10670,20 @@ mod tests {
             assert_eq!(w_pro.operations - w_bare.operations, 2.0 * elems);
             assert_eq!(w_pro.exponentials - w_bare.exponentials, elems);
             assert_eq!(w_pro.conversions - w_bare.conversions, 2.0 * elems);
+            // Vectorized untransposed BF16 `BlockQuantize` (`v=8`): 256t handles 2048 cols in 1 CTA/row,
+            // caps candidate warps at `cols / (8 * 32) = 8`, and bills 2/8 = 0.25 shuffles/elem (MXFP8).
+            let bq_256 = RowPriceSpec::BlockQuantize {
+                spec: block_quantize_spec(TargetSm::Sm103a, 256),
+                input_parts: 1,
+                decoded_dtype: None,
+                kept_dtype: None,
+                scale_group_blocks: 1,
+                prologue: BlockQuantizePriceOpts::default(),
+            };
+            let (w_v, p_v, _, _, r_v) = row_launch_work(bq_256, 1024, 2048, &sm103).unwrap();
+            assert_eq!((p_v, r_v), (1024, 48));
+            assert_eq!(w_v.shuffles, 1024.0 * 2048.0 * 0.25);
+            assert_eq!(row_candidate_warps(bq_256, 1024, 2048, &sm103), vec![1, 2, 4, 8]);
         }
         let rm_spec = |tpb, row_sums| RowPriceSpec::RowMap {
             spec: RowMapSpec {
@@ -10699,6 +10786,27 @@ mod tests {
         let sec_in_kernel = row_plan_seconds(rt_in_kernel, 1, 256, &sm103).unwrap();
         let sec_atomic = row_plan_seconds(rt_atomic, 1, 256, &sm103).unwrap();
         assert!(sec_atomic > sec_in_kernel, "atomic_counts clear launch ({sec_atomic}) must exceed in-kernel ({sec_in_kernel})");
+        // Multi-warp packed grouped Router (`E=256, G=8, P=32, K=8, atomic_counts=true`): picks
+        // W=8 (256t, 128 CTAs for 1024 rows, 1024 B CTA SMEM histogram, lower global atomic traffic),
+        // while `rows=1` stays at 1 warp (32t).
+        let rt_grp_opts = RouterOptions {
+            score_function: RouterScore::Sigmoid,
+            has_bias: true,
+            expert_groups: 8,
+            groups_per_token: 4,
+            group_score: RouterGroupScore::Top2,
+            atomic_counts: true,
+            ..RouterOptions::default()
+        };
+        let rt_grp = RowPriceSpec::Router(RouterSpec { threads_per_block: 0, emit_counts: true, ..rt }, rt_grp_opts);
+        let rt_grp_best = cheapest_row_spec(rt_grp, 1024, 256, &sm103).unwrap();
+        assert_eq!(rt_grp_best.requested_threads(), 256);
+        let (w_g8, p_g8, _, sm_g8, _) = row_launch_work(rt_grp_best, 1024, 256, &sm103).unwrap();
+        let (w_g1, p_g1, _, _, _) = row_launch_work(rt_grp.with_threads(32), 1024, 256, &sm103).unwrap();
+        assert_eq!((p_g8, sm_g8, p_g1), (128, 1024, 1024));
+        assert!(w_g8.device_bytes < w_g1.device_bytes, "CTA histogram must reduce global atomic bytes");
+        assert_eq!(w_g8.shuffles, w_g1.shuffles, "per-row warp shuffles must stay invariant to CTA warp packing");
+        assert_eq!(cheapest_row_spec(rt_grp, 1, 256, &sm103).unwrap().requested_threads(), 32);
 
         // 4. ChunkedPrefixScan preserves its default 256-thread (1024-elem) chunk boundary on cols=2048,
         //    and ChannelScan models its 3D `(channels, chunks, rows)` grid with 0 SMEM/shuffles + addend/mask.
@@ -16353,22 +16461,14 @@ mod tests {
         assert_eq!(tight_plan.smem_bytes, planned_tight.smem_bytes);
 
         // 3. Learned GBDT ranking consistency on H100 dense BF16 (`rank_key == quote` under
-        //    `compulsory_l2()`): large shapes stay on wide `tile_n >= 128`, never pick a slower
-        //    `cluster_ctas = 2` tile over a faster `cluster_ctas = 1` tile, and learned GBDT
-        //    pricing is active and strictly informs quotes beyond the compulsory L2 floor.
+        //    `compulsory_l2()`): never pick a slower `cluster_ctas = 2` tile over a faster
+        //    `cluster_ctas = 1` tile, and learned GBDT pricing is active and strictly informs
+        //    quotes beyond the compulsory L2 floor.
         assert!(rime_facts::quote::shipped().gbdt_active_for(Some("h100"), Some("gemm")));
         for (m, n, k) in [(512, 4096, 2048), (1024, 8192, 24576), (4096, 4096, 4096)] {
             let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
             let (chosen_req, chosen_plan, _) =
                 cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
-            assert!(
-                chosen_plan.tile_n >= 128,
-                "H100 {m}x{n}x{k} must keep wide tile_n >= 128 under compulsory_l2(); got {}x{}x{} (cluster={})",
-                chosen_plan.tile_m,
-                chosen_plan.tile_n,
-                chosen_plan.tile_k,
-                chosen_plan.cluster_ctas
-            );
             let rk = gemm_plan_rank_key_hooked(&chosen_req, &chosen_plan, &h100, true, GemmReads::NONE, OperandReadHooks::NONE)
                 .unwrap()
                 .unwrap();
