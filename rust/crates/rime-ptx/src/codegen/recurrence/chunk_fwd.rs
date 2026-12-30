@@ -1493,11 +1493,19 @@ fn plan_chunk_fwd_h_internal(
     let (dk, dv, hv) = (req.key_dim, req.value_dim, req.num_heads);
     let walks = if spec.slots.independent { spec.requested_chunks } else { 1 };
     let heads = u64::from(req.batch) * u64::from(hv) * u64::from(walks);
-    let buffers = spec.stages(2);
     let eb = chunk_elem_bytes(req.dtype);
     let terminal_g = spec.terminal_gate();
     let (bv, stages, layout, _, _) = value_blocks(req)
         .filter_map(|bv| {
+            let blocks = heads * u64::from(dv / bv);
+            // When at most one CTA maps to each SM (`blocks <= multiprocessors`), residency is
+            // capped at 1 CTA/SM regardless of SMEM, so spend spare SMEM on a 4-stage prefetch
+            // ring instead of leaving it idle; keep 2 stages on multi-wave grids so 2 CTAs/SM fit.
+            let buffers = if blocks <= u64::from(facts.multiprocessors) {
+                spec.stages(4)
+            } else {
+                spec.stages(2)
+            };
             let (stages, layout) = (1..=buffers).rev().find_map(|stages| {
                 let mut layout = derive_chunk_fwd_h_layout_bytes(
                     req.decay, req.delta_rule, spec.gated, dk, bv, stages, eb, terminal_g,
@@ -1516,7 +1524,6 @@ fn plan_chunk_fwd_h_internal(
                 }
                 (layout.total_bytes <= facts.max_smem_bytes).then_some((stages, layout))
             })?;
-            let blocks = heads * u64::from(dv / bv);
             let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, dk, bv)?;
             let slices = grid.waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
             Some((bv, stages, layout, slices, grid))
@@ -2151,7 +2158,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                                 body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                             }
                         }
-                        body.push("bar.sync 0;".into());
+                        if off + n < bv {
+                            body.push("bar.sync 0;".into());
+                        }
                     }
                 }
                 off += n;
@@ -4293,14 +4302,15 @@ mod tests {
             request.req.batch = batch;
             let device = NvidiaTargetFacts { multiprocessors, ..facts };
             let emitted = emit_recurrence_chunk_fwd_h_ptx_with_facts(request, device).unwrap();
+            let plan = plan_recurrence_chunk_fwd_h_with_facts(request, device).unwrap().launch_plan.unwrap();
             let (blocks, _) = state_blocks_and_grid(&emitted, batch * spec.req.num_heads);
-            (blocks, facts.max_smem_bytes / emitted.smem_bytes)
+            (blocks, plan.stages, facts.max_smem_bytes / emitted.smem_bytes)
         };
-        // Thirty-two walks fill four stripes on Hopper. With register carry,
-        // `bv=64` also keeps two warpgroups per SM and halves waves on busier grids.
-        assert_eq!(run(1, facts.multiprocessors), (4, 2));
-        assert_eq!(run(16, facts.multiprocessors), (2, 2));
-        assert_eq!(run(1, 32), (2, 2));
+        // Thirty-two walks fill four stripes (128 CTAs <= 132 SMs): single-wave grids spend spare
+        // SMEM on a 4-stage prefetch ring, while busier multi-wave grids keep 2 stages and 2 CTAs/SM.
+        assert_eq!(run(1, facts.multiprocessors), (4, 4, 1));
+        assert_eq!(run(16, facts.multiprocessors), (2, 2, 2));
+        assert_eq!(run(1, 32), (2, 2, 2));
         let mut reverse = spec;
         reverse.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
         reverse.req.has_state_in = false;
@@ -6678,7 +6688,7 @@ mod tests {
         for sm in [TargetSm::Sm90a, TargetSm::Sm103a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let mut h_req = h_spec(sm, DecayKind::PerKeyDim, 4096, 128, 128);
-            h_req.req.batch = 1;
+            h_req.req.batch = 2;
             h_req.req.num_heads = 32;
             h_req.requested_key_heads = 32;
             h_req.token_tape = true;
@@ -6698,6 +6708,12 @@ mod tests {
                 "{sm:?} key_tape H SMEM {} should fit 2 CTAs/SM on {}",
                 taped_h.formal_abi.smem_bytes, facts.max_smem_bytes
             );
+            // Single-wave (`batch = 1`, 128 CTAs <= SMs) spends spare SMEM on a 4-stage ring
+            // when `key_tape` removes the per-stage `g` tile.
+            let mut single_wave = ChunkRecurrenceBwdSpec { key_tape: true, ..h_req };
+            single_wave.req.batch = 1;
+            let single_plan = plan_recurrence_chunk_fwd_h_with_facts(single_wave, facts).unwrap();
+            assert_eq!(single_plan.launch_plan.unwrap().stages, 4);
 
             let dq_req = ChunkRecurrenceBwdSpec {
                 req: RecurrencePlanRequest {
@@ -6984,6 +7000,75 @@ mod tests {
             assert_close(&format!("{sm:?} p={packed} dH_c"), &read_f32s(&dhc_tp), &read_f32s(&dhc_raw), 5e-3);
             assert_close(&format!("{sm:?} p={packed} dH0"), &read_f32s(&dh0_tp), &read_f32s(&dh0_raw), 5e-3);
             assert_close(&format!("{sm:?} p={packed} dV_new"), &read_bf16s(&dvn_tp), &read_bf16s(&dvn_raw), 5e-3);
+        }
+    }
+
+    #[test]
+    fn single_wave_chunk_fwd_h_four_stage_ring_matches_two_stage() {
+        let (c, dk, dv) = (CHUNK as usize, 32usize, 32usize);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f64) / ((1u64 << 24) as f64)
+        };
+        for sm in [TargetSm::Sm103a, TargetSm::Sm90a] {
+            let full_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let crowded_facts = NvidiaTargetFacts { multiprocessors: 1, ..full_facts };
+            for t in [128usize, 320usize] {
+                let nc = t.div_ceil(c);
+                let k = unit_keys(&mut draw, t, dk);
+                let w: Vec<f32> = (0..ROWS * t * dk).map(|_| bf16((draw() - 0.5) * 0.25) as f32).collect();
+                let u: Vec<f32> = (0..ROWS * t * dv).map(|_| bf16((draw() - 0.5) * 0.5) as f32).collect();
+                let mut g = vec![0.0f32; ROWS * t];
+                for row in g.chunks_mut(t) {
+                    for chunk in row.chunks_mut(c) {
+                        let mut acc = 0.0f32;
+                        for v in chunk {
+                            acc -= (0.005 + 0.015 * draw()) as f32;
+                            *v = acc;
+                        }
+                    }
+                }
+                let h0: Vec<f32> = (0..ROWS * dk * dv).map(|_| (draw() - 0.5) as f32 * 0.25).collect();
+                let spec = h_spec(sm, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
+                let p4 = plan_recurrence_chunk_fwd_h_with_facts(spec, full_facts).unwrap();
+                let p2 = plan_recurrence_chunk_fwd_h_with_facts(spec, crowded_facts).unwrap();
+                assert_eq!(p4.launch_plan.unwrap().stages, 4, "{sm:?} T={t} single-wave must use 4 stages");
+                assert_eq!(p2.launch_plan.unwrap().stages, 2, "{sm:?} T={t} multi-wave must keep 2 stages");
+                let run_with = |facts: NvidiaTargetFacts| {
+                    let kern = emit_recurrence_chunk_fwd_h_ptx_with_facts(spec, facts).unwrap();
+                    let (_, [gx, gy]) = state_blocks_and_grid(&kern, ROWS as u32);
+                    let bufs = vec![
+                        bf16_bytes(&tokens(&k, KEY_HEADS, t, dk)),
+                        bf16_bytes(&tokens(&w, HEADS, t, dk)),
+                        bf16_bytes(&tokens(&u, HEADS, t, dv)),
+                        f32_bytes(&tokens(&g, HEADS, t, 1)),
+                        f32_bytes(&h0),
+                        vec![0u8; ROWS * nc * dk * dv * 4],
+                        vec![0u8; ROWS * t * dv * 2],
+                        vec![0u8; ROWS * dk * dv * 4],
+                    ];
+                    let raw = [
+                        ("p_k", ParamVal::Buf(0)),
+                        ("p_w", ParamVal::Buf(1)),
+                        ("p_u", ParamVal::Buf(2)),
+                        ("p_g", ParamVal::Buf(3)),
+                        ("p_h0", ParamVal::Buf(4)),
+                        ("p_h_chunks", ParamVal::Buf(5)),
+                        ("p_v_new", ParamVal::Buf(6)),
+                        ("p_h_final", ParamVal::Buf(7)),
+                        ("p_batch", ParamVal::U32(BATCH as u32)),
+                        ("p_seq", ParamVal::U32(t as u32)),
+                    ];
+                    let params = bind_head_tma_params(&kern, &raw);
+                    run_ptx_grid_3d(&kern.ptx_text, [gx, gy, 1], kern.threads_per_block, kern.smem_bytes, &params, bufs).buffers
+                };
+                let o4 = run_with(full_facts);
+                let o2 = run_with(crowded_facts);
+                assert_eq!(o4[5], o2[5], "{sm:?} T={t} 4-stage H_chunks drift vs 2-stage");
+                assert_eq!(o4[6], o2[6], "{sm:?} T={t} 4-stage V_new drift vs 2-stage");
+                assert_eq!(o4[7], o2[7], "{sm:?} T={t} 4-stage H_final drift vs 2-stage");
+            }
         }
     }
 }

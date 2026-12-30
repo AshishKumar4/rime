@@ -16275,6 +16275,81 @@ mod tests {
             }
         }
 
+        // 3b. Blackwell `GroupedGmm` with `tile_k = 128` (`n_atoms = 2` B128 gathered-A):
+        //     `K = 296` exercises 2 wrap-free full-K interior steps (`L_B128_FULLK_WSA`: `0..128`,
+        //     `128..256`) plus 1 partial-K tail (`L_B128_VEC_WSA`: `256..296`) with empty groups
+        //     and OOB gather indices.
+        {
+            let (g, m_src, m_out, n, k) = (4u32, 80u32, 144u32, 128u32, 296u32);
+            let offsets: [i32; 5] = [0, 0, 68, 68, 144];
+            let gather: Vec<i32> = (0..m_out as usize)
+                .map(|i| if i % 23 == 5 { 500 } else { ((i * 7 + 1) % m_src as usize) as i32 })
+                .collect();
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                gather_mode: GemmGatherMode::GatheredRows,
+                output_dtype: GemmOutputDType::Bf16,
+                m: m_out, n, k, groups: g,
+                accumulate: false,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: 64,
+                requested_tile_n: 128,
+                requested_tile_k: 128,
+                ..base_stage4_req()
+            };
+            let gspec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a, req, b_kn: false, b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false,
+            };
+            let lp = plan_grouped_gmm_with_facts(gspec, b300).unwrap().launch_plan.unwrap();
+            assert_eq!(lp.tile_k, 128);
+            let kern = emit_grouped_gmm_ptx_with_facts(gspec, b300).unwrap();
+            let w_exp = kern.formal_abi.tma_expectations[0];
+            let a: Vec<f32> = (0..(m_src * k) as usize)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 3) % 9) as f32 - 4.0) * 0.125)))
+                .collect();
+            let w: Vec<f32> = (0..(g * n * k) as usize)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 11 + 1) % 11) as f32 - 5.0) * 0.125)))
+                .collect();
+            let res = run_ptx_grid(
+                &kern.ptx_text, [lp.active_ctas, 1], kern.threads_per_block, kern.smem_bytes,
+                &[
+                    ("p_a", ParamVal::Buf(0)),
+                    ("tmap_w", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: g, rows: n, cols: k, box_rows: w_exp.box_dim[1], box_cols: w_exp.box_dim[0], elem_bytes: 2 }), w_exp.swizzle)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_gather", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_groups", ParamVal::U32(g)),
+                    ("p_n", ParamVal::U32(n)),
+                    ("p_k", ParamVal::U32(k)),
+                    ("p_m_src", ParamVal::U32(m_src)),
+                    ("p_m_out", ParamVal::U32(m_out)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&w), s32_bytes(&offsets), s32_bytes(&gather), vec![0u8; (m_out * n * 2) as usize]],
+            );
+            let got = read_bf16s(&res.buffers[4]);
+            for (grp, win) in offsets.windows(2).enumerate() {
+                for r in (win[0] as usize..win[1] as usize).step_by(13) {
+                    let sr = gather[r];
+                    for c in [0usize, 15, 63, 64, 127] {
+                        let want: f64 = if sr >= 0 && (sr as u32) < m_src {
+                            (0..k as usize)
+                                .map(|p| f64::from(a[sr as usize * k as usize + p]) * f64::from(w[(grp * n as usize + c) * k as usize + p]))
+                                .sum()
+                        } else {
+                            0.0
+                        };
+                        let gval = f64::from(got[r * n as usize + c]);
+                        assert!(
+                            (gval - want).abs() <= 0.08 * want.abs().max(1.0),
+                            "GMM B128 FULLK g={grp} ({r},{c}): got {gval} want {want}"
+                        );
+                    }
+                }
+            }
+        }
+
         // 4. Blackwell `GroupedTgmm`: 128 B/row batched warp-local SMEM + F32 `coalesced_acc` + `x32`.
         {
             let (g, m_tok, n, k) = (2u32, 64u32, 64u32, 128u32);
