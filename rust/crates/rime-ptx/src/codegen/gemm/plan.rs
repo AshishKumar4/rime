@@ -4111,7 +4111,7 @@ const fn block_scaled_was_a_try_stages(
     }
 }
 
-const fn block_scaled_was_a_pick_stages(
+fn block_scaled_was_a_pick_stages(
     tile_m: u32,
     stage_stride_bytes: u32,
     groups: u32,
@@ -4126,7 +4126,7 @@ const fn block_scaled_was_a_pick_stages(
         let mut occ = max_occ;
         while occ >= 2 && chosen.is_none() {
             let cap = weight_only_cta_smem_cap(facts, occ);
-            let min_s = if occ >= 3 { 3u32.min(max_auto) } else { 2u32 };
+            let min_s = if occ >= 3 && max_auto >= 3 { 3u32 } else { 2u32 };
             if cap > 0 {
                 let mut s = max_auto;
                 while s >= min_s {
