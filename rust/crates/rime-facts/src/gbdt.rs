@@ -183,35 +183,38 @@ pub fn extract_residual_features_from_facts(
 /// training. A planner can also identify the compulsory L2 traffic
 /// when its estimate includes repeated accesses across tiles.
 /// Stack-only hardware throughput rates derived directly from `NvgpuLeanFacts` for
-/// [`launch_features`], matching `SkuBounds::from_facts` bit-for-bit without heap allocations
-/// (`BTreeMap`/`String` construction in `SkuBounds`).
+/// [`launch_features`] and [`crate::online_cal::NodeSiliconProfile`], matching
+/// `SkuBounds::from_facts` bit-for-bit without heap allocations (`BTreeMap`/`String` construction
+/// in `SkuBounds`).
 #[derive(Clone, Copy)]
-struct SkuFeatureRates {
-    sms: f64,
-    clock_hz: f64,
-    dram_per_s: f64,
-    l2_per_s: Option<f64>,
-    shared_per_s: Option<f64>,
-    tensor16_flops_per_s: f64,
-    tensor8_flops_per_s: Option<f64>,
-    tensor_tf32_flops_per_s: Option<f64>,
-    nvfp4_flops_per_s: Option<f64>,
-    nvfp4_k96_flops_per_s: Option<f64>,
-    exp_per_s: Option<f64>,
-    issue_ops_per_s: f64,
-    threads_per_sm: f64,
-    regs_per_sm: f64,
-    smem_per_sm: f64,
-    kernel_gap_s: f64,
+pub(crate) struct SkuFeatureRates {
+    pub(crate) sms: f64,
+    pub(crate) clock_mhz: f64,
+    pub(crate) clock_hz: f64,
+    pub(crate) dram_per_s: f64,
+    pub(crate) l2_per_s: Option<f64>,
+    pub(crate) shared_per_s: Option<f64>,
+    pub(crate) tensor16_flops_per_s: f64,
+    pub(crate) tensor8_flops_per_s: Option<f64>,
+    pub(crate) tensor_tf32_flops_per_s: Option<f64>,
+    pub(crate) nvfp4_flops_per_s: Option<f64>,
+    pub(crate) nvfp4_k96_flops_per_s: Option<f64>,
+    pub(crate) exp_per_s: Option<f64>,
+    pub(crate) issue_ops_per_s: f64,
+    pub(crate) threads_per_sm: f64,
+    pub(crate) regs_per_sm: f64,
+    pub(crate) smem_per_sm: f64,
+    pub(crate) kernel_gap_s: f64,
 }
 
 impl SkuFeatureRates {
-    fn from_facts(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
-        let (sms_u32, smsps, clock_mhz) = crate::bounds::sku_core_geometry(facts)?;
+    pub(crate) fn from_facts(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
+        let (sms_u32, smsps, clock_mhz_u64) = crate::bounds::sku_core_geometry(facts)?;
 
         let sms = f64::from(sms_u32);
-        let clock_u = u128::from(clock_mhz);
-        let clock_hz = (clock_mhz as f64) * 1e6;
+        let clock_u = u128::from(clock_mhz_u64);
+        let clock_mhz = clock_mhz_u64 as f64;
+        let clock_hz = clock_mhz * 1e6;
         let pos_f64 = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
 
         let dram_per_s = facts
@@ -296,6 +299,7 @@ impl SkuFeatureRates {
 
         Ok(Self {
             sms,
+            clock_mhz,
             clock_hz,
             dram_per_s,
             l2_per_s,
@@ -314,7 +318,7 @@ impl SkuFeatureRates {
         })
     }
 
-    fn cached_or_compute(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
+    pub(crate) fn cached_or_compute(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
         static CACHE: std::sync::OnceLock<Vec<(&'static NvgpuLeanFacts, SkuFeatureRates)>> =
             std::sync::OnceLock::new();
         let table = CACHE.get_or_init(|| {
@@ -1518,7 +1522,7 @@ impl GbdtEnsemble {
 
     /// Evaluates clipped ensemble mean and predictive log-variance `(mean, epistemic_var + oob_var)`.
     pub fn predict_mean_and_var(&self, features: &[f64]) -> Result<(f64, f64), BoundsError> {
-        crate::bounds::eval_ensemble_members(
+        eval_ensemble_members(
             self.feature_dim,
             features,
             self.oob_var,
@@ -1526,6 +1530,166 @@ impl GbdtEnsemble {
             self.max_target + 0.5,
             self.members.len(),
             |m| self.members[m].predict(features),
+        )
+    }
+}
+
+/// Shared ensemble member aggregation: validates `features`, evaluates `n_members` clamped
+/// member predictions with zero heap allocation for `<= 16` members, and returns
+/// `(mean, epistemic_var + oob_var)`.
+pub(crate) fn eval_ensemble_members(
+    feature_dim: usize,
+    features: &[f64],
+    oob_var: f64,
+    lo: f64,
+    hi: f64,
+    n_members: usize,
+    mut eval: impl FnMut(usize) -> f64,
+) -> Result<(f64, f64), BoundsError> {
+    if features.len() != feature_dim || features.iter().any(|v| !v.is_finite()) {
+        return Err(BoundsError::InvalidModel(format!(
+            "expected {feature_dim} finite features, got {}",
+            features.len()
+        )));
+    }
+    let mut stack_preds = [0.0f64; 16];
+    let mut heap_preds;
+    let preds: &mut [f64] = if n_members <= stack_preds.len() {
+        &mut stack_preds[..n_members]
+    } else {
+        heap_preds = vec![0.0f64; n_members];
+        &mut heap_preds
+    };
+    for (i, slot) in preds.iter_mut().enumerate() {
+        *slot = eval(i).clamp(lo, hi);
+    }
+    let (mean, epistemic_var) = crate::bounds::sample_mean_and_variance(preds);
+    Ok((mean, (epistemic_var + oob_var).max(0.0)))
+}
+
+/// Contiguous arena mirror of a validated [`GbdtEnsemble`] eliminating per-tree `Vec<TreeNode>`
+/// heap indirection while preserving bit-identical IEEE f64 evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FlatGbdt {
+    feature_dim: usize,
+    oob_var: f64,
+    lo: f64,
+    hi: f64,
+    nodes: Vec<TreeNode>,
+    tree_offsets: Vec<usize>,
+    members: Vec<(f64, usize, usize)>,
+}
+
+impl FlatGbdt {
+    pub(crate) fn from_ensemble(ens: &GbdtEnsemble) -> Self {
+        let total_trees: usize = ens.members.iter().map(|m| m.trees.len()).sum();
+        let total_nodes: usize = ens
+            .members
+            .iter()
+            .flat_map(|m| &m.trees)
+            .map(|t| t.nodes.len())
+            .sum();
+        let mut nodes = Vec::with_capacity(total_nodes);
+        let mut tree_offsets = Vec::with_capacity(total_trees + 1);
+        let mut members = Vec::with_capacity(ens.members.len());
+        tree_offsets.push(0);
+        for m in &ens.members {
+            let start_tree = tree_offsets.len() - 1;
+            for t in &m.trees {
+                nodes.extend_from_slice(&t.nodes);
+                tree_offsets.push(nodes.len());
+            }
+            let end_tree = tree_offsets.len() - 1;
+            members.push((m.base_score, start_tree, end_tree));
+        }
+        Self {
+            feature_dim: ens.feature_dim,
+            oob_var: ens.oob_var,
+            lo: ens.min_target - 0.5,
+            hi: ens.max_target + 0.5,
+            nodes,
+            tree_offsets,
+            members,
+        }
+    }
+
+    pub(crate) fn predict_mean_and_var(&self, features: &[f64]) -> Result<(f64, f64), BoundsError> {
+        let mut feat = [0.0f64; 32];
+        let use_stack_feat = self.feature_dim <= feat.len() && features.len() == self.feature_dim;
+        if use_stack_feat {
+            feat[..self.feature_dim].copy_from_slice(features);
+        }
+        let nodes = self.nodes.as_slice();
+        let offsets = self.tree_offsets.as_slice();
+        eval_ensemble_members(
+            self.feature_dim,
+            features,
+            self.oob_var,
+            self.lo,
+            self.hi,
+            self.members.len(),
+            |m| {
+                let (base, t_start, t_end) = self.members[m];
+                let mut out = base;
+                let mut t = t_start;
+                if use_stack_feat {
+                    let step = |root: usize, idx: usize, node: TreeNode| -> usize {
+                        let next = root
+                            + usize::from(
+                                if feat[usize::from(node.feature) & 31] <= node.value {
+                                    node.left
+                                } else {
+                                    node.right
+                                },
+                            );
+                        if node.left != 0 { next } else { idx }
+                    };
+                    while t + 4 <= t_end {
+                        let (r0, r1, r2, r3) =
+                            (offsets[t], offsets[t + 1], offsets[t + 2], offsets[t + 3]);
+                        let (mut i0, mut i1, mut i2, mut i3) = (r0, r1, r2, r3);
+                        loop {
+                            let (n0, n1, n2, n3) = (nodes[i0], nodes[i1], nodes[i2], nodes[i3]);
+                            if (n0.left | n1.left | n2.left | n3.left) == 0 {
+                                break;
+                            }
+                            i0 = step(r0, i0, n0);
+                            i1 = step(r1, i1, n1);
+                            i2 = step(r2, i2, n2);
+                            i3 = step(r3, i3, n3);
+                        }
+                        out = (((out + nodes[i0].value) + nodes[i1].value) + nodes[i2].value)
+                            + nodes[i3].value;
+                        t += 4;
+                    }
+                    while t < t_end {
+                        let root = offsets[t];
+                        let mut idx = root;
+                        while nodes[idx].left != 0 {
+                            idx = step(root, idx, nodes[idx]);
+                        }
+                        out += nodes[idx].value;
+                        t += 1;
+                    }
+                } else {
+                    while t < t_end {
+                        let root = offsets[t];
+                        let mut idx = root;
+                        while nodes[idx].left != 0 {
+                            let node = nodes[idx];
+                            idx = root
+                                + usize::from(if features[usize::from(node.feature)] <= node.value {
+                                    node.left
+                                } else {
+                                    node.right
+                                });
+                        }
+                        out += nodes[idx].value;
+                        t += 1;
+                    }
+                }
+                out
+            },
         )
     }
 }
