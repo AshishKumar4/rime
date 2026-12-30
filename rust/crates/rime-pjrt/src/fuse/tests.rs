@@ -12521,10 +12521,10 @@ fn rime_no_fusion_keeps_forced_portable_contractions_out_of_native_gemm() {
 #[test]
 fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     let read_u32 = |bytes: &[u8]| -> Vec<u32> {
-        bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
     };
     let read_f32 = |bytes: &[u8]| -> Vec<f32> {
-        bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
     };
 
     // 1. Pure `jax.pmap` (`R = 2, P = 1`): `replica_id`, `partition_id`, cross-replica
@@ -12553,13 +12553,13 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     ];
     let (pmap_dev, found, wanted) = compare_runs(&pmap_prog, B200, true, |_| pmap_in.clone());
     assert_eq!(found, wanted);
-    for r in 0..2usize {
-        assert_eq!(read_u32(&found[r][0]), vec![r as u32]);
-        assert_eq!(read_u32(&found[r][1]), vec![0u32]);
-        assert_eq!(read_f32(&found[r][2]), vec![11.0, 22.0]);
-        assert_eq!(read_f32(&found[r][3]), vec![1.0, 2.0, 10.0, 20.0]);
-        assert_eq!(read_f32(&found[r][4]), if r == 0 { vec![1.0, 10.0] } else { vec![2.0, 20.0] });
-        assert_eq!(read_f32(&found[r][5]), if r == 0 { vec![10.0, 20.0] } else { vec![1.0, 2.0] });
+    for (r, row) in found.iter().enumerate() {
+        assert_eq!(read_u32(&row[0]), vec![r as u32]);
+        assert_eq!(read_u32(&row[1]), vec![0u32]);
+        assert_eq!(read_f32(&row[2]), vec![11.0, 22.0]);
+        assert_eq!(read_f32(&row[3]), vec![1.0, 2.0, 10.0, 20.0]);
+        assert_eq!(read_f32(&row[4]), if r == 0 { vec![1.0, 10.0] } else { vec![2.0, 20.0] });
+        assert_eq!(read_f32(&row[5]), if r == 0 { vec![10.0, 20.0] } else { vec![1.0, 2.0] });
     }
     let blob = crate::serial::write(&pmap_dev, (pmap_mlir.as_bytes(), &[]), &[0, 1], Some(&B200)).expect("serialize pmap");
     let (back, _) = crate::serial::read(&blob, Some(&B200)).expect("deserialize pmap");
@@ -12653,14 +12653,14 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     assert_eq!(h_found, h_wanted);
     // Input 0 & output 0 keep TP split across `P = 2` partitions.
     assert!(hybrid_dev.splits.0[0].is_some() && hybrid_dev.splits.1[0].is_some());
-    for d in 0..4usize {
+    for (d, row) in h_found.iter().enumerate() {
         // StableHLO `cross_replica_and_partition`: p=0 -> (r=0,p=0)=0, (r=1,p=0)=10; p=1 -> (r=0,p=1)=1, (r=1,p=1)=11.
-        assert_eq!(read_u32(&h_found[d][1]), vec![0, 10, 1, 11]);
+        assert_eq!(read_u32(&row[1]), vec![0, 10, 1, 11]);
         // Pure cross-replica sum of `(x + replica_id)`:
         // p=0: (d=0: [1..4] + 0) + (d=2: [21..24] + 1) = [23, 25, 27, 29]
         // p=1: (d=1: [11..14] + 0) + (d=3: [31..34] + 1) = [43, 45, 47, 49]
         let want_dp = if d % 2 == 0 { vec![23.0, 25.0, 27.0, 29.0] } else { vec![43.0, 45.0, 47.0, 49.0] };
-        assert_eq!(read_f32(&h_found[d][0]), want_dp);
+        assert_eq!(read_f32(&row[0]), want_dp);
     }
 
     // 4. Shardy dialect ops (`sdy.constant`, `sdy.reshard`) and `custom_call @xla.sdy.FuncResultSharding`
