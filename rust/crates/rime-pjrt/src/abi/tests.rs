@@ -3725,3 +3725,101 @@ fn multi_replica_pjrt_abi_assignment_and_counts() {
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exe22 }));
     get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: topo }));
 }
+
+#[test]
+fn verified_pjrt_abi_rejects_overflowing_strides_copy_ranges_and_mismatched_struct_arrays() {
+    let client = open();
+    let device = list(get!(Client_Devices(PJRT_Client_Devices_Args { client })).devices, 1)[0];
+
+    // 1. Overflowing host-upload strides must be rejected cleanly before touching `data`.
+    let host = [1.0f32, 2.0, 3.0, 4.0];
+    let dims2 = [2i64, 2];
+    let overflow_pos = [i64::MAX, 4i64];
+    let (_, pos_res) = ask!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client,
+        data: host.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: dims2.as_ptr(),
+        num_dims: 2,
+        byte_strides: overflow_pos.as_ptr(),
+        num_byte_strides: 2,
+        device,
+    }));
+    assert_eq!(pos_res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
+    let dims1 = [2i64];
+    let overflow_neg = [i64::MIN];
+    let (_, neg_res) = ask!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client,
+        data: host.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: dims1.as_ptr(),
+        num_dims: 1,
+        byte_strides: overflow_neg.as_ptr(),
+        num_byte_strides: 1,
+        device,
+    }));
+    assert_eq!(neg_res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
+    // 2. Raw copy range checks reject negative, overflowing, and past-the-end spans on both
+    //    `Buffer_CopyRawToHost` and `Buffer_CopyRawToHostFuture`.
+    let buf = buffer(client, &host, &[4], &[]);
+    let mut dst = [0u8; 16];
+    for (offset, transfer_size) in [(-1i64, 4i64), (0, -4), (12, 8), (i64::MAX, 1)] {
+        let (_, res) = ask!(Buffer_CopyRawToHost(PJRT_Buffer_CopyRawToHost_Args {
+            buffer: buf,
+            dst: dst.as_mut_ptr().cast(),
+            offset,
+            transfer_size,
+        }));
+        assert_eq!(res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
+        let (_, fut_res) = ask!(Buffer_CopyRawToHostFuture(PJRT_Buffer_CopyRawToHostFuture_Args {
+            buffer: buf,
+            offset,
+            transfer_size,
+        }));
+        assert_eq!(fut_res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    }
+
+    // 3. Generic slice byte-length overflow in `elements` is rejected before `slice::from_raw_parts`.
+    let (_, ovf_dims) = ask!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client,
+        data: host.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: dims1.as_ptr(),
+        num_dims: usize::MAX,
+        device,
+    }));
+    assert_eq!(ovf_dims.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: buf }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+
+    // 4. Versioned struct arrays with a mismatched second entry `struct_size` are rejected cleanly.
+    let opts = [
+        PJRT_NamedValue {
+            struct_size: size_of::<PJRT_NamedValue>(),
+            extension_start: null_mut(),
+            name: c"a".as_ptr(),
+            name_size: 1,
+            type_: PJRT_NamedValue_kInt64,
+            value: PJRT_NamedValue_Value { int64_value: 1 },
+            value_size: 1,
+        },
+        PJRT_NamedValue {
+            struct_size: size_of::<PJRT_NamedValue>() + 8,
+            extension_start: null_mut(),
+            name: c"b".as_ptr(),
+            name_size: 1,
+            type_: PJRT_NamedValue_kInt64,
+            value: PJRT_NamedValue_Value { int64_value: 2 },
+            value_size: 1,
+        },
+    ];
+    let (_, opt_res) = ask!(Client_Create(PJRT_Client_Create_Args {
+        create_options: opts.as_ptr(),
+        num_options: opts.len(),
+    }));
+    assert_eq!(opt_res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+}
