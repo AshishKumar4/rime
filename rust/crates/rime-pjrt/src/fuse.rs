@@ -606,9 +606,14 @@ impl Open {
         for put in &mut self.stores {
             (put.at, put.of) = (index(&put.at), place(&put.of));
         }
+        if let Some(fold) = &mut self.fold {
+            fold.inits = fold.inits.iter().map(&place).collect();
+            fold.next = fold.next.iter().map(&place).collect();
+            fold.joined = fold.joined.iter().map(&place).collect();
+        }
     }
 
-    /// Itself with each counter the one `to` says, all it has of no fold yet.
+    /// Itself with each counter the one `to` says.
     fn renumber(&mut self, to: &impl Fn(usize) -> usize) {
         self.map_indices(&|at| at.with_counters(to));
     }
@@ -619,13 +624,7 @@ impl Open {
             return;
         }
         let shift_idx = |at: &Index| at.with_starts(&|s| s + shift);
-        let shift_at = |(val, at): &At| (*val, at.iter().map(shift_idx).collect::<Vec<_>>());
         self.map_indices(&shift_idx);
-        if let Some(fold) = &mut self.fold {
-            fold.inits = fold.inits.iter().map(shift_at).collect();
-            fold.next = fold.next.iter().map(shift_at).collect();
-            fold.joined = fold.joined.iter().map(shift_at).collect();
-        }
         for put in &mut self.stores {
             for start in &mut put.inside {
                 *start += shift;
@@ -689,7 +688,7 @@ impl Open {
         Some(refs)
     }
 
-    /// Sub-part restricting counter `axis` of a non-folding `Open` to `[shift, shift + size)`.
+    /// Sub-part restricting own counter `axis` (`axis < self.dims.len()`) of `Open` to `[shift, shift + size)`.
     fn split_along(&self, axis: usize, shift: u64, size: u64) -> Self {
         let mut sub = self.clone();
         sub.dims[axis] = size;
@@ -3414,11 +3413,14 @@ impl Pass<'_, '_> {
     }
 
     /// Whether splitting `(group, part)` along `axis` into `pieces` preserves 16-byte store
-    /// vectorization whenever `axis` is the innermost vector dimension.
+    /// vectorization whenever `axis` is the innermost vector dimension (warp-shared folds
+    /// vectorize along their fold axis rather than `open.dims[inner]`).
     fn split_pieces_preserve_vec(&self, group: usize, part: usize, axis: usize, pieces: &[(u64, u64)]) -> bool {
         let grp = &self.groups[group];
         let open = &grp.parts[part];
-        if axis + 1 != open.dims.len() {
+        if axis + 1 != open.dims.len()
+            || open.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty())
+        {
             return true;
         }
         let min_elem_bytes = open
@@ -3454,9 +3456,10 @@ impl Pass<'_, '_> {
         (pieces.len() > 1).then_some(pieces)
     }
 
-    /// Splits a non-folding consumer part asking for a zero-interior `Op::Pad` along its single
-    /// innermost vector axis (`axis + 1 == open.dims.len()`), eliminating `Start::Padded` scalar
-    /// loads and dead-branch reads on padded strips without orthogonal Cartesian part growth.
+    /// Splits a consumer part (including warp/column folds) asking for a zero-interior `Op::Pad`
+    /// along its single innermost own axis (`axis + 1 == open.dims.len()`), eliminating
+    /// `Start::Padded` scalar loads and dead-branch reads on padded strips without orthogonal
+    /// Cartesian part growth.
     fn pad_split_pieces(
         &self,
         group: usize,
@@ -3467,7 +3470,7 @@ impl Pass<'_, '_> {
     ) -> Option<(usize, Vec<(u64, u64)>)> {
         let src_shape = self.shape(node.operands[0]);
         let open = &self.groups[group].parts[part];
-        if src_shape.count() == 0 || open.fold.is_some() || open.dims.is_empty() {
+        if src_shape.count() == 0 || open.dims.is_empty() {
             return None;
         }
         let inner_axis = open.dims.len() - 1;
@@ -3523,15 +3526,16 @@ impl Pass<'_, '_> {
         None
     }
 
-    /// When a non-folding `Open` part asks for an `Op::Concatenate { dim }` along its innermost
-    /// unit-stride vector axis spanning multiple operands (e.g. RoPE `Concat(q_lo, q_hi)` feeding
-    /// `Convert` or KV-cache `Scatter`), returns `(axis, pieces)` (`(local_shift, piece_len)`) so
-    /// splitting eliminates `Start::Padded` scalar load fallbacks and dead-branch reads.
+    /// When an `Open` part (non-folding or folding) asks for an `Op::Concatenate { dim }` along
+    /// its innermost own axis spanning multiple operands (e.g. RoPE `Concat(q_lo, q_hi)` feeding
+    /// `Convert`/KV `Scatter`, or `Reduce(Concat(Q, K, dim=2), dim=3)`), returns `(axis, pieces)`
+    /// (`(local_shift, piece_len)`) so splitting eliminates `Start::Padded` scalar fallbacks and
+    /// dead-branch reads.
     ///
     /// Outer concat axes stay unsplit because `Start::Padded` on an outer counter already stays
     /// vector-invariant along the innermost axis (`!needs[start].axis`) and avoiding orthogonal
-    /// outer splits prevents Cartesian `2^k` part growth. Restricting to the single innermost axis
-    /// bounds total parts linearly by distinct aligned split points without any static cap.
+    /// outer splits prevents Cartesian `2^k` part growth. Restricting to the single innermost own
+    /// axis bounds total parts linearly by distinct aligned split points without any static cap.
     fn concat_split_pieces(
         &self,
         group: usize,
@@ -3542,7 +3546,7 @@ impl Pass<'_, '_> {
     ) -> Option<(usize, Vec<(u64, u64)>)> {
         let grp = &self.groups[group];
         let open = &grp.parts[part];
-        if open.fold.is_some() || open.dims.is_empty() {
+        if open.dims.is_empty() {
             return None;
         }
         let (axis, base_off) = at.get(dim)?.dim_offset()?;

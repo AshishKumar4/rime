@@ -4232,3 +4232,134 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
         assert_eq!(read(&out[0]), want, "SM103a red.global.add.v2.f32 parity at shift={shift}");
     }
 }
+
+#[test]
+fn descending_column_vector_width_preserves_residency_and_predicated_stores() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+
+    // 1. Column-vectorized BF16 fold `[rows, cols]` over `K = 4`: on a 1-SM target (`resident =
+    //    2048`), `cols = 256` wants `width = 8`, which gives `16 * 32 = 512 < 2048` threads at
+    //    `rows = 16` and `32 * 32 = 1024 < 2048` at `rows = 32`. Descending width selects `lanes =
+    //    2` (`4 B` `b32`, `2048 >= 2048`) at `rows = 16` and `lanes = 4` (`8 B` `v2.b32`, `2048 >=
+    //    2048`) at `rows = 32` instead of dropping straight to 2-byte scalar `lanes = 1`, while
+    //    tiny `rows = 4` (`1024 < 2048`) stays scalar to spread across warps.
+    let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm103a facts");
+    facts.multiprocessors = 1;
+    let one_sm_par = Parallelism::of(&facts).expect("1-SM parallelism");
+    let fold_part_for = |rows: u64, cols: u64, k: u64| {
+        let in_at = Index::dim(0)
+            .times((k * cols) as i64)
+            .plus(&Index::dim(2).times(cols as i64))
+            .plus(&Index::dim(1));
+        let out_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        Loops {
+            inputs: vec![buffer(Ty::Bf16, rows * k * cols)],
+            outputs: vec![buffer(Ty::Bf16, rows * cols)],
+            parts: vec![Part {
+                dims: vec![rows, cols],
+                nodes: vec![
+                    Node::Const(Ty::F32, 0),
+                    Node::Held(0),
+                    load(0, in_at),
+                    Node::Convert(Ty::F32, 2),
+                    Node::Binary(Binary::Add, 1, 3),
+                    Node::Convert(Ty::Bf16, 1),
+                ],
+                fold: Some(Fold::alone(vec![k], vec![0], vec![4])),
+                stores: vec![Store::new(0, out_at, 5)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        }
+    };
+    let max_b32_store_lanes = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter_map(|s| match s {
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, ty: PtxType::B32, src, .. }, .. } => {
+                    Some(src.len())
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+
+    let l_r16 = fold_part_for(16, 256, 4);
+    let l_r32 = fold_part_for(32, 256, 4);
+    let l_r4 = fold_part_for(4, 256, 4);
+    let k_r16 = emit_planned(&l_r16, facts, one_sm_par).expect("emit r16");
+    let k_r32 = emit_planned(&l_r32, facts, one_sm_par).expect("emit r32");
+    let k_r4 = emit_planned(&l_r4, facts, one_sm_par).expect("emit r4");
+    assert_eq!(max_b32_store_lanes(&k_r16), 1, "rows=16 must descend from 8 to 2 BF16 lanes (1 x b32 store)");
+    assert_eq!(max_b32_store_lanes(&k_r32), 2, "rows=32 must descend from 8 to 4 BF16 lanes (v2.b32 store)");
+    assert_eq!(max_b32_store_lanes(&k_r4), 0, "tiny rows=4 must stay scalar to maximize SM spread");
+
+    // Numerical parity for the descended `lanes = 2` kernel via the exact emulator.
+    let raw_in: Vec<u16> = (0..(16 * 4 * 256) as usize)
+        .map(|i| f32_to_bf16(((i % 9) as f32 - 4.0) * 0.25))
+        .collect();
+    let in_bytes: Vec<u8> = raw_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut mem = vec![in_bytes, vec![0xa5; 16 * 256 * 2]];
+    let places = HashMap::from([("in0".into(), 0usize), ("out0".into(), 1usize)]);
+    launch(&k_r16, &places, &mut mem, 0);
+    let want: Vec<u16> = (0..16 * 256)
+        .map(|idx| {
+            let (r, c) = (idx / 256, idx % 256);
+            let mut sum = 0.0f32;
+            for kk in 0..4 {
+                sum += f32::from_bits(u32::from(raw_in[(r * 4 + kk) * 256 + c]) << 16);
+            }
+            f32_to_bf16(sum)
+        })
+        .collect();
+    assert_eq!(halves(&mem[1]), want, "descended 4B column-fold parity");
+
+    // 2. Non-folding BF16 store guarded by a 4-element mask (`Div(dim(1), 4)`): `width = 8` fails
+    //    `store_vectorizes` because the predicate varies across 8 lanes, so descending width must
+    //    select `width = 4` (`v2.b32`) rather than dropping to scalar.
+    let (rows, cols) = (16u64, 64u64);
+    let linear = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let mask_at = Index::dim(0).times((cols / 4) as i64).plus(&Index::dim(1).div(4, &[rows, cols]));
+    let pred_loops = Loops {
+        inputs: vec![
+            buffer(Ty::Bf16, rows * cols),
+            buffer(Ty::Bf16, rows * cols),
+            buffer(Ty::Pred, rows * (cols / 4)),
+        ],
+        outputs: vec![buffer(Ty::Bf16, rows * cols)],
+        parts: vec![Part {
+            dims: vec![rows, cols],
+            nodes: vec![load(1, linear.clone()), load(2, mask_at)],
+            fold: None,
+            stores: vec![Store {
+                output: 0,
+                at: linear,
+                of: 0,
+                when: Some(1),
+                by: None,
+                unique: false,
+            }],
+        }],
+        in_place: vec![(0, 0)],
+        scalars: Vec::new(),
+    };
+    let k_pred = emit(&pred_loops, TargetSm::Sm103a).expect("emit predicated BF16 store");
+    assert_eq!(
+        max_b32_store_lanes(&k_pred),
+        2,
+        "4-element-predicated BF16 store must descend from 8 to 4 lanes (v2.b32)"
+    );
+    let base_bf16: Vec<u16> = (0..(rows * cols) as usize).map(|i| f32_to_bf16((i % 13) as f32)).collect();
+    let upd_bf16: Vec<u16> = (0..(rows * cols) as usize).map(|i| f32_to_bf16(-((i % 7) as f32))).collect();
+    let mask_u8: Vec<u8> = (0..(rows * (cols / 4)) as usize).map(|i| u8::from(i % 3 != 0)).collect();
+    let to_bytes = |xs: &[u16]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let out = run(&pred_loops, &[to_bytes(&base_bf16), to_bytes(&upd_bf16), mask_u8.clone()], 0);
+    let want_pred: Vec<u16> = (0..(rows * cols) as usize)
+        .map(|i| if mask_u8[i / 4] != 0 { upd_bf16[i] } else { base_bf16[i] })
+        .collect();
+    assert_eq!(halves(&out[0]), want_pred, "4-lane predicated BF16 store parity");
+}
