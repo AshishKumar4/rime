@@ -3941,7 +3941,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         if fast_logit {
             body.push("neg.f32 %f_neg_lse, %f_lse;".into());
         }
-        let s128_dk_unmasked = fast_vis && fast_logit && !bias_grads && !dropout;
+        let sparse_bits = spec.surface.spans.is_some_and(|s| s.bits);
+        let s128_dk_unmasked = fast_vis && fast_logit && !bias_grads && !dropout && !sparse_bits;
         if s128_dk_unmasked {
             emit_bwd_warp_all_vis(&mut body);
         }
@@ -4165,7 +4166,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         if fast_logit {
             body.push("neg.f32 %f_neg_lse, %f_lse;".into());
         }
-        let s128_dv_unmasked = fast_vis && fast_logit && !dropout;
+        let s128_dv_unmasked = fast_vis && fast_logit && !dropout && !sparse_bits;
         if s128_dv_unmasked {
             emit_bwd_warp_all_vis(&mut body);
         }
@@ -6614,7 +6615,11 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         emit_tmem_ld_issue_at(body, "%r_tmem_s_row", col_base, 16, ("%f_s", bank_off));
         emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", col_base, 16, ("%f_dp", bank_off));
     };
-    let dq_unmasked = fast_vis && fast_logit && !rows && spec.surface.dropout.is_none();
+    let dq_unmasked = fast_vis
+        && fast_logit
+        && !rows
+        && spec.surface.dropout.is_none()
+        && !spec.surface.spans.is_some_and(|s| s.bits);
     let emit_dq_ds_alu_16_body = |body: &mut Vec<String>, col_base: u32, reg_off: u32, accumulate_rows: bool, masked: bool| {
         for c in 0..16u32 {
             let col = col_base + c;

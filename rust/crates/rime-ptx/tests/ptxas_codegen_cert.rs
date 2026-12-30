@@ -2598,6 +2598,66 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+            // Vectorized `rime.row_map` mixing 3 BF16 `Row` outputs + 1 F32 `RowSums` reduction.
+            let rm_rs_prog = {
+                use rime_ptx::codegen::hooks::{Compare as HookCompare, Unary as HookUnary};
+                let mut b = HookBuilder::new(0);
+                let g = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let u = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let dy = b.side(HookDtype::Bf16, HookIndex::ELEMENT).unwrap();
+                let act = b.side(HookDtype::U8, HookIndex::ROW).unwrap();
+                let zero_u = b.integer(0).unwrap();
+                let live = b.compare(HookCompare::Ne, act, zero_u).unwrap();
+                let zero = b.constant(0.0).unwrap();
+                let one = b.constant(1.0).unwrap();
+                let sig = b.unary(HookUnary::Sigmoid, g).unwrap();
+                let silu = b.binary(HookBinary::Mul, g, sig).unwrap();
+                let one_m_sig = b.binary(HookBinary::Sub, one, sig).unwrap();
+                let g_oms = b.binary(HookBinary::Mul, g, one_m_sig).unwrap();
+                let one_p = b.binary(HookBinary::Add, one, g_oms).unwrap();
+                let dsilu = b.binary(HookBinary::Mul, sig, one_p).unwrap();
+                let dy_u = b.binary(HookBinary::Mul, dy, u).unwrap();
+                let du = b.binary(HookBinary::Mul, dy, silu).unwrap();
+                let dg = b.binary(HookBinary::Mul, dy_u, dsilu).unwrap();
+                let y = b.binary(HookBinary::Mul, silu, u).unwrap();
+                let dscore = b.binary(HookBinary::Mul, dy, y).unwrap();
+                let du_m = b.select(live, du, zero).unwrap();
+                let dg_m = b.select(live, dg, zero).unwrap();
+                let y_m = b.select(live, y, zero).unwrap();
+                let ds_m = b.select(live, dscore, zero).unwrap();
+                b.output(dg_m, HookDtype::Bf16).unwrap();
+                b.output(du_m, HookDtype::Bf16).unwrap();
+                b.output(y_m, HookDtype::Bf16).unwrap();
+                b.output(ds_m, HookDtype::F32).unwrap();
+                b.finish().unwrap()
+            };
+            let rm_rs_g = rime_ptx::codegen::rows::emit_row_map_ptx_with_facts(
+                rime_ptx::codegen::rows::RowMapSpec {
+                    target_sm: sm,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 64,
+                    row_width_hint: 512,
+                },
+                &rm_rs_prog,
+                &[
+                    rime_ptx::codegen::rows::RowMapOut::Row(HookDtype::Bf16),
+                    rime_ptx::codegen::rows::RowMapOut::Row(HookDtype::Bf16),
+                    rime_ptx::codegen::rows::RowMapOut::Row(HookDtype::Bf16),
+                    rime_ptx::codegen::rows::RowMapOut::RowSums { count: 1, dtype: HookDtype::F32 },
+                ],
+                row_facts,
+            )
+            .unwrap();
+            check_clean_cubin(
+                "rows_row_map_swiglu_bwd_rowsum_bf16",
+                &rm_rs_g,
+                sm,
+                &rm_rs_g.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
         }
 
         let ln_inj = RowNormSpec {

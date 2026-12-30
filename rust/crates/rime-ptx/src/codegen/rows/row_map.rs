@@ -513,13 +513,18 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
         })
         .sum();
     let ops = (program.nodes().len() as u32).max(1);
-    let mut vectorizable = row_sums == 0 && !outputs.is_empty();
+    let mut vectorizable = outputs
+        .iter()
+        .any(|o| matches!(o, RowMapOut::Row(_) | RowMapOut::Parted { .. }));
     let mut max_out_bytes = 0u32;
     let mut out_bytes_per_col = 0u32;
     let mut out_narrow_slots = 0u32;
     let mut has_parted_gt1 = false;
     if vectorizable {
         for &out in outputs {
+            if matches!(out, RowMapOut::RowSums { .. }) {
+                continue;
+            }
             let Some(io) = hook_out_io_dtype(out.dtype()) else {
                 vectorizable = false;
                 break;
@@ -569,7 +574,7 @@ pub(crate) fn row_map_vec_width_and_regs(
     facts: NvidiaTargetFacts,
 ) -> (u32, u32) {
     let scalar_regs = 40u32.saturating_add(opts.row_sums).min(facts.thread_registers);
-    if !opts.vectorizable || opts.row_sums > 0 {
+    if !opts.vectorizable {
         return (1, scalar_regs);
     }
     let per_thread = target_thread_reg_budget(threads, facts);
@@ -585,7 +590,8 @@ pub(crate) fn row_map_vec_width_and_regs(
             .saturating_add(32)
             .saturating_add(side_regs)
             .saturating_add(out_packed_regs)
-            .saturating_add(opts.out_narrow_slots);
+            .saturating_add(opts.out_narrow_slots)
+            .saturating_add(opts.row_sums);
         if est_regs <= per_thread {
             return (v, est_regs);
         }
@@ -679,34 +685,57 @@ pub fn emit_row_map_ptx_with_facts(
         }
     }
 
+    enum VecOutSlot {
+        Pack(usize, ReductionIoDType),
+        RowSum(usize),
+    }
     let mut slot_dts: Vec<ReductionIoDType> = Vec::new();
+    let mut vec_slots: Vec<VecOutSlot> = Vec::new();
+    let mut vec_out_ptrs: Vec<usize> = Vec::new();
     if can_vec {
         let mut has_parted_gt1 = false;
+        let mut rs_cursor = 0usize;
         body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
         body.push("mov.u64 %rd_al, 0;".into());
         for (out_idx, &out) in outputs.iter().enumerate() {
-            let dt = hook_out_io_dtype(out.dtype()).expect("vectorized row_map output");
-            let eb = dt.element_bytes();
-            let row_mult = match out {
-                RowMapOut::Row(_) => {
+            match out {
+                RowMapOut::Row(d) => {
+                    let dt = hook_out_io_dtype(d).expect("vectorized row_map output");
+                    let eb = dt.element_bytes();
+                    let pack_idx = slot_dts.len();
                     slot_dts.push(dt);
-                    eb
+                    vec_slots.push(VecOutSlot::Pack(pack_idx, dt));
+                    vec_out_ptrs.push(out_idx);
+                    body.push(format!(
+                        "mul.lo.u64 %rd_tmp, %rd_row_el, {eb}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
+                    ));
+                    emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkor{out_idx}"), vlen * eb);
                 }
-                RowMapOut::Parted { parts, .. } => {
+                RowMapOut::Parted { parts, dtype } => {
+                    let dt = hook_out_io_dtype(dtype).expect("vectorized row_map output");
+                    let eb = dt.element_bytes();
                     if parts > 1 {
                         has_parted_gt1 = true;
                     }
                     for _ in 0..parts {
+                        let pack_idx = slot_dts.len();
                         slot_dts.push(dt);
+                        vec_slots.push(VecOutSlot::Pack(pack_idx, dt));
                     }
-                    u32::from(parts) * eb
+                    vec_out_ptrs.push(out_idx);
+                    let row_mult = u32::from(parts) * eb;
+                    body.push(format!(
+                        "mul.lo.u64 %rd_tmp, %rd_row_el, {row_mult}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
+                    ));
+                    emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkor{out_idx}"), vlen * eb);
                 }
-                RowMapOut::RowSums { .. } => unreachable!("total_rowsums == 0"),
-            };
-            body.push(format!(
-                "mul.lo.u64 %rd_tmp, %rd_row_el, {row_mult}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
-            ));
-            emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkor{out_idx}"), vlen * eb);
+                RowMapOut::RowSums { count, .. } => {
+                    for _ in 0..count {
+                        vec_slots.push(VecOutSlot::RowSum(rs_cursor));
+                        rs_cursor += 1;
+                    }
+                }
+            }
         }
         body.push("cvt.u32.u64 %r_vtmp, %rd_al; and.b32 %r_vtmp, %r_vtmp, 15;".into());
         if has_parted_gt1 {
@@ -754,8 +783,15 @@ pub fn emit_row_map_ptx_with_facts(
                 &vec_sides,
                 e,
             );
-            for (slot_idx, (&dt, hreg)) in slot_dts.iter().zip(&out_regs).enumerate() {
-                emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);
+            for (slot, hreg) in vec_slots.iter().zip(&out_regs) {
+                match *slot {
+                    VecOutSlot::Pack(pack_idx, dt) => {
+                        emit_pack_hook_out_elem(&mut body, pack_idx, dt, e, hreg);
+                    }
+                    VecOutSlot::RowSum(rs_slot) => {
+                        body.push(format!("add.f32 %f_rs{rs_slot}, %f_rs{rs_slot}, {hreg};"));
+                    }
+                }
             }
         }
         let mut cursor = 0usize;
@@ -783,7 +819,7 @@ pub fn emit_row_map_ptx_with_facts(
                     }
                     cursor += usize::from(parts);
                 }
-                RowMapOut::RowSums { .. } => unreachable!("total_rowsums == 0"),
+                RowMapOut::RowSums { .. } => {}
             }
         }
         body.push(format!("add.u64 %rd_col, %rd_col, {}; bra L_rm_vec; L_rm_vec_end:", u64::from(stride) * u64::from(vlen)));
@@ -965,7 +1001,7 @@ pub fn emit_row_map_ptx_with_facts(
         .into_iter()
         .map(String::from)
         .collect();
-        for out_idx in 0..outputs.len() {
+        for &out_idx in &vec_out_ptrs {
             u64_vec.push(format!("%rd_hkor{out_idx}"));
         }
         let u64_refs: Vec<&str> = u64_vec.iter().map(String::as_str).collect();
@@ -1231,6 +1267,97 @@ mod tests {
                     assert_eq!(got[(r * 2) * p_cols + c], a + b);
                     assert_eq!(got[(r * 2 + 1) * p_cols + c], a - b);
                 }
+            }
+        }
+
+        // 3. Mixed `Row` + `RowSums` vectorization (`3 BF16 Row + 1 F32 RowSums`, `vlen = 8`):
+        //    verifies multi-warp vectorized accumulation + scalar tail + aligned/unaligned parity.
+        let p_mix = {
+            let mut b = Builder::new(0);
+            let s0 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let s1 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let s2 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let a = b.binary(Binary::Add, s0, s1).unwrap();
+            let d = b.binary(Binary::Sub, s0, s2).unwrap();
+            let m = b.binary(Binary::Mul, s1, s2).unwrap();
+            let prod = b.binary(Binary::Mul, a, m).unwrap();
+            b.output(a, Dtype::Bf16).unwrap();
+            b.output(d, Dtype::Bf16).unwrap();
+            b.output(m, Dtype::Bf16).unwrap();
+            b.output(prod, Dtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let mix_outs = [
+            RowMapOut::Row(Dtype::Bf16),
+            RowMapOut::Row(Dtype::Bf16),
+            RowMapOut::Row(Dtype::Bf16),
+            RowMapOut::RowSums { count: 1, dtype: Dtype::F32 },
+        ];
+        assert_eq!(row_map_vec_elems(&p_mix, &mix_outs, 64, facts).0, 8);
+        let km = emit_row_map_ptx_with_facts(
+            RowMapSpec { threads_per_block: 64, row_width_hint: 512, ..spec },
+            &p_mix,
+            &mix_outs,
+            facts,
+        )
+        .unwrap();
+        assert!(km.ptx_text.contains("st.global.v4.b32"));
+        for m_cols in [512usize, 133usize] {
+            let m_rows = 2usize;
+            let mk = |off: usize| -> Vec<f32> {
+                let raw: Vec<f32> = (0..m_rows * m_cols)
+                    .map(|i| (((i * 7 + off) % 19) as f32 - 9.0) * 0.125)
+                    .collect();
+                read_bf16s(&bf16_bytes(&raw))
+            };
+            let (v0, v1, v2) = (mk(1), mk(5), mk(11));
+            let res = run_ptx_grid(
+                &km.ptx_text,
+                [m_rows as u32, 1],
+                km.threads_per_block,
+                km.smem_bytes,
+                &[
+                    ("p_hook_s0", ParamVal::Buf(0)),
+                    ("p_hook_s1", ParamVal::Buf(1)),
+                    ("p_hook_s2", ParamVal::Buf(2)),
+                    ("p_hook_o0", ParamVal::Buf(3)),
+                    ("p_hook_o1", ParamVal::Buf(4)),
+                    ("p_hook_o2", ParamVal::Buf(5)),
+                    ("p_hook_o3", ParamVal::Buf(6)),
+                    ("p_rows", ParamVal::U32(m_rows as u32)),
+                    ("p_cols", ParamVal::U32(m_cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&v0),
+                    bf16_bytes(&v1),
+                    bf16_bytes(&v2),
+                    vec![0u8; m_rows * m_cols * 2],
+                    vec![0u8; m_rows * m_cols * 2],
+                    vec![0u8; m_rows * m_cols * 2],
+                    vec![0u8; m_rows * 4],
+                ],
+            );
+            let o0 = read_bf16s(&res.buffers[3]);
+            let o1 = read_bf16s(&res.buffers[4]);
+            let o2 = read_bf16s(&res.buffers[5]);
+            let rs = read_f32s(&res.buffers[6]);
+            for r in 0..m_rows {
+                let mut want_rs = 0.0f64;
+                for c in 0..m_cols {
+                    let idx = r * m_cols + c;
+                    let a = f64::from(v0[idx]) + f64::from(v1[idx]);
+                    let d = f64::from(v0[idx]) - f64::from(v2[idx]);
+                    let m = f64::from(v1[idx]) * f64::from(v2[idx]);
+                    want_rs += a * m;
+                    assert!((f64::from(o0[idx]) - a).abs() <= 2e-2 * a.abs().max(1.0));
+                    assert!((f64::from(o1[idx]) - d).abs() <= 2e-2 * d.abs().max(1.0));
+                    assert!((f64::from(o2[idx]) - m).abs() <= 2e-2 * m.abs().max(1.0));
+                }
+                assert!(
+                    (f64::from(rs[r]) - want_rs).abs() <= 1e-3 * want_rs.abs().max(1.0),
+                    "mixed row_map cols={m_cols} row={r}: got {} want {want_rs}",
+                    rs[r],
+                );
             }
         }
     }
