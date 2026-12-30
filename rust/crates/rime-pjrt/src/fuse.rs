@@ -873,7 +873,13 @@ impl Fuser<'_> {
     /// phase updates in place of what a phase before it stored, and nothing after it reads, nor the frame's `results`,
     /// it updates in that memory; and what one updates that is to stay as it was, a constant or what is read after it,
     /// it copies in a phase first. What the frame is given (`args`), the caller may hand over to be updated.
-    fn after(&mut self, work: Vec<Work>, (args, results): (&[Value], &[Value]), device: Parallelism) -> Vec<Work> {
+    fn after(
+        &mut self,
+        work: Vec<Work>,
+        (args, results): (&[Value], &[Value]),
+        device: Parallelism,
+        splat_consts: &HashMap<Value, u64>,
+    ) -> Vec<Work> {
         let small = |work: &Work| match &work.doing {
             Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
             Doing::Phases(_) => true,
@@ -901,12 +907,9 @@ impl Fuser<'_> {
                 *of = read.max(*of);
             }
         }
-        let constants: HashMap<Value, Option<u64>> = (work.iter())
+        let constants: HashSet<Value> = (work.iter())
             .filter_map(|work| match &work.doing {
-                Doing::Node(Node { op: Op::Constant(literal), results, .. }) => {
-                    let bits = literal_bits(self.shape(results[0]).element, literal).map(|(_, bits)| bits);
-                    Some((results[0], bits))
-                }
+                Doing::Node(Node { op: Op::Constant(_), results, .. }) => Some(results[0]),
                 _ => None,
             })
             .collect();
@@ -1006,13 +1009,13 @@ impl Fuser<'_> {
             if small(&next) {
                 for (_, input) in next.updates() {
                     let kept = next.reads[input];
-                    let stays = constants.contains_key(&kept) || (!over(kept) && !args.contains(&is(kept)));
+                    let stays = constants.contains(&kept) || (!over(kept) && !args.contains(&is(kept)));
                     if !stays {
                         continue;
                     }
-                    let copy = constants
+                    let copy = splat_consts
                         .get(&kept)
-                        .and_then(|bits| *bits)
+                        .copied()
                         .filter(|_| !self.hosted.contains(&kept))
                         .and_then(|bits| self.splat_of(kept, bits))
                         .unwrap_or_else(|| self.copy_of(kept));
@@ -1251,7 +1254,8 @@ impl Fuser<'_> {
     /// and alias writers stay ordered after independent readers of their donated inputs.
     pub(crate) fn frame(&mut self, frame: Frame, aliases: &[(Value, Value)]) -> Frame {
         let mut splats = scalar_splats(self.program);
-        self.frame_in(frame, aliases, &mut splats)
+        let mut splat_consts = HashMap::new();
+        self.frame_in(frame, aliases, &mut splats, &mut splat_consts)
     }
 
     fn frame_in(
@@ -1259,14 +1263,31 @@ impl Fuser<'_> {
         mut frame: Frame,
         aliases: &[(Value, Value)],
         splats: &mut HashMap<Value, Vec<u8>>,
+        splat_consts: &mut HashMap<Value, u64>,
     ) -> Frame {
         self.initial_zeros(&mut frame);
         let Frame { args, work, results } = frame;
+        // Record loop-storable splat constants before `Pass` lowers them to fill loops (and before
+        // recursing into child frames that may capture them), so `after()` can emit zero-read splat
+        // fills when an in-place update cannot overwrite a shared or escaped splat seed.
+        for item in &work {
+            if let Doing::Node(Node { op: Op::Constant(literal), results, .. }) = &item.doing
+                && let [value] = &results[..]
+                && literal.splat
+            {
+                if self.shape(*value).dims.is_empty() {
+                    splats.insert(*value, literal.bytes.clone());
+                }
+                if let Some((_, bits)) = literal_bits(self.shape(*value).element, literal) {
+                    splat_consts.insert(*value, bits);
+                }
+            }
+        }
         let work = work.into_iter().map(|mut work| {
             work.doing = match work.doing {
                 Doing::Loop { turns, body } => {
                     let turns = match turns {
-                        Turns::While(condition) => Turns::While(self.frame_in(condition, &[], splats)),
+                        Turns::While(condition) => Turns::While(self.frame_in(condition, &[], splats, splat_consts)),
                         count @ Turns::Count(_) => count,
                     };
                     let loop_aliases: Vec<(Value, Value)> = body
@@ -1276,12 +1297,15 @@ impl Fuser<'_> {
                         .filter(|&(&arg, &res)| self.shape(arg).bytes() == self.shape(res).bytes())
                         .map(|(&arg, &res)| (res, arg))
                         .collect();
-                    Doing::Loop { turns, body: self.frame_in(body, &loop_aliases, splats) }
+                    Doing::Loop { turns, body: self.frame_in(body, &loop_aliases, splats, splat_consts) }
                 }
                 Doing::Choose { flags, frames } => {
                     Doing::Choose {
                         flags,
-                        frames: frames.into_iter().map(|frame| self.frame_in(frame, &[], splats)).collect(),
+                        frames: frames
+                            .into_iter()
+                            .map(|frame| self.frame_in(frame, &[], splats, splat_consts))
+                            .collect(),
                     }
                 }
                 Doing::Node(node) if matches!(node.op, Op::Merge { .. }) && self.fits(&node) => {
@@ -1296,15 +1320,6 @@ impl Fuser<'_> {
             work
         });
         let work: Vec<Work> = work.collect();
-        for item in &work {
-            if let Doing::Node(Node { op: Op::Constant(literal), results, .. }) = &item.doing
-                && let [value] = &results[..]
-                && literal.splat
-                && self.shape(*value).dims.is_empty()
-            {
-                splats.insert(*value, literal.bytes.clone());
-            }
-        }
         let updated_in_frame: HashSet<Value> = aliases.iter().map(|&(_, old)| self.views.is(old)).collect();
         let mut pass = Pass {
             needed: results.iter().copied().collect(),
@@ -1507,7 +1522,7 @@ impl Fuser<'_> {
         let work = copack_alias_siblings(work, &alias_of, &self.views, self.program);
         let work = defer_alias_writers(work, &alias_of, &self.views, self.program);
         let work = beside(work, &results, &alias_of, &self.views, self.program);
-        Frame { work: self.after(work, (&args, &results), device), args, results }
+        Frame { work: self.after(work, (&args, &results), device, splat_consts), args, results }
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
