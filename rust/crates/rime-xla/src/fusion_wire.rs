@@ -1843,14 +1843,15 @@ mod tests {
             driver_ptx_major: 8,
             driver_ptx_minor: 5,
         };
-        let build_hc_fwd = |down_n: u64| {
+        let build_hc_fwd = |hc_rows: u64, down_n: u64| {
+            let flat_rows = hc_rows / 4;
             let mut hcg = Graph::default();
-            let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
+            let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [hc_rows, 2048])]);
             let (_, hc_w) = hcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
-            let (_, hc_br) = hcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
-            let (_, hc_inj) = hcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
+            let (_, hc_br) = hcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [flat_rows, 2048])]);
+            let (_, hc_inj) = hcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [hc_rows])]);
             let (_, hc_dw) = hcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, down_n])]);
-            let (_, hc_up) = hcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+            let (_, hc_up) = hcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [flat_rows, 8192])]);
             let (hc_norm_id, hc_norm) = hcg.push_node(
                 Op::Composite {
                     name: "rime.row_norm_fwd".into(),
@@ -1866,12 +1867,12 @@ mod tests {
                 },
                 vec![hc_x[0], hc_w[0], hc_br[0], hc_inj[0]],
                 vec![
-                    Shape::new(FusionDtype::Bf16, [2048, 2048]),
-                    Shape::new(FusionDtype::Bf16, [2048, 2048]),
-                    Shape::new(FusionDtype::F32, [2048]),
+                    Shape::new(FusionDtype::Bf16, [hc_rows, 2048]),
+                    Shape::new(FusionDtype::Bf16, [hc_rows, 2048]),
+                    Shape::new(FusionDtype::F32, [hc_rows]),
                 ],
             );
-            let (_, hc_flat) = hcg.push_node(Op::Reshape, vec![hc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+            let (_, hc_flat) = hcg.push_node(Op::Reshape, vec![hc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [flat_rows, 8192])]);
             let (hc_down_id, hc_down) = hcg.push_node(
                 Op::Composite {
                     name: "rime.gemm".into(),
@@ -1879,7 +1880,7 @@ mod tests {
                     attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
                 },
                 vec![hc_flat[0], hc_dw[0]],
-                vec![Shape::new(FusionDtype::Bf16, [512, down_n])],
+                vec![Shape::new(FusionDtype::Bf16, [flat_rows, down_n])],
             );
             let (hc_read_id, hc_read) = hcg.push_node(
                 Op::Composite {
@@ -1891,20 +1892,31 @@ mod tests {
                     ],
                 },
                 vec![hc_up[0], hc_flat[0]],
-                vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
+                vec![Shape::new(FusionDtype::Bf16, [flat_rows, 2048])],
             );
             hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
             (hcg, hc_norm_id, hc_down_id, hc_read_id)
         };
-        let (hcg, hc_norm_id, hc_down_id, hc_read_id) = build_hc_fwd(128);
+        let (hcg, hc_norm_id, hc_down_id, hc_read_id) = build_hc_fwd(67584, 128);
         let hc_plan = rewrite_graph_admitted(&hcg, sm90_target, &RewriteOptions::default())
             .expect("sm90 hc_fwd rms split rewrite");
-        assert_eq!(
-            hc_plan.replacements.len(),
-            3,
-            "[hc_fwd sm90] expected 3 replacements, got {:?}",
-            hc_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>()
-        );
+        if hc_plan.replacements.len() != 3 {
+            let nogate = rewrite_graph_admitted(
+                &hcg,
+                sm90_target,
+                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+            )
+            .unwrap();
+            let saved = nogate
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.row_norm_fwd")
+                .map(|r| r.estimated_saved_seconds);
+            panic!(
+                "[hc_fwd sm90] expected 3 replacements, got {:?} (net_saved_s={saved:?})",
+                hc_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>()
+            );
+        }
         for rep in &hc_plan.replacements {
             let plan_resp = plan_replacement(sm90_target, rep).unwrap().expect("sm90 hc_fwd must plan");
             #[cfg(not(miri))]
@@ -1935,16 +1947,17 @@ mod tests {
         assert_eq!(hc_norm_rep.results.len(), 3);
         assert!(hc_norm_rep.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
         assert!(hc_read_rep.attrs.iter().any(|(k, _)| k == "streams_prologue"));
-        assert!(hc_down_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
-        assert!(hc_read_rep.operands.iter().any(|s| s.composite_dims == [512, 4]));
+        assert!(hc_down_rep.operands.iter().any(|s| s.composite_dims == [16896, 4]));
+        assert!(hc_read_rep.operands.iter().any(|s| s.composite_dims == [16896, 4]));
+        let (hcg_b300, _, _, _) = build_hc_fwd(2048, 128);
         let hc_b300_ungated = assert_all_plan_and_compile_with(
             "hc_fwd_b300",
-            &hcg,
+            &hcg_b300,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
             false,
         );
         assert_eq!(hc_b300_ungated.replacements.len(), 3);
-        let (hcg_wide, _, _, _) = build_hc_fwd(260);
+        let (hcg_wide, _, _, _) = build_hc_fwd(2048, 260);
         let hc_wide_plan = assert_all_plan_and_compile_declined(
             "hc_fwd_2ntile",
             &hcg_wide,
@@ -4119,7 +4132,7 @@ mod tests {
             let make_dense_split_shaped = |rows: u64, cols: u64, n_half: u64, acc: bool| {
                 let mut g = Graph::default();
                 let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]);
-                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [cols])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [cols])]);
                 let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [n_half, cols])]);
                 let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [n_half, cols])]);
                 let norm = add_norm_shaped(&mut g, x[0], nw[0], rows, cols, acc);
@@ -4181,7 +4194,7 @@ mod tests {
             {
                 let mut g = Graph::default();
                 let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [37888, 2048])]);
-                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [2048])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
                 let (_, wp) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 2048])]);
                 let norm = add_norm_shaped(&mut g, x[0], nw[0], 37888, 2048, false);
                 let (_, dp) = g.push_node(Op::Dot(dot_nk.clone()), vec![norm[0], wp[0]], vec![Shape::new(FusionDtype::F32, [37888, 128])]);

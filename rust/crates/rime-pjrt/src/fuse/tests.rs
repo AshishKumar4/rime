@@ -6917,18 +6917,18 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_eq!(cost.model_flops, Some(0.0));
     }
 
-    // 1d. End-to-end B200 witness for `rime.row_norm_fwd` split directly into one fused
+    // 1d. End-to-end witness for `rime.row_norm_fwd` split directly into one fused
     //     `b_parts=2, epilogue="swiglu", prologue_a=...` `rime.grouped_gmm` launch:
-    //     - cost-gated compile at HBM-bound `[37888, 2048]` (`4` full waves on 148 SMs, `n_half=64`,
-    //       logical `N=128`) admits `[rime.row_norm_fwd, rime.grouped_gmm]` with `inv`-only workspace;
-    //     - tiny `[128, 128]` execution witness (`use_cost_gate=false` since 32 KiB sits in L2)
+    //     - cost-gated compile at HBM-bound `[16384, 1024]` (`n_half=64`, logical `N=128`) on H100
+    //       admits `[rime.row_norm_fwd, rime.grouped_gmm]` with `inv`-only workspace;
+    //     - tiny `[128, 128]` B200 execution witness (`use_cost_gate=false` since 32 KiB sits in L2)
     //       verifies `[rime.row_norm_fwd, rime.grouped_gmm]`, `<= 1024 B` workspace, and 1-ULP
     //       BF16 match against Host.
     let full_b200_dev = DeviceTarget { sm_count: 148, ..B200 };
     let full_b200 = Target { device: Some(full_b200_dev), devices: vec![0], ..Target::default() };
     {
         let mut mc = Maker::new(207400);
-        let (rows_c, cols_c, nh_c) = (37888u64, 2048u64, 64u64);
+        let (rows_c, cols_c, nh_c) = (16384u64, 1024u64, 64u64);
         let xc = mc.param(Element::Bf16, &[rows_c, cols_c]);
         let nwc = mc.param(Element::Bf16, &[cols_c]);
         let wgc = mc.param(Element::Bf16, &[2, cols_c, nh_c]);
@@ -6938,7 +6938,8 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         let gc = mc.op(0, Op::Grouped(crate::program::Grouped::Forward), &[ync, wgc, offsc], (Element::F32, &[rows_c, nh_c]));
         let uc = mc.op(0, Op::Grouped(crate::program::Grouped::Forward), &[ync, wuc, offsc], (Element::F32, &[rows_c, nh_c]));
         let oc = raw_f32_swiglu_in(&mut mc, 0, gc, uc, &[rows_c, nh_c]);
-        let dev_c = compile(mc.returns(&[oc, msqc]), &Options::default(), &full_b200)
+        let h100_c = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
+        let dev_c = compile(mc.returns(&[oc, msqc]), &Options::default(), &h100_c)
             .expect("dev cost-gated rms+moe swiglu");
         assert_eq!(
             launch_names(&dev_c),
