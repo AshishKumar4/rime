@@ -32,13 +32,16 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, blackwell_epilogue_smem_box, copy_bytes,
-    derive_gemm_box_mn, derive_gemm_tma_box_mn, finished_splits, gemm_stage_trailer_bytes,
-    hopper_epilogue_tma_box,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, blackwell_epilogue_smem_box,
+    blackwell_is_layout_b, blackwell_max_active_clusters, block_scale_smem_bytes_per_stage,
+    block_scale_tmem_cols, copy_bytes, derive_blackwell_tmem_turns_with_scales, derive_gemm_box_mn,
+    derive_gemm_tma_box_mn, derive_planar_snake_band, finished_splits, gemm_stage_trailer_bytes,
+    hopper_epilogue_tma_box, validate_gemm_epilogue_and_scales,
 };
 use crate::codegen::gemm::ring::{
     Arrival, BlackwellTmaEpilogue, Fetched, Turns, WsRing, blackwell_tcgen05_drain_chunk,
-    build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
+    build_ws_tcgen05_dense_kernel, build_ws_tcgen05_dense_residual2_kernel,
+    emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
@@ -910,20 +913,27 @@ fn build_stage4_gemm_abi_and_params(
     exec_family: NvidiaIsaFamily,
     b_kn_swz: Option<SwizzleMode>,
     hooks: Hooks<'_>,
-    launch: Launch,
+    (launch, residual2): (Launch, bool),
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let req = spec.req;
     let b_n_dim: u8 = if spec.b_kn { 1 } else { 0 };
+    let slice_div: u16 = if residual2 { 2 } else { 1 };
     let in_mask = mma_dtype_mask(req.dtype);
     let out_mask = output_buffer_dtype_mask(req.output_dtype);
     let f32_mask = dtype_bit(BufferDType::F32);
     let e4m3_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
     let e8m0_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E8M0Fnu);
     let d_any = DimConstraint::AnyPos;
-    let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    let eq_m = if residual2 {
+        DimConstraint::DivArgDim { arg: 0, dim: 0, div: 2 }
+    } else {
+        DimConstraint::EqArgDim { arg: 0, dim: 0 }
+    };
     // The product's columns: B's rows, or its two parts' (`b_parts == 2`, a gated pair's halves apart).
     let parted = spec.b_parts == 2;
-    let eq_n = if parted {
+    let eq_n = if residual2 {
+        DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 }
+    } else if parted {
         DimConstraint::MulDivArgDim { arg: 1, dim: b_n_dim, mul: 2, div: 1 }
     } else {
         DimConstraint::EqArgDim { arg: 1, dim: b_n_dim }
@@ -944,13 +954,15 @@ fn build_stage4_gemm_abi_and_params(
     } else {
         raw_tma_box_n
     };
-    let tma_box_m = dense_a_box_rows(&req, &plan) / plan.blackwell_a_mcast_peers();
+    let tma_box_m = if residual2 {
+        (plan.tile_m / cta_div) / plan.blackwell_a_mcast_peers()
+    } else {
+        dense_a_box_rows(&req, &plan) / plan.blackwell_a_mcast_peers()
+    };
 
-    let mut params = Vec::with_capacity(16);
-    let mut param_roles = Vec::with_capacity(16);
-    let mut scalar_rules = Vec::with_capacity(16);
-    let mut tma_expectations = Vec::new();
-    let mut allowed_aliases = Vec::new();
+    let (mut params, mut param_roles, mut scalar_rules) =
+        (Vec::with_capacity(16), Vec::with_capacity(16), Vec::with_capacity(16));
+    let (mut tma_expectations, mut allowed_aliases) = (Vec::new(), Vec::new());
 
     // A finish reads none of A and B, whose extents alone it takes from its first two arguments.
     if launch.multiplies() {
@@ -1057,17 +1069,27 @@ fn build_stage4_gemm_abi_and_params(
             Some(read) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::InvalidDimensions)?,
             None => DimConstraint::EqArgDim { arg: 0, dim: 1 },
         };
-        let b_n = tma_out_align.map_or(d_any, DimConstraint::MultipleOf);
+        let b_n = if residual2 {
+            let row_mult = if spec.input_tiled_scales { 256u32 } else { 2u32 };
+            DimConstraint::MultipleOf(row_mult.max(tma_out_align.map_or(2, |a| a * 2)))
+        } else {
+            tma_out_align.map_or(d_any, DimConstraint::MultipleOf)
+        };
         [b_n, b_k, d_any, d_any, d_any]
     };
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
     let read_mask = |read: Option<Read<'_>>| read.map_or(in_mask, |read| read.stored.buffer_mask());
     let b_same_as_a = (hooks.a.is_none() && hooks.b.is_none()).then_some(0);
+    let a_m_rule = if residual2 {
+        DimConstraint::MultipleOf(if spec.input_tiled_scales { 256 } else { 2 })
+    } else {
+        d_any
+    };
     let mut arg_specs = vec![
         FormalBufferSpec {
             dtype_mask: read_mask(hooks.a),
             rank: Some(2),
-            dims: [d_any, k_dim_rule, d_any, d_any, d_any],
+            dims: [a_m_rule, k_dim_rule, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
@@ -1096,7 +1118,7 @@ fn build_stage4_gemm_abi_and_params(
     }
     if tma_box_m < tile_box_m {
         // A's box holds its rows, and no more of them.
-        arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
+        arg_specs[0].dims[0] = DimConstraint::Fixed(u64::from(req.m) * u64::from(slice_div));
     }
     if parted {
         // Its second part lies as the first, row for row.
@@ -1148,10 +1170,22 @@ fn build_stage4_gemm_abi_and_params(
                     }
                 }
             };
-            Some([
-                blocks(eq_m, DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 }),
-                blocks(eq_n, DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 }),
-            ])
+            let (sfa_rows, sfa_tiles, sfb_rows, sfb_tiles) = if residual2 {
+                (
+                    DimConstraint::EqArgDim { arg: 0, dim: 0 },
+                    DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 },
+                    DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
+                    DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 128 },
+                )
+            } else {
+                (
+                    eq_m,
+                    DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
+                    eq_n,
+                    DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 },
+                )
+            };
+            Some([blocks(sfa_rows, sfa_tiles), blocks(sfb_rows, sfb_tiles)])
         }
     };
     for (name, scales) in ["p_sfa", "p_sfb"].into_iter().zip(input_scales.into_iter().flatten()) {
@@ -1195,10 +1229,14 @@ fn build_stage4_gemm_abi_and_params(
     let is_swiglu = req.epilogue.is_gated_packed();
     // A gated pair's outputs half its product's columns: half B's rows, or a part's.
     let halved = u16::from(is_swiglu && !parted) + 1;
-    let out_n_dim = match (is_swiglu, parted) {
-        (true, true) => DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
-        (true, false) => DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 },
-        (false, _) => eq_n,
+    let out_n_dim = if residual2 {
+        DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 * halved }
+    } else {
+        match (is_swiglu, parted) {
+            (true, true) => DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
+            (true, false) => DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 },
+            (false, _) => eq_n,
+        }
     };
     if req.epilogue.has_bias() {
         params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1215,7 +1253,7 @@ fn build_stage4_gemm_abi_and_params(
 
     // Output buffer(s): `p_out` (+ `p_out_scales` for post-GEMM MXFP8 / NVFP4 quantizing epilogue).
     let out_code_cols = if matches!(req.output_dtype, GemmOutputDType::NvFp4) {
-        DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 * halved }
+        DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 2 * halved * slice_div }
     } else {
         out_n_dim
     };
@@ -1289,9 +1327,9 @@ fn build_stage4_gemm_abi_and_params(
         let out_sf_mask = if is_nvfp4_out { e4m3_u8_mask } else { e8m0_u8_mask };
         let mul = halved;
         let scale_spec = if req.tiled_scales {
-            FormalBufferSpec { dtype_mask: out_sf_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 }, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            FormalBufferSpec { dtype_mask: out_sf_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 * slice_div }, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul * slice_div }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
         } else {
-            FormalBufferSpec { dtype_mask: out_sf_mask, rank: Some(2), dims: [eq_m, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: blk * mul }, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
+            FormalBufferSpec { dtype_mask: out_sf_mask, rank: Some(2), dims: [eq_m, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: blk * mul * slice_div }, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
         };
         params.push(PtxParam { name: "p_out_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(1));
@@ -1312,8 +1350,16 @@ fn build_stage4_gemm_abi_and_params(
         scalar_rules.extend([req.m, b_n_fixed, req.k].map(ScalarParamRule::Fixed));
     } else {
         scalar_rules.extend([
-            ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-            ScalarParamRule::EqArgDim { arg: 1, dim: b_n_dim },
+            if residual2 {
+                ScalarParamRule::EqArgDiv { arg: 0, dim: 0, div: 2 }
+            } else {
+                ScalarParamRule::EqArgDim { arg: 0, dim: 0 }
+            },
+            if residual2 {
+                ScalarParamRule::EqArgDiv { arg: 1, dim: b_n_dim, div: 2 }
+            } else {
+                ScalarParamRule::EqArgDim { arg: 1, dim: b_n_dim }
+            },
             if req.dtype.is_block_scaled_fp4() {
                 ScalarParamRule::EqArgLogicalDiv { arg: 0, dim: 1, div: 1 }
             } else {
@@ -1339,10 +1385,11 @@ fn build_stage4_gemm_abi_and_params(
     let groups = DimConstraint::Fixed(1);
     if let Some(hooked) = hooks.epilogue() {
         // The element program's sides and further outputs over the output's `[M, N_out]`.
-        let cols = Extent { arg: 1, dim: b_n_dim, div: halved };
+        let rows = Extent { arg: 0, dim: 0, div: slice_div };
+        let cols = Extent { arg: 1, dim: b_n_dim, div: halved * slice_div };
         hooked.declare_epilogue(
             &mut declared,
-            Extents { rows: Extent::of(0, 0), cols, groups },
+            Extents { rows, cols, groups },
             &mut allowed_aliases,
             false,
         )?;
@@ -1379,18 +1426,21 @@ fn build_stage4_gemm_abi_and_params(
             GridDimRule::Fixed(plan.splits.max(1)),
         ]
     } else {
+        let bw_a_peers = plan.blackwell_a_mcast_peers();
         [
             GridDimRule::CeilDivArgDim {
                 arg: 1,
                 dim: b_n_dim,
-                // A tile's B rows: `tile_n` of one B, half of them of each part.
-                div: if parted { plan.tile_n / 2 } else { plan.tile_n },
-                mul: cta_div,
+                // A tile's B rows: `tile_n` of one B (or half of each part), multiplied by `bw_a_peers`
+                // so 4-CTA multicast-A clusters always launch whole cluster pairs along N.
+                div: (if parted { plan.tile_n / 2 } else { plan.tile_n * u32::from(slice_div) })
+                    * bw_a_peers,
+                mul: cta_div * bw_a_peers,
             },
             GridDimRule::CeilDivArgDim {
                 arg: 0,
                 dim: 0,
-                div: plan.tile_m,
+                div: plan.tile_m * u32::from(slice_div),
                 mul: 1,
             },
             GridDimRule::Fixed(plan.splits.max(1)),
@@ -3987,7 +4037,7 @@ fn plan_dense(
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, launch)?;
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, (launch, false))?;
     Ok(PlannedGemmKernel::for_plan(
         spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, kernel_name, abi,
     ))
@@ -4028,7 +4078,7 @@ pub(crate) fn emit_stage4_gemm_with_cluster_for_test(
     )?;
     let exec_family = plan.exec_family();
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, Launch::Whole)?;
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, (Launch::Whole, false))?;
     let planned = PlannedGemmKernel::for_plan(
         spec.target_sm, isa_plan, plan, exec_family, b_kn_swz,
         format!("rime_gemm_test_cl{requested_cluster}"), abi,
@@ -4324,7 +4374,7 @@ fn plan_pair_mode<'a>(
         sums.exec_family,
         sums.b_kn_swz,
         hooks,
-        Launch::Finish { threads, col_blocks, ordered_splits },
+        (Launch::Finish { threads, col_blocks, ordered_splits }, false),
     )?;
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
@@ -4848,4 +4898,292 @@ fn build_dense_finish(
         reg_decls,
         body: body.into(),
     }
+}
+
+/// Plans a single-kernel fused 2-slice residual NVFP4 Blackwell `tcgen05` GEMM
+/// (`A0@B0 + A0@B1 + A1@B0` sharing one FP32 TMEM accumulator, consuming `[2*M, K/2]` / `[2*N, K/2]`
+/// plane-stacked outputs of `rows::quantize` `slice_planes = true` on `sm_100a` K=64 and `sm_103a`
+/// K=96 triples) ranked by CM02 (`cost::gemm_residual2_seconds`).
+pub fn plan_stage4_gemm_residual2(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    plan_stage4_gemm_residual2_inner(spec, facts, hooks, None)
+}
+
+fn plan_stage4_gemm_residual2_inner(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    requested_cluster: Option<u32>,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    admit_dense(spec, facts, hooks)?;
+    let spec = hooked_spec(spec, hooks)?;
+    let req = spec.req;
+    if req.dtype != MmaDType::NvFp4
+        || req.scale_mode != GemmScaleMode::BlockScaledNvFp4
+        || spec.b_kn
+        || spec.b_parts != 1
+        || hooks.a.is_some()
+        || hooks.b.is_some()
+        || facts.family != NvidiaIsaFamily::BlackwellTcgen05Tmem
+        || req.requested_splits > 1
+    {
+        return Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily));
+    }
+    if req.m == 0
+        || req.n == 0
+        || req.k < 64
+        || !req.k.is_multiple_of(64)
+        || (req.epilogue.is_gated_packed() && !req.n.is_multiple_of(2))
+        || (spec.input_tiled_scales && (!req.m.is_multiple_of(128) || !req.n.is_multiple_of(128)))
+    {
+        return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
+    }
+    validate_gemm_epilogue_and_scales(req, facts)?;
+
+    let family = NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let candidates: &[(u32, bool, u32, u32, u32)] = &[
+        (4, true, 256, 256, 256),
+        (4, true, 256, 128, 256),
+        (2, true, 256, 256, 256),
+        (2, true, 256, 128, 256),
+        (2, true, 256, 256, 128),
+        (2, true, 256, 128, 128),
+        (1, false, 128, 256, 256),
+        (1, false, 128, 128, 256),
+        (1, false, 128, 64, 256),
+        (1, false, 128, 128, 128),
+        (1, false, 128, 64, 128),
+    ];
+
+    let mut best: Option<(f64, GemmLaunchPlan)> = None;
+    for &(cluster_ctas, uses_cta_group_2, tile_m, tile_n, tile_k) in candidates {
+        if let Some(rc) = requested_cluster
+            && cluster_ctas != rc
+        {
+            continue;
+        }
+        if (req.requested_tile_m != 0 && req.requested_tile_m != tile_m)
+            || (req.requested_tile_n != 0 && req.requested_tile_n != tile_n)
+            || (req.requested_tile_k != 0 && req.requested_tile_k != tile_k)
+        {
+            continue;
+        }
+        if cluster_ctas == 4 && (req.n <= tile_n || req.uses_clc) {
+            continue;
+        }
+        if req.epilogue.is_gated_packed() && (tile_n < 128 || !tile_n.is_multiple_of(32)) {
+            continue;
+        }
+        let cta_group = if uses_cta_group_2 { 2u32 } else { 1u32 };
+        let local_m = tile_m / cta_group;
+        let local_n = tile_n / cta_group;
+        let a_bytes = req.dtype.checked_tile_bytes(local_m * tile_k).unwrap_or(0);
+        let b_bytes = req.dtype.checked_tile_bytes(local_n * tile_k).unwrap_or(0);
+        let sf_bytes = block_scale_smem_bytes_per_stage(req, family, true, tile_n, tile_k);
+        let Some(half_stage) = crate::codegen::ir::checked_align_up(a_bytes + b_bytes + sf_bytes, 1024) else {
+            continue;
+        };
+        let Some(stage_stride_bytes) = half_stage.checked_mul(2) else { continue };
+        let sf_tmem_cols = 2 * block_scale_tmem_cols(req, tile_n, tile_k);
+        let layout_b = blackwell_is_layout_b(family, tile_m, cta_group);
+        let turn_stride = if layout_b { tile_n / 2 } else { tile_n };
+        let Ok((tmem_turns, tmem_columns)) =
+            derive_blackwell_tmem_turns_with_scales(turn_stride, sf_tmem_cols, facts.max_tmem_columns)
+        else {
+            continue;
+        };
+        let swizzle = if tile_k >= 256 { SwizzleMode::B128 } else { SwizzleMode::B64 };
+        let k_tiles = req.k.div_ceil(tile_k).max(1);
+        let bw_a_peers = if cluster_ctas == 4 && uses_cta_group_2 { 2u32 } else { 1u32 };
+        let m_tiles = req.m.div_ceil(tile_m);
+        let n_tiles = req.n.div_ceil(tile_n);
+        let n_groups = n_tiles.div_ceil(bw_a_peers);
+        let total_clusters = m_tiles.saturating_mul(n_groups).max(1);
+        let uses_clc = req.uses_clc && facts.supports_clc && cluster_ctas <= 2;
+        let persistent = req.persistent || uses_clc;
+        let max_clusters = blackwell_max_active_clusters(facts.multiprocessors, cluster_ctas).max(1);
+        let active_ctas = if persistent && !uses_clc {
+            total_clusters.min(max_clusters).saturating_mul(cluster_ctas)
+        } else {
+            total_clusters.saturating_mul(cluster_ctas)
+        };
+        let grid_block_n = derive_planar_snake_band(
+            (tile_m, tile_n * bw_a_peers),
+            (m_tiles, n_groups),
+            max_clusters,
+            GemmGatherMode::None,
+        );
+
+        let max_stages = (1..=crate::codegen::gemm::plan::GEMM_MAX_STAGES)
+            .take_while(|&st| {
+                st.saturating_mul(stage_stride_bytes)
+                    .saturating_add(gemm_stage_trailer_bytes(st))
+                    <= facts.max_smem_bytes
+            })
+            .last()
+            .unwrap_or(0);
+        if max_stages == 0 {
+            continue;
+        }
+        let stage_choices: Vec<u32> = if req.requested_stages > 0 {
+            vec![req.requested_stages]
+        } else {
+            let cap = max_stages.min(k_tiles.max(2));
+            if cap >= 3 { vec![cap, cap - 1] } else { vec![cap] }
+        };
+        for stages in stage_choices {
+            if stages == 0 || stages > max_stages {
+                continue;
+            }
+            let base_smem = stages
+                .saturating_mul(stage_stride_bytes)
+                .saturating_add(gemm_stage_trailer_bytes(stages));
+            if base_smem > facts.max_smem_bytes {
+                continue;
+            }
+            let mut plan = GemmLaunchPlan {
+                family,
+                tile_m,
+                tile_n,
+                tile_k,
+                stages,
+                cluster_ctas,
+                uses_cta_group_2,
+                warpgroups: 1,
+                threads_per_block: 256,
+                stage_stride_bytes,
+                smem_bytes: facts.max_smem_bytes,
+                tmem_columns,
+                tmem_turns,
+                grid_block_n,
+                pingpong: false,
+                persistent,
+                uses_clc,
+                uses_tma: true,
+                b_uses_tma: true,
+                splits: 1,
+                swizzle,
+                active_ctas,
+            };
+            let ep_slack = facts.max_smem_bytes.saturating_sub(base_smem);
+            let ep_bytes = if let Some(tma_ep) =
+                blackwell_tma_epilogue(spec, plan, family, hooks, Launch::Whole)
+            {
+                tma_ep.bufs.saturating_mul(tma_ep.sub_bytes)
+            } else {
+                blackwell_epilogue_smem_box(req, family, tile_m, tile_n, cta_group, 1, ep_slack, false).2
+            };
+            plan.smem_bytes = base_smem.saturating_add(ep_bytes);
+            if plan.smem_bytes > facts.max_smem_bytes {
+                continue;
+            }
+            if hooks.sums_on(family, &plan, req).is_err()
+                || legalize_gemm_isa_request(spec.target_sm, req, plan, family, facts).is_err()
+            {
+                continue;
+            }
+            let secs = match crate::codegen::cost::gemm_residual2_seconds(
+                &req,
+                &plan,
+                &facts,
+                hooks,
+                spec.epilogue_scales.has_b_column_scales,
+            ) {
+                Ok(Some(s)) if s.is_finite() => s,
+                _ => continue,
+            };
+            if best.as_ref().is_none_or(|&(b, _)| secs < b) {
+                best = Some((secs, plan));
+            }
+        }
+    }
+
+    let (_, plan) = best.ok_or(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily))?;
+    let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, family, facts)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_100a");
+    let sc_tag = if spec.epilogue_scales.any() {
+        format!("_sc{:x}", spec.epilogue_scales.to_mask())
+    } else {
+        String::new()
+    };
+    let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
+    let spec_key = format!(
+        "rime_gemm_s4_res2_{}_{}_{}_{}x{}x{}_s{}{}{}{}{}{}{}{}{}_{}",
+        req.output_dtype.tag(),
+        req.epilogue.tag(),
+        if plan.uses_clc { "clc" } else if plan.persistent { "persist" } else { "grid" },
+        plan.tile_m,
+        plan.tile_n,
+        plan.tile_k,
+        plan.stages,
+        cl_tag,
+        if spec.input_tiled_scales { "_its" } else { "" },
+        if spec.round_pre_act { "_rpa" } else { "" },
+        sc_tag,
+        if req.accumulate { "_accum" } else { "" },
+        if req.accurate { "_acc" } else { "" },
+        if req.uses_pdl { "_pdl" } else { "" },
+        hooks.tag(),
+        arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol("rime_gemm_nvfp4_res2", &spec_key);
+    let abi = build_stage4_gemm_abi_and_params(spec, plan, family, None, hooks, (Launch::Whole, true))?;
+    Ok(PlannedGemmKernel::for_plan(
+        spec.target_sm, isa_plan, plan, family, None, kernel_name, abi,
+    ))
+}
+
+/// Emits a formally certified single-kernel fused 2-slice residual NVFP4 Blackwell `tcgen05` GEMM
+/// (`A0@B0 + A0@B1 + A1@B0`, sharing one FP32 TMEM accumulator on `sm_100a` K=64 and `sm_103a` K=96).
+pub fn emit_stage4_gemm_residual2_with_facts(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let planned = plan_stage4_gemm_residual2(spec, facts, hooks)?;
+    emit_stage4_gemm_residual2_planned(spec, facts, hooks, planned)
+}
+
+#[cfg(test)]
+pub(crate) fn emit_stage4_gemm_residual2_with_cluster_for_test(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    requested_cluster: u32,
+) -> Result<(GemmLaunchPlan, GeneratedKernel), EmitError<GemmPlanError>> {
+    let planned = plan_stage4_gemm_residual2_inner(spec, facts, Hooks::default(), Some(requested_cluster))?;
+    let lp = planned.launch_plan.ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let kern = emit_stage4_gemm_residual2_planned(spec, facts, Hooks::default(), planned)?;
+    Ok((lp, kern))
+}
+
+fn emit_stage4_gemm_residual2_planned(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    planned: PlannedGemmKernel,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
+    let spec = hooked_spec(spec, hooks)?;
+    let plan = planned
+        .launch_plan
+        .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+    let tma_ep = blackwell_tma_epilogue(spec, plan, planned.exec_family, hooks, Launch::Whole);
+    let kernel = build_ws_tcgen05_dense_residual2_kernel(
+        spec,
+        plan,
+        tma_ep,
+        planned.kernel_name,
+        planned.params,
+        hooks,
+    );
+    certify_kernel(
+        Emitter::PersistentGemm,
+        facts,
+        planned.isa_plan,
+        planned.tmem_columns,
+        kernel,
+        planned.formal_abi,
+    )
 }
