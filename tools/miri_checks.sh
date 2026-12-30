@@ -112,7 +112,7 @@ check() {
 for crate in "${need[@]}"; do
   case $crate in
     rime-xla) check rime-xla c_api:: 2 ;;
-    rime-pjrt) check rime-pjrt abi:: 2 ;;
+    rime-pjrt) check rime-pjrt abi:: 4 ;;
     # rime-fs's tests open files.
     rime-fs) MIRIFLAGS=-Zmiri-disable-isolation check rime-fs "" 1 ;;
     rime-ffi) check rime-ffi "" 1 ;;
