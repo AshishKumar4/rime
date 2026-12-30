@@ -1810,14 +1810,10 @@ fn emit_bwd_tma_load(
         let tokens = spec.tile_tokens();
         emit_tma_tile_atoms_rolled(
             body,
-            dtype,
-            swizzle,
-            width,
-            (rows, tokens, tokens),
-            slot,
-            map,
+            (dtype, swizzle),
+            (width, rows, tokens, tokens),
+            (slot, map),
             None,
-            "",
             crate::codegen::tma::TileRows::Tokens { head, row, batch: "%r_batch" },
             crate::codegen::tma::TmaCopy::Load(bar),
         );
@@ -2808,6 +2804,24 @@ fn emit_tcgen05_mma_op(
     );
 }
 
+type SmemPair<'a> = ((&'a str, u32), (&'a str, u32));
+
+fn emit_tcgen05_issue_setup<'a>(
+    body: &mut Vec<String>,
+    idesc: u32,
+    tmem_dst: (&'a str, u32),
+    (a_desc_base, b_desc_base): (u64, u64),
+) -> (&'a str, String, String) {
+    body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
+    let tmem_dst_reg = if tmem_dst.1 == 0 {
+        tmem_dst.0
+    } else {
+        body.push(format!("add.u32 %r_tmem_dst, {}, {};", tmem_dst.0, tmem_dst.1));
+        "%r_tmem_dst"
+    };
+    (tmem_dst_reg, format!("{a_desc_base:#018x}"), format!("{b_desc_base:#018x}"))
+}
+
 /// Issues one complete Blackwell `tcgen05.mma.cta_group::1` contraction loop + `tcgen05.commit`
 /// onto dynamic shared barrier address `bar_addr` without waiting, folding constant SMEM/TMEM offsets
 /// directly into descriptor stepping so static base registers never occupy SM100 uniform registers.
@@ -2815,14 +2829,10 @@ fn emit_tcgen05_mma_op(
 fn emit_tcgen05_gemm_issue_bar(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    m_rows: u32,
-    n_cols: u32,
-    k_dim: u32,
-    a_mn_major: bool,
-    b_mn_major: bool,
-    a_swizzle: SwizzleMode,
-    b_swizzle: SwizzleMode,
-    bases: &[((&str, u32), (&str, u32))],
+    (m_rows, n_cols, k_dim): (u32, u32, u32),
+    (a_mn_major, b_mn_major): (bool, bool),
+    (a_swizzle, b_swizzle): (SwizzleMode, SwizzleMode),
+    bases: &[SmemPair<'_>],
     tmem_dst: (&str, u32),
     acc_pred: &str,
     bar_addr: &str,
@@ -2838,15 +2848,8 @@ fn emit_tcgen05_gemm_issue_bar(
     let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid tcgen05 1-CTA TiledMma");
     let idesc = cute::tcgen05_idesc(atom, dtype, a_mn_major, b_mn_major, None);
 
-    body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
-    let tmem_dst_reg = if tmem_dst.1 == 0 {
-        tmem_dst.0
-    } else {
-        body.push(format!("add.u32 %r_tmem_dst, {}, {};", tmem_dst.0, tmem_dst.1));
-        "%r_tmem_dst"
-    };
-    let a_desc_expr = format!("{a_desc_base:#018x}");
-    let b_desc_expr = format!("{b_desc_base:#018x}");
+    let (tmem_dst_reg, a_desc_expr, b_desc_expr) =
+        emit_tcgen05_issue_setup(body, idesc, tmem_dst, (a_desc_base, b_desc_base));
     // Each pair of operands' products in turn onto the first's (an fp32 gradient's halves, `halves_tiled`).
     for (pair, &((a_base_reg, a_const_off), (b_base_reg, b_const_off))) in bases.iter().enumerate() {
         let (mut prev_a, mut prev_b) = (None, None);
@@ -2887,7 +2890,7 @@ fn emit_tcgen05_gemm_issue(
     b_mn_major: bool,
     a_swizzle: SwizzleMode,
     b_swizzle: SwizzleMode,
-    bases: &[((&str, u32), (&str, u32))],
+    bases: &[SmemPair<'_>],
     tmem_dst: (&str, u32),
     acc_pred: &str,
     bar_off: u32,
@@ -2895,13 +2898,9 @@ fn emit_tcgen05_gemm_issue(
     emit_tcgen05_gemm_issue_bar(
         body,
         dtype,
-        m_rows,
-        n_cols,
-        k_dim,
-        a_mn_major,
-        b_mn_major,
-        a_swizzle,
-        b_swizzle,
+        (m_rows, n_cols, k_dim),
+        (a_mn_major, b_mn_major),
+        (a_swizzle, b_swizzle),
         bases,
         tmem_dst,
         acc_pred,
@@ -4068,8 +4067,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         body.push("@!%p_mma bra L_S128_DV_P0_ISSUED;".into());
         emit_spin(&mut body, &format!("%r_smem32 + {q_bars_off}"), "%r_q_par", "L_S128_DV_WQ0");
         emit_tcgen05_gemm_issue_bar(
-            &mut body, spec.dtype, spec.block_q, spec.block_kv, head_cols,
-            false, false, d_swizzle, d_swizzle,
+            &mut body, spec.dtype, (spec.block_q, spec.block_kv, head_cols),
+            (false, false), (d_swizzle, d_swizzle),
             &[(("%r_q_addr", 0), ("%r_smem32", k_off))], ("%r_s_tmem", 0), "%p_acc_zero", "%r_s_bar",
         );
         body.extend([
@@ -4136,8 +4135,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 ]);
                 emit_spin(&mut body, &format!("%r_smem32 + {q_bars_off}"), "%r_q_par", "L_S128_DV_WQN");
                 emit_tcgen05_gemm_issue_bar(
-                    &mut body, spec.dtype, spec.block_q, spec.block_kv, head_cols,
-                    false, false, d_swizzle, d_swizzle,
+                    &mut body, spec.dtype, (spec.block_q, spec.block_kv, head_cols),
+                    (false, false), (d_swizzle, d_swizzle),
                     &[(("%r_q_addr", 0), ("%r_smem32", k_off))], ("%r_s_tmem_nxt", 0), "%p_acc_zero", "%r_s_bar_nxt",
                 );
                 body.extend([
@@ -4501,7 +4500,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
     // `dV += P^T @ dO`, of an fp32 gradient's halves where it arrives in fp32, the second's first.
-    let values_bases: &[((&str, u32), (&str, u32))] = if halves {
+    let values_bases: &[SmemPair<'_>] = if halves {
         &[(("%r_smem32", p_off), (LO_HALF, 0)), (("%r_smem32", p_off), ("%r_dhi_addr", 0))]
     } else {
         &[(("%r_smem32", p_off), ("%r_do_addr", 0))]
@@ -5185,15 +5184,8 @@ fn emit_tcgen05_pair_gemm_issue(
     let idesc = cute::tcgen05_idesc(atom, MmaDType::Bf16, a_mn_major, b_mn_major, None);
     let b_block_bytes = (n_cols / 128) * 8192;
 
-    body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
-    let tmem_dst_reg = if tmem_dst.1 == 0 {
-        tmem_dst.0
-    } else {
-        body.push(format!("add.u32 %r_tmem_dst, {}, {};", tmem_dst.0, tmem_dst.1));
-        "%r_tmem_dst"
-    };
-    let a_desc_expr = format!("{a_desc_base:#018x}");
-    let b_desc_expr = format!("{b_desc_base:#018x}");
+    let (tmem_dst_reg, a_desc_expr, b_desc_expr) =
+        emit_tcgen05_issue_setup(body, idesc, tmem_dst, (a_desc_base, b_desc_base));
     let (mut prev_a, mut prev_b) = (None, None);
     for s in 0..steps {
         let a_off = a_const_off
@@ -7237,7 +7229,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         emit_d_rows_base(&mut body, spec);
         emit_softcap_constants(&mut body, spec);
         body.extend([
-            format!("mad.lo.u32 %r_ds_q_half, %r_half, 8192, %r_smem32;"),
+            "mad.lo.u32 %r_ds_q_half, %r_half, 8192, %r_smem32;".into(),
             format!("add.u32 %r_ds_q_half, %r_ds_q_half, {ds_q_off};"),
             "mad.lo.u32 %r_p_st_base, %r_rank, 8192, %r_smem32;".into(),
             format!("add.u32 %r_p_st_base, %r_p_st_base, {p_t_off};"),
@@ -9787,7 +9779,8 @@ fn emit_key_tiles(
     load_v: bool,
     tag: &str,
 ) {
-    let tiles: &[(&str, &str, &str, u32, SwizzleMode, Option<u32>)] = if load_v {
+    type KeyTileSpec<'a> = (&'a str, &'a str, &'a str, u32, SwizzleMode, Option<u32>);
+    let tiles: &[KeyTileSpec<'_>] = if load_v {
         &[
             ("%r_k_addr", "%rd_tmap_k", "tmap_k", spec.head_cols(), k_swz, smem_offs.map(|(k, _)| k)),
             ("%r_v_addr", "%rd_tmap_v", "tmap_v", spec.value_cols(), v_swz, smem_offs.map(|(_, v)| v)),
@@ -13075,7 +13068,7 @@ fn emit_dp_product(
         // An fp32 gradient's halves' tiles (`halves_tiled`): `a` the first's, `LO_HALF` (or `a + a_lo_off`)
         // the second's, whose product comes first, one commit for both.
         DpFamily::Tcgen05 { bar_off, a_off, a_lo_off, b_off, dst_off } => {
-            let bases: &[((&str, u32), (&str, u32))] = if spec.surface.split_grads {
+            let bases: &[SmemPair<'_>] = if spec.surface.split_grads {
                 let lo = if a_lo_off > 0 { (a, a_lo_off) } else { (LO_HALF, 0) };
                 &[(lo, (b, b_off)), ((a, a_off), (b, b_off))]
             } else {

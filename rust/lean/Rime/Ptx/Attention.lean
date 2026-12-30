@@ -2171,7 +2171,7 @@ private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         intro h
         rw [of_decide_eq_true h]
-        exact Or.inr (Or.inr ⟨rfl, rfl⟩)
+        exact Or.inr (Or.inr ⟨rfl, trivial⟩)
       · simp only [↓reduceIte, WP.spec_ok]
         intro h
         rw [of_decide_eq_true h]

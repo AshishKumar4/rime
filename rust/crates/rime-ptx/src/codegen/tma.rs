@@ -1205,19 +1205,13 @@ pub(crate) fn tma_atom_loop_registers() -> Vec<crate::codegen::ir::PtxRegDecl> {
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_tma_tile_atoms_inner(
     body: &mut Vec<String>,
-    dtype: crate::codegen::ir::MmaDType,
-    swizzle: crate::codegen::ir::SwizzleMode,
-    inner_elems: u32,
-    (pitch, rows, outer_box): (u32, u32, u32),
-    dst_reg: &str,
-    tmap_reg: &str,
-    col_base_reg: Option<&str>,
-    tmp_col_reg: &str,
-    at: TileRows<'_>,
-    copy: TmaCopy<'_>,
+    (dtype, swizzle): (crate::codegen::ir::MmaDType, crate::codegen::ir::SwizzleMode),
+    (inner_elems, pitch, rows, outer_box): (u32, u32, u32, u32),
+    (dst_reg, tmap_reg): (&str, &str),
+    col_offset: Option<(&str, &str)>,
+    (at, copy): (TileRows<'_>, TmaCopy<'_>),
     roll_many: bool,
 ) {
     let row_bytes = dtype.checked_tile_bytes(inner_elems).unwrap_or(0);
@@ -1267,9 +1261,9 @@ fn emit_tma_tile_atoms_inner(
     if roll_many && num_atoms >= 5 {
         let tag = body.len();
         body.push(format!("mov.u32 %r_tma_a_dst, {dst_reg};"));
-        match col_base_reg {
+        match col_offset {
             None => body.push("mov.u32 %r_tma_a_col, 0;".into()),
-            Some(base) => body.push(format!("mov.u32 %r_tma_a_col, {base};")),
+            Some((base, _)) => body.push(format!("mov.u32 %r_tma_a_col, {base};")),
         }
         body.extend([
             format!("mov.u32 %r_tma_a_cnt, {num_atoms};"),
@@ -1288,10 +1282,10 @@ fn emit_tma_tile_atoms_inner(
     }
     for atom in 0..num_atoms {
         let col_off = atom * atom_elems;
-        let col_expr = match col_base_reg {
+        let col_expr = match col_offset {
             None => format!("{col_off}"),
-            Some(base) if col_off == 0 => base.to_string(),
-            Some(base) => {
+            Some((base, _)) if col_off == 0 => base.to_string(),
+            Some((base, tmp_col_reg)) => {
                 body.push(format!("add.u32 {tmp_col_reg}, {base}, {col_off};"));
                 tmp_col_reg.to_string()
             }
@@ -1320,31 +1314,36 @@ pub fn emit_tma_tile_atoms_offset(
     copy: TmaCopy<'_>,
 ) {
     emit_tma_tile_atoms_inner(
-        body, dtype, swizzle, inner_elems, (pitch, rows, outer_box),
-        dst_reg, tmap_reg, col_base_reg, tmp_col_reg, at, copy, false,
+        body,
+        (dtype, swizzle),
+        (inner_elems, pitch, rows, outer_box),
+        (dst_reg, tmap_reg),
+        col_base_reg.map(|base| (base, tmp_col_reg)),
+        (at, copy),
+        false,
     );
 }
 
 /// Like [`emit_tma_tile_atoms_offset`], rolling `num_atoms >= 5` into a `.pragma "nounroll"` loop
 /// (using [`tma_atom_loop_registers`]) so wide narrow-swizzle tiles (`B32`/`MLA`) stay free of uniform spills.
 #[cfg(not(rime_auditor))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tma_tile_atoms_rolled(
     body: &mut Vec<String>,
-    dtype: crate::codegen::ir::MmaDType,
-    swizzle: crate::codegen::ir::SwizzleMode,
-    inner_elems: u32,
-    (pitch, rows, outer_box): (u32, u32, u32),
-    dst_reg: &str,
-    tmap_reg: &str,
-    col_base_reg: Option<&str>,
-    tmp_col_reg: &str,
+    (dtype, swizzle): (crate::codegen::ir::MmaDType, crate::codegen::ir::SwizzleMode),
+    (inner_elems, pitch, rows, outer_box): (u32, u32, u32, u32),
+    (dst_reg, tmap_reg): (&str, &str),
+    col_offset: Option<(&str, &str)>,
     at: TileRows<'_>,
     copy: TmaCopy<'_>,
 ) {
     emit_tma_tile_atoms_inner(
-        body, dtype, swizzle, inner_elems, (pitch, rows, outer_box),
-        dst_reg, tmap_reg, col_base_reg, tmp_col_reg, at, copy, true,
+        body,
+        (dtype, swizzle),
+        (inner_elems, pitch, rows, outer_box),
+        (dst_reg, tmap_reg),
+        col_offset,
+        (at, copy),
+        true,
     );
 }
 
@@ -1360,14 +1359,10 @@ pub(crate) fn emit_tma_tile_atoms_copy(
 ) {
     emit_tma_tile_atoms_rolled(
         body,
-        dtype,
-        swizzle,
-        inner_elems,
-        (rows, rows, crate::codegen::recurrence::plan::tma_outer_box_dim(rows)),
-        dst_reg,
-        tmap_reg,
+        (dtype, swizzle),
+        (inner_elems, rows, rows, crate::codegen::recurrence::plan::tma_outer_box_dim(rows)),
+        (dst_reg, tmap_reg),
         None,
-        "",
         at,
         copy,
     );
