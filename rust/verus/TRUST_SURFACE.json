@@ -107,6 +107,68 @@
         "verify_no_buffers_take_nothing",
         "verify_peak_is_independent_of_the_budget"
       ]
+    },
+    "rust/verus/rime_pjrt_abi.rs": {
+      "sources": [
+        "rust/crates/rime-ffi/src/abi_primitives.rs",
+        "rust/crates/rime-pjrt/src/abi/pjrt_abi.rs",
+        "rust/verus/rime_pjrt_abi.rs"
+      ],
+      "required_verified": [
+        "pjrt_abi::abi_primitives::read_raw_byte_slice",
+        "pjrt_abi::field_within_struct",
+        "pjrt_abi::validate_ffi_array_bytes",
+        "pjrt_abi::validate_raw_copy_range",
+        "pjrt_abi::validate_raw_shape_dims",
+        "pjrt_abi::validate_slice_bytes",
+        "pjrt_abi::validate_strided_span",
+        "pjrt_abi::validate_struct_array_stride",
+        "pjrt_abi::validate_struct_size",
+        "verify_raw_byte_span_for_plan_lookup",
+        "verify_raw_copy_shape_and_ffi_array_bounds",
+        "verify_strided_span_bounds_all_indices",
+        "verify_struct_header_field_and_array_stride"
+      ]
+    },
+    "rust/verus/rime_runtime_abi.rs": {
+      "sources": [
+        "rust/crates/rime-runtime/src/runtime_abi.rs",
+        "rust/verus/rime_runtime_abi.rs"
+      ],
+      "required_verified": [
+        "runtime_abi::align_up_granularity",
+        "runtime_abi::checked_device_offset",
+        "runtime_abi::checked_slice_span",
+        "runtime_abi::find_sorted_range_overlap",
+        "runtime_abi::find_sorted_spans_write_overlap",
+        "runtime_abi::merge_sorted_nonempty_ranges",
+        "runtime_abi::plan_fill_params",
+        "runtime_abi::plan_slab_bump",
+        "runtime_abi::ranges_overlap_u64",
+        "runtime_abi::workspace_map_address",
+        "runtime_abi::workspace_unmap_offset",
+        "verify_graph_bindings_disjointness",
+        "verify_slab_bump_and_transfer_params",
+        "verify_vmm_workspace_bounds"
+      ]
+    },
+    "rust/verus/rime_pjrt_cuda_abi.rs": {
+      "sources": [
+        "rust/crates/rime-pjrt-cuda/src/cuda_abi.rs",
+        "rust/verus/rime_pjrt_cuda_abi.rs"
+      ],
+      "required_verified": [
+        "cuda_abi::check_driver_floor_ok",
+        "cuda_abi::checked_row_bytes",
+        "cuda_abi::collective_element_count",
+        "cuda_abi::comm_id_byte_range",
+        "cuda_abi::driver_ptx_for_cuda_version",
+        "cuda_abi::min_cuda_driver_version",
+        "cuda_abi::validate_foreign_device_span",
+        "verify_comm_ranges_collective_counts_and_row_bytes",
+        "verify_driver_floor_and_ptx_monotonicity",
+        "verify_foreign_device_span"
+      ]
     }
   },
   "external_body": {

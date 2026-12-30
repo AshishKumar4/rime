@@ -206,8 +206,12 @@ pub struct PrefillTileConfig {
     pub value_dim: u32,
     pub stages: u32,
     pub cta_div: u32,
-    /// Whether every CTA walks a single tile of keys (`walks_one_key_tile`).
+    /// Whether every CTA walks a single tile of keys (`walks_one_key_tile`), allowing TMEM `O` to
+    /// overlay `S` when the surface starts empty and has no KV cache.
     pub one_tile: bool,
+    /// Whether every CTA's key loop walks at most one tile (`walked_tiles() <= 1`), needing only
+    /// a single `CodeStage` area instead of `code_areas(family, stages)`.
+    pub one_walk_tile: bool,
     /// Backward: whether the CTA holds a tile of queries and their output gradient and walks the tiles of keys and values
     /// on its ring (the pass of the queries' gradient, `AttentionDirection::BackwardDq`), staging `dS` alone; else it
     /// holds a tile of keys and values and walks the tiles of queries.
@@ -533,7 +537,8 @@ fn prefill_fwd_smem(
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
-    let smem = smem_reserve(smem, code_areas(cfg.family, cfg.stages), staged_stage)?;
+    let areas = if cfg.one_walk_tile { 1 } else { code_areas(cfg.family, cfg.stages) };
+    let smem = smem_reserve(smem, areas, staged_stage)?;
     let per_stage = match ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages).checked_add(4) {
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -895,29 +900,80 @@ pub fn decode_runs_on_forward(req: AttentionPlanRequest, facts: NvidiaTargetFact
 }
 
 /// Whether some tile of the forward a decode runs on fits the target: `pick_decode_key_tile`'s (of the keys asked for
-/// where the call asks), of the rows and packed heads `plan_decode_forward` takes.
+/// where the call asks), of the rows `plan_decode_forward` takes.
 fn decode_tile_fits(req: AttentionPlanRequest, facts: NvidiaTargetFacts, gqa_ratio: u32) -> bool {
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
-    let packed = decode_packed_heads(gqa_ratio, rows);
-    match pick_decode_key_tile(decode_tile_request(req, rows, packed), req.page_size, facts) {
+    match pick_decode_key_tile(decode_tile_request(req, rows), req.page_size, facts) {
         Ok((_, _, _, _)) => true,
         Err(_) => false,
     }
 }
 
-/// The request of a decode's tile on the forward, `rows` rows packing `packed` query heads: a cache's queries sit at the
-/// ends of their rows' keys, so that no window walks one tile (`output_over_scores`), and the tile's resources are those
-/// of a walk over every key.
-const fn decode_tile_request(req: AttentionPlanRequest, rows: u32, packed: u32) -> AttentionPlanRequest {
-    AttentionPlanRequest {
-        kind: AttentionScheduleKind::PrefillForward,
-        seq_q: req.seq_q.saturating_mul(packed),
-        mask: AttentionMask::Full,
-        page_size: 0,
-        requested_block_q: rows,
-        requested_splits: 1,
-        ..req
+/// The request of a decode's tile on the forward, `rows` rows: preserves `req.kind` (normalizing
+/// `DecodeMerge` to its split pass `DecodeSplitKv`), `req.mask`, `req.seq_q`, and `req.requested_splits`
+/// so candidate admission, occupancy tuning, and ring deepening derive exact cached-decode code staging
+/// directly during tile search.
+const fn decode_tile_request(req: AttentionPlanRequest, rows: u32) -> AttentionPlanRequest {
+    let kind = match req.kind {
+        AttentionScheduleKind::DecodeDirect => AttentionScheduleKind::DecodeDirect,
+        _ => AttentionScheduleKind::DecodeSplitKv,
+    };
+    let has_sinks = match req.kind {
+        AttentionScheduleKind::DecodeMerge => false,
+        _ => req.has_sinks,
+    };
+    AttentionPlanRequest { kind, has_sinks, page_size: 0, requested_block_q: rows, ..req }
+}
+
+/// `(q_blks, heads)` for a decode-on-forward tile of `tile_tokens > 0` query tokens and `packed > 0` packed heads.
+fn decode_q_grid(
+    seq_q: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    gqa_ratio: u32,
+    packed: u32,
+    tile_tokens: u32,
+) -> (u64, u32) {
+    let q_tiles = (seq_q as u64 - 1) / tile_tokens as u64 + 1;
+    let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
+    let q_blks = q_tiles.saturating_mul(groups as u64);
+    let heads = if packed > 1 { num_kv_heads } else { num_q_heads };
+    (q_blks, heads)
+}
+
+/// KV split count for a decode-on-forward tile (`DecodeDirect` always uses 1; `DecodeSplitKv` uses
+/// `req.requested_splits` when set, else `split_parts` across CTAs and key tiles).
+fn decode_kv_splits(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    gqa_ratio: u32,
+    packed: u32,
+    block_q: u32,
+    block_kv: u32,
+) -> u32 {
+    if matches!(req.kind, AttentionScheduleKind::DecodeDirect) {
+        return 1;
     }
+    if req.requested_splits > 0 {
+        return req.requested_splits;
+    }
+    if packed == 0 || req.seq_q == 0 || req.seq_kv == 0 || block_kv == 0 {
+        return 1;
+    }
+    let tile_tokens = block_q / packed;
+    if tile_tokens == 0 {
+        return 1;
+    }
+    let (q_blks, heads) = decode_q_grid(req.seq_q, req.num_q_heads, req.num_kv_heads, gqa_ratio, packed, tile_tokens);
+    let part_ctas = forward_part_ctas(
+        facts.family, req.dtype, req.values_in_key, req.staged_key_bytes, block_q, block_kv, req.value_dim,
+    );
+    let ctas = (req.batch as u64)
+        .saturating_mul(q_blks)
+        .saturating_mul(heads as u64)
+        .saturating_mul(part_ctas as u64);
+    let tiles = (req.seq_kv - 1) / block_kv + 1;
+    split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
 }
 
 /// Whether tensor cores of `family` take a decode's type and the forward's tiles its heads, MLA's 576 and 512 among them (a
@@ -947,12 +1003,44 @@ pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
     }
 }
 
+/// Whether a Hopper forward tile fits its per-consumer register budget (`hopper_setmaxnreg_budgets(1 + consumer_wgs, 1)`)
+/// with `extra_regs` additional live registers (`0` for serial `QK -> softmax -> PV`, `hopper_probability_words`
+/// for overlapped `PV_{t-1} || QK_t`) beside the consumer loop's 42 live scalar registers.
+/// Single source of truth shared by `hopper_rows_hold_values` (legalization), `hopper_fwd_overlapped` (schedule),
+/// and `hopper_value_warpgroups` (shared-KV value parts).
+pub const fn hopper_fwd_consumer_regs_fit(
+    consumer_wgs: u32,
+    block_kv: u32,
+    value_dim: u32,
+    extra_regs: u32,
+) -> bool {
+    let total_wgs = if consumer_wgs >= 7 { 8 } else { 1 + consumer_wgs };
+    let (_, raw_cap) = hopper_setmaxnreg_budgets(total_wgs, 1);
+    let cap = if raw_cap > 255 { 255 } else { raw_cap };
+    let half_part = value_part(false, value_dim) / 2;
+    let o_regs = if half_part < 4 { 4 } else { half_part };
+    let tile_groups = block_kv / 8;
+    let s_groups = if tile_groups < 2 { 2 } else { tile_groups };
+    if o_regs > cap {
+        return false;
+    }
+    let free = cap - o_regs;
+    if s_groups > free / 4 {
+        return false;
+    }
+    let rem = free - s_groups * 4;
+    if extra_regs > rem {
+        return false;
+    }
+    42 <= rem - extra_regs
+}
+
 /// Whether a Hopper forward's tile of `block_q` rows and `block_kv` keys holds its part of the values (`value_part`)
-/// in its consumer warpgroups' registers: one warpgroup's 64 rows any part (255 registers a thread beside the loader),
-/// or two warpgroups' 128 rows either a part of at most 128 columns or `block_kv <= 64` (where `S` takes 32 registers
-/// and `O` takes 128 under `setmaxnreg 232` with zero spill; `128x128` at `Dv=256` spilled 552 bytes a thread).
+/// and scores in its consumer warpgroups' registers without spilling (`hopper_fwd_consumer_regs_fit` with `extra_regs = 0`).
 pub const fn hopper_rows_hold_values(block_q: u32, block_kv: u32, value_dim: u32) -> bool {
-    block_q <= 64 || value_part(false, value_dim) <= 128 || block_kv <= 64
+    let raw_wgs = block_q / 64;
+    let cons_wgs = if raw_wgs == 0 { 1 } else { raw_wgs };
+    hopper_fwd_consumer_regs_fit(cons_wgs, block_kv, value_dim, 0)
 }
 
 /// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`:
@@ -1030,16 +1118,16 @@ fn try_decode_stage(
     None
 }
 
-/// Picks a decode tile via `pick_prefill`, preserving 2-CTA/SM SMEM residency (`<= max_smem_bytes / 2`)
-/// at the deepest ring that fits: tries 3 stages first (keeping `lookahead = 2` on Blackwell `64x64`
-/// at `115.7 KiB <= 116.2 KiB`), then 2 stages (`128x64` at `99.3 KiB`), else keeps `pick_prefill`'s tile.
+/// Picks a decode tile via `pick_prefill`, preserving 2-CTA/SM SMEM residency
+/// (`smem_bytes + reserved_smem_per_cta <= smem_per_sm / 2`, matching `blackwell_fwd_fits_2cta`)
+/// at the deepest ring that fits: tries 3 stages first, then 2 stages, else keeps `pick_prefill`'s tile.
 fn pick_decode_tile_occupancy(
     tile_req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
     let tile = pick_prefill(tile_req, facts, false)?;
     let (stages, block_q, block_kv, res) = tile;
-    let half_smem = facts.max_smem_bytes / 2;
+    let half_smem = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     if tile_req.requested_stages == 0 && res.smem_bytes > half_smem {
         if stages > 3
             && let Some(alt) = try_decode_stage(tile_req, facts, block_q, block_kv, 3, half_smem)
@@ -1116,7 +1204,7 @@ fn plan_decode_forward(
     }
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
     let packed = decode_packed_heads(gqa_ratio, rows);
-    let (stages, block_q, block_kv, res) = pick_decode_key_tile(decode_tile_request(req, rows, packed), req.page_size, facts)?;
+    let (stages, block_q, block_kv, res) = pick_decode_key_tile(decode_tile_request(req, rows), req.page_size, facts)?;
     // The grid of one split: either natural `(q_tiles * groups, B, heads)` (admitting large `seq_q` up to
     // `CUDA_MAX_GRID_X` when `B <= 65535`) or swapped `(B, q_tiles * groups, heads)` (admitting flattened
     // `B > 65535` batches when `q_tiles * groups <= 65535`), whichever fits CUDA's grid limits.
@@ -1124,10 +1212,7 @@ fn plan_decode_forward(
     if tile_tokens == 0 {
         return Err(AttentionPlanError::InvalidDimensions);
     }
-    let q_tiles = (req.seq_q as u64 - 1) / tile_tokens as u64 + 1;
-    let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
-    let q_blks = q_tiles.saturating_mul(groups as u64);
-    let heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
+    let (q_blks, heads) = decode_q_grid(req.seq_q, req.num_q_heads, req.num_kv_heads, gqa_ratio, packed, tile_tokens);
     let fits_natural = q_blks <= CUDA_MAX_GRID_X as u64 && req.batch <= CUDA_MAX_GRID_YZ;
     let fits_swapped = req.batch <= CUDA_MAX_GRID_X && q_blks <= CUDA_MAX_GRID_YZ as u64;
     let fits_grid = fits_natural || fits_swapped;
@@ -1137,16 +1222,7 @@ fn plan_decode_forward(
     // Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split, unless the CTA
     // takes them all (`forward_part_ctas`).
     let parts = value_parts(false, req.value_dim);
-    let kv_splits = if direct {
-        1
-    } else if req.requested_splits > 0 {
-        req.requested_splits
-    } else {
-        let part_ctas = forward_part_ctas(facts.family, req.dtype, req.values_in_key, req.staged_key_bytes, block_q, block_kv, req.value_dim);
-        let ctas = (req.batch as u64).saturating_mul(q_blks).saturating_mul(heads as u64).saturating_mul(part_ctas as u64);
-        let tiles = (req.seq_kv - 1) / block_kv + 1;
-        split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
-    };
+    let kv_splits = decode_kv_splits(req, facts, gqa_ratio, packed, block_q, block_kv);
     if (heads as u64).saturating_mul(kv_splits as u64).saturating_mul(parts as u64) > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
@@ -1223,10 +1299,26 @@ fn plan_decode_merge(
     })
 }
 
+/// Rounds a Blackwell tensor-memory column count up to the smallest legal `tcgen05.alloc` power of two (`32..=512`).
+const fn round_tmem_columns(needed: u32) -> u32 {
+    if needed <= 32 {
+        32
+    } else if needed <= 64 {
+        64
+    } else if needed <= 128 {
+        128
+    } else if needed <= 256 {
+        256
+    } else {
+        512
+    }
+}
+
 /// The resources of a delta call from the output (`BackwardMakes::delta_of_output`): a CTA of 128 threads a tile of
-/// `block_q` queries (`bwd::build_attention_delta_kernel`). In default mode (`!accurate`), a zero-SMEM, zero-TMEM
-/// coalesced warp-per-row FP32 vector dot product; in `accurate` mode, the backward's own `dP` product over the tile's
-/// `dO` and `min(block_kv, block_q)` rows of `O` with header + aligned tiles (and Blackwell TMEM columns).
+/// `block_q` queries (`bwd::build_attention_delta_kernel`, or 256 threads for `block_q > 64` on Hopper/`mma.sync`).
+/// In default mode (`!accurate`), a zero-SMEM, zero-TMEM coalesced warp-per-row FP32 vector dot product; in `accurate`
+/// mode, the backward's own `dP` product over the tile's `dO` and `min(block_kv, block_q)` rows of `O` with header +
+/// aligned tiles (and Blackwell TMEM columns).
 pub fn output_delta_resources(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
@@ -1254,19 +1346,15 @@ pub fn output_delta_resources(
     let smem = smem_reserve(smem, 1, 1024)?;
     let smem = smem_reserve_pair(smem, do_bytes, o_bytes)?;
     let smem_bytes = smem.bytes();
-    let tmem_columns = if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-        0
-    } else if rows <= 32 {
-        32
-    } else if rows <= 64 {
-        64
-    } else if rows <= 128 {
-        128
-    } else if rows <= 256 {
-        256
-    } else {
-        512
-    };
+    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return Ok(PrefillResources {
+            smem_bytes,
+            tmem_columns: 0,
+            threads_per_block: if block_q > 64 { 256 } else { 128 },
+            pv_k: rows,
+        });
+    }
+    let tmem_columns = round_tmem_columns(rows);
     Ok(PrefillResources { smem_bytes, tmem_columns, threads_per_block: 128, pv_k: rows })
 }
 
@@ -1407,21 +1495,8 @@ pub const fn hopper_value_warpgroups(
         return None;
     }
     let warpgroups = rows * parts;
-    let (_, registers) = hopper_setmaxnreg_budgets(1 + warpgroups, 1);
-    // A thread's fragments: of the output's part, two columns a register; of the scores, four registers each 8 keys.
-    let half_part = value_part(false, value_dim) / 2;
-    let outputs = if half_part < 4 { 4 } else { half_part };
-    let tile_groups = block_kv / 8;
-    let score_groups = if tile_groups < 2 { 2 } else { tile_groups };
     let words = hopper_probability_words(dtype, block_kv);
-    if outputs > registers {
-        return None;
-    }
-    let free = registers - outputs;
-    if score_groups > free / 4 {
-        return None;
-    }
-    if words > free - score_groups * 4 {
+    if !hopper_fwd_consumer_regs_fit(warpgroups, block_kv, value_dim, words) {
         return None;
     }
     Some(warpgroups)
@@ -1532,6 +1607,27 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
         AttentionMask::Full | AttentionMask::Causal => 0,
     };
     !is_bwd && window_size == 1 && block_kv.is_multiple_of(block_q)
+}
+
+/// Whether a cached decode CTA walks at most one key tile (`cached_most_tiles(...) <= 1`), so a
+/// coded cache reserves a single `CodeStage` area instead of alternating two.
+pub const fn walks_one_cached_tile(
+    mask: AttentionMask,
+    tile_tokens: u32,
+    block_kv: u32,
+    kv_splits: u32,
+) -> bool {
+    let window_size = match mask {
+        AttentionMask::SlidingWindow { window_size } => window_size,
+        AttentionMask::Full | AttentionMask::Causal => return false,
+    };
+    if window_size == 0 || tile_tokens == 0 || block_kv == 0 {
+        return false;
+    }
+    let splits = if kv_splits == 0 { 1u64 } else { kv_splits as u64 };
+    let keys = (window_size as u64) + (tile_tokens as u64) - 1;
+    let span = keys + (block_kv as u64) - 1;
+    span <= (block_kv as u64) * splits
 }
 
 /// Backward: whether a CTA holds a third tile of probabilities beside `P` and `dS`: on Blackwell, where the bias's gradient
@@ -1668,17 +1764,7 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
     if needed > 512 {
         return Err(AttentionPlanError::TmemBudgetExceeded);
     }
-    let cols = if needed <= 32 {
-        32
-    } else if needed <= 64 {
-        64
-    } else if needed <= 128 {
-        128
-    } else if needed <= 256 {
-        256
-    } else {
-        512
-    };
+    let cols = round_tmem_columns(needed);
     if cols > max_tmem_columns {
         Err(AttentionPlanError::TmemBudgetExceeded)
     } else {
@@ -1686,14 +1772,14 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
     }
 }
 
-/// Whether a Blackwell CTA holds `rows` rows of queries: a warpgroup holds 64 or 128 of them, a pair of CTAs 128 each
-/// on forward (Layout A, M=256) or 64 each on backward (Layout B, M=128), and a forward CTA of its own has one or two
-/// warpgroups of 128 share keys and values.
+/// Whether a Blackwell CTA holds `rows` rows of queries: a warpgroup holds 64 or 128 of them, a pair of CTAs 128 or
+/// 256 (two alternating softmax warpgroups) each on forward (Layout A, M=256) or 64 each on backward (Layout B, M=128),
+/// and a forward CTA of its own has one or two warpgroups of 128 share keys and values.
 const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) -> bool {
     if rows == 128 {
         true
     } else if uses_cta_group_2 {
-        is_bwd && rows == 64
+        if is_bwd { rows == 64 } else { rows == 256 }
     } else if rows == 64 {
         true
     } else {
@@ -1713,16 +1799,38 @@ pub const fn wide_heads(dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool 
     head_dim > widest || value_dim > widest
 }
 
-/// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values;
-/// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where its heads are wide
-/// (`wide_heads`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
-/// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers. Hopper's warpgroups, whose
-/// products take 64 rows, split wide heads across two consumer warpgroups (`hopper_bwd_consumers`) under `setmaxnreg`.
-const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
+/// Whether warpgroups hold `rows` of queries: 64 each, with Hopper forward supporting 1, 2, or 3 consumer warpgroups
+/// (`64`, `128`, or `192` rows sharing keys and values); a backward on Hopper holds 64 rows or (when both heads are
+/// at most 64 columns) 128 rows (`q_split` `128x128` across 2 consumer warpgroups); a backward with `mma.sync` holds
+/// 32 or 64 (keeping 32 only for wide TF32 heads whose 8-col K-steps double operand loads, while 16-bit wide `D=256`
+/// fits `64x64` across 2 column groups on A100 with `split_sdp`), and 128 when `!wide`.
+const fn warpgroups_hold(
+    is_hopper: bool,
+    is_bwd: bool,
+    wide: bool,
+    narrow_d64: bool,
+    dtype: MmaDType,
+    rows: u32,
+) -> bool {
     if rows == 64 {
-        is_hopper || !(is_bwd && wide)
+        if is_hopper {
+            true
+        } else if is_bwd {
+            match dtype {
+                MmaDType::Tf32 => !wide,
+                _ => true,
+            }
+        } else {
+            true
+        }
     } else if rows == 128 {
-        !is_bwd || (!is_hopper && !wide)
+        if is_bwd {
+            if is_hopper { narrow_d64 } else { !wide }
+        } else {
+            true
+        }
+    } else if rows == 192 {
+        is_hopper && !is_bwd
     } else {
         rows == 32 && is_bwd && !is_hopper
     }
@@ -1740,18 +1848,22 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
 }
 
 /// Consumer warpgroups of a Hopper backward CTA (`1` or `2`), beside its dedicated TMA producer warpgroup:
-/// two for wide heads (splitting head columns in half so `D=256` runs in a single pass under `setmaxnreg 232`) or
-/// for `block_kv == 128` query-walks (splitting keys 64 per warpgroup with zero cross-WG sync), and one otherwise.
-pub const fn hopper_bwd_consumers(walks_keys: bool, wide: bool, block_kv: u32) -> u32 {
-    if wide || (!walks_keys && block_kv == 128) { 2 } else { 1 }
+/// two for wide heads (splitting head columns in half so `D=256` runs in a single pass under `setmaxnreg 232`),
+/// `local_q == 128` (`q_split` `128x128` for `D<=64`), or `block_kv == 128` query-walks (splitting keys 64 per
+/// warpgroup with zero cross-WG sync), and one otherwise.
+pub const fn hopper_bwd_consumers(walks_keys: bool, wide: bool, local_q: u32, block_kv: u32) -> u32 {
+    if wide || local_q == 128 || (!walks_keys && block_kv == 128) { 2 } else { 1 }
 }
 
 /// Whether a non-Blackwell backward key tile `block_kv` is legal for `local_q` query rows:
-/// Hopper supports `64` (1 WG, or 2 col-split WGs for wide heads) and `128` (2 KV-split WGs when `!wide`);
+/// Hopper supports `64` (1 WG, or 2 col-split WGs for wide heads) and `128` (2 KV-split WGs at `local_q == 64`
+/// when `!wide`, or 2 Q-split WGs at `local_q == 128` for `D <= 64`);
 /// `mma.sync` supports square tiles (`block_kv == local_q`) and rectangular `64x128` when `!wide` (8 warps).
 const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32) -> bool {
     if is_hopper {
-        if block_kv == 64 {
+        if local_q == 128 {
+            block_kv == 128
+        } else if block_kv == 64 {
             true
         } else if block_kv == 128 {
             !wide
@@ -1817,7 +1929,8 @@ const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
         let wide = wide_heads(dtype, head_dim, value_dim);
-        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide, local_q) {
+        let narrow_d64 = head_dim <= 64 && value_dim <= 64;
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide, narrow_d64, dtype, local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
@@ -1826,6 +1939,14 @@ const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
+            let hopper_ok = if is_hopper {
+                hopper_rows_hold_values(local_q, block_kv, value_dim)
+            } else {
+                true
+            };
+            if !hopper_ok {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
             if block_kv < 16 || !block_kv.is_multiple_of(16) {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
@@ -1886,17 +2007,7 @@ pub const fn dq_packs_ds_in_tmem(
     if base > 512 {
         return false;
     }
-    let alloc = if base <= 32 {
-        32
-    } else if base <= 64 {
-        64
-    } else if base <= 128 {
-        128
-    } else if base <= 256 {
-        256
-    } else {
-        512
-    };
+    let alloc = round_tmem_columns(base);
     let p_cols = (block_kv * dtype.element_bits()) / 32;
     base + p_cols <= alloc
 }
@@ -2263,7 +2374,7 @@ pub fn derive_prefill_resources(
     let wide = wide_heads(cfg.dtype, cfg.head_dim, cfg.value_dim);
     let threads_per_block = if cfg.is_bwd {
         if is_hopper {
-            128 * (1 + hopper_bwd_consumers(cfg.walks_keys, wide, cfg.block_kv))
+            128 * (1 + hopper_bwd_consumers(cfg.walks_keys, wide, local_q, cfg.block_kv))
         } else if !is_blackwell_dc && (wide || local_q == 128 || cfg.block_kv == 128) {
             256
         } else {
@@ -2273,7 +2384,13 @@ pub fn derive_prefill_resources(
         match value_warpgroups {
             Some(warpgroups) => 128 * (1 + warpgroups),
             None => {
-                if local_q == 128 { 384 } else { 256 }
+                if local_q == 192 {
+                    512
+                } else if local_q == 128 {
+                    384
+                } else {
+                    256
+                }
             }
         }
     } else if is_blackwell_dc {
@@ -2329,7 +2446,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
     }
 }
 
-#[allow(clippy::too_many_arguments)] fn try_prefill_candidate(
+#[allow(clippy::too_many_arguments)] fn try_prefill_candidate_walk(
     facts: NvidiaTargetFacts,
     is_bwd: bool,
     dtype: MmaDType,
@@ -2345,6 +2462,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
     makes: BackwardMakes,
     split_grads: bool,
     accurate: bool,
+    one_walk_tile: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     // A backward makes what the request says (`AttentionPlanRequest::makes`); a delta of the output runs a kernel of its
@@ -2363,6 +2481,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
             stages,
             cta_div: 1,
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+            one_walk_tile,
             walks_keys: backward_walks_keys(is_bwd, makes),
             key_grads: !is_bwd || makes.key_grads,
             query_grads: !is_bwd || makes_gradients(makes),
@@ -2397,6 +2516,56 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_prefill_candidate(
+    facts: NvidiaTargetFacts, is_bwd: bool, dtype: MmaDType, mask: AttentionMask, block_q: u32, block_kv: u32,
+    head_dim: u32, value_dim: u32, stages: u32, keeps: bool, staged: u32, values_in_key: bool,
+    makes: BackwardMakes, split_grads: bool, accurate: bool,
+) -> Result<PrefillResources, AttentionPlanError> {
+    try_prefill_candidate_walk(
+        facts, is_bwd, dtype, mask, block_q, block_kv, head_dim, value_dim,
+        stages, keeps, staged, values_in_key, makes, split_grads, accurate,
+        walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+    )
+}
+
+/// Evaluates candidate tile `(block_q, block_kv, stages)` for `req`: for cached decode-on-forward
+/// requests (`DecodeDirect` / `DecodeSplitKv`), keeps `Full` TMEM/SMEM walk shape (`one_tile = false`)
+/// while deriving `one_walk_tile` from `req.mask` and `decode_kv_splits` directly during admission.
+fn try_req_candidate(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    is_bwd: bool,
+    block_q: u32,
+    block_kv: u32,
+    stages: u32,
+) -> Result<PrefillResources, AttentionPlanError> {
+    let is_decode = !is_bwd
+        && matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
+    if is_decode {
+        let one_walk = if req.staged_key_bytes > 0 && req.num_kv_heads > 0 {
+            let gqa_ratio = req.num_q_heads / req.num_kv_heads;
+            let packed = decode_packed_heads(gqa_ratio, block_q);
+            let tile_tokens = block_q / packed;
+            let kv_splits = decode_kv_splits(req, facts, gqa_ratio, packed, block_q, block_kv);
+            walks_one_cached_tile(req.mask, tile_tokens, block_kv, kv_splits)
+        } else {
+            false
+        };
+        try_prefill_candidate_walk(
+            facts, false, req.dtype, AttentionMask::Full, block_q, block_kv, req.head_dim, req.value_dim,
+            stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
+            req.split_grads, req.accurate, one_walk,
+        )
+    } else {
+        try_prefill_candidate(
+            facts, is_bwd, req.dtype, req.mask, block_q, block_kv, req.head_dim, req.value_dim,
+            stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
+            req.split_grads, req.accurate,
+        )
+    }
+}
+
 fn pick_prefill_kv(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -2405,17 +2574,7 @@ fn pick_prefill_kv(
     stages: u32,
 ) -> Result<(u32, PrefillResources), AttentionPlanError> {
     if req.requested_block_kv > 0 {
-        let res = try_prefill_candidate(
-            facts,
-            is_bwd,
-            req.dtype,
-            req.mask,
-            block_q,
-            req.requested_block_kv,
-            req.head_dim, req.value_dim,
-            stages,
-            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate,
-        )?;
+        let res = try_req_candidate(req, facts, is_bwd, block_q, req.requested_block_kv, stages)?;
         return Ok((req.requested_block_kv, res));
     }
     // Backward tile selection along KV:
@@ -2427,73 +2586,28 @@ fn pick_prefill_kv(
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 128,
             _ => block_q,
         };
-        return match try_prefill_candidate(
-            facts,
-            true,
-            req.dtype,
-            req.mask,
-            block_q,
-            first_kv,
-            req.head_dim,
-            req.value_dim,
-            stages,
-            req.keeps_probabilities,
-            req.staged_key_bytes,
-            req.values_in_key,
-            req.makes,
-            req.split_grads,
-            req.accurate,
-        ) {
+        return match try_req_candidate(req, facts, true, block_q, first_kv, stages) {
             Ok(res) => Ok((first_kv, res)),
             Err(why) => {
                 if first_kv == 64 {
                     return Err(why);
                 }
-                match try_prefill_candidate(
-                    facts,
-                    true,
-                    req.dtype,
-                    req.mask,
-                    block_q,
-                    64,
-                    req.head_dim,
-                    req.value_dim,
-                    stages,
-                    req.keeps_probabilities,
-                    req.staged_key_bytes,
-                    req.values_in_key,
-                    req.makes,
-                    req.split_grads,
-                    req.accurate,
-                ) {
+                match try_req_candidate(req, facts, true, block_q, 64, stages) {
                     Ok(res) => Ok((64, res)),
                     Err(_) => Err(why),
                 }
             }
         };
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate) {
+    match try_req_candidate(req, facts, false, block_q, 64, stages) {
         Ok(res) => Ok((64, res)),
-        Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate)
-            {
-                Ok(res) => Ok((32, res)),
-                Err(_) => match try_prefill_candidate(
-                    facts,
-                    false,
-                    req.dtype,
-                    req.mask,
-                    block_q,
-                    16,
-                    req.head_dim, req.value_dim,
-                    stages,
-                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate,
-                ) {
-                    Ok(res) => Ok((16, res)),
-                    Err(_) => Err(first_err),
-                },
-            }
-        }
+        Err(first_err) => match try_req_candidate(req, facts, false, block_q, 32, stages) {
+            Ok(res) => Ok((32, res)),
+            Err(_) => match try_req_candidate(req, facts, false, block_q, 16, stages) {
+                Ok(res) => Ok((16, res)),
+                Err(_) => Err(first_err),
+            },
+        },
     }
 }
 
@@ -2755,23 +2869,7 @@ fn deepen_prefill(
     while fits && (stages as u64) < want {
         match stages.checked_add(1) {
             None => fits = false,
-            Some(next) => match try_prefill_candidate(
-                facts,
-                is_bwd,
-                req.dtype,
-                req.mask,
-                block_q,
-                block_kv,
-                req.head_dim,
-                req.value_dim,
-                next,
-                req.keeps_probabilities,
-                req.staged_key_bytes,
-                req.values_in_key,
-                req.makes,
-                req.split_grads,
-                req.accurate,
-            ) {
+            Some(next) => match try_req_candidate(req, facts, is_bwd, block_q, block_kv, next) {
                 Ok(deeper) => {
                     stages = next;
                     res = deeper;

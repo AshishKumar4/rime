@@ -60,6 +60,27 @@ fn wire_dt(dt: FusionDtype) -> WireDtype {
     }
 }
 
+fn compile_planned_region(
+    name: &str,
+    target: DeviceTarget,
+    plan: rime_xla::wire::RegionPlanResponse,
+    operands: Vec<TensorDesc>,
+    results: Vec<TensorDesc>,
+) -> Vec<rime_xla::wire::KernelLaunchSpec> {
+    let compiled = compile_kernel(&CompileKernelRequest {
+        backend_config: plan.backend_config,
+        target,
+        operands,
+        results,
+        output_aliases: plan.output_aliases,
+        ptxas_path: None,
+        scratch_dir: None,
+    })
+    .unwrap_or_else(|e| panic!("compile_kernel failed for {name}: {e}"));
+    assert!(!compiled.launches.is_empty(), "{name} emitted zero launches");
+    compiled.launches
+}
+
 fn compile_admitted_replacement(
     target: DeviceTarget,
     rep: &rime_fusion::ir::Replacement,
@@ -87,18 +108,7 @@ fn compile_admitted_replacement(
             minor_to_major: lay.clone(),
         })
         .collect();
-    let compiled = compile_kernel(&CompileKernelRequest {
-        backend_config: plan.backend_config,
-        target,
-        operands,
-        results,
-        output_aliases: plan.output_aliases,
-        ptxas_path: None,
-        scratch_dir: None,
-    })
-    .unwrap_or_else(|e| panic!("compile_kernel failed for {}: {e}", rep.composite_name));
-    assert!(!compiled.launches.is_empty(), "{} emitted zero launches", rep.composite_name);
-    compiled.launches
+    compile_planned_region(&rep.composite_name, target, plan, operands, results)
 }
 
 #[test]
@@ -2901,5 +2911,333 @@ fn rows_gated_read_gather_row_and_channel_scan_e2e() {
         assert!(rep_w.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
         assert!(rep_w.attrs.iter().any(|(k, v)| k == "io_dtype" && *v == AttrVal::Str("bf16".into())));
         compile_admitted_replacement(target, rep_w);
+    }
+}
+
+#[test]
+fn boundary_fusion_e2e_compiles_dq_dh_cast_decode_merge_and_routed_block_quantize() {
+    let target = DeviceTarget {
+        sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
+    };
+    let opts = RewriteOptions::default();
+
+    // 1. `rime.recurrence_chunk_bwd_dq_dh(wide=true)` + BF16 cast on `results[2]` (`dV_new`).
+    {
+        let mut g = Graph::default();
+        let q = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [2, 128, 4, 64]));
+        let k = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [2, 128, 4, 64]));
+        let do_v = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [2, 128, 4, 64]));
+        let dec = add_param(&mut g, 3, Shape::new(FusionDtype::F32, [2, 128, 4]));
+        let dhf = add_param(&mut g, 4, Shape::new(FusionDtype::F32, [2, 4, 64, 64]));
+        let bwd = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.recurrence_chunk_bwd_dq_dh".into(),
+                version: 1,
+                attrs: vec![
+                    ("decay".into(), AttrVal::Str("per_head".into())),
+                    ("delta_rule".into(), AttrVal::Bool(false)),
+                    ("has_state_out".into(), AttrVal::Bool(true)),
+                    ("wide".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![q, k, do_v, dec, dhf],
+            vec![
+                Shape::new(FusionDtype::F32, [2, 4, 2, 64, 64]),
+                Shape::new(FusionDtype::F32, [2, 4, 64, 64]),
+                Shape::new(FusionDtype::F32, [2, 128, 4, 64]),
+            ],
+        );
+        let cast = add_node(&mut g, Op::Convert, vec![bwd[2]], vec![Shape::new(FusionDtype::Bf16, [2, 128, 4, 64])])[0];
+        g.outputs = vec![bwd[0], bwd[1], cast];
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("dq_dh trailing cast");
+        let [rep] = &plan.replacements[..] else { panic!("expected 1 replacement: {plan:?}") };
+        assert!(rep.attrs.iter().any(|(k, v)| k == "wide" && *v == AttrVal::Bool(false)));
+        compile_admitted_replacement(target, rep);
+    }
+
+    // 2. Public BF16 BSHD split-decode native admission (`rime.attention_decode_split_kv` +
+    //    typed gated `rime.attention_decode_merge` across the B300 `Sq=1` cell and `Sq=4`
+    //    multi-query with head/query sinks, per-element & per-head gates, and symbol distinctness),
+    //    plus Stage 5 FP32->BF16 narrowing and `Sq=1` BSHD gate fusion (never erasing BF16 rounding).
+    {
+        use std::collections::HashSet;
+        use rime_xla::plan::{PlanOutcome, plan_region};
+        use rime_xla::wire::{AttrValue, RegionPlanRequest};
+
+        let desc = |dtype: WireDtype, dims: &[u64]| TensorDesc {
+            dtype,
+            minor_to_major: (0..dims.len() as u32).rev().collect(),
+            dims: dims.to_vec(),
+        };
+        let plan_and_compile = |name: &str,
+                                operands: Vec<TensorDesc>,
+                                results: Vec<TensorDesc>,
+                                attrs: Vec<(String, AttrValue)>|
+         -> Vec<rime_xla::wire::KernelLaunchSpec> {
+            let PlanOutcome::Accepted(plan) = plan_region(&RegionPlanRequest {
+                composite_name: name.into(),
+                composite_version: 1,
+                target,
+                operands: operands.clone(),
+                results: results.clone(),
+                attrs,
+                has_inplace_accumulator: false,
+            })
+            .unwrap_or_else(|e| panic!("plan_region failed for {name}: {e}"))
+            else {
+                panic!("expected native admission for {name}");
+            };
+            compile_planned_region(name, target, plan, operands, results)
+        };
+
+        // 2a. B300 public BF16 BSHD split-decode cell (`B=1, Sq=1, Hq=16, Hkv=4, K=1024, D=128`)
+        //     and multi-query (`B=2, Sq=4, Hq=4, Hkv=2, K=256, D=64`) with sinks and typed gates.
+        let mut merge_symbols = HashSet::new();
+        for (b, sq, hq, hkv, kv, d, splits, sink_kind, gate_act, per_head, scale) in [
+            (1u64, 1u64, 16u64, 4u64, 1024u64, 128u64, 4u64, "head", None, false, None),
+            (1u64, 1u64, 16u64, 4u64, 1024u64, 128u64, 4u64, "head", Some("sigmoid"), false, None),
+            (2u64, 4u64, 4u64, 2u64, 256u64, 64u64, 4u64, "head", Some("silu"), false, Some(0.75f64)),
+            (2u64, 4u64, 4u64, 2u64, 256u64, 64u64, 4u64, "query", Some("softplus2"), true, Some(1.25f64)),
+        ] {
+            let bh = b * hq;
+            let _split = plan_and_compile(
+                "rime.attention_decode_split_kv",
+                vec![
+                    desc(WireDtype::Bf16, &[b, sq, hq, d]),
+                    desc(WireDtype::Bf16, &[b, kv, hkv, d]),
+                    desc(WireDtype::Bf16, &[b, kv, hkv, d]),
+                    desc(WireDtype::S32, &[b]),
+                ],
+                vec![
+                    desc(WireDtype::F32, &[bh, sq, splits, d]),
+                    desc(WireDtype::F32, &[bh, sq, splits]),
+                ],
+                vec![
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("scale".into(), AttrValue::F64((d as f64).sqrt().recip())),
+                    ("requested_splits".into(), AttrValue::I64(splits as i64)),
+                ],
+            );
+            let sink_desc = if sink_kind == "head" {
+                desc(WireDtype::F32, &[hq])
+            } else {
+                desc(WireDtype::F32, &[b, sq, hq])
+            };
+            let mut m_ops = vec![
+                desc(WireDtype::F32, &[bh, sq, splits, d]),
+                desc(WireDtype::F32, &[bh, sq, splits]),
+                sink_desc,
+            ];
+            let mut m_attrs = vec![("sinks".into(), AttrValue::Str(sink_kind.into()))];
+            if let Some(act) = gate_act {
+                m_ops.push(desc(WireDtype::Bf16, &[b, sq, hq, if per_head { 1 } else { d }]));
+                m_attrs.push(("gate".into(), AttrValue::Str(act.into())));
+                if let Some(sc) = scale {
+                    m_attrs.push(("output_scale".into(), AttrValue::F64(sc)));
+                }
+            }
+            let launches = plan_and_compile(
+                "rime.attention_decode_merge",
+                m_ops,
+                vec![desc(WireDtype::Bf16, &[bh, sq, d]), desc(WireDtype::F32, &[bh, sq])],
+                m_attrs,
+            );
+            assert!(
+                merge_symbols.insert(launches[0].entry_symbol.clone()),
+                "decode_merge entry_symbol collision for sq={sq} sink={sink_kind} gate={gate_act:?}: {}",
+                launches[0].entry_symbol
+            );
+        }
+
+        // 2b. Stage 5 FP32->BF16 narrowing (ungated and `Sq=1` BSHD gated), while declining
+        //     already-BF16 merge -> BSHD -> gate so declared intermediate rounding is never erased.
+        for (merge_dt, with_gate, expect_fuse) in [
+            (FusionDtype::F32, false, true),
+            (FusionDtype::F32, true, true),
+            (FusionDtype::Bf16, true, false),
+        ] {
+            let mut g = Graph::default();
+            let po = add_param(&mut g, 0, Shape::new(FusionDtype::F32, [16, 1, 4, 128]));
+            let plse = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [16, 1, 4]));
+            let sinks = add_param(&mut g, 2, Shape::new(FusionDtype::F32, [16]));
+            let m = add_node(
+                &mut g,
+                Op::Composite {
+                    name: "rime.attention_decode_merge".into(),
+                    version: 1,
+                    attrs: vec![("sinks".into(), AttrVal::Str("head".into()))],
+                },
+                vec![po, plse, sinks],
+                vec![Shape::new(merge_dt, [16, 1, 128]), Shape::new(FusionDtype::F32, [16, 1])],
+            );
+            let out = if with_gate {
+                let o_bshd = to_bshd_4d(&mut g, m[0], merge_dt, 1, 1, 16, 128);
+                let gate4 = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [1, 1, 16, 128]));
+                let gf = add_node(&mut g, Op::Convert, vec![gate4], vec![Shape::new(FusionDtype::F32, [1, 1, 16, 128])])[0];
+                let gs = add_node(&mut g, Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(FusionDtype::F32, [1, 1, 16, 128])])[0];
+                if merge_dt == FusionDtype::Bf16 {
+                    let gs_bf = add_node(&mut g, Op::Convert, vec![gs], vec![Shape::new(FusionDtype::Bf16, [1, 1, 16, 128])])[0];
+                    add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![o_bshd, gs_bf], vec![Shape::new(FusionDtype::Bf16, [1, 1, 16, 128])])[0]
+                } else {
+                    let mul = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![o_bshd, gs], vec![Shape::new(FusionDtype::F32, [1, 1, 16, 128])])[0];
+                    add_node(&mut g, Op::Convert, vec![mul], vec![Shape::new(FusionDtype::Bf16, [1, 1, 16, 128])])[0]
+                }
+            } else {
+                add_node(&mut g, Op::Convert, vec![m[0]], vec![Shape::new(FusionDtype::Bf16, [16, 1, 128])])[0]
+            };
+            g.outputs = vec![out, m[1]];
+            let plan = rewrite_graph_admitted(&g, target, &opts).expect("decode_merge fusion");
+            if expect_fuse {
+                let [rep] = &plan.replacements[..] else { panic!("dt={merge_dt:?} gate={with_gate}: {plan:?}") };
+                assert_eq!(rep.results[0].dtype, FusionDtype::Bf16);
+                compile_admitted_replacement(target, rep);
+            } else {
+                assert!(plan.replacements.is_empty(), "BF16 merge must not erase declared rounding: {plan:?}");
+            }
+        }
+    }
+
+    // 3. Packed 2-part gated + routing-weight MoE quantization on NVFP4 `per_row_46_mae=true`
+    //    (with `keep_activation=true, kept_dtype="f32"`) and MXFP8 `ceil_pow2_scale=true`, plus
+    //    packed `rime.swiglu` -> NVFP4 `per_row_46_mae=true` and 3D `batched=true` prologue.
+    for (is_nvfp4, accurate) in [(true, false), (true, true), (false, false)] {
+        let mut g = Graph::default();
+        let packed = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [64, 512]));
+        let rw = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [64]));
+        let s0 = add_node(
+            &mut g,
+            Op::Slice { starts: vec![0, 0], limits: vec![64, 256], strides: vec![1, 1] },
+            vec![packed],
+            vec![Shape::new(FusionDtype::Bf16, [64, 256])],
+        )[0];
+        let s1 = add_node(
+            &mut g,
+            Op::Slice { starts: vec![0, 256], limits: vec![64, 512], strides: vec![1, 1] },
+            vec![packed],
+            vec![Shape::new(FusionDtype::Bf16, [64, 256])],
+        )[0];
+        let gf = add_node(&mut g, Op::Convert, vec![s0], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let uf = add_node(&mut g, Op::Convert, vec![s1], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let silu = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![gf], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let prod = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![silu, uf], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let rw_b = add_node(&mut g, Op::Broadcast { dims: vec![0] }, vec![rw], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let act = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![prod, rw_b], vec![Shape::new(FusionDtype::F32, [64, 256])])[0];
+        let (attrs, res_shapes) = if is_nvfp4 {
+            (
+                vec![
+                    ("format".into(), AttrVal::Str("nvfp4".into())),
+                    ("per_row_46_mae".into(), AttrVal::Bool(true)),
+                ],
+                vec![
+                    Shape::new(FusionDtype::U8, [64, 128]),
+                    Shape::new(FusionDtype::F8E4M3Fn, [64, 16]),
+                    Shape::new(FusionDtype::F32, [64]),
+                ],
+            )
+        } else {
+            (
+                vec![
+                    ("format".into(), AttrVal::Str("mxfp8".into())),
+                    ("ceil_pow2_scale".into(), AttrVal::Bool(true)),
+                ],
+                vec![
+                    Shape::new(FusionDtype::F8E4M3Fn, [64, 256]),
+                    Shape::new(FusionDtype::F8E8M0Fnu, [64, 8]),
+                ],
+            )
+        };
+        let bq = add_node(
+            &mut g,
+            Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs },
+            vec![act],
+            res_shapes,
+        );
+        g.outputs = if is_nvfp4 { vec![bq[0], bq[1], bq[2], act] } else { bq };
+        let run_opts = RewriteOptions { accurate, ..opts };
+        let plan = rewrite_graph_admitted(&g, target, &run_opts).expect("2-part routed block_quantize");
+        let [rep] = &plan.replacements[..] else { panic!("is_nvfp4={is_nvfp4} accurate={accurate}: {plan:?}") };
+        assert_eq!(rep.composite_name, "rime.block_quantize");
+        assert!(rep.attrs.iter().any(|(k, v)| k == "input_parts" && *v == AttrVal::I64(2)));
+        assert_eq!(
+            rep.attrs.iter().any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)),
+            accurate
+        );
+        assert_eq!(rep.operands.len(), 2);
+        assert_eq!(rep.operands[0].value, Some(packed));
+        assert_eq!(rep.operands[1].value, Some(rw));
+        let planned = plan_replacement(target, rep).unwrap().unwrap();
+        let (rime_xla::stage4_rows::Stage4RowsPlan::BlockQuantize { spec, opts: bq_opts, .. }, _, _) =
+            rime_xla::stage4_rows::Stage4RowsPlan::decode(&planned.backend_config).unwrap()
+        else {
+            panic!("expected BlockQuantize Stage4RowsPlan");
+        };
+        assert_eq!(spec.accurate, accurate);
+        assert_eq!(bq_opts.input_parts, 2);
+        assert_eq!(bq_opts.per_row_46_mae, is_nvfp4);
+        assert_eq!(bq_opts.ceil_pow2_scale, !is_nvfp4);
+        compile_admitted_replacement(target, rep);
+    }
+    {
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [64, 512]));
+        let sw = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.swiglu".into(),
+                version: 1,
+                attrs: vec![("layout".into(), AttrVal::Str("packed".into()))],
+            },
+            vec![x],
+            vec![Shape::new(FusionDtype::Bf16, [64, 256])],
+        )[0];
+        let bq = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.block_quantize".into(),
+                version: 1,
+                attrs: vec![
+                    ("format".into(), AttrVal::Str("nvfp4".into())),
+                    ("per_row_46_mae".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![sw],
+            vec![
+                Shape::new(FusionDtype::U8, [64, 128]),
+                Shape::new(FusionDtype::F8E4M3Fn, [64, 16]),
+                Shape::new(FusionDtype::F32, [64]),
+            ],
+        );
+        g.outputs = bq;
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("swiglu -> nvfp4 pr46");
+        let [rep] = &plan.replacements[..] else { panic!("swiglu -> pr46: {plan:?}") };
+        compile_admitted_replacement(target, rep);
+    }
+    {
+        let mut g = Graph::default();
+        let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [2, 32, 128]));
+        let y = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![x], vec![Shape::new(FusionDtype::Bf16, [2, 32, 128])])[0];
+        let bq = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.block_quantize".into(),
+                version: 1,
+                attrs: vec![
+                    ("format".into(), AttrVal::Str("mxfp8".into())),
+                    ("batched".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![y],
+            vec![
+                Shape::new(FusionDtype::F8E4M3Fn, [2, 32, 128]),
+                Shape::new(FusionDtype::F8E8M0Fnu, [2, 32, 4]),
+            ],
+        );
+        g.outputs = bq;
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("batched side-free prologue");
+        let [rep] = &plan.replacements[..] else { panic!("batched prologue: {plan:?}") };
+        compile_admitted_replacement(target, rep);
     }
 }

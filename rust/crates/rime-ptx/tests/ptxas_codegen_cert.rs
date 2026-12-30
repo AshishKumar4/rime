@@ -1820,6 +1820,8 @@ ptxas: &Path, version: Version) -> Report {
                     ("fwd_corr_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 512),
                     ("fwd_corr_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 512),
                     ("fwd_corr_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 384),
+                    ("fwd_corr_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, 0, 512),
+                    ("fwd_corr_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, 0, 512),
                     ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
                     ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, 0, 512),
                     ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
@@ -2253,26 +2255,32 @@ ptxas: &Path, version: Version) -> Report {
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
-    // Blackwell `cta_group::2` single-pass 128x128 backward (`D=256 st=1`, `D=128 st=2`) and Hopper
-    // `64x128 st=2` `split_grads=true` (dedicated `dQ` SMEM buffer) compile spill-free under ptxas.
-    for (sm, bq, hd, st, cg2, split_grads) in [
-        (TargetSm::Sm100a, 128u32, 256u32, 1u32, true, false),
-        (TargetSm::Sm103a, 128, 256, 1, true, false),
-        (TargetSm::Sm103a, 128, 128, 2, true, false),
-        (TargetSm::Sm90a, 64, 128, 2, false, true),
+    // Blackwell `cta_group::2` single-pass 128x128 backward (`D=256 st=1`, `D=128 st=2`), Hopper
+    // `64x128 st=2` `split_grads=true`, Hopper FA3 `128x128 D=64` `q_split` backward (plain & `split_grads`),
+    // and Hopper FA3 `192x128 D=64` 3-consumer-WG forward compile spill-free under ptxas.
+    for (sm, dir, bq, bkv, hd, st, cg2, split_grads) in [
+        (TargetSm::Sm100a, AttentionDirection::BackwardDkvDq, 128u32, 128u32, 256u32, 1u32, true, false),
+        (TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 128, 256, 1, true, false),
+        (TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 128, 128, 2, true, false),
+        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 64, 128, 128, 2, false, true),
+        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 128, 128, 64, 3, false, false),
+        (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 128, 128, 64, 2, false, true),
+        (TargetSm::Sm90a, AttentionDirection::Forward, 192, 128, 64, 4, false, false),
+        (TargetSm::Sm90a, AttentionDirection::Forward, 192, 64, 80, 3, false, false),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
-        let tag = if cg2 { "pair" } else { "split_grads" };
-        let label = format!("attn_bwd_{tag}_d{hd}_st{st}_{}", sm.ptx_arch_name().unwrap_or("sm"));
+        let kind = if dir == AttentionDirection::Forward { "fwd" } else { "bwd" };
+        let tag = if cg2 { "pair" } else if dir == AttentionDirection::Forward { "3wg" } else if bq == 128 { if split_grads { "qsplit_sg" } else { "qsplit" } } else { "split_grads" };
+        let label = format!("attn_{kind}_{tag}_d{hd}_st{st}_{}", sm.ptx_arch_name().unwrap_or("sm"));
         let spec = AttentionCodegenSpec {
             symbol: format!("rime_{label}"),
             target_sm: sm,
-            direction: AttentionDirection::BackwardDkvDq,
+            direction: dir,
             dtype: MmaDType::Bf16,
             block_q: bq,
-            block_kv: 128,
+            block_kv: bkv,
             head_dim: hd,
             value_dim: hd,
             stages: st,
@@ -2283,7 +2291,7 @@ ptxas: &Path, version: Version) -> Report {
             mask: AttentionMask::Causal,
             softcap: false,
             gqa_ratio: 4,
-            swizzle: SwizzleMode::B128,
+            swizzle: if hd == 80 { SwizzleMode::B32 } else { SwizzleMode::B128 },
             surface: AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 8,
@@ -2302,6 +2310,7 @@ ptxas: &Path, version: Version) -> Report {
     // over packed documents with selected keys, a separable bias's gradient and a dropout.
     for (label, sm, rows, hd, dv, swz) in [
         ("attn_bwd_wide_sm80", TargetSm::Sm80, 32, 256, 256, SwizzleMode::None),
+        ("attn_bwd_wide64_sm80", TargetSm::Sm80, 64, 256, 256, SwizzleMode::None),
         ("attn_bwd_latent_sm89", TargetSm::Sm89, 32, 192, 128, SwizzleMode::None),
         ("attn_bwd_wide_sm90a", TargetSm::Sm90a, 64, 256, 256, SwizzleMode::B128),
         ("attn_bwd_latent_sm90a", TargetSm::Sm90a, 64, 192, 128, SwizzleMode::B128),
@@ -3112,6 +3121,37 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        let rt_packed = rime_ptx::codegen::rows::emit_router_ptx_with_options(
+            RouterSpec {
+                target_sm: sm,
+                top_k: 8,
+                renormalize: true,
+                emit_counts: true,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 256,
+            },
+            rime_ptx::codegen::rows::RouterOptions {
+                score_function: rime_ptx::codegen::rows::RouterScore::Sigmoid,
+                has_bias: true,
+                expert_groups: 8,
+                groups_per_token: 4,
+                group_score: rime_ptx::codegen::rows::RouterGroupScore::Top2,
+                atomic_counts: true,
+                ..Default::default()
+            },
+            NvidiaTargetFacts::for_sm(sm).unwrap(),
+        )
+        .unwrap();
+        check_clean_cubin(
+            "rows_router_grouped_256t_hist",
+            &rt_packed,
+            sm,
+            &rt_packed.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
         for (tag, kind, out_dt, routes, hw, hi, tpb, width) in [
             ("rows_gather_sum_k8", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2560u32),
             ("rows_gather_sum_k16_f32out_256t", GatherRowKind::GatherSum, ReductionIoDType::F32, 16u32, true, true, 256u32, 4096u32),
@@ -3320,6 +3360,64 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 )
                 .unwrap();
                 check_clean_cubin(label, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+            let k_cp2 = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec {
+                    format: BlockQuantFormat::MxFp8,
+                    io_dtype: ReductionIoDType::Bf16,
+                    transpose: false,
+                    tiled_scales: true,
+                    ..bq_base
+                },
+                BlockQuantizeOptions {
+                    prologue: Some(&pr46_pro),
+                    input_parts: 2,
+                    ceil_pow2_scale: true,
+                    ..Default::default()
+                },
+                pr46_facts,
+            )
+            .unwrap();
+            check_clean_cubin("rows_mxfp8_ceil_pow2_pro2", &k_cp2, sm, &k_cp2.module.kernels[0].name, ptxas, &scratch, &mut report);
+            let k_cp2_dual = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec {
+                    format: BlockQuantFormat::MxFp8,
+                    io_dtype: ReductionIoDType::Bf16,
+                    transpose: false,
+                    dual_orientation: true,
+                    tiled_scales: true,
+                    tiled_scales_col: true,
+                    ..bq_base
+                },
+                BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
+                pr46_facts,
+            )
+            .unwrap();
+            check_clean_cubin("rows_mxfp8_dual_ceil_pow2", &k_cp2_dual, sm, &k_cp2_dual.module.kernels[0].name, ptxas, &scratch, &mut report);
+            for (tag, acc, pro) in [
+                ("rows_nvfp4_untransposed_vec_fast", false, None),
+                ("rows_nvfp4_untransposed_vec_acc", true, None),
+                ("rows_nvfp4_untransposed_vec_pro2", false, Some(&pr46_pro)),
+            ] {
+                let k_nv = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        format: BlockQuantFormat::NvFp4,
+                        io_dtype: ReductionIoDType::Bf16,
+                        transpose: false,
+                        tiled_scales: true,
+                        accurate: acc,
+                        keep_activation: pro.is_some(),
+                        ..bq_base
+                    },
+                    BlockQuantizeOptions {
+                        prologue: pro,
+                        input_parts: if pro.is_some() { 2 } else { 1 },
+                        ..Default::default()
+                    },
+                    pr46_facts,
+                )
+                .unwrap();
+                check_clean_cubin(tag, &k_nv, sm, &k_nv.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
         }
     }
@@ -6037,6 +6135,11 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             s.requested_chunks = 0;
             s
         };
+        let whole_linear = |kind, io: ReductionIoDType, gated, dk, dv, accurate: bool| {
+            let mut s = f32_linear(kind, gated, dk, dv, accurate);
+            s.io_dtype = io;
+            s
+        };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_dq_dh_wide_lin", emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
@@ -6129,6 +6232,40 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 128, 32, false) })),
             ("rec_s4_chunk_bwd_wy_key_step_decay_f32_acc_dk256",
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 256, 64, true) })),
+            ("rec_s4_chunk_fwd_h_whole_bf16",
+             emit_recurrence_chunk_fwd_h_ptx(whole_linear(ChunkState, ReductionIoDType::Bf16, true, 64, 64, false))),
+            ("rec_s4_chunk_fwd_o_whole_bf16_scores",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { score_tape: true, ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_bwd_dq_dh_whole_bf16_scores",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { score_tape: true, ..whole_linear(ChunkBwdDqDh, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_bwd_wy_key_whole_bf16_sd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::Bf16, false, 256, 64, false) })),
+            ("rec_s4_chunk_fwd_h_whole_f16_acc",
+             emit_recurrence_chunk_fwd_h_ptx(whole_linear(ChunkState, ReductionIoDType::F16, true, 64, 64, true))),
+            ("rec_s4_chunk_fwd_o_whole_f16_acc",
+             emit_recurrence_chunk_fwd_o_ptx(whole_linear(ChunkOutput, ReductionIoDType::F16, false, 64, 64, true))),
+            ("rec_s4_chunk_bwd_dq_dh_whole_f16_acc",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(whole_linear(ChunkBwdDqDh, ReductionIoDType::F16, false, 64, 64, true))),
+            ("rec_s4_chunk_bwd_wy_key_whole_f16_acc_sd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::F16, false, 64, 64, true) })),
+            ("rec_s4_chunk_fwd_wu_step_exps",
+             emit_recurrence_chunk_fwd_wu_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkIntra, false) })),
+            ("rec_s4_chunk_fwd_h_step_exps",
+             emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkState, true) })),
+            ("rec_s4_chunk_fwd_o_step_exps",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..reading_out(before, ChunkOutput) })),
+            ("rec_s4_chunk_bwd_dq_dh_step_exps",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..tabled(ChunkBwdDqDh, false) })),
+            ("rec_s4_chunk_bwd_wy_key_step_exps",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..tabled(ChunkBwdWyKey, false) })),
+            ("rec_s4_chunk_fwd_h_whole_se_acc",
+             emit_recurrence_chunk_fwd_h_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, ..whole_linear(ChunkState, ReductionIoDType::Bf16, true, 64, 64, true) })),
+            ("rec_s4_chunk_fwd_o_whole_se_acc",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, score_tape: true, ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 64, 64, true) })),
+            ("rec_s4_chunk_bwd_dq_dh_whole_se_acc",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec { step_exponents: true, score_tape: true, ..whole_linear(ChunkBwdDqDh, ReductionIoDType::Bf16, false, 64, 64, true) })),
+            ("rec_s4_chunk_bwd_wy_key_whole_se_acc",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..whole_linear(ChunkBwdWyKey, ReductionIoDType::Bf16, false, 64, 64, true) })),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
@@ -6156,6 +6293,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_wu_bwd_reads_pkd", reading(by_key(tabled(ChunkIntra, false)))),
             ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_wu_bwd_step_decay", ChunkRecurrenceBwdSpec { step_decay: true, ..tabled(ChunkIntra, false) }),
+            ("rec_s4_chunk_wu_bwd_step_exps", ChunkRecurrenceBwdSpec { step_decay: true, step_exponents: true, ..tabled(ChunkIntra, false) }),
             ("rec_s4_chunk_wu_bwd_dv32", narrow_v(tabled(ChunkIntra, false))),
         ]
         .into_iter()

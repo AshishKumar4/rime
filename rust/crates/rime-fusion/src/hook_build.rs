@@ -1375,6 +1375,17 @@ pub(crate) struct PrivateRowPrologue {
     pub(crate) compiled: CompiledHook,
 }
 
+/// Shared context for capturing upstream elementwise prologues into a row kernel.
+pub(crate) struct RowPrologueCtx<'a> {
+    pub(crate) graph: &'a Graph,
+    pub(crate) index: &'a GraphIndex,
+    pub(crate) target: NvidiaTargetFacts,
+    pub(crate) claimed: &'a HashSet<NodeId>,
+    pub(crate) anchor_id: NodeId,
+    pub(crate) grid: &'a TileGrid,
+    pub(crate) extra_operands: &'a [ValueId],
+}
+
 /// Walks backward from `input_val` (`[rows, cols]`) across private same-grid elementwise ops
 /// (casts, scales, adds, activations), compiles them into a validated 1-lane `F32`-kind
 /// `hooks::Program`, and verifies neither `root_val`, any side operand, nor `extra_operands`
@@ -1390,19 +1401,33 @@ pub(crate) fn capture_private_row_prologue(
     grid: &TileGrid,
     extra_operands: &[ValueId],
 ) -> Option<PrivateRowPrologue> {
+    let ctx = RowPrologueCtx { graph, index, target, claimed, anchor_id, grid, extra_operands };
+    capture_row_prologue(&ctx, input_val, false)
+}
+
+/// Captures an upstream 1-lane elementwise prologue feeding `input_val`; when `allow_output_escape`
+/// is true, `input_val` itself may have other users (for emitters supporting `keep_activation`),
+/// while all strictly internal prologue nodes remain private.
+pub(crate) fn capture_row_prologue(
+    ctx: &RowPrologueCtx<'_>,
+    input_val: ValueId,
+    allow_output_escape: bool,
+) -> Option<PrivateRowPrologue> {
+    let &RowPrologueCtx { graph, index, target, claimed, anchor_id, grid, extra_operands } = ctx;
     let x_sh = graph.value_shape(input_val);
     let mut visited = Vec::new();
     let mut seen: HashSet<NodeId> = HashSet::new();
     let mut cur = input_val;
     let root_val = loop {
-        if index.is_graph_output(cur) {
-            break cur;
-        }
-        let users = index.users_of(cur);
-        if cur == input_val && users != [anchor_id] {
-            break cur;
-        }
-        if cur != input_val && users.iter().any(|&u| !seen.contains(&u)) {
+        if cur == input_val {
+            if !allow_output_escape
+                && (index.is_graph_output(cur) || index.users_of(cur) != [anchor_id])
+            {
+                break cur;
+            }
+        } else if index.is_graph_output(cur)
+            || index.users_of(cur).iter().any(|&u| !seen.contains(&u))
+        {
             break cur;
         }
         let Some((pid, _)) = index.producer_of(cur) else {
@@ -1459,6 +1484,140 @@ pub(crate) fn capture_private_row_prologue(
         return None;
     }
     Some(PrivateRowPrologue { root_val, nodes: visited, compiled })
+}
+
+/// Captures an upstream packed 2-part elementwise DAG (`Slice(0..H)` + `Slice(H..2H)` from one
+/// `[rows, 2*cols]` tensor, e.g. `silu(gate) * up [* routing_weight]`) into a validated 2-lane
+/// `hooks::Program` for `rime.block_quantize(input_parts=2, prologue=...)`.
+pub(crate) fn capture_packed_two_part_row_prologue(
+    ctx: &RowPrologueCtx<'_>,
+    input_val: ValueId,
+    allow_output_escape: bool,
+) -> Option<PrivateRowPrologue> {
+    let &RowPrologueCtx { graph, index, target, claimed, anchor_id, grid, extra_operands } = ctx;
+    if !allow_output_escape
+        && (index.is_graph_output(input_val) || index.users_of(input_val) != [anchor_id])
+    {
+        return None;
+    }
+    let (root_nid, _) = index.producer_of(input_val)?;
+    if claimed.contains(&root_nid) || root_nid == anchor_id {
+        return None;
+    }
+    let root_node = graph.node(root_nid);
+    if root_node.results.len() != 1
+        || !root_node.op.is_elementwise()
+        || !grid.matches_element_grid(graph.value_shape(input_val))
+    {
+        return None;
+    }
+
+    let mut dag_set: HashSet<NodeId> = HashSet::from([root_nid]);
+    let mut worklist = vec![root_nid];
+    let mut slice_leaves: Vec<ValueId> = Vec::new();
+    while let Some(nid) = worklist.pop() {
+        for &op in &graph.node(nid).operands {
+            if index.scalar_const(graph, op).is_some() {
+                continue;
+            }
+            if resolve_side_index(graph, index, op, grid)
+                .is_some_and(|(_, idx, _)| idx != Index::ELEMENT)
+            {
+                continue;
+            }
+            if !grid.matches_element_grid(graph.value_shape(op)) {
+                continue;
+            }
+            let Some((pid, _)) = index.producer_of(op) else { continue };
+            if claimed.contains(&pid) || pid == anchor_id {
+                continue;
+            }
+            let pn = graph.node(pid);
+            if matches!(pn.op, Op::Slice { .. }) {
+                if !slice_leaves.contains(&op) {
+                    slice_leaves.push(op);
+                }
+            } else if pn.results.len() == 1
+                && pn.op.is_elementwise()
+                && dag_set.insert(pid)
+            {
+                worklist.push(pid);
+            }
+        }
+    }
+    if slice_leaves.len() != 2 {
+        return None;
+    }
+    let (packed_val, s0, s1) =
+        crate::recognize::match_packed_halves(graph, index, claimed, slice_leaves[0], slice_leaves[1])
+            .or_else(|| {
+                crate::recognize::match_packed_halves(
+                    graph,
+                    index,
+                    claimed,
+                    slice_leaves[1],
+                    slice_leaves[0],
+                )
+            })?;
+    let packed_sh = graph.value_shape(packed_val);
+    if packed_sh.rank() != 2
+        || packed_sh.dtype.to_row_io_dtype().is_none()
+        || packed_sh.dims.as_slice() != [grid.rows, grid.cols.checked_mul(2)?]
+    {
+        return None;
+    }
+
+    let mut dag_nodes: Vec<NodeId> = dag_set.iter().copied().collect();
+    dag_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    let mut rep_set = dag_set;
+    rep_set.insert(anchor_id);
+    for &nid in &dag_nodes {
+        let r = graph.node(nid).results[0];
+        if r != input_val && index.escapes(r, &rep_set) {
+            return None;
+        }
+    }
+
+    let compiled = compile_hook_subgraph(
+        graph,
+        index,
+        grid,
+        &[graph.node(s0).results[0], graph.node(s1).results[0]],
+        &dag_nodes,
+        &[input_val],
+        false,
+    )?;
+    if compiled.program.outputs().len() != 1
+        || compiled.program.outputs()[0].dtype.kind() != HookKind::F32
+        || validate_row_program(&compiled.program, 2, target).is_err()
+    {
+        return None;
+    }
+
+    let mut all_nodes = dag_nodes;
+    let mut slice_set = rep_set;
+    slice_set.insert(s0);
+    slice_set.insert(s1);
+    for sid in [s0, s1] {
+        if !index.escapes(graph.node(sid).results[0], &slice_set) {
+            all_nodes.push(sid);
+        }
+    }
+    all_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    all_nodes.dedup();
+    let mut replaced_nodes = all_nodes.clone();
+    replaced_nodes.push(anchor_id);
+    if !is_region_cycle_free(
+        graph,
+        index,
+        &replaced_nodes,
+        std::iter::once(packed_val)
+            .chain(extra_operands.iter().copied())
+            .chain(compiled.sides.iter().filter_map(|s| s.value)),
+    ) {
+        return None;
+    }
+    Some(PrivateRowPrologue { root_val: packed_val, nodes: all_nodes, compiled })
 }
 
 /// Private upstream parted elementwise / stream-concatenation prologue captured as a 0-lane,

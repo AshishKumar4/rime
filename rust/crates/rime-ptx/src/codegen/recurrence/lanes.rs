@@ -81,9 +81,183 @@ pub(super) fn emit_sum_4warps_shifted_64(body: &mut Vec<String>, scratch: &str, 
     }
 }
 
+/// `1 / ln(2)` (`std::f32::consts::LOG2_E`) as a PTX single-precision hex literal (`0x3FB8AA3B`).
+pub(super) const LOG2_E_F32_HEX: &str = "0f3FB8AA3B";
+
+/// Inclusive downward Hillis-Steele warp prefix scan of `reg` over aligned sub-warps of
+/// `subwarp_size` lanes (`lane_reg` holds `0..subwarp_size`).
+pub(super) fn emit_warp_scan_down_f32(
+    body: &mut Vec<String>,
+    reg: &str,
+    tmp: &str,
+    lane_reg: &str,
+    subwarp_size: u32,
+) {
+    let mut delta = 1u32;
+    while delta < subwarp_size {
+        body.push(format!("mov.b32 %b_shfl_in, {reg};"));
+        body.push(format!("shfl.sync.down.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+        body.push(format!("mov.b32 {tmp}, %b_shfl_out;"));
+        body.push(format!("setp.lt.u32 %p_in, {lane_reg}, {};", subwarp_size - delta));
+        body.push(format!("@%p_in add.f32 {reg}, {reg}, {tmp};"));
+        delta *= 2;
+    }
+}
+
+/// Exclusive shift down by 1 within an aligned `subwarp_size`-lane sub-warp (`lane_reg == subwarp_size - 1` gets `0.0`).
+pub(super) fn emit_warp_shift_down1_f32(
+    body: &mut Vec<String>,
+    src: &str,
+    dst: &str,
+    lane_reg: &str,
+    subwarp_size: u32,
+) {
+    body.push(format!("mov.b32 %b_shfl_in, {src};"));
+    body.push("shfl.sync.down.b32 %b_shfl_out, %b_shfl_in, 1, 31, 0xffffffff;".into());
+    body.push(format!("mov.b32 {dst}, %b_shfl_out;"));
+    body.push(format!("setp.eq.u32 %p_in, {lane_reg}, {};", subwarp_size - 1));
+    body.push(format!("@%p_in mov.f32 {dst}, 0f00000000;"));
+}
+
+/// Zero-subtraction pair span sums `span(col, q_row) = sum_{u in (col, q_row]} s[u]` for one
+/// 8-column MMA group `g` (`col0 = dc_reg`, `col1 = dc_reg + 1`, walked `g = 7..=0` across 4
+/// `clane`s): reads base-2 steps `s[0..64]` at `g_addr`, writes `span(col0, q_row)` to `out0`,
+/// `span(col1, q_row)` to `out1`, and accumulates the group's masked sum into `run_reg`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_span_group_4_f32(
+    body: &mut Vec<String>,
+    g_addr: &str,
+    q_row: &str,
+    dc_reg: &str,
+    run_reg: &str,
+    out0: &str,
+    out1: &str,
+    scratch_pair: &str,
+    update_run: bool,
+) {
+    body.push(format!("mad.lo.u32 %r_saddr, {dc_reg}, 4, {g_addr};"));
+    body.push(format!("ld.shared.v2.f32 {{{out0}, {out1}}}, [%r_saddr];"));
+    body.push(format!("setp.le.u32 %p_in, {dc_reg}, {q_row};"));
+    body.push(format!("@!%p_in mov.f32 {out0}, 0f00000000;"));
+    body.push(format!("add.u32 %r_idx, {dc_reg}, 1;"));
+    body.push(format!("setp.le.u32 %p_in, %r_idx, {q_row};"));
+    body.push(format!("@!%p_in mov.f32 {out1}, 0f00000000;"));
+    body.push(format!("add.f32 {scratch_pair}, {out0}, {out1};"));
+    emit_warp_scan_down_f32(body, scratch_pair, "%f_tmp", "%r_clane", 4);
+    emit_warp_shift_down1_f32(body, scratch_pair, out0, "%r_clane", 4);
+    body.push(format!("add.f32 {out0}, {run_reg}, {out0};"));
+    body.push(format!("add.f32 %f_tmp, {out0}, {out1};"));
+    body.push(format!("mov.f32 {out1}, {out0};"));
+    body.push(format!("mov.f32 {out0}, %f_tmp;"));
+    if update_run {
+        body.push("and.b32 %r_idx, %r_lane, 0xfffffffc;".into());
+        body.push(format!("mov.b32 %b_shfl_in, {scratch_pair};"));
+        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, %r_idx, 31, 0xffffffff;".into());
+        body.push("mov.b32 %f_tmp, %b_shfl_out;".into());
+        body.push(format!("add.f32 {run_reg}, {run_reg}, %f_tmp;"));
+    }
+}
+
+/// Zero-subtraction pair span sums `span(lc + k, q_row) = sum_{u in (lc + k, q_row]} s[u]` for
+/// `k in 0..4` across a 16-lane row sub-warp (`%r_lane & 15`, 16 quads = 64 columns), reading
+/// base-2 steps `s[0..64]` from `g_addr`.
+pub(super) fn emit_span_quad_16_f32(
+    body: &mut Vec<String>,
+    g_addr: &str,
+    q_row: &str,
+    lc_reg: &str,
+    out: [&str; 4],
+    scratch: &str,
+) {
+    body.push(format!("mad.lo.u32 %r_saddr, {lc_reg}, 4, {g_addr};"));
+    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", out.join(", ")));
+    for (i, reg) in out.iter().enumerate() {
+        if i == 0 {
+            body.push(format!("setp.le.u32 %p_in, {lc_reg}, {q_row};"));
+        } else {
+            body.push(format!("add.u32 %r_idx, {lc_reg}, {i};"));
+            body.push(format!("setp.le.u32 %p_in, %r_idx, {q_row};"));
+        }
+        body.push(format!("@!%p_in mov.f32 {reg}, 0f00000000;"));
+    }
+    body.push(format!("add.f32 {scratch}, {}, {};", out[0], out[1]));
+    body.push(format!("add.f32 %f_tmp, {}, {};", out[2], out[3]));
+    body.push(format!("add.f32 {scratch}, {scratch}, %f_tmp;"));
+    body.push("and.b32 %r_soff, %r_lane, 15;".into());
+    emit_warp_scan_down_f32(body, scratch, "%f_tmp", "%r_soff", 16);
+    emit_warp_shift_down1_f32(body, scratch, scratch, "%r_soff", 16);
+    body.push(format!("add.f32 %f_tmp, {scratch}, {};", out[3]));
+    body.push(format!("mov.f32 {}, {scratch};", out[3]));
+    body.push(format!("add.f32 {scratch}, %f_tmp, {};", out[2]));
+    body.push(format!("mov.f32 {}, %f_tmp;", out[2]));
+    body.push(format!("add.f32 %f_tmp, {scratch}, {};", out[1]));
+    body.push(format!("mov.f32 {}, {scratch};", out[1]));
+    body.push(format!("mov.f32 {}, %f_tmp;", out[0]));
+}
+
+/// Computes in-register 64-element inclusive prefix sums `(p_lo, p_hi)`, exclusive reverse suffix
+/// sums `(s_lo, s_hi)`, and whole-chunk `total` across one 32-lane warp from base-2 steps `s[0..64]`
+/// at `g_addr` with zero extra SMEM and zero CTA barriers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_warp_prefix_suffix_64_f32(
+    body: &mut Vec<String>,
+    g_addr: &str,
+    p_lo: &str,
+    p_hi: &str,
+    s_lo: &str,
+    s_hi: &str,
+    total: &str,
+    scratch_top: &str,
+) {
+    body.push("shl.b32 %r_soff, %r_lane, 2;".into());
+    body.push(format!("add.u32 %r_saddr, {g_addr}, %r_soff;"));
+    body.push(format!("ld.shared.f32 {p_lo}, [%r_saddr];"));
+    body.push(format!("ld.shared.f32 {p_hi}, [%r_saddr + 128];"));
+    body.push(format!("mov.f32 {s_lo}, {p_lo};"));
+    body.push(format!("mov.f32 {s_hi}, {p_hi};"));
+    emit_warp_scan_up_f32(body, p_lo, "%f_tmp", "%r_lane", 16);
+    emit_warp_scan_up_f32(body, p_hi, "%f_tmp", "%r_lane", 16);
+    body.push(format!("mov.b32 %b_shfl_in, {p_lo};"));
+    body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 31, 31, 0xffffffff;".into());
+    body.push("mov.b32 %f_tmp, %b_shfl_out;".into());
+    body.push(format!("add.f32 {p_hi}, {p_hi}, %f_tmp;"));
+    body.push(format!("mov.b32 %b_shfl_in, {p_hi};"));
+    body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 31, 31, 0xffffffff;".into());
+    body.push(format!("mov.b32 {total}, %b_shfl_out;"));
+    emit_warp_scan_down_f32(body, s_hi, "%f_tmp", "%r_lane", 32);
+    body.push(format!("mov.b32 %b_shfl_in, {s_hi};"));
+    body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+    body.push(format!("mov.b32 {scratch_top}, %b_shfl_out;"));
+    emit_warp_shift_down1_f32(body, s_hi, s_hi, "%r_lane", 32);
+    emit_warp_scan_down_f32(body, s_lo, "%f_tmp", "%r_lane", 32);
+    emit_warp_shift_down1_f32(body, s_lo, s_lo, "%r_lane", 32);
+    body.push(format!("add.f32 {s_lo}, {s_lo}, {scratch_top};"));
+}
+
+/// Reads element `row_reg` (`0..64`, uniform across the warp) from warp-distributed 64-element
+/// `(lo_reg, hi_reg)` registers into `dst_reg`.
+pub(super) fn emit_warp_lookup_64_f32(
+    body: &mut Vec<String>,
+    row_reg: &str,
+    lo_reg: &str,
+    hi_reg: &str,
+    dst_reg: &str,
+) {
+    body.push(format!("and.b32 %r_idx, {row_reg}, 31;"));
+    body.push(format!("mov.b32 %b_shfl_in, {lo_reg};"));
+    body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, %r_idx, 31, 0xffffffff;".into());
+    body.push(format!("mov.b32 {dst_reg}, %b_shfl_out;"));
+    body.push(format!("mov.b32 %b_shfl_in, {hi_reg};"));
+    body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, %r_idx, 31, 0xffffffff;".into());
+    body.push("mov.b32 %f_tmp, %b_shfl_out;".into());
+    body.push(format!("setp.ge.u32 %p_in, {row_reg}, 32;"));
+    body.push(format!("@%p_in mov.f32 {dst_reg}, %f_tmp;"));
+}
+
 /// Direction of a 64-element zero-subtraction scan across warps 0 and 1 (`emit_scan_64_f32`).
 #[derive(Clone, Copy)]
 pub(super) enum ScanDir {
+    ForwardIncl,
     ForwardExcl,
     ReverseIncl,
     ReverseExcl,
@@ -101,7 +275,7 @@ pub(super) fn emit_scan_64_f32(
     (carry_base, carry_off): (&str, u32),
     dst_reg: &str,
 ) {
-    let reverse = !matches!(dir, ScanDir::ForwardExcl);
+    let reverse = matches!(dir, ScanDir::ReverseIncl | ScanDir::ReverseExcl);
     let carry = if carry_off == 0 { format!("[{carry_base}]") } else { format!("[{carry_base} + {carry_off}]") };
     body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
     body.push(format!("mov.f32 {dst_reg}, 0f00000000;"));
@@ -110,13 +284,7 @@ pub(super) fn emit_scan_64_f32(
     let src = if src_off == 0 { "[%r_saddr]".to_string() } else { format!("[%r_saddr + {src_off}]") };
     body.push(format!("@%p_in ld.shared.f32 {dst_reg}, {src};"));
     if reverse {
-        for delta in [1u32, 2, 4, 8, 16] {
-            body.push(format!("mov.b32 %b_shfl_in, {dst_reg};"));
-            body.push(format!("shfl.sync.down.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
-            body.push("mov.b32 %f_tmp, %b_shfl_out;".into());
-            body.push(format!("setp.lt.u32 %p_in, %r_lane, {};", 32 - delta));
-            body.push(format!("@%p_in add.f32 {dst_reg}, {dst_reg}, %f_tmp;"));
-        }
+        emit_warp_scan_down_f32(body, dst_reg, "%f_tmp", "%r_lane", 32);
     } else {
         emit_warp_scan_up_f32(body, dst_reg, "%f_tmp", "%r_lane", 16);
     }
@@ -125,14 +293,8 @@ pub(super) fn emit_scan_64_f32(
     body.push(format!("@%p_in st.shared.f32 {carry}, {dst_reg};"));
     match dir {
         ScanDir::ForwardExcl => emit_warp_shift_up1_f32(body, dst_reg, dst_reg, "%r_lane"),
-        ScanDir::ReverseExcl => {
-            body.push(format!("mov.b32 %b_shfl_in, {dst_reg};"));
-            body.push("shfl.sync.down.b32 %b_shfl_out, %b_shfl_in, 1, 31, 0xffffffff;".into());
-            body.push(format!("mov.b32 {dst_reg}, %b_shfl_out;"));
-            body.push("setp.eq.u32 %p_in, %r_lane, 31;".into());
-            body.push(format!("@%p_in mov.f32 {dst_reg}, 0f00000000;"));
-        }
-        ScanDir::ReverseIncl => {}
+        ScanDir::ReverseExcl => emit_warp_shift_down1_f32(body, dst_reg, dst_reg, "%r_lane", 32),
+        ScanDir::ForwardIncl | ScanDir::ReverseIncl => {}
     }
     body.push("bar.sync 0;".into());
     let receiver_warp = if reverse { 0 } else { 1 };
@@ -141,17 +303,17 @@ pub(super) fn emit_scan_64_f32(
     body.push(format!("@%p_in add.f32 {dst_reg}, {dst_reg}, %f_tmp;"));
 }
 
-/// A normalized head's inverse length, in `%f_inv`. The accurate form rounds the root and division separately.
-pub(super) fn emit_inverse_norm(body: &mut Vec<String>, total: &str, eps_bits: u32, accurate: bool) {
-    body.push(format!("add.f32 %f_inv, {total}, 0f{eps_bits:08x};"));
+/// A normalized head's inverse length, into `dst`. The accurate form rounds the root and division separately.
+pub(super) fn emit_inverse_norm(body: &mut Vec<String>, dst: &str, total: &str, eps_bits: u32, accurate: bool) {
+    body.push(format!("add.f32 {dst}, {total}, 0f{eps_bits:08x};"));
     if accurate {
-        body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
-        body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
+        body.push(format!("sqrt.rn.f32 {dst}, {dst};"));
+        body.push(format!("div.rn.f32 {dst}, 0f3f800000, {dst};"));
     } else if f32::from_bits(eps_bits) >= f32::MIN_POSITIVE {
         // A normal positive epsilon bounds the sum of squares away from the subnormal range.
-        body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
+        body.push(format!("rsqrt.approx.ftz.f32 {dst}, {dst};"));
     } else {
-        body.push("rsqrt.approx.f32 %f_inv, %f_inv;".into());
+        body.push(format!("rsqrt.approx.f32 {dst}, {dst};"));
     }
 }
 

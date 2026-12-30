@@ -64,12 +64,6 @@ impl CodeStage {
             format!("add.u32 {dst}, {dst}, {};", self.start),
         ]);
     }
-
-    /// The static resource plan reserves enough areas for an arbitrary
-    /// sequence. A bounded walk uses only its reachable prefix.
-    pub(super) fn unused(&self, family: crate::codegen::legalize::NvidiaIsaFamily, stages: u32) -> u32 {
-        if self.alternating { 0 } else { (super::plan::code_areas(family, stages) - 1) * self.stride }
-    }
 }
 
 /// The registers the gather and the conversion of a cache of codes take beyond a forward's.

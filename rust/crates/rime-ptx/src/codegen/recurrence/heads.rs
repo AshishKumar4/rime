@@ -499,6 +499,19 @@ pub(super) const fn documents_within(spec: ChunkRecurrenceBwdSpec) -> bool {
     spec.requested_chunks > 0
 }
 
+/// Zeroes per-step decay entries at mid-chunk document-start rows (`r > 0`, where bit `r` of
+/// `%rd_cstarts` is set; bit 0 is always masked off so forked slot loads at row 0 keep `a_0`).
+pub(super) fn emit_zero_mid_chunk_resets(body: &mut Vec<String>, g_addr: &str) {
+    body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
+    body.push("shr.u64 %rd_sd0, %rd_cstarts, %r_tid;".into());
+    body.push("and.b64 %rd_sd0, %rd_sd0, 1;".into());
+    body.push("setp.ne.u64 %p_doc, %rd_sd0, 0;".into());
+    body.push("and.pred %p_in, %p_in, %p_doc;".into());
+    body.push("shl.b32 %r_soff, %r_tid, 2;".into());
+    body.push(format!("add.u32 %r_saddr, {g_addr}, %r_soff;"));
+    body.push("@%p_in st.shared.f32 [%r_saddr], 0f00000000;".into());
+}
+
 /// `%rd_sd0`, the documents starting at rows `1..=row` of the chunk (`row` a register or an immediate; the shift
 /// of row 63's past the word's top bit zero, so its mask every row's).
 fn emit_starts_through(body: &mut Vec<String>, row: &str) {
