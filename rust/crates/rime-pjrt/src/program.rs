@@ -838,14 +838,13 @@ impl Builder {
             links,
         };
         lower_device_transfers(&mut program, &self.device_transfers, &mut self.maps, &mut self.roundtrip_manuals)?;
-        recover_roundtrip_manuals(
+        recover_manuals_and_lower_maps(
             &mut program,
             &self.meshes,
             &self.module,
             &self.roundtrip_manuals,
             &mut self.maps,
         )?;
-        lower_maps(&mut program, &self.maps)?;
         own_constants(&mut program);
         lift_manual_captures(&mut program)?;
         program.checked()
@@ -3462,12 +3461,14 @@ struct MapLift<'a> {
     scalar_bcasts: HashMap<Value, Value>,
 }
 
-/// Lowers validated `stablehlo.map` operations inner-first after device transfers and round-trip
-/// manuals have resolved all placeholders in every body.
-fn lower_maps(program: &mut Program, maps: &HashMap<(usize, usize), usize>) -> Result<(), Error> {
-    if maps.is_empty() {
-        return Ok(());
-    }
+/// Lowers all `stablehlo.map` operations in `body_idx` after every inner `map` body, called
+/// function, and round-trip manual in inner bodies has already been resolved.
+fn lower_maps_in_body(
+    program: &mut Program,
+    body_idx: usize,
+    maps: &mut HashMap<(usize, usize), usize>,
+    copier: &mut Option<crate::flat::Copier>,
+) -> Result<(), Error> {
     fn lift_scalar_body(
         program: &mut Program,
         body_idx: usize,
@@ -3555,17 +3556,7 @@ fn lower_maps(program: &mut Program, maps: &HashMap<(usize, usize), usize>) -> R
                     };
                     Op::Constant(lifted)
                 }
-                op @ (Op::Unary(_)
-                | Op::Binary(_)
-                | Op::Compare(_)
-                | Op::Order(_)
-                | Op::Select
-                | Op::Clamp
-                | Op::Fma
-                | Op::Convert
-                | Op::Bitcast
-                | Op::Barrier
-                | Op::Same) => op,
+                op if op.is_scalar_elementwise() => op,
                 _ => return Ok(None),
             };
             let mut results = Vec::with_capacity(node.results.len());
@@ -3587,71 +3578,86 @@ fn lower_maps(program: &mut Program, maps: &HashMap<(usize, usize), usize>) -> R
         resolve(program, &env, ctx, body_results[0], out)
     }
 
-    // Validate all call and map edges together (rejecting recursive cycles through `map` bodies)
-    // and walk inner bodies before enclosing callers.
-    let order = check_calls_with(program, Some(maps))?;
-    let mut copier: Option<crate::flat::Copier> = None;
-    for body_idx in order.into_iter().rev() {
-        let mut body_maps: HashMap<usize, usize> = maps
-            .iter()
-            .filter_map(|(&(b, idx), &map_body)| (b == body_idx).then_some((idx, map_body)))
-            .collect();
-        if body_maps.is_empty() {
-            continue;
+    let keys: Vec<(usize, usize)> = maps.keys().copied().filter(|&(b, _)| b == body_idx).collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut body_maps: HashMap<usize, usize> = HashMap::with_capacity(keys.len());
+    for key in keys {
+        if let Some(map_body) = maps.remove(&key) {
+            body_maps.insert(key.1, map_body);
         }
-        let old = std::mem::take(&mut program.bodies[body_idx].nodes);
-        let mut next = Vec::with_capacity(old.len());
-        for (idx, node) in old.into_iter().enumerate() {
-            let Some(map_body) = body_maps.remove(&idx) else {
-                next.push(node);
-                continue;
-            };
-            let map_res = node.results[0];
-            let target_dims = program.values[map_res].dims.clone();
-            let no_fusion = program.no_fusion.contains(&map_res);
-            let origin = program
-                .origins
-                .get(&map_res)
-                .cloned()
-                .map(|o| Origin { name: o.name, source: o.source, names: Vec::new() })
-                .filter(|o| *o != Origin::default());
-            if target_dims.is_empty() {
-                let c = copier.get_or_insert_with(|| crate::flat::Copier::new(program));
-                let src_args = program.bodies[map_body].args.clone();
-                let src_nodes = program.bodies[map_body].nodes.clone();
-                let src_ret = program.bodies[map_body].results[0];
-                let names: HashMap<Value, Value> = src_args.into_iter().zip(node.operands.iter().copied()).collect();
-                let copied = c.copy(program, &src_nodes, names);
-                let mapped_ret = copied.names.get(&src_ret).copied().unwrap_or(src_ret);
-                if no_fusion {
-                    for inner in &copied.nodes {
-                        program.no_fusion.extend(inner.results.iter().copied());
-                    }
-                }
-                next.extend(copied.nodes);
-                next.push(Node { op: Op::Same, operands: vec![mapped_ret], results: vec![map_res], captures: Vec::new() });
-            } else {
-                let mut lifted = Vec::new();
-                let mut ctx = MapLift {
-                    target_dims: &target_dims,
-                    origin: origin.as_ref(),
-                    no_fusion,
-                    scalar_bcasts: HashMap::new(),
-                };
-                if let Some(mapped_ret) = lift_scalar_body(program, map_body, &node.operands, &mut ctx, &mut lifted)? {
-                    next.extend(lifted);
-                    next.push(Node {
-                        op: Op::Same,
-                        operands: vec![mapped_ret],
-                        results: vec![map_res],
-                        captures: Vec::new(),
-                    });
-                } else {
-                    next.push(node);
+    }
+    let old = std::mem::take(&mut program.bodies[body_idx].nodes);
+    let mut next = Vec::with_capacity(old.len());
+    for (idx, node) in old.into_iter().enumerate() {
+        let Some(map_body) = body_maps.remove(&idx) else {
+            next.push(node);
+            continue;
+        };
+        let map_res = node.results[0];
+        let target_dims = program.values[map_res].dims.clone();
+        let no_fusion = program.no_fusion.contains(&map_res);
+        let origin = program
+            .origins
+            .get(&map_res)
+            .cloned()
+            .map(|o| Origin { name: o.name, source: o.source, names: Vec::new() })
+            .filter(|o| *o != Origin::default());
+        if target_dims.is_empty() {
+            let c = copier.get_or_insert_with(|| crate::flat::Copier::new(program));
+            let src_args = program.bodies[map_body].args.clone();
+            let src_nodes = program.bodies[map_body].nodes.clone();
+            let src_ret = program.bodies[map_body].results[0];
+            let names: HashMap<Value, Value> = src_args.into_iter().zip(node.operands.iter().copied()).collect();
+            let copied = c.copy(program, &src_nodes, names);
+            let mapped_ret = copied.names.get(&src_ret).copied().unwrap_or(src_ret);
+            if no_fusion {
+                for inner in &copied.nodes {
+                    program.no_fusion.extend(inner.results.iter().copied());
                 }
             }
+            next.extend(copied.nodes);
+            next.push(Node { op: Op::Same, operands: vec![mapped_ret], results: vec![map_res], captures: Vec::new() });
+        } else {
+            let mut lifted = Vec::new();
+            let mut ctx = MapLift {
+                target_dims: &target_dims,
+                origin: origin.as_ref(),
+                no_fusion,
+                scalar_bcasts: HashMap::new(),
+            };
+            if let Some(mapped_ret) = lift_scalar_body(program, map_body, &node.operands, &mut ctx, &mut lifted)? {
+                next.extend(lifted);
+                next.push(Node {
+                    op: Op::Same,
+                    operands: vec![mapped_ret],
+                    results: vec![map_res],
+                    captures: Vec::new(),
+                });
+            } else {
+                next.push(node);
+            }
         }
-        program.bodies[body_idx].nodes = next;
+    }
+    program.bodies[body_idx].nodes = next;
+    Ok(())
+}
+
+/// Verifies that no node in `body_idx` reads a value defined by the same or a later node in `body_idx`.
+fn verify_body_ssa(program: &Program, body_idx: usize) -> Result<(), Error> {
+    let body = &program.bodies[body_idx];
+    let body_defs: HashSet<Value> = body.nodes.iter().flat_map(|n| n.results.iter().copied()).collect();
+    let mut seen: HashSet<Value> = body.args.iter().copied().collect();
+    for node in &body.nodes {
+        for &op_v in &node.operands {
+            if body_defs.contains(&op_v) && !seen.contains(&op_v) {
+                return Err(Error::internal(format!(
+                    "SSA forward reference to value {op_v} in body {body_idx}"
+                )));
+            }
+        }
+        seen.extend(node.results.iter().copied());
     }
     Ok(())
 }
@@ -3781,10 +3787,9 @@ fn lower_device_transfers(
             rename(program, &[b], &sub);
         }
     }
-    #[derive(Clone, Copy)]
     enum Placement {
         AtSend,
-        AtRecv { send_tok_used_mid: bool },
+        AtRecv { send_tok_used_mid: bool, tainted_mid_tokens: Vec<Value> },
         AtSendAfterRecv,
     }
     for (body_idx, pairs) in by_body {
@@ -3837,6 +3842,7 @@ fn lower_device_transfers(
                     // Forward closure of `send_tok_out` inside `(s_idx, r_idx)`, including nested
                     // `While`/`Case`/`Manual`/`map` captures before `find_captures` runs.
                     let mut tainted = HashSet::from([nodes[s_idx].results[0]]);
+                    let mut tainted_mid_tokens = vec![nodes[s_idx].results[0]];
                     let mut send_tok_used_mid = false;
                     let mut blocked_at_recv = false;
                     for (i, mid) in nodes.iter().enumerate().take(r_idx).skip(s_idx + 1) {
@@ -3846,13 +3852,20 @@ fn lower_device_transfers(
                                 blocked_at_recv = true;
                                 break;
                             }
-                            tainted.extend(mid.results.iter().copied());
+                            for &r in &mid.results {
+                                if tainted.insert(r)
+                                    && !active_nodes.contains(&i)
+                                    && program.values[r] == Shape::token()
+                                {
+                                    tainted_mid_tokens.push(r);
+                                }
+                            }
                         }
                     }
                     if !has_mid_fence && !has_mid_recv_dep {
                         Some(Placement::AtSend)
                     } else if !blocked_at_recv {
-                        Some(Placement::AtRecv { send_tok_used_mid })
+                        Some(Placement::AtRecv { send_tok_used_mid, tainted_mid_tokens })
                     } else {
                         None
                     }
@@ -3923,15 +3936,24 @@ fn lower_device_transfers(
                     emit_at.insert(s_idx, at_send);
                     emit_at.insert(r_idx, vec![after_tokens(&[send_tok_out], recv_tok_out)]);
                 }
-                Placement::AtRecv { send_tok_used_mid } => {
-                    let mut at_recv = Vec::with_capacity(3);
-                    let tok_pre = join_token(program, send_tok_in, recv_tok_in, &mut at_recv);
+                Placement::AtRecv { send_tok_used_mid, tainted_mid_tokens } => {
+                    let mut at_recv = Vec::with_capacity(3 + tainted_mid_tokens.len());
+                    let tok_pre = if !send_tok_used_mid && recv_tok_in == send_tok_out {
+                        send_tok_in
+                    } else {
+                        join_token(program, send_tok_in, recv_tok_in, &mut at_recv)
+                    };
                     at_recv.push(make_exchange(send_data, tok_pre, recv_data, recv_tok_out));
                     if send_tok_used_mid {
                         emit_at.insert(s_idx, vec![after_tokens(&[send_tok_in], send_tok_out)]);
-                        let send_tok_post = crate::flat::value(program, Shape::token());
-                        at_recv.push(after_tokens(&[recv_tok_out], send_tok_post));
-                        post_renames.push((r_idx, send_tok_out, send_tok_post));
+                        // Preserve the full transitive mid-span token frontier for post-`r_idx`
+                        // consumers so a downstream host callback reading any token derived from
+                        // `send_tok_out` keeps the Exchange alive and ordered before it.
+                        for mid_tok in tainted_mid_tokens {
+                            let post_tok = crate::flat::value(program, Shape::token());
+                            at_recv.push(after_tokens(&[recv_tok_out, mid_tok], post_tok));
+                            post_renames.push((r_idx, mid_tok, post_tok));
+                        }
                     } else {
                         emit_at.insert(s_idx, Vec::new());
                         at_recv.push(after_tokens(&[recv_tok_out], send_tok_out));
@@ -3983,23 +4005,24 @@ fn lower_device_transfers(
             }
         }
         program.bodies[body_idx].nodes = next;
+        verify_body_ssa(program, body_idx)?;
         manuals.remap_body(body_idx, &old_to_new);
         remap_body_map(maps, body_idx, &old_to_new);
     }
     Ok(())
 }
 
-/// Reconstructs `Op::Manual` nodes from Shardy round-trip `GlobalToLocalShape -> func.call ->
-/// LocalToGlobalShape` sequences (mirroring XLA's `sdy_round_trip/shard_map_import.cc`),
-/// including zero-element or constant-folded boundary lanes and unused dead lanes.
-fn recover_roundtrip_manuals(
+/// Reconstructs Shardy round-trip `Op::Manual` nodes and lowers `stablehlo.map` regions in a
+/// single bottom-up topological pass (`check_calls_with(program, Some(maps))`) so every callee
+/// and inner `map` body is fully lowered before any enclosing caller clones or copies it.
+fn recover_manuals_and_lower_maps(
     program: &mut Program,
     meshes: &Meshes,
     module: &Module,
     manuals: &RoundtripManuals,
     maps: &mut HashMap<(usize, usize), usize>,
 ) -> Result<(), Error> {
-    if manuals.g2l.is_empty() && manuals.l2g.is_empty() && manuals.call_axes.is_empty() {
+    if manuals.g2l.is_empty() && manuals.l2g.is_empty() && manuals.call_axes.is_empty() && maps.is_empty() {
         return Ok(());
     }
     // Validate call and map edges before expanding/cloning any body, and walk inner bodies
@@ -4415,30 +4438,7 @@ fn recover_roundtrip_manuals(
                 rename(program, &[manual_body], &arg_subs);
             }
             if !const_inits.is_empty() {
-                let shift = const_inits.len();
                 program.bodies[manual_body].nodes.splice(0..0, const_inits);
-                if manual_body == callee_body {
-                    let keys: Vec<(usize, usize)> = maps.keys().copied().filter(|&(b, _)| b == manual_body).collect();
-                    let mut shifted = Vec::with_capacity(keys.len());
-                    for key in keys {
-                        if let Some(mb) = maps.remove(&key) {
-                            shifted.push(((manual_body, key.1 + shift), mb));
-                        }
-                    }
-                    maps.extend(shifted);
-                } else {
-                    let copied_maps: Vec<((usize, usize), usize)> = maps
-                        .iter()
-                        .filter_map(|(&(b, i), &mb)| (b == callee_body).then_some(((manual_body, i + shift), mb)))
-                        .collect();
-                    maps.extend(copied_maps);
-                }
-            } else if manual_body != callee_body {
-                let copied_maps: Vec<((usize, usize), usize)> = maps
-                    .iter()
-                    .filter_map(|(&(b, i), &mb)| (b == callee_body).then_some(((manual_body, i), mb)))
-                    .collect();
-                maps.extend(copied_maps);
             }
             // Align `manual_body.results` with `l2g.operands` in exact slot order, materializing
             // local constants for constant-folded or zero-element boundary outputs.
@@ -4606,6 +4606,7 @@ fn recover_roundtrip_manuals(
             program.bodies[body_idx].nodes = next;
             remap_body_map(maps, body_idx, &old_to_new);
         }
+        lower_maps_in_body(program, body_idx, maps, &mut copier)?;
     }
     Ok(())
 }
@@ -4657,6 +4658,25 @@ fn are_starts(starts: &[Shape], of: &Shape) -> bool {
 }
 
 impl Op {
+    /// Whether `self` is a pure scalar-to-scalar op that lifts verbatim to a tensor grid inside
+    /// `stablehlo.map`.
+    const fn is_scalar_elementwise(&self) -> bool {
+        matches!(
+            self,
+            Self::Unary(_)
+                | Self::Binary(_)
+                | Self::Compare(_)
+                | Self::Order(_)
+                | Self::Select
+                | Self::Clamp
+                | Self::Fma
+                | Self::Convert
+                | Self::Bitcast
+                | Self::Barrier
+                | Self::Same
+        )
+    }
+
     /// Whether it only moves the elements of its first operand: each of its result is one of those.
     pub(crate) const fn is_move(&self) -> bool {
         matches!(

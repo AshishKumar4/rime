@@ -727,30 +727,36 @@ mod tests {
     use crate::number::Element;
     use crate::program::{Binary, Shape, Space};
 
-    #[test]
-    fn dynamic_loop_cuts_overlap_only_for_host_capturable_collectives() {
-        let shape = |dims: &[u64]| Shape { element: Element::U32, dims: dims.to_vec() };
-        let tensor = |dims: &[u64]| Tensor {
-            shape: shape(dims),
+    fn u32_shape(dims: &[u64]) -> Shape {
+        Shape { element: Element::U32, dims: dims.to_vec() }
+    }
+
+    fn u32_tensor(dims: &[u64]) -> Tensor {
+        Tensor {
+            shape: u32_shape(dims),
             constant: None,
             space: Space::Device,
             in_workspace: false,
             origin: None,
             within: None,
-        };
+        }
+    }
+
+    #[test]
+    fn dynamic_loop_cuts_overlap_only_for_host_capturable_collectives() {
         // 0: x_in, 1: x_ag, 2: flag, 3: r_rows, 4: r_out, 5..8: ragged descriptors, 9: y_rows, 10: y_out.
         let tensors = vec![
-            tensor(&[4, 4]),
-            tensor(&[8, 4]),
-            tensor(&[1]),
-            tensor(&[4, 4]),
-            tensor(&[4, 4]),
-            tensor(&[2]),
-            tensor(&[2]),
-            tensor(&[2]),
-            tensor(&[2]),
-            tensor(&[4, 4]),
-            tensor(&[4, 4]),
+            u32_tensor(&[4, 4]),
+            u32_tensor(&[8, 4]),
+            u32_tensor(&[1]),
+            u32_tensor(&[4, 4]),
+            u32_tensor(&[4, 4]),
+            u32_tensor(&[2]),
+            u32_tensor(&[2]),
+            u32_tensor(&[2]),
+            u32_tensor(&[2]),
+            u32_tensor(&[4, 4]),
+            u32_tensor(&[4, 4]),
         ];
         let memory = vec![Memory::Elsewhere; tensors.len()];
         let groups = vec![vec![0, 1]];
@@ -763,13 +769,13 @@ mod tests {
             recomputed: false,
         };
         let outer_ag = step(
-            Action::Exchange(Exchange { kind: Kind::AllGather { dim: 0 }, groups: groups.clone() }, vec![shape(&[4, 4])]),
+            Action::Exchange(Exchange { kind: Kind::AllGather { dim: 0 }, groups: groups.clone() }, vec![u32_shape(&[4, 4])]),
             vec![0],
             vec![1],
         );
         // Independent local compute launch (`Action::Land`) after the dynamic loop.
         let outer_launch = step(
-            Action::Land { sources: 2, shapes: vec![shape(&[4, 4]); 5] },
+            Action::Land { sources: 2, shapes: vec![u32_shape(&[4, 4]); 5] },
             vec![9, 10, 5, 6, 7],
             vec![10],
         );
@@ -796,14 +802,14 @@ mod tests {
         // Device-side Peer AllReduce (word_maximum) and RaggedAllToAll inside `Until::Zero` stay
         // device-side (`Action::Send`), so `outer_ag` can still overlap `outer_launch`.
         let peer_loop = step(
-            Action::Peer(Exchange { kind: Kind::AllReduce(Binary::Maximum), groups: groups.clone() }, vec![shape(&[1])]),
+            Action::Peer(Exchange { kind: Kind::AllReduce(Binary::Maximum), groups: groups.clone() }, vec![u32_shape(&[1])]),
             vec![2],
             vec![2],
         );
         assert!(check_inner(peer_loop), "Peer dynamic loop must not be treated as a host cut");
 
         let ragged_loop = step(
-            Action::Exchange(Exchange { kind: Kind::RaggedAllToAll, groups: groups.clone() }, vec![shape(&[4, 4]); 6]),
+            Action::Exchange(Exchange { kind: Kind::RaggedAllToAll, groups: groups.clone() }, vec![u32_shape(&[4, 4]); 6]),
             vec![3, 4, 5, 6, 7, 8],
             vec![4],
         );
@@ -811,7 +817,7 @@ mod tests {
 
         // NCCL AllReduce inside `Until::Zero` may host-capture (`Control::Host`), cutting the graph.
         let nccl_loop = step(
-            Action::Exchange(Exchange { kind: Kind::AllReduce(Binary::Add), groups }, vec![shape(&[4, 4])]),
+            Action::Exchange(Exchange { kind: Kind::AllReduce(Binary::Add), groups }, vec![u32_shape(&[4, 4])]),
             vec![3],
             vec![4],
         );
@@ -820,16 +826,7 @@ mod tests {
 
     #[test]
     fn uneven_multi_rank_peer_groups_get_distinct_placement_classes() {
-        let shape = |dims: &[u64]| Shape { element: Element::U32, dims: dims.to_vec() };
-        let tensor = |dims: &[u64]| Tensor {
-            shape: shape(dims),
-            constant: None,
-            space: Space::Device,
-            in_workspace: false,
-            origin: None,
-            within: None,
-        };
-        let tensors = vec![tensor(&[1]), tensor(&[1])];
+        let tensors = vec![u32_tensor(&[1]), u32_tensor(&[1])];
         let memory = vec![Memory::Elsewhere; tensors.len()];
         let steps = vec![Step {
             action: Action::Peer(
@@ -837,7 +834,7 @@ mod tests {
                     kind: Kind::AllReduce(Binary::Maximum),
                     groups: vec![vec![0, 1, 2], vec![3, 4]],
                 },
-                vec![shape(&[1])],
+                vec![u32_shape(&[1])],
             ),
             reads: vec![0],
             writes: vec![1],

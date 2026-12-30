@@ -13314,6 +13314,58 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
         "token-only live recv must stay alive and host-separated identical permutations must not merge",
     );
 
+    // (e) `AtRecv(false)` with an independent `optimization_barrier` between `send(x, t0) -> t1`
+    //     and `recv(t1) -> (y, t2)` must eliminate the `t1` self-edge with valid SSA, AND
+    //     `AtRecv(true)` with `t1 = send; j = after_all(t1); (dead, t2) = recv(j); host_send(z, j)`
+    //     must preserve the transitive token frontier so `drop_unused` keeps the Exchange alive.
+    let barrier_and_frontier_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>, %z: tensor<2xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %t1 = "stablehlo.send"(%x, %t0) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %bx = "stablehlo.optimization_barrier"(%x) : (tensor<2xf32>) -> tensor<2xf32>
+        %y1, %t2 = "stablehlo.recv"(%t1) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        %t3 = "stablehlo.send"(%bx, %t2) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %j = "stablehlo.after_all"(%t3) : (!stablehlo.token) -> !stablehlo.token
+        %dead_y, %t4 = "stablehlo.recv"(%j) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        %th = "stablehlo.send"(%z, %j) <{
+          channel_handle = #stablehlo.channel_handle<handle = 8, type = 2>,
+          is_host_transfer = true
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        "func.return"(%y1) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let bf_prog = Program::read(barrier_and_frontier_mlir.as_bytes()).expect("read barrier+frontier d2d");
+    assert!(bf_prog.unknown().is_empty());
+    let bf_dev = compile(
+        bf_prog,
+        &tf_opts,
+        &Target { device: Some(B200), devices: vec![0, 1], ..Target::default() },
+    )
+    .expect("compile barrier+frontier d2d");
+    let bf_perms = bf_dev
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::Permute(_))))
+        .count();
+    assert_eq!(bf_perms, 2, "both barrier-separated AtRecv and transitive-frontier Exchange must survive");
+
     // 3. `recover_roundtrip_manuals` with zero-element / constant-folded boundary lanes, unused
     //    `GlobalToLocalShape` lane, standalone constant-folded `LocalToGlobalShape`, and dead `g2l`.
     let roundtrip_zero_mlir = r##""builtin.module"() ({
@@ -13374,8 +13426,16 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
         function_type = (tensor<4x2xf32>, tensor<0x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
       }> ({
       ^bb0(%a: tensor<4x2xf32>, %_z: tensor<0x2xf32>, %b: tensor<4x2xf32>):
-        %sum = "stablehlo.add"(%a, %b) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
-        "func.return"(%sum) : (tensor<4x2xf32>) -> ()
+        %a_cast = "builtin.unrealized_conversion_cast"(%a) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+        %one = "stablehlo.constant"() <{value = dense<1.0> : tensor<f32>}> : () -> tensor<f32>
+        %mapped = "stablehlo.map"(%a_cast, %b) <{dimensions = array<i64: 0, 1>}> ({
+        ^bb0(%ma: tensor<f32>, %mb: tensor<f32>):
+          %s = "stablehlo.add"(%ma, %mb) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          %s1 = "stablehlo.add"(%s, %one) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s1) : (tensor<f32>) -> ()
+        }) : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+        %neg = "stablehlo.negate"(%mapped) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+        "func.return"(%neg) : (tensor<4x2xf32>) -> ()
       }) : () -> ()
     }) {
       mhlo.frontend_attributes = {xla.sdy.meshes = "{mesh = #sdy.mesh<[\"dp\"=2, \"tp\"=2]>}"},
