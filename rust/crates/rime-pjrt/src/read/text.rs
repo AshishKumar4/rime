@@ -529,9 +529,12 @@ impl<'t, 'm> Parser<'t, 'm> {
             return Ok(Some(">"));
         }
         match self.token {
-            // The one struct that is written in a way of its own is that of convolutions.
+            // Convolutions and output_operand_alias use custom parsers in `dialect_attr`.
             Token::Alias(name)
-                if name.starts_with("#stablehlo.") && name != "#stablehlo.conv" && !self.aliases.contains_key(name) =>
+                if name.starts_with("#stablehlo.")
+                    && name != "#stablehlo.conv"
+                    && name != "#stablehlo.output_operand_alias"
+                    && !self.aliases.contains_key(name) =>
             {
                 self.advance()?;
                 self.expect("<").map(|()| Some(">"))

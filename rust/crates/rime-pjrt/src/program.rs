@@ -1712,10 +1712,18 @@ impl Builder {
                 return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
             }
             ("custom_call", _, _)
-                if matches!(
-                    self.text(op, "call_target_name")?.as_str(),
-                    "Qr" | "Eigh" | "ProductOfElementaryHouseholderReflectors"
-                ) =>
+                if {
+                    let target = self.text(op, "call_target_name")?;
+                    target.starts_with("xla.sdy.")
+                        || matches!(
+                            target.as_str(),
+                            "SPMDFullToShardShape"
+                                | "SPMDShardToFullShape"
+                                | "Qr"
+                                | "Eigh"
+                                | "ProductOfElementaryHouseholderReflectors"
+                        )
+                } =>
             {
                 return Ok(Op::Unknown(format!("{name} to {}", self.text(op, "call_target_name")?)));
             }

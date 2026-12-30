@@ -2779,7 +2779,8 @@ fn ffi_per_executable_lifetime_shared_run_ids_and_bitcast_reader_lease() {
       }) : () -> ()
     }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
 
-    let exe = client.compile(loop_mlir, &[]).expect("compile 2-device while custom call");
+    let compile_opts = [0x1a_u8, 7, 0x28, 2, 0x60, 1, 0x90, 1, 1];
+    let exe = client.compile(loop_mlir, &compile_opts).expect("compile 2-device while custom call");
     assert_eq!(INST_COUNT.load(Ordering::Acquire), 1, "instantiate must run once per executable");
     let shape_s32 = Shape { element: Element::S32, dims: vec![] };
     let b0 = client.buffer(0, Space::Device, shape_s32.clone(), &5i32.to_le_bytes()).unwrap();
