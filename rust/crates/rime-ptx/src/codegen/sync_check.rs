@@ -115,7 +115,7 @@ pub(crate) enum OwnedArrival {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ring {
     Pipelined(RingSkeleton),
-    WarpSpecialized(WsSide),
+    WarpSpecialized(Box<WsSide>),
 }
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
@@ -751,10 +751,15 @@ fn ws_side(side: &WsSide) -> Template {
 /// that is not.
 pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), String> {
     for ring in rings {
-        if let Ring::WarpSpecialized(WsSide { stages, turns: Some(_), role: WsRole::Consumer(_), .. }) = ring
-            && *stages > TURN_SLOTS
+        if let Ring::WarpSpecialized(side) = ring
+            && side.turns.is_some()
+            && matches!(side.role, WsRole::Consumer(_))
+            && side.stages > TURN_SLOTS
         {
-            return Err(format!("a consumer taking turns keeps {stages} slots' phases in a mask of {TURN_SLOTS} bits"));
+            return Err(format!(
+                "a consumer taking turns keeps {} slots' phases in a mask of {TURN_SLOTS} bits",
+                side.stages
+            ));
         }
     }
     let templates: Vec<Template> = rings

@@ -75,6 +75,19 @@ pub fn sort_passes(length: u64, wanted: u64, bytes: u64, target: &DeviceTarget) 
     Ok(rime_ptx::codegen::loops::passes(length, wanted, bytes, &facts(target)?).ok())
 }
 
+/// Comparator-aware pass planning sharing `rime-ptx`'s radix-key recognition: allows eligible
+/// single-key `<= 32`-bit sorts to take zero-SMEM passes even when wide payloads exceed legacy
+/// shared-memory tiles, while keeping non-radix comparators conservative.
+pub fn sort_passes_for(
+    length: u64,
+    wanted: u64,
+    of: &[Ty],
+    before: &Loops,
+    target: &DeviceTarget,
+) -> Result<Option<Vec<Pass>>, XlaError> {
+    Ok(rime_ptx::codegen::loops::passes_for(length, wanted, of, before, &facts(target)?).ok())
+}
+
 /// Hardware facts for planning and emitting loops on this particular device.
 pub fn facts(target: &DeviceTarget) -> Result<NvidiaTargetFacts, XlaError> {
     let known = target.to_target_sm();

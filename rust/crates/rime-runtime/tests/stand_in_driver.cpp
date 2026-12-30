@@ -763,6 +763,7 @@ CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUs
     return submit(stream, [=] {
         touch("download", from);
         std::memcpy(to, reinterpret_cast<const void*>(from), bytes);
+        note("download ", from, " ", bytes, " ", id(stream));
     });
 }
 CUresult CUDAAPI cuMemcpyPeerAsync(CUdeviceptr to, CUcontext target, CUdeviceptr from, CUcontext source,
@@ -932,7 +933,7 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             loop.phGraph_out = &node->turn;
             break;
         }
-        case CU_GRAPH_NODE_TYPE_EMPTY: break;
+        case CU_GRAPH_NODE_TYPE_EMPTY: note("empty-node"); break;
         case CU_GRAPH_NODE_TYPE_GRAPH: {
             auto* child = of(params->graph.graph);
             auto ownership = params->graph.ownership;
