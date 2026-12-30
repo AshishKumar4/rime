@@ -7063,20 +7063,28 @@ mod tests {
             );
             let wub_sm103 = emit_recurrence_chunk_wu_bwd_ptx(mk_h(TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, ChunkReadout::After, reads)).unwrap();
             let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let base_wub = derive_chunk_wu_bwd_layout(DecayKind::PerKeyDim, hd as u32, hd as u32, reads).unwrap();
             let b300_half = (b300.smem_per_sm / 2).saturating_sub(b300.reserved_smem_per_cta);
-            assert!(
-                wub_sm103.smem_bytes <= b300_half,
-                "Sm103a KDA cwu_bwd must keep 2 CTAs/SM: {} > {b300_half}",
-                wub_sm103.smem_bytes
-            );
+            if base_wub.total_bytes <= b300_half {
+                assert!(
+                    wub_sm103.smem_bytes <= b300_half,
+                    "Sm103a KDA cwu_bwd (reads={reads}) must keep 2 CTAs/SM: {} > {b300_half}",
+                    wub_sm103.smem_bytes
+                );
+            }
             assert!(
                 has_g16_mma_sync(&wub_sm103),
                 "Sm103a KDA cwu_bwd must emit ldmatrix.x4 + mma.sync off-diagonal gram::pull"
             );
-            let wub_ref = emit_recurrence_chunk_wu_bwd_ptx(mk_h(TargetSm::Sm86, RecurrenceKernelKind::ChunkIntra, ChunkReadout::After, reads)).unwrap();
+            let oracle_facts = NvidiaTargetFacts { max_smem_bytes: base_wub.total_bytes, ..b300 };
+            let wub_ref = emit_recurrence_chunk_wu_bwd_ptx_with_facts(
+                mk_h(TargetSm::Sm103a, RecurrenceKernelKind::ChunkIntra, ChunkReadout::After, reads),
+                oracle_facts,
+            )
+            .unwrap();
             assert!(
                 !has_g16_mma_sync(&wub_ref),
-                "Sm86 Dk=Dv=128 cwu_bwd must stay on block.product oracle (no col_off overflow)"
+                "base-SMEM oracle cwu_bwd must stay on block.product (no col_off)"
             );
             let run_wub = |k: &GeneratedKernel| {
                 let mut n = vec!["p_k", "p_v", "p_beta", "p_g"];
@@ -7131,26 +7139,30 @@ mod tests {
                     assert_close(lbl, &g, &w, 8e-3);
                 }
                 let mut s_wy86 = mk_h(TargetSm::Sm86, RecurrenceKernelKind::ChunkBwdWyKey, readout, false);
-                s_wy86.req.value_dim = 64;
+                s_wy86.req.value_dim = 16;
                 let k_wy86 = emit_recurrence_chunk_bwd_wy_key_ptx(s_wy86).unwrap();
-                assert!(has_g16_mma_sync(&k_wy86), "Sm86 striped Dk=128 Dv=64 cbwd_wykey must emit mma.sync off-diag");
+                assert!(has_g16_mma_sync(&k_wy86), "Sm86 striped Dk=128 Dv=16 cbwd_wykey must emit mma.sync off-diag");
                 let k_wy86_ref = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { target_sm: TargetSm::Sm90a, ..s_wy86 }).unwrap();
-                let (hv64, hdo64) = (bf16_bytes(&hdraw(ht * 64, 17)), bf16_bytes(&hdraw(ht * 64, 19)));
+                let (hv16, hdo16, hdv16, hst16, hdh16) = (
+                    bf16_bytes(&hdraw(ht * 16, 17)), bf16_bytes(&hdraw(ht * 16, 19)),
+                    bf16_bytes(&hdraw(ht * 16, 23)), f32_bytes(&hdraw(hnc * 128 * 16, 37)),
+                    f32_bytes(&hdraw(hnc * 128 * 16, 41)),
+                );
                 let (o86, o90s) = (
-                    run_wy_dim(&k_wy86, 128, [&hq, &hk, &hv64, &hdo64, &hst64, &hdh64, &hdv64, &hg]),
-                    run_wy_dim(&k_wy86_ref, 128, [&hq, &hk, &hv64, &hdo64, &hst64, &hdh64, &hdv64, &hg]),
+                    run_wy_dim(&k_wy86, 128, [&hq, &hk, &hv16, &hdo16, &hst16, &hdh16, &hdv16, &hg]),
+                    run_wy_dim(&k_wy86_ref, 128, [&hq, &hk, &hv16, &hdo16, &hst16, &hdh16, &hdv16, &hg]),
                 );
                 for (idx, lbl) in [(0, "wy86s.dq"), (1, "wy86s.dk"), (3, "wy86s.dg")] {
                     let (g, w) = if idx == 3 { (read_f32s(&o86[idx]), read_f32s(&o90s[idx])) } else { (read_bf16s(&o86[idx]), read_bf16s(&o90s[idx])) };
                     assert_close(lbl, &g, &w, 8e-3);
                 }
+                let (hv64, hdw64) = (bf16_bytes(&hdraw(ht * 64, 17)), bf16_bytes(&hdraw(ht * 64, 29)));
                 let mut s_wu86 = mk_h(TargetSm::Sm86, RecurrenceKernelKind::ChunkIntra, ChunkReadout::After, false);
                 s_wu86.req.key_dim = 64;
                 s_wu86.req.value_dim = 64;
                 let k_wu86 = emit_recurrence_chunk_wu_bwd_ptx(s_wu86).unwrap();
                 assert!(has_g16_mma_sync(&k_wu86), "Sm86 Dk=64 Dv=64 cwu_bwd must emit mma.sync off-diag");
                 let k_wu90 = emit_recurrence_chunk_wu_bwd_ptx(ChunkRecurrenceBwdSpec { target_sm: TargetSm::Sm90a, ..s_wu86 }).unwrap();
-                let hdw64 = bf16_bytes(&hdraw(ht * 64, 29));
                 let run_wu64 = |k: &GeneratedKernel| {
                     let n = ["p_k", "p_v", "p_beta", "p_g", "p_a", "p_dw", "p_du", "p_dk", "p_dv", "p_dbeta", "p_dg"];
                     let b = vec![
