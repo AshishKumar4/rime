@@ -10801,49 +10801,21 @@ private theorem block_scaled_was_a_try_stages_spec
         · simp only [hcap, ↓reduceIte, WP.spec_ok]
 
 @[step]
-private theorem block_scaled_was_a_pick_stages_loop0_spec
-    (tile_m stage_stride_bytes groups tmem_columns s : Std.U32)
-    (facts : codegen.legalize.NvidiaTargetFacts) (htm : 16 ≤ tile_m.val) (hs_le : s.val ≤ 32) :
-    codegen.gemm.plan.block_scaled_was_a_pick_stages_loop0 tile_m stage_stride_bytes groups tmem_columns facts s ⦃ o =>
-      match o with
-      | none => True
-      | some p =>
-        1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧
-        stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val ⦄ := by
-  unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop0
-  apply loop.spec_decr_nat (fun (k : Std.U32) => k.val) (fun k => k.val ≤ 32)
-  · intro k hk
-    unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop0.body
-    by_cases hge : k >= 1#u32
-    · simp only [hge, ↓reduceIte]
-      have hk1 : 1 ≤ k.val := by scalar_tac
-      apply WP.spec_bind (block_scaled_was_a_try_stages_spec tile_m k stage_stride_bytes groups tmem_columns facts.max_smem_bytes facts htm)
-      intro o ho
-      cases o with
-      | none => step as ⟨k1, hk1_eq⟩; exact ⟨by omega, by omega⟩
-      | some smem => simp only [WP.spec_ok]; exact ⟨hk1, hk, ho.1, ho.2⟩
-    · simp only [hge, ↓reduceIte, WP.spec_ok]
-  · exact hs_le
-
-@[step]
-private theorem block_scaled_was_a_pick_stages_loop1_loop0_spec
-    (tile_m stage_stride_bytes groups tmem_columns : Std.U32)
+private theorem block_scaled_was_a_scan_stages_loop_spec
+    (tile_m stage_stride_bytes groups tmem_columns min_s cap s : Std.U32)
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (chosen : Option (Std.U32 × Std.U32)) (cap min_s s : Std.U32)
-    (htm : 16 ≤ tile_m.val) (hmin : 1 ≤ min_s.val) (hs_le : s.val ≤ 32)
-    (hch : match chosen with
-      | none => True
-      | some p => 1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧ stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val) :
-    codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1_loop0 tile_m stage_stride_bytes groups tmem_columns facts chosen cap min_s s ⦃ o =>
+    (htm : 16 ≤ tile_m.val) (hmin : 1 ≤ min_s.val) (hs_le : s.val ≤ 32) :
+    codegen.gemm.plan.block_scaled_was_a_scan_stages_loop
+      tile_m stage_stride_bytes groups tmem_columns min_s cap facts s ⦃ o =>
       match o with
       | none => True
       | some p =>
         1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧
         stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val ⦄ := by
-  unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1_loop0
+  unfold codegen.gemm.plan.block_scaled_was_a_scan_stages_loop
   apply loop.spec_decr_nat (fun (k : Std.U32) => k.val) (fun k => k.val ≤ 32)
   · intro k hk
-    unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1_loop0.body
+    unfold codegen.gemm.plan.block_scaled_was_a_scan_stages_loop.body
     by_cases hge : k >= min_s
     · simp only [hge, ↓reduceIte]
       have hk1 : 1 ≤ k.val := by have : min_s.val ≤ k.val := by scalar_tac; omega
@@ -10852,11 +10824,25 @@ private theorem block_scaled_was_a_pick_stages_loop1_loop0_spec
       cases o with
       | none => step as ⟨k1, hk1_eq⟩; exact ⟨by omega, by omega⟩
       | some smem => simp only [WP.spec_ok]; exact ⟨hk1, hk, ho.1, ho.2⟩
-    · simp only [hge, ↓reduceIte, WP.spec_ok]; exact hch
+    · simp only [hge, ↓reduceIte, WP.spec_ok]
   · exact hs_le
 
 @[step]
-private theorem block_scaled_was_a_pick_stages_loop1_spec
+private theorem block_scaled_was_a_scan_stages_spec
+    (tile_m stage_stride_bytes groups tmem_columns min_s max_s cap : Std.U32)
+    (facts : codegen.legalize.NvidiaTargetFacts)
+    (htm : 16 ≤ tile_m.val) (hmin : 1 ≤ min_s.val) (hmax : max_s.val ≤ 32) :
+    codegen.gemm.plan.block_scaled_was_a_scan_stages
+      tile_m stage_stride_bytes groups tmem_columns min_s max_s cap facts ⦃ o =>
+      match o with
+      | none => True
+      | some p =>
+        1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧
+        stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val ⦄ :=
+  block_scaled_was_a_scan_stages_loop_spec tile_m stage_stride_bytes groups tmem_columns min_s cap max_s facts htm hmin hmax
+
+@[step]
+private theorem block_scaled_was_a_pick_stages_loop_spec
     (tile_m stage_stride_bytes groups tmem_columns max_auto : Std.U32)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (chosen : Option (Std.U32 × Std.U32)) (occ : Std.U32)
@@ -10864,23 +10850,23 @@ private theorem block_scaled_was_a_pick_stages_loop1_spec
     (hch : match chosen with
       | none => True
       | some p => 1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧ stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val) :
-    codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1 tile_m stage_stride_bytes groups tmem_columns max_auto facts chosen occ ⦃ o =>
+    codegen.gemm.plan.block_scaled_was_a_pick_stages_loop tile_m stage_stride_bytes groups tmem_columns max_auto facts chosen occ ⦃ o =>
       match o with
       | none => True
       | some p =>
         1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧
         stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val ⦄ := by
-  unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1
+  unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop
   apply loop.spec_decr_nat (fun (st : Option (Std.U32 × Std.U32) × Std.U32) => st.2.val)
     (fun st => match st.1 with
       | none => True
       | some p => 1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧ stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val)
   · rintro ⟨ch, o⟩ hch_o
-    unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1.body
+    unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop.body
     by_cases hge : o >= 2#u32
     · simp only [hge, ↓reduceIte]
       have ho2 : 2 ≤ o.val := by scalar_tac
-      cases hnone : core.option.Option.is_none ch
+      cases core.option.Option.is_none ch
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hch_o
       · simp only [↓reduceIte]
         step as ⟨cap, _⟩
@@ -10890,48 +10876,18 @@ private theorem block_scaled_was_a_pick_stages_loop1_spec
             by_cases hm3 : max_auto >= 3#u32 <;> simp only [hm3, ↓reduceIte, WP.spec_ok] <;> decide
           · simp only [h3, ↓reduceIte, WP.spec_ok]; decide
         intro min_s hms1
-        by_cases hcap : cap > 0#u32
-        · simp only [hcap, ↓reduceIte]
-          apply WP.spec_bind (block_scaled_was_a_pick_stages_loop1_loop0_spec
-            tile_m stage_stride_bytes groups tmem_columns facts ch cap min_s max_auto htm hms1 hma hch_o)
-          intro ch1 hch1
-          step as ⟨o1, ho1⟩
-          exact ⟨hch1, by omega⟩
-        · simp only [hcap, ↓reduceIte]
-          step as ⟨o1, ho1⟩
-          exact ⟨hch_o, by omega⟩
+        apply WP.spec_bind (Pₘ := fun (ch1 : Option (Std.U32 × Std.U32)) => match ch1 with
+          | none => True
+          | some p => 1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧ stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val)
+        · by_cases hcap : cap > 0#u32
+          · simp only [hcap, ↓reduceIte]
+            exact block_scaled_was_a_scan_stages_spec tile_m stage_stride_bytes groups tmem_columns min_s max_auto cap facts htm hms1 hma
+          · simp only [hcap, ↓reduceIte, WP.spec_ok]; exact hch_o
+        intro ch1 hch1
+        step as ⟨o1, ho1⟩
+        exact ⟨hch1, by omega⟩
     · simp only [hge, ↓reduceIte, WP.spec_ok]; exact hch_o
   · exact hch
-
-@[step]
-private theorem block_scaled_was_a_pick_stages_loop2_spec
-    (tile_m stage_stride_bytes groups tmem_columns : Std.U32)
-    (facts : codegen.legalize.NvidiaTargetFacts)
-    (chosen : Option (Std.U32 × Std.U32)) (s : Std.U32)
-    (htm : 16 ≤ tile_m.val) (hs_le : s.val ≤ 32)
-    (hch : match chosen with
-      | none => True
-      | some p => 1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧ stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val) :
-    codegen.gemm.plan.block_scaled_was_a_pick_stages_loop2 tile_m stage_stride_bytes groups tmem_columns facts chosen s ⦃ o =>
-      match o with
-      | none => True
-      | some p =>
-        1 ≤ p.1.val ∧ p.1.val ≤ 32 ∧
-        stage_stride_bytes.val * p.1.val + 4096 ≤ p.2.val ∧ p.2.val ≤ facts.max_smem_bytes.val ⦄ := by
-  unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop2
-  apply loop.spec_decr_nat (fun (k : Std.U32) => k.val) (fun k => k.val ≤ 32)
-  · intro k hk
-    unfold codegen.gemm.plan.block_scaled_was_a_pick_stages_loop2.body
-    by_cases hge : k >= 1#u32
-    · simp only [hge, ↓reduceIte]
-      have hk1 : 1 ≤ k.val := by scalar_tac
-      apply WP.spec_bind (block_scaled_was_a_try_stages_spec tile_m k stage_stride_bytes groups tmem_columns facts.max_smem_bytes facts htm)
-      intro o ho
-      cases o with
-      | none => step as ⟨k1, hk1_eq⟩; exact ⟨by omega, by omega⟩
-      | some smem => simp only [WP.spec_ok]; exact ⟨hk1, hk, ho.1, ho.2⟩
-    · simp only [hge, ↓reduceIte, WP.spec_ok]; exact hch
-  · exact hs_le
 
 @[step]
 private theorem block_scaled_was_a_pick_stages_spec
@@ -10948,20 +10904,17 @@ private theorem block_scaled_was_a_pick_stages_spec
   unfold codegen.gemm.plan.block_scaled_was_a_pick_stages
   cases single_wave
   · simp only [Bool.false_eq_true, ↓reduceIte]
-    apply WP.spec_bind (block_scaled_was_a_pick_stages_loop1_spec
+    apply WP.spec_bind (block_scaled_was_a_pick_stages_loop_spec
       tile_m stage_stride_bytes groups tmem_columns max_auto facts none max_occ htm hma trivial)
     intro ch hch
-    cases core.option.Option.is_none ch
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hch
-    · simp only [↓reduceIte]
-      exact block_scaled_was_a_pick_stages_loop2_spec
-        tile_m stage_stride_bytes groups tmem_columns facts ch max_auto htm hma hch
+    cases core.option.Option.is_some ch
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      exact block_scaled_was_a_scan_stages_spec
+        tile_m stage_stride_bytes groups tmem_columns 1#u32 max_auto facts.max_smem_bytes facts htm (by decide) hma
+    · simp only [↓reduceIte, WP.spec_ok]; exact hch
   · simp only [↓reduceIte]
-    cases core.option.Option.is_none (none : Option (Std.U32 × Std.U32))
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · simp only [↓reduceIte]
-      exact block_scaled_was_a_pick_stages_loop0_spec
-        tile_m stage_stride_bytes groups tmem_columns max_auto facts htm hma
+    exact block_scaled_was_a_scan_stages_spec
+      tile_m stage_stride_bytes groups tmem_columns 1#u32 max_auto facts.max_smem_bytes facts htm (by decide) hma
 
 set_option maxHeartbeats 800000 in
 private theorem plan_block_scaled_was_a_gmm_spec
@@ -10995,7 +10948,7 @@ private theorem plan_block_scaled_was_a_gmm_spec
           rw [hm0]; simp only [WP.spec_ok]; intro h; cases h
   intro legal_m hlm
   apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-  · by_cases h0 : req.requested_tile_n = 0#u32 <;> simp only [h0, ↓reduceIte, WP.spec_ok]
+  · split <;> simp only [WP.spec_ok]
   intro legal_n _
   cases legal_m
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -11034,13 +10987,25 @@ private theorem plan_block_scaled_was_a_gmm_spec
   intro tile_k _
   apply WP.spec_bind (Pₘ := fun (lk : Bool) => lk = true → tile_k.val = 128 ∨ tile_k.val = 256)
   · cases is_fp4
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, decide_eq_true_eq]
-      intro h; exact Or.inl (by rw [h]; rfl)
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases h128 : tile_k = 128#u32
+      · rw [h128]; simp only [WP.spec_ok]; intro _; exact Or.inl rfl
+      · have hm : (match tile_k with | 128#uscalar => ok true | _ => ok false) = ok false := by
+          split
+          · exact absurd rfl h128
+          · rfl
+        rw [hm]; simp only [WP.spec_ok]; intro h; cases h
     · simp only [↓reduceIte]
       by_cases h128 : tile_k = 128#u32
-      · simp only [h128, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
-      · simp only [h128, ↓reduceIte, WP.spec_ok, decide_eq_true_eq]
-        intro h; exact Or.inr (by rw [h]; rfl)
+      · rw [h128]; simp only [WP.spec_ok]; intro _; exact Or.inl rfl
+      · by_cases h256 : tile_k = 256#u32
+        · rw [h256]; simp only [WP.spec_ok]; intro _; exact Or.inr rfl
+        · have hm : (match tile_k with | 128#uscalar => ok true | 256#uscalar => ok true | _ => ok false) = ok false := by
+            split
+            · exact absurd rfl h128
+            · exact absurd rfl h256
+            · rfl
+          rw [hm]; simp only [WP.spec_ok]; intro h; cases h
   intro legal_k hlk
   cases legal_k
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]

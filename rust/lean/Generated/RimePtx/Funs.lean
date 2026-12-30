@@ -26842,48 +26842,13 @@ def codegen.gemm.plan.block_scaled_was_a_try_stages
         else ok none
   | core.result.Result.Err _ => ok none
 
-/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop body 0:
+/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_scan_stages]: loop body 0:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 @[rust_loop_body]
-def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop0.body
+def codegen.gemm.plan.block_scaled_was_a_scan_stages_loop.body
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
-  (s : Std.U32) :
-  Result (ControlFlow Std.U32 (Option (Std.U32 × Std.U32)))
-  := do
-  if s >= 1#u32
-  then
-    let o ←
-      codegen.gemm.plan.block_scaled_was_a_try_stages tile_m s
-        stage_stride_bytes groups tmem_columns facts.max_smem_bytes facts
-    match o with
-    | none => let s1 ← s - 1#u32
-              ok (cont s1)
-    | some smem => ok (done (some (s, smem)))
-  else ok (done none)
-
-/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
-@[rust_loop]
-def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop0
-  (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
-  (s : Std.U32) :
-  Result (Option (Std.U32 × Std.U32))
-  := do
-  loop
-    (fun s1 => codegen.gemm.plan.block_scaled_was_a_pick_stages_loop0.body
-      tile_m stage_stride_bytes groups tmem_columns facts s1)
-    s
-
-/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
-@[rust_loop_body]
-def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1_loop0.body
-  (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
-  (chosen : Option (Std.U32 × Std.U32)) (cap : Std.U32) (min_s : Std.U32)
-  (s : Std.U32) :
+  (tmem_columns : Std.U32) (min_s : Std.U32) (cap : Std.U32)
+  (facts : codegen.legalize.NvidiaTargetFacts) (s : Std.U32) :
   Result (ControlFlow Std.U32 (Option (Std.U32 × Std.U32)))
   := do
   if s >= min_s
@@ -26895,28 +26860,38 @@ def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1_loop0.body
     | none => let s1 ← s - 1#u32
               ok (cont s1)
     | some smem => ok (done (some (s, smem)))
-  else ok (done chosen)
+  else ok (done none)
 
-/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop 2:
+/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_scan_stages]: loop 0:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 @[rust_loop]
-def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1_loop0
+def codegen.gemm.plan.block_scaled_was_a_scan_stages_loop
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
-  (chosen : Option (Std.U32 × Std.U32)) (cap : Std.U32) (min_s : Std.U32)
-  (s : Std.U32) :
+  (tmem_columns : Std.U32) (min_s : Std.U32) (cap : Std.U32)
+  (facts : codegen.legalize.NvidiaTargetFacts) (s : Std.U32) :
   Result (Option (Std.U32 × Std.U32))
   := do
   loop
-    (fun s1 =>
-      codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1_loop0.body tile_m
-      stage_stride_bytes groups tmem_columns facts chosen cap min_s s1)
+    (fun s1 => codegen.gemm.plan.block_scaled_was_a_scan_stages_loop.body
+      tile_m stage_stride_bytes groups tmem_columns min_s cap facts s1)
     s
 
-/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop body 1:
+/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_scan_stages]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
+@[reducible]
+def codegen.gemm.plan.block_scaled_was_a_scan_stages
+  (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
+  (tmem_columns : Std.U32) (min_s : Std.U32) (max_s : Std.U32) (cap : Std.U32)
+  (facts : codegen.legalize.NvidiaTargetFacts) :
+  Result (Option (Std.U32 × Std.U32))
+  := do
+  codegen.gemm.plan.block_scaled_was_a_scan_stages_loop tile_m
+    stage_stride_bytes groups tmem_columns min_s cap facts max_s
+
+/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop body 0:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 @[rust_loop_body]
-def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1.body
+def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop.body
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
   (tmem_columns : Std.U32) (max_auto : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -26936,23 +26911,21 @@ def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1.body
              then ok 3#u32
              else ok 2#u32
         else ok 2#u32
-      if cap > 0#u32
-      then
-        let chosen1 ←
-          codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1_loop0 tile_m
-            stage_stride_bytes groups tmem_columns facts chosen cap min_s
-            max_auto
-        let occ1 ← occ - 1#u32
-        ok (cont (chosen1, occ1))
-      else let occ1 ← occ - 1#u32
-           ok (cont (chosen, occ1))
+      let chosen1 ←
+        if cap > 0#u32
+        then
+          codegen.gemm.plan.block_scaled_was_a_scan_stages tile_m
+            stage_stride_bytes groups tmem_columns min_s max_auto cap facts
+        else ok chosen
+      let occ1 ← occ - 1#u32
+      ok (cont (chosen1, occ1))
     else ok (done chosen)
   else ok (done chosen)
 
-/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop 1:
+/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop 0:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 @[rust_loop]
-def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1
+def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop
   (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
   (tmem_columns : Std.U32) (max_auto : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -26961,43 +26934,9 @@ def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1
   := do
   loop
     (fun (chosen1, occ1) =>
-      codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1.body tile_m
+      codegen.gemm.plan.block_scaled_was_a_pick_stages_loop.body tile_m
       stage_stride_bytes groups tmem_columns max_auto facts chosen1 occ1)
     (chosen, occ)
-
-/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop body 3:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
-@[rust_loop_body]
-def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop2.body
-  (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
-  (chosen : Option (Std.U32 × Std.U32)) (s : Std.U32) :
-  Result (ControlFlow Std.U32 (Option (Std.U32 × Std.U32)))
-  := do
-  if s >= 1#u32
-  then
-    let o ←
-      codegen.gemm.plan.block_scaled_was_a_try_stages tile_m s
-        stage_stride_bytes groups tmem_columns facts.max_smem_bytes facts
-    match o with
-    | none => let s1 ← s - 1#u32
-              ok (cont s1)
-    | some smem => ok (done (some (s, smem)))
-  else ok (done chosen)
-
-/-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]: loop 3:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
-@[rust_loop]
-def codegen.gemm.plan.block_scaled_was_a_pick_stages_loop2
-  (tile_m : Std.U32) (stage_stride_bytes : Std.U32) (groups : Std.U32)
-  (tmem_columns : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
-  (chosen : Option (Std.U32 × Std.U32)) (s : Std.U32) :
-  Result (Option (Std.U32 × Std.U32))
-  := do
-  loop
-    (fun s1 => codegen.gemm.plan.block_scaled_was_a_pick_stages_loop2.body
-      tile_m stage_stride_bytes groups tmem_columns facts chosen s1)
-    s
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_pick_stages]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
@@ -27009,22 +26948,19 @@ def codegen.gemm.plan.block_scaled_was_a_pick_stages
   := do
   if single_wave
   then
-    let b := core.option.Option.is_none none
-    if b
-    then
-      codegen.gemm.plan.block_scaled_was_a_pick_stages_loop0 tile_m
-        stage_stride_bytes groups tmem_columns facts max_auto
-    else ok none
+    codegen.gemm.plan.block_scaled_was_a_scan_stages tile_m stage_stride_bytes
+      groups tmem_columns 1#u32 max_auto facts.max_smem_bytes facts
   else
     let chosen ←
-      codegen.gemm.plan.block_scaled_was_a_pick_stages_loop1 tile_m
+      codegen.gemm.plan.block_scaled_was_a_pick_stages_loop tile_m
         stage_stride_bytes groups tmem_columns max_auto facts none max_occ
-    let b := core.option.Option.is_none chosen
+    let b := core.option.Option.is_some chosen
     if b
-    then
-      codegen.gemm.plan.block_scaled_was_a_pick_stages_loop2 tile_m
-        stage_stride_bytes groups tmem_columns facts chosen max_auto
-    else ok chosen
+    then ok chosen
+    else
+      codegen.gemm.plan.block_scaled_was_a_scan_stages tile_m
+        stage_stride_bytes groups tmem_columns 1#u32 max_auto
+        facts.max_smem_bytes facts
 
 /-- [rime_ptx::codegen::gemm::plan::block_scaled_was_a_sf_slots]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
@@ -27204,9 +27140,10 @@ def codegen.gemm.plan.plan_block_scaled_was_a_gmm
     | 64#uscalar => ok true
     | _ => ok false
   let legal_n ←
-    if req.requested_tile_n = 0#u32
-    then ok true
-    else ok (req.requested_tile_n = 128#u32)
+    match req.requested_tile_n with
+    | 0#uscalar => ok true
+    | 128#uscalar => ok true
+    | _ => ok false
   if legal_m
   then
     if legal_n
@@ -27238,10 +27175,14 @@ def codegen.gemm.plan.plan_block_scaled_was_a_gmm
                 else ok 128#u32
             let legal_k ←
               if is_fp4
-              then if tile_k = 128#u32
-                   then ok true
-                   else ok (tile_k = 256#u32)
-              else ok (tile_k = 128#u32)
+              then
+                match tile_k with
+                | 128#uscalar => ok true
+                | 256#uscalar => ok true
+                | _ => ok false
+              else match tile_k with
+                   | 128#uscalar => ok true
+                   | _ => ok false
             if legal_k
             then
               let r ←
