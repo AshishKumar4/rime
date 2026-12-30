@@ -3213,7 +3213,7 @@ fn product_price_inner<E>(
                     .and_then(|pf| {
                         let (inst, units, cyc) = pf.l2_resource?;
                         let clk = spec.loaded_clock_hz().filter(|&c| c > 0.0)?;
-                        (cyc > 0).then(|| (f64::from(inst) * f64::from(units) / f64::from(cyc)) * clk)
+                        (cyc > 0).then(|| ((inst as f64) * (units as f64) / (cyc as f64)) * clk)
                     })
             });
             work.device_bytes += (updates - scratch) * spill_frac;
