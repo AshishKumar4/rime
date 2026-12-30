@@ -1071,7 +1071,7 @@ impl Builder {
     }
 
     fn fill_ops(&mut self, body: usize, block: BlockId) -> Result<Vec<Value>, Error> {
-        let ops = std::mem::take(&mut self.module.blocks[block].ops);
+        let ops = self.module.blocks[block].ops.clone();
         let Some((last, ops)) = ops.split_last() else {
             return invalid("a body returns nothing");
         };
@@ -1594,14 +1594,13 @@ impl Builder {
         if !is_scalar {
             return false;
         }
-        let trivial = |s: &Sharding| s.dims.is_empty() && s.replicated.is_empty() && s.unreduced.is_empty();
         match op.name.as_str() {
             "sdy.sharding_constraint" | "sdy.reshard" => self
                 .attr(op_id, "sharding")
-                .is_some_and(|a| self.meshes.sharding(&self.module, a).as_ref().is_ok_and(trivial)),
+                .is_some_and(|a| self.meshes.sharding(&self.module, a).as_ref().is_ok_and(is_empty_sharding)),
             "sdy.data_flow_edge" => match self.attr(op_id, "sharding") {
                 None => true,
-                Some(a) => self.meshes.sharding(&self.module, a).as_ref().is_ok_and(trivial),
+                Some(a) => self.meshes.sharding(&self.module, a).as_ref().is_ok_and(is_empty_sharding),
             },
             "stablehlo.custom_call"
                 if matches!(
@@ -1611,11 +1610,11 @@ impl Builder {
             {
                 self.partitions == 1
                     || self
-                        .custom_call_sharding(op_id, &Shape::scalar(Element::F32))
+                        .custom_call_sharding(op_id, 0)
                         .ok()
                         .flatten()
                         .as_ref()
-                        .is_some_and(trivial)
+                        .is_some_and(is_empty_sharding)
             }
             _ => false,
         }
@@ -1914,7 +1913,7 @@ impl Builder {
                     None
                 } else if self.partitions == 1 {
                     Some(Op::Same)
-                } else if let Some(sharding) = self.custom_call_sharding(op, out)? {
+                } else if let Some(sharding) = self.custom_call_sharding(op, out.dims.len())? {
                     Some(self.constrain_op(out, sharding))
                 } else {
                     return Ok(Op::Unknown(format!("{name} that asks for a sharding")));
@@ -2338,7 +2337,7 @@ impl Builder {
                 match self.text(op, "call_target_name").ok().as_deref() {
                     Some("Sharding") if node.operands.len() == 1 && node.results.len() == 1 => {
                         let out = &self.values[node.results[0]];
-                        if let Some(entry) = self.custom_call_sharding_with_mesh(op, out)? {
+                        if let Some(entry) = self.custom_call_sharding_with_mesh(op, out.dims.len())? {
                             self.roundtrip_manuals.sharding_wrappers.insert((body, at), entry);
                         }
                     }
@@ -2787,7 +2786,7 @@ impl Builder {
     fn custom_call_sharding_with_mesh(
         &self,
         op: OpId,
-        out: &Shape,
+        rank: usize,
     ) -> Result<Option<ShardingWithMesh>, Error> {
         if let Some(found) = self.attr_sharding_with_mesh(&self.module.ops[op].attrs)? {
             return Ok(Some(found));
@@ -2797,15 +2796,15 @@ impl Builder {
             && text.trim() == "{replicated}"
         {
             return Ok(Some((
-                Sharding { dims: vec![crate::sharding::Dim::default(); out.dims.len()], ..Sharding::default() },
+                Sharding { dims: vec![crate::sharding::Dim::default(); rank], ..Sharding::default() },
                 None,
             )));
         }
         Ok(None)
     }
 
-    fn custom_call_sharding(&self, op: OpId, out: &Shape) -> Result<Option<Sharding>, Error> {
-        Ok(self.custom_call_sharding_with_mesh(op, out)?.map(|(sharding, _)| sharding))
+    fn custom_call_sharding(&self, op: OpId, rank: usize) -> Result<Option<Sharding>, Error> {
+        Ok(self.custom_call_sharding_with_mesh(op, rank)?.map(|(sharding, _)| sharding))
     }
 
     /// Reads a `replica_groups` attribute whose IDs partition `0..limit` into equal-size groups.
@@ -3619,13 +3618,15 @@ fn recover_roundtrip_manuals(
     Ok(())
 }
 
+/// Whether `sharding` carries no dimension splits, replicated axes, or unreduced axes.
+pub(crate) fn is_empty_sharding(sharding: &Sharding) -> bool {
+    sharding.dims.is_empty() && sharding.replicated.is_empty() && sharding.unreduced.is_empty()
+}
+
 /// Whether `sharding` on `shape` is a trivial rank-0 annotation with no splits, replicated axes,
 /// or unreduced axes (a no-op inside scalar `reduce`/`sort` combiners).
 pub(crate) fn is_trivial_scalar_sharding(shape: &Shape, sharding: &Sharding) -> bool {
-    shape.dims.is_empty()
-        && sharding.dims.is_empty()
-        && sharding.replicated.is_empty()
-        && sharding.unreduced.is_empty()
+    shape.dims.is_empty() && is_empty_sharding(sharding)
 }
 
 /// What changes nothing when it is combined with an element by `by`, if there is such a thing. To add zero to its negative

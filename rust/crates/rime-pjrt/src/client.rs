@@ -241,14 +241,20 @@ struct State {
 
 #[derive(Default)]
 struct DispatchQueues {
+    /// Non-blocking internal state/error/alias/deregistration continuations.
     internal: VecDeque<(Callback, Result<(), Error>)>,
+    /// Potentially blocking deferred submissions (`duplicate`, `loaded.run`) routed off `Ends` via
+    /// the caller's executor on `Event::dispatch`, or drained before user callbacks on `Event::set`.
+    submit: VecDeque<Release>,
+    /// External user callbacks (`Event::on_over` / `PJRT_Event_OnReady`) and user host-read
+    /// deliveries (`read_then`), always isolated behind internal/submit progress.
     user: VecDeque<Release>,
 }
 
 thread_local! {
     /// Active top-level `Event::dispatch` frame so nested `Event::set` / `Event::dispatch` calls
-    /// from internal continuations publish outcomes and drain all transitive and sibling internal
-    /// work before any external user callback executes.
+    /// from internal continuations publish outcomes and drain all transitive and sibling work
+    /// before any external user callback executes.
     static ACTIVE_DISPATCH: RefCell<Option<DispatchQueues>> = const { RefCell::new(None) };
 }
 
@@ -258,6 +264,39 @@ impl Drop for ClearDispatch {
         ACTIVE_DISPATCH.with(|slot| {
             *slot.borrow_mut() = None;
         });
+    }
+}
+
+/// Schedules deferred submission work (`duplicate` / `loaded.run`): inside an active dispatch
+/// frame, queues it in `submit` (keeping it off CUDA `Ends` and before inline user callbacks);
+/// outside a dispatch frame, runs it immediately on the caller thread.
+fn enqueue_submit(work: Release) {
+    let mut pending = Some(work);
+    ACTIVE_DISPATCH.with(|slot| {
+        if let Some(queues) = slot.borrow_mut().as_mut()
+            && let Some(job) = pending.take()
+        {
+            queues.submit.push_back(job);
+        }
+    });
+    if let Some(job) = pending {
+        job();
+    }
+}
+
+/// Schedules user delivery work (`read_then`'s `then` callback): inside an active dispatch frame,
+/// queues it in `user` so it stays off CUDA `Ends` and never runs ahead of sibling copies/executes.
+fn enqueue_user(work: Release) {
+    let mut pending = Some(work);
+    ACTIVE_DISPATCH.with(|slot| {
+        if let Some(queues) = slot.borrow_mut().as_mut()
+            && let Some(job) = pending.take()
+        {
+            queues.user.push_back(job);
+        }
+    });
+    if let Some(job) = pending {
+        job();
     }
 }
 
@@ -431,12 +470,21 @@ impl Event {
 
     /// Ends it and calls everyone who asked to be. Whether it was not over before.
     pub fn set(&self, outcome: Result<(), Error>) -> bool {
-        self.dispatch(outcome, |call| call())
+        self.dispatch_inner(outcome, |call| call(), true)
     }
 
-    /// Notify waiters, publish forwarded outcomes transitively, and drain all transitive/sibling
-    /// internal continuations before dispatching each external callback independently.
-    pub fn dispatch(&self, outcome: Result<(), Error>, mut send: impl FnMut(Release)) -> bool {
+    /// Notify waiters, publish forwarded outcomes transitively, and drain non-blocking internal
+    /// continuations before handing deferred submissions and external user callbacks to `send`.
+    pub fn dispatch(&self, outcome: Result<(), Error>, send: impl FnMut(Release)) -> bool {
+        self.dispatch_inner(outcome, send, false)
+    }
+
+    fn dispatch_inner(
+        &self,
+        outcome: Result<(), Error>,
+        mut send: impl FnMut(Release),
+        inline_submit: bool,
+    ) -> bool {
         let mut local_internal = VecDeque::new();
         let mut local_user = VecDeque::new();
         let root_changed = publish_chain(self, outcome, &mut local_internal, &mut local_user);
@@ -447,7 +495,11 @@ impl Event {
                 queues.user.extend(local_user);
                 true
             } else {
-                *slot.borrow_mut() = Some(DispatchQueues { internal: local_internal, user: local_user });
+                *slot.borrow_mut() = Some(DispatchQueues {
+                    internal: local_internal,
+                    submit: VecDeque::new(),
+                    user: local_user,
+                });
                 false
             }
         });
@@ -456,21 +508,35 @@ impl Event {
         }
         let guard = ClearDispatch;
         loop {
-            let next = ACTIVE_DISPATCH.with(|slot| slot.borrow_mut().as_mut().and_then(|q| q.internal.pop_front()));
-            let Some((cont, res)) = next else {
+            let next = ACTIVE_DISPATCH.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                let q = borrow.as_mut()?;
+                if let Some((cont, res)) = q.internal.pop_front() {
+                    Some(Box::new(move || cont(res)) as Release)
+                } else if inline_submit {
+                    q.submit.pop_front()
+                } else {
+                    None
+                }
+            });
+            let Some(step) = next else {
                 break;
             };
-            cont(res);
+            step();
         }
-        let user_callbacks = ACTIVE_DISPATCH.with(|slot| {
+        let (submit_work, user_callbacks) = ACTIVE_DISPATCH.with(|slot| {
             slot.borrow_mut()
                 .as_mut()
-                .map(|q| std::mem::take(&mut q.user))
+                .map(|q| (std::mem::take(&mut q.submit), std::mem::take(&mut q.user)))
                 .unwrap_or_default()
         });
-        // Clear the thread-local frame before invoking external callbacks so any re-entrant
-        // `Event::set` / `Device_PoisonExecution` inside a user callback starts its own frame.
+        // Clear the thread-local frame before dispatching through `send` so any re-entrant
+        // `Event::set` / `Device_PoisonExecution` starts its own clean frame and nothing
+        // potentially blocking runs on a completion-polling thread like CUDA `Ends`.
         drop(guard);
+        for work in submit_work {
+            send(work);
+        }
         for callback in user_callbacks {
             send(callback);
         }
@@ -1422,7 +1488,7 @@ fn start_backing_read(
                 Err(err) => {
                     out_done.set(Err(err));
                 }
-                Ok(()) => match backing.resolved_handle() {
+                Ok(()) => enqueue_user(Box::new(move || match backing.resolved_handle() {
                     Err(err) => {
                         out_done.set(Err(err));
                     }
@@ -1439,7 +1505,7 @@ fn start_backing_read(
                             out_done.set(Err(err));
                         }
                     },
-                },
+                })),
             });
             Ok(out)
         }
@@ -1684,19 +1750,21 @@ impl Buffer {
                 let (out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
                 gate.on_internal(move |res| match res {
                     Err(err) => fulfill.fulfill_error(err),
-                    Ok(()) => match backing.resolved_handle().and_then(|shared| {
-                        Ok((backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))?, shared))
-                    }) {
-                        Ok(((copy, ev), shared)) => {
-                            let ev_drop = ev.clone();
-                            fulfill.fulfill_raw(copy, ev);
-                            ev_drop.on_internal(move |_| {
-                                drop(shared);
-                                drop(backing);
-                            });
+                    Ok(()) => enqueue_submit(Box::new(move || {
+                        match backing.resolved_handle().and_then(|shared| {
+                            Ok((backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))?, shared))
+                        }) {
+                            Ok(((copy, ev), shared)) => {
+                                let ev_drop = ev.clone();
+                                fulfill.fulfill_raw(copy, ev);
+                                ev_drop.on_internal(move |_| {
+                                    drop(shared);
+                                    drop(backing);
+                                });
+                            }
+                            Err(err) => fulfill.fulfill_error(err),
                         }
-                        Err(err) => fulfill.fulfill_error(err),
-                    },
+                    })),
                 });
                 Ok(out_buf)
             }
@@ -2197,7 +2265,11 @@ impl Executable {
                     && let Some(job) = lock(&job).take()
                 {
                     let err = lock(&first_err).clone();
-                    job.finish(err);
+                    if err.is_some() {
+                        job.finish(err);
+                    } else {
+                        enqueue_submit(Box::new(move || job.finish(None)));
+                    }
                 }
             });
         }
@@ -2939,6 +3011,32 @@ mod tests {
             *lock(&reentrant_seen),
             vec![Err(Error::invalid("reentrant err")), Err(Error::invalid("reentrant err"))]
         );
+
+        // Non-inline `Event::dispatch` (CUDA `Ends` model): error propagation runs inline, while
+        // deferred `enqueue_submit` and `enqueue_user` work are routed to `send` in order without
+        // blocking the `dispatch` caller thread.
+        let ends_ev = Event::default();
+        let trace = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let t_sub = Arc::clone(&trace);
+        let t_usr = Arc::clone(&trace);
+        let t_cb = Arc::clone(&trace);
+        ends_ev.on_internal(move |_| {
+            lock(&t_sub).push("internal");
+            let t_sub_run = Arc::clone(&t_sub);
+            enqueue_submit(Box::new(move || lock(&t_sub_run).push("submit")));
+            enqueue_user(Box::new(move || lock(&t_usr).push("user_delivery")));
+        });
+        ends_ev.on_over(move |_| lock(&t_cb).push("on_over"));
+        let mut dispatched: Vec<Release> = Vec::new();
+        assert!(ends_ev.dispatch(Ok(()), |call| dispatched.push(call)));
+        // Only pure internal continuation ran on the dispatch thread; submit + user deliveries
+        // were queued onto `send` (never blocking `Ends`).
+        assert_eq!(*lock(&trace), vec!["internal"]);
+        assert_eq!(dispatched.len(), 3);
+        for job in dispatched {
+            job();
+        }
+        assert_eq!(*lock(&trace), vec!["internal", "submit", "user_delivery", "on_over"]);
     }
 
     #[test]

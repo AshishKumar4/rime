@@ -695,6 +695,35 @@ fn unreduced_inputs_keep_their_summands_until_consumed() {
         !missing_prog.unknown().is_empty(),
         "missing required sharding attr inside all_reduce combiner must fail explicitly"
     );
+
+    // Helper function defined BEFORE or AFTER `main` returning a non-empty `unreduced` reshard
+    // inside a `reduce` combiner must be rejected in BOTH definition orders (`fill_ops` must not
+    // drain callee block ops before `other_than_each_within` inspects them).
+    let helper_fn = concat!(
+        "\"func.func\"() <{sym_name = \"bad_comb\", function_type = (tensor<f32>, tensor<f32>) -> tensor<f32>}> ({ ",
+        "^bb0(%a: tensor<f32>, %b: tensor<f32>): %s = \"stablehlo.add\"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32> ",
+        "%r = \"sdy.reshard\"(%s) <{sharding = #sdy.sharding<@m, [], unreduced={\"data\"}>}> : (tensor<f32>) -> tensor<f32> ",
+        "\"func.return\"(%r) : (tensor<f32>) -> () }) : () -> ()",
+    );
+    let main_fn = concat!(
+        "\"func.func\"() <{sym_name = \"main\", function_type = (tensor<4xf32>) -> tensor<f32>, ",
+        "arg_attrs = [{sdy.sharding = #sdy.sharding<@m, [{\"data\"}]>}]}> ({ ",
+        "^bb0(%x: tensor<4xf32>): %z = \"stablehlo.constant\"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32> ",
+        "%sum = \"stablehlo.reduce\"(%x, %z) <{dimensions = array<i64: 0>}> ({ ",
+        "^bb0(%a: tensor<f32>, %b: tensor<f32>): %c = \"func.call\"(%a, %b) <{callee = @bad_comb}> : (tensor<f32>, tensor<f32>) -> tensor<f32> ",
+        "\"stablehlo.return\"(%c) : (tensor<f32>) -> () }) : (tensor<4xf32>, tensor<f32>) -> tensor<f32> ",
+        "\"func.return\"(%sum) : (tensor<f32>) -> () }) : () -> ()",
+    );
+    for (first, second) in [(helper_fn, main_fn), (main_fn, helper_fn)] {
+        let mod_text = format!(
+            "\"builtin.module\"() ({{ \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"data\"=2]>, sym_name = \"m\"}}> : () -> () {first} {second} }}) {{mhlo.num_partitions = 2 : i32}} : () -> ()"
+        );
+        let prog = Program::read(mod_text.as_bytes()).unwrap();
+        assert!(
+            !prog.unknown().is_empty(),
+            "reduce combiner calling helper with unreduced reshard must be refused regardless of definition order"
+        );
+    }
 }
 
 /// Sorting columns must not restart the eigenvector row at zero on
