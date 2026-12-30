@@ -3704,11 +3704,7 @@ fn plan_gemm_rows_cluster_once(
     rows: GemmRows,
     requested_cluster: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
-    if block_scaled_was_a_eligible(req, facts, rows.b_n_minor, 1)
-        && rows.b_tma
-        && requested_cluster <= 1
-        && matches!(req.requested_tile_m, 16 | 32 | 64)
-    {
+    if is_was_a_request(req, facts, rows, requested_cluster) {
         return plan_block_scaled_was_a_gmm(req, facts);
     }
     let persistent = !req.kind.is_linear_ce() && (req.persistent || req.uses_clc);
@@ -3931,6 +3927,18 @@ pub const fn block_scaled_was_a_eligible(
         && !req.output_dtype.is_block_quant()
 }
 
+const fn is_was_a_request(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    rows: GemmRows,
+    requested_cluster: u32,
+) -> bool {
+    block_scaled_was_a_eligible(req, facts, rows.b_n_minor, 1)
+        && rows.b_tma
+        && requested_cluster <= 1
+        && matches!(req.requested_tile_m, 16 | 32 | 64)
+}
+
 /// Single owner predicate for whether a planned GEMM runs `weight_only::build_tcgen05_block_scaled_was_a`.
 pub const fn is_block_scaled_tcgen05_was_a(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
     matches!(req.kind, GemmKernelKind::GroupedGmm)
@@ -3998,12 +4006,11 @@ pub fn block_scaled_was_a_tmem_cols(
     tile_k: u32,
 ) -> Result<u32, GemmPlanError> {
     let sf_slots = block_scaled_was_a_sf_slots(dtype, tile_k);
-    let raw = match tile_m
-        .checked_mul(WEIGHT_ONLY_TMEM_TURNS)
-        .and_then(|acc| acc.checked_add(sf_slots.saturating_mul(8)))
-    {
-        Some(v) => v,
-        None => return Err(GemmPlanError::TmemBudgetExceeded),
+    let Some(acc) = tile_m.checked_mul(WEIGHT_ONLY_TMEM_TURNS) else {
+        return Err(GemmPlanError::TmemBudgetExceeded);
+    };
+    let Some(raw) = acc.checked_add(sf_slots.saturating_mul(8)) else {
+        return Err(GemmPlanError::TmemBudgetExceeded);
     };
     next_tmem_pow2(raw)
 }
@@ -4104,18 +4111,72 @@ const fn block_scaled_was_a_try_stages(
     }
 }
 
+const fn block_scaled_was_a_pick_stages(
+    tile_m: u32,
+    stage_stride_bytes: u32,
+    groups: u32,
+    tmem_columns: u32,
+    max_auto: u32,
+    max_occ: u32,
+    single_wave: bool,
+    facts: NvidiaTargetFacts,
+) -> Option<(u32, u32)> {
+    let mut chosen = None;
+    if !single_wave {
+        let mut occ = max_occ;
+        while occ >= 2 && chosen.is_none() {
+            let cap = weight_only_cta_smem_cap(facts, occ);
+            let min_s = if occ >= 3 { 3u32.min(max_auto) } else { 2u32 };
+            if cap > 0 {
+                let mut s = max_auto;
+                while s >= min_s {
+                    if let Some(smem) = block_scaled_was_a_try_stages(
+                        tile_m,
+                        s,
+                        stage_stride_bytes,
+                        groups,
+                        tmem_columns,
+                        cap,
+                        facts,
+                    ) {
+                        chosen = Some((s, smem));
+                        break;
+                    }
+                    s -= 1;
+                }
+            }
+            occ -= 1;
+        }
+    }
+    if chosen.is_none() {
+        let mut s = max_auto;
+        while s >= 1 {
+            if let Some(smem) = block_scaled_was_a_try_stages(
+                tile_m,
+                s,
+                stage_stride_bytes,
+                groups,
+                tmem_columns,
+                facts.max_smem_bytes,
+                facts,
+            ) {
+                chosen = Some((s, smem));
+                break;
+            }
+            s -= 1;
+        }
+    }
+    chosen
+}
+
 fn plan_block_scaled_was_a_gmm(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let tile_m = req.requested_tile_m;
-    if !matches!(tile_m, 16 | 32 | 64) {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if req.requested_tile_n > 0 && req.requested_tile_n != 128 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
-    if req.requested_splits > 1 || 224 > facts.max_threads_per_block {
+    let legal_m = matches!(tile_m, 16 | 32 | 64);
+    let legal_n = req.requested_tile_n == 0 || req.requested_tile_n == 128;
+    if !legal_m || !legal_n || req.requested_splits > 1 || 224 > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.requested_stages > GEMM_MAX_STAGES {
@@ -4167,52 +4228,16 @@ fn plan_block_scaled_was_a_gmm(
         };
         (req.requested_stages, smem)
     } else {
-        let mut chosen = None;
-        if !single_wave {
-            let mut occ = max_occ;
-            while occ >= 2 && chosen.is_none() {
-                let cap = weight_only_cta_smem_cap(facts, occ);
-                let min_s = if occ >= 3 { 3u32.min(max_auto) } else { 2u32 };
-                if cap > 0 {
-                    let mut s = max_auto;
-                    while s >= min_s {
-                        if let Some(smem) = block_scaled_was_a_try_stages(
-                            tile_m,
-                            s,
-                            stage_stride_bytes,
-                            req.groups,
-                            tmem_columns,
-                            cap,
-                            facts,
-                        ) {
-                            chosen = Some((s, smem));
-                            break;
-                        }
-                        s -= 1;
-                    }
-                }
-                occ -= 1;
-            }
-        }
-        if chosen.is_none() {
-            let mut s = max_auto;
-            while s >= 1 {
-                if let Some(smem) = block_scaled_was_a_try_stages(
-                    tile_m,
-                    s,
-                    stage_stride_bytes,
-                    req.groups,
-                    tmem_columns,
-                    facts.max_smem_bytes,
-                    facts,
-                ) {
-                    chosen = Some((s, smem));
-                    break;
-                }
-                s -= 1;
-            }
-        }
-        let Some(pair) = chosen else {
+        let Some(pair) = block_scaled_was_a_pick_stages(
+            tile_m,
+            stage_stride_bytes,
+            req.groups,
+            tmem_columns,
+            max_auto,
+            max_occ,
+            single_wave,
+            facts,
+        ) else {
             return Err(GemmPlanError::SmemBudgetExceeded);
         };
         pair

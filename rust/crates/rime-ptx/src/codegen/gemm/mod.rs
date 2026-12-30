@@ -19431,7 +19431,10 @@ mod tests {
     #[test]
     fn blackwell_block_scaled_was_a_gmm_matches_fp64() {
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index as HookIdx};
-        use crate::codegen::machine::launch::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, f32_to_e4m3fn_satfinite, read_bf16s,
+            run_ptx_grid,
+        };
 
         let b300_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let make_tma_w = |kern: &GeneratedKernel, batches: usize, rows: usize, cols: usize| {
