@@ -1485,8 +1485,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
             }
             // Compose back-to-back transposes, canceling exact inverses (e.g. a swapped
-            // matrix-first dot followed by its output transpose).
+            // matrix-first dot followed by its output transpose), while preserving `no_fusion`.
             if let (Op::Transpose { dims: outer }, &[mid]) = (&node.op, &node.operands[..])
+                && !program.is_no_fusion(&node)
                 && let Some((orig, inner)) = transposes.get(&mid).cloned()
             {
                 let composed: Vec<usize> = outer.iter().map(|&d| inner[d]).collect();
@@ -2480,7 +2481,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     }
                     seen.insert(key, node.results.clone());
                 }
-                if let (Op::Transpose { dims }, &[src]) = (&node.op, &node.operands[..]) {
+                if let (Op::Transpose { dims }, &[src]) = (&node.op, &node.operands[..])
+                    && !program.is_no_fusion(&node)
+                {
                     transposes.insert(node.results[0], (src, dims.clone()));
                 }
                 if let (Op::Broadcast { dims }, &[src]) = (&node.op, &node.operands[..]) {

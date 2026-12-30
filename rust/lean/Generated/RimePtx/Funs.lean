@@ -7994,11 +7994,14 @@ def codegen.attention.plan.backward_kv_ok
   := do
   if is_hopper
   then
-    if block_kv = 64#u32
-    then ok true
-    else if block_kv = 128#u32
-         then ok (¬ wide)
-         else ok false
+    if local_q = 128#u32
+    then ok (block_kv = 128#u32)
+    else
+      if block_kv = 64#u32
+      then ok true
+      else if block_kv = 128#u32
+           then ok (¬ wide)
+           else ok false
   else
     if block_kv = local_q
     then ok true
@@ -8025,31 +8028,45 @@ def codegen.attention.plan.warp_mma_takes
 /-- [rime_ptx::codegen::attention::plan::warpgroups_hold]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.warpgroups_hold
-  (is_hopper : Bool) (is_bwd : Bool) (wide : Bool) (rows : Std.U32) :
+  (is_hopper : Bool) (is_bwd : Bool) (wide : Bool) (narrow_d64 : Bool)
+  (dtype : codegen.ir.MmaDType) (rows : Std.U32) :
   Result Bool
   := do
   if rows = 64#u32
   then
     if is_hopper
     then ok true
-    else let wide1 ← if is_bwd
-                       then ok wide
-                       else ok false
-         ok (¬ wide1)
+    else
+      if is_bwd
+      then
+        match dtype with
+        | codegen.ir.MmaDType.Bf16 => ok true
+        | codegen.ir.MmaDType.F16 => ok true
+        | codegen.ir.MmaDType.Tf32 => ok (¬ wide)
+        | codegen.ir.MmaDType.F8E4M3 => ok true
+        | codegen.ir.MmaDType.F8E5M2 => ok true
+        | codegen.ir.MmaDType.NvFp4 => ok true
+        | codegen.ir.MmaDType.MxFp4 => ok true
+      else ok true
   else
     if rows = 128#u32
     then
       if is_bwd
       then if is_hopper
-           then ok false
+           then ok narrow_d64
            else ok (¬ wide)
       else ok true
     else
-      if rows = 32#u32
-      then if is_bwd
-           then ok (¬ is_hopper)
+      if rows = 192#u32
+      then if is_hopper
+           then ok (¬ is_bwd)
            else ok false
-      else ok false
+      else
+        if rows = 32#u32
+        then if is_bwd
+             then ok (¬ is_hopper)
+             else ok false
+        else ok false
 
 /-- [rime_ptx::codegen::attention::plan::blackwell_rows_hold]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
@@ -8110,6 +8127,106 @@ def codegen.attention.plan.value_part
     else let i ← share / 16#u32
          let i1 ← i + 1#u32
          i1 * 16#u32
+
+/-- [rime_ptx::codegen::ir::hopper_setmaxnreg_budgets]:
+    Source: 'crates/rime-ptx/src/codegen/ir.rs'
+    Visibility: public -/
+def codegen.ir.hopper_setmaxnreg_budgets
+  (total_wgs : Std.U32) (prod_wgs : Std.U32) :
+  Result (Std.U32 × Std.U32)
+  := do
+  let n_wgs ←
+    if total_wgs < 2#u32
+    then ok 2#u32
+    else if total_wgs > 8#u32
+         then ok 8#u32
+         else ok total_wgs
+  let p_wgs ←
+    if prod_wgs = 0#u32
+    then ok 1#u32
+    else if prod_wgs >= n_wgs
+         then n_wgs - 1#u32
+         else ok prod_wgs
+  let c_wgs ← n_wgs - p_wgs
+  let i ← n_wgs * 128#u32
+  let i1 ← 65536#u32 / i
+  let i2 ← i1 / 8#u32
+  let raw_entry ← i2 * 8#u32
+  let entry_regs ← if raw_entry > 248#u32
+                     then ok 248#u32
+                     else ok raw_entry
+  let prod_dec ←
+    if entry_regs < 40#u32
+    then if entry_regs < 24#u32
+         then ok 24#u32
+         else ok entry_regs
+    else ok 40#u32
+  let i3 ← entry_regs * n_wgs
+  let i4 ← prod_dec * p_wgs
+  let rem ← lift (core.num.U32.saturating_sub i3 i4)
+  let i5 ← rem / c_wgs
+  let i6 ← i5 / 8#u32
+  let raw_cons ← i6 * 8#u32
+  if raw_cons > 256#u32
+  then ok (prod_dec, 256#u32)
+  else
+    if raw_cons < 24#u32
+    then ok (prod_dec, 24#u32)
+    else ok (prod_dec, raw_cons)
+
+/-- [rime_ptx::codegen::attention::plan::hopper_fwd_consumer_regs_fit]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
+    Visibility: public -/
+def codegen.attention.plan.hopper_fwd_consumer_regs_fit
+  (consumer_wgs : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32)
+  (extra_regs : Std.U32) :
+  Result Bool
+  := do
+  let total_wgs ←
+    if consumer_wgs >= 7#u32
+    then ok 8#u32
+    else 1#u32 + consumer_wgs
+  let (_, raw_cap) ← codegen.ir.hopper_setmaxnreg_budgets total_wgs 1#u32
+  let cap ← if raw_cap > 255#u32
+              then ok 255#u32
+              else ok raw_cap
+  let i ← codegen.attention.plan.value_part false value_dim
+  let half_part ← i / 2#u32
+  let o_regs ← if half_part < 4#u32
+                 then ok 4#u32
+                 else ok half_part
+  let tile_groups ← block_kv / 8#u32
+  let s_groups ← if tile_groups < 2#u32
+                   then ok 2#u32
+                   else ok tile_groups
+  if o_regs > cap
+  then ok false
+  else
+    let free ← cap - o_regs
+    let i1 ← free / 4#u32
+    if s_groups > i1
+    then ok false
+    else
+      let i2 ← s_groups * 4#u32
+      let rem ← free - i2
+      if extra_regs > rem
+      then ok false
+      else let i3 ← rem - extra_regs
+           ok (42#u32 <= i3)
+
+/-- [rime_ptx::codegen::attention::plan::hopper_rows_hold_values]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
+    Visibility: public -/
+def codegen.attention.plan.hopper_rows_hold_values
+  (block_q : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32) :
+  Result Bool
+  := do
+  let raw_wgs ← block_q / 64#u32
+  let cons_wgs ← if raw_wgs = 0#u32
+                   then ok 1#u32
+                   else ok raw_wgs
+  codegen.attention.plan.hopper_fwd_consumer_regs_fit cons_wgs block_kv
+    value_dim 0#u32
 
 /-- [rime_ptx::codegen::attention::plan::validate_prefill_tiles]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
@@ -8328,13 +8445,18 @@ def codegen.attention.plan.validate_prefill_tiles
     if b
     then
       let wide ← codegen.attention.plan.wide_heads dtype head_dim value_dim
+      let narrow_d64 ←
+        if head_dim <= 64#u32
+        then ok (value_dim <= 64#u32)
+        else ok false
       if uses_cta_group_2
       then
         ok (core.result.Result.Err
           codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
       else
         let b1 ←
-          codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide local_q
+          codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide
+            narrow_d64 dtype local_q
         if b1
         then
           let max_kv ← if is_hopper
@@ -8385,51 +8507,64 @@ def codegen.attention.plan.validate_prefill_tiles
               ok (core.result.Result.Err
                 codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
           else
-            if block_kv < 16#u32
-            then
-              ok (core.result.Result.Err
-                codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-            else
-              let b2 ← core.num.U32.is_multiple_of block_kv 16#u32
-              if b2
+            let hopper_ok ←
+              if is_hopper
               then
-                if block_kv > max_kv
+                codegen.attention.plan.hopper_rows_hold_values local_q block_kv
+                  value_dim
+              else ok true
+            if hopper_ok
+            then
+              if block_kv < 16#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+              else
+                let b2 ← core.num.U32.is_multiple_of block_kv 16#u32
+                if b2
                 then
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                else
-                  if head_dim < 16#u32
+                  if block_kv > max_kv
                   then
                     ok (core.result.Result.Err
                       codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
                   else
-                    let b3 ← core.num.U32.is_multiple_of head_dim 16#u32
-                    if b3
+                    if head_dim < 16#u32
                     then
-                      if value_dim < 16#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                      else
-                        let b4 ← core.num.U32.is_multiple_of value_dim 16#u32
-                        if b4
-                        then
-                          let i ←
-                            codegen.attention.plan.value_part is_bwd value_dim
-                          if i > 256#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                          else ok (core.result.Result.Ok ())
-                        else
-                          ok (core.result.Result.Err
-                            codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                    else
                       ok (core.result.Result.Err
                         codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-              else
-                ok (core.result.Result.Err
-                  codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                    else
+                      let b3 ← core.num.U32.is_multiple_of head_dim 16#u32
+                      if b3
+                      then
+                        if value_dim < 16#u32
+                        then
+                          ok (core.result.Result.Err
+                            codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                        else
+                          let b4 ←
+                            core.num.U32.is_multiple_of value_dim 16#u32
+                          if b4
+                          then
+                            let i ←
+                              codegen.attention.plan.value_part is_bwd
+                                value_dim
+                            if i > 256#u32
+                            then
+                              ok (core.result.Result.Err
+                                codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                            else ok (core.result.Result.Ok ())
+                          else
+                            ok (core.result.Result.Err
+                              codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+            else
+              ok (core.result.Result.Err
+                codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
         else
           ok (core.result.Result.Err
             codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
@@ -9650,6 +9785,22 @@ def codegen.attention.plan.walk_columns
   | none => ok none
   | some two => ok (U32.checked_add head_dim two)
 
+/-- [rime_ptx::codegen::attention::plan::round_tmem_columns]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.round_tmem_columns
+  (needed : Std.U32) : Result Std.U32 := do
+  if needed <= 32#u32
+  then ok 32#u32
+  else
+    if needed <= 64#u32
+    then ok 64#u32
+    else
+      if needed <= 128#u32
+      then ok 128#u32
+      else if needed <= 256#u32
+           then ok 256#u32
+           else ok 512#u32
+
 /-- [rime_ptx::codegen::attention::plan::dq_packs_ds_in_tmem]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
@@ -9673,18 +9824,7 @@ def codegen.attention.plan.dq_packs_ds_in_tmem
       if base > 512#u32
       then ok false
       else
-        let alloc1 ←
-          if base <= 32#u32
-          then ok 32#u32
-          else
-            if base <= 64#u32
-            then ok 64#u32
-            else
-              if base <= 128#u32
-              then ok 128#u32
-              else if base <= 256#u32
-                   then ok 256#u32
-                   else ok 512#u32
+        let alloc1 ← codegen.attention.plan.round_tmem_columns base
         let i ← codegen.ir.MmaDType.element_bits dtype
         let i1 ← block_kv * i
         let p_cols ← i1 / 32#u32
@@ -10060,15 +10200,20 @@ def codegen.attention.plan.compute_prefill_smem_for_cfg
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
 def codegen.attention.plan.hopper_bwd_consumers
-  (walks_keys : Bool) (wide : Bool) (block_kv : Std.U32) : Result Std.U32 := do
+  (walks_keys : Bool) (wide : Bool) (local_q : Std.U32) (block_kv : Std.U32) :
+  Result Std.U32
+  := do
   if wide
   then ok 2#u32
   else
-    if walks_keys
-    then ok 1#u32
-    else if block_kv = 128#u32
-         then ok 2#u32
-         else ok 1#u32
+    if local_q = 128#u32
+    then ok 2#u32
+    else
+      if walks_keys
+      then ok 1#u32
+      else if block_kv = 128#u32
+           then ok 2#u32
+           else ok 1#u32
 
 /-- [rime_ptx::codegen::attention::plan::backward_columns]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
@@ -10157,18 +10302,7 @@ def codegen.attention.plan.derive_prefill_tmem
             ok (core.result.Result.Err
               codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
           else
-            let cols ←
-              if needed <= 32#u32
-              then ok 32#u32
-              else
-                if needed <= 64#u32
-                then ok 64#u32
-                else
-                  if needed <= 128#u32
-                  then ok 128#u32
-                  else if needed <= 256#u32
-                       then ok 256#u32
-                       else ok 512#u32
+            let cols ← codegen.attention.plan.round_tmem_columns needed
             if cols > max_tmem_columns
             then
               ok (core.result.Result.Err
@@ -10199,18 +10333,7 @@ def codegen.attention.plan.derive_prefill_tmem
               ok (core.result.Result.Err
                 codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
             else
-              let cols ←
-                if v1 <= 32#u32
-                then ok 32#u32
-                else
-                  if v1 <= 64#u32
-                  then ok 64#u32
-                  else
-                    if v1 <= 128#u32
-                    then ok 128#u32
-                    else if v1 <= 256#u32
-                         then ok 256#u32
-                         else ok 512#u32
+              let cols ← codegen.attention.plan.round_tmem_columns v1
               if cols > max_tmem_columns
               then
                 ok (core.result.Result.Err
@@ -10245,18 +10368,7 @@ def codegen.attention.plan.derive_prefill_tmem
                 ok (core.result.Result.Err
                   codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
               else
-                let cols ←
-                  if v2 <= 32#u32
-                  then ok 32#u32
-                  else
-                    if v2 <= 64#u32
-                    then ok 64#u32
-                    else
-                      if v2 <= 128#u32
-                      then ok 128#u32
-                      else if v2 <= 256#u32
-                           then ok 256#u32
-                           else ok 512#u32
+                let cols ← codegen.attention.plan.round_tmem_columns v2
                 if cols > max_tmem_columns
                 then
                   ok (core.result.Result.Err
@@ -10334,52 +10446,6 @@ def codegen.attention.plan.with_probability_slots
           codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
       | some bytes => ok (core.result.Result.Ok bytes)
 
-/-- [rime_ptx::codegen::ir::hopper_setmaxnreg_budgets]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs'
-    Visibility: public -/
-def codegen.ir.hopper_setmaxnreg_budgets
-  (total_wgs : Std.U32) (prod_wgs : Std.U32) :
-  Result (Std.U32 × Std.U32)
-  := do
-  let n_wgs ←
-    if total_wgs < 2#u32
-    then ok 2#u32
-    else if total_wgs > 8#u32
-         then ok 8#u32
-         else ok total_wgs
-  let p_wgs ←
-    if prod_wgs = 0#u32
-    then ok 1#u32
-    else if prod_wgs >= n_wgs
-         then n_wgs - 1#u32
-         else ok prod_wgs
-  let c_wgs ← n_wgs - p_wgs
-  let i ← n_wgs * 128#u32
-  let i1 ← 65536#u32 / i
-  let i2 ← i1 / 8#u32
-  let raw_entry ← i2 * 8#u32
-  let entry_regs ← if raw_entry > 248#u32
-                     then ok 248#u32
-                     else ok raw_entry
-  let prod_dec ←
-    if entry_regs < 40#u32
-    then if entry_regs < 24#u32
-         then ok 24#u32
-         else ok entry_regs
-    else ok 40#u32
-  let i3 ← entry_regs * n_wgs
-  let i4 ← prod_dec * p_wgs
-  let rem ← lift (core.num.U32.saturating_sub i3 i4)
-  let i5 ← rem / c_wgs
-  let i6 ← i5 / 8#u32
-  let raw_cons ← i6 * 8#u32
-  if raw_cons > 256#u32
-  then ok (prod_dec, 256#u32)
-  else
-    if raw_cons < 24#u32
-    then ok (prod_dec, 24#u32)
-    else ok (prod_dec, raw_cons)
-
 /-- [rime_ptx::codegen::attention::plan::hopper_value_warpgroups]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
@@ -10411,36 +10477,15 @@ def codegen.attention.plan.hopper_value_warpgroups
               then ok none
               else
                 let warpgroups ← rows * parts
-                let i1 ← 1#u32 + warpgroups
-                let (_, registers) ←
-                  codegen.ir.hopper_setmaxnreg_budgets i1 1#u32
-                let i2 ← codegen.attention.plan.value_part false value_dim
-                let half_part ← i2 / 2#u32
-                let outputs ←
-                  if half_part < 4#u32
-                  then ok 4#u32
-                  else ok half_part
-                let tile_groups ← block_kv / 8#u32
-                let score_groups ←
-                  if tile_groups < 2#u32
-                  then ok 2#u32
-                  else ok tile_groups
                 let words ←
                   codegen.attention.plan.hopper_probability_words dtype
                     block_kv
-                if outputs > registers
-                then ok none
-                else
-                  let free ← registers - outputs
-                  let i3 ← free / 4#u32
-                  if score_groups > i3
-                  then ok none
-                  else
-                    let i4 ← score_groups * 4#u32
-                    let i5 ← free - i4
-                    if words > i5
-                    then ok none
-                    else ok (some warpgroups)
+                let b1 ←
+                  codegen.attention.plan.hopper_fwd_consumer_regs_fit
+                    warpgroups block_kv value_dim words
+                if b1
+                then ok (some warpgroups)
+                else ok none
           else ok none
     else ok none
   else ok none
@@ -10698,7 +10743,8 @@ def codegen.attention.plan.derive_prefill_resources
                                     then
                                       let i2 ←
                                         codegen.attention.plan.hopper_bwd_consumers
-                                          cfg.walks_keys wide cfg.block_kv
+                                          cfg.walks_keys wide local_q
+                                          cfg.block_kv
                                       let i3 ← 1#u32 + i2
                                       let threads_per_block ← 128#u32 * i3
                                       ok (core.result.Result.Ok
@@ -10761,23 +10807,33 @@ def codegen.attention.plan.derive_prefill_resources
                                     then
                                       match value_warpgroups with
                                       | none =>
-                                        if local_q = 128#u32
+                                        if local_q = 192#u32
                                         then
                                           ok (core.result.Result.Ok
                                             {
                                               smem_bytes := val2,
                                               tmem_columns := val3,
-                                              threads_per_block := 384#u32,
+                                              threads_per_block := 512#u32,
                                               pv_k := val
                                             })
                                         else
-                                          ok (core.result.Result.Ok
-                                            {
-                                              smem_bytes := val2,
-                                              tmem_columns := val3,
-                                              threads_per_block := 256#u32,
-                                              pv_k := val
-                                            })
+                                          if local_q = 128#u32
+                                          then
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 384#u32,
+                                                pv_k := val
+                                              })
+                                          else
+                                            ok (core.result.Result.Ok
+                                              {
+                                                smem_bytes := val2,
+                                                tmem_columns := val3,
+                                                threads_per_block := 256#u32,
+                                                pv_k := val
+                                              })
                                       | some warpgroups =>
                                         let i2 ← 1#u32 + warpgroups
                                         let threads_per_block ← 128#u32 * i2
@@ -10985,7 +11041,8 @@ def codegen.attention.plan.derive_prefill_resources
                                   then
                                     let i2 ←
                                       codegen.attention.plan.hopper_bwd_consumers
-                                        cfg.walks_keys wide cfg.block_kv
+                                        cfg.walks_keys wide local_q
+                                        cfg.block_kv
                                     let i3 ← 1#u32 + i2
                                     let threads_per_block ← 128#u32 * i3
                                     ok (core.result.Result.Ok
@@ -11048,23 +11105,33 @@ def codegen.attention.plan.derive_prefill_resources
                                   then
                                     match value_warpgroups with
                                     | none =>
-                                      if local_q = 128#u32
+                                      if local_q = 192#u32
                                       then
                                         ok (core.result.Result.Ok
                                           {
                                             smem_bytes := val2,
                                             tmem_columns := val3,
-                                            threads_per_block := 384#u32,
+                                            threads_per_block := 512#u32,
                                             pv_k := val
                                           })
                                       else
-                                        ok (core.result.Result.Ok
-                                          {
-                                            smem_bytes := val2,
-                                            tmem_columns := val3,
-                                            threads_per_block := 256#u32,
-                                            pv_k := val
-                                          })
+                                        if local_q = 128#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 384#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
                                     | some warpgroups =>
                                       let i2 ← 1#u32 + warpgroups
                                       let threads_per_block ← 128#u32 * i2
@@ -11330,7 +11397,8 @@ def codegen.attention.plan.derive_prefill_resources
                                   then
                                     let i2 ←
                                       codegen.attention.plan.hopper_bwd_consumers
-                                        cfg.walks_keys wide cfg.block_kv
+                                        cfg.walks_keys wide local_q
+                                        cfg.block_kv
                                     let i3 ← 1#u32 + i2
                                     let threads_per_block ← 128#u32 * i3
                                     ok (core.result.Result.Ok
@@ -11393,23 +11461,33 @@ def codegen.attention.plan.derive_prefill_resources
                                   then
                                     match value_warpgroups with
                                     | none =>
-                                      if local_q = 128#u32
+                                      if local_q = 192#u32
                                       then
                                         ok (core.result.Result.Ok
                                           {
                                             smem_bytes := val2,
                                             tmem_columns := val3,
-                                            threads_per_block := 384#u32,
+                                            threads_per_block := 512#u32,
                                             pv_k := val
                                           })
                                       else
-                                        ok (core.result.Result.Ok
-                                          {
-                                            smem_bytes := val2,
-                                            tmem_columns := val3,
-                                            threads_per_block := 256#u32,
-                                            pv_k := val
-                                          })
+                                        if local_q = 128#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 384#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
                                     | some warpgroups =>
                                       let i2 ← 1#u32 + warpgroups
                                       let threads_per_block ← 128#u32 * i2
@@ -11605,7 +11683,7 @@ def codegen.attention.plan.derive_prefill_resources
                                 then
                                   let i2 ←
                                     codegen.attention.plan.hopper_bwd_consumers
-                                      cfg.walks_keys wide cfg.block_kv
+                                      cfg.walks_keys wide local_q cfg.block_kv
                                   let i3 ← 1#u32 + i2
                                   let threads_per_block ← 128#u32 * i3
                                   ok (core.result.Result.Ok
@@ -11668,23 +11746,33 @@ def codegen.attention.plan.derive_prefill_resources
                                 then
                                   match value_warpgroups with
                                   | none =>
-                                    if local_q = 128#u32
+                                    if local_q = 192#u32
                                     then
                                       ok (core.result.Result.Ok
                                         {
                                           smem_bytes := val2,
                                           tmem_columns := val3,
-                                          threads_per_block := 384#u32,
+                                          threads_per_block := 512#u32,
                                           pv_k := val
                                         })
                                     else
-                                      ok (core.result.Result.Ok
-                                        {
-                                          smem_bytes := val2,
-                                          tmem_columns := val3,
-                                          threads_per_block := 256#u32,
-                                          pv_k := val
-                                        })
+                                      if local_q = 128#u32
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 384#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 256#u32,
+                                            pv_k := val
+                                          })
                                   | some warpgroups =>
                                     let i2 ← 1#u32 + warpgroups
                                     let threads_per_block ← 128#u32 * i2
@@ -11866,61 +11954,33 @@ def codegen.attention.plan.output_delta_resources
                       ok false
                   if b
                   then
-                    if rows <= 32#u32
+                    let tmem_columns ←
+                      codegen.attention.plan.round_tmem_columns rows
+                    ok (core.result.Result.Ok
+                      {
+                        smem_bytes,
+                        tmem_columns,
+                        threads_per_block := 128#u32,
+                        pv_k := rows
+                      })
+                  else
+                    if block_q > 64#u32
                     then
                       ok (core.result.Result.Ok
                         {
                           smem_bytes,
-                          tmem_columns := 32#u32,
-                          threads_per_block := 128#u32,
+                          tmem_columns := 0#u32,
+                          threads_per_block := 256#u32,
                           pv_k := rows
                         })
                     else
-                      if rows <= 64#u32
-                      then
-                        ok (core.result.Result.Ok
-                          {
-                            smem_bytes,
-                            tmem_columns := 64#u32,
-                            threads_per_block := 128#u32,
-                            pv_k := rows
-                          })
-                      else
-                        if rows <= 128#u32
-                        then
-                          ok (core.result.Result.Ok
-                            {
-                              smem_bytes,
-                              tmem_columns := 128#u32,
-                              threads_per_block := 128#u32,
-                              pv_k := rows
-                            })
-                        else
-                          if rows <= 256#u32
-                          then
-                            ok (core.result.Result.Ok
-                              {
-                                smem_bytes,
-                                tmem_columns := 256#u32,
-                                threads_per_block := 128#u32,
-                                pv_k := rows
-                              })
-                          else
-                            ok (core.result.Result.Ok
-                              {
-                                smem_bytes,
-                                tmem_columns := 512#u32,
-                                threads_per_block := 128#u32,
-                                pv_k := rows
-                              })
-                  else
-                    ok (core.result.Result.Ok
-                      {
-                        smem_bytes,
-                        tmem_columns := 0#u32,
-                        threads_per_block := 128#u32,
-                        pv_k := rows
-                      })
+                      ok (core.result.Result.Ok
+                        {
+                          smem_bytes,
+                          tmem_columns := 0#u32,
+                          threads_per_block := 128#u32,
+                          pv_k := rows
+                        })
                 | core.ops.control_flow.ControlFlow.Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     codegen.attention.plan.PrefillResources
@@ -12531,21 +12591,6 @@ def codegen.attention.plan.hopper_takes_parts
   let i ← codegen.attention.plan.value_parts false req.value_dim
   ok (part_ctas < i)
 
-/-- [rime_ptx::codegen::attention::plan::hopper_rows_hold_values]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
-    Visibility: public -/
-def codegen.attention.plan.hopper_rows_hold_values
-  (block_q : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32) :
-  Result Bool
-  := do
-  if block_q <= 64#u32
-  then ok true
-  else
-    let i ← codegen.attention.plan.value_part false value_dim
-    if i <= 128#u32
-    then ok true
-    else ok (block_kv <= 64#u32)
-
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_for_stages]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
 def codegen.attention.plan.pick_prefill_for_stages
@@ -12867,7 +12912,9 @@ def codegen.attention.plan.pick_decode_tile_occupancy
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (stages, block_q, block_kv, res) := val
-    let half_smem ← facts.max_smem_bytes / 2#u32
+    let i ← facts.smem_per_sm / 2#u32
+    let half_smem ←
+      lift (core.num.U32.saturating_sub i facts.reserved_smem_per_cta)
     if tile_req.requested_stages = 0#u32
     then
       if res.smem_bytes > half_smem

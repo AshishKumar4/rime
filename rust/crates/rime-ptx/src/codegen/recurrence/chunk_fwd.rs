@@ -105,7 +105,7 @@ fn emit_head_write_decay(body: &mut Vec<String>, decays: bool, step_exponents: b
 }
 
 /// Loads 8 consecutive per-key-dim exponents (`g[row, col..col+8]`) into `gates[0..8]`.
-fn emit_load_g_pair(
+pub(super) fn emit_load_g_pair(
     body: &mut Vec<String>,
     readout: ChunkReadout,
     row: &str,
@@ -122,7 +122,7 @@ fn emit_load_g_pair(
 
 /// Unpacks `%r_pk0..3` (8 16-bit elements), multiplies element `k` by `scale_reg(k)`, and
 /// repacks into `%r_pk0..3`.
-fn emit_scale_v4_packed(
+pub(super) fn emit_scale_v4_packed(
     body: &mut Vec<String>,
     dtype: MmaDType,
     scale_reg: impl Fn(usize) -> &'static str,
@@ -2152,6 +2152,15 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 let acc = slice_acc_prefix(family, dtype, n);
                 let slice = slice_byte_offset(off, dk_pad, bv * eb, true, core_matrix, eb);
                 emit_rec_bwd_tc_mma_ss(body, family, SLICE, dtype, req.accurate, n, dk_pad, "%r_w_addr", 0, c, dk_pad * eb, false, "%r_h16_addr", slice, dk_pad, bv * eb, true, false, false);
+                // On the final slice (`off + n == bv`, 100% of slices for `bv <= 64`) of a coalesced
+                // `on_values` launch, `%r_w_addr` (`[64, dk_pad]`) is dead after `W @ H_c`: store
+                // scaled `V_new` straight into `%r_u_addr` and unscaled `V_new` into `%r_w_addr` in
+                // one pass, eliminating 2 barriers + the second pack loop and overlapping `VN_V4`
+                // global stores with `K^T @ V_new`.
+                let dual_vn = coalesced_vn && on_values && off + n == bv && dk_pad >= n;
+                if dual_vn {
+                    body.push("bar.sync 0;".into());
+                }
                 for g in 0..(n / 8) {
                     for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
                         let f = g * 4 + ri * 2;
@@ -2188,40 +2197,61 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                             emit_unpack_16_to_f32(body, "%f_tmp", dtype);
                             body.push(format!("sub.f32 {acc}{}, %f_tmp, {acc}{};", f + 1, f + 1));
                             body.push(format!("{pack} %r_pk0, {acc}{}, {acc}{f};", f + 1));
-                            if !coalesced_vn {
-                                emit_row_address(body, "%rd_dst", row, value_rows, "%r_dc", 2);
-                                body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
-                                body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
-                                if on_values {
-                                    for value in [f, f + 1] {
-                                        body.push(format!("mul.f32 {acc}{value}, {acc}{value}, %f_rs{ri};"));
-                                    }
-                                    body.push(format!("{pack} %r_pk0, {acc}{}, {acc}{f};", f + 1));
+                            if dual_vn {
+                                for value in [f, f + 1] {
+                                    body.push(format!("mul.f32 {acc}{value}, {acc}{value}, %f_rs{ri};"));
                                 }
+                                body.push(format!("{pack} %r_pk1, {acc}{}, {acc}{f};", f + 1));
+                                body.push("st.shared.b32 [%r_saddr], %r_pk1;".into());
+                                body.push(format!("add.u32 %r_dc, %r_c2, {};", g * 8));
+                                body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                                emit_tile_addr(body, false, "%r_w_addr", row, "%r_lcb", c, n * 2);
+                                body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+                            } else {
+                                if !coalesced_vn {
+                                    emit_row_address(body, "%rd_dst", row, value_rows, "%r_dc", 2);
+                                    body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
+                                    body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
+                                    if on_values {
+                                        for value in [f, f + 1] {
+                                            body.push(format!("mul.f32 {acc}{value}, {acc}{value}, %f_rs{ri};"));
+                                        }
+                                        body.push(format!("{pack} %r_pk0, {acc}{}, {acc}{f};", f + 1));
+                                    }
+                                }
+                                body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                             }
-                            body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                         }
                     }
                 }
-                body.push("bar.sync 0;".into());
+                let final_u_write = off + n == bv && (!coalesced_vn || !on_values || dual_vn);
+                publish_tiles(body, core_matrix && final_u_write);
                 if coalesced_vn {
-                    // Coalesced 16B `st.global.v4.b32` writeback of unscaled `V_new` from `%r_u_addr`,
-                    // followed (when `on_values`) by scaling the still-live FP32 residual `{acc}*`
-                    // directly so `V_new * exp2(g_last - g_i)` rounds only once.
+                    // Coalesced 16B `st.global.v4.b32` writeback of unscaled `V_new` from `%r_w_addr`
+                    // (`dual_vn`) or `%r_u_addr` (followed when `on_values && !dual_vn` by scaling
+                    // the still-live FP32 residual `{acc}*` once).
                     let off_q = off / 8;
                     let tag = format!("VN_V4_{off}");
                     emit_each_element(body, c, n / 8, THREADS, &tag, |body| {
-                        if off_q > 0 {
+                        let (src_base, src_core, src_pitch) = if dual_vn {
+                            ("%r_w_addr", false, n * 2)
+                        } else {
+                            if off_q > 0 {
+                                body.push(format!("add.u32 %r_lc, %r_lc, {off_q};"));
+                            }
+                            ("%r_u_addr", core_matrix, bv * 2)
+                        };
+                        body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
+                        emit_tile_addr(body, src_core, src_base, "%r_lr", "%r_lcb", c, src_pitch);
+                        body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
+                        if dual_vn && off_q > 0 {
                             body.push(format!("add.u32 %r_lc, %r_lc, {off_q};"));
                         }
-                        body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
-                        emit_tile_addr(body, core_matrix, "%r_u_addr", "%r_lr", "%r_lcb", c, bv * 2);
-                        body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
                         emit_row_address(body, "%rd_dst", "%r_lr", value_rows, "%r_lc", 16);
                         body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
                         body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
                     });
-                    if on_values {
+                    if on_values && !dual_vn {
                         body.push("bar.sync 0;".into());
                         for g in 0..(n / 8) {
                             for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
@@ -2236,7 +2266,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                                 body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                             }
                         }
-                        body.push("bar.sync 0;".into());
+                        publish_tiles(body, core_matrix && off + n == bv);
                     }
                 }
                 off += n;
@@ -2267,6 +2297,45 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 super::chunk_bwd::emit_row_scale_v4_16b(
                     body, core_matrix, dtype, "%r_k_addr", dk, dk_pad * eb, "%f_tmp", "%f_old", "%f_dg",
                 );
+            } else if by_key && eb == 2 && dk.is_multiple_of(8) {
+                // Vectorized 16B `v4.b32` keywise scaling (8 elements/iter, hoisted terminal exponents).
+                let hoist_end = THREADS.is_multiple_of(dk / 8);
+                if hoist_end {
+                    body.push(format!("rem.u32 %r_lc, %r_tid, {};", dk / 8));
+                    body.push("shl.b32 %r_lcb, %r_lc, 3;".into());
+                    emit_load_g_pair(body, ChunkReadout::After, &(c - 1).to_string(), "%r_lcb", dk, uses_tma, &STAGE_F32[0..8]);
+                }
+                emit_each_element(body, c, dk / 8, THREADS, "KD_V4", |body| {
+                    body.push("shl.b32 %r_lcb, %r_lc, 3;".into());
+                    if !hoist_end {
+                        emit_load_g_pair(body, ChunkReadout::After, &(c - 1).to_string(), "%r_lcb", dk, uses_tma, &STAGE_F32[0..8]);
+                    }
+                    emit_load_g_pair(body, ChunkReadout::After, "%r_lr", "%r_lcb", dk, uses_tma, &STAGE_F32[8..16]);
+                    if gated {
+                        body.push("shl.b32 %r_soff, %r_lr, 2;".into());
+                        body.push("add.u32 %r_saddr, %r_b_addr, %r_soff;".into());
+                        body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
+                    }
+                    if documents {
+                        emit_last_document(body, "%p_doc", "%r_lr");
+                    }
+                    for k in 0..8usize {
+                        let r = STAGE_F32[8 + k];
+                        body.push(format!("sub.f32 {r}, {}, {r};", STAGE_F32[k]));
+                        emit_exp2_f32(body, r, r, req.accurate);
+                        if gated {
+                            body.push(format!("mul.f32 {r}, {r}, %f_gi;"));
+                        }
+                        if documents {
+                            body.push(format!("selp.f32 {r}, {r}, 0f00000000, %p_doc;"));
+                        }
+                    }
+                    body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
+                    emit_tile_addr(body, core_matrix, "%r_k_addr", "%r_lr", "%r_lcb", c, dk_pad * 2);
+                    body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
+                    emit_scale_v4_packed(body, dtype, |k| STAGE_F32[8 + k]);
+                    body.push("st.shared.v4.b32 [%r_saddr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+                });
             } else {
                 let hoist_end = by_key && THREADS.is_multiple_of(dk / 4);
                 if hoist_end {
@@ -2326,8 +2395,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     }
                 });
             }
+            publish_tiles(body, core_matrix);
         }
-        publish_tiles(body, core_matrix);
 
         // 4. The state and its adjoint have the same fragment layout. Nothing in the step rewrites the keys or
         //    `V_new` the products read: the ring's release of the slot orders them before its refill.
