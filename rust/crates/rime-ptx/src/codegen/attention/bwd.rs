@@ -7245,7 +7245,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         "bra L_PK64_COMP_LOOP;".into(),
         "L_PK64_EPILOGUE:".into(),
         "setp.ne.u32 %p_role, %r_turn, 0;".into(),
-        "@%p_role bra L_PK64_ROLE_EXIT;".into(),
+        "@%p_role bra L_PK64_WG1_EXIT;".into(),
         "setp.gt.u32 %p_acc_kv, %r_tiles, 0;".into(),
         "@!%p_acc_kv bra L_PK64_NO_WAIT_DK;".into(),
         format!("add.u32 %r_bar, %r_smem32, {dk_done_bar};"),
@@ -7257,6 +7257,13 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     ]);
     emit_gradient_bases(&mut body, spec);
     emit_pair_dkv_epilogue_and_dealloc(&mut body, spec, tmem_columns, true, "PK64");
+    body.extend([
+        "L_PK64_WG1_EXIT:".into(),
+        "tcgen05.fence::before_thread_sync;".into(),
+        "barrier.cluster.arrive.release.aligned;".into(),
+        "barrier.cluster.wait.acquire.aligned;".into(),
+        "ret;".into(),
+    ]);
 
     let mut preds = vec![
         "%p_w0", "%p_l0", "%p_role", "%p_alloc", "%p_leader", "%p_mma", "%p_done", "%p_wrap",
