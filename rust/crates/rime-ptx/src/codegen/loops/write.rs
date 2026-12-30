@@ -570,20 +570,22 @@ pub(super) const fn live_half_regs(ty: Ty) -> u64 {
     }
 }
 
-/// Whether each node of `part` depends transitively on `Node::Held` (including via `Atom::Start`
-/// in load/count indices), so pre-issuing it ahead of `fold_once` would read a stale accumulator.
-fn depends_on_held(part: &Part) -> Vec<bool> {
+/// Whether each node of `part` depends transitively on `Node::Held(h)` with `h >= min_held`
+/// (including via `Atom::Start` in load/count indices), so pre-issuing it ahead of `fold_once`
+/// would read an active stage accumulator updated by earlier turns.
+fn depends_on_held_from(part: &Part, min_held: usize) -> Vec<bool> {
     let mut dep = vec![false; part.nodes.len()];
     for (nth, node) in part.nodes.iter().enumerate() {
-        dep[nth] = matches!(node, Node::Held(_)) || operands(node).into_iter().any(|op| dep[op]);
+        dep[nth] = matches!(*node, Node::Held(h) if h >= min_held)
+            || operands(node).into_iter().any(|op| dep[op]);
     }
     dep
 }
 
-/// Live fold loads eligible for pre-issue ahead of `fold_once` (excluding `Node::Held`-dependent
-/// loads whose addresses depend on the accumulator updated by earlier turns).
-fn fold_preissue_loads(part: &Part, fold: &Fold, needs: &[Needs], held_dep: &[bool]) -> Vec<usize> {
-    let reached = part.reached(&fold.next);
+/// Live fold loads for `roots` eligible for pre-issue ahead of `fold_once` (excluding active-stage
+/// `Node::Held`-dependent loads whose addresses depend on an accumulator updated by earlier turns).
+fn fold_preissue_loads_for(part: &Part, roots: &[usize], needs: &[Needs], held_dep: &[bool]) -> Vec<usize> {
+    let reached = part.reached(roots);
     (0..part.nodes.len())
         .filter(|&nth| {
             reached[nth]
@@ -650,10 +652,18 @@ fn paired_sincos(part: &Part, uses: &[u32]) -> Vec<bool> {
     mask.into_iter().map(|m| m == 3).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheMode {
+    RecordFold,
+    ReplayFold,
+    ReplayThen,
+}
+
 /// Register cache carrying unrolled warp-fold loads (1-D or flattened multi-dim full-warp turns
-/// plus optional partial-warp tail turn) into a matching unrolled `then` epilogue (e.g.
-/// `D = 64..1024` BF16 including `192/384/640/896`, `D = 64..512` F32, or `[4, 64] <-> [256]`)
-/// so shared inputs are read from HBM once within the target SM's occupancy register budget.
+/// plus optional partial-warp tail turn) from stage 0 into later fold stages and/or a matching
+/// unrolled `then` epilogue (e.g. 1-launch Softmax `max -> sum_exp -> div`, LayerNorm
+/// `mean -> var -> norm`, or `[4, 64] <-> [256]`) so shared inputs are read from HBM once within
+/// the target SM's occupancy register budget.
 struct FoldCache {
     fold_first: usize,
     fold_len: usize,
@@ -665,8 +675,9 @@ struct FoldCache {
     full_turns: u64,
     tail_lanes: u64,
     turn: u64,
-    recording: bool,
+    mode: CacheMode,
     preissue_fold: bool,
+    preissue_replay: bool,
     preissue_then: bool,
     cached_half_regs: u64,
     allowed: HashSet<(usize, Index)>,
@@ -713,11 +724,10 @@ fn canonicalize_flat_index(
 }
 
 impl FoldCache {
-    fn canonicalize(&self, at: &Index, recording: bool) -> Index {
-        let (start, len, map) = if recording {
-            (self.fold_first, self.fold_len, &self.fold_map)
-        } else {
-            (self.then_first, self.then_len, &self.then_map)
+    fn canonicalize(&self, at: &Index) -> Index {
+        let (start, len, map) = match self.mode {
+            CacheMode::RecordFold | CacheMode::ReplayFold => (self.fold_first, self.fold_len, &self.fold_map),
+            CacheMode::ReplayThen => (self.then_first, self.then_len, &self.then_map),
         };
         canonicalize_flat_index(at, start, len, map, &self.flat_extents)
     }
@@ -967,7 +977,9 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     let turns = loops.parts.iter().zip(&shares).map(|(part, shares)| {
         let folds = part.fold.as_ref().map_or(0, |fold| {
             let then = if fold.then.is_empty() { 0 } else { product(&fold.then) };
-            product(&fold.dims).saturating_add(then)
+            product(&fold.dims)
+                .saturating_mul(fold.stage_count() as u64)
+                .saturating_add(then)
         });
         let combined = part.stores.iter().filter(|store| store.by.is_some() && !store.unique).count() as u64;
         shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
@@ -1379,9 +1391,13 @@ impl<'a> Body<'a> {
         let part = self.part;
         self.known.push(HashMap::new());
         if let Some(fold) = &part.fold {
-            let (banks, sums) = self.fold_start(fold, count);
-            self.fold_turns(fold, (&banks, &sums), count, lanes);
-            self.fold_end(fold, &banks, sums);
+            let stages = fold.stage_ranges().expect("validated fold stages");
+            self.held = vec![Vec::new(); fold.inits.len()];
+            for stage in stages {
+                let (banks, sums) = self.fold_start(fold, stage.clone(), count);
+                self.fold_turns(fold, stage.clone(), (&banks, &sums), count, lanes);
+                self.fold_end(fold, stage, &banks, sums);
+            }
         }
         self.stores(count, None);
         self.known.pop();
@@ -1393,9 +1409,9 @@ impl<'a> Body<'a> {
         steps.saturating_mul(live_half_regs(self.types[nth]))
     }
 
-    /// Builds a [`FoldCache`] and its active vector width when `fold` and `then` have equal total
-    /// element counts (`1-D` or flattened multi-dim, e.g. `[4, 64] <-> [256]`) with innermost dims
-    /// aligned to `cache_lanes`, and whose live cached registers fit within the SM's register budget.
+    /// Builds a [`FoldCache`] and its active vector width when stage 0 loads can be reused by
+    /// later fold stages and/or a matching `then` epilogue (`1-D` or flattened multi-dim) within
+    /// the SM's register budget.
     fn plan_fold_cache(
         &self,
         fold: &Fold,
@@ -1403,33 +1419,36 @@ impl<'a> Body<'a> {
         (lanes, then_lanes): (u64, u64),
     ) -> Option<(FoldCache, u64)> {
         let part = self.part;
+        let stages = fold.stage_ranges().ok()?;
+        let has_then = !then_roots.is_empty() && !fold.then.is_empty();
+        if !has_then && stages.len() <= 1 {
+            return None;
+        }
         let fold_len = fold.dims.len();
         let then_len = fold.then.len();
-        if fold_len == 0 || then_len == 0 {
+        if fold_len == 0 {
             return None;
         }
         let extent = fold.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
-        let then_extent = fold.then.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
-        if extent == 0 || extent != then_extent || then_lanes <= 1 {
+        if extent == 0 {
             return None;
+        }
+        if has_then {
+            let then_extent = fold.then.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+            if then_extent != extent {
+                return None;
+            }
         }
         let fold_first = part.dims.len();
         let fold_axis = fold_first + fold_len - 1;
-        let then_axis = then_first + then_len - 1;
         if self.folds && self.axis != Some(fold_axis) {
             return None;
         }
         let fold_inner = *fold.dims.last()?;
-        let then_inner = *fold.then.last()?;
-        let cache_lanes = if lanes > 1 && lanes == then_lanes {
-            lanes
-        } else if fold_len > 1 && then_lanes > lanes && fold_inner.is_multiple_of(then_lanes) {
-            // For multi-dim folds (e.g. `[4, 64]`), `fold_along_width` balances against `fold_inner`
-            // alone whereas flattened `FoldCache` spreads all `extent` elements across the warp;
-            // upgrade `fold_lanes` to `then_lanes` when the live fold loads support it.
+        let raw_fold_width = || {
             let reached = part.reached(&fold.next);
             let raw_needs = needs_of(part, Some(fold_axis), true, 1);
-            let width = aligned_vector_width(
+            aligned_vector_width(
                 part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
                     Node::Load { input, at } => Some((at, self.loops.inputs[*input].ty.bytes())),
                     _ => None,
@@ -1437,12 +1456,34 @@ impl<'a> Body<'a> {
                 std::iter::empty(),
                 (fold_axis, fold_inner),
                 (&self.extents, &raw_needs),
-            );
-            if width >= then_lanes { then_lanes } else { return None }
+            )
+        };
+        let target_lanes = if has_then {
+            then_lanes
+        } else if lanes > 1 {
+            lanes
+        } else if fold_len > 1 {
+            warp_balanced_lanes(raw_fold_width(), extent)
         } else {
             return None;
         };
-        if !fold_inner.is_multiple_of(cache_lanes) || !then_inner.is_multiple_of(cache_lanes) {
+        if target_lanes <= 1 {
+            return None;
+        }
+        let cache_lanes = if lanes > 1 && lanes == target_lanes {
+            lanes
+        } else if fold_len > 1 && target_lanes > lanes && fold_inner.is_multiple_of(target_lanes) {
+            // For multi-dim folds (e.g. `[4, 64]`, `[8, 32]`), `fold_along_width` balances against
+            // `fold_inner` alone whereas flattened `FoldCache` spreads all `extent` elements across
+            // the warp; upgrade `fold_lanes` when the live fold loads support it.
+            if raw_fold_width() >= target_lanes { target_lanes } else { return None }
+        } else {
+            return None;
+        };
+        if !fold_inner.is_multiple_of(cache_lanes) {
+            return None;
+        }
+        if has_then && !fold.then.last()?.is_multiple_of(cache_lanes) {
             return None;
         }
         let whole = extent / cache_lanes;
@@ -1451,8 +1492,6 @@ impl<'a> Body<'a> {
         let total_turns = full_turns + u64::from(tail_lanes > 0);
         let reg_budget = self.fold_reg_budget;
         let fold_needs = needs_of(part, Some(fold_axis), true, cache_lanes);
-        let then_needs = needs_of(part, Some(then_axis), false, cache_lanes);
-        let held_dep = depends_on_held(part);
         let mut mutated_in_place = vec![false; self.loops.inputs.len()];
         for &(out, inp) in &self.loops.in_place {
             if part.stores.iter().any(|s| s.output == out) {
@@ -1463,12 +1502,16 @@ impl<'a> Body<'a> {
         flat_extents.extend_from_slice(&part.dims);
         flat_extents.push(extent);
         let fold_map = chained_unravel(fold_first, &fold.dims, &flat_extents);
-        let then_map = chained_unravel(fold_first, &fold.then, &flat_extents);
-        let fold_loads = fold_preissue_loads(part, fold, &fold_needs, &held_dep);
-        let then_loads = then_preissue_loads(part, then_roots, &then_needs);
+        let then_map = if has_then {
+            chained_unravel(fold_first, &fold.then, &flat_extents)
+        } else {
+            Vec::new()
+        };
+        let stage0_held = depends_on_held_from(part, stages[0].start);
+        let stage0_loads = fold_preissue_loads_for(part, &fold.next[stages[0].clone()], &fold_needs, &stage0_held);
         let mut fold_preissue_half_regs = 0u64;
         let mut cacheable: HashMap<(usize, Index, bool), u64> = HashMap::new();
-        for &nth in &fold_loads {
+        for &nth in &stage0_loads {
             let per_turn = self.load_half_regs(nth, &fold_needs, cache_lanes);
             fold_preissue_half_regs =
                 fold_preissue_half_regs.saturating_add(full_turns.saturating_mul(per_turn));
@@ -1483,22 +1526,45 @@ impl<'a> Body<'a> {
         }
         let mut allowed: HashSet<(usize, Index)> = HashSet::new();
         let mut allowed_costs: HashMap<(usize, Index), u64> = HashMap::new();
-        let mut uncached_then_half_regs = 0u64;
-        for &nth in &then_loads {
-            if let Node::Load { input, at } = &part.nodes[nth] {
-                let canon = canonicalize_flat_index(at, then_first, then_len, &then_map, &flat_extents);
-                if !at.depends(&|atom| matches!(atom, Atom::Start(..)))
-                    && let Some(&per_turn) = cacheable.get(&(*input, canon.clone(), then_needs[nth].axis))
-                {
-                    allowed.insert((*input, canon.clone()));
-                    allowed_costs.entry((*input, canon)).or_insert(per_turn);
-                } else {
-                    let per_turn = self.load_half_regs(nth, &then_needs, cache_lanes);
-                    uncached_then_half_regs =
-                        uncached_then_half_regs.saturating_add(full_turns.saturating_mul(per_turn));
+        let mut collect_consumer_uncached = |loads: &[usize],
+                                             needs: &[Needs],
+                                             start: usize,
+                                             len: usize,
+                                             map: &[Index]|
+         -> u64 {
+            let mut uncached = 0u64;
+            for &nth in loads {
+                if let Node::Load { input, at } = &part.nodes[nth] {
+                    let canon = canonicalize_flat_index(at, start, len, map, &flat_extents);
+                    if !at.depends(&|atom| matches!(atom, Atom::Start(..)))
+                        && let Some(&per_turn) = cacheable.get(&(*input, canon.clone(), needs[nth].axis))
+                    {
+                        allowed.insert((*input, canon.clone()));
+                        allowed_costs.entry((*input, canon)).or_insert(per_turn);
+                    } else {
+                        let per_turn = self.load_half_regs(nth, needs, cache_lanes);
+                        uncached = uncached.saturating_add(full_turns.saturating_mul(per_turn));
+                    }
                 }
             }
+            uncached
+        };
+        let mut max_replay_uncached_half_regs = 0u64;
+        for stage in &stages[1..] {
+            let stage_held = depends_on_held_from(part, stage.start);
+            let stage_loads = fold_preissue_loads_for(part, &fold.next[stage.clone()], &fold_needs, &stage_held);
+            let stage_uncached =
+                collect_consumer_uncached(&stage_loads, &fold_needs, fold_first, fold_len, &fold_map);
+            max_replay_uncached_half_regs = max_replay_uncached_half_regs.max(stage_uncached);
         }
+        let uncached_then_half_regs = if has_then {
+            let then_axis = then_first + then_len - 1;
+            let then_needs = needs_of(part, Some(then_axis), false, cache_lanes);
+            let then_loads = then_preissue_loads(part, then_roots, &then_needs);
+            collect_consumer_uncached(&then_loads, &then_needs, then_first, then_len, &then_map)
+        } else {
+            0
+        };
         let cached_half_regs: u64 = allowed
             .iter()
             .map(|key| total_turns.saturating_mul(allowed_costs[key]))
@@ -1508,7 +1574,12 @@ impl<'a> Body<'a> {
             return None;
         }
         let preissue_fold = full_turns > 1 && full_turns <= AHEAD && fold_preissue_half_regs.div_ceil(2) <= reg_budget;
-        let preissue_then = full_turns > 1
+        let preissue_replay = full_turns > 1
+            && full_turns <= AHEAD
+            && max_replay_uncached_half_regs > 0
+            && cached_half_regs.saturating_add(max_replay_uncached_half_regs).div_ceil(2) <= reg_budget;
+        let preissue_then = has_then
+            && full_turns > 1
             && full_turns <= AHEAD
             && self.loops.in_place.is_empty()
             && cached_half_regs.saturating_add(uncached_then_half_regs).div_ceil(2) <= reg_budget;
@@ -1524,8 +1595,9 @@ impl<'a> Body<'a> {
                 full_turns,
                 tail_lanes,
                 turn: 0,
-                recording: true,
+                mode: CacheMode::RecordFold,
                 preissue_fold,
+                preissue_replay,
                 preissue_then,
                 cached_half_regs,
                 allowed,
@@ -1566,53 +1638,111 @@ impl<'a> Body<'a> {
     /// full-warp vector passes (`1..=AHEAD` turns within the target SM's occupancy register budget), caches shared
     /// fold-loaded input registers directly into the aligned `then` pass while sharing one `fold_end` (`shfl.sync`).
     fn try_plan_fold_cache(&self, fold: &Fold, lanes: u64) -> Option<(FoldCache, u64)> {
-        if fold.then.is_empty() {
-            return None;
-        }
         let part = self.part;
+        let (_, then_first) = zones(part);
         let turns: Vec<bool> = part.stores.iter().map(|store| self.turns(store)).collect();
-        if !turns.contains(&true) {
+        let has_then = !fold.then.is_empty() && turns.contains(&true);
+        if !has_then && fold.stage_count() <= 1 {
             return None;
         }
-        let ends = |(_, store): (usize, &Store)| [Some(store.of), store.when].into_iter().flatten();
-        let then_roots: Vec<usize> = part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]).flat_map(ends).collect();
-        let (_, then_first) = zones(part);
-        let then_lanes = self.then_lanes((&fold.then, then_first), &then_roots, &turns);
+        let (then_roots, then_lanes) = if has_then {
+            let ends = |(_, store): (usize, &Store)| [Some(store.of), store.when].into_iter().flatten();
+            let roots: Vec<usize> = part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]).flat_map(ends).collect();
+            let tl = self.then_lanes((&fold.then, then_first), &roots, &turns);
+            (roots, tl)
+        } else {
+            (Vec::new(), lanes)
+        };
         self.plan_fold_cache(fold, (&then_roots, then_first), (lanes, then_lanes))
     }
 
     fn shared_steps(&mut self, fold: &'a Fold, lanes: u64, preplanned: Option<(FoldCache, u64)>) {
         let part = self.part;
+        let stages = fold.stage_ranges().expect("validated fold stages");
         self.known.push(HashMap::new());
-        let (banks, sums) = self.fold_start(fold, 1);
-        let before = self.known.clone();
+        self.held = vec![Vec::new(); fold.inits.len()];
         let (fold_lanes, planned_cache) = match preplanned.or_else(|| self.try_plan_fold_cache(fold, lanes)) {
             Some((cache, cache_lanes)) => (cache_lanes, Some(cache)),
             None => (lanes, None),
         };
         let (scalars, done) = (self.out.label(), self.out.label());
+        if stages.len() == 1 {
+            let stage = stages[0].clone();
+            let (banks, sums) = self.fold_start(fold, stage.clone(), 1);
+            let before = self.known.clone();
+            self.branch_if_unaligned(&scalars);
+            self.vectors = true;
+            self.lanes = fold_lanes;
+            self.needs = needs_of(part, self.axis, true, fold_lanes);
+            self.fold_cache = planned_cache;
+            self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, fold_lanes);
+            let mut cache = self.fold_cache.take();
+            self.out.put(format!("bra {done};"));
+            self.out.put(format!("{scalars}:"));
+            self.known.clone_from(&before);
+            self.vectors = false;
+            self.lanes = 1;
+            self.needs = needs_of(part, self.axis, true, 1);
+            self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, 1);
+            if let Some(cache) = &cache {
+                self.zero_init_fold_cache(cache, None);
+            }
+            self.out.put(format!("{done}:"));
+            self.known = before;
+            self.fold_end(fold, stage, &banks, sums);
+            if let Some(cache) = &mut cache {
+                cache.mode = CacheMode::ReplayThen;
+                cache.turn = 0;
+            }
+            self.stores(1, cache);
+            self.known.pop();
+            return;
+        }
+        let before = self.known.clone();
         self.branch_if_unaligned(&scalars);
         self.vectors = true;
         self.lanes = fold_lanes;
         self.needs = needs_of(part, self.axis, true, fold_lanes);
         self.fold_cache = planned_cache;
-        self.fold_turns(fold, (&banks, &sums), 1, fold_lanes);
+        let mut stage_banks: Vec<Bank> = Vec::with_capacity(fold.inits.len());
+        let mut stage_regs: Vec<Vec<String>> = vec![Vec::new(); fold.inits.len()];
+        for (s, stage) in stages.iter().enumerate() {
+            if let Some(cache) = &mut self.fold_cache {
+                cache.mode = if s == 0 { CacheMode::RecordFold } else { CacheMode::ReplayFold };
+                cache.turn = 0;
+            }
+            let (banks, sums) = self.fold_start(fold, stage.clone(), 1);
+            stage_banks.extend_from_slice(&banks);
+            self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, fold_lanes);
+            self.fold_end(fold, stage.clone(), &banks, sums);
+            for h in stage.clone() {
+                stage_regs[h].clone_from(&self.held[h]);
+            }
+        }
         let mut cache = self.fold_cache.take();
         self.out.put(format!("bra {done};"));
         self.out.put(format!("{scalars}:"));
         self.known.clone_from(&before);
+        self.held = vec![Vec::new(); fold.inits.len()];
         self.vectors = false;
         self.lanes = 1;
         self.needs = needs_of(part, self.axis, true, 1);
-        self.fold_turns(fold, (&banks, &sums), 1, 1);
+        for stage in &stages {
+            let (banks, sums) = self.fold_start(fold, stage.clone(), 1);
+            self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, 1);
+            self.fold_end(fold, stage.clone(), &banks, sums);
+        }
+        for (h, (dst, src)) in stage_regs.iter().zip(&self.held).enumerate() {
+            self.set(stage_banks[h], &dst[0], &src[0]);
+        }
         if let Some(cache) = &cache {
             self.zero_init_fold_cache(cache, None);
         }
         self.out.put(format!("{done}:"));
         self.known = before;
-        self.fold_end(fold, &banks, sums);
+        self.held = stage_regs;
         if let Some(cache) = &mut cache {
-            cache.recording = false;
+            cache.mode = CacheMode::ReplayThen;
             cache.turn = 0;
         }
         self.stores(1, cache);
@@ -1855,7 +1985,7 @@ impl<'a> Body<'a> {
         let cached = self
             .fold_cache
             .as_ref()
-            .filter(|c| !c.recording && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
+            .filter(|c| c.mode == CacheMode::ReplayThen && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
             .map(|c| (c.full_turns, c.tail_lanes, c.preissue_then));
         if let Some((full_turns, tail_lanes, preissue)) = cached {
             let stride = WARP * lanes;
@@ -2034,28 +2164,33 @@ impl<'a> Body<'a> {
 
     // --- folds --------------------------------------------------------------------------------
 
-    /// What the fold needs that no turn of it changes, and the registers of what it holds, by its bank and by step of
-    /// the vector, with what it starts from.
-    fn fold_start(&mut self, fold: &'a Fold, count: u64) -> (Vec<Bank>, Vec<Vec<String>>) {
-        self.before_loop(&fold.next, count);
-        let banks: Vec<Bank> = fold.inits.iter().map(|init| Bank::of(self.types[*init])).collect();
+    /// What stage `stage` of `fold` needs that no turn of it changes, and the registers of what it
+    /// holds, by its bank and by step of the vector, with what it starts from.
+    fn fold_start(&mut self, fold: &'a Fold, stage: std::ops::Range<usize>, count: u64) -> (Vec<Bank>, Vec<Vec<String>>) {
+        self.before_loop(&fold.next[stage.clone()], stage.start, count);
+        let banks: Vec<Bank> = fold.inits[stage.clone()].iter().map(|init| Bank::of(self.types[*init])).collect();
         let mut sums: Vec<Vec<String>> = Vec::with_capacity(banks.len());
-        for (init, bank) in fold.inits.iter().zip(&banks) {
+        for (init, bank) in fold.inits[stage.clone()].iter().zip(&banks) {
             let each = (0..count).map(|step| {
                 let init = self.node(*init, step);
                 self.copy(*bank, &init)
             });
             sums.push(each.collect());
         }
+        for (k, sum) in sums.iter().enumerate() {
+            self.held[stage.start + k].clone_from(sum);
+        }
         (banks, sums)
     }
 
-    /// What the fold holds once its threads have joined their shares, where a warp's do.
-    fn fold_end(&mut self, fold: &'a Fold, banks: &[Bank], sums: Vec<Vec<String>>) {
+    /// What stage `stage` of `fold` holds once its threads have joined their shares, where a warp's do.
+    fn fold_end(&mut self, fold: &'a Fold, stage: std::ops::Range<usize>, banks: &[Bank], sums: Vec<Vec<String>>) {
         if self.warp.is_some() {
-            self.join(fold, banks, &sums);
+            self.join(fold, stage.clone(), banks, &sums);
         }
-        self.held = sums;
+        for (k, sum) in sums.into_iter().enumerate() {
+            self.held[stage.start + k] = sum;
+        }
     }
 
     /// The counters of the dimensions after the fold, those from `first` on of extents `then`, where turn `at` of all
@@ -2206,11 +2341,20 @@ impl<'a> Body<'a> {
         });
     }
 
-    /// The turns of the fold, into `sums`, for `count` steps along the part's own dimensions, in vectors of `lanes`
-    /// along its axis where that is the fold's.
-    fn fold_turns(&mut self, fold: &'a Fold, (banks, sums): (&[Bank], &[Vec<String>]), count: u64, lanes: u64) {
+    /// The turns of stage `stage` of `fold`, into `sums`, for `count` steps along the part's own
+    /// dimensions, in vectors of `lanes` along its axis where that is the fold's.
+    fn fold_turns(
+        &mut self,
+        fold: &'a Fold,
+        stage: std::ops::Range<usize>,
+        (banks, sums): (&[Bank], &[Vec<String>]),
+        count: u64,
+        lanes: u64,
+    ) {
         let own = self.part.dims.len();
-        self.held = sums.to_vec();
+        for (k, sum) in sums.iter().enumerate() {
+            self.held[stage.start + k].clone_from(sum);
+        }
         let lane = self.warp.as_ref().map(|warp| warp.lane.clone());
         if self.folds
             && let Some(lane) = &lane
@@ -2221,9 +2365,16 @@ impl<'a> Body<'a> {
             let cached = self
                 .fold_cache
                 .as_ref()
-                .filter(|c| c.recording && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
-                .map(|c| (c.full_turns, c.tail_lanes, c.preissue_fold));
-            if let Some((full_turns, tail_lanes, preissue)) = cached {
+                .filter(|c| {
+                    matches!(c.mode, CacheMode::RecordFold | CacheMode::ReplayFold)
+                        && rest == 0
+                        && whole == c.full_turns * WARP + c.tail_lanes
+                })
+                .map(|c| {
+                    let pre = if c.mode == CacheMode::RecordFold { c.preissue_fold } else { c.preissue_replay };
+                    (c.mode == CacheMode::RecordFold, c.full_turns, c.tail_lanes, pre)
+                });
+            if let Some((recording, full_turns, tail_lanes, preissue)) = cached {
                 let start = self.index_op("mul.lo", &[lane, &lanes.to_string()]);
                 let at = self.copy(self.bank(), &start);
                 let stride = WARP * lanes;
@@ -2233,15 +2384,16 @@ impl<'a> Body<'a> {
                     }
                     self.then_counters((&fold.dims, own), &at);
                     self.known.push(HashMap::new());
-                    self.fold_once(fold, banks, sums, lanes);
+                    self.fold_once(fold, stage.clone(), banks, sums, lanes);
                     self.known.pop();
                 } else if full_turns > 1 {
                     let ats = self.turn_offsets(&at, stride, full_turns);
-                    self.fold_unrolled_turns(fold, (banks, sums), own, (&ats, stride), lanes, preissue);
+                    self.fold_unrolled_turns(fold, stage.clone(), (banks, sums), own, (&ats, stride), lanes, preissue);
                 }
                 if tail_lanes > 0 {
-                    let (else_tail, done_tail) = (self.out.label(), self.out.label());
-                    self.leave_unless_below(lane, tail_lanes, &else_tail);
+                    let done_tail = self.out.label();
+                    let else_tail = recording.then(|| self.out.label());
+                    self.leave_unless_below(lane, tail_lanes, else_tail.as_deref().unwrap_or(&done_tail));
                     if let Some(cache) = &mut self.fold_cache {
                         cache.turn = full_turns;
                     }
@@ -2252,13 +2404,15 @@ impl<'a> Body<'a> {
                     };
                     self.then_counters((&fold.dims, own), &tail_at);
                     self.known.push(HashMap::new());
-                    self.fold_once(fold, banks, sums, lanes);
+                    self.fold_once(fold, stage.clone(), banks, sums, lanes);
                     self.known.pop();
-                    self.out.put(format!("bra {done_tail};"));
-                    self.out.put(format!("{else_tail}:"));
-                    if let Some(cache) = self.fold_cache.take() {
-                        self.zero_init_fold_cache(&cache, Some(full_turns));
-                        self.fold_cache = Some(cache);
+                    if let Some(else_tail) = else_tail {
+                        self.out.put(format!("bra {done_tail};"));
+                        self.out.put(format!("{else_tail}:"));
+                        if let Some(cache) = self.fold_cache.take() {
+                            self.zero_init_fold_cache(&cache, Some(full_turns));
+                            self.fold_cache = Some(cache);
+                        }
                     }
                     self.out.put(format!("{done_tail}:"));
                 }
@@ -2289,7 +2443,7 @@ impl<'a> Body<'a> {
             open.push((at, again, *extent, by, past));
         }
         match last {
-            None => self.fold_once(fold, banks, sums, count),
+            None => self.fold_once(fold, stage.clone(), banks, sums, count),
             Some(extent) => {
                 let by = if self.folds { lanes } else { 1 };
                 let (whole, rest) = (extent / by, extent % by);
@@ -2307,17 +2461,17 @@ impl<'a> Body<'a> {
                                 self.leave_unless_below(&at, whole * by, &label);
                                 label
                             });
-                            self.fold_once(fold, banks, sums, steps);
+                            self.fold_once(fold, stage.clone(), banks, sums, steps);
                             if let Some(past) = past {
                                 self.out.put(format!("{past}:"));
                             }
                         } else {
-                            self.turns_ahead(fold, (banks, sums), (&at, axis), (WARP * by, whole * by), steps);
+                            self.turns_ahead(fold, stage.clone(), (banks, sums), (&at, axis), (WARP * by, whole * by), steps);
                             self.counters[axis].clone_from(&at);
                             let (again, past) = (self.out.label(), self.out.label());
                             self.leave_unless_below(&at, whole * by, &past);
                             self.out.put(format!("{again}:"));
-                            self.fold_once(fold, banks, sums, steps);
+                            self.fold_once(fold, stage.clone(), banks, sums, steps);
                             self.out.put(format!("add.u{bits} {at}, {at}, {};", WARP * by));
                             let more = self.below(&at, whole * by);
                             self.out.put(format!("@{more} bra {again};"));
@@ -2333,7 +2487,7 @@ impl<'a> Body<'a> {
                                 std::mem::replace(&mut self.lanes, 1),
                             );
                             let saved_needs = std::mem::replace(&mut self.needs, needs_of(self.part, self.axis, true, 1));
-                            self.fold_once(fold, banks, sums, 1);
+                            self.fold_once(fold, stage.clone(), banks, sums, 1);
                             (self.vectors, self.lanes, self.needs) = (vectors, saved_lanes, saved_needs);
                             self.out.put(format!("{past}:"));
                         }
@@ -2343,12 +2497,12 @@ impl<'a> Body<'a> {
                         self.counters[axis].clone_from(&at);
                         // A thread that folds by itself, beside others that read beside it, waits for each turn's
                         // loads as a warp's thread does.
-                        self.turns_ahead(fold, (banks, sums), (&at, axis), (by, whole * by), steps);
+                        self.turns_ahead(fold, stage.clone(), (banks, sums), (&at, axis), (by, whole * by), steps);
                         self.counters[axis].clone_from(&at);
                         let (again, past) = (self.out.label(), self.out.label());
                         self.leave_unless_below(&at, whole * by, &past);
                         self.out.put(format!("{again}:"));
-                        self.fold_once(fold, banks, sums, steps);
+                        self.fold_once(fold, stage.clone(), banks, sums, steps);
                         self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
                         let more = self.below(&at, whole * by);
                         self.out.put(format!("@{more} bra {again};"));
@@ -2356,7 +2510,7 @@ impl<'a> Body<'a> {
                         if rest > 0 {
                             // The counter is where the last vector ended.
                             self.vectors = false;
-                            self.fold_once(fold, banks, sums, rest);
+                            self.fold_once(fold, stage, banks, sums, rest);
                             self.vectors = true;
                         }
                     }
@@ -2378,6 +2532,7 @@ impl<'a> Body<'a> {
     fn fold_unrolled_turns(
         &mut self,
         fold: &'a Fold,
+        stage: std::ops::Range<usize>,
         (banks, sums): (&[Bank], &[Vec<String>]),
         axis_or_first: usize,
         (ats, stride): (&[String], u64),
@@ -2386,10 +2541,10 @@ impl<'a> Body<'a> {
     ) {
         let part = self.part;
         let loads = preissue.then(|| {
-            let held_dep = depends_on_held(part);
-            fold_preissue_loads(part, fold, &self.needs, &held_dep)
+            let held_dep = depends_on_held_from(part, stage.start);
+            fold_preissue_loads_for(part, &fold.next[stage.clone()], &self.needs, &held_dep)
         });
-        let flatten = self.fold_cache.as_ref().is_some_and(|c| c.recording) && fold.dims.len() > 1;
+        let flatten = self.fold_cache.is_some() && fold.dims.len() > 1;
         let unroll_stride = (!flatten).then_some((axis_or_first, stride));
         self.unrolled_turns(
             ats,
@@ -2402,50 +2557,51 @@ impl<'a> Body<'a> {
                     this.counters[axis_or_first].clone_from(turn_at);
                 }
             },
-            |this| this.fold_once(fold, banks, sums, steps),
+            |this| this.fold_once(fold, stage.clone(), banks, sums, steps),
         );
     }
 
-    /// Turns of `fold` [`AHEAD`] at a time, while that many are left before `end`, from the counter `at` of dimension
-    /// `axis` on by `stride`, for `steps` steps each: the loads of all of them first, so that they are in flight
-    /// together, then each turn in order, so that what the fold comes to is as one at a time makes it. Its turns are
-    /// each a load's wait otherwise, which a thread of a fold shared by a warp, of few rows, has nothing to hide behind.
+    /// Turns of stage `stage` of `fold` [`AHEAD`] at a time, while that many are left before `end`,
+    /// from the counter `at` of dimension `axis` on by `stride`, for `steps` steps each.
     fn turns_ahead(
         &mut self,
         fold: &'a Fold,
+        stage: std::ops::Range<usize>,
         (banks, sums): (&[Bank], &[Vec<String>]),
         (at, axis): (&str, usize),
         (stride, end): (u64, u64),
         steps: u64,
     ) {
-        let held_dep = depends_on_held(self.part);
-        let loads = fold_preissue_loads(self.part, fold, &self.needs, &held_dep);
+        let held_dep = depends_on_held_from(self.part, stage.start);
+        let loads = fold_preissue_loads_for(self.part, &fold.next[stage.clone()], &self.needs, &held_dep);
         let preissue_half_regs = loads
             .iter()
             .map(|&nth| self.load_half_regs(nth, &self.needs, steps))
             .fold(0u64, u64::saturating_add)
             .saturating_mul(AHEAD);
-        let accum_half_regs = fold
-            .inits
+        let accum_half_regs = fold.inits[..stage.end]
             .iter()
             .map(|&init| steps.saturating_mul(live_half_regs(self.types[init])))
             .fold(0u64, u64::saturating_add);
         let preissue =
             preissue_half_regs.saturating_add(accum_half_regs).div_ceil(2) <= u64::from(self.thread_registers) / 2;
         self.ahead_loop(at, stride, end, |this, ats| {
-            this.fold_unrolled_turns(fold, (banks, sums), axis, (ats, stride), steps, preissue);
+            this.fold_unrolled_turns(fold, stage.clone(), (banks, sums), axis, (ats, stride), steps, preissue);
         });
     }
 
-    /// Joins what the threads of the warp have folded, each with the one `1 << k` from it for each `k` down from 4,
-    /// so that all of them come to all of it, in `sums`.
-    fn join(&mut self, fold: &'a Fold, banks: &[Bank], sums: &[Vec<String>]) {
+    /// Joins what the threads of the warp have folded in `stage`, each with the one `1 << k` from
+    /// it for each `k` down from 4, so that all of them come to all of it, in `sums`.
+    fn join(&mut self, fold: &'a Fold, stage: std::ops::Range<usize>, banks: &[Bank], sums: &[Vec<String>]) {
         for apart in [16u32, 8, 4, 2, 1] {
-            let beside = sums.iter().zip(banks).map(|(sum, bank)| self.shuffled(*bank, &sum[0], apart)).collect();
+            let mut beside = vec![String::new(); fold.inits.len()];
+            for (k, (sum, bank)) in sums.iter().zip(banks).enumerate() {
+                beside[stage.start + k] = self.shuffled(*bank, &sum[0], apart);
+                self.held[stage.start + k].clone_from(sum);
+            }
             self.known.push(HashMap::new());
-            self.held = sums.to_vec();
             self.beside = beside;
-            let mut found: Vec<String> = fold.joined.iter().map(|node| self.node(*node, 0)).collect();
+            let mut found: Vec<String> = fold.joined[stage.clone()].iter().map(|node| self.node(*node, 0)).collect();
             // One may have become what another was.
             let moved = |register: &String| sums.iter().flatten().any(|sum| sum == register);
             for ((found, sum), bank) in found.iter_mut().zip(sums).zip(banks) {
@@ -2491,19 +2647,28 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// Folds what `count` steps of the axis find, all into one where it is the fold's, else each into its own. What
-    /// that comes to is in `sums` again.
-    fn fold_once(&mut self, fold: &'a Fold, banks: &[Bank], sums: &[Vec<String>], count: u64) {
+    /// Folds what `count` steps of the axis find for stage `stage`, all into one where it is the
+    /// fold's, else each into its own. What that comes to is in `sums` again.
+    fn fold_once(
+        &mut self,
+        fold: &'a Fold,
+        stage: std::ops::Range<usize>,
+        banks: &[Bank],
+        sums: &[Vec<String>],
+        count: u64,
+    ) {
         self.known.push(HashMap::new());
         let mut found: Vec<Vec<String>> = Vec::with_capacity(sums.len());
         if self.folds {
             for step in 0..count {
-                let next: Vec<String> = fold.next.iter().map(|next| self.node(*next, step)).collect();
-                self.held = next.into_iter().map(|next| vec![next]).collect();
+                let next: Vec<String> = fold.next[stage.clone()].iter().map(|next| self.node(*next, step)).collect();
+                for (k, reg) in next.into_iter().enumerate() {
+                    self.held[stage.start + k] = vec![reg];
+                }
             }
-            found.append(&mut self.held);
+            found.extend(self.held[stage.clone()].iter_mut().map(std::mem::take));
         } else {
-            for next in &fold.next {
+            for next in &fold.next[stage.clone()] {
                 found.push((0..count).map(|step| self.node(*next, step)).collect());
             }
         }
@@ -2521,21 +2686,26 @@ impl<'a> Body<'a> {
                 self.set(*bank, sum, found);
             }
         }
-        self.held = sums.to_vec();
+        for (k, sum) in sums.iter().enumerate() {
+            self.held[stage.start + k].clone_from(sum);
+        }
         self.known.pop();
     }
 
-    /// Works out what `next` needs that no turn of the fold changes (keeping half-floats compact
-    /// in `Bank::B16` and hoisting outer-dimension tensor base pointers before the fold loop).
-    fn before_loop(&mut self, next: &[usize], count: u64) {
+    /// Works out what `next` needs that no turn of stage `stage_start..` changes (keeping
+    /// half-floats compact in `Bank::B16`, hoisting completed earlier-stage `Held` expressions, and
+    /// hoisting outer-dimension tensor base pointers before the fold loop).
+    fn before_loop(&mut self, next: &[usize], stage_start: usize, count: u64) {
         let part = self.part;
+        let fold_counter_dep = part.turned_by(&|dim| part.zone(dim) == super::Zone::Fold);
+        let held_dep = depends_on_held_from(part, stage_start);
         let mut left = next.to_vec();
         let mut seen = vec![false; part.nodes.len()];
         while let Some(node) = left.pop() {
             if std::mem::replace(&mut seen[node], true) {
                 continue;
             }
-            if !self.needs[node].fold {
+            if !fold_counter_dep[node] && !held_dep[node] {
                 let steps = if self.needs[node].axis { count } else { 1 };
                 for step in 0..steps {
                     if is_half(self.types[node]) { self.raw(node, step) } else { self.node(node, step) };
@@ -2631,7 +2801,7 @@ impl<'a> Body<'a> {
         if at.depends(&|atom| matches!(atom, Atom::Start(..))) {
             return None;
         }
-        let canon = cache.canonicalize(at, cache.recording);
+        let canon = cache.canonicalize(at);
         if !cache.allowed.contains(&(input, canon.clone())) {
             return None;
         }
@@ -2641,7 +2811,7 @@ impl<'a> Body<'a> {
     /// The register with an element, or with its bits where it is a float of 16.
     fn load(&mut self, node: usize, input: usize, at: &Index, step: u64) -> String {
         if let Some(cache) = &self.fold_cache
-            && !cache.recording
+            && cache.mode != CacheMode::RecordFold
             && let Some(key) = Self::fold_cache_key(cache, input, at, step)
             && let Some(reg) = cache.regs.get(&key)
         {
@@ -2660,7 +2830,7 @@ impl<'a> Body<'a> {
             let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), step);
             let reg = self.load_element(ty, &place(&address, offset));
             if let Some(cache) = &mut self.fold_cache
-                && cache.recording
+                && cache.mode == CacheMode::RecordFold
                 && let Some(key) = Self::fold_cache_key(cache, input, at, step)
             {
                 cache.regs.insert(key, reg.clone());
@@ -2676,7 +2846,7 @@ impl<'a> Body<'a> {
         for (at_step, element) in (first..).zip(elements) {
             self.know(known(at_step), &element);
             if let Some(cache) = &mut self.fold_cache
-                && cache.recording
+                && cache.mode == CacheMode::RecordFold
                 && let Some(key) = Self::fold_cache_key(cache, input, at, at_step)
             {
                 cache.regs.insert(key, element);
