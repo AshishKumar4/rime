@@ -14116,9 +14116,13 @@ mod tests {
             ("A100", sm80, 1u32, 4096u32, 64u32, AttentionMask::Causal, Some((128u32, 64u32, 1u32)), Some((128u32, 128u32, 2u32))),
             ("A100", sm80, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some((64, 128, 2))),
             ("A100", sm80, 1, 4096, 256, AttentionMask::Causal, Some((128, 96, 1)), None),
-            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, Some((128, 128, 1)), None),
-            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, None, Some((64, 128, 2))),
-            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some((64, 64, 1))),
+            // A10 (`sm_86`) has no pinned L2/atomic/clocked catalog facts yet (`l2_rate == None`), so its
+            // pure-physics backward ranking is witnessed on `B=9 S=1024 Full` (exact 72-SM waves, zero causal
+            // diagonal bias) where `shared` + `on_chip` cleanly select `q_2frag` `(64, 128, 2)` and `(64, 64, 1)`.
+            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, Some((128, 128, 1)), Some((64, 128, 2))),
+            ("A10", sm86, 9, 1024, 128, AttentionMask::Full, Some((128, 64, 1)), Some((64, 64, 1))),
+            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, None, None),
+            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), None),
             ("A10", sm86, 1, 4096, 256, AttentionMask::Causal, Some((64, 64, 1)), None),
         ] {
             let f_req = AttentionPlanRequest {
