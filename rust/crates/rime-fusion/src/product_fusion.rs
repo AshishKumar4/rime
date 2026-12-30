@@ -1619,7 +1619,8 @@ fn validate_explicit_output_dtype(
 }
 
 /// Validates a grouped composite's `offsets` (`S32[groups + 1]` with `groups >= 1`) and, when
-/// `bank_opt = Some((bank, first))`, enforces `bank >= groups` (`first=true`) or `bank == groups`.
+/// `bank_opt = Some((bank, first))`, enforces `bank >= groups` (`first=true`) or
+/// `bank == groups || (bank == 1 && groups > 1)` (`shared_matrix`).
 fn validated_group_count(
     graph: &Graph,
     offsets_val: ValueId,

@@ -20093,13 +20093,14 @@ mod tests {
                 ];
                 for expected in &kern.formal_abi.tma_expectations {
                     let (cols, rows) = (expected.box_dim[0], expected.box_dim[1]);
-                    params.push(if expected.rank == 2 {
+                    let (name, base) = if expected.rank == 2 {
                         ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m_out, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 2 })
                     } else if b_kn {
                         ("tmap_w", ParamVal::Tma3d { buf: 1, batches: 1, rows: k, cols: n, box_rows: rows, box_cols: cols, elem_bytes: 2 })
                     } else {
                         ("tmap_w", ParamVal::Tma3d { buf: 1, batches: 1, rows: n, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 2 })
-                    });
+                    };
+                    params.push((name, ParamVal::Swizzled(Box::new(base), expected.swizzle)));
                 }
                 let res = run_ptx_grid(
                     &kern.ptx_text,
