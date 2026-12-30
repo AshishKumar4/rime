@@ -5445,12 +5445,23 @@ mod tests {
                 f,
             )
             .is_err());
-            assert!(emit_block_quantize_ptx_with_options(
-                BlockQuantizeSpec { dual_orientation: true, ..base_bq },
+            let k_cp2_dual = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, dual_orientation: true, ..base_bq },
                 BlockQuantizeOptions { ceil_pow2_scale: true, ..Default::default() },
                 f,
             )
-            .is_err());
+            .unwrap();
+            let k_ocp_dual = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { io_dtype: ReductionIoDType::F32, dual_orientation: true, ..base_bq },
+                BlockQuantizeOptions::default(),
+                f,
+            )
+            .unwrap();
+            assert_ne!(
+                k_cp2_dual.module.kernels[0].name, k_ocp_dual.module.kernels[0].name,
+                "dual_orientation ceil_pow2_scale must disambiguate kernel symbol from OCP default"
+            );
+            audit_kernel_ir(&k_cp2_dual.module.kernels[0]).unwrap();
             if bq_sm == TargetSm::Sm100a {
                 let audited = crate::codegen::protocol::audit_protocol(
                     &k_cp2_f32.module.kernels[0], &k_cp2_f32.formal_abi, f, k_cp2_f32.turns,
@@ -5602,6 +5613,48 @@ mod tests {
                 );
                 assert_eq!(res_pro.buffers[3], want_ps, "ceil_pow2_scale prologue scales mismatch");
                 assert_eq!(res_pro.buffers[2], want_pc, "ceil_pow2_scale prologue codes mismatch");
+
+                // Dual-orientation MXFP8 (`dual_orientation = true`, `ceil_pow2_scale = true`)
+                // applies ceil-pow2 scales to both row and transposed column outputs cleanly.
+                let dual_audited = crate::codegen::protocol::audit_protocol(
+                    &k_cp2_dual.module.kernels[0], &k_cp2_dual.formal_abi, f, k_cp2_dual.turns,
+                )
+                .expect("dual_orientation ceil_pow2_scale protocol audit");
+                assert!(dual_audited.defects.is_empty(), "dual ceil_pow2_scale defects: {:?}", dual_audited.defects);
+                let mut dual_x = vec![0.0f32; 32 * 32];
+                dual_x[0] = 450.0; // row 0 & col 0 -> ceil_pow2 e=128 (OCP would emit 127)
+                dual_x[1] = -200.0;
+                dual_x[32 + 1] = f32::INFINITY; // row 1 & col 1 -> e=254, +inf -> +448
+                dual_x[2 * 32 + 2] = f32::NAN; // row 2 & col 2 -> e=255, NaN kept & finite zeroed
+                dual_x[2 * 32 + 3] = 5.0;
+                let mut dual_x_t = vec![0.0f32; 32 * 32];
+                for r in 0..32 {
+                    for c in 0..32 {
+                        dual_x_t[c * 32 + r] = dual_x[r * 32 + c];
+                    }
+                }
+                let (want_rc, want_rs) = cp2_ref(&dual_x);
+                let (want_cc, want_cs) = cp2_ref(&dual_x_t);
+                let res_dual = run_ptx_grid(
+                    &k_cp2_dual.ptx_text,
+                    [1, 1],
+                    k_cp2_dual.threads_per_block,
+                    k_cp2_dual.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_codes_r", ParamVal::Buf(1)),
+                        ("p_scales_r", ParamVal::Buf(2)),
+                        ("p_codes_c", ParamVal::Buf(3)),
+                        ("p_scales_c", ParamVal::Buf(4)),
+                        ("p_rows", ParamVal::U32(32)),
+                        ("p_cols", ParamVal::U32(32)),
+                    ],
+                    vec![f32_bytes(&dual_x), vec![0u8; 1024], vec![0u8; 32], vec![0u8; 1024], vec![0u8; 32]],
+                );
+                assert_eq!(res_dual.buffers[2], want_rs, "dual ceil_pow2_scale row scales mismatch");
+                assert_eq!(res_dual.buffers[1], want_rc, "dual ceil_pow2_scale row codes mismatch");
+                assert_eq!(res_dual.buffers[4], want_cs, "dual ceil_pow2_scale col scales mismatch");
+                assert_eq!(res_dual.buffers[3], want_cc, "dual ceil_pow2_scale col codes mismatch");
             }
             // Bit-exact simulator check for NVFP4 multi-term residual slices (`[0, 1, 0]`)
             // against `bits.nvfp4_slices` Dekker-split reference on Blackwell (`sm_100a`).

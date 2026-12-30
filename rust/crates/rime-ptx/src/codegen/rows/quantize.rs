@@ -191,7 +191,7 @@ impl<'a> BlockQuantizeOptions<'a> {
         }
     }
 
-    pub const fn is_default(self) -> bool {
+    pub const fn is_dual_compatible(self) -> bool {
         self.prologue.is_none()
             && self.input_parts <= 1
             && self.decoded_dtype.is_none()
@@ -200,7 +200,10 @@ impl<'a> BlockQuantizeOptions<'a> {
             && !self.has_slices()
             && !self.slice_planes
             && !self.per_row_46_mae
-            && !self.ceil_pow2_scale
+    }
+
+    pub const fn is_default(self) -> bool {
+        self.is_dual_compatible() && !self.ceil_pow2_scale
     }
 }
 
@@ -371,7 +374,7 @@ fn validate_block_quant_with_options(
     {
         return Err(RowSpecError::InvalidBlockQuantConfig);
     }
-    if opts.ceil_pow2_scale && (!is_mx || group_blocks != 1 || opts.per_row_46_mae || spec.dual_orientation) {
+    if opts.ceil_pow2_scale && (!is_mx || group_blocks != 1 || opts.per_row_46_mae) {
         return Err(RowSpecError::InvalidBlockQuantConfig);
     }
     if opts.has_slices()
@@ -393,7 +396,7 @@ fn validate_block_quant_with_options(
     if parts > 1 && !spec.fused_gated_swiglu && opts.prologue.is_none() {
         return Err(RowSpecError::InvalidBlockQuantConfig);
     }
-    if spec.dual_orientation && !opts.is_default() {
+    if spec.dual_orientation && !opts.is_dual_compatible() {
         return Err(RowSpecError::InvalidBlockQuantConfig);
     }
     if group_blocks != 1 && group_blocks != 4 {
@@ -949,7 +952,7 @@ pub fn emit_block_quantize_ptx_with_options(
     let (threads, smem_bytes) = validate_block_quant_with_options(spec, opts, facts)?;
     if spec.dual_orientation {
         let planned = plan_block_quantize_dual_inner(spec, facts, threads)?;
-        return emit_block_quantize_dual_ptx(spec, facts, planned);
+        return emit_block_quantize_dual_ptx(spec, opts.ceil_pow2_scale, facts, planned);
     }
     let planned = plan_block_quantize_single_inner(spec, opts, facts, threads, smem_bytes)?;
     if opts.per_row_46_mae {
@@ -2280,6 +2283,7 @@ fn emit_block_quantize_per_row_46_ptx(
 /// columns-orientation `(codes_c, scales_c)` with coalesced 32-lane stores and independent tiling flags.
 fn emit_block_quantize_dual_ptx(
     spec: BlockQuantizeSpec,
+    ceil_pow2_scale: bool,
     facts: NvidiaTargetFacts,
     planned: PlannedRowKernel,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
@@ -2290,13 +2294,14 @@ fn emit_block_quantize_dual_ptx(
         None => String::new(),
     };
     let spec_key = format!(
-        "rime_rows_bquant_mxfp8_{}_dual{}{}{}{}{}{}_{}",
+        "rime_rows_bquant_mxfp8_{}_dual{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if spec.batched { "_b3" } else { "" },
         if spec.has_live { "_live" } else { "" },
         round_tag,
         if spec.tiled_scales { "_tr" } else { "" },
         if spec.tiled_scales_col { "_tc" } else { "" },
+        if ceil_pow2_scale { "_cp2" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
@@ -2374,7 +2379,7 @@ fn emit_block_quantize_dual_ptx(
         |body: &mut Vec<String>, val_reg: &str, dst: &DualMxfp8Store<'_>, skip_lbl: &str, advance: bool| {
             body.push(format!("mov.b32 %r_abs, {val_reg}; and.b32 %r_abs, %r_abs, 0x7fffffff;"));
             emit_subwarp_max_u32(body, "%r_abs", "%r_peak", false);
-            emit_mxfp8_scale_and_mul(body, val_reg, false);
+            emit_mxfp8_scale_and_mul(body, val_reg, ceil_pow2_scale);
             body.push(
                 "cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc; mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;"
                     .into(),
@@ -2507,7 +2512,7 @@ fn emit_block_quantize_dual_ptx(
     emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
-        PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_inv", "%f_sc"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_peak", "%f_ratio", "%f_inv", "%f_sc"]),
         PtxRegDecl::bank(PtxType::F32, "%f_v", 8),
         PtxRegDecl::named(PtxType::U32, &["%r_batch", "%r_b", "%r_gz", "%r_gy", "%r_live", "%r_rows", "%r_cols", "%r_ntr", "%r_ntc", "%r_tr", "%r_tc", "%r_r0", "%r_c0", "%r_r_base", "%r_c_base", "%r_tid", "%r_lane", "%r_warp", "%r_w8", "%r_smem_base", "%r_r", "%r_c", "%r_soff", "%r_saddr_r", "%r_saddr_c", "%r_abs", "%r_peak", "%r_biased", "%r_tmp", "%r_stored", "%r_inv_b", "%r_shfl_u", "%r_cvt", "%r_st0", "%r_st1"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_x0", "%rd_x", "%rd_live", "%rd_cr0", "%rd_cr", "%rd_sr0", "%rd_sr", "%rd_cc0", "%rd_cc", "%rd_sc0", "%rd_sc", "%rd_smem", "%rd_b", "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_cols64", "%rd_rows64", "%rd_col_bytes", "%rd_ntc64", "%rd_ntr64", "%rd_el", "%rd_off", "%rd_xp", "%rd_crp", "%rd_srp", "%rd_ccp", "%rd_scp", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr"]),
