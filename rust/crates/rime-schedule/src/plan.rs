@@ -1288,9 +1288,11 @@ pub fn schedule_to_ranker_graph(
     let mut edge_set: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut last_role_op: BTreeMap<u32, usize> = BTreeMap::new();
     let mut last_writer: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut last_barrier_sig: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut barrier_init: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut barrier_arrivals: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
     let mut last_ring_rel: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut last_tmem_alloc: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut last_tmem_peer_release: BTreeMap<u32, usize> = BTreeMap::new();
     let mut last_proxy_fence: BTreeMap<u32, usize> = BTreeMap::new();
 
     let mut loop_depth = 0u32;
@@ -1313,18 +1315,31 @@ pub fn schedule_to_ranker_graph(
 
         let (kind_idx, log_bytes, log_flops, cta_norm) = match op {
             ScheduleOp::BarrierInit { barrier, .. } => {
-                last_barrier_sig.insert(*barrier, idx);
+                barrier_init.insert(*barrier, idx);
                 (0usize, 0.0, 0.0, 0.0)
             }
             ScheduleOp::BarrierArrive {
-                barrier, tx_bytes, ..
+                barrier,
+                slot,
+                tx_bytes,
+                ..
             } => {
-                last_barrier_sig.insert(*barrier, idx);
+                if let Some(&init_op) = barrier_init.get(barrier) {
+                    edge_set.insert((init_op, idx));
+                }
+                barrier_arrivals
+                    .entry((*barrier, *slot))
+                    .or_default()
+                    .push(idx);
                 (1, ((*tx_bytes as f64) + 1.0).ln(), 0.0, 0.0)
             }
-            ScheduleOp::BarrierWait { barrier, .. } => {
-                if let Some(&prev) = last_barrier_sig.get(barrier) {
-                    edge_set.insert((prev, idx));
+            ScheduleOp::BarrierWait { barrier, slot, .. } => {
+                if let Some(arrs) = barrier_arrivals.remove(&(*barrier, *slot)) {
+                    for prev in arrs {
+                        edge_set.insert((prev, idx));
+                    }
+                } else if let Some(&init_op) = barrier_init.get(barrier) {
+                    edge_set.insert((init_op, idx));
                 }
                 (2, 0.0, 0.0, 0.0)
             }
@@ -1373,6 +1388,7 @@ pub fn schedule_to_ranker_graph(
                 if let Some(&prev) = last_tmem_alloc.get(alloc_id) {
                     edge_set.insert((prev, idx));
                 }
+                last_tmem_peer_release.insert(*alloc_id, idx);
                 (9, 0.0, 0.0, 0.0)
             }
             ScheduleOp::TmemDealloc {
@@ -1382,6 +1398,9 @@ pub fn schedule_to_ranker_graph(
                 ..
             } => {
                 if let Some(&prev) = last_tmem_alloc.get(alloc_id) {
+                    edge_set.insert((prev, idx));
+                }
+                if let Some(prev) = last_tmem_peer_release.remove(alloc_id) {
                     edge_set.insert((prev, idx));
                 }
                 live_tmem = live_tmem.saturating_sub(tmem_alloc_ncols(*columns));
@@ -1876,8 +1895,8 @@ mod tests {
             GraphScheduleRanker, NeuralRankerConfig, RankedGraphExample,
         };
 
-        let spec = rime_facts::catalog::target("b300").unwrap();
-        let caps = TargetCapabilities::from_target_spec(spec);
+        let spec = rime_facts::catalog::target_by_sku("b300", "sm_103a").unwrap();
+        let caps = TargetCapabilities::from_target_spec(&spec);
 
         let mk_sched = |name: &str, tmem_cols: u32, extra_product: bool| {
             let mut ops = vec![
@@ -2067,6 +2086,26 @@ mod tests {
         .unwrap();
         let ranked = rk.rank_candidates(&[(g_slow, -9.02), (g_fast, -9.0)]).unwrap();
         assert_eq!(ranked[0].0, 1, "IR ranker must rank g_fast ahead of g_slow");
+
+        // Multi-slot barrier isolation + multi-role arrivals + 2-CTA ClusterPeerRelease -> TmemDealloc.
+        let mut sync_sched = mk_sched("sync_2cta", 128, false);
+        sync_sched.cta_group = 2;
+        sync_sched.ops = vec![
+            ScheduleOp::BarrierInit { barrier: 0, role: 0 },                                                // 0
+            ScheduleOp::TmemAlloc { alloc_id: 7, columns: 128, cta_group: 2, role: 1 },                     // 1
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 16, masked_drain: false }, // 2
+            ScheduleOp::BarrierArrive { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },  // 3
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 16, masked_drain: false }, // 4
+            ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },          // 5
+            ScheduleOp::ClusterPeerRelease { alloc_id: 7, scope: Scope::Cluster, role: 1 },                 // 6
+            ScheduleOp::TmemDealloc { alloc_id: 7, columns: 128, cta_group: 2, role: 1 },                   // 7
+        ];
+        let g_sync = schedule_to_ranker_graph(&sync_sched, caps).unwrap();
+        assert!(g_sync.edges.contains(&(2, 5)), "slot-0 role-0 arrive must link to slot-0 wait");
+        assert!(g_sync.edges.contains(&(3, 5)), "slot-0 role-1 arrive must link to slot-0 wait");
+        assert!(!g_sync.edges.contains(&(4, 5)), "slot-1 arrive must not link to slot-0 wait");
+        assert!(g_sync.edges.contains(&(1, 6)), "TmemAlloc must link to ClusterPeerRelease");
+        assert!(g_sync.edges.contains(&(6, 7)), "ClusterPeerRelease must link to TmemDealloc");
     }
 }
 

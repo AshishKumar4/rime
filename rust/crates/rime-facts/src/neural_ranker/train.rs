@@ -777,15 +777,55 @@ mod tests {
         assert!((100_000..=150_000).contains(&deep.param_count()));
         deep.validate().unwrap();
 
-        // Reusable scratch matches standalone prediction bit-for-bit across varying graph sizes,
-        // `rank_candidates` orders fastest-first with stable tie-breaking, and canonical binary
-        // `to_bytes`/`from_bytes` round-trips cleanly while rejecting corrupted/oversized headers.
-        let mut scratch = super::RankerScratch::default();
-        let d_fast_s = m_list.predict_log_residual_with_scratch(&g_fast, &mut scratch).unwrap();
-        let d_slow_s = m_list.predict_log_residual_with_scratch(&g_slow, &mut scratch).unwrap();
-        assert_eq!(d_fast_s.to_bits(), m_list.predict_log_residual(&g_fast).unwrap().to_bits());
-        assert_eq!(d_slow_s.to_bits(), m_list.predict_log_residual(&g_slow).unwrap().to_bits());
+        // Reusable scratch matches standalone prediction bit-for-bit across varying graph sizes
+        // (growing and shrinking V) with multiple message-passing layers, `rank_candidates` orders
+        // fastest-first with stable tie-breaking, and canonical binary `to_bytes`/`from_bytes`
+        // round-trips cleanly while rejecting corrupted/oversized headers.
+        let mp2_ranker = GraphScheduleRanker::new_random(
+            3,
+            2,
+            &NeuralRankerConfig {
+                hidden_dim: 8,
+                num_mp_layers: 2,
+                seed: 11,
+                ..NeuralRankerConfig::default()
+            },
+        )
+        .unwrap();
+        let g_v4 = ScheduleGraph {
+            node_features: vec![
+                vec![0.1, 0.2, 0.3],
+                vec![0.4, 0.5, 0.6],
+                vec![0.7, 0.2, 0.1],
+                vec![0.9, 0.8, 0.4],
+            ],
+            edges: vec![(0, 1), (0, 2), (1, 3), (2, 3)],
+            global_features: vec![0.5, -0.2],
+        };
+        let g_v2 = ScheduleGraph {
+            node_features: vec![vec![0.3, 0.6, 0.9], vec![0.2, 0.1, 0.5]],
+            edges: vec![(0, 1)],
+            global_features: vec![-0.1, 0.4],
+        };
+        let g_v5 = ScheduleGraph {
+            node_features: vec![
+                vec![0.2, 0.3, 0.1],
+                vec![0.5, 0.4, 0.2],
+                vec![0.6, 0.1, 0.8],
+                vec![0.3, 0.9, 0.7],
+                vec![0.8, 0.5, 0.6],
+            ],
+            edges: vec![(0, 1), (1, 2), (1, 3), (2, 4), (3, 4)],
+            global_features: vec![0.8, 0.3],
+        };
+        let mut scratch = crate::neural_ranker::RankerScratch::default();
+        for g in [&g_v4, &g_v2, &g_v5, &g_v2] {
+            let got = mp2_ranker.predict_log_residual_with_scratch(g, &mut scratch).unwrap();
+            let want = mp2_ranker.predict_log_residual(g).unwrap();
+            assert_eq!(got.to_bits(), want.to_bits(), "scratch reuse must be bit-identical across V={}", g.node_features.len());
+        }
 
+        let d_fast_s = m_list.predict_log_residual(&g_fast).unwrap();
         let ranked = m_list
             .rank_candidates(&[(g_slow.clone(), -10.00), (g_fast.clone(), -9.92)])
             .unwrap();
@@ -843,7 +883,7 @@ mod tests {
             shared_bytes_cta: 16_384,
             wave_slots: None,
         };
-        let (lean_s, lg) = super::schedule_graph_from_launches(
+        let (lean_s, lg) = crate::neural_ranker::schedule_graph_from_launches(
             b300,
             &[launch_a, launch_b],
             &[(0, 1)],
@@ -853,8 +893,8 @@ mod tests {
         .unwrap();
         assert!(lean_s > 0.0 && lean_s.is_finite());
         assert_eq!(lg.node_features.len(), 2);
-        assert_eq!(lg.node_features[0].len(), super::LAUNCH_NODE_FEATURE_DIM);
-        assert_eq!(lg.global_features.len(), super::LAUNCH_GLOBAL_FEATURE_DIM);
+        assert_eq!(lg.node_features[0].len(), crate::neural_ranker::LAUNCH_NODE_FEATURE_DIM);
+        assert_eq!(lg.global_features.len(), crate::neural_ranker::LAUNCH_GLOBAL_FEATURE_DIM);
         assert_eq!(lg.edges, vec![(0, 1)]);
         let rk_launch = GraphScheduleRanker::fit_listwise(
             &[RankedGraphExample {

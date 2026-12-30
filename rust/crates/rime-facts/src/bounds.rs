@@ -911,6 +911,7 @@ impl ResidualCalibrator {
             sku_cells: BTreeMap::new(),
             family_cells: BTreeMap::new(),
             pair_cells: BTreeMap::new(),
+            pair_index: BTreeMap::new(),
             feature_cell_counts: BTreeMap::new(),
             min_gbdt_cell_rows: GbdtConfig::default().min_cell_rows,
             gbdt: None,
