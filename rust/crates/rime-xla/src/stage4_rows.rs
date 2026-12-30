@@ -1988,8 +1988,8 @@ impl Stage4RowsPlan {
                         let (prog, ip, dec_dt, kept_dt, sgb) = if (ef & (1 << 5)) != 0 {
                             let has_prog = cur.read_bool()?;
                             let ip = u32::from(cur.read_u8()?);
-                            let dec_dt = cur.read_wire()?;
-                            let kept_dt = cur.read_wire()?;
+                            let dec_dt: Option<ReductionIoDType> = cur.read_wire()?;
+                            let kept_dt: Option<ReductionIoDType> = cur.read_wire()?;
                             let sgb = u32::from(cur.read_u8()?);
                             if ip == 0 || sgb == 0 {
                                 return Err(XlaError::Wire(
@@ -6654,7 +6654,7 @@ mod tests {
             panic!("expected ceil_pow2_scale block_quantize to be accepted");
         };
         match Stage4RowsPlan::decode(&cp2_planned.backend_config).expect("decode ceil_pow2_scale RXS4") {
-            Stage4RowsPlan::BlockQuantize { opts, .. } => {
+            (Stage4RowsPlan::BlockQuantize { opts, .. }, _, _) => {
                 assert!(opts.ceil_pow2_scale, "decoded RXS4 plan must preserve ceil_pow2_scale=true");
             }
             other => panic!("expected BlockQuantize plan, got {other:?}"),
@@ -6686,6 +6686,7 @@ mod tests {
         );
         // Raw RXS4 canonicality checks: mutate a valid encoded MXFP8 `ceil_pow2_scale + input_parts=2`
         // payload's trailing `[has_prog=0, ip=2, dec=None, kept=None, sgb=1]` record.
+        let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let valid_cp2_wire = Stage4RowsPlan::BlockQuantize {
             spec: bq_mxfp8_spec(),
             tensor_scale_bits: None,
@@ -6695,7 +6696,7 @@ mod tests {
                 ..Default::default()
             },
         }
-        .encode()
+        .encode(b300_facts.max_smem_bytes, b300_facts.multiprocessors)
         .expect("encode ceil_pow2_scale wire");
         let wlen = valid_cp2_wire.len();
         assert_eq!(valid_cp2_wire[wlen - 1], 1);
