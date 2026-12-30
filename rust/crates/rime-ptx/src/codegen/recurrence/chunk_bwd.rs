@@ -3337,8 +3337,7 @@ pub fn emit_scaled_query_adjoint(
             }
         }
     };
-    let coalesce_tape =
-        carry.registers && spec.tape_dtype() != ReductionIoDType::F32 && bv.is_multiple_of(8);
+    let coalesce_tape = carry.coalesces_tape(spec);
     let emit_dhc_c = |body: &mut Vec<String>| {
         emit_load_global_ptr(body, "%rd_dhc", "p_dh_chunks");
         body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
@@ -3763,7 +3762,9 @@ pub fn emit_scaled_query_adjoint(
             // 6. Compute `dV_new[C, bv] = S^T @ dO_c + K_dec @ dH_{c+1}` in `n_tile <= 64` slices on
             //    tensor cores and write directly to `p_dv_new[bh, c*C.., v_off..]`. The delta rule needs it again, so each
             //    slice also replaces that of `dO_c`, which nothing reads any more.
-            emit_dvn_c(body);
+            if wide_dvn || eb != 2 {
+                emit_dvn_c(body);
+            }
             let mut bv_off = 0u32;
             while bv_off < bv {
                 let nt = (bv - bv_off).min(64);
@@ -3805,6 +3806,7 @@ pub fn emit_scaled_query_adjoint(
             }
             if !wide_dvn && eb == 2 {
                 // Coalesced 16B `st.global.v4.b32` writeback of `dV_new[C, bv]` from `%r_do_addr` (100% L2 sectors).
+                emit_dvn_c(body);
                 let stride = token_stride(hv, dv) * 2;
                 emit_each_element(body, c, bv / 8, threads, "DVN_V4", |body| {
                     body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
