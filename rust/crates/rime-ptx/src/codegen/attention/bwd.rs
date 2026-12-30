@@ -2034,7 +2034,7 @@ fn emit_query_ring(
         if uses_tma {
             body.push("bar.warp.sync 0xffffffff;".into());
         } else {
-            body.push("cp.async.commit_group;".into());
+            cute::emit_cp_async_commit(body);
         }
         body.extend([
             "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
@@ -2045,7 +2045,7 @@ fn emit_query_ring(
             "L_QR_NONE:".into(),
         ]);
         if !uses_tma {
-            body.push("cp.async.commit_group;".into());
+            cute::emit_cp_async_commit(body);
         }
         // The ring's first loads, one a stage: a ring of one stage has no more to make before its first step.
         body.push("L_QR_PRE_CHK:".into());
@@ -2077,10 +2077,8 @@ fn emit_query_ring(
             ]);
         } else {
             let pending = (spec.stages - 1).min(7);
-            body.extend([
-                format!("cp.async.wait_group {pending};"),
-                "bar.sync 0;".into(),
-            ]);
+            cute::emit_cp_async_wait(body, pending);
+            body.push("bar.sync 0;".into());
         }
         body.extend([
             format!("mov.u32 {first_tile}, %r_sbase;"),
@@ -2115,7 +2113,7 @@ fn emit_query_ring(
         ]);
         await_keys(body, "LAST");
         if !uses_tma {
-            body.push("cp.async.wait_group 0;".into());
+            cute::emit_cp_async_wait(body, 0);
         }
         return;
     }
@@ -2168,7 +2166,7 @@ fn emit_query_ring(
     // Without a query tile nothing waited for the key tile, which still lands in this CTA.
     await_keys(body, "LAST");
     if !uses_tma {
-        body.push("cp.async.wait_group 0;".into());
+        cute::emit_cp_async_wait(body, 0);
     }
 }
 
@@ -2697,16 +2695,16 @@ fn emit_tmem_double_buf_drain_chunks<C>(
     if double {
         issue_chunk(body, &chunks[0], banks[0]);
         for i in 0..chunks.len() - 2 {
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            cute::emit_tcgen05_wait_ld(body);
             issue_chunk(body, &chunks[i + 1], banks[(i + 1) % 2]);
             emit_chunk(body, &chunks[i], banks[i % 2], i as u32);
         }
         let last = chunks.len() - 1;
         issue_chunk(body, &chunks[last], banks[last % 2]);
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        cute::emit_tcgen05_wait_ld(body);
     } else {
         issue_chunk(body, &chunks[0], banks[0]);
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        cute::emit_tcgen05_wait_ld(body);
     }
     if acc_pred.is_some() {
         body.push(format!("L_TMEM_SKIP_LD_{tag}:"));
@@ -3916,7 +3914,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         for chunk in 0..dk_chunks {
             let col_base = chunk * dk_step;
             let cur_off = (chunk % 2) * dk_step;
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            cute::emit_tcgen05_wait_ld(&mut body);
             if chunk + 1 < dk_chunks {
                 emit_s128_dk_ld(&mut body, (chunk + 1) * dk_step, ((chunk + 1) % 2) * dk_step);
             }
@@ -4140,7 +4138,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             }
             let col_base = chunk * 16;
             let cur_off = (chunk % 2) * 16;
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            cute::emit_tcgen05_wait_ld(&mut body);
             if chunk + 1 < x16_chunks {
                 emit_tmem_ld_issue_at(&mut body, "%r_s_row", (chunk + 1) * 16, 16, ("%f_s", ((chunk + 1) % 2) * 16));
             }
@@ -4358,7 +4356,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         emit_tmem_ld_issue_at(&mut body, "%r_tmem_scr_row", 0, step_cols, ("%f_s", 0));
         for chunk in 0..p_chunks {
             let col_base = chunk * step_cols;
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            cute::emit_tcgen05_wait_ld(&mut body);
             if fast_p_unmasked {
                 body.push(format!("@!%p_vm bra L_FP_MASK_{chunk};"));
                 emit_fast_p_alu(&mut body, col_base, false);
@@ -4474,7 +4472,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
     }
     if spec.surface.delta {
-        body.push("tcgen05.wait::st.sync.aligned;".into());
+        cute::emit_tcgen05_wait_st(&mut body);
     }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
@@ -4565,7 +4563,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     );
                 }
             }
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            cute::emit_tcgen05_wait_ld(&mut body);
             // Batch 8-wide centering, probability multiply, scale, and zero-P guard for FMA ILP on 4-warp CTAs.
             for g8 in 0..(step_cols / 8) {
                 let base8 = g8 * 8;
@@ -4668,7 +4666,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             let col_base = chunk * 8;
             emit_tmem_ld_issue_at(&mut body, "%r_tmem_scr_row", dp_tmem_off + col_base, 8, ("%f_s", 0));
             load_smem_8(&mut body, "%r_ds_addr", col_base, "%f_p");
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            cute::emit_tcgen05_wait_ld(&mut body);
             for c in 0..8u32 {
                 prepare_dp_elem(&mut body, col_base, c);
                 let dp = format!("%f_s{c}");
@@ -4708,7 +4706,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         if bias_grads {
             load_smem_8(&mut body, if own_p { "%r_own_addr" } else { "%r_p_addr" }, col_base, "%f_pu");
         }
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        cute::emit_tcgen05_wait_ld(&mut body);
         for c in 0..8u32 {
             // `dP` of what the dropout keeps, rounded on its own (`.rn`, which no fused add takes in): the very `z dP` a delta
             // sums into `D` and a backward subtracts it from.
@@ -5828,7 +5826,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     emit_tmem_ld_issue_at(&mut body, "%r_tmem_s_row", 0, 16, dq_banks[0]);
     for ch in 0..4u32 {
         let (bank, _) = dq_banks[(ch & 1) as usize];
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        cute::emit_tcgen05_wait_ld(&mut body);
         if ch + 1 < 4 {
             emit_tmem_ld_issue_at(&mut body, "%r_tmem_s_row", (ch + 1) * 16, 16, dq_banks[((ch + 1) & 1) as usize]);
         } else {
@@ -6106,7 +6104,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     for ch in 0..4u32 {
         let col_base = ch * 16;
         let cur_off = (ch & 1) * 16;
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        cute::emit_tcgen05_wait_ld(&mut body);
         if ch + 1 < 4 {
             emit_kf_tmem_ld(&mut body, (ch + 1) * 16, ((ch + 1) & 1) * 16);
         }
@@ -6120,7 +6118,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
             emit_kf_half_alu(&mut body, reg_off, col8, true);
             body.push(format!("L_KF_PACK_{ch}_{half}:"));
             if ch > 0 && half == 0 {
-                body.push("tcgen05.wait::st.sync.aligned;".into());
+                cute::emit_tcgen05_wait_st(&mut body);
             }
             for p in 0..4u32 {
                 body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_p{}, %f_p{};", p_dst + p, p * 2 + 1, p * 2));
@@ -6157,7 +6155,9 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         format!("add.u32 %r_bar, %r_bar, {stats_empty_off};"),
         "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
         "L_KF_COMP_ST_KEPT:".into(),
-        "tcgen05.wait::st.sync.aligned;".into(),
+    ]);
+    cute::emit_tcgen05_wait_st(&mut body);
+    body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
         "bar.warp.sync 0xffffffff;".into(),
@@ -6675,7 +6675,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         for chunk in 0..4u32 {
             let col_base = chunk * 16;
             let cur_off = (chunk % 2) * 16;
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            cute::emit_tcgen05_wait_ld(body);
             if chunk + 1 < 4 {
                 emit_pair_tmem_ld(body, (chunk + 1) * 16, ((chunk + 1) % 2) * 16);
             } else if release_s_empty {
@@ -8019,7 +8019,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             emit_dq_tmem_ld(body, 0, 0);
             for chunk in 0..x16_chunks {
                 let cur_off = (chunk % 2) * 16;
-                body.push("tcgen05.wait::ld.sync.aligned;".into());
+                cute::emit_tcgen05_wait_ld(body);
                 if chunk + 1 < x16_chunks {
                     emit_dq_tmem_ld(body, (chunk + 1) * 16, ((chunk + 1) % 2) * 16);
                 }
@@ -8047,7 +8047,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         for chunk in 0..x16_chunks {
             let col_base = chunk * 16;
             let cur_off = (chunk % 2) * 16;
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            cute::emit_tcgen05_wait_ld(body);
             if chunk + 1 < x16_chunks {
                 emit_dq_tmem_ld(body, (chunk + 1) * 16, ((chunk + 1) % 2) * 16);
             }
@@ -8057,7 +8057,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             }
             if ds_tmem {
                 if chunk > 0 {
-                    body.push("tcgen05.wait::st.sync.aligned;".into());
+                    cute::emit_tcgen05_wait_st(body);
                 }
                 match spec.dtype {
                     MmaDType::Bf16 | MmaDType::F16 => {
@@ -8099,7 +8099,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             }
         }
         if ds_tmem {
-            body.push("tcgen05.wait::st.sync.aligned;".into());
+            cute::emit_tcgen05_wait_st(body);
         }
     };
     if dq_asym {
@@ -11103,10 +11103,16 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     let d_swizzle = effective_local_swizzle(spec.dtype, head_cols, spec.swizzle);
     let v_swizzle = effective_local_swizzle(spec.dtype, value_cols, spec.swizzle);
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-    let q_wg_a_stride = if q_split { 64 * tma_atom_bytes(spec.dtype, d_swizzle, head_cols) } else { 0 };
-    let do_wg_a_stride = if q_split { 64 * tma_atom_bytes(spec.dtype, v_swizzle, value_cols) } else { 0 };
-    let ds_wg_a_stride = if q_split { 64 * tma_atom_bytes(spec.dtype, p_swizzle, wg_kv) } else { 0 };
-    let kv_wg_a_stride = if q_split { spec.block_q * 64 * elem } else { 0 };
+    let (q_wg_a_stride, do_wg_a_stride, ds_wg_a_stride, kv_wg_a_stride) = if q_split {
+        (
+            64 * tma_atom_bytes(spec.dtype, d_swizzle, head_cols),
+            64 * tma_atom_bytes(spec.dtype, v_swizzle, value_cols),
+            64 * tma_atom_bytes(spec.dtype, p_swizzle, wg_kv),
+            spec.block_q * 64 * elem,
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
 
     let kv_bar_off = 0u32;
     let ticket_off = 24u32;
@@ -11927,7 +11933,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     let wgmma_p_base: (&str, u32) = if !kv_split { ("%r_smem32", p_off) } else { ("%r_p_addr", 0) };
     let wgmma_ds_base: (&str, u32) = if !kv_split { ("%r_smem32", ds_off) } else { ("%r_ds_addr", 0) };
     let emit_issue_s_dp = |body: &mut Vec<String>, tag: &str, with_dp: bool| {
-        body.push("wgmma.fence.sync.aligned;".into());
+        cute::emit_wgmma_fence(body);
         emit_hopper_wgmma_ss_parts(
             body,
             wg_grid,
@@ -12417,11 +12423,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         if fast_softmax && pass == Pass::Whole {
             // Overlap `S -> P` (`ex2` + SMEM store) AND `LSE`/`D` global loads with in-flight `dP = dO @ V^T`,
             // keeping `%f_lse0/1`, `%f_lse_tail0/1`, `%f_drow0/1` (6 regs) completely dead across `S` and `dP` WGMMA!
-            body.push(if split {
-                "wgmma.wait_group.sync.aligned 2;".into()
-            } else {
-                "wgmma.wait_group.sync.aligned 1;".into()
-            });
+            cute::emit_wgmma_wait(body, if split { 2 } else { 1 });
             if !keys_walk {
                 load_stats(body, true);
             }
@@ -12433,12 +12435,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                 surface::emit_key_ids_pointer(body, spec);
             }
             emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids, !keys_walk);
-            body.push("wgmma.wait_group.sync.aligned 0;".into());
+            cute::emit_wgmma_wait(body, 0);
             emit_hopper_bwd_phase2_ds(body, spec, p_swizzle, wg_grid, wg_kv, use_rs_dq, |b, n| emit_hopper_f16_ds(b, n, tag));
             body.push("fence.proxy.async.shared::cta;".into());
             emit_wg_bar(body, tag);
         } else {
-            body.push("wgmma.wait_group.sync.aligned 0;".into());
+            cute::emit_wgmma_wait(body, 0);
             if !keys_walk {
                 load_stats(body, true);
             }
@@ -12501,7 +12503,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         if reduces && !dedicated_dq {
             // Stage-reuse fallback (e.g. `D=256` `col_split`): drain `dV`+`dK`, stage `dQ_t` into `%r_q_addr`,
             // fire TMA bulk reduce asynchronously, overlap with `S_{t+1}` + `dP_{t+1}`, then wait before releasing stage `t`.
-            body.push("wgmma.wait_group.sync.aligned 0;".into());
+            cute::emit_wgmma_wait(&mut body, 0);
             emit_stage_and_reduce_dq(&mut body, "OV", false);
             body.push("mov.u32 %r_empty_prev, %r_empty_bar;".into());
             emit_stage_step(&mut body);
@@ -12523,12 +12525,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             if dedicated_dq {
                 // Wait ONLY for `dQ_t`, keeping `dV_t` + `dK_t` running in Tensor Cores while
                 // staging combined `dQ_t` into dedicated `%r_dq_buf` and firing async TMA bulk reduce.
-                body.push(format!("wgmma.wait_group.sync.aligned {kv_groups};"));
+                cute::emit_wgmma_wait(&mut body, kv_groups);
                 emit_tma_dq_wait(&mut body, "REUSE");
                 emit_stage_and_reduce_dq(&mut body, "OV", false);
             } else if !keys_walk && adds_dq && !col_split {
                 // Wait ONLY for `dQ_t` while `dV_t` and `dK_t` still execute in Tensor Cores.
-                body.push(format!("wgmma.wait_group.sync.aligned {kv_groups};"));
+                cute::emit_wgmma_wait(&mut body, kv_groups);
                 emit_dq_adds(&mut body, "OV");
             }
             // `%f_s` and `%f_dp` are free; advance to `t + 1` and issue `S_{t+1}` + `dP_{t+1}` BEFORE draining `dV_t`+`dK_t` (or `dQ_t`).
@@ -12543,16 +12545,16 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             emit_acquire_stage(&mut body, "NEXT", "L_H_OV_LAST");
             emit_issue_s_dp(&mut body, "NEXT", true);
             // Drain prior tile's gradient WGMMAs while `S_{t+1}` + `dP_{t+1}` (and any `dQ_t` TMA reduce) run.
-            body.push(format!("wgmma.wait_group.sync.aligned {s_dp_groups};"));
+            cute::emit_wgmma_wait(&mut body, s_dp_groups);
             body.push("fence.proxy.async.shared::cta;".into());
             emit_wg_bar(&mut body, "OV_REUSE");
             body.extend([
                 "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
                 "bra L_H_OV_STEP;".into(),
                 "L_H_OV_LAST:".into(),
-                "wgmma.wait_group.sync.aligned 0;".into(),
-                "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
             ]);
+            cute::emit_wgmma_wait(&mut body, 0);
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into());
         }
     } else {
         if two_walk_wide {
@@ -12567,12 +12569,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             emit_acquire_stage(&mut body, "VAL", "L_H_BWD_VAL_DONE");
             emit_issue_s_dp(&mut body, "VAL", false);
             emit_softmax_and_sync(&mut body, "VAL", Pass::Values);
-            body.push("wgmma.fence.sync.aligned;".into());
+            cute::emit_wgmma_fence(&mut body);
             emit_dv_wgmma(&mut body, "VAL");
-            body.extend([
-                "wgmma.wait_group.sync.aligned 0;".into(),
-                "fence.proxy.async.shared::cta;".into(),
-            ]);
+            cute::emit_wgmma_wait(&mut body, 0);
+            body.push("fence.proxy.async.shared::cta;".into());
             emit_wg_bar(&mut body, "VAL_REUSE");
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
             emit_stage_step(&mut body);
@@ -12609,28 +12609,22 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         if !spec.surface.delta {
             emit_issue_dq_dv_dk(&mut body, "STEP");
             if dedicated_dq {
-                if makes_keys {
-                    let pending_kv = if split { 3 } else { 2 };
-                    body.push(format!("wgmma.wait_group.sync.aligned {pending_kv};"));
-                } else {
-                    body.push("wgmma.wait_group.sync.aligned 0;".into());
-                }
+                cute::emit_wgmma_wait(&mut body, if makes_keys { if split { 3 } else { 2 } } else { 0 });
                 emit_tma_dq_wait(&mut body, "REUSE");
                 emit_stage_and_reduce_dq(&mut body, "STEP", false);
                 if makes_keys {
-                    body.push("wgmma.wait_group.sync.aligned 0;".into());
+                    cute::emit_wgmma_wait(&mut body, 0);
                 }
             } else if reduces {
-                body.push("wgmma.wait_group.sync.aligned 0;".into());
+                cute::emit_wgmma_wait(&mut body, 0);
                 emit_stage_and_reduce_dq(&mut body, "STEP", true);
             } else if !keys_walk && adds_dq && makes_keys && !col_split {
                 // Still overlap `dQ` global adds with `dV` + `dK` in Tensor Cores!
-                let pending_kv = if split { 3 } else { 2 };
-                body.push(format!("wgmma.wait_group.sync.aligned {pending_kv};"));
+                cute::emit_wgmma_wait(&mut body, if split { 3 } else { 2 });
                 emit_dq_adds(&mut body, "STEP");
-                body.push("wgmma.wait_group.sync.aligned 0;".into());
+                cute::emit_wgmma_wait(&mut body, 0);
             } else {
-                body.push("wgmma.wait_group.sync.aligned 0;".into());
+                cute::emit_wgmma_wait(&mut body, 0);
                 emit_dq_adds(&mut body, "STEP");
             }
             if !keys_walk {
@@ -14419,7 +14413,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         {
             emit_cp_async_tile(&mut body, spec, Side::Query, rows, threads_per_block, source, ("%r_bid_bh", "%r_q_head"), "%r_seq_q", "%r_q", slot, what);
         }
-        body.push("cp.async.commit_group;".into());
+        cute::emit_cp_async_commit(&mut body);
     } else {
         body.extend([
             "ld.param.u64 %rd_q_base, [ptr_q];".into(),
@@ -14434,7 +14428,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         if !q_2frag {
             emit_cp_k(&mut body, "K");
             emit_cp_v(&mut body, "V");
-            body.push("cp.async.commit_group;".into());
+            cute::emit_cp_async_commit(&mut body);
         }
     }
 
@@ -14448,30 +14442,27 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     };
     let adds_dq_outer = walk_adds_dq(spec);
     // On non-`q_2frag` KV-stationary backward where `dK + dV + dQ > 160` accumulators (e.g. `sm_86`
-    // `64x64 D=128` at `grid.cols == 1` or `sm_80` `64x64 D=256` at `grid.cols == 2`), slice each
-    // column-group's `dQ` across 2/3/4 column blocks reusing `%f_s` (`<= s_regs_alloc`, dropping peak
-    // accumulators to `<= 144` with zero separate `%f_dq` bank).
-    let dq_slices = if !q_2frag
+    // `64x64 D=128` at `grid.cols == 1` or `sm_80` `64x64 D=224/256` at `grid.cols == 2`), derive the
+    // widest 8-column-aligned chunk (`<= 2 * s_regs_alloc`) per column group reusing `%f_s` with zero
+    // separate `%f_dq` bank (handling arbitrary remainders such as `112 = 32+32+32+16` at `D=224`).
+    let max_dq_chunk = (2 * s_regs_alloc) & !7;
+    let dq_chunk_cap = if !q_2frag
         && !keys_walk
         && adds_dq_outer
         && split_sdp
         && spec.makes_key_grads()
         && !spec.surface.delta
-        && head_cols >= 128
         && dk_regs + dv_regs + dq_regs > 160
+        && max_dq_chunk >= 8
+        && dq_regs > s_regs_alloc
+        && dq_parts.iter().all(|&(_, len)| len.is_multiple_of(8))
         && spec.surface.rope_pullback.is_none_or(|b| !b.query || b.rope.interleaved)
     {
-        [2u32, 3, 4]
-            .into_iter()
-            .find(|&s| {
-                dq_parts.iter().all(|&(_, len)| len.is_multiple_of(s) && (len / s).is_multiple_of(16))
-                    && dq_regs / s <= s_regs_alloc
-            })
-            .unwrap_or(1)
+        max_dq_chunk
     } else {
-        1
+        0
     };
-    let split_dq_slices = dq_slices > 1;
+    let split_dq_slices = dq_chunk_cap > 0;
     let dq_bank_outer = if split_dq_slices || (!keys_walk && split_sdp && dq_regs <= s_regs_alloc) {
         "%f_s"
     } else {
@@ -14588,7 +14579,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         let tight_surface = heavy_surface && (s_regs >= 64 || spec.softcap);
         let s_double_b = (dk_regs + dv_regs + s_regs_alloc) < 160 && !tight_surface;
         let dkv_double_b = (dk_regs + dv_regs) <= 128 && !tight_surface;
-        let dq_double_b = (dk_regs + dv_regs + dq_regs / dq_slices) < 160 && !tight_surface;
+        let dq_live_regs = if split_dq_slices { dq_chunk_cap / 2 } else { dq_regs };
+        let dq_double_b = (dk_regs + dv_regs + dq_live_regs) < 160 && !tight_surface;
         let emit_s_gemm = |body: &mut Vec<String>, first: u32, len: u32| {
             emit_mma_sync_gemm(
                 body, (spec.dtype, splits_products(spec), Halved::Neither), uses_tma,
@@ -14787,10 +14779,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         }
         if split_dq_slices {
             grid.emit_parts(body, &dq_parts, "MS_DQ_SL", |body, first, len| {
-                let slice_cols = len / dq_slices;
-                let slice_regs = slice_cols / 2;
-                for slice in 0..dq_slices {
-                    let slice_first = first + slice * slice_cols;
+                let mut off = 0u32;
+                while off < len {
+                    let slice_cols = dq_chunk_cap.min(len - off);
+                    let slice_first = first + off;
+                    let slice_regs = slice_cols / 2;
                     emit_mma_sync_gemm(
                         body,
                         (spec.dtype, splits_products(spec), Halved::Neither),
@@ -14808,6 +14801,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                         emit_f16_ds_scale_bank(body, dq_bank_outer, slice_regs, "%f_ds_scale", &format!("MS_DQ_{slice_first}"));
                     }
                     emit_dq_atomic_slice(body, slice_first, slice_cols);
+                    off += slice_cols;
                 }
             });
             emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
@@ -14994,11 +14988,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         // Prologue Group 0: K + Q_0[stage 0] (S_0 begins as soon as these 2 tiles land).
         emit_cp_k(&mut body, "K");
         emit_cp_q_slot(&mut body, "%r_load_slot", "Q_PRE");
-        body.push("cp.async.commit_group;".into());
+        cute::emit_cp_async_commit(&mut body);
         // Prologue Group 1: V + dO_0[stage 0] (overlaps S_0 + P_0).
         emit_cp_v(&mut body, "V");
         emit_cp_do_slot(&mut body, "%r_load_do", "DO_PRE");
-        body.push("cp.async.commit_group;".into());
+        cute::emit_cp_async_commit(&mut body);
         // On 2-stage rings, preload stage 1 (`Q_1 + dO_1`) right in the prologue (`known = ∅`),
         // so every in-loop refill writes strictly back into the consumed stage `t & 1` (`NeededWaits`).
         if !q2f_st1 {
@@ -15012,7 +15006,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_tile_origin_order(&mut body, spec, "%r_load_tile", ("%r_load_q", "%r_load_bh", "%r_load_head"), None, walk_order);
             emit_cp_q_slot(&mut body, "%r_load_slot", "Q_PRE1");
             emit_cp_do_slot(&mut body, "%r_load_do", "DO_PRE1");
-            body.extend(["L_Q2F_SKIP_PRE1:".into(), "cp.async.commit_group;".into()]);
+            body.push("L_Q2F_SKIP_PRE1:".into());
+            cute::emit_cp_async_commit(&mut body);
         }
         body.extend([
             "mov.u32 %r_kidx, 0;".into(),
@@ -15027,13 +15022,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         body.extend([
             "setp.eq.u32 %p_loads, %r_kidx, 0;".into(),
             "@!%p_loads bra L_Q2F_W_STEADY;".into(),
-            if q2f_st1 { "cp.async.wait_group 1;".into() } else { "cp.async.wait_group 2;".into() },
-            "bra L_Q2F_W_DONE;".into(),
-            "L_Q2F_W_STEADY:".into(),
-            if q2f_st1 { "cp.async.wait_group 0;".into() } else { "cp.async.wait_group 1;".into() },
-            "L_Q2F_W_DONE:".into(),
-            "bar.sync 0;".into(),
         ]);
+        cute::emit_cp_async_wait(&mut body, if q2f_st1 { 1 } else { 2 });
+        body.extend(["bra L_Q2F_W_DONE;".into(), "L_Q2F_W_STEADY:".into()]);
+        cute::emit_cp_async_wait(&mut body, if q2f_st1 { 0 } else { 1 });
+        body.extend(["L_Q2F_W_DONE:".into(), "bar.sync 0;".into()]);
 
         // 1. S = Q @ K^T (2-frag Q, single unbranched body across column warps).
         emit_mma_sync_gemm_2frag_q(
@@ -15168,10 +15161,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             "L_Q2F_P1_DONE:".into(),
             "setp.eq.u32 %p_loads, %r_kidx, 0;".into(),
             "@!%p_loads bra L_Q2F_HAVE_DO;".into(),
-            if q2f_st1 { "cp.async.wait_group 0;".into() } else { "cp.async.wait_group 1;".into() },
-            "bar.sync 0;".into(),
-            "L_Q2F_HAVE_DO:".into(),
         ]);
+        cute::emit_cp_async_wait(&mut body, if q2f_st1 { 0 } else { 1 });
+        body.extend(["bar.sync 0;".into(), "L_Q2F_HAVE_DO:".into()]);
 
         // Issue all 4 branchless global `D` loads (frag 0 into `%f_drow0/1`, frag 1 into `%f_sc_z/%f_sc_e`)
         // before `dP` so their global latency hides behind `dP = dO @ V^T`.
@@ -15321,7 +15313,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_tile_origin_order(b, spec, "%r_load_tile", ("%r_load_q", "%r_load_bh", "%r_load_head"), None, walk_order);
             emit_cp_q_slot(b, "%r_q_addr", "Q_NEXT");
             emit_cp_do_slot(b, "%r_do_addr", "DO_NEXT");
-            b.extend(["L_Q2F_SKIP_QD:".into(), "cp.async.commit_group;".into()]);
+            b.push("L_Q2F_SKIP_QD:".into());
+            cute::emit_cp_async_commit(b);
         };
         if q2f_st1 {
             // Single-stage tight-SMEM (`64x64 D=128` on `99 KiB`): finish `dK` and `dQ` while `Q`/`dS` stay resident,
@@ -15371,8 +15364,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 "setp.lt.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
                 "@%p_kdone bra L_K_LOOP;".into(),
                 "L_BWD_EPILOGUE:".into(),
-                "cp.async.wait_group 0;".into(),
             ]);
+            cute::emit_cp_async_wait(&mut body, 0);
         } else {
             // 6. dQ = dS @ K (2-frag Q) -> wait for all warps to finish `dV` reads of `P`/`dO` -> stage `dQ` into SMEM.
             emit_q2f_dq_gemm(&mut body);
@@ -15456,8 +15449,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 "setp.lt.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
                 "@%p_kdone bra L_K_LOOP;".into(),
                 "L_BWD_EPILOGUE:".into(),
-                "cp.async.wait_group 0;".into(),
             ]);
+            cute::emit_cp_async_wait(&mut body, 0);
         }
     } else {
         emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads_per_block, slots_off), copy, &step, &dq_store);
@@ -16346,7 +16339,7 @@ pub(super) fn build_attention_delta_kernel(
                     emit_dp_product(body, spec, dp_family, ("%r_do_addr", "%r_o_addr"), "%f_dp", (first, len));
                 });
                 if matches!(dp_family, DpFamily::Wgmma) {
-                    body.push("wgmma.wait_group.sync.aligned 0;".into());
+                    cute::emit_wgmma_wait(body, 0);
                 }
                 // A thread's columns: its lane's pair in each group of 8 of its column group's part (parts alike).
                 body.extend(["mad.lo.u32 %r_local_q, %r_wrow, 16, %r_group;".into(), "shl.b32 %r_dcol, %r_col_lane, 1;".into()]);

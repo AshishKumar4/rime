@@ -4956,11 +4956,11 @@ fn emit_code_pending(
     rows: u32,
     tag: &str,
 ) {
-    body.push("cp.async.commit_group;".into());
+    crate::codegen::cute::emit_cp_async_commit(body);
     let walked = spec.walked_tiles();
     if walked > 1 {
         body.push(format!("@!%p_cc_pending bra L_{tag}_CONVERTED;"));
-        body.push("cp.async.wait_group 1;".into());
+        crate::codegen::cute::emit_cp_async_wait(body, 1);
         emit_code_stage_end(body, spec, codes, layouts, rows, walked - 1 > spec.stages, tag);
         body.push(format!("L_{tag}_CONVERTED:"));
     }
@@ -7353,7 +7353,8 @@ fn build_blackwell_tcgen05_attn_kernel(
     if let Some(codes) = &codes {
         let k_layout = cute_spec_layout(spec, (spec.head_cols(), spec.swizzle, local_kv, true));
         let v_layout = cute_spec_layout(spec, (local_dv, v_swz, pv_k, true));
-        body.extend(["L_LOAD_DRAIN:".into(), format!("@!%p_cc_pending bra {role_exit};"), "cp.async.wait_group 0;".into()]);
+        body.extend(["L_LOAD_DRAIN:".into(), format!("@!%p_cc_pending bra {role_exit};")]);
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
         emit_code_stage_end(&mut body, spec, codes, (&k_layout, &v_layout), local_kv, refills, "DRAIN");
         body.push(format!("bra {role_exit};"));
     }
@@ -9399,7 +9400,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     }
     // The last stage of codes, once its copies land.
     if let Some(codes) = &codes {
-        body.extend(["L_H_PROD_DRAIN:".into(), "@!%p_cc_pending bra L_H_PROD_EXIT;".into(), "cp.async.wait_group 0;".into()]);
+        body.extend(["L_H_PROD_DRAIN:".into(), "@!%p_cc_pending bra L_H_PROD_EXIT;".into()]);
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
         emit_code_stage_end(&mut body, spec, codes, (&k_layout, &v_layout), spec.block_kv, tile_refills, "H_DRAIN");
     }
     body.extend([
@@ -9677,28 +9679,23 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         // before `wait_group`, so the peer issues its next QK/PV right behind ours into Tensor Cores.
         body.push("@%p_first_kv bra L_H_SCORES_ONLY;".into());
         wait_values(&mut body, ("%r_vfull_prev", "%r_vphase_prev"), "PREV");
-        body.push("wgmma.fence.sync.aligned;".into());
+        crate::codegen::cute::emit_wgmma_fence(&mut body);
         multiply_values(&mut body, "%r_v_prev");
         if pingpong {
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pp_sig];".into());
         }
-        body.extend([
-            "wgmma.wait_group.sync.aligned 1;".into(),
-            "bra L_H_SCORED;".into(),
-            "L_H_SCORES_ONLY:".into(),
-        ]);
+        crate::codegen::cute::emit_wgmma_wait(&mut body, 1);
+        body.extend(["bra L_H_SCORED;".into(), "L_H_SCORES_ONLY:".into()]);
         if pingpong {
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pp_sig];".into());
         }
-        body.extend([
-            "wgmma.wait_group.sync.aligned 0;".into(),
-            "L_H_SCORED:".into(),
-        ]);
+        crate::codegen::cute::emit_wgmma_wait(&mut body, 0);
+        body.push("L_H_SCORED:".into());
         emit_softmax_with_skip(&mut body);
         // The output and `P` are free, and the stage before with them, once its values are multiplied.
         // Emit `wait_group 0` unconditionally before `@%p_first_kv` so ptxas sees no path reading `%f_o*` with `PV` in flight (C7514).
+        crate::codegen::cute::emit_wgmma_wait(&mut body, 0);
         body.extend([
-            "wgmma.wait_group.sync.aligned 0;".into(),
             "@%p_first_kv bra L_H_PACK;".into(),
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
             "L_H_PACK:".into(),
@@ -9718,7 +9715,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             body.extend(["mov.u32 %r_vfull_prev, %r_vfull_bar;".into(), "mov.u32 %r_vphase_prev, %r_phase;".into()]);
         }
     } else {
-        body.push("wgmma.wait_group.sync.aligned 0;".into());
+        crate::codegen::cute::emit_wgmma_wait(&mut body, 0);
         emit_softmax_with_skip(&mut body);
         if skip_dead_warps {
             // Zero `%r_p` on the skipped branch so every path into `PV` defines `%r_p` locally and
@@ -9737,12 +9734,10 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             hand_over(&mut body, &tile_words, "IN");
         }
         wait_values(&mut body, ("%r_vfull_bar", "%r_phase"), "IN");
-        body.push("wgmma.fence.sync.aligned;".into());
+        crate::codegen::cute::emit_wgmma_fence(&mut body);
         multiply_values(&mut body, "%r_v_addr");
-        body.extend([
-            "wgmma.wait_group.sync.aligned 0;".into(),
-            format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [{values_empty}];"),
-        ]);
+        crate::codegen::cute::emit_wgmma_wait(&mut body, 0);
+        body.push(format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [{values_empty}];"));
     }
     body.extend([
         "setp.ne.u32 %p_first_kv, %r_tid, %r_tid;".into(),
@@ -9752,7 +9747,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     emit_ring_advance(&mut body, spec.stages, "H");
     body.push("bra L_H_KV_LOOP;".into());
     if rounds {
-        body.extend(["L_H_PEAKS:".into(), "wgmma.wait_group.sync.aligned 0;".into()]);
+        body.push("L_H_PEAKS:".into());
+        crate::codegen::cute::emit_wgmma_wait(&mut body, 0);
         emit_two_row_peaks(&mut body, spec, s_groups);
         body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
         // A tile of the first walk has no values: its stage's values' barrier completed bare, and frees the stage.
@@ -9766,12 +9762,10 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         // The last tile's values.
         body.extend(["L_H_TAIL:".into(), "@%p_first_kv bra L_H_EXIT;".into()]);
         wait_values(&mut body, ("%r_vfull_prev", "%r_vphase_prev"), "TAIL");
-        body.push("wgmma.fence.sync.aligned;".into());
+        crate::codegen::cute::emit_wgmma_fence(&mut body);
         multiply_values(&mut body, "%r_v_prev");
-        body.extend([
-            "wgmma.wait_group.sync.aligned 0;".into(),
-            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
-        ]);
+        crate::codegen::cute::emit_wgmma_wait(&mut body, 0);
+        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into());
     }
     body.push("L_H_EXIT:".into());
     emit_quad_sum_reduce(&mut body, &["%f_l0", "%f_l1"]);
@@ -9883,9 +9877,10 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             .collect::<Vec<_>>();
         take(&mut body, &tile_loads, "TILE");
         emit_two_row_rescale(&mut body, o_groups);
-        body.push("wgmma.fence.sync.aligned;".into());
+        crate::codegen::cute::emit_wgmma_fence(&mut body);
         multiply_values(&mut body, "%r_v_addr");
-        body.extend(["wgmma.wait_group.sync.aligned 0;".into(), "L_HV_FREE:".into()]);
+        crate::codegen::cute::emit_wgmma_wait(&mut body, 0);
+        body.push("L_HV_FREE:".into());
         body.extend([
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into(),
             format!("add.u32 {walk}, {walk}, {};", spec.block_kv),
@@ -10215,8 +10210,8 @@ fn build_mma_sync_attn_kernel(
             format!("add.u32 %r_cp, %r_cp, {threads_per_block};"),
             "bra L_CP_Q;".into(),
             "L_CP_Q_DONE:".into(),
-            "cp.async.commit_group;".into(),
         ]);
+        crate::codegen::cute::emit_cp_async_commit(&mut body);
     }
 
     emit_kv_loop_bounds(&mut body, spec, threads_per_block, slots_off);
@@ -10477,30 +10472,15 @@ fn build_mma_sync_attn_kernel(
                     "mov.u32 %r_sp_ka, %r_k_addr;".into(),
                 ]);
             }
+            let emit_qk_ld = |body: &mut Vec<String>, (dst, base, row, col): (&str, &str, &str, &str), (rows, byte_col): (u32, u32), regs: &[&str]| {
+                emit_smem_ld_addr(body, dst, base, row, col, rows, q_row_bytes, d_atom_bytes, byte_col, uses_tma, spec.swizzle, "%r_swz");
+                crate::codegen::cute::emit_ldmatrix(body, crate::codegen::cute::CopyAtom::LdMatrix { matrices: regs.len() as u8, transpose: false }, regs, dst);
+            };
             body.extend([
                 "add.u32 %r_sp_ac, %r_lm_acol, %r_sp_in;".into(),
                 "add.u32 %r_sp_bc, %r_lm_bcol, %r_sp_in;".into(),
             ]);
-            emit_smem_ld_addr(
-                body,
-                "%r_ld_a",
-                "%r_sp_qa",
-                "%r_q_warp_row",
-                "%r_sp_ac",
-                spec.block_q,
-                q_row_bytes,
-                d_atom_bytes,
-                0,
-                uses_tma,
-                spec.swizzle,
-                "%r_swz",
-            );
-            crate::codegen::cute::emit_ldmatrix(
-                body,
-                crate::codegen::cute::CopyAtom::LdMatrix { matrices: 4, transpose: false },
-                &["%r_a0", "%r_a1", "%r_a2", "%r_a3"],
-                "%r_ld_a",
-            );
+            emit_qk_ld(body, ("%r_ld_a", "%r_sp_qa", "%r_q_warp_row", "%r_sp_ac"), (spec.block_q, 0), &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
             emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
             for g in 0..s_groups {
                 let k_row_off = g * 8;
@@ -10513,26 +10493,7 @@ fn build_mma_sync_attn_kernel(
                 } else {
                     body.push(format!("add.u32 %r_k_row, %r_lm_brow, {k_row_off};"));
                 }
-                emit_smem_ld_addr(
-                    body,
-                    "%r_ld_b",
-                    "%r_sp_ka",
-                    "%r_k_row",
-                    "%r_sp_bc",
-                    spec.block_kv,
-                    q_row_bytes,
-                    d_atom_bytes,
-                    0,
-                    uses_tma,
-                    spec.swizzle,
-                    "%r_swz",
-                );
-                crate::codegen::cute::emit_ldmatrix(
-                    body,
-                    crate::codegen::cute::CopyAtom::LdMatrix { matrices: 2, transpose: false },
-                    &["%r_b0", "%r_b1"],
-                    "%r_ld_b",
-                );
+                emit_qk_ld(body, ("%r_ld_b", "%r_sp_ka", "%r_k_row", "%r_sp_bc"), (spec.block_kv, 0), &["%r_b0", "%r_b1"]);
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                 emit_split_products(body, spec.dtype, [&s0, &s1, &s2, &s3]);
             }
@@ -10545,26 +10506,8 @@ fn build_mma_sync_attn_kernel(
             let use_x4_b = spec.dtype != MmaDType::Tf32 && s_groups.is_multiple_of(2);
             for step in 0..qk_steps {
                 let k_byte = step * mk_bytes;
-                emit_smem_ld_addr(
-                    body,
-                    "%r_ld_a",
-                    "%r_q_addr",
-                    "%r_q_warp_row",
-                    "%r_lm_acol",
-                    spec.block_q,
-                    q_row_bytes,
-                    d_atom_bytes,
-                    k_byte,
-                    uses_tma,
-                    spec.swizzle,
-                    "%r_swz",
-                );
-                crate::codegen::cute::emit_ldmatrix(
-                    body,
-                    crate::codegen::cute::CopyAtom::LdMatrix { matrices: 4, transpose: false },
-                    &["%r_a0", "%r_a1", "%r_a2", "%r_a3"],
-                    "%r_ld_a",
-                );
+                emit_smem_ld_addr(body, "%r_ld_a", "%r_q_addr", "%r_q_warp_row", "%r_lm_acol", spec.block_q, q_row_bytes, d_atom_bytes, k_byte, uses_tma, spec.swizzle, "%r_swz");
+                crate::codegen::cute::emit_ldmatrix(body, crate::codegen::cute::CopyAtom::LdMatrix { matrices: 4, transpose: false }, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_ld_a");
                 let emit_k_addr = |body: &mut Vec<String>, row_reg: &str| {
                     emit_smem_ld_addr(
                         body,
@@ -10861,7 +10804,8 @@ fn build_mma_sync_attn_kernel(
         // Finish Q once before scanning active `spans.bits` KV tile chunks so Q prologue and TF32 rounding run once.
         await_queries(&mut body, "Q_ONCE");
         if !uses_tma {
-            body.extend(["cp.async.wait_group 0;".into(), "bar.sync 0;".into()]);
+            crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
+            body.push("bar.sync 0;".into());
         }
         if spec.surface.query_prologue.is_some() {
             body.push("shr.u32 %r_pl_w, %r_tid, 5;".into());
@@ -10930,7 +10874,7 @@ fn build_mma_sync_attn_kernel(
                 format!("@%p_w0 st.shared.u32 [%r_kv_meta + {}], %r_load_kv;", skip_smem.stage_meta_off),
             ]);
             load(&mut body, "%r_load_tile", "MF");
-            body.push("cp.async.commit_group;".into());
+            crate::codegen::cute::emit_cp_async_commit(&mut body);
         }
         body.extend([
             "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
@@ -10968,16 +10912,12 @@ fn build_mma_sync_attn_kernel(
                 body.extend([
                     format!("setp.le.u32 %p_done, %r_in_flight, {pend};"),
                     format!("@%p_done bra L_MF_CPW_{};", pend - 1),
-                    format!("cp.async.wait_group {pend};"),
-                    "bra L_MF_CPW_DONE;".into(),
-                    format!("L_MF_CPW_{}:", pend - 1),
                 ]);
+                crate::codegen::cute::emit_cp_async_wait(&mut body, pend);
+                body.extend(["bra L_MF_CPW_DONE;".into(), format!("L_MF_CPW_{}:", pend - 1)]);
             }
-            body.extend([
-                "cp.async.wait_group 0;".into(),
-                "L_MF_CPW_DONE:".into(),
-                "bar.sync 0;".into(),
-            ]);
+            crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
+            body.extend(["L_MF_CPW_DONE:".into(), "bar.sync 0;".into()]);
         }
         body.extend([
             "shl.b32 %r_kv_meta, %r_stage, 2;".into(),
@@ -11004,7 +10944,7 @@ fn build_mma_sync_attn_kernel(
         // Without a key tile nothing waited for the queries, which still land in this CTA.
         await_queries(&mut body, "LAST");
         if !uses_tma {
-            body.push("cp.async.wait_group 0;".into());
+            crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
         }
         // A tile of queries no key reaches (its spans' or its cache's) still keeps `Q'`, which the first step's prologue would
         // have written.
@@ -11459,11 +11399,11 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     // independent destinations, then wait only for `Q + K[0]` (`wait_group 1`) while `V[0]` overlaps `QK[0]`.
     emit_fa2_dense_cp_async(&mut body, spec, Side::Query, (block_q, q_row_bytes, threads_per_block), "%rd_q0", "%r_q_row_base", "%r_seq_q", "%r_q_addr", "Q");
     emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes, threads_per_block), "%rd_k0", "%r_kv", "%r_seq_kv", "%r_k_addr", "K0");
-    body.push("cp.async.commit_group;".into());
+    crate::codegen::cute::emit_cp_async_commit(&mut body);
     emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "V0");
+    crate::codegen::cute::emit_cp_async_commit(&mut body);
+    crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
     body.extend([
-        "cp.async.commit_group;".into(),
-        "cp.async.wait_group 1;".into(),
         "bar.sync 0;".into(),
         // `%p_kdone` = true on tile 0 (specializes first tile to skip `alpha` ex2 & `O * 0` rescale), false after.
         "setp.eq.u32 %p_kdone, %r_zero, 0;".into(),
@@ -11577,7 +11517,8 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
         "@!%p_more bra L_FA2_NO_NEXT_K;".into(),
     ]);
     emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes, threads_per_block), "%rd_k0", "%r_kv_next", "%r_seq_kv", "%r_k_addr", "KN");
-    body.extend(["cp.async.commit_group;".into(), "L_FA2_NO_NEXT_K:".into()]);
+    crate::codegen::cute::emit_cp_async_commit(&mut body);
+    body.push("L_FA2_NO_NEXT_K:".into());
 
     // 4. Online softmax + lazy rescale + register-packed P for each 16-row fragment sequentially,
     //    so `%f_s` dies into `%r_p` (`-32` regs) before `%f_t` runs its score-max/mask/pack pass.
@@ -11792,15 +11733,11 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     }
 
     // 5. Wait for V[t] only (leaving K[t+1] in flight while P @ V[t] executes).
-    body.extend([
-        "@!%p_more bra L_FA2_WV0;".into(),
-        "cp.async.wait_group 1;".into(),
-        "bra L_FA2_WV_DONE;".into(),
-        "L_FA2_WV0:".into(),
-        "cp.async.wait_group 0;".into(),
-        "L_FA2_WV_DONE:".into(),
-        "bar.sync 0;".into(),
-    ]);
+    body.push("@!%p_more bra L_FA2_WV0;".into());
+    crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
+    body.extend(["bra L_FA2_WV_DONE;".into(), "L_FA2_WV0:".into()]);
+    crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
+    body.extend(["L_FA2_WV_DONE:".into(), "bar.sync 0;".into()]);
 
     // 6. O_m0 += P_m0 @ V[t] and O_m1 += P_m1 @ V[t] sharing every double-buffered `ldmatrix.x4.trans` V load.
     for step in 0..pv_steps {
@@ -11849,9 +11786,9 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
         "mov.u32 %r_kv, %r_kv_next;".into(),
     ]);
     emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "VN");
+    crate::codegen::cute::emit_cp_async_commit(&mut body);
+    crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
     body.extend([
-        "cp.async.commit_group;".into(),
-        "cp.async.wait_group 1;".into(),
         "bar.sync 0;".into(),
         "setp.ne.u32 %p_kdone, %r_zero, 0;".into(),
         "bra L_FA2_LOOP;".into(),
@@ -14558,7 +14495,7 @@ pub(crate) mod tests {
                 // Hopper 3-consumer-WG (`192x128 D=64`, 512t) Causal forward (`Sq=256` -> full + partial tail CTA),
                 // Hopper `q_split` (`128x128`, 384t, both `D=64 B128` `BackwardDkvDq`/`BackwardDq` and `D=32 B64`),
                 // and Ampere `sm_80` `64x64 D=256` (`256`t, 2 col-groups, `dq_slices=4`) Causal backward vs FP64.
-                let causal_ref = |s: usize, hq: usize, hkv: usize, d: usize, seed: u64| {
+                let causal_ref = |s: usize, hq: usize, hkv: usize, d: usize, seed: u32| {
                     let (q, k, v, do_t) = (
                         hash_bf16(seed, s * hq * d, 0.7), hash_bf16(seed + 7, s * hkv * d, 0.7),
                         hash_bf16(seed + 13, s * hkv * d, 0.7), hash_bf16(seed + 19, s * hq * d, 0.7),
@@ -14670,7 +14607,7 @@ pub(crate) mod tests {
 
                 let hq128_dq_spec = AttentionCodegenSpec {
                     symbol: "rime_c6_h_128x128_d64_dq".into(), direction: AttentionDirection::BackwardDq,
-                    stages: 2, surface: AttentionSurface { dq_only: true, ..bshd_h }, ..hq128_spec.clone()
+                    stages: 2, surface: AttentionSurface { separate_dq: true, ..bshd_h }, ..hq128_spec.clone()
                 };
                 let k_hq128_dq = emit_attention_ptx(&hq128_dq_spec).expect("Hopper 128x128 q_split BackwardDq emit");
                 assert_eq!(k_hq128_dq.threads_per_block, 384);
@@ -14722,34 +14659,38 @@ pub(crate) mod tests {
                 check_tol("Sm90a 128x128 d32 B64 dK", &read_f32s(&res_hq32.buffers[8]), &r_dk32, 3.5e-2);
                 check_tol("Sm90a 128x128 d32 B64 dV", &read_f32s(&res_hq32.buffers[9]), &r_dv32, 3.5e-2);
 
-                // (c) Ampere `sm_80` 64x64 D=256 (`256`t, 2 col-groups, `dq_slices=4`) Causal backward vs FP64.
-                let (sa, hqa, hkva, da) = (128usize, 2usize, 1usize, 256usize);
-                let (qa, ka, va, doa, sca, _, lsea, dra, r_dqa, r_dka, r_dva) = causal_ref(sa, hqa, hkva, da, 601);
-                let a256_spec = AttentionCodegenSpec {
-                    symbol: "rime_c6_a100_64x64_d256_bwd".into(), target_sm: TargetSm::Sm80,
-                    direction: AttentionDirection::BackwardDkvDq, block_q: 64, block_kv: 64, head_dim: 256, value_dim: 256,
-                    stages: 1, gqa_ratio: 2, swizzle: SwizzleMode::None, surface: bshd_h, ..hq128_spec
-                };
-                let k_a256 = emit_attention_ptx(&a256_spec).expect("Sm80 64x64 D=256 bwd emit");
-                assert_eq!(k_a256.threads_per_block, 256);
-                let res_a256 = run_ptx_grid_3d(
-                    &k_a256.ptx_text, [2, 1, 1], 256, k_a256.smem_bytes,
-                    &[
-                        ("ptr_q", ParamVal::Buf(0)), ("ptr_k", ParamVal::Buf(1)), ("ptr_v", ParamVal::Buf(2)), ("ptr_do", ParamVal::Buf(3)),
-                        ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
-                        ("ptr_dq", ParamVal::Buf(7)), ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
-                        ("seq_q", ParamVal::U32(sa as u32)), ("seq_kv", ParamVal::U32(sa as u32)),
-                        ("scale_log2e", ParamVal::F32((sca * log2e) as f32)),
-                    ],
-                    vec![
-                        bf16_bytes(&qa), bf16_bytes(&ka), bf16_bytes(&va), bf16_bytes(&doa),
-                        f32_bytes(&lsea), vec![0u8; hqa * sa * 4], f32_bytes(&dra),
-                        vec![0u8; sa * hqa * da * 4], nan_bytes(sa * hkva * da), nan_bytes(sa * hkva * da),
-                    ],
-                );
-                check_tol("Sm80 64x64 d256 dQ", &read_f32s(&res_a256.buffers[7]), &r_dqa, 4.5e-2);
-                check_tol("Sm80 64x64 d256 dK", &read_f32s(&res_a256.buffers[8]), &r_dka, 4.5e-2);
-                check_tol("Sm80 64x64 d256 dV", &read_f32s(&res_a256.buffers[9]), &r_dva, 4.5e-2);
+                // (c) Ampere `sm_80` 64x64 `D=256` & `D=224` (`256`t, 2 col-groups, derived `<=32`-col chunked `dQ`
+                //     slices including `112 = 32+32+32+16` remainder) Causal backward vs FP64.
+                let (sa, hqa, hkva) = (128usize, 2usize, 1usize);
+                for (da, seed_a) in [(256usize, 601u32), (224, 631)] {
+                    let (qa, ka, va, doa, sca, _, lsea, dra, r_dqa, r_dka, r_dva) = causal_ref(sa, hqa, hkva, da, seed_a);
+                    let a_spec = AttentionCodegenSpec {
+                        symbol: format!("rime_c6_a100_64x64_d{da}_bwd"), target_sm: TargetSm::Sm80,
+                        direction: AttentionDirection::BackwardDkvDq, block_q: 64, block_kv: 64,
+                        head_dim: da as u32, value_dim: da as u32, stages: 1, gqa_ratio: 2,
+                        swizzle: SwizzleMode::None, surface: bshd_h, ..hq128_spec.clone()
+                    };
+                    let k_a = emit_attention_ptx(&a_spec).expect("Sm80 64x64 wide bwd emit");
+                    assert_eq!(k_a.threads_per_block, 256);
+                    let res_a = run_ptx_grid_3d(
+                        &k_a.ptx_text, [2, 1, 1], 256, k_a.smem_bytes,
+                        &[
+                            ("ptr_q", ParamVal::Buf(0)), ("ptr_k", ParamVal::Buf(1)), ("ptr_v", ParamVal::Buf(2)), ("ptr_do", ParamVal::Buf(3)),
+                            ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                            ("ptr_dq", ParamVal::Buf(7)), ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
+                            ("seq_q", ParamVal::U32(sa as u32)), ("seq_kv", ParamVal::U32(sa as u32)),
+                            ("scale_log2e", ParamVal::F32((sca * log2e) as f32)),
+                        ],
+                        vec![
+                            bf16_bytes(&qa), bf16_bytes(&ka), bf16_bytes(&va), bf16_bytes(&doa),
+                            f32_bytes(&lsea), vec![0u8; hqa * sa * 4], f32_bytes(&dra),
+                            vec![0u8; sa * hqa * da * 4], nan_bytes(sa * hkva * da), nan_bytes(sa * hkva * da),
+                        ],
+                    );
+                    check_tol(&format!("Sm80 64x64 d{da} dQ"), &read_f32s(&res_a.buffers[7]), &r_dqa, 4.5e-2);
+                    check_tol(&format!("Sm80 64x64 d{da} dK"), &read_f32s(&res_a.buffers[8]), &r_dka, 4.5e-2);
+                    check_tol(&format!("Sm80 64x64 d{da} dV"), &read_f32s(&res_a.buffers[9]), &r_dva, 4.5e-2);
+                }
             }
         }
 

@@ -8036,17 +8036,14 @@ def codegen.attention.plan.warpgroups_hold
     else
       if is_bwd
       then
-        if wide
-        then
-          match dtype with
-          | codegen.ir.MmaDType.Bf16 => ok true
-          | codegen.ir.MmaDType.F16 => ok true
-          | codegen.ir.MmaDType.Tf32 => ok false
-          | codegen.ir.MmaDType.F8E4M3 => ok true
-          | codegen.ir.MmaDType.F8E5M2 => ok true
-          | codegen.ir.MmaDType.NvFp4 => ok true
-          | codegen.ir.MmaDType.MxFp4 => ok true
-        else ok true
+        match dtype with
+        | codegen.ir.MmaDType.Bf16 => ok true
+        | codegen.ir.MmaDType.F16 => ok true
+        | codegen.ir.MmaDType.Tf32 => ok (¬ wide)
+        | codegen.ir.MmaDType.F8E4M3 => ok true
+        | codegen.ir.MmaDType.F8E5M2 => ok true
+        | codegen.ir.MmaDType.NvFp4 => ok true
+        | codegen.ir.MmaDType.MxFp4 => ok true
       else ok true
   else
     if rows = 128#u32
@@ -8407,51 +8404,64 @@ def codegen.attention.plan.validate_prefill_tiles
               ok (core.result.Result.Err
                 codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
           else
-            if block_kv < 16#u32
-            then
-              ok (core.result.Result.Err
-                codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-            else
-              let b2 ← core.num.U32.is_multiple_of block_kv 16#u32
-              if b2
+            let hopper_ok ←
+              if is_hopper
               then
-                if block_kv > max_kv
+                codegen.attention.plan.hopper_rows_hold_values local_q block_kv
+                  value_dim
+              else ok true
+            if hopper_ok
+            then
+              if block_kv < 16#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+              else
+                let b2 ← core.num.U32.is_multiple_of block_kv 16#u32
+                if b2
                 then
-                  ok (core.result.Result.Err
-                    codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                else
-                  if head_dim < 16#u32
+                  if block_kv > max_kv
                   then
                     ok (core.result.Result.Err
                       codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
                   else
-                    let b3 ← core.num.U32.is_multiple_of head_dim 16#u32
-                    if b3
+                    if head_dim < 16#u32
                     then
-                      if value_dim < 16#u32
-                      then
-                        ok (core.result.Result.Err
-                          codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                      else
-                        let b4 ← core.num.U32.is_multiple_of value_dim 16#u32
-                        if b4
-                        then
-                          let i ←
-                            codegen.attention.plan.value_part is_bwd value_dim
-                          if i > 256#u32
-                          then
-                            ok (core.result.Result.Err
-                              codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                          else ok (core.result.Result.Ok ())
-                        else
-                          ok (core.result.Result.Err
-                            codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                    else
                       ok (core.result.Result.Err
                         codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-              else
-                ok (core.result.Result.Err
-                  codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                    else
+                      let b3 ← core.num.U32.is_multiple_of head_dim 16#u32
+                      if b3
+                      then
+                        if value_dim < 16#u32
+                        then
+                          ok (core.result.Result.Err
+                            codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                        else
+                          let b4 ←
+                            core.num.U32.is_multiple_of value_dim 16#u32
+                          if b4
+                          then
+                            let i ←
+                              codegen.attention.plan.value_part is_bwd
+                                value_dim
+                            if i > 256#u32
+                            then
+                              ok (core.result.Result.Err
+                                codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                            else ok (core.result.Result.Ok ())
+                          else
+                            ok (core.result.Result.Err
+                              codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                      else
+                        ok (core.result.Result.Err
+                          codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                else
+                  ok (core.result.Result.Err
+                    codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+            else
+              ok (core.result.Result.Err
+                codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
         else
           ok (core.result.Result.Err
             codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
@@ -11087,23 +11097,33 @@ def codegen.attention.plan.derive_prefill_resources
                                   then
                                     match value_warpgroups with
                                     | none =>
-                                      if local_q = 128#u32
+                                      if local_q = 192#u32
                                       then
                                         ok (core.result.Result.Ok
                                           {
                                             smem_bytes := val2,
                                             tmem_columns := val3,
-                                            threads_per_block := 384#u32,
+                                            threads_per_block := 512#u32,
                                             pv_k := val
                                           })
                                       else
-                                        ok (core.result.Result.Ok
-                                          {
-                                            smem_bytes := val2,
-                                            tmem_columns := val3,
-                                            threads_per_block := 256#u32,
-                                            pv_k := val
-                                          })
+                                        if local_q = 128#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 384#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
                                     | some warpgroups =>
                                       let i2 ← 1#u32 + warpgroups
                                       let threads_per_block ← 128#u32 * i2
@@ -11433,23 +11453,33 @@ def codegen.attention.plan.derive_prefill_resources
                                   then
                                     match value_warpgroups with
                                     | none =>
-                                      if local_q = 128#u32
+                                      if local_q = 192#u32
                                       then
                                         ok (core.result.Result.Ok
                                           {
                                             smem_bytes := val2,
                                             tmem_columns := val3,
-                                            threads_per_block := 384#u32,
+                                            threads_per_block := 512#u32,
                                             pv_k := val
                                           })
                                       else
-                                        ok (core.result.Result.Ok
-                                          {
-                                            smem_bytes := val2,
-                                            tmem_columns := val3,
-                                            threads_per_block := 256#u32,
-                                            pv_k := val
-                                          })
+                                        if local_q = 128#u32
+                                        then
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 384#u32,
+                                              pv_k := val
+                                            })
+                                        else
+                                          ok (core.result.Result.Ok
+                                            {
+                                              smem_bytes := val2,
+                                              tmem_columns := val3,
+                                              threads_per_block := 256#u32,
+                                              pv_k := val
+                                            })
                                     | some warpgroups =>
                                       let i2 ← 1#u32 + warpgroups
                                       let threads_per_block ← 128#u32 * i2
@@ -11708,23 +11738,33 @@ def codegen.attention.plan.derive_prefill_resources
                                 then
                                   match value_warpgroups with
                                   | none =>
-                                    if local_q = 128#u32
+                                    if local_q = 192#u32
                                     then
                                       ok (core.result.Result.Ok
                                         {
                                           smem_bytes := val2,
                                           tmem_columns := val3,
-                                          threads_per_block := 384#u32,
+                                          threads_per_block := 512#u32,
                                           pv_k := val
                                         })
                                     else
-                                      ok (core.result.Result.Ok
-                                        {
-                                          smem_bytes := val2,
-                                          tmem_columns := val3,
-                                          threads_per_block := 256#u32,
-                                          pv_k := val
-                                        })
+                                      if local_q = 128#u32
+                                      then
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 384#u32,
+                                            pv_k := val
+                                          })
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            smem_bytes := val2,
+                                            tmem_columns := val3,
+                                            threads_per_block := 256#u32,
+                                            pv_k := val
+                                          })
                                   | some warpgroups =>
                                     let i2 ← 1#u32 + warpgroups
                                     let threads_per_block ← 128#u32 * i2

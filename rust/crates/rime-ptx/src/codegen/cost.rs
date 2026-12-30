@@ -23,7 +23,7 @@ use crate::codegen::attention::{
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, blackwell_prefill_lookahead, forward_part_ctas, hopper_rows_hold_values, prefill_pv_k,
+    blackwell_prefill_consumers, blackwell_prefill_lookahead, forward_part_ctas, prefill_pv_k,
     value_part, value_parts,
     values_share_keys,
 };
@@ -7269,6 +7269,23 @@ fn analytic_seconds_of_entries(
     Ok(analytic)
 }
 
+/// Single source of truth for whether an attention schedule ranks candidates by pure hardware physics
+/// (`attention_analytic_seconds_with_grid`) rather than legacy GBDT residuals: prefill forward on Ampere/Hopper/
+/// Blackwell and dense (`!has_spans`) prefill backward on Ampere/Hopper/Blackwell.
+pub fn attention_uses_analytic_ranking(
+    kind: AttentionScheduleKind,
+    family: NvidiaIsaFamily,
+    has_spans: bool,
+) -> bool {
+    matches!(
+        family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem
+            | NvidiaIsaFamily::HopperWgmmaTma
+            | NvidiaIsaFamily::AmpereAdaMmaSync
+    ) && (kind == AttentionScheduleKind::PrefillForward
+        || (kind == AttentionScheduleKind::PrefillBackward && !has_spans))
+}
+
 fn attention_plan_rank_pair_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -7282,24 +7299,7 @@ fn attention_plan_rank_pair_with_grid(
         return Ok(None);
     };
     let on_chip: f64 = launches.iter().map(|(w, ..)| w.shared_bytes + w.l2_bytes).sum();
-    // Rank Ampere, Hopper, and Blackwell prefill forward and dense prefill backward tiles by pure
-    // hardware physics (`launch_seconds`), avoiding legacy GBDT `smem_pressure`/thread residual inversions.
-    let key = if (req.kind == AttentionScheduleKind::PrefillForward
-        && matches!(
-            plan.family,
-            NvidiaIsaFamily::BlackwellTcgen05Tmem
-                | NvidiaIsaFamily::HopperWgmmaTma
-                | NvidiaIsaFamily::AmpereAdaMmaSync
-        ))
-        || (req.kind == AttentionScheduleKind::PrefillBackward
-            && matches!(
-                plan.family,
-                NvidiaIsaFamily::BlackwellTcgen05Tmem
-                    | NvidiaIsaFamily::HopperWgmmaTma
-                    | NvidiaIsaFamily::AmpereAdaMmaSync
-            )
-            && !surface.has_spans)
-    {
+    let key = if attention_uses_analytic_ranking(req.kind, plan.family, surface.has_spans) {
         analytic_seconds_of_entries(&launches, facts, tail_imbalance)?
     } else {
         score_launches_with_features(facts, "attention", &launches, rank_key)
@@ -7423,16 +7423,6 @@ fn rank_prefill_attention_tiles(
     // on a tile of 1 KiB, for a walk of one tile.
     for block_q in asked(req.requested_block_q, q_candidates) {
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
-            // A Hopper forward tile whose consumers' registers would not hold its part of the values spills
-            // (`128x128` at `Dv=256`, whereas `128x64` fits under `setmaxnreg 232` with 0 B spill); keep this guard
-            // whenever `block_q` is automatic (even if `block_kv=128` is pinned) so `64x128` is chosen over spilling `128x128`.
-            if !is_bwd
-                && req.requested_block_q == 0
-                && matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
-                && !hopper_rows_hold_values(block_q, block_kv, req.value_dim)
-            {
-                continue;
-            }
             let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
             if let Ok(plan) = effective_attention_plan(tile, grid_z, surface, *facts)
                 && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&tile, &plan, grid_z, surface, facts)?
@@ -7605,12 +7595,6 @@ pub fn cheapest_decode_attention_plan(
     for &bq in q_cands {
         for &bkv in kv_cands {
             if aligned_pages && !crate::codegen::attention::decode_pages_line_up(req.page_size, bkv) {
-                continue;
-            }
-            if req.requested_block_q == 0
-                && matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
-                && !hopper_rows_hold_values(bq, bkv, req.value_dim)
-            {
                 continue;
             }
             for &st in st_cands {
@@ -9737,6 +9721,7 @@ mod tests {
     /// keeps 64 rows as its safe unranked default, while heads of 128 take 128 rows directly.
     #[test]
     fn a_hopper_tile_holds_its_output_in_its_registers() {
+        use crate::codegen::attention::plan::hopper_rows_hold_values;
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let wide = AttentionPlanRequest { num_q_heads: 8, num_kv_heads: 8, ..prefill(4096, 256, AttentionMask::Causal) };
         let (_, plan) = cheapest_attention_request_with_admit(wide, (1, 1), &h100, |_| Ok(())).unwrap();
@@ -14654,6 +14639,13 @@ mod tests {
         let h_fa3_fwd_d128 = AttentionPlanRequest { head_dim: 128, value_dim: 128, ..h_fa3_fwd_d64 };
         let (_, p_h_fwd128) = cheapest_attention_request_with_admit(h_fa3_fwd_d128, (1, 1), &sm90, |_| Ok(())).unwrap();
         assert_eq!((p_h_fwd128.block_q, p_h_fwd128.threads_per_block), (128, 384), "H100 D=128 fwd must keep 128-row 2-WG (never spilling 192)");
+        for bq in [128u32, 192] {
+            let pinned_spill = AttentionPlanRequest {
+                head_dim: 256, value_dim: 256, requested_block_q: bq, requested_block_kv: 128, requested_stages: 1,
+                ..h_fa3_fwd_d64
+            };
+            assert!(derive_attention_plan(pinned_spill, sm90).is_err(), "pinned H100 {bq}x128 Dv=256 must be rejected");
+        }
 
         let h_fa3_bwd_d64 = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..h_fa3_fwd_d64 };
         let (_, p_h_bwd64) = cheapest_attention_request_with_admit(h_fa3_bwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();

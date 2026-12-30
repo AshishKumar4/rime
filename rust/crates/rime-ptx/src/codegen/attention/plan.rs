@@ -1734,13 +1734,9 @@ const fn warpgroups_hold(
         if is_hopper {
             true
         } else if is_bwd {
-            if wide {
-                match dtype {
-                    MmaDType::Tf32 => false,
-                    _ => true,
-                }
-            } else {
-                true
+            match dtype {
+                MmaDType::Tf32 => !wide,
+                _ => true,
             }
         } else {
             true
@@ -1861,6 +1857,14 @@ const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
+            let hopper_ok = if is_hopper {
+                hopper_rows_hold_values(local_q, block_kv, value_dim)
+            } else {
+                true
+            };
+            if !hopper_ok {
+                return Err(AttentionPlanError::TileUnsupportedOnFamily);
+            }
             if block_kv < 16 || !block_kv.is_multiple_of(16) {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }

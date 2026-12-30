@@ -2098,7 +2098,7 @@ private theorem warpgroups_hold_spec (is_hopper is_bwd wide narrow_d64 : Bool) (
   unfold codegen.attention.plan.warpgroups_hold
   by_cases h64 : rows = 64#u32
   · simp only [h64, ↓reduceIte]
-    cases is_hopper <;> cases is_bwd <;> cases wide <;> cases dtype <;>
+    cases is_hopper <;> cases is_bwd <;> cases wide <;> cases narrow_d64 <;> cases dtype <;>
       simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok] <;> decide
   · simp only [h64, ↓reduceIte]
     by_cases h128 : rows = 128#u32
@@ -2108,12 +2108,12 @@ private theorem warpgroups_hold_spec (is_hopper is_bwd wide narrow_d64 : Bool) (
     · simp only [h128, ↓reduceIte]
       by_cases h192 : rows = 192#u32
       · simp only [h192, ↓reduceIte]
-        cases is_hopper <;> cases is_bwd <;>
+        cases is_hopper <;> cases is_bwd <;> cases narrow_d64 <;>
           simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
       · simp only [h192, ↓reduceIte]
         by_cases h32 : rows = 32#u32
         · simp only [h32, ↓reduceIte]
-          cases is_bwd <;> cases is_hopper <;>
+          cases is_bwd <;> cases is_hopper <;> cases narrow_d64 <;>
             simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
         · simp only [h32, ↓reduceIte, WP.spec_ok]; intro h; cases h
 
@@ -2505,6 +2505,18 @@ private theorem hopper_bwd_consumers_spec (walks_keys wide : Bool) (local_q bloc
   · simp only [↓reduceIte, WP.spec_ok]; exact ⟨by decide, by decide⟩
 
 @[step]
+private theorem hopper_rows_hold_values_spec (block_q block_kv value_dim : Std.U32) :
+    codegen.attention.plan.hopper_rows_hold_values block_q block_kv value_dim ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.hopper_rows_hold_values
+  split
+  · step as ⟨part, _⟩
+    split <;> simp only [WP.spec_ok]
+  · split
+    · simp only [WP.spec_ok]
+    · step as ⟨part, _⟩
+      split <;> simp only [WP.spec_ok]
+
+@[step]
 private theorem validate_prefill_tiles_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (local_q block_kv head_dim value_dim : Std.U32) (uses_cta_group_2 : Bool) :
@@ -2700,12 +2712,13 @@ private theorem validate_prefill_tiles_spec
       -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).
       step as ⟨wide, hwide⟩
       have hnarrow :
-          (if head_dim <= 64#u32 then ok (value_dim <= 64#u32) else ok false) ⦃ narrow_d64 =>
+          (if (head_dim <= 64#u32) = true then ok (value_dim <= 64#u32) else ok false) ⦃ narrow_d64 =>
             narrow_d64 = true → head_dim.val ≤ 64 ∧ value_dim.val ≤ 64 ⦄ := by
         by_cases hhd64 : head_dim <= 64#u32
-        · simp only [hhd64, ↓reduceIte, WP.spec_ok, decide_eq_true_eq]
+        · simp only [hhd64, ↓reduceIte, WP.spec_ok]
           intro hvd64; exact ⟨by scalar_tac, by scalar_tac⟩
-        · simp only [hhd64, ↓reduceIte, WP.spec_ok]; intro h; cases h
+        · simp only [hhd64, ↓reduceIte, WP.spec_ok]
+          intro h; exact absurd h (by decide)
       apply WP.spec_bind hnarrow
       intro narrow_d64 hnarrow_ok
       cases uses_cta_group_2
@@ -2717,7 +2730,14 @@ private theorem validate_prefill_tiles_spec
         · simp only [↓reduceIte]
           have hq_ok := hholds rfl
           cases is_bwd
-          · simp only [Bool.false_eq_true, ↓reduceIte]
+          · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+            first
+            | (apply WP.spec_bind (hopper_rows_hold_values_spec local_q block_kv value_dim)
+               intro hopper_ok _
+               cases hopper_ok with
+               | false => simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+               | true => simp only [↓reduceIte])
+            | skip
             by_cases hkv16 : block_kv < 16#u32
             · simp only [hkv16, ↓reduceIte, WP.spec_ok]
             · simp only [hkv16, ↓reduceIte]
@@ -4284,18 +4304,6 @@ private theorem pick_prefill_kv_spec
 
 /-- `hopper_rows_hold_values` never panics. -/
 @[step]
-private theorem hopper_rows_hold_values_spec (block_q block_kv value_dim : Std.U32) :
-    codegen.attention.plan.hopper_rows_hold_values block_q block_kv value_dim ⦃ _ => True ⦄ := by
-  unfold codegen.attention.plan.hopper_rows_hold_values
-  split
-  · step as ⟨part, _⟩
-    split <;> simp only [WP.spec_ok]
-  · split
-    · simp only [WP.spec_ok]
-    · step as ⟨part, _⟩
-      split <;> simp only [WP.spec_ok]
-
-@[step]
 private theorem pick_prefill_rows_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) (rows stages : Std.U32) :
@@ -5201,7 +5209,7 @@ private theorem pick_decode_tile_occupancy_spec
     rcases val with ⟨stages, block_q, block_kv, res⟩
     simp only [attn_try_branch_ok, bind_ok]
     step as ⟨i, _⟩
-    step as ⟨half_smem, _⟩
+    simp only [lift, bind_ok]
     split
     · split
       · split

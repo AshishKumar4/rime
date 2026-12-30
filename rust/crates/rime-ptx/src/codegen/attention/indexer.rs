@@ -1875,6 +1875,20 @@ fn finish_ws_indexer_kernel(
     }
 }
 
+/// Shared warp-specialized indexer pipeline flags (`q_tma`, `vec8`, `q_refills`, `need_k_full`,
+/// `k_stream_bar`, `q_full_arrivals`, `total_steps`) shared by Blackwell `tcgen05` and Hopper `wgmma` emitters.
+fn ws_indexer_flags(spec: IndexerScoresSpec, lay: IndexerLayout, prod_threads: u32) -> (bool, bool, bool, bool, bool, u32, u32) {
+    let q_tma = uses_q_tma(spec, lay);
+    let vec8 = spec.width.is_multiple_of(8);
+    let d_chunks = if lay.k_resident { 1u32 } else { lay.d_pad / lay.k_chunk };
+    let total_steps = lay.head_iters * d_chunks;
+    let q_refills = total_steps > lay.q_stages;
+    let need_k_full = lay.k_resident && (q_tma || lay.head_iters > 1);
+    let k_stream_bar = q_tma && !lay.k_resident;
+    let q_full_arrivals = if q_tma { 1u32 } else { prod_threads };
+    (q_tma, vec8, q_refills, need_k_full, k_stream_bar, q_full_arrivals, total_steps)
+}
+
 /// Emits native Blackwell `tcgen05.mma.cta_group::1` warp-specialized indexer kernel:
 /// WG0 (`warps 0..3`, 128 threads) drains double-buffered TMEM `S_0`/`S_1` in `x16` chunks into running FP32 sums,
 /// `warps 4..6` (`96` threads) stream `K` (once when K-resident) and 2-stage `Q` into atom-major swizzled SMEM via
@@ -1885,17 +1899,11 @@ fn build_blackwell_tcgen05_indexer_kernel(
     facts: &NvidiaTargetFacts,
     planned: &PlannedAttentionKernel,
 ) -> PtxKernel {
-    let q_tma = uses_q_tma(spec, lay);
-    let vec8 = spec.width.is_multiple_of(8);
-    let (prod_dec, cons_inc) = blackwell_setmaxnreg_budgets(lay.block_k);
     let prod_threads = 96u32;
-    let d_chunks = if lay.k_resident { 1u32 } else { lay.d_pad / lay.k_chunk };
-    let total_steps = lay.head_iters * d_chunks;
-    let q_refills = total_steps > lay.q_stages;
+    let (q_tma, vec8, q_refills, need_k_full, k_stream_bar, q_full_arrivals, total_steps) =
+        ws_indexer_flags(spec, lay, prod_threads);
+    let (prod_dec, cons_inc) = blackwell_setmaxnreg_budgets(lay.block_k);
     let s_refills = lay.head_iters > lay.s_slots;
-    let need_k_full = lay.k_resident && (q_tma || lay.head_iters > 1);
-    let k_stream_bar = q_tma && !lay.k_resident;
-    let q_full_arrivals = if q_tma { 1u32 } else { prod_threads };
     let k_steps = lay.k_chunk / 16;
     let mma = cute::TiledMma::new(
         cute::MmaAtom::tcgen05(cute::mma_operand_type(spec.dtype), 1, lay.block_m, lay.block_k, 16, false),
@@ -2279,17 +2287,11 @@ fn build_hopper_wgmma_indexer_kernel(
     facts: &NvidiaTargetFacts,
     planned: &PlannedAttentionKernel,
 ) -> PtxKernel {
-    let q_tma = uses_q_tma(spec, lay);
-    let vec8 = spec.width.is_multiple_of(8);
+    let prod_threads = 128u32;
+    let (q_tma, vec8, q_refills, need_k_full, k_stream_bar, q_full_arrivals, _) =
+        ws_indexer_flags(spec, lay, prod_threads);
     let consumers = lay.block_m / 64;
     let (prod_dec, cons_inc) = hopper_setmaxnreg_budgets(1 + consumers, 1);
-    let prod_threads = 128u32;
-    let d_chunks = if lay.k_resident { 1u32 } else { lay.d_pad / lay.k_chunk };
-    let total_steps = lay.head_iters * d_chunks;
-    let q_refills = total_steps > lay.q_stages;
-    let need_k_full = lay.k_resident && (q_tma || lay.head_iters > 1);
-    let k_stream_bar = q_tma && !lay.k_resident;
-    let q_full_arrivals = if q_tma { 1u32 } else { prod_threads };
     let desc_base = cute::smem_desc_template(lay.swizzle, 0, false, false);
     let s_groups = lay.block_k / 8;
     let s_regs = s_groups * 4;
@@ -2631,7 +2633,8 @@ fn emit_indexer_scores_ptx_for_layout(
         emit_stage_k(&mut body, spec, lay, tid_cfg, "%r_kbase", None, None, "S0");
         emit_stage_q(&mut body, spec, lay, tid_cfg, "%r_qbase", "%r_h", None, "S0");
         if vec8 {
-            body.extend(["cp.async.commit_group;".into(), "cp.async.wait_group 0;".into()]);
+            cute::emit_cp_async_commit(&mut body);
+            cute::emit_cp_async_wait(&mut body, 0);
         }
         body.push("bar.sync 0;".into());
         for i in 0..dot_regs {
@@ -2649,7 +2652,7 @@ fn emit_indexer_scores_ptx_for_layout(
         emit_stage_k(&mut body, spec, lay, tid_cfg, "%r_kbase", None, None, "K0");
         emit_stage_q(&mut body, spec, lay, tid_cfg, "%r_qbase", "%r_h", None, "P0");
         if vec8 {
-            body.push("cp.async.commit_group;".into());
+            cute::emit_cp_async_commit(&mut body);
         }
         body.extend([
             format!("mov.u32 %r_h_pf, {};", lay.h_step),
@@ -2657,7 +2660,8 @@ fn emit_indexer_scores_ptx_for_layout(
         ]);
         emit_stage_q(&mut body, spec, lay, tid_cfg, "%r_qbase_pf", "%r_h_pf", None, "P1");
         if vec8 {
-            body.extend(["cp.async.commit_group;".into(), "cp.async.wait_group 1;".into()]);
+            cute::emit_cp_async_commit(&mut body);
+            cute::emit_cp_async_wait(&mut body, 1);
         }
         body.extend(["bar.sync 0;".into(), "L_HEAD_LOOP:".into()]);
         for i in 0..dot_regs {
@@ -2674,7 +2678,7 @@ fn emit_indexer_scores_ptx_for_layout(
             ]);
             emit_stage_q(&mut body, spec, lay, tid_cfg, "%r_qbase", "%r_h_pf", None, "PF");
             if vec8 {
-                body.push("cp.async.commit_group;".into());
+                cute::emit_cp_async_commit(&mut body);
             }
             body.push("L_NO_HPF:".into());
         }
@@ -2692,7 +2696,7 @@ fn emit_indexer_scores_ptx_for_layout(
                     "@!%p_pf cp.async.wait_group 0;".into(),
                 ]);
             } else {
-                body.push("cp.async.wait_group 0;".into());
+                cute::emit_cp_async_wait(&mut body, 0);
             }
         }
         body.extend(["bar.sync 0;".into(), "bra L_HEAD_LOOP;".into(), "L_HEAD_DONE:".into()]);
@@ -2713,7 +2717,7 @@ fn emit_indexer_scores_ptx_for_layout(
         emit_stage_k(&mut body, spec, lay, tid_cfg, "%r_kbase", None, Some("%r_d0"), "D0");
         emit_stage_q(&mut body, spec, lay, tid_cfg, "%r_qbase", "%r_h", Some("%r_d0"), "D0");
         if vec8 {
-            body.push("cp.async.commit_group;".into());
+            cute::emit_cp_async_commit(&mut body);
         }
         body.extend([
             format!("mov.u32 %r_d_pf, {};", lay.k_chunk),
@@ -2723,7 +2727,8 @@ fn emit_indexer_scores_ptx_for_layout(
         emit_stage_k(&mut body, spec, lay, tid_cfg, "%r_kbase_pf", None, Some("%r_d_pf"), "D1");
         emit_stage_q(&mut body, spec, lay, tid_cfg, "%r_qbase_pf", "%r_h", Some("%r_d_pf"), "D1");
         if vec8 {
-            body.extend(["cp.async.commit_group;".into(), "cp.async.wait_group 1;".into()]);
+            cute::emit_cp_async_commit(&mut body);
+            cute::emit_cp_async_wait(&mut body, 1);
         }
         body.extend(["bar.sync 0;".into(), "L_D_LOOP:".into()]);
         emit_mma_chunk(&mut body, spec, lay, "%r_qbase", "%r_kbase");
@@ -2737,7 +2742,7 @@ fn emit_indexer_scores_ptx_for_layout(
             emit_stage_k(&mut body, spec, lay, tid_cfg, "%r_kbase", None, Some("%r_d_pf"), "DPF");
             emit_stage_q(&mut body, spec, lay, tid_cfg, "%r_qbase", "%r_h", Some("%r_d_pf"), "DPF");
             if vec8 {
-                body.push("cp.async.commit_group;".into());
+                cute::emit_cp_async_commit(&mut body);
             }
             body.push("L_NO_DPF:".into());
         }
@@ -2756,7 +2761,7 @@ fn emit_indexer_scores_ptx_for_layout(
                     "@!%p_pf cp.async.wait_group 0;".into(),
                 ]);
             } else {
-                body.push("cp.async.wait_group 0;".into());
+                cute::emit_cp_async_wait(&mut body, 0);
             }
         }
         body.extend(["bar.sync 0;".into(), "bra L_D_LOOP;".into(), "L_D_DONE:".into()]);
