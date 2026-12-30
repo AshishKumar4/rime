@@ -76,6 +76,8 @@ pub struct Outcome {
     pub waiters: BTreeMap<u32, BTreeSet<usize>>,
     /// Distinct byte widths of executed `st.global` instructions per destination buffer index.
     pub buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
+    /// Total bytes read by executed `ld.global` instructions per source buffer index.
+    pub buffer_read_bytes: BTreeMap<usize, u64>,
 }
 
 /// Launches the kernel with statements `body`, whose shared memory is called `shared`, and runs its clusters one after
@@ -161,6 +163,7 @@ pub fn run(
         visits: vec![0; program.len()],
         waiters: BTreeMap::new(),
         buffer_store_bytes: BTreeMap::new(),
+        buffer_read_bytes: BTreeMap::new(),
     };
     let mut coverage = Coverage::new(&program, shape.shared_bytes);
     coverage.begin([(&launch, Vec::new())]);
@@ -187,6 +190,7 @@ pub fn run(
         label_hits,
         waiters: numbers.waiters,
         buffer_store_bytes: numbers.buffer_store_bytes,
+        buffer_read_bytes: numbers.buffer_read_bytes,
     })
 }
 
@@ -229,6 +233,7 @@ pub(crate) struct Numbers {
     visits: Vec<usize>,
     waiters: BTreeMap<u32, BTreeSet<usize>>,
     buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
+    buffer_read_bytes: BTreeMap<usize, u64>,
 }
 
 type Row = [u64; LANES];
@@ -357,6 +362,13 @@ impl Numbers {
                 let bytes = ty.bytes() as usize;
                 if bytes > 8 {
                     return Err("loads more into a register than this keeps".into());
+                }
+                let width = ty.bytes() * dst.len() as u32;
+                for lane in lanes(mask) {
+                    let at = machine.known(machine.global_addr((c, w, lane), addr), "an address")?;
+                    if let Some((buf_idx, _)) = machine.launch.place(at, width) {
+                        *self.buffer_read_bytes.entry(buf_idx).or_default() += u64::from(width);
+                    }
                 }
                 for (nth, reg) in dst.iter().enumerate() {
                     let vals = row(&mut |lane| {
