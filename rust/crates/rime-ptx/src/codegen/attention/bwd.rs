@@ -437,7 +437,7 @@ pub(super) fn single_pass_query_rope_supported(
     match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => true,
         NvidiaIsaFamily::HopperWgmmaTma => {
-            if reduces_dq(spec) {
+            if hopper_reduces_dq_spec(spec) {
                 return true;
             }
             let (wg_grid, wg_kv, d_parts) = bwd_d_parts(spec, family, threads_per_block);
@@ -574,7 +574,7 @@ pub(super) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
 /// When TMA reduces `dQ` (`reduces_dq`), the elected lane materializes `%rd_tmap_dq` inside the reduce block so
 /// the 64-bit descriptor pointer is not held live across the main loop.
 fn emit_dq_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
-    if !reduces_dq(spec) && writes_dq(spec) {
+    if !hopper_reduces_dq_spec(spec) && writes_dq(spec) {
         body.extend(["ld.param.u64 %rd_dq_base, [ptr_dq];".into(), "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into()]);
     }
 }
@@ -621,7 +621,6 @@ pub(crate) fn blackwell_bwd_keys_first_cfg(
         && head_cols == value_cols
         && matches!(head_cols, 64 | 128)
         && stages >= 2
-        && stages <= if head_cols == 128 { 3 } else { 4 }
         && packed_heads == 1
         && key_grads
         && query_grads
@@ -644,9 +643,9 @@ pub(crate) fn blackwell_bwd_keys_first_surface_disallowed(surface: &super::Atten
         || surface.sinks.is_some()
 }
 
-pub(super) fn blackwell_bwd_keys_first(spec: &AttentionCodegenSpec) -> bool {
+pub(super) fn blackwell_bwd_keys_first_for(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<u32> {
     let Ok((family, _)) = spec.tile_family() else {
-        return false;
+        return None;
     };
     let multi_tile = super::mask_may_walk_multiple_tiles(
         spec.walks_keys(),
@@ -655,7 +654,7 @@ pub(super) fn blackwell_bwd_keys_first(spec: &AttentionCodegenSpec) -> bool {
         spec.block_kv,
         spec.bwd_gqa_group(),
     );
-    blackwell_bwd_keys_first_cfg(
+    if !blackwell_bwd_keys_first_cfg(
         family,
         spec.walks_keys(),
         spec.uses_cta_group_2,
@@ -680,34 +679,66 @@ pub(super) fn blackwell_bwd_keys_first(spec: &AttentionCodegenSpec) -> bool {
         spec.surface.fill,
         blackwell_bwd_keys_first_surface_disallowed(&spec.surface),
         multi_tile,
-    )
+    ) {
+        return None;
+    }
+    blackwell_bwd_keys_first_smem(spec.head_cols(), spec.stages, max_smem_bytes)
 }
 
-/// Derives exact `total_smem_bytes` for `Tcgen05KeysFirst` at `stages` (never silently clipping an explicit
-/// stage pin) via `rime_cute::SmemStorage` (single source of truth across `to_isa_request_with_facts`,
-/// codegen, and `cost.rs`).
+/// Derived header and tile byte offsets for `Tcgen05KeysFirst` at exact `stages >= 2`.
+struct KeysFirstSmemLayout {
+    tmem_slot_off: u32,
+    slots_off: u32,
+    stats_off: u32,
+    k_off: u32,
+    v_off: u32,
+    q_slots_off: u32,
+    ds_off: u32,
+    dq_off: u32,
+    total_bytes: u32,
+}
+
+fn keys_first_smem_layout(head_cols: u32, stages: u32, max_smem_bytes: u32) -> Option<KeysFirstSmemLayout> {
+    if stages < 2 {
+        return None;
+    }
+    let k_bytes = align_up(128u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
+    let q_bytes = align_up(64u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
+    let dq_bytes = align_up(64u32.checked_mul(head_cols)?.checked_mul(4)?, 1024);
+    let stage_bytes = q_bytes.checked_mul(2)?;
+    let tmem_slot_off = 104u32.checked_add(32u32.checked_mul(stages)?)?;
+    let slots_off = align_up(tmem_slot_off.checked_add(4)?, 8);
+    let stats_off = align_up(slots_off.checked_add(128)?, 16);
+    let hdr_bytes = align_up(stats_off.checked_add(stages.checked_mul(512)?)?, 1024);
+    let mut sm = SmemStorage::new(1024).ok()?;
+    let _ = sm.tile(1, hdr_bytes, 1).ok()?;
+    let k_off = sm.tile(1, k_bytes, 1).ok()?;
+    let v_off = sm.tile(1, k_bytes, 1).ok()?;
+    let q_slots_off = sm.tile(stages, stage_bytes, 1).ok()?;
+    let ds_off = sm.tile(2, 16_384, 1).ok()?;
+    let dq_off = sm.tile(1, dq_bytes, 1).ok()?;
+    let total_bytes = sm.bytes();
+    (total_bytes <= max_smem_bytes).then_some(KeysFirstSmemLayout {
+        tmem_slot_off,
+        slots_off,
+        stats_off,
+        k_off,
+        v_off,
+        q_slots_off,
+        ds_off,
+        dq_off,
+        total_bytes,
+    })
+}
+
+/// Derives exact `total_smem_bytes` for `Tcgen05KeysFirst` at `stages` (derived from `SmemStorage` and
+/// `max_smem_bytes` with no hardcoded stage cap, shared across pricing, legalization, ABI, and emission).
 pub(crate) fn blackwell_bwd_keys_first_smem(
     head_cols: u32,
     stages: u32,
     max_smem_bytes: u32,
 ) -> Option<u32> {
-    let max_stages = if head_cols == 128 { 3 } else { 4 };
-    if stages < 2 || stages > max_stages {
-        return None;
-    }
-    let k_bytes = align_up(128 * head_cols * 2, 1024);
-    let q_bytes = align_up(64 * head_cols * 2, 1024);
-    let dq_bytes = align_up(64 * head_cols * 4, 1024);
-    let stage_bytes = q_bytes.checked_mul(2)?;
-    let hdr_bytes = align_up(512 + stages * 512, 1024);
-    let mut sm = SmemStorage::new(1024).ok()?;
-    let _ = sm.tile(1, hdr_bytes, 1).ok()?;
-    let _ = sm.tile(1, k_bytes, 1).ok()?;
-    let _ = sm.tile(1, k_bytes, 1).ok()?;
-    let _ = sm.tile(stages, stage_bytes, 1).ok()?;
-    let _ = sm.tile(2, 16_384, 1).ok()?;
-    let _ = sm.tile(1, dq_bytes, 1).ok()?;
-    (sm.bytes() <= max_smem_bytes).then_some(sm.bytes())
+    keys_first_smem_layout(head_cols, stages, max_smem_bytes).map(|l| l.total_bytes)
 }
 
 /// Single source of truth for whether Blackwell `cta_group::2` pair backward runs 3-WG (`384`-thread/CTA)
@@ -724,23 +755,25 @@ pub(super) fn blackwell_pair_bwd_ws_3wg(spec: &AttentionCodegenSpec) -> bool {
     blackwell_pair_bwd_ws_3wg_cfg(spec.uses_cta_group_2, walk_adds_dq(spec), spec.surface.delta)
 }
 
+fn hopper_reduces_dq_spec(spec: &AttentionCodegenSpec) -> bool {
+    walk_adds_dq(spec)
+        && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)))
+        && hopper_reduces_dq(
+            NvidiaIsaFamily::HopperWgmmaTma,
+            spec.dtype,
+            spec.block_q,
+            spec.head_cols(),
+            spec.value_cols(),
+            spec.surface.split_grads,
+        )
+        .unwrap_or(false)
+}
+
 /// Whether the walk of the queries adds each tile's part of `dQ` through a tile of fp32 words in shared memory that TMA
-/// adds into `dQ` (`tmap_dq`, `cp.reduce.async.bulk.tensor`), as FlashAttention-3/4 do: Hopper's, wherever a walk adds
-/// `dQ` (`walk_adds_dq`) and the tile fits the stage of queries and their gradient the step has done with (`dq_tile`),
-/// plus Blackwell `Tcgen05KeysFirst` (`blackwell_bwd_keys_first`).
-pub(super) fn reduces_dq(spec: &AttentionCodegenSpec) -> bool {
-    blackwell_bwd_keys_first(spec)
-        || (walk_adds_dq(spec)
-            && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)))
-            && hopper_reduces_dq(
-                NvidiaIsaFamily::HopperWgmmaTma,
-                spec.dtype,
-                spec.block_q,
-                spec.head_cols(),
-                spec.value_cols(),
-                spec.surface.split_grads,
-            )
-            .unwrap_or(false))
+/// adds into `dQ` (`tmap_dq`, `cp.reduce.async.bulk.tensor`): Hopper's `hopper_reduces_dq` and Blackwell's
+/// resource-admitted `Tcgen05KeysFirst` (`blackwell_bwd_keys_first_for`).
+pub(super) fn reduces_dq(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> bool {
+    blackwell_bwd_keys_first_for(spec, max_smem_bytes).is_some() || hopper_reduces_dq_spec(spec)
 }
 
 /// `reduces_dq`'s tile of fp32 `dQ`: the widest swizzle whose lines its rows fill, its boxes a line wide, and its bytes,
@@ -4913,6 +4946,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         spec,
         threads_per_block,
         None,
+        false,
         with_query_ring([surface::surface_registers(spec, &["0"]), halves_registers(spec, threads_per_block), f16_ds_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
@@ -5156,12 +5190,13 @@ fn blackwell_bwd_ptx_kernel(
     spec: &AttentionCodegenSpec,
     threads_per_block: u32,
     reqnctapercluster: Option<[u32; 3]>,
+    tma_dq: bool,
     reg_decls: Vec<PtxRegDecl>,
     body: Vec<String>,
 ) -> PtxKernel {
     PtxKernel {
         name: spec.symbol.clone(),
-        params: attention_params(spec, true),
+        params: attention_params(spec, true, tma_dq),
         directives: KernelDirectives {
             reqntid: Some([threads_per_block, 1, 1]),
             maxntid: None,
@@ -5213,14 +5248,13 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
 ) -> PtxKernel {
     let head_cols = spec.head_cols();
     let kf_stages = spec.stages;
-    debug_assert!(blackwell_bwd_keys_first_smem(head_cols, kf_stages, max_smem_bytes).is_some());
+    let layout = keys_first_smem_layout(head_cols, kf_stages, max_smem_bytes)
+        .expect("legalized Tcgen05KeysFirst SMEM fits");
     let k_bytes = align_up(128 * head_cols * 2, 1024);
     let q_bytes = align_up(64 * head_cols * 2, 1024);
     let stage_bytes = q_bytes * 2;
-    let dq_bytes = align_up(64 * head_cols * 4, 1024);
-    let hdr_bytes = align_up(512 + kf_stages * 512, 1024);
 
-    // Header barriers & SMEM stats slots inside `[0 .. hdr_bytes)`.
+    // Header barriers & SMEM stats slots derived by `keys_first_smem_layout`.
     let kv_bar = 0u32;
     let dk_done_bar = 8u32;
     let dq_done_bar = 16u32;
@@ -5233,17 +5267,14 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     let q_empty_off = q_full_off + 8 * kf_stages;
     let stats_full_off = q_empty_off + 8 * kf_stages;
     let stats_empty_off = stats_full_off + 8 * kf_stages;
-    let tmem_slot_off = stats_empty_off + 8 * kf_stages;
-    let slots_off = align_up(tmem_slot_off + 4, 8);
-    let stats_off = 512u32;
-
-    let mut smem = SmemStorage::new(1024).expect("1024-byte alignment");
-    let _ = smem.tile(1, hdr_bytes, 1).expect("kf header");
-    let k_off = smem.tile(1, k_bytes, 1).expect("kf K");
-    let v_off = smem.tile(1, k_bytes, 1).expect("kf V");
-    let q_slots_off = smem.tile(kf_stages, stage_bytes, 1).expect("kf Q/dO ring");
-    let ds_off = smem.tile(2, 16_384, 1).expect("kf dS turns");
-    let dq_off = smem.tile(1, dq_bytes, 1).expect("kf dQ buf");
+    let tmem_slot_off = layout.tmem_slot_off;
+    let slots_off = layout.slots_off;
+    let stats_off = layout.stats_off;
+    let k_off = layout.k_off;
+    let v_off = layout.v_off;
+    let q_slots_off = layout.q_slots_off;
+    let ds_off = layout.ds_off;
+    let dq_off = layout.dq_off;
 
     let dv_tmem_off = head_cols;
     let s0_tmem_off = 2 * head_cols;
@@ -5746,7 +5777,9 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
         "setp.eq.u32 %p_done, %r_kidx, 0;".into(),
         "@%p_done bra L_KF_DQ_BUF_READY;".into(),
-        "@%p_w8 cp.async.bulk.wait_group.read 0;".into(),
+        "@!%p_w8 bra L_KF_DQ_W0_SKIP;".into(),
+        "cp.async.bulk.wait_group.read 0;".into(),
+        "L_KF_DQ_W0_SKIP:".into(),
         "bar.sync 2, 128;".into(),
         "fence.proxy.async.shared::cta;".into(),
         "L_KF_DQ_BUF_READY:".into(),
@@ -5807,7 +5840,9 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
         "@%p_wrap xor.b32 %r_tpar, %r_tpar, 1;".into(),
         "bra L_KF_DQ_LOOP;".into(),
         "L_KF_DQ_DRAIN_END:".into(),
-        "@%p_w8 cp.async.bulk.wait_group.read 0;".into(),
+        "@!%p_w8 bra L_KF_DQ_W1_SKIP;".into(),
+        "cp.async.bulk.wait_group.read 0;".into(),
+        "L_KF_DQ_W1_SKIP:".into(),
         "bar.sync 2, 128;".into(),
         "L_KF_DQ_EXIT:".into(),
         "tcgen05.fence::before_thread_sync;".into(),
@@ -6292,7 +6327,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
     if spec.softcap {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_dcap", 8));
     }
-    blackwell_bwd_ptx_kernel(spec, threads_per_block, None, reg_decls, body)
+    blackwell_bwd_ptx_kernel(spec, threads_per_block, None, true, reg_decls, body)
 }
 
 /// Blackwell Datacenter (`sm_100a`/`sm_103a`) `cta_group::2` Layout B (`M=128`) 128×128 Single-Pass Backward.
@@ -7453,6 +7488,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         spec,
         threads_per_block,
         Some([2, 1, 1]),
+        false,
         [
             surface::surface_registers(spec, &["0", "1"]),
             vec![
@@ -8332,7 +8368,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
 
     PtxKernel {
         name: spec.symbol.clone(),
-        params: attention_params(spec, true),
+        params: attention_params(spec, true, false),
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
@@ -10982,7 +11018,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     // `dQ`'s tile of fp32 words, where the walk adds each tile's part by TMA (`reduces_dq`): uses a dedicated SMEM
     // buffer (`dedicated_dq`) when allocated by `hopper_dq_buf_bytes` so `dQ` staging and TMA bulk reduction overlap
     // with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}` without draining WGMMA; otherwise reuses the finished stage `t`.
-    let reduces = reduces_dq(spec);
+    let reduces = hopper_reduces_dq_spec(spec);
     let (dq_swizzle, _) = dq_tile(spec);
     let span = tma_atom_bytes(MmaDType::Tf32, dq_swizzle, head_cols);
     let adds_dq = walk_adds_dq(spec);
@@ -12484,7 +12520,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
 
     PtxKernel {
         name: spec.symbol.clone(),
-        params: attention_params(spec, true),
+        params: attention_params(spec, true, reduces),
         directives: KernelDirectives {
             reqntid: Some([threads, 1, 1]),
             maxntid: None,
@@ -15423,7 +15459,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
 
     PtxKernel {
         name: spec.symbol.clone(),
-        params: attention_params(spec, uses_tma),
+        params: attention_params(spec, uses_tma, false),
         directives: KernelDirectives {
             reqntid: Some([threads_per_block, 1, 1]),
             maxntid: None,

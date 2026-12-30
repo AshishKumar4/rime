@@ -2262,6 +2262,7 @@ fn build_family_plan(
                             let pair_swizzle = req_swizzle.unwrap_or(SwizzleMode::B128);
                             let mut best_pair: Option<(f64, u32, AttentionLaunchPlan)> = None;
                             for &st in &[2u32, 1u32] {
+                                let mut legalized_st = false;
                                 for &s in &pair_splits {
                                     let cand_surface = AttentionSurface {
                                         gqa_splits: if s > 1 { s } else { 0 },
@@ -2282,6 +2283,7 @@ fn build_family_plan(
                                             return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
                                         }
                                     };
+                                    legalized_st = true;
                                     let pair_plan = planned.to_launch_plan();
                                     let pair_req = AttentionPlanRequest {
                                         requested_block_q: pair_plan.block_q,
@@ -2300,6 +2302,10 @@ fn build_family_plan(
                                     {
                                         best_pair = Some((secs, if s > 1 { s } else { 0 }, pair_plan));
                                     }
+                                }
+                                // Keep the deepest legal pair stage (`st=2` at `D=128`, `st=1` only when `st=2` does not fit at `D=256`).
+                                if legalized_st {
+                                    break;
                                 }
                             }
                             best_pair

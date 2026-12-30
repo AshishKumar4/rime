@@ -6187,8 +6187,10 @@ fn backward_attention_work_with_grid_waves(
     };
     // Ping-pong `split_bf16_128`, asymmetric `dq_asym` (`2*K + 1*V`), asymmetric `asym_q_ring` (`2*Q + 1*dO`),
     // and `cta_group::2` pair backward overlap TMA copies with compute despite `plan.stages == 1`.
+    // `Tcgen05KeysFirst` holds 2 active turns concurrently (`TURNS = 2`), so effective prefetch overlap
+    // beyond the active turns is `kf_st - 1` (`st=2` stalls on refill, `st=3/4` overlaps 1-2 tiles ahead).
     let eff_stages = if let Some(kf_st) = keys_first_stages {
-        kf_st
+        kf_st.saturating_sub(1).max(1)
     } else if split_bf16_128 || dq_asym || asym_q_ring || blackwell_pair {
         plan.stages.max(2)
     } else {
@@ -6850,20 +6852,21 @@ fn rank_prefill_attention_tiles(
             {
                 scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
             }
-            // Also compete 3-stage `Tcgen05KeysFirst` (`64x128 D=128`, `231,424 B` exact) when stages are automatic
-            // so auto selection picks exact `stages = 3` without clipping an explicit `stages = 4` pin.
+            // Also compete deep-ring `Tcgen05KeysFirst` (`st=3` for `D=128`, `st=4` for `D=64`) when stages are
+            // automatic so `TURNS=2` gets prefetch headroom (`eff_stages >= 2`) without clipping explicit pins.
             if is_bwd
                 && req.requested_stages == 0
                 && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
                 && block_q == 64
                 && block_kv == 128
-                && req.head_dim == 128
-                && req.value_dim == 128
+                && req.head_dim == req.value_dim
+                && matches!(req.head_dim, 64 | 128)
                 && req.dtype == MmaDType::Bf16
             {
-                let st3_tile = AttentionPlanRequest { requested_stages: 3, ..tile };
-                if let Ok(plan) = effective_attention_plan(st3_tile, grid_z, surface, *facts)
-                    && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&st3_tile, &plan, grid_z, surface, facts)?
+                let kf_st = if req.head_dim == 128 { 3 } else { 4 };
+                let kf_tile = AttentionPlanRequest { requested_stages: kf_st, ..tile };
+                if let Ok(plan) = effective_attention_plan(kf_tile, grid_z, surface, *facts)
+                    && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&kf_tile, &plan, grid_z, surface, facts)?
                 {
                     scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
                 }
@@ -11524,7 +11527,7 @@ mod tests {
         for (tag, surf, facts, want_smem) in [
             ("full_meta", meta_surface, b200, 227 * 1024),
             ("full_drop", drop_surface, b200, 225 * 1024),
-            ("tight_200k_dense", dense_surface, b200_200k, 194 * 1024),
+            ("tight_200k_dense", dense_surface, b200_200k, 193 * 1024),
             ("tight_200k_sparse", meta_surface, b200_200k, 195 * 1024),
         ] {
             let cost_surf = AttentionCostSurface::from_surface(&surf, MmaDType::Bf16, 1);
@@ -13077,7 +13080,8 @@ mod tests {
             assert_eq!(launches.len(), 1);
             let (work, (programs, _, threads, smem), _) = &launches[0];
             assert_eq!(*programs, i64::from(2048u32 / 128) * 2 * 2 * 8);
-            assert_eq!((*threads, *smem), (128, planned.smem_bytes));
+            assert_eq!((*threads, *smem), (384, planned.smem_bytes));
+            assert_eq!(planned.threads_per_block, 384);
             let stage_bytes = 128.0 * f64::from(2 * hd) * 2.0;
             let chain = &work.chains[0];
             assert_eq!(chain.stages.get(), 2, "pair bwd overlaps TMA behind compute at st={st}");
