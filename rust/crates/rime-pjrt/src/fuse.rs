@@ -1901,9 +1901,10 @@ impl Fuser<'_> {
                             && all_direct;
                         if base_ok {
                             // Choose a row-factorized prefix `use_part.dims[..use_rows]` whose
-                            // product equals `fold_steps` (supporting reshaped `[B, S]` <-> `[B*S]`
-                            // and 1-D `[]` -> `[D]` folds), preferring exact `then == ofold.dims`
-                            // so `FoldCache` fires cleanly.
+                            // product equals `fold_steps` (supporting reshaped `[B, S]` <-> `[B*S]`,
+                            // 1-D `[]` -> `[D]` folds, and same-row-grid `use_rows == dims.len()`
+                            // row epilogues such as saved `msq -> rsqrt(msq)`), preferring exact
+                            // `then == ofold.dims` so `FoldCache` fires cleanly.
                             let mut prefix_prod = 1u64;
                             let mut candidates: Vec<usize> = Vec::new();
                             for (use_rows, &d) in use_part.dims.iter().enumerate() {
@@ -1911,6 +1912,9 @@ impl Fuser<'_> {
                                     candidates.push(use_rows);
                                 }
                                 prefix_prod = prefix_prod.saturating_mul(d);
+                            }
+                            if prefix_prod == fold_steps {
+                                candidates.push(use_part.dims.len());
                             }
                             candidates.sort_by_key(|&ur| {
                                 let exact_rows = use_part.dims[..ur] == fold_part.dims[..];
@@ -1935,7 +1939,17 @@ impl Fuser<'_> {
                             if no_lifetime_growth && fits_buffers {
                                 for use_rows in candidates {
                                     let after: u64 = use_part.dims[use_rows..].iter().product();
-                                    if after <= 1 || after > limit {
+                                    let row_epilogue = use_rows == use_part.dims.len();
+                                    if after > limit || (!row_epilogue && after <= 1) {
+                                        continue;
+                                    }
+                                    if row_epilogue
+                                        && (!use_part
+                                            .stores
+                                            .iter()
+                                            .all(|p| p.inside.is_empty() && p.by.is_none() && !p.unique)
+                                            || (use_part.known.is_empty() && use_part.stores.len() == 1))
+                                    {
                                         continue;
                                     }
                                     let use_row_dims = &use_part.dims[..use_rows];
