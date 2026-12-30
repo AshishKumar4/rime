@@ -925,6 +925,22 @@ const fn decode_tile_request(req: AttentionPlanRequest, rows: u32) -> AttentionP
     AttentionPlanRequest { kind, has_sinks, page_size: 0, requested_block_q: rows, ..req }
 }
 
+/// `(q_blks, heads)` for a decode-on-forward tile of `tile_tokens > 0` query tokens and `packed > 0` packed heads.
+fn decode_q_grid(
+    seq_q: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    gqa_ratio: u32,
+    packed: u32,
+    tile_tokens: u32,
+) -> (u64, u32) {
+    let q_tiles = (seq_q as u64 - 1) / tile_tokens as u64 + 1;
+    let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
+    let q_blks = q_tiles.saturating_mul(groups as u64);
+    let heads = if packed > 1 { num_kv_heads } else { num_q_heads };
+    (q_blks, heads)
+}
+
 /// KV split count for a decode-on-forward tile (`DecodeDirect` always uses 1; `DecodeSplitKv` uses
 /// `req.requested_splits` when set, else `split_parts` across CTAs and key tiles).
 fn decode_kv_splits(
@@ -948,10 +964,7 @@ fn decode_kv_splits(
     if tile_tokens == 0 {
         return 1;
     }
-    let q_tiles = (req.seq_q as u64 - 1) / tile_tokens as u64 + 1;
-    let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
-    let q_blks = q_tiles.saturating_mul(groups as u64);
-    let heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
+    let (q_blks, heads) = decode_q_grid(req.seq_q, req.num_q_heads, req.num_kv_heads, gqa_ratio, packed, tile_tokens);
     let part_ctas = forward_part_ctas(
         facts.family, req.dtype, req.values_in_key, req.staged_key_bytes, block_q, block_kv, req.value_dim,
     );
@@ -1167,10 +1180,7 @@ fn plan_decode_forward(
     if tile_tokens == 0 {
         return Err(AttentionPlanError::InvalidDimensions);
     }
-    let q_tiles = (req.seq_q as u64 - 1) / tile_tokens as u64 + 1;
-    let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
-    let q_blks = q_tiles.saturating_mul(groups as u64);
-    let heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
+    let (q_blks, heads) = decode_q_grid(req.seq_q, req.num_q_heads, req.num_kv_heads, gqa_ratio, packed, tile_tokens);
     let fits_natural = q_blks <= CUDA_MAX_GRID_X as u64 && req.batch <= CUDA_MAX_GRID_YZ;
     let fits_swapped = req.batch <= CUDA_MAX_GRID_X && q_blks <= CUDA_MAX_GRID_YZ as u64;
     let fits_grid = fits_natural || fits_swapped;
