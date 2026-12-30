@@ -118,6 +118,7 @@ enum OpKey {
         manual: Vec<Axis>,
     },
     Exchange(Exchange),
+    CustomCall(Box<crate::program::CustomCall>),
     Place(Space),
     Constrain(Sharding),
     Call(usize),
@@ -2924,6 +2925,7 @@ fn key(
             | Op::After
             | Op::Send { .. }
             | Op::Recv { .. }
+            | Op::CustomCall(_)
     );
     if own {
         return None;
@@ -3008,6 +3010,7 @@ fn op_key(program: &Program, op: &Op, bodies: &mut BodyInterner) -> OpKey {
         Op::After => OpKey::Unit(UnitOp::After),
         Op::Send { channel } => OpKey::Send(*channel),
         Op::Recv { channel } => OpKey::Recv(*channel),
+        Op::CustomCall(call) => OpKey::CustomCall(call.clone()),
         Op::Unknown(name) => OpKey::Unknown(name.clone()),
     }
 }
@@ -3101,6 +3104,7 @@ fn can_fold_op(program: &Program, node: &Node) -> bool {
             | Op::After
             | Op::Send { .. }
             | Op::Recv { .. }
+            | Op::CustomCall(_)
     );
     computes
         && node

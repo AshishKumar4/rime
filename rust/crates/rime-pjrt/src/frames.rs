@@ -67,6 +67,8 @@ pub(crate) enum Doing {
     /// where it is not `to_host`. The token it reads orders it after what made that, and the token it writes, what
     /// takes that after it. It is done whether or not anything needs what it writes.
     Transfer { channel: i64, to_host: bool },
+    /// Invokes a registered external custom call (typed XLA FFI or legacy untyped).
+    CustomCall(Box<crate::program::CustomCall>),
     /// Fill the result with zero bytes. For a dependency token this
     /// orders its users after its inputs without writing any data.
     Zero,
@@ -88,6 +90,7 @@ impl Work {
     fn transfers(&self, program: &Program) -> bool {
         match &self.doing {
             Doing::Transfer { .. } => true,
+            Doing::CustomCall(call) => call.has_side_effect,
             Doing::Loop { turns, body } => body.transfers(program)
                 || matches!(turns, Turns::While(condition) if condition.transfers(program)),
             Doing::Choose { frames, .. } => frames.iter().any(|frame| frame.transfers(program)),
@@ -106,7 +109,8 @@ impl Work {
                 | Doing::Loop { .. }
                 | Doing::Choose { .. }
                 | Doing::Transfer { .. }
-                | Doing::Node(Node { op: Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. }, .. })
+                | Doing::CustomCall(_)
+                | Doing::Node(Node { op: Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. } | Op::CustomCall(_), .. })
         ) || (matches!(self.doing, Doing::Zero) && !self.reads.is_empty())
     }
 
@@ -128,6 +132,7 @@ impl Work {
             Doing::Phases(phases) => phases.in_place(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
             Doing::Exchange(what) if what.kind == Kind::RaggedAllToAll => vec![(0, 1)],
+            Doing::CustomCall(call) => call.aliases.clone(),
             Doing::Node(_)
             | Doing::Sort(_)
             | Doing::Exchange(_)
@@ -577,23 +582,30 @@ fn prewarm_kernels(
 /// The operations of `program` that nothing here computes and that a run of `frame` does: its own, those of the bodies
 /// they go into, and those of the composites among them that are written out; not those of a composite a kernel takes,
 /// whose definition never runs.
-pub(crate) fn unknown(program: &Program, frame: &Frame) -> BTreeSet<String> {
+pub(crate) fn unknown(program: &Program, frame: &Frame, is_gpu: bool) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    unknown_in_frame(program, frame, &mut found);
+    unknown_in_frame(program, frame, is_gpu, &mut found);
     found
 }
 
-fn unknown_in_frame(program: &Program, frame: &Frame, found: &mut BTreeSet<String>) {
+fn unknown_in_frame(program: &Program, frame: &Frame, is_gpu: bool, found: &mut BTreeSet<String>) {
     for work in &frame.work {
         match &work.doing {
-            Doing::Node(node) => unknown_in_node(program, node, found),
+            Doing::Node(node) => unknown_in_node(program, node, is_gpu, found),
             Doing::Loop { turns, body } => {
                 if let Turns::While(condition) = turns {
-                    unknown_in_frame(program, condition, found);
+                    unknown_in_frame(program, condition, is_gpu, found);
                 }
-                unknown_in_frame(program, body, found);
+                unknown_in_frame(program, body, is_gpu, found);
             }
-            Doing::Choose { frames, .. } => frames.iter().for_each(|frame| unknown_in_frame(program, frame, found)),
+            Doing::Choose { frames, .. } => {
+                frames.iter().for_each(|frame| unknown_in_frame(program, frame, is_gpu, found))
+            }
+            Doing::CustomCall(call) => {
+                if !crate::ffi::is_registered(&call.target, call.api_version == 4, is_gpu) {
+                    found.insert(format!("stablehlo.custom_call to {}", call.target));
+                }
+            }
             Doing::Kernel(_)
             | Doing::Loops(_)
             | Doing::Phases(_)
@@ -606,9 +618,15 @@ fn unknown_in_frame(program: &Program, frame: &Frame, found: &mut BTreeSet<Strin
     }
 }
 
-fn unknown_in_node(program: &Program, node: &Node, found: &mut BTreeSet<String>) {
-    if let Op::Unknown(name) = &node.op {
-        found.insert(name.clone());
+fn unknown_in_node(program: &Program, node: &Node, is_gpu: bool, found: &mut BTreeSet<String>) {
+    match &node.op {
+        Op::Unknown(name) => {
+            found.insert(name.clone());
+        }
+        Op::CustomCall(call) if !crate::ffi::is_registered(&call.target, call.api_version == 4, is_gpu) => {
+            found.insert(format!("stablehlo.custom_call to {}", call.target));
+        }
+        _ => {}
     }
     let function = match &node.op {
         Op::Composite(Composite { function, .. }) => Some(program.functions[*function].body),
@@ -616,7 +634,7 @@ fn unknown_in_node(program: &Program, node: &Node, found: &mut BTreeSet<String>)
     };
     for body in node.op.bodies().into_iter().chain(function) {
         for inner in &program.bodies[body].nodes {
-            unknown_in_node(program, inner, found);
+            unknown_in_node(program, inner, is_gpu, found);
         }
     }
 }
@@ -860,6 +878,9 @@ impl Writer<'_> {
                     let doing = Doing::Transfer { channel, to_host: matches!(node.op, Op::Send { .. }) };
                     work.push(Work::new(node.operands, node.results, doing));
                 }
+                Op::CustomCall(call) => {
+                    work.push(Work::new(node.operands, node.results, Doing::CustomCall(call)));
+                }
                 Op::After => work.push(Work::new(node.operands, node.results, Doing::Zero)),
                 _ => {
                     let reads = [&node.operands[..], &captured].concat();
@@ -1056,7 +1077,7 @@ pub(crate) fn within(program: &Program, bodies: &[usize]) -> Vec<usize> {
         }
         found.push(body);
         for node in &program.bodies[body].nodes {
-            if let Op::Composite(Composite { function, .. }) = node.op {
+            if let Op::Call { function } | Op::Composite(Composite { function, .. }) = node.op {
                 open.push(program.functions[function].body);
             }
             open.extend(node.op.bodies());
@@ -1071,7 +1092,10 @@ pub(crate) fn transfers_in(program: &Program, bodies: &[usize]) -> bool {
         return false;
     }
     within(program, bodies).into_iter().any(|body| {
-        program.bodies[body].nodes.iter().any(|node| matches!(node.op, Op::Send { .. } | Op::Recv { .. }))
+        program.bodies[body].nodes.iter().any(|node| {
+            matches!(node.op, Op::Send { .. } | Op::Recv { .. })
+                || matches!(&node.op, Op::CustomCall(call) if call.has_side_effect)
+        })
     })
 }
 

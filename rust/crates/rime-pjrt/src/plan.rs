@@ -377,6 +377,13 @@ fn accumulate_steps<'a>(
                 accumulate_steps(compiled, host_ctx, inner, 1.0, &mut inner_acc);
                 record_dynamic_loop(&inner_acc, trips, acc);
             }
+            Action::CustomCall(call) => {
+                let is_py_callback = call.target.starts_with("xla_ffi_") && call.target.ends_with("_callback");
+                if !is_py_callback {
+                    acc.unsized_launches += trips;
+                    acc.work_launches += trips;
+                }
+            }
             Action::Copy
             | Action::Zero
             | Action::Exchange(..)
@@ -818,6 +825,7 @@ fn flatten(compiled: &Compiled, steps: &[Step], flat: &mut Flattened) {
             }
             Action::Exchange(..) | Action::Peer(..) | Action::Land { .. } => "exchange",
             Action::Transfer { .. } => "transfer",
+            Action::CustomCall(_) => "library",
             Action::Barrier => "barrier",
             Action::Loop { steps, stacks, .. } => {
                 let start = flat.steps.len();

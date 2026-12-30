@@ -27,13 +27,17 @@ fn main() {
         "#include <stddef.h>\n#include \"xla/pjrt/c/pjrt_c_api_layouts_extension.h\"\n\
          #include \"xla/pjrt/c/pjrt_c_api_shardings_extension.h\"\n\
          #include \"xla/pjrt/c/pjrt_c_api_stream_extension.h\"\n\
+         #include \"xla/pjrt/c/pjrt_c_api_ffi_extension.h\"\n\
+         #include \"xla/pjrt/c/pjrt_c_api_gpu_extension.h\"\n\
+         #include \"xla/ffi/api/c_api.h\"\n\
          struct entry { const char* name; size_t value; };\n\
          const struct entry rime_layout[] = {\n",
     );
     let mut current = None;
+    let mut struct_sizes = Vec::new();
     for line in types.lines() {
         if let Some(name) = line.strip_prefix("pub(crate) struct ").and_then(|rest| rest.strip_suffix(" {")) {
-            current = name.starts_with("PJRT_").then_some((name, false));
+            current = (name.starts_with("PJRT_") || name.starts_with("XLA_FFI_")).then_some((name, false));
         } else if line == "}" {
             current = None;
         } else if let (Some((ty, sized)), Some((name, _))) =
@@ -45,7 +49,15 @@ fn main() {
             }
             let member = field(ty, name);
             writeln!(table, "  {{\"{ty}.{name}\", offsetof({ty}, {member})}},").expect("a string takes any text");
+        } else if let Some(rest) = line.strip_prefix("pub(crate) const ")
+            && let Some((name, _)) = rest.split_once(':')
+            && name.ends_with("_STRUCT_SIZE")
+        {
+            struct_sizes.push(name);
         }
+    }
+    for name in struct_sizes {
+        writeln!(table, "  {{\"{name}\", {name}}},").expect("a string takes any text");
     }
     table.push_str("  {0, 0}};\n");
     let out = std::env::var("OUT_DIR").expect("cargo sets it");

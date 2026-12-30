@@ -18,7 +18,9 @@ use crate::kernel::Buffer;
 use crate::nccl::Part;
 use crate::owned::Owned;
 use crate::schedule::schedule;
-use crate::step::{Action, Frame, Node, Operand, Pair, Route, ScratchView, Slot, Until};
+use crate::step::{
+    Action, ExternalCall, ExternalContext, Frame, Node, Operand, Pair, Route, ScratchView, Slot, Until,
+};
 use crate::work::{EntryPoint, Param, Work, add_node, copy_node, fill_node, set_node, zeroed_node};
 use crate::workspace::OnePiece;
 use crate::{Communicator, Gpu, Kernel, RuntimeError, Staging, Step, Stream, Tensor};
@@ -471,11 +473,12 @@ unsafe impl Send for Run {}
 // SAFETY: as above: a shared `Run` only launches, from code that has `&mut Graph`.
 unsafe impl Sync for Run {}
 
-/// A graph of a run's, by its number, a loop of them, or a transfer to or from the host (`Step::transfer`).
+/// A graph of a run's, by its number, a loop of them, a host transfer, or an external stream call.
 enum Piece {
     Graph(usize),
     Loop { until: Turned, body: Vec<Piece> },
     Transfer { channel: i64, slot: Option<usize>, bytes: usize, to_host: bool },
+    External { reads: Vec<Option<usize>>, writes: Vec<Option<usize>>, call: ExternalCall },
 }
 
 /// Where a replay's transfers go ([`Step::transfer`]): the host's own calls, by channel.
@@ -484,6 +487,10 @@ pub trait Host {
     fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String>;
     /// Fills `into` with what the replay receives on `channel`.
     fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), String>;
+    /// Optional per-execution user context forwarded to [`Step::external_call`] callbacks.
+    fn user_context(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
 }
 
 /// A replay's host, and where the step's slots are for it.
@@ -492,6 +499,8 @@ pub(crate) struct Hosted<'h> {
     pub(crate) queue: Option<&'h Mutex<Stream>>,
     pub(crate) ranks: Option<(&'h Rendezvous, usize)>,
     pub(crate) context: &'h Context,
+    pub(crate) device: i32,
+    pub(crate) pool: sys::CUmemoryPool,
     pub(crate) host: Option<&'h dyn Host>,
     pub(crate) addresses: &'h [sys::CUdeviceptr],
 }
@@ -726,6 +735,23 @@ impl Run {
                         unsafe { sys::cuMemcpyHtoDAsync_v2(address, on_host.as_ptr().cast(), bytes, stream) }.result()?;
                     }
                 }
+                Piece::External { reads, writes, call } => {
+                    let inputs: Vec<Option<u64>> = reads.iter().map(|slot| slot.map(|s| hosted.addresses[s])).collect();
+                    let outputs: Vec<Option<u64>> = writes.iter().map(|slot| slot.map(|s| hosted.addresses[s])).collect();
+                    hosted.context.bind_to_thread()?;
+                    let ctx = ExternalContext {
+                        device: hosted.device,
+                        stream,
+                        pool: hosted.pool,
+                        inputs: &inputs,
+                        outputs: &outputs,
+                        user_context: hosted.host.and_then(Host::user_context),
+                    };
+                    let result = (call)(&ctx);
+                    // External code may have submitted work in another CUDA context.
+                    hosted.context.bind_to_thread()?;
+                    result?;
+                }
             }
         }
         Ok(())
@@ -796,6 +822,10 @@ impl Graph {
 
     pub(crate) fn context(&self) -> &Arc<Context> {
         self.gpu.context()
+    }
+
+    pub(crate) fn gpu(&self) -> &Gpu {
+        &self.gpu
     }
 
     /// Does all of a replay on `arguments` that can fail before anything is put on a stream, building the graph
@@ -945,10 +975,10 @@ impl Graph {
             .collect();
         let size = |plan: &Plan| usize::try_from(plan.bytes).map_err(|_| PlanError::TooLarge);
         let shared = gpu.shared_workspace();
-        // A transfer can synchronously enter another executable while
+        // A transfer or external call can synchronously enter another executable while
         // its caller's intermediates are live. Such a graph owns its
         // buffers independently of the ordinary serial workspace.
-        let private = frame.transfers();
+        let private = frame.has_host_work();
         let mut bases = (0, 0);
         let mut deferred_shared: Option<(Arc<crate::workspace::Workspace>, usize)> = None;
         if plan.plan.bytes > 0 {
@@ -1059,7 +1089,7 @@ impl Graph {
         if let State::Unbuilt(prepared) = &mut self.state {
             self.waits_for_host = prepared.capture_all()? == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
-            if prepared.frame.transfers() { return Ok(()); }
+            if prepared.frame.has_host_work() { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => {
@@ -1153,7 +1183,7 @@ impl Graph {
         let mut slots = Vec::new();
         if built.is_ok() {
             cuts.extend_from_slice(BUILT);
-            if let State::Unbuilt(plan) = &graph.state && plan.frame.transfers() {
+            if let State::Unbuilt(plan) = &graph.state && plan.frame.has_host_work() {
                 loop_slots(&plan.frame, &mut slots);
                 cuts.extend(slots.iter().map(|&slot| u8::from(plan.control[slot] == Control::Host)));
             }
@@ -1362,7 +1392,7 @@ fn contacts(plan: &Prepared) -> Vec<Vec<usize>> {
     fn visit(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
         for node in &frame.nodes {
             match &node.action {
-                Action::Transfer { .. } => groups.push(Vec::new()),
+                Action::Transfer { .. } | Action::External { .. } => groups.push(Vec::new()),
                 Action::Loop { condition, body, .. } => {
                     let cut = control[*condition] == Control::Host;
                     if cut { groups.push(Vec::new()); }
@@ -1565,7 +1595,9 @@ fn bind_all(
                     }
                 }
             }
-            Action::Copy { .. } | Action::Collective { .. } | Action::Send { .. } if check_now => {
+            Action::Copy { .. } | Action::Collective { .. } | Action::Send { .. } | Action::External { .. }
+                if check_now =>
+            {
                 layout.check_apart(&node.accesses)?
             }
             Action::Test { flag, .. } if check_now => {
@@ -1632,9 +1664,13 @@ fn of_device(frame: &Frame, gpu: &Gpu) -> bool {
             among.as_ref().is_none_or(|among| Arc::ptr_eq(among.network(), gpu.network()))
         }
         Action::Loop { body, .. } => of_device(body, gpu),
-        Action::Barrier | Action::Fill { .. } | Action::Copy { .. } | Action::Count { .. } | Action::Test { .. } | Action::Transfer { .. } => {
-            true
-        }
+        Action::Barrier
+        | Action::Fill { .. }
+        | Action::Copy { .. }
+        | Action::Count { .. }
+        | Action::Test { .. }
+        | Action::Transfer { .. }
+        | Action::External { .. } => true,
     })
 }
 
@@ -1723,6 +1759,10 @@ impl Builder<'_> {
                     // A token needs the event too. Even an empty Rust slice requires a non-null pointer.
                     self.staging_bytes = self.staging_bytes.max(bytes.max(1));
                     Piece::Transfer { channel, slot, bytes, to_host }
+                }
+                Action::External { ref reads, ref writes, ref call } => {
+                    self.graph_before(&mut pieces, (frame, plan), start..nth)?;
+                    Piece::External { reads: reads.clone(), writes: writes.clone(), call: Arc::clone(call) }
                 }
                 Action::Loop { condition, until, ref body, .. } => {
                     let (_, turn) = loops.next().expect("every loop has a plan");
@@ -1849,7 +1889,7 @@ impl Builder<'_> {
                     None => passthrough(self, waits)?,
                 },
                 // The host's, between the graphs of a run (`pieces`), or a pure dependency fence.
-                Action::Transfer { .. } | Action::Barrier => passthrough(self, waits)?,
+                Action::Transfer { .. } | Action::External { .. } | Action::Barrier => passthrough(self, waits)?,
                 Action::Launch { ref kernel, ref certified, ref args, ref rets, ref scratch } => {
                     let work = self.works[self.at.work].clone().expect("every launch was bound");
                     self.at.work += 1;
@@ -2279,7 +2319,7 @@ fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops:
                 let capture = captured.next().expect("each collective has a capture");
                 if capture.calls_host { Control::Written } else { Control::Device }
             }
-            Action::Transfer { .. } => Control::Host,
+            Action::Transfer { .. } | Action::External { .. } => Control::Host,
             Action::Loop { condition, until, body, .. } => {
                 let within = controls(body, captured, loops);
                 loops[*condition] = match (within, until) {

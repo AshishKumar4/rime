@@ -51,7 +51,7 @@ pub mod sharding;
 
 pub use abi::{
     Api, MEMORY_PLAN_LOOKUP_AMBIGUOUS, MEMORY_PLAN_LOOKUP_MISSING, MEMORY_PLAN_LOOKUP_UNIQUE, Plugin, TopologyInfo,
-    Value, api, free_memory_plan_bytes, layout, memory_plan_bytes, memory_plan_lookup,
+    Value, api, ffi, free_memory_plan_bytes, layout, memory_plan_bytes, memory_plan_lookup,
 };
 
 /// Exports the native `rime_pjrt_memory_plan_lookup` / `rime_pjrt_memory_plan_bytes` /
