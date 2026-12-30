@@ -305,6 +305,7 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
     let mut i: usize = 0;
     #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
         invariant
+            elem_bytes > 0,
             0 <= i <= dims.len(),
             forall|k: int| 0 <= k < i ==> dims@[k] > 0,
         decreases dims.len() - i,
@@ -331,6 +332,7 @@ pub fn checked_row_bytes(dims: &[u64], elem_bytes: u64) -> Option<u64> {
     }
     #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
         invariant
+            elem_bytes > 0,
             0 <= j <= dims.len(),
             forall|k: int| 0 <= k < dims.len() ==> dims@[k] > 0,
             acc as nat == dims_product_spec(dims@.take(j as int)) * (elem_bytes as nat),
