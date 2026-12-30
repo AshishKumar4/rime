@@ -1121,7 +1121,7 @@ pub const fn tma_physical_inner_elems(
 
 /// Where a tile's rows lie in a tensor map past its inner dimension.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum TileRows<'a> {
+pub enum TileRows<'a> {
     /// `[BH, S, D]`: rows from token `row` on of head `bh` (coordinates `{col, row, bh}`).
     Heads { row: &'a str, bh: &'a str },
     /// `[B, S, H, D]`: rows from token `row` on of head `head` of batch row `batch` (coordinates `{col, head, row, batch}`).
@@ -1135,7 +1135,7 @@ pub(crate) enum TileRows<'a> {
 /// `cta_group::2.shared::cluster`), completing the barrier at the address given, or add the boxes that lie in shared
 /// memory into the tensor (`cp.reduce.async.bulk.tensor`, in the thread's open bulk group).
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum TmaCopy<'a> {
+pub enum TmaCopy<'a> {
     Load(&'a str),
     PairedLoad(&'a str),
     ReduceAdd,
@@ -1145,7 +1145,7 @@ pub(crate) enum TmaCopy<'a> {
 /// on `paired`, CTA 0 arrives with `expect_tx` on its local mbarrier while CTA 1 remaps `bar_reg` to
 /// CTA 0 via `mapa.shared::cluster.u32` so both CTAs' `.cta_group::2.shared::cluster` TMA loads
 /// complete CTA 0's mbarrier directly.
-pub(crate) fn emit_tma_expect_tx_expr(
+pub fn emit_tma_expect_tx_expr(
     body: &mut Vec<String>,
     bar_reg: &str,
     tx_expr: &str,
@@ -1164,7 +1164,7 @@ pub(crate) fn emit_tma_expect_tx_expr(
 }
 
 /// Convenience wrapper over [`emit_tma_expect_tx_expr`] for compile-time per-CTA byte counts.
-pub(crate) fn emit_tma_expect_tx(
+pub fn emit_tma_expect_tx(
     body: &mut Vec<String>,
     bar_reg: &str,
     tx_bytes: u32,
@@ -1178,7 +1178,7 @@ pub(crate) fn emit_tma_expect_tx(
 /// in one converged `elect.sync` block so `ptxas` never if-converts a uniform `UTMALDG`/`UTMAREDG` across divergent
 /// groups of a warp. When `single_warp` is false, warps other than warp 0 skip via a uniform `%r_tid < 32` branch;
 /// when true, the caller already branched uniformly to a single warp whose 32 lanes arrive converged.
-pub(crate) fn emit_elected_tma_issue(
+pub fn emit_elected_tma_issue(
     body: &mut Vec<String>,
     pred: &str,
     done_label: &str,
@@ -1201,7 +1201,7 @@ pub(crate) fn emit_elected_tma_issue(
 /// [`emit_elected_tma_issue`]). A box of a head's rows lies in shared memory as a box of `[BH, S, D]` does: its unit
 /// dimensions add nothing.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_tma_tile_atoms_offset(
+pub fn emit_tma_tile_atoms_offset(
     body: &mut Vec<String>,
     dtype: crate::codegen::ir::MmaDType,
     swizzle: crate::codegen::ir::SwizzleMode,

@@ -155,6 +155,7 @@ impl Work {
         match &self.doing {
             Doing::Node(Node { op: Op::Constant(literal), .. }) => Some(Constant::Literal(literal.clone())),
             Doing::Node(Node { op: Op::PartitionId, .. }) => Some(Constant::Device),
+            Doing::Node(Node { op: Op::ReplicaId, .. }) => Some(Constant::Replica),
             _ => None,
         }
     }
@@ -164,8 +165,10 @@ impl Work {
 #[derive(Clone, Debug)]
 pub enum Constant {
     Literal(Literal),
-    /// The number of the device, among those that run the program together.
+    /// The partition coordinate (`device % partitions`) of the device running the program.
     Device,
+    /// The replica coordinate (`device / partitions`) of the device running the program.
+    Replica,
 }
 
 /// What one device does, or the definition of each operation where there is no `device`, its kernels each summing in one
@@ -850,7 +853,7 @@ impl Writer<'_> {
                     // when floating reductions on peers round differently.
                     let mut index = node.operands[0];
                     if shared && among.iter().flatten().any(|group| group.len() > 1) {
-                        let connected = together(self.program.partitions, among.iter().flatten().map(Vec::as_slice));
+                        let connected = together(self.program.devices(), among.iter().flatten().map(Vec::as_slice));
                         let word = self.scalar(Op::Convert, &[index], Element::U32);
                         index = word.writes[0];
                         work.push(word);
@@ -941,7 +944,7 @@ impl Writer<'_> {
                 groups.extend(what.groups.iter().cloned());
             }
         });
-        together(self.program.partitions, groups.iter().map(Vec::as_slice))
+        together(self.program.devices(), groups.iter().map(Vec::as_slice))
     }
 
     /// `flag` as each group of `among` has it. Where it is `shared`, it is the same for all anyway but for what kernels

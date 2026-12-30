@@ -50,7 +50,7 @@ pub use surface::{
     RopePullback, Rounds, Sinks,
 };
 
-use rime_cute::{ComposedLayout, IntTuple, Layout, Swizzle};
+use rime_cute::ComposedLayout;
 use rime_facts::TargetSm;
 
 use crate::codegen::certify::{EmitError, certify_kernel};
@@ -4657,38 +4657,10 @@ fn emit_key_tile(
     emit_key_tile_with_mode(body, spec, (dst, tmap, bar), (inner, swizzle), (pitch, rows), kv, col, false, KeyPagePrefetch::None, "");
 }
 
-/// Builds a `rime_cute::ComposedLayout` for a shared-memory matrix tile:
-/// - `atoms = true`: 3-mode TMA atom layout `(atom_bytes, num_atoms, pitch) : (1, pitch * atom_bytes, atom_bytes)`
-///   composed with `swizzle.swizzle()` (`Swizzle<B, 4, 3>`);
-/// - `atoms = false`: 2-mode row-major layout `(row_bytes, pitch) : (1, row_bytes)` composed with
-///   `tma::row_bank_swizzle(row_bytes)` (`Swizzle<B, 4, S>`).
-pub(super) fn cute_tile_layout(
-    row_bytes: u32,
-    swizzle: SwizzleMode,
-    atom_bytes: u32,
-    pitch: u32,
-    atoms: bool,
-) -> ComposedLayout {
-    let rows = u64::from(pitch.max(1));
-    if atoms {
-        let atom = u64::from(atom_bytes.max(16));
-        let num_atoms = u64::from(row_bytes).checked_div(atom).unwrap_or(1).max(1);
-        let layout = Layout::new(
-            IntTuple::tuple(vec![IntTuple::leaf(atom), IntTuple::leaf(num_atoms), IntTuple::leaf(rows)]),
-            IntTuple::tuple(vec![IntTuple::leaf(1), IntTuple::leaf(rows * atom), IntTuple::leaf(atom)]),
-        )
-        .expect("valid TMA atom CuTe layout");
-        ComposedLayout::new(swizzle.swizzle(), 0, layout)
-    } else {
-        let cols = u64::from(row_bytes.max(1));
-        let layout = Layout::new(
-            IntTuple::tuple(vec![IntTuple::leaf(cols), IntTuple::leaf(rows)]),
-            IntTuple::tuple(vec![IntTuple::leaf(1), IntTuple::leaf(cols)]),
-        )
-        .expect("valid row-major CuTe layout");
-        ComposedLayout::new(crate::codegen::tma::row_bank_swizzle(row_bytes), 0, layout)
-    }
-}
+pub(super) use crate::codegen::cute::{
+    composed_atom_bytes, composed_row_bytes, row_layout as cute_row_layout,
+    tile_layout as cute_tile_layout,
+};
 
 /// Builds a `rime_cute::ComposedLayout` for `spec`'s key/value tile `inner` elements wide.
 pub(super) fn cute_spec_layout(
@@ -4702,33 +4674,6 @@ pub(super) fn cute_spec_layout(
         pitch,
         atoms,
     )
-}
-
-/// Builds an unswizzled row-major `rime_cute::ComposedLayout` of `rows` rows of `row_bytes` bytes.
-pub(super) fn cute_row_layout(row_bytes: u32, rows: u32) -> ComposedLayout {
-    let cols = u64::from(row_bytes.max(1));
-    let layout = Layout::new(
-        IntTuple::tuple(vec![IntTuple::leaf(cols), IntTuple::leaf(u64::from(rows.max(1)))]),
-        IntTuple::tuple(vec![IntTuple::leaf(1), IntTuple::leaf(cols)]),
-    )
-    .expect("valid unswizzled row-major CuTe layout");
-    ComposedLayout::new(Swizzle::NONE, 0, layout)
-}
-
-/// Logical row width in bytes encoded in a `ComposedLayout` created by `cute_tile_layout`.
-pub(super) fn composed_row_bytes(composed: &ComposedLayout) -> u32 {
-    let flat = composed.layout.flatten().expect("valid cute tile layout");
-    if flat.modes.len() == 3 {
-        (flat.modes[0].shape * flat.modes[1].shape) as u32
-    } else {
-        flat.modes[0].shape as u32
-    }
-}
-
-/// Inner TMA atom width in bytes encoded in a `ComposedLayout` created by `cute_tile_layout`.
-pub(super) fn composed_atom_bytes(composed: &ComposedLayout) -> u32 {
-    let flat = composed.layout.flatten().expect("valid cute tile layout");
-    flat.modes[0].shape as u32
 }
 
 /// Emits `dst = base +` the swizzled shared-memory byte offset of `(row, col)` under `composed`
@@ -4747,12 +4692,10 @@ pub(super) fn emit_composed_place(
         body.push(format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {col};"));
         crate::codegen::tma::emit_swizzle(body, dst, col, composed.swizzle);
         body.push(format!("mad.lo.u32 {dst}, {tmp}, {atom_stride}, {dst};"));
+        body.push(format!("add.u32 {dst}, {dst}, {base};"));
     } else {
-        let row_bytes = flat.modes[0].shape as u32;
-        body.push(format!("mad.lo.u32 {dst}, {row}, {row_bytes}, {col};"));
-        crate::codegen::tma::emit_swizzle(body, dst, tmp, composed.swizzle);
+        crate::codegen::cute::emit_composed_addr(body, composed, (dst, base), (row, col, tmp, tmp));
     }
-    body.push(format!("add.u32 {dst}, {dst}, {base};"));
 }
 
 /// Whether a forward CTA with `%r_seq_kv == 0` or `%r_kv >= %r_kv_end` can fast-exit before `mbarrier.init`,

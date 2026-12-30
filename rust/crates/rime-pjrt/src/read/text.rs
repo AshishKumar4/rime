@@ -12,6 +12,18 @@ pub(super) fn read(text: &str) -> Result<Module, Malformed> {
     Ok(module)
 }
 
+/// Parses a single standalone MLIR attribute from text (such as a stringified `#sdy.sharding`
+/// or `#sdy.sharding_per_value` carried inside `mhlo.frontend_attributes`).
+pub(crate) fn parse_attr(text: &str) -> Result<(Module, AttrId), Malformed> {
+    let mut module = Module::default();
+    let mut parser = Parser::new(text, &mut module)?;
+    let attr = parser.attr()?;
+    if parser.token != Token::End {
+        return parser.error("end of attribute");
+    }
+    Ok((module, attr))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Token<'t> {
     /// A name, a keyword, or a type such as `f32`.

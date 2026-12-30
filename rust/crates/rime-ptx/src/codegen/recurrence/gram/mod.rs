@@ -115,10 +115,20 @@ fn mask(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, readout: ChunkRead
 }
 
 fn multiply_fragments_into(body: &mut Vec<String>, ty: MmaDType, first: u32) {
-    let dtype = ty.ptx_elem();
-    let k = if ty == MmaDType::Tf32 { 8 } else { 16 };
-    let acc = format!("{{%f_pair{}, %f_pair{}, %f_pair{}, %f_pair{}}}", first, first + 1, first + 2, first + 3);
-    body.push(format!("mma.sync.aligned.m16n8k{k}.row.col.f32.{dtype}.{dtype}.f32 {acc}, {{%b_piece0, %b_piece1, %b_piece2, %b_piece3}}, {{%b_piece4, %b_piece5}}, {acc};"));
+    let r0 = format!("%f_pair{first}");
+    let r1 = format!("%f_pair{}", first + 1);
+    let r2 = format!("%f_pair{}", first + 2);
+    let r3 = format!("%f_pair{}", first + 3);
+    let acc = [r0.as_str(), r1.as_str(), r2.as_str(), r3.as_str()];
+    crate::codegen::cute::emit_mma_sync_atom(
+        body,
+        ty,
+        &acc,
+        &["%b_piece0", "%b_piece1", "%b_piece2", "%b_piece3"],
+        &["%b_piece4", "%b_piece5"],
+        &acc,
+        crate::codegen::cute::MmaSyncScale::None,
+    );
 }
 
 fn multiply_fragments(body: &mut Vec<String>, ty: MmaDType) {

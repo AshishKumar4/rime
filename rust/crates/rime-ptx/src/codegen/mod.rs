@@ -19,6 +19,8 @@ pub mod certify;
 #[cfg(not(rime_auditor))]
 pub mod cost;
 #[cfg(not(rime_auditor))]
+pub mod cute;
+#[cfg(not(rime_auditor))]
 pub mod floor;
 #[cfg(not(rime_auditor))]
 pub mod gemm;
