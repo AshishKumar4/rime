@@ -74,6 +74,8 @@ pub struct Outcome {
     pub label_hits: BTreeMap<String, usize>,
     /// The threads that ever looked whether a barrier is through, by the byte of shared memory it is at.
     pub waiters: BTreeMap<u32, BTreeSet<usize>>,
+    /// Distinct byte widths of executed `st.global` instructions per destination buffer index.
+    pub buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
 }
 
 /// Launches the kernel with statements `body`, whose shared memory is called `shared`, and runs its clusters one after
@@ -157,6 +159,7 @@ pub fn run(
         tensor_memory: BTreeMap::new(),
         visits: vec![0; program.len()],
         waiters: BTreeMap::new(),
+        buffer_store_bytes: BTreeMap::new(),
     };
     let mut coverage = Coverage::new(&program, shape.shared_bytes);
     coverage.begin([(&launch, Vec::new())]);
@@ -178,7 +181,12 @@ pub fn run(
             PtxStmt::Op { .. } => pc += 1,
         }
     }
-    Ok(Outcome { buffers: numbers.buffers, label_hits, waiters: numbers.waiters })
+    Ok(Outcome {
+        buffers: numbers.buffers,
+        label_hits,
+        waiters: numbers.waiters,
+        buffer_store_bytes: numbers.buffer_store_bytes,
+    })
 }
 
 /// Launches a kernel whose grid is the same for all tensors, which is as [`run`] says.
@@ -219,6 +227,7 @@ pub(crate) struct Numbers {
     /// How often the first threads of blocks came to each instruction.
     visits: Vec<usize>,
     waiters: BTreeMap<u32, BTreeSet<usize>>,
+    buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
 }
 
 type Row = [u64; LANES];
@@ -361,12 +370,16 @@ impl Numbers {
                 if bytes > 8 {
                     return Err("stores more from a register than this keeps".into());
                 }
+                let width = ty.bytes() * src.len() as u32;
                 for lane in lanes(mask) {
                     let vals: Vec<u64> = src.iter().map(|src| known(lane, src)).collect::<Step<_>>()?;
-                    let Some(to) = self.global(machine, (c, w, lane), addr, bytes * src.len())? else { continue };
+                    let at = machine.known(machine.global_addr((c, w, lane), addr), "an address")?;
+                    let Some((buf_idx, offset)) = machine.launch.place(at, width) else { continue };
+                    let Some(to) = self.buffers[buf_idx].get_mut(offset..offset + width as usize) else { continue };
                     for (to, val) in to.chunks_exact_mut(bytes).zip(vals) {
                         to.copy_from_slice(&val.to_le_bytes()[..bytes]);
                     }
+                    self.buffer_store_bytes.entry(buf_idx).or_default().insert(width);
                 }
             }
             PtxInst::RedGlobal { op, addr, src } => {

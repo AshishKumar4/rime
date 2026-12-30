@@ -3471,7 +3471,7 @@ impl<'a> Machine<'a> {
             }
             PtxInst::Store { space: Space::SharedCluster, ty, addr, src } => {
                 self.decide(op, warp, mask)?;
-                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
+                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src), false)?;
             }
             PtxInst::AtomSharedAddU32 { dst, addr, .. } => {
                 self.decide(op, warp, mask)?;
@@ -4262,21 +4262,42 @@ impl<'a> Machine<'a> {
     }
 
     /// The lanes of `mask` store `src`, `bytes` each, into cluster peer shared memory at `mapa`-mapped `addr`.
-    fn shared_cluster_store(&mut self, place_cw: (usize, usize), pc: usize, mask: u32, bytes: u32, args: (&Addr<u32>, &[Operand<u32>])) -> Step<()> {
+    fn shared_cluster_store(
+        &mut self,
+        place_cw: (usize, usize),
+        pc: usize,
+        mask: u32,
+        bytes: u32,
+        args: (&Addr<u32>, &[Operand<u32>]),
+        known_vals: bool,
+    ) -> Step<()> {
         let ((c, w), (addr, src)) = (place_cw, args);
         let total = bytes * src.len() as u32;
         if let Some(tally) = self.tally.as_deref_mut() {
             tally.shared(u64::from(total) * u64::from(mask.count_ones()));
         }
         let access = self.access(c, w, mask);
+        let mut vals = Vec::with_capacity(src.len());
         for lane in lanes(mask) {
-            let (peer, at) = self.cluster_addr((c, w, lane), addr)?;
+            let place = (c, w, lane);
+            let (peer, at) = self.cluster_addr(place, addr)?;
             if peer != c {
                 self.ctas[c].warps[w].touch_cluster(1 << lane);
             }
             self.check_aligned(at, total)?;
             let by = self.agent(c, w, lane, Proxy::Generic);
-            self.shared_write(peer, by, (at, total), access.by_lane(lane), None, Val::unknown(pc))?;
+            if known_vals {
+                vals.clear();
+                vals.extend(src.iter().map(|s| self.operand(place, s)));
+                let span = self.shared_span(at, total)?;
+                self.check_write(peer, by, (at, total), None)?;
+                let val = |word: usize| store_word(&vals, bytes, at, word - at as usize / 4);
+                for part in parts(span, bytes_in(at, total), lane as u8) {
+                    self.put(peer, &part, access.class, None, val);
+                }
+            } else {
+                self.shared_write(peer, by, (at, total), access.by_lane(lane), None, Val::unknown(pc))?;
+            }
         }
         Ok(())
     }
@@ -5306,7 +5327,7 @@ impl<'a> Machine<'a> {
                 self.shared_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
             }
             PtxInst::Store { space: Space::SharedCluster, ty, addr, src } => {
-                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src))?;
+                self.shared_cluster_store((c, w), pc, mask, ty.bytes(), (addr, src), true)?;
             }
             PtxInst::Store { space: Space::Param, .. } => return Err("parameters are read-only".into()),
             PtxInst::AtomSharedAddU32 { dst, addr, src } => {

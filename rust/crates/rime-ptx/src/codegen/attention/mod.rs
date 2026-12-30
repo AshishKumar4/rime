@@ -5206,6 +5206,8 @@ fn can_causal_fwd_grid_remap(spec: &AttentionCodegenSpec) -> bool {
         && spec.packed_heads == 1
         && !spec.swaps_decode_grid()
         && !spec.persistent_decode()
+        && !(matches!(spec.target_sm, TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89)
+            && spec.surface.rounds.is_some())
 }
 
 /// Emits forward head coordinates from remapped `(%r_cg_y, %r_cg_z)` or raw `%ctaid.{y,z}`.

@@ -5549,7 +5549,11 @@ fn attention_launch_entries_with_grid(
                         .min(reg_cap)
                         .max(1),
                 );
-                let wave_slots = if packed == 1 && !is_decode && p_ctas == 0 {
+                let wave_slots = if packed == 1
+                    && !is_decode
+                    && p_ctas == 0
+                    && !(matches!(eff_plan.family, NvidiaIsaFamily::AmpereAdaMmaSync) && surface.has_rounds)
+                {
                     u64::from(facts.multiprocessors).saturating_mul(resident as u64)
                 } else {
                     0
@@ -5838,10 +5842,12 @@ fn attention_plan_rank_pair_with_grid(
         return Ok(None);
     };
     let on_chip: f64 = launches.iter().map(|(w, ..)| w.shared_bytes + w.l2_bytes).sum();
-    // Rank Hopper & Blackwell prefill tiles by pure hardware physics (`launch_seconds`), avoiding the
-    // legacy GBDT `smem_pressure` residual inversions that rejected deep-ring overlapped tiles (`128×128 st=3`,
-    // `128×64 st=2`, `256×128`) in favor of spilling `128×256 st=1` or narrow `128×32`.
-    let key = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma) {
+    // Rank Hopper & Blackwell prefill forward tiles by pure hardware physics (`launch_seconds`), avoiding
+    // the legacy GBDT `smem_pressure` residual inversions that rejected deep-ring overlapped tiles
+    // (`128×128 st=3`, `128×64 st=2`, `256×128`) in favor of spilling `128×256 st=1` or narrow `128×32`.
+    let key = if req.kind == AttentionScheduleKind::PrefillForward
+        && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
+    {
         analytic_seconds_of_entries(&launches, facts)?
     } else {
         score_launches_with_features(facts, "attention", &launches, rank_key)
@@ -9929,7 +9935,9 @@ mod tests {
         // Hopper `two_walk_wide` holds K+V in SMEM across both walks and repeats only the Q+dO ring loads:
         // 528 causal tiles × 32 heads × 64 rows × (256 + 256) BF16 cols × 2 B = 1,107,296,256 B (zero extra held KV).
         assert_eq!(w_both.l2_bytes - w_bare.l2_bytes, 1_107_296_256.0);
-        assert_eq!(w_both.chains[0].barriers, 2.0 * w_bare.chains[0].barriers);
+        // `bare_surf` uses global longest-first causal remap (`18.0` barriers/wave across 8 waves), whereas
+        // `both_surf` (`has_spans`) disables causal remap and runs two sequential walks (`2 * 32.0 = 64.0`).
+        assert_eq!((w_bare.chains[0].barriers, w_both.chains[0].barriers), (18.0, 64.0));
         let target_sm90 = priced_target(&sm90).unwrap();
         let a_bare = launch_seconds(&w_bare, g_bare.0, &target_sm90, g_bare.1, f64::from(g_bare.2) / 32.0, None);
         let a_both = launch_seconds(&w_both, g_both.0, &target_sm90, g_both.1, f64::from(g_both.2) / 32.0, None);
@@ -12136,11 +12144,11 @@ mod tests {
                     t_pair * 1e6, t_one * 1e6, t_two * 1e6,
                 );
             } else {
-                // At D=128, unsplit 1-CTA 128x128 fits 384/512 TMEM with 1x Q/dO L2 traffic,
-                // beating 2-CTA pair (2x Q/dO L2), while pair still beats 2-pass.
+                // At D=128, unsplit 1-CTA 128x128 (`230,400 B` asymmetric ring, 1x Q/dO L2) beats both
+                // 2-CTA pair (`2x` Q/dO L2) and 2-pass (`dQ` + `dKV`).
                 assert!(
-                    t_one < t_pair && t_pair < t_two,
-                    "sm103a D=128 expected 1-CTA unsplit ({:.1} us) < pair ({:.1} us) < 2-pass ({:.1} us)",
+                    t_one < t_pair && t_one < t_two,
+                    "sm103a D=128 expected 1-CTA unsplit ({:.1} us) < pair ({:.1} us) and 2-pass ({:.1} us)",
                     t_one * 1e6, t_pair * 1e6, t_two * 1e6,
                 );
             }

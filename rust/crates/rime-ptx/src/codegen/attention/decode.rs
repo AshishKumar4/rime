@@ -2615,6 +2615,24 @@ mod plan_only_tests {
                     bufs,
                 );
                 assert!(res.buffers[4][..shift].iter().all(|&b| b == 0xFF), "{tag} shift={shift}: overwrote prefix guard");
+                let store_widths = res
+                    .buffer_store_bytes
+                    .get(&4)
+                    .unwrap_or_else(|| panic!("{tag} shift={shift}: expected executed global O stores"));
+                if shift == 0 {
+                    assert!(
+                        store_widths.contains(&16) && store_widths.len() == 1,
+                        "{tag} shift=0: aligned arm must execute only 16B stores, got {store_widths:?}"
+                    );
+                } else {
+                    assert!(
+                        !store_widths.contains(&16)
+                            && store_widths
+                                .iter()
+                                .all(|&w| w == u32::from(out_elem) && shift.is_multiple_of(w as usize)),
+                        "{tag} shift={shift}: shifted arm must execute only legal {out_elem}B stores, got {store_widths:?}"
+                    );
+                }
                 let payload = res.buffers[4][shift..].to_vec();
                 let got_o = if is_direct && matches!(io_dtype, ReductionIoDType::Bf16) {
                     read_bf16s(&payload)

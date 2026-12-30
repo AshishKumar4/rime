@@ -1000,8 +1000,8 @@ pub(super) fn emit_causal_tile_outer_remap(
         format!("mad.lo.u32 %r_cg_t1, %r_cg_t1, %r_cg_t0, {dst_x};"),
         format!("mul.lo.u32 {dst_x}, %r_cg_y, %r_cg_z;"),
         format!("div.u32 %r_cg_y, %r_cg_t1, {dst_x};"),
-        "rem.u32 %r_cg_y, %r_cg_y, %r_cg_t0;".into(),
-        format!("rem.u32 %r_cg_t1, %r_cg_t1, {dst_x};"),
+        format!("mul.lo.u32 {dst_x}, %r_cg_y, {dst_x};"),
+        format!("sub.u32 %r_cg_t1, %r_cg_t1, {dst_x};"),
     ]);
     if reverse_x {
         body.extend([
@@ -1012,10 +1012,9 @@ pub(super) fn emit_causal_tile_outer_remap(
         body.push(format!("mov.u32 {dst_x}, %r_cg_y;"));
     }
     body.extend([
-        "mov.u32 %r_cg_t0, %nctaid.y;".into(),
         "div.u32 %r_cg_y, %r_cg_t1, %r_cg_z;".into(),
-        "rem.u32 %r_cg_y, %r_cg_y, %r_cg_t0;".into(),
-        "rem.u32 %r_cg_z, %r_cg_t1, %r_cg_z;".into(),
+        "mul.lo.u32 %r_cg_t0, %r_cg_y, %r_cg_z;".into(),
+        "sub.u32 %r_cg_z, %r_cg_t1, %r_cg_t0;".into(),
     ]);
 }
 

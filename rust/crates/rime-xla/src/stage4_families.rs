@@ -1978,8 +1978,8 @@ fn build_family_plan(
                     mask, softcap, gqa_ratio, swizzle: sw, surface: surf, kv_splits: 1, packed_heads: pk,
                 }
             };
-            // Single source of truth for bitmask-sparse Blackwell BSHD GQA head packing (`packed_heads = gqa_ratio`),
-            // shared between two-pass backward pricing and final selection so admitted packing never diverges.
+            // Admits bitmask-sparse Blackwell BSHD GQA head packing (`packed_heads = gqa_ratio`) across forward
+            // and two-pass backward (`BackwardDq` + `BackwardDkvDq`).
             let admit_sparse_pack = |surf: AttentionSurface,
                                      (bq, bkv, st): (u32, u32, u32),
                                      dq_t: Option<(u32, u32, u32)>,
@@ -2131,7 +2131,9 @@ fn build_family_plan(
                             AttentionCostSurface::from_surface(s, dtype, splits)
                         };
                         let rank_secs = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, cs: AttentionCostSurface| {
-                            if matches!(p.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma) {
+                            if pass_dir == AttentionDirection::Forward
+                                && matches!(p.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
+                            {
                                 attention_analytic_seconds_with_grid(r, p, grid_z, cs, &facts)
                             } else {
                                 attention_plan_seconds_with_surface(r, p, grid_z, cs, &facts)
@@ -2346,7 +2348,7 @@ fn build_family_plan(
                                         ..base_pair_req
                                     };
                                     let cost_surface = AttentionCostSurface::from_surface(&cand_surface, dtype, s);
-                                    if let Ok(Some(secs)) = attention_analytic_seconds_with_grid(
+                                    if let Ok(Some(secs)) = attention_plan_seconds_with_surface(
                                         &pair_req,
                                         &pair_plan,
                                         grid_z,
@@ -2370,12 +2372,7 @@ fn build_family_plan(
                         let base_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
                         let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
                             let cs = AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface };
-                            let scored = if matches!(p.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma) {
-                                attention_analytic_seconds_with_grid(r, p, grid_z, cs, &facts)
-                            } else {
-                                attention_plan_seconds_with_surface(r, p, grid_z, cs, &facts)
-                            };
-                            match scored {
+                            match attention_plan_seconds_with_surface(r, p, grid_z, cs, &facts) {
                                 Ok(Some(secs)) => Ok(secs),
                                 Ok(None) => Err(format!("Stage 4 prefill attention planner declined: unpriced {label}")),
                                 Err(err) => Err(format!("Stage 4 prefill attention planner declined: {err:?}")),
@@ -2391,30 +2388,9 @@ fn build_family_plan(
                             Err(err) => decline_reason = Some(format!("Stage 4 prefill attention planner declined: {err:?}")),
                         }
                         if let Ok(((_, req_dq, plan_dq), dkv_opt)) = two_res {
-                            let (main_tile, dq_t, main_sw) = match &dkv_opt {
-                                Some((_, _, p_dkv)) => (
-                                    (p_dkv.block_q, p_dkv.block_kv, p_dkv.stages),
-                                    Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages)),
-                                    p_dkv.swizzle,
-                                ),
-                                None => ((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages), None, plan_dq.swizzle),
-                            };
-                            let can_pack = admit_sparse_pack(surface_two, main_tile, dq_t, main_sw, facts)?;
-                            let pack_plan = |p: &AttentionLaunchPlan| {
-                                if can_pack {
-                                    AttentionLaunchPlan { gqa_group_tile: gqa_ratio, gqa_packed_q: true, ..*p }
-                                } else {
-                                    *p
-                                }
-                            };
-                            let priced_dq = pack_plan(&plan_dq);
-                            match quote_secs("dQ pass", &req_dq, &priced_dq, 1).and_then(|t_dq| {
+                            match quote_secs("dQ pass", &req_dq, &plan_dq, 1).and_then(|t_dq| {
                                 let t_dkv = match &dkv_opt {
-                                    Some((dkv_splits, req_dkv, plan_dkv)) => {
-                                        let priced_dkv = pack_plan(plan_dkv);
-                                        let splits = if priced_dkv.gqa_group_tile > 1 { 1 } else { *dkv_splits };
-                                        quote_secs("dKV pass", req_dkv, &priced_dkv, splits)?
-                                    }
+                                    Some((dkv_splits, req_dkv, plan_dkv)) => quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits)?,
                                     None => 0.0,
                                 };
                                 Ok(t_dq + t_dkv)
