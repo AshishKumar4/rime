@@ -7222,11 +7222,11 @@ fn emit_bwd_tile_cut_check(
             ]);
         }
         body.extend([
-            "setp.ne.s32 %p_m2, %r_sf_a, %r_sf_b;".into(),
+            "setp.ne.u32 %p_m2, %r_sf_a, %r_sf_b;".into(),
             "or.pred %p_mask, %p_mask, %p_m2;".into(),
-            "setp.ne.s32 %p_m2, %r_sf_id0, %r_sf_a;".into(),
+            "setp.ne.u32 %p_m2, %r_sf_id0, %r_sf_a;".into(),
             "or.pred %p_mask, %p_mask, %p_m2;".into(),
-            "setp.ne.s32 %p_m2, %r_sf_id1, %r_sf_a;".into(),
+            "setp.ne.u32 %p_m2, %r_sf_id1, %r_sf_a;".into(),
             "or.pred %p_mask, %p_mask, %p_m2;".into(),
         ]);
     }
