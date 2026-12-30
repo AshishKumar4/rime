@@ -5374,12 +5374,16 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         if !req.delta_rule {
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
         }
-    } else if hoist_do && async_v && req.delta_rule {
-        copied(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNP");
+    } else if hoist_do && async_v {
+        if req.delta_rule {
+            copied(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNP");
+        } else {
+            copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
+        }
     }
     pairs.stage(&mut body, req, tape);
     if hoist_do {
-        if qk_ring || !async_v {
+        if qk_ring || !async_v || !req.delta_rule {
             body.push("@!%p_first_stripe bra L_P0_DONE;".into());
             arrived(&mut body, if qk_ring { 2 } else { 1 });
             body.push("L_P0_DONE:".into());

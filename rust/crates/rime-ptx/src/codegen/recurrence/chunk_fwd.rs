@@ -7732,8 +7732,10 @@ mod tests {
                 let mut s_hv = mk_h(TargetSm::Sm86, RecurrenceKernelKind::ChunkBwdWyKey, readout, false);
                 s_hv.req.value_dim = 16;
                 s_hv.req.delta_rule = false;
+                let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+                let hv_plan = plan_recurrence_chunk_bwd_wy_key_with_facts(s_hv, sm86).unwrap();
+                assert!(hv_plan.launch_plan.unwrap().key_dim < 128, "Sm86 Dk=128 Dv=16 KDA non-delta must be striped");
                 let k_hv86 = emit_recurrence_chunk_bwd_wy_key_ptx(s_hv).unwrap();
-                assert!(k_hv86.ptx_text.contains("L_KEY_STRIPE:"), "Sm86 Dk=128 Dv=16 KDA non-delta must be striped");
                 assert!(has_g16_mma_sync(&k_hv86), "Sm86 Dk=128 Dv=16 KDA non-delta must preserve offdiag TC");
                 let k_hv90 = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { target_sm: TargetSm::Sm90a, ..s_hv }).unwrap();
                 let run_wy_lin16 = |k: &GeneratedKernel| {
@@ -8078,6 +8080,15 @@ mod tests {
                 .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect()
         };
+        let check_near = |lbl: &str, got: &[f32], want: &[f32], tol: f32| {
+            assert_eq!(got.len(), want.len(), "{lbl} len mismatch");
+            for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                assert!(
+                    g.is_finite() && (g - w).abs() <= tol,
+                    "{lbl}[{i}] mismatch: got={g} want={w} (tol={tol})"
+                );
+            }
+        };
         for (dv, req_vb, expect_stages) in [(16usize, 0u32, 2u32), (64usize, 0u32, 1u32), (128usize, 64u32, 1u32)] {
             for delta_rule in [false, true] {
                 let (dk, t, nc) = (256usize, 70usize, 2usize);
@@ -8100,13 +8111,12 @@ mod tests {
                     };
                     q[dk + d] = stripe_scale;
                     k[d] = 1.0;
-                    // Partial final chunk (chunk 1, tokens 64..70): active tokens 64..66.
+                    // Partial final chunk (chunk 1, tokens 64..70): active tokens 64..66 with
+                    // nonzero entering/leaving state so `pairs.finish` & hoisted `V_new` interact.
                     q[65 * dk + d] = 0.5 * stripe_scale;
                     k[64 * dk + d] = 0.5;
-                    h_chunks[d * dv + vc] = if d == dk - 1 { 0.5 } else { 0.125 * stripe_scale };
-                    dh_chunks[d * dv + vc] = 0.25 * stripe_scale;
-                    h_chunks[dk * dv + d * dv + vc] = 0.25;
-                    dh_chunks[dk * dv + d * dv + vc] = 0.5;
+                    h_chunks[dk * dv + d * dv + vc] = 0.25 * stripe_scale;
+                    dh_chunks[dk * dv + d * dv + vc] = 0.5 * stripe_scale;
                 }
                 v[vc] = 1.0;
                 v[64 * dv + vc] = 0.75;
@@ -8115,6 +8125,7 @@ mod tests {
                 if delta_rule {
                     dv_new[vc] = 1.0;
                     dv_new[64 * dv + vc] = 0.5;
+                    h_chunks[(dk - 1) * dv + vc] = 0.5;
                 }
                 let mut g_b2 = vec![-26.0f32; t];
                 g_b2[0] = 0.0;
@@ -8143,15 +8154,19 @@ mod tests {
                 let wy_plan = plan_recurrence_chunk_bwd_wy_key_with_facts(spec, sm86).unwrap();
                 let lp = wy_plan.launch_plan.unwrap();
                 assert_eq!(lp.stages, expect_stages, "Sm86 F16 Dk=256 Dv={dv} delta={delta_rule} stages");
+                assert!(lp.key_dim < dk as u32, "Sm86 F16 Dk=256 Dv={dv} must stripe key_dim");
                 if req_vb > 0 {
                     assert_eq!(lp.value_block, req_vb, "Dv=128 witness must execute multi-V-block vb={req_vb}");
                 }
                 let wy_k = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
                 let ref_spec = ChunkRecurrenceBwdSpec {
-                    target_sm: TargetSm::Sm103a,
+                    target_sm: TargetSm::Sm90a,
                     req: RecurrencePlanRequest { requested_value_block: 0, ..spec.req },
                     ..spec
                 };
+                let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+                let ref_plan = plan_recurrence_chunk_bwd_wy_key_with_facts(ref_spec, sm90).unwrap();
+                assert_eq!(ref_plan.launch_plan.unwrap().key_dim, dk as u32, "Sm90a reference must be unstriped");
                 let ref_k = emit_recurrence_chunk_bwd_wy_key_ptx(ref_spec).unwrap();
                 let run_striped_case = |kern: &GeneratedKernel| {
                     let mut names = vec!["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks"];
@@ -8188,13 +8203,13 @@ mod tests {
                 let (wy_out, dq_slot, dk_slot, dw_slot, dg_slot) = run_striped_case(&wy_k);
                 let (ref_out, _, _, _, _) = run_striped_case(&ref_k);
                 // Verify later-stripe dQ and dK (stripes 1..3 + partial final chunk 1) match reference!
-                assert_close(
+                check_near(
                     &format!("striped_f16_dv{dv}_d{delta_rule}.dq"),
                     &read_f16s(&wy_out[dq_slot]),
                     &read_f16s(&ref_out[dq_slot]),
                     2e-2,
                 );
-                assert_close(
+                check_near(
                     &format!("striped_f16_dv{dv}_d{delta_rule}.dk"),
                     &read_f16s(&wy_out[dk_slot]),
                     &read_f16s(&ref_out[dk_slot]),
@@ -8202,13 +8217,13 @@ mod tests {
                 );
                 let dg = read_f32s(&wy_out[dg_slot]);
                 let dg_ref = read_f32s(&ref_out[dg_slot]);
-                assert_close(
+                check_near(
                     &format!("striped_f16_dv{dv}_d{delta_rule}.dg"),
                     &dg,
                     &dg_ref,
                     2e-2,
                 );
-                // Chunk 0 mean stripe_scale = (0.25 + 0.75 + 1.25 + 1.75)/4 = 1.0 => Q[1]·K[0] = 256 -> d_a1 = 2^-18.
+                // Chunk 0 has zero H/dH and mean stripe_scale = 1.0 => Q[1]·K[0] = 256 -> d_a1 = 2^-18.
                 let want_dg1 = 2.0f32.powi(-18);
                 assert!(
                     (dg[1] - want_dg1).abs() <= 2e-2 * want_dg1,
@@ -8216,7 +8231,7 @@ mod tests {
                     dg[1], want_dg1
                 );
                 if let Some(s) = dw_slot {
-                    assert_close(
+                    check_near(
                         &format!("striped_f16_dv{dv}_d{delta_rule}.dw"),
                         &read_f16s(&wy_out[s]),
                         &read_f16s(&ref_out[s]),
