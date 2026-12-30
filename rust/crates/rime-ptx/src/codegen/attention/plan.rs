@@ -900,29 +900,64 @@ pub fn decode_runs_on_forward(req: AttentionPlanRequest, facts: NvidiaTargetFact
 }
 
 /// Whether some tile of the forward a decode runs on fits the target: `pick_decode_key_tile`'s (of the keys asked for
-/// where the call asks), of the rows and packed heads `plan_decode_forward` takes.
+/// where the call asks), of the rows `plan_decode_forward` takes.
 fn decode_tile_fits(req: AttentionPlanRequest, facts: NvidiaTargetFacts, gqa_ratio: u32) -> bool {
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
-    let packed = decode_packed_heads(gqa_ratio, rows);
-    match pick_decode_key_tile(decode_tile_request(req, rows, packed), req.page_size, facts) {
+    match pick_decode_key_tile(decode_tile_request(req, rows), req.page_size, facts) {
         Ok((_, _, _, _)) => true,
         Err(_) => false,
     }
 }
 
-/// The request of a decode's tile on the forward, `rows` rows packing `packed` query heads: a cache's queries sit at the
-/// ends of their rows' keys, so that no window walks one tile (`output_over_scores`), and the tile's resources are those
-/// of a walk over every key.
-const fn decode_tile_request(req: AttentionPlanRequest, rows: u32, packed: u32) -> AttentionPlanRequest {
-    AttentionPlanRequest {
-        kind: AttentionScheduleKind::PrefillForward,
-        seq_q: req.seq_q.saturating_mul(packed),
-        mask: AttentionMask::Full,
-        page_size: 0,
-        requested_block_q: rows,
-        requested_splits: 1,
-        ..req
+/// The request of a decode's tile on the forward, `rows` rows: preserves `req.kind` (normalizing
+/// `DecodeMerge` to its split pass `DecodeSplitKv`), `req.mask`, `req.seq_q`, and `req.requested_splits`
+/// so candidate admission, occupancy tuning, and ring deepening derive exact cached-decode code staging
+/// directly during tile search.
+const fn decode_tile_request(req: AttentionPlanRequest, rows: u32) -> AttentionPlanRequest {
+    let kind = match req.kind {
+        AttentionScheduleKind::DecodeDirect => AttentionScheduleKind::DecodeDirect,
+        _ => AttentionScheduleKind::DecodeSplitKv,
+    };
+    let has_sinks = match req.kind {
+        AttentionScheduleKind::DecodeMerge => false,
+        _ => req.has_sinks,
+    };
+    AttentionPlanRequest { kind, has_sinks, page_size: 0, requested_block_q: rows, ..req }
+}
+
+/// KV split count for a decode-on-forward tile (`DecodeDirect` always uses 1; `DecodeSplitKv` uses
+/// `req.requested_splits` when set, else `split_parts` across CTAs and key tiles).
+fn decode_kv_splits(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    gqa_ratio: u32,
+    packed: u32,
+    block_q: u32,
+    block_kv: u32,
+) -> u32 {
+    if matches!(req.kind, AttentionScheduleKind::DecodeDirect) {
+        return 1;
     }
+    if req.requested_splits > 0 {
+        return req.requested_splits;
+    }
+    let tile_tokens = if packed > 0 { block_q / packed } else { 0 };
+    if tile_tokens == 0 || req.seq_q == 0 || req.seq_kv == 0 || block_kv == 0 {
+        return 1;
+    }
+    let q_tiles = (req.seq_q as u64 - 1) / tile_tokens as u64 + 1;
+    let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
+    let q_blks = q_tiles.saturating_mul(groups as u64);
+    let heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
+    let part_ctas = forward_part_ctas(
+        facts.family, req.dtype, req.values_in_key, req.staged_key_bytes, block_q, block_kv, req.value_dim,
+    );
+    let ctas = (req.batch as u64)
+        .saturating_mul(q_blks)
+        .saturating_mul(heads as u64)
+        .saturating_mul(part_ctas as u64);
+    let tiles = (req.seq_kv - 1) / block_kv + 1;
+    split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
 }
 
 /// Whether tensor cores of `family` take a decode's type and the forward's tiles its heads, MLA's 576 and 512 among them (a
@@ -1096,30 +1131,6 @@ fn pick_decode_key_tile(
     }
 }
 
-/// Re-derives coded-cache decode resources with one code-staging area when the bounded sliding
-/// window visits at most one key tile per CTA.
-#[allow(clippy::too_many_arguments)]
-fn decode_walk_resources(
-    facts: NvidiaTargetFacts,
-    req: AttentionPlanRequest,
-    block_q: u32,
-    block_kv: u32,
-    stages: u32,
-    tile_tokens: u32,
-    kv_splits: u32,
-    res: PrefillResources,
-) -> Result<PrefillResources, AttentionPlanError> {
-    if req.staged_key_bytes > 0 && walks_one_cached_tile(req.mask, tile_tokens, block_kv, kv_splits) {
-        try_prefill_candidate_walk(
-            facts, false, req.dtype, AttentionMask::Full, block_q, block_kv, req.head_dim, req.value_dim,
-            stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
-            req.split_grads, req.accurate, true,
-        )
-    } else {
-        Ok(res)
-    }
-}
-
 /// The plan of a decode call (`DecodeDirect` or `DecodeSplitKv`) on the prefill forward over a cache
 /// (`AttentionSurface::cache`, where `decode_runs_on_forward`): a tile packs a key head's query heads, `gqa_group_tile`
 /// of them (`decode_packed_heads`), over `block_q / gqa_group_tile` queries, so that its keys stream once for all of
@@ -1145,7 +1156,7 @@ fn plan_decode_forward(
     }
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
     let packed = decode_packed_heads(gqa_ratio, rows);
-    let (stages, block_q, block_kv, res) = pick_decode_key_tile(decode_tile_request(req, rows, packed), req.page_size, facts)?;
+    let (stages, block_q, block_kv, res) = pick_decode_key_tile(decode_tile_request(req, rows), req.page_size, facts)?;
     // The grid of one split: either natural `(q_tiles * groups, B, heads)` (admitting large `seq_q` up to
     // `CUDA_MAX_GRID_X` when `B <= 65535`) or swapped `(B, q_tiles * groups, heads)` (admitting flattened
     // `B > 65535` batches when `q_tiles * groups <= 65535`), whichever fits CUDA's grid limits.
@@ -1166,20 +1177,10 @@ fn plan_decode_forward(
     // Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split, unless the CTA
     // takes them all (`forward_part_ctas`).
     let parts = value_parts(false, req.value_dim);
-    let kv_splits = if direct {
-        1
-    } else if req.requested_splits > 0 {
-        req.requested_splits
-    } else {
-        let part_ctas = forward_part_ctas(facts.family, req.dtype, req.values_in_key, req.staged_key_bytes, block_q, block_kv, req.value_dim);
-        let ctas = (req.batch as u64).saturating_mul(q_blks).saturating_mul(heads as u64).saturating_mul(part_ctas as u64);
-        let tiles = (req.seq_kv - 1) / block_kv + 1;
-        split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
-    };
+    let kv_splits = decode_kv_splits(req, facts, gqa_ratio, packed, block_q, block_kv);
     if (heads as u64).saturating_mul(kv_splits as u64).saturating_mul(parts as u64) > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
-    let res = decode_walk_resources(facts, req, block_q, block_kv, stages, tile_tokens, kv_splits, res)?;
     Ok(AttentionLaunchPlan {
         family: facts.family,
         block_q,
@@ -2463,6 +2464,43 @@ fn try_prefill_candidate(
     )
 }
 
+/// Evaluates candidate tile `(block_q, block_kv, stages)` for `req`: for cached decode-on-forward
+/// requests (`DecodeDirect` / `DecodeSplitKv`), keeps `Full` TMEM/SMEM walk shape (`one_tile = false`)
+/// while deriving `one_walk_tile` from `req.mask` and `decode_kv_splits` directly during admission.
+fn try_req_candidate(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    is_bwd: bool,
+    block_q: u32,
+    block_kv: u32,
+    stages: u32,
+) -> Result<PrefillResources, AttentionPlanError> {
+    let is_decode = !is_bwd
+        && matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
+    if is_decode {
+        let one_walk = if req.staged_key_bytes > 0 && req.num_kv_heads > 0 {
+            let gqa_ratio = req.num_q_heads / req.num_kv_heads;
+            let packed = decode_packed_heads(gqa_ratio, block_q);
+            let tile_tokens = block_q / packed;
+            let kv_splits = decode_kv_splits(req, facts, gqa_ratio, packed, block_q, block_kv);
+            walks_one_cached_tile(req.mask, tile_tokens, block_kv, kv_splits)
+        } else {
+            false
+        };
+        try_prefill_candidate_walk(
+            facts, false, req.dtype, AttentionMask::Full, block_q, block_kv, req.head_dim, req.value_dim,
+            stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
+            req.split_grads, req.accurate, one_walk,
+        )
+    } else {
+        try_prefill_candidate(
+            facts, is_bwd, req.dtype, req.mask, block_q, block_kv, req.head_dim, req.value_dim,
+            stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
+            req.split_grads, req.accurate,
+        )
+    }
+}
+
 fn pick_prefill_kv(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -2471,17 +2509,7 @@ fn pick_prefill_kv(
     stages: u32,
 ) -> Result<(u32, PrefillResources), AttentionPlanError> {
     if req.requested_block_kv > 0 {
-        let res = try_prefill_candidate(
-            facts,
-            is_bwd,
-            req.dtype,
-            req.mask,
-            block_q,
-            req.requested_block_kv,
-            req.head_dim, req.value_dim,
-            stages,
-            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate,
-        )?;
+        let res = try_req_candidate(req, facts, is_bwd, block_q, req.requested_block_kv, stages)?;
         return Ok((req.requested_block_kv, res));
     }
     // Backward tile selection along KV:
@@ -2493,73 +2521,28 @@ fn pick_prefill_kv(
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 128,
             _ => block_q,
         };
-        return match try_prefill_candidate(
-            facts,
-            true,
-            req.dtype,
-            req.mask,
-            block_q,
-            first_kv,
-            req.head_dim,
-            req.value_dim,
-            stages,
-            req.keeps_probabilities,
-            req.staged_key_bytes,
-            req.values_in_key,
-            req.makes,
-            req.split_grads,
-            req.accurate,
-        ) {
+        return match try_req_candidate(req, facts, true, block_q, first_kv, stages) {
             Ok(res) => Ok((first_kv, res)),
             Err(why) => {
                 if first_kv == 64 {
                     return Err(why);
                 }
-                match try_prefill_candidate(
-                    facts,
-                    true,
-                    req.dtype,
-                    req.mask,
-                    block_q,
-                    64,
-                    req.head_dim,
-                    req.value_dim,
-                    stages,
-                    req.keeps_probabilities,
-                    req.staged_key_bytes,
-                    req.values_in_key,
-                    req.makes,
-                    req.split_grads,
-                    req.accurate,
-                ) {
+                match try_req_candidate(req, facts, true, block_q, 64, stages) {
                     Ok(res) => Ok((64, res)),
                     Err(_) => Err(why),
                 }
             }
         };
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate) {
+    match try_req_candidate(req, facts, false, block_q, 64, stages) {
         Ok(res) => Ok((64, res)),
-        Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate)
-            {
-                Ok(res) => Ok((32, res)),
-                Err(_) => match try_prefill_candidate(
-                    facts,
-                    false,
-                    req.dtype,
-                    req.mask,
-                    block_q,
-                    16,
-                    req.head_dim, req.value_dim,
-                    stages,
-                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate,
-                ) {
-                    Ok(res) => Ok((16, res)),
-                    Err(_) => Err(first_err),
-                },
-            }
-        }
+        Err(first_err) => match try_req_candidate(req, facts, false, block_q, 32, stages) {
+            Ok(res) => Ok((32, res)),
+            Err(_) => match try_req_candidate(req, facts, false, block_q, 16, stages) {
+                Ok(res) => Ok((16, res)),
+                Err(_) => Err(first_err),
+            },
+        },
     }
 }
 
@@ -2821,23 +2804,7 @@ fn deepen_prefill(
     while fits && (stages as u64) < want {
         match stages.checked_add(1) {
             None => fits = false,
-            Some(next) => match try_prefill_candidate(
-                facts,
-                is_bwd,
-                req.dtype,
-                req.mask,
-                block_q,
-                block_kv,
-                req.head_dim,
-                req.value_dim,
-                next,
-                req.keeps_probabilities,
-                req.staged_key_bytes,
-                req.values_in_key,
-                req.makes,
-                req.split_grads,
-                req.accurate,
-            ) {
+            Some(next) => match try_req_candidate(req, facts, is_bwd, block_q, block_kv, next) {
                 Ok(deeper) => {
                     stages = next;
                     res = deeper;

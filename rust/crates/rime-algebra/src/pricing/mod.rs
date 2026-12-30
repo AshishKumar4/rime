@@ -823,11 +823,11 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
     })
 }
 
-/// Number of scalar `Work` counters + repeated-L2 savings + `extra` summed through Lean-proved `validate::choice::check_choice`.
-const WORK_CHOICE_SUM_WIDTH: usize = 28;
+/// Number of scalar `Work` counters + effective compulsory L2 + presence marker + `extra` summed through Lean-proved `validate::choice::check_choice`.
+const WORK_CHOICE_SUM_WIDTH: usize = 29;
 
 fn work_choice_sums(w: &Work, extra: f64) -> [f64; WORK_CHOICE_SUM_WIDTH] {
-    let repeated_l2 = (w.l2_bytes - w.compulsory_l2()).max(0.0);
+    let has_compulsory = if w.compulsory_l2_bytes > 0.0 { 1.0 } else { 0.0 };
     [
         w.flops,
         w.operations,
@@ -855,18 +855,15 @@ fn work_choice_sums(w: &Work, extra: f64) -> [f64; WORK_CHOICE_SUM_WIDTH] {
         w.quad_reductions,
         w.bulk_reductions,
         w.control,
-        repeated_l2,
+        w.compulsory_l2(),
+        has_compulsory,
         extra,
     ]
 }
 
 fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
     debug_assert_eq!(sums.len(), WORK_CHOICE_SUM_WIDTH);
-    let compulsory_l2_bytes = if sums[26] > 0.0 {
-        (sums[5] - sums[26]).max(0.0)
-    } else {
-        0.0
-    };
+    let compulsory_l2_bytes = if sums[27] > 0.0 { sums[26] } else { 0.0 };
     let work = Work {
         flops: sums[0],
         operations: sums[1],
@@ -899,7 +896,7 @@ fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
         control: sums[25],
         chains: Vec::new(),
     };
-    (work, sums[27])
+    (work, sums[28])
 }
 
 fn merge_nonscalar_work(dst: &mut Work, src: &Work) -> Result<(), FactsError> {
@@ -2916,5 +2913,28 @@ mod tests {
         assert_eq!(contraction_fact(1), (0, true));
         assert_eq!(contraction_fact(256), (8, true));
         assert_eq!(contraction_fact(257), (9, false));
+
+        // 6. Choice-sum encoding matches ScalarWorkSum bit-for-bit on compulsory_l2_bytes
+        //    (no double-subtraction rounding error on `(1.0, 0.1)` and preserves explicit `(64, 64)`).
+        let check_equiv = |items: &[(f64, f64)]| {
+            let mut exact = ScalarWorkSum::new();
+            let mut acc = [0.0f64; WORK_CHOICE_SUM_WIDTH];
+            for &(l2, comp) in items {
+                let w = Work { l2_bytes: l2, compulsory_l2_bytes: comp, ..Work::default() };
+                exact.add(&w.scalars());
+                let row = work_choice_sums(&w, 0.0);
+                for (a, r) in acc.iter_mut().zip(row) {
+                    *a += r;
+                }
+            }
+            let (got, _) = work_from_choice_sums(&acc, 0.0);
+            let want = exact.finish();
+            assert_eq!(got.l2_bytes.to_bits(), want.l2_bytes.to_bits());
+            assert_eq!(got.compulsory_l2_bytes.to_bits(), want.compulsory_l2_bytes.to_bits());
+        };
+        check_equiv(&[(64.0, 64.0)]);
+        check_equiv(&[(64.0, 0.0)]);
+        check_equiv(&[(1.0, 0.1)]);
+        check_equiv(&[(64.0, 0.0), (100.0, 40.0)]);
     }
 }

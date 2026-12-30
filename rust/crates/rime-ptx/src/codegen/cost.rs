@@ -15051,10 +15051,12 @@ mod tests {
         );
 
         // 2. F3 (Attention): 1-tile sliding-window coded cached decode derives 1 code area directly
-        //    in `derive_attention_plan` (matching `AttentionCodegenSpec::to_isa_request_with_facts`
-        //    without post-hoc `CodeStage::unused` trimming) and uses strictly less SMEM than `Full`.
+        //    during candidate admission and occupancy (`decode_runs_on_forward` / `derive_attention_plan`
+        //    / `plan_attention_with_facts`), admitting a tight-SMEM H100 tile (`190 KiB <= 227 KiB`
+        //    with 1 code area vs `243 KiB > 227 KiB` with 2) and matching `plan_attention_with_facts`.
         use crate::codegen::attention::{
             AttentionCodegenSpec, AttentionLayout, AttentionSurface, CodeKind, CodeScales, Codes, KeyCache,
+            plan_attention_with_facts,
         };
         let cache = KeyCache {
             pages: None,
@@ -15083,7 +15085,7 @@ mod tests {
             staged_key_bytes: staged,
             requested_block_q: 64,
             requested_block_kv: 64,
-            requested_stages: 2,
+            requested_stages: 1,
             ..attn_fwd_req
         };
         let coded_win1_req = AttentionPlanRequest {
@@ -15105,11 +15107,45 @@ mod tests {
             &coded_win1_plan,
             surface,
         );
-        let (_, codegen_smem, _, _, _) = codegen_spec.to_isa_request_with_facts(h100).unwrap();
+        let planned_win1 = plan_attention_with_facts(&codegen_spec, h100).unwrap();
         assert_eq!(
-            coded_win1_plan.smem_bytes, codegen_smem,
-            "planner and codegen must agree on 1-tile coded decode SMEM without post-hoc trimming"
+            coded_win1_plan.smem_bytes, planned_win1.smem_bytes,
+            "planner and plan_attention_with_facts must agree on 1-tile coded decode SMEM"
         );
+
+        // Tight-SMEM H100 BF16 DecodeDirect (`D=256, Dv=160, bq/bkv=64/128, stages=1, window=1`,
+        // token scales = 424 B/key): 1 code area fits (~190 KiB <= 227 KiB), whereas 2 code areas
+        // exceed H100 SMEM (~243 KiB > 227 KiB). Candidate admission must admit `window=1` on the
+        // tensor-core forward route and agree with `plan_attention_with_facts`.
+        let tight_staged = surface.staged_key_bytes(256, 160);
+        assert_eq!(tight_staged, 424);
+        let tight_win1_req = AttentionPlanRequest {
+            head_dim: 256,
+            value_dim: 160,
+            staged_key_bytes: tight_staged,
+            requested_block_kv: 128,
+            ..coded_win1_req
+        };
+        let tight_full_req = AttentionPlanRequest { mask: AttentionMask::Full, ..tight_win1_req };
+        assert!(
+            crate::codegen::attention::plan::decode_runs_on_forward(tight_win1_req, h100, 64),
+            "1-tile window=1 tight coded decode must be admitted on tensor-core forward route"
+        );
+        assert!(
+            !crate::codegen::attention::plan::decode_runs_on_forward(tight_full_req, h100, 64),
+            "Full-mask tight coded decode (2 code areas ~243 KiB) must not fit H100 SMEM"
+        );
+        let tight_plan = derive_attention_plan(tight_win1_req, h100).unwrap();
+        assert!(tight_plan.uses_tensor_core && tight_plan.smem_bytes <= h100.max_smem_bytes);
+        let tight_spec = AttentionCodegenSpec::decoding(
+            "test_coded_tight_win1".into(),
+            TargetSm::Sm90a,
+            &tight_win1_req,
+            &tight_plan,
+            surface,
+        );
+        let planned_tight = plan_attention_with_facts(&tight_spec, h100).unwrap();
+        assert_eq!(tight_plan.smem_bytes, planned_tight.smem_bytes);
 
         // 3. Learned GBDT ranking consistency on H100 dense BF16 (`rank_key == quote` under
         //    `compulsory_l2()`): large shapes stay on wide `tile_n >= 128`, never pick a slower
