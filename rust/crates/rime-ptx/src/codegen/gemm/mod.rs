@@ -19874,6 +19874,9 @@ mod tests {
 
     #[test]
     fn blackwell_2cta_mn_tgmm_paired_interior_and_ragged_tails() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
         // Multi-group ragged 2-CTA MN-major TGMM on 1 cluster (2 SMs, 2 stages): exercises
         // direct `.cta_group::2.shared::cluster` paired TMA on all full interior stages plus
         // tail-only local `tmad_bars` + peer `pfull_bars` zeroing across stage wraps, empty
