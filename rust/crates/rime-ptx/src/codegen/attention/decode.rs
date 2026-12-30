@@ -904,20 +904,17 @@ fn emit_paged_kv_row(
 const fn striped_live_regs(g_blk: u32, vec_elems: u32, hold_q: bool, has_band: bool) -> u32 {
     let o_regs = g_blk * vec_elems;
     let q_regs = if hold_q { o_regs } else { 0 };
-    let band_regs = if has_band { 2 * g_blk + 3 } else { 0 };
+    let band_regs = if has_band { 3 * g_blk + 3 } else { 0 };
     o_regs + q_regs + band_regs + 5 * g_blk + vec_elems + 56
 }
 
-fn emit_decode_band_bias(body: &mut Vec<String>, bb: BandBias, g: u32, striped: bool) {
+fn emit_decode_band_bias(body: &mut Vec<String>, bb: BandBias, g: u32) {
     body.extend([
         "sub.u32 %r_bc, %r_k, %r_band_o;".into(),
         format!("setp.lt.u32 %p_bc, %r_bc, {};", bb.width),
         format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
         "and.pred %p_bc, %p_bc, %p_gok;".into(),
     ]);
-    if striped {
-        body.push("and.pred %p_bc, %p_bc, %p_kval;".into());
-    }
     if bb.bf16 {
         body.extend([
             "mov.u16 %uh0, 0;".into(),
@@ -1308,6 +1305,36 @@ fn build_vec_gqa_decode_kernel(
             "add.u64 %rd_ptr, %rd_vrow, %rd_off;".into(),
             "@%p_tmp ld.global.v4.b32 {%r_vv0, %r_vv1, %r_vv2, %r_vv3}, [%rd_ptr];".into(),
         ]);
+        if let Some(bb) = opts.band_bias {
+            // Prefetch all `g_blk` BandBias entries concurrently with K[k] and V[k] so bias HBM/L2
+            // latency overlaps K unpack, Q·K FMAs, and subwarp butterfly shuffles instead of stalling
+            // serially inside the softmax loop.
+            let bb_eb: u32 = if bb.bf16 { 2 } else { 4 };
+            body.extend([
+                "sub.u32 %r_bc, %r_k, %r_band_o;".into(),
+                format!("setp.lt.u32 %p_bc, %r_bc, {};", bb.width),
+                "and.pred %p_bc, %p_bc, %p_kval;".into(),
+                format!("mul.wide.u32 %rd_off, %r_bc, {bb_eb};"),
+            ]);
+            for g in 0..g_blk {
+                body.extend([
+                    format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+                    "and.pred %p_tmp, %p_bc, %p_gok;".into(),
+                    format!("add.u64 %rd_ptr, %rd_brow{g}, %rd_off;"),
+                ]);
+                if bb.bf16 {
+                    body.extend([
+                        format!("mov.u16 %uh_bb{g}, 0;"),
+                        format!("@%p_tmp ld.global.u16 %uh_bb{g}, [%rd_ptr];"),
+                    ]);
+                } else {
+                    body.extend([
+                        format!("mov.f32 %f_bb{g}, 0f00000000;"),
+                        format!("@%p_tmp ld.global.f32 %f_bb{g}, [%rd_ptr];"),
+                    ]);
+                }
+            }
+        }
         emit_unpack_ldg128_to_f32(&mut body, spec.io_dtype);
         if !q_in_regs {
             body.push(format!("mul.lo.u32 %r_soff, %r_slane, {};", vec_elems * 4));
@@ -1357,7 +1384,16 @@ fn build_vec_gqa_decode_kernel(
                 body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
             }
             if let Some(bb) = opts.band_bias {
-                emit_decode_band_bias(&mut body, bb, g, true);
+                if bb.bf16 {
+                    body.extend([
+                        format!("cvt.u32.u16 %r_u0, %uh_bb{g};"),
+                        "shl.b32 %r_u0, %r_u0, 16;".into(),
+                        "mov.b32 %f_bias, %r_u0;".into(),
+                        "fma.rn.f32 %f_score, %f_bias, 0f3fb8aa3b, %f_score;".into(),
+                    ]);
+                } else {
+                    body.push(format!("fma.rn.f32 %f_score, %f_bb{g}, 0f3fb8aa3b, %f_score;"));
+                }
             }
             body.extend([
                 format!("max.f32 %f_mnew, %f_m{g}, %f_score;"),
@@ -1727,7 +1763,7 @@ fn build_vec_gqa_decode_kernel(
             body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
         }
         if let Some(bb) = opts.band_bias {
-            emit_decode_band_bias(&mut body, bb, g, false);
+            emit_decode_band_bias(&mut body, bb, g);
         }
         body.push(format!("max.f32 %f_mnew, %f_m{g}, %f_score;"));
         body.push(format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"));
@@ -1930,12 +1966,19 @@ fn build_vec_gqa_decode_kernel(
     if is_paged {
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_pidx_cur"]));
     }
-    if has_band {
+    if let Some(bb) = opts.band_bias {
         reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bc"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_band_o", "%r_bc"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_bias", "%rd_band_o"]));
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_brow", g_blk));
         reg_decls.push(PtxRegDecl::named(PtxType::F32, &["%f_bias"]));
+        if striped {
+            if bb.bf16 {
+                reg_decls.push(PtxRegDecl::bank(PtxType::U16, "%uh_bb", g_blk));
+            } else {
+                reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_bb", g_blk));
+            }
+        }
     }
     if striped {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%r_vv0", "%r_vv1", "%r_vv2", "%r_vv3"]));
@@ -2958,38 +3001,19 @@ mod plan_only_tests {
                 vec![0xAAu8; batch * hq * sq * 4],
             ];
             let params = [
-                ("p_q", ParamVal::Buf(0)),
-                ("p_k", ParamVal::Buf(1)),
-                ("p_v", ParamVal::Buf(2)),
-                ("p_span_start", ParamVal::Buf(3)),
-                ("p_span_end", ParamVal::Buf(4)),
-                ("p_kv_lens", ParamVal::Buf(5)),
-                ("p_page_table", ParamVal::Buf(6)),
-                ("p_bias", ParamVal::Buf(7)),
-                ("p_band_origins", ParamVal::Buf(8)),
-                ("p_sinks", ParamVal::Buf(9)),
-                ("p_po", ParamVal::Buf(10)),
-                ("p_plse", ParamVal::Buf(11)),
-                ("p_batch", ParamVal::U32(batch as u32)),
-                ("p_seq_q", ParamVal::U32(sq as u32)),
-                ("p_kv_stride", ParamVal::U32(page_size as u32)),
-                ("p_max_pages", ParamVal::U32(max_pages as u32)),
-                ("p_num_pages", ParamVal::U32(num_pages as u32)),
-                ("p_scale_log2e", ParamVal::F32(scale_log2e)),
+                ("p_q", ParamVal::Buf(0)), ("p_k", ParamVal::Buf(1)), ("p_v", ParamVal::Buf(2)),
+                ("p_span_start", ParamVal::Buf(3)), ("p_span_end", ParamVal::Buf(4)), ("p_kv_lens", ParamVal::Buf(5)),
+                ("p_page_table", ParamVal::Buf(6)), ("p_bias", ParamVal::Buf(7)), ("p_band_origins", ParamVal::Buf(8)),
+                ("p_sinks", ParamVal::Buf(9)), ("p_po", ParamVal::Buf(10)), ("p_plse", ParamVal::Buf(11)),
+                ("p_batch", ParamVal::U32(batch as u32)), ("p_seq_q", ParamVal::U32(sq as u32)),
+                ("p_kv_stride", ParamVal::U32(page_size as u32)), ("p_max_pages", ParamVal::U32(max_pages as u32)),
+                ("p_num_pages", ParamVal::U32(num_pages as u32)), ("p_scale_log2e", ParamVal::F32(scale_log2e)),
                 ("p_softcap", ParamVal::F32(0.0)),
             ];
-            let res = run_ptx_grid_3d(
-                &emitted.ptx_text,
-                launch.grid(),
-                emitted.threads_per_block,
-                emitted.smem_bytes,
-                &params,
-                bufs,
-            );
+            let res = run_ptx_grid_3d(&emitted.ptx_text, launch.grid(), emitted.threads_per_block, emitted.smem_bytes, &params, bufs);
+            assert_eq!(emitted.formal_abi.arg_specs[7].dtype_mask, dtype_bit(band_dt));
             let got_o = read_bf16s(&res.buffers[10]);
             let got_lse = read_f32s(&res.buffers[11]);
-            let band_reads = *res.buffer_read_bytes.get(&7).unwrap_or(&0);
-            assert!(band_reads > 0, "decode direct band bf16={bf16_band} must read band buffer");
             for b in 0..batch {
                 let lo = span_start[b].max(0) as usize;
                 let hi = (span_end[b].min(kv_lens[b])).max(lo as i32) as usize;

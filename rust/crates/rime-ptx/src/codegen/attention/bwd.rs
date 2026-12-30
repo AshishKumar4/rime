@@ -2758,6 +2758,42 @@ fn emit_tmem_double_buf_drain(
     )
 }
 
+/// Computes `(desc_base, atom_bytes)` for both `A` and `B` SMEM matrix operands via `cute::smem_desc_template`,
+/// shared across Blackwell `tcgen05` (`tcgen05 = true`) and Hopper `wgmma` (`tcgen05 = false`).
+fn smem_gemm_desc_bases(
+    dtype: MmaDType,
+    (m_rows, tile_n, k_dim): (u32, u32, u32),
+    (a_mn_major, b_mn_major): (bool, bool),
+    (a_swizzle, b_swizzle): (SwizzleMode, SwizzleMode),
+    tcgen05: bool,
+) -> ((u64, u32), (u64, u32)) {
+    let a_desc = cute::smem_desc_template(a_swizzle, k_dim, a_mn_major, tcgen05);
+    let b_desc = cute::smem_desc_template(b_swizzle, k_dim, b_mn_major, tcgen05);
+    let a_atom = tma_atom_bytes(dtype, a_swizzle, if a_mn_major { m_rows } else { k_dim });
+    let b_atom = tma_atom_bytes(dtype, b_swizzle, if b_mn_major { tile_n } else { k_dim });
+    ((a_desc, a_atom), (b_desc, b_atom))
+}
+
+/// Issues one unscaled `tcgen05.mma` instruction onto `%rd_desc_b` / `%r_idesc` via `codegen::cute`.
+fn emit_tcgen05_mma_op(
+    body: &mut Vec<String>,
+    tiled: cute::TiledMma,
+    pred: Option<&str>,
+    d_tmem: &str,
+    a: cute::Tcgen05A<'_>,
+    acc_pred: &str,
+    kind: cute::Tcgen05Kind,
+) {
+    cute::emit_tcgen05_mma(
+        body,
+        tiled,
+        cute::Tcgen05Operands {
+            pred, d_tmem, a, b_desc: "%rd_desc_b", idesc_reg: "%r_idesc",
+            acc_pred, scale_tmem: None, kind, collector: None,
+        },
+    );
+}
+
 /// Issues one complete Blackwell `tcgen05.mma.cta_group::1` contraction loop + `tcgen05.commit`
 /// onto dynamic shared barrier address `bar_addr` without waiting.
 #[allow(clippy::too_many_arguments)]
@@ -2781,20 +2817,8 @@ fn emit_tcgen05_gemm_issue_bar(
     let steps = (k_dim / tk).max(1);
     let sub_k_bytes = dtype.checked_tile_bytes(tk).unwrap_or(32);
 
-    let (a_lbo, a_sbo) = if a_mn_major {
-        swizzle_mn_major_lbo_sbo(a_swizzle, k_dim)
-    } else {
-        swizzle_lbo_sbo(a_swizzle)
-    };
-    let (b_lbo, b_sbo) = if b_mn_major {
-        swizzle_mn_major_lbo_sbo(b_swizzle, k_dim)
-    } else {
-        swizzle_lbo_sbo(b_swizzle)
-    };
-    let a_desc_base = encode_tcgen05_smem_desc(0, a_lbo, a_sbo, 0, a_swizzle);
-    let b_desc_base = encode_tcgen05_smem_desc(0, b_lbo, b_sbo, 0, b_swizzle);
-    let a_atom_bytes = tma_atom_bytes(dtype, a_swizzle, if a_mn_major { m_rows } else { k_dim });
-    let b_atom_bytes = tma_atom_bytes(dtype, b_swizzle, if b_mn_major { n_cols } else { k_dim });
+    let ((a_desc_base, a_atom_bytes), (b_desc_base, b_atom_bytes)) =
+        smem_gemm_desc_bases(dtype, (m_rows, n_cols, k_dim), (a_mn_major, b_mn_major), (a_swizzle, b_swizzle), true);
     let atom = cute::MmaAtom::tcgen05(cute::mma_operand_type(dtype), 1, m_rows, n_cols, tk, false);
     let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid tcgen05 1-CTA TiledMma");
     let idesc = cute::tcgen05_idesc(atom, dtype, a_mn_major, b_mn_major, None);
@@ -2821,21 +2845,7 @@ fn emit_tcgen05_gemm_issue_bar(
             super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
             prev_a = Some(a_off);
             prev_b = Some(b_off);
-            cute::emit_tcgen05_mma(
-                body,
-                tiled,
-                cute::Tcgen05Operands {
-                    pred: Some("%p_mma"),
-                    d_tmem: tmem_dst_reg,
-                    a: cute::Tcgen05A::SmemDesc("%rd_desc_a"),
-                    b_desc: "%rd_desc_b",
-                    idesc_reg: "%r_idesc",
-                    acc_pred: acc,
-                    scale_tmem: None,
-                    kind,
-                    collector: None,
-                },
-            );
+            emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, kind);
         }
     }
     cute::emit_tcgen05_commit(body, 1, Some("%p_mma"), bar_addr, None);
@@ -2913,21 +2923,7 @@ fn emit_tcgen05_tmem_a_gemm_issue(
         body.push(format!("add.u32 %r_tmem_a, {tmem_a_reg}, {a_col};"));
         super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
         prev_b = Some(b_off);
-        cute::emit_tcgen05_mma(
-            body,
-            tiled,
-            cute::Tcgen05Operands {
-                pred: Some("%p_mma"),
-                d_tmem: tmem_dst_reg,
-                a: cute::Tcgen05A::TmemAddr("%r_tmem_a"),
-                b_desc: "%rd_desc_b",
-                idesc_reg: "%r_idesc",
-                acc_pred: acc,
-                scale_tmem: None,
-                kind,
-                collector: None,
-            },
-        );
+        emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::TmemAddr("%r_tmem_a"), acc, kind);
     }
     cute::emit_tcgen05_commit(body, 1, Some("%p_mma"), &format!("%r_smem32 + {bar_off}"), None);
 }
@@ -5158,21 +5154,7 @@ fn emit_tcgen05_pair_gemm_issue(
         super::emit_smem_desc_step(body, ("%rd_desc_b", &b_desc_expr), (b_base_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
         prev_a = Some(a_off);
         prev_b = Some(b_off);
-        cute::emit_tcgen05_mma(
-            body,
-            tiled,
-            cute::Tcgen05Operands {
-                pred: Some("%p_mma"),
-                d_tmem: tmem_dst_reg,
-                a: cute::Tcgen05A::SmemDesc("%rd_desc_a"),
-                b_desc: "%rd_desc_b",
-                idesc_reg: "%r_idesc",
-                acc_pred: acc,
-                scale_tmem: None,
-                kind: cute::Tcgen05Kind::F16,
-                collector: None,
-            },
-        );
+        emit_tcgen05_mma_op(body, tiled, Some("%p_mma"), tmem_dst_reg, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, cute::Tcgen05Kind::F16);
     }
     body.push(format!("add.u32 %r_bar_a, %r_smem32, {bar_off};"));
     cute::emit_tcgen05_commit(body, 2, Some("%p_mma"), "%r_bar_a", Some("%rh_mcast"));
@@ -5379,21 +5361,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
             super::emit_smem_desc_step(body, ("%rd_desc_b", &km_desc_hi), (b_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
             prev_a = Some(a_off);
             prev_b = Some(b_off);
-            cute::emit_tcgen05_mma(
-                body,
-                kf_sq_tiled,
-                cute::Tcgen05Operands {
-                    pred: None,
-                    d_tmem: dst_tmem,
-                    a: cute::Tcgen05A::SmemDesc("%rd_desc_a"),
-                    b_desc: "%rd_desc_b",
-                    idesc_reg: "%r_idesc",
-                    acc_pred: acc,
-                    scale_tmem: None,
-                    kind: cute::Tcgen05Kind::F16,
-                    collector: None,
-                },
-            );
+            emit_tcgen05_mma_op(body, kf_sq_tiled, None, dst_tmem, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, cute::Tcgen05Kind::F16);
         }
         cute::emit_tcgen05_commit(body, 1, None, bar_reg, None);
     };
@@ -5406,21 +5374,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
             body.push(format!("add.u32 %r_mma_a, {a_tmem}, {};", s * 8));
             super::emit_smem_desc_step(body, ("%rd_desc_b", &mn64_desc_hi), (b_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
             prev_b = Some(b_off);
-            cute::emit_tcgen05_mma(
-                body,
-                kf_dkv_tiled,
-                cute::Tcgen05Operands {
-                    pred: None,
-                    d_tmem: dst_tmem,
-                    a: cute::Tcgen05A::TmemAddr("%r_mma_a"),
-                    b_desc: "%rd_desc_b",
-                    idesc_reg: "%r_idesc",
-                    acc_pred: acc,
-                    scale_tmem: None,
-                    kind: cute::Tcgen05Kind::F16,
-                    collector: None,
-                },
-            );
+            emit_tcgen05_mma_op(body, kf_dkv_tiled, None, dst_tmem, cute::Tcgen05A::TmemAddr("%r_mma_a"), acc, cute::Tcgen05Kind::F16);
         }
     };
     let emit_kf_ss_dq = |body: &mut Vec<String>, a_reg: &str, b_reg: &str, dst_tmem: &str, bar_reg: &str| {
@@ -5433,21 +5387,7 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
             super::emit_smem_desc_step(body, ("%rd_desc_b", &mn128_desc_hi), (b_reg, off, prev_b), ("%r_step_b", "%rd_tmp"));
             prev_a = Some(off);
             prev_b = Some(off);
-            cute::emit_tcgen05_mma(
-                body,
-                kf_dq_tiled,
-                cute::Tcgen05Operands {
-                    pred: None,
-                    d_tmem: dst_tmem,
-                    a: cute::Tcgen05A::SmemDesc("%rd_desc_a"),
-                    b_desc: "%rd_desc_b",
-                    idesc_reg: "%r_idesc",
-                    acc_pred: acc,
-                    scale_tmem: None,
-                    kind: cute::Tcgen05Kind::F16,
-                    collector: None,
-                },
-            );
+            emit_tcgen05_mma_op(body, kf_dq_tiled, None, dst_tmem, cute::Tcgen05A::SmemDesc("%rd_desc_a"), acc, cute::Tcgen05Kind::F16);
         }
         cute::emit_tcgen05_commit(body, 1, None, bar_reg, None);
     };
@@ -10518,6 +10458,31 @@ fn emit_two_row_dk_write_bar(
     emit_two_row_dk_write_bar_on(body, spec, grid, "%r_wcol", dk, tag, bar, split_by_width, dk_overlap_off);
 }
 
+/// Shared Table-139 `Side::Key` gradient tile writer (`dK` or `dV` at `base` from register bank `bank[reg_off..]`).
+#[allow(clippy::too_many_arguments)]
+fn emit_kv_matrix_write(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (cols, first, len): (u32, u32, u32),
+    base: &str,
+    (bank, reg_off): (&str, u32),
+    atomic: bool,
+    tag: &str,
+) {
+    emit_two_row_matrix_write_regs(
+        body,
+        spec,
+        Side::Key,
+        (cols, first, len / 8),
+        base,
+        ("%r_bid_kv", "%r_kv_head"),
+        ("%r_seq_kv", "%r_kv_row0"),
+        |i| format!("{bank}{}", reg_off + i),
+        atomic,
+        tag,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_two_row_dk_write_bar_on(
     body: &mut Vec<String>,
@@ -10562,18 +10527,7 @@ fn emit_two_row_dk_write_bar_on(
                 "ld.param.u64 %rd_dk_base, [ptr_dk];".into(),
                 "cvta.to.global.u64 %rd_dk_base, %rd_dk_base;".into(),
             ]);
-            emit_two_row_matrix_write_regs(
-                body,
-                spec,
-                Side::Key,
-                (spec.head_dim, first, len / 8),
-                "%rd_dk_base",
-                ("%r_bid_kv", "%r_kv_head"),
-                ("%r_seq_kv", "%r_kv_row0"),
-                |i| format!("{bank}{}", reg_off + i),
-                atomic_dkv,
-                &format!("{label}_{first}"),
-            );
+            emit_kv_matrix_write(body, spec, (spec.head_dim, first, len), "%rd_dk_base", (&bank, reg_off), atomic_dkv, &format!("{label}_{first}"));
         }
     });
     if key_rope.is_some() && in_reg_rope.is_none() {
@@ -10613,18 +10567,7 @@ fn emit_two_row_dv_write_bar_on(
             Some(off) => ("%f_dv".to_string(), if first > 0 { off } else { 0 }),
             None => (part_bank_prefix("%f_dv", dv, len, split_by_width), 0),
         };
-        emit_two_row_matrix_write_regs(
-            body,
-            spec,
-            Side::Key,
-            (spec.value_dim, first, len / 8),
-            "%rd_dv_base",
-            ("%r_bid_kv", "%r_kv_head"),
-            ("%r_seq_kv", "%r_kv_row0"),
-            |i| format!("{bank}{}", reg_off + i),
-            atomic_dkv,
-            &format!("{label}_{first}"),
-        );
+        emit_kv_matrix_write(body, spec, (spec.value_dim, first, len), "%rd_dv_base", (&bank, reg_off), atomic_dkv, &format!("{label}_{first}"));
     });
 }
 
@@ -10740,20 +10683,8 @@ fn emit_hopper_wgmma_ss_opt(
     let wk = dtype.wgmma_k();
     let steps = (k_dim / wk).max(1);
     let sub_k_bytes = dtype.checked_tile_bytes(wk).unwrap_or(32);
-    let (a_lbo, a_sbo) = if a_mn_major {
-        swizzle_mn_major_lbo_sbo(a_swizzle, k_dim)
-    } else {
-        swizzle_lbo_sbo(a_swizzle)
-    };
-    let (b_lbo, b_sbo) = if b_mn_major {
-        swizzle_mn_major_lbo_sbo(b_swizzle, k_dim)
-    } else {
-        swizzle_lbo_sbo(b_swizzle)
-    };
-    let a_desc_base = encode_smem_matrix_desc(0, a_lbo, a_sbo, 0, a_swizzle);
-    let b_desc_base = encode_smem_matrix_desc(0, b_lbo, b_sbo, 0, b_swizzle);
-    let a_atom_bytes = tma_atom_bytes(dtype, a_swizzle, if a_mn_major { m_rows } else { k_dim });
-    let b_atom_bytes = tma_atom_bytes(dtype, b_swizzle, if b_mn_major { tile_n } else { k_dim });
+    let ((a_desc_base, a_atom_bytes), (b_desc_base, b_atom_bytes)) =
+        smem_gemm_desc_bases(dtype, (m_rows, tile_n, k_dim), (a_mn_major, b_mn_major), (a_swizzle, b_swizzle), false);
     let elem = dtype.checked_tile_bytes(1).unwrap_or(2);
     let b_part = if b_mn_major { first * elem / b_atom_bytes * k_dim * b_atom_bytes } else { first * b_atom_bytes };
     let atom = cute::MmaAtom::wgmma(cute::mma_operand_type(dtype), n_cols, wk);
@@ -12107,9 +12038,25 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         });
         body.push(consumer_bar.clone());
     };
+    // Shared `col_split` Hopper `dQ` WGMMA chunk issuer (`dS @ K`), used across overlapping-atom and generic paths.
+    let emit_col_dq_wgmma = |body: &mut Vec<String>, first: u32, chunk: u32, b_wg_stride: u32| {
+        emit_hopper_wgmma_ss_opt(
+            body,
+            spec.dtype,
+            (spec.block_q, (first, chunk, head_cols), wg_kv),
+            (false, true),
+            (p_swizzle, d_swizzle),
+            (wgmma_ds_base, wgmma_k_base),
+            &dq_bank(chunk),
+            false,
+            true,
+            b_wg_stride,
+        );
+    };
     // Shared branchless overlapping-atom `dQ` emitter for non-uniform 2-WG `col_split` (`Dqk = 192`):
     // issues both `dq_cap` WGMMAs unconditionally (zero `C7519`), running `on_chunk` strictly after `wait_group 0`.
-    let emit_col_split_dq_overlap = |body: &mut Vec<String>, tag: &str, on_chunk: &mut dyn FnMut(&mut Vec<String>, u32, u32, &str)| -> bool {
+    type OnDqChunk<'a> = &'a mut dyn FnMut(&mut Vec<String>, u32, u32, &str);
+    let emit_col_split_dq_overlap = |body: &mut Vec<String>, tag: &str, on_chunk: OnDqChunk<'_>| -> bool {
         let Some((len0, _)) = dk_overlap else {
             return false;
         };
@@ -12119,34 +12066,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         let b_atom = tma_atom_bytes(spec.dtype, d_swizzle, head_cols);
         let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
         let c0_stride = len0 * elem / b_atom * wg_kv * b_atom;
-        emit_hopper_wgmma_ss_opt(
-            body,
-            spec.dtype,
-            (spec.block_q, (0, dq_cap, head_cols), wg_kv),
-            (false, true),
-            (p_swizzle, d_swizzle),
-            (wgmma_ds_base, wgmma_k_base),
-            &dq_bank(dq_cap),
-            false,
-            true,
-            c0_stride,
-        );
+        emit_col_dq_wgmma(body, 0, dq_cap, c0_stride);
         cute::emit_wgmma_wait(body, 0);
         wg_grid.emit_parts(body, &[(0, dq_cap), (len0, dq_cap)], &format!("HP_DQ0_{tag}"), |body, first, chunk| {
             on_chunk(body, first, chunk, &format!("{tag}_0_{first}"));
         });
-        emit_hopper_wgmma_ss_opt(
-            body,
-            spec.dtype,
-            (spec.block_q, (dq_cap, dq_cap, head_cols), wg_kv),
-            (false, true),
-            (p_swizzle, d_swizzle),
-            (wgmma_ds_base, wgmma_k_base),
-            &dq_bank(dq_cap),
-            false,
-            true,
-            0,
-        );
+        emit_col_dq_wgmma(body, dq_cap, dq_cap, 0);
         cute::emit_wgmma_wait(body, 0);
         body.extend([
             "setp.ne.u32 %p_part, %r_wcol, 0;".into(),
@@ -12175,18 +12100,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                     let mut off = 0u32;
                     while off < len {
                         let chunk = dq_cap.min(len - off);
-                        emit_hopper_wgmma_ss_opt(
-                            body,
-                            spec.dtype,
-                            (spec.block_q, (first + off, chunk, head_cols), wg_kv),
-                            (false, true),
-                            (p_swizzle, d_swizzle),
-                            (wgmma_ds_base, wgmma_k_base),
-                            &dq_bank(chunk),
-                            false,
-                            true,
-                            0,
-                        );
+                        emit_col_dq_wgmma(body, first + off, chunk, 0);
                         cute::emit_wgmma_wait(body, 0);
                         emit_stage_dq_slice(body, first + off, chunk, 0, false, chunk);
                         off += chunk;
@@ -12357,36 +12271,14 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                     wg_grid.emit_parts(body, &d_parts, &format!("HP_DQ_{tag}"), |body, first, len| {
                         let mut off = 0u32;
                         while off + dq_cap < len {
-                            emit_hopper_wgmma_ss_opt(
-                                body,
-                                spec.dtype,
-                                (spec.block_q, (first + off, dq_cap, head_cols), wg_kv),
-                                (false, true),
-                                (p_swizzle, d_swizzle),
-                                (wgmma_ds_base, wgmma_k_base),
-                                &dq_bank(dq_cap),
-                                false,
-                                true,
-                                0,
-                            );
+                            emit_col_dq_wgmma(body, first + off, dq_cap, 0);
                             cute::emit_wgmma_wait(body, 0);
                             scale_dq(body, dq_cap, &format!("HP_DQP_{tag}_{first}_{off}"));
                             emit_hp_dq_chunk(body, first + off, dq_cap, &format!("L_HP_DQP_{tag}_{}_{}", first, off));
                             off += dq_cap;
                         }
                         let last_len = len - off;
-                        emit_hopper_wgmma_ss_opt(
-                            body,
-                            spec.dtype,
-                            (spec.block_q, (first + off, last_len, head_cols), wg_kv),
-                            (false, true),
-                            (p_swizzle, d_swizzle),
-                            (wgmma_ds_base, wgmma_k_base),
-                            &dq_bank(last_len),
-                            false,
-                            true,
-                            0,
-                        );
+                        emit_col_dq_wgmma(body, first + off, last_len, 0);
                         if col_split {
                             // Flush final `dQ` chunk before `dV`/`dK` so its physical registers are dead across the
                             // wide `dV`+`dK` WGMMA pipeline (`D=256` with full surface compiles at 0 B spill).
@@ -15699,36 +15591,10 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     body.push("add.u32 %r_kv_row0, %r_kv_row0, 16;".into());
                 }
                 kv_grid.emit_parts_on(&mut body, kv_wcol, &dk_parts, &format!("MS_DKW_{tag_s}"), |body, first, len| {
-                    let half = len / 2;
-                    let base = frag * half;
-                    emit_two_row_matrix_write_regs(
-                        body,
-                        spec,
-                        Side::Key,
-                        (spec.head_dim, first, len / 8),
-                        "%rd_dk_base",
-                        ("%r_bid_kv", "%r_kv_head"),
-                        ("%r_seq_kv", "%r_kv_row0"),
-                        |i| format!("%f_dk{}", base + i),
-                        is_atomic,
-                        &format!("L_MS_DK_{tag_s}_{first}"),
-                    );
+                    emit_kv_matrix_write(body, spec, (spec.head_dim, first, len), "%rd_dk_base", ("%f_dk", frag * (len / 2)), is_atomic, &format!("L_MS_DK_{tag_s}_{first}"));
                 });
                 kv_grid.emit_parts_on(&mut body, kv_wcol, &dv_parts, &format!("MS_DVW_{tag_s}"), |body, first, len| {
-                    let half = len / 2;
-                    let base = frag * half;
-                    emit_two_row_matrix_write_regs(
-                        body,
-                        spec,
-                        Side::Key,
-                        (spec.value_dim, first, len / 8),
-                        "%rd_dv_base",
-                        ("%r_bid_kv", "%r_kv_head"),
-                        ("%r_seq_kv", "%r_kv_row0"),
-                        |i| format!("%f_dv{}", base + i),
-                        is_atomic,
-                        &format!("L_MS_DV_{tag_s}_{first}"),
-                    );
+                    emit_kv_matrix_write(body, spec, (spec.value_dim, first, len), "%rd_dv_base", ("%f_dv", frag * (len / 2)), is_atomic, &format!("L_MS_DV_{tag_s}_{first}"));
                 });
             }
         } else {

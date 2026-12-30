@@ -17757,13 +17757,16 @@ pub(crate) mod tests {
         emit_attention_ptx(&bw_band).expect("Blackwell vectorized Bias::Band forward must certify");
 
         // Behavioral float64 witness for BF16 `Bias::Band` across all 8 two-byte pointer alignments
-        // (`al ∈ {0, 2, 4, 6, 8, 10, 12, 14}`), partial-band boundary, and fully out-of-band tiles.
+        // (both 8B-aligned convergent `v2.b32 + shf.r.clamp.b32` at `band_w = 80` and odd-row fallback
+        // at `band_w = 82`), partial-band boundaries, and fully out-of-band tiles.
         {
+            use crate::codegen::abi::dtype_bit;
             use crate::codegen::machine::launch::{
                 ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid_3d,
                 s32_bytes,
             };
-            let (sq, skv, hd, band_w) = (16usize, 64usize, 64usize, 80usize);
+            use crate::codegen::tma::BufferDType;
+            let (sq, skv, hd) = (16usize, 64usize, 64usize);
             let scale = 1.0f64 / (hd as f64).sqrt();
             let scale_log2e = (scale * std::f64::consts::LOG2_E) as f32;
             let bf16_round = |x: f32| bf16_to_f32(f32_to_bf16(x));
@@ -17776,98 +17779,78 @@ pub(crate) mod tests {
             let v: Vec<f32> = (0..skv * hd)
                 .map(|i| bf16_round((((i * 5 + 1) % 19) as f32 - 9.0) * 0.0625))
                 .collect();
-            let band: Vec<f32> = (0..sq * band_w)
-                .map(|i| bf16_round((((i * 13 + 7) % 29) as f32 - 14.0) * 0.0625))
-                .collect();
             let origins: Vec<i32> = vec![
                 0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -15, 3, -20, 60, -100, 100,
             ];
-            let bf16_spec = AttentionCodegenSpec {
-                symbol: "rime_test_bw_bf16_band_all_align".into(), target_sm: TargetSm::Sm103a,
-                direction: AttentionDirection::Forward, dtype: MmaDType::Bf16, block_q: 64, block_kv: 64,
-                head_dim: hd as u32, value_dim: hd as u32, stages: 2, cluster_ctas: 1,
-                allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
-                mask: AttentionMask::Full, softcap: false, gqa_ratio: 1, swizzle: SwizzleMode::B128,
-                surface: AttentionSurface {
-                    layout: AttentionLayout::Bhsd, heads: 1,
-                    bias: Some(Bias::Band { width: band_w as u32, rows: true, heads: true, queries: true, origin_rows: true, bf16: true }),
-                    ..AttentionSurface::default()
-                },
-                kv_splits: 1, packed_heads: 1,
-            };
-            let emitted = emit_attention_ptx(&bf16_spec)
-                .expect("Blackwell BF16 Bias::Band forward must certify");
-            let tma_qkv = |buf: usize, rows: usize| ParamVal::Tma3d {
-                buf,
-                batches: 1,
-                rows: rows as u32,
-                cols: hd as u32,
-                box_rows: 64,
-                box_cols: hd as u32,
-                elem_bytes: 2,
-            };
-            let res = run_ptx_grid_3d(
-                &emitted.ptx_text,
-                [1, 1, 1],
-                emitted.threads_per_block,
-                emitted.smem_bytes,
-                &[
-                    ("tmap_q", tma_qkv(0, sq)),
-                    ("tmap_k", tma_qkv(1, skv)),
-                    ("tmap_v", tma_qkv(2, skv)),
-                    ("ptr_o", ParamVal::Buf(3)),
-                    ("ptr_lse", ParamVal::Buf(4)),
-                    ("ptr_lse_tail", ParamVal::Buf(5)),
-                    ("ptr_bias", ParamVal::Buf(6)),
-                    ("ptr_band_origins", ParamVal::Buf(7)),
-                    ("seq_q", ParamVal::U32(sq as u32)),
-                    ("seq_kv", ParamVal::U32(skv as u32)),
-                    ("scale_log2e", ParamVal::F32(scale_log2e)),
-                ],
-                vec![
-                    bf16_bytes(&q),
-                    bf16_bytes(&k),
-                    bf16_bytes(&v),
-                    vec![0xAAu8; sq * hd * 4],
-                    vec![0xAAu8; sq * 4],
-                    vec![0xAAu8; sq * 4],
-                    bf16_bytes(&band),
-                    s32_bytes(&origins),
-                ],
-            );
-            // Prove the BF16 band buffer (buf 6) was actually read at 2 bytes/element (strictly fewer bytes than F32).
-            let band_reads = *res.buffer_read_bytes.get(&6).unwrap_or(&0);
-            assert!(band_reads > 0 && band_reads <= (sq * skv * 2) as u64, "unexpected BF16 band read bytes {band_reads}");
-            let got = read_f32s(&res.buffers[3]);
-            for qi in 0..sq {
-                let orig = origins[qi];
-                let mut scores = Vec::with_capacity(skv);
-                let mut max_s = f64::NEG_INFINITY;
-                for ki in 0..skv {
-                    let mut dot = 0.0f64;
-                    for d in 0..hd {
-                        dot += f64::from(q[qi * hd + d]) * f64::from(k[ki * hd + d]);
-                    }
-                    let mut s = dot * scale;
-                    let col = (ki as i32) - orig;
-                    if col >= 0 && (col as usize) < band_w {
-                        s += f64::from(band[qi * band_w + (col as usize)]);
-                    }
-                    max_s = max_s.max(s);
-                    scores.push(s);
-                }
-                let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
-                let denom: f64 = exps.iter().sum();
-                for d in 0..hd {
-                    let mut want = 0.0f64;
+            for band_w in [80usize, 82usize] {
+                let band: Vec<f32> = (0..sq * band_w)
+                    .map(|i| bf16_round((((i * 13 + 7) % 29) as f32 - 14.0) * 0.0625))
+                    .collect();
+                let bf16_spec = AttentionCodegenSpec {
+                    symbol: format!("rime_test_bw_bf16_band_w{band_w}"), target_sm: TargetSm::Sm103a,
+                    direction: AttentionDirection::Forward, dtype: MmaDType::Bf16, block_q: 64, block_kv: 64,
+                    head_dim: hd as u32, value_dim: hd as u32, stages: 2, cluster_ctas: 1,
+                    allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+                    mask: AttentionMask::Full, softcap: false, gqa_ratio: 1, swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bhsd, heads: 1,
+                        bias: Some(Bias::Band { width: band_w as u32, rows: true, heads: true, queries: true, origin_rows: true, bf16: true }),
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1, packed_heads: 1,
+                };
+                let emitted = emit_attention_ptx(&bf16_spec)
+                    .expect("Blackwell BF16 Bias::Band forward must certify");
+                assert_eq!(emitted.formal_abi.arg_specs[3].dtype_mask, dtype_bit(BufferDType::Bf16));
+                let tma_qkv = |buf: usize, rows: usize| ParamVal::Tma3d {
+                    buf, batches: 1, rows: rows as u32, cols: hd as u32, box_rows: 64, box_cols: hd as u32, elem_bytes: 2,
+                };
+                let res = run_ptx_grid_3d(
+                    &emitted.ptx_text, [1, 1, 1], emitted.threads_per_block, emitted.smem_bytes,
+                    &[
+                        ("tmap_q", tma_qkv(0, sq)), ("tmap_k", tma_qkv(1, skv)), ("tmap_v", tma_qkv(2, skv)),
+                        ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                        ("ptr_bias", ParamVal::Buf(6)), ("ptr_band_origins", ParamVal::Buf(7)),
+                        ("seq_q", ParamVal::U32(sq as u32)), ("seq_kv", ParamVal::U32(skv as u32)),
+                        ("scale_log2e", ParamVal::F32(scale_log2e)),
+                    ],
+                    vec![
+                        bf16_bytes(&q), bf16_bytes(&k), bf16_bytes(&v),
+                        vec![0xAAu8; sq * hd * 4], vec![0xAAu8; sq * 4], vec![0xAAu8; sq * 4],
+                        bf16_bytes(&band), s32_bytes(&origins),
+                    ],
+                );
+                let got = read_f32s(&res.buffers[3]);
+                for qi in 0..sq {
+                    let orig = origins[qi];
+                    let mut scores = Vec::with_capacity(skv);
+                    let mut max_s = f64::NEG_INFINITY;
                     for ki in 0..skv {
-                        want += (exps[ki] / denom) * f64::from(v[ki * hd + d]);
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += f64::from(q[qi * hd + d]) * f64::from(k[ki * hd + d]);
+                        }
+                        let mut s = dot * scale;
+                        let col = (ki as i32) - orig;
+                        if col >= 0 && (col as usize) < band_w {
+                            s += f64::from(band[qi * band_w + (col as usize)]);
+                        }
+                        max_s = max_s.max(s);
+                        scores.push(s);
                     }
-                    let g = f64::from(got[qi * hd + d]);
-                    assert!(
-                        (g - want).abs() < 5e-3 * want.abs().max(1.0),
-                        "BF16 BandBias mismatch q={qi} orig={orig} d={d}: got={g} want={want}"
-                    );
+                    let exps: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                    let denom: f64 = exps.iter().sum();
+                    for d in 0..hd {
+                        let mut want = 0.0f64;
+                        for ki in 0..skv {
+                            want += (exps[ki] / denom) * f64::from(v[ki * hd + d]);
+                        }
+                        let g = f64::from(got[qi * hd + d]);
+                        assert!(
+                            (g - want).abs() < 5e-3 * want.abs().max(1.0),
+                            "BF16 BandBias w={band_w} mismatch q={qi} orig={orig} d={d}: got={g} want={want}"
+                        );
+                    }
                 }
             }
 

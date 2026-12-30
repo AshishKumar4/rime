@@ -2877,6 +2877,15 @@ pub(crate) fn prefers_vector_decode(req: &RegionPlanRequest) -> bool {
     {
         return false;
     }
+    // Vector decode loads relative band bias per key scalarly (`ld.global.u16`), whereas TC forward
+    // decode streams aligned 64-bit chunks with zero warp divergence (`surface.rs`).
+    if req
+        .attrs
+        .iter()
+        .any(|(k, v)| k == "bias" && matches!(v, AttrValue::Str(s) if s == "band"))
+    {
+        return false;
+    }
     let Some(k) = req.operands.get(1).filter(|t| t.dims.len() == 4) else {
         return false;
     };

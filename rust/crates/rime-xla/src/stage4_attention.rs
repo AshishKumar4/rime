@@ -445,36 +445,10 @@ impl Stage4AttentionPlan {
         };
         cur.finish()?;
         let plan = Self {
-            target_sm,
-            kind,
-            io_dtype,
-            batch,
-            seq_q,
-            seq_kv,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            value_dim,
-            page_size,
-            kv_head_major_pages,
-            has_spans,
-            mask,
-            softcap,
-            has_sinks,
-            query_sinks,
-            band_bias,
-            has_doc_ids,
-            accurate,
-            uses_pdl,
-            requested_block_kv,
-            requested_splits,
-            scale_log2e_bits,
-            softcap_val_bits,
-            max_smem_bytes,
-            sm_count,
-            merge_sinks,
-            merge_carried,
-            merge_gate,
+            target_sm, kind, io_dtype, batch, seq_q, seq_kv, num_q_heads, num_kv_heads, head_dim, value_dim,
+            page_size, kv_head_major_pages, has_spans, mask, softcap, has_sinks, query_sinks, band_bias,
+            has_doc_ids, accurate, uses_pdl, requested_block_kv, requested_splits, scale_log2e_bits,
+            softcap_val_bits, max_smem_bytes, sm_count, merge_sinks, merge_carried, merge_gate,
         };
         plan.validate_kind_fields()?;
         Ok(plan)
@@ -694,39 +668,12 @@ fn build_attention_plan(
 
             Stage4AttentionPlan {
                 target_sm,
-                kind: if is_direct {
-                    Stage4AttentionKind::DecodeDirect
-                } else {
-                    Stage4AttentionKind::DecodeSplitKv
-                },
-                io_dtype,
-                batch,
-                seq_q,
-                seq_kv,
-                num_q_heads,
-                num_kv_heads,
-                head_dim,
-                value_dim,
-                page_size,
-                kv_head_major_pages,
-                has_spans,
-                mask,
-                softcap,
-                has_sinks,
-                query_sinks,
-                band_bias,
-                has_doc_ids: false,
-                accurate,
-                uses_pdl,
-                requested_block_kv,
-                requested_splits,
-                scale_log2e_bits,
-                softcap_val_bits,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                merge_sinks: None,
-                merge_carried: None,
-                merge_gate: None,
+                kind: if is_direct { Stage4AttentionKind::DecodeDirect } else { Stage4AttentionKind::DecodeSplitKv },
+                io_dtype, batch, seq_q, seq_kv, num_q_heads, num_kv_heads, head_dim, value_dim, page_size,
+                kv_head_major_pages, has_spans, mask, softcap, has_sinks, query_sinks, band_bias,
+                has_doc_ids: false, accurate, uses_pdl, requested_block_kv, requested_splits, scale_log2e_bits,
+                softcap_val_bits, max_smem_bytes: req.target.smem_per_block_optin, sm_count: req.target.sm_count,
+                merge_sinks: None, merge_carried: None, merge_gate: None,
             }
         }
         COMPOSITE_ATTENTION_DECODE_MERGE => {
@@ -1890,12 +1837,25 @@ mod tests {
     }
 
     /// Blackwell BF16 underfilled GQA=3 (`Hq=24, Hkv=8, Sq=1, D=128`, head-major `page_size=64`)
-    /// with 1-run `spans`, BF16 `bias="band"`, and `sinks="query"` routes to striped `RXA4` vector
-    /// FlashDecoding (zero TMA descriptors) for both direct (`B=64`) and split-KV (`B=1, splits=8`).
+    /// routes un-biased decode with 1-run `spans` and `sinks="query"` to striped `RXA4` vector
+    /// FlashDecoding (zero TMA descriptors) for both direct (`B=64`) and split-KV (`B=1, splits=8`),
+    /// while `bias="band"` routes to TC `RXF4` (streaming aligned 64-bit convergent bias chunks).
     #[test]
     fn blackwell_bf16_band_bias_query_sinks_decode_routes_to_vector_rxa4() {
         let b300 = target(10, 3, true, 232_448, 148);
         let laid = |t: &TensorDesc| tensor(t.dtype, &t.dims, true);
+        let compile_one = |backend_config: Vec<u8>, output_aliases, req: &RegionPlanRequest| {
+            compile_kernel(&CompileKernelRequest {
+                backend_config,
+                target: b300,
+                operands: req.operands.iter().map(laid).collect(),
+                results: req.results.iter().map(laid).collect(),
+                output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap()
+        };
 
         let direct_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
@@ -1909,8 +1869,6 @@ mod tests {
                 tensor(Dtype::S32, &[64, 1], false),
                 tensor(Dtype::S32, &[64], false),
                 tensor(Dtype::S32, &[64, 512], false),
-                tensor(Dtype::Bf16, &[64, 24, 1, 1024], false),
-                tensor(Dtype::S32, &[64, 1], false),
                 tensor(Dtype::F32, &[64, 1, 24], false),
             ],
             results: vec![
@@ -1923,41 +1881,20 @@ mod tests {
                 ("page_size".into(), AttrValue::I64(64)),
                 ("kv_head_major_pages".into(), AttrValue::Bool(true)),
                 ("spans".into(), AttrValue::Bool(true)),
-                ("bias".into(), AttrValue::Str("band".into())),
                 ("sinks".into(), AttrValue::Str("query".into())),
                 ("uses_pdl".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(direct_plan) = plan_region(&direct_req).unwrap() else {
-            panic!("expected direct B=64 BF16 band+query_sinks decode accepted on RXA4");
+            panic!("expected direct B=64 BF16 query_sinks decode accepted on RXA4");
         };
         assert_eq!(&direct_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
         let dec = Stage4AttentionPlan::decode(&direct_plan.backend_config).unwrap();
         assert_eq!(dec.kind, Stage4AttentionKind::DecodeDirect);
-        assert!(dec.has_sinks && dec.query_sinks);
-        assert_eq!(
-            dec.band_bias,
-            Some(BandBias {
-                width: 1024,
-                rows: true,
-                heads: true,
-                queries: true,
-                origin_rows: true,
-                bf16: true,
-            })
-        );
+        assert!(dec.has_sinks && dec.query_sinks && dec.band_bias.is_none());
         assert_eq!(dec.encode().unwrap(), direct_plan.backend_config);
-        let compiled_direct = compile_kernel(&CompileKernelRequest {
-            backend_config: direct_plan.backend_config,
-            target: b300,
-            operands: direct_req.operands.iter().map(laid).collect(),
-            results: direct_req.results.iter().map(laid).collect(),
-            output_aliases: direct_plan.output_aliases,
-            ptxas_path: None,
-            scratch_dir: None,
-        })
-        .unwrap();
+        let compiled_direct = compile_one(direct_plan.backend_config, direct_plan.output_aliases, &direct_req);
         assert_eq!(compiled_direct.launches.len(), 1);
         assert!(compiled_direct.launches[0].tma_descriptors.is_empty());
 
@@ -1973,8 +1910,6 @@ mod tests {
                 tensor(Dtype::S32, &[1, 1], false),
                 tensor(Dtype::S32, &[1], false),
                 tensor(Dtype::S32, &[1, 512], false),
-                tensor(Dtype::Bf16, &[1, 24, 1, 1024], false),
-                tensor(Dtype::S32, &[1, 1], false),
             ],
             results: vec![
                 tensor(Dtype::F32, &[24, 1, 8, 128], false),
@@ -1986,31 +1921,44 @@ mod tests {
                 ("page_size".into(), AttrValue::I64(64)),
                 ("kv_head_major_pages".into(), AttrValue::Bool(true)),
                 ("spans".into(), AttrValue::Bool(true)),
-                ("bias".into(), AttrValue::Str("band".into())),
                 ("requested_splits".into(), AttrValue::I64(8)),
                 ("uses_pdl".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(split_plan) = plan_region(&split_req).unwrap() else {
-            panic!("expected split B=1 BF16 band decode accepted on RXA4");
+            panic!("expected split B=1 BF16 decode accepted on RXA4");
         };
         assert_eq!(&split_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
         let dec_sp = Stage4AttentionPlan::decode(&split_plan.backend_config).unwrap();
         assert_eq!(dec_sp.kind, Stage4AttentionKind::DecodeSplitKv);
-        assert!(!dec_sp.has_sinks && !dec_sp.query_sinks);
-        assert!(dec_sp.band_bias.is_some_and(|b| b.bf16 && b.width == 1024));
-        let compiled_split = compile_kernel(&CompileKernelRequest {
-            backend_config: split_plan.backend_config,
-            target: b300,
-            operands: split_req.operands.iter().map(laid).collect(),
-            results: split_req.results.iter().map(laid).collect(),
-            output_aliases: split_plan.output_aliases,
-            ptxas_path: None,
-            scratch_dir: None,
-        })
-        .unwrap();
+        assert!(!dec_sp.has_sinks && !dec_sp.query_sinks && dec_sp.band_bias.is_none());
+        let compiled_split = compile_one(split_plan.backend_config, split_plan.output_aliases, &split_req);
         assert_eq!(compiled_split.launches.len(), 1);
         assert!(compiled_split.launches[0].tma_descriptors.is_empty());
+
+        // Band-biased BF16 decode routes to TC `RXF4` (streaming aligned 64-bit convergent bias chunks).
+        let mut band_operands = direct_req.operands[..7].to_vec();
+        band_operands.extend([
+            tensor(Dtype::Bf16, &[64, 24, 1, 1024], false),
+            tensor(Dtype::S32, &[64, 1], false),
+            tensor(Dtype::F32, &[64, 1, 24], false),
+        ]);
+        let mut band_attrs = direct_req.attrs.clone();
+        band_attrs.push(("bias".into(), AttrValue::Str("band".into())));
+        let band_req = RegionPlanRequest { operands: band_operands, attrs: band_attrs, ..direct_req };
+        let PlanOutcome::Accepted(band_plan) = plan_region(&band_req).unwrap() else {
+            panic!("expected band-biased B=64 BF16 decode accepted on RXF4");
+        };
+        assert_eq!(&band_plan.backend_config[..4], crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN);
+        let compiled_band = compile_one(band_plan.backend_config, band_plan.output_aliases, &band_req);
+        assert_eq!(compiled_band.launches.len(), 1);
+
+        // Vector `Stage4AttentionPlan` wire round-trip with `BandBias` + `QuerySinks` remains intact.
+        let vec_band = Stage4AttentionPlan {
+            band_bias: Some(BandBias { width: 1024, rows: true, heads: true, queries: true, origin_rows: true, bf16: true }),
+            ..dec
+        };
+        assert_eq!(Stage4AttentionPlan::decode(&vec_band.encode().unwrap()).unwrap(), vec_band);
     }
 }
