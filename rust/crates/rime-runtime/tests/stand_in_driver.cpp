@@ -933,7 +933,7 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             loop.phGraph_out = &node->turn;
             break;
         }
-        case CU_GRAPH_NODE_TYPE_EMPTY: break;
+        case CU_GRAPH_NODE_TYPE_EMPTY: note("empty-node"); break;
         case CU_GRAPH_NODE_TYPE_GRAPH: {
             auto* child = of(params->graph.graph);
             auto ownership = params->graph.ownership;

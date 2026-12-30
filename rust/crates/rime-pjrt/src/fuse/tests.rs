@@ -12191,3 +12191,82 @@ fn tiled_transpose_lowers_pure_and_fused_stablehlo_transposes_through_smem() {
     );
     assert_eq!(found, wanted, "tiled SMEM StableHLO transposes must match Host bit-for-bit");
 }
+
+/// Small zero-seeded and splat-seeded in-place `Op::Scatter` chains (such as MoE inverse-perm
+/// scatter after routing) inline their fill directly into a single-block `Doing::Phases` launch
+/// with zero `Action::Zero` memset launches and zero materialized constant buffer reads.
+#[test]
+fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let scatter_unique = Op::Scatter(Scatter {
+        unique: true,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: None,
+    });
+    let scatter_add = Op::Scatter(Scatter {
+        unique: false,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: Some(Binary::Add),
+    });
+
+    // 1. Two small `Scatter`s sharing one zero splat constant (so `initial_zeros` emits
+    //    `Doing::Zero` for each): a bijective `unique: true` inverse-perm scatter (`iota ^ key`)
+    //    and a `unique: false` atomic-add scatter. Each `Zero + Scatter` collapses into
+    //    `Doing::Phases` with zero `Action::Zero` steps and exact Host parity.
+    {
+        let mut m = Maker::new(91);
+        let key_a = m.param(Element::S32, &[]);
+        let idx_b = m.param(Element::S32, &[128, 1]);
+        let upd_a = m.param(Element::S32, &[128]);
+        let upd_b = m.param(Element::S32, &[128]);
+        let zeros = m.splat(0, Element::S32, &[128], 0);
+        let mask_scalar = m.splat(0, Element::S32, &[], 127);
+        let key_m = m.op(0, Op::Binary(Binary::And), &[key_a, mask_scalar], (Element::S32, &[]));
+        let key_b = m.op(0, Op::Broadcast { dims: vec![] }, &[key_m], (Element::S32, &[128, 1]));
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[128, 1]));
+        // `iota ^ (key & 127)` is a bijection on `0..128`, keeping `unique: true` strictly valid.
+        let idx_a_m = m.op(0, Op::Binary(Binary::Xor), &[iota, key_b], (Element::S32, &[128, 1]));
+        let mask_vec = m.splat(0, Element::S32, &[128, 1], 127);
+        let idx_b_m = m.op(0, Op::Binary(Binary::And), &[idx_b, mask_vec], (Element::S32, &[128, 1]));
+        let out_a = m.op(0, scatter_unique.clone(), &[zeros, idx_a_m, upd_a], (Element::S32, &[128]));
+        let out_b = m.op(0, scatter_add, &[zeros, idx_b_m, upd_b], (Element::S32, &[128]));
+        let prog = m.returns(&[out_a, out_b]);
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(
+            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "small zero-seeded Scatters must inline fill into Phases with zero Action::Zero"
+        );
+        assert!(
+            compiled.steps.len() <= 2,
+            "shared zero-seeded small Scatters should fuse into <= 2 launches, got {}",
+            compiled.steps.len()
+        );
+        assert_eq!(found, wanted, "inlined zero-seeded Scatters must match Host");
+    }
+
+    // 2. Single-use non-zero splat constant (`-1`) feeding a small bijective `Scatter` must emit
+    //    a 0-input splat-fill phase (zero constant HBM allocation/read) fused into 1 launch.
+    {
+        let mut m = Maker::new(92);
+        let key = m.param(Element::S32, &[]);
+        let upd = m.param(Element::S32, &[64]);
+        let minus_one = m.splat(0, Element::S32, &[64], -1);
+        let mask = m.splat(0, Element::S32, &[], 63);
+        let key_m = m.op(0, Op::Binary(Binary::And), &[key, mask], (Element::S32, &[]));
+        let key_b = m.op(0, Op::Broadcast { dims: vec![] }, &[key_m], (Element::S32, &[64, 1]));
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[64, 1]));
+        let idx_m = m.op(0, Op::Binary(Binary::Xor), &[iota, key_b], (Element::S32, &[64, 1]));
+        let out = m.op(0, scatter_unique, &[minus_one, idx_m, upd], (Element::S32, &[64]));
+        let prog = m.returns(&[out]);
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(compiled.steps.len(), 1, "splat-seeded small Scatter must fuse into 1 Phases launch");
+        assert!(
+            compiled.tensors.iter().all(|t| t.constant.is_none()),
+            "splat-seeded small Scatter must not materialize a constant buffer in HBM"
+        );
+        assert_eq!(found, wanted, "splat-seeded small Scatter must match Host");
+    }
+}

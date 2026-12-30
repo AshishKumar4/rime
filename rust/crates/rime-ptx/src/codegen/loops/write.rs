@@ -10,7 +10,7 @@ use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
 use super::transpose::{self, TransposePlan};
 use super::{Parallelism, StreamGrid};
-use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
+use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, Unary, reduction};
 use crate::codegen::ir::PtxRegDecl;
 use crate::codegen::legalize::NvidiaTargetFacts;
 
@@ -226,7 +226,8 @@ fn store_vectorizes(
     let per = (VECTOR / ty.bytes()).min(width);
     let alike = store.when.is_none_or(|when| !needs[when].axis);
     let has = if allow_by {
-        store.unique || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32) && per == 4)
+        store.unique
+            || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32) && matches!(per, 2 | 4))
     } else {
         store.by.is_none()
     };
@@ -434,6 +435,8 @@ enum Known {
     Atom(Atom, u64, bool),
     /// The address of the element that a node loads, or a store stores, in the first step of the vector.
     Address(usize, bool),
+    /// Shared `(operand, step, is_cos)` result for a paired `Sine`/`Cosine` on the same operand.
+    SinCos(usize, u64, bool),
 }
 
 /// What a node depends on.
@@ -526,6 +529,23 @@ fn node_use_counts(part: &Part) -> Vec<u32> {
     uses
 }
 
+/// Operands that feed both a live `Unary::Sine` and a live `Unary::Cosine` in `part`,
+/// allowing both to share one range reduction and quarter polynomial via `Writer::sincos`.
+fn paired_sincos(part: &Part, uses: &[u32]) -> Vec<bool> {
+    let mut mask = vec![0u8; part.nodes.len()];
+    for (nth, node) in part.nodes.iter().enumerate() {
+        if uses[nth] == 0 {
+            continue;
+        }
+        match node {
+            Node::Unary(Unary::Sine, a) => mask[*a] |= 1,
+            Node::Unary(Unary::Cosine, a) => mask[*a] |= 2,
+            _ => {}
+        }
+    }
+    mask.into_iter().map(|m| m == 3).collect()
+}
+
 /// Register cache carrying unrolled warp-fold loads (`1..=AHEAD` full-warp turns) into a matching
 /// unrolled `then` epilogue (e.g. `D = 64..1024` BF16 Q/K-norm/RMSNorm, `D = 64..512` F32 router
 /// softmax) so shared inputs are read from HBM once within the target SM's register budget.
@@ -557,6 +577,7 @@ pub(super) struct Body<'a> {
     extents: Vec<u64>,
     types: Vec<Ty>,
     node_uses: Vec<u32>,
+    sincos_paired: Vec<bool>,
     needs: Vec<Needs>,
     axis: Option<usize>,
     lanes: u64,
@@ -921,6 +942,7 @@ impl<'a> Body<'a> {
             extents: Vec::new(),
             types: Vec::new(),
             node_uses: Vec::new(),
+            sincos_paired: Vec::new(),
             needs: Vec::new(),
             axis: None,
             lanes: 1,
@@ -946,6 +968,7 @@ impl<'a> Body<'a> {
         self.extents = part.extents();
         self.types = part.types(&loops.inputs, &loops.scalars)?;
         self.node_uses = node_use_counts(part);
+        self.sincos_paired = paired_sincos(part, &self.node_uses);
         self.lanes = 1;
         self.needs = needs_of(part, None, true, 1);
         self.known = vec![HashMap::new()];
@@ -1048,6 +1071,7 @@ impl<'a> Body<'a> {
         self.extents = part.extents();
         self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
         self.node_uses = node_use_counts(part);
+        self.sincos_paired = paired_sincos(part, &self.node_uses);
         (self.axis, self.folds) = (shares.axis, shares.folds);
         self.stream_lanes = shares.streaming.map(|grid| grid.lanes);
         self.lanes = shares.lanes;
@@ -1593,6 +1617,7 @@ impl<'a> Body<'a> {
         self.extents = part.extents();
         self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
         self.node_uses = node_use_counts(part);
+        self.sincos_paired = paired_sincos(part, &self.node_uses);
         self.axis = None;
         self.folds = false;
         self.stream_lanes = None;
@@ -2335,11 +2360,11 @@ impl<'a> Body<'a> {
         let exclusive = by.filter(|_| *unique);
         let atomic = by.filter(|_| !unique);
         // Emit 4-, 8-, or 16-byte vectorized stores (`b32`/`v2.b32`/`v4.b32`/`v2.b64`) whenever
-        // `per` aligns cleanly; atomic reductions stay 4-wide F32 (`red.global.add.v4.f32`).
+        // `per` aligns cleanly; atomic reductions emit 2- or 4-wide F32 (`red.global.add.v{2,4}.f32`).
         let vec_per = if self.vectors && !self.folds {
             self.axis
                 .and_then(|axis| best_vector_lanes(at, axis, ty.bytes(), count, &self.extents, &self.needs))
-                .filter(|&per| atomic.is_none() || (per == 4 && ty == Ty::F32))
+                .filter(|&per| atomic.is_none() || (matches!(per, 2 | 4) && ty == Ty::F32))
         } else {
             None
         };
@@ -2405,8 +2430,8 @@ impl<'a> Body<'a> {
             }
             let statement = if let Some(op) = atomic.and_then(|by| reduction(by, ty)) {
                 if vectors {
-                    // Sums of floats of 32 bits, the only ones that have vectors.
-                    format!("red.global.add.v4.f32 {to}, {{{}}};", values.join(", "))
+                    // Sums of floats of 32 bits, the only ones that have vectors (v2 or v4).
+                    format!("red.global.add.v{per}.f32 {to}, {{{}}};", values.join(", "))
                 } else {
                     format!("red.global.{} {to}, {};", op.text(), values[0])
                 }
@@ -2583,6 +2608,19 @@ impl<'a> Body<'a> {
             // Where the axis is the fold's there is one, which each step takes from the step before it.
             Node::Held(held) => self.held[*held][if self.folds { 0 } else { step as usize }].clone(),
             Node::Beside(held) => self.beside[*held].clone(),
+            Node::Unary(op @ (Unary::Sine | Unary::Cosine), a) if self.sincos_paired[*a] => {
+                let is_cos = *op == Unary::Cosine;
+                if let Some(reg) = self.find(&Known::SinCos(*a, step, is_cos)) {
+                    reg
+                } else {
+                    let of = self.types[*a];
+                    let arg = self.node(*a, step);
+                    let [sin, cos] = self.out.sincos(of, &arg);
+                    self.know(Known::SinCos(*a, step, false), &sin);
+                    self.know(Known::SinCos(*a, step, true), &cos);
+                    if is_cos { cos } else { sin }
+                }
+            }
             Node::Unary(op, a) => {
                 let of = self.types[*a];
                 let a = self.node(*a, step);

@@ -3886,3 +3886,201 @@ fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses(
         "full 16-reg FoldCache must leave once-only second F32 load deferred between ex2 and out0 store"
     );
 }
+
+#[test]
+fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, RedOp};
+
+    // 1. Paired `Sine(x)` + `Cosine(x)` (RoPE pattern across F32, BF16, F16, F64) shares one
+    //    range reduction and quarter polynomial with bit-for-bit identical output to separate ops.
+    let f32_inputs: Vec<f32> = [
+        0.0f32, -0.0, 1e-6, -1e-6, 0.25, 1.5, -2.75, 100.0, 105_615.0, -105_615.0,
+        105_616.0, 8_388_607.5, 1e20, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ]
+    .into_iter()
+    .cycle()
+    .take(512)
+    .collect();
+    let single_trig = |ty: Ty, op: Unary, n: u64| Loops {
+        inputs: vec![buffer(ty, n)],
+        outputs: vec![buffer(ty, n)],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![load(0, Index::dim(0)), Node::Unary(op, 0)],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 1)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let paired_trig = |ty: Ty, n: u64| Loops {
+        inputs: vec![buffer(ty, n)],
+        outputs: vec![buffer(ty, n), buffer(ty, n)],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![
+                load(0, Index::dim(0)),
+                Node::Unary(Unary::Sine, 0),
+                Node::Unary(Unary::Cosine, 0),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 1), Store::new(1, Index::dim(0), 2)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let count_f64_ops = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst, .. } if inst.opcode().contains("f64")))
+            .count()
+    };
+    let count_ops = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { .. }))
+            .count()
+    };
+
+    let n = f32_inputs.len() as u64;
+    let l_sin = single_trig(Ty::F32, Unary::Sine, n);
+    let l_cos = single_trig(Ty::F32, Unary::Cosine, n);
+    let l_both = paired_trig(Ty::F32, n);
+    let k_sin = emit(&l_sin, TargetSm::Sm90a).unwrap();
+    let k_cos = emit(&l_cos, TargetSm::Sm90a).unwrap();
+    let k_both = emit(&l_both, TargetSm::Sm90a).unwrap();
+    assert!(
+        count_ops(&k_both) < (count_ops(&k_sin) + count_ops(&k_cos)) * 65 / 100,
+        "paired F32 sincos should share range reduction + polynomials: both={} vs sin={} cos={}",
+        count_ops(&k_both),
+        count_ops(&k_sin),
+        count_ops(&k_cos),
+    );
+    let in_f32 = floats(&f32_inputs);
+    let out_sin = run(&l_sin, &[in_f32.clone()], 0);
+    let out_cos = run(&l_cos, &[in_f32.clone()], 0);
+    let out_both = run(&l_both, &[in_f32], 0);
+    assert_eq!(out_both[0], out_sin[0], "paired F32 sin must be bit-identical to standalone sin");
+    assert_eq!(out_both[1], out_cos[0], "paired F32 cos must be bit-identical to standalone cos");
+
+    // 2. F16 trig elides the unreachable FP64 Payne-Hanek branch (`F16::MAX = 65504 < 105615`)
+    //    and preserves bit-exact parity across finite extremes, subnormals, +-0, +-inf, and NaN.
+    let f16_vals: Vec<u16> = [
+        0x0000u16, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00, 0x4248, 0x7bff, 0xfbff, 0x7c00,
+        0xfc00, 0x7e00, 0x5640, 0xd640, 0x7800, 0xf800,
+    ]
+    .into_iter()
+    .cycle()
+    .take(512)
+    .collect();
+    let l_f16_sin = single_trig(Ty::F16, Unary::Sine, n);
+    let l_f16_cos = single_trig(Ty::F16, Unary::Cosine, n);
+    let l_f16_both = paired_trig(Ty::F16, n);
+    let k_f16_sin = emit(&l_f16_sin, TargetSm::Sm90a).unwrap();
+    let k_f16_both = emit(&l_f16_both, TargetSm::Sm90a).unwrap();
+    assert_eq!(count_f64_ops(&k_f16_sin), 0, "F16 sin must emit zero unreachable FP64 ops");
+    assert_eq!(count_f64_ops(&k_f16_both), 0, "F16 paired sincos must emit zero unreachable FP64 ops");
+    let in_f16: Vec<u8> = f16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_f16_sin = run(&l_f16_sin, &[in_f16.clone()], 0);
+    let out_f16_cos = run(&l_f16_cos, &[in_f16.clone()], 0);
+    let out_f16_both = run(&l_f16_both, &[in_f16], 0);
+    assert_eq!(out_f16_both[0], out_f16_sin[0], "paired F16 sin bit-identical");
+    assert_eq!(out_f16_both[1], out_f16_cos[0], "paired F16 cos bit-identical");
+
+    // 3. F64 paired sincos shares range reduction and matches standalone sin/cos bit-for-bit.
+    let f64_inputs: Vec<f64> = [
+        0.0f64, -0.0, 1e-12, -1e-12, 0.75, -3.5, 1_048_576.0, 1e30, f64::INFINITY, f64::NAN,
+    ]
+    .into_iter()
+    .cycle()
+    .take(64)
+    .collect();
+    let n64 = f64_inputs.len() as u64;
+    let l_sin64 = single_trig(Ty::F64, Unary::Sine, n64);
+    let l_cos64 = single_trig(Ty::F64, Unary::Cosine, n64);
+    let l_both64 = paired_trig(Ty::F64, n64);
+    let k_sin64 = emit(&l_sin64, TargetSm::Sm90a).unwrap();
+    let k_cos64 = emit(&l_cos64, TargetSm::Sm90a).unwrap();
+    let k_both64 = emit(&l_both64, TargetSm::Sm90a).unwrap();
+    assert!(count_ops(&k_both64) < (count_ops(&k_sin64) + count_ops(&k_cos64)) * 65 / 100);
+    let in_f64: Vec<u8> = f64_inputs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_both64 = run(&l_both64, &[in_f64.clone()], 0);
+    assert_eq!(out_both64[0], run(&l_sin64, &[in_f64.clone()], 0)[0]);
+    assert_eq!(out_both64[1], run(&l_cos64, &[in_f64], 0)[0]);
+
+    // 4. 8-byte-aligned F32 atomic Add (`[rows, 6]` scatter-add onto `[buckets, 6]`) emits
+    //    `red.global.add.v2.f32` on SM90a/SM103a, stays scalar on SM86, and matches across
+    //    aligned (0 B) and misaligned (4 B) output offsets.
+    let (rows, cols, buckets) = (64u64, 6u64, 4u64);
+    let dst_at = Index::start(1, buckets - 1).times(cols as i64).plus(&Index::dim(1));
+    let src_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let v2_red_loops = Loops {
+        inputs: vec![
+            buffer(Ty::F32, buckets * cols),
+            buffer(Ty::S32, rows),
+            buffer(Ty::F32, rows * cols),
+        ],
+        outputs: vec![buffer(Ty::F32, buckets * cols)],
+        parts: vec![Part {
+            dims: vec![rows, cols],
+            nodes: vec![
+                load(1, Index::dim(0)),
+                Node::Start { of: 0, most: buckets - 1 },
+                load(2, src_at),
+            ],
+            fold: None,
+            stores: vec![Store {
+                output: 0,
+                at: dst_at,
+                of: 2,
+                when: None,
+                by: Some(Binary::Add),
+                unique: false,
+            }],
+        }],
+        in_place: vec![(0, 0)],
+        scalars: Vec::new(),
+    };
+    let count_v2_reds = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::RedGlobal { op: RedOp::AddF32, src, .. }, .. }
+                        if src.len() == 2
+                )
+            })
+            .count()
+    };
+    let k_sm90 = emit(&v2_red_loops, TargetSm::Sm90a).unwrap();
+    let k_sm103 = emit(&v2_red_loops, TargetSm::Sm103a).unwrap();
+    let k_sm86 = emit(&v2_red_loops, TargetSm::Sm86).unwrap();
+    assert!(count_v2_reds(&k_sm90) >= 1, "SM90a stride-6 F32 scatter-add must emit red.global.add.v2.f32");
+    assert!(count_v2_reds(&k_sm103) >= 1, "SM103a stride-6 F32 scatter-add must emit red.global.add.v2.f32");
+    assert_eq!(count_v2_reds(&k_sm86), 0, "SM86 must not emit vector red.global.add.v2.f32");
+    let init = vec![1.0f32; (buckets * cols) as usize];
+    let idx: Vec<i32> = (0..rows as i32).map(|r| r % buckets as i32).collect();
+    let upd: Vec<f32> = (0..(rows * cols) as usize).map(|i| ((i % 7) as f32) * 0.25).collect();
+    let mut want = init.clone();
+    for r in 0..rows as usize {
+        let b = idx[r] as usize;
+        for c in 0..cols as usize {
+            want[b * cols as usize + c] += upd[r * cols as usize + c];
+        }
+    }
+    let idx_bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for shift in [0u64, 4] {
+        let out = run(&v2_red_loops, &[floats(&init), idx_bytes.clone(), floats(&upd)], shift);
+        assert_eq!(read(&out[0]), want, "SM103a red.global.add.v2.f32 parity at shift={shift}");
+    }
+}
