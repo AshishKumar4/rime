@@ -105,18 +105,18 @@ impl Target {
             }
             Some(total)
         };
-        let (device_name, mut count) = if let Some((lhs, rhs)) = trimmed.rsplit_once(':')
+        let (device_name, mut count, mut explicit_count) = if let Some((lhs, rhs)) = trimmed.rsplit_once(':')
             && let Some(n) = parse_mesh(rhs)
         {
-            (lhs.trim(), n)
+            (lhs.trim(), n, true)
         } else if let Some((lhs, rhs)) = trimmed.split_once(['x', 'X'])
             && let Ok(n) = lhs.trim().parse::<usize>()
             && n > 0
             && !rhs.trim().is_empty()
         {
-            (rhs.trim(), n)
+            (rhs.trim(), n, true)
         } else {
-            (trimmed, 1)
+            (trimmed, 1, false)
         };
         let skus = catalog_skus();
         let resolved_sku = sku_of_device(device_name, None, false);
@@ -187,6 +187,7 @@ impl Target {
             .and_then(|v| u64::try_from(v).ok());
         let mut connect_peers = true;
         let mut slice_size: usize = 8;
+        let mut num_slices: Option<usize> = None;
         let mut driver_ptx: Option<(u16, u16)> = None;
         for (name, value) in options {
             match (name.as_str(), value) {
@@ -195,6 +196,15 @@ impl Target {
                         .ok()
                         .filter(|&n| n > 0)
                         .ok_or_else(|| Error::invalid(format!("invalid {name}: {n}")))?;
+                    explicit_count = true;
+                }
+                ("num_slices", crate::Value::Integer(n)) => {
+                    num_slices = Some(
+                        usize::try_from(*n)
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| Error::invalid(format!("invalid num_slices: {n}")))?,
+                    );
                 }
                 ("memory_bytes" | "memory", crate::Value::Integer(n)) => {
                     let bytes = u64::try_from(*n)
@@ -235,6 +245,17 @@ impl Target {
                     )));
                 }
             }
+        }
+        if let Some(slices) = num_slices {
+            let total = slices
+                .checked_mul(slice_size)
+                .ok_or_else(|| Error::invalid("num_slices * devices_per_slice overflows usize"))?;
+            if explicit_count && count != total {
+                return Err(Error::invalid(format!(
+                    "offline CUDA topology device count {count} disagrees with num_slices={slices} * devices_per_slice={slice_size}"
+                )));
+            }
+            count = total;
         }
         let arch_suffix = if sm.is_arch_accelerated() || major >= 9 {
             ArchSuffix::Accelerated

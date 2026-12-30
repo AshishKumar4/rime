@@ -650,13 +650,18 @@ fn paired_sincos(part: &Part, uses: &[u32]) -> Vec<bool> {
     mask.into_iter().map(|m| m == 3).collect()
 }
 
-/// Register cache carrying unrolled warp-fold loads (full-warp turns plus optional partial-warp
-/// tail turn) into a matching unrolled `then` epilogue (e.g. `D = 64..1024` BF16 including
-/// `192/384/640/896`, `D = 64..512` F32 including `192/320/448`) so shared inputs are read from
-/// HBM once within the target SM's occupancy register budget.
+/// Register cache carrying unrolled warp-fold loads (1-D or flattened multi-dim full-warp turns
+/// plus optional partial-warp tail turn) into a matching unrolled `then` epilogue (e.g.
+/// `D = 64..1024` BF16 including `192/384/640/896`, `D = 64..512` F32, or `[4, 64] <-> [256]`)
+/// so shared inputs are read from HBM once within the target SM's occupancy register budget.
 struct FoldCache {
-    fold_axis: usize,
-    then_axis: usize,
+    fold_first: usize,
+    fold_len: usize,
+    then_first: usize,
+    then_len: usize,
+    flat_extents: Vec<u64>,
+    fold_map: Vec<Index>,
+    then_map: Vec<Index>,
     full_turns: u64,
     tail_lanes: u64,
     turn: u64,
@@ -666,6 +671,36 @@ struct FoldCache {
     cached_half_regs: u64,
     allowed: HashSet<(usize, Index)>,
     regs: HashMap<(u64, usize, Index, u64), String>,
+}
+
+fn canonicalize_flat_index(
+    at: &Index,
+    start: usize,
+    len: usize,
+    map: &[Index],
+    flat_extents: &[u64],
+) -> Index {
+    at.with_dims(
+        &|d| {
+            if d >= start && d < start + len {
+                map[d - start].clone()
+            } else {
+                Index::dim(d)
+            }
+        },
+        flat_extents,
+    )
+}
+
+impl FoldCache {
+    fn canonicalize(&self, at: &Index, recording: bool) -> Index {
+        let (start, len, map) = if recording {
+            (self.fold_first, self.fold_len, &self.fold_map)
+        } else {
+            (self.then_first, self.then_len, &self.then_map)
+        };
+        canonicalize_flat_index(at, start, len, map, &self.flat_extents)
+    }
 }
 
 pub(super) struct Body<'a> {
@@ -836,6 +871,11 @@ fn part_counters_exceed_u32(part: &Part) -> bool {
     part.dims.iter().any(|&d| d > limit)
         || part.fold.as_ref().is_some_and(|fold| {
             fold.dims.iter().any(|&d| d > limit)
+                || fold
+                    .dims
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                    .is_none_or(|all| all > limit)
                 || fold
                     .then
                     .iter()
@@ -1319,34 +1359,65 @@ impl<'a> Body<'a> {
         steps.saturating_mul(live_half_regs(self.types[nth]))
     }
 
-    /// Builds a [`FoldCache`] when `fold` and `then` are matching 1-D vectorized warp passes
-    /// (zero or more full-warp turns plus an optional partial-warp tail turn) whose live cached
-    /// registers fit within the target SM's occupancy register budget.
+    /// Builds a [`FoldCache`] and its active vector width when `fold` and `then` have equal total
+    /// element counts (`1-D` or flattened multi-dim, e.g. `[4, 64] <-> [256]`) with innermost dims
+    /// aligned to `cache_lanes`, and whose live cached registers fit within the SM's register budget.
     fn plan_fold_cache(
         &self,
         fold: &Fold,
         (then_roots, then_first): (&[usize], usize),
         (lanes, then_lanes): (u64, u64),
-    ) -> Option<FoldCache> {
+    ) -> Option<(FoldCache, u64)> {
         let part = self.part;
-        if fold.dims.len() != 1 || fold.then.len() != 1 || fold.dims[0] != fold.then[0] {
+        let fold_len = fold.dims.len();
+        let then_len = fold.then.len();
+        if fold_len == 0 || then_len == 0 {
             return None;
         }
-        if lanes <= 1 || then_lanes != lanes {
+        let extent = fold.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+        let then_extent = fold.then.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+        if extent == 0 || extent != then_extent || lanes <= 1 || then_lanes <= 1 {
             return None;
         }
-        let extent = fold.dims[0];
-        if extent == 0 || !extent.is_multiple_of(lanes) {
+        let fold_first = part.dims.len();
+        let fold_axis = fold_first + fold_len - 1;
+        let then_axis = then_first + then_len - 1;
+        if self.axis != Some(fold_axis) {
             return None;
         }
-        let whole = extent / lanes;
+        let fold_inner = *fold.dims.last()?;
+        let then_inner = *fold.then.last()?;
+        let cache_lanes = if lanes == then_lanes {
+            lanes
+        } else if fold_len > 1 && then_lanes > lanes && fold_inner.is_multiple_of(then_lanes) {
+            // For multi-dim folds (e.g. `[4, 64]`), `fold_along_width` balances against `fold_inner`
+            // alone whereas flattened `FoldCache` spreads all `extent` elements across the warp;
+            // upgrade `fold_lanes` to `then_lanes` when the live fold loads support it.
+            let reached = part.reached(&fold.next);
+            let raw_needs = needs_of(part, Some(fold_axis), true, 1);
+            let width = aligned_vector_width(
+                part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
+                    Node::Load { input, at } => Some((at, self.loops.inputs[*input].ty.bytes())),
+                    _ => None,
+                }),
+                std::iter::empty(),
+                (fold_axis, fold_inner),
+                (&self.extents, &raw_needs),
+            );
+            if width >= then_lanes { then_lanes } else { return None }
+        } else {
+            return None;
+        };
+        if !fold_inner.is_multiple_of(cache_lanes) || !then_inner.is_multiple_of(cache_lanes) {
+            return None;
+        }
+        let whole = extent / cache_lanes;
         let full_turns = whole / WARP;
         let tail_lanes = whole % WARP;
         let total_turns = full_turns + u64::from(tail_lanes > 0);
         let reg_budget = self.fold_reg_budget;
-        let fold_axis = part.dims.len();
-        let fold_needs = needs_of(part, Some(fold_axis), true, lanes);
-        let then_needs = needs_of(part, Some(then_first), false, then_lanes);
+        let fold_needs = needs_of(part, Some(fold_axis), true, cache_lanes);
+        let then_needs = needs_of(part, Some(then_axis), false, cache_lanes);
         let held_dep = depends_on_held(part);
         let mut mutated_in_place = vec![false; self.loops.inputs.len()];
         for &(out, inp) in &self.loops.in_place {
@@ -1354,33 +1425,41 @@ impl<'a> Body<'a> {
                 mutated_in_place[inp] = true;
             }
         }
+        let mut flat_extents = Vec::with_capacity(fold_first + 1);
+        flat_extents.extend_from_slice(&part.dims);
+        flat_extents.push(extent);
+        let fold_map = Index::dim(fold_first).unravel(&fold.dims, &flat_extents);
+        let then_map = Index::dim(fold_first).unravel(&fold.then, &flat_extents);
         let fold_loads = fold_preissue_loads(part, fold, &fold_needs, &held_dep);
         let then_loads = then_preissue_loads(part, then_roots, &then_needs);
         let mut fold_preissue_half_regs = 0u64;
-        let mut cacheable: HashMap<(usize, Index), u64> = HashMap::new();
+        let mut cacheable: HashMap<(usize, Index, bool), u64> = HashMap::new();
         for &nth in &fold_loads {
-            let per_turn = self.load_half_regs(nth, &fold_needs, lanes);
+            let per_turn = self.load_half_regs(nth, &fold_needs, cache_lanes);
             fold_preissue_half_regs =
                 fold_preissue_half_regs.saturating_add(full_turns.saturating_mul(per_turn));
             if let Node::Load { input, at } = &part.nodes[nth]
                 && !mutated_in_place[*input]
                 && !at.depends(&|atom| matches!(atom, Atom::Start(..)))
-                && at.depends(&|atom| *atom == Atom::Dim(fold_axis))
+                && at.depends(&|atom| matches!(atom, Atom::Dim(d) if *d >= fold_first && *d < fold_first + fold_len))
             {
-                cacheable.entry((*input, at.clone())).or_insert(per_turn);
+                let canon = canonicalize_flat_index(at, fold_first, fold_len, &fold_map, &flat_extents);
+                cacheable.entry((*input, canon, fold_needs[nth].axis)).or_insert(per_turn);
             }
         }
         let mut allowed: HashSet<(usize, Index)> = HashSet::new();
+        let mut allowed_costs: HashMap<(usize, Index), u64> = HashMap::new();
         let mut uncached_then_half_regs = 0u64;
         for &nth in &then_loads {
             if let Node::Load { input, at } = &part.nodes[nth] {
-                let canon = at.with_counters(&|d| if d == then_first { fold_axis } else { d });
+                let canon = canonicalize_flat_index(at, then_first, then_len, &then_map, &flat_extents);
                 if !at.depends(&|atom| matches!(atom, Atom::Start(..)))
-                    && cacheable.contains_key(&(*input, canon.clone()))
+                    && let Some(&per_turn) = cacheable.get(&(*input, canon.clone(), then_needs[nth].axis))
                 {
-                    allowed.insert((*input, canon));
+                    allowed.insert((*input, canon.clone()));
+                    allowed_costs.entry((*input, canon)).or_insert(per_turn);
                 } else {
-                    let per_turn = self.load_half_regs(nth, &then_needs, then_lanes);
+                    let per_turn = self.load_half_regs(nth, &then_needs, cache_lanes);
                     uncached_then_half_regs =
                         uncached_then_half_regs.saturating_add(full_turns.saturating_mul(per_turn));
                 }
@@ -1388,7 +1467,7 @@ impl<'a> Body<'a> {
         }
         let cached_half_regs: u64 = allowed
             .iter()
-            .map(|key| total_turns.saturating_mul(cacheable[key]))
+            .map(|key| total_turns.saturating_mul(allowed_costs[key]))
             .fold(0u64, u64::saturating_add);
         let cached_regs = cached_half_regs.div_ceil(2);
         if cached_regs > reg_budget || allowed.is_empty() {
@@ -1399,19 +1478,27 @@ impl<'a> Body<'a> {
             && full_turns <= AHEAD
             && self.loops.in_place.is_empty()
             && cached_half_regs.saturating_add(uncached_then_half_regs).div_ceil(2) <= reg_budget;
-        Some(FoldCache {
-            fold_axis,
-            then_axis: then_first,
-            full_turns,
-            tail_lanes,
-            turn: 0,
-            recording: true,
-            preissue_fold,
-            preissue_then,
-            cached_half_regs,
-            allowed,
-            regs: HashMap::new(),
-        })
+        Some((
+            FoldCache {
+                fold_first,
+                fold_len,
+                then_first,
+                then_len,
+                flat_extents,
+                fold_map,
+                then_map,
+                full_turns,
+                tail_lanes,
+                turn: 0,
+                recording: true,
+                preissue_fold,
+                preissue_then,
+                cached_half_regs,
+                allowed,
+                regs: HashMap::new(),
+            },
+            cache_lanes,
+        ))
     }
 
     /// Assigns `0` to cached registers in `cache.regs` (all turns when `only_turn` is `None`, or a
@@ -1458,14 +1545,17 @@ impl<'a> Body<'a> {
         } else {
             1
         };
-        let planned_cache = self.plan_fold_cache(fold, (&then_roots, then_first), (lanes, then_lanes));
+        let (fold_lanes, planned_cache) = match self.plan_fold_cache(fold, (&then_roots, then_first), (lanes, then_lanes)) {
+            Some((cache, cache_lanes)) => (cache_lanes, Some(cache)),
+            None => (lanes, None),
+        };
         let (scalars, done) = (self.out.label(), self.out.label());
         self.branch_if_unaligned(&scalars);
         self.vectors = true;
-        self.lanes = lanes;
-        self.needs = needs_of(part, self.axis, true, lanes);
+        self.lanes = fold_lanes;
+        self.needs = needs_of(part, self.axis, true, fold_lanes);
         self.fold_cache = planned_cache;
-        self.fold_turns(fold, (&banks, &sums), 1, lanes);
+        self.fold_turns(fold, (&banks, &sums), 1, fold_lanes);
         let mut cache = self.fold_cache.take();
         self.out.put(format!("bra {done};"));
         self.out.put(format!("{scalars}:"));
@@ -2080,8 +2170,61 @@ impl<'a> Body<'a> {
     fn fold_turns(&mut self, fold: &'a Fold, (banks, sums): (&[Bank], &[Vec<String>]), count: u64, lanes: u64) {
         let own = self.part.dims.len();
         self.held = sums.to_vec();
-        // The threads of a warp share the longest of its dimensions, the last of those as long.
         let lane = self.warp.as_ref().map(|warp| warp.lane.clone());
+        if self.folds
+            && let Some(lane) = &lane
+            && !fold.dims.is_empty()
+        {
+            let all: u64 = fold.dims.iter().product();
+            let (whole, rest) = (all / lanes, all % lanes);
+            let cached = self
+                .fold_cache
+                .as_ref()
+                .filter(|c| c.recording && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
+                .map(|c| (c.full_turns, c.tail_lanes, c.preissue_fold));
+            if let Some((full_turns, tail_lanes, preissue)) = cached {
+                let start = self.index_op("mul.lo", &[lane, &lanes.to_string()]);
+                let at = self.copy(self.bank(), &start);
+                let stride = WARP * lanes;
+                if full_turns == 1 {
+                    if let Some(cache) = &mut self.fold_cache {
+                        cache.turn = 0;
+                    }
+                    self.then_counters((&fold.dims, own), &at);
+                    self.known.push(HashMap::new());
+                    self.fold_once(fold, banks, sums, lanes);
+                    self.known.pop();
+                } else if full_turns > 1 {
+                    let ats = self.turn_offsets(&at, stride, full_turns);
+                    self.fold_unrolled_turns(fold, (banks, sums), own, (&ats, stride), lanes, preissue);
+                }
+                if tail_lanes > 0 {
+                    let (else_tail, done_tail) = (self.out.label(), self.out.label());
+                    self.leave_unless_below(lane, tail_lanes, &else_tail);
+                    if let Some(cache) = &mut self.fold_cache {
+                        cache.turn = full_turns;
+                    }
+                    let tail_at = if full_turns == 0 {
+                        at.clone()
+                    } else {
+                        self.index_op("add", &[&at, &(full_turns * stride).to_string()])
+                    };
+                    self.then_counters((&fold.dims, own), &tail_at);
+                    self.known.push(HashMap::new());
+                    self.fold_once(fold, banks, sums, lanes);
+                    self.known.pop();
+                    self.out.put(format!("bra {done_tail};"));
+                    self.out.put(format!("{else_tail}:"));
+                    if let Some(cache) = self.fold_cache.take() {
+                        self.zero_init_fold_cache(&cache, Some(full_turns));
+                        self.fold_cache = Some(cache);
+                    }
+                    self.out.put(format!("{done_tail}:"));
+                }
+                return;
+            }
+        }
+        // The threads of a warp share the longest of its dimensions, the last of those as long.
         let shared = lane.as_ref().and_then(|_| shared_fold_axis(&fold.dims));
         let bits = if self.wide { 64 } else { 32 };
         let mut open = Vec::new();
@@ -2117,48 +2260,7 @@ impl<'a> Body<'a> {
                         let at = if by == 1 { lane.clone() } else { self.index_op("mul.lo", &[lane, &by.to_string()]) };
                         let at = self.copy(self.bank(), &at);
                         self.counters[axis].clone_from(&at);
-                        let cached = self
-                            .fold_cache
-                            .as_ref()
-                            .filter(|c| c.recording && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
-                            .map(|c| (c.full_turns, c.tail_lanes, c.preissue_fold));
-                        if let Some((full_turns, tail_lanes, preissue)) = cached {
-                            let stride = WARP * by;
-                            if full_turns == 1 {
-                                if let Some(cache) = &mut self.fold_cache {
-                                    cache.turn = 0;
-                                }
-                                self.known.push(HashMap::new());
-                                self.fold_once(fold, banks, sums, steps);
-                                self.known.pop();
-                            } else if full_turns > 1 {
-                                let ats = self.turn_offsets(&at, stride, full_turns);
-                                self.fold_unrolled_turns(fold, (banks, sums), axis, (&ats, stride), steps, preissue);
-                            }
-                            if tail_lanes > 0 {
-                                let (else_tail, done_tail) = (self.out.label(), self.out.label());
-                                self.leave_unless_below(lane, tail_lanes, &else_tail);
-                                if let Some(cache) = &mut self.fold_cache {
-                                    cache.turn = full_turns;
-                                }
-                                let tail_at = if full_turns == 0 {
-                                    at.clone()
-                                } else {
-                                    self.index_op("add", &[&at, &(full_turns * stride).to_string()])
-                                };
-                                self.counters[axis].clone_from(&tail_at);
-                                self.known.push(HashMap::new());
-                                self.fold_once(fold, banks, sums, steps);
-                                self.known.pop();
-                                self.out.put(format!("bra {done_tail};"));
-                                self.out.put(format!("{else_tail}:"));
-                                if let Some(cache) = self.fold_cache.take() {
-                                    self.zero_init_fold_cache(&cache, Some(full_turns));
-                                    self.fold_cache = Some(cache);
-                                }
-                                self.out.put(format!("{done_tail}:"));
-                            }
-                        } else if whole > 0 && whole <= WARP {
+                        if whole > 0 && whole <= WARP {
                             let past = (whole < WARP).then(|| {
                                 let label = self.out.label();
                                 self.leave_unless_below(&at, whole * by, &label);
@@ -2230,12 +2332,13 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// Shared unrolled fold-turn emitter used by both `turns_ahead` and unrolled `FoldCache`.
+    /// Shared unrolled fold-turn emitter used by both `turns_ahead` (1-D axis) and flattened
+    /// `FoldCache` (1-D or multi-dim `fold.dims` starting at `fold_first`).
     fn fold_unrolled_turns(
         &mut self,
         fold: &'a Fold,
         (banks, sums): (&[Bank], &[Vec<String>]),
-        axis: usize,
+        axis_or_first: usize,
         (ats, stride): (&[String], u64),
         steps: u64,
         preissue: bool,
@@ -2245,11 +2348,19 @@ impl<'a> Body<'a> {
             let held_dep = depends_on_held(part);
             fold_preissue_loads(part, fold, &self.needs, &held_dep)
         });
+        let flatten = self.fold_cache.as_ref().is_some_and(|c| c.recording) && fold.dims.len() > 1;
+        let unroll_stride = (!flatten).then_some((axis_or_first, stride));
         self.unrolled_turns(
             ats,
-            Some((axis, stride)),
+            unroll_stride,
             loads.as_deref().map(|l| (l, steps)),
-            |this, turn_at| this.counters[axis].clone_from(turn_at),
+            |this, turn_at| {
+                if flatten {
+                    this.then_counters((&fold.dims, axis_or_first), turn_at);
+                } else {
+                    this.counters[axis_or_first].clone_from(turn_at);
+                }
+            },
             |this| this.fold_once(fold, banks, sums, steps),
         );
     }
@@ -2479,11 +2590,7 @@ impl<'a> Body<'a> {
         if at.depends(&|atom| matches!(atom, Atom::Start(..))) {
             return None;
         }
-        let canon = if cache.recording {
-            at.clone()
-        } else {
-            at.with_counters(&|d| if d == cache.then_axis { cache.fold_axis } else { d })
-        };
+        let canon = cache.canonicalize(at, cache.recording);
         if !cache.allowed.contains(&(input, canon.clone())) {
             return None;
         }

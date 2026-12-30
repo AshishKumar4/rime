@@ -750,6 +750,46 @@ jobs:
           else:
               raise AssertionError("expected RuntimeError when JAX_PLATFORMS=rime_cuda has no GPU driver")
           PY
+          # 4. Offline compile-only AOT via bundled `rime_cuda` entry point with NO GPU driver:
+          #    2-device B300 sharded BF16 matmul + AllReduce compiles cleanly, round-trips topology
+          #    serialization, reports nonzero FLOPs, and exposes a valid FORMAT 2 MemoryPlan.
+          env -u PJRT_NAMES_AND_LIBRARY_PATHS JAX_PLATFORMS=cpu "$smoke_py" -I - <<'PY'
+          import jax
+          import jax.numpy as jnp
+          from jax import lax
+          from jax.experimental import topologies
+          from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+          import numpy as np
+          import rime
+
+          topo = topologies.get_topology_desc("b300:2", platform="rime_cuda")
+          assert len(topo.devices) == 2 and topo.platform == "rime_cuda", (topo.platform, topo.devices)
+          topo_rt = topologies.TopologyDescription.deserialize(topo.serialize())
+          assert len(topo_rt.devices) == 2 and topo_rt.platform == "rime_cuda"
+          mesh = Mesh(np.array(topo.devices), ("tp",))
+          sh_row = NamedSharding(mesh, P("tp", None))
+          sh_col = NamedSharding(mesh, P(None, "tp"))
+
+          @jax.jit
+          def tp_step(x, w):
+              return jax.shard_map(
+                  lambda a, b: lax.psum(a @ b, "tp"),
+                  mesh=mesh,
+                  in_specs=(P(None, "tp"), P("tp", None)),
+                  out_specs=P(),
+                  check_vma=False,
+              )(x, w)
+
+          x_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16, sharding=sh_col)
+          w_spec = jax.ShapeDtypeStruct((128, 64), jnp.bfloat16, sharding=sh_row)
+          compiled = tp_step.lower(x_spec, w_spec).compile()
+          cost = compiled.runtime_executable().cost_analysis()
+          assert cost["flops"] > 0 and cost["model_flops"] > 0, cost
+          mp = rime.memory_plan(compiled)
+          assert mp.format == rime.MEMORY_PLAN_FORMAT and len(mp.tensors) > 0
+          assert any(s.collective == "AllReduce" for s in mp.steps), [s.collective for s in mp.steps]
+          print("PJRT_CUDA_OFFLINE_AOT_OK", len(mp.steps), cost["flops"])
+          PY
           # A C++ program of the headers alone loads the wheel's librime_xla.so, as XLA:GPU does.
           c++ -std=c++17 -fno-exceptions -I rust/crates/rime-xla/include rust/crates/rime-xla/tests/wire_client.cpp -ldl \
             -o "$RUNNER_TEMP/wire_client"

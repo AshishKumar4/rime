@@ -5714,4 +5714,117 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
             }
         }
     }
+
+    // 3. Multi-dimensional flattened `FoldCache`:
+    //    - 2-D `[4, 64]` fold -> 1-D `[256]` `then` (F32, upgrading multi-dim fold from 8B to 16B)
+    //    - 2-D `[6, 64]` fold -> 2-D `[6, 64]` `then` (BF16, 384 elems with partial-warp tail=16)
+    //    - 1-D `[256]` fold -> 2-D `[8, 32]` `then` (F32)
+    //    All three execute exactly 1 pass of global reads from `x` + aligned/misaligned parity;
+    //    a transposed `[4, 64]` fold (`c * 4 + h`) vs linear `[256]` `then` stays uncached (2x
+    //    reads) while preserving exact math.
+    let make_nd_fold = |ty: Ty, rows: u64, fold_dims: &[u64], then_dims: &[u64], transpose_fold: bool| -> Loops {
+        let total: u64 = fold_dims.iter().product();
+        assert_eq!(total, then_dims.iter().product::<u64>());
+        let fold_counters: Vec<Index> = (1..1 + fold_dims.len()).map(Index::dim).collect();
+        let fold_local = if transpose_fold {
+            assert_eq!(fold_dims.len(), 2);
+            Index::ravel(&[fold_counters[1].clone(), fold_counters[0].clone()], &[fold_dims[1], fold_dims[0]])
+        } else {
+            Index::ravel(&fold_counters, fold_dims)
+        };
+        let fold_idx = Index::dim(0).times(total as i64).plus(&fold_local);
+        let then_start = 1 + fold_dims.len();
+        let then_counters: Vec<Index> = (then_start..then_start + then_dims.len()).map(Index::dim).collect();
+        let then_idx = Index::dim(0).times(total as i64).plus(&Index::ravel(&then_counters, then_dims));
+        let nodes = vec![
+            Node::Const(Ty::F32, 0),
+            Node::Held(0),
+            Node::Load { input: 0, at: fold_idx },
+            Node::Convert(Ty::F32, 2),
+            Node::Binary(Binary::Add, 1, 3),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 5),
+            Node::Load { input: 0, at: then_idx.clone() },
+            Node::Convert(Ty::F32, 7),
+            Node::Binary(Binary::Add, 8, 1),
+            Node::Convert(ty, 9),
+        ];
+        Loops {
+            inputs: vec![buffer(ty, rows * total)],
+            outputs: vec![buffer(ty, rows * total)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes,
+                fold: Some(Fold {
+                    dims: fold_dims.to_vec(),
+                    inits: vec![0],
+                    next: vec![4],
+                    joined: vec![6],
+                    then: then_dims.to_vec(),
+                }),
+                stores: vec![Store::new(0, then_idx, 10)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        }
+    };
+    for (ty, rows, fold_dims, then_dims, transpose_fold) in [
+        (Ty::F32, 3u64, &[4u64, 64][..], &[256u64][..], false),
+        (Ty::Bf16, 2, &[6, 64], &[6, 64], false),
+        (Ty::F32, 3, &[256], &[8, 32], false),
+        (Ty::F32, 2, &[4, 64], &[256], true),
+    ] {
+        let total: u64 = fold_dims.iter().product();
+        let loops = make_nd_fold(ty, rows, fold_dims, then_dims, transpose_fold);
+        let n = (rows * total) as usize;
+        let (in_bytes, vals_f32): (Vec<u8>, Vec<f32>) = if ty == Ty::Bf16 {
+            let h: Vec<u16> = (0..n).map(|i| half(Ty::Bf16, ((i % 13) as f64 - 6.0) * 0.25)).collect();
+            let b: Vec<u8> = h.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let f: Vec<f32> = h.iter().map(|&v| f32::from_bits(u32::from(v) << 16)).collect();
+            (b, f)
+        } else {
+            let f: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+            (floats(&f), f)
+        };
+        let outcome = run_outcome(&loops, std::slice::from_ref(&in_bytes));
+        let read_bytes = outcome.buffer_read_bytes.get(&0).copied().unwrap_or(0);
+        let one_pass = rows * total * ty.bytes();
+        if transpose_fold {
+            assert_eq!(
+                read_bytes,
+                2 * one_pass,
+                "transposed multi-dim fold vs linear then must stay uncached (2 passes)"
+            );
+        } else {
+            assert_eq!(
+                read_bytes,
+                one_pass,
+                "multi-dim FoldCache ({ty:?} {fold_dims:?} -> {then_dims:?}) must execute 1 pass of global reads"
+            );
+            assert!(
+                outcome.buffer_store_bytes.get(&1).is_some_and(|w| w.contains(&16)),
+                "multi-dim FoldCache ({ty:?} {fold_dims:?} -> {then_dims:?}) must execute 16B stores"
+            );
+        }
+        let shift_odd = ty.bytes();
+        for shift in [0u64, shift_odd] {
+            let got = run_shifted(&loops, std::slice::from_ref(&in_bytes), &[shift, shift]);
+            for r in 0..rows as usize {
+                let row = &vals_f32[r * total as usize..(r + 1) * total as usize];
+                let sum: f32 = row.iter().sum();
+                if ty == Ty::Bf16 {
+                    let got_row = &halves(&got[0])[r * total as usize..(r + 1) * total as usize];
+                    for (c, (&xv, &g)) in row.iter().zip(got_row).enumerate() {
+                        let want = half(Ty::Bf16, f64::from(xv + sum));
+                        assert_eq!(g, want, "nd {fold_dims:?}->{then_dims:?} shift={shift} ({r},{c})");
+                    }
+                } else {
+                    let got_row = &read(&got[0])[r * total as usize..(r + 1) * total as usize];
+                    for (c, (&xv, &g)) in row.iter().zip(got_row).enumerate() {
+                        assert!((g - (xv + sum)).abs() <= 1e-4, "nd {fold_dims:?}->{then_dims:?} shift={shift} ({r},{c})");
+                    }
+                }
+            }
+        }
+    }
 }
