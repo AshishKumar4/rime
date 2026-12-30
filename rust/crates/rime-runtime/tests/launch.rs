@@ -2727,3 +2727,256 @@ fn graph_builder_elides_unnecessary_empty_nodes_and_keeps_mxn_join() {
     drop((g_mxn, g_bare, g_linear, dst_b, dst_a, src_b, src_a, stream, gpu));
     driver.assert_no_misuse();
 }
+
+#[test]
+fn graph_incremental_bind_reuses_fixed_launches_across_retry_and_single_arg_relocation() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let kernel = load(&gpu, &norm());
+
+    let [fixed_x, fixed_y, fixed_sum] = norm_buffers(&gpu, &mut stream);
+    let [arg_x_a, arg_y_a, arg_sum_a] = norm_buffers(&gpu, &mut stream);
+    let [arg_x_b, arg_y_b, arg_sum_b] = norm_buffers(&gpu, &mut stream);
+    let wrong_shape = gpu.zeros(&mut stream, BufferDType::Bf16, &[4, 2560]).unwrap();
+    stream.synchronize().unwrap();
+
+    // Mix a static non-argument launch (bound once during `prepare`) with an argument launch
+    // (bound on first replay), then verify rejected first replay, successful retry, single-arg
+    // relocation (fast path skipping dirty sort/dedup), and multi-arg relocation.
+    let mut step = Step::new();
+    let [fx, fy, fsum] = [&fixed_x, &fixed_y, &fixed_sum].map(|t| step.tensor(t));
+    let ws_y = step.workspace(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let ax = step.argument(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let ay = step.argument(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let asum = step.argument(BufferDType::F32, &[3]).unwrap();
+    step.launch(&kernel, &[fx], &[ws_y, fsum], &[EPS]).unwrap();
+    step.copy(ws_y, fy).unwrap();
+    step.launch(&kernel, &[ax], &[ay, asum], &[EPS]).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+
+    // First attempt fails validation (wrong argument shape) before building.
+    assert!(stream.replay_with(&mut graph, &[&wrong_shape, &arg_y_a, &arg_sum_a], None).is_err());
+
+    let assert_replay = |driver: &mut Driver, stream: &mut Stream, graph: &mut Graph, args: [&Tensor; 3]| {
+        let before = driver.launches().len();
+        stream.replay_with(graph, &args, None).unwrap();
+        stream.synchronize().unwrap();
+        let all = driver.launches();
+        let recent = &all[before..];
+        assert_eq!(recent.len(), 2);
+        let has_fixed = recent.iter().any(|l| {
+            let p = pointers(l);
+            p[0] == address(&fixed_x) && p[2] == address(&fixed_sum)
+        });
+        let has_arg = recent.iter().any(|l| {
+            let p = pointers(l);
+            p[..3] == [address(args[0]), address(args[1]), address(args[2])]
+        });
+        assert!(has_fixed, "static fixed launch must keep its pre-bound pointers");
+        assert!(has_arg, "argument launch must carry relocated argument pointers");
+    };
+
+    // Retry builds and executes both fixed and argument launches; then single-arg and multi-arg relocations.
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_a, &arg_sum_a]);
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_b, &arg_y_a, &arg_sum_a]);
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_b, &arg_sum_b]);
+
+    drop((graph, wrong_shape, arg_sum_b, arg_y_b, arg_x_b, arg_sum_a, arg_y_a, arg_x_a, fixed_sum, fixed_y, fixed_x, kernel, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn graph_workspace_remap_failure_preserves_bindings_and_pinned_read_lease_excludes_writers() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    gpu.share_workspace().unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // 1. Build -> replay on (src_a, dst_a) -> trim workspace -> fail VMM remap on (src_b, dst_b) ->
+    //    clear fault -> replay on the SAME (src_b, dst_b): `dst_b` must receive `src_b`'s bytes
+    //    and `dst_a` must stay completely untouched (no stale-address launch corruption).
+    const COUNT: u64 = 1 << 16; // 256 KiB of F32 -> 2 MiB workspace granule
+    let (src_a, dst_a, mut graph) = copy_through_workspace(&gpu, &mut stream, COUNT);
+    let src_b = gpu.uninitialized(&mut stream, BufferDType::F32, &[COUNT]).unwrap();
+    let dst_b = gpu.uninitialized(&mut stream, BufferDType::F32, &[COUNT]).unwrap();
+    let vals_a = vec![11.0f32; COUNT as usize];
+    let vals_b = vec![22.0f32; COUNT as usize];
+    let sentinel_a = vec![77.0f32; COUNT as usize];
+    let sentinel_b = vec![88.0f32; COUNT as usize];
+    src_a.write(&mut stream, &vals_a).unwrap();
+    src_b.write(&mut stream, &vals_b).unwrap();
+    stream.replay_with(&mut graph, &[&src_a, &dst_a], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(dst_a.to_host::<f32>(&mut stream).unwrap(), vals_a);
+
+    assert!(gpu.trim_workspace().unwrap(), "idle workspace must trim back to 0 mapped bytes");
+    assert_eq!(gpu.workspace_memory().mapped, 0);
+    dst_a.write(&mut stream, &sentinel_a).unwrap();
+    dst_b.write(&mut stream, &sentinel_b).unwrap();
+    stream.synchronize().unwrap();
+
+    driver.set(b"stand_in_refuse_allocs", 8);
+    let err = stream.replay_with(&mut graph, &[&src_b, &dst_b], None).unwrap_err();
+    driver.set(b"stand_in_refuse_allocs", 0);
+    assert!(matches!(err, RuntimeError::OutOfMemory { host: false, .. }), "unexpected remap err: {err:?}");
+
+    // Replaying with the exact same new tensors after remap recovers must rebind CUDA graph nodes
+    // to (src_b, dst_b) and leave old `dst_a` untouched.
+    stream.replay_with(&mut graph, &[&src_b, &dst_b], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(dst_b.to_host::<f32>(&mut stream).unwrap(), vals_b, "new dst_b must receive src_b");
+    assert_eq!(dst_a.to_host::<f32>(&mut stream).unwrap(), sentinel_a, "old dst_a must remain untouched");
+
+    // 2. `Tensor::try_lease_pinned_read` holds a non-blocking dedicated-identity host read lease
+    //    without syncing or allocating, rejecting unwaited writes on *any* stream and excluding
+    //    subsequent writes on both the same stream and other streams while allowing concurrent reads.
+    let mut other = gpu.stream().unwrap();
+    let pinned = gpu.pinned(BufferDType::U8, &[64]).unwrap();
+    pinned.write(&mut stream, &[42u8; 64]).unwrap();
+    assert!(
+        matches!(
+            pinned.try_lease_pinned_read(8, 16),
+            Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
+        ),
+        "unwaited write on same stream must block try_lease_pinned_read"
+    );
+    stream.synchronize().unwrap();
+    let before_pins = driver.journal().len();
+    let lease = pinned.try_lease_pinned_read(8, 16).unwrap().expect("pinned read lease");
+    let lease2 = pinned.try_lease_pinned_read(24, 16).unwrap().expect("concurrent read lease");
+    assert_eq!(lease.as_slice(), &[42u8; 16]);
+    assert_eq!(lease2.as_slice(), &[42u8; 16]);
+    assert!(
+        !driver.journal()[before_pins..].iter().any(|l| l.starts_with("pin ") || l.contains("Sync")),
+        "try_lease_pinned_read must not allocate staging or synchronize"
+    );
+    for writer in [&mut stream, &mut other] {
+        assert!(
+            matches!(
+                pinned.write(writer, &[99u8; 64]),
+                Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
+            ),
+            "active pinned read lease must exclude every GPU writer (same and cross stream)"
+        );
+    }
+    drop(lease);
+    assert!(
+        matches!(
+            pinned.write(&mut stream, &[99u8; 64]),
+            Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
+        ),
+        "remaining concurrent read lease must keep excluding writers"
+    );
+    drop(lease2);
+    pinned.write(&mut stream, &[99u8; 64]).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(pinned.to_host::<u8>(&mut other).unwrap(), [99u8; 64]);
+    assert!(matches!(pinned.try_lease_pinned_read(60, 8), Err(RuntimeError::Outside { .. })));
+    assert!(src_a.try_lease_pinned_read(0, 16).unwrap().is_none());
+
+    drop((pinned, other, graph, dst_b, src_b, dst_a, src_a, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+#[test]
+fn clear_memory_stats_resets_peaks_and_external_call_runs_between_rebound_graphs() {
+    use std::sync::{Arc, Mutex};
+
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(1).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    // 1. `Gpu::clear_memory_stats` resets peak pool/total counters to current live occupancy.
+    let base = gpu.zeros(&mut stream, BufferDType::U8, &[1024]).unwrap();
+    let spike = gpu.zeros(&mut stream, BufferDType::U8, &[8192]).unwrap();
+    stream.synchronize().unwrap();
+    drop(spike);
+    let before = gpu.workspace_memory();
+    assert!(before.peak_pool >= 9216 && before.pool_live == 1024);
+    gpu.clear_memory_stats().unwrap();
+    let after = gpu.workspace_memory();
+    assert_eq!((after.pool_live, after.peak_pool, after.peak_total), (1024, 1024, 1024));
+    let held = gpu.pool_held().unwrap();
+    assert_eq!(held.reserved_most, held.reserved);
+    drop(base);
+
+    // 2. `Step::external_call` sandwiched between two CUDA graph segments receives live stream,
+    //    pool, device ordinal, user_context, and relocated buffers across `Graph::rebind`.
+    struct CtxHost(i32);
+    impl rime_runtime::Host for CtxHost {
+        fn send(&self, _: i64, _: &[u8]) -> Result<(), String> { Ok(()) }
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), String> { Ok(()) }
+        fn user_context(&self) -> Option<&(dyn std::any::Any + Send + Sync)> { Some(&self.0) }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::<(i32, bool, bool, i32)>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let mut step = Step::new();
+    let arg_in = step.argument(BufferDType::U8, &[64]).unwrap();
+    let mid_in = step.workspace(BufferDType::U8, &[64]).unwrap();
+    let mid_out = step.workspace(BufferDType::U8, &[64]).unwrap();
+    let arg_out = step.argument(BufferDType::U8, &[64]).unwrap();
+    step.copy(arg_in, mid_in).unwrap();
+    step.external_call(
+        &[Some(mid_in)],
+        &[Some(mid_out)],
+        &[],
+        Arc::new(move |ctx| {
+            let tag = ctx.user_context.and_then(|u| u.downcast_ref::<i32>()).copied().unwrap_or(-1);
+            seen_cb.lock().unwrap().push((ctx.device, !ctx.stream.is_null(), !ctx.pool.is_null(), tag));
+            let status =
+                // SAFETY: stand-in driver copies device memory on `ctx.stream` between valid buffers.
+                unsafe {
+                    sys::cuMemcpyDtoDAsync_v2(
+                        ctx.outputs[0].unwrap(),
+                        ctx.inputs[0].unwrap(),
+                        64,
+                        ctx.stream,
+                    )
+                };
+            assert_eq!(status, sys::cudaError_enum_CUDA_SUCCESS);
+            Ok(())
+        }),
+    )
+    .unwrap();
+    step.copy(mid_out, arg_out).unwrap();
+    assert!(step.has_host_work());
+
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let in_a = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[3u8; 64]).unwrap();
+    let out_a = gpu.zeros(&mut stream, BufferDType::U8, &[64]).unwrap();
+    let in_b = gpu.from_host(&mut stream, BufferDType::U8, &[64], &[9u8; 64]).unwrap();
+    let out_b = gpu.zeros(&mut stream, BufferDType::U8, &[64]).unwrap();
+
+    let host_a = CtxHost(11);
+    let host_b = CtxHost(22);
+    stream.replay_with(&mut graph, &[&in_a, &out_a], Some(&host_a)).unwrap();
+    stream.replay_with(&mut graph, &[&in_b, &out_b], Some(&host_b)).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_a.to_host::<u8>(&mut stream).unwrap(), [3u8; 64]);
+    assert_eq!(out_b.to_host::<u8>(&mut stream).unwrap(), [9u8; 64]);
+    assert_eq!(*seen.lock().unwrap(), vec![(1, true, true, 11), (1, true, true, 22)]);
+
+    // 3. `external_call` alias validation rejects distinct slices of one root and half-missing pairs,
+    //    and zero-buffer multi-rank external calls stay unbuilt for `Graph::coordinate`.
+    let mut bad = Step::new();
+    let root = bad.workspace(BufferDType::U8, &[512]).unwrap();
+    let lo = bad.within(root, 0, BufferDType::U8, &[256]).unwrap();
+    let hi = bad.within(root, 256, BufferDType::U8, &[256]).unwrap();
+    let noop: rime_runtime::ExternalCall = Arc::new(|_| Ok(()));
+    assert!(bad.external_call(&[Some(lo)], &[Some(hi)], &[(0, 0)], Arc::clone(&noop)).is_err());
+    assert!(bad.external_call(&[Some(lo)], &[None], &[(0, 0)], Arc::clone(&noop)).is_err());
+    bad.external_call(&[Some(lo), Some(hi)], &[Some(lo)], &[(0, 0)], Arc::clone(&noop)).unwrap();
+
+    let mut zb0 = Step::new();
+    zb0.external_call(&[], &[], &[], Arc::clone(&noop)).unwrap();
+    let mut zb1 = Step::new();
+    zb1.external_call(&[], &[], &[], Arc::clone(&noop)).unwrap();
+    let mut g0 = gpu.compile(&mut stream, zb0).unwrap();
+    let mut g1 = gpu.compile(&mut stream, zb1).unwrap();
+    rime_runtime::Graph::coordinate(&mut [&mut g0, &mut g1]).unwrap();
+
+    drop((g1, g0, graph, out_b, in_b, out_a, in_a, stream, gpu));
+    driver.assert_no_misuse();
+}

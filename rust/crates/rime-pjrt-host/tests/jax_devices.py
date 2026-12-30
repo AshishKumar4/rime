@@ -349,32 +349,69 @@ for mesh in explicit:
     np.testing.assert_allclose(np.asarray(total), want, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(np.asarray(again), want * 2, rtol=1e-4, atol=1e-5)
 
-# Verify PJRT_Executable_GetCostAnalysis exposes `rime.memory_plan` across live compiled,
-# cache-hit deserialized, compile-only (deserialized topology), and zero-tensor executables.
-import base64
+# Verify PJRT_Executable_GetCostAnalysis keeps scalar FLOPs + lightweight `rime.memory_plan_id`
+# (without eagerly building/base64-encoding `rime.memory_plan`), while native
+# `rime_pjrt_memory_plan_bytes` resolves identical compact binary `RMPL` plans across live
+# compiled, cache-hit deserialized, compile-only (deserialized & direct topology), and zero-tensor
+# executables.
+import ctypes
 from jax.experimental import serialize_executable, topologies
+
+_plugin_lib = ctypes.CDLL(os.path.abspath(sys.argv[1]))
+_plugin_lib.rime_pjrt_memory_plan_bytes.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_plugin_lib.rime_pjrt_memory_plan_bytes.restype = ctypes.c_bool
+_plugin_lib.rime_pjrt_free_memory_plan_bytes.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
+_plugin_lib.rime_pjrt_free_memory_plan_bytes.restype = None
+
+
+def _fetch_plan_bytes(plan_id: str | bytes) -> bytes:
+    raw_id = plan_id.encode("utf-8") if isinstance(plan_id, str) else plan_id
+    out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+    out_len = ctypes.c_size_t(0)
+    ok = _plugin_lib.rime_pjrt_memory_plan_bytes(raw_id, len(raw_id), ctypes.byref(out_ptr), ctypes.byref(out_len))
+    assert ok, f"rime_pjrt_memory_plan_bytes missed live executable id {raw_id!r}"
+    try:
+        return ctypes.string_at(out_ptr, out_len.value) if out_len.value else b""
+    finally:
+        _plugin_lib.rime_pjrt_free_memory_plan_bytes(out_ptr, out_len)
+
 
 sample_fn = jax.jit(lambda a: jnp.sin(a) + 1.0)
 with jax.default_device(RIME[0]):
     live_arg = jax.device_put(x, RIME[0])
     live_compiled = sample_fn.lower(live_arg).compile()
-    live_report = live_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
-    assert isinstance(live_report, str) and base64.b64decode(live_report).startswith(b"RMPL\x01\x00\x00\x00")
+    live_rt = live_compiled.runtime_executable()
+    live_cost = live_rt.cost_analysis()
+    assert "rime.memory_plan" not in live_cost
+    live_id = live_cost["rime.memory_plan_id"]
+    assert isinstance(live_id, str) and len(live_id) > 0
+    live_report = _fetch_plan_bytes(live_id)
+    assert live_report.startswith(b"RMPL\x01\x00\x00\x00")
+    if live_rt.fingerprint is not None:
+        assert _fetch_plan_bytes(live_rt.fingerprint) == live_report
 
     payload, in_tree, out_tree = serialize_executable.serialize(live_compiled)
     cached_compiled = serialize_executable.deserialize_and_load(
         payload, in_tree, out_tree, backend="rime_host", execution_devices=[RIME[0]]
     )
-    cached_report = cached_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
-    assert cached_report == live_report
+    cached_cost = cached_compiled.runtime_executable().cost_analysis()
+    assert "rime.memory_plan" not in cached_cost
+    assert cached_cost["rime.memory_plan_id"] != live_id
+    assert _fetch_plan_bytes(cached_cost["rime.memory_plan_id"]) == live_report
 
     topo = topologies.TopologyDescription.deserialize(
         topologies.get_attached_topology("rime_host").serialize()
     )
     abstract = jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=jax.sharding.SingleDeviceSharding(topo.devices[0]))
     offline_compiled = sample_fn.lower(abstract).compile()
-    offline_report = offline_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
-    assert offline_report == live_report
+    offline_cost = offline_compiled.runtime_executable().cost_analysis()
+    assert "rime.memory_plan" not in offline_cost
+    assert _fetch_plan_bytes(offline_cost["rime.memory_plan_id"]) == live_report
 
     direct_topo = topologies.get_topology_desc("", platform="rime_host", num_devices=2)
     assert len(direct_topo.devices) == 2
@@ -382,14 +419,17 @@ with jax.default_device(RIME[0]):
     direct_abstract = jax.ShapeDtypeStruct(
         x.shape, x.dtype, sharding=jax.sharding.SingleDeviceSharding(direct_topo.devices[0])
     )
-    direct_report = sample_fn.lower(direct_abstract).compile().runtime_executable().cost_analysis()["rime.memory_plan"]
-    assert direct_report == live_report
+    direct_compiled = sample_fn.lower(direct_abstract).compile()
+    direct_cost = direct_compiled.runtime_executable().cost_analysis()
+    assert "rime.memory_plan" not in direct_cost
+    assert _fetch_plan_bytes(direct_cost["rime.memory_plan_id"]) == live_report
 
     empty_compiled = jax.jit(lambda: ()).lower().compile()
     empty_cost = empty_compiled.runtime_executable().cost_analysis()
-    empty_report = empty_cost["rime.memory_plan"]
+    assert "rime.memory_plan" not in empty_cost
+    empty_report = _fetch_plan_bytes(empty_cost["rime.memory_plan_id"])
     # Format 1, 0 strings, 0 temporary_bytes, 0 steps, 0 tensors, 0 loops.
-    assert base64.b64decode(empty_report) == b"RMPL" + (1).to_bytes(4, "little") + bytes(5)
+    assert empty_report == b"RMPL" + (1).to_bytes(4, "little") + bytes(5)
     assert empty_cost["flops"] == 0.0 and empty_cost["hardware_flops"] == 0.0
     assert empty_cost["model_flops"] == 0.0 and empty_cost["bounded_flops"] == 0.0
     assert empty_cost["unsized_launches"] == 0.0
@@ -418,17 +458,25 @@ with jax.default_device(RIME[0]):
     assert remat_cost["model_flops"] == 6.0 * dot_flops, remat_cost
     assert remat_cost["bounded_flops"] == 0.0 and remat_cost["unsized_launches"] == 0.0
 
+    def _scalar_cost(cost: dict) -> dict:
+        return {k: v for k, v in cost.items() if k != "rime.memory_plan_id"}
+
+    remat_plan = _fetch_plan_bytes(remat_cost["rime.memory_plan_id"])
     r_payload, r_in, r_out = serialize_executable.serialize(live_remat)
     cached_remat = serialize_executable.deserialize_and_load(
         r_payload, r_in, r_out, backend="rime_host", execution_devices=[RIME[0]]
     )
-    assert cached_remat.runtime_executable().cost_analysis() == remat_cost
+    cached_remat_cost = cached_remat.runtime_executable().cost_analysis()
+    assert _scalar_cost(cached_remat_cost) == _scalar_cost(remat_cost)
+    assert _fetch_plan_bytes(cached_remat_cost["rime.memory_plan_id"]) == remat_plan
 
     sd = lambda arr: jax.ShapeDtypeStruct(
         arr.shape, arr.dtype, sharding=jax.sharding.SingleDeviceSharding(direct_topo.devices[0])
     )
     offline_remat = remat_fn.lower(sd(a_small), sd(w1_small), sd(w2_small)).compile()
-    assert offline_remat.runtime_executable().cost_analysis() == remat_cost
+    offline_remat_cost = offline_remat.runtime_executable().cost_analysis()
+    assert _scalar_cost(offline_remat_cost) == _scalar_cost(remat_cost)
+    assert _fetch_plan_bytes(offline_remat_cost["rime.memory_plan_id"]) == remat_plan
 
     # Verify Host `Op::While` (`lax.scan` over 3 layers) reports exact 3x FLOPs.
     ws_scan = normal((3, 16, 16)).astype(np.float32)

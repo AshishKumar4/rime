@@ -6716,4 +6716,117 @@ mod tests {
         assert_eq!(bwd_pk, 8, "sparse QSA GQA=8 two-pass backward must pack all 8 heads");
         assert_eq!(qsa_bwd_comp.launches.len(), 2);
     }
+
+    #[test]
+    fn b300_and_h100_causal_prefill_and_bwd_select_overlapped_non_spilling_plans() {
+        let devs = [
+            ("B300", DeviceTarget { sm_count: 148, ..target(10, 3, true, 232_448, 8) }),
+            ("H100", DeviceTarget { sm_count: 132, ..target(9, 0, true, 232_448, 8) }),
+        ];
+        let (hq, hkv) = (32u64, 8u64);
+        for (gpu, dev) in devs {
+            for (b, s) in [(1u64, 4096u64), (2, 8192)] {
+                for d in [64u64, 128, 256] {
+                    let scale = 1.0f64 / (d as f64).sqrt();
+                    let qkv = vec![
+                        tensor(Dtype::Bf16, &[b, s, hq, d], false),
+                        tensor(Dtype::Bf16, &[b, s, hkv, d], false),
+                        tensor(Dtype::Bf16, &[b, s, hkv, d], false),
+                    ];
+                    let fwd_req = RegionPlanRequest {
+                        composite_name: COMPOSITE_ATTENTION.into(),
+                        composite_version: 1,
+                        target: dev,
+                        operands: qkv.clone(),
+                        results: vec![
+                            tensor(Dtype::Bf16, &[b, s, hq, d], false),
+                            tensor(Dtype::F32, &[b, hq, s], false),
+                            tensor(Dtype::F32, &[b, hq, s], false),
+                        ],
+                        attrs: vec![
+                            ("direction".into(), AttrValue::Str("forward".into())),
+                            ("layout".into(), AttrValue::Str("bshd".into())),
+                            ("mask".into(), AttrValue::Str("causal".into())),
+                            ("scale".into(), AttrValue::F64(scale)),
+                            ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                        ],
+                        has_inplace_accumulator: false,
+                    };
+                    let PlanOutcome::Accepted(f_acc) = plan_region(&fwd_req).unwrap() else {
+                        panic!("{gpu} {b}x{s} d{d} fwd declined");
+                    };
+                    let Stage4FamilyPlan::Attention {
+                        block_q: fbq, block_kv: fbkv, stages: fst, cluster_ctas: fcl, ..
+                    } = Stage4FamilyPlan::decode(&f_acc.backend_config).unwrap() else {
+                        unreachable!();
+                    };
+                    if gpu == "B300" {
+                        assert!(
+                            !(fcl == 2 && fst < 3 && d < 256),
+                            "B300 {b}x{s} d{d} fwd must not select phantom-occupancy st={fst} pair ({fbq}x{fbkv})"
+                        );
+                        assert!(fbkv <= 128, "B300 {b}x{s} d{d} fwd must avoid !in_regs bkv={fbkv}");
+                        if d == 256 {
+                            assert_eq!((fbq, fbkv, fcl), (256, 128, 2), "B300 {b}x{s} d256 fwd must keep 3K+2V pair");
+                        }
+                    } else {
+                        assert!(fbkv >= 64, "H100 {b}x{s} d{d} fwd must not pick narrow bkv={fbkv} ({fbq}x{fbkv} st={fst})");
+                        assert!(fst >= 2, "H100 {b}x{s} d{d} fwd must not pick unoverlapped st=1 ({fbq}x{fbkv})");
+                        if d == 128 {
+                            assert!(fbkv <= 128 && fst >= 3, "H100 {b}x{s} d128 fwd must pick overlapped 128x64..128 st>=3, got {fbq}x{fbkv} st={fst}");
+                        }
+                    }
+                    let mut bwd_ops = qkv;
+                    bwd_ops.extend([
+                        tensor(Dtype::Bf16, &[b, s, hq, d], false),
+                        tensor(Dtype::F32, &[b, hq, s], false),
+                        tensor(Dtype::F32, &[b, hq, s], false),
+                        tensor(Dtype::F32, &[b, hq, s], false),
+                        tensor(Dtype::F32, &[b, s, hq, d], false),
+                    ]);
+                    let bwd_res = vec![
+                        tensor(Dtype::F32, &[b, s, hq, d], false),
+                        tensor(Dtype::F32, &[b, s, hkv, d], false),
+                        tensor(Dtype::F32, &[b, s, hkv, d], false),
+                    ];
+                    let bwd_req = RegionPlanRequest {
+                        composite_name: COMPOSITE_ATTENTION.into(),
+                        composite_version: 1,
+                        target: dev,
+                        operands: bwd_ops.clone(),
+                        results: bwd_res.clone(),
+                        attrs: vec![
+                            ("direction".into(), AttrValue::Str("backward".into())),
+                            ("layout".into(), AttrValue::Str("bshd".into())),
+                            ("mask".into(), AttrValue::Str("causal".into())),
+                            ("scale".into(), AttrValue::F64(scale)),
+                            ("output_only".into(), AttrValue::Bool(true)),
+                        ],
+                        has_inplace_accumulator: false,
+                    };
+                    let PlanOutcome::Accepted(b_acc) = plan_region(&bwd_req).unwrap() else {
+                        panic!("{gpu} {b}x{s} d{d} bwd declined");
+                    };
+                    let laid = |t: &TensorDesc| tensor(t.dtype, &t.dims, true);
+                    let comp = compile_kernel(&CompileKernelRequest {
+                        backend_config: b_acc.backend_config.clone(),
+                        target: dev,
+                        operands: bwd_ops.iter().map(laid).collect(),
+                        results: bwd_res.iter().map(laid).collect(),
+                        output_aliases: b_acc.output_aliases.clone(),
+                        ptxas_path: None,
+                        scratch_dir: None,
+                    })
+                    .unwrap();
+                    if gpu == "B300" && d == 128 {
+                        let bsmem = comp.launches.last().unwrap().shared_memory_bytes;
+                        assert_eq!(bsmem, 230_400, "B300 {b}x{s} d128 bwd must emit 230,400 B overlapped ring");
+                    }
+                    if gpu == "B300" && d == 256 {
+                        assert_eq!(comp.launches.last().unwrap().cluster_dims, [2, 1, 1], "B300 {b}x{s} d256 bwd must use pair_bwd");
+                    }
+                }
+            }
+        }
+    }
 }

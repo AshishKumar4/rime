@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use rime_facts::TargetSm;
 
-use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, Space};
+use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, Tcgen05A, WgmmaA};
 use crate::codegen::pipeline::Defect;
 use crate::codegen::ratchet::Emitter;
 
@@ -530,12 +530,37 @@ pub(crate) fn emit_smem_desc_step(
     }
 }
 
+/// Builds the 14-bit shifted SMEM base field `((base_reg + extra_reg + base_off) >> 4) & 0x3FFF`
+/// into `dst32`. CTA shared memory on Hopper/Blackwell (`<= 228 KiB < 256 KiB`) keeps
+/// `(addr >> 4) < 0x4000`, so adding any aligned in-tile byte delta `((off - base_off) >> 4)` in
+/// `u32` never carries out of bits `[13:0]`.
+fn emit_smem_desc_field_base(
+    body: &mut Vec<String>,
+    dst32: &str,
+    base_reg: &str,
+    extra_reg: Option<&str>,
+    base_off: u32,
+) {
+    let src32 = match extra_reg {
+        Some(ex) => {
+            body.push(format!("add.u32 {dst32}, {base_reg}, {ex};"));
+            if base_off != 0 {
+                body.push(format!("add.u32 {dst32}, {dst32}, {base_off};"));
+            }
+            dst32
+        }
+        None if base_off != 0 => {
+            body.push(format!("add.u32 {dst32}, {base_reg}, {base_off};"));
+            dst32
+        }
+        None => base_reg,
+    };
+    body.push(format!("shr.u32 {dst32}, {src32}, 4;"));
+    body.push(format!("and.b32 {dst32}, {dst32}, 0x3FFF;"));
+}
+
 /// Builds a 64-bit Hopper/Blackwell SMEM matrix descriptor base once per stage from `base_reg`
 /// (+ optional `extra_reg` + `base_off`), masked to bits `[13:0]` and OR'd with `template`.
-///
-/// CTA shared memory on Hopper/Blackwell (`<= 228 KiB < 256 KiB`) keeps `(addr >> 4) < 0x4000`,
-/// so advancing from this uniform base with [`emit_smem_desc_offset`] (`add.u64`) never carries
-/// into reserved bits `[15:14]` or LBO bits `[29:16]`.
 pub(crate) fn emit_smem_desc_base(
     body: &mut Vec<String>,
     dst64: &str,
@@ -545,39 +570,9 @@ pub(crate) fn emit_smem_desc_base(
     base_off: u32,
     template: u64,
 ) {
-    let src32 = match extra_reg {
-        Some(ex) => {
-            body.push(format!("add.u32 {tmp32}, {base_reg}, {ex};"));
-            if base_off != 0 {
-                body.push(format!("add.u32 {tmp32}, {tmp32}, {base_off};"));
-            }
-            tmp32
-        }
-        None if base_off != 0 => {
-            body.push(format!("add.u32 {tmp32}, {base_reg}, {base_off};"));
-            tmp32
-        }
-        None => base_reg,
-    };
-    emit_smem_desc_pack(body, dst64, &template.to_string(), src32, tmp32, dst64);
-}
-
-/// Returns the 64-bit SMEM descriptor register for `base64 + (delta_bytes >> 4)`, emitting a
-/// single uniform `add.u64` into `dst64` when `delta_bytes > 0` and reusing `base64` directly
-/// when `delta_bytes == 0`.
-pub(crate) fn emit_smem_desc_offset<'a>(
-    body: &mut Vec<String>,
-    dst64: &'a str,
-    base64: &'a str,
-    delta_bytes: u32,
-) -> &'a str {
-    debug_assert!(delta_bytes.is_multiple_of(16));
-    if delta_bytes == 0 {
-        base64
-    } else {
-        body.push(format!("add.u64 {dst64}, {base64}, {};", delta_bytes >> 4));
-        dst64
-    }
+    emit_smem_desc_field_base(body, tmp32, base_reg, extra_reg, base_off);
+    body.push(format!("cvt.u64.u32 {dst64}, {tmp32};"));
+    body.push(format!("or.b64 {dst64}, {dst64}, {template};"));
 }
 
 /// Emits `%r_cwg_a = %r_cwg * stride_bytes` and returns `Some("%r_cwg_a")` only when a Hopper
@@ -622,11 +617,11 @@ pub(crate) fn emit_hopper_consumer_entry(
     a_cwg_reg
 }
 
-/// Builds uniform stage-base descriptors once from `base_reg` (+ optional `a_extra`, e.g.
-/// `%r_cwg_a`), then calls `emit_step(body, idx, da_reg, db_reg)` for every `(a_off, b_off)` pair.
-/// Monotonically non-decreasing operand sequences step `%rd_da`/`%rd_db` in place (`add.u64`)
-/// without holding separate `%rd_da_base`/`%rd_db_base` live across the MMA loop; non-monotonic
-/// multi-panel sequences retain the stage base register and offset from it.
+/// Builds the 14-bit shifted stage-base SMEM fields (`%r_da_base`, `%r_db_base`) once from
+/// `base_reg` (+ optional `a_extra`, e.g. `%r_cwg_a`), then calls `emit_step(body, idx, da, db)`
+/// for every `(a_off, b_off)` pair. Each distinct offset adds `(off - base) >> 4` independently
+/// in `u32` before `cvt.u64.u32` + `or.b64` with the constant descriptor template — avoiding any
+/// serialized 64-bit `add.u64` carry chain (`IADD3.X`) across tight Hopper/Blackwell MMA loops.
 pub(crate) fn emit_smem_desc_steps(
     body: &mut Vec<String>,
     base_reg: &str,
@@ -635,49 +630,38 @@ pub(crate) fn emit_smem_desc_steps(
     offsets: &[(u32, u32)],
     mut emit_step: impl FnMut(&mut Vec<String>, u32, &str, &str),
 ) {
-    let a_mono = offsets.windows(2).all(|w| w[1].0 >= w[0].0);
-    let b_mono = offsets.windows(2).all(|w| w[1].1 >= w[0].1);
     let a_base = offsets.iter().map(|&(a, _)| a).min().unwrap_or(0);
     let b_base = offsets.iter().map(|&(_, b)| b).min().unwrap_or(0);
-    let a_reg_base = if a_mono { "%rd_da" } else { "%rd_da_base" };
-    let b_reg_base = if b_mono { "%rd_db" } else { "%rd_db_base" };
-    emit_smem_desc_base(body, a_reg_base, "%r_da", base_reg, a_extra, a_base, templates.0);
-    emit_smem_desc_base(body, b_reg_base, "%r_db", base_reg, None, b_base, templates.1);
-    let (mut cur_a, mut cur_b) = (a_base, b_base);
-    let (mut prev_da, mut prev_db) = (None, None);
-    let step_desc = |body: &mut Vec<String>,
-                     mono: bool,
+    emit_smem_desc_field_base(body, "%r_da_base", base_reg, a_extra, a_base);
+    emit_smem_desc_field_base(body, "%r_db_base", base_reg, None, b_base);
+    let (mut prev_a, mut prev_b) = (None, None);
+    let emit_desc = |body: &mut Vec<String>,
                      off: u32,
                      base: u32,
-                     cur: &mut u32,
                      prev: &mut Option<u32>,
-                     reg: &'static str,
-                     base_reg: &'static str|
-     -> &'static str {
-        if mono {
-            let step = off - *cur;
-            if step != 0 {
-                *cur = off;
-                emit_smem_desc_offset(body, reg, reg, step)
-            } else {
-                reg
-            }
-        } else {
-            let delta = off - base;
-            if delta == 0 {
-                base_reg
-            } else if *prev == Some(delta) {
-                reg
-            } else {
-                *prev = Some(delta);
-                emit_smem_desc_offset(body, reg, base_reg, delta)
-            }
+                     base_u32: &str,
+                     tmp_u32: &str,
+                     dst_u64: &str,
+                     template: u64| {
+        if *prev == Some(off) {
+            return;
         }
+        *prev = Some(off);
+        debug_assert!(off >= base && (off - base).is_multiple_of(16));
+        let delta = (off - base) >> 4;
+        let src32 = if delta == 0 {
+            base_u32
+        } else {
+            body.push(format!("add.u32 {tmp_u32}, {base_u32}, {delta};"));
+            tmp_u32
+        };
+        body.push(format!("cvt.u64.u32 {dst_u64}, {src32};"));
+        body.push(format!("or.b64 {dst_u64}, {dst_u64}, {template};"));
     };
     for (idx, &(a_off, b_off)) in offsets.iter().enumerate() {
-        let da = step_desc(body, a_mono, a_off, a_base, &mut cur_a, &mut prev_da, "%rd_da", "%rd_da_base");
-        let db = step_desc(body, b_mono, b_off, b_base, &mut cur_b, &mut prev_db, "%rd_db", "%rd_db_base");
-        emit_step(body, idx as u32, da, db);
+        emit_desc(body, a_off, a_base, &mut prev_a, "%r_da_base", "%r_da", "%rd_da", templates.0);
+        emit_desc(body, b_off, b_base, &mut prev_b, "%r_db_base", "%r_db", "%rd_db", templates.1);
+        emit_step(body, idx as u32, "%rd_da", "%rd_db");
     }
 }
 
@@ -1111,7 +1095,347 @@ fn check_kernel(kernel: &PtxKernel) -> Result<(), String> {
     if !stores_globally {
         return Err("no global store, so ptxas would discard the whole body".into());
     }
-    check_register_budget_paths(stmts, &labels)
+    check_setmaxnreg_directives(kernel, stmts)?;
+    check_register_budget_paths(stmts, &labels)?;
+    check_wgmma_accumulators(stmts)?;
+    check_smem_desc_hygiene(stmts)?;
+    check_wgmma_async_hazards(stmts)
+}
+
+/// A kernel using `setmaxnreg.{inc,dec}` must declare explicit CTA thread bounds and
+/// `.minnctapersm` so the entry register pool is determined and `setmaxnreg` is not dropped.
+fn check_setmaxnreg_directives(kernel: &PtxKernel, stmts: &[PtxStmt]) -> Result<(), String> {
+    let uses_setmaxnreg = stmts
+        .iter()
+        .any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { .. }, .. }));
+    if !uses_setmaxnreg {
+        return Ok(());
+    }
+    let has_threads = kernel.directives.reqntid.is_some() || kernel.directives.maxntid.is_some();
+    if !has_threads || kernel.directives.minnctapersm.is_none() {
+        return Err(
+            "kernel using setmaxnreg must declare thread bounds (.reqntid/.maxntid) and .minnctapersm".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Every `wgmma.mma_async` accumulator tuple must be either identical to or strictly disjoint from
+/// every other `wgmma.mma_async` accumulator tuple in the kernel, and disjoint from its own
+/// register-A operand, so register allocation keeps tensor pipelines unserialized.
+fn check_wgmma_accumulators(stmts: &[PtxStmt]) -> Result<(), String> {
+    let mut owner: std::collections::HashMap<&str, &[Reg]> = std::collections::HashMap::new();
+    for stmt in stmts {
+        let PtxStmt::Op { inst: PtxInst::WgmmaMma { acc, a, .. }, .. } = stmt else {
+            continue;
+        };
+        if let WgmmaA::Regs(a_regs) = a {
+            for reg in a_regs {
+                if acc.contains(reg) {
+                    return Err(format!(
+                        "wgmma.mma_async register operand `{reg}` overlaps its own accumulator tuple"
+                    ));
+                }
+            }
+        }
+        for reg in acc {
+            match owner.get(reg.as_str()) {
+                Some(&prev) if prev != acc.as_slice() => {
+                    return Err(format!(
+                        "wgmma.mma_async accumulator register `{reg}` overlaps incompatible tuple widths ({} vs {}); use disjoint virtual register banks",
+                        prev.len(),
+                        acc.len(),
+                    ));
+                }
+                None => {
+                    owner.insert(reg.as_str(), acc.as_slice());
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects unpacking (`shr.u64`, `cvt.u32.u64`, `Unpack`) or tuple-packing (`Pack`) of 64-bit
+/// SMEM matrix descriptors consumed by `wgmma.mma_async` or `tcgen05.mma`: descriptors must stay
+/// 64-bit uniform (`add.u64` from `emit_smem_desc_base`/`emit_smem_desc_step`).
+fn check_smem_desc_hygiene(stmts: &[PtxStmt]) -> Result<(), String> {
+    let mut descs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for stmt in stmts {
+        let PtxStmt::Op { inst, .. } = stmt else {
+            continue;
+        };
+        match inst {
+            PtxInst::WgmmaMma { a, b, .. } => {
+                if let WgmmaA::Desc(r) = a {
+                    descs.insert(r.as_str());
+                }
+                descs.insert(b.as_str());
+            }
+            PtxInst::Tcgen05Mma { a, b, .. } => {
+                if let Tcgen05A::Desc(r) = a {
+                    descs.insert(r.as_str());
+                }
+                descs.insert(b.as_str());
+            }
+            _ => {}
+        }
+    }
+    if descs.is_empty() {
+        return Ok(());
+    }
+    for stmt in stmts {
+        let PtxStmt::Op { inst, .. } = stmt else {
+            continue;
+        };
+        match inst {
+            PtxInst::Pack { dst, .. } if descs.contains(dst.as_str()) => {
+                return Err(format!(
+                    "SMEM matrix descriptor `{dst}` is repacked via `{stmt}`; step descriptors with uniform add.u64"
+                ));
+            }
+            PtxInst::Unpack { src, .. } if descs.contains(src.as_str()) => {
+                return Err(format!(
+                    "SMEM matrix descriptor `{src}` is unpacked via `{stmt}`; step descriptors with uniform add.u64"
+                ));
+            }
+            PtxInst::Scalar { op: ScalarOp::ShrU64 | ScalarOp::CvtU32U64, srcs, .. } => {
+                if let Some(Operand::Reg(src)) = srcs.first()
+                    && descs.contains(src.as_str())
+                {
+                    return Err(format!(
+                        "SMEM matrix descriptor `{src}` is unpacked via `{stmt}`; step descriptors with uniform add.u64"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// CFG dataflow check for `wgmma.mma_async` / `wgmma.commit_group` / `wgmma.wait_group`:
+/// propagates open and committed FIFO WGMMA groups across typed CFG edges (labels, fallthrough,
+/// guarded and unguarded branches), joining incoming committed queues from the newest end so
+/// `wgmma.wait_group N` preserves exact soundness across diamonds and loops. Rejects any
+/// non-WGMMA read or write of an in-flight accumulator or register-A operand, and any cross-role
+/// WGMMA overlap between in-flight accumulators and register-A operands, before a matching wait.
+fn check_wgmma_async_hazards<'a>(stmts: &'a [PtxStmt]) -> Result<(), String> {
+    use std::collections::{BTreeSet, HashMap, VecDeque};
+
+    if !stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::WgmmaMma { .. }, .. })) {
+        return Ok(());
+    }
+
+    // Track exact slots for the `max_wait` newest committed groups plus 1 summary bucket for all
+    // older groups: exact for every `wgmma.wait_group N` present in `stmts` with a finite lattice.
+    let max_wait = stmts
+        .iter()
+        .filter_map(|s| match s {
+            PtxStmt::Op { inst: PtxInst::WgmmaWait { pending }, .. } => Some(*pending as usize),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let queue_cap = max_wait.saturating_add(1);
+
+    #[derive(Clone, Default, PartialEq, Eq)]
+    struct WgmmaState<'a> {
+        open_acc: BTreeSet<&'a str>,
+        open_a: BTreeSet<&'a str>,
+        /// Committed FIFO groups, oldest at index 0 and newest at the back.
+        committed: Vec<(BTreeSet<&'a str>, BTreeSet<&'a str>)>,
+    }
+
+    impl<'a> WgmmaState<'a> {
+        fn is_empty(&self) -> bool {
+            self.open_acc.is_empty()
+                && self.open_a.is_empty()
+                && self.committed.iter().all(|(c_acc, c_a)| c_acc.is_empty() && c_a.is_empty())
+        }
+
+        fn has_acc(&self, reg: &str) -> bool {
+            self.open_acc.contains(reg) || self.committed.iter().any(|(c_acc, _)| c_acc.contains(reg))
+        }
+
+        fn has_a(&self, reg: &str) -> bool {
+            self.open_a.contains(reg) || self.committed.iter().any(|(_, c_a)| c_a.contains(reg))
+        }
+
+        /// Joins `other` into `self`, aligning `committed` queues from the newest (back) slot so
+        /// `wgmma.wait_group N` drains every group older than the `N` newest on all incoming paths.
+        fn join_from(&mut self, other: &Self) -> bool {
+            let mut changed = false;
+            for &r in &other.open_acc {
+                changed |= self.open_acc.insert(r);
+            }
+            for &r in &other.open_a {
+                changed |= self.open_a.insert(r);
+            }
+            let target_len = self.committed.len().max(other.committed.len());
+            if self.committed.len() < target_len {
+                let pad = target_len - self.committed.len();
+                let mut padded = vec![(BTreeSet::new(), BTreeSet::new()); pad];
+                padded.append(&mut self.committed);
+                self.committed = padded;
+                changed = true;
+            }
+            let self_len = self.committed.len();
+            let other_len = other.committed.len();
+            for k in 0..other_len {
+                let dst = &mut self.committed[self_len - 1 - k];
+                let src = &other.committed[other_len - 1 - k];
+                for &r in &src.0 {
+                    changed |= dst.0.insert(r);
+                }
+                for &r in &src.1 {
+                    changed |= dst.1.insert(r);
+                }
+            }
+            changed
+        }
+
+        fn commit(&mut self, queue_cap: usize) {
+            let group = (std::mem::take(&mut self.open_acc), std::mem::take(&mut self.open_a));
+            self.committed.push(group);
+            if self.committed.len() > queue_cap {
+                let (old_acc, old_a) = self.committed.remove(0);
+                self.committed[0].0.extend(old_acc);
+                self.committed[0].1.extend(old_a);
+            }
+        }
+
+        fn wait(&mut self, pending: usize) {
+            if self.committed.len() > pending {
+                self.committed.drain(..self.committed.len() - pending);
+            }
+        }
+        fn check_not_in_flight(&self, stmt: &PtxStmt, reg: &str) -> Result<(), String> {
+            if self.has_acc(reg) {
+                return Err(format!(
+                    "`{stmt}` accesses in-flight WGMMA accumulator `{reg}` before wgmma.wait_group"
+                ));
+            }
+            if self.has_a(reg) {
+                return Err(format!(
+                    "`{stmt}` accesses in-flight WGMMA register-A operand `{reg}` before wgmma.wait_group"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let mut labels: HashMap<&str, usize> = HashMap::new();
+    for (pc, stmt) in stmts.iter().enumerate() {
+        if let PtxStmt::Label(name) = stmt {
+            labels.insert(name.as_str(), pc);
+        }
+    }
+
+    let mut in_states: Vec<Option<WgmmaState<'a>>> = vec![None; stmts.len()];
+    let mut in_queue = vec![false; stmts.len()];
+    let mut worklist = VecDeque::new();
+    in_states[0] = Some(WgmmaState::default());
+    in_queue[0] = true;
+    worklist.push_back(0);
+
+    while let Some(pc) = worklist.pop_front() {
+        in_queue[pc] = false;
+        let mut state = in_states[pc].clone().expect("queued pc has entry state");
+        let stmt = &stmts[pc];
+        if let PtxStmt::Op { guard: Some(g), .. } = stmt {
+            state.check_not_in_flight(stmt, g.pred.as_str())?;
+        }
+        match stmt {
+            PtxStmt::Label(_) | PtxStmt::Op { inst: PtxInst::WgmmaFence, .. } => {}
+            PtxStmt::Op { guard: None, inst: PtxInst::WgmmaCommit } => {
+                state.commit(queue_cap);
+            }
+            PtxStmt::Op { guard: Some(_), inst: PtxInst::WgmmaCommit } => {
+                let mut taken = state.clone();
+                taken.commit(queue_cap);
+                state.join_from(&taken);
+            }
+            PtxStmt::Op { guard: None, inst: PtxInst::WgmmaWait { pending } } => {
+                state.wait(*pending as usize);
+            }
+            PtxStmt::Op { guard: Some(_), inst: PtxInst::WgmmaWait { .. } } => {}
+            PtxStmt::Op { inst: PtxInst::WgmmaMma { acc, a, b, .. }, .. } => {
+                for reg in acc {
+                    if state.has_a(reg.as_str()) {
+                        return Err(format!(
+                            "`{stmt}` writes accumulator `{reg}` overlapping in-flight WGMMA register-A operand before wgmma.wait_group"
+                        ));
+                    }
+                }
+                state.check_not_in_flight(stmt, b.as_str())?;
+                match a {
+                    WgmmaA::Desc(desc) => state.check_not_in_flight(stmt, desc.as_str())?,
+                    WgmmaA::Regs(a_regs) => {
+                        for reg in a_regs {
+                            if state.has_acc(reg.as_str()) {
+                                return Err(format!(
+                                    "`{stmt}` reads in-flight WGMMA accumulator `{reg}` as register-A operand before wgmma.wait_group"
+                                ));
+                            }
+                        }
+                        state.open_a.extend(a_regs.iter().map(Reg::as_str));
+                    }
+                }
+                state.open_acc.extend(acc.iter().map(Reg::as_str));
+            }
+            PtxStmt::Op { inst, .. } => {
+                if !state.is_empty() {
+                    let mut err: Option<String> = None;
+                    inst.map_regs(&mut |_access, reg| {
+                        if err.is_none()
+                            && let Err(why) = state.check_not_in_flight(stmt, reg.as_str())
+                        {
+                            err = Some(why);
+                        }
+                    });
+                    if let Some(why) = err {
+                        return Err(why);
+                    }
+                }
+            }
+        }
+
+        let mut push_succ = |succ: usize| {
+            if succ >= stmts.len() {
+                return;
+            }
+            let updated = match &mut in_states[succ] {
+                Some(existing) => existing.join_from(&state),
+                slot @ None => {
+                    *slot = Some(state.clone());
+                    true
+                }
+            };
+            if updated && !in_queue[succ] {
+                in_queue[succ] = true;
+                worklist.push_back(succ);
+            }
+        };
+
+        match stmt {
+            PtxStmt::Op { guard: None, inst: PtxInst::Ret } => {}
+            PtxStmt::Op { guard: None, inst: PtxInst::Bra { target } } => {
+                if let Some(&dst) = labels.get(target.as_str()) {
+                    push_succ(dst);
+                }
+            }
+            PtxStmt::Op { guard: Some(_), inst: PtxInst::Bra { target } } => {
+                push_succ(pc + 1);
+                if let Some(&dst) = labels.get(target.as_str()) {
+                    push_succ(dst);
+                }
+            }
+            _ => push_succ(pc + 1),
+        }
+    }
+    Ok(())
 }
 
 /// `ptxas` drops a `setmaxnreg.inc` whose path rejoins one that ran `setmaxnreg.dec` (C7507).
@@ -1201,34 +1525,114 @@ mod tests {
 
     #[test]
     fn static_audit_rejects_what_ptxas_would_misread() {
-        let audit = |body: &[&str]| {
+        let audit_with = |directives: KernelDirectives, body: &[&str]| {
             audit_kernel_ir(&PtxKernel {
                 name: "k".into(),
                 params: vec![PtxParam {
                     name: "out".into(),
                     kind: PtxParamKind::Scalar(PtxType::U64),
                 }],
-                directives: KernelDirectives::default(),
+                directives,
                 extern_shared_sym: Some("smem".into()),
                 reg_decls: vec![
                     PtxRegDecl::named(PtxType::Pred, &["%p0"]),
-                    PtxRegDecl::named(PtxType::U64, &["%rd0"]),
-                    PtxRegDecl::named(PtxType::F32, &["%f0"]),
-                    PtxRegDecl::bank(PtxType::U32, "%r", 2),
+                    PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2"]),
+                    PtxRegDecl::bank(PtxType::F32, "%f", 8),
+                    PtxRegDecl::bank(PtxType::U32, "%r", 6),
                 ],
                 body: body.iter().map(|line| (*line).to_string()).collect::<Vec<_>>().into(),
             })
+        };
+        let audit = |body: &[&str]| audit_with(KernelDirectives::default(), body);
+        let ws_dirs = KernelDirectives {
+            maxntid: Some([256, 1, 1]),
+            minnctapersm: Some(1),
+            ..KernelDirectives::default()
         };
         let store = "st.global.u64 [%rd0], %rd0;";
         let split = "ld.param.u64 %rd0, [out]; setp.eq.u64 %p0, %rd0, 0; @%p0 bra L_PROD;";
         let consumer = "setmaxnreg.inc.sync.aligned.u32 232; st.global.u64 [%rd0], %rd0;";
         let producer = "L_PROD: setmaxnreg.dec.sync.aligned.u32 40;";
         assert_eq!(audit(&["mov.u64 %rd0, smem;", store, "ret;"]), Ok(()));
-        assert_eq!(audit(&[split, consumer, "ret;", producer, "ret;"]), Ok(()));
+        assert_eq!(audit_with(ws_dirs.clone(), &[split, consumer, "ret;", producer, "ret;"]), Ok(()));
+        // Positive controls: disjoint multi-width WGMMA tuples and pipelined `wait_group 1`
+        // draining group 0 while group 1 stays live.
+        let mma_g0 = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, %rd1, %rd2, 1, 1, 1, 0, 0;";
+        let mma_g1 = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, %rd1, %rd2, 1, 1, 1, 0, 0;";
+        let mma_wide = "wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7}, %rd1, %rd2, 1, 1, 1, 0, 0;";
+        let mma_rs = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, %rd2, 1, 1, 1, 0;";
+        let mma_read_acc = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, {%f0, %f1, %f2, %f3}, %rd2, 1, 1, 1, 0;";
+        let mma_overwrite_a = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%r0, %r1, %r2, %r3}, %rd1, %rd2, 1, 1, 1, 0, 0;";
+        let commit = "wgmma.commit_group.sync.aligned;";
+        let wait0 = "wgmma.wait_group.sync.aligned 0;";
+        let wait1 = "wgmma.wait_group.sync.aligned 1;";
+        let wgmma_case = |ops: &[&'static str]| -> Vec<&'static str> {
+            let mut v = Vec::with_capacity(ops.len() + 3);
+            v.push("wgmma.fence.sync.aligned;");
+            v.extend_from_slice(ops);
+            v.push(store);
+            v.push("ret;");
+            v
+        };
+        assert_eq!(
+            audit(&wgmma_case(&[
+                mma_g0,
+                commit,
+                "add.u64 %rd1, %rd1, 2;",
+                mma_g1,
+                commit,
+                wait1,
+                "add.f32 %f0, %f0, %f1;",
+                wait0,
+                "add.f32 %f4, %f4, %f5;",
+            ])),
+            Ok(()),
+        );
+        // Empty `wgmma.commit_group` still enters the pending-group FIFO, so `wait_group 1`
+        // drains `mma_g0` while the empty trailing group remains pending.
+        assert_eq!(
+            audit(&wgmma_case(&[mma_g0, commit, commit, wait1, "add.f32 %f0, %f0, %f1;", wait0])),
+            Ok(()),
+        );
+        // CFG join witness matching Hopper overlapped causal GQA (`L_H_SCORED`): QK (`mma_g0`)
+        // drains on both edges while PV (`mma_g1` on `%f4..%f7` / `%r0..%r3`) stays pending across
+        // the join; reading QK (`%f0`) at `L_SCORED` is legal, and reading PV (`%f4`) is legal only
+        // after `wait_group 0`.
+        let mma_pv = "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, {%r0, %r1, %r2, %r3}, %rd2, 1, 1, 1, 0;";
+        let overlapped_join = |post_join_wait: bool| -> Vec<&'static str> {
+            let mut ops = vec![
+                mma_g0,
+                commit,
+                "@%p0 bra L_SCORES_ONLY;",
+                mma_pv,
+                commit,
+                wait1,
+                "bra L_SCORED;",
+                "L_SCORES_ONLY:",
+                wait0,
+                "L_SCORED:",
+                "add.f32 %f0, %f0, %f1;",
+            ];
+            if post_join_wait {
+                ops.push(wait0);
+            }
+            ops.push("add.f32 %f4, %f4, %f5;");
+            wgmma_case(&ops)
+        };
+        assert_eq!(audit(&overlapped_join(true)), Ok(()));
+        // Missing `.minnctapersm` on `setmaxnreg` must be rejected.
+        assert!(audit(&[split, consumer, "ret;", producer, "ret;"]).is_err());
+        assert!(
+            audit_with(
+                KernelDirectives { maxntid: Some([256, 1, 1]), ..KernelDirectives::default() },
+                &[split, consumer, "ret;", producer, "ret;"],
+            )
+            .is_err()
+        );
         for (defect, body) in [
             ("undeclared parameter", vec!["ld.param.u64 %rd0, [missing];", store, "ret;"]),
             ("undeclared symbol", vec!["mov.u64 %rd0, missing;", store, "ret;"]),
-            ("undeclared register", vec!["mov.u32 %r2, 0;", store, "ret;"]),
+            ("undeclared register", vec!["mov.u32 %r6, 0;", store, "ret;"]),
             ("undeclared guard", vec!["@%p1 bra L; L:", store, "ret;"]),
             ("undefined label", vec![store, "bra L_MISSING;"]),
             ("duplicate label", vec!["L: L:", store, "ret;"]),
@@ -1238,11 +1642,78 @@ mod tests {
                 "shfl.sync.bfly.b32 %f0, %f0, 1, 31, 0xffffffff;", store, "ret;",
             ]),
             ("no global store", vec!["mov.u32 %r0, 0;", "ret;"]),
-            ("register budgets rejoin", vec![split, consumer, producer, "ret;"]),
             ("untyped statement", vec!["membar.cta;", store, "ret;"]),
+            ("overlapping WGMMA accumulator tuple widths", wgmma_case(&[
+                mma_g0, commit, wait0, mma_wide, commit, wait0,
+            ])),
+            ("SMEM descriptor unpacked via cvt.u32.u64", vec![
+                "cvt.u32.u64 %r0, %rd1;", mma_g0, commit, wait0, store, "ret;",
+            ]),
+            ("SMEM descriptor unpacked via mov.b64 tuple", vec![
+                "mov.b64 {%r0, %r1}, %rd1;", mma_g0, commit, wait0, store, "ret;",
+            ]),
+            ("in-flight WGMMA accumulator read before wait_group", wgmma_case(&[
+                mma_g0, commit, "add.f32 %f0, %f0, %f1;", wait0,
+            ])),
+            ("in-flight WGMMA group 1 accumulator read after wait_group 1", wgmma_case(&[
+                mma_g0, commit, mma_g1, commit, wait1, "add.f32 %f4, %f4, %f5;", wait0,
+            ])),
+            ("in-flight WGMMA register-A operand overwritten before wait_group", wgmma_case(&[
+                mma_rs, "mov.u32 %r0, 0;", commit, wait0,
+            ])),
+            ("in-flight WGMMA register-A operand read before wait_group", wgmma_case(&[
+                mma_rs, commit, "mov.u32 %r4, %r0;", wait0,
+            ])),
+            ("later WGMMA accumulator overwrites in-flight register-A operand", wgmma_case(&[
+                mma_rs, commit, mma_overwrite_a, commit, wait0,
+            ])),
+            ("later WGMMA register-A reads in-flight accumulator", wgmma_case(&[
+                mma_g0, commit, mma_read_acc, commit, wait0,
+            ])),
+            ("missing wait_group across CFG join leaves PV accumulator in flight", overlapped_join(false)),
         ] {
             assert!(audit(&body).is_err(), "{defect}");
         }
+        // Directly exercise `check_wgmma_async_hazards` on CFG branch-around-wait, loop back-edge,
+        // and Hopper overlapped-join fixtures so an earlier pass cannot mask dataflow behavior.
+        let parse_stmts = |ops: &[&str]| crate::codegen::inst::parse_ptx_body(ops).expect("valid PTX body");
+        assert_eq!(check_wgmma_async_hazards(&parse_stmts(&overlapped_join(true))), Ok(()));
+        for (defect, body) in [
+            ("branch skipping wait_group leaves accumulator in flight at join", wgmma_case(&[
+                mma_g0,
+                commit,
+                "@%p0 bra L_SKIP_WAIT;",
+                wait0,
+                "L_SKIP_WAIT:",
+                "add.f32 %f0, %f0, %f1;",
+                wait0,
+            ])),
+            ("loop back-edge reaches accumulator read while WGMMA is still in flight", wgmma_case(&[
+                "L_LOOP:",
+                "add.f32 %f0, %f0, %f1;",
+                mma_g0,
+                commit,
+                "@%p0 bra L_LOOP;",
+                wait0,
+            ])),
+            ("missing wait_group across CFG join leaves PV accumulator in flight", overlapped_join(false)),
+            ("missing wait_group 1 before CFG join leaves QK accumulator in flight", wgmma_case(&[
+                mma_g0,
+                commit,
+                "@%p0 bra L_SCORES_ONLY;",
+                mma_pv,
+                commit,
+                "bra L_SCORED;",
+                "L_SCORES_ONLY:",
+                wait0,
+                "L_SCORED:",
+                "add.f32 %f0, %f0, %f1;",
+                wait0,
+            ])),
+        ] {
+            assert!(check_wgmma_async_hazards(&parse_stmts(&body)).is_err(), "{defect}");
+        }
+        assert!(audit_with(ws_dirs, &[split, consumer, producer, "ret;"]).is_err(), "register budgets rejoin");
     }
 }
 

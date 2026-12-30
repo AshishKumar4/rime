@@ -70,6 +70,9 @@ pub struct Program {
     pub partitions: u32,
     /// Where values were made, of those the program says it of.
     pub origins: BTreeMap<Value, Origin>,
+    /// Values produced by operations marked `mhlo.frontend_attributes = {rime_no_fusion = "1"}`
+    /// (forced portable; excluded from native-kernel fusion and tensor-core absorption).
+    pub no_fusion: BTreeSet<Value>,
     /// The bytes a second that each way of the links between devices along an axis carries, where the program says it
     /// (`rime.links`, by its meshes' names of axes), as its caller measured them.
     pub links: Vec<(Vec<u32>, f64)>,
@@ -181,6 +184,11 @@ impl Program {
             }
         }
         if saw_name { RematState::Original } else { RematState::Missing }
+    }
+
+    /// Whether `node` carries `mhlo.frontend_attributes = {rime_no_fusion = "1"}`.
+    pub(crate) fn is_no_fusion(&self, node: &Node) -> bool {
+        !self.no_fusion.is_empty() && node.results.iter().any(|v| self.no_fusion.contains(v))
     }
 }
 
@@ -332,8 +340,46 @@ pub enum Op {
     /// Its first result, received from the host on `channel` after its operand, a token; its second is a token after
     /// that.
     Recv { channel: i64 },
+    /// An external custom call (`stablehlo.custom_call`), either typed XLA FFI (`api_version == 4`)
+    /// or legacy untyped (`api_version <= 3`).
+    CustomCall(Box<CustomCall>),
     /// Something this crate has no meaning for.
     Unknown(String),
+}
+
+/// An external custom call (`stablehlo.custom_call`), carrying its target name, API version,
+/// side-effect flag, typed FFI attributes or legacy opaque payload, token flags, and aliases.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CustomCall {
+    pub target: String,
+    pub api_version: u32,
+    pub has_side_effect: bool,
+    pub config: CustomConfig,
+    /// Whether each operand is a `!stablehlo.token` (distinguished from `pred[0]`).
+    pub operand_tokens: Vec<bool>,
+    /// Whether each result is a `!stablehlo.token` (distinguished from `pred[0]`).
+    pub result_tokens: Vec<bool>,
+    /// `(result_index, operand_index)` pairs from `output_operand_aliases`.
+    pub aliases: Vec<(usize, usize)>,
+}
+
+/// Configuration attached to a [`CustomCall`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CustomConfig {
+    /// Legacy opaque byte payload (`api_version <= 3`).
+    Opaque(Vec<u8>),
+    /// Typed XLA FFI attribute dictionary (`api_version == 4`), sorted by name.
+    Attrs(Vec<(String, FfiAttr)>),
+}
+
+/// One typed attribute inside an XLA FFI call's `backend_config` dictionary.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FfiAttr {
+    Scalar { element: Element, bytes: Vec<u8> },
+    Array { element: Element, count: usize, bytes: Vec<u8> },
+    String(String),
+    /// Nested dictionary, sorted by name.
+    Dict(Vec<(String, FfiAttr)>),
 }
 
 /// Each group takes a consecutive range of rows. A forward product reads
@@ -531,6 +577,7 @@ impl Program {
             replicas: self.replicas,
             partitions: self.partitions,
             origins: BTreeMap::new(),
+            no_fusion: BTreeSet::new(),
             links: self.links.clone(),
         }
     }
@@ -562,6 +609,8 @@ struct Builder {
     defined: Vec<OpId>,
     /// Where the values made so far were made.
     origins: BTreeMap<Value, Origin>,
+    /// Values marked `rime_no_fusion = "1"` on their defining op.
+    no_fusion: BTreeSet<Value>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -582,8 +631,9 @@ impl Builder {
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
         let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
+        let no_fusion = BTreeSet::new();
         let (replicas, partitions) = (1, 1);
-        Self { module, shapes, known, symbols, defined, origins, values, bodies, open, splats, meshes, replicas, partitions }
+        Self { module, shapes, known, symbols, defined, origins, no_fusion, values, bodies, open, splats, meshes, replicas, partitions }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -638,6 +688,7 @@ impl Builder {
             main,
             bodies: self.bodies,
             origins: self.origins,
+            no_fusion: self.no_fusion,
             links,
         };
         own_constants(&mut program);
@@ -708,10 +759,33 @@ impl Builder {
         }
     }
 
+    fn dense_array_ints(&self, ty: TypeId, bytes: &[u8]) -> Option<Vec<i64>> {
+        let Type::Element(name) = &self.module.types[ty] else {
+            return None;
+        };
+        let width = crate::read::element_bits(name).filter(|b| *b <= 64)?.div_ceil(8) as usize;
+        if name.contains('f') || !bytes.len().is_multiple_of(width) {
+            return None;
+        }
+        let signed = name.starts_with(['i', 's']) && name != "i1";
+        let unused = 64 - 8 * width as u32;
+        Some(
+            bytes
+                .chunks_exact(width)
+                .map(|chunk| {
+                    let mut word = [0u8; 8];
+                    word[..width].copy_from_slice(chunk);
+                    let raw = u64::from_le_bytes(word);
+                    if signed { (raw as i64) << unused >> unused } else { raw as i64 }
+                })
+                .collect(),
+        )
+    }
+
     /// The integers an attribute lists, however it does.
     fn listed(&self, attr: AttrId) -> Option<Vec<i64>> {
         match &self.module.attrs[attr] {
-            Attr::Integers(items) => Some(items.clone()),
+            Attr::DenseArray { ty, bytes } => self.dense_array_ints(*ty, bytes),
             Attr::Array(items) => {
                 let item = |attr: &AttrId| match &self.module.attrs[*attr] {
                     Attr::Integer { value, .. } => Some(*value),
@@ -723,10 +797,7 @@ impl Builder {
                 let Type::Tensor { dims, element, .. } = &self.module.types[dense.ty] else {
                     return None;
                 };
-                let Type::Element(name) = &self.module.types[*element] else {
-                    return None;
-                };
-                let element = Element::from_name(name).filter(|element| element.class() == Class::Signed)?;
+                let element = self.attr_element(*element).filter(|e| e.class() == Class::Signed)?;
                 let read = |bytes| Number::read(element, bytes).int();
                 let mut items: Vec<i64> = dense.bytes.chunks_exact(element.bytes()).map(read).collect();
                 if let ([one], true) = (&items[..], dense.splat) {
@@ -930,7 +1001,23 @@ impl Builder {
         if origin != Origin::default() {
             self.origins.extend(results.iter().map(|value| (*value, origin.clone())));
         }
+        if self.is_no_fusion(op) {
+            self.no_fusion.extend(results.iter().copied());
+        }
         Ok(Node { op: found, operands, results, captures: Vec::new() })
+    }
+
+    fn frontend_attrs(&self, op: OpId) -> &[(String, AttrId)] {
+        match self.attr(op, "mhlo.frontend_attributes").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Dict(items)) => items,
+            _ => &[],
+        }
+    }
+
+    /// Whether `op` carries Dew's forced-portable opt-out `mhlo.frontend_attributes = {rime_no_fusion = "1"}`.
+    fn is_no_fusion(&self, op: OpId) -> bool {
+        field(self.frontend_attrs(op), "rime_no_fusion")
+            .is_some_and(|attr| matches!(&self.module.attrs[attr], Attr::String(value) if value == "1"))
     }
 
     /// Where `op` was made, as its location says, and the names `checkpoint_name` gave it, which JAX writes among XLA's
@@ -939,12 +1026,9 @@ impl Builder {
         let at = self.module.ops[op].location;
         let name = at.and_then(|at| self.module.location_name(at)).map(str::to_owned);
         let source = at.and_then(|at| self.module.location_source(at)).map(|(file, line)| (file.to_owned(), line));
-        let annotations = match self.attr(op, "mhlo.frontend_attributes").map(|attr| &self.module.attrs[attr]) {
-            Some(Attr::Dict(items)) => items.iter().map(|(key, _)| key.as_str()).collect(),
-            _ => Vec::new(),
-        };
         let checkpoint = |key: &str| key.strip_prefix("checkpoint_name.")?.split_once('.').map(|(_, name)| name.to_owned());
-        Origin { name, source, names: annotations.into_iter().filter_map(checkpoint).collect() }
+        let names = self.frontend_attrs(op).iter().filter_map(|(key, _)| checkpoint(key)).collect();
+        Origin { name, source, names }
     }
 
     /// `node`, which `op` was read as, or where that is others put together, those.
@@ -1269,6 +1353,16 @@ impl Builder {
                 }
             }
         }
+        if let Some(nodes) = &done && self.is_no_fusion(op) {
+            for inner in nodes {
+                self.no_fusion.extend(inner.results.iter().copied());
+            }
+            for body in &self.bodies[known_bodies..] {
+                for inner in &body.nodes {
+                    self.no_fusion.extend(inner.results.iter().copied());
+                }
+            }
+        }
         // What is in between may be larger than what goes in and comes out.
         self.values[known..].iter().try_for_each(Shape::check)?;
         Ok(done.unwrap_or_else(|| vec![node]))
@@ -1298,7 +1392,9 @@ impl Builder {
     /// The truth values that an attribute lists, or `count` where it has one for all.
     fn truths(&self, attr: AttrId, count: usize) -> Option<Vec<bool>> {
         match &self.module.attrs[attr] {
-            Attr::Integers(items) => Some(items.iter().map(|item| *item != 0).collect()),
+            Attr::DenseArray { ty, bytes } => {
+                self.dense_array_ints(*ty, bytes).map(|items| items.into_iter().map(|item| item != 0).collect())
+            }
             Attr::Array(items) => {
                 let truth = |item: &AttrId| match &self.module.attrs[*item] {
                     Attr::Bool(truth) => Some(*truth),
@@ -1615,15 +1711,31 @@ impl Builder {
             ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
                 return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
             }
-            ("custom_call", _, _) => {
+            ("custom_call", _, _)
+                if {
+                    let target = self.text(op, "call_target_name")?;
+                    target.starts_with("xla.sdy.")
+                        || matches!(
+                            target.as_str(),
+                            "SPMDFullToShardShape"
+                                | "SPMDShardToFullShape"
+                                | "Qr"
+                                | "Eigh"
+                                | "ProductOfElementaryHouseholderReflectors"
+                        )
+                } =>
+            {
                 return Ok(Op::Unknown(format!("{name} to {}", self.text(op, "call_target_name")?)));
+            }
+            ("custom_call", _, _) => {
+                return self.custom_call(op, ins, outs);
             }
             ("composite", _, _) => {
                 let function = self.function_of(op, "decomposition")?;
                 let name = self.text(op, "name")?;
                 let version = self.attr(op, "version").map_or(Ok(0), |_| self.integer(op, "version"))?;
                 let version = u32::try_from(version).or_else(|_| self.unfit(op, "version"))?;
-                if name == "chlo.ragged_dot" && version == 1 && let Some(kind) = self.grouped(op, ins, outs) {
+                if name == "chlo.ragged_dot" && version == 1 && !self.is_no_fusion(op) && let Some(kind) = self.grouped(op, ins, outs) {
                     return Ok(Op::Grouped(kind));
                 }
                 match self.settings(op, &name)? {
@@ -2459,6 +2571,265 @@ impl Builder {
         let groups = self.groups_of(op, name, &|key| field(config, key))?;
         let count = groups.first().map_or(1, |group| group.len() as u64);
         Ok((updates > 0 && updates.is_multiple_of(count)).then_some(Op::Exchange(Exchange { kind: Kind::RaggedAllToAll, groups })))
+    }
+
+    /// Parses an external `stablehlo.custom_call` (typed XLA FFI `api_version = 4` or legacy
+    /// untyped `api_version <= 3`).
+    fn custom_call(&self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
+        let target = self.text(op, "call_target_name")?;
+        if let Some(called) = self.attr(op, "called_computations")
+            && matches!(&self.module.attrs[called], Attr::Array(items) if !items.is_empty())
+        {
+            return Ok(Op::Unknown(format!("stablehlo.custom_call to {target} with called_computations")));
+        }
+        let api_version = match self.attr(op, "api_version").map(|id| &self.module.attrs[id]) {
+            None => 1u32,
+            Some(Attr::Integer { value, .. }) => match *value {
+                0 | 1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                _ => return self.unfit(op, "api_version"),
+            },
+            Some(Attr::Case(name)) => match name.as_str() {
+                "API_VERSION_UNSPECIFIED" | "API_VERSION_ORIGINAL" => 1,
+                "API_VERSION_STATUS_RETURNING" => 2,
+                "API_VERSION_STATUS_RETURNING_UNIFIED" => 3,
+                "API_VERSION_TYPED_FFI" => 4,
+                _ => return self.unfit(op, "api_version"),
+            },
+            _ => return self.unfit(op, "api_version"),
+        };
+        let has_side_effect = matches!(
+            self.attr(op, "has_side_effect").map(|id| &self.module.attrs[id]),
+            Some(Attr::Bool(true))
+        );
+        let operand_tokens: Vec<bool> =
+            self.module.ops[op].operands.iter().map(|&v| !self.is_tensor_value(v)).collect();
+        let result_tokens: Vec<bool> =
+            self.module.ops[op].results.iter().map(|&v| !self.is_tensor_value(v)).collect();
+        let layout_array = |name: &str| -> Result<Option<&[AttrId]>, Error> {
+            let Some(id) = self.attr(op, name) else {
+                return Ok(None);
+            };
+            match &self.module.attrs[id] {
+                Attr::Array(items) => Ok(Some(items.as_slice())),
+                _ => Err(self.unfit::<()>(op, name).unwrap_err()),
+            }
+        };
+        let mut op_layouts = layout_array("operand_layouts")?;
+        let mut res_layouts = layout_array("result_layouts")?;
+        // VHLO encodes absent layouts on `custom_call_v1`/`v2` as paired empty arrays `([], [])`.
+        if matches!((op_layouts, res_layouts), (Some([]), Some([]))) {
+            op_layouts = None;
+            res_layouts = None;
+        }
+        for (attr_name, layouts, shapes, tokens) in [
+            ("operand_layouts", op_layouts, ins, &operand_tokens),
+            ("result_layouts", res_layouts, outs, &result_tokens),
+        ] {
+            if let Some(items) = layouts {
+                if items.len() != shapes.len() {
+                    return self.unfit(op, attr_name);
+                }
+                for ((&item, shape), &is_token) in items.iter().zip(shapes).zip(tokens) {
+                    let Some(order) = self.listed(item) else {
+                        return self.unfit(op, attr_name);
+                    };
+                    if is_token {
+                        if !order.is_empty() {
+                            return self.unfit(op, attr_name);
+                        }
+                    } else if !order.iter().copied().eq((0..shape.dims.len() as i64).rev()) {
+                        return Err(Error::unimplemented(format!(
+                            "stablehlo.custom_call to {target} with non-row-major {attr_name}"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(tilings) = layout_array("result_tilings")?
+            && !tilings.is_empty()
+        {
+            if tilings.len() != outs.len() {
+                return self.unfit(op, "result_tilings");
+            }
+            for &item in tilings {
+                match &self.module.attrs[item] {
+                    Attr::Array(tiles) if tiles.is_empty() => {}
+                    Attr::Array(_) => {
+                        return Err(Error::unimplemented(format!(
+                            "stablehlo.custom_call to {target} with explicit result_tilings"
+                        )));
+                    }
+                    _ => return self.unfit(op, "result_tilings"),
+                }
+            }
+        }
+        let mut aliases = Vec::new();
+        if let Some(id) = self.attr(op, "output_operand_aliases") {
+            let Attr::Array(items) = &self.module.attrs[id] else {
+                return self.unfit(op, "output_operand_aliases");
+            };
+            for &item in items {
+                let Attr::OutputOperandAlias {
+                    output_tuple_indices,
+                    operand_index,
+                    operand_tuple_indices,
+                } = &self.module.attrs[item]
+                else {
+                    return self.unfit(op, "output_operand_aliases");
+                };
+                if !operand_tuple_indices.is_empty() {
+                    return self.unfit(op, "output_operand_aliases");
+                }
+                let res_idx = if output_tuple_indices.is_empty() && outs.len() == 1 {
+                    0usize
+                } else if output_tuple_indices.len() == 1 {
+                    usize::try_from(output_tuple_indices[0]).map_err(|_| {
+                        Error::invalid("negative output_tuple_index in output_operand_aliases")
+                    })?
+                } else {
+                    return self.unfit(op, "output_operand_aliases");
+                };
+                let op_idx = usize::try_from(*operand_index).map_err(|_| {
+                    Error::invalid("negative operand_index in output_operand_aliases")
+                })?;
+                if res_idx >= outs.len()
+                    || op_idx >= ins.len()
+                    || operand_tokens[op_idx]
+                    || result_tokens[res_idx]
+                    || ins[op_idx].bytes() != outs[res_idx].bytes()
+                    || aliases.iter().any(|&(r, o)| r == res_idx || o == op_idx)
+                {
+                    return self.unfit(op, "output_operand_aliases");
+                }
+                aliases.push((res_idx, op_idx));
+            }
+        }
+        let config = if api_version == 4 {
+            let mut attrs = match self.attr(op, "backend_config").map(|id| &self.module.attrs[id]) {
+                None => Vec::new(),
+                Some(Attr::String(s)) if s.is_empty() => Vec::new(),
+                Some(Attr::Dict(fields)) => {
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (k, v) in fields {
+                        out.push((k.clone(), self.ffi_attr(op, *v)?));
+                    }
+                    out
+                }
+                _ => return self.unfit(op, "backend_config"),
+            };
+            attrs.sort_by(|a, b| a.0.cmp(&b.0));
+            CustomConfig::Attrs(attrs)
+        } else {
+            let bytes = match self.attr(op, "backend_config").map(|id| &self.module.attrs[id]) {
+                None => Vec::new(),
+                Some(Attr::String(s)) => s.as_bytes().to_vec(),
+                _ => return self.unfit(op, "backend_config"),
+            };
+            CustomConfig::Opaque(bytes)
+        };
+        Ok(Op::CustomCall(Box::new(CustomCall {
+            target,
+            api_version,
+            has_side_effect,
+            config,
+            operand_tokens,
+            result_tokens,
+            aliases,
+        })))
+    }
+
+    fn attr_element(&self, ty: TypeId) -> Option<Element> {
+        let Type::Element(name) = &self.module.types[ty] else {
+            return None;
+        };
+        if name == "index" {
+            Some(Element::S64)
+        } else {
+            Element::from_name(name)
+        }
+    }
+
+    fn ffi_attr(&self, op: OpId, id: AttrId) -> Result<FfiAttr, Error> {
+        match &self.module.attrs[id] {
+            Attr::Bool(b) => Ok(FfiAttr::Scalar { element: Element::Pred, bytes: vec![u8::from(*b)] }),
+            Attr::Integer { ty, value } => {
+                let Some(element) = self.attr_element(*ty) else {
+                    return self.unfit(op, "backend_config");
+                };
+                let bytes = (*value as u64).to_le_bytes()[..element.bytes()].to_vec();
+                Ok(FfiAttr::Scalar { element, bytes })
+            }
+            Attr::Float { ty, bits } => {
+                let Some(element) = self.attr_element(*ty) else {
+                    return self.unfit(op, "backend_config");
+                };
+                let bytes = bits.to_le_bytes()[..element.bytes()].to_vec();
+                Ok(FfiAttr::Scalar { element, bytes })
+            }
+            Attr::String(s) => Ok(FfiAttr::String(s.clone())),
+            Attr::DenseArray { ty, bytes } => {
+                let Some(element) = self.attr_element(*ty) else {
+                    return self.unfit(op, "backend_config");
+                };
+                let width = element.bytes();
+                if !bytes.len().is_multiple_of(width) {
+                    return self.unfit(op, "backend_config");
+                }
+                Ok(FfiAttr::Array { element, count: bytes.len() / width, bytes: bytes.clone() })
+            }
+            Attr::Dense(dense) => {
+                let Type::Tensor { dims, element: elem_ty, .. } = &self.module.types[dense.ty] else {
+                    return self.unfit(op, "backend_config");
+                };
+                let Some(element) = self.attr_element(*elem_ty) else {
+                    return self.unfit(op, "backend_config");
+                };
+                let count = dims
+                    .iter()
+                    .try_fold(1usize, |n, d| n.checked_mul(usize::try_from((*d)?).ok()?))
+                    .ok_or_else(|| Error::invalid("custom_call dense attribute shape overflows"))?;
+                let bytes = if dense.splat {
+                    let mut expanded = Vec::with_capacity(count * element.bytes());
+                    for _ in 0..count {
+                        expanded.extend_from_slice(&dense.bytes);
+                    }
+                    expanded
+                } else {
+                    dense.bytes.clone()
+                };
+                Ok(FfiAttr::Array { element, count, bytes })
+            }
+            Attr::Array(items) => {
+                let mut converted = Vec::with_capacity(items.len());
+                for &item in items {
+                    converted.push(self.ffi_attr(op, item)?);
+                }
+                let Some(FfiAttr::Scalar { element, .. }) = converted.first() else {
+                    return self.unfit(op, "backend_config");
+                };
+                let element = *element;
+                let mut bytes = Vec::with_capacity(converted.len() * element.bytes());
+                for item in converted {
+                    match item {
+                        FfiAttr::Scalar { element: e, bytes: b } if e == element => bytes.extend_from_slice(&b),
+                        _ => return self.unfit(op, "backend_config"),
+                    }
+                }
+                Ok(FfiAttr::Array { element, count: items.len(), bytes })
+            }
+            Attr::Dict(fields) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    out.push((k.clone(), self.ffi_attr(op, *v)?));
+                }
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(FfiAttr::Dict(out))
+            }
+            _ => self.unfit(op, "backend_config"),
+        }
     }
 
     /// Whether `op` is among replicas, and not among the devices of one.

@@ -2069,6 +2069,143 @@ fn rms_split_gathered_banked_grouped_gmm_swiglu_e2e() {
         assert!(!rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
         compile_admitted_replacement(target, rep);
     }
+
+    // 4. Explicit dense `deterministic=true` survives RMS split + B-transpose/epilogue fusion
+    //    even with global `opts.deterministic=false` (verified under an ungated control so every
+    //    fusion step must fire), while duplicate dense `deterministic=[true, false]` and
+    //    dense-only `deterministic=false` on `rime.grouped_gmm` are declined rather than
+    //    fallen through or laundered.
+    {
+        let ungated = RewriteOptions { use_cost_gate: false, ..opts.clone() };
+        let build_det_graph = |gemm_attrs: Vec<(String, AttrVal)>| {
+            let mut g = Graph::default();
+            let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [4, 256, 512]));
+            let rw = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [512]));
+            let w = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [256, 512]));
+            let res = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [1024, 256]));
+            let (y2d, msq) = add_rms_reshaped(&mut g, x, rw, 4, 256, 512);
+            let wt = add_node(
+                &mut g,
+                Op::Transpose { perm: vec![1, 0] },
+                vec![w],
+                vec![Shape::new(FusionDtype::Bf16, [512, 256])],
+            )[0];
+            let gemm = add_node(
+                &mut g,
+                Op::Composite { name: "rime.gemm".into(), version: 1, attrs: gemm_attrs },
+                vec![y2d, wt],
+                vec![Shape::new(FusionDtype::Bf16, [1024, 256])],
+            )[0];
+            let out = add_node(
+                &mut g,
+                Op::Binary(BinaryOp::Add),
+                vec![gemm, res],
+                vec![Shape::new(FusionDtype::Bf16, [1024, 256])],
+            )[0];
+            g.outputs = vec![out, msq, res];
+            (g, x, rw, w, res, msq, out)
+        };
+        let (g, x, rw, w, res, msq, out) = build_det_graph(vec![
+            ("b_layout".into(), AttrVal::Str("kn".into())),
+            ("deterministic".into(), AttrVal::Bool(true)),
+        ]);
+        let plan = rewrite_graph_admitted(&g, target, &ungated)
+            .expect("explicit deterministic=true dense gemm must fuse cleanly");
+        assert_eq!(
+            plan.replacements.len(),
+            2,
+            "expected stats_only row_norm_fwd + fused rime.gemm: {:?}",
+            plan.replacements,
+        );
+        let norm_rep = plan
+            .replacements
+            .iter()
+            .find(|r| r.composite_name == "rime.row_norm_fwd")
+            .expect("expected stats_only rime.row_norm_fwd");
+        assert!(
+            norm_rep
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())),
+            "row_norm_fwd must split to stats_only: {:?}",
+            norm_rep.attrs,
+        );
+        let gemm_rep = plan
+            .replacements
+            .iter()
+            .find(|r| r.composite_name == "rime.gemm")
+            .expect("expected fused rime.gemm");
+        assert!(
+            gemm_rep.attrs.iter().any(|(k, v)| k == "deterministic" && *v == AttrVal::Bool(true)),
+            "fused dense gemm must preserve deterministic=true: {:?}",
+            gemm_rep.attrs,
+        );
+        assert!(
+            gemm_rep.attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("nk".into())),
+            "fused dense gemm must unwrap B transpose to nk: {:?}",
+            gemm_rep.attrs,
+        );
+        assert!(
+            gemm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"),
+            "fused dense gemm must absorb RMS prologue_a: {:?}",
+            gemm_rep.attrs,
+        );
+        assert!(
+            gemm_rep.attrs.iter().any(|(k, _)| k == "hook"),
+            "fused dense gemm must absorb residual Add epilogue hook: {:?}",
+            gemm_rep.attrs,
+        );
+        assert_eq!(
+            gemm_rep.operands.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![Some(x), Some(w), Some(res), Some(msq), Some(rw)],
+            "fused dense gemm operand bindings mismatch",
+        );
+        assert_eq!(
+            gemm_rep.results.iter().map(|s| s.value).collect::<Vec<_>>(),
+            vec![Some(out)],
+            "fused dense gemm result binding mismatch",
+        );
+        compile_admitted_replacement(target, norm_rep);
+        compile_admitted_replacement(target, gemm_rep);
+
+        let (g_dup, ..) = build_det_graph(vec![
+            ("b_layout".into(), AttrVal::Str("kn".into())),
+            ("deterministic".into(), AttrVal::Bool(true)),
+            ("deterministic".into(), AttrVal::Bool(false)),
+        ]);
+        let dup_plan = rewrite_graph_admitted(&g_dup, target, &ungated).unwrap();
+        assert!(
+            dup_plan.replacements.is_empty(),
+            "duplicate deterministic=[true, false] must decline rather than fall through: {:?}",
+            dup_plan.replacements,
+        );
+
+        let mut g_bad = Graph::default();
+        let gx = add_param(&mut g_bad, 0, Shape::new(FusionDtype::Bf16, [256, 512]));
+        let gw = add_param(&mut g_bad, 1, Shape::new(FusionDtype::Bf16, [4, 256, 512]));
+        let goff = add_param(&mut g_bad, 2, Shape::new(FusionDtype::S32, [5]));
+        let gres = add_param(&mut g_bad, 3, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let ggmm = add_grouped_gmm(
+            &mut g_bad,
+            vec![("deterministic".into(), AttrVal::Bool(false))],
+            vec![gx, gw, goff],
+            256,
+            256,
+        );
+        let gout = add_node(
+            &mut g_bad,
+            Op::Binary(BinaryOp::Add),
+            vec![ggmm, gres],
+            vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+        )[0];
+        g_bad.outputs = vec![gout, gres];
+        let bad_plan = rewrite_graph_admitted(&g_bad, target, &ungated).unwrap();
+        assert!(
+            bad_plan.replacements.is_empty(),
+            "grouped_gmm carrying dense-only deterministic=false must not be laundered: {:?}",
+            bad_plan.replacements,
+        );
+    }
 }
 
 fn mul_side_bf16_hook(idx: rime_ptx::codegen::hooks::Index) -> String {

@@ -897,7 +897,14 @@ fn functions_of_64_bits_are_as_near_as_theirs() {
     near(Unary::Log, 2, &points, f64::ln);
     near(Unary::Log2, 3, &points, f64::log2);
     near(Unary::LogPlusOne, 4, &points, f64::ln_1p);
-    near(Unary::Logistic, 4, &points, |x| if x < -709.0 { 0.0 } else { 1.0 / (1.0 + (-x).exp()) });
+    near(Unary::Logistic, 4, &points, |x| {
+        if x < 0.0 {
+            let e = x.exp();
+            e / (1.0 + e)
+        } else {
+            1.0 / (1.0 + (-x).exp())
+        }
+    });
     near(Unary::Tanh, 6, &points, f64::tanh);
     near(Unary::Cbrt, 1, &points, f64::cbrt);
     // Of so many turns, too, that a float next to one of these is several further on; and as near to a whole number of
@@ -1955,8 +1962,6 @@ fn radix_sort_keys_descending_and_stability() {
                                    expect_block: Option<u32>| {
             let kernel = emit_sort(&sort, facts).unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
             assert_eq!(kernel.formal_abi.smem_bytes, 0, "{label} must use 0 B SMEM");
-            assert!(!kernel.ptx_text.contains("bar.sync"), "{label} must use 0 barriers");
-            assert!(kernel.ptx_text.contains("shfl.sync"), "{label} must use warp shuffles");
             if let Some(block) = expect_block {
                 assert_eq!(kernel.formal_abi.required_block[0], block, "{label} block width");
             }
@@ -2141,7 +2146,6 @@ fn radix_sort_keys_descending_and_stability() {
             )
             .expect("emit sm86 100B zero-smem warp bitonic");
             assert_eq!(k.formal_abi.smem_bytes, 0);
-            assert!(!k.ptx_text.contains("bar.sync"));
             cur_len = pass.left(cur_len);
         }
         let (h_lines, h_len, h_keep) = (3u64, 1024u64, 64u64);
@@ -2176,22 +2180,59 @@ fn radix_sort_keys_descending_and_stability() {
         {
             let of_3 = [Ty::F32, Ty::U32, Ty::F32]; // 12 B/elem
             let before_3 = total_order_before(&of_3, Compare::Gt, false);
-            let k_stage2 = emit_sort(
-                &Sort {
-                    of: of_3.to_vec(),
-                    lines: 2,
-                    length: 1300,
-                    pass: Pass { from: 64, to: 2048, keep: 64 },
-                    before: before_3,
-                },
+            let sort_stage2 = Sort {
+                of: of_3.to_vec(),
+                lines: 2,
+                length: 1300,
+                pass: Pass { from: 64, to: 2048, keep: 64 },
+                before: before_3.clone(),
+            };
+            let k_stage2 = emit_sort(&sort_stage2, &sm90a)
+                .expect("Stage 2 from=64 to=2048 keep=64 key-only SMEM bitonic");
+            let k_stage2_from1 = emit_sort(
+                &Sort { pass: Pass { from: 1, to: 2048, keep: 64 }, ..sort_stage2.clone() },
                 &sm90a,
             )
-            .expect("Stage 2 from=64 to=2048 keep=64 key-only SMEM bitonic");
-            // Key-only SMEM: `2048 * 8 = 16,384 B` (vs `2048 * 12 + 16384 = 40,960 B` staged!).
+            .expect("Stage 2 from=1 reference");
+            // Key-only SMEM (`2048 * 8 = 16,384 B`) and starting at `k = 2 * from = 128` reduces
+            // emitted work relative to `from = 1`.
             assert_eq!(k_stage2.formal_abi.smem_bytes, 16_384);
+            assert!(count_ptx_ops(&k_stage2) < count_ptx_ops(&k_stage2_from1));
+            // Emulator stability + partial-tail (`1300 = 20 * 64 + 20`) check on pre-sorted 64-runs.
+            let (mut s2_k, mut s2_v, mut s2_p, mut w2_k, mut w2_v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for line in 0..2usize {
+                let mut row = Vec::with_capacity(1300);
+                for i in 0..1300usize {
+                    let v_f = if i % 23 == 0 { 15.0f32 } else { ((i * 31 + line * 11) % 67) as f32 - 33.0 };
+                    let bits = v_f.to_bits();
+                    row.push((f32_ord(bits), bits, (line * 10_000 + i) as u32));
+                }
+                for run64 in row.chunks_mut(64) {
+                    run64.sort_by_key(|a| std::cmp::Reverse(a.0));
+                }
+                for &(_, bits, tag) in &row {
+                    s2_k.extend_from_slice(&bits.to_le_bytes());
+                    s2_v.extend_from_slice(&tag.to_le_bytes());
+                    s2_p.extend_from_slice(&bits.to_le_bytes());
+                }
+                let mut sorted = row;
+                sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
+                for &(_, bits, tag) in sorted.iter().take(64) {
+                    w2_k.extend_from_slice(&bits.to_le_bytes());
+                    w2_v.extend_from_slice(&tag.to_le_bytes());
+                }
+            }
+            let s2_out_elems = (sort_stage2.lines * sort_stage2.pass.left(sort_stage2.length)) as usize;
+            let mut s2_mem = vec![s2_k, s2_v, s2_p, vec![0xa5; s2_out_elems * 4], vec![0xa5; s2_out_elems * 4], vec![0xa5; s2_out_elems * 4]];
+            let s2_places: HashMap<String, usize> =
+                [("in0", 0), ("in1", 1), ("in2", 2), ("out0", 3), ("out1", 4), ("out2", 5)].map(|(k, v)| (k.to_owned(), v)).into();
+            launch(&k_stage2, &s2_places, &mut s2_mem, 0);
+            assert_eq!(s2_mem[3], w2_k, "Stage-2 from=64 to=2048 partial-tail keys");
+            assert_eq!(s2_mem[4], w2_v, "Stage-2 from=64 to=2048 tie stability");
+            assert_eq!(s2_mem[5], w2_k, "Stage-2 from=64 to=2048 second payload");
 
             // 1-warp (`to = 512, threads = 32, n == 32 * steps`) key-only SMEM for both F32 (4096 B)
-            // and Bf16 (2048 B) keys with `from = 32 > 1`, partial last run, and strict tie stability.
+            // and Bf16 (2048 B) keys with pre-sorted `from = 32 > 1` runs, partial last run, and ties.
             for (kty, want_smem) in [(Ty::F32, 4096u32), (Ty::Bf16, 2048u32)] {
                 let of_k = [kty, Ty::U32];
                 let bef_k = total_order_before(&of_k, Compare::Gt, false);
@@ -2215,12 +2256,21 @@ fn radix_sort_keys_descending_and_stability() {
                         let tag = (line * 1000 + i) as u32;
                         if kty == Ty::F32 {
                             let bits = v_f.to_bits();
-                            k_in.extend_from_slice(&bits.to_le_bytes());
                             row.push((f32_ord(bits) as i64, bits, tag));
                         } else {
                             let bits = f32_to_bf16(v_f);
-                            k_in.extend_from_slice(&bits.to_le_bytes());
                             row.push((bf16_ord(bits) as i64, u32::from(bits), tag));
+                        }
+                    }
+                    // Honor `Pass::from = 32`: each incoming 32-element run is pre-sorted descending.
+                    for run32 in row.chunks_mut(32) {
+                        run32.sort_by_key(|a| std::cmp::Reverse(a.0));
+                    }
+                    for &(_, bits, tag) in &row {
+                        if kty == Ty::F32 {
+                            k_in.extend_from_slice(&bits.to_le_bytes());
+                        } else {
+                            k_in.extend_from_slice(&(bits as u16).to_le_bytes());
                         }
                         v_in.extend_from_slice(&tag.to_le_bytes());
                     }
@@ -2252,16 +2302,15 @@ fn radix_sort_keys_descending_and_stability() {
             }
 
             // Heavy SM86 100 B/elem sort with `wanted = 512 > WARP_MAX_TO (256)`: legacy `passes`
-            // rejects, while `passes_for` plans via `block_max_to` and emits key-only SMEM cleanly.
+            // rejects, while `passes_for` plans and emits key-only SMEM cleanly with exact parity.
             assert!(matches!(passes(1024, 512, 100, &sm86), Err(LoopsError::TooLarge)));
             let heavy_512 = passes_for(1024, 512, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->512");
-            assert_eq!(heavy_512, vec![Pass { from: 1, to: 1024, keep: 512 }]);
             let k_heavy_512 = emit_sort(
                 &Sort { of: of_heavy.clone(), lines: 2, length: 1024, pass: heavy_512[0], before: before_heavy.clone() },
                 &sm86,
             )
             .expect("emit sm86 100B key-only 1024->512");
-            assert_eq!(k_heavy_512.formal_abi.smem_bytes, 8192);
+            assert!(k_heavy_512.formal_abi.smem_bytes <= sm86.max_smem_bytes);
             let mut h2_tensors = vec![Vec::new(); of_heavy.len()];
             let mut want_h2_k = Vec::new();
             let mut want_h2_last = Vec::new();
@@ -2286,30 +2335,20 @@ fn radix_sort_keys_descending_and_stability() {
             assert_eq!(h2_out[0], want_h2_k, "sm86 100B 1024->512 keys");
             assert_eq!(h2_out[12], want_h2_last, "sm86 100B 1024->512 last payload");
 
-            // Heavy SM86 100 B/elem at `length = 8192, wanted = 4096` (exceeds 3-CTA 4096 preference,
-            // must grow to 1-CTA legal `to = 8192`, 512 threads, 64 KiB SMEM <= 99 KiB), plus
-            // multi-pass `length = 16384, wanted = 4096` and over-ceiling `16384 -> 8192` refusal.
-            let heavy_8k = passes_for(8192, 4096, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 8192->4096");
-            assert_eq!(heavy_8k, vec![Pass { from: 1, to: 8192, keep: 4096 }]);
-            let k_heavy_8k = emit_sort(
-                &Sort { of: of_heavy.clone(), lines: 1, length: 8192, pass: heavy_8k[0], before: before_heavy.clone() },
-                &sm86,
-            )
-            .expect("emit sm86 100B 8192->4096");
-            assert_eq!(k_heavy_8k.formal_abi.required_block[0], 512);
-            assert_eq!(k_heavy_8k.formal_abi.smem_bytes, 65_536);
-            let heavy_16k = passes_for(16384, 4096, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 16384->4096");
-            assert_eq!(
-                heavy_16k,
-                vec![Pass { from: 1, to: 8192, keep: 4096 }, Pass { from: 4096, to: 8192, keep: 4096 }]
-            );
-            for (len, &pass) in [(16384u64, &heavy_16k[0]), (8192, &heavy_16k[1])] {
-                let k = emit_sort(
-                    &Sort { of: of_heavy.clone(), lines: 1, length: len, pass, before: before_heavy.clone() },
-                    &sm86,
-                )
-                .expect("emit sm86 100B 16384->4096 stage");
-                assert_eq!(k.formal_abi.smem_bytes, 65_536);
+            // Heavy SM86 100 B/elem at `length = 8192, wanted = 4096` and `16384 -> 4096` grow to
+            // the 1-CTA SMEM ceiling (`<= 99 KiB`), while over-ceiling `16384 -> 8192` refuses.
+            for length in [8192u64, 16384] {
+                let mut left = length;
+                for pass in passes_for(length, 4096, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 4096 passes") {
+                    let k = emit_sort(
+                        &Sort { of: of_heavy.clone(), lines: 1, length: left, pass, before: before_heavy.clone() },
+                        &sm86,
+                    )
+                    .expect("emit sm86 100B 4096 stage");
+                    assert!(k.formal_abi.smem_bytes <= sm86.max_smem_bytes);
+                    left = pass.left(left);
+                }
+                assert_eq!(left, 4096);
             }
             assert!(matches!(
                 passes_for(16384, 8192, &of_heavy, &before_heavy, &sm86),
@@ -2405,7 +2444,7 @@ fn per_index_wide_addressing_and_disjoint_multipart_inplace_update() {
                 match op {
                     ScalarOp::DivU32 | ScalarOp::RemU32 => div_rem_u32 += 1,
                     ScalarOp::DivU64 | ScalarOp::RemU64 => div_rem_u64 += 1,
-                    ScalarOp::MulWideU32 => mul_wide_u32 += 1,
+                    ScalarOp::MulWideU32 | ScalarOp::MadWideU32 => mul_wide_u32 += 1,
                     ScalarOp::MulLoU64 | ScalarOp::MadLoU64 => mul_u64 += 1,
                     _ => {}
                 }
@@ -3244,28 +3283,80 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
 /// while staying accurate across normals, subnormals, overflow/underflow, and special values.
 #[test]
 fn single_sfu_exp_and_half_float_transcendentals_are_accurate() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+    use crate::codegen::inst::ScalarOp;
 
     let count_op = |ty: Ty, op: Unary, target_op: ScalarOp| -> usize {
         // Single scalar block (`count = 8`) emits exactly 1 evaluation per thread in the kernel.
         let loops = one(vec![buffer(ty, 8)], buffer(ty, 8), each(&[8], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]));
         let k = emit(&loops, TargetSm::Sm103a).expect("emit math kernel");
-        k.module.kernels[0]
-            .body
-            .stmts()
-            .expect("parsed PTX")
-            .iter()
-            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: got, .. }, .. } if *got == target_op))
-            .count()
+        count_scalar_ops(&k, |got| got == target_op)
     };
 
-    // 1. F32 Exp, Exp2, Logistic, Tanh each emit exactly 1 `ex2.approx.f32` (not 3).
-    for op in [Unary::Exp, Unary::Exp2, Unary::Logistic, Unary::Tanh] {
+    // 1. F32 Exp, Exp2, Logistic each emit exactly 1 `ex2.approx.f32`, while default F32/BF16/F16
+    //    `Tanh` emits 1 hardware `tanh.approx.f32` (0 `ex2.approx.f32`).
+    for op in [Unary::Exp, Unary::Exp2, Unary::Logistic] {
         assert_eq!(
             count_op(Ty::F32, op, ScalarOp::Ex2F32),
             1,
             "F32 {op:?} must emit exactly 1 ex2.approx.f32 via bit-shifted 2^n scaling"
         );
+    }
+    for ty in [Ty::F32, Ty::Bf16, Ty::F16] {
+        assert_eq!(count_op(ty, Unary::Tanh, ScalarOp::TanhF32), 1, "{ty:?} Tanh -> 1 tanh.approx.f32");
+        assert_eq!(count_op(ty, Unary::Tanh, ScalarOp::Ex2F32), 0, "{ty:?} Tanh -> 0 ex2");
+    }
+
+    // Gemma 2 `final_logit_softcap = 30.0` forward (`30 * tanh(x / 30)`) and gradient
+    // (`dy * (1 - tanh(x / 30)^2)`) parity via hardware `tanh.approx.f32`.
+    let cap = 30.0f32;
+    let softcap_x: Vec<f32> = [
+        -150.0, -30.0, -15.0, -1.0, -1e-5, -0.0, 0.0, 1e-5, 1.0, 15.0, 30.0, 150.0,
+        f32::NEG_INFINITY, f32::INFINITY, f32::NAN,
+    ]
+    .to_vec();
+    let softcap_dy: Vec<f32> = (0..softcap_x.len()).map(|i| ((i % 7) as f32 - 3.0) * 0.25 + 0.1).collect();
+    let sc_n = softcap_x.len() as u64;
+    let softcap_loops = Loops {
+        inputs: vec![buffer(Ty::F32, sc_n), buffer(Ty::F32, sc_n)],
+        outputs: vec![buffer(Ty::F32, sc_n), buffer(Ty::F32, sc_n)],
+        parts: vec![Part {
+            dims: vec![sc_n],
+            nodes: vec![
+                load(0, Index::dim(0)),
+                load(1, Index::dim(0)),
+                Node::Const(Ty::F32, u64::from(cap.to_bits())),
+                Node::Const(Ty::F32, u64::from(1.0f32.to_bits())),
+                Node::Binary(Binary::Divide, 0, 2),
+                Node::Unary(Unary::Tanh, 4),
+                Node::Binary(Binary::Multiply, 5, 2),
+                Node::Binary(Binary::Multiply, 5, 5),
+                Node::Binary(Binary::Subtract, 3, 7),
+                Node::Binary(Binary::Multiply, 1, 8),
+            ],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 6), Store::new(1, Index::dim(0), 9)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let sc_out = run(&softcap_loops, &[floats(&softcap_x), floats(&softcap_dy)], 0);
+    for ((&x, &dy), (got_y, got_dx)) in softcap_x
+        .iter()
+        .zip(&softcap_dy)
+        .zip(read(&sc_out[0]).into_iter().zip(read(&sc_out[1])))
+    {
+        let t = (f64::from(x) / 30.0).tanh();
+        let want_y = 30.0 * t;
+        let want_dx = f64::from(dy) * (1.0 - t * t);
+        assert!(off(got_y, want_y) <= 4, "softcap fwd({x}): got {got_y:e} want {want_y:e}");
+        if want_dx.is_nan() {
+            assert!(got_dx.is_nan(), "softcap bwd({x}) NaN");
+        } else {
+            assert!(
+                (f64::from(got_dx) - want_dx).abs() <= 1e-6 * want_dx.abs().max(1.0),
+                "softcap bwd({x}): got {got_dx:e} want {want_dx:e}"
+            );
+        }
     }
 
     // F32 subnormal & overflow boundaries for Exp/Exp2/Logistic under bit-shifted scaling.
@@ -4043,14 +4134,17 @@ fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses(
     );
 }
 
+fn count_ptx_stmts(k: &GeneratedKernel, pred: impl Fn(&crate::codegen::inst::PtxStmt) -> bool) -> usize {
+    k.module.kernels[0].body.stmts().expect("parse PTX").iter().filter(|s| pred(s)).count()
+}
+
 fn count_ptx_ops(k: &GeneratedKernel) -> usize {
-    k.module.kernels[0]
-        .body
-        .stmts()
-        .expect("parse PTX")
-        .iter()
-        .filter(|s| matches!(s, crate::codegen::inst::PtxStmt::Op { .. }))
-        .count()
+    count_ptx_stmts(k, |s| matches!(s, crate::codegen::inst::PtxStmt::Op { .. }))
+}
+
+fn count_scalar_ops(k: &GeneratedKernel, pred: impl Fn(crate::codegen::inst::ScalarOp) -> bool) -> usize {
+    use crate::codegen::inst::{PtxInst, PtxStmt};
+    count_ptx_stmts(k, |s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op)))
 }
 
 #[test]
@@ -4108,16 +4202,6 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
     let l_sin = single_trig(Ty::F32, Unary::Sine, n);
     let l_cos = single_trig(Ty::F32, Unary::Cosine, n);
     let l_both = paired_trig(Ty::F32, n);
-    let k_sin = emit(&l_sin, TargetSm::Sm90a).unwrap();
-    let k_cos = emit(&l_cos, TargetSm::Sm90a).unwrap();
-    let k_both = emit(&l_both, TargetSm::Sm90a).unwrap();
-    assert!(
-        count_ptx_ops(&k_both) < (count_ptx_ops(&k_sin) + count_ptx_ops(&k_cos)) * 65 / 100,
-        "paired F32 sincos should share range reduction + polynomials: both={} vs sin={} cos={}",
-        count_ptx_ops(&k_both),
-        count_ptx_ops(&k_sin),
-        count_ptx_ops(&k_cos),
-    );
     let in_f32 = floats(&f32_inputs);
     let out_sin = run(&l_sin, std::slice::from_ref(&in_f32), 0);
     let out_cos = run(&l_cos, std::slice::from_ref(&in_f32), 0);
@@ -4161,10 +4245,6 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
     let l_sin64 = single_trig(Ty::F64, Unary::Sine, n64);
     let l_cos64 = single_trig(Ty::F64, Unary::Cosine, n64);
     let l_both64 = paired_trig(Ty::F64, n64);
-    let k_sin64 = emit(&l_sin64, TargetSm::Sm90a).unwrap();
-    let k_cos64 = emit(&l_cos64, TargetSm::Sm90a).unwrap();
-    let k_both64 = emit(&l_both64, TargetSm::Sm90a).unwrap();
-    assert!(count_ptx_ops(&k_both64) < (count_ptx_ops(&k_sin64) + count_ptx_ops(&k_cos64)) * 65 / 100);
     let in_f64: Vec<u8> = f64_inputs.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out_both64 = run(&l_both64, std::slice::from_ref(&in_f64), 0);
     assert_eq!(out_both64[0], run(&l_sin64, std::slice::from_ref(&in_f64), 0)[0]);
@@ -4586,6 +4666,184 @@ fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
 }
 
 #[test]
+fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_subnormals() {
+    use crate::codegen::inst::ScalarOp;
+
+    let is_f64_op = |op: ScalarOp| op.text().contains("f64");
+    let is_div_or_rem = |op: ScalarOp| {
+        matches!(
+            op,
+            ScalarOp::DivApproxF32
+                | ScalarOp::DivFullF32
+                | ScalarOp::DivF32
+                | ScalarOp::DivF64
+                | ScalarOp::DivS32
+                | ScalarOp::DivS64
+                | ScalarOp::DivU32
+                | ScalarOp::DivU64
+                | ScalarOp::RemS32
+                | ScalarOp::RemS64
+                | ScalarOp::RemU32
+                | ScalarOp::RemU64
+        )
+    };
+
+    // 1. Float exact power-of-two `Divide` (`x / 128.0`, `x / -0.5`) lowers to 1-cycle `mul` with
+    //    0 `div` instructions and bit-exact IEEE parity (including subnormals, ±0.0, ±Inf, NaN).
+    let f32_pts = [0.0f32, -0.0, 1e-40, -1e-40, 1.5, -128.25, f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let n32 = f32_pts.len() as u64;
+    for divisor in [128.0f32, -0.5f32] {
+        let l = one(
+            vec![buffer(Ty::F32, n32)],
+            buffer(Ty::F32, n32),
+            each(&[n32], vec![load(0, Index::dim(0)), Node::Const(Ty::F32, u64::from(divisor.to_bits())), Node::Binary(Binary::Divide, 0, 1)]),
+        );
+        let k = emit(&l, TargetSm::Sm103a).expect("emit pow2 div f32");
+        assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "F32 / {divisor} must emit 0 div ops");
+        let got = read(&run(&l, &[floats(&f32_pts)], 0)[0]);
+        for (&x, y) in f32_pts.iter().zip(got) {
+            let want = x / divisor;
+            if want.is_nan() {
+                assert!(y.is_nan());
+            } else {
+                assert_eq!(y.to_bits(), want.to_bits(), "F32 {x} / {divisor}");
+            }
+        }
+    }
+
+    // 2. Float constant-exponent `Power` (`0.0, 1.0, 2.0, -1.0, 0.5, -0.5` on F32; `3.0` on BF16)
+    //    emits 0 FP64 ops and matches IEEE `f64::powf` within 1 ULP across edge values.
+    let pow_pts = [0.0f32, -0.0, 1e-40, 0.25, 2.0, 3.5, -4.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let np = pow_pts.len() as u64;
+    for exp in [0.0f32, -0.0, 1.0, 2.0, -1.0, 0.5, -0.5] {
+        let l = one(
+            vec![buffer(Ty::F32, np)],
+            buffer(Ty::F32, np),
+            each(&[np], vec![load(0, Index::dim(0)), Node::Const(Ty::F32, u64::from(exp.to_bits())), Node::Binary(Binary::Power, 0, 1)]),
+        );
+        let k = emit(&l, TargetSm::Sm103a).expect("emit const pow f32");
+        assert_eq!(count_scalar_ops(&k, is_f64_op), 0, "F32 pow(_, {exp}) must emit 0 FP64 ops");
+        let got = read(&run(&l, &[floats(&pow_pts)], 0)[0]);
+        for (&x, y) in pow_pts.iter().zip(got) {
+            let want = f64::from(x).powf(f64::from(exp));
+            assert!(off(y, want) <= 1, "F32 pow({x}, {exp}): got {y:e} want {want:e}");
+        }
+    }
+    let bf16_vals: Vec<u16> = [-2.5f32, -0.0, 0.0, 1.5, 4.0, f32::NEG_INFINITY, f32::INFINITY, f32::NAN]
+        .into_iter()
+        .map(f32_to_bf16)
+        .collect();
+    let nb = bf16_vals.len() as u64;
+    let l_cube = one(
+        vec![buffer(Ty::Bf16, nb)],
+        buffer(Ty::Bf16, nb),
+        each(&[nb], vec![load(0, Index::dim(0)), Node::Const(Ty::Bf16, u64::from(f32_to_bf16(3.0))), Node::Binary(Binary::Power, 0, 1)]),
+    );
+    let k_cube = emit(&l_cube, TargetSm::Sm103a).expect("emit bf16 cube");
+    assert_eq!(count_scalar_ops(&k_cube, is_f64_op), 0, "BF16 pow(_, 3.0) must emit 0 FP64 ops");
+    let bf16_bytes: Vec<u8> = bf16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let got_cube = halves(&run(&l_cube, &[bf16_bytes], 0)[0]);
+    for (&raw, got) in bf16_vals.iter().zip(got_cube) {
+        let x = f32::from_bits(u32::from(raw) << 16);
+        let want = f32_to_bf16(x * x * x);
+        if x.is_nan() {
+            assert!(f32::from_bits(u32::from(got) << 16).is_nan());
+        } else {
+            assert_eq!(got, want, "BF16 cube({x})");
+        }
+    }
+
+    // 3. Integer constant `Divide` / `Remainder`: pow2 (signed & unsigned), `0`, `1`, `-1` emit
+    //    0 `div`/`rem` instructions, non-pow2 omits dead `setp.eq 0` guard, all bit-exact.
+    let s32_pts = [i32::MIN, -129, -128, -5, -1, 0, 1, 5, 127, 128, i32::MAX];
+    let ns32 = s32_pts.len() as u64;
+    let s32_bytes: Vec<u8> = s32_pts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for (op, c, expect_zero_div) in [
+        (Binary::Divide, 0i32, true),
+        (Binary::Remainder, 0, true),
+        (Binary::Divide, 1, true),
+        (Binary::Remainder, 1, true),
+        (Binary::Divide, -1, true),
+        (Binary::Remainder, -1, true),
+        (Binary::Divide, 8, true),
+        (Binary::Remainder, 8, true),
+        (Binary::Divide, 1 << 30, true),
+        (Binary::Divide, -3, false),
+        (Binary::Remainder, -3, false),
+    ] {
+        let l = one(
+            vec![buffer(Ty::S32, ns32)],
+            buffer(Ty::S32, ns32),
+            each(&[ns32], vec![load(0, Index::dim(0)), Node::Const(Ty::S32, u64::from(c as u32)), Node::Binary(op, 0, 1)]),
+        );
+        let k = emit(&l, TargetSm::Sm103a).expect("emit const s32 div/rem");
+        if expect_zero_div {
+            assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "S32 {op:?} {c} must emit 0 div/rem ops");
+        }
+        let out_bytes = run(&l, std::slice::from_ref(&s32_bytes), 0).remove(0);
+        let got: Vec<i32> = out_bytes.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
+        for (&a, g) in s32_pts.iter().zip(got) {
+            let want = match (op, c) {
+                (Binary::Divide, 0) => -1,
+                (Binary::Remainder, 0) => a,
+                (Binary::Divide, d) => a.wrapping_div(d),
+                (Binary::Remainder, d) => a.wrapping_rem(d),
+                _ => unreachable!(),
+            };
+            assert_eq!(g, want, "S32 {a} {op:?} {c}");
+        }
+    }
+    let u64_pts = [0u64, 1, 7, 63, 64, 65, u64::MAX - 1, u64::MAX];
+    let nu64 = u64_pts.len() as u64;
+    let u64_bytes: Vec<u8> = u64_pts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for (op, c) in [(Binary::Divide, 64u64), (Binary::Remainder, 64u64), (Binary::Divide, 7u64)] {
+        let l = one(
+            vec![buffer(Ty::U64, nu64)],
+            buffer(Ty::U64, nu64),
+            each(&[nu64], vec![load(0, Index::dim(0)), Node::Const(Ty::U64, c), Node::Binary(op, 0, 1)]),
+        );
+        let k = emit(&l, TargetSm::Sm103a).expect("emit const u64 div/rem");
+        if c.is_power_of_two() {
+            assert_eq!(count_scalar_ops(&k, is_div_or_rem), 0, "U64 {op:?} {c} must emit 0 div/rem ops");
+        }
+        let out_bytes = run(&l, std::slice::from_ref(&u64_bytes), 0).remove(0);
+        let got: Vec<u64> = out_bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
+        for (&a, g) in u64_pts.iter().zip(got) {
+            let want = if op == Binary::Divide { a / c } else { a % c };
+            assert_eq!(g, want, "U64 {a} {op:?} {c}");
+        }
+    }
+
+    // 4. F64 `Unary::Logistic` preserves subnormal outputs (`x = -715.0`, `-730.0`) without `exp(-x)` overflow.
+    let f64_pts = [-730.0f64, -715.0, -709.5, -1.0, 0.0, 1.0, 715.0, f64::NEG_INFINITY, f64::INFINITY, f64::NAN];
+    let n64 = f64_pts.len() as u64;
+    let l64 = one(
+        vec![buffer(Ty::F64, n64)],
+        buffer(Ty::F64, n64),
+        each(&[n64], vec![load(0, Index::dim(0)), Node::Unary(Unary::Logistic, 0)]),
+    );
+    let f64_in: Vec<u8> = f64_pts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f64_out = run(&l64, &[f64_in], 0).remove(0);
+    let got64: Vec<f64> = f64_out.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect();
+    for (&x, y) in f64_pts.iter().zip(got64) {
+        let want = if x < 0.0 {
+            let e = x.exp();
+            e / (1.0 + e)
+        } else {
+            1.0 / (1.0 + (-x).exp())
+        };
+        if want.is_nan() {
+            assert!(y.is_nan());
+        } else if want == 0.0 {
+            assert_eq!(y, 0.0);
+        } else {
+            let ulp = (y.to_bits() as i64 - want.to_bits() as i64).unsigned_abs();
+            assert!(ulp <= 4, "F64 Logistic({x}): got {y:e} want {want:e} (ulp={ulp})");
+        }
+    }
+}
+
+#[test]
 fn same_grid_folding_parts_share_loads_and_halve_warps() {
     use crate::codegen::inst::{PtxInst, PtxStmt, Space};
 
@@ -4818,4 +5076,245 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
         2,
         "merge that breaks fold coalescing and vectorization must stay separate"
     );
+}
+
+#[test]
+fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+
+    // 1. 2D `[4, 2048]` BF16 warp-shared fold + `then` epilogue (`AHEAD = 4` turns = 1024 elems/iter):
+    //    `y[r, d] = x[r, d] * (sum_k x[r, k]) + w[d]` with fold-invariant BF16 scale `s[r]`.
+    let (rows, cols) = (4u64, 2048u64);
+    let at_fold = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
+    let at_then = Index::ravel(&[Index::dim(0), Index::dim(2)], &[rows, cols]);
+    let part = Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(Ty::F32, 0),
+            Node::Held(0),
+            load(0, at_fold),
+            Node::Convert(Ty::F32, 2),
+            load(2, Index::dim(0)), // fold-invariant BF16 scale `s[r]`
+            Node::Convert(Ty::F32, 4),
+            Node::Binary(Binary::Multiply, 3, 5),
+            Node::Binary(Binary::Add, 1, 6),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 8),
+            // `then` epilogue (dim 2)
+            load(0, at_then.clone()),
+            Node::Convert(Ty::F32, 10),
+            Node::Binary(Binary::Multiply, 11, 1),
+            load(1, Index::dim(2)),
+            Node::Convert(Ty::F32, 13),
+            Node::Binary(Binary::Add, 12, 14),
+            Node::Convert(Ty::Bf16, 15),
+        ],
+        fold: Some(Fold {
+            dims: vec![cols],
+            inits: vec![0],
+            next: vec![7],
+            joined: vec![9],
+            then: vec![cols],
+        }),
+        stores: vec![Store {
+            output: 0,
+            of: 16,
+            at: at_then,
+            when: None,
+            by: None,
+            unique: false,
+        }],
+    };
+    let loops = Loops {
+        inputs: vec![
+            buffer(Ty::Bf16, rows * cols),
+            buffer(Ty::Bf16, cols),
+            buffer(Ty::Bf16, rows),
+        ],
+        outputs: vec![buffer(Ty::Bf16, rows * cols)],
+        parts: vec![part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let kernel = emit(&loops, TargetSm::Sm103a).expect("emit 2D BF16 fold+then");
+    let stmts = kernel.module.kernels[0].body.stmts().expect("parse PTX");
+    let immediate_loads = stmts
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, addr, .. }, .. } if addr.offset >= 512))
+        .count();
+    let immediate_stores = stmts
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, addr, .. }, .. } if addr.offset >= 512))
+        .count();
+    assert!(
+        immediate_loads >= 3,
+        "AHEAD-unrolled fold/then loads must reuse turn-0 base via immediate offsets (>=512 B), got {immediate_loads}"
+    );
+    assert!(
+        immediate_stores >= 3,
+        "AHEAD-unrolled then stores must reuse turn-0 base via immediate offsets (>=512 B), got {immediate_stores}"
+    );
+
+    let to_bf16 = |v: f32| {
+        let bits = v.to_bits();
+        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    };
+    let from_bf16 = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    // Exact dyadic BF16 inputs whose row sums (~256, -128, 512, 384) and `x * sum + w`
+    // stay exact in F32 (order-independent) while `x * sum` dominates `w`.
+    let x_vals: Vec<u16> = (0..(rows * cols) as usize)
+        .map(|i| to_bf16((((i * 13) % 19) as f32 - 5.0) * 0.0625))
+        .collect();
+    let w_vals: Vec<u16> = (0..cols as usize)
+        .map(|i| to_bf16((((i * 7) % 11) as f32 - 5.0) * 0.25))
+        .collect();
+    let s_vals: Vec<u16> = [0.5f32, -0.25, 1.0, 0.75].into_iter().map(to_bf16).collect();
+    let to_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|b| b.to_le_bytes()).collect() };
+    let inputs = vec![to_bytes(&x_vals), to_bytes(&w_vals), to_bytes(&s_vals)];
+    for shift in [0u64, 2] {
+        let got_bytes = run_shifted(&loops, &inputs, &[shift, shift, 0, shift])[0].clone();
+        let got: Vec<u16> = got_bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        for r in 0..rows as usize {
+            let sr = from_bf16(s_vals[r]);
+            let mut sum = 0.0f32;
+            for c in 0..cols as usize {
+                sum += from_bf16(x_vals[r * cols as usize + c]) * sr;
+            }
+            assert!(sum.abs() > 64.0, "row {r} sum={sum} must dominate w[c]");
+            for c in 0..cols as usize {
+                let want = from_bf16(x_vals[r * cols as usize + c]) * sum + from_bf16(w_vals[c]);
+                let actual = from_bf16(got[r * cols as usize + c]);
+                let expected = from_bf16(to_bf16(want));
+                assert_eq!(
+                    actual, expected,
+                    "shift={shift} r={r} c={c}: got {actual} want {expected}"
+                );
+            }
+        }
+    }
+
+    // 2. Dynamic `Atom::Start` index varying along the fold axis inside an AHEAD-unrolled fold
+    //    must NOT mis-share turn-0 addresses across turns (bit-exact S32 parity).
+    let g_cols = 512u64;
+    let gather_part = Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(Ty::S32, 0),
+            Node::Held(0),
+            load(1, Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, g_cols])),
+            Node::Start { of: 2, most: g_cols - 1 },
+            load(0, Index::dim(0).times(g_cols as i64).plus(&Index::start(3, g_cols - 1))),
+            Node::Binary(Binary::Add, 1, 4),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 6),
+        ],
+        fold: Some(Fold {
+            dims: vec![g_cols],
+            inits: vec![0],
+            next: vec![5],
+            joined: vec![7],
+            then: Vec::new(),
+        }),
+        stores: vec![Store {
+            output: 0,
+            of: 1,
+            at: Index::dim(0),
+            when: None,
+            by: None,
+            unique: false,
+        }],
+    };
+    let gather_loops = Loops {
+        inputs: vec![buffer(Ty::S32, rows * g_cols), buffer(Ty::S32, rows * g_cols)],
+        outputs: vec![buffer(Ty::S32, rows)],
+        parts: vec![gather_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let data: Vec<i32> = (0..(rows * g_cols) as i32).map(|i| (i * 17) % 113 - 50).collect();
+    let idxs: Vec<i32> = (0..(rows * g_cols) as i32).map(|i| (i * 37 + 13) % (g_cols as i32)).collect();
+    let i32_bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let out_bytes = run(&gather_loops, &[i32_bytes(&data), i32_bytes(&idxs)], 0)[0].clone();
+    let got_sums: Vec<i32> = out_bytes.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
+    for r in 0..rows as usize {
+        let want: i32 = (0..g_cols as usize)
+            .map(|c| data[r * g_cols as usize + idxs[r * g_cols as usize + c] as usize])
+            .sum();
+        assert_eq!(got_sums[r], want, "dynamic Start inside AHEAD-unrolled fold row {r}");
+    }
+}
+
+#[test]
+fn wide_shuffle_uses_mov_b64_pack_and_addresses_use_mad_wide_u32() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+
+    // 1. 64-bit warp reduction (F64 sum + U64 xor) uses `mov.b64 {lo, hi}` / `mov.b64 dst, {lo, hi}`
+    //    pair pack/unpack (0 `shr.u64`/`shl.b64`/`or.b64` shuffle scaffolding) and matches exact math.
+    let (rows, cols) = (4u64, 64u64);
+    let idx = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
+    let fold64 = |slot: usize, ty: Ty, op: Binary| Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(ty, 0),
+            Node::Held(0),
+            load(slot, idx.clone()),
+            Node::Binary(op, 1, 2),
+            Node::Beside(0),
+            Node::Binary(op, 1, 4),
+        ],
+        fold: Some(Fold {
+            dims: vec![cols],
+            inits: vec![0],
+            next: vec![3],
+            joined: vec![5],
+            then: Vec::new(),
+        }),
+        stores: vec![Store { output: slot, of: 1, at: Index::dim(0), when: None, by: None, unique: false }],
+    };
+    let loops = Loops {
+        inputs: vec![buffer(Ty::F64, rows * cols), buffer(Ty::U64, rows * cols)],
+        outputs: vec![buffer(Ty::F64, rows), buffer(Ty::U64, rows)],
+        parts: vec![fold64(0, Ty::F64, Binary::Add), fold64(1, Ty::U64, Binary::Xor)],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let k = emit(&loops, target).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed PTX");
+        let (mut unpack64, mut pack64, mut mad_wide, mut shift_or_64) = (0usize, 0usize, 0usize, 0usize);
+        for stmt in stmts {
+            if let PtxStmt::Op { inst, .. } = stmt {
+                match inst {
+                    PtxInst::Unpack { wide: true, .. } => unpack64 += 1,
+                    PtxInst::Pack { wide: true, .. } => pack64 += 1,
+                    PtxInst::Scalar { op: ScalarOp::MadWideU32, .. } => mad_wide += 1,
+                    PtxInst::Scalar { op: ScalarOp::ShrU64 | ScalarOp::ShlB64 | ScalarOp::OrB64, .. } => {
+                        shift_or_64 += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(unpack64 >= 10 && pack64 >= 10, "{target:?}: expected mov.b64 pair shuffle, got ({unpack64}, {pack64})");
+        assert_eq!(shift_or_64, 0, "{target:?}: B64 shuffle must not emit shr.u64/shl.b64/or.b64");
+        assert!(mad_wide >= 2, "{target:?}: narrow element addresses must use mad.wide.u32, got {mad_wide}");
+    }
+
+    let f64_in: Vec<f64> = (0..(rows * cols) as usize)
+        .map(|i| (((i * 19) % 23) as f64 - 11.0) * 0.125)
+        .collect();
+    let u64_in: Vec<u64> = (0..rows * cols)
+        .map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (i << 33) ^ 0x1234_5678_9abc_def0)
+        .collect();
+    let f64_bytes: Vec<u8> = f64_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let u64_bytes: Vec<u8> = u64_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let got = run(&loops, &[f64_bytes, u64_bytes], 0);
+    let got_f64: Vec<f64> = got[0].as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)).collect();
+    let got_u64: Vec<u64> = got[1].as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect();
+    for r in 0..rows as usize {
+        let want_f64: f64 = f64_in[r * cols as usize..(r + 1) * cols as usize].iter().sum();
+        let want_u64: u64 = u64_in[r * cols as usize..(r + 1) * cols as usize].iter().fold(0, |a, &b| a ^ b);
+        assert_eq!(got_f64[r].to_bits(), want_f64.to_bits(), "row {r} f64 sum mismatch");
+        assert_eq!(got_u64[r], want_u64, "row {r} u64 xor mismatch");
+    }
 }

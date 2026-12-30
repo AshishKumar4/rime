@@ -2947,6 +2947,18 @@ mod tests {
         (ys, h_all, h_prev, loss)
     }
 
+    const TEST_STEP_REQ_BASE: RecurrencePlanRequest = RecurrencePlanRequest {
+        kind: RecurrenceKernelKind::RecurrentStep,
+        dtype: MmaDType::Tf32,
+        decay: DecayKind::PerHead,
+        delta_rule: false,
+        batch: 1, seq_len: 1, num_heads: 1, key_dim: 1, value_dim: 1,
+        conv_width: 0,
+        has_skip: false, has_state_in: true, has_state_out: false,
+        has_silu: false, has_bias: false, accurate: true, uses_pdl: false,
+        requested_chunk_size: 0, requested_value_block: 0,
+    };
+
     #[allow(clippy::too_many_arguments)]
     fn test_f32_step_plan_req(
         kind: RecurrenceKernelKind,
@@ -2962,7 +2974,6 @@ mod tests {
     ) -> RecurrencePlanRequest {
         RecurrencePlanRequest {
             kind,
-            dtype: MmaDType::Tf32,
             decay,
             delta_rule,
             batch,
@@ -2970,16 +2981,9 @@ mod tests {
             num_heads,
             key_dim,
             value_dim,
-            conv_width: 0,
             has_skip,
-            has_state_in: true,
             has_state_out,
-            has_silu: false,
-            has_bias: false,
-            accurate: true,
-            uses_pdl: false,
-            requested_chunk_size: 0,
-            requested_value_block: 0,
+            ..TEST_STEP_REQ_BASE
         }
     }
 

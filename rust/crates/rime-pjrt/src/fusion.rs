@@ -145,20 +145,22 @@ impl Read {
             read.parameter(program, &mut ids, value);
         }
         for nth in 0..node_count {
-            let row_norm = {
+            let (no_fusion, row_norm) = {
                 let node = &program.bodies[body].nodes[nth];
                 for &value in node.operands.iter().chain(&node.captures) {
                     read.parameter(program, &mut ids, value);
                 }
-                match &node.op {
-                    Op::Composite(c) if c.name == COMPOSITE_ROW_NORM_FWD => {
+                let no_fusion = program.is_no_fusion(node);
+                let row_norm = match &node.op {
+                    Op::Composite(c) if !no_fusion && c.name == COMPOSITE_ROW_NORM_FWD => {
                         Some((c.function, node.operands.clone(), node.results.clone()))
                     }
                     _ => {
                         read.made.extend(node.results.iter().map(|&v| (v, (nth, 0))));
                         None
                     }
-                }
+                };
+                (no_fusion, row_norm)
             };
             // A split producer no longer takes the affine weight, and
             // its consumer binds the saved statistic instead of y. Slice
@@ -205,7 +207,11 @@ impl Read {
                 read.expanded.insert(nth, definition);
             }
             let node = &program.bodies[body].nodes[nth];
-            let op = fused(program, node, &constants);
+            let op = if no_fusion {
+                Fused::Opaque { opcode: "no_fusion".to_owned() }
+            } else {
+                fused(program, node, &constants)
+            };
             if let (Fused::Constant(scalar), [value]) = (&op, &node.results[..]) {
                 constants.insert(*value, *scalar);
             }

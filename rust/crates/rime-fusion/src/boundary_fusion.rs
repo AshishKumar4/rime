@@ -22,7 +22,7 @@
 
 use std::collections::HashSet;
 
-use rime_ptx::codegen::cost::{gemm_product_seconds, gemm_product_seconds_for};
+use rime_ptx::codegen::cost::gemm_product_seconds_mode;
 use rime_ptx::codegen::gemm::plan::{GemmEpilogue, GemmOutputDType, GemmScaleMode};
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::Program as HookProgram;
@@ -40,7 +40,7 @@ use crate::product_fusion::{
     match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str, plan_gemm_launch,
     wire_to_gemm_out_dtype,
 };
-use crate::{RewriteOptions, deterministic_splits, saved_kernel_dram_seconds};
+use crate::{RewriteOptions, saved_kernel_dram_seconds};
 
 fn record_admitted(
     rep: Option<Replacement>,
@@ -390,7 +390,7 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
                 let AttrVal::I64(_) = v else { return None };
             }
             "transpose" | "dual_orientation" | "tiled_scales_col" | "batched" | "has_live"
-            | "fused_gated_swiglu" | "keep_activation" => {
+            | "fused_gated_swiglu" | "keep_activation" | "slice_planes" | "per_row_46_mae" => {
                 if *v != AttrVal::Bool(false) {
                     return None;
                 }
@@ -541,7 +541,7 @@ pub(crate) fn parse_block_quantize_attrs(
                 let AttrVal::I64(x) = v else { return None };
                 parsed.threads_per_block = u32::try_from(*x).ok()?;
             }
-            "fused_gated_swiglu" | "dual_orientation" | "keep_activation" => {
+            "fused_gated_swiglu" | "dual_orientation" | "keep_activation" | "slice_planes" => {
                 if *v != AttrVal::Bool(false) {
                     return None;
                 }
@@ -571,6 +571,9 @@ fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) ->
 /// `{1, 2}` and coordinate-free elementwise `prologue_b` (without `prologue_b_packing`), while
 /// declining any B-axis-dependent, scaled, or unknown attribute.
 fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Option<(bool, u8)> {
+    if crate::ir::has_duplicate_attrs(attrs) {
+        return None;
+    }
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
     let mut b_parts = 1u8;
     let mut has_prologue_b = false;
@@ -623,7 +626,7 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
             "requested_splits" if !grouped => {
                 let AttrVal::I64(_) = v else { return None };
             }
-            "explicit" if !grouped => {
+            "explicit" | "deterministic" if !grouped => {
                 let AttrVal::Bool(_) = v else { return None };
             }
             "out_tensor_scale" if !grouped => {
@@ -987,6 +990,7 @@ pub(crate) struct SwigluQuantFusion {
     pub(crate) fused_accurate: bool,
     pub(crate) has_out_tensor_scale_buf: bool,
     pub(crate) tiled_scales: bool,
+    pub(crate) deterministic: bool,
     /// Estimated time of standalone non-GEMM ops eliminated by this fusion (SwiGLU, block_quantize,
     /// and unwrapped non-escaping B transposes) — excludes the bare product(s) quoted separately.
     pub(crate) standalone_extra_seconds: f64,
@@ -1018,11 +1022,12 @@ impl SwigluQuantFusion {
             round_pre_act: self.round_pre_act,
             first: self.mm.grouped_extras.first_val.is_some(),
             scatter: false,
+            deterministic: self.deterministic,
         };
-        let (planned, is_split) = plan_gemm_launch(target, req, launch_opts, hooks)?;
-        gemm_product_seconds_for(
+        let (planned, mode) = plan_gemm_launch(target, req, launch_opts, hooks)?;
+        gemm_product_seconds_mode(
             &req, planned.launch_plan.as_ref()?, &target, self.fused_b_kn, hooks,
-            launch_opts.epilogue_scales.has_b_column_scales, is_split,
+            launch_opts.epilogue_scales.has_b_column_scales, mode,
         )
         .ok()
     }
@@ -1039,10 +1044,16 @@ impl SwigluQuantFusion {
         let bare_req = self.mm.plan_request(bare_out_dtype, GemmEpilogue::Plain, 1, false, bare_acc)?;
         let first = self.mm.grouped_extras.first_val.is_some();
         let quote_one = |b_kn: bool| -> Option<f64> {
-            let opts = GemmLaunchOptions { first, ..GemmLaunchOptions::plain(b_kn) };
-            let (planned, is_split) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
-            gemm_product_seconds(&bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), is_split)
-                .ok()?
+            let opts = GemmLaunchOptions {
+                first,
+                deterministic: self.deterministic,
+                ..GemmLaunchOptions::plain(b_kn)
+            };
+            let (planned, mode) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
+            gemm_product_seconds_mode(
+                &bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), false, mode,
+            )
+            .ok()?
         };
         if self.b_parts == 2 {
             let first = quote_one(self.bare_b_kns[0])?;
@@ -1259,6 +1270,9 @@ fn finalize_gemm_swiglu_and_quant(
     if b_parts.len() == 2 {
         attrs.push(("b_parts".to_owned(), AttrVal::I64(2)));
     }
+    let effective_det = mm_fused.grouped.is_none()
+        && (options.deterministic || mm_fused.controls.deterministic);
+    mm_fused.controls.deterministic = effective_det;
     extras.push_attrs(&mut attrs);
     mm_fused.controls.push_attrs(&mut attrs, mm_fused.grouped.is_some());
     let mut round_pre_act = false;
@@ -1312,6 +1326,7 @@ fn finalize_gemm_swiglu_and_quant(
         fused_accurate,
         has_out_tensor_scale_buf,
         tiled_scales,
+        deterministic: effective_det,
         standalone_extra_seconds,
     })
 }
@@ -1327,10 +1342,7 @@ fn try_fuse_gemm_swiglu_and_quant(
     mm: &DenseMatmul,
     prologue_a: Option<NormPrologueA<'_>>,
 ) -> Option<SwigluQuantFusion> {
-    let mut mm_adj = mm.clone();
-    if options.deterministic && mm_adj.grouped.is_none() {
-        mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
-    }
+    let mm_adj = mm.clone();
     let (after_dot, dot_views) = walk_view_chain(graph, index, claimed, mm_adj.out_val, WalkDir::Forward);
     if index.is_graph_output(after_dot) {
         return None;
@@ -1700,10 +1712,7 @@ fn try_fuse_packed_raw_swiglu_gemm(
     if claimed.contains(&dot_id) {
         return None;
     }
-    let mut mm_adj = match_plain_product(graph, dot_id)?;
-    if options.deterministic && mm_adj.grouped.is_none() {
-        mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
-    }
+    let mm_adj = match_plain_product(graph, dot_id)?;
     if !mm_adj.n.is_multiple_of(2) || graph.value_shape(packed_val).dims.last() != Some(&mm_adj.n) {
         return None;
     }
@@ -1788,7 +1797,7 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     {
         return None;
     }
-    let mut mm_gate = match_plain_product(graph, dot_gate)?;
+    let mm_gate = match_plain_product(graph, dot_gate)?;
     let mm_up = match_plain_product(graph, dot_up)?;
     let same_a = match (&prologue_a, allowed_matmuls) {
         (Some(_), Some(_)) => true,
@@ -1808,9 +1817,6 @@ fn try_fuse_apart_gemm_swiglu_candidate(
         || mm_gate.controls != mm_up.controls
     {
         return None;
-    }
-    if options.deterministic && mm_gate.grouped.is_none() {
-        mm_gate.controls.requested_splits = deterministic_splits(mm_gate.controls.requested_splits)?;
     }
     let dot_out_dt = graph.value_shape(mm_gate.out_val).dtype;
     if graph.value_shape(mm_up.out_val).dtype != dot_out_dt {

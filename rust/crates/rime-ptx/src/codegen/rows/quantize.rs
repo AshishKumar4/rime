@@ -26,7 +26,8 @@ use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
     emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
     emit_nvfp4_accurate_block, emit_nvfp4_scale_from_peak, emit_or_aligned_ptr, emit_results_store,
-    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_softplus_f32,
+    emit_round_to_io_f32, emit_row_exit, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    emit_softplus_f32,
     emit_subwarp_max_u32, emit_vec_global_load_matching, emit_vec_global_store_matching,
     emit_warp_argmax_key_idx_val, emit_warp_reduce_f32, finalize_planned_row_kernel,
     finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
@@ -54,7 +55,10 @@ pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKerne
 ///   scale `ceil_pow2(max(amax, 1e-4) / 448)` replicated across 4 adjacent MXFP8 blocks),
 /// - `slices`: optional ordered residual NVFP4 term indices (e.g. `&[0, 1]` or `&[0, 1, 0]`):
 ///   reads each tile once, iteratively encodes + decodes + Dekker-subtracts up to `max(slices)`,
-///   and interleaves all `slices.len()` requested copies per 16-element block in `(codes, scales)`.
+///   and writes all `slices.len()` copies either interleaved per 16-element block along K
+///   (`slice_planes = false`) or stacked as contiguous row planes `[copies * across, along/2]`
+///   and `[copies * across, along/16]` / `[copies * (across/128), along/64, 32, 16]` (`slice_planes = true`)
+///   for single-kernel fused multi-slice Blackwell `tcgen05` residual GEMM.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BlockQuantizeOptions<'a> {
     pub prologue: Option<&'a Program>,
@@ -63,6 +67,7 @@ pub struct BlockQuantizeOptions<'a> {
     pub kept_dtype: Option<ReductionIoDType>,
     pub scale_group_blocks: u32,
     pub slices: &'a [u8],
+    pub slice_planes: bool,
     /// Per-row `amax / 1536` outer scale + 4/6 minimum-MAE block-scale selection, returning
     /// `(codes, scales, row_scales[rows])` (plus optional `kept`) in one CTA per row.
     pub per_row_46_mae: bool,
@@ -188,6 +193,7 @@ impl<'a> BlockQuantizeOptions<'a> {
             && self.kept_dtype.is_none()
             && self.scale_group_blocks <= 1
             && !self.has_slices()
+            && !self.slice_planes
             && !self.per_row_46_mae
     }
 }
@@ -252,16 +258,6 @@ fn emit_load_bq_prologue_lanes(
             emit_round_to_io_f32(body, lreg, rt);
         }
     }
-}
-
-/// Shared `BlockQuantize` exit epilogue (`L_exit` + optional PDL release + `ret`).
-fn emit_bq_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
-    body.push("L_exit:".into());
-    if uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
 }
 
 fn finalize_bq_kernel(
@@ -332,6 +328,9 @@ fn validate_block_quant_with_options(
     let parts = opts.effective_parts(spec);
     let group_blocks = opts.effective_scale_group_blocks();
     let is_mx = matches!(spec.format, BlockQuantFormat::MxFp8);
+    if opts.slice_planes && !opts.has_slices() {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
     if opts.per_row_46_mae
         && !block_quantize_per_row_46_legal(
             spec,
@@ -433,7 +432,11 @@ fn plan_block_quantize_single_inner(
     let copies_u16 = copies as u16;
     let group_blocks = opts.effective_scale_group_blocks();
     let along_unit = block_sz * group_blocks;
-    let tiled_blks_mult = 4 / match copies % 4 { 0 => 4, 2 => 2, _ => 1 };
+    let tiled_blks_mult = if opts.slice_planes {
+        4
+    } else {
+        4 / match copies % 4 { 0 => 4, 2 => 2, _ => 1 }
+    };
     let tiled_along_unit = (tiled_blks_mult * block_sz).max(along_unit);
     let keep_act = opts.keeps_activation(spec);
     let kept_dt = opts.effective_kept_dtype(spec);
@@ -537,16 +540,27 @@ fn plan_block_quantize_single_inner(
             same_dtype_as_arg: dec_same,
         });
     } else {
-        let scaled_dim = |dim: u8, div: u16| -> DimConstraint {
-            if copies > 1 {
-                DimConstraint::MulDivArgDim { arg: 0, dim, mul: copies_u16, div }
-            } else if div == 1 {
+        let plain_dim = |dim: u8, div: u16| -> DimConstraint {
+            if div == 1 {
                 DimConstraint::EqArgDim { arg: 0, dim }
             } else {
                 DimConstraint::DivArgDim { arg: 0, dim, div }
             }
         };
-        let (code_across, code_along) = if spec.transpose {
+        let scaled_dim = |dim: u8, div: u16| -> DimConstraint {
+            if copies > 1 {
+                DimConstraint::MulDivArgDim { arg: 0, dim, mul: copies_u16, div }
+            } else {
+                plain_dim(dim, div)
+            }
+        };
+        let (code_across, code_along) = if opts.slice_planes {
+            if spec.transpose {
+                (scaled_dim(col_dim, parts_u16), plain_dim(row_dim, pack as u16))
+            } else {
+                (scaled_dim(row_dim, 1), plain_dim(col_dim, (parts * pack) as u16))
+            }
+        } else if spec.transpose {
             (eq_c, scaled_dim(row_dim, pack as u16))
         } else {
             (eq_r, scaled_dim(col_dim, (parts * pack) as u16))
@@ -569,19 +583,28 @@ fn plan_block_quantize_single_inner(
             } else {
                 (row_dim, 128u16, col_dim, (parts * 4 * block_sz) as u16)
             };
-            let sb = scaled_dim(sb_dim, sb_div);
-            if spec.batched {
-                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, sb, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            let (sa, sb) = if opts.slice_planes {
+                (scaled_dim(sa_dim, sa_div), plain_dim(sb_dim, sb_div))
             } else {
-                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, sb, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+                (DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, scaled_dim(sb_dim, sb_div))
+            };
+            if spec.batched {
+                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [eq_b, sa, sb, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            } else {
+                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [sa, sb, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
             }
         } else {
-            let (sa, sb_dim, sdiv) = if spec.transpose {
-                (eq_c, row_dim, block_sz as u16)
+            let (sa, sb) = if opts.slice_planes {
+                if spec.transpose {
+                    (scaled_dim(col_dim, parts_u16), plain_dim(row_dim, block_sz as u16))
+                } else {
+                    (scaled_dim(row_dim, 1), plain_dim(col_dim, (parts * block_sz) as u16))
+                }
+            } else if spec.transpose {
+                (eq_c, scaled_dim(row_dim, block_sz as u16))
             } else {
-                (eq_r, col_dim, (parts * block_sz) as u16)
+                (eq_r, scaled_dim(col_dim, (parts * block_sz) as u16))
             };
-            let sb = scaled_dim(sb_dim, sdiv);
             FormalBufferSpec {
                 dtype_mask: scale_mask,
                 rank: Some(if spec.batched { 3 } else { 2 }),
@@ -933,7 +956,7 @@ pub fn emit_block_quantize_ptx_with_options(
         opt_tag.push_str(&format!("_p{parts}"));
     }
     if multi_slice {
-        opt_tag.push_str("_sl");
+        opt_tag.push_str(if opts.slice_planes { "_slp" } else { "_sl" });
         for &s in slices {
             opt_tag.push_str(&format!("_{s}"));
         }
@@ -1247,18 +1270,24 @@ pub fn emit_block_quantize_ptx_with_options(
     let emit_quant_store = |body: &mut Vec<String>,
                             val_reg: &str,
                             (row_coord, col_coord): (&str, &str),
-                            (across, along, along_len): (&str, &str, &str),
+                            (across, across_len, along, along_len): (&str, &str, &str, &str),
                             skip_lbl: &str,
                             lbl_pfx: &str| {
         if multi_slice {
             // Single-pass multi-term residual NVFP4 (`bits.nvfp4_slices`): reads `x` once, iterates
             // terms `0..=max_term` with Dekker-split residual subtraction in registers, and writes all
-            // requested slice copies interleaved per 16-element block (`blk_out = blk * copies + copy`).
-            body.push(format!("shr.u32 %r_hlen, {along_len}, 1; mul.lo.u32 %r_hlen, %r_hlen, {copies};"));
-            body.push(format!("mul.lo.u32 %r_nblks_out, %r_nblks, {copies};"));
+            // requested slice copies either interleaved per 16-element block (`!slice_planes`) or
+            // stacked as contiguous row planes (`slice_planes`: `[copies * across, along/2]`).
+            if opts.slice_planes {
+                body.push(format!("shr.u32 %r_hlen, {along_len}, 1;"));
+                body.push(format!("shr.u32 %r_hidx, {along}, 1;"));
+            } else {
+                body.push(format!("shr.u32 %r_hlen, {along_len}, 1; mul.lo.u32 %r_hlen, %r_hlen, {copies};"));
+                body.push(format!("mul.lo.u32 %r_nblks_out, %r_nblks, {copies};"));
+                body.push("shr.u32 %r_hidx, %r_blane, 1;".into());
+            }
             body.push("and.b32 %r_tmp, %r_blane, 1; setp.eq.u32 %p_even, %r_tmp, 0;".into());
             body.push("and.pred %p_even, %p_even, %p_in;".into());
-            body.push("shr.u32 %r_hidx, %r_blane, 1;".into());
             for term in 0..=max_term {
                 emit_nvfp4_term(body, val_reg);
                 let mut wrote_any = false;
@@ -1271,22 +1300,30 @@ pub fn emit_block_quantize_ptx_with_options(
                         body.push("mov.b32 %b_pair, {%b8_p, %b8_p, %b8_p, %b8_p}; mov.b32 %r_cvt, %b_pair;".into());
                         wrote_any = true;
                     }
-                    body.push(format!("mad.lo.u32 %r_st2, %r_blk, {copies}, {copy};"));
-                    body.push(format!("@!%p_even bra L_{lbl_pfx}_sl_c_{term}_{copy};"));
-                    body.push("shl.b32 %r_tmp, %r_st2, 3; add.u32 %r_tmp, %r_tmp, %r_hidx;".into());
-                    body.push(format!("mul.wide.u32 %rd_co, {across}, %r_hlen; cvt.u64.u32 %rd_tmp, %r_tmp; add.u64 %rd_co, %rd_co, %rd_tmp;"));
-                    body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
-                    body.push(format!("L_{lbl_pfx}_sl_c_{term}_{copy}:"));
                     // Distribute slice scale writes across the 16 lanes of the NVFP4 half-warp
                     // (all 16 lanes hold the same `%r_stored` and uniform `%p_in`), keeping
                     // stores coalesced and preventing 16-byte single-lane runs for any copy count.
                     let scale_lane = copy % 16;
                     body.push(format!("setp.eq.u32 %p_l0, %r_blane, {scale_lane}; and.pred %p_l0, %p_l0, %p_in;"));
+                    let (row_reg, col_byte, blk_reg, nblks_reg) = if opts.slice_planes {
+                        body.push(format!("mad.lo.u32 %r_st2, {copy}, {across_len}, {across};"));
+                        ("%r_st2", "%r_hidx", "%r_blk", "%r_nblks")
+                    } else {
+                        body.push(format!("mad.lo.u32 %r_st2, %r_blk, {copies}, {copy};"));
+                        (across, "%r_tmp", "%r_st2", "%r_nblks_out")
+                    };
+                    body.push(format!("@!%p_even bra L_{lbl_pfx}_sl_c_{term}_{copy};"));
+                    if !opts.slice_planes {
+                        body.push("shl.b32 %r_tmp, %r_st2, 3; add.u32 %r_tmp, %r_tmp, %r_hidx;".into());
+                    }
+                    body.push(format!("mul.wide.u32 %rd_co, {row_reg}, %r_hlen; cvt.u64.u32 %rd_tmp, {col_byte}; add.u64 %rd_co, %rd_co, %rd_tmp;"));
+                    body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
+                    body.push(format!("L_{lbl_pfx}_sl_c_{term}_{copy}:"));
                     body.push(format!("@!%p_l0 bra L_{lbl_pfx}_sl_s_{term}_{copy};"));
                     if spec.tiled_scales {
-                        emit_place(body, "%rd_soff", (across, "%r_st2", "%r_nblks_out"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+                        emit_place(body, "%rd_soff", (row_reg, blk_reg, nblks_reg), ["%r_st0", "%r_st1"], "%rd_st_tmp");
                     } else {
-                        body.push(format!("mul.wide.u32 %rd_soff, {across}, %r_nblks_out; cvt.u64.u32 %rd_tmp, %r_st2; add.u64 %rd_soff, %rd_soff, %rd_tmp;"));
+                        body.push(format!("mul.wide.u32 %rd_soff, {row_reg}, {nblks_reg}; cvt.u64.u32 %rd_tmp, {blk_reg}; add.u64 %rd_soff, %rd_soff, %rd_tmp;"));
                     }
                     body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
                     body.push(format!("L_{lbl_pfx}_sl_s_{term}_{copy}:"));
@@ -1490,7 +1527,7 @@ pub fn emit_block_quantize_ptx_with_options(
                     &mut body,
                     &format!("%f_v{s}"),
                     ("%r_r", "%r_c"),
-                    ("%r_c", "%r_r", "%r_rows"),
+                    ("%r_c", "%r_cols", "%r_r", "%r_rows"),
                     &step_done,
                     &format!("p2_{s}"),
                 );
@@ -1506,7 +1543,7 @@ pub fn emit_block_quantize_ptx_with_options(
                 &mut body,
                 "%f_val",
                 ("%r_r", "%r_c"),
-                ("%r_c", "%r_r", "%r_rows"),
+                ("%r_c", "%r_cols", "%r_r", "%r_rows"),
                 "L_p2_step_done",
                 "p2",
             );
@@ -1532,7 +1569,7 @@ pub fn emit_block_quantize_ptx_with_options(
             &mut body,
             "%f_val",
             (row_coord, col_coord),
-            ("%r_across", "%r_along", "%r_along_len"),
+            ("%r_across", "%r_across_len", "%r_along", "%r_along_len"),
             next_lbl,
             "s",
         );
@@ -1546,7 +1583,7 @@ pub fn emit_block_quantize_ptx_with_options(
         body.push("add.u32 %r_b, %r_b, %r_gz; bra L_B_LOOP;".into());
     }
 
-    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut bq_f32_regs = vec![
         "%f_val", "%f_g", "%f_u", "%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3", "%f_act", "%f_sig_tmp",
@@ -2143,7 +2180,7 @@ fn emit_block_quantize_per_row_46_ptx(
     body.push("mov.u32 %r_blk, %r_tid;".into());
     emit_scale_store(&mut body);
 
-    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut b32_regs: Vec<String> = vec![
         "%b_shfl_in", "%b_shfl_out", "%b_f16x2", "%b_pair",
@@ -2437,7 +2474,7 @@ fn emit_block_quantize_dual_ptx(
         body.push("add.u32 %r_b, %r_b, %r_gz; bra L_B_LOOP;".into());
     }
 
-    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_inv", "%f_sc"]),
@@ -3564,7 +3601,7 @@ pub fn emit_router_ptx_with_options(
         body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_kw;"));
     }
 
-    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut f32_regs = vec![
         "%f_acc", "%f_v", "%f_ok_c", "%f_rmax", "%f_rsum", "%f_inv", "%f_shfl", "%f_wacc",
@@ -4138,7 +4175,7 @@ pub fn emit_gather_row_ptx_with_facts(
         body.push(format!("add.u32 %r_k, %r_k, {lanes}; bra L_dw;"));
     }
 
-    emit_bq_pdl_exit(&mut body, spec.uses_pdl);
+    emit_row_exit(&mut body, spec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_acc", "%f_v", "%f_w", "%f_sum", "%f_shfl", "%f_wacc"]),

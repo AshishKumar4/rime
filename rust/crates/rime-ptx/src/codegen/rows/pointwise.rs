@@ -26,7 +26,7 @@ use crate::codegen::rows::plan::{
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_b32_global_store_from_f32,
     emit_block_reduce_f32, emit_gate_act_f32, emit_or_aligned_ptr, emit_results_store,
-    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    emit_round_to_io_f32, emit_row_exit, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
     emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v2_global_load_to_f32,
     emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
     emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32, emit_vec_global_load_matching,
@@ -251,16 +251,6 @@ pub fn plan_swiglu_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
     plan_swiglu_inner(spec, facts).map(|(_, planned)| planned)
-}
-
-/// Emits the standard row-kernel exit epilogue (`L_exit:`, optional PDL launch-dependents, `ret;`).
-fn emit_row_exit(body: &mut Vec<String>, uses_pdl: bool) {
-    body.push("L_exit:".into());
-    if uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
 }
 
 pub fn emit_swiglu_ptx_with_facts(

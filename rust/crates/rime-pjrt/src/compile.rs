@@ -504,6 +504,8 @@ pub enum Action {
     /// others, tokens, of no bytes, what it reads orders it after what wrote them, and what it writes, what reads them
     /// after it.
     Transfer { channel: i64, to_host: bool },
+    /// Invokes a registered external custom call (typed XLA FFI or legacy untyped).
+    CustomCall(Box<crate::program::CustomCall>),
     /// The same storage after a cut in the optimization schedule.
     Barrier,
 }
@@ -664,7 +666,7 @@ pub(crate) fn finish(
         &mut refused,
     )?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
-    let unknown = crate::frames::unknown(&local.program, &main);
+    let unknown = crate::frames::unknown(&local.program, &main, target.device.is_some());
     if !unknown.is_empty() {
         let unknown: Vec<String> = unknown.into_iter().collect();
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
@@ -2144,6 +2146,7 @@ impl Placer<'_> {
                 return Ok(());
             }
             Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
+            Doing::CustomCall(call) => Action::CustomCall(call),
             Doing::Zero => Action::Zero,
             Doing::Choose { flags, frames } => {
                 let mut arms = Vec::with_capacity(frames.len());

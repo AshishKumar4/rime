@@ -134,7 +134,15 @@ impl Stream {
             (executable.clone(), turn, graph.peers.clone(), ws_lease),
             |raw| {
                 raw.context().bind_to_thread()?;
-                let hosted = Hosted { queue: None, ranks: None, context: graph.context(), host, addresses: graph.addresses() };
+                let hosted = Hosted {
+                    queue: None,
+                    ranks: None,
+                    context: graph.context(),
+                    device: graph.gpu().context().cu_device(),
+                    pool: graph.gpu().pool().cu_pool(),
+                    host,
+                    addresses: graph.addresses(),
+                };
                 // SAFETY: the submission holds the graphs and their buffers, and the context is current. CUDA wants
                 // one thread at a time on a graph, which `&mut` gives.
                 unsafe { executable.launch(raw.cu_stream(), hosted) }
@@ -168,7 +176,15 @@ impl Stream {
         let held = work.reserve(graph.context(), buffers, kept)?;
         work.tail_marked = false;
         drop(work);
-        let hosted = Hosted { queue: Some(queue), ranks, context: graph.context(), host, addresses: graph.addresses() };
+        let hosted = Hosted {
+            queue: Some(queue),
+            ranks,
+            context: graph.context(),
+            device: graph.gpu().context().cu_device(),
+            pool: graph.gpu().pool().cu_pool(),
+            host,
+            addresses: graph.addresses(),
+        };
         let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             graph.context().bind_to_thread()?;
             // SAFETY: the queue outlives this call and the reservation

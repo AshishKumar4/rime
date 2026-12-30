@@ -1115,6 +1115,7 @@ def assemble_and_inspect(
 ) -> AssembledCubinDict: ...
 MEMORY_PLAN_FORMAT: int
 MEMORY_PLAN_COST_ANALYSIS_KEY: str
+MEMORY_PLAN_ID_COST_ANALYSIS_KEY: str
 
 class TensorLifetime:
     @property
@@ -2895,6 +2896,7 @@ def codegen_emit_block_quantize_ptx(
     kept_dtype: str | None = None,
     scale_group_blocks: int = 1,
     slices: Sequence[int] | None = None,
+    slice_planes: bool = False,
     per_row_46_mae: bool = False,
     row_width_hint: int = 0,
 ) -> GeneratedKernelDict: ...

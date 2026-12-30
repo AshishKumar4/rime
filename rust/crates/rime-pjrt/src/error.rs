@@ -51,10 +51,14 @@ impl Code {
         Self::DataLoss,
         Self::Unauthenticated,
     ];
+
+    pub fn from_i32(code: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| *c as i32 == code)
+    }
 }
 
 impl Error {
-    pub(crate) fn with_code(code: Code, message: impl Into<String>) -> Self {
+    pub fn with_code(code: Code, message: impl Into<String>) -> Self {
         Self { code, message: message.into(), payloads: Vec::new() }
     }
 

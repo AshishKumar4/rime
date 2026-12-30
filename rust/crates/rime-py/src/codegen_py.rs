@@ -1816,6 +1816,7 @@ fn codegen_emit_gated_read_ptx<'py>(
     kept_dtype=None,
     scale_group_blocks=1,
     slices=None,
+    slice_planes=false,
     per_row_46_mae=false,
     row_width_hint=0,
 ))]
@@ -1844,6 +1845,7 @@ fn codegen_emit_block_quantize_ptx<'py>(
     kept_dtype: Option<&str>,
     scale_group_blocks: u32,
     slices: Option<Vec<u8>>,
+    slice_planes: bool,
     per_row_46_mae: bool,
     row_width_hint: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1886,6 +1888,7 @@ fn codegen_emit_block_quantize_ptx<'py>(
         kept_dtype: kept_dt,
         scale_group_blocks,
         slices: &slice_vec,
+        slice_planes,
         per_row_46_mae,
         row_width_hint,
     };
