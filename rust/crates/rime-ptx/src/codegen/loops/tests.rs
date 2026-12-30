@@ -2157,9 +2157,157 @@ fn radix_sort_keys_descending_and_stability() {
                 want_p11.extend_from_slice(&(tag + 12).to_le_bytes());
             }
         }
-        let h_out = sorted_by(&of_heavy, (h_lines, h_len, h_keep), before_heavy, h_tensors, &sm86);
+        let h_out = sorted_by(&of_heavy, (h_lines, h_len, h_keep), before_heavy.clone(), h_tensors, &sm86);
         assert_eq!(h_out[0], want_k, "sm86 100B multi-pass warp bitonic keys");
         assert_eq!(h_out[12], want_p11, "sm86 100B multi-pass warp bitonic last payload");
+
+        // 5b. Stage 2+ multi-pass `top_k` (`from > 1`, e.g. `from = 64, to = 2048, keep = 64`) and
+        //     1-warp `to = 512, keep = 64` use key-only SMEM (`stage_payloads = false`, 2.5× less
+        //     SMEM and zero dead payload reads), and heavy SM86 `100 B/elem` `wanted = 512 > 256`
+        //     plans via `block_max_to` and executes bit-exact across both single- and multi-pass.
+        {
+            let of_3 = [Ty::F32, Ty::U32, Ty::F32]; // 12 B/elem
+            let before_3 = total_order_before(&of_3, Compare::Gt, false);
+            let k_stage2 = emit_sort(
+                &Sort {
+                    of: of_3.to_vec(),
+                    lines: 2,
+                    length: 1300,
+                    pass: Pass { from: 64, to: 2048, keep: 64 },
+                    before: before_3,
+                },
+                &sm90a,
+            )
+            .expect("Stage 2 from=64 to=2048 keep=64 key-only SMEM bitonic");
+            // Key-only SMEM: `2048 * 8 = 16,384 B` (vs `2048 * 12 + 16384 = 40,960 B` staged!).
+            assert_eq!(k_stage2.formal_abi.smem_bytes, 16_384);
+
+            // 1-warp (`to = 512, threads = 32, n == 32 * steps`) key-only SMEM for both F32 (4096 B)
+            // and Bf16 (2048 B) keys with `from = 32 > 1`, partial last run, and strict tie stability.
+            for (kty, want_smem) in [(Ty::F32, 4096u32), (Ty::Bf16, 2048u32)] {
+                let of_k = [kty, Ty::U32];
+                let bef_k = total_order_before(&of_k, Compare::Gt, false);
+                let sort_512 = Sort {
+                    of: of_k.to_vec(),
+                    lines: 2,
+                    length: 600,
+                    pass: Pass { from: 32, to: 512, keep: 64 },
+                    before: bef_k,
+                };
+                let k512 = emit_sort(&sort_512, &sm90a).expect("1-warp key-only bitonic 512->64");
+                assert_eq!(k512.formal_abi.smem_bytes, want_smem);
+                let mut k_in = Vec::new();
+                let mut v_in = Vec::new();
+                let mut want_k = Vec::new();
+                let mut want_v = Vec::new();
+                for line in 0..2usize {
+                    let mut row = Vec::with_capacity(600);
+                    for i in 0..600usize {
+                        let v_f = ((i * 29 + line * 7) % 41) as f32 - 20.0;
+                        let tag = (line * 1000 + i) as u32;
+                        if kty == Ty::F32 {
+                            let bits = v_f.to_bits();
+                            k_in.extend_from_slice(&bits.to_le_bytes());
+                            row.push((f32_ord(bits) as i64, bits, tag));
+                        } else {
+                            let bits = f32_to_bf16(v_f);
+                            k_in.extend_from_slice(&bits.to_le_bytes());
+                            row.push((bf16_ord(bits) as i64, u32::from(bits), tag));
+                        }
+                        v_in.extend_from_slice(&tag.to_le_bytes());
+                    }
+                    for chunk in row.chunks(512) {
+                        let mut sorted = chunk.to_vec();
+                        sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        for &(_, bits, tag) in sorted.iter().take(64) {
+                            if kty == Ty::F32 {
+                                want_k.extend_from_slice(&bits.to_le_bytes());
+                            } else {
+                                want_k.extend_from_slice(&(bits as u16).to_le_bytes());
+                            }
+                            want_v.extend_from_slice(&tag.to_le_bytes());
+                        }
+                    }
+                }
+                let out_elems = sort_512.lines * sort_512.pass.left(sort_512.length);
+                let mut mem = vec![
+                    k_in,
+                    v_in,
+                    vec![0xa5; (out_elems * kty.bytes()) as usize],
+                    vec![0xa5; (out_elems * 4) as usize],
+                ];
+                let places: HashMap<String, usize> =
+                    [("in0", 0), ("in1", 1), ("out0", 2), ("out1", 3)].map(|(k, v)| (k.to_owned(), v)).into();
+                launch(&k512, &places, &mut mem, 0);
+                assert_eq!(mem[2], want_k, "1-warp {kty:?} 512->64 keys");
+                assert_eq!(mem[3], want_v, "1-warp {kty:?} 512->64 stable indices");
+            }
+
+            // Heavy SM86 100 B/elem sort with `wanted = 512 > WARP_MAX_TO (256)`: legacy `passes`
+            // rejects, while `passes_for` plans via `block_max_to` and emits key-only SMEM cleanly.
+            assert!(matches!(passes(1024, 512, 100, &sm86), Err(LoopsError::TooLarge)));
+            let heavy_512 = passes_for(1024, 512, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 1024->512");
+            assert_eq!(heavy_512, vec![Pass { from: 1, to: 1024, keep: 512 }]);
+            let k_heavy_512 = emit_sort(
+                &Sort { of: of_heavy.clone(), lines: 2, length: 1024, pass: heavy_512[0], before: before_heavy.clone() },
+                &sm86,
+            )
+            .expect("emit sm86 100B key-only 1024->512");
+            assert_eq!(k_heavy_512.formal_abi.smem_bytes, 8192);
+            let mut h2_tensors = vec![Vec::new(); of_heavy.len()];
+            let mut want_h2_k = Vec::new();
+            let mut want_h2_last = Vec::new();
+            for line in 0..2usize {
+                let mut row = Vec::with_capacity(1024);
+                for i in 0..1024usize {
+                    let key = ((i * 53 + line * 17) % 199) as u32;
+                    let tag = (line as u64) * 5000 + i as u64;
+                    row.push((key, tag));
+                    h2_tensors[0].extend_from_slice(&key.to_le_bytes());
+                    for (p, buf) in h2_tensors.iter_mut().enumerate().skip(1) {
+                        buf.extend_from_slice(&(tag + p as u64).to_le_bytes());
+                    }
+                }
+                row.sort_by_key(|&(k, _)| k);
+                for &(key, tag) in row.iter().take(512) {
+                    want_h2_k.extend_from_slice(&key.to_le_bytes());
+                    want_h2_last.extend_from_slice(&(tag + 12).to_le_bytes());
+                }
+            }
+            let h2_out = sorted_by(&of_heavy, (2, 1024, 512), before_heavy.clone(), h2_tensors, &sm86);
+            assert_eq!(h2_out[0], want_h2_k, "sm86 100B 1024->512 keys");
+            assert_eq!(h2_out[12], want_h2_last, "sm86 100B 1024->512 last payload");
+
+            // Heavy SM86 100 B/elem at `length = 8192, wanted = 4096` (exceeds 3-CTA 4096 preference,
+            // must grow to 1-CTA legal `to = 8192`, 512 threads, 64 KiB SMEM <= 99 KiB), plus
+            // multi-pass `length = 16384, wanted = 4096` and over-ceiling `16384 -> 8192` refusal.
+            let heavy_8k = passes_for(8192, 4096, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 8192->4096");
+            assert_eq!(heavy_8k, vec![Pass { from: 1, to: 8192, keep: 4096 }]);
+            let k_heavy_8k = emit_sort(
+                &Sort { of: of_heavy.clone(), lines: 1, length: 8192, pass: heavy_8k[0], before: before_heavy.clone() },
+                &sm86,
+            )
+            .expect("emit sm86 100B 8192->4096");
+            assert_eq!(k_heavy_8k.formal_abi.required_block[0], 512);
+            assert_eq!(k_heavy_8k.formal_abi.smem_bytes, 65_536);
+            let heavy_16k = passes_for(16384, 4096, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 16384->4096");
+            assert_eq!(
+                heavy_16k,
+                vec![Pass { from: 1, to: 8192, keep: 4096 }, Pass { from: 4096, to: 8192, keep: 4096 }]
+            );
+            for (len, &pass) in [(16384u64, &heavy_16k[0]), (8192, &heavy_16k[1])] {
+                let k = emit_sort(
+                    &Sort { of: of_heavy.clone(), lines: 1, length: len, pass, before: before_heavy.clone() },
+                    &sm86,
+                )
+                .expect("emit sm86 100B 16384->4096 stage");
+                assert_eq!(k.formal_abi.smem_bytes, 65_536);
+            }
+            assert!(matches!(
+                passes_for(16384, 8192, &of_heavy, &before_heavy, &sm86),
+                Err(LoopsError::TooLarge)
+            ));
+        }
     }
 
     // 6. Verify bitonic, warp-bitonic, and `keep == 1` kernels compile cleanly across every target SM (`Sm80..Sm120a`).
