@@ -13456,14 +13456,16 @@ mod tests {
         );
 
         // (7) NVFP4 bank decode vs prefill routing (`staged_producer_chain` latency_bound):
-        //     on H100, small decode stays in-place while prefill (`4x512x128 @ 4096` and
-        //     `4x2048x768 @ 1024..4096`) prices decoded BF16 WGMMA + decode below both
-        //     `prologue_b` and `nvfp4_w`; on B300, small `4x512x128` stays in-place through 4096
-        //     rows while large-bank prefill (`32x2048x768 @ 4096`) crosses over to decoded BF16.
+        //     on H100, small decode stays in-place (`4x512x128 @ 128..1024`, `4x2048x768 @ 512`)
+        //     while prefill (`4x512x128 @ 4096` and `4x2048x768 @ 1024..4096`) prices decoded BF16
+        //     WGMMA + decode below both `prologue_b` and `nvfp4_w`; on B300, small `4x512x128`
+        //     stays in-place through 4096 rows while large-bank prefill (`32x2048x768 @ 4096`)
+        //     crosses over to decoded BF16.
         for (gpu, facts, g, k, n, each, want_decoded) in [
             ("H100", h100, 4u32, 512u32, 128u32, 128u32, false),
             ("H100", h100, 4, 512, 128, 1024, false),
             ("H100", h100, 4, 512, 128, 4096, true),
+            ("H100", h100, 4, 2048, 768, 512, false),
             ("H100", h100, 4, 2048, 768, 1024, true),
             ("H100", h100, 4, 2048, 768, 4096, true),
             ("B300", b300, 4, 512, 128, 128, false),
