@@ -12056,7 +12056,7 @@ fn pad_splits_into_vectorized_data_and_zero_read_pad_parts() {
             .work
             .into_iter()
             .filter_map(|w| match w.doing {
-                crate::frames::Doing::Loops(loops) => Some(loops),
+                crate::frames::Doing::Loops(loops) => Some(*loops),
                 _ => None,
             })
             .collect()
