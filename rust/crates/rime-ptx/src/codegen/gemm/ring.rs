@@ -32,7 +32,7 @@ use crate::codegen::gemm::epilogue::{
     step_scale_row, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
-    BankGroup, GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group,
+    GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group,
     emit_bank_group, emit_gmm_tma_atoms, emit_load_first, extend_bank_group_registers,
     emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_pos_ceil_div_u32,
     emit_scattered_row, emit_tgmm_grid_setup, emit_tgmm_mn_rows_copy,
