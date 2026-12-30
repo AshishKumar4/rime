@@ -26,20 +26,24 @@ use crate::codegen::abi::{
     mma_dtype_to_tma_dtype,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::cute::{
+    CopyAtom, MmaAtom, MmaSyncCoordRegs, MmaSyncScale, TileRows, TiledMma, TmaCopy, WgmmaA,
+    emit_composed_addr, emit_cp_async, emit_cp_async_commit, emit_cp_async_wait,
+    emit_elected_tma_issue, emit_ldmatrix, emit_mma_sync_atom, emit_mma_sync_coords,
+    emit_row_swizzle, emit_smem_desc_monotonic_step, emit_tma_tile_atoms_offset, emit_wgmma_atom,
+    emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type, smem_desc_template,
+    tile_layout,
+};
 use crate::codegen::prefetch::{
     Copies, StepRing, emit_shared_ring, with_ring_registers,
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode, align_up,
-    emit_smem_desc_step, encode_smem_matrix_desc, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use super::RecurrenceLaunchPlan;
-use crate::codegen::tma::{
-    TileRows, TmaCopy, TmaDataType, emit_elected_tma_issue,
-    emit_tma_tile_atoms_offset, tma_atom_subtile_offset,
-};
+use crate::codegen::tma::{TmaDataType, tma_atom_subtile_offset};
 use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, gram,
     legalize_recurrence_request, select_recurrence_tile,
@@ -189,7 +193,19 @@ pub(super) fn emit_query_exponent(
     if let Some((column, width, tma_g)) = keys {
         if tma_g {
             body.push(format!("shl.b32 %r_idx, {column}, 2;"));
-            emit_tma_tile_addr(body, addr, "%r_g_addr", at, "%r_idx", CHUNK, width * 4);
+            let layout = tile_layout(
+                width * 4,
+                tile_swizzle(width * 4),
+                tile_atom_bytes(width * 4),
+                CHUNK,
+                true,
+            );
+            emit_composed_addr(
+                body,
+                &layout,
+                (addr, "%r_g_addr"),
+                (at, "%r_idx", "%r_cm_cg", "%r_cm_cl"),
+            );
         } else {
             body.push(format!("mad.lo.u32 %r_idx, {at}, {width}, {column};"));
             body.push(format!("mad.lo.u32 {addr}, %r_idx, 4, %r_g_addr;"));
@@ -641,44 +657,15 @@ pub(super) fn emit_g_tma_tail_fixup(body: &mut Vec<String>, dk: u32, threads: u3
         body.push("setp.ge.u32 %p_in, %r_lr, %r_valid;".into());
         body.push(format!("@!%p_in bra L_GT_SKIP_{tag};"));
         body.push("shl.b32 %r_lcb, %r_lc, 2;".into());
-        emit_tma_tile_addr(body, "%r_saddr", "%r_g_addr", "%r_last", "%r_lcb", CHUNK, dk * 4);
+        emit_tile_addr(body, true, "%r_g_addr", "%r_last", "%r_lcb", CHUNK, dk * 4);
         body.push("ld.shared.v4.f32 {%f_sg0, %f_sg1, %f_sg2, %f_sg3}, [%r_saddr];".into());
-        emit_tma_tile_addr(body, "%r_saddr", "%r_g_addr", "%r_lr", "%r_lcb", CHUNK, dk * 4);
+        emit_tile_addr(body, true, "%r_g_addr", "%r_lr", "%r_lcb", CHUNK, dk * 4);
         body.push("st.shared.v4.f32 [%r_saddr], {%f_sg0, %f_sg1, %f_sg2, %f_sg3};".into());
         body.push(format!("L_GT_SKIP_{tag}:"));
     });
     body.push("fence.proxy.async.shared::cta;".into());
     body.push("bar.sync 0;".into());
     body.push(format!("L_GTAIL_{tag}:"));
-}
-
-/// Computes TMA/WGMMA swizzled SMEM address (`SwizzleMode::B128`/`B64`/`B32`, matching `tma.rs:972-990`)
-/// for `(row_reg, col_bytes_reg)` inside a 1024-byte-aligned `[phys_rows, row_bytes]` tile:
-/// multi-atom tiles (`row_bytes > atom`) place each `[phys_rows, atom]` atom contiguously.
-fn emit_tma_tile_addr(
-    body: &mut Vec<String>,
-    dst_reg: &str,
-    base_reg: &str,
-    row_reg: &str,
-    col_bytes_reg: &str,
-    phys_rows: u32,
-    row_bytes: u32,
-) {
-    let swz = tile_swizzle(row_bytes);
-    let atom = tile_atom_bytes(row_bytes);
-    if row_bytes <= atom {
-        body.push(format!("mad.lo.u32 %r_cm_o, {row_reg}, {atom}, {col_bytes_reg};"));
-        crate::codegen::tma::emit_tma_swizzle(body, "%r_cm_o", "%r_cm_rg", swz);
-        body.push(format!("add.u32 {dst_reg}, {base_reg}, %r_cm_o;"));
-    } else {
-        let shift = atom.trailing_zeros();
-        body.push(format!("shr.u32 %r_cm_cg, {col_bytes_reg}, {shift};"));
-        body.push(format!("and.b32 %r_cm_cl, {col_bytes_reg}, {};", atom - 1));
-        body.push(format!("mad.lo.u32 %r_cm_o, {row_reg}, {atom}, %r_cm_cl;"));
-        crate::codegen::tma::emit_tma_swizzle(body, "%r_cm_o", "%r_cm_rg", swz);
-        body.push(format!("mad.lo.u32 %r_cm_o, %r_cm_cg, {}, %r_cm_o;", phys_rows * atom));
-        body.push(format!("add.u32 {dst_reg}, {base_reg}, %r_cm_o;"));
-    }
 }
 
 /// Eight rows of an ldmatrix each read a 16-byte sector. Delegates to the shared
@@ -688,11 +675,12 @@ pub(super) fn bank_bits(row_bytes: u32) -> (u32, u32) {
 }
 
 fn emit_bank_address(body: &mut Vec<String>, dst: &str, row: &str, row_bytes: u32) {
-    crate::codegen::tma::emit_row_bank_swizzle(body, dst, row, "%r_cm_o", row_bytes);
+    emit_row_swizzle(body, dst, row, "%r_cm_o", row_bytes);
 }
 
-/// The same address for staging, elementwise updates and matrix reads. Matrix tiles
-/// start on KiB boundaries. Hopper uses hardware TMA/WGMMA swizzled atoms (`B128`/`B64`/`B32`).
+/// The same address for staging, elementwise updates and matrix reads. Matrix tiles start on KiB
+/// boundaries; Hopper TMA/WGMMA tiles lower directly through `codegen::cute::tile_layout` +
+/// `emit_composed_addr`, and non-Hopper tiles through `codegen::cute::emit_row_swizzle`.
 pub(super) fn emit_tile_addr(
     body: &mut Vec<String>,
     core_matrix: bool,
@@ -703,7 +691,19 @@ pub(super) fn emit_tile_addr(
     row_bytes: u32,
 ) {
     if core_matrix {
-        emit_tma_tile_addr(body, "%r_saddr", base, row, col_bytes, phys_rows, row_bytes);
+        let layout = tile_layout(
+            row_bytes,
+            tile_swizzle(row_bytes),
+            tile_atom_bytes(row_bytes),
+            phys_rows,
+            true,
+        );
+        emit_composed_addr(
+            body,
+            &layout,
+            ("%r_saddr", base),
+            (row, col_bytes, "%r_cm_cg", "%r_cm_cl"),
+        );
     } else {
         body.push(format!("mad.lo.u32 %r_saddr, {row}, {row_bytes}, {col_bytes};"));
         body.push(format!("add.u32 %r_saddr, {base}, %r_saddr;"));
@@ -808,7 +808,7 @@ pub(super) fn emit_scale_rows(body: &mut Vec<String>, family: NvidiaIsaFamily, d
         }
     }
     if family == NvidiaIsaFamily::HopperWgmmaTma {
-        body.push("wgmma.fence.sync.aligned;".into());
+        emit_wgmma_fence(body);
     }
 }
 
@@ -912,7 +912,13 @@ pub(super) fn emit_terminal_g_row(
     body.push("add.u64 %rd_load_src, %rd_load_src, %rd_tmp;".into());
     body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
     if async_copy {
-        body.push("cp.async.cg.shared.global [%r_saddr], [%rd_load_src], 16;".into());
+        emit_cp_async(
+            body,
+            CopyAtom::CpAsync { bytes: 16, cache_global: true },
+            "%r_saddr",
+            "%rd_load_src",
+            None,
+        );
     } else {
         body.push("ld.global.v4.f32 {%f_sg0, %f_sg1, %f_sg2, %f_sg3}, [%rd_load_src];".into());
         body.push("st.shared.v4.f32 [%r_saddr], {%f_sg0, %f_sg1, %f_sg2, %f_sg3};".into());
@@ -1034,20 +1040,28 @@ pub(super) fn emit_scale_query_tile(
 }
 
 pub(super) fn emit_non_bw_lane_setup(body: &mut Vec<String>) {
-    body.push("shr.u32 %r_grp, %r_lane, 2;".into());
-    body.push("and.b32 %r_clane, %r_lane, 3;".into());
-    body.push("shl.b32 %r_c2, %r_clane, 1;".into());
-    body.push("mad.lo.u32 %r_row0, %r_warp, 16, %r_grp;".into());
-    body.push("add.u32 %r_row1, %r_row0, 8;".into());
-    body.push("and.b32 %r_lm_arow, %r_lane, 15;".into());
-    body.push("and.b32 %r_lm_acol, %r_lane, 16;".into());
-    body.push("and.b32 %r_lm_brow, %r_lane, 7;".into());
-    body.push("and.b32 %r_lm_bcol, %r_lane, 8;".into());
-    body.push("shl.b32 %r_lm_bcol, %r_lm_bcol, 1;".into());
-    body.push("shr.u32 %r_lm_atrow, %r_lane, 1;".into());
-    body.push("and.b32 %r_lm_atrow, %r_lm_atrow, 8;".into());
-    body.push("or.b32 %r_lm_atrow, %r_lm_atrow, %r_lm_brow;".into());
-    body.push("mov.u32 %r_lm_atcol, %r_lm_bcol;".into());
+    emit_mma_sync_coords(
+        body,
+        "%r_lane",
+        "%r_warp",
+        1,
+        MmaSyncCoordRegs {
+            warp_mn: None,
+            grp: "%r_grp",
+            clane: "%r_clane",
+            c2: "%r_c2",
+            row0: "%r_row0",
+            row1: "%r_row1",
+            ldmatrix: Some([
+                "%r_lm_arow",
+                "%r_lm_acol",
+                "%r_lm_brow",
+                "%r_lm_bcol",
+                "%r_lm_atrow",
+                "%r_lm_atcol",
+            ]),
+        },
+    );
 }
 
 /// The four warps of the chunk's tensor-core tile.
@@ -1261,23 +1275,30 @@ pub(super) fn emit_copy_rows(
             }
             Tail::Zeros(_) => "%r_lr",
         };
-        let bytes = if let Tail::Zeros(valid) = tail {
+        let src_size = if let Tail::Zeros(valid) = tail {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {valid};"));
             if padded {
                 body.push("and.pred %p_in, %p_in, %p_cp_row;".into());
             }
             body.push("selp.u32 %r_src_sz, 16, 0, %p_in;".into());
-            ", %r_src_sz"
+            Some("%r_src_sz")
         } else if padded {
             body.push("selp.u32 %r_src_sz, 16, 0, %p_cp_row;".into());
-            ", %r_src_sz"
+            Some("%r_src_sz")
         } else {
-            ""
+            None
         };
         body.push(format!("cvt.u64.u32 %rd_off, {source};"));
         body.push(format!("mul.lo.u64 %rd_off, %rd_off, {stride_bytes};"));
         body.push("add.u64 %rd_off, %rd_ptr, %rd_off;".into());
-        body.push(format!("cp.async.cg.shared.global [%r_saddr + {}], [%rd_off], 16{bytes};", pass * step_bytes));
+        let dst_expr = format!("%r_saddr + {}", pass * step_bytes);
+        emit_cp_async(
+            body,
+            CopyAtom::CpAsync { bytes: 16, cache_global: true },
+            &dst_expr,
+            "%rd_off",
+            src_size,
+        );
     }
     if !repeats {
         body.push(format!("add.u32 %r_cp, %r_cp, {threads};"));
@@ -1428,13 +1449,8 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                         tma_atom_subtile_offset(phys_rows, atom, 32, s)
                     }
             };
-            let (lbo, sbo) = if mn {
-                swizzle_mn_major_lbo_sbo(swz, phys_rows)
-            } else {
-                swizzle_lbo_sbo(swz)
-            };
-            let layout = encode_smem_matrix_desc(0, lbo, sbo, 0, swz);
-            emit_smem_desc_step(
+            let layout = smem_desc_template(swz, phys_rows, mn, false);
+            emit_smem_desc_monotonic_step(
                 body,
                 (desc, &layout.to_string()),
                 (base, step_off(step), step.checked_sub(1).map(step_off)),
@@ -1442,29 +1458,49 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
             );
         }
     };
+    let emit_mma_group = |body: &mut Vec<String>, g: u32, b: [&str; 2]| {
+        let r0 = g * 4;
+        let d0 = register(r0);
+        let d1 = register(r0 + 1);
+        let d2 = register(r0 + 2);
+        let d3 = register(r0 + 3);
+        let acc = [d0.as_str(), d1.as_str(), d2.as_str(), d3.as_str()];
+        emit_mma_sync_atom(
+            body,
+            dtype,
+            &acc,
+            &["%r_a0", "%r_a1", "%r_a2", "%r_a3"],
+            &b,
+            &acc,
+            MmaSyncScale::None,
+        );
+    };
     match (family, dtype) {
         (NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16 | MmaDType::F16) => {
-            let dtype_ptx = dtype.ptx_elem();
-            let ta = u32::from(a_mn);
-            let tb = u32::from(b_mn);
-            let n_regs = (n / 8) * 4;
-            let acc_tuple = (0..n_regs)
-                .map(register)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let atom = MmaAtom::wgmma(mma_operand_type(dtype), n, 16);
+            let _tiled = TiledMma::new(atom, [1, 1, 1], [1, 1, k_steps.max(1)])
+                .expect("valid Hopper recurrence TiledMma");
             if !follows {
-                body.push("wgmma.fence.sync.aligned;".into());
+                emit_wgmma_fence(body);
             }
             for ks in 0..k_steps {
                 descriptors(body, ks);
-                let scale_d = u8::from(accumulate || ks > 0);
-                body.push(format!(
-                    "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.{dtype_ptx}.{dtype_ptx} {{{acc_tuple}}}, %rd_da, %rd_db, {scale_d}, 1, 1, {ta}, {tb};"
-                ));
+                emit_wgmma_atom(
+                    body,
+                    atom,
+                    dtype,
+                    WgmmaA::SmemDesc("%rd_da"),
+                    "%rd_db",
+                    prefix,
+                    first,
+                    accumulate || ks > 0,
+                    a_mn,
+                    b_mn,
+                );
             }
-            body.push("wgmma.commit_group.sync.aligned;".into());
+            emit_wgmma_commit(body);
             if !continues {
-                body.push("wgmma.wait_group.sync.aligned 0;".into());
+                emit_wgmma_wait(body, 0);
             }
         }
         (_, MmaDType::Tf32) if !chunk_uses_tensor_cores(dtype, accurate) => {
@@ -1579,9 +1615,11 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                 }
                 body.push(format!("add.u32 %r_ld, {a_base_reg}, %r_ld;"));
                 emit_bank_address(body, "%r_ld", "%r_ar", a_row_bytes);
-                body.push(
-                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld];"
-                        .into(),
+                emit_ldmatrix(
+                    body,
+                    CopyAtom::LdMatrix { matrices: 4, transpose: false },
+                    &["%r_a0", "%r_a1", "%r_a2", "%r_a3"],
+                    "%r_ld",
                 );
             }
             crate::codegen::attention::emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
@@ -1603,11 +1641,7 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                         body.push(format!("ld.shared.b32 {reg}, [%r_ld];"));
                     }
                     crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
-                    let r0 = g * 4;
-                    let acc: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
-                    body.push(format!(
-                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc}}};"
-                    ));
+                    emit_mma_group(body, g, ["%r_b0", "%r_b1"]);
                 }
             } else {
                 let load_b_addr = |body: &mut Vec<String>, row_reg: &str, g: u32| {
@@ -1621,33 +1655,30 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                     body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
                     emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
                 };
-                let emit_mma = |body: &mut Vec<String>, g: u32, b_pair: &str| {
-                    let r0 = g * 4;
-                    let acc: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
-                    body.push(format!(
-                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {{{acc}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{{b_pair}}}, {{{acc}}};"
-                    ));
-                };
                 let mut g = 0u32;
                 while g < n_groups {
                     if g + 1 < n_groups {
                         load_b_addr(body, "%r_lm_atrow", g);
-                        body.push(
-                            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_b0, %r_b1, %r_b2, %r_b3}, [%r_ld];"
-                                .into(),
+                        emit_ldmatrix(
+                            body,
+                            CopyAtom::LdMatrix { matrices: 4, transpose: false },
+                            &["%r_b0", "%r_b1", "%r_b2", "%r_b3"],
+                            "%r_ld",
                         );
                         crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1", "%r_b2", "%r_b3"]);
-                        emit_mma(body, g, "%r_b0, %r_b1");
-                        emit_mma(body, g + 1, "%r_b2, %r_b3");
+                        emit_mma_group(body, g, ["%r_b0", "%r_b1"]);
+                        emit_mma_group(body, g + 1, ["%r_b2", "%r_b3"]);
                         g += 2;
                     } else {
                         load_b_addr(body, "%r_lm_brow", g);
-                        body.push(
-                            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld];"
-                                .into(),
+                        emit_ldmatrix(
+                            body,
+                            CopyAtom::LdMatrix { matrices: 2, transpose: false },
+                            &["%r_b0", "%r_b1"],
+                            "%r_ld",
                         );
                         crate::codegen::attention::emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
-                        emit_mma(body, g, "%r_b0, %r_b1");
+                        emit_mma_group(body, g, ["%r_b0", "%r_b1"]);
                         g += 1;
                     }
                 }
@@ -1658,8 +1689,13 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
         }
         // Warp tensor cores, which every Blackwell part runs as well (`chunk_facts`).
         _ => {
-            let dtype_ptx = dtype.ptx_elem();
             let n_groups = n / 8;
+            let _tiled = TiledMma::new(
+                MmaAtom::mma_sync(mma_operand_type(dtype)),
+                [4, 1, 1],
+                [1, n_groups.max(1), k_steps.max(1)],
+            )
+            .expect("valid warp mma.sync recurrence TiledMma");
             let n_regs = n_groups * 4;
             if !accumulate {
                 for i in 0..n_regs {
@@ -1675,21 +1711,19 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                     body.push(format!("add.u32 %r_ld, %r_ld, {a_slice_off};"));
                     body.push(format!("add.u32 %r_ld, {a_base_reg}, %r_ld;"));
                     emit_bank_address(body, "%r_ld", "%r_ar", a_row_bytes);
-                    body.push(
-                        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld];"
-                            .into(),
-                    );
                 } else {
                     body.push("mad.lo.u32 %r_ar, %r_warp, 16, %r_lm_arow;".into());
                     body.push(format!("mad.lo.u32 %r_ld, %r_ar, {a_row_bytes}, %r_lm_acol;"));
                     body.push(format!("add.u32 %r_ld, %r_ld, {};", a_slice_off + ks * 32));
                     body.push(format!("add.u32 %r_ld, {a_base_reg}, %r_ld;"));
                     emit_bank_address(body, "%r_ld", "%r_ar", a_row_bytes);
-                    body.push(
-                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld];"
-                            .into(),
-                    );
                 }
+                emit_ldmatrix(
+                    body,
+                    CopyAtom::LdMatrix { matrices: 4, transpose: a_mn },
+                    &["%r_a0", "%r_a1", "%r_a2", "%r_a3"],
+                    "%r_ld",
+                );
                 let mut g = 0u32;
                 while g < n_groups {
                     if g + 1 < n_groups {
@@ -1701,34 +1735,23 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                             body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_ac;"));
                             body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
                             emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
-                            body.push(
-                                "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r_b0, %r_b1, %r_b2, %r_b3}, [%r_ld];"
-                                    .into(),
-                            );
                         } else {
                             body.push(format!("add.u32 %r_br, %r_lm_atrow, {};", g * 8));
                             body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
                             body.push(format!("add.u32 %r_ld, %r_ld, {};", b_slice_off + ks * 32));
                             body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
                             emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
-                            body.push(
-                                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_b0, %r_b1, %r_b2, %r_b3}, [%r_ld];"
-                                    .into(),
-                            );
                         }
-                        let r0 = g * 4;
-                        let acc0: String = (r0..r0 + 4).map(register).collect::<Vec<_>>().join(", ");
-                        body.push(format!(
-                            "mma.sync.aligned.m16n8k16.row.col.f32.{dtype_ptx}.{dtype_ptx}.f32 {{{acc0}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc0}}};"
-                        ));
-                        let r1 = (g + 1) * 4;
-                        let acc1: String = (r1..r1 + 4).map(register).collect::<Vec<_>>().join(", ");
-                        body.push(format!(
-                            "mma.sync.aligned.m16n8k16.row.col.f32.{dtype_ptx}.{dtype_ptx}.f32 {{{acc1}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b2, %r_b3}}, {{{acc1}}};"
-                        ));
+                        emit_ldmatrix(
+                            body,
+                            CopyAtom::LdMatrix { matrices: 4, transpose: b_mn },
+                            &["%r_b0", "%r_b1", "%r_b2", "%r_b3"],
+                            "%r_ld",
+                        );
+                        emit_mma_group(body, g, ["%r_b0", "%r_b1"]);
+                        emit_mma_group(body, g + 1, ["%r_b2", "%r_b3"]);
                         g += 2;
                     } else {
-                        let r0 = g * 4;
                         if b_mn {
                             body.push(format!("add.u32 %r_br, %r_lm_arow, {};", ks * 16));
                             body.push(format!(
@@ -1737,26 +1760,20 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                             ));
                             body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
                             emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
-                            body.push(
-                                "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld];"
-                                    .into(),
-                            );
                         } else {
                             body.push(format!("add.u32 %r_br, %r_lm_brow, {};", g * 8));
                             body.push(format!("mad.lo.u32 %r_ld, %r_br, {b_row_bytes}, %r_lm_bcol;"));
                             body.push(format!("add.u32 %r_ld, %r_ld, {};", b_slice_off + ks * 32));
                             body.push(format!("add.u32 %r_ld, {b_base_reg}, %r_ld;"));
                             emit_bank_address(body, "%r_ld", "%r_br", b_row_bytes);
-                            body.push(
-                                "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld];"
-                                    .into(),
-                            );
                         }
-                        let acc: Vec<String> = (r0..r0 + 4).map(register).collect();
-                        let acc = acc.join(", ");
-                        body.push(format!(
-                            "mma.sync.aligned.m16n8k16.row.col.f32.{dtype_ptx}.{dtype_ptx}.f32 {{{acc}}}, {{%r_a0, %r_a1, %r_a2, %r_a3}}, {{%r_b0, %r_b1}}, {{{acc}}};"
-                        ));
+                        emit_ldmatrix(
+                            body,
+                            CopyAtom::LdMatrix { matrices: 2, transpose: b_mn },
+                            &["%r_b0", "%r_b1"],
+                            "%r_ld",
+                        );
+                        emit_mma_group(body, g, ["%r_b0", "%r_b1"]);
                         g += 1;
                     }
                 }
@@ -2821,7 +2838,13 @@ pub fn emit_scaled_query_adjoint(
             body.push("shl.b32 %r_idx, %r_tid, 2;".into());
             body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
             if async_copy {
-                body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 4;".into());
+                emit_cp_async(
+                    body,
+                    CopyAtom::CpAsync { bytes: 4, cache_global: false },
+                    "%r_saddr",
+                    "%rd_load_src",
+                    None,
+                );
             } else {
                 body.push("ld.global.f32 %f_tmp, [%rd_load_src];".into());
                 body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
@@ -3559,7 +3582,7 @@ pub fn emit_scaled_query_adjoint(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ]);
     if by_threads {
-        reg_decls.extend(gram::registers());
+        reg_decls.extend(gram::registers(false));
     } else if eb == 2 {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_gram", c / 4));
     }
@@ -4690,7 +4713,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             emit_copy_rows(&mut body, src, dst, c, dk * eb, dk * eb, token_stride(hk, width) * u64::from(eb), core_matrix,
                            Tail::Zeros("%r_valid"), threads, tag);
         }
-        body.push("cp.async.commit_group;".into());
+        emit_cp_async_commit(&mut body);
         body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {sa_off};"));
         body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {sb_off};"));
     }
@@ -4741,10 +4764,10 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     let copied = |body: &mut Vec<String>, src: &str, dst: &str, label: &str| {
         emit_copy_rows(body, src, dst, c, vq * eb, vq * eb, token_stride(hv, dv) * u64::from(eb), core_matrix,
                        Tail::Zeros("%r_valid"), threads, label);
-        body.push("cp.async.commit_group;".into());
+        emit_cp_async_commit(body);
     };
     let arrived = |body: &mut Vec<String>, pending: u32| {
-        body.push(format!("cp.async.wait_group {pending};"));
+        emit_cp_async_wait(body, pending);
         publish(body);
     };
     // `a`'s rows by `b`'s into `dst`; an adjoint product's dH held in registers is staged a chunk at a
@@ -4912,9 +4935,22 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     //    - `PerHead`/`None`: pack causal decayed `dS[C, C]` into `smem_ds` (16-bit) and execute
     //      tensor-core `dQ += dS @ K_c` and `dK += dS^T @ Q_c`!
     //    - `PerKeyDim` (KDA): exact FP32 relative-exponent accumulation with zero `exp2(-g)` overflow!
+    let hopper_wgmma_gram = family == NvidiaIsaFamily::HopperWgmmaTma
+        && req.dtype == MmaDType::Bf16
+        && req.decay == DecayKind::PerKeyDim
+        && dk == CHUNK
+        && vq >= 128
+        && core_matrix
+        && !prefetch
+        && !matches!(spec.readout, ChunkReadout::Apart { .. });
     if matches!(req.decay, DecayKind::PerKeyDim) {
         let keys = gram::Gradient::Readout { width: dk };
-        gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys);
+        let hopper_offdiag = hopper_wgmma_gram.then_some(gram::HopperOffDiag {
+            ds16_off: sa_off + 8192,
+            scratch_off: sb_off + 8192,
+            col_off: 0,
+        });
+        gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys, hopper_offdiag);
         body.push("bar.sync 0;".into());
     } else {
         // For 16-bit `step_decay` (both unstriped and striped), evaluate full-head intra-chunk
@@ -5120,7 +5156,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
     if req.decay == DecayKind::PerKeyDim {
-        reg_decls.extend(gram::registers());
+        reg_decls.extend(gram::registers(hopper_wgmma_gram));
     } else {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }

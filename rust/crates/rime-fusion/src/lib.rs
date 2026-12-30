@@ -317,19 +317,23 @@ where
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(graphs.len());
+    // Longest-processing-time-first ordering keeps large computations from starting last as tail stragglers.
+    let mut order: Vec<usize> = (0..graphs.len()).collect();
+    order.sort_by(|&a, &b| graphs[b].nodes.len().cmp(&graphs[a].nodes.len()));
     let next = AtomicUsize::new(0);
     let results: Vec<std::sync::Mutex<Option<RewritePlan>>> =
         (0..graphs.len()).map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..workers {
+            let order = &order;
             let next = &next;
             let results = &results;
             let admit = &admit;
             scope.spawn(move || loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= graphs.len() {
+                let pos = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&idx) = order.get(pos) else {
                     break;
-                }
+                };
                 let plan = rewrite_graph_with_admission(&graphs[idx], target, options, |rep| {
                     admit(idx, rep)
                 });
@@ -3350,14 +3354,19 @@ mod tests {
     fn rewrite_graphs_parallel_matches_sequential_in_order() {
         let facts = sm103_facts();
         let options = RewriteOptions::default();
-        let make_dot_graph = |n_cols: u64| {
+        let make_dot_graph = |n_cols: u64, extra_layers: usize| {
             let mut g = Graph::default();
             let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
             let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, n_cols])]);
             let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [n_cols])]);
+            let mut cur = a[0];
+            for _ in 0..extra_layers {
+                let (_, s) = g.push_node(Op::Unary(UnaryOp::Neg), vec![cur], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+                cur = s[0];
+            }
             let (_, dot) = g.push_node(
                 Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-                vec![a[0], b[0]],
+                vec![cur, b[0]],
                 vec![Shape::new(Dtype::F32, [128, n_cols])],
             );
             let (_, bias_b) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![bias[0]], vec![Shape::new(Dtype::Bf16, [128, n_cols])]);
@@ -3366,7 +3375,11 @@ mod tests {
             g.outputs = vec![out[0]];
             g
         };
-        let graphs: Vec<Graph> = [128u64, 256, 384, 512, 640, 768].into_iter().map(make_dot_graph).collect();
+        // Heterogeneous node counts (largest last) verify LPT reordering returns plans in exact input order.
+        let graphs: Vec<Graph> = [(128u64, 0usize), (256, 4), (384, 1), (512, 8), (640, 2), (768, 12)]
+            .into_iter()
+            .map(|(n, extra)| make_dot_graph(n, extra))
+            .collect();
         let seq: Vec<RewritePlan> = graphs
             .iter()
             .enumerate()

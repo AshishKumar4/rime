@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rime_ptx::codegen::loops::Parallelism;
 use rime_xla::loops::{Loops, Phases, Sort};
@@ -155,6 +154,7 @@ impl Work {
         match &self.doing {
             Doing::Node(Node { op: Op::Constant(literal), .. }) => Some(Constant::Literal(literal.clone())),
             Doing::Node(Node { op: Op::PartitionId, .. }) => Some(Constant::Device),
+            Doing::Node(Node { op: Op::ReplicaId, .. }) => Some(Constant::Replica),
             _ => None,
         }
     }
@@ -164,8 +164,10 @@ impl Work {
 #[derive(Clone, Debug)]
 pub enum Constant {
     Literal(Literal),
-    /// The number of the device, among those that run the program together.
+    /// The partition coordinate (`device % partitions`) of the device running the program.
     Device,
+    /// The replica coordinate (`device / partitions`) of the device running the program.
+    Replica,
 }
 
 /// What one device does, or the definition of each operation where there is no `device`, its kernels each summing in one
@@ -476,8 +478,39 @@ fn device_rewrite_targets(
     (targets, strided_row_norms)
 }
 
-/// Pre-warms `kernels` across all reachable composite and product nodes in parallel so `Writer::frame`
-/// hits the thread-safe cache in O(1) while preserving deterministic ordering and error reporting.
+#[derive(PartialEq, Eq, Hash)]
+enum PrewarmOpKey<'a> {
+    Dot(&'a crate::program::Dot, bool),
+    Grouped(crate::program::Grouped),
+    Composite(&'a str, u32, Vec<(&'a str, crate::simplify::SettingKey)>),
+}
+
+fn prewarm_weight(op: &Op) -> usize {
+    use rime_xla::schema::CompositeFamily;
+    match op {
+        Op::Composite(Composite { name, .. }) => {
+            match rime_xla::schema::schema_for(name).map(|s| s.family) {
+                Some(
+                    CompositeFamily::AttentionPrefill
+                    | CompositeFamily::AttentionDecodeQsa
+                    | CompositeFamily::RecurrenceStep
+                    | CompositeFamily::ChannelWalk
+                    | CompositeFamily::IndexerScores,
+                ) => 16,
+                Some(CompositeFamily::Gemm | CompositeFamily::GemmExt) => 8,
+                Some(CompositeFamily::Rows | CompositeFamily::Reduction | CompositeFamily::BitPacking) => 2,
+                None => 1,
+            }
+        }
+        Op::Grouped(_) => 8,
+        Op::Dot(_) => 4,
+        _ => 1,
+    }
+}
+
+/// Pre-warms `kernels` across all reachable composite and product nodes in parallel (deduplicated
+/// across repeated layers and LPT-scheduled so heavy attention/recurrence/GEMM kernels start first)
+/// so `Writer::frame` hits the thread-safe cache in O(1) with deterministic ordering.
 fn prewarm_kernels(
     program: &Program,
     main: usize,
@@ -488,6 +521,7 @@ fn prewarm_kernels(
 ) {
     let mut bodies = vec![main];
     let mut seen = HashSet::from([main]);
+    let mut unique_keys = HashSet::new();
     let mut nodes: Vec<&Node> = Vec::new();
     let mut next = 0;
     while next < bodies.len() {
@@ -497,22 +531,31 @@ fn prewarm_kernels(
             if program.is_no_fusion(node) {
                 continue;
             }
-            match &node.op {
-                Op::Dot(_) | Op::Grouped(_) => nodes.push(node),
-                Op::Composite(Composite { name, function, .. }) => {
-                    nodes.push(node);
+            let op_key = match &node.op {
+                Op::Dot(dot) => {
+                    let self_dot = node.operands.len() == 2 && node.operands[0] == node.operands[1];
+                    Some(PrewarmOpKey::Dot(dot, self_dot))
+                }
+                Op::Grouped(kind) => Some(PrewarmOpKey::Grouped(*kind)),
+                Op::Composite(Composite { name, version, attrs, function }) => {
                     if !name.starts_with("rime.") {
                         let inner = program.functions[*function].body;
                         if seen.insert(inner) {
                             bodies.push(inner);
                         }
                     }
+                    let attr_keys = attrs
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), crate::simplify::SettingKey::from(v)))
+                        .collect();
+                    Some(PrewarmOpKey::Composite(name.as_str(), *version, attr_keys))
                 }
                 Op::Call { function } => {
                     let inner = program.functions[*function].body;
                     if seen.insert(inner) {
                         bodies.push(inner);
                     }
+                    None
                 }
                 Op::While { condition, body } => {
                     for inner in [*condition, *body] {
@@ -520,6 +563,7 @@ fn prewarm_kernels(
                             bodies.push(inner);
                         }
                     }
+                    None
                 }
                 Op::Case { bodies: arms } => {
                     for &inner in arms {
@@ -527,11 +571,25 @@ fn prewarm_kernels(
                             bodies.push(inner);
                         }
                     }
+                    None
                 }
                 Op::Manual { body, .. } if seen.insert(*body) => {
                     bodies.push(*body);
+                    None
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(op_key) = op_key {
+                let narrow_out = match &node.results[..] {
+                    &[out] => narrowed_casts.get(&out).map(|t| program.values[t.narrow_out].element),
+                    _ => None,
+                };
+                let strided = node.results.first().is_some_and(|r| strided_row_norms.contains(r));
+                let in_shapes: Vec<&Shape> = node.operands.iter().map(|&v| &program.values[v]).collect();
+                let out_shapes: Vec<&Shape> = node.results.iter().map(|&v| &program.values[v]).collect();
+                if unique_keys.insert((op_key, in_shapes, out_shapes, narrow_out, strided)) {
+                    nodes.push(node);
+                }
             }
         }
     }
@@ -542,41 +600,35 @@ fn prewarm_kernels(
     if workers <= 1 {
         return;
     }
-    let cursor = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let (nodes, cursor) = (&nodes, &cursor);
-            scope.spawn(move || {
-                loop {
-                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(&node) = nodes.get(idx) else {
-                        break;
-                    };
-                    if let &[out] = &node.results[..]
-                        && let Some(target) = narrowed_casts.get(&out)
-                        && matches!(
-                            Kernel::for_narrowed_output(
-                                program,
-                                node,
-                                target.narrow_out,
-                                (device, deterministic),
-                                kernels,
-                            ),
-                            Ok(Some(_))
-                        )
-                    {
-                        continue;
-                    }
-                    let hint = if node.results.first().is_some_and(|r| strided_row_norms.contains(r)) {
-                        FoldHint::StridedRowNorm
-                    } else {
-                        FoldHint::None
-                    };
-                    let _ = Kernel::for_node_with(program, node, (device, deterministic), kernels, hint);
-                }
-            });
-        }
-    });
+    let _ = rime_xla::try_map_lpt(
+        &nodes,
+        workers,
+        |node| prewarm_weight(&node.op),
+        |&node| -> Result<(), ()> {
+            if let &[out] = &node.results[..]
+                && let Some(target) = narrowed_casts.get(&out)
+                && matches!(
+                    Kernel::for_narrowed_output(
+                        program,
+                        node,
+                        target.narrow_out,
+                        (device, deterministic),
+                        kernels,
+                    ),
+                    Ok(Some(_))
+                )
+            {
+                return Ok(());
+            }
+            let hint = if node.results.first().is_some_and(|r| strided_row_norms.contains(r)) {
+                FoldHint::StridedRowNorm
+            } else {
+                FoldHint::None
+            };
+            let _ = Kernel::for_node_with(program, node, (device, deterministic), kernels, hint);
+            Ok(())
+        },
+    );
 }
 
 /// The operations of `program` that nothing here computes and that a run of `frame` does: its own, those of the bodies
@@ -850,7 +902,7 @@ impl Writer<'_> {
                     // when floating reductions on peers round differently.
                     let mut index = node.operands[0];
                     if shared && among.iter().flatten().any(|group| group.len() > 1) {
-                        let connected = together(self.program.partitions, among.iter().flatten().map(Vec::as_slice));
+                        let connected = together(self.program.devices(), among.iter().flatten().map(Vec::as_slice));
                         let word = self.scalar(Op::Convert, &[index], Element::U32);
                         index = word.writes[0];
                         work.push(word);
@@ -941,7 +993,7 @@ impl Writer<'_> {
                 groups.extend(what.groups.iter().cloned());
             }
         });
-        together(self.program.partitions, groups.iter().map(Vec::as_slice))
+        together(self.program.devices(), groups.iter().map(Vec::as_slice))
     }
 
     /// `flag` as each group of `among` has it. Where it is `shared`, it is the same for all anyway but for what kernels

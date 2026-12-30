@@ -1,5 +1,9 @@
 //! Backward relative-exponent contractions (`dQ`/`dK` and `dG`) for keywise decay.
 
+use crate::codegen::cute::{
+    MmaAtom, MmaOperandType, SwizzleMode, WgmmaA, emit_smem_desc_base, emit_wgmma_atom,
+    emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, smem_desc_template,
+};
 use crate::codegen::ir::MmaDType;
 
 use super::super::chunk_bwd::{
@@ -12,6 +16,18 @@ use super::super::heads::{
 };
 use super::super::lanes::emit_exchange;
 use super::{multiply_fragments, pack_instruction};
+
+/// Shared-memory offsets enabling Hopper (`sm_90a`) pipelined `wgmma.m64n16k16` off-diagonal
+/// contractions for a full 64-key BF16 stripe (`zero` scalar `dS` SMEM loads and `zero` `C7511`).
+#[derive(Clone, Copy)]
+pub(in crate::codegen::recurrence) struct HopperOffDiag {
+    /// 1024B-aligned `[64, 64]` BF16 B128 score/adjoint matrix (`%r_s16_addr` in Solve, spare in Readout).
+    pub ds16_off: u32,
+    /// 1024B-aligned `8 KiB` (`4 × [16, 64]` BF16 B128) staging buffer for scaled `K`/`Q` sub-chunks.
+    pub scratch_off: u32,
+    /// 1024B-aligned `[48, 64]` FP32 row-major buffer for `dK_off` in Solve (unused in Readout, which uses `%r_dk_addr`).
+    pub col_off: u32,
+}
 
 /// The readout's two partials add into fp32 dQ and dK. The solve multiplies the reads'
 /// partial by the current row's scale before adding it, then returns both sides and dG.
@@ -383,11 +399,261 @@ impl GradientTile<'_> {
         body.push("add.u32 %r_d, %r_d, %r_tile_x;".into());
     }
 }
+/// Hopper (`sm_90a`) BF16 off-diagonal `16×16` sub-chunk contractions via pipelined `wgmma.m64n16k16`
+/// (`codegen::cute`): stages `K[0..16s]` and `Q[16s..16s+16]` once per sub-chunk `s ∈ {1,2,3}` with
+/// vectorized `v2.b32`/`v4.f32` loads into `ho.scratch_off`, issues all `s` `dQ` and `s` `dK`
+/// `wgmma`s together in one commit group using dedicated `%f_g16_0..31` registers (zero `C7511`,
+/// zero scalar `dS` SMEM loads), and drains scaled partials directly into `dQ`/`dK` (or `F1`/`col_off`).
+#[allow(clippy::too_many_arguments)]
+fn emit_hopper_wgmma_offdiag(
+    body: &mut Vec<String>,
+    spec: ChunkRecurrenceBwdSpec,
+    gradient: Gradient,
+    ho: HopperOffDiag,
+    tag: &str,
+    (offset, width, pitch): (u32, u32, u32),
+    (left, right): (&str, &str),
+    before: bool,
+) {
+    let req = spec.req;
+    let docs = documents_within(spec);
+    let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let is_solve = matches!(gradient, Gradient::Solve { .. });
+
+    // 1. Prepare `ds16` (Readout packs FP32 `dS` -> BF16 B128 once) or scale `F1 *= 2^g` + zero `col_off` (Solve).
+    if !is_solve {
+        body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.ds16_off));
+        body.push("mov.u32 %r_i, %r_tid;".into());
+        body.push(format!("L_{tag}_PDS:"));
+        body.push("shr.u32 %r_lr, %r_i, 4;".into());
+        body.push("and.b32 %r_lc, %r_i, 15;".into());
+        body.push("shl.b32 %r_lc, %r_lc, 2;".into());
+        emit_f32_swizzle_off(body, "%r_saddr", "%r_ds_addr", "%r_lr", "%r_lc", CHUNK);
+        body.push("ld.shared.v4.f32 {%f_c0, %f_c1, %f_c2, %f_c3}, [%r_saddr];".into());
+        if docs {
+            emit_document_first_row(body, "%r_dfirst", "%r_lr");
+            for q in 0..4u32 {
+                body.push(format!("add.u32 %r_dc, %r_lc, {q};"));
+                body.push("setp.ge.u32 %p_doc, %r_dc, %r_dfirst;".into());
+                body.push(format!("selp.f32 %f_c{q}, %f_c{q}, 0f00000000, %p_doc;"));
+            }
+        }
+        emit_pack_quad(body, G, MmaDType::Bf16);
+        body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+        emit_tile_addr(body, true, "%r_da", "%r_lr", "%r_lcb", CHUNK, CHUNK * 2);
+        body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
+        body.push("add.u32 %r_i, %r_i, 128;".into());
+        body.push(format!("setp.lt.u32 %p_in, %r_i, {};", CHUNK * CHUNK / 4));
+        body.push(format!("@%p_in bra L_{tag}_PDS;"));
+    } else {
+        body.push("mov.u32 %r_i, %r_tid;".into());
+        body.push(format!("L_{tag}_SF1:"));
+        body.push("shr.u32 %r_lr, %r_i, 4;".into());
+        body.push("and.b32 %r_lc, %r_i, 15;".into());
+        body.push("shl.b32 %r_lc, %r_lc, 2;".into());
+        if offset == 0 {
+            body.push("mov.u32 %r_dc, %r_lc;".into());
+        } else {
+            body.push(format!("add.u32 %r_dc, %r_lc, {offset};"));
+        }
+        emit_query_exponent(body, ChunkReadout::After, "%r_lr", Some(("%r_dc", width, false)), &G, "%r_saddr");
+        body.push("shl.b32 %r_soff, %r_i, 4;".into());
+        body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());
+        body.push("ld.shared.v4.f32 {%f_c4, %f_c5, %f_c6, %f_c7}, [%r_saddr];".into());
+        for q in 0..4u32 {
+            body.push(format!("{pow} %f_dg, %f_c{q};"));
+            body.push(format!("mul.f32 %f_c{}, %f_c{}, %f_dg;", 4 + q, 4 + q));
+        }
+        body.push("st.shared.v4.f32 [%r_saddr], {%f_c4, %f_c5, %f_c6, %f_c7};".into());
+        body.push("add.u32 %r_i, %r_i, 128;".into());
+        body.push(format!("setp.lt.u32 %p_in, %r_i, {};", CHUNK * CHUNK / 4));
+        body.push(format!("@%p_in bra L_{tag}_SF1;"));
+        body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.col_off));
+        body.push("mov.f32 %f_tmp, 0f00000000;".into());
+        body.push("shl.b32 %r_soff, %r_tid, 4;".into());
+        body.push("add.u32 %r_saddr, %r_da, %r_soff;".into());
+        for q in 0..6u32 {
+            let off = q * 2048;
+            let dst = if off == 0 { "[%r_saddr]".to_string() } else { format!("[%r_saddr + {off}]") };
+            body.push(format!("st.shared.v4.f32 {dst}, {{%f_tmp, %f_tmp, %f_tmp, %f_tmp}};"));
+        }
+    }
+    body.push("fence.proxy.async.shared::cta;".into());
+    body.push("bar.sync 0;".into());
+
+    let atom = MmaAtom::wgmma(MmaOperandType::Bf16, 16, 16);
+    let tmpl_a = smem_desc_template(SwizzleMode::B128, 16, true, false);
+    let tmpl_b_km = smem_desc_template(SwizzleMode::B128, CHUNK, false, false);
+    let tmpl_b_mn = smem_desc_template(SwizzleMode::B128, CHUNK, true, false);
+
+    // 2. For each sub-chunk `s ∈ {1, 2, 3}` (`row_s = 16 * s`, `anchor = 16 * s - 1`):
+    //    stage `K[0..16s]` + `Q[row_s..row_s+16]` into `ho.scratch_off`, issue all `2*s`
+    //    `wgmma.m64n16k16` atoms in one pipelined group, wait once, and drain scaled `dQ`/`dK`.
+    for s in 1..=3u32 {
+        let row_s = s * 16;
+        let anchor = row_s - 1;
+        body.push(format!("mov.u32 %r_anchor, {anchor};"));
+        if docs {
+            emit_document_first_row(body, "%r_dfirst1", "%r_anchor");
+        }
+        body.push("and.b32 %r_quad_x, %r_tid, 15;".into());
+        body.push("shl.b32 %r_quad_x, %r_quad_x, 2;".into());
+        body.push("shr.u32 %r_quad_y, %r_tid, 4;".into());
+        if offset == 0 {
+            body.push("mov.u32 %r_dc, %r_quad_x;".into());
+        } else {
+            body.push(format!("add.u32 %r_dc, %r_quad_x, {offset};"));
+        }
+        emit_query_exponent(body, ChunkReadout::After, "%r_anchor", Some(("%r_dc", width, false)), &G, "%r_saddr");
+
+        let stage_16x64 = |body: &mut Vec<String>, side_addr: &str, src_row_base: u32, slot: u32, is_key: bool| {
+            body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.scratch_off + slot * 2048));
+            let g_ro = if !is_key && before { ChunkReadout::Before } else { ChunkReadout::After };
+            for half in 0..2u32 {
+                body.push(format!("add.u32 %r_dr, %r_quad_y, {};", half * 8));
+                if src_row_base == 0 {
+                    body.push("mov.u32 %r_lr, %r_dr;".into());
+                } else {
+                    body.push(format!("add.u32 %r_lr, %r_dr, {src_row_base};"));
+                }
+                body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                emit_tile_addr(body, true, side_addr, "%r_lr", "%r_lcb", CHUNK, pitch * 2);
+                load_quad(body, OTHER, MmaDType::Bf16);
+                emit_query_exponent(body, g_ro, "%r_lr", Some(("%r_dc", width, false)), &KEY, "%r_saddr");
+                if docs {
+                    if is_key {
+                        body.push("setp.ge.u32 %p_doc, %r_lr, %r_dfirst1;".into());
+                    } else {
+                        emit_document_first_row(body, "%r_dfirst", "%r_lr");
+                        body.push("setp.le.u32 %p_doc, %r_dfirst, %r_anchor;".into());
+                    }
+                }
+                for q in 0..4usize {
+                    let (hi, lo) = if is_key { (G[q], KEY[q]) } else { (KEY[q], G[q]) };
+                    body.push(format!("sub.f32 %f_dg, {hi}, {lo};"));
+                    if docs {
+                        body.push("selp.f32 %f_dg, %f_dg, 0fFF800000, %p_doc;".into());
+                    }
+                    body.push(format!("{pow} %f_dg, %f_dg;"));
+                    body.push(format!("mul.f32 {}, {}, %f_dg;", OTHER[q], OTHER[q]));
+                    if docs {
+                        body.push(format!("selp.f32 {}, {}, 0f00000000, %p_doc;", OTHER[q], OTHER[q]));
+                    }
+                }
+                emit_pack_quad(body, OTHER, MmaDType::Bf16);
+                body.push("shl.b32 %r_lcb, %r_quad_x, 1;".into());
+                emit_tile_addr(body, true, "%r_da", "%r_dr", "%r_lcb", 16, 128);
+                body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
+            }
+        };
+
+        for j in 0..s {
+            stage_16x64(body, right, j * 16, j, true);
+        }
+        stage_16x64(body, left, row_s, s, false);
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("bar.sync 0;".into());
+
+        emit_wgmma_fence(body);
+        for j in 0..s {
+            emit_smem_desc_base(body, "%rd_da", "%r_da", "%r_smem_base", None, ho.scratch_off + j * 2048, tmpl_a);
+            emit_smem_desc_base(body, "%rd_db", "%r_db", "%r_smem_base", None, ho.ds16_off + row_s * 128 + j * 32, tmpl_b_km);
+            emit_wgmma_atom(body, atom, MmaDType::Bf16, WgmmaA::SmemDesc("%rd_da"), "%rd_db", "%f_g16_", 0, j > 0, true, false);
+        }
+        emit_smem_desc_base(body, "%rd_da", "%r_da", "%r_smem_base", None, ho.scratch_off + s * 2048, tmpl_a);
+        for j in 0..s {
+            emit_smem_desc_base(body, "%rd_db", "%r_db", "%r_smem_base", None, ho.ds16_off + row_s * 128 + j * 32, tmpl_b_mn);
+            emit_wgmma_atom(body, atom, MmaDType::Bf16, WgmmaA::SmemDesc("%rd_da"), "%rd_db", "%f_g16_", 8 + j * 8, false, true, true);
+        }
+        emit_wgmma_commit(body);
+        emit_wgmma_wait(body, 0);
+        body.push("bar.sync 0;".into());
+
+        // Drain scaled `dQ` (`%f_g16_0..7`) and `dK` (`%f_g16_{8+8*j..}`) using the two key dims
+        // owned by this lane (`%r_row0`, `%r_row1`).
+        for (d_reg, dst_g) in [("%r_row0", "%f_lg0"), ("%r_row1", "%f_lg1")] {
+            let col_g = if offset == 0 {
+                d_reg
+            } else {
+                body.push(format!("add.u32 %r_dc, {d_reg}, {offset};"));
+                "%r_dc"
+            };
+            emit_query_exponent(body, ChunkReadout::After, "%r_anchor", Some((col_g, width, false)), &[dst_g], "%r_saddr");
+        }
+        let drain_16 = |body: &mut Vec<String>, acc_base: u32, t_base: u32, is_dk: bool| {
+            let g_ro = if !is_dk && before { ChunkReadout::Before } else { ChunkReadout::After };
+            for g_idx in 0..2u32 {
+                for tc in 0..2u32 {
+                    let t_off = t_base + g_idx * 8 + tc;
+                    if t_off == 0 {
+                        body.push("mov.u32 %r_lr, %r_c2;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_lr, %r_c2, {t_off};"));
+                    }
+                    if docs {
+                        if is_dk {
+                            body.push("setp.ge.u32 %p_doc, %r_lr, %r_dfirst1;".into());
+                        } else {
+                            emit_document_first_row(body, "%r_dfirst", "%r_lr");
+                            body.push("setp.le.u32 %p_doc, %r_dfirst, %r_anchor;".into());
+                        }
+                    }
+                    for (di, d_reg, g_anc) in [(0u32, "%r_row0", "%f_lg0"), (1u32, "%r_row1", "%f_lg1")] {
+                        let acc = format!("%f_g16_{}", acc_base + g_idx * 4 + di * 2 + tc);
+                        let col_g = if offset == 0 {
+                            d_reg
+                        } else {
+                            body.push(format!("add.u32 %r_dc, {d_reg}, {offset};"));
+                            "%r_dc"
+                        };
+                        emit_query_exponent(body, g_ro, "%r_lr", Some((col_g, width, false)), &["%f_tmp"], "%r_saddr");
+                        let (hi, lo) = if is_dk { (g_anc, "%f_tmp") } else { ("%f_tmp", g_anc) };
+                        body.push(format!("sub.f32 %f_dg, {hi}, {lo};"));
+                        if docs {
+                            body.push("selp.f32 %f_dg, %f_dg, 0fFF800000, %p_doc;".into());
+                        }
+                        body.push(format!("{pow} %f_dg, %f_dg;"));
+                        body.push(format!("mul.f32 %f_dg, {acc}, %f_dg;"));
+                        if docs {
+                            body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
+                        }
+                        if !is_solve {
+                            let dst_base = if is_dk { "%r_dk_addr" } else { "%r_dq_addr" };
+                            emit_f32_swizzle_off(body, "%r_saddr", dst_base, "%r_lr", d_reg, CHUNK);
+                        } else {
+                            body.push(format!("mad.lo.u32 %r_idx, %r_lr, {CHUNK}, {d_reg};"));
+                            if is_dk {
+                                body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.col_off));
+                                body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_da;".into());
+                            } else {
+                                body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_f1_addr;".into());
+                            }
+                        }
+                        body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+                        body.push("add.f32 %f_tmp, %f_tmp, %f_dg;".into());
+                        body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+                    }
+                }
+            }
+        };
+        drain_16(body, 0, row_s, false);
+        for j in 0..s {
+            drain_16(body, 8 + j * 8, j * 16, true);
+        }
+    }
+    body.push("bar.sync 0;".into());
+}
+
 /// Both sides of a relative product, in token order within each document. The reads'
 /// side sums earlier writes, and the keys' side sums later reads. For the solve the
 /// diagonal is empty but both operands use their own token's exponent.
 pub(in crate::codegen::recurrence) fn pull(
-    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, threads: u32, gradient: Gradient,
+    body: &mut Vec<String>,
+    spec: ChunkRecurrenceBwdSpec,
+    core: bool,
+    threads: u32,
+    gradient: Gradient,
+    hopper_offdiag: Option<HopperOffDiag>,
 ) {
     let req = spec.req;
     let (tag, stripe, width, pitch, offset, left, right, readout) = match gradient {
@@ -401,6 +667,18 @@ pub(in crate::codegen::recurrence) fn pull(
     };
     let before = matches!(gradient, Gradient::Readout { .. }) && readout == ChunkReadout::Before;
     let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let use_hopper_wgmma = hopper_offdiag.filter(|_| {
+        core && threads == 128
+            && req.dtype == MmaDType::Bf16
+            && stripe == CHUNK
+            && offset + stripe <= width
+            && !matches!(readout, ChunkReadout::Apart { .. })
+    });
+    if let Some(ho) = use_hopper_wgmma {
+        emit_hopper_wgmma_offdiag(
+            body, spec, gradient, ho, &tag, (offset, width, pitch), (left, right), before,
+        );
+    }
     let tile = |body: &mut Vec<String>, base: &str, row: &str, dest: Quad| {
         body.push("shl.b32 %r_lcb, %r_d, 1;".into());
         emit_tile_addr(body, core, base, row, "%r_lcb", CHUNK, pitch * 2);
@@ -427,8 +705,14 @@ pub(in crate::codegen::recurrence) fn pull(
     if before {
         exponents(body, "%r_lr", width, GQ, ChunkReadout::Before);
     }
-    block.product(body, false, right);
-    block.product(body, true, left);
+    if use_hopper_wgmma.is_some() {
+        for r in ROW.into_iter().chain(COLUMN) {
+            body.push(format!("mov.f32 {r}, 0f00000000;"));
+        }
+    } else {
+        block.product(body, false, right);
+        block.product(body, true, left);
+    }
     body.push(format!("sub.u32 %r_lc, %r_d, {offset};"));
     body.push(format!("mad.lo.u32 %r_i, %r_lr, {stripe}, %r_lc;"));
     body.push("shr.u32 %r_i, %r_i, 2;".into());
@@ -539,17 +823,28 @@ pub(in crate::codegen::recurrence) fn pull(
             body.push(format!("@%p_in bra L_{tag}_NEXT;"));
             body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());
             body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", PART.join(", ")));
-            tile(body, left, "%r_lr", OTHER);
-            tile(body, right, "%r_lr", KEY);
+            if let Some(ho) = use_hopper_wgmma {
+                body.push("setp.lt.u32 %p_in, %r_lr, 48;".into());
+                body.push(format!("@!%p_in bra L_{tag}_NOCOL;"));
+                body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.col_off));
+                body.push("add.u32 %r_saddr, %r_da, %r_soff;".into());
+                body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", OTHER.join(", ")));
+                for d in 0..4 {
+                    body.push(format!("add.f32 {}, {}, {};", COLUMN[d], COLUMN[d], OTHER[d]));
+                }
+                body.push(format!("L_{tag}_NOCOL:"));
+            }
             let ln2 = std::f32::consts::LN_2.to_bits();
             for d in 0..ROW.len() {
-                let (r, k, g, value, row, col) = (OTHER[d], KEY[d], G[d], PART[d], ROW[d], COLUMN[d]);
-                body.push(format!("{pow} %f_dg, {g};"));
-                body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
+                let (r, k, g, value, row, col) = (OWN_LEFT[d], own_right[d], G[d], PART[d], ROW[d], COLUMN[d]);
+                if use_hopper_wgmma.is_none() {
+                    body.push(format!("{pow} %f_dg, {g};"));
+                    body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
+                }
                 body.push(format!("add.f32 {row}, {value}, {row};"));
-                body.push(format!("mul.f32 {k}, {k}, {col};"));
-                body.push(format!("neg.f32 {k}, {k};"));
-                body.push(format!("fma.rn.f32 {g}, {r}, {row}, {k};"));
+                body.push(format!("mul.f32 %f_tmp, {k}, {col};"));
+                body.push("neg.f32 %f_tmp, %f_tmp;".into());
+                body.push(format!("fma.rn.f32 {g}, {r}, {row}, %f_tmp;"));
                 body.push(format!("mul.f32 {g}, {g}, 0f{ln2:08x};"));
                 if !spec.reads {
                     body.push(format!("add.f32 {col}, {row}, {col};"));

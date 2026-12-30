@@ -25,16 +25,32 @@ use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, 
 /// product summing its depth in one part where runs are to agree to the bit (`deterministic`).
 pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
     let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
-    for body in running(program) {
-        let read = Read::of(program, body);
-        let admitted = |found: &Replacement, plan: &RegionPlanResponse| {
-            stored_by_rows(plan) && read.can_splice(program, found)
-        };
-        let plan = rewrite_graph_admitted_standalone_with(&read.graph, *device, &options, admitted)
-            .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
+    let bodies = running(program);
+    let reads: Vec<Read> = bodies.iter().map(|&body| Read::of(program, body)).collect();
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(reads.len());
+    let plans = {
+        let program_ref: &Program = program;
+        rime_xla::try_map_lpt(
+            &reads,
+            workers,
+            |read| read.graph.nodes.len(),
+            |read| {
+                let admitted = |found: &Replacement, plan: &RegionPlanResponse| {
+                    stored_by_rows(plan) && read.can_splice(program_ref, found)
+                };
+                rewrite_graph_admitted_standalone_with(&read.graph, *device, &options, admitted)
+                    .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))
+            },
+        )?
+    };
+    for (read, plan) in reads.into_iter().zip(plans) {
         if plan.replacements.is_empty() {
             continue;
         }
+        let body = read.body;
         let mut spliced = Vec::with_capacity(plan.replacements.len());
         for found in &plan.replacements {
             spliced.push(read.splice(program, found)?);
@@ -764,5 +780,60 @@ const fn compare_op(compare: Compare) -> CompareOp {
         Compare::Gt => CompareOp::Gt,
         Compare::Le => CompareOp::Le,
         Compare::Lt => CompareOp::Lt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compile::{Target, compile};
+    use crate::fuse::tests::{B200, run};
+    use crate::options::Options;
+    use crate::program::Program;
+
+    #[test]
+    fn parallel_multi_body_recognize_and_lpt_prewarm_compile_deterministically_with_parity() {
+        let dot_arm = |bias: &str| {
+            format!(
+                r#"{{
+                  %d = "stablehlo.dot_general"(%x, %w) <{{
+                    dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+                    precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+                  }}> : (tensor<64x64xbf16>, tensor<64x64xbf16>) -> tensor<64x64xf32>
+                  %b = "stablehlo.constant"() <{{value = dense<{bias}> : tensor<64x64xf32>}}> : () -> tensor<64x64xf32>
+                  %s = "stablehlo.add"(%d, %b) : (tensor<64x64xf32>, tensor<64x64xf32>) -> tensor<64x64xf32>
+                  %y = "stablehlo.convert"(%s) : (tensor<64x64xf32>) -> tensor<64x64xbf16>
+                  "stablehlo.return"(%y) : (tensor<64x64xbf16>) -> ()
+                }}"#
+            )
+        };
+        let mlir = format!(
+            r#""builtin.module"() ({{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<i32>, tensor<64x64xbf16>, tensor<64x64xbf16>) -> tensor<64x64xbf16>}}> ({{
+              ^bb0(%idx: tensor<i32>, %x: tensor<64x64xbf16>, %w: tensor<64x64xbf16>):
+                %out = "stablehlo.case"(%idx) ({}, {}, {}, {}) : (tensor<i32>) -> tensor<64x64xbf16>
+                "func.return"(%out) : (tensor<64x64xbf16>) -> ()
+              }}) : () -> ()
+            }}) : () -> ()"#,
+            dot_arm("1.0"),
+            dot_arm("2.0"),
+            dot_arm("3.0"),
+            dot_arm("4.0"),
+        );
+        let prog = Program::read(mlir.as_bytes()).expect("read multi-body case");
+        let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let opts = Options { deterministic: true, ..Options::default() };
+        let c1 = compile(prog.clone(), &opts, &target).expect("compile 1");
+        let c2 = compile(prog.clone(), &opts, &target).expect("compile 2");
+        let defined = compile(prog, &opts, &Target::default()).expect("compile defined");
+        let b1 = crate::serial::write(&c1, (mlir.as_bytes(), &[]), &[0], Some(&B200)).expect("ser 1");
+        let b2 = crate::serial::write(&c2, (mlir.as_bytes(), &[]), &[0], Some(&B200)).expect("ser 2");
+        assert_eq!(b1, b2, "parallel multi-body recognize + LPT prewarm must serialize deterministically");
+        // Exact dyadic BF16 inputs (`0.5` -> 0x3f00, `0.25` -> 0x3e80) verify bit-exact parity on all 4 arms.
+        let x_bytes: Vec<u8> = (0..64 * 64).flat_map(|_| 0x3f00u16.to_le_bytes()).collect();
+        let w_bytes: Vec<u8> = (0..64 * 64).flat_map(|_| 0x3e80u16.to_le_bytes()).collect();
+        for arm in 0..4i32 {
+            let inputs = vec![vec![arm.to_le_bytes().to_vec(), x_bytes.clone(), w_bytes.clone()]];
+            assert_eq!(run(&c1, &inputs), run(&defined, &inputs), "arm {arm} mismatch");
+        }
     }
 }
