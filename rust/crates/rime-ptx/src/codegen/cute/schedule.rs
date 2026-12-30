@@ -2151,6 +2151,7 @@ mod tests {
 
         // Scoped `bar.warp.sync` transitive visibility: lane 0 writes SMEM -> sync 0x3 (lanes 0,1)
         // -> sync 0x6 (lanes 1,2) -> lane 2 reads passes, while omitting sync 0x6 reports a race.
+        // Branches around collectives match generated PTX's unguarded collective convention.
         for (with_relay, expect_ok) in [(true, true), (false, false)] {
             let mut lines = vec![
                 "mov.u32 %r_t, %tid.x;",
@@ -2159,14 +2160,18 @@ mod tests {
                 "setp.eq.u32 %p_w, %r_t, 0;",
                 "@%p_w st.shared.u32 [%r_s], 42;",
                 "setp.lt.u32 %p_g1, %r_t, 2;",
-                "@%p_g1 bar.warp.sync 0x00000003;",
+                "@!%p_g1 bra L_SKIP_G1;",
+                "bar.warp.sync 0x00000003;",
+                "L_SKIP_G1:",
             ];
             if with_relay {
                 lines.extend([
                     "setp.ge.u32 %p_lo, %r_t, 1;",
                     "setp.le.u32 %p_hi, %r_t, 2;",
                     "and.pred %p_g2, %p_lo, %p_hi;",
-                    "@%p_g2 bar.warp.sync 0x00000006;",
+                    "@!%p_g2 bra L_SKIP_G2;",
+                    "bar.warp.sync 0x00000006;",
+                    "L_SKIP_G2:",
                 ]);
             }
             lines.extend([
@@ -2177,7 +2182,7 @@ mod tests {
                 "@%p_r st.global.u32 [%rd_o], %r_v;",
                 "ret;",
             ]);
-            let stmts = crate::codegen::inst::parse_ptx_body(&lines.join("\n")).expect("parse relay");
+            let stmts = crate::codegen::inst::parse_ptx_body(&lines).expect("parse relay");
             let res = crate::codegen::machine::launch::try_run_ptx_stmts(
                 &stmts,
                 Some("smem_relay"),
