@@ -3662,8 +3662,9 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     }
 
     // 6b. AsyncHostToDeviceTransferManager: multi-chunk final transfer, SetBufferError propagation,
-    //     and reentrant OnReady(A) -> wait_stream(B) when B was control-donated from pending H2D A.
-    let mut stream_specs = [make_spec(&dims4), make_spec(&dims2), make_spec(&dims2)];
+    //     and reentrant OnReady(A) / OnReady(copy_b) -> wait_stream(...) across direct control
+    //     donation, sibling CopyToDevice copies, chained alias, and deferred Execute.
+    let mut stream_specs = [make_spec(&dims4), make_spec(&dims2), make_spec(&dims3), make_spec(&dims3)];
     let stream_mgr = get!(Client_CreateBuffersForAsyncHostToDevice(
         PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
             client,
@@ -3694,6 +3695,13 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
         }
     ))
     .buffer_out;
+    let h2d_dag_a = get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 3,
+        }
+    ))
+    .buffer_out;
     // Register Event_OnReady on A BEFORE donating A -> B and completing the control dependency.
     let h2d_reent_a_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: h2d_reent_a })).event;
     let h2d_reent_dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
@@ -3701,34 +3709,36 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     }));
     struct ReentWaitCtx {
         wait_fn: unsafe extern "C" fn(*mut PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) -> *mut PJRT_Error,
-        buf_b: *mut PJRT_Buffer,
-        code_out: *mut Option<c_int>,
+        bufs: std::cell::Cell<[*mut PJRT_Buffer; 3]>,
+        count: std::cell::Cell<usize>,
+        codes_out: std::cell::RefCell<Vec<c_int>>,
     }
-    let mut reent_code: Option<c_int> = None;
-    let mut reent_ctx = ReentWaitCtx {
+    let reent_ctx = ReentWaitCtx {
         wait_fn: wait_stream_fn,
-        buf_b: h2d_reent_dep.out_buffer,
-        code_out: &raw mut reent_code,
+        bufs: std::cell::Cell::new([h2d_reent_dep.out_buffer, null_mut(), null_mut()]),
+        count: std::cell::Cell::new(1),
+        codes_out: std::cell::RefCell::new(Vec::new()),
     };
     unsafe extern "C" fn on_h2d_reent_wait(err: *mut PJRT_Error, user: *mut c_void) {
         let _ = outcome(err);
-        // SAFETY: `user` points to `reent_ctx` on stack through `SetBufferError`.
+        // SAFETY: `user` points to a shared `&ReentWaitCtx` alive through `SetBufferError`.
         let ctx = unsafe { &*user.cast::<ReentWaitCtx>() };
-        let mut args = PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
-            struct_size: size_of::<PJRT_Wait_Until_Buffer_Ready_On_Stream_Args>(),
-            stream: 0x5678,
-            buffer: ctx.buf_b,
-        };
-        let code = outcome(unsafe { (ctx.wait_fn)(&raw mut args) }).unwrap_err().0;
-        // SAFETY: `code_out` points to `reent_code` on stack through `SetBufferError`.
-        unsafe {
-            *ctx.code_out = Some(code);
+        let bufs = ctx.bufs.get();
+        let count = ctx.count.get();
+        for &buf in &bufs[..count] {
+            let mut args = PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
+                struct_size: size_of::<PJRT_Wait_Until_Buffer_Ready_On_Stream_Args>(),
+                stream: 0x5678,
+                buffer: buf,
+            };
+            let code = outcome(unsafe { (ctx.wait_fn)(&raw mut args) }).unwrap_err().0;
+            ctx.codes_out.borrow_mut().push(code);
         }
     }
     get!(Event_OnReady(PJRT_Event_OnReady_Args {
         event: h2d_reent_a_ev,
         callback: Some(on_h2d_reent_wait),
-        user_arg: (&raw mut reent_ctx).cast(),
+        user_arg: (&raw const reent_ctx).cast_mut().cast(),
     }));
     fire_dep(&h2d_reent_dep, PJRT_Error_Code_OK);
     get!(AsyncHostToDeviceTransferManager_SetBufferError(
@@ -3740,10 +3750,72 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
             error_message_size: err_msg.len(),
         }
     ));
-    assert_eq!(reent_code, Some(PJRT_Error_Code_ABORTED));
+    assert_eq!(*reent_ctx.codes_out.borrow(), vec![PJRT_Error_Code_ABORTED]);
     get!(Event_Destroy(PJRT_Event_Destroy_Args { event: h2d_reent_a_ev }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_reent_a }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_reent_dep.out_buffer }));
+
+    // Reentrancy through internal continuations (CopyToDevice + sibling CopyToDevice + deferred
+    // Execute): register OnReady(dag_a) BEFORE creating copy_b/copy_c/exec_d, and register
+    // OnReady(copy_b) BEFORE creating sibling copy_c and exec_d — all transitive and sibling
+    // internal continuations must drain before any user callback runs.
+    let dag_a_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: h2d_dag_a })).event;
+    let dag_a_ctx = ReentWaitCtx {
+        wait_fn: wait_stream_fn,
+        bufs: std::cell::Cell::new([null_mut(); 3]),
+        count: std::cell::Cell::new(0),
+        codes_out: std::cell::RefCell::new(Vec::new()),
+    };
+    get!(Event_OnReady(PJRT_Event_OnReady_Args {
+        event: dag_a_ev,
+        callback: Some(on_h2d_reent_wait),
+        user_arg: (&raw const dag_a_ctx).cast_mut().cast(),
+    }));
+    let copy_b = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args {
+        buffer: h2d_dag_a,
+        dst_device: dev1,
+    }))
+    .dst_buffer;
+    let copy_b_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: copy_b })).event;
+    let dag_b_ctx = ReentWaitCtx {
+        wait_fn: wait_stream_fn,
+        bufs: std::cell::Cell::new([null_mut(); 3]),
+        count: std::cell::Cell::new(0),
+        codes_out: std::cell::RefCell::new(Vec::new()),
+    };
+    get!(Event_OnReady(PJRT_Event_OnReady_Args {
+        event: copy_b_ev,
+        callback: Some(on_h2d_reent_wait),
+        user_arg: (&raw const dag_b_ctx).cast_mut().cast(),
+    }));
+    let copy_c = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args {
+        buffer: h2d_dag_a,
+        dst_device: dev0,
+    }))
+    .dst_buffer;
+    let (exec_d_out, exec_d_done) = launch_single_input(loaded, copy_c, 0).unwrap();
+    dag_a_ctx.bufs.set([copy_b, copy_c, exec_d_out]);
+    dag_a_ctx.count.set(3);
+    dag_b_ctx.bufs.set([copy_c, exec_d_out, null_mut()]);
+    dag_b_ctx.count.set(2);
+    get!(AsyncHostToDeviceTransferManager_SetBufferError(
+        PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+            transfer_manager: stream_mgr,
+            buffer_index: 3,
+            error_code: PJRT_Error_Code_ABORTED,
+            error_message: err_msg.as_ptr().cast(),
+            error_message_size: err_msg.len(),
+        }
+    ));
+    assert_eq!(*dag_a_ctx.codes_out.borrow(), vec![PJRT_Error_Code_ABORTED; 3]);
+    assert_eq!(*dag_b_ctx.codes_out.borrow(), vec![PJRT_Error_Code_ABORTED; 2]);
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: dag_a_ev }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: copy_b_ev }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: exec_d_done }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_dag_a }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: copy_b }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: copy_c }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: exec_d_out }));
     let h2d_ok_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let h2d_ok_waiter = spawn_wait_stream(h2d_ok_buf, &h2d_ok_fired);
     let h2d_err_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

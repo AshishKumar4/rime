@@ -1571,9 +1571,54 @@ impl Builder {
                 return other;
             }
             let short = name.strip_prefix("stablehlo.").unwrap_or(name);
-            let known = EACH.contains(&short) || is_nothing(name);
+            let known = EACH.contains(&short) || self.is_trivial_scalar_noop(*op);
             (!(known || unary(short).is_some() || binary(short).is_some())).then_some(name)
         })
+    }
+
+    /// Whether `op_id` is a pure scalar no-op allowed inside elementwise `reduce`/`sort`/`all_reduce`
+    /// combiners: `builtin.unrealized_conversion_cast`, or a rank-0 sharding annotation carrying no
+    /// dimension splits, replicated axes, or unreduced axes (with required attributes present).
+    fn is_trivial_scalar_noop(&self, op_id: OpId) -> bool {
+        let op = &self.module.ops[op_id];
+        if op.name == "builtin.unrealized_conversion_cast" {
+            return true;
+        }
+        let (&[arg], &[res]) = (&op.operands[..], &op.results[..]) else {
+            return false;
+        };
+        let is_scalar = matches!(
+            &self.module.types[self.module.values[arg]],
+            Type::Tensor { dims, .. } if dims.is_empty()
+        ) && self.same_tensor_type(arg, res);
+        if !is_scalar {
+            return false;
+        }
+        let trivial = |s: &Sharding| s.dims.is_empty() && s.replicated.is_empty() && s.unreduced.is_empty();
+        match op.name.as_str() {
+            "sdy.sharding_constraint" | "sdy.reshard" => self
+                .attr(op_id, "sharding")
+                .is_some_and(|a| self.meshes.sharding(&self.module, a).as_ref().is_ok_and(trivial)),
+            "sdy.data_flow_edge" => match self.attr(op_id, "sharding") {
+                None => true,
+                Some(a) => self.meshes.sharding(&self.module, a).as_ref().is_ok_and(trivial),
+            },
+            "stablehlo.custom_call"
+                if matches!(
+                    self.text(op_id, "call_target_name").ok().as_deref(),
+                    Some("Sharding" | "xla.sdy.FuncResultSharding")
+                ) =>
+            {
+                self.partitions == 1
+                    || self
+                        .custom_call_sharding(op_id, &Shape::scalar(Element::F32))
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .is_some_and(trivial)
+            }
+            _ => false,
+        }
     }
 
     /// Decodes a sharding constraint on `shape` across native Shardy (`sdy.sharding_constraint`,
@@ -1582,13 +1627,7 @@ impl Builder {
     /// explicit reduced `[]` targets) whenever partitioning runs; elides only on single-partition
     /// modules or trivial empty annotations inside scalar `reduce`/`sort` combiners.
     fn constrain_op(&self, shape: &Shape, sharding: Sharding) -> Op {
-        if self.partitions == 1
-            || (self.in_scalar_combiner
-                && shape.dims.is_empty()
-                && sharding.dims.is_empty()
-                && sharding.replicated.is_empty()
-                && sharding.unreduced.is_empty())
-        {
+        if self.partitions == 1 || (self.in_scalar_combiner && is_trivial_scalar_sharding(shape, &sharding)) {
             Op::Same
         } else {
             Op::Constrain(sharding)
@@ -2349,13 +2388,7 @@ impl Builder {
         for &op_id in same {
             let op = &self.module.ops[op_id];
             let elidable = op.name == "builtin.unrealized_conversion_cast"
-                || (scalar
-                    && op.name == "sdy.sharding_constraint"
-                    && self.attr(op_id, "sharding").is_none_or(|a| {
-                        self.meshes
-                            .sharding(&self.module, a)
-                            .is_ok_and(|s| s.dims.is_empty() && s.replicated.is_empty() && s.unreduced.is_empty())
-                    }));
+                || (scalar && self.is_trivial_scalar_noop(op_id));
             if !elidable
                 || op.operands != *result
                 || op.results.len() != result.len()
@@ -3586,9 +3619,13 @@ fn recover_roundtrip_manuals(
     Ok(())
 }
 
-/// Whether the operation `name` gives back a scalar that it takes.
-fn is_nothing(name: &str) -> bool {
-    matches!(name, "sdy.sharding_constraint" | "builtin.unrealized_conversion_cast")
+/// Whether `sharding` on `shape` is a trivial rank-0 annotation with no splits, replicated axes,
+/// or unreduced axes (a no-op inside scalar `reduce`/`sort` combiners).
+pub(crate) fn is_trivial_scalar_sharding(shape: &Shape, sharding: &Sharding) -> bool {
+    shape.dims.is_empty()
+        && sharding.dims.is_empty()
+        && sharding.replicated.is_empty()
+        && sharding.unreduced.is_empty()
 }
 
 /// What changes nothing when it is combined with an element by `by`, if there is such a thing. To add zero to its negative

@@ -1,5 +1,6 @@
 //! A PJRT client: devices, buffers on them, and programs compiled to run there.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
@@ -224,6 +225,11 @@ struct Pending {
 #[derive(Default)]
 struct State {
     outcome: Option<Result<(), Error>>,
+    /// Internal runtime continuations (alias fulfillment, pending copy/read, deferred execute,
+    /// in-flight deregistration) drained transitively before any external user `callbacks` run.
+    internal: Vec<Callback>,
+    /// External caller callbacks (`Event::on_over` / `PJRT_Event_OnReady`), dispatched only after
+    /// all transitive `forwarders` and `internal` continuations have published their outcomes.
     callbacks: Vec<Callback>,
     producer: Option<Arc<dyn Producer>>,
     /// Downstream events forwarded from `self`. Outcomes and late stream producers propagate
@@ -231,6 +237,69 @@ struct State {
     forwarders: Vec<Event>,
     #[cfg(test)]
     stream_waiters: usize,
+}
+
+#[derive(Default)]
+struct DispatchQueues {
+    internal: VecDeque<(Callback, Result<(), Error>)>,
+    user: VecDeque<Release>,
+}
+
+thread_local! {
+    /// Active top-level `Event::dispatch` frame so nested `Event::set` / `Event::dispatch` calls
+    /// from internal continuations publish outcomes and drain all transitive and sibling internal
+    /// work before any external user callback executes.
+    static ACTIVE_DISPATCH: RefCell<Option<DispatchQueues>> = const { RefCell::new(None) };
+}
+
+struct ClearDispatch;
+impl Drop for ClearDispatch {
+    fn drop(&mut self) {
+        ACTIVE_DISPATCH.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn publish_chain(
+    root: &Event,
+    outcome: Result<(), Error>,
+    internal_out: &mut VecDeque<(Callback, Result<(), Error>)>,
+    user_out: &mut VecDeque<Release>,
+) -> bool {
+    let mut pending = vec![root.clone()];
+    let mut root_changed = false;
+    let mut first = true;
+    while let Some(ev) = pending.pop() {
+        let mut state = lock(&ev.0.state);
+        if state.outcome.is_some() {
+            first = false;
+            continue;
+        }
+        if first {
+            root_changed = true;
+            first = false;
+        }
+        state.outcome = Some(outcome.clone());
+        let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
+        ev.0.done.store(done, Ordering::Release);
+        let producer = state.producer.take();
+        let forwarders = std::mem::take(&mut state.forwarders);
+        let internal = std::mem::take(&mut state.internal);
+        let callbacks = std::mem::take(&mut state.callbacks);
+        drop(state);
+        ev.0.over.notify_all();
+        drop(producer);
+        for cont in internal {
+            internal_out.push_back((cont, outcome.clone()));
+        }
+        for cb in callbacks {
+            let result = outcome.clone();
+            user_out.push_back(Box::new(move || cb(result)));
+        }
+        pending.extend(forwarders);
+    }
+    root_changed
 }
 
 impl Event {
@@ -365,41 +434,75 @@ impl Event {
         self.dispatch(outcome, |call| call())
     }
 
-    /// Notify waiters and publish forwarded outcomes transitively before dispatching each
-    /// external callback independently. A callback may itself await or wait_on a downstream
-    /// forwarded event without deadlocking.
+    /// Notify waiters, publish forwarded outcomes transitively, and drain all transitive/sibling
+    /// internal continuations before dispatching each external callback independently.
     pub fn dispatch(&self, outcome: Result<(), Error>, mut send: impl FnMut(Release)) -> bool {
-        let mut pending = vec![self.clone()];
-        let mut all_callbacks = Vec::new();
-        let mut root_changed = false;
-        let mut first = true;
-        while let Some(ev) = pending.pop() {
-            let mut state = lock(&ev.0.state);
-            if state.outcome.is_some() {
-                first = false;
-                continue;
+        let mut local_internal = VecDeque::new();
+        let mut local_user = VecDeque::new();
+        let root_changed = publish_chain(self, outcome, &mut local_internal, &mut local_user);
+
+        let nested = ACTIVE_DISPATCH.with(|slot| {
+            if let Some(queues) = slot.borrow_mut().as_mut() {
+                queues.internal.extend(local_internal);
+                queues.user.extend(local_user);
+                true
+            } else {
+                *slot.borrow_mut() = Some(DispatchQueues { internal: local_internal, user: local_user });
+                false
             }
-            if first {
-                root_changed = true;
-                first = false;
-            }
-            state.outcome = Some(outcome.clone());
-            let done = if outcome.is_ok() { EVENT_OK } else { EVENT_ERR };
-            ev.0.done.store(done, Ordering::Release);
-            let producer = state.producer.take();
-            let forwarders = std::mem::take(&mut state.forwarders);
-            let callbacks = std::mem::take(&mut state.callbacks);
-            drop(state);
-            ev.0.over.notify_all();
-            drop(producer);
-            all_callbacks.extend(callbacks);
-            pending.extend(forwarders);
+        });
+        if nested {
+            return root_changed;
         }
-        for callback in all_callbacks {
-            let result = outcome.clone();
-            send(Box::new(move || callback(result)));
+        let guard = ClearDispatch;
+        loop {
+            let next = ACTIVE_DISPATCH.with(|slot| slot.borrow_mut().as_mut().and_then(|q| q.internal.pop_front()));
+            let Some((cont, res)) = next else {
+                break;
+            };
+            cont(res);
+        }
+        let user_callbacks = ACTIVE_DISPATCH.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(|q| std::mem::take(&mut q.user))
+                .unwrap_or_default()
+        });
+        // Clear the thread-local frame before invoking external callbacks so any re-entrant
+        // `Event::set` / `Device_PoisonExecution` inside a user callback starts its own frame.
+        drop(guard);
+        for callback in user_callbacks {
+            send(callback);
         }
         root_changed
+    }
+
+    /// Registers an internal runtime continuation drained iteratively before any external
+    /// `on_over` callback runs.
+    fn on_internal(&self, callback: impl FnOnce(Result<(), Error>) + Send + 'static) {
+        let outcome = if self.is_ok() {
+            Ok(())
+        } else {
+            let mut state = lock(&self.0.state);
+            match state.outcome.clone() {
+                Some(outcome) => outcome,
+                None => {
+                    state.internal.push(Box::new(callback));
+                    return;
+                }
+            }
+        };
+        let mut pending: Option<Callback> = Some(Box::new(callback));
+        ACTIVE_DISPATCH.with(|slot| {
+            if let Some(queues) = slot.borrow_mut().as_mut()
+                && let Some(cb) = pending.take()
+            {
+                queues.internal.push_back((cb, outcome.clone()));
+            }
+        });
+        if let Some(cb) = pending {
+            cb(outcome);
+        }
     }
 
     /// How it ended, if it did.
@@ -1028,7 +1131,7 @@ impl AliasFulfill {
                 // Move the counted `AliasRef` into the callback so `other`'s handle count stays
                 // >= 2 until this chained fulfillment completes, preventing racy in-place donation.
                 let target = Arc::clone(&self.slot);
-                source_ready.on_over(move |res| {
+                source_ready.on_internal(move |res| {
                     match res {
                         Ok(()) => match other_ref.slot().resolved() {
                             Ok(shared) => target.set_live(shared, Event::over(Ok(())), other_gated),
@@ -1133,10 +1236,7 @@ impl CopyRawFuture {
                     Ok(ev) => ev,
                     Err(err) => Event::over(Err(err)),
                 };
-                let done = self.done.clone();
-                ev.on_over(move |res| {
-                    done.set(res);
-                });
+                self.done.forward_from(&ev);
             }
         }
     }
@@ -1308,7 +1408,7 @@ fn start_backing_read(
             let pending = shared.memory().start_read(at, len, &ready)?;
             let ev = pending(then);
             if !ev.is_ok() {
-                ev.on_over(move |_| {
+                ev.on_internal(move |_| {
                     drop(shared);
                     drop(backing);
                 });
@@ -1318,7 +1418,7 @@ fn start_backing_read(
         Gate::Pending(gate) => {
             let out = Event::default();
             let out_done = out.clone();
-            gate.on_over(move |res| match res {
+            gate.on_internal(move |res| match res {
                 Err(err) => {
                     out_done.set(Err(err));
                 }
@@ -1329,7 +1429,7 @@ fn start_backing_read(
                     Ok(shared) => match shared.memory().start_read(at, len, &Event::over(Ok(()))) {
                         Ok(pending) => {
                             let ev = pending(then);
-                            ev.on_over(move |r| {
+                            ev.on_internal(move |r| {
                                 drop(shared);
                                 drop(backing);
                                 out_done.set(r);
@@ -1582,7 +1682,7 @@ impl Buffer {
             Gate::Pending(gate) => {
                 let backend = Arc::clone(&self.backend);
                 let (out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
-                gate.on_over(move |res| match res {
+                gate.on_internal(move |res| match res {
                     Err(err) => fulfill.fulfill_error(err),
                     Ok(()) => match backing.resolved_handle().and_then(|shared| {
                         Ok((backend.duplicate(shared.memory(), (device, space), &Event::over(Ok(())))?, shared))
@@ -1590,7 +1690,7 @@ impl Buffer {
                         Ok(((copy, ev), shared)) => {
                             let ev_drop = ev.clone();
                             fulfill.fulfill_raw(copy, ev);
-                            ev_drop.on_over(move |_| {
+                            ev_drop.on_internal(move |_| {
                                 drop(shared);
                                 drop(backing);
                             });
@@ -1604,7 +1704,7 @@ impl Buffer {
                 let shared = backing.resolved_handle()?;
                 let (copy, ev) = self.backend.duplicate(shared.memory(), (device, space), &ready)?;
                 if !ev.is_ok() {
-                    ev.on_over(move |_| {
+                    ev.on_internal(move |_| {
                         drop(shared);
                         drop(backing);
                     });
@@ -2089,7 +2189,7 @@ impl Executable {
             let job = Arc::clone(&job);
             let remaining = Arc::clone(&remaining);
             let first_err = Arc::clone(&first_err);
-            gate.on_over(move |res| {
+            gate.on_internal(move |res| {
                 if let Err(err) = res {
                     lock(&first_err).get_or_insert(err);
                 }
@@ -2222,7 +2322,7 @@ fn register_in_flight(launches: &DeviceLaunches, device: i64, launch_id: i32, do
         queue.push_back(InFlightLaunch { seq, launch_id, done: done.clone() });
     }
     let launches_cb = Arc::clone(launches);
-    done.on_over(move |_| {
+    done.on_internal(move |_| {
         let mut by_dev = lock(&launches_cb);
         if let Some(queue) = by_dev.get_mut(&device) {
             queue.retain(|entry| entry.seq != seq);

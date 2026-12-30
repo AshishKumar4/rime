@@ -646,6 +646,63 @@ fn unreduced_inputs_keep_their_summands_until_consumed() {
         assert_eq!(p_custom.splits.1[0].as_ref().unwrap().shares, [0, 1]);
         assert_eq!(p_custom.splits.1[1], None);
     }
+
+    // Scalar combiner sharding checks: an empty scalar `sdy.reshard` inside a `reduce` combiner
+    // elides cleanly, while a non-empty `unreduced` constraint or missing required `sharding`
+    // inside a combiner fails explicitly instead of silently becoming identity.
+    let trivial_combiner = r#""builtin.module"() ({
+       "sdy.mesh"() <{mesh = #sdy.mesh<["data"=2]>, sym_name = "m"}> : () -> ()
+       "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<f32>,
+         arg_attrs = [{sdy.sharding = #sdy.sharding<@m, [{"data"}]>}]}> ({
+        ^bb0(%x: tensor<4xf32>):
+         %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+         %sum = "stablehlo.reduce"(%x, %z) <{dimensions = array<i64: 0>}> ({
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+           %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+           %r = "sdy.reshard"(%s) <{sharding = #sdy.sharding<@m, []>}> : (tensor<f32>) -> tensor<f32>
+           "stablehlo.return"(%r) : (tensor<f32>) -> ()
+         }) : (tensor<4xf32>, tensor<f32>) -> tensor<f32>
+         "func.return"(%sum) : (tensor<f32>) -> ()
+       }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32} : () -> ()"#;
+    let trivial_prog = Program::read(trivial_combiner.as_bytes()).unwrap();
+    assert!(trivial_prog.unknown().is_empty());
+    let target2 = Target { devices: vec![0, 1], device: None, ..Target::default() };
+    let compiled_trivial = compile(trivial_prog, &opts2, &target2).unwrap();
+    assert_eq!(run(&compiled_trivial, &scalar_in), vec![vec![f32s(&[10.0])], vec![f32s(&[10.0])]]);
+
+    let nonempty_combiner = trivial_combiner.replace(
+        r#"#sdy.sharding<@m, []>"#,
+        r#"#sdy.sharding<@m, [], unreduced={"data"}>"#,
+    );
+    let nonempty_prog = Program::read(nonempty_combiner.as_bytes()).unwrap();
+    assert!(
+        !nonempty_prog.unknown().is_empty(),
+        "non-empty sharding constraint inside reduce combiner must fail explicitly"
+    );
+
+    let missing_sharding_combiner = r#""builtin.module"() ({
+       "sdy.mesh"() <{mesh = #sdy.mesh<["data"=2]>, sym_name = "m"}> : () -> ()
+       "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
+        ^bb0(%x: tensor<2xf32>):
+         %y = "stablehlo.all_reduce"(%x) <{
+           channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+           replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+           use_global_device_ids
+         }> ({
+          ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+           %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+           %sc = "sdy.sharding_constraint"(%s) : (tensor<f32>) -> tensor<f32>
+           "stablehlo.return"(%sc) : (tensor<f32>) -> ()
+         }) : (tensor<2xf32>) -> tensor<2xf32>
+         "func.return"(%y) : (tensor<2xf32>) -> ()
+       }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32} : () -> ()"#;
+    let missing_prog = Program::read(missing_sharding_combiner.as_bytes()).unwrap();
+    assert!(
+        !missing_prog.unknown().is_empty(),
+        "missing required sharding attr inside all_reduce combiner must fail explicitly"
+    );
 }
 
 /// Sorting columns must not restart the eigenvector row at zero on
