@@ -455,7 +455,7 @@ fn fold_reg_budget(facts: &NvidiaTargetFacts) -> u64 {
 /// Live 16-bit half-register equivalents occupied by one loaded element of `ty` in `Body::load`:
 /// `Bf16`/`F16` stay packed in `Bank::B16` (1 half-reg), 64-bit values take 2 32-bit regs
 /// (4 half-regs), and all other types unpack into 1 32-bit/predicate register (2 half-regs).
-const fn live_half_regs(ty: Ty) -> u64 {
+pub(super) const fn live_half_regs(ty: Ty) -> u64 {
     match ty {
         Ty::Bf16 | Ty::F16 => 1,
         Ty::S64 | Ty::U64 | Ty::F64 => 4,
@@ -495,6 +495,37 @@ fn then_preissue_loads(part: &Part, roots: &[usize], needs: &[Needs]) -> Vec<usi
         .collect()
 }
 
+/// Direct consumer counts per node in `part` (across node operands, stores, and fold roots),
+/// computed once per part so `half_store_f32` checks single-consumer eligibility in O(1).
+fn node_use_counts(part: &Part) -> Vec<u32> {
+    let mut uses = vec![0u32; part.nodes.len()];
+    let mut bump = |idx: usize| {
+        if let Some(slot) = uses.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+    };
+    for node in &part.nodes {
+        for op in operands(node) {
+            bump(op);
+        }
+    }
+    for store in &part.stores {
+        bump(store.of);
+        if let Some(when) = store.when {
+            bump(when);
+        }
+        for start in store.at.starts() {
+            bump(start);
+        }
+    }
+    if let Some(fold) = &part.fold {
+        for &n in fold.inits.iter().chain(&fold.next).chain(&fold.joined) {
+            bump(n);
+        }
+    }
+    uses
+}
+
 /// Register cache carrying unrolled warp-fold loads (`1..=AHEAD` full-warp turns) into a matching
 /// unrolled `then` epilogue (e.g. `D = 64..1024` BF16 Q/K-norm/RMSNorm, `D = 64..512` F32 router
 /// softmax) so shared inputs are read from HBM once within the target SM's register budget.
@@ -506,6 +537,7 @@ struct FoldCache {
     recording: bool,
     preissue_fold: bool,
     preissue_then: bool,
+    cached_half_regs: u64,
     allowed: HashSet<(usize, Index)>,
     regs: HashMap<(u64, usize, Index, u64), String>,
 }
@@ -524,6 +556,7 @@ pub(super) struct Body<'a> {
     part: &'a Part,
     extents: Vec<u64>,
     types: Vec<Ty>,
+    node_uses: Vec<u32>,
     needs: Vec<Needs>,
     axis: Option<usize>,
     lanes: u64,
@@ -887,6 +920,7 @@ impl<'a> Body<'a> {
             part: &loops.parts[0],
             extents: Vec::new(),
             types: Vec::new(),
+            node_uses: Vec::new(),
             needs: Vec::new(),
             axis: None,
             lanes: 1,
@@ -911,6 +945,7 @@ impl<'a> Body<'a> {
         self.part = part;
         self.extents = part.extents();
         self.types = part.types(&loops.inputs, &loops.scalars)?;
+        self.node_uses = node_use_counts(part);
         self.lanes = 1;
         self.needs = needs_of(part, None, true, 1);
         self.known = vec![HashMap::new()];
@@ -1012,6 +1047,7 @@ impl<'a> Body<'a> {
         self.part = part;
         self.extents = part.extents();
         self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
+        self.node_uses = node_use_counts(part);
         (self.axis, self.folds) = (shares.axis, shares.folds);
         self.stream_lanes = shares.streaming.map(|grid| grid.lanes);
         self.lanes = shares.lanes;
@@ -1230,6 +1266,7 @@ impl<'a> Body<'a> {
             recording: true,
             preissue_fold,
             preissue_then,
+            cached_half_regs,
             allowed,
             regs: HashMap::new(),
         })
@@ -1307,7 +1344,7 @@ impl<'a> Body<'a> {
         self.known.pop();
     }
 
-    fn emit_stores_once(&mut self, turns: &[bool], count: u64) {
+    fn emit_stores_once(&mut self, turns: &[bool], count: u64, live_cached_half_regs: u64) {
         if turns.iter().all(|&t| t) {
             return;
         }
@@ -1318,7 +1355,7 @@ impl<'a> Body<'a> {
             let first = self.out.op(Bank::Pred, if self.wide { "setp.eq.u64" } else { "setp.eq.u32" }, &[&lane, "0"]);
             self.out.put(format!("@!{first} bra {once};"));
         }
-        self.stores_once(turns, count);
+        self.stores_once(turns, count, live_cached_half_regs);
         self.out.put(format!("{once}:"));
         // What only the first thread of the warp worked out, the others have not.
         if self.warp.is_some() {
@@ -1344,8 +1381,14 @@ impl<'a> Body<'a> {
         let part = self.part;
         // Of those that store at each turn after the fold, the threads of a warp that shares it take every 32nd.
         let turns: Vec<bool> = part.stores.iter().map(|store| self.turns(store)).collect();
-        self.emit_stores_once(&turns, count);
-        if turns.contains(&true) {
+        let has_turns = turns.contains(&true);
+        let live_cached_half_regs = if has_turns {
+            fold_cache.as_ref().map_or(0, |cache| cache.cached_half_regs)
+        } else {
+            0
+        };
+        self.emit_stores_once(&turns, count, live_cached_half_regs);
+        if has_turns {
             self.after_fold(&turns, count, fold_cache);
         }
     }
@@ -1549,6 +1592,7 @@ impl<'a> Body<'a> {
         self.part = part;
         self.extents = part.extents();
         self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
+        self.node_uses = node_use_counts(part);
         self.axis = None;
         self.folds = false;
         self.stream_lanes = None;
@@ -1571,18 +1615,80 @@ impl<'a> Body<'a> {
     }
 
     /// The stores that are once for each of `count` steps, those that are not of `turns`.
-    pub(super) fn stores_once(&mut self, turns: &[bool], count: u64) {
+    /// `live_cached_half_regs` accounts for registers already held live across this block
+    /// (`FoldCache` awaiting `after_fold` or tiled transpose SMEM-seeded loads).
+    pub(super) fn stores_once(&mut self, turns: &[bool], count: u64, live_cached_half_regs: u64) {
         let part = self.part;
-        // What it takes from memory that stores go to, before any of them.
-        let in_place = |input: &usize| self.loops.in_place.iter().any(|(_, updated)| updated == input);
-        let old = part.nodes.iter().enumerate().filter(|(nth, node)| {
-            let at_turns = self.needs[*nth].fold || self.needs[*nth].then;
-            matches!(node, Node::Load { input, .. } if in_place(input)) && !at_turns
-        });
-        for (nth, _) in old.collect::<Vec<_>>() {
+        // 1. Mandatory preloads: every `in_place` input must be read before any store writes.
+        let in_place = |input: usize| self.loops.in_place.iter().any(|&(_, updated)| updated == input);
+        let mut preloaded = vec![false; part.nodes.len()];
+        let mut used_half_regs = live_cached_half_regs;
+        let old: Vec<usize> = part
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(nth, node)| {
+                let at_turns = self.needs[nth].fold || self.needs[nth].then;
+                (matches!(node, Node::Load { input, .. } if in_place(*input)) && !at_turns).then_some(nth)
+            })
+            .collect();
+        for nth in old {
+            preloaded[nth] = true;
             let steps = if self.needs[nth].axis { count } else { 1 };
+            used_half_regs = used_half_regs.saturating_add(steps.saturating_mul(live_half_regs(self.types[nth])));
             for step in 0..steps {
                 if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+            }
+        }
+        // 2. Opportunistic latency-hiding preloads: overlap unconditional non-`Start` global loads
+        //    across multi-input compute (e.g. `silu(gate) * up`) and multi-store parts (where PTX
+        //    pointer aliasing otherwise prevents `ptxas` from hoisting later stores' loads above
+        //    earlier stores), strictly bounded by `fold_reg_budget` to preserve occupancy.
+        let active_stores = turns.iter().filter(|&&t| !t).count();
+        let uncond_roots: Vec<usize> = part
+            .stores
+            .iter()
+            .enumerate()
+            .filter(|&(nth, store)| !turns[nth] && store.when.is_none() && store.by.is_none())
+            .flat_map(|(_, store)| store.at.starts().into_iter().chain([store.of]))
+            .collect();
+        if !uncond_roots.is_empty() {
+            let reached = part.reached(&uncond_roots);
+            let budget_half_regs = self.fold_reg_budget.saturating_mul(2);
+            let candidates: Vec<usize> = part
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(nth, node)| {
+                    if !reached[nth] || preloaded[nth] || self.needs[nth].fold || self.needs[nth].then {
+                        return None;
+                    }
+                    let Node::Load { at, .. } = node else {
+                        return None;
+                    };
+                    if at.depends(&|atom| matches!(atom, Atom::Start(..))) {
+                        return None;
+                    }
+                    let already = if is_half(self.types[nth]) {
+                        self.find(&Known::Raw(nth, 0)).is_some()
+                    } else {
+                        self.find(&Known::Node(nth, 0)).is_some()
+                    };
+                    (!already).then_some(nth)
+                })
+                .collect();
+            if candidates.len() > 1 || (candidates.len() == 1 && active_stores > 1) {
+                for nth in candidates {
+                    let steps = if self.needs[nth].axis { count } else { 1 };
+                    let cost = steps.saturating_mul(live_half_regs(self.types[nth]));
+                    if used_half_regs.saturating_add(cost) > budget_half_regs {
+                        continue;
+                    }
+                    used_half_regs = used_half_regs.saturating_add(cost);
+                    for step in 0..steps {
+                        if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+                    }
+                }
             }
         }
         for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| !turns[*nth]) {
@@ -2213,8 +2319,7 @@ impl<'a> Body<'a> {
                         | Binary::Divide
                         | Binary::Maximum
                         | Binary::Minimum
-                ) && !self.part.nodes.iter().any(|other| operands(other).contains(&node))
-                    && self.part.stores.iter().filter(|s| s.of == node).count() <= 1 =>
+                ) && self.node_uses[node] <= 1 =>
             {
                 let (a, b) = (self.node(*a, step), self.node(*b, step));
                 self.out.binary(*op, Ty::F32, &a, &b)

@@ -253,17 +253,20 @@ enum IdentityRewrite {
     Const(Literal, Vec<Value>),
 }
 
-/// Recognizes bit-exact integer/`Pred` algebraic identities and value-exact (`!bit_observed`)
-/// floating-point multiplicative identities (`* 1.0`, `/ 1.0`).
+/// Recognizes bit-exact integer/`Pred` algebraic identities, bit-exact unary involutions/
+/// idempotences (`Not(Not)`, `Negate(Negate)`, `Abs(Abs)`), and value-exact (`!bit_observed`)
+/// floating-point identities (`* 1.0`, `/ 1.0`, `Negate(Negate)`, `Abs(Abs)`).
 fn algebraic_identity(
     program: &Program,
     node: &Node,
     known: &HashMap<Value, Literal>,
-    nots: &HashMap<Value, Value>,
+    unaries: &HashMap<Value, (Unary, Value)>,
+    hosted: &HashSet<Value>,
     bit_observed: &HashSet<Value>,
 ) -> Option<IdentityRewrite> {
     let [dst] = node.results[..] else { return None };
     let dst_el = program.values[dst].element;
+    let same_space = |orig: Value| hosted.contains(&dst) == hosted.contains(&orig);
     let int_val = |v: Value| {
         let lit = known.get(&v)?;
         (lit.splat && program.values[v].element.is_integer())
@@ -280,8 +283,27 @@ fn algebraic_identity(
         })
     };
     match (&node.op, &node.operands[..]) {
-        (Op::Unary(Unary::Not), &[x]) if dst_el == Element::Pred => {
-            nots.get(&x).map(|&orig| IdentityRewrite::Forward(orig, Vec::new()))
+        (Op::Unary(Unary::Not), &[x]) if dst_el == Element::Pred || dst_el.is_integer() => {
+            match unaries.get(&x) {
+                Some(&(Unary::Not, orig)) if same_space(orig) => Some(IdentityRewrite::Forward(orig, Vec::new())),
+                _ => None,
+            }
+        }
+        (Op::Unary(Unary::Negate), &[x])
+            if dst_el.is_integer() || (dst_el.class() == Class::Float && !bit_observed.contains(&dst)) =>
+        {
+            match unaries.get(&x) {
+                Some(&(Unary::Negate, orig)) if same_space(orig) => Some(IdentityRewrite::Forward(orig, Vec::new())),
+                _ => None,
+            }
+        }
+        (Op::Unary(Unary::Abs), &[x])
+            if dst_el.is_integer() || (dst_el.class() == Class::Float && !bit_observed.contains(&dst)) =>
+        {
+            match unaries.get(&x) {
+                Some(&(Unary::Abs, _)) if same_space(x) => Some(IdentityRewrite::Forward(x, Vec::new())),
+                _ => None,
+            }
         }
         (Op::Select, &[p, yes, no])
             if dst_el == Element::Pred && program.values[p].dims == program.values[dst].dims =>
@@ -1006,7 +1028,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut bodies = BodyInterner::default();
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut broadcasts: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
-        let mut nots: HashMap<Value, Value> = HashMap::new();
+        let mut unaries: HashMap<Value, (Unary, Value)> = HashMap::new();
         let mut converts: HashMap<Value, Value> = HashMap::new();
         let mut same_bytes: HashMap<Value, Value> = HashMap::new();
         let mut concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
@@ -1029,7 +1051,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 seen.clear();
                 transposes.clear();
                 broadcasts.clear();
-                nots.clear();
+                unaries.clear();
                 converts.clear();
                 same_bytes.clear();
                 slices.clear();
@@ -1284,11 +1306,32 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             // Canonicalize `Select(Not(p), yes, no)` -> `Select(p, no, yes)` before constant/
             // identical-arm elimination and CSE so negated predicates do not split CSE or leak `Not`.
             if let (Op::Select, [predicate, yes, no]) = (&node.op, &node.operands[..])
-                && let Some(&orig_p) = nots.get(predicate)
+                && let Some(&(Unary::Not, orig_p)) = unaries.get(predicate)
+                && hosted.contains(predicate) == hosted.contains(&orig_p)
             {
                 node.operands = vec![orig_p, *no, *yes];
                 mark_order_dependent(&node, &mut order_dependent);
                 record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+            }
+            // Strip redundant `Negate` inside `Abs(Negate(x))` -> `Abs(x)` (bit-exact on integers,
+            // value-exact on `!bit_observed` floats/complex) so `Abs(Negate(Abs(y)))` also folds.
+            if let (Op::Unary(Unary::Abs), &[x], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && (program.values[dst].element.is_integer()
+                    || (program.values[dst].element.class() == Class::Float && !bit_observed.contains(&dst)))
+                && let Some(&(Unary::Negate, orig)) = unaries.get(&x)
+                && hosted.contains(&dst) == hosted.contains(&orig)
+            {
+                node.operands = vec![orig];
+                mark_order_dependent(&node, &mut order_dependent);
+                record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+            }
+            // Fold size-1 `Op::Iota { dim }` directly into splat zero (`0` / `+0.0`).
+            if let (Op::Iota { dim }, [], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                && program.values[dst].dims[*dim] == 1
+                && program.values[dst].count() > 0
+            {
+                let lit = Literal { bytes: vec![0; program.values[dst].element.bytes()], splat: true };
+                node.op = Op::Constant(lit);
             }
             // An optimizer may select a whole parameter bank against its old value. A
             // uniform predicate or identical alternatives need no data from the other arm.
@@ -1321,8 +1364,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     continue;
                 }
             }
-            // Bit-exact integer/`Pred` identities and value-exact (`!bit_observed`) float `* 1` / `/ 1`.
-            if let Some(rewrite) = algebraic_identity(program, &node, &known, &nots, &bit_observed) {
+            // Bit-exact integer/`Pred` identities and value-exact (`!bit_observed`) float identities.
+            if let Some(rewrite) = algebraic_identity(program, &node, &known, &unaries, &hosted, &bit_observed) {
                 let dst = node.results[0];
                 match rewrite {
                     IdentityRewrite::Forward(value, discarded) => {
@@ -1467,18 +1510,83 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     continue;
                 }
             }
-            // Fold a constant-seeded, constant-indexed full-tensor `DynamicUpdateSlice` directly
-            // to its update tensor: StableHLO clamps every start index to 0 when `upd` fills `old`,
-            // and constant `old` + `starts` carry no barrier or side-effect ordering edges. Keep
-            // host-offloaded stacks intact.
+            // Fold full-tensor or zero-sized `DynamicUpdateSlice`, full-tensor `DynamicSlice`, and
+            // zero-width identity `Pad` directly to their live source (StableHLO clamps dynamic
+            // starts to `[0, 0]` on full-tensor slices/updates), fencing discarded order-dependent
+            // operands while keeping host-offloaded stacks intact.
             if let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [dst]) =
                 (&node.op, &node.operands[..], &node.results[..])
                 && !hosted.contains(dst)
-                && program.values[*upd] == program.values[*dst]
-                && known.contains_key(old)
-                && starts.iter().all(|s| known.contains_key(s))
             {
-                record_same(*dst, *upd, &mut same, &mut order_dependent);
+                let folded_dus = if program.values[*upd] == program.values[*dst] && !hosted.contains(upd) {
+                    let mut discarded = Vec::with_capacity(1 + starts.len());
+                    discarded.push(*old);
+                    discarded.extend_from_slice(starts);
+                    Some((*upd, discarded))
+                } else if program.values[*upd].count() == 0 && !hosted.contains(old) {
+                    let mut discarded = Vec::with_capacity(1 + starts.len());
+                    discarded.push(*upd);
+                    discarded.extend_from_slice(starts);
+                    Some((*old, discarded))
+                } else {
+                    None
+                };
+                if let Some((val, discarded)) = folded_dus {
+                    let fenced = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        val,
+                        &discarded,
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    record_same(*dst, fenced, &mut same, &mut order_dependent);
+                    continue;
+                }
+            }
+            if let (Op::DynamicSlice, [src, starts @ ..], [dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && !hosted.contains(dst)
+                && !hosted.contains(src)
+                && program.values[*src] == program.values[*dst]
+            {
+                let fenced = fence_discarded_order(
+                    program,
+                    &mut kept,
+                    *src,
+                    starts,
+                    &mut hosted,
+                    &mut order_dependent,
+                    &pure_operands,
+                    &mut barrier_peers,
+                    &mut gather_memo,
+                );
+                record_same(*dst, fenced, &mut same, &mut order_dependent);
+                continue;
+            }
+            if let (Op::Pad { low, interior }, &[src, pad_val], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && !hosted.contains(&dst)
+                && !hosted.contains(&src)
+                && low.iter().all(|&l| l == 0)
+                && interior.iter().all(|&i| i == 0)
+                && program.values[src].dims == program.values[dst].dims
+            {
+                let fenced = fence_discarded_order(
+                    program,
+                    &mut kept,
+                    src,
+                    &[pad_val],
+                    &mut hosted,
+                    &mut order_dependent,
+                    &pure_operands,
+                    &mut barrier_peers,
+                    &mut gather_memo,
+                );
+                record_same(dst, fenced, &mut same, &mut order_dependent);
                 continue;
             }
             // Lower constant-start `DynamicSlice` to static `Slice` before slice/concat/DUS rules.
@@ -1544,8 +1652,14 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                                 }
                                 let in_hi = in_lo + i128::from(src_dims[d] - 1) * step;
                                 let stride_aligned = cur_dims[d] == 1 || i128::from(cur_stride[d]) % step == 0;
+                                let in_same_gap = step > 1
+                                    && s_lo >= in_lo
+                                    && s_hi <= in_hi
+                                    && (s_lo - in_lo).rem_euclid(step) != 0
+                                    && (s_lo - in_lo).div_euclid(step) == (s_hi - in_lo).div_euclid(step);
                                 if s_hi < in_lo
                                     || s_lo > in_hi
+                                    || in_same_gap
                                     || (step > 1 && stride_aligned && (s_lo - in_lo).rem_euclid(step) != 0)
                                 {
                                     all_pad = true;
@@ -1933,10 +2047,10 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let (Op::Broadcast { dims }, &[src]) = (&node.op, &node.operands[..]) {
                     broadcasts.insert(node.results[0], (src, dims.clone()));
                 }
-                if let (Op::Unary(Unary::Not), &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
-                    && program.values[dst].element == Element::Pred
+                if let (Op::Unary(op @ (Unary::Not | Unary::Negate | Unary::Abs)), &[src], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
                 {
-                    nots.insert(dst, src);
+                    unaries.insert(dst, (*op, src));
                 }
                 if let (Op::Convert, &[src]) = (&node.op, &node.operands[..])
                     && program.values[src].element.value_round_trips_in(program.values[node.results[0]].element)
@@ -3111,6 +3225,98 @@ mod tests {
             simp,
             inputs,
             "layout/pad simplifications must match raw evaluator bit-for-bit",
+        );
+
+        // 6. Dynamic-start full-tensor DUS/DS, empty DUS, identity Pad, size-1 Iota, same-gap
+        //    contiguous Slice(Pad), and unary involutions (`Not(Not)` on ints, `Negate(Negate)`,
+        //    `Abs(Negate(Abs))`) all simplify cleanly and match raw eval bit-for-bit.
+        let mut m2 = Maker::new(72);
+        let a = m2.param(Element::S32, &[4]);
+        let b = m2.param(Element::S32, &[4]);
+        let dyn_start = m2.param(Element::S32, &[]);
+        let pad_zero = m2.param(Element::S32, &[]);
+        let fv = m2.param(Element::F32, &[4]);
+        let empty = m2.param(Element::S32, &[0]);
+
+        let out_full_dus = m2.op(0, Op::DynamicUpdateSlice, &[a, b, dyn_start], (Element::S32, &[4]));
+        let out_empty_dus = m2.op(0, Op::DynamicUpdateSlice, &[a, empty, dyn_start], (Element::S32, &[4]));
+        let out_full_ds = m2.op(0, Op::DynamicSlice, &[a, dyn_start], (Element::S32, &[4]));
+        let out_id_pad = m2.op(
+            0,
+            Op::Pad { low: vec![0], interior: vec![0] },
+            &[a, pad_zero],
+            (Element::S32, &[4]),
+        );
+        let out_iota1 = m2.op(0, Op::Iota { dim: 0 }, &[], (Element::F32, &[1, 3]));
+        let pad_gap3 = m2.op(
+            0,
+            Op::Pad { low: vec![0], interior: vec![3] },
+            &[a, pad_zero],
+            (Element::S32, &[13]),
+        );
+        let out_same_gap = m2.op(
+            0,
+            Op::Slice { start: vec![1], stride: vec![1] },
+            &[pad_gap3],
+            (Element::S32, &[3]),
+        );
+        let not1 = m2.op(0, Op::Unary(Unary::Not), &[a], (Element::S32, &[4]));
+        let out_not2 = m2.op(0, Op::Unary(Unary::Not), &[not1], (Element::S32, &[4]));
+        let neg1 = m2.op(0, Op::Unary(Unary::Negate), &[a], (Element::S32, &[4]));
+        let out_neg2 = m2.op(0, Op::Unary(Unary::Negate), &[neg1], (Element::S32, &[4]));
+        let abs1 = m2.op(0, Op::Unary(Unary::Abs), &[a], (Element::S32, &[4]));
+        let neg_abs = m2.op(0, Op::Unary(Unary::Negate), &[abs1], (Element::S32, &[4]));
+        let out_abs_chain = m2.op(0, Op::Unary(Unary::Abs), &[neg_abs], (Element::S32, &[4]));
+        let fneg1 = m2.op(0, Op::Unary(Unary::Negate), &[fv], (Element::F32, &[4]));
+        let fneg2 = m2.op(0, Op::Unary(Unary::Negate), &[fneg1], (Element::F32, &[4]));
+        let zero_f = m2.splat(0, Element::F32, &[4], 0);
+        let out_fneg_cmp = m2.op(0, Op::Compare(Compare::Gt), &[fneg2, zero_f], (Element::Pred, &[4]));
+
+        let orig2 = m2.returns(&[
+            out_full_dus,
+            out_empty_dus,
+            out_full_ds,
+            out_id_pad,
+            out_iota1,
+            out_same_gap,
+            out_not2,
+            out_neg2,
+            out_abs_chain,
+            out_fneg_cmp,
+        ]);
+        let mut simp2 = orig2.clone();
+        simplify(&mut simp2).expect("simplify2");
+        let body2 = simp2.body_of(simp2.main);
+        assert_eq!(body2.results[0], b, "full-tensor dynamic DUS -> upd");
+        assert_eq!(body2.results[1], a, "zero-sized DUS -> old");
+        assert_eq!(body2.results[2], a, "full-tensor dynamic DS -> src");
+        assert_eq!(body2.results[3], a, "identity Pad -> src");
+        assert_eq!(body2.results[6], a, "integer Not(Not(a)) -> a");
+        assert_eq!(body2.results[7], a, "integer Negate(Negate(a)) -> a");
+        assert_eq!(body2.results[8], abs1, "Abs(Negate(Abs(a))) -> Abs(a)");
+        assert!(
+            !body2.nodes.iter().any(|n| matches!(
+                n.op,
+                Op::DynamicUpdateSlice | Op::DynamicSlice | Op::Pad { .. } | Op::Iota { .. } | Op::Unary(Unary::Not | Unary::Negate)
+            )),
+            "all redundant DUS/DS/Pad/Iota/Not/Negate must be eliminated: {:?}",
+            body2.nodes.iter().map(|n| &n.op).collect::<Vec<_>>()
+        );
+
+        let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs2 = vec![vec![
+            i32s(&[i32::MIN, -7, 0, 42]),
+            i32s(&[1, 2, 3, 4]),
+            i32s(&[99]),
+            i32s(&[-11]),
+            f32s(&[-0.0, -2.5, 3.0, f32::NAN]),
+            Vec::new(),
+        ]];
+        assert_simplified_matches_raw(
+            &orig2,
+            simp2,
+            inputs2,
+            "DUS/DS/Pad/Iota/unary simplifications must match raw eval bit-for-bit",
         );
     }
 }
