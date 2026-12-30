@@ -16485,9 +16485,9 @@ mod tests {
                 (128 + 128) * 128,
                 "Dense K=160 tk=64 splits=2 longest walk [64+64] must bill full 128 B/row/step",
             );
-            let packed_b = RawOperand::Packed { group: 16, words: 2 };
+            let packed_b = RawOperand::Packed { group: 24, words: 3 };
             let packed_reads = GemmReads { a: None, b: Some(packed_b) };
-            let pack_k72_req = GemmPlanRequest {
+            let pack_k48_req = GemmPlanRequest {
                 output_dtype: GemmOutputDType::Bf16,
                 persistent: true,
                 uses_pdl: false,
@@ -16495,17 +16495,17 @@ mod tests {
                 requested_tile_n: 128,
                 requested_tile_k: 64,
                 requested_splits: 1,
-                ..request(128, 128, 72)
+                ..request(128, 128, 48)
             };
-            let (pack_k72_plan, _) =
-                derive_gemm_plan_for_layout(pack_k72_req, b300, (false, 1), packed_reads).unwrap();
-            let svc_pack_k72 = tma_ring_service(
-                &pack_k72_req, &pack_k72_plan, &b300, packed_reads, false, 1, 1,
+            let (pack_k48_plan, _) =
+                derive_gemm_plan_for_layout(pack_k48_req, b300, (false, 1), packed_reads).unwrap();
+            let svc_pack_k48 = tma_ring_service(
+                &pack_k48_req, &pack_k48_plan, &b300, packed_reads, false, 1, 1,
             ).unwrap();
             assert_eq!(
-                svc_pack_k72.raw_l2_bytes,
-                128 * 72 + 128 * 20,
-                "packed B (g16 w2) on K=72 tk=64 must keep whole-group tail row_bytes(8)=8 -> 20 B/row/step",
+                svc_pack_k48.raw_l2_bytes,
+                128 * 96 + 128 * 24,
+                "packed B (g24 w3) on K=48 tk=64 must bill exact two-group row_bytes(48)=24 B/row, not proportional 36 B",
             );
             let (w_hook_ep, _) = gemm_launch_geometry_with_hooks(
                 &wasa_2cta_req, &wasa_2cta_plan, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false,
