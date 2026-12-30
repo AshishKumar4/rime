@@ -3153,11 +3153,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     let s_col_chunks = (spec.block_kv / 8).max(1);
-    // Tensor memory: `dK` (`head_cols` columns), `dV` (`value_cols`), then `S`, `dP`, and `dQ`:
-    // - when `S | dP | dQ` all fit disjointly (`disjoint_dq`, e.g. `D=64 128×128` at 512 cols = `448`), both
-    //   `S_{t+1}` and `dP_{t+1}` pre-issue behind `dQ_t` drain;
-    // - when `dQ` aliases consumed `dP` (`dq_over_dp`, e.g. `D=128 128×128` = `512`), `S_{t+1}` pre-issues behind
-    //   `dQ_t` drain, and `dP_{t+1}` issues immediately after `dQ_t` releases `%r_tmem_dp`.
+    // Tensor memory: `dK` (`head_cols` columns), `dV` (`value_cols`), then `S` and optional separate `dP`
+    // (`dp_tmem_off = block_kv` when `scratch + 2*block_kv <= scratch_end`, overlapping `dP` with Step 2 softmax),
+    // with `dQ` reusing `%r_tmem_scr` after Step 4.
     let single = spec.single_visit().is_some();
     let (dv_tmem_off, scratch_tmem_off) = if spec.surface.dq_only {
         (0, 0)
@@ -6081,7 +6079,8 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         "add.u32 %r_tmem_dp_row, %r_tmem_row, %r_tmem_dp;".into(),
         "add.u32 %r_tmem_ds_row, %r_tmem_row, %r_tmem_ds;".into(),
     ]);
-    let dq_causal_remap = spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1;
+    let dq_causal_remap =
+        spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none() && spec.packed_heads == 1;
     if dq_causal_remap {
         surface::emit_causal_tile_outer_remap(&mut body, 1, true, "%r_q");
         body.push(format!("mul.lo.u32 %r_q, %r_q, {};", spec.tile_tokens()));
@@ -9499,7 +9498,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     ]);
     emit_ticket(&mut body, spec, ticket_off);
     let hopper_causal_remap = if keys_walk {
-        spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1
+        spec.walk_mask() == AttentionMask::Causal && spec.surface.spans.is_none() && spec.packed_heads == 1
     } else {
         can_causal_bwd_grid_remap(spec)
     };

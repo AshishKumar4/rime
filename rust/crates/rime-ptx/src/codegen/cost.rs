@@ -4949,6 +4949,40 @@ fn charge_bwd_global_reduction(work: &mut Work, route: BwdGlobalReduction, bytes
     }
 }
 
+fn bwd_split_bf16_128(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan, walks_keys: bool) -> bool {
+    crate::codegen::attention::plan::split_bf16_128_bwd(
+        plan.family,
+        true,
+        walks_keys,
+        req.dtype,
+        plan.block_q,
+        plan.block_kv,
+        plan.head_dim,
+        plan.value_dim,
+        req.makes.key_grads,
+        crate::codegen::attention::plan::makes_gradients(req.makes),
+        req.makes.adds_query_grads,
+        plan.stages,
+        req.split_grads,
+        req.makes.ordered_band,
+    )
+}
+
+fn bwd_dq_asym_staged(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan, walks_keys: bool) -> bool {
+    crate::codegen::attention::plan::dq_asym_staged(
+        plan.family,
+        true,
+        walks_keys,
+        req.dtype,
+        plan.block_q,
+        plan.block_kv,
+        plan.head_dim,
+        plan.value_dim,
+        plan.stages,
+        req.split_grads,
+    )
+}
+
 /// What a prefill backward of `plan` makes the device do: walks query tiles per key tile (× GQA ratio) issuing up to
 /// 5 contractions (`S`, `dP`, `dV`, `dK`, `dQ`), softmax exponentials, `P`/`dS` SMEM staging, and `dQ` reductions.
 #[cfg(test)]
@@ -5011,22 +5045,7 @@ fn backward_attention_work_with_grid_waves(
     let q_mma_mult = if is_bw && plan.block_q < 128 { 2.0 } else { 1.0 };
     let kv_mma_mult = if is_bw && plan.block_kv < 128 { 2.0 } else { 1.0 };
     let q_sfu_mult = if is_bw && plan.block_q < 128 { 2.0 } else { 1.0 };
-    let split_bf16_128 = crate::codegen::attention::plan::split_bf16_128_bwd(
-        plan.family,
-        true,
-        walks_keys,
-        req.dtype,
-        plan.block_q,
-        plan.block_kv,
-        plan.head_dim,
-        plan.value_dim,
-        makes.key_grads,
-        crate::codegen::attention::plan::makes_gradients(makes),
-        makes.adds_query_grads,
-        plan.stages,
-        req.split_grads,
-        makes.ordered_band,
-    );
+    let split_bf16_128 = bwd_split_bf16_128(req, plan, walks_keys);
     let dq_tmem_ds = walks_keys
         && crate::codegen::attention::plan::dq_packs_ds_in_tmem(
             plan.family,
@@ -5034,18 +5053,7 @@ fn backward_attention_work_with_grid_waves(
             plan.block_kv,
             plan.head_dim,
         );
-    let dq_asym = crate::codegen::attention::plan::dq_asym_staged(
-        plan.family,
-        true,
-        walks_keys,
-        req.dtype,
-        plan.block_q,
-        plan.block_kv,
-        plan.head_dim,
-        plan.value_dim,
-        plan.stages,
-        req.split_grads,
-    );
+    let dq_asym = bwd_dq_asym_staged(req, plan, walks_keys);
     let blackwell_split = !walks_keys
         && is_bw
         && !plan.uses_cta_group_2
@@ -5707,6 +5715,14 @@ fn attention_launch_entries_with_grid(
                 ) else {
                     return Ok(None);
                 };
+                let bwd_unoverlapped_bw = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && !plan.uses_cta_group_2
+                    && plan.stages == 1
+                    && !bwd_split_bf16_128(req, plan, walks_keys)
+                    && !bwd_dq_asym_staged(req, plan, walks_keys)
+                    && asym_smem.is_none();
+                let bwd_serial = bwd_unoverlapped_bw
+                    .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
                 (
                     work,
                     programs,
@@ -5714,7 +5730,7 @@ fn attention_launch_entries_with_grid(
                     plan.threads_per_block,
                     final_smem,
                     resident,
-                    None,
+                    bwd_serial,
                     zero_dkv_bytes,
                     mma_live,
                     1.0,
@@ -10029,7 +10045,10 @@ mod tests {
         let (w_pp2, _, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_pp2, (1, 1), bare_surf, &sm90).unwrap().remove(0);
         assert!(w_st1.chains[0].whole_copies > 0.0 && w_st3.chains[0].copies > 0.0 && w_pp2.chains[0].copies > 0.0);
         assert!(w_st3.chains[0].columns < w_st1.chains[0].columns);
-        assert_eq!(w_pp2.chains[0].barriers, w_st3.chains[0].barriers);
+        // Under global longest-first causal scheduling: `w_pp2` (`128` CTAs on 132 SMs -> 1 wave) has
+        // 16 barriers/wave (16 total), while `w_st3` (`256` CTAs -> 2 waves: 16 and 8) averages 12 barriers/wave (24 total).
+        assert_eq!(w_pp2.chains[0].barriers, 16.0);
+        assert_eq!(w_st3.chains[0].barriers, 12.0);
 
         // Narrow forward output (`bf16` vs `f32`) halves O output bytes and adds narrow-store conversions.
         let narrow_surf = AttentionCostSurface { narrow_output: true, ..bare_surf };

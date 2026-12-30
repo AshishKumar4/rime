@@ -5148,9 +5148,8 @@ pub(crate) fn blackwell_bwd_asym_q_ring(
         return None;
     }
     let scratch = head_cols.checked_add(value_cols)?;
-    if scratch.checked_add(block_kv.checked_mul(2)?)? > tmem_columns
-        || scratch.checked_add(block_kv)?.checked_add(head_cols)? > tmem_columns
-    {
+    let need = block_kv.checked_mul(2)?.max(head_cols);
+    if scratch.checked_add(need)? > tmem_columns {
         return None;
     }
     let q_slot = align_up(dtype.checked_tile_bytes(block_q.checked_mul(head_cols)?)?, 1024);
@@ -13962,13 +13961,10 @@ pub(crate) mod tests {
             if hd6 == 64 {
                 run_fwd6("Sm103a d64 fwd remap", &mk6("rime_c6_bw_d64_fwd", TargetSm::Sm103a, AttentionDirection::Forward, (128, 64, 3), false, bshd_surf), 128, 64, 64, 64, 2);
                 let k_bw64 = run_bwd6("Sm103a d64 wide_tmem bwd", &mk6("rime_c6_bw_d64_bwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), false, bshd_out_only), 128, 128, 2, false);
-                assert_eq!(k_bw64.tmem_columns, 512, "D=64 128x128 1-CTA/SM must upgrade to 512 TMEM for disjoint S|dP|dQ");
-                // Explicitly pinned `st=1` at `D=64 128x128`: `st=2` fits SMEM, so `asym_q_ring` stays off while 512 TMEM still unlocks `separate_dp`.
-                let k_bw64_st1 = run_bwd6("Sm103a d64 st1 wide512 bwd", &mk6("rime_c6_bw_d64_st1", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, false);
-                assert_eq!((k_bw64_st1.tmem_columns, k_bw64_st1.smem_bytes), (512, 132_096), "D=64 128x128 st=1 must use 512 TMEM with standard ring");
-                // Small-SMEM `D=64 64x128 st=1`: `2*smem <= max_smem` keeps 256 TMEM (`!separate_dp`), so `asym_q_ring` must stay off.
-                let k_bw64_64x128 = run_bwd6("Sm103a d64 64x128 st1 non-asym bwd", &mk6("rime_c6_bw_d64_64x128", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 1), false, bshd_out_only), 64, 128, 2, false);
-                assert_eq!((k_bw64_64x128.tmem_columns, k_bw64_64x128.smem_bytes), (256, 82_944), "D=64 64x128 st=1 must keep 256 TMEM and standard ring");
+                assert_eq!(k_bw64.tmem_columns, 512, "D=64 128x128 1-CTA/SM must upgrade to 512 TMEM for separate_dp");
+                // Small-SMEM `D=64 64x128 st=2`: `2*smem <= max_smem` keeps 256 TMEM (`!separate_dp`), preserving 2-CTA residency.
+                let k_bw64_64x128 = run_bwd6("Sm103a d64 64x128 st2 non-wide bwd", &mk6("rime_c6_bw_d64_64x128", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 2), false, bshd_out_only), 64, 128, 2, false);
+                assert_eq!(k_bw64_64x128.tmem_columns, 256, "D=64 64x128 st=2 must keep 256 TMEM");
                 run_fwd6("Sm90a d64 pp fwd", &mk6("rime_c6_h_d64_fwd", TargetSm::Sm90a, AttentionDirection::Forward, (128, 64, 3), false, bshd_surf), 128, 64, 64, 64, 2);
                 run_bwd6("Sm90a d64 bwd remap+fwd", &mk6("rime_c6_h_d64_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
             } else {
@@ -14416,8 +14412,28 @@ pub(crate) mod tests {
                     packed_heads: 1,
                 })
                 .unwrap();
+                let expected_tmem = if dir == AttentionDirection::BackwardDkvDq {
+                    blackwell_bwd_wide_tmem(
+                        pre_plan.family,
+                        false,
+                        pre_plan.uses_cta_group_2,
+                        pre_plan.block_kv,
+                        pre_plan.head_dim,
+                        pre_plan.value_dim,
+                        true,
+                        false,
+                        false,
+                        false,
+                        true,
+                        pre_plan.tmem_columns,
+                        pre_plan.smem_bytes,
+                        hw.max_smem_bytes,
+                    )
+                } else {
+                    pre_plan.tmem_columns
+                };
                 assert_eq!(pre_gen.smem_bytes, pre_plan.smem_bytes);
-                assert_eq!(pre_gen.tmem_columns, pre_plan.tmem_columns);
+                assert_eq!(pre_gen.tmem_columns, expected_tmem);
                 assert_eq!(pre_gen.threads_per_block, pre_plan.threads_per_block);
             }
             let split_req = AttentionPlanRequest { uses_pdl: pdl, ..dec_req };

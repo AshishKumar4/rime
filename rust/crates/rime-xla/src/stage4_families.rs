@@ -792,6 +792,14 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
     out.extend_from_slice(&surface.rounds.map_or(0, |rounds| rounds.bound).to_le_bytes());
 }
 
+fn can_sparse_pack_heads(surface: AttentionSurface, gqa_ratio: u32, family: NvidiaIsaFamily) -> bool {
+    surface.spans.is_some_and(|s| s.bits)
+        && !surface.key_id_heads.is_some_and(|n| n > 1)
+        && surface.layout == AttentionLayout::Bshd
+        && gqa_ratio > 1
+        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+}
+
 /// Whether an attention plan carries extensions past a v4 plan's last field: a cache, splits or packed heads, a gate, a
 /// query prologue, a pullback of rotations, ordered adds, products at the highest precision or an fp32 output gradient.
 fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) -> bool {
@@ -2335,10 +2343,29 @@ fn build_family_plan(
                             },
                             Err(err) => decline_reason = Some(format!("Stage 4 prefill attention planner declined: {err:?}")),
                         }
+                        let sparse_pack_two_pass = can_sparse_pack_heads(surface, gqa_ratio, products_facts(facts, dtype).family);
                         if let Ok(((_, req_dq, plan_dq), dkv_opt)) = two_res {
-                            match quote_secs("dQ pass", &req_dq, &plan_dq, 1).and_then(|t_dq| {
+                            let can_pack = sparse_pack_two_pass
+                                && plan_dq.block_q >= gqa_ratio
+                                && plan_dq.block_q.is_multiple_of(gqa_ratio)
+                                && dkv_opt
+                                    .as_ref()
+                                    .is_none_or(|(_, _, p)| p.block_q >= gqa_ratio && p.block_q.is_multiple_of(gqa_ratio));
+                            let pack_plan = |p: &AttentionLaunchPlan| {
+                                if can_pack {
+                                    AttentionLaunchPlan { gqa_group_tile: gqa_ratio, gqa_packed_q: true, ..*p }
+                                } else {
+                                    *p
+                                }
+                            };
+                            let priced_dq = pack_plan(&plan_dq);
+                            match quote_secs("dQ pass", &req_dq, &priced_dq, 1).and_then(|t_dq| {
                                 let t_dkv = match &dkv_opt {
-                                    Some((dkv_splits, req_dkv, plan_dkv)) => quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits)?,
+                                    Some((dkv_splits, req_dkv, plan_dkv)) => {
+                                        let priced_dkv = pack_plan(plan_dkv);
+                                        let splits = if priced_dkv.gqa_group_tile > 1 { 1 } else { *dkv_splits };
+                                        quote_secs("dKV pass", req_dkv, &priced_dkv, splits)?
+                                    }
                                     None => 0.0,
                                 };
                                 Ok(t_dq + t_dkv)
@@ -2700,11 +2727,7 @@ fn build_family_plan(
             // query tile by `gqa_ratio` (e.g. `128 -> 16` tokens for GQA=8), dramatically sharpening `spans.bits`
             // sparsity while eliminating `gqa_ratio`x K/V traffic (Fwd/dQ) and the sequential GQA loop (dKV).
             let mut packed_heads = 1u32;
-            if surface.spans.is_some_and(|s| s.bits)
-                && !surface.key_id_heads.is_some_and(|n| n > 1)
-                && surface.layout == AttentionLayout::Bshd
-                && gqa_ratio > 1
-                && cluster_ctas == 1
+            if cluster_ctas == 1
                 && !uses_cta_group_2
                 && block_q >= gqa_ratio
                 && block_q.is_multiple_of(gqa_ratio)
@@ -2712,10 +2735,7 @@ fn build_family_plan(
                 && (direction == AttentionDirection::Forward || two_passes(&surface))
                 && let Ok(base_facts) =
                     device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
-                && matches!(
-                    products_facts(base_facts, dtype).family,
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem
-                )
+                && can_sparse_pack_heads(surface, gqa_ratio, products_facts(base_facts, dtype).family)
             {
                 let packed_surface = if direction == AttentionDirection::BackwardDkvDq {
                     AttentionSurface { gqa_splits: 0, ..surface }

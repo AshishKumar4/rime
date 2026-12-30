@@ -1704,17 +1704,17 @@ ptxas: &Path, version: Version) -> Report {
                     kv_splits: 1,
                     packed_heads: 1,
                 };
-                for (tag, hd, st, want_smem, want_tmem) in [
-                    ("d64_wide512", 64u32, 2u32, 164_864u32, 512u32),
-                    ("d64_st1_wide512", 64, 1, 132_096, 512),
-                    ("d128_asym230k", 128, 1, 230_400, 512),
+                for (tag, hd, dv, st, want_smem, want_tmem) in [
+                    ("d64_wide512", 64u32, 64u32, 2u32, 164_864u32, 512u32),
+                    ("d128_asym230k", 128, 128, 1, 230_400, 512),
+                    ("d192v32_asym230k", 192, 32, 1, 230_400, 512),
                 ] {
                     let lbl = format!("attn_bwd_{tag}_sm100a");
                     let sp = AttentionCodegenSpec {
                         symbol: format!("rime_{lbl}"),
                         block_kv: 128,
                         head_dim: hd,
-                        value_dim: hd,
+                        value_dim: dv,
                         stages: st,
                         surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() },
                         ..spec.clone()
