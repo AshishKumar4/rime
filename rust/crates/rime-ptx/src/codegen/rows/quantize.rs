@@ -1790,32 +1790,10 @@ pub fn emit_block_quantize_ptx_with_options(
         let next_lbl = if spec.batched { "L_B_NEXT" } else { "L_exit" };
         let vec_shift = vec_elems.trailing_zeros();
         let lanes_per_blk = block_sz / vec_elems;
-        // CTA-uniform alignment guard: misaligned pointers fall back cleanly to the `vec_elems`-step
-        // scalar loop covering the same `[ctay * threads * vec_elems ..)` slice.
-        body.push("@%p_vec bra L_VEC_BODY;".into());
-        body.push("mov.u32 %r_siter, 0;".into());
-        body.push(format!("mad.lo.u32 %r_along0, %r_ctay, {elems_per_cta}, %r_tid;"));
-        body.push("L_SCA_LOOP:".into());
-        body.push(format!("setp.ge.u32 %p_sdone, %r_siter, {vec_elems}; @%p_sdone bra {next_lbl};"));
-        body.push(format!("mad.lo.u32 %r_along, %r_siter, {threads}, %r_along0;"));
-        body.push("setp.lt.u32 %p_in, %r_along, %r_along_len;".into());
-        body.push(format!("shr.u32 %r_blk, %r_along, {blk_shift};"));
-        body.push(format!("and.b32 %r_blane, %r_tid, {blk_mask};"));
-        emit_load_and_keep(&mut body, "%r_across", "%r_along", "s");
-        emit_quant_store(
-            &mut body,
-            "%f_val",
-            ("%r_across", "%r_along"),
-            ("%r_across", "%r_across_len", "%r_along", "%r_along_len"),
-            "L_SCA_NEXT",
-            "s",
-        );
-        body.push("L_SCA_NEXT: add.u32 %r_siter, %r_siter, 1; bra L_SCA_LOOP;".into());
-
-        // 128-bit vectorized untransposed path: 1 thread owns `vec_elems` (`8` BF16/F16, `4` F32)
-        // contiguous elements -> 16B `v4` global loads, 2/1/3/2-shuffle subwarp max, zero NVFP4
-        // cross-lane pair shuffles, and coalesced 8B/4B/2B code stores across all 32 lanes.
-        body.push("L_VEC_BODY:".into());
+        // Unified vectorized untransposed path: 1 thread always owns `vec_elems` (`8` BF16/F16,
+        // `4` F32) contiguous elements (`block_sz % vec_elems == 0`, ABI `MultipleOf(block_sz)`),
+        // keeping all `shfl.sync` subwarp reductions unconditionally executed on every launch
+        // while branching per-access on CTA-uniform `%p_vec` for misaligned pointers.
         body.push(format!(
             "mad.lo.u32 %r_along, %r_ctay, {threads}, %r_tid; shl.b32 %r_along, %r_along, {vec_shift};"
         ));
@@ -1825,7 +1803,19 @@ pub fn emit_block_quantize_ptx_with_options(
         for i in 0..vec_elems as usize {
             body.push(format!("mov.f32 %f_v{i}, 0f00000000;"));
         }
-        body.push("@!%p_in bra L_vec_after_load;".into());
+        body.push("@!%p_in bra L_vec_after_kept;".into());
+        body.push("@%p_vec bra L_vec_ld_fast;".into());
+        for i in 0..vec_elems as usize {
+            if i == 0 {
+                body.push("mov.u32 %r_fcol, %r_along;".into());
+            } else {
+                body.push(format!("add.u32 %r_fcol, %r_along, {i};"));
+            }
+            emit_load_and_keep(&mut body, "%r_across", "%r_fcol", &format!("vs{i}"));
+            body.push(format!("mov.f32 %f_v{i}, %f_val;"));
+        }
+        body.push("bra L_vec_after_kept;".into());
+        body.push("L_vec_ld_fast:".into());
         if let Some(prog) = opts.prologue {
             let lane_regs = ["%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3"];
             for p in 0..parts as usize {
@@ -1902,7 +1892,7 @@ pub fn emit_block_quantize_ptx_with_options(
                                 "cvt.f32.f16"
                             };
                             let w = i / 2;
-                            let hreg = if i % 2 == 0 { "%h0" } else { "%h1" };
+                            let hreg = if i.is_multiple_of(2) { "%h0" } else { "%h1" };
                             body.push(format!("mov.b32 {{%h0, %h1}}, %b_p0_{w}; {cvt} %f_g, {hreg};"));
                             body.push(format!("mov.b32 {{%h0, %h1}}, %b_p1_{w}; {cvt} %f_u, {hreg};"));
                         }
@@ -1941,12 +1931,28 @@ pub fn emit_block_quantize_ptx_with_options(
         body.push("L_vec_after_load:".into());
 
         if keep_act {
-            body.push("@!%p_in bra L_vec_after_kept;".into());
             body.push("mul.wide.u32 %rd_ke, %r_across, %r_cols; cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_ke, %rd_ke, %rd_tmp;".into());
             body.push(format!("mul.lo.u64 %rd_off, %rd_ke, {kept_bytes}; add.u64 %rd_ptr, %rd_kept, %rd_off;"));
             emit_bq_store_kept_vec(&mut body, kept_dt, "%f_v", vec_elems as usize);
-            body.push("L_vec_after_kept:".into());
         }
+        body.push("L_vec_after_kept:".into());
+
+        let emit_st_bytes = |body: &mut Vec<String>, regs: &[&str], count: usize| {
+            for idx in 0..count {
+                let r = regs[idx / 4];
+                let sh = (idx % 4) * 8;
+                if sh == 0 {
+                    body.push(format!("mov.b32 %r_tmp, {r};"));
+                } else {
+                    body.push(format!("shr.b32 %r_tmp, {r}, {sh};"));
+                }
+                if idx == 0 {
+                    body.push("st.global.u8 [%rd_ptr], %r_tmp;".into());
+                } else {
+                    body.push(format!("st.global.u8 [%rd_ptr + {idx}], %r_tmp;"));
+                }
+            }
+        };
 
         let emit_subwarp_max_lanes = |body: &mut Vec<String>, lanes: u32| {
             for delta in [4u32, 2, 1] {
@@ -1981,11 +1987,15 @@ pub fn emit_block_quantize_ptx_with_options(
             }
             body.push("mul.wide.u32 %rd_co, %r_across, %r_along_len; cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
             body.push("add.u64 %rd_ptr, %rd_codes, %rd_co;".into());
+            body.push("@%p_vec bra L_vec_st_fast;".into());
+            emit_st_bytes(&mut body, &["%b_v0", "%b_v1"], vec_elems as usize);
+            body.push("bra L_vec_st_done; L_vec_st_fast:".into());
             if vec_elems == 8 {
                 body.push("st.global.v2.b32 [%rd_ptr], {%b_v0, %b_v1};".into());
             } else {
                 body.push("st.global.b32 [%rd_ptr], %b_v0;".into());
             }
+            body.push("L_vec_st_done:".into());
         } else {
             if spec.accurate {
                 body.push("mov.u32 %r_peak, 0;".into());
@@ -2071,10 +2081,19 @@ pub fn emit_block_quantize_ptx_with_options(
             body.push("mul.wide.u32 %rd_co, %r_across, %r_hlen; cvt.u64.u32 %rd_tmp, %r_hidx; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
             body.push("add.u64 %rd_ptr, %rd_codes, %rd_co;".into());
             if vec_elems == 8 {
-                body.push("mov.b32 %b_pair, {%b8_v0, %b8_v1, %b8_v2, %b8_v3}; st.global.b32 [%rd_ptr], %b_pair;".into());
+                body.push("mov.b32 %b_pair, {%b8_v0, %b8_v1, %b8_v2, %b8_v3};".into());
             } else {
-                body.push("mov.b32 %b_pair, {%b8_v0, %b8_v1, %b8_v0, %b8_v1}; mov.b32 {%h0, %h1}, %b_pair; mov.b16 %uh0, %h0; st.global.u16 [%rd_ptr], %uh0;".into());
+                body.push("mov.b32 %b_pair, {%b8_v0, %b8_v1, %b8_v0, %b8_v1};".into());
             }
+            body.push("@%p_vec bra L_vec_st_fast;".into());
+            emit_st_bytes(&mut body, &["%b_pair"], (vec_elems / 2) as usize);
+            body.push("bra L_vec_st_done; L_vec_st_fast:".into());
+            if vec_elems == 8 {
+                body.push("st.global.b32 [%rd_ptr], %b_pair;".into());
+            } else {
+                body.push("mov.b32 {%h0, %h1}, %b_pair; mov.b16 %uh0, %h0; st.global.u16 [%rd_ptr], %uh0;".into());
+            }
+            body.push("L_vec_st_done:".into());
         }
         body.push(format!("setp.eq.u32 %p_l0, %r_blane, 0; @!%p_l0 bra {next_lbl};"));
         emit_bq_scale_store(&mut body, "%r_across", "%r_blk", "%r_nblks", spec.tiled_scales);
@@ -2143,8 +2162,8 @@ pub fn emit_block_quantize_ptx_with_options(
         bq_u64_regs.extend(["%rd_xp", "%rd_xstep"]);
         bq_pred_regs.extend(["%p_c_ld", "%p_trdone", "%p_rin", "%p_cin", "%p_p1d", "%p_p2d"]);
     } else if vec_elems > 1 {
-        bq_u32_regs.extend(["%r_fcol", "%r_siter", "%r_along0"]);
-        bq_pred_regs.extend(["%p_vec", "%p_sdone"]);
+        bq_u32_regs.push("%r_fcol");
+        bq_pred_regs.push("%p_vec");
     }
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &bq_f32_regs),

@@ -10869,18 +10869,26 @@ mod tests {
             rank: 4,
             dims: [d0 as u64, d1 as u64, d2 as u64, d3 as u64, 0],
         };
-        let io_bdt = |dt: ReductionIoDType| match dt {
-            ReductionIoDType::Bf16 => BufferDType::Bf16,
-            ReductionIoDType::F16 => BufferDType::F16,
-            ReductionIoDType::F32 => BufferDType::F32,
-        };
-        let cases: &[(&str, ReductionIoDType, BlockQuantFormat, bool, bool, bool, bool, bool, usize, usize)] = &[
-            ("mxfp8_bf16_gated_kept_tiled_grid2", ReductionIoDType::Bf16, BlockQuantFormat::MxFp8, true, true, true, false, false, 128, 384),
-            ("mxfp8_f16_cp2_linear", ReductionIoDType::F16, BlockQuantFormat::MxFp8, false, false, false, false, true, 2, 256),
-            ("mxfp8_f32_ocp_grid4", ReductionIoDType::F32, BlockQuantFormat::MxFp8, false, false, false, false, false, 2, 512),
-            ("nvfp4_bf16_fast_tiled_grid2", ReductionIoDType::Bf16, BlockQuantFormat::NvFp4, true, false, false, false, false, 128, 320),
-            ("nvfp4_bf16_acc_linear", ReductionIoDType::Bf16, BlockQuantFormat::NvFp4, false, false, false, true, false, 2, 256),
-            ("nvfp4_f32_acc_linear", ReductionIoDType::F32, BlockQuantFormat::NvFp4, false, false, false, true, false, 2, 128),
+        #[derive(Clone, Copy)]
+        struct BqVecCase {
+            label: &'static str,
+            io_dt: ReductionIoDType,
+            fmt: BlockQuantFormat,
+            tiled: bool,
+            gated: bool,
+            keep: bool,
+            accurate: bool,
+            cp2: bool,
+            rows: usize,
+            cols: usize,
+        }
+        let cases = [
+            BqVecCase { label: "mxfp8_bf16_gated_kept_tiled_grid2", io_dt: ReductionIoDType::Bf16, fmt: BlockQuantFormat::MxFp8, tiled: true, gated: true, keep: true, accurate: false, cp2: false, rows: 128, cols: 384 },
+            BqVecCase { label: "mxfp8_f16_cp2_linear", io_dt: ReductionIoDType::F16, fmt: BlockQuantFormat::MxFp8, tiled: false, gated: false, keep: false, accurate: false, cp2: true, rows: 2, cols: 256 },
+            BqVecCase { label: "mxfp8_f32_ocp_grid4", io_dt: ReductionIoDType::F32, fmt: BlockQuantFormat::MxFp8, tiled: false, gated: false, keep: false, accurate: false, cp2: false, rows: 2, cols: 512 },
+            BqVecCase { label: "nvfp4_bf16_fast_tiled_grid2", io_dt: ReductionIoDType::Bf16, fmt: BlockQuantFormat::NvFp4, tiled: true, gated: false, keep: false, accurate: false, cp2: false, rows: 128, cols: 320 },
+            BqVecCase { label: "nvfp4_bf16_acc_linear", io_dt: ReductionIoDType::Bf16, fmt: BlockQuantFormat::NvFp4, tiled: false, gated: false, keep: false, accurate: true, cp2: false, rows: 2, cols: 256 },
+            BqVecCase { label: "nvfp4_f32_acc_linear", io_dt: ReductionIoDType::F32, fmt: BlockQuantFormat::NvFp4, tiled: false, gated: false, keep: false, accurate: true, cp2: false, rows: 2, cols: 128 },
         ];
         let make_spec = |io_dtype, format, tiled_scales, fused_gated_swiglu, keep_activation, accurate| BlockQuantizeSpec {
             target_sm: sm,
@@ -10900,7 +10908,7 @@ mod tests {
             uses_pdl: false,
             threads_per_block: 32,
         };
-        for &(label, io_dt, fmt, tiled, gated, keep, accurate, cp2, rows, cols) in cases {
+        for &BqVecCase { label, io_dt, fmt, tiled, gated, keep, accurate, cp2, rows, cols } in &cases {
             let is_fp4 = matches!(fmt, BlockQuantFormat::NvFp4);
             let parts = if gated { 2 } else { 1 };
             let blk = if is_fp4 { 16 } else { 32 };
@@ -10915,7 +10923,8 @@ mod tests {
             assert!(audited.defects.is_empty(), "{label} defects: {:?}", audited.defects);
             let code_dt = if is_fp4 { BufferDType::U8 } else { BufferDType::F8E4M3Fn };
             let scale_dt = if is_fp4 { BufferDType::F8E4M3Fn } else { BufferDType::F8E8M0Fnu };
-            let args = [buf2(io_bdt(io_dt), rows, parts * cols), buf1(BufferDType::S32, 1)];
+            let io_bdt = primitives::io_to_buffer_dtype(io_dt);
+            let args = [buf2(io_bdt, rows, parts * cols), buf1(BufferDType::S32, 1)];
             let mut rets = vec![
                 buf2(code_dt, rows, if is_fp4 { cols / 2 } else { cols }),
                 if tiled {
@@ -10925,7 +10934,7 @@ mod tests {
                 },
             ];
             if keep {
-                rets.push(buf2(io_bdt(io_dt), rows, cols));
+                rets.push(buf2(io_bdt, rows, cols));
             }
             let free: Vec<KernelParamBinding> = if is_fp4 {
                 vec![KernelParamBinding::ScalarF32Bits(0.35f32.to_bits())]
