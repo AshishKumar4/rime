@@ -2304,25 +2304,44 @@ fn build_gmm_mma_sync(
                         body, req.dtype, sbase, "%r_swz_r", (a_uses_tma, swizzle_a, a_row_swz), (a_in, a_atom_off), slot,
                     );
                 };
-                let load_b = |body: &mut Vec<String>, ks: u32, ni: u32, fb: [&str; 2]| {
-                    let b_atom_idx = ks / subtiles_per_atom_w;
-                    let b_sub = (ks % subtiles_per_atom_w) * k_sub_stride_bytes;
-                    let b_atom_off = a_region + b_atom_idx * b_swz_atom_bytes;
-                    if let Some(n_minor) = n_minor {
-                        n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), fb);
-                    } else {
-                        let b_in = ni * 8 * atom_bytes_w + b_sub;
-                        crate::codegen::gemm::epilogue::emit_mma_sync_load_b_x2(
-                            body, sbase, "%r_swz_r", (w_uses_tma, swizzle_w, w_row_swz), (b_in, b_atom_off), fb,
+                let use_gmm_b_x4 = n_minor.is_none()
+                    && atom_bytes_a == atom_bytes_w
+                    && n_atoms >= 2
+                    && n_atoms.is_multiple_of(2);
+                if use_gmm_b_x4 {
+                    let load_b_x4 = |body: &mut Vec<String>, ks: u32, p: u32, fb: [&str; 4]| {
+                        let b_atom_idx = ks / subtiles_per_atom_w;
+                        let b_sub = (ks % subtiles_per_atom_w) * k_sub_stride_bytes;
+                        let b_atom_off = a_region + b_atom_idx * b_swz_atom_bytes;
+                        let b_in = p * 16 * atom_bytes_w + b_sub;
+                        crate::codegen::gemm::epilogue::emit_mma_sync_load_b_x4(
+                            body, req.dtype, sbase, "%r_swz_r", (w_uses_tma, swizzle_w, w_row_swz), (b_in, b_atom_off), fb,
                         );
-                    }
-                    if req.dtype == MmaDType::Tf32 {
-                        crate::codegen::attention::emit_tf32_nearest(body, &fb);
-                    }
-                };
-                crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles(
-                    body, req.dtype, (m_atoms, n_atoms, k_subtiles), load_a, load_b,
-                );
+                    };
+                    crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles_x4(
+                        body, req.dtype, (m_atoms, n_atoms, k_subtiles, true), load_a, load_b_x4,
+                    );
+                } else {
+                    let load_b = |body: &mut Vec<String>, ks: u32, ni: u32, fb: [&str; 2]| {
+                        let b_atom_idx = ks / subtiles_per_atom_w;
+                        let b_sub = (ks % subtiles_per_atom_w) * k_sub_stride_bytes;
+                        let b_atom_off = a_region + b_atom_idx * b_swz_atom_bytes;
+                        if let Some(n_minor) = n_minor {
+                            n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), fb);
+                        } else {
+                            let b_in = ni * 8 * atom_bytes_w + b_sub;
+                            crate::codegen::gemm::epilogue::emit_mma_sync_load_b_x2(
+                                body, sbase, "%r_swz_r", (w_uses_tma, swizzle_w, w_row_swz), (b_in, b_atom_off), fb,
+                            );
+                        }
+                        if req.dtype == MmaDType::Tf32 {
+                            crate::codegen::attention::emit_tf32_nearest(body, &fb);
+                        }
+                    };
+                    crate::codegen::gemm::epilogue::emit_mma_sync_dbl_k_subtiles(
+                        body, req.dtype, (m_atoms, n_atoms, k_subtiles), load_a, load_b,
+                    );
+                }
                 return;
             }
             let m_blk = m_atoms.min(4);
@@ -2944,7 +2963,10 @@ fn build_gmm_mma_sync(
         PtxRegDecl::bank(PtxType::B32, "%r_sfab", m_atoms.clamp(1, 4)),
         PtxRegDecl::named(
             PtxType::B32,
-            &["%r_fb0", "%r_fb1", "%r_fb2", "%r_fb3", "%r_sfa", "%r_sfb", "%b_qf16x2"],
+            &[
+                "%r_fb0", "%r_fb1", "%r_fb2", "%r_fb3", "%r_fb4", "%r_fb5", "%r_fb6", "%r_fb7",
+                "%r_sfa", "%r_sfb", "%b_qf16x2",
+            ],
         ),
         PtxRegDecl::named(
             PtxType::U32,

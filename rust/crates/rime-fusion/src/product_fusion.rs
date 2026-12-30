@@ -1526,6 +1526,7 @@ fn try_fuse_batched_matmul(
                 output_dtype,
                 epilogue,
                 batch,
+                b_batch: 0,
                 m,
                 n,
                 k,

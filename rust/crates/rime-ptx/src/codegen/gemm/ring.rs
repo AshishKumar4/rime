@@ -4367,8 +4367,16 @@ fn build_ws_tcgen05_kernel(
         body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
     };
     // 2. Role dispatch (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA, `warps 6..7` aux/rejoin).
+    //    On pure-TMA 256-thread kernels (`!has_aux_stager`), reallocate registers from the issuer
+    //    warpgroup (`4..7`, `64` regs) to the epilogue consumer (`0..3`, `192` on 2-CTA/SM tier or
+    //    `232` on 1-CTA/SM tier) so wide `tcgen05.ld` + fused epilogues stay spill-free.
+    let use_setmaxnreg = !has_aux_stager && plan.threads_per_block == 256;
+    let ep_inc_regs = if plan.smem_bytes <= 114_688 && plan.tmem_columns <= 256 { 192 } else { 232 };
     body.push("setp.lt.u32 %p_role, %r_warp, 4;".into());
     body.push("@%p_role bra L_ROLE_EPILOGUE;".into());
+    if use_setmaxnreg {
+        body.push("setmaxnreg.dec.sync.aligned.u32 64;".into());
+    }
     if has_loader {
         body.push("setp.eq.u32 %p_role, %r_warp, 4;".into());
         body.push("@%p_role bra L_ROLE_TMA;".into());
@@ -4954,6 +4962,9 @@ fn build_ws_tcgen05_kernel(
     // ROLE 4: Epilogue Consumer (warps 0..3, threads 0..127; preserves `%r_tid` TMEM row map!)
     // ============================================================================================
     body.push("L_ROLE_EPILOGUE:".into());
+    if use_setmaxnreg {
+        body.push(format!("setmaxnreg.inc.sync.aligned.u32 {ep_inc_regs};"));
+    }
     let emit_load_epilogue_ptrs = |body: &mut Vec<String>, include_tma_out: bool| {
         if include_tma_out && cfg.tma_ep.is_some() {
             body.push("mov.u64 %rd_tmap_out, tmap_out;".into());

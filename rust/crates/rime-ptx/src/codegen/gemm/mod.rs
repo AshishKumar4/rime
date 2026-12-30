@@ -11340,8 +11340,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k.threads_per_block, 256);
-        // `blackwell_epilogue_slack_smem` reserves double-buffered TMA epilogue SMEM on 2-CTA/SM tier.
+        // `blackwell_epilogue_slack_smem` reserves double-buffered TMA epilogue SMEM on 2-CTA/SM tier,
+        // and pure-TMA 256-thread kernels reallocate warpgroup registers (`setmaxnreg.dec` / `.inc`).
         assert!(k.ptx_text.contains("cp.async.bulk.tensor.2d.global.shared::cta"));
+        assert!(k.ptx_text.contains("setmaxnreg.dec.sync.aligned.u32 64;"));
+        assert!(k.ptx_text.contains("setmaxnreg.inc.sync.aligned.u32 192;"));
 
         let (m, n, kk) = (128usize, 512usize, 256usize);
         let a: Vec<f32> = (0..m * kk)
@@ -13302,6 +13305,7 @@ mod tests {
             output_dtype: GemmOutputDType::Bf16,
             epilogue: GemmEpilogue::Bias,
             batch: 4,
+            b_batch: 0,
             m: 128,
             n: 128,
             k: 128,
@@ -18562,7 +18566,7 @@ mod tests {
             );
             let bspec = super::specialized::BatchedGemmSpec {
                 target_sm: target, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain, batch: 2, m: 128, n: 64, k: 192,
+                epilogue: GemmEpilogue::Plain, batch: 2, b_batch: 0, m: 128, n: 64, k: 192,
                 a_km: false, b_kn: false, accumulate: false, uses_pdl: false, accurate: false, deterministic: false,
             };
             let bplan = super::specialized::plan_batched_gemm_with_facts(bspec, facts).unwrap().launch_plan.unwrap();
@@ -20498,14 +20502,16 @@ mod tests {
             crate::codegen::abi::GridDimRule::Fixed(c) => c,
             _ => 1,
         };
-        // 1. Ampere (Sm80/Sm86) persistent mma.sync: single-barrier S-1 overlapped ring +
-        //    warp-local SMEM-coalesced `st.global.v4.b32` epilogue (aligned fast path, narrow
-        //    `64x16` `rows_per_pass > 16` tile, and unaligned tail fallback).
-        for &(sm, out_dt, m, n, k, tm, tn) in &[
-            (TargetSm::Sm80, GemmOutputDType::Bf16, 192usize, 192usize, 128usize, 128u32, 128u32),
-            (TargetSm::Sm86, GemmOutputDType::F32, 192, 192, 128, 128, 128),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, 64, 16, 96, 64, 16),
-            (TargetSm::Sm80, GemmOutputDType::Bf16, 135, 135, 96, 128, 128),
+        // 1. Ampere (Sm80/Sm86) persistent mma.sync: single-barrier S-1 overlapped ring,
+        //    paired `ldmatrix.x4` B + hoisted XOR-swizzle + hoisted `cp.async.cg`, and warp-local
+        //    SMEM-coalesced `st.global.v4.b32` epilogue (aligned `128x128` + `128x256` `m_atoms=4`,
+        //    narrow `64x16`, and unaligned `135x135` tail fallback).
+        for &(sm, out_dt, m, n, k, tm, tn, tk) in &[
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 192usize, 192usize, 128usize, 128u32, 128u32, 64u32),
+            (TargetSm::Sm86, GemmOutputDType::F32, 192, 192, 128, 128, 128, 32),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, 132, 260, 96, 128, 256, 32),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, 64, 16, 96, 64, 16, 32),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 135, 135, 96, 128, 128, 32),
         ] {
             let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             facts.multiprocessors = 2;
@@ -20518,7 +20524,7 @@ mod tests {
                     m: m as u32, n: n as u32, k: k as u32, groups: 1,
                     accumulate: false, tiled_scales: false, persistent: true,
                     uses_pdl: false, uses_clc: false, accurate: false,
-                    requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: 32,
+                    requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: tk,
                     requested_stages: 3, requested_splits: 1,
                 },
                 b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
@@ -20533,6 +20539,14 @@ mod tests {
                 assert_eq!(kern.ptx_text, aligned_kern.ptx_text);
             }
             let stmts = kern.module.kernels[0].body.stmts().unwrap();
+            if tn >= 64 {
+                assert!(
+                    !stmts.iter().any(|s| matches!(
+                        s, PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 2
+                    )),
+                    "{sm:?} {tm}x{tn}x{tk}: even-n_atoms Ampere tile must use ldmatrix.x4 for B (zero x2)",
+                );
+            }
             assert!(
                 stmts.iter().any(|s| matches!(
                     s,
@@ -21135,7 +21149,7 @@ mod tests {
             let bspec = BatchedGemmSpec {
                 target_sm: TargetSm::Sm103a, dtype: MmaDType::Bf16,
                 output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::ResidualAdd,
-                batch: batch as u32, m: bm as u32, n: bn as u32, k: bk as u32,
+                batch: batch as u32, b_batch: 0, m: bm as u32, n: bn as u32, k: bk as u32,
                 a_km: false, b_kn: false, accumulate: false, uses_pdl: false,
                 accurate: false, deterministic: true,
             };

@@ -678,6 +678,7 @@ fn plan_description_to_pydict<'py>(
     d.set_item("family", desc.family)?;
     d.set_item("arithmetic", desc.arithmetic)?;
     d.set_item("fused", desc.fused)?;
+    d.set_item("parts", desc.parts)?;
     Ok(d)
 }
 

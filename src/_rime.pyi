@@ -1275,6 +1275,7 @@ class PlanDescription(TypedDict):
     family: str
     arithmetic: str | None
     fused: bool | None
+    parts: list[str]
 
 def describe_plan_b64(plan_b64: str) -> PlanDescription | None: ...
 def describe_custom_call_attributes(attrs: str) -> PlanDescription | None: ...

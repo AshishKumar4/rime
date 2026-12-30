@@ -6726,6 +6726,7 @@ mod tests {
             output_dtype: GemmOutputDType::F32,
             epilogue: GemmEpilogue::Plain,
             batch: 1,
+            b_batch: 0,
             m: 128,
             n: 64,
             k: 128,

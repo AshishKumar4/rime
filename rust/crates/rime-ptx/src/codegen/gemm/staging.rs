@@ -2184,11 +2184,11 @@ impl<'a> Staging<'a> {
     }
 
     /// Moves the address of each operand on to batch `batch`, `rows` being how many it has in each.
-    pub(crate) fn emit_batch(&self, body: &mut Vec<String>, batch: &str, rows: &[&str]) {
+    pub(crate) fn emit_batch(&self, body: &mut Vec<String>, operands: &[(&str, &str)]) {
         if self.is_empty() {
             return;
         }
-        for (i, rows) in rows.iter().enumerate() {
+        for (i, &(batch, rows)) in operands.iter().enumerate() {
             body.push(format!("mul.wide.u32 %rd_sg_off, {rows}, %r_sg_kstride;"));
             body.push(format!("cvt.u64.u32 %rd_sg_at, {batch};"));
             body.push("mul.lo.u64 %rd_sg_off, %rd_sg_off, %rd_sg_at;".into());

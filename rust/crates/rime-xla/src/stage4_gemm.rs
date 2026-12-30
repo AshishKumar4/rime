@@ -393,17 +393,62 @@ impl Stage4GemmPlan {
             && self.req.requested_splits <= 1
     }
 
-    /// Whether the launch computes more than its product: an epilogue, an element program of its own, a sum onto an
-    /// accumulator, its result's block scales or a head's loss, which a product launched alone leaves to other kernels.
-    pub(crate) fn computes_more_than_its_product(&self) -> bool {
+    /// Names every non-product fused capability this GEMM launch performs (epilogue activation/bias/
+    /// residual/gate, operand/epilogue element programs, accumulation, grouped gather/scatter/first/
+    /// shared-matrix/multi-part banks, block-quantized output, epilogue scales, or linear CE loss).
+    pub(crate) fn fused_parts(&self) -> Vec<&'static str> {
+        let mut parts = Vec::new();
         // A split GEMV's launch stores its partial sums: its epilogue is the merge's.
         let partial = matches!(self.req.kind, GemmKernelKind::SplitKGemv) && self.req.requested_splits > 1;
-        (!partial && !matches!(self.req.epilogue, GemmEpilogue::Plain))
-            || !self.hooks.is_empty()
-            || self.req.accumulate
-            || self.req.output_dtype.is_block_quant()
-            || self.epilogue_scales.any()
-            || matches!(self.req.kind, GemmKernelKind::LinearCe)
+        if !partial && !matches!(self.req.epilogue, GemmEpilogue::Plain) {
+            parts.push(self.req.epilogue.tag());
+        }
+        if self.hooks.a.is_some() {
+            parts.push("hook_a");
+        }
+        if self.hooks.b.is_some() {
+            parts.push("hook_b");
+        }
+        if self.hooks.epilogue.is_some() {
+            parts.push("hook_epilogue");
+        }
+        if self.req.accumulate {
+            parts.push("accumulate");
+        }
+        match self.req.gather_mode {
+            GemmGatherMode::None => {}
+            GemmGatherMode::GatheredRows => parts.push("gather_rows"),
+            GemmGatherMode::GatheredSteps => parts.push("gather_steps"),
+            GemmGatherMode::GatheredBoth => parts.push("gather_both"),
+        }
+        if self.scatter {
+            parts.push("scatter");
+        }
+        if self.first {
+            parts.push("first");
+        }
+        if self.shared_matrix {
+            parts.push("shared_matrix");
+        }
+        if self.b_parts > 1 {
+            parts.push("b_parts");
+        }
+        if self.req.output_dtype.is_block_quant() {
+            parts.push("block_quant_out");
+        }
+        if self.epilogue_scales.any() {
+            parts.push("epilogue_scales");
+        }
+        if matches!(self.req.kind, GemmKernelKind::LinearCe) {
+            parts.push("linear_ce");
+        }
+        parts
+    }
+
+    /// Whether the launch computes more than its bare product: derived directly from [`Self::fused_parts`]
+    /// so the boolean and named part list never drift.
+    pub(crate) fn computes_more_than_its_product(&self) -> bool {
+        !self.fused_parts().is_empty()
     }
 
     fn validate_kind_fields(&self) -> Result<(), String> {

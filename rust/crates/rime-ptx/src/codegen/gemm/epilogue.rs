@@ -2845,6 +2845,16 @@ pub(crate) const fn mma_sync_fb_pair(bank: u32) -> [&'static str; 2] {
     if bank & 1 == 0 { ["%r_fb0", "%r_fb1"] } else { ["%r_fb2", "%r_fb3"] }
 }
 
+/// Ping-pong 4-register B-fragment bank for paired `ldmatrix.x4` (`n16k16`) double-buffering
+/// (`%r_fb0..3` / `%r_fb4..7`), loading two consecutive `n_atoms` in one instruction.
+pub(crate) const fn mma_sync_fb_quad(bank: u32) -> [&'static str; 4] {
+    if bank & 1 == 0 {
+        ["%r_fb0", "%r_fb1", "%r_fb2", "%r_fb3"]
+    } else {
+        ["%r_fb4", "%r_fb5", "%r_fb6", "%r_fb7"]
+    }
+}
+
 /// Loads one `n8k16` (`ldmatrix.sync.aligned.m8n8.x2`) B fragment into `fb` with optional TMA/XOR
 /// row swizzle (shared by dense and grouped `mma.sync` paths).
 #[allow(clippy::too_many_arguments)]
@@ -2864,6 +2874,54 @@ pub(crate) fn emit_mma_sync_load_b_x2(
     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_blk_off};"));
     body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
     cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 2, transpose: false }, &fb, "%r_baddr");
+}
+
+/// Loads two consecutive `n8` B fragments (`ni = 2*pair` into `[fb[0], fb[2]]`, `ni + 1` into
+/// `[fb[1], fb[3]]`) via one `ldmatrix.sync.aligned.m8n8.x4` using the 16-row `%r_la` lane map.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_mma_sync_load_b_x4(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    sbase: &str,
+    swz_reg: &str,
+    (uses_tma, swizzle, row_swz): (bool, SwizzleMode, (StageLayout, u32)),
+    (b_in_atom, b_blk_off): (u32, u32),
+    fb: [&str; 4],
+) {
+    body.push("add.u32 %r_baddr, %r_wn, %r_la;".into());
+    if b_in_atom > 0 {
+        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+    }
+    emit_mma_sync_row_swizzle(body, "%r_baddr", swz_reg, uses_tma, swizzle, row_swz);
+    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_blk_off};"));
+    body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+    cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: false }, &fb, "%r_baddr");
+    if dtype == MmaDType::Tf32 {
+        crate::codegen::attention::emit_tf32_nearest(body, &fb);
+    }
+}
+
+/// Emits one `ldmatrix.x4` from a hoisted XOR-swizzled base register (`%r_aswz*` / `%r_bswz*`):
+/// for power-of-two `row_bytes` and `sub_off = ks * 32`, `swizzle(base + sub_off) == swizzle(base) ^ sub_off`.
+pub(crate) fn emit_mma_sync_load_hoisted_x4(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    addr_reg: &str,
+    swz_base: &str,
+    sbase: &str,
+    sub_off: u32,
+    dst: &[&str; 4],
+) {
+    if sub_off == 0 {
+        body.push(format!("add.u32 {addr_reg}, {swz_base}, {sbase};"));
+    } else {
+        body.push(format!("xor.b32 {addr_reg}, {swz_base}, {sub_off};"));
+        body.push(format!("add.u32 {addr_reg}, {addr_reg}, {sbase};"));
+    }
+    cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: false }, dst, addr_reg);
+    if dtype == MmaDType::Tf32 {
+        crate::codegen::attention::emit_tf32_nearest(body, dst);
+    }
 }
 
 /// Shared register double-buffered `mma.sync` K-subtile loop (`A` ping-pong across `%r_fa0..7` /
@@ -2897,6 +2955,56 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
             }
             for mi in 0..m_atoms {
                 emit_mma_sync_quad(body, dtype, "%f", (mi * n_atoms + ni) * 4, a_base + mi, cur_fb, false);
+            }
+        }
+    }
+}
+
+/// Paired `ldmatrix.x4` B-fragment `mma.sync` K-subtile loop: halves B `ldmatrix` instructions and
+/// address ALU by loading two `n_atoms` per `ldmatrix.x4` into ping-pong `%r_fb0..3` / `%r_fb4..7`
+/// banks, with optional A ping-pong across `ks` (`dbl_a`) when `m_atoms <= 2 && k_subtiles >= 2`.
+pub(crate) fn emit_mma_sync_dbl_k_subtiles_x4<FLoadA, FLoadB>(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (m_atoms, n_atoms, k_subtiles, dbl_a): (u32, u32, u32, bool),
+    mut load_a: FLoadA,
+    mut load_b_x4: FLoadB,
+) where
+    FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
+    FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 4]),
+{
+    debug_assert!(n_atoms >= 2 && n_atoms.is_multiple_of(2));
+    let n_pairs = n_atoms / 2;
+    if dbl_a {
+        for mi in 0..m_atoms {
+            load_a(body, 0, mi, mi);
+        }
+    }
+    for ks in 0..k_subtiles {
+        let a_base = if dbl_a { (ks & 1) * 2 } else { 0 };
+        if !dbl_a {
+            for mi in 0..m_atoms {
+                load_a(body, ks, mi, mi);
+            }
+        }
+        load_b_x4(body, ks, 0, mma_sync_fb_quad(0));
+        for p in 0..n_pairs {
+            let fb = mma_sync_fb_quad(p);
+            if p + 1 < n_pairs {
+                load_b_x4(body, ks, p + 1, mma_sync_fb_quad(p + 1));
+            } else if dbl_a && ks + 1 < k_subtiles {
+                let next_a_base = ((ks + 1) & 1) * 2;
+                for mi in 0..m_atoms {
+                    load_a(body, ks + 1, mi, next_a_base + mi);
+                }
+            }
+            let ni0 = p * 2;
+            let ni1 = ni0 + 1;
+            for mi in 0..m_atoms {
+                emit_mma_sync_quad(body, dtype, "%f", (mi * n_atoms + ni0) * 4, a_base + mi, [fb[0], fb[2]], false);
+            }
+            for mi in 0..m_atoms {
+                emit_mma_sync_quad(body, dtype, "%f", (mi * n_atoms + ni1) * 4, a_base + mi, [fb[1], fb[3]], false);
             }
         }
     }
