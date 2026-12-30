@@ -2095,20 +2095,34 @@ pub(crate) fn emit_stage_cached_gathered_rows_b128(
     body.push("shl.b32 %r_ep_gv, %r_ep_gv, 4;".into());
     let len_regs = ["%r_st0", "%r_st1"];
     let ptr_regs = ["%rd_ep_ptr0", "%rd_ep_ptr1"];
+    let emit_clamp_atom_ptr = |body: &mut Vec<String>,
+                               atom: usize,
+                               len_reg: &str,
+                               ptr_reg: &str,
+                               base_ptr: &str,
+                               in_row: bool| {
+        if atom == 0 {
+            body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
+        } else {
+            body.push("add.u32 %r_lc, %r_lc, 128;".into());
+        }
+        body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+        let pred = if in_row {
+            body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
+            "%p_v"
+        } else {
+            "%p_k_in"
+        };
+        body.push(format!("sub.u32 {len_reg}, {k_bytes}, %r_lc;"));
+        body.push(format!("min.u32 {len_reg}, {len_reg}, 16;"));
+        body.push(format!("selp.u32 {len_reg}, {len_reg}, 0, {pred};"));
+        body.push(format!("selp.u32 %r_tmp, %r_lc, 0, {pred};"));
+        body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
+        body.push(format!("add.u64 {ptr_reg}, {base_ptr}, %rd_ep_off;"));
+    };
     if n_atoms <= 2 {
         for atom in 0..n_atoms as usize {
-            if atom == 0 {
-                body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
-            } else {
-                body.push("add.u32 %r_lc, %r_lc, 128;".into());
-            }
-            body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-            body.push(format!("sub.u32 {}, {k_bytes}, %r_lc;", len_regs[atom]));
-            body.push(format!("min.u32 {}, {}, 16;", len_regs[atom], len_regs[atom]));
-            body.push(format!("selp.u32 {}, {}, 0, %p_k_in;", len_regs[atom], len_regs[atom]));
-            body.push("selp.u32 %r_tmp, %r_lc, 0, %p_k_in;".into());
-            body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
-            body.push(format!("add.u64 {}, {gptr}, %rd_ep_off;", ptr_regs[atom]));
+            emit_clamp_atom_ptr(body, atom, len_regs[atom], ptr_regs[atom], gptr, false);
         }
     }
     body.push(format!("@!{aligned} bra L_B128_SCAL_{tag};"));
@@ -2135,22 +2149,10 @@ pub(crate) fn emit_stage_cached_gathered_rows_b128(
             }
         } else {
             body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-            for atom in 0..n_atoms {
-                if atom == 0 {
-                    body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
-                } else {
-                    body.push("add.u32 %r_lc, %r_lc, 128;".into());
-                }
-                body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-                body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
-                body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
-                body.push("min.u32 %r_remk, %r_remk, 16;".into());
-                body.push("selp.u32 %r_remk, %r_remk, 0, %p_v;".into());
-                body.push("selp.u32 %r_tmp, %r_lc, 0, %p_v;".into());
-                body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
-                body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
+            for atom in 0..n_atoms as usize {
+                emit_clamp_atom_ptr(body, atom, "%r_remk", "%rd_st_tmp", "%rd_ep_ptr", true);
                 emit_stage_16b_or_scalar(
-                    body, whole, elem_bytes, (ty, elem, zero), "%rd_st_tmp", atom * atom_stride,
+                    body, whole, elem_bytes, (ty, elem, zero), "%rd_st_tmp", atom as u32 * atom_stride,
                 );
             }
         }
