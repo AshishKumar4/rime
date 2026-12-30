@@ -10397,7 +10397,7 @@ private theorem block_scaled_was_a_eligible_spec
               intro bq _
               simp only [WP.spec_ok]
               intro _
-              exact ⟨rfl, by first | exact Or.inl rfl | exact Or.inr rfl, rfl, rfl, rfl⟩
+              first | exact Or.inl trivial | exact Or.inr trivial
             · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
           · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
         · simp only [hbp, ↓reduceIte, WP.spec_ok]; intro h; cases h
@@ -10749,7 +10749,7 @@ private theorem block_scaled_was_a_resolved_layout_spec
             ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
           else
             let target_occ ← codegen.gemm.plan.block_scaled_was_a_occupancy facts base0 tmem_columns
-            let (i, i1, i2, i3, i4, i5) ← codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop
+            let t1 ← codegen.gemm.plan.block_scaled_was_a_resolved_layout_loop
               tile_m stages groups tmem_columns facts.target_sm facts.family facts.max_smem_bytes
               facts.smem_per_sm facts.reserved_smem_per_cta facts.max_tmem_columns
               facts.max_threads_per_block facts.resident_threads facts.resident_blocks
@@ -10758,7 +10758,7 @@ private theorem block_scaled_was_a_resolved_layout_spec
               facts.supports_clc facts.supports_cta_group_2 facts.supports_fp8 facts.supports_fp4
               facts.supports_pingpong facts.ring min_ep ring target_occ min_ep ep_rel0 mbar_rel0
               prefix_rel0 gath_rel0 tr0 tile_m
-            ok (core.result.Result.Ok (i, i1, i2, i3, i4, i5))) ⦃ _ ⦄
+            ok (core.result.Result.Ok t1)) ⦃ _ ⦄
     simp only [lift, bind_ok]
     cases hm : U32.checked_mul stage_stride stages with
     | none => simp only [WP.spec_ok]
@@ -10780,7 +10780,7 @@ private theorem block_scaled_was_a_resolved_layout_spec
           apply WP.spec_bind (block_scaled_was_a_resolved_layout_loop_spec
             tile_m stages groups tmem_columns facts min_ep ring target_occ min_ep ep_rel0 mbar_rel0 prefix_rel0 gath_rel0 tr0 tile_m
             hmep hr hb0_le)
-          rintro ⟨i, i1, i2, i3, i4, i5⟩ ⟨htr, hfit⟩
+          intro t1 ⟨htr, hfit⟩
           simp only [WP.spec_ok]
           exact ⟨htr, by rw [← hring]; exact hfit⟩
 
@@ -11066,7 +11066,7 @@ private theorem plan_block_scaled_was_a_gmm_spec
           1 ≤ stages.val → stages.val ≤ 32 →
           stage_stride_bytes.val * stages.val + 4096 ≤ smem_bytes.val →
           smem_bytes.val ≤ facts.max_smem_bytes.val →
-          (do
+          ((do
             let occ ← codegen.gemm.plan.block_scaled_was_a_occupancy facts smem_bytes val1
             let i9 ← lift (UScalar.cast .U64 facts.multiprocessors)
             let i10 ← lift (UScalar.cast .U64 occ)
@@ -11101,7 +11101,8 @@ private theorem plan_block_scaled_was_a_gmm_spec
                 threads_per_block := 224#u32, stage_stride_bytes, smem_bytes, tmem_columns := val1,
                 tmem_turns := codegen.gemm.plan.WEIGHT_ONLY_TMEM_TURNS, grid_block_n := 1#u32,
                 pingpong := false, persistent := true, uses_clc := false, uses_tma := false,
-                b_uses_tma := true, splits := 1#u32, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.B128, active_ctas })) ⦃ r =>
+                b_uses_tma := true, splits := 1#u32, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.B128, active_ctas }))
+            : Result (core.result.Result codegen.gemm.plan.GemmLaunchPlan codegen.gemm.plan.GemmPlanError)) ⦃ r =>
             match r with
             | .Err _ => True
             | .Ok p => GemmPlanOk p req facts ∧ BlockScaledWasA req p ∧ p.persistent = true ⦄ := by
