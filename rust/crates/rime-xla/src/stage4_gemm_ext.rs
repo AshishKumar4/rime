@@ -119,11 +119,6 @@ impl Stage4GemmExtKind {
         }
         parts
     }
-
-    /// Whether the launch computes more than its product, as `Stage4GemmPlan::computes_more_than_its_product` says.
-    pub(crate) fn computes_more_than_its_product(&self) -> bool {
-        !self.fused_parts().is_empty()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1336,11 +1331,27 @@ mod tests {
             attrs: vec![("output_dtype".into(), crate::wire::AttrValue::Str("f32".into()))],
             has_inplace_accumulator: false,
         };
-        let PlanOutcome::Planned(bcast_resp) = plan_region(&bcast_req).unwrap() else {
-            panic!("expected planned broadcast rime.batched_gemm");
+        let PlanOutcome::Accepted(bcast_resp) = plan_region(&bcast_req).unwrap() else {
+            panic!("expected accepted broadcast rime.batched_gemm");
         };
-        let compiled_bcast = compile_stage4_gemm_ext_plan(&bcast_resp.backend_config).unwrap();
-        assert!(compiled_bcast.ptx.contains("div.u32 %r_bb, %r_b, 3;"));
+        let compiled_bcast = compile_kernel(&CompileKernelRequest {
+            backend_config: bcast_resp.backend_config,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[6, 64, 64], true),
+                tensor(Dtype::Bf16, &[2, 64, 64], true),
+            ],
+            results: vec![tensor(Dtype::F32, &[6, 64, 64], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("broadcast rime.batched_gemm compile failed");
+        assert_eq!(compiled_bcast.launches[0].grid_dims[2], 6);
+        let crate::wire::CompiledKernelPayload::Ptx(ref bcast_ptx) = compiled_bcast.launches[0].payload else {
+            panic!("expected PTX payload for broadcast rime.batched_gemm");
+        };
+        assert!(bcast_ptx.contains("div.u32 %r_bb, %r_b, 3;"));
         let mut bad_bcast = bcast_req;
         bad_bcast.operands[1] = tensor(Dtype::Bf16, &[4, 64, 64], false);
         assert!(matches!(plan_region(&bad_bcast).unwrap(), PlanOutcome::Declined(_)));
