@@ -125,7 +125,7 @@ mod live_plugin_plan {
         }
     }
 
-    /// Looks up a process-unique executable plan ID (`p{registry}:{seq}:{fp}`), checking
+    /// Looks up a process-unique executable plan ID (`p{registry}-{seq}:{fp}`), checking
     /// `preferred_paths` first and falling back to all loaded DSOs by exported symbol.
     pub(super) fn lookup_by_id(id: &str, preferred_paths: &[CString]) -> Option<Vec<u8>> {
         let mut seen = Vec::new();
