@@ -762,7 +762,8 @@ struct CudaScratch {
     device: i32,
     stream: sys::CUstream,
     pool: sys::CUmemoryPool,
-    live: Mutex<Vec<u64>>,
+    /// Maps returned aligned device address -> raw pool allocation address.
+    live: Mutex<HashMap<u64, u64>>,
 }
 
 #[allow(unsafe_code)]
@@ -779,28 +780,66 @@ impl CudaScratch {
         // SAFETY: `self.context` is live for the duration of this scratch allocator.
         unsafe { sys::cuCtxSetCurrent(self.context.cu_ctx()) }.result().map_err(|e| failed(e.into()))
     }
-}
 
-impl rime_pjrt::ffi::ScratchAllocator for CudaScratch {
     #[allow(unsafe_code)]
-    fn allocate(&self, size: usize, _alignment: usize) -> Result<u64, Error> {
-        if size == 0 {
-            return Ok(0);
-        }
-        self.bind_context()?;
+    fn alloc_raw(&self, bytes: usize) -> Result<u64, Error> {
         let mut ptr: sys::CUdeviceptr = 0;
         // SAFETY: `self.context` is current and `self.pool`/`self.stream` belong to it.
-        let res = unsafe { sys::cuMemAllocFromPoolAsync(&raw mut ptr, size, self.pool, self.stream) }.result();
+        let res = unsafe { sys::cuMemAllocFromPoolAsync(&raw mut ptr, bytes, self.pool, self.stream) }.result();
         if let Err(err) = res {
             let runtime_err = if err == DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY) {
-                RuntimeError::OutOfMemory { device: self.device, bytes: size as u64, host: false }
+                RuntimeError::OutOfMemory { device: self.device, bytes: bytes as u64, host: false }
             } else {
                 RuntimeError::Driver(err)
             };
             return Err(failed(runtime_err));
         }
-        lock(&self.live).push(ptr);
         Ok(ptr)
+    }
+    #[allow(unsafe_code)]
+    fn alloc_over_aligned(&self, size: usize, align: usize) -> Result<(u64, u64), Error> {
+        let mask = (align as u64) - 1;
+        let alloc_size = size
+            .checked_add(align - 1)
+            .ok_or_else(|| Error::invalid("FFI scratch allocation size overflows"))?;
+        let raw = self.alloc_raw(alloc_size)?;
+        let Some(sum) = raw.checked_add(mask) else {
+            // SAFETY: `raw` was just allocated from `self.pool` on `self.stream`.
+            let _ = unsafe { sys::cuMemFreeAsync(raw, self.stream) };
+            return Err(Error::internal("FFI scratch pointer alignment overflows"));
+        };
+        Ok((raw, sum & !mask))
+    }
+}
+
+impl rime_pjrt::ffi::ScratchAllocator for CudaScratch {
+    #[allow(unsafe_code)]
+    fn allocate(&self, size: usize, alignment: usize) -> Result<u64, Error> {
+        if size == 0 {
+            return Ok(0);
+        }
+        let align = alignment.max(1);
+        if !align.is_power_of_two() {
+            return Err(Error::invalid(format!("unsupported scratch alignment {align}")));
+        }
+        let mask = (align as u64) - 1;
+        self.bind_context()?;
+        // CUDA memory pools natively guarantee >= 256-byte alignment; over-allocate only when a
+        // larger alignment is requested or the underlying pool returns an under-aligned pointer.
+        let (raw, aligned) = if align <= 256 {
+            let raw = self.alloc_raw(size)?;
+            if raw & mask == 0 {
+                (raw, raw)
+            } else {
+                // SAFETY: `raw` was just allocated from `self.pool` on `self.stream`.
+                let _ = unsafe { sys::cuMemFreeAsync(raw, self.stream) };
+                self.alloc_over_aligned(size, align)?
+            }
+        } else {
+            self.alloc_over_aligned(size, align)?
+        };
+        lock(&self.live).insert(aligned, raw);
+        Ok(aligned)
     }
 
     #[allow(unsafe_code)]
@@ -809,14 +848,13 @@ impl rime_pjrt::ffi::ScratchAllocator for CudaScratch {
             return Ok(());
         }
         let mut live = lock(&self.live);
-        let pos = live
-            .iter()
-            .position(|&p| p == ptr)
+        let raw = *live
+            .get(&ptr)
             .ok_or_else(|| Error::invalid("FFI scratch free of untracked device pointer"))?;
         self.bind_context()?;
-        // SAFETY: `ptr` is tracked in `self.live` on `self.context`/`self.pool` and freed stream-ordered.
-        unsafe { sys::cuMemFreeAsync(ptr, self.stream) }.result().map_err(|e| failed(e.into()))?;
-        live.swap_remove(pos);
+        // SAFETY: `raw` is tracked in `self.live` on `self.context`/`self.pool` and freed stream-ordered.
+        unsafe { sys::cuMemFreeAsync(raw, self.stream) }.result().map_err(|e| failed(e.into()))?;
+        live.remove(&ptr);
         Ok(())
     }
 }
@@ -831,9 +869,9 @@ impl Drop for CudaScratch {
         if self.bind_context().is_err() {
             return;
         }
-        for ptr in leaked {
+        for raw in leaked.into_values() {
             // SAFETY: stream-ordered release of any scratch allocation the handler failed to free.
-            let _ = unsafe { sys::cuMemFreeAsync(ptr, self.stream) };
+            let _ = unsafe { sys::cuMemFreeAsync(raw, self.stream) };
         }
     }
 }
@@ -2926,8 +2964,9 @@ mod tests {
                 LAST_RUN_ID.store(ra.run_id, Ordering::Release);
                 let mut oa = OrdArgs { struct_size: std::mem::offset_of!(OrdArgs, ordinal) + size_of::<c_int>(), ext: std::ptr::null_mut(), ctx: f.ctx, ordinal: -1 };
                 assert!(api.dev_ord.unwrap()(&raw mut oa).is_null() && oa.ordinal == 0);
-                let mut aa = AllocArgs { struct_size: size_of::<AllocArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, align: 16, data: std::ptr::null_mut() };
+                let mut aa = AllocArgs { struct_size: size_of::<AllocArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, align: 4096, data: std::ptr::null_mut() };
                 assert!(api.mem_alloc.unwrap()(&raw mut aa).is_null() && !aa.data.is_null());
+                assert_eq!((aa.data as usize) % 4096, 0, "4096-byte scratch alignment must be honored");
                 let src = &*(*f.args.ptrs).cast::<FfiBuf>();
                 let dst = &*(*f.rets.ptrs).cast::<FfiBuf>();
                 let stream = sa.stream as sys::CUstream;
