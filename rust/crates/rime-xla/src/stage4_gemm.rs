@@ -383,8 +383,12 @@ impl Stage4GemmPlan {
         if self.first && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("a bank's first matrix is read by rime.grouped_gmm alone".into());
         }
-        if self.shared_matrix && (!matches!(self.req.kind, GemmKernelKind::GroupedGmm) || self.first) {
-            return Err("shared_matrix is only valid for rime.grouped_gmm without first".into());
+        if self.shared_matrix
+            && (!matches!(self.req.kind, GemmKernelKind::GroupedGmm)
+                || self.first
+                || self.req.groups <= 1)
+        {
+            return Err("shared_matrix is only valid for rime.grouped_gmm with G > 1 and without first".into());
         }
         if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("rows are scattered by rime.grouped_gmm alone".into());
@@ -1885,10 +1889,6 @@ fn build_gemm_plan(
                 }
                 None => io_dtype_to_output_dtype(io_dtype),
             };
-            let shared_matrix = matches!(kind, GemmKernelKind::GroupedGmm)
-                && !first
-                && req.operands[1].dims[0] == 1
-                && groups > 1;
             Stage4GemmPlan {
                 target_sm,
                 req: GemmPlanRequest {
@@ -1929,7 +1929,7 @@ fn build_gemm_plan(
                 input_tiled_scales: false,
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
                 first: false,
-            shared_matrix: false,
+                shared_matrix: false,
                 scatter: false,
                 deterministic: false,
             }
@@ -2041,10 +2041,6 @@ fn build_gemm_plan(
                 });
             }
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
-            let shared_matrix = matches!(kind, GemmKernelKind::GroupedGmm)
-                && !first
-                && req.operands[1].dims[0] == 1
-                && groups > 1;
             Stage4GemmPlan {
                 io_dtype,
                 round_pre_act,
@@ -2117,10 +2113,6 @@ fn build_gemm_plan(
             ) else {
                 return Ok(Err("rime.linear_ce dimensions exceed u32 or are zero".into()));
             };
-            let shared_matrix = matches!(kind, GemmKernelKind::GroupedGmm)
-                && !first
-                && req.operands[1].dims[0] == 1
-                && groups > 1;
             Stage4GemmPlan {
                 round_logits,
                 emit_best,
@@ -2184,10 +2176,6 @@ fn build_gemm_plan(
             let Ok(m) = positive_u32_dim(req.operands[0].dims[1], "M") else {
                 return Ok(Err("rime.linear_ce_merge M exceeds u32 or is zero".into()));
             };
-            let shared_matrix = matches!(kind, GemmKernelKind::GroupedGmm)
-                && !first
-                && req.operands[1].dims[0] == 1
-                && groups > 1;
             Stage4GemmPlan {
                 emit_best,
                 keep_oob_logsumexp,

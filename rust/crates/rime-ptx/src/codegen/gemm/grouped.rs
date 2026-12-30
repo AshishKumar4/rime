@@ -381,7 +381,7 @@ fn build_gmm_abi_and_params(
     call: GroupedCall<'_>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let (hooks, first, shared_matrix) = (call.hooks, call.first, call.shared_matrix);
-    if first && shared_matrix {
+    if shared_matrix && (first || spec.req.groups <= 1) {
         return Err(EmitError::Plan(GemmPlanError::InvalidDimensions));
     }
     let req = spec.req;
