@@ -1870,7 +1870,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 "%r_bar", "%r_sbase", "%r_xbase", "%r_kbase", "%r_kcol", "%r_kbyte", "%r_kblk",
                 "%r_x_chk", "%r_x_r0", "%r_x_c16", "%r_wtid", "%r_wwarp", "%r_wlane", "%r_wsub",
                 "%r_wr0", "%r_lr", "%r_src_row", "%r_xdst0", "%r_xdst1", "%r_xdst2", "%r_xdst3", "%r_wrow",
-                "%r_wb0", "%r_wb1", "%r_wb2", "%r_wb3", "%r_da", "%r_db",
+                "%r_wb0", "%r_wb1", "%r_wb2", "%r_wb3", "%r_da", "%r_db", "%r_da_base", "%r_db_base",
                 "%r_lrow", "%r_grow", "%r_gcol", "%r_ep_c", "%r_ep_col", "%r_ep_m0", "%r_dst", "%r_cvt",
                 "%r_tmp", "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
                 "%r_nbits", "%r_watom_off", "%r_wcol0", "%r_wcol1", "%r_kbase_next",
@@ -1879,7 +1879,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 "%r_wst0", "%r_wst1", "%r_wst2", "%r_wst3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[

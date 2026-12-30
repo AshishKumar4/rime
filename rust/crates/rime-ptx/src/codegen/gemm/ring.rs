@@ -4621,7 +4621,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_par", "%r_epar", "%r_turn", "%r_tpar", "%r_tcnt", "%r_di", "%r_mt", "%r_nt",
                 "%r_arow", "%r_dcol", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_koff", "%r_off",
                 "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row", "%r_sbase", "%r_bbase",
-                "%r_boff", "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_lrow", "%r_grow",
+                "%r_boff", "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow", "%r_grow",
                 "%r_wbase", "%r_tcol", "%r_gcol", "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks",
                 "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit",
                 "%r_sf_r16", "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot",
@@ -4634,7 +4634,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
@@ -6167,7 +6167,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_sp_sz", "%r_sstart", "%r_send", "%r_t", "%r_sbase", "%r_bbase", "%r_boff",
                 "%r_bar", "%r_kcoord", "%r_kcoord_b", "%r_koff", "%r_off", "%r_el", "%r_lr", "%r_lc", "%r_lt",
                 "%r_gc", "%r_gt", "%r_val", "%r_soff", "%r_dst", "%r_remk", "%r_src_row",
-                "%r_da", "%r_db", "%r_lrow", "%r_grow", "%r_wbase", "%r_tcol", "%r_gcol",
+                "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow", "%r_grow", "%r_wbase", "%r_tcol", "%r_gcol",
                 "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks", "%r_kblk", "%r_kb_lo", "%r_kb_hi",
                 "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit", "%r_sf_r16",
                 "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot", "%r_sf_ch",
@@ -6176,7 +6176,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_ep_s0", "%r_ep_s1", "%r_ep_s2", "%r_ep_s3",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
