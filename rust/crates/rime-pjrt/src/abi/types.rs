@@ -1980,7 +1980,7 @@ pub(crate) struct PJRT_Api {
     pub(crate) AsyncHostToDeviceTransferManager_AddMetadata: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_DmaMap: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_DmaUnmap: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Client_CreateUninitializedBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Client_CreateUninitializedBuffer: Option<unsafe extern "C" fn(*mut PJRT_Client_CreateUninitializedBuffer_Args) -> *mut PJRT_Error>,
     pub(crate) Client_UpdateGlobalProcessInfo: Option<unsafe extern "C" fn(*mut PJRT_Client_UpdateGlobalProcessInfo_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Deserialize: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Deserialize_Args) -> *mut PJRT_Error>,
     pub(crate) Client_CreateAliasBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
@@ -1999,13 +1999,13 @@ pub(crate) struct PJRT_Api {
     pub(crate) Device_GetAttributes: Option<unsafe extern "C" fn(*mut PJRT_Device_GetAttributes_Args) -> *mut PJRT_Error>,
     pub(crate) Client_Load: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_AddressableDeviceLogicalIds: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args) -> *mut PJRT_Error>,
-    pub(crate) Buffer_Bitcast: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Buffer_Bitcast: Option<unsafe extern "C" fn(*mut PJRT_Buffer_Bitcast_Args) -> *mut PJRT_Error>,
     pub(crate) Error_ForEachPayload: Option<unsafe extern "C" fn(*mut PJRT_Error_ForEachPayload_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Fingerprint: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Fingerprint_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_ParameterMemoryKinds: Option<unsafe extern "C" fn(*mut PJRT_Executable_ParameterMemoryKinds_Args) -> *mut PJRT_Error>,
-    pub(crate) Device_ClearMemoryStats: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Device_ClearMemoryStats: Option<unsafe extern "C" fn(*mut PJRT_Device_ClearMemoryStats_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_MakeCanonicalShapeForMemorySpace: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) TopologyDescription_GetMemorySpaceKindIds: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) TopologyDescription_GetMemorySpaceKindIds: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_GetMemorySpaceKindIds_Args) -> *mut PJRT_Error>,
 }
 
 #[repr(C)]
@@ -2176,6 +2176,582 @@ pub(crate) struct PJRT_Stream_Extension {
     pub(crate) base: PJRT_Extension_Base,
     pub(crate) get_stream: Option<unsafe extern "C" fn(*mut PJRT_Get_Stream_For_External_Ready_Events_Args) -> *mut PJRT_Error>,
     pub(crate) wait_stream: Option<unsafe extern "C" fn(*mut PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) -> *mut PJRT_Error>,
+}
+
+// --- Newly wired core PJRT args -----------------------------------------------------------------
+
+#[repr(C)]
+pub(crate) struct PJRT_Client_CreateUninitializedBuffer_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) shape_dims: *const i64,
+    pub(crate) shape_num_dims: usize,
+    pub(crate) shape_element_type: PJRT_Buffer_Type,
+    pub(crate) shape_layout: *mut PJRT_Buffer_MemoryLayout,
+    pub(crate) device: *mut PJRT_Device,
+    pub(crate) memory: *mut PJRT_Memory,
+    pub(crate) buffer: *mut PJRT_Buffer,
+}
+
+impl Args for PJRT_Client_CreateUninitializedBuffer_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Device_ClearMemoryStats_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) device: *mut PJRT_Device,
+}
+
+impl Args for PJRT_Device_ClearMemoryStats_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, device) + size_of::<*mut PJRT_Device>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Buffer_Bitcast_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) buffer: *mut PJRT_Buffer,
+    pub(crate) element_type: PJRT_Buffer_Type,
+    pub(crate) dims: *const i64,
+    pub(crate) num_dims: usize,
+    pub(crate) device_layout: *mut PJRT_Buffer_MemoryLayout,
+    pub(crate) out_buffer: *mut PJRT_Buffer,
+}
+
+impl Args for PJRT_Buffer_Bitcast_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, out_buffer) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_TopologyDescription_GetMemorySpaceKindIds_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) topology: *const PJRT_TopologyDescription,
+    pub(crate) memory_space_kind_ids: *const c_int,
+    pub(crate) num_memory_space_kind_ids: usize,
+}
+
+impl Args for PJRT_TopologyDescription_GetMemorySpaceKindIds_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, num_memory_space_kind_ids) + size_of::<usize>();
+}
+
+// --- PJRT_Gpu_Custom_Call extension (version 4) -------------------------------------------------
+
+#[repr(C)]
+pub(crate) struct PJRT_Gpu_Register_Custom_Call_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) function_name: *const c_char,
+    pub(crate) function_name_size: usize,
+    pub(crate) api_version: c_int,
+    pub(crate) handler_instantiate: *mut c_void,
+    pub(crate) handler_prepare: *mut c_void,
+    pub(crate) handler_initialize: *mut c_void,
+    pub(crate) handler_execute: *mut c_void,
+    pub(crate) traits: u32,
+    pub(crate) handler_record: *mut c_void,
+}
+
+impl Args for PJRT_Gpu_Register_Custom_Call_Args {
+    // Version 2 callers stop at `handler_execute`; `traits` (v3) and `handler_record` (v4) are read conditionally.
+    const SIZE: usize = std::mem::offset_of!(Self, handler_execute) + size_of::<*mut c_void>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Gpu_Custom_Call {
+    pub(crate) base: PJRT_Extension_Base,
+    pub(crate) custom_call:
+        Option<unsafe extern "C" fn(*mut PJRT_Gpu_Register_Custom_Call_Args) -> *mut PJRT_Error>,
+    pub(crate) custom_call_handles_traits: bool,
+    pub(crate) custom_call_handles_record: bool,
+}
+
+// --- PJRT_FFI_Extension (version 3) -------------------------------------------------------------
+
+pub(crate) type PJRT_FFI_Handler_TraitsBits = c_int;
+pub(crate) const PJRT_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE: c_int = 1 << 0;
+
+#[repr(C)]
+pub(crate) struct PJRT_FFI_Type_Info {
+    pub(crate) deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub(crate) serialize: Option<unsafe extern "C" fn()>,
+    pub(crate) deserialize: Option<unsafe extern "C" fn()>,
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_FFI_Type_Register_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) type_name: *const c_char,
+    pub(crate) type_name_size: usize,
+    pub(crate) type_id: i64,
+    pub(crate) type_info: *mut PJRT_FFI_Type_Info,
+}
+
+impl Args for PJRT_FFI_Type_Register_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, type_info) + size_of::<*mut PJRT_FFI_Type_Info>();
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PJRT_FFI_UserData {
+    pub(crate) type_id: i64,
+    pub(crate) data: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_FFI_UserData_Add_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) context: *mut PJRT_ExecuteContext,
+    pub(crate) user_data: PJRT_FFI_UserData,
+}
+
+impl Args for PJRT_FFI_UserData_Add_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, user_data) + size_of::<PJRT_FFI_UserData>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_FFI_Register_Handler_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) target_name: *const c_char,
+    pub(crate) target_name_size: usize,
+    pub(crate) handler: *mut c_void,
+    pub(crate) platform_name: *const c_char,
+    pub(crate) platform_name_size: usize,
+    pub(crate) traits: PJRT_FFI_Handler_TraitsBits,
+}
+
+impl Args for PJRT_FFI_Register_Handler_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, traits) + size_of::<PJRT_FFI_Handler_TraitsBits>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_FFI_Extension {
+    pub(crate) base: PJRT_Extension_Base,
+    pub(crate) type_register:
+        Option<unsafe extern "C" fn(*mut PJRT_FFI_Type_Register_Args) -> *mut PJRT_Error>,
+    pub(crate) user_data_add:
+        Option<unsafe extern "C" fn(*mut PJRT_FFI_UserData_Add_Args) -> *mut PJRT_Error>,
+    pub(crate) register_handler:
+        Option<unsafe extern "C" fn(*mut PJRT_FFI_Register_Handler_Args) -> *mut PJRT_Error>,
+}
+
+// --- XLA FFI C API (0.5) ------------------------------------------------------------------------
+
+pub(crate) const XLA_FFI_API_MAJOR: c_int = 0;
+pub(crate) const XLA_FFI_API_MINOR: c_int = 5;
+
+pub(crate) type XLA_FFI_InternalExtension_Type = c_int;
+pub(crate) const XLA_FFI_Extension_Metadata: c_int = 1;
+
+pub(crate) type XLA_FFI_Error_Code = c_int;
+pub(crate) type XLA_FFI_DataType = c_int;
+pub(crate) const XLA_FFI_DataType_TOKEN: c_int = 17;
+
+pub(crate) type XLA_FFI_ArgType = c_int;
+pub(crate) const XLA_FFI_ArgType_BUFFER: c_int = 1;
+
+pub(crate) type XLA_FFI_RetType = c_int;
+pub(crate) const XLA_FFI_RetType_BUFFER: c_int = 1;
+
+pub(crate) type XLA_FFI_AttrType = c_int;
+pub(crate) const XLA_FFI_AttrType_ARRAY: c_int = 1;
+pub(crate) const XLA_FFI_AttrType_DICTIONARY: c_int = 2;
+pub(crate) const XLA_FFI_AttrType_SCALAR: c_int = 3;
+pub(crate) const XLA_FFI_AttrType_STRING: c_int = 4;
+
+pub(crate) type XLA_FFI_ExecutionStage = c_int;
+pub(crate) const XLA_FFI_ExecutionStage_INSTANTIATE: c_int = 0;
+pub(crate) const XLA_FFI_ExecutionStage_PREPARE: c_int = 1;
+pub(crate) const XLA_FFI_ExecutionStage_INITIALIZE: c_int = 2;
+pub(crate) const XLA_FFI_ExecutionStage_EXECUTE: c_int = 3;
+pub(crate) const XLA_FFI_ExecutionStage_RECORD: c_int = 4;
+
+pub(crate) type XLA_FFI_Handler_Traits = u32;
+pub(crate) type XLA_FFI_Handler = unsafe extern "C" fn(*mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error;
+pub(crate) type XLA_FFI_Task = unsafe extern "C" fn(*mut c_void);
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Error {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_InvokeContext {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Future {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_InternalApi {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_InternalExtension {
+    pub(crate) struct_size: usize,
+    pub(crate) type_: XLA_FFI_InternalExtension_Type,
+    pub(crate) next: *mut XLA_FFI_InternalExtension,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct XLA_FFI_ExtensionId {
+    pub(crate) extension_type: i64,
+    pub(crate) major_version: i32,
+    pub(crate) minor_version: i32,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Extension {
+    pub(crate) struct_size: usize,
+    pub(crate) id: XLA_FFI_ExtensionId,
+    pub(crate) next: *const XLA_FFI_Extension,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct XLA_FFI_Api_Version {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) major_version: c_int,
+    pub(crate) minor_version: c_int,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Error_Create_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) message: *const c_char,
+    pub(crate) errc: XLA_FFI_Error_Code,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Error_GetDetails_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) error: *mut XLA_FFI_Error,
+    pub(crate) message: *const c_char,
+    pub(crate) errc: XLA_FFI_Error_Code,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Error_Destroy_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) error: *mut XLA_FFI_Error,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Buffer {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) dtype: XLA_FFI_DataType,
+    pub(crate) data: *mut c_void,
+    pub(crate) rank: i64,
+    pub(crate) dims: *mut i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct XLA_FFI_ByteSpan {
+    pub(crate) ptr: *const c_char,
+    pub(crate) len: usize,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Scalar {
+    pub(crate) dtype: XLA_FFI_DataType,
+    pub(crate) value: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Array {
+    pub(crate) dtype: XLA_FFI_DataType,
+    pub(crate) size: usize,
+    pub(crate) data: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct XLA_FFI_TypeId {
+    pub(crate) type_id: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct XLA_FFI_TypeInfo {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Future_Create_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) future: *mut XLA_FFI_Future,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Future_SetAvailable_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) future: *mut XLA_FFI_Future,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Future_SetError_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) future: *mut XLA_FFI_Future,
+    pub(crate) error: *mut XLA_FFI_Error,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) size: i64,
+    pub(crate) types: *mut XLA_FFI_ArgType,
+    pub(crate) args: *mut *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Rets {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) size: i64,
+    pub(crate) types: *mut XLA_FFI_RetType,
+    pub(crate) rets: *mut *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Attrs {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) size: i64,
+    pub(crate) types: *mut XLA_FFI_AttrType,
+    pub(crate) names: *mut *mut XLA_FFI_ByteSpan,
+    pub(crate) attrs: *mut *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_CallFrame {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) api: *const XLA_FFI_Api,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) stage: XLA_FFI_ExecutionStage,
+    pub(crate) args: XLA_FFI_Args,
+    pub(crate) rets: XLA_FFI_Rets,
+    pub(crate) attrs: XLA_FFI_Attrs,
+    pub(crate) future: *mut XLA_FFI_Future,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct XLA_FFI_Handler_Bundle {
+    pub(crate) instantiate: Option<XLA_FFI_Handler>,
+    pub(crate) prepare: Option<XLA_FFI_Handler>,
+    pub(crate) initialize: Option<XLA_FFI_Handler>,
+    pub(crate) execute: Option<XLA_FFI_Handler>,
+    pub(crate) record: Option<XLA_FFI_Handler>,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Handler_Register_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) name: XLA_FFI_ByteSpan,
+    pub(crate) platform: XLA_FFI_ByteSpan,
+    pub(crate) bundle: XLA_FFI_Handler_Bundle,
+    pub(crate) traits: XLA_FFI_Handler_Traits,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Type_Register_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) name: XLA_FFI_ByteSpan,
+    pub(crate) type_id: *mut XLA_FFI_TypeId,
+    pub(crate) type_info: *const XLA_FFI_TypeInfo,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_InvokeContext_FindExtension_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) extension_type: i64,
+    pub(crate) extension: *const XLA_FFI_Extension,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_InvokeContext_Get_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) type_id: *mut XLA_FFI_TypeId,
+    pub(crate) data: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_CustomOptions_Get_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) attrs: *const XLA_FFI_Attrs,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_State_Set_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) stage: XLA_FFI_ExecutionStage,
+    pub(crate) type_id: *mut XLA_FFI_TypeId,
+    pub(crate) state: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_State_Get_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) stage: XLA_FFI_ExecutionStage,
+    pub(crate) type_id: *mut XLA_FFI_TypeId,
+    pub(crate) state: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Stream_Get_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) stream: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_DeviceMemory_Allocate_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) size: usize,
+    pub(crate) alignment: usize,
+    pub(crate) data: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_DeviceMemory_Free_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) size: usize,
+    pub(crate) data: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_ThreadPool_Schedule_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) task: Option<XLA_FFI_Task>,
+    pub(crate) data: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_ThreadPool_NumThreads_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) num_threads: *mut i64,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_RunId_Get_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) run_id: i64,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_DeviceOrdinal_Get_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) ctx: *mut XLA_FFI_InvokeContext,
+    pub(crate) device_ordinal: i32,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Metadata {
+    pub(crate) struct_size: usize,
+    pub(crate) api_version: XLA_FFI_Api_Version,
+    pub(crate) traits: XLA_FFI_Handler_Traits,
+    pub(crate) state_type_id: XLA_FFI_TypeId,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Metadata_Extension {
+    pub(crate) extension_base: XLA_FFI_InternalExtension,
+    pub(crate) metadata: *mut XLA_FFI_Metadata,
+}
+
+#[repr(C)]
+pub(crate) struct XLA_FFI_Api {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut XLA_FFI_InternalExtension,
+    pub(crate) api_version: XLA_FFI_Api_Version,
+    pub(crate) internal_api: *const XLA_FFI_InternalApi,
+    pub(crate) XLA_FFI_Error_Create:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Error_Create_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_Error_GetDetails:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Error_GetDetails_Args)>,
+    pub(crate) XLA_FFI_Error_Destroy:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Error_Destroy_Args)>,
+    pub(crate) XLA_FFI_Handler_Register:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Handler_Register_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_Stream_Get:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Stream_Get_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_Type_Register:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Type_Register_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_InvokeContext_Get:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_InvokeContext_Get_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_State_Set:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_State_Set_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_State_Get:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_State_Get_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_DeviceMemory_Allocate:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_DeviceMemory_Allocate_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_DeviceMemory_Free:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_DeviceMemory_Free_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_ThreadPool_Schedule:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_ThreadPool_Schedule_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_ThreadPool_NumThreads:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_ThreadPool_NumThreads_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_Future_Create:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Future_Create_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_Future_SetAvailable:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Future_SetAvailable_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_Future_SetError:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_Future_SetError_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_RunId_Get:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_RunId_Get_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_DeviceOrdinal_Get:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_DeviceOrdinal_Get_Args) -> *mut XLA_FFI_Error>,
+    pub(crate) XLA_FFI_InvokeContext_FindExtension: Option<
+        unsafe extern "C" fn(*mut XLA_FFI_InvokeContext_FindExtension_Args) -> *mut XLA_FFI_Error,
+    >,
+    pub(crate) XLA_FFI_CustomOptions_Get:
+        Option<unsafe extern "C" fn(*mut XLA_FFI_CustomOptions_Get_Args) -> *mut XLA_FFI_Error>,
 }
 
 pub(crate) type PJRT_CallbackError = Option<unsafe extern "C" fn(PJRT_Error_Code, *const c_char, usize) -> *mut PJRT_Error>;
@@ -2603,5 +3179,74 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         PJRT_Get_Stream_For_External_Ready_Events_Args { struct_size device stream }
         PJRT_Wait_Until_Buffer_Ready_On_Stream_Args { struct_size stream buffer }
         PJRT_Stream_Extension { base get_stream wait_stream }
+        PJRT_Client_CreateUninitializedBuffer_Args {
+            struct_size extension_start client shape_dims shape_num_dims shape_element_type shape_layout device
+            memory buffer
+        }
+        PJRT_Device_ClearMemoryStats_Args { struct_size extension_start device }
+        PJRT_Buffer_Bitcast_Args {
+            struct_size extension_start buffer element_type dims num_dims device_layout out_buffer
+        }
+        PJRT_TopologyDescription_GetMemorySpaceKindIds_Args {
+            struct_size extension_start topology memory_space_kind_ids num_memory_space_kind_ids
+        }
+        PJRT_Gpu_Register_Custom_Call_Args {
+            struct_size function_name function_name_size api_version handler_instantiate handler_prepare
+            handler_initialize handler_execute traits handler_record
+        }
+        PJRT_Gpu_Custom_Call { base custom_call custom_call_handles_traits custom_call_handles_record }
+        PJRT_FFI_Type_Info { deleter serialize deserialize }
+        PJRT_FFI_Type_Register_Args { struct_size extension_start type_name type_name_size type_id type_info }
+        PJRT_FFI_UserData { type_id data }
+        PJRT_FFI_UserData_Add_Args { struct_size extension_start context user_data }
+        PJRT_FFI_Register_Handler_Args {
+            struct_size target_name target_name_size handler platform_name platform_name_size traits
+        }
+        PJRT_FFI_Extension { base type_register user_data_add register_handler }
+        XLA_FFI_InternalExtension { struct_size type_ next }
+        XLA_FFI_ExtensionId { extension_type major_version minor_version }
+        XLA_FFI_Extension { struct_size id next }
+        XLA_FFI_Api_Version { struct_size extension_start major_version minor_version }
+        XLA_FFI_Error_Create_Args { struct_size extension_start message errc }
+        XLA_FFI_Error_GetDetails_Args { struct_size extension_start error message errc }
+        XLA_FFI_Error_Destroy_Args { struct_size extension_start error }
+        XLA_FFI_Buffer { struct_size extension_start dtype data rank dims }
+        XLA_FFI_ByteSpan { ptr len }
+        XLA_FFI_Scalar { dtype value }
+        XLA_FFI_Array { dtype size data }
+        XLA_FFI_TypeId { type_id }
+        XLA_FFI_TypeInfo { struct_size extension_start deleter }
+        XLA_FFI_Future_Create_Args { struct_size extension_start future }
+        XLA_FFI_Future_SetAvailable_Args { struct_size extension_start future }
+        XLA_FFI_Future_SetError_Args { struct_size extension_start future error }
+        XLA_FFI_Args { struct_size extension_start size types args }
+        XLA_FFI_Rets { struct_size extension_start size types rets }
+        XLA_FFI_Attrs { struct_size extension_start size types names attrs }
+        XLA_FFI_CallFrame { struct_size extension_start api ctx stage args rets attrs future }
+        XLA_FFI_Handler_Bundle { instantiate prepare initialize execute record }
+        XLA_FFI_Handler_Register_Args { struct_size extension_start name platform bundle traits }
+        XLA_FFI_Type_Register_Args { struct_size extension_start name type_id type_info }
+        XLA_FFI_InvokeContext_FindExtension_Args { struct_size extension_start ctx extension_type extension }
+        XLA_FFI_InvokeContext_Get_Args { struct_size extension_start ctx type_id data }
+        XLA_FFI_CustomOptions_Get_Args { struct_size extension_start ctx attrs }
+        XLA_FFI_State_Set_Args { struct_size extension_start ctx stage type_id state }
+        XLA_FFI_State_Get_Args { struct_size extension_start ctx stage type_id state }
+        XLA_FFI_Stream_Get_Args { struct_size extension_start ctx stream }
+        XLA_FFI_DeviceMemory_Allocate_Args { struct_size extension_start ctx size alignment data }
+        XLA_FFI_DeviceMemory_Free_Args { struct_size extension_start ctx size data }
+        XLA_FFI_ThreadPool_Schedule_Args { struct_size extension_start ctx task data }
+        XLA_FFI_ThreadPool_NumThreads_Args { struct_size extension_start ctx num_threads }
+        XLA_FFI_RunId_Get_Args { struct_size extension_start ctx run_id }
+        XLA_FFI_DeviceOrdinal_Get_Args { struct_size extension_start ctx device_ordinal }
+        XLA_FFI_Metadata { struct_size api_version traits state_type_id }
+        XLA_FFI_Metadata_Extension { extension_base metadata }
+        XLA_FFI_Api {
+            struct_size extension_start api_version internal_api XLA_FFI_Error_Create XLA_FFI_Error_GetDetails
+            XLA_FFI_Error_Destroy XLA_FFI_Handler_Register XLA_FFI_Stream_Get XLA_FFI_Type_Register
+            XLA_FFI_InvokeContext_Get XLA_FFI_State_Set XLA_FFI_State_Get XLA_FFI_DeviceMemory_Allocate
+            XLA_FFI_DeviceMemory_Free XLA_FFI_ThreadPool_Schedule XLA_FFI_ThreadPool_NumThreads
+            XLA_FFI_Future_Create XLA_FFI_Future_SetAvailable XLA_FFI_Future_SetError XLA_FFI_RunId_Get
+            XLA_FFI_DeviceOrdinal_Get XLA_FFI_InvokeContext_FindExtension XLA_FFI_CustomOptions_Get
+        }
     }
 }

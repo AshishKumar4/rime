@@ -1870,3 +1870,650 @@ fn compile_memory_refusal_carries_memory_allocation_failure_payload() {
     assert_eq!(back.memory_for(&[1]), (Some(8192), 1));
     assert_eq!(back.memory_for(&[0, 1]), (Some(1024), 0));
 }
+
+#[test]
+fn core_pjrt_buffer_bitcast_uninitialized_clear_stats_and_topology_kind_ids() {
+    let client = open();
+    let devs = get!(Client_AddressableDevices(PJRT_Client_AddressableDevices_Args { client }));
+    let dev0 = list(devs.addressable_devices, devs.num_addressable_devices)[0];
+    let dev1 = list(devs.addressable_devices, devs.num_addressable_devices)[1];
+    let mems0 = get!(Device_AddressableMemories(PJRT_Device_AddressableMemories_Args { device: dev0 }));
+    let mems0 = list(mems0.memories, mems0.num_memories);
+    let pinned0 = mems0[1];
+
+    // 1. TopologyDescription_GetMemorySpaceKindIds matches Memory_Kind_Id on live and offline topologies.
+    let topo = get!(Client_TopologyDescription(PJRT_Client_TopologyDescription_Args { client })).topology;
+    let kinds = get!(TopologyDescription_GetMemorySpaceKindIds(
+        PJRT_TopologyDescription_GetMemorySpaceKindIds_Args { topology: topo }
+    ));
+    let kind_ids = list(kinds.memory_space_kind_ids, kinds.num_memory_space_kind_ids);
+    let dev_kind_id = get!(Memory_Kind_Id(PJRT_Memory_Kind_Id_Args { memory: mems0[0] })).kind_id;
+    let pin_kind_id = get!(Memory_Kind_Id(PJRT_Memory_Kind_Id_Args { memory: pinned0 })).kind_id;
+    assert_eq!(kind_ids, &[dev_kind_id, pin_kind_id]);
+
+    let off_name = "offline_host:2";
+    let off_topo = get!(TopologyDescription_Create(PJRT_TopologyDescription_Create_Args {
+        topology_name: off_name.as_ptr().cast(),
+        topology_name_size: off_name.len(),
+    }))
+    .topology;
+    let off_kinds = get!(TopologyDescription_GetMemorySpaceKindIds(
+        PJRT_TopologyDescription_GetMemorySpaceKindIds_Args { topology: off_topo }
+    ));
+    assert_eq!(list(off_kinds.memory_space_kind_ids, off_kinds.num_memory_space_kind_ids), kind_ids);
+    get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: off_topo }));
+
+    // 2. Client_CreateUninitializedBuffer on default device memory and on explicit pinned_host memory.
+    let dims = [2i64, 3];
+    let u_dev = get!(Client_CreateUninitializedBuffer(PJRT_Client_CreateUninitializedBuffer_Args {
+        client,
+        shape_dims: dims.as_ptr(),
+        shape_num_dims: dims.len(),
+        shape_element_type: Element::F32.code(),
+        device: dev0,
+    }))
+    .buffer;
+    assert_eq!(get!(Buffer_OnDeviceSizeInBytes(PJRT_Buffer_OnDeviceSizeInBytes_Args { buffer: u_dev })).on_device_size_in_bytes, 24);
+    assert_eq!(get!(Buffer_Memory(PJRT_Buffer_Memory_Args { buffer: u_dev })).memory, mems0[0]);
+    let u_pin = get!(Client_CreateUninitializedBuffer(PJRT_Client_CreateUninitializedBuffer_Args {
+        client,
+        shape_dims: dims.as_ptr(),
+        shape_num_dims: dims.len(),
+        shape_element_type: Element::U16.code(),
+        memory: pinned0,
+    }))
+    .buffer;
+    assert_eq!(get!(Buffer_Memory(PJRT_Buffer_Memory_Args { buffer: u_pin })).memory, pinned0);
+    assert_eq!(get!(Buffer_OnDeviceSizeInBytes(PJRT_Buffer_OnDeviceSizeInBytes_Args { buffer: u_pin })).on_device_size_in_bytes, 12);
+    // Conflicting (device, memory) pair is rejected cleanly.
+    let (_, mismatch) = ask!(Client_CreateUninitializedBuffer(PJRT_Client_CreateUninitializedBuffer_Args {
+        client,
+        shape_dims: dims.as_ptr(),
+        shape_num_dims: dims.len(),
+        shape_element_type: Element::F32.code(),
+        device: dev1,
+        memory: pinned0,
+    }));
+    assert_eq!(mismatch.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: u_dev }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: u_pin }));
+
+    // 3. Buffer_Bitcast: zero-copy metadata-only reinterpretation donating source buffer.
+    let src_vals = [1.5f32, -2.25, 4.0, 0.5];
+    let src = buffer(client, &src_vals, &[2, 2], &[]);
+    let bad_dims = [3i64];
+    let (_, bad_size) = ask!(Buffer_Bitcast(PJRT_Buffer_Bitcast_Args {
+        buffer: src,
+        element_type: Element::U32.code(),
+        dims: bad_dims.as_ptr(),
+        num_dims: bad_dims.len(),
+    }));
+    assert_eq!(bad_size.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    assert!(!get!(Buffer_IsDeleted(PJRT_Buffer_IsDeleted_Args { buffer: src })).is_deleted);
+
+    // External reference blocks donation during bitcast until released.
+    get!(Buffer_IncreaseExternalReferenceCount(PJRT_Buffer_IncreaseExternalReferenceCount_Args { buffer: src }));
+    let flat_dims = [4i64];
+    let (_, held_err) = ask!(Buffer_Bitcast(PJRT_Buffer_Bitcast_Args {
+        buffer: src,
+        element_type: Element::U32.code(),
+        dims: flat_dims.as_ptr(),
+        num_dims: flat_dims.len(),
+    }));
+    assert_eq!(held_err.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    get!(Buffer_DecreaseExternalReferenceCount(PJRT_Buffer_DecreaseExternalReferenceCount_Args { buffer: src }));
+
+    let cast = get!(Buffer_Bitcast(PJRT_Buffer_Bitcast_Args {
+        buffer: src,
+        element_type: Element::U32.code(),
+        dims: flat_dims.as_ptr(),
+        num_dims: flat_dims.len(),
+    }))
+    .out_buffer;
+    assert!(get!(Buffer_IsDeleted(PJRT_Buffer_IsDeleted_Args { buffer: src })).is_deleted);
+    assert_eq!(get!(Buffer_ElementType(PJRT_Buffer_ElementType_Args { buffer: cast })).type_, Element::U32.code());
+    let d_args = get!(Buffer_Dimensions(PJRT_Buffer_Dimensions_Args { buffer: cast }));
+    assert_eq!(list(d_args.dims, d_args.num_dims), &[4i64]);
+    let mut raw = [0u32; 4];
+    let rd = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+        src: cast,
+        dst: raw.as_mut_ptr().cast(),
+        dst_size: size_of_val(&raw),
+    }));
+    get!(Event_Await(PJRT_Event_Await_Args { event: rd.event }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: rd.event }));
+    assert_eq!(raw, src_vals.map(f32::to_bits));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: src }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: cast }));
+
+    // 4. Device_ClearMemoryStats returns Unimplemented on Host (matching Device_MemoryStats).
+    let (_, clear_err) = ask!(Device_ClearMemoryStats(PJRT_Device_ClearMemoryStats_Args { device: dev0 }));
+    assert_eq!(clear_err.unwrap_err().0, PJRT_Error_Code_UNIMPLEMENTED);
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
+fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_aliases_and_futures() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    struct StreamHost;
+    impl Plugin for StreamHost {
+        const STREAMS: bool = true;
+        fn open(_options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
+            Ok(Box::new(Host::new(1)))
+        }
+    }
+    static STREAM_API: Api = api::<StreamHost>();
+
+    unsafe fn find_ext(mut cur: *mut PJRT_Extension_Base, want: PJRT_Extension_Type) -> *mut PJRT_Extension_Base {
+        while !cur.is_null() {
+            // SAFETY: extension chain nodes are static constants.
+            let base = unsafe { &*cur };
+            if base.type_ == want {
+                return cur;
+            }
+            cur = base.next;
+        }
+        null_mut()
+    }
+
+    static INST_DELETER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static STAGE_DELETER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SIDE_EFFECT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static INST_TYPE_ID: AtomicI64 = AtomicI64::new(0);
+    static STAGE_TYPE_ID: AtomicI64 = AtomicI64::new(0);
+    static USER_TYPE_ID: AtomicI64 = AtomicI64::new(0);
+
+    struct InstState {
+        bias: f32,
+        weights: [f32; 4],
+    }
+
+    unsafe extern "C" fn inst_deleter(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            INST_DELETER_CALLS.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: allocated by `ffi_test_instantiate`.
+            drop(unsafe { Box::from_raw(ptr.cast::<InstState>()) });
+        }
+    }
+
+    unsafe extern "C" fn stage_deleter(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            STAGE_DELETER_CALLS.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: allocated by `ffi_test_prepare`/`ffi_test_initialize`.
+            drop(unsafe { Box::from_raw(ptr.cast::<i32>()) });
+        }
+    }
+
+    unsafe fn attr_lookup(attrs: &XLA_FFI_Attrs, key: &str) -> (XLA_FFI_AttrType, *mut c_void) {
+        let n = attrs.size as usize;
+        // SAFETY: `attrs` arrays have length `n` and are sorted by name.
+        unsafe {
+            let types = slice::from_raw_parts(attrs.types, n);
+            let names = slice::from_raw_parts(attrs.names, n);
+            let vals = slice::from_raw_parts(attrs.attrs, n);
+            let mut prev: Option<&str> = None;
+            let mut found = None;
+            for i in 0..n {
+                let sp = &*names[i];
+                let s = std::str::from_utf8(slice::from_raw_parts(sp.ptr.cast::<u8>(), sp.len)).unwrap();
+                if let Some(p) = prev {
+                    assert!(p < s, "FFI attributes must be strictly sorted: {p} vs {s}");
+                }
+                prev = Some(s);
+                if s == key {
+                    found = Some((types[i], vals[i]));
+                }
+            }
+            found.unwrap_or_else(|| panic!("missing FFI attr `{key}`"))
+        }
+    }
+
+    unsafe extern "C" fn ffi_test_instantiate(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        // SAFETY: `frame` and `api` are valid per XLA FFI contract.
+        unsafe {
+            let f = &mut *frame;
+            assert_eq!(f.stage, XLA_FFI_ExecutionStage_INSTANTIATE);
+            let api = &*f.api;
+            assert_eq!((api.api_version.major_version, api.api_version.minor_version), (0, 5));
+
+            let (ty_flag, p_flag) = attr_lookup(&f.attrs, "flag");
+            assert_eq!(ty_flag, XLA_FFI_AttrType_SCALAR);
+            let flag = *(*p_flag.cast::<XLA_FFI_Scalar>()).value.cast::<u8>() != 0;
+            assert!(flag);
+
+            let (ty_scale, p_scale) = attr_lookup(&f.attrs, "scale");
+            assert_eq!(ty_scale, XLA_FFI_AttrType_SCALAR);
+            let scale = *(*p_scale.cast::<XLA_FFI_Scalar>()).value.cast::<f64>();
+
+            let (ty_tag, p_tag) = attr_lookup(&f.attrs, "tag");
+            assert_eq!(ty_tag, XLA_FFI_AttrType_STRING);
+            let sp = &*p_tag.cast::<XLA_FFI_ByteSpan>();
+            assert_eq!(slice::from_raw_parts(sp.ptr.cast::<u8>(), sp.len), b"ok");
+
+            let (ty_nested, p_nested) = attr_lookup(&f.attrs, "nested");
+            assert_eq!(ty_nested, XLA_FFI_AttrType_DICTIONARY);
+            let (ty_off, p_off) = attr_lookup(&*p_nested.cast::<XLA_FFI_Attrs>(), "offset");
+            assert_eq!(ty_off, XLA_FFI_AttrType_SCALAR);
+            let offset = *(*p_off.cast::<XLA_FFI_Scalar>()).value.cast::<i64>();
+
+            let (ty_w, p_w) = attr_lookup(&f.attrs, "weights");
+            assert_eq!(ty_w, XLA_FFI_AttrType_ARRAY);
+            let arr = &*p_w.cast::<XLA_FFI_Array>();
+            assert_eq!((arr.dtype, arr.size), (Element::F32.xla_ffi_dtype(), 4));
+            let ws = slice::from_raw_parts(arr.data.cast::<f32>(), 4);
+            let state = Box::into_raw(Box::new(InstState {
+                bias: scale as f32 + offset as f32,
+                weights: [ws[0], ws[1], ws[2], ws[3]],
+            }));
+            let mut tid = XLA_FFI_TypeId { type_id: INST_TYPE_ID.load(Ordering::Acquire) };
+            let mut set_args = XLA_FFI_State_Set_Args {
+                struct_size: size_of::<XLA_FFI_State_Set_Args>(),
+                extension_start: null_mut(),
+                ctx: f.ctx,
+                stage: XLA_FFI_ExecutionStage_INSTANTIATE,
+                type_id: &raw mut tid,
+                state: state.cast(),
+            };
+            api.XLA_FFI_State_Set.unwrap()(&raw mut set_args)
+        }
+    }
+
+    unsafe fn set_stage_int(
+        frame: *mut XLA_FFI_CallFrame,
+        stage: XLA_FFI_ExecutionStage,
+        v: i32,
+    ) -> *mut XLA_FFI_Error {
+        // SAFETY: `frame` is valid during `stage`.
+        unsafe {
+            let f = &mut *frame;
+            assert_eq!(f.stage, stage);
+            let mut tid = XLA_FFI_TypeId { type_id: STAGE_TYPE_ID.load(Ordering::Acquire) };
+            let val = Box::into_raw(Box::new(v));
+            let mut set_args = XLA_FFI_State_Set_Args {
+                struct_size: size_of::<XLA_FFI_State_Set_Args>(),
+                extension_start: null_mut(),
+                ctx: f.ctx,
+                stage,
+                type_id: &raw mut tid,
+                state: val.cast(),
+            };
+            (*f.api).XLA_FFI_State_Set.unwrap()(&raw mut set_args)
+        }
+    }
+
+    unsafe extern "C" fn ffi_test_prepare(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        // SAFETY: delegates to `set_stage_int`.
+        unsafe { set_stage_int(frame, XLA_FFI_ExecutionStage_PREPARE, 7) }
+    }
+
+    unsafe extern "C" fn ffi_test_initialize(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        // SAFETY: delegates to `set_stage_int`.
+        unsafe { set_stage_int(frame, XLA_FFI_ExecutionStage_INITIALIZE, 3) }
+    }
+
+    unsafe extern "C" fn ffi_test_execute(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        // SAFETY: `frame`, `args`, `rets`, and `api` are valid during EXECUTE.
+        unsafe {
+            let f = &mut *frame;
+            assert_eq!(f.stage, XLA_FFI_ExecutionStage_EXECUTE);
+            let api = &*f.api;
+
+            let get_state = |stage: XLA_FFI_ExecutionStage, id: i64| -> *mut c_void {
+                let mut tid = XLA_FFI_TypeId { type_id: id };
+                let mut g = XLA_FFI_State_Get_Args {
+                    struct_size: size_of::<XLA_FFI_State_Get_Args>(),
+                    extension_start: null_mut(),
+                    ctx: f.ctx,
+                    stage,
+                    type_id: &raw mut tid,
+                    state: null_mut(),
+                };
+                assert!(api.XLA_FFI_State_Get.unwrap()(&raw mut g).is_null());
+                g.state
+            };
+            let inst = &*get_state(XLA_FFI_ExecutionStage_INSTANTIATE, INST_TYPE_ID.load(Ordering::Acquire))
+                .cast::<InstState>();
+            let prep = *get_state(XLA_FFI_ExecutionStage_PREPARE, STAGE_TYPE_ID.load(Ordering::Acquire)).cast::<i32>();
+            let init = *get_state(XLA_FFI_ExecutionStage_INITIALIZE, STAGE_TYPE_ID.load(Ordering::Acquire)).cast::<i32>();
+            assert_eq!((prep, init), (7, 3));
+
+            let mut utid = XLA_FFI_TypeId { type_id: USER_TYPE_ID.load(Ordering::Acquire) };
+            let mut uget = XLA_FFI_InvokeContext_Get_Args {
+                struct_size: size_of::<XLA_FFI_InvokeContext_Get_Args>(),
+                extension_start: null_mut(),
+                ctx: f.ctx,
+                type_id: &raw mut utid,
+                data: null_mut(),
+            };
+            assert!(api.XLA_FFI_InvokeContext_Get.unwrap()(&raw mut uget).is_null());
+            let mult = *uget.data.cast::<f32>();
+
+            let mut copt = XLA_FFI_CustomOptions_Get_Args {
+                struct_size: size_of::<XLA_FFI_CustomOptions_Get_Args>(),
+                extension_start: null_mut(),
+                ctx: f.ctx,
+                attrs: null(),
+            };
+            assert!(api.XLA_FFI_CustomOptions_Get.unwrap()(&raw mut copt).is_null());
+            let (_, p_boost) = attr_lookup(&*copt.attrs, "boost");
+            let boost = *(*p_boost.cast::<XLA_FFI_Scalar>()).value.cast::<i64>() as f32;
+
+            let mut ord_args = XLA_FFI_DeviceOrdinal_Get_Args {
+                struct_size: size_of::<XLA_FFI_DeviceOrdinal_Get_Args>(),
+                extension_start: null_mut(),
+                ctx: f.ctx,
+                device_ordinal: -1,
+            };
+            assert!(api.XLA_FFI_DeviceOrdinal_Get.unwrap()(&raw mut ord_args).is_null());
+            assert_eq!(ord_args.device_ordinal, 0);
+
+            assert_eq!((f.args.size, f.rets.size), (3, 3));
+            let arg_tok = &*(*f.args.args).cast::<XLA_FFI_Buffer>();
+            let arg_x = &*(*f.args.args.add(1)).cast::<XLA_FFI_Buffer>();
+            let arg_alias = &*(*f.args.args.add(2)).cast::<XLA_FFI_Buffer>();
+            let ret_tok = &*(*f.rets.rets).cast::<XLA_FFI_Buffer>();
+            let ret_y = &*(*f.rets.rets.add(1)).cast::<XLA_FFI_Buffer>();
+            let ret_alias = &*(*f.rets.rets.add(2)).cast::<XLA_FFI_Buffer>();
+            assert_eq!((arg_tok.dtype, ret_tok.dtype), (XLA_FFI_DataType_TOKEN, XLA_FFI_DataType_TOKEN));
+            assert_eq!(arg_alias.data, ret_alias.data, "output_operand_aliases must alias pointer");
+
+            let xs = slice::from_raw_parts(arg_x.data.cast::<f32>(), 4);
+            let ys = slice::from_raw_parts_mut(ret_y.data.cast::<f32>(), 4);
+            let aliased = slice::from_raw_parts_mut(ret_alias.data.cast::<f32>(), 4);
+            for i in 0..4 {
+                ys[i] = xs[i] * mult + inst.bias + inst.weights[i] + boost + (prep + init) as f32;
+                aliased[i] += 10.0;
+            }
+
+            // Exercise XLA_FFI_Future_Create + SetAvailable + frame.future handoff.
+            let mut fc = XLA_FFI_Future_Create_Args {
+                struct_size: size_of::<XLA_FFI_Future_Create_Args>(),
+                extension_start: null_mut(),
+                future: null_mut(),
+            };
+            assert!(api.XLA_FFI_Future_Create.unwrap()(&raw mut fc).is_null());
+            let mut fs = XLA_FFI_Future_SetAvailable_Args {
+                struct_size: size_of::<XLA_FFI_Future_SetAvailable_Args>(),
+                extension_start: null_mut(),
+                future: fc.future,
+            };
+            assert!(api.XLA_FFI_Future_SetAvailable.unwrap()(&raw mut fs).is_null());
+            f.future = fc.future;
+            null_mut()
+        }
+    }
+
+    unsafe extern "C" fn ffi_test_err(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        // SAFETY: `frame.api` is valid.
+        unsafe {
+            let mut e = XLA_FFI_Error_Create_Args {
+                struct_size: size_of::<XLA_FFI_Error_Create_Args>(),
+                extension_start: null_mut(),
+                message: c"bad ffi arg".as_ptr(),
+                errc: PJRT_Error_Code_INVALID_ARGUMENT,
+            };
+            (*(*frame).api).XLA_FFI_Error_Create.unwrap()(&raw mut e)
+        }
+    }
+
+    unsafe extern "C" fn ffi_test_side_effect(_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        SIDE_EFFECT_CALLS.fetch_add(1, Ordering::AcqRel);
+        null_mut()
+    }
+
+    unsafe extern "C" fn legacy_test_scale(
+        _stream: *mut c_void,
+        buffers: *mut *mut c_void,
+        opaque: *const c_char,
+        opaque_len: usize,
+    ) {
+        // SAFETY: test passes 2 `f32[4]` buffers and ASCII factor in `opaque`.
+        unsafe {
+            let factor: f32 = std::str::from_utf8(slice::from_raw_parts(opaque.cast::<u8>(), opaque_len))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let xs = slice::from_raw_parts((*buffers).cast::<f32>(), 4);
+            let ys = slice::from_raw_parts_mut((*buffers.add(1)).cast::<f32>(), 4);
+            for i in 0..4 {
+                ys[i] = xs[i] * factor;
+            }
+        }
+    }
+
+    // 1. Discover both extensions on `STREAM_API` and `PJRT_FFI_Extension` on `API`.
+    let (ffi_ext, gpu_ext) = unsafe {
+        let ffi_ptr = find_ext(API.0.extension_start, PJRT_Extension_Type_FFI);
+        assert!(!ffi_ptr.is_null());
+        let gpu_ptr = find_ext(STREAM_API.0.extension_start, PJRT_Extension_Type_Gpu_Custom_Call);
+        assert!(!gpu_ptr.is_null());
+        let g = &*gpu_ptr.cast::<PJRT_Gpu_Custom_Call>();
+        assert!(g.custom_call_handles_traits && g.custom_call_handles_record);
+        (&*ffi_ptr.cast::<PJRT_FFI_Extension>(), g)
+    };
+
+    // 2. Register FFI types (auto-assigned + explicit idempotent + mismatch refusal).
+    unsafe {
+        let mut reg_type = |name: &str, id: i64, deleter: Option<unsafe extern "C" fn(*mut c_void)>| {
+            let mut info = PJRT_FFI_Type_Info { deleter, serialize: None, deserialize: None };
+            let mut a = PJRT_FFI_Type_Register_Args {
+                struct_size: size_of::<PJRT_FFI_Type_Register_Args>(),
+                extension_start: null_mut(),
+                type_name: name.as_ptr().cast(),
+                type_name_size: name.len(),
+                type_id: id,
+                type_info: &raw mut info,
+            };
+            let res = outcome(ffi_ext.type_register.unwrap()(&raw mut a));
+            (a.type_id, res)
+        };
+        let (inst_id, res) = reg_type("rime_test_inst_state_v1", 0, Some(inst_deleter));
+        assert_eq!(res, Ok(()));
+        assert!(inst_id > 0);
+        INST_TYPE_ID.store(inst_id, Ordering::Release);
+        // Same name + same ID succeeds idempotently; conflicting ID fails cleanly.
+        assert_eq!(reg_type("rime_test_inst_state_v1", inst_id, Some(inst_deleter)).1, Ok(()));
+        assert!(reg_type("rime_test_inst_state_v1", inst_id + 99, Some(inst_deleter)).1.is_err());
+
+        let (stage_id, res) = reg_type("rime_test_stage_state_v1", 0, Some(stage_deleter));
+        assert_eq!(res, Ok(()));
+        STAGE_TYPE_ID.store(stage_id, Ordering::Release);
+
+        let (user_id, res) = reg_type("rime_test_user_data_v1", 0, None);
+        assert_eq!(res, Ok(()));
+        USER_TYPE_ID.store(user_id, Ordering::Release);
+
+        // Register full multi-stage typed bundle via PJRT_Gpu_Custom_Call (api_version=1).
+        let target = "rime_test_ffi_full";
+        let mut reg_full = PJRT_Gpu_Register_Custom_Call_Args {
+            struct_size: size_of::<PJRT_Gpu_Register_Custom_Call_Args>(),
+            function_name: target.as_ptr().cast(),
+            function_name_size: target.len(),
+            api_version: 1,
+            handler_instantiate: ffi_test_instantiate as *mut c_void,
+            handler_prepare: ffi_test_prepare as *mut c_void,
+            handler_initialize: ffi_test_initialize as *mut c_void,
+            handler_execute: ffi_test_execute as *mut c_void,
+            traits: PJRT_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE as u32,
+            handler_record: null_mut(),
+        };
+        assert_eq!(outcome(gpu_ext.custom_call.unwrap()(&raw mut reg_full)), Ok(()));
+
+        // Register error + side-effect handlers via PJRT_FFI_Extension::register_handler.
+        for (name, func) in [
+            ("rime_test_ffi_err", ffi_test_err as *mut c_void),
+            ("rime_test_ffi_side_effect", ffi_test_side_effect as *mut c_void),
+        ] {
+            let mut rh = PJRT_FFI_Register_Handler_Args {
+                struct_size: size_of::<PJRT_FFI_Register_Handler_Args>(),
+                target_name: name.as_ptr().cast(),
+                target_name_size: name.len(),
+                handler: func,
+                platform_name: b"HOST".as_ptr().cast(),
+                platform_name_size: 4,
+                traits: 0,
+            };
+            assert_eq!(outcome(ffi_ext.register_handler.unwrap()(&raw mut rh)), Ok(()));
+        }
+
+        // Register legacy untyped handler via PJRT_Gpu_Custom_Call (api_version=0).
+        let leg = "rime_test_legacy_scale";
+        let mut reg_leg = PJRT_Gpu_Register_Custom_Call_Args {
+            struct_size: offset_of!(PJRT_Gpu_Register_Custom_Call_Args, handler_execute) + size_of::<*mut c_void>(),
+            function_name: leg.as_ptr().cast(),
+            function_name_size: leg.len(),
+            api_version: 0,
+            handler_instantiate: null_mut(),
+            handler_prepare: null_mut(),
+            handler_initialize: null_mut(),
+            handler_execute: legacy_test_scale as *mut c_void,
+            traits: 0,
+            handler_record: null_mut(),
+        };
+        assert_eq!(outcome(gpu_ext.custom_call.unwrap()(&raw mut reg_leg)), Ok(()));
+    }
+
+    // 3. Compile, execute (with ExecuteContext user data + custom_options), serialize/deserialize,
+    //    and verify state deleters fire on executable destruction.
+    let client = open();
+    let mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>, tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>)}> ({
+      ^bb0(%x: tensor<4xf32>, %a: tensor<4xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %r:3 = "stablehlo.custom_call"(%t0, %x, %a) <{
+          api_version = 4 : i32,
+          call_target_name = "rime_test_ffi_full",
+          has_side_effect = false,
+          operand_layouts = [dense<> : tensor<0xindex>, dense<[0]> : tensor<1xindex>, dense<[0]> : tensor<1xindex>],
+          result_layouts = [dense<> : tensor<0xindex>, dense<[0]> : tensor<1xindex>, dense<[0]> : tensor<1xindex>],
+          output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 2, operand_tuple_indices = []>],
+          backend_config = {
+            flag = true,
+            nested = {offset = 2 : i64},
+            scale = 1.5 : f64,
+            tag = "ok",
+            weights = array<f32: 0.25, 0.5, 0.75, 1.0>
+          }
+        }> : (!stablehlo.token, tensor<4xf32>, tensor<4xf32>) -> (!stablehlo.token, tensor<4xf32>, tensor<4xf32>)
+        "stablehlo.custom_call"() <{
+          api_version = 4 : i32,
+          call_target_name = "rime_test_ffi_side_effect",
+          has_side_effect = true
+        }> : () -> ()
+        %s = "stablehlo.custom_call"(%r#1) <{
+          api_version = 1 : i32,
+          call_target_name = "rime_test_legacy_scale",
+          backend_config = "2.0"
+        }> : (tensor<4xf32>) -> tensor<4xf32>
+        "func.return"(%s, %r#2) : (tensor<4xf32>, tensor<4xf32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+
+    let mut prog = mlir_program(mlir);
+    let loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw mut prog })).executable;
+    let exec_handle = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args {
+        loaded_executable: loaded,
+    }))
+    .executable;
+    let ser = get!(Executable_Serialize(PJRT_Executable_Serialize_Args { executable: exec_handle }));
+    let ser_bytes = list(ser.serialized_bytes.cast::<u8>(), ser.serialized_bytes_size).to_vec();
+    unsafe { ser.serialized_executable_deleter.unwrap()(ser.serialized_executable) };
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exec_handle }));
+
+    let reloaded = get!(Executable_DeserializeAndLoad(PJRT_Executable_DeserializeAndLoad_Args {
+        client,
+        serialized_executable: ser_bytes.as_ptr().cast(),
+        serialized_executable_size: ser_bytes.len(),
+    }))
+    .loaded_executable;
+
+    let ctx = get!(ExecuteContext_Create(PJRT_ExecuteContext_Create_Args {})).context;
+    let mut mult_val = 2.0f32;
+    unsafe {
+        let mut add = PJRT_FFI_UserData_Add_Args {
+            struct_size: size_of::<PJRT_FFI_UserData_Add_Args>(),
+            extension_start: null_mut(),
+            context: ctx,
+            user_data: PJRT_FFI_UserData {
+                type_id: USER_TYPE_ID.load(Ordering::Acquire),
+                data: (&raw mut mult_val).cast(),
+            },
+        };
+        assert_eq!(outcome(ffi_ext.user_data_add.unwrap()(&raw mut add)), Ok(()));
+        // Duplicate user_data insertion fails with AlreadyExists.
+        assert_eq!(outcome(ffi_ext.user_data_add.unwrap()(&raw mut add)).unwrap_err().0, PJRT_Error_Code_ALREADY_EXISTS);
+    }
+
+    let boost_opt = int_opt("boost", 5);
+    let x_buf = buffer(client, &[1.0, 2.0, 3.0, 4.0], &[4], &[]);
+    let a_buf = buffer(client, &[10.0, 20.0, 30.0, 40.0], &[4], &[]);
+    for exe in [loaded, reloaded] {
+        let arg_arr = [x_buf, a_buf];
+        let arg_list = arg_arr.as_ptr();
+        let mut out_arr = [null_mut(); 2];
+        let mut out_list = out_arr.as_mut_ptr();
+        let mut done: *mut PJRT_Event = null_mut();
+        let mut opts: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+        opts.struct_size = size_of::<PJRT_ExecuteOptions>();
+        opts.context = ctx;
+        opts.custom_options = &raw const boost_opt;
+        opts.num_custom_options = 1;
+        get!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+            executable: exe,
+            options: &raw mut opts,
+            argument_lists: &raw const arg_list,
+            num_devices: 1,
+            num_args: 2,
+            output_lists: &raw mut out_list,
+            device_complete_events: &raw mut done,
+        }));
+        get!(Event_Await(PJRT_Event_Await_Args { event: done }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: done }));
+        // y[i] = 2 * (x[i]*2 + 3.5 + weights[i] + 5 + 10) = 2 * (2*x[i] + 18.5 + weights[i])
+        assert_eq!(values(out_arr[0]), [41.5, 46.0, 50.5, 55.0]);
+        assert_eq!(values(out_arr[1]), [20.0, 30.0, 40.0, 50.0]);
+        // Input `a_buf` was NOT donated by caller, so its original bytes stayed intact.
+        assert_eq!(values(a_buf), [10.0, 20.0, 30.0, 40.0]);
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: out_arr[0] }));
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: out_arr[1] }));
+    }
+    assert_eq!(SIDE_EFFECT_CALLS.load(Ordering::Acquire), 2);
+    assert_eq!(STAGE_DELETER_CALLS.load(Ordering::Acquire), 4);
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: reloaded }));
+    assert_eq!(INST_DELETER_CALLS.load(Ordering::Acquire), 2);
+
+    // 4. Lossless FFI error code + message propagation.
+    let err_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+      ^bb0(%x: tensor<4xf32>):
+        %y = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_test_ffi_err"}> : (tensor<4xf32>) -> tensor<4xf32>
+        "func.return"(%y) : (tensor<4xf32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let mut err_prog = mlir_program(err_mlir);
+    let err_exe = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw mut err_prog })).executable;
+    let arg_list = &raw const x_buf;
+    let mut out_buf: *mut PJRT_Buffer = null_mut();
+    let mut out_list = &raw mut out_buf;
+    let mut opts: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+    opts.struct_size = size_of::<PJRT_ExecuteOptions>();
+    let (_, exec_err) = ask!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: err_exe,
+        options: &raw mut opts,
+        argument_lists: &raw const arg_list,
+        num_devices: 1,
+        num_args: 1,
+        output_lists: &raw mut out_list,
+    }));
+    let (err_code, err_msg) = exec_err.unwrap_err();
+    assert_eq!(err_code, PJRT_Error_Code_INVALID_ARGUMENT);
+    assert!(err_msg.contains("bad ffi arg"), "{err_msg}");
+
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: err_exe }));
+    get!(ExecuteContext_Destroy(PJRT_ExecuteContext_Destroy_Args { context: ctx }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: x_buf }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: a_buf }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}

@@ -28,6 +28,10 @@ pub trait Backend: Send + Sync {
     }
     /// How much of `device`'s memory is held, where its backend can say.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
+    /// Resets peak memory statistics for `device` to current live usage, where supported.
+    fn clear_memory_stats(&self, _device: i64) -> Result<(), Error> {
+        Err(Error::unimplemented("clearing memory statistics of this device"))
+    }
     /// `bytes` bytes of `device`'s memory `space`, holding anything.
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
     /// Allocates memory on `device` in `space` initialized with `bytes`, returning both memory
@@ -144,6 +148,8 @@ pub struct Run {
     pub after: Vec<Event>,
     /// What the program's transfers go to, where it has any.
     pub transfers: Option<Arc<dyn Transfers>>,
+    /// Per-execution opaque FFI context (user data & custom options), where provided.
+    pub context: Option<Arc<crate::ffi::ExecutionContext>>,
 }
 
 /// What a program on one device sends to the host and receives from there, by channel
@@ -434,6 +440,12 @@ impl Client {
         Buffer::holding(&self.backend, (device, space), shape, bytes)
     }
 
+    /// An uninitialized tensor of `shape` in `device`'s memory `space`.
+    pub fn uninitialized(&self, device: i64, space: Space, shape: Shape) -> Result<Buffer, Error> {
+        let memory = self.backend.allocate(device, space, shape.bytes())?;
+        Ok(Buffer::new(&self.backend, shape, (device, space), memory, Event::over(Ok(()))))
+    }
+
     /// A tensor of `shape` in `device`'s memory `space` from `address` on, by rows, which another owns: see
     /// [`Backend::view`].
     pub fn view(
@@ -587,6 +599,28 @@ impl Buffer {
         let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready)?;
         Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
     }
+
+    /// Metadata-only zero-copy bitcast to `shape` (exact same on-device byte size), donating this
+    /// buffer and transferring ownership of its underlying memory to the returned buffer.
+    pub fn bitcast(&self, shape: Shape) -> Result<Self, Error> {
+        if shape.bytes() != self.shape.bytes() {
+            return Err(Error::invalid(format!(
+                "cannot bitcast buffer of {} bytes to {:?} ({} bytes)",
+                self.shape.bytes(),
+                shape,
+                shape.bytes()
+            )));
+        }
+        let mut memory = self.memory.write().unwrap_or_else(PoisonError::into_inner);
+        let holds = lock(&self.holds);
+        if !holds.external.is_empty() {
+            return Err(Error::invalid("cannot bitcast a buffer while something outside holds its memory"));
+        }
+        let handed = memory.take().ok_or_else(deleted)?;
+        drop(holds);
+        drop(memory);
+        Ok(Self::new(&self.backend, shape, (self.device, self.space), handed, self.ready.clone()))
+    }
 }
 
 /// The devices in `available` that a program for `count` runs on: those `asked` for, or the first `count`.
@@ -724,13 +758,18 @@ impl Executable {
         keep: &[i64],
         transfers: &[Arc<dyn Transfers>],
     ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
-        self.execute_with(self.begin(0), args, keep, transfers)
+        self.execute_with(self.begin(0), args, keep, transfers, None)
     }
 
     pub(crate) fn begin(&self, launch_id: i32) -> Invocation { self.team.begin(launch_id) }
 
     pub(crate) fn execute_with(
-        &self, invocation: Invocation, args: &[&Buffer], keep: &[i64], transfers: &[Arc<dyn Transfers>],
+        &self,
+        invocation: Invocation,
+        args: &[&Buffer],
+        keep: &[i64],
+        transfers: &[Arc<dyn Transfers>],
+        context: Option<Arc<crate::ffi::ExecutionContext>>,
     ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
         let backend = self
             .backend
@@ -790,6 +829,7 @@ impl Executable {
         let place = |nth: usize| std::ptr::from_ref(args[nth]).addr();
         let mut order: Vec<usize> = (0..args.len()).collect();
         order.sort_by_key(|nth| place(*nth));
+        let has_external = has_custom_call(&self.compiled.steps);
         let (mut reading, mut taking) = (Vec::new(), Vec::new());
         let mut leases = Vec::new();
         let mut slots: Vec<Option<Arc<dyn Memory>>> = vec![None; args.len()];
@@ -813,7 +853,7 @@ impl Executable {
             } else {
                 let memory = args[nth].memory.read().unwrap_or_else(PoisonError::into_inner);
                 let of = memory.clone();
-                if transfers.is_empty() && !invocation.distributed() {
+                if transfers.is_empty() && !has_external && !invocation.distributed() {
                     reading.push(memory);
                 } else {
                     let holds = &args[nth].holds;
@@ -862,7 +902,7 @@ impl Executable {
                 })
                 .collect();
             let transfers = transfers.get(nth).cloned();
-            runs.push(Run { inputs: dev_inputs, outputs, after, transfers });
+            runs.push(Run { inputs: dev_inputs, outputs, after, transfers, context: context.clone() });
         }
         let outputs: Vec<Vec<Arc<dyn Memory>>> = runs.iter().map(|run| run.outputs.clone()).collect();
         // Whatever comes of the run, there is no telling what they hold after it.
@@ -879,6 +919,15 @@ impl Executable {
         });
         Ok(results.collect())
     }
+}
+
+/// Whether `steps` (or any nested loop) contains an external custom call that may invoke host code.
+fn has_custom_call(steps: &[crate::compile::Step]) -> bool {
+    steps.iter().any(|step| match &step.action {
+        crate::compile::Action::CustomCall(_) => true,
+        crate::compile::Action::Loop { steps, .. } => has_custom_call(steps),
+        _ => false,
+    })
 }
 
 /// Copies a tensor between row-major order and any other: `strides` are the bytes from each element to the next along

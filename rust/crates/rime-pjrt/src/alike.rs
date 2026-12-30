@@ -97,7 +97,7 @@ impl Alike<'_> {
                 Doing::Node(node) => self.node(node, reads),
                 Doing::Loops(_) | Doing::Phases(_) | Doing::Sort(_) | Doing::Zero => vec![self.of(reads); writes.len()],
                 // The host may give each device something else.
-                Doing::Transfer { .. } => vec![(0..self.devices).collect(); writes.len()],
+                Doing::Transfer { .. } | Doing::CustomCall(_) => vec![(0..self.devices).collect(); writes.len()],
                 // Threads of a kernel may add up floats in any order.
                 Doing::Kernel(_) => vec![(0..self.devices).collect(); writes.len()],
                 Doing::Exchange(what) => {

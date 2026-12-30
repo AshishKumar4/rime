@@ -55,16 +55,29 @@ pub(crate) fn literal(literal: &Literal, shape: &Shape) -> Result<Vec<u8>, Error
 pub(crate) fn node(
     program: &Program,
     node: &Node,
+    ins: Vec<Bytes>,
+    peers: &dyn Peers,
+    transfers: Option<&dyn Transfers>,
+) -> Result<Vec<Bytes>, Error> {
+    node_with_context(program, node, ins, peers, transfers, None)
+}
+
+/// Computes one operation of `program`, forwarding an optional FFI execution context to any nested
+/// [`Op::CustomCall`].
+pub(crate) fn node_with_context(
+    program: &Program,
+    node: &Node,
     mut ins: Vec<Bytes>,
     peers: &dyn Peers,
     transfers: Option<&dyn Transfers>,
+    context: Option<&crate::ffi::ExecutionContext>,
 ) -> Result<Vec<Bytes>, Error> {
     let captured = ins.split_off(node.operands.len());
     let around: HashMap<Value, Bytes> = node.captures.iter().copied().zip(captured).collect();
     // Each body can use the values of those around it, which are the frames below its own.
     let mut frames = Vec::new();
     // What the last frame to end was for.
-    let mut done = match enter(program, node, ins, peers, transfers)? {
+    let mut done = match enter(program, node, ins, peers, transfers, context)? {
         Entered::Done(results) => return Ok(results),
         Entered::Inside(frame) => {
             frames.push(frame);
@@ -78,7 +91,7 @@ pub(crate) fn node(
             frame.at += 1;
         }
         if let Some(node) = body.nodes.get(frame.at) {
-            match enter(program, node, get(&frames, &around, &node.operands)?, peers, transfers)? {
+            match enter(program, node, get(&frames, &around, &node.operands)?, peers, transfers, context)? {
                 Entered::Done(results) => done = Some(results),
                 Entered::Inside(frame) => frames.push(frame),
             }
@@ -181,13 +194,26 @@ pub(crate) fn transfer(
 }
 
 fn enter(
-    program: &Program, node: &Node, ins: Vec<Bytes>, peers: &dyn Peers, transfers: Option<&dyn Transfers>,
+    program: &Program,
+    node: &Node,
+    ins: Vec<Bytes>,
+    peers: &dyn Peers,
+    transfers: Option<&dyn Transfers>,
+    context: Option<&crate::ffi::ExecutionContext>,
 ) -> Result<Entered, Error> {
     let (body, args, then) = match &node.op {
         Op::Send { channel } | Op::Recv { channel } => {
             let sizes = node.results.iter().map(|id| program.values[*id].bytes());
             let to_host = matches!(node.op, Op::Send { .. });
             return transfer(transfers, *channel, to_host, &ins, sizes).map(Entered::Done);
+        }
+        Op::CustomCall(call) => {
+            let operand_shapes: Vec<Shape> = node.operands.iter().map(|&v| program.values[v].clone()).collect();
+            let result_shapes: Vec<Shape> = node.results.iter().map(|&v| program.values[v].clone()).collect();
+            let instance = crate::ffi::instantiate(call, &operand_shapes, &result_shapes, false)?;
+            let slices: Vec<&[u8]> = ins.iter().map(|b| &b[..]).collect();
+            let out = instance.execute_host(peers.own() as i32, 0, &slices, &call.aliases, context)?;
+            return Ok(Entered::Done(out.into_iter().map(Rc::new).collect()));
         }
         Op::Call { function } | Op::Composite(Composite { function, .. }) => {
             (program.functions[*function].body, ins, Then::Return)

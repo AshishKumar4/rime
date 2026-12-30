@@ -67,6 +67,6 @@ pub use gpu::{
 pub use graph::{Cancellation, Graph, Host, Rendezvous, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
-pub use step::{Index, Ragged, Step, Value};
+pub use step::{ExternalCall, ExternalContext, Index, Ragged, Step, Value};
 pub use stream::{Marker, Stream};
 pub use tensor::{PinnedReadLease, Tensor};

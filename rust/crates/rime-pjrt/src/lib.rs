@@ -49,7 +49,7 @@ mod simplify;
 mod spaces;
 pub mod sharding;
 
-pub use abi::{Api, Plugin, TopologyInfo, Value, api, free_memory_plan_bytes, layout, memory_plan_bytes};
+pub use abi::{Api, Plugin, TopologyInfo, Value, api, ffi, free_memory_plan_bytes, layout, memory_plan_bytes};
 
 /// Exports the native `rime_pjrt_memory_plan_bytes` / `rime_pjrt_free_memory_plan_bytes` C-ABI
 /// hooks from a PJRT plugin cdylib so `rime.memory_plan` fetches compact binary plans on demand
