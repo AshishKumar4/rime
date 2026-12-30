@@ -478,6 +478,44 @@ pub(crate) fn emit_vec_store_b32(
     }
 }
 
+/// Row-kernel hook evaluation site: role, coordinate/shape registers, and rounding mode.
+#[derive(Clone, Copy)]
+pub(crate) struct RowHookSite<'a> {
+    pub role: RowHookRole,
+    pub row: &'a str,
+    pub col: &'a str,
+    pub rows: &'a str,
+    pub cols: &'a str,
+    pub accurate: bool,
+}
+
+impl<'a> RowHookSite<'a> {
+    pub(crate) const fn standard(role: RowHookRole, col: &'a str, accurate: bool) -> Self {
+        Self { role, row: "%r_row", col, rows: "%r_rows", cols: "%r_cols", accurate }
+    }
+
+    fn side_regs(self, program: &Program) -> Vec<String> {
+        let (_, reg_prefix) = self.role.prefixes();
+        (0..program.sides().len()).map(|i| format!("{reg_prefix}{i}")).collect()
+    }
+
+    fn to_site<'b>(self, lanes: &'b [&'b str], sides: &'b [&'b str]) -> Site<'b>
+    where
+        'a: 'b,
+    {
+        Site {
+            lanes,
+            row: self.row,
+            col: self.col,
+            group: None,
+            rows: self.rows,
+            cols: self.cols,
+            sides,
+            accurate: self.accurate,
+        }
+    }
+}
+
 /// Runs `program` at `(row, col)` over `[rows, cols]` with `lanes`, returning each output's FP32
 /// (or predicate) register name.
 #[allow(clippy::too_many_arguments)]
@@ -485,44 +523,25 @@ pub(crate) fn emit_program_at(
     body: &mut Vec<String>, program: &Program, role: RowHookRole, lanes: &[&str],
     row: &str, col: &str, rows: &str, cols: &str, accurate: bool,
 ) -> Vec<String> {
-    emit_program_where_preloaded(
-        body, program, role, lanes, row, col, rows, cols, accurate, |_| true, &[], 0,
-    )
+    let site = RowHookSite { role, row, col, rows, cols, accurate };
+    emit_program_where_preloaded(body, program, site, lanes, |_| true, &[], 0)
 }
 
-/// Runs the subset of `program` nodes selected by `wanted` at `(row, col)` over `[rows, cols]`,
-/// reading any sides in `preloaded` from `%hkv*`/`%hkvp*` at `elem_idx`.
-#[allow(clippy::too_many_arguments)]
+/// Runs the subset of `program` nodes selected by `wanted` at `site`, reading any sides in
+/// `preloaded` from `%hkv*`/`%hkvp*` at `elem_idx`.
 pub(crate) fn emit_program_where_preloaded(
     body: &mut Vec<String>,
     program: &Program,
-    role: RowHookRole,
+    site: RowHookSite<'_>,
     lanes: &[&str],
-    row: &str,
-    col: &str,
-    rows: &str,
-    cols: &str,
-    accurate: bool,
     wanted: impl Fn(usize) -> bool,
     preloaded: &[(u8, u32)],
     elem_idx: u32,
 ) -> Vec<String> {
-    let (_, reg_prefix) = role.prefixes();
-    let side_regs: Vec<String> = (0..program.sides().len())
-        .map(|i| format!("{reg_prefix}{i}"))
-        .collect();
+    let side_regs = site.side_regs(program);
     let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
-    let site = Site {
-        lanes,
-        row,
-        col,
-        group: None,
-        rows,
-        cols,
-        sides: &side_refs,
-        accurate,
-    };
-    match emit_where_preloaded(body, program, &site, wanted, preloaded, elem_idx) {
+    let hook_site = site.to_site(lanes, &side_refs);
+    match emit_where_preloaded(body, program, &hook_site, wanted, preloaded, elem_idx) {
         Ok(outputs) => outputs,
         Err(err) => {
             defect(body, &err.to_string());
@@ -531,40 +550,44 @@ pub(crate) fn emit_program_where_preloaded(
     }
 }
 
-/// Emits 128-bit vector loads for all `preloaded` column-contiguous sides of `program` at
-/// `(row, col)` over `[rows, cols]`.
-#[allow(clippy::too_many_arguments)]
+/// Emits 128-bit vector loads for all `preloaded` column-contiguous sides of `program` at `site`
+/// whose hardware vector (`16 / side.dtype.bytes()`) starts at `elem_idx`.
 pub(crate) fn emit_load_row_col_vector_sides(
     body: &mut Vec<String>,
     program: &Program,
-    role: RowHookRole,
-    row: &str,
-    col: &str,
-    rows: &str,
-    cols: &str,
-    accurate: bool,
+    site: RowHookSite<'_>,
     preloaded: &[(u8, u32)],
-    length: u32,
+    elem_idx: u32,
     tag: &str,
 ) {
-    let (_, reg_prefix) = role.prefixes();
-    let side_regs: Vec<String> = (0..program.sides().len())
-        .map(|i| format!("{reg_prefix}{i}"))
-        .collect();
-    let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
-    let site = Site {
-        lanes: &[],
-        row,
-        col,
-        group: None,
-        rows,
-        cols,
-        sides: &side_refs,
-        accurate,
-    };
-    for &(side, base_slot) in preloaded {
-        emit_load_col_side_vec(body, program, &site, side, length, base_slot, tag);
+    if preloaded.is_empty() {
+        return;
     }
+    let side_regs = site.side_regs(program);
+    let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
+    let hook_site = site.to_site(&[], &side_refs);
+    for &(side, base_slot) in preloaded {
+        let length = 16 / program.sides()[usize::from(side)].dtype.bytes();
+        if elem_idx.is_multiple_of(length) {
+            let step_tag = format!("{tag}_{elem_idx}");
+            emit_load_col_side_vec(body, program, &hook_site, side, length, base_slot, &step_tag);
+        }
+    }
+}
+
+/// Loads any vector-aligned side chunks starting at `elem_idx` and evaluates `program` at `site`
+/// using those preloaded registers.
+pub(crate) fn emit_program_preloaded_at(
+    body: &mut Vec<String>,
+    program: &Program,
+    site: RowHookSite<'_>,
+    lanes: &[&str],
+    preloaded: &[(u8, u32)],
+    elem_idx: u32,
+    tag: &str,
+) -> Vec<String> {
+    emit_load_row_col_vector_sides(body, program, site, preloaded, elem_idx, tag);
+    emit_program_where_preloaded(body, program, site, lanes, |_| true, preloaded, elem_idx)
 }
 
 /// Stores `value` as `dtype` to extra output `out_idx` at `(row, col)` in a `[_, cols]` buffer.

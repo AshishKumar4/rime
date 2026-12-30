@@ -6,6 +6,7 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::hooks::emit::col_vector_sides;
 use crate::codegen::hooks::{Extent, Kind, Program};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
@@ -14,8 +15,8 @@ use crate::codegen::ir::{
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    RowAbiTables, RowHookRole, check_param_budget, declare_sides, emit_load_side_ptrs,
-    emit_program_at, hooks_symbol_tag, validate_row_program,
+    RowAbiTables, RowHookRole, RowHookSite, check_param_budget, declare_sides, emit_load_side_ptrs,
+    emit_program_at, emit_program_preloaded_at, hooks_symbol_tag, validate_row_program,
 };
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, GateActivation,
@@ -1972,6 +1973,8 @@ fn emit_block_quantize_per_row_46_ptx(
         if parts > 1 {
             body.push(format!("mul.wide.u32 %rd_pstep, %r_cols, {elem_bytes};"));
         }
+        let pro_vec_sides = col_vector_sides(prog, 8);
+        let pro_site = RowHookSite::standard(RowHookRole::Formed, "%r_fcol", spec.accurate);
         for half in 0..2usize {
             let base = half * 8;
             let half_off = half * 8 * (elem_bytes as usize);
@@ -2030,16 +2033,8 @@ fn emit_block_quantize_per_row_46_ptx(
                         emit_round_to_io_f32(&mut body, lreg, rt);
                     }
                 }
-                let outs = emit_program_at(
-                    &mut body,
-                    prog,
-                    RowHookRole::Formed,
-                    &lane_regs[..parts as usize],
-                    "%r_row",
-                    "%r_fcol",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
+                let outs = emit_program_preloaded_at(
+                    &mut body, prog, pro_site, &lane_regs[..parts as usize], &pro_vec_sides, i as u32, &format!("BQF{half}"),
                 );
                 if let Some(out_reg) = outs.first() {
                     crate::codegen::hooks::emit::emit_round(

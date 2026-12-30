@@ -2042,6 +2042,17 @@ fn build_family_plan(
                         }
                         split_cands
                     };
+                    let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, cost_surface: AttentionCostSurface| {
+                        if matches!(
+                            products_facts(facts, dtype).family,
+                            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::AmpereAdaMmaSync
+                        ) && !cost_surface.has_spans
+                        {
+                            attention_analytic_seconds_with_grid(r, p, grid_z, cost_surface, &facts)
+                        } else {
+                            attention_plan_seconds_with_surface(r, p, grid_z, cost_surface, &facts)
+                        }
+                    };
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
                         let pass_req = make_plan_req(pass_dir, pass_surface, pass_makes, pinned);
                         let split_cands = bwd_split_cands(pass_dir, pass_surface, pass_makes, pinned, &pass_req);
@@ -2102,13 +2113,7 @@ fn build_family_plan(
                                 admit_for(cand_surface),
                             ) {
                                 Ok((req_ok, plan_ok)) => {
-                                    let secs = match attention_plan_seconds_with_surface(
-                                        &req_ok,
-                                        &plan_ok,
-                                        grid_z,
-                                        cost_surface,
-                                        &facts,
-                                    ) {
+                                    let secs = match score_bwd_candidate(&req_ok, &plan_ok, cost_surface) {
                                         Ok(Some(secs)) => secs,
                                         Ok(None) => {
                                             if first_err.is_none() {
@@ -2262,6 +2267,7 @@ fn build_family_plan(
                             let pair_swizzle = req_swizzle.unwrap_or(SwizzleMode::B128);
                             let mut best_pair: Option<(f64, u32, AttentionLaunchPlan)> = None;
                             for &st in &[2u32, 1u32] {
+                                let mut legalized_st = false;
                                 for &s in &pair_splits {
                                     let cand_surface = AttentionSurface {
                                         gqa_splits: if s > 1 { s } else { 0 },
@@ -2282,6 +2288,7 @@ fn build_family_plan(
                                             return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
                                         }
                                     };
+                                    legalized_st = true;
                                     let pair_plan = planned.to_launch_plan();
                                     let pair_req = AttentionPlanRequest {
                                         requested_block_q: pair_plan.block_q,
@@ -2290,16 +2297,15 @@ fn build_family_plan(
                                         ..base_pair_req
                                     };
                                     let cost_surface = AttentionCostSurface::from_surface(&cand_surface, dtype, s);
-                                    if let Ok(Some(secs)) = attention_plan_seconds_with_surface(
-                                        &pair_req,
-                                        &pair_plan,
-                                        grid_z,
-                                        cost_surface,
-                                        &facts,
-                                    ) && best_pair.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
+                                    if let Ok(Some(secs)) = score_bwd_candidate(&pair_req, &pair_plan, cost_surface)
+                                        && best_pair.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
                                     {
                                         best_pair = Some((secs, if s > 1 { s } else { 0 }, pair_plan));
                                     }
+                                }
+                                // Keep the deepest legal pair stage (`st=2` at `D=128`, `st=1` only when `st=2` does not fit at `D=256`).
+                                if legalized_st {
+                                    break;
                                 }
                             }
                             best_pair
@@ -2313,13 +2319,8 @@ fn build_family_plan(
                         }
                         let base_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
                         let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
-                            match attention_plan_seconds_with_surface(
-                                r,
-                                p,
-                                grid_z,
-                                AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface },
-                                &facts,
-                            ) {
+                            let surf = AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface };
+                            match score_bwd_candidate(r, p, surf) {
                                 Ok(Some(secs)) => Ok(secs),
                                 Ok(None) => Err(format!("Stage 4 prefill attention planner declined: unpriced {label}")),
                                 Err(err) => Err(format!("Stage 4 prefill attention planner declined: {err:?}")),
@@ -5558,7 +5559,7 @@ mod tests {
             else {
                 panic!("expected Attention plan");
             };
-            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (128, 128, 1, 1, false) };
+            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (64, 128, 3, 1, false) };
             assert_eq!(
                 (abq, abkv, ast, actas, acg2),
                 want_auto,
@@ -6609,7 +6610,7 @@ mod tests {
 
     #[test]
     fn stage4_attention_sparse_gqa_packing_and_blackwell_pair_fwd_select_and_compile() {
-        let b300 = target(10, 3, true, 232_448, 148);
+        let b300 = DeviceTarget { sm_count: 148, ..target(10, 3, true, 232_448, 8) };
         let (b, s, hq, hkv, d) = (1u64, 4096u64, 32u64, 4u64, 256u64);
         let words = s.div_ceil(32);
         let run_case = |dir: &str, extra_attrs: &[(&str, AttrValue)], ops: Vec<TensorDesc>, res: Vec<TensorDesc>| {
@@ -6821,12 +6822,19 @@ mod tests {
                         scratch_dir: None,
                     })
                     .unwrap();
+                    if gpu == "B300" && d == 64 {
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d64 bwd must select 512t Tcgen05KeysFirst");
+                    }
                     if gpu == "B300" && d == 128 {
-                        let bsmem = comp.launches.last().unwrap().shared_memory_bytes;
-                        assert_eq!(bsmem, 230_400, "B300 {b}x{s} d128 bwd must emit 230,400 B overlapped ring");
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t Tcgen05KeysFirst");
+                        assert_eq!(bl.shared_memory_bytes, 231_424, "B300 {b}x{s} d128 bwd must emit 231,424 B Tcgen05KeysFirst st=3 ring");
                     }
                     if gpu == "B300" && d == 256 {
-                        assert_eq!(comp.launches.last().unwrap().cluster_dims, [2, 1, 1], "B300 {b}x{s} d256 bwd must use pair_bwd");
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.cluster_dims, [2, 1, 1], "B300 {b}x{s} d256 bwd must use pair_bwd");
+                        assert_eq!(bl.block_dims, [384, 1, 1], "B300 {b}x{s} d256 pair_bwd must use 384t 3-WG warp specialization");
                     }
                 }
             }
