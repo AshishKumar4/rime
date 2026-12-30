@@ -6,16 +6,17 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::Extent;
+use crate::codegen::hooks::emit::col_vector_sides;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    CollapsedHookOut, CollapsedHooks, RowAbiTables, RowHookRole, check_param_budget,
+    CollapsedHookOut, CollapsedHooks, RowAbiTables, RowHookRole, RowHookSite, check_param_budget,
     declare_collapsed_cotangent_outputs, declare_formed_sides_anchoring_cols, declare_sides,
-    emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at, emit_store_parted_output,
-    emit_store_row_output, emit_store_rowsum_output, hooks_symbol_tag_with_epilogue,
-    validate_collapsed_hooks,
+    emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at, emit_program_preloaded_at,
+    emit_store_parted_output, emit_store_row_output, emit_store_rowsum_output,
+    hooks_symbol_tag_with_epilogue, validate_collapsed_hooks,
 };
 use crate::codegen::rows::plan::{
     GateActivation, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec,
@@ -1172,23 +1173,15 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
     let vec_bwd_fast = spec.backward && vlen_bwd > 1;
     let vec_align = |elems: usize, bytes: u32| ((elems as u32) * bytes).min(16);
     let emit_vec_formed_collapse =
-        |body: &mut Vec<String>, fp: &crate::codegen::hooks::Program, dst_x: &[&str], save_streams: bool| {
+        |body: &mut Vec<String>, fp: &crate::codegen::hooks::Program, dst_x: &[&str], save_streams: bool, tag: &str| {
+            let vec_sides = col_vector_sides(fp, dst_x.len() as u32);
+            let site = RowHookSite::standard(RowHookRole::Formed, "%r_hcol", spec.accurate);
             body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
             for (i, &xr) in dst_x.iter().enumerate() {
                 if i > 0 {
                     body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                 }
-                let formed_regs = emit_program_at(
-                    body,
-                    fp,
-                    RowHookRole::Formed,
-                    &[],
-                    "%r_row",
-                    "%r_hcol",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
-                );
+                let formed_regs = emit_program_preloaded_at(body, fp, site, &[], &vec_sides, i as u32, tag);
                 for (s, (s_reg, out_spec)) in formed_regs.iter().zip(fp.outputs()).enumerate() {
                     let dst_reg = if save_streams { format!("%f_sv{s}_{i}") } else { "%f_sv".to_owned() };
                     crate::codegen::hooks::emit::emit_round(body, out_spec.dtype, s_reg, &dst_reg);
@@ -1256,7 +1249,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             body.push(format!("mov.f32 {xr}, 0f00000000;"));
         }
         if let Some(fp) = hooks.formed {
-            emit_vec_formed_collapse(&mut body, fp, &x_vec[..vlen], false);
+            emit_vec_formed_collapse(&mut body, fp, &x_vec[..vlen], false, "MCF");
         } else if s_cnt <= 8 {
             for s in 0..s_cnt {
                 body.push(format!("add.u32 %r_saddr, %r_pre_base, {}; ld.shared.f32 %f_ps, [%r_saddr];", s * 4));
@@ -1385,22 +1378,14 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             }
         }
         if let Some(ep) = hooks.epilogue {
+            let ep_vec_sides = col_vector_sides(ep, vlen as u32);
+            let ep_site = RowHookSite::standard(RowHookRole::Epilogue, "%r_hcol", spec.accurate);
             body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
             for (i, &xr) in x_vec[..vlen].iter().enumerate() {
                 if i > 0 {
                     body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                 }
-                let outs = emit_program_at(
-                    &mut body,
-                    ep,
-                    RowHookRole::Epilogue,
-                    &[xr],
-                    "%r_row",
-                    "%r_hcol",
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
-                );
+                let outs = emit_program_preloaded_at(&mut body, ep, ep_site, &[xr], &ep_vec_sides, i as u32, "MCEF");
                 if let Some(out_reg) = outs.first() {
                     body.push(format!("mov.f32 {xr}, {out_reg};"));
                 }
@@ -1488,8 +1473,10 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
         // Shared backward per-column term computation (Pass 1, hooked Pass 2, and unhooked Pass 2):
         // expects `%f_val` = collapsed read, `%rd_coff = %r_col * elem_bytes`, `%f_mult`.
         // Leaves `%f_dy` (post-epilogue), `%f_xhat` (post-after_cast), `%f_w`, and `%f_m = %f_dy * %f_w`.
+        let bwd_ep_vec_sides = hooks.epilogue.map_or_else(Vec::new, |ep| col_vector_sides(ep, vlen_bwd as u32));
         let emit_mhc_epilogue_deriv =
-            |body: &mut Vec<String>, advance_col: bool, col_reg: &str, xr: &str, dyr: &str, wr: &str| {
+            |body: &mut Vec<String>, advance_col: bool, col_reg: &str, xr: &str, dyr: &str, wr: &str,
+             vec: Option<(u32, &str)>| {
                 if let Some(ep) = hooks.epilogue {
                     if advance_col {
                         body.push(format!("add.u32 {col_reg}, {col_reg}, 1;"));
@@ -1503,17 +1490,16 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                         spec,
                         true,
                     );
-                    let outs = emit_program_at(
-                        body,
-                        ep,
-                        RowHookRole::Epilogue,
-                        &["%f_ypre"],
-                        "%r_row",
-                        col_reg,
-                        "%r_rows",
-                        "%r_cols",
-                        spec.accurate,
-                    );
+                    let site = RowHookSite::standard(RowHookRole::Epilogue, col_reg, spec.accurate);
+                    let outs = match vec {
+                        Some((elem_idx, tag)) => emit_program_preloaded_at(
+                            body, ep, site, &["%f_ypre"], &bwd_ep_vec_sides, elem_idx, tag,
+                        ),
+                        None => emit_program_at(
+                            body, ep, RowHookRole::Epilogue, &["%f_ypre"],
+                            "%r_row", col_reg, "%r_rows", "%r_cols", spec.accurate,
+                        ),
+                    };
                     if let Some(slope_reg) = outs.first() {
                         body.push(format!("mul.f32 {dyr}, {dyr}, {slope_reg};"));
                     }
@@ -1542,7 +1528,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             if spec.after_cast {
                 emit_round_to_io_f32(body, "%f_xhat", out_dtype);
             }
-            emit_mhc_epilogue_deriv(body, false, "%r_col", "%f_val", "%f_dy", "%f_w");
+            emit_mhc_epilogue_deriv(body, false, "%r_col", "%f_val", "%f_dy", "%f_w", None);
             if spec.has_weight {
                 body.push("mul.f32 %f_m, %f_dy, %f_w;".into());
             } else {
@@ -1635,7 +1621,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             }
             if let Some(fp) = hooks.formed {
                 let save = matches!(stream_dst, MhcBwdStreamDst::KeepPerStream);
-                emit_vec_formed_collapse(body, fp, &x_vec[..vlen_bwd], save);
+                emit_vec_formed_collapse(body, fp, &x_vec[..vlen_bwd], save, if save { "MCB2" } else { "MCB1" });
             } else {
                 for s in 0..s_cnt {
                     body.push(format!(
@@ -1745,7 +1731,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 let xr = x_vec[i];
                 let dyr = dy_vec[i];
                 let wr = w_vec[i];
-                emit_mhc_epilogue_deriv(&mut body, i > 0, "%r_hcol", xr, dyr, wr);
+                emit_mhc_epilogue_deriv(&mut body, i > 0, "%r_hcol", xr, dyr, wr, Some((i as u32, "MCE1")));
                 if spec.has_weight {
                     body.push(format!("mul.f32 %f_m, {dyr}, {wr};"));
                 } else {
@@ -1805,7 +1791,8 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 body.push(format!("mov.f32 %f_hrs{rs}, 0f00000000;"));
             }
 
-            let emit_cot_step = |body: &mut Vec<String>, col_reg: &str, dx_reg: &str| {
+            let cot_vec_sides = hooks.cotangent.map_or_else(Vec::new, |(p, _)| col_vector_sides(p, vlen_bwd as u32));
+            let emit_cot_step = |body: &mut Vec<String>, col_reg: &str, dx_reg: &str, vec: Option<(u32, &str)>| {
                 let Some((cot_prog, outs)) = hooks.cotangent else {
                     return;
                 };
@@ -1819,17 +1806,16 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     lane_names.push(reg);
                 }
                 let lane_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
-                let cot_regs = emit_program_at(
-                    body,
-                    cot_prog,
-                    RowHookRole::Cotangent,
-                    &lane_refs,
-                    "%r_row",
-                    col_reg,
-                    "%r_rows",
-                    "%r_cols",
-                    spec.accurate,
-                );
+                let site = RowHookSite::standard(RowHookRole::Cotangent, col_reg, spec.accurate);
+                let cot_regs = match vec {
+                    Some((elem_idx, tag)) => emit_program_preloaded_at(
+                        body, cot_prog, site, &lane_refs, &cot_vec_sides, elem_idx, tag,
+                    ),
+                    None => emit_program_at(
+                        body, cot_prog, RowHookRole::Cotangent, &lane_refs,
+                        "%r_row", col_reg, "%r_rows", "%r_cols", spec.accurate,
+                    ),
+                };
                 let mut k = 0usize;
                 let mut rs_idx = 0usize;
                 for (out_idx, out) in outs.iter().enumerate() {
@@ -1893,7 +1879,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     if spec.after_cast {
                         emit_round_to_io_f32(&mut body, "%f_xhat", out_dtype);
                     }
-                    emit_mhc_epilogue_deriv(&mut body, i > 0, "%r_hcol", xr, dyr, wr);
+                    emit_mhc_epilogue_deriv(&mut body, i > 0, "%r_hcol", xr, dyr, wr, Some((i as u32, "MCE2")));
                     if spec.has_weight {
                         body.push(format!("mul.f32 %f_m, {dyr}, {wr};"));
                         body.push(format!("mul.f32 {}, {dyr}, %f_xhat;", dw_vec[i]));
@@ -1960,7 +1946,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                         if i > 0 {
                             body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                         }
-                        emit_cot_step(&mut body, "%r_hcol", dxr);
+                        emit_cot_step(&mut body, "%r_hcol", dxr, Some((i as u32, "MCC")));
                     }
                 } else {
                     for s in 0..s_cnt {
@@ -2005,7 +1991,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 body.push(format!("fma.rn.f32 %f_hdp{s}, %f_hsv{s}, %f_dx, %f_hdp{s};"));
             }
             if hooks.cotangent.is_some() {
-                emit_cot_step(&mut body, "%r_col", "%f_dx");
+                emit_cot_step(&mut body, "%r_col", "%f_dx", None);
             } else {
                 for s in 0..s_cnt {
                     body.push(format!("add.u32 %r_saddr, %r_pre_base, {}; ld.shared.f32 %f_ps_out, [%r_saddr];", s * 4));

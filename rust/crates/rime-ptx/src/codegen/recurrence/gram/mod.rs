@@ -27,8 +27,8 @@ pub(super) enum Product {
     Readout,
 }
 
-pub(super) fn registers() -> [PtxRegDecl; 11] {
-    [
+pub(super) fn registers(hopper_wgmma: bool) -> Vec<PtxRegDecl> {
+    let mut decls = vec![
         PtxRegDecl::named(PtxType::U32, &[
             "%r_tile", "%r_tile_y", "%r_tile_x", "%r_quad_y", "%r_quad_x", "%r_part", "%r_bit", "%r_anchor",
         ]),
@@ -42,7 +42,11 @@ pub(super) fn registers() -> [PtxRegDecl; 11] {
         PtxRegDecl::bank(PtxType::F32, "%f_lg", SIDE),
         PtxRegDecl::bank(PtxType::F32, "%f_rg", SIDE),
         PtxRegDecl::named(PtxType::F32, &["%f_keep", "%f_send"]),
-    ]
+    ];
+    if hopper_wgmma {
+        decls.push(PtxRegDecl::bank(PtxType::F32, "%f_g16_", 32));
+    }
+    decls
 }
 
 /// At each butterfly keep the half of the remaining entries selected by this lane's bit.
@@ -221,92 +225,134 @@ fn off_diagonal(
     body.push("shr.u32 %r_bit, %r_tid, 2;".into());
     body.push("and.b32 %r_bit, %r_bit, 7;".into());
 
-    // Level 1: 6 strictly-lower 16×16 blocks (Warps 0,1 take 2 each; Warps 2,3 take 1 each).
-    body.push("shr.u32 %r_tile, %r_tid, 5;".into());
-    body.push("setp.ge.u32 %p_in, %r_tile, 6;".into());
-    body.push("@%p_in bra L_OUTER_DONE;".into());
-    body.push("L_OUTER_TILE:".into());
-    body.push("setp.eq.u32 %p_in, %r_tile, 0;".into());
-    body.push("setp.ge.u32 %p_pair0, %r_tile, 3;".into());
-    body.push("selp.u32 %r_tile_y, 3, 2, %p_pair0;".into());
-    body.push("selp.u32 %r_tile_y, 1, %r_tile_y, %p_in;".into());
-    body.push("sub.u32 %r_idx, %r_tile, 3;".into());
-    body.push("sub.u32 %r_tile_x, %r_tile, 1;".into());
-    body.push("selp.u32 %r_tile_x, %r_idx, %r_tile_x, %p_pair0;".into());
-    body.push("selp.u32 %r_tile_x, 0, %r_tile_x, %p_in;".into());
-    body.push("shl.b32 %r_tile_y, %r_tile_y, 4;".into());
-    body.push("shl.b32 %r_tile_x, %r_tile_x, 4;".into());
-    for i in 0..8 {
-        body.push(format!("mov.f32 %f_pair{i}, 0f00000000;"));
-    }
-    emit_readout_mask(body, readout, "%p_pair4", "%r_tile_x", "%r_tile_y");
-    body.push("add.u32 %r_idx, %r_tile_x, 8;".into());
-    emit_readout_mask(body, readout, "%p_pair5", "%r_idx", "%r_tile_y");
-    body.push("or.pred %p_in, %p_pair4, %p_pair5;".into());
-    body.push("@!%p_in bra L_OUTER_WRITE;".into());
-    body.push("sub.u32 %r_anchor, %r_tile_y, 1;".into());
-    body.push("add.u32 %r_quad_y, %r_tile_y, %r_bit;".into());
-    body.push("add.u32 %r_quad_x, %r_tile_x, %r_bit;".into());
-    if docs {
-        for r in 0..2 {
-            body.push(format!("add.u32 %r_lr, %r_quad_y, {};", r * 8));
-            emit_document_first_row(body, "%r_dfirst", "%r_lr");
-            body.push(format!("setp.le.u32 %p_pair{r}, %r_dfirst, %r_anchor;"));
+    // Level 1: 6 strictly-lower 16×16 blocks.
+    // On 128 threads (4 warps), pair blocks sharing the same Q row & anchor so Q/g/ex2 execute
+    // once across all 4 K panels: Warp 0 -> (3,0)+(3,1), Warp 1 -> (2,0)+(2,1), Warp 2 -> (3,2),
+    // Warp 3 -> (1,0) (33% fewer Q loads & ex2s, zero loop overhead, exact 4-warp balance).
+    let emit_outer_body = |body: &mut Vec<String>, max_panels: u32, pred_base: u32, wide_pred: Option<&str>| {
+        body.push("sub.u32 %r_anchor, %r_tile_y, 1;".into());
+        body.push("add.u32 %r_quad_y, %r_tile_y, %r_bit;".into());
+        body.push("add.u32 %r_quad_x, %r_tile_x, %r_bit;".into());
+        if docs {
+            for r in 0..2 {
+                body.push(format!("add.u32 %r_lr, %r_quad_y, {};", r * 8));
+                emit_document_first_row(body, "%r_dfirst", "%r_lr");
+                body.push(format!("setp.le.u32 %p_pair{r}, %r_dfirst, %r_anchor;"));
+            }
+            emit_document_first_row(body, "%r_dfirst", "%r_anchor");
+            for p in 0..max_panels {
+                body.push(format!("add.u32 %r_idx, %r_quad_x, {};", p * 8));
+                body.push(format!("setp.ge.u32 %p_pair{}, %r_idx, %r_dfirst;", 2 + p));
+            }
         }
-        emit_document_first_row(body, "%r_dfirst", "%r_anchor");
-        body.push("setp.ge.u32 %p_pair2, %r_quad_x, %r_dfirst;".into());
-        body.push("add.u32 %r_idx, %r_quad_x, 8;".into());
-        body.push("setp.ge.u32 %p_pair3, %r_idx, %r_dfirst;".into());
-    }
-    body.push("mov.u32 %r_d, %r_part;".into());
-    if req.key_dim > 16 {
-        body.push("L_OUTER_DIM:".into());
-    }
-    // Load anchor + scaled Q once across both 8-column key panels of the 16x16 block.
-    for half in 0..2 {
-        body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
-        body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
-        logs(body, "%r_anchor", "%f_rg");
-        body.push(format!("mov.f32 %f_right{}, %f_rg0;", half * 2));
-        body.push(format!("mov.f32 %f_right{}, %f_rg1;", half * 2 + 1));
-        for part in 0..2 {
-            body.push(format!("add.u32 %r_lr, %r_quad_y, {};", part * 8));
-            load_and_scale(body, rows, false, &format!("%p_pair{part}"), 2 * half + part);
+        body.push("mov.u32 %r_d, %r_part;".into());
+        if req.key_dim > 16 {
+            body.push("L_OUTER_DIM:".into());
         }
-        body.push("mov.u32 %r_lr, %r_quad_x;".into());
-        load_and_scale(body, "%r_k_addr", true, "%p_pair2", 4 + half);
-    }
-    multiply_fragments_into(body, req.dtype, 0);
-    body.push("@!%p_pair5 bra L_OUTER_PANEL1_SKIP;".into());
-    for half in 0..2 {
-        body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
-        body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
-        body.push(format!("mov.f32 %f_rg0, %f_right{};", half * 2));
-        body.push(format!("mov.f32 %f_rg1, %f_right{};", half * 2 + 1));
-        body.push("add.u32 %r_lr, %r_quad_x, 8;".into());
-        load_and_scale(body, "%r_k_addr", true, "%p_pair3", 4 + half);
-    }
-    multiply_fragments_into(body, req.dtype, 4);
-    body.push("L_OUTER_PANEL1_SKIP:".into());
-    if req.key_dim > 16 {
-        body.push("add.u32 %r_d, %r_d, 16;".into());
-        body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
-        body.push("@%p_in bra L_OUTER_DIM;".into());
-    }
-    body.push("L_OUTER_WRITE:".into());
-    body.push("add.u32 %r_quad_y, %r_tile_y, %r_bit;".into());
-    for panel in 0..2 {
-        body.push(format!("add.u32 %r_quad_x, %r_tile_x, {};", panel * 8));
-        body.push("add.u32 %r_quad_x, %r_quad_x, %r_part;".into());
-        for line in 0..2 {
-            body.push(format!("add.u32 %r_lr, %r_quad_y, {};", line * 8));
-            store_pair(body, spec, core, product, readout, "%r_quad_x", panel * 4 + line * 2);
+        // Load anchor + scaled Q ONCE across all `max_panels` 8-column K panels of the row.
+        for half in 0..2 {
+            body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
+            body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
+            logs(body, "%r_anchor", "%f_rg");
+            body.push(format!("mov.f32 %f_right{}, %f_rg0;", half * 2));
+            body.push(format!("mov.f32 %f_right{}, %f_rg1;", half * 2 + 1));
+            for part in 0..2 {
+                body.push(format!("add.u32 %r_lr, %r_quad_y, {};", part * 8));
+                load_and_scale(body, rows, false, &format!("%p_pair{part}"), 2 * half + part);
+            }
+            body.push("mov.u32 %r_lr, %r_quad_x;".into());
+            load_and_scale(body, "%r_k_addr", true, "%p_pair2", 4 + half);
         }
+        multiply_fragments_into(body, req.dtype, 0);
+        for panel in 1..max_panels {
+            body.push(format!("@!%p_pair{} bra L_OUTER_PANEL{panel}_SKIP;", pred_base + panel));
+            for half in 0..2 {
+                body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
+                body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
+                body.push(format!("mov.f32 %f_rg0, %f_right{};", half * 2));
+                body.push(format!("mov.f32 %f_rg1, %f_right{};", half * 2 + 1));
+                body.push(format!("add.u32 %r_lr, %r_quad_x, {};", panel * 8));
+                load_and_scale(body, "%r_k_addr", true, &format!("%p_pair{}", 2 + panel), 4 + half);
+            }
+            multiply_fragments_into(body, req.dtype, panel * 4);
+            body.push(format!("L_OUTER_PANEL{panel}_SKIP:"));
+        }
+        if req.key_dim > 16 {
+            body.push("add.u32 %r_d, %r_d, 16;".into());
+            body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
+            body.push("@%p_in bra L_OUTER_DIM;".into());
+        }
+        body.push("L_OUTER_WRITE:".into());
+        body.push("add.u32 %r_quad_y, %r_tile_y, %r_bit;".into());
+        for panel in 0..max_panels {
+            if panel == 2 && let Some(wp) = wide_pred {
+                body.push(format!("@!{wp} bra L_OUTER_DONE;"));
+            }
+            body.push(format!("add.u32 %r_quad_x, %r_tile_x, {};", panel * 8));
+            body.push("add.u32 %r_quad_x, %r_quad_x, %r_part;".into());
+            for line in 0..2 {
+                body.push(format!("add.u32 %r_lr, %r_quad_y, {};", line * 8));
+                store_pair(body, spec, core, product, readout, "%r_quad_x", panel * 4 + line * 2);
+            }
+        }
+    };
+
+    if threads == 128 {
+        body.push("shr.u32 %r_tile, %r_tid, 5;".into());
+        // Warp 0: (48, 0), Warp 1: (32, 0), Warp 2: (48, 32), Warp 3: (16, 0).
+        body.push("setp.lt.u32 %p_pair10, %r_tile, 2;".into());
+        body.push("setp.eq.u32 %p_in, %r_tile, 0;".into());
+        body.push("setp.eq.u32 %p_pair0, %r_tile, 2;".into());
+        body.push("or.pred %p_in, %p_in, %p_pair0;".into());
+        body.push("setp.eq.u32 %p_pair1, %r_tile, 1;".into());
+        body.push("selp.u32 %r_tile_y, 32, 16, %p_pair1;".into());
+        body.push("selp.u32 %r_tile_y, 48, %r_tile_y, %p_in;".into());
+        body.push("selp.u32 %r_tile_x, 32, 0, %p_pair0;".into());
+        for i in 0..16 {
+            body.push(format!("mov.f32 %f_pair{i}, 0f00000000;"));
+        }
+        for p in 0..4u32 {
+            body.push(format!("add.u32 %r_idx, %r_tile_x, {};", p * 8));
+            emit_readout_mask(body, readout, &format!("%p_pair{}", 6 + p), "%r_idx", "%r_tile_y");
+            if p >= 2 {
+                body.push(format!("and.pred %p_pair{}, %p_pair{}, %p_pair10;", 6 + p, 6 + p));
+            }
+        }
+        body.push("or.pred %p_in, %p_pair6, %p_pair7;".into());
+        body.push("or.pred %p_pair11, %p_pair8, %p_pair9;".into());
+        body.push("or.pred %p_in, %p_in, %p_pair11;".into());
+        body.push("@!%p_in bra L_OUTER_WRITE;".into());
+        emit_outer_body(body, 4, 6, Some("%p_pair10"));
+        body.push("L_OUTER_DONE:".into());
+    } else {
+        body.push("shr.u32 %r_tile, %r_tid, 5;".into());
+        body.push("setp.ge.u32 %p_in, %r_tile, 6;".into());
+        body.push("@%p_in bra L_OUTER_DONE;".into());
+        body.push("L_OUTER_TILE:".into());
+        body.push("setp.eq.u32 %p_in, %r_tile, 0;".into());
+        body.push("setp.ge.u32 %p_pair0, %r_tile, 3;".into());
+        body.push("selp.u32 %r_tile_y, 3, 2, %p_pair0;".into());
+        body.push("selp.u32 %r_tile_y, 1, %r_tile_y, %p_in;".into());
+        body.push("sub.u32 %r_idx, %r_tile, 3;".into());
+        body.push("sub.u32 %r_tile_x, %r_tile, 1;".into());
+        body.push("selp.u32 %r_tile_x, %r_idx, %r_tile_x, %p_pair0;".into());
+        body.push("selp.u32 %r_tile_x, 0, %r_tile_x, %p_in;".into());
+        body.push("shl.b32 %r_tile_y, %r_tile_y, 4;".into());
+        body.push("shl.b32 %r_tile_x, %r_tile_x, 4;".into());
+        for i in 0..8 {
+            body.push(format!("mov.f32 %f_pair{i}, 0f00000000;"));
+        }
+        emit_readout_mask(body, readout, "%p_pair4", "%r_tile_x", "%r_tile_y");
+        body.push("add.u32 %r_idx, %r_tile_x, 8;".into());
+        emit_readout_mask(body, readout, "%p_pair5", "%r_idx", "%r_tile_y");
+        body.push("or.pred %p_in, %p_pair4, %p_pair5;".into());
+        body.push("@!%p_in bra L_OUTER_WRITE;".into());
+        emit_outer_body(body, 2, 4, None);
+        body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 32));
+        body.push("setp.lt.u32 %p_in, %r_tile, 6;".into());
+        body.push("@%p_in bra L_OUTER_TILE;".into());
+        body.push("L_OUTER_DONE:".into());
     }
-    body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 32));
-    body.push("setp.lt.u32 %p_in, %r_tile, 6;".into());
-    body.push("@%p_in bra L_OUTER_TILE;".into());
-    body.push("L_OUTER_DONE:".into());
 
     // Level 2: 4 lower-left 8×8 `(1,0)` blocks inside the four diagonal 16×16 blocks.
     // On 128 threads (4 warps), Warps 2 and 3 take 2 each so every warp executes 32 `mma.sync`s.
@@ -631,5 +677,5 @@ fn store_pair(
 
 mod gradient;
 
-pub(super) use gradient::{Gradient, load_quad, pull};
+pub(super) use gradient::{Gradient, HopperOffDiag, load_quad, pull};
 
