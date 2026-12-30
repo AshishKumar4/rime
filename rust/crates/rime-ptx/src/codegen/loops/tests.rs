@@ -4043,6 +4043,16 @@ fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses(
     );
 }
 
+fn count_ptx_ops(k: &GeneratedKernel) -> usize {
+    k.module.kernels[0]
+        .body
+        .stmts()
+        .expect("parse PTX")
+        .iter()
+        .filter(|s| matches!(s, crate::codegen::inst::PtxStmt::Op { .. }))
+        .count()
+}
+
 #[test]
 fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() {
     use crate::codegen::inst::{PtxInst, PtxStmt, RedOp};
@@ -4094,16 +4104,6 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
             .filter(|s| matches!(s, PtxStmt::Op { inst, .. } if inst.opcode().contains("f64")))
             .count()
     };
-    let count_ops = |k: &GeneratedKernel| -> usize {
-        k.module.kernels[0]
-            .body
-            .stmts()
-            .expect("parse PTX")
-            .iter()
-            .filter(|s| matches!(s, PtxStmt::Op { .. }))
-            .count()
-    };
-
     let n = f32_inputs.len() as u64;
     let l_sin = single_trig(Ty::F32, Unary::Sine, n);
     let l_cos = single_trig(Ty::F32, Unary::Cosine, n);
@@ -4112,11 +4112,11 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
     let k_cos = emit(&l_cos, TargetSm::Sm90a).unwrap();
     let k_both = emit(&l_both, TargetSm::Sm90a).unwrap();
     assert!(
-        count_ops(&k_both) < (count_ops(&k_sin) + count_ops(&k_cos)) * 65 / 100,
+        count_ptx_ops(&k_both) < (count_ptx_ops(&k_sin) + count_ptx_ops(&k_cos)) * 65 / 100,
         "paired F32 sincos should share range reduction + polynomials: both={} vs sin={} cos={}",
-        count_ops(&k_both),
-        count_ops(&k_sin),
-        count_ops(&k_cos),
+        count_ptx_ops(&k_both),
+        count_ptx_ops(&k_sin),
+        count_ptx_ops(&k_cos),
     );
     let in_f32 = floats(&f32_inputs);
     let out_sin = run(&l_sin, std::slice::from_ref(&in_f32), 0);
@@ -4164,7 +4164,7 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
     let k_sin64 = emit(&l_sin64, TargetSm::Sm90a).unwrap();
     let k_cos64 = emit(&l_cos64, TargetSm::Sm90a).unwrap();
     let k_both64 = emit(&l_both64, TargetSm::Sm90a).unwrap();
-    assert!(count_ops(&k_both64) < (count_ops(&k_sin64) + count_ops(&k_cos64)) * 65 / 100);
+    assert!(count_ptx_ops(&k_both64) < (count_ptx_ops(&k_sin64) + count_ptx_ops(&k_cos64)) * 65 / 100);
     let in_f64: Vec<u8> = f64_inputs.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out_both64 = run(&l_both64, std::slice::from_ref(&in_f64), 0);
     assert_eq!(out_both64[0], run(&l_sin64, std::slice::from_ref(&in_f64), 0)[0]);
@@ -4318,15 +4318,6 @@ fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
     assert_eq!(k4096_32.formal_abi.smem_bytes, 2048);
     assert_eq!(count_barriers(&k4096_32), 1);
 
-    let count_ops = |k: &GeneratedKernel| -> usize {
-        k.module.kernels[0]
-            .body
-            .stmts()
-            .expect("parse PTX")
-            .iter()
-            .filter(|s| matches!(s, PtxStmt::Op { .. }))
-            .count()
-    };
     let emit_planned_f32 = |length: u64, keep: u64, facts: &NvidiaTargetFacts| -> GeneratedKernel {
         let planned = passes_for(length, keep, &of_f32, &before_f32_desc, facts).expect("planned passes");
         assert_eq!(planned, vec![Pass { from: 1, to: length.next_power_of_two(), keep }]);
@@ -4341,8 +4332,8 @@ fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
     assert_eq!(k32k.formal_abi.smem_bytes, 512);
     assert_eq!(count_barriers(&k32k), 1);
     assert_eq!(
-        count_ops(&k32k),
-        count_ops(&k4096_single),
+        count_ptx_ops(&k32k),
+        count_ptx_ops(&k4096_single),
         "streaming loop keeps 32K top-k PTX size identical to 4K single-run shape"
     );
 
