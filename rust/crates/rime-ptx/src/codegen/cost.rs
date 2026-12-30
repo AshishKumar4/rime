@@ -5851,6 +5851,8 @@ fn attention_work_with_grid_waves(
     // The CTAs of each tile of queries: each scores its queries and stages its keys, and one that takes every part of the
     // values (`forward_part_ctas`) hands its probabilities to the other parts' warpgroups through shared memory.
     let part_ctas_u32 = forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, value_cols);
+    let cta_div_u64 = u64::from(cta_div);
+    let logical_copies = (copies_per_tile / cta_div_u64).max(1);
     let fwd_band_heads = crate::codegen::attention::fwd_causal_l2_band_copies(
         crate::codegen::attention::fwd_causal_l2_band_params(
             facts.target_sm,
@@ -5858,14 +5860,16 @@ fn attention_work_with_grid_waves(
             head_cols,
             value_cols,
             shares,
-            plan.gqa_ratio,
+            effective_gqa(req, grid_z),
             packed,
             kv_splits,
             part_ctas_u32,
         ),
         req.seq_kv,
-        copies_per_tile,
-    );
+        logical_copies,
+    )
+    .saturating_mul(cta_div_u64)
+    .min(copies_per_tile.max(1));
     let (longest, tail_imbalance) = if is_decode || persistent_batch_ctas > 0 {
         (max_tiles_u64 as f64, None)
     } else {
@@ -14953,8 +14957,9 @@ mod tests {
                 "A10 6 MiB L2 1x4096 D={hd} causal bwd must prefer gqa_splits=4 ({t4:.4e}s) over gqa_splits=1 ({t1:.4e}s)"
             );
         }
-        // Verify B300 forward L2-bounded KV-head banding keeps `1x4096x256` global (`32`), bands `2x8192x256`
-        // (`128 MiB > 63 MiB`) into `[24, 24, 16]` (`<= 48 MiB`), and bands `2x8192x128` into `[32, 32]` (`32 MiB`).
+        // Verify B300 forward L2-bounded KV-head banding through real launch pricing (`grid_z=(32, 8)` as
+        // `stage4_families` passes): paired `2x8192x256` (`128` physical copies = `64` logical) bands as
+        // `[48, 48, 32]` (NOT `28`), and 1-CTA `2x8192x256` (`64` logical copies) bands as `[24, 24, 16]` (NOT `22`).
         for (seq, hd, total, want_band) in [(4096u32, 256u32, 32u64, 32u64), (8192, 256, 64, 24), (8192, 128, 64, 32)] {
             let bp = crate::codegen::attention::fwd_causal_l2_band_params(
                 TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1,
@@ -14965,56 +14970,94 @@ mod tests {
                 "B300 causal fwd S={seq} D={hd} total={total} must band to {want_band}"
             );
         }
-        for hd in [64u32, 128u32] {
-            let pair512_spec = AttentionCodegenSpec {
-                symbol: format!("bw_pair_512x128_d{hd}"),
+        {
+            let b300_gz_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                batch: 2,
+                seq_q: 8192,
+                seq_kv: 8192,
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                head_dim: 256,
+                value_dim: 256,
+                mask: AttentionMask::Causal,
+                requested_block_q: 256,
+                requested_block_kv: 128,
+                requested_stages: 2,
+                requested_splits: 0,
+                ..prefill(8192, 256, AttentionMask::Causal)
+            };
+            let pair256_spec = AttentionCodegenSpec {
+                symbol: "bw_pair_256x128_d256".into(),
                 target_sm: TargetSm::Sm103a,
                 direction: AttentionDirection::Forward,
                 dtype: MmaDType::Bf16,
-                block_q: 512,
+                block_q: 256,
                 block_kv: 128,
-                head_dim: hd,
-                value_dim: hd,
-                stages: 3,
+                head_dim: 256,
+                value_dim: 256,
+                stages: 2,
                 cluster_ctas: 2,
                 allow_nonportable_cluster: false,
                 uses_cta_group_2: true,
                 uses_pdl: true,
                 mask: AttentionMask::Causal,
                 softcap: false,
-                gqa_ratio: 4,
+                gqa_ratio: 1,
                 swizzle: SwizzleMode::B128,
                 surface: AttentionSurface { layout: crate::codegen::attention::AttentionLayout::Bshd, heads: 32, narrow_output: true, ..AttentionSurface::default() },
                 kv_splits: 1,
                 packed_heads: 1,
             };
-            let pair512_plan = plan_attention_with_facts(&pair512_spec, sm103).expect("Q512xKV128 pair fwd must plan").to_launch_plan();
-            assert_eq!((pair512_plan.block_q, pair512_plan.block_kv, pair512_plan.threads_per_block), (512, 128, 512));
-            let pair512_req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::PrefillForward,
-                batch: 2,
-                seq_q: 8192,
-                seq_kv: 8192,
-                num_q_heads: 32,
-                num_kv_heads: 8,
-                head_dim: hd,
-                value_dim: hd,
-                mask: AttentionMask::Causal,
-                requested_block_q: 512,
-                requested_block_kv: 128,
-                requested_stages: 3,
-                ..prefill(8192, hd, AttentionMask::Causal)
-            };
-            let pair512_secs = attention_analytic_seconds_with_grid(
-                &pair512_req,
-                &pair512_plan,
-                (1, 1),
-                AttentionCostSurface::from_surface(&pair512_spec.surface, MmaDType::Bf16, 1),
-                &sm103,
-            )
-            .unwrap()
-            .expect("Q512xKV128 pair fwd must price");
-            assert!(pair512_secs > 0.0 && pair512_secs.is_finite());
+            let p_pair = plan_attention_with_facts(&pair256_spec, sm103).unwrap().to_launch_plan();
+            let pair_launch = attention_launch_entries_with_grid_and_balance(
+                &b300_gz_req, &p_pair, (32, 8), AttentionCostSurface::default(), &sm103,
+            ).unwrap().unwrap();
+            let pair_tiles = prefill_key_tiles(&b300_gz_req, 256, 128);
+            let (want_pair_chain, want_pair_imb) = causal_wave_schedule(&pair_tiles, 128, 48, 148, 148, 1, 1);
+            assert_eq!(pair_launch.entries[0].0.chains[0].barriers, want_pair_chain, "paired 2x8192x256 chain must match [48,48,32]");
+            assert_eq!(pair_launch.tail_imbalance, want_pair_imb, "paired 2x8192x256 must price [48,48,32] physical bands");
+            let single_req = AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 64, ..b300_gz_req };
+            let p_single = derive_attention_plan(single_req, sm103).unwrap();
+            let single_launch = attention_launch_entries_with_grid_and_balance(
+                &single_req, &p_single, (32, 8), AttentionCostSurface::default(), &sm103,
+            ).unwrap().unwrap();
+            let single_tiles = prefill_key_tiles(&single_req, 128, 64);
+            let (want_single_chain, want_single_imb) = causal_wave_schedule(&single_tiles, 64, 24, 148, 148, 1, 1);
+            assert_eq!(single_launch.entries[0].0.chains[0].barriers, want_single_chain, "1-CTA grid_z=(32,8) chain must match [24,24,16]");
+            assert_eq!(single_launch.tail_imbalance, want_single_imb, "1-CTA BSHD grid_z=(32,8) 2x8192x256 must price [24,24,16] bands");
+            for hd in [64u32, 128u32] {
+                let pair512_spec = AttentionCodegenSpec {
+                    symbol: format!("bw_pair_512x128_d{hd}"),
+                    block_q: 512,
+                    head_dim: hd,
+                    value_dim: hd,
+                    stages: 3,
+                    gqa_ratio: 4,
+                    ..pair256_spec.clone()
+                };
+                let pair512_plan = plan_attention_with_facts(&pair512_spec, sm103).expect("Q512xKV128 pair fwd must plan").to_launch_plan();
+                assert_eq!((pair512_plan.block_q, pair512_plan.block_kv, pair512_plan.threads_per_block), (512, 128, 512));
+                let pair512_req = AttentionPlanRequest {
+                    num_q_heads: 32,
+                    num_kv_heads: 8,
+                    head_dim: hd,
+                    value_dim: hd,
+                    requested_block_q: 512,
+                    requested_stages: 3,
+                    ..b300_gz_req
+                };
+                let pair512_secs = attention_analytic_seconds_with_grid(
+                    &pair512_req,
+                    &pair512_plan,
+                    (1, 1),
+                    AttentionCostSurface::from_surface(&pair512_spec.surface, MmaDType::Bf16, 1),
+                    &sm103,
+                )
+                .unwrap()
+                .expect("Q512xKV128 pair fwd must price");
+                assert!(pair512_secs > 0.0 && pair512_secs.is_finite());
+            }
         }
     }
 

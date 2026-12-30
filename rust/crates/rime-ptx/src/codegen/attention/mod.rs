@@ -7536,11 +7536,10 @@ fn build_blackwell_tcgen05_attn_kernel(
     };
 
     // ============================================================================================
-    // Dedicated Correction warpgroup: consumes `%f_alpha` from Softmax via `factors[g][b]`, tests
-    // `alpha != 1.0` across the warp BEFORE touching `o_full[g][0..1]`, and on the >95% non-rescale
-    // tiles signals `p_full[g][b]` immediately (back-to-back `PV_t` behind `PV_{t-1}`) while draining
-    // `o_full[g][prev_ob]` in the background; rescale tiles wait `o_full[g][prev_ob]` first and
-    // run double-buffered `.x32` TMEM correction whenever `corr_regs >= 128`.
+    // Dedicated Correction warpgroup: consumes `%f_alpha` from Softmax via `factors[g][b]`, waits
+    // `o_full[g]` so Softmax can proceed directly to tile `t+1`, skips TMEM correction when all
+    // lanes have `alpha == 1.0`, runs double-buffered `.x32` TMEM rescale whenever `corr_regs >= 128`,
+    // and signals `p_full[g][b]` for the next `P · V`.
     // ============================================================================================
     if let Some(c_regs) = corr_regs {
         let corr_use_x32 = c_regs >= 128 && s_regs >= 64 && o_chunks >= 2 && o_chunks.is_multiple_of(2);
@@ -18542,7 +18541,7 @@ pub(crate) mod tests {
                     panic!("expected MultiPage prefetch on persistent 16-page tile");
                 };
                 assert!(
-                    max_bank >= 1 && max_bank < 16,
+                    (1..16).contains(&max_bank),
                     "SM100 persistent 16-page decode must partition hoisted pages inside the 63-UR budget (got {max_bank})"
                 );
                 assert_partitioned_paged_tma(&emitted.module.kernels[0], 16, 4, max_bank, "persistent 16-page");
