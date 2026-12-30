@@ -460,9 +460,10 @@ jobs:
         with:
           path: |
             ~/.cache/dew/rust/target
+            ~/.cache/dew/rust/highs/prebuilt
             ~/.cache/zig
-          key: rime-packages-target-${{ matrix.name }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'tools/ci/setup_env.py') }}-${{ github.sha }}
-          restore-keys: rime-packages-target-${{ matrix.name }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'tools/ci/setup_env.py') }}-
+          key: rime-packages-target-${{ matrix.name }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'tools/ci/setup_env.py', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ github.sha }}
+          restore-keys: rime-packages-target-${{ matrix.name }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'tools/ci/setup_env.py', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-
 
       - name: Restore manylinux dependencies from the last successful ancestor release
         if: ${{ inputs.upload_artifacts || inputs.candidate || steps.packages-target.outputs.cache-matched-key == '' }}
@@ -776,6 +777,7 @@ jobs:
         with:
           path: |
             ~/.cache/dew/rust/target
+            ~/.cache/dew/rust/highs/prebuilt
             ~/.cache/zig
           key: ${{ steps.packages-target.outputs.cache-primary-key }}
 

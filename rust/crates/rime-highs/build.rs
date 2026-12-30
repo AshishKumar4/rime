@@ -346,8 +346,23 @@ fn main() {
         let built_dst = cfg.build();
         verify_c_api_abi(&built_dst.join("include").join("highs"));
         publish_prebuilt_highs(&built_dst, &prebuilt_dir);
-        built_dst
+        if has_prebuilt_highs(&prebuilt_dir) {
+            prebuilt_dir
+        } else {
+            built_dst
+        }
     };
+
+    // Re-run this build script if the linked static archives are absent or replaced in a restored
+    // Cargo target cache (e.g. when `target` is restored without the matching prebuilt HiGHS dir).
+    for lib_name in ["libhighs.a", "libhighs_extras.a"] {
+        for sub in ["lib", "lib64"] {
+            let candidate = dst.join(sub).join(lib_name);
+            if candidate.is_file() {
+                println!("cargo:rerun-if-changed={}", candidate.display());
+            }
+        }
+    }
 
     if let Ok(exe) = env::current_exe() {
         println!("cargo:rustc-env=RIME_HIGHS_BUILD_SCRIPT={}", exe.display());
