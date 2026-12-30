@@ -7329,11 +7329,12 @@ mod tests {
             }
         }
 
-        // Pinned striped F16 steep-decay witness: `Sm86 F16 Dk=256 Dv=16`, zero incoming/terminal
-        // state, `Q[1]·K[0] = 256`, `dO[1]·V[0] = 1`, `g1 - g0 = -26` (base 2) => exact `d_a1 = 2^-18`.
-        // Packed F16 `dS_dec` would underflow `2^-26` to `0`; full-FP32 `dS_raw` across stripes keeps it exact.
+        // Pinned striped F16 steep-decay witness: `Sm86 F16 Dk=256 Dv=64` (4 stripes of `dk=64`),
+        // zero incoming/terminal state, `Q[1]·K[0] = 256`, `dO[1]·V[0] = 1`, `g1 - g0 = -26` (base 2)
+        // => exact `d_a1 = 2^-18`. Packed F16 `dS_dec` would underflow `2^-26` to `0`; full-FP32
+        // `dS_raw` across all key stripes keeps it exact.
         {
-            let (dk, dv, t) = (256usize, 16usize, 64usize);
+            let (dk, dv, t) = (256usize, 64usize, 64usize);
             let mut q = vec![0.0f32; t * dk];
             let mut k = vec![0.0f32; t * dk];
             let mut v = vec![0.0f32; t * dv];
