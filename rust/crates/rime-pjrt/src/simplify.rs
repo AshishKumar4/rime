@@ -260,6 +260,17 @@ fn splat_int_val(program: &Program, known: &HashMap<Value, Literal>, v: Value) -
     (lit.splat && el.is_integer()).then(|| Number::read(el, &lit.bytes).integer(el))
 }
 
+const fn eval_cmp_i128(op: Compare, lhs: i128, rhs: i128) -> bool {
+    match op {
+        Compare::Eq => lhs == rhs,
+        Compare::Ne => lhs != rhs,
+        Compare::Lt => lhs < rhs,
+        Compare::Le => lhs <= rhs,
+        Compare::Gt => lhs > rhs,
+        Compare::Ge => lhs >= rhs,
+    }
+}
+
 /// Evaluates `x <op> rhs` when `x` is a provably non-negative signed integer (`x >= 0`).
 const fn compare_nonneg(op: Compare, rhs: i128) -> Option<bool> {
     match op {
@@ -271,6 +282,72 @@ const fn compare_nonneg(op: Compare, rhs: i128) -> Option<bool> {
         Compare::Ne if rhs < 0 => Some(true),
         _ => None,
     }
+}
+
+/// Recognizes a pure single-result associative-commutative `Op::Reduce` combiner body
+/// (`body(a0, a1) = Binary(op, a0, a1)` or `(a1, a0)`).
+fn simple_reduce_binary(program: &Program, body_id: usize, dst_el: Element) -> Option<Binary> {
+    let body = &program.bodies[body_id];
+    let ([a0, a1], [res]) = (body.args.as_slice(), body.results.as_slice()) else {
+        return None;
+    };
+    if program.values[*res].element != dst_el
+        || !body.nodes.iter().all(|n| is_pure_value_op(&n.op) && n.captures.is_empty())
+    {
+        return None;
+    }
+    let def = body.nodes.iter().find(|n| n.results == [*res])?;
+    let Op::Binary(by) = def.op else {
+        return None;
+    };
+    let assoc_comm = matches!(
+        by,
+        Binary::Add | Binary::Multiply | Binary::And | Binary::Or | Binary::Xor | Binary::Maximum | Binary::Minimum
+    );
+    let pair_match = def.operands == [*a0, *a1] || def.operands == [*a1, *a0];
+    (assoc_comm && pair_match).then_some(by)
+}
+
+/// Whether splat literal `lit` is an exact identity element for `Binary(by, init, x) == x` on
+/// `dst_el` (bit-exact on integers/`Pred`, and value-exact on `!bit_observed` floats, requiring
+/// `-0.0` for float `Add` so `-0.0 + (-0.0) == -0.0`).
+fn is_neutral_reduce_init(dst_el: Element, by: Binary, lit: &Literal, bit_observed: bool) -> bool {
+    if !lit.splat {
+        return false;
+    }
+    if dst_el.is_integer() {
+        let Some(max) = dst_el.most() else { return false };
+        let min = if dst_el.is_signed() { -max - 1 } else { 0 };
+        let all_ones = if dst_el.is_signed() { -1 } else { max };
+        let val = Number::read(dst_el, &lit.bytes).integer(dst_el);
+        return match by {
+            Binary::Add | Binary::Or | Binary::Xor => val == 0,
+            Binary::Multiply => val == 1,
+            Binary::And => val == all_ones,
+            Binary::Maximum => val == min,
+            Binary::Minimum => val == max,
+            _ => false,
+        };
+    }
+    if dst_el == Element::Pred {
+        let flag = lit.bytes[0] != 0;
+        return match by {
+            Binary::Add | Binary::Or | Binary::Xor | Binary::Maximum => !flag,
+            Binary::Multiply | Binary::And | Binary::Minimum => flag,
+            _ => false,
+        };
+    }
+    if dst_el.class() == Class::Float && !bit_observed && dst_el.is_number() {
+        let f = Number::read(dst_el, &lit.bytes).float();
+        return match by {
+            Binary::Add => f == 0.0 && f.is_sign_negative(),
+            Binary::Multiply => f == 1.0,
+            Binary::Maximum => dst_el.float_extremum_bytes(true).is_some_and(|b| b == lit.bytes),
+            Binary::Minimum => dst_el.float_extremum_bytes(false).is_some_and(|b| b == lit.bytes),
+            _ => false,
+        };
+    }
+    false
 }
 
 const fn flip_compare(op: Compare) -> Compare {
@@ -363,6 +440,7 @@ fn record_nonneg(
 struct IdentityCtx<'a> {
     known: &'a HashMap<Value, Literal>,
     unaries: &'a HashMap<Value, (Unary, Value)>,
+    pred_converts: &'a HashMap<Value, Value>,
     nonneg: &'a HashSet<Value>,
     rems: &'a HashMap<Value, Value>,
     ne_preds: &'a HashMap<Value, (Value, i128)>,
@@ -371,14 +449,15 @@ struct IdentityCtx<'a> {
 }
 
 /// Recognizes bit-exact integer/`Pred` algebraic identities, bit-exact unary involutions/
-/// idempotences (`Not(Not)`, `Negate(Negate)`, `Abs(Abs)`), signed non-negative comparisons,
-/// and value-exact (`!bit_observed`) floating-point identities (`* 1.0`, `/ 1.0`, `Negate(Negate)`, `Abs(Abs)`).
+/// idempotences (`Not(Not)`, `Negate(Negate)`, `Abs(Abs)`), complement bitwise/boolean rules,
+/// integer extrema & all-ones rules, `Pred` / `Convert(Pred -> Int)` constant comparisons,
+/// signed non-negative comparisons, and value-exact (`!bit_observed`) floating-point identities.
 fn algebraic_identity(
     program: &Program,
     node: &Node,
     ctx: &IdentityCtx<'_>,
 ) -> Option<IdentityRewrite> {
-    let IdentityCtx { known, unaries, nonneg, rems, ne_preds, hosted, bit_observed } = *ctx;
+    let IdentityCtx { known, unaries, pred_converts, nonneg, rems, ne_preds, hosted, bit_observed } = *ctx;
     let [dst] = node.results[..] else { return None };
     let dst_el = program.values[dst].element;
     let same_space = |orig: Value| hosted.contains(&dst) == hosted.contains(&orig);
@@ -386,6 +465,24 @@ fn algebraic_identity(
     let bool_val = |v: Value| {
         let lit = known.get(&v)?;
         (lit.splat && program.values[v].element == Element::Pred).then(|| lit.bytes[0] != 0)
+    };
+    let not_of = |operand: Value, discarded: Vec<Value>| {
+        if let Some(&(Unary::Not, orig)) = unaries.get(&operand)
+            && same_space(orig)
+        {
+            IdentityRewrite::Forward(orig, discarded)
+        } else {
+            IdentityRewrite::Not(operand, discarded)
+        }
+    };
+    let compare_bool_const = |op: Compare, p: Value, rhs: i128, all_ops: [Value; 2], const_op: Value| {
+        match (eval_cmp_i128(op, 0, rhs), eval_cmp_i128(op, 1, rhs)) {
+            (false, false) => Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), all_ops.to_vec())),
+            (true, true) => Some(IdentityRewrite::Const(splat_lit(Element::Pred, 1), all_ops.to_vec())),
+            (false, true) if same_space(p) => Some(IdentityRewrite::Forward(p, vec![const_op])),
+            (true, false) if same_space(p) => Some(not_of(p, vec![const_op])),
+            _ => None,
+        }
     };
     let float_is_one = |v: Value| {
         known.get(&v).is_some_and(|lit| {
@@ -420,8 +517,8 @@ fn algebraic_identity(
             if dst_el == Element::Pred && program.values[p].dims == program.values[dst].dims =>
         {
             match (bool_val(yes), bool_val(no)) {
-                (Some(true), Some(false)) => Some(IdentityRewrite::Forward(p, vec![yes, no])),
-                (Some(false), Some(true)) => Some(IdentityRewrite::Not(p, vec![yes, no])),
+                (Some(true), Some(false)) if same_space(p) => Some(IdentityRewrite::Forward(p, vec![yes, no])),
+                (Some(false), Some(true)) if same_space(p) => Some(not_of(p, vec![yes, no])),
                 _ => None,
             }
         }
@@ -432,7 +529,29 @@ fn algebraic_identity(
             let truth = matches!(op, Compare::Eq | Compare::Le | Compare::Ge);
             Some(IdentityRewrite::Const(splat_lit(Element::Pred, i64::from(truth)), vec![a]))
         }
-        (Op::Compare(op), &[a, b]) if program.values[a].element.is_signed() => {
+        (Op::Compare(op), &[a, b]) if program.values[a].element == Element::Pred => {
+            if let Some(flag) = bool_val(b) {
+                compare_bool_const(*op, a, i128::from(flag), [a, b], b)
+            } else if let Some(flag) = bool_val(a) {
+                compare_bool_const(flip_compare(*op), b, i128::from(flag), [a, b], a)
+            } else {
+                None
+            }
+        }
+        (Op::Compare(op), &[a, b]) if program.values[a].element.is_integer() => {
+            if let Some(&p) = pred_converts.get(&a)
+                && let Some(rhs) = int_val(b)
+            {
+                return compare_bool_const(*op, p, rhs, [a, b], b);
+            }
+            if let Some(&p) = pred_converts.get(&b)
+                && let Some(lhs) = int_val(a)
+            {
+                return compare_bool_const(flip_compare(*op), p, lhs, [a, b], a);
+            }
+            if !program.values[a].element.is_signed() {
+                return None;
+            }
             let truth = if nonneg.contains(&a)
                 && let Some(rhs) = int_val(b)
             {
@@ -446,73 +565,118 @@ fn algebraic_identity(
             };
             truth.map(|t| IdentityRewrite::Const(splat_lit(Element::Pred, i64::from(t)), vec![a, b]))
         }
-        (Op::Binary(op), &[a, b]) if dst_el.is_integer() => match op {
-            Binary::Add | Binary::Or | Binary::Xor if int_val(b) == Some(0) => {
-                Some(IdentityRewrite::Forward(a, vec![b]))
+        (Op::Binary(op), &[a, b]) if dst_el.is_integer() => {
+            let max = dst_el.most()?;
+            let min = if dst_el.is_signed() { -max - 1 } else { 0 };
+            let all_ones = if dst_el.is_signed() { -1 } else { max };
+            let is_not_pair = unaries.get(&b) == Some(&(Unary::Not, a)) || unaries.get(&a) == Some(&(Unary::Not, b));
+            match op {
+                Binary::Add | Binary::Or | Binary::Xor if int_val(b) == Some(0) => {
+                    Some(IdentityRewrite::Forward(a, vec![b]))
+                }
+                Binary::Add | Binary::Or | Binary::Xor if int_val(a) == Some(0) => {
+                    Some(IdentityRewrite::Forward(b, vec![a]))
+                }
+                Binary::Subtract | Binary::ShiftLeft | Binary::ShiftRightLogical | Binary::ShiftRightArithmetic
+                    if int_val(b) == Some(0) =>
+                {
+                    Some(IdentityRewrite::Forward(a, vec![b]))
+                }
+                Binary::Multiply if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
+                Binary::Multiply if int_val(a) == Some(1) => Some(IdentityRewrite::Forward(b, vec![a])),
+                Binary::Divide if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
+                Binary::Divide if int_val(a) == Some(0) && int_val(b).is_some_and(|d| d != 0) => {
+                    Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+                }
+                Binary::Remainder if int_val(b) == Some(1) || int_val(a) == Some(0) => {
+                    Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+                }
+                Binary::Multiply if int_val(a) == Some(0) || int_val(b) == Some(0) => {
+                    Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+                }
+                Binary::And if int_val(a) == Some(0) || int_val(b) == Some(0) || is_not_pair => {
+                    Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
+                }
+                Binary::And if int_val(b) == Some(all_ones) => Some(IdentityRewrite::Forward(a, vec![b])),
+                Binary::And if int_val(a) == Some(all_ones) => Some(IdentityRewrite::Forward(b, vec![a])),
+                Binary::Or if int_val(a) == Some(all_ones) || int_val(b) == Some(all_ones) || is_not_pair => {
+                    Some(IdentityRewrite::Const(splat_lit(dst_el, -1), vec![a, b]))
+                }
+                Binary::Xor if is_not_pair => Some(IdentityRewrite::Const(splat_lit(dst_el, -1), vec![a, b])),
+                Binary::Xor if int_val(b) == Some(all_ones) => Some(not_of(a, vec![b])),
+                Binary::Xor if int_val(a) == Some(all_ones) => Some(not_of(b, vec![a])),
+                Binary::Maximum if int_val(b) == Some(min) => Some(IdentityRewrite::Forward(a, vec![b])),
+                Binary::Maximum if int_val(a) == Some(min) => Some(IdentityRewrite::Forward(b, vec![a])),
+                Binary::Maximum if int_val(a) == Some(max) || int_val(b) == Some(max) => {
+                    Some(IdentityRewrite::Const(splat_lit(dst_el, max as i64), vec![a, b]))
+                }
+                Binary::Minimum if int_val(b) == Some(max) => Some(IdentityRewrite::Forward(a, vec![b])),
+                Binary::Minimum if int_val(a) == Some(max) => Some(IdentityRewrite::Forward(b, vec![a])),
+                Binary::Minimum if int_val(a) == Some(min) || int_val(b) == Some(min) => {
+                    Some(IdentityRewrite::Const(splat_lit(dst_el, min as i64), vec![a, b]))
+                }
+                Binary::And | Binary::Or | Binary::Maximum | Binary::Minimum if a == b => {
+                    Some(IdentityRewrite::Forward(a, Vec::new()))
+                }
+                Binary::Subtract | Binary::Xor | Binary::Remainder if a == b => {
+                    Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a]))
+                }
+                _ => None,
             }
-            Binary::Add | Binary::Or | Binary::Xor if int_val(a) == Some(0) => {
-                Some(IdentityRewrite::Forward(b, vec![a]))
+        }
+        (Op::Binary(op), &[a, b]) if dst_el == Element::Pred => {
+            let is_not_pair = unaries.get(&b) == Some(&(Unary::Not, a)) || unaries.get(&a) == Some(&(Unary::Not, b));
+            match op {
+                Binary::And | Binary::Minimum if bool_val(b) == Some(true) => {
+                    Some(IdentityRewrite::Forward(a, vec![b]))
+                }
+                Binary::And | Binary::Minimum if bool_val(a) == Some(true) => {
+                    Some(IdentityRewrite::Forward(b, vec![a]))
+                }
+                Binary::And | Binary::Minimum
+                    if bool_val(a) == Some(false) || bool_val(b) == Some(false) || is_not_pair =>
+                {
+                    Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
+                }
+                // For signed `x >= 0`, `Sign(x) != +1` holds iff `x == 0`, which implies both `x == 0`
+                // and `Remainder(x, d) == 0`. Collapses JAX `floor_divide(nonneg, pos)` -> `Divide`
+                // and `mod(nonneg, pos)` -> `Remainder` across KV-cache and MoE indexing.
+                Binary::And if {
+                    let is_zero_contradiction = |p: Value, q: Value| -> bool {
+                        let Some(&(lhs_p, 1)) = ne_preds.get(&p) else { return false };
+                        let Some(&(Unary::Sign, x)) = unaries.get(&lhs_p) else { return false };
+                        if !nonneg.contains(&x) {
+                            return false;
+                        }
+                        let Some(&(r, 0)) = ne_preds.get(&q) else { return false };
+                        r == x || rems.get(&r) == Some(&x)
+                    };
+                    is_zero_contradiction(a, b) || is_zero_contradiction(b, a)
+                } =>
+                {
+                    Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
+                }
+                Binary::Or | Binary::Maximum | Binary::Xor if bool_val(b) == Some(false) => {
+                    Some(IdentityRewrite::Forward(a, vec![b]))
+                }
+                Binary::Or | Binary::Maximum | Binary::Xor if bool_val(a) == Some(false) => {
+                    Some(IdentityRewrite::Forward(b, vec![a]))
+                }
+                Binary::Or | Binary::Maximum
+                    if bool_val(a) == Some(true) || bool_val(b) == Some(true) || is_not_pair =>
+                {
+                    Some(IdentityRewrite::Const(splat_lit(Element::Pred, 1), vec![a, b]))
+                }
+                Binary::Xor if is_not_pair => Some(IdentityRewrite::Const(splat_lit(Element::Pred, 1), vec![a, b])),
+                Binary::Xor if bool_val(b) == Some(true) => Some(not_of(a, vec![b])),
+                Binary::Xor if bool_val(a) == Some(true) => Some(not_of(b, vec![a])),
+                Binary::And | Binary::Or | Binary::Maximum | Binary::Minimum if a == b => {
+                    Some(IdentityRewrite::Forward(a, Vec::new()))
+                }
+                Binary::Xor if a == b => Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a])),
+                _ => None,
             }
-            Binary::Subtract | Binary::ShiftLeft | Binary::ShiftRightLogical | Binary::ShiftRightArithmetic
-                if int_val(b) == Some(0) =>
-            {
-                Some(IdentityRewrite::Forward(a, vec![b]))
-            }
-            Binary::Multiply if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
-            Binary::Multiply if int_val(a) == Some(1) => Some(IdentityRewrite::Forward(b, vec![a])),
-            Binary::Divide if int_val(b) == Some(1) => Some(IdentityRewrite::Forward(a, vec![b])),
-            Binary::Divide if int_val(a) == Some(0) && int_val(b).is_some_and(|d| d != 0) => {
-                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
-            }
-            Binary::Remainder if int_val(b) == Some(1) || int_val(a) == Some(0) => {
-                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
-            }
-            Binary::Multiply | Binary::And if int_val(a) == Some(0) || int_val(b) == Some(0) => {
-                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a, b]))
-            }
-            Binary::And | Binary::Or | Binary::Maximum | Binary::Minimum if a == b => {
-                Some(IdentityRewrite::Forward(a, Vec::new()))
-            }
-            Binary::Subtract | Binary::Xor | Binary::Remainder if a == b => {
-                Some(IdentityRewrite::Const(splat_lit(dst_el, 0), vec![a]))
-            }
-            _ => None,
-        },
-        (Op::Binary(op), &[a, b]) if dst_el == Element::Pred => match op {
-            Binary::And if bool_val(b) == Some(true) => Some(IdentityRewrite::Forward(a, vec![b])),
-            Binary::And if bool_val(a) == Some(true) => Some(IdentityRewrite::Forward(b, vec![a])),
-            Binary::And if bool_val(a) == Some(false) || bool_val(b) == Some(false) => {
-                Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
-            }
-            // For signed `x >= 0`, `Sign(x) != +1` holds iff `x == 0`, which implies both `x == 0`
-            // and `Remainder(x, d) == 0`. Collapses JAX `floor_divide(nonneg, pos)` -> `Divide`
-            // and `mod(nonneg, pos)` -> `Remainder` across KV-cache and MoE indexing.
-            Binary::And if {
-                let is_zero_contradiction = |p: Value, q: Value| -> bool {
-                    let Some(&(lhs_p, 1)) = ne_preds.get(&p) else { return false };
-                    let Some(&(Unary::Sign, x)) = unaries.get(&lhs_p) else { return false };
-                    if !nonneg.contains(&x) {
-                        return false;
-                    }
-                    let Some(&(r, 0)) = ne_preds.get(&q) else { return false };
-                    r == x || rems.get(&r) == Some(&x)
-                };
-                is_zero_contradiction(a, b) || is_zero_contradiction(b, a)
-            } =>
-            {
-                Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a, b]))
-            }
-            Binary::Or | Binary::Xor if bool_val(b) == Some(false) => Some(IdentityRewrite::Forward(a, vec![b])),
-            Binary::Or | Binary::Xor if bool_val(a) == Some(false) => Some(IdentityRewrite::Forward(b, vec![a])),
-            Binary::Or if bool_val(a) == Some(true) || bool_val(b) == Some(true) => {
-                Some(IdentityRewrite::Const(splat_lit(Element::Pred, 1), vec![a, b]))
-            }
-            Binary::And | Binary::Or | Binary::Maximum | Binary::Minimum if a == b => {
-                Some(IdentityRewrite::Forward(a, Vec::new()))
-            }
-            Binary::Xor if a == b => Some(IdentityRewrite::Const(splat_lit(Element::Pred, 0), vec![a])),
-            _ => None,
-        },
+        }
         (Op::Binary(op), &[a, b])
             if dst_el.class() == Class::Float && !bit_observed.contains(&dst) =>
         {
@@ -1179,6 +1343,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut broadcasts: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         let mut unaries: HashMap<Value, (Unary, Value)> = HashMap::new();
+        let mut pred_converts: HashMap<Value, Value> = HashMap::new();
+        let mut selects: HashMap<Value, (Value, Value, Value)> = HashMap::new();
         let mut rems: HashMap<Value, Value> = HashMap::new();
         let mut ne_preds: HashMap<Value, (Value, i128)> = HashMap::new();
         let mut converts: HashMap<Value, Value> = HashMap::new();
@@ -1204,6 +1370,8 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 transposes.clear();
                 broadcasts.clear();
                 unaries.clear();
+                pred_converts.clear();
+                selects.clear();
                 converts.clear();
                 same_bytes.clear();
                 slices.clear();
@@ -1455,15 +1623,117 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     }
                 }
             }
-            // Canonicalize `Select(Not(p), yes, no)` -> `Select(p, no, yes)` before constant/
-            // identical-arm elimination and CSE so negated predicates do not split CSE or leak `Not`.
-            if let (Op::Select, [predicate, yes, no]) = (&node.op, &node.operands[..])
-                && let Some(&(Unary::Not, orig_p)) = unaries.get(predicate)
-                && hosted.contains(predicate) == hosted.contains(&orig_p)
+            // Canonicalize `Select(Not(p), yes, no)` -> `Select(p, no, yes)` and prune nested
+            // same-predicate selects (`Select(p, Select(p, a, _), c)` -> `Select(p, a, c)` and
+            // symmetric), fencing any discarded order-dependent arms before constant/identical-arm
+            // elimination and CSE.
+            if let (Op::Select, [predicate, yes, no]) = (&node.op, &node.operands[..]) {
+                let (mut p, mut y, mut n) = (*predicate, *yes, *no);
+                let mut changed = false;
+                if let Some(&(Unary::Not, orig_p)) = unaries.get(&p)
+                    && hosted.contains(&p) == hosted.contains(&orig_p)
+                {
+                    (p, y, n) = (orig_p, n, y);
+                    changed = true;
+                }
+                if let Some(&(p_inner, y_inner, y_drop)) = selects.get(&y)
+                    && p_inner == p
+                    && hosted.contains(&y) == hosted.contains(&y_inner)
+                {
+                    y = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        y_inner,
+                        &[y_drop],
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    changed = true;
+                }
+                if let Some(&(p_inner, n_drop, n_inner)) = selects.get(&n)
+                    && p_inner == p
+                    && hosted.contains(&n) == hosted.contains(&n_inner)
+                {
+                    n = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        n_inner,
+                        &[n_drop],
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    changed = true;
+                }
+                if changed {
+                    node.operands = vec![p, y, n];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                }
+            }
+            // Fold degenerate single-result `Op::Reduce`: zero-extent reduced axis -> `Broadcast`
+            // of `init`; all-extent-1 (or empty `dims`) with exact neutral `init` -> `Reshape` of
+            // `src` (or direct forward when shapes match).
+            if let (Op::Reduce { dims, body: red_body }, &[src, init], &[dst]) =
+                (&node.op, &node.operands[..], &node.results[..])
+                && node.captures.is_empty()
+                && !hosted.contains(&dst)
+                && program.values[src].element == program.values[dst].element
+                && program.values[init].element == program.values[dst].element
             {
-                node.operands = vec![orig_p, *no, *yes];
-                mark_order_dependent(&node, &mut order_dependent);
-                record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                let dst_el = program.values[dst].element;
+                if dims.iter().any(|&d| program.values[src].dims[d] == 0) && !hosted.contains(&init) {
+                    let fenced_init = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        init,
+                        &[src],
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    if program.values[dst].dims.is_empty() {
+                        record_same(dst, fenced_init, &mut same, &mut order_dependent);
+                        continue;
+                    }
+                    node.op = Op::Broadcast { dims: Vec::new() };
+                    node.operands = vec![fenced_init];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                } else if dims.iter().all(|&d| program.values[src].dims[d] == 1)
+                    && !hosted.contains(&src)
+                    && let Some(by) = simple_reduce_binary(program, *red_body, dst_el)
+                    && known
+                        .get(&init)
+                        .is_some_and(|lit| is_neutral_reduce_init(dst_el, by, lit, bit_observed.contains(&dst)))
+                {
+                    let fenced_src = fence_discarded_order(
+                        program,
+                        &mut kept,
+                        src,
+                        &[init],
+                        &mut hosted,
+                        &mut order_dependent,
+                        &pure_operands,
+                        &mut barrier_peers,
+                        &mut gather_memo,
+                    );
+                    if program.values[fenced_src].dims == program.values[dst].dims {
+                        record_same(dst, fenced_src, &mut same, &mut order_dependent);
+                        continue;
+                    }
+                    node.op = Op::Reshape;
+                    node.operands = vec![fenced_src];
+                    mark_order_dependent(&node, &mut order_dependent);
+                    record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                }
             }
             // Strip redundant `Negate` inside `Abs(Negate(x))` -> `Abs(x)` (bit-exact on integers,
             // value-exact on `!bit_observed` floats/complex) so `Abs(Negate(Abs(y)))` also folds.
@@ -1520,6 +1790,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             let id_ctx = IdentityCtx {
                 known: &known,
                 unaries: &unaries,
+                pred_converts: &pred_converts,
                 nonneg: &nonneg,
                 rems: &rems,
                 ne_preds: &ne_preds,
@@ -2230,10 +2501,19 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         ne_preds.insert(dst, (rhs, c));
                     }
                 }
-                if let (Op::Convert, &[src]) = (&node.op, &node.operands[..])
-                    && program.values[src].element.value_round_trips_in(program.values[node.results[0]].element)
+                if let (Op::Convert, &[src]) = (&node.op, &node.operands[..]) {
+                    let dst = node.results[0];
+                    if program.values[src].element == Element::Pred && program.values[dst].element.is_integer() {
+                        pred_converts.insert(dst, src);
+                    }
+                    if program.values[src].element.value_round_trips_in(program.values[dst].element) {
+                        converts.insert(dst, src);
+                    }
+                }
+                if let (Op::Select, &[p, yes, no], &[dst]) =
+                    (&node.op, &node.operands[..], &node.results[..])
                 {
-                    converts.insert(node.results[0], src);
+                    selects.insert(dst, (p, yes, no));
                 }
                 if let (&[src], &[dst]) = (&node.operands[..], &node.results[..])
                     && is_same_bytes(&node.op, &program.values[src], &program.values[dst])
@@ -3636,6 +3916,165 @@ mod tests {
             simp,
             inputs,
             "signed nonneg simplification must match raw eval on MIN/MAX/0/-1",
+        );
+    }
+
+    #[test]
+    fn reduce_select_bool_and_int_extrema_simplifications_match_raw_eval() {
+        use crate::fuse::tests::Maker;
+        let mut m = Maker::new(97);
+        let x_i32 = m.param(Element::S32, &[4]);
+        let x_u64 = m.param(Element::U64, &[4]);
+        let x_f32 = m.param(Element::F32, &[2, 1]);
+        let x_empty = m.param(Element::F32, &[4, 0]);
+        let p = m.param(Element::Pred, &[4]);
+        let a_i32 = m.param(Element::S32, &[4]);
+        let b_i32 = m.param(Element::S32, &[4]);
+        let c_i32 = m.param(Element::S32, &[4]);
+
+        let make_red_body = |m: &mut Maker, el: Element, op: Binary| {
+            let s = m.value(el, &[]);
+            let b = m.body(&[s, s]);
+            let [u, v] = m.program.bodies[b].args[..] else { unreachable!() };
+            let r = m.op(b, Op::Binary(op), &[u, v], (el, &[]));
+            m.program.bodies[b].results = vec![r];
+            b
+        };
+        let add_f32 = make_red_body(&mut m, Element::F32, Binary::Add);
+        let max_f32 = make_red_body(&mut m, Element::F32, Binary::Maximum);
+        let add_s32 = make_red_body(&mut m, Element::S32, Binary::Add);
+
+        // 1. Degenerate `Op::Reduce`:
+        //    - zero-extent reduced axis -> `Broadcast(init)`,
+        //    - size-1 `-0.0` float `Add` & `-inf` float `Maximum` (unobserved bits via `Compare`) -> `Reshape`,
+        //    - size-1 & empty-`dims` integer `Add` with `0` -> `Reshape` / direct forward,
+        //    - negative controls: `+0.0` float `Add` (flips `-0.0`, even when unobserved),
+        //      `Bitcast`-observed float `Maximum(-inf)`, and non-neutral `1` int `Add` MUST stay.
+        let f32_const = |m: &mut Maker, v: f32| {
+            m.op(
+                0,
+                Op::Constant(Literal { bytes: v.to_le_bytes().to_vec(), splat: true }),
+                &[],
+                (Element::F32, &[]),
+            )
+        };
+        let init_7 = f32_const(&mut m, 7.0);
+        let out_red_zero = m.op(0, Op::Reduce { dims: vec![1], body: add_f32 }, &[x_empty, init_7], (Element::F32, &[4]));
+        let zero_f2 = m.splat(0, Element::F32, &[2], 0);
+        let init_neg0 = f32_const(&mut m, -0.0);
+        let red_neg0 = m.op(0, Op::Reduce { dims: vec![1], body: add_f32 }, &[x_f32, init_neg0], (Element::F32, &[2]));
+        let out_red_neg0 = m.op(0, Op::Compare(Compare::Gt), &[red_neg0, zero_f2], (Element::Pred, &[2]));
+        let init_pos0 = f32_const(&mut m, 0.0);
+        let red_pos0 = m.op(0, Op::Reduce { dims: vec![1], body: add_f32 }, &[x_f32, init_pos0], (Element::F32, &[2]));
+        let out_red_pos0 = m.op(0, Op::Compare(Compare::Gt), &[red_pos0, zero_f2], (Element::Pred, &[2]));
+        let init_ninf = f32_const(&mut m, f32::NEG_INFINITY);
+        let red_max = m.op(0, Op::Reduce { dims: vec![1], body: max_f32 }, &[x_f32, init_ninf], (Element::F32, &[2]));
+        let out_red_max = m.op(0, Op::Compare(Compare::Gt), &[red_max, zero_f2], (Element::Pred, &[2]));
+        let red_max_obs = m.op(0, Op::Reduce { dims: vec![1], body: max_f32 }, &[x_f32, init_ninf], (Element::F32, &[2]));
+        let out_red_obs_bits = m.op(0, Op::Bitcast, &[red_max_obs], (Element::U32, &[2]));
+        let x_i32_2d = m.op(0, Op::Reshape, &[x_i32], (Element::S32, &[4, 1]));
+        let init_0i = m.splat(0, Element::S32, &[], 0);
+        let init_1i = m.splat(0, Element::S32, &[], 1);
+        let out_red_i0 = m.op(0, Op::Reduce { dims: vec![1], body: add_s32 }, &[x_i32_2d, init_0i], (Element::S32, &[4]));
+        let out_red_empty_dims = m.op(0, Op::Reduce { dims: Vec::new(), body: add_s32 }, &[x_i32, init_0i], (Element::S32, &[4]));
+        let out_red_i1 = m.op(0, Op::Reduce { dims: vec![1], body: add_s32 }, &[x_i32_2d, init_1i], (Element::S32, &[4]));
+
+        // 2. Nested same-predicate `Select` pruning (including through `Select(Not(p), ...)` and
+        //    collapsing `Select(p, Select(p, a, b), a) -> a`).
+        let not_p = m.op(0, Op::Unary(Unary::Not), &[p], (Element::Pred, &[4]));
+        let inner_y = m.op(0, Op::Select, &[not_p, b_i32, a_i32], (Element::S32, &[4]));
+        let inner_n = m.op(0, Op::Select, &[p, b_i32, c_i32], (Element::S32, &[4]));
+        let out_nested_sel = m.op(0, Op::Select, &[p, inner_y, inner_n], (Element::S32, &[4]));
+        let out_collapse_sel = m.op(0, Op::Select, &[p, inner_y, a_i32], (Element::S32, &[4]));
+
+        // 3. Boolean complements, `Compare(Pred, bool_const)`, and `Compare(Convert(Pred -> Int), c)`.
+        let out_and_not = m.op(0, Op::Binary(Binary::And), &[p, not_p], (Element::Pred, &[4]));
+        let out_or_not = m.op(0, Op::Binary(Binary::Or), &[p, not_p], (Element::Pred, &[4]));
+        let out_xor_not = m.op(0, Op::Binary(Binary::Xor), &[p, not_p], (Element::Pred, &[4]));
+        let p_true = m.splat(0, Element::Pred, &[4], 1);
+        let p_false = m.splat(0, Element::Pred, &[4], 0);
+        let out_cmp_eq_t = m.op(0, Op::Compare(Compare::Eq), &[p, p_true], (Element::Pred, &[4]));
+        let out_cmp_eq_f = m.op(0, Op::Compare(Compare::Eq), &[not_p, p_false], (Element::Pred, &[4]));
+        let p_i32 = m.op(0, Op::Convert, &[p], (Element::S32, &[4]));
+        let zero_i32 = m.splat(0, Element::S32, &[4], 0);
+        let one_i32 = m.splat(0, Element::S32, &[4], 1);
+        let two_i32 = m.splat(0, Element::S32, &[4], 2);
+        let out_p2i_ne0 = m.op(0, Op::Compare(Compare::Ne), &[p_i32, zero_i32], (Element::Pred, &[4]));
+        let out_p2i_eq1 = m.op(0, Op::Compare(Compare::Eq), &[one_i32, p_i32], (Element::Pred, &[4]));
+        let out_p2i_eq0 = m.op(0, Op::Compare(Compare::Eq), &[p_i32, zero_i32], (Element::Pred, &[4]));
+        let out_p2i_ge2 = m.op(0, Op::Compare(Compare::Ge), &[p_i32, two_i32], (Element::Pred, &[4]));
+
+        // 4. Integer all-ones bitwise + complement + extrema (`S32::MIN/MAX` and `U64::MAX`).
+        let all1_i32 = m.splat(0, Element::S32, &[4], -1);
+        let min_i32 = m.splat(0, Element::S32, &[4], i64::from(i32::MIN));
+        let max_i32 = m.splat(0, Element::S32, &[4], i64::from(i32::MAX));
+        let not_x = m.op(0, Op::Unary(Unary::Not), &[x_i32], (Element::S32, &[4]));
+        let out_and_all1 = m.op(0, Op::Binary(Binary::And), &[x_i32, all1_i32], (Element::S32, &[4]));
+        let out_or_all1 = m.op(0, Op::Binary(Binary::Or), &[x_i32, all1_i32], (Element::S32, &[4]));
+        let out_xor_all1 = m.op(0, Op::Binary(Binary::Xor), &[not_x, all1_i32], (Element::S32, &[4]));
+        let out_and_comp = m.op(0, Op::Binary(Binary::And), &[x_i32, not_x], (Element::S32, &[4]));
+        let out_max_min = m.op(0, Op::Binary(Binary::Maximum), &[x_i32, min_i32], (Element::S32, &[4]));
+        let out_min_max = m.op(0, Op::Binary(Binary::Minimum), &[x_i32, max_i32], (Element::S32, &[4]));
+        let out_max_max = m.op(0, Op::Binary(Binary::Maximum), &[x_i32, max_i32], (Element::S32, &[4]));
+        let max_u64 = m.splat(0, Element::U64, &[4], -1);
+        let out_u64_and = m.op(0, Op::Binary(Binary::And), &[x_u64, max_u64], (Element::U64, &[4]));
+        let out_u64_min = m.op(0, Op::Binary(Binary::Minimum), &[x_u64, max_u64], (Element::U64, &[4]));
+
+        let orig = m.returns(&[
+            out_red_zero, out_red_neg0, out_red_pos0, out_red_max, out_red_obs_bits,
+            out_red_i0, out_red_empty_dims, out_red_i1,
+            out_nested_sel, out_collapse_sel,
+            out_and_not, out_or_not, out_xor_not, out_cmp_eq_t, out_cmp_eq_f,
+            out_p2i_ne0, out_p2i_eq1, out_p2i_eq0, out_p2i_ge2,
+            out_and_all1, out_or_all1, out_xor_all1, out_and_comp,
+            out_max_min, out_min_max, out_max_max, out_u64_and, out_u64_min,
+        ]);
+        let mut simp = orig.clone();
+        simplify(&mut simp).expect("simplify reduce/select/bool/extrema");
+        let body = simp.body_of(simp.main);
+
+        // Exactly 3 `Op::Reduce` survive: `+0.0` float Add, `Bitcast`-observed float Max, and `+1` int Add.
+        let reduces = body.nodes.iter().filter(|n| matches!(n.op, Op::Reduce { .. })).count();
+        assert_eq!(reduces, 3, "only +0.0 float Add, bit-observed float Max, and non-neutral int Add may remain");
+        assert_eq!(body.results[5], x_i32, "size-1 neutral int Reduce(Reshape(x)) must cancel back to x");
+        assert_eq!(body.results[6], x_i32, "empty-dims neutral int Reduce must forward x directly");
+        assert_eq!(body.results[9], a_i32, "Select(p, Select(Not(p), b, a), a) must collapse to a");
+        let selects_left = body.nodes.iter().filter(|n| matches!(n.op, Op::Select)).count();
+        assert_eq!(selects_left, 1, "nested same-predicate Select must prune to 1 Select(p, a, c)");
+        assert_eq!(body.results[13], p, "Compare(Eq, p, true) -> p");
+        assert_eq!(body.results[14], p, "Compare(Eq, Not(p), false) -> p");
+        assert_eq!(body.results[15], p, "Compare(Ne, Convert(Pred->S32)(p), 0) -> p");
+        assert_eq!(body.results[16], p, "Compare(Eq, 1, Convert(Pred->S32)(p)) -> p");
+        assert_eq!(body.results[19], x_i32, "And(x, -1) -> x");
+        assert_eq!(body.results[21], x_i32, "Xor(Not(x), -1) -> x");
+        assert_eq!(body.results[23], x_i32, "Maximum(x, i32::MIN) -> x");
+        assert_eq!(body.results[24], x_i32, "Minimum(x, i32::MAX) -> x");
+        assert_eq!(body.results[26], x_u64, "And(x_u64, u64::MAX) -> x_u64");
+        assert_eq!(body.results[27], x_u64, "Minimum(x_u64, u64::MAX) -> x_u64");
+        assert_eq!(
+            body.nodes.iter().filter(|n| matches!(n.op, Op::Compare(_))).count(),
+            2,
+            "only the 2 distinct float Reduce-observation Compares (`red_neg0`/`red_max` CSE to 1 + `red_pos0`) may remain"
+        );
+
+        let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let u64s = |xs: &[u64]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let f32s = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs = vec![vec![
+            i32s(&[i32::MIN, -1, 0, i32::MAX]),
+            u64s(&[0, 1, u64::MAX - 1, u64::MAX]),
+            f32s(&[-0.0, 3.25]),
+            Vec::new(),
+            vec![0, 1, 1, 0],
+            i32s(&[10, 20, 30, 40]),
+            i32s(&[11, 21, 31, 41]),
+            i32s(&[12, 22, 32, 42]),
+        ]];
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            inputs,
+            "reduce/select/bool/extrema simplifications must match raw eval bit-for-bit",
         );
     }
 }
