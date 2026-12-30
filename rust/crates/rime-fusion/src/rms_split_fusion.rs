@@ -95,6 +95,7 @@ struct ExistingProductConsumer {
     b_parts: u8,
     round_pre_act: bool,
     first: bool,
+    shared_matrix: bool,
     scatter: bool,
     accumulate: bool,
     tiled_scales: bool,
@@ -750,6 +751,7 @@ fn try_split_row_norm(
                     input_tiled_scales: false,
                     round_pre_act: prod.round_pre_act,
                     first: prod.first,
+                    shared_matrix: prod.shared_matrix,
                     scatter: prod.scatter,
                     deterministic: effective_det,
                 };
@@ -1513,7 +1515,9 @@ fn match_existing_product(
             } else {
                 a_sh.dims[0]
             };
-            let g_raw = if first { off_sh.dims[0] - 1 } else { b_sh.dims[0] };
+            let offsets_g = off_sh.dims[0] - 1;
+            let shared_gmm = !first && b_sh.dims[0] == 1 && offsets_g > 1;
+            let g_raw = if first || shared_gmm { offsets_g } else { b_sh.dims[0] };
             let w_n = b_sh.dims[1 + usize::from(b_kn)].checked_mul(u64::from(b_parts))?;
             (m_raw, w_n, a_sh.dims[1], g_raw, a_sh.dims[0], a_sh.dims[1])
         }
@@ -1564,6 +1568,10 @@ fn match_existing_product(
         return None;
     }
 
+    let shared_matrix = matches!(kind, GemmKernelKind::GroupedGmm)
+        && !first
+        && b_sh.dims[0] == 1
+        && groups > 1;
     Some(ExistingProductConsumer {
         kind,
         is_a,
@@ -1578,6 +1586,7 @@ fn match_existing_product(
         b_parts,
         round_pre_act,
         first,
+        shared_matrix,
         scatter,
         accumulate,
         tiled_scales,

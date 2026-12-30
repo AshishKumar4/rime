@@ -32,10 +32,11 @@ use crate::codegen::gemm::epilogue::{
     step_scale_row, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
+    GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group,
+    emit_bank_group, emit_gmm_tma_atoms, emit_load_first, extend_bank_group_registers,
     emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_pos_ceil_div_u32,
     emit_scattered_row, emit_tgmm_grid_setup, emit_tgmm_mn_rows_copy,
-    emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers, scatter_registers,
+    emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, scatter_registers,
     tgmm_copy_registers, tgmm_element, tgmm_mn_copies, tgmm_reads, tgmm_stage_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
@@ -3001,10 +3002,11 @@ fn build_ws_tcgen05_kernel(
 ) -> PtxKernel {
     let req = cfg.req;
     let is_gmm = cfg.is_gmm;
-    let (hooks, first) = (call.hooks, call.first);
+    let (hooks, bg) = (call.hooks, call.bank_group());
     let hooked = hooks.epilogue();
-    // The bank's matrix a group multiplies, where the call's matrices are a bank's (`GroupedCall::first`).
-    let gw = bank_group(first);
+    // The bank's matrix a group multiplies, where the call's matrices are a bank's (`GroupedCall::first`)
+    // or a single matrix shared across all logical groups (`GroupedCall::shared_matrix`).
+    let gw = bank_group(bg);
     // An element of the output: its row, column and group, the row it lies at (where a grouped call
     // scatters its rows, loaded at each tile's rows), the extents the program's sides are laid over.
     let element = Element {
@@ -3241,7 +3243,7 @@ fn build_ws_tcgen05_kernel(
         }
         body.push("ld.param.u64 %rd_off, [p_offsets];".into());
         body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-        emit_load_first(&mut body, first);
+        emit_load_first(&mut body, bg);
         emit_load_scatter(&mut body, call.scatter);
     } else if b_uses_tma {
         body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
@@ -3549,7 +3551,7 @@ fn build_ws_tcgen05_kernel(
                            setup_sfb_ptr: bool| {
         if is_gmm {
             let emit_gmm_group_ptrs = |body: &mut Vec<String>| {
-                emit_bank_group(body, first);
+                emit_bank_group(body, bg);
                 if setup_ep_ptrs && req.epilogue.has_bias() {
                     body.push(format!("mul.wide.u32 %rd_ep_off, {gw}, %r_N;"));
                     body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
@@ -4733,9 +4735,7 @@ fn build_ws_tcgen05_kernel(
         reg_decls.push(PtxRegDecl::named(PtxType::B128, &["%q_clc"]));
     }
     let mut reg_decls = staging.with_registers(reg_decls);
-    if first {
-        reg_decls.extend(first_registers());
-    }
+    extend_bank_group_registers(&mut reg_decls, bg);
     if call.scatter {
         reg_decls.extend(scatter_registers());
     }
