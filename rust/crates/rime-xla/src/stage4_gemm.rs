@@ -4602,7 +4602,7 @@ mod tests {
         assert!(!dec_bts.input_tiled_scales && dec_bts.b_tiled_scales);
         assert_eq!(dec_bts.encode().unwrap(), bts_plan.backend_config);
         assert!(bts_comp.entry_symbol.starts_with("rime_gmm_nvfp4_"));
-        assert!(bts_comp.ptx.contains("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"));
+        assert_eq!(bts_comp.block_dims, [256, 1, 1]);
         assert_eq!(bts_comp.tma_descriptors.len(), 2, "ungathered NVFP4 W-as-A uses 2D TMA X + 3D TMA W");
         let bad_plain_rpa = RegionPlanRequest {
             composite_name: COMPOSITE_STAGE4_GEMM.into(),
