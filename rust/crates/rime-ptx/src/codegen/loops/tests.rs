@@ -4111,9 +4111,9 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
         count_ops(&k_cos),
     );
     let in_f32 = floats(&f32_inputs);
-    let out_sin = run(&l_sin, &[in_f32.clone()], 0);
-    let out_cos = run(&l_cos, &[in_f32.clone()], 0);
-    let out_both = run(&l_both, &[in_f32], 0);
+    let out_sin = run(&l_sin, std::slice::from_ref(&in_f32), 0);
+    let out_cos = run(&l_cos, std::slice::from_ref(&in_f32), 0);
+    let out_both = run(&l_both, std::slice::from_ref(&in_f32), 0);
     assert_eq!(out_both[0], out_sin[0], "paired F32 sin must be bit-identical to standalone sin");
     assert_eq!(out_both[1], out_cos[0], "paired F32 cos must be bit-identical to standalone cos");
 
@@ -4135,9 +4135,9 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
     assert_eq!(count_f64_ops(&k_f16_sin), 0, "F16 sin must emit zero unreachable FP64 ops");
     assert_eq!(count_f64_ops(&k_f16_both), 0, "F16 paired sincos must emit zero unreachable FP64 ops");
     let in_f16: Vec<u8> = f16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let out_f16_sin = run(&l_f16_sin, &[in_f16.clone()], 0);
-    let out_f16_cos = run(&l_f16_cos, &[in_f16.clone()], 0);
-    let out_f16_both = run(&l_f16_both, &[in_f16], 0);
+    let out_f16_sin = run(&l_f16_sin, std::slice::from_ref(&in_f16), 0);
+    let out_f16_cos = run(&l_f16_cos, std::slice::from_ref(&in_f16), 0);
+    let out_f16_both = run(&l_f16_both, std::slice::from_ref(&in_f16), 0);
     assert_eq!(out_f16_both[0], out_f16_sin[0], "paired F16 sin bit-identical");
     assert_eq!(out_f16_both[1], out_f16_cos[0], "paired F16 cos bit-identical");
 
@@ -4158,9 +4158,9 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
     let k_both64 = emit(&l_both64, TargetSm::Sm90a).unwrap();
     assert!(count_ops(&k_both64) < (count_ops(&k_sin64) + count_ops(&k_cos64)) * 65 / 100);
     let in_f64: Vec<u8> = f64_inputs.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let out_both64 = run(&l_both64, &[in_f64.clone()], 0);
-    assert_eq!(out_both64[0], run(&l_sin64, &[in_f64.clone()], 0)[0]);
-    assert_eq!(out_both64[1], run(&l_cos64, &[in_f64], 0)[0]);
+    let out_both64 = run(&l_both64, std::slice::from_ref(&in_f64), 0);
+    assert_eq!(out_both64[0], run(&l_sin64, std::slice::from_ref(&in_f64), 0)[0]);
+    assert_eq!(out_both64[1], run(&l_cos64, std::slice::from_ref(&in_f64), 0)[0]);
 
     // 4. 8-byte-aligned F32 atomic Add (`[rows, 6]` scatter-add onto `[buckets, 6]`) emits
     //    `red.global.add.v2.f32` on SM90a/SM103a, stays scalar on SM86, and matches across

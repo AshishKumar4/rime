@@ -1011,28 +1011,44 @@ impl Writer {
         (size, [rest, which])
     }
 
+    /// Emits the rare `|a| > 105615` Payne-Hanek FP64 fallback for finite 32-bit floats
+    /// (unreachable for `Ty::F16`, whose max is `65504 < 105615`), invoking `on_far` with the
+    /// wide reduced `[rest, which]` quarters.
+    fn waves_f32_far(
+        &mut self,
+        ty: Ty,
+        a: &str,
+        size: &str,
+        on_far: impl FnOnce(&mut Self, &[String; 2]),
+    ) {
+        const NEAR: f32 = 105_615.0;
+        if ty == Ty::F16 {
+            return;
+        }
+        // What is infinite is no number of quarters, as above.
+        let far = self.p("setp.gt.f32", &[size, &f32_bits(NEAR)]);
+        let bounded = self.p("setp.lt.f32", &[size, &f32_bits(f32::INFINITY)]);
+        let far = self.p("and.pred", &[&far, &bounded]);
+        let done = self.label();
+        self.put(format!("@!{far} bra {done};"));
+        let wide = self.w("cvt.f64.f32", &[a]);
+        let wide_size = self.w("abs.f64", &[&wide]);
+        let quarters = self.signed_far_quarters(&wide, &wide_size);
+        on_far(self, &quarters);
+        self.put(format!("{done}:"));
+    }
+
     /// The sine, cosine or tangent of the 32-bit float `a`. Up to 105615, a whole number of quarters of a turn and three
     /// parts of pi over 2 leave what it has beyond them as near as 32 bits hold it (Cody and Waite): the first part has
     /// so few digits that the first product's difference is exact. Past that, the digits of 2 / pi find the quarters,
     /// in 64 bits, for the threads with such arguments only (unreachable for `Ty::F16`, whose max is `65504 < 105615`).
     fn waves_f32(&mut self, op: Unary, ty: Ty, a: &str) -> String {
-        const NEAR: f32 = 105_615.0;
         let (size, quarters) = self.waves_f32_reduce(a);
         let val = self.of_quarters(op, &quarters, false);
-        if ty != Ty::F16 {
-            // What is infinite is no number of quarters, as above.
-            let far = self.p("setp.gt.f32", &[&size, &f32_bits(NEAR)]);
-            let bounded = self.p("setp.lt.f32", &[&size, &f32_bits(f32::INFINITY)]);
-            let far = self.p("and.pred", &[&far, &bounded]);
-            let done = self.label();
-            self.put(format!("@!{far} bra {done};"));
-            let wide = self.w("cvt.f64.f32", &[a]);
-            let wide_size = self.w("abs.f64", &[&wide]);
-            let quarters = self.signed_far_quarters(&wide, &wide_size);
-            let wide = self.of_quarters(op, &quarters, true);
-            self.put(format!("cvt.rn.f32.f64 {val}, {wide};"));
-            self.put(format!("{done}:"));
-        }
+        self.waves_f32_far(ty, a, &size, |this, wide_quarters| {
+            let wide = this.of_quarters(op, wide_quarters, true);
+            this.put(format!("cvt.rn.f32.f64 {val}, {wide};"));
+        });
         if op == Unary::Cosine {
             return val;
         }
@@ -1042,23 +1058,13 @@ impl Writer {
     }
 
     fn waves_f32_sincos(&mut self, ty: Ty, a: &str) -> [String; 2] {
-        const NEAR: f32 = 105_615.0;
         let (size, quarters) = self.waves_f32_reduce(a);
         let [sin_val, cos_val] = self.of_quarters_sincos(&quarters, false);
-        if ty != Ty::F16 {
-            let far = self.p("setp.gt.f32", &[&size, &f32_bits(NEAR)]);
-            let bounded = self.p("setp.lt.f32", &[&size, &f32_bits(f32::INFINITY)]);
-            let far = self.p("and.pred", &[&far, &bounded]);
-            let done = self.label();
-            self.put(format!("@!{far} bra {done};"));
-            let wide = self.w("cvt.f64.f32", &[a]);
-            let wide_size = self.w("abs.f64", &[&wide]);
-            let quarters = self.signed_far_quarters(&wide, &wide_size);
-            let [wide_sin, wide_cos] = self.of_quarters_sincos(&quarters, true);
-            self.put(format!("cvt.rn.f32.f64 {sin_val}, {wide_sin};"));
-            self.put(format!("cvt.rn.f32.f64 {cos_val}, {wide_cos};"));
-            self.put(format!("{done}:"));
-        }
+        self.waves_f32_far(ty, a, &size, |this, wide_quarters| {
+            let [wide_sin, wide_cos] = this.of_quarters_sincos(wide_quarters, true);
+            this.put(format!("cvt.rn.f32.f64 {sin_val}, {wide_sin};"));
+            this.put(format!("cvt.rn.f32.f64 {cos_val}, {wide_cos};"));
+        });
         let tiny = self.p("setp.lt.f32", &[&size, &f32_bits(2f32.powi(-12))]);
         let sin_val = self.v("selp.b32", &[a, &sin_val, &tiny]);
         [sin_val, cos_val]
