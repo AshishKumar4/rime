@@ -294,7 +294,7 @@ pub(super) fn plan_bitonic(
     {
         return Some(BitonicPlan { rk, tile: threads, threads, smem_bytes: 0, mode: BitonicMode::Warp });
     }
-    if !largest.is_none_or(|l| to <= l) || !(to >= 32 * OWN || runs == 1) || runs > max_grid {
+    if largest.is_some_and(|l| to > l) || !(to >= 32 * OWN || runs == 1) || runs > max_grid {
         return None;
     }
     let btile = to.max(32 * OWN);
