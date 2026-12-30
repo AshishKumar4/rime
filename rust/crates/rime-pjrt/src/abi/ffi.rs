@@ -186,10 +186,21 @@ pub(crate) fn xla_ffi_api() -> &'static XLA_FFI_Api {
 // Per-execution FFI context (`PJRT_ExecuteContext`)
 // ------------------------------------------------------------------------------------------------
 
+/// Raw opaque pointer carried across thread-safe FFI context/state maps while preserving
+/// strict pointer provenance (avoiding integer-to-pointer casts under Miri).
+#[derive(Clone, Copy)]
+struct SendPtr(*mut c_void);
+
+// SAFETY: XLA FFI user data and stage state pointers are opaque handles synchronized by the FFI
+// runtime lifecycle and handler contract.
+unsafe impl Send for SendPtr {}
+// SAFETY: same as `Send`.
+unsafe impl Sync for SendPtr {}
+
 /// Per-execution opaque FFI context holding `PJRT_FFI_UserData` entries and optional
 /// per-execution custom options (`XLA_FFI_CustomOptions_Get`).
 pub struct ExecutionContext {
-    user_data: Mutex<HashMap<i64, usize>>,
+    user_data: Mutex<HashMap<i64, SendPtr>>,
     custom_options: Option<Arc<EncodedAttrs>>,
 }
 
@@ -212,14 +223,14 @@ impl ExecutionContext {
                 format!("user data for type id {type_id} is already set in execute context"),
             ));
         }
-        map.insert(type_id, data as usize);
+        map.insert(type_id, SendPtr(data));
         Ok(())
     }
 
     pub(crate) fn lookup_user_data(&self, type_id: i64) -> Result<*mut c_void, Error> {
         let map = self.user_data.lock().unwrap_or_else(PoisonError::into_inner);
         map.get(&type_id)
-            .map(|&addr| addr as *mut c_void)
+            .map(|p| p.0)
             .ok_or_else(|| Error::not_found(format!("user data for type id {type_id} not found")))
     }
 
@@ -493,7 +504,7 @@ static EMPTY_ATTRS: LazyLock<EncodedAttrs> = LazyLock::new(|| EncodedAttrs::new_
 
 #[derive(Default)]
 struct StageState {
-    slot: Mutex<Option<(i64, usize)>>,
+    slot: Mutex<Option<(i64, SendPtr)>>,
 }
 
 impl StageState {
@@ -503,14 +514,14 @@ impl StageState {
         if slot.is_some() {
             return Err(Error::with_code(Code::AlreadyExists, "FFI execution state is already set"));
         }
-        *slot = Some((type_id, ptr as usize));
+        *slot = Some((type_id, SendPtr(ptr)));
         Ok(())
     }
 
     fn get(&self, type_id: i64) -> Result<*mut c_void, Error> {
         let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         match *slot {
-            Some((stored_id, ptr)) if stored_id == type_id => Ok(ptr as *mut c_void),
+            Some((stored_id, ptr)) if stored_id == type_id => Ok(ptr.0),
             Some((stored_id, _)) => Err(Error::invalid(format!(
                 "FFI execution state has type id {stored_id}, requested {type_id}"
             ))),
@@ -524,11 +535,11 @@ impl StageState {
 impl Drop for StageState {
     fn drop(&mut self) {
         if let Some((type_id, ptr)) = self.slot.get_mut().unwrap_or_else(PoisonError::into_inner).take()
-            && ptr != 0
+            && !ptr.0.is_null()
             && let Ok(Some(deleter)) = lookup_type_deleter(type_id)
         {
             // SAFETY: `ptr` was installed with `type_id` via `XLA_FFI_State_Set` and is deleted once on drop.
-            unsafe { deleter(ptr as *mut c_void) };
+            unsafe { deleter(ptr.0) };
         }
     }
 }
@@ -1617,35 +1628,83 @@ impl FfiInstance {
             seen_res[res_idx] = true;
             seen_op[op_idx] = true;
         }
-        let mut outputs: Vec<Vec<u8>> = self
+        // Stage inputs and outputs in 16-byte-aligned `u128` backing storage so C/C++ XLA FFI
+        // handlers receive properly aligned element pointers for every dtype up to `C128`.
+        fn alloc_aligned(bytes: usize) -> Result<Vec<u128>, Error> {
+            let words = bytes.div_ceil(size_of::<u128>());
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(words)
+                .map_err(|_| Error::unavailable(format!("the host has no memory for a tensor of {bytes} bytes")))?;
+            buf.resize(words, 0);
+            Ok(buf)
+        }
+        let mut aligned_outputs: Vec<Vec<u128>> = self
             .results
             .iter()
-            .map(|meta| crate::eval::zeroed(meta.bytes))
+            .map(|meta| alloc_aligned(meta.bytes))
             .collect::<Result<_, _>>()?;
         for &(res_idx, op_idx) in aliases {
-            outputs[res_idx].copy_from_slice(inputs[op_idx]);
+            let src = inputs[op_idx];
+            if !src.is_empty() {
+                // SAFETY: `aligned_outputs[res_idx]` has at least `src.len()` bytes of disjoint storage.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        aligned_outputs[res_idx].as_mut_ptr().cast::<u8>(),
+                        src.len(),
+                    );
+                }
+            }
         }
-        // Acquire each output raw pointer once so aliased (arg, ret) pairs share the exact same
-        // mutable provenance without intervening reborrows.
-        let output_ptrs: Vec<*mut c_void> = outputs
-            .iter_mut()
-            .map(|buf| if buf.is_empty() { null_mut() } else { buf.as_mut_ptr().cast::<c_void>() })
-            .collect();
-        let input_ptrs: Vec<*mut c_void> = inputs
+        let mut aligned_inputs: Vec<Option<Vec<u128>>> = inputs
             .iter()
             .enumerate()
             .map(|(op_idx, buf)| {
+                if seen_op[op_idx] || buf.is_empty() {
+                    Ok(None)
+                } else {
+                    let mut staged = alloc_aligned(buf.len())?;
+                    // SAFETY: `staged` has at least `buf.len()` bytes of disjoint storage.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), staged.as_mut_ptr().cast::<u8>(), buf.len());
+                    }
+                    Ok(Some(staged))
+                }
+            })
+            .collect::<Result<_, Error>>()?;
+        // Acquire each output raw pointer once so aliased (arg, ret) pairs share the exact same
+        // mutable provenance without intervening reborrows.
+        let output_ptrs: Vec<*mut c_void> = aligned_outputs
+            .iter_mut()
+            .zip(&self.results)
+            .map(|(buf, meta)| if meta.bytes == 0 { null_mut() } else { buf.as_mut_ptr().cast::<c_void>() })
+            .collect();
+        let input_ptrs: Vec<*mut c_void> = aligned_inputs
+            .iter_mut()
+            .enumerate()
+            .map(|(op_idx, staged)| {
                 if let Some(&(res_idx, _)) = aliases.iter().find(|&&(_, o)| o == op_idx) {
                     output_ptrs[res_idx]
-                } else if buf.is_empty() {
-                    null_mut()
+                } else if let Some(buf) = staged.as_mut() {
+                    buf.as_mut_ptr().cast::<c_void>()
                 } else {
-                    buf.as_ptr().cast_mut().cast::<c_void>()
+                    null_mut()
                 }
             })
             .collect();
         let env = CallEnv { device_ordinal, run_id, stream: None, scratch: None, exec_ctx };
         self.execute_raw(env, &input_ptrs, &output_ptrs)?;
+        let mut outputs = Vec::with_capacity(self.results.len());
+        for (staged, meta) in aligned_outputs.iter().zip(&self.results) {
+            let mut out = crate::eval::zeroed(meta.bytes)?;
+            if meta.bytes > 0 {
+                // SAFETY: `staged` holds at least `meta.bytes` initialized bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(staged.as_ptr().cast::<u8>(), out.as_mut_ptr(), meta.bytes);
+                }
+            }
+            outputs.push(out);
+        }
         Ok(outputs)
     }
 
