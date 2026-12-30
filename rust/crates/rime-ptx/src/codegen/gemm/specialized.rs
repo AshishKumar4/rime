@@ -4945,14 +4945,17 @@ mod tests {
         );
 
         // Exercise >32-split looped `L_SP` finish AND >64 finish CTAs (so `verify_launch_scratch_coverage`
-        // actually runs `machine/affine`, not the <=64 CTA exhaustive path):
-        // - `(2, 128, 128, 32_768)`: `splits > 32`, `vec4`, `col_exact`, 128 finish CTAs
-        // - `(1, 65, 62, 32_768)`: `splits > 32`, scalar, thread-only tail guard, 65 finish CTAs
-        // - `(1, 65, 1030, 512)`: `col_loop`, odd `M`, 65 finish CTAs
-        for &(batch, m, n, k, expect_gt_32, run_emu) in &[
-            (2usize, 128usize, 128usize, 32_768usize, true, false),
-            (1, 65, 62, 32_768, true, true),
-            (1, 65, 1030, 512, false, true),
+        // actually runs `machine/affine`, not the <=64 CTA exhaustive path), plus bit-exact emulation
+        // for every finish path (vec4 `L_SP`, scalar tail `L_SP`, and `col_loop`):
+        // - `(1, 64, 64, 20_480)`: `splits = 40 > 32`, `vec4`, `col_exact`, bit-exact 4-lane emulation
+        // - `(2, 128, 128, 32_768)`: `splits > 32`, `vec4`, `col_exact`, 128 finish CTAs (`machine/affine`)
+        // - `(1, 65, 62, 32_768)`: `splits > 32`, scalar, thread-only tail guard, 65 finish CTAs (`machine/affine` + emulation)
+        // - `(1, 65, 1030, 512)`: `col_loop`, odd `M`, 65 finish CTAs (`machine/affine` + emulation)
+        for &(batch, m, n, k, expect_gt_32, expect_gt_64_ctas, run_emu) in &[
+            (1usize, 64usize, 64usize, 20_480usize, true, false, true),
+            (2, 128, 128, 32_768, true, true, false),
+            (1, 65, 62, 32_768, true, true, true),
+            (1, 65, 1030, 512, false, true, true),
         ] {
             let spec = mk_pair_spec(batch as u32, m as u32, n as u32, k as u32);
             let planned = plan_batched_gemm_pair_with_facts(spec, facts).unwrap().unwrap();
@@ -4970,7 +4973,9 @@ mod tests {
             let rets = [BufferContract { dtype: BufferDType::F32, rank: 3, dims: [batch as u64, m as u64, n as u64, 1, 1] }];
             let finish_grid = pair.finish.formal_abi.eval_launch(sm, &ops, &rets, &[], None).unwrap().grid();
             let finish_ctas = u64::from(finish_grid[0]) * u64::from(finish_grid[1]) * u64::from(finish_grid[2]);
-            assert!(finish_ctas > 64, "{batch}x{m}x{n}x{k} finish must exceed 64 CTAs to exercise affine, got {finish_ctas}");
+            if expect_gt_64_ctas {
+                assert!(finish_ctas > 64, "{batch}x{m}x{n}x{k} finish must exceed 64 CTAs to exercise affine, got {finish_ctas}");
+            }
             crate::codegen::protocol::verify_launch_scratch_coverage(
                 &pair.sums.module.kernels[0],
                 &pair.sums.formal_abi,
