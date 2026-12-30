@@ -691,7 +691,7 @@ impl WsRing<'_> {
     }
 
     fn side(&self, role: WsRole) -> Ring {
-        Ring::WarpSpecialized(WsSide {
+        Ring::WarpSpecialized(Box::new(WsSide {
             stages: self.stages,
             stride: self.stride,
             full: self.full.into(),
@@ -707,7 +707,7 @@ impl WsRing<'_> {
                     full: turns.full.map(Into::into),
                 })),
             role,
-        })
+        }))
     }
 
     /// A producer's walk of the K steps (loop `k_loop`, leaving to `done`): each step waits for its slot's empty
