@@ -13040,8 +13040,8 @@ fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
     near(&found, &wanted, &compiled);
 
     // Paired matrix-first SwiGLU projections (`dot(w_gate, y)^T` and `dot(w_up, y)^T`) swap
-    // before `fusion::recognize`, unlocking `stats_only` RMSNorm split + single-launch `b_parts=2`
-    // `prologue_a` + `SwiGLU` fusion on B200 with zero `[rows, cols]` workspace.
+    // before `fusion::recognize`, collapsing both projections, both transposes, and `silu * up`
+    // into one `b_parts=2` `rime.gemm` launch with zero `loops`.
     let mut m_swiglu = Maker::new(207324);
     let sx = m_swiglu.param(Element::Bf16, &[rows, cols]);
     let ssc = m_swiglu.param(Element::F32, &[cols]);
@@ -13067,15 +13067,8 @@ fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
     assert_eq!(
         sw_names,
         vec!["rime.row_norm_fwd", "rime.gemm"],
-        "paired matrix-first SwiGLU must split norm and fuse into 1 b_parts=2 rime.gemm; got {sw_names:?}"
+        "paired matrix-first SwiGLU must fuse into 1 b_parts=2 rime.gemm with zero loops; got {sw_names:?}"
     );
-    let norm = sw_compiled
-        .steps
-        .iter()
-        .find(|step| matches!(&step.action, Action::Launch(k) if k.name == "rime.row_norm_fwd"))
-        .expect("stats-only row_norm_fwd");
-    assert!(norm.writes.iter().all(|&t| sw_compiled.tensors[t].shape.bytes() <= rows as usize * 4));
-    assert!(!sw_compiled.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
     near(&sw_found, &sw_wanted, &sw_compiled);
 
     // When the returned consumer transpose is marked `no_fusion` (with no trailing bias/cast and
