@@ -2988,7 +2988,7 @@ fn boundary_fusion_e2e_compiles_dq_dh_cast_decode_merge_and_routed_block_quantiz
     // 3. Packed 2-part gated + routing-weight MoE quantization on NVFP4 `per_row_46_mae=true`
     //    (with `keep_activation=true, kept_dtype="f32"`) and MXFP8 `ceil_pow2_scale=true`, plus
     //    packed `rime.swiglu` -> NVFP4 `per_row_46_mae=true` and 3D `batched=true` prologue.
-    for is_nvfp4 in [true, false] {
+    for (is_nvfp4, accurate) in [(true, false), (true, true), (false, false)] {
         let mut g = Graph::default();
         let packed = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [64, 512]));
         let rw = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [64]));
@@ -3041,13 +3041,28 @@ fn boundary_fusion_e2e_compiles_dq_dh_cast_decode_merge_and_routed_block_quantiz
             res_shapes,
         );
         g.outputs = if is_nvfp4 { vec![bq[0], bq[1], bq[2], act] } else { bq };
-        let plan = rewrite_graph_admitted(&g, target, &opts).expect("2-part routed block_quantize");
-        let [rep] = &plan.replacements[..] else { panic!("is_nvfp4={is_nvfp4}: {plan:?}") };
+        let run_opts = RewriteOptions { accurate, ..opts };
+        let plan = rewrite_graph_admitted(&g, target, &run_opts).expect("2-part routed block_quantize");
+        let [rep] = &plan.replacements[..] else { panic!("is_nvfp4={is_nvfp4} accurate={accurate}: {plan:?}") };
         assert_eq!(rep.composite_name, "rime.block_quantize");
         assert!(rep.attrs.iter().any(|(k, v)| k == "input_parts" && *v == AttrVal::I64(2)));
+        assert_eq!(
+            rep.attrs.iter().any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)),
+            accurate
+        );
         assert_eq!(rep.operands.len(), 2);
         assert_eq!(rep.operands[0].value, Some(packed));
         assert_eq!(rep.operands[1].value, Some(rw));
+        let planned = plan_replacement(target, rep).unwrap().unwrap();
+        let (rime_xla::stage4_rows::Stage4RowsPlan::BlockQuantize { spec, opts: bq_opts, .. }, _, _) =
+            rime_xla::stage4_rows::Stage4RowsPlan::decode(&planned.backend_config).unwrap()
+        else {
+            panic!("expected BlockQuantize Stage4RowsPlan");
+        };
+        assert_eq!(spec.accurate, accurate);
+        assert_eq!(bq_opts.input_parts, 2);
+        assert_eq!(bq_opts.per_row_46_mae, is_nvfp4);
+        assert_eq!(bq_opts.ceil_pow2_scale, !is_nvfp4);
         compile_admitted_replacement(target, rep);
     }
     {

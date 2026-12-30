@@ -244,13 +244,13 @@ pub fn fuse_product_boundaries(
 /// 1. Packed `rime.swiglu` -> `rime.block_quantize(fused_gated_swiglu=true)`,
 /// 2. Private elementwise prologue (with optional `prologue_sides`) -> `rime.block_quantize(prologue=...)`.
 pub fn fuse_post_boundaries(
-    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts, options: &RewriteOptions,
     admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     run_composite_boundary_pass(graph, admit, claimed, |node_id, name, attrs, claimed| match name {
         "rime.block_quantize" => {
-            try_fuse_swiglu_into_block_quantize(graph, index, target, claimed, node_id, attrs)
-                .or_else(|| try_fuse_block_quantize_prologue(graph, index, target, claimed, node_id, attrs))
+            try_fuse_swiglu_into_block_quantize(graph, index, target, options, claimed, node_id, attrs)
+                .or_else(|| try_fuse_block_quantize_prologue(graph, index, target, options, claimed, node_id, attrs))
         }
         _ => None,
     })
@@ -2600,10 +2600,10 @@ fn match_gate_act_core(
             if let Some((g, sn)) = crate::recognize::match_sigmoid(graph, index, claimed, val) {
                 return Some(("sigmoid", g, sn));
             }
-            if let Some((g, spn)) = match_softplus_val(graph, index, claimed, val) {
+            if let Some((g, spn)) = match_softplus_val(graph, index, claimed, val, UnaryOp::Log, UnaryOp::Exp) {
                 return Some(("softplus", g, spn));
             }
-            if let Some((g, sp2n)) = match_softplus2_val(graph, index, claimed, val) {
+            if let Some((g, sp2n)) = match_softplus_val(graph, index, claimed, val, UnaryOp::Log2, UnaryOp::Exp2) {
                 return Some(("softplus2", g, sp2n));
             }
             None
@@ -2611,14 +2611,17 @@ fn match_gate_act_core(
     }
 }
 
+/// Matches `log(1 + exp(x))` (`softplus`) or `log2(1 + 2^x)` (`softplus2`).
 fn match_softplus_val(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     val: ValueId,
+    log_op: UnaryOp,
+    exp_op: UnaryOp,
 ) -> Option<(ValueId, Vec<NodeId>)> {
     let (log_id, _) = index.producer_of(val)?;
-    if claimed.contains(&log_id) || !matches!(graph.node(log_id).op, Op::Unary(UnaryOp::Log)) {
+    if claimed.contains(&log_id) || graph.node(log_id).op != Op::Unary(log_op) {
         return None;
     }
     let (x, mut nodes) = crate::recognize::match_one_plus_exp(
@@ -2626,45 +2629,11 @@ fn match_softplus_val(
         index,
         claimed,
         graph.node(log_id).operands[0],
+        exp_op,
         crate::recognize::ExpSign::Positive,
     )?;
     nodes.push(log_id);
     Some((x, nodes))
-}
-
-/// Matches base-2 softplus `log2(1 + 2^x)` (`attention/surface.rs::GateAct::Softplus2`).
-fn match_softplus2_val(
-    graph: &Graph,
-    index: &GraphIndex,
-    claimed: &HashSet<NodeId>,
-    val: ValueId,
-) -> Option<(ValueId, Vec<NodeId>)> {
-    let (log2_id, _) = index.producer_of(val)?;
-    if claimed.contains(&log2_id) || !matches!(graph.node(log2_id).op, Op::Unary(UnaryOp::Log2)) {
-        return None;
-    }
-    let sum_v = graph.node(log2_id).operands[0];
-    let (add_id, _) = index.producer_of(sum_v)?;
-    if claimed.contains(&add_id)
-        || !matches!(graph.node(add_id).op, Op::Binary(BinaryOp::Add))
-        || graph.node(add_id).operands.len() != 2
-    {
-        return None;
-    }
-    let add_n = graph.node(add_id);
-    let exp2_v = if index.scalar_const(graph, add_n.operands[0]).and_then(|c| c.as_f64()) == Some(1.0) {
-        add_n.operands[1]
-    } else if index.scalar_const(graph, add_n.operands[1]).and_then(|c| c.as_f64()) == Some(1.0) {
-        add_n.operands[0]
-    } else {
-        return None;
-    };
-    let (exp2_id, _) = index.producer_of(exp2_v)?;
-    if claimed.contains(&exp2_id) || !matches!(graph.node(exp2_id).op, Op::Unary(UnaryOp::Exp2)) {
-        return None;
-    }
-    let x = graph.node(exp2_id).operands[0];
-    Some((x, vec![exp2_id, add_id, log2_id]))
 }
 
 fn match_attention_output_gate(
@@ -4033,6 +4002,7 @@ fn try_fuse_swiglu_into_block_quantize(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
+    options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     bq_id: NodeId,
     bq_attrs: &[(String, AttrVal)],
@@ -4132,6 +4102,9 @@ fn try_fuse_swiglu_into_block_quantize(
         .collect();
 
     let mut results = graph.bound_slots(&bq_node.results);
+    if options.accurate || parsed.accurate {
+        set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+    }
     if sw_uses_pdl {
         set_attr(&mut attrs, "uses_pdl", AttrVal::Bool(true));
     }
@@ -4160,6 +4133,7 @@ fn try_fuse_block_quantize_prologue(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
+    options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     bq_id: NodeId,
     bq_attrs: &[(String, AttrVal)],
@@ -4238,6 +4212,9 @@ fn try_fuse_block_quantize_prologue(
     let mut results = graph.bound_slots(&bq_node.results);
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "prologue", AttrVal::Str(pro.compiled.program.canonical()));
+    if options.accurate || parsed.accurate {
+        set_attr(&mut attrs, "accurate", AttrVal::Bool(true));
+    }
     if input_parts > 1 {
         set_attr(&mut attrs, "input_parts", AttrVal::I64(i64::from(input_parts)));
     }
