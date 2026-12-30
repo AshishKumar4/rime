@@ -6627,16 +6627,24 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         assert!(emit(&bad_oob, TargetSm::Sm90a).is_err(), "out-of-range Held in beside must remain malformed");
 
         // 9. Multi-stage warp-shared fold inside single-block `Phases` (scalar `dims: []`,
-        //    3-D fold `[3, 3, 4]`): proves unified `shared_steps` emits one `fold_end` (`shfl.sync`)
-        //    per stage after the vector/scalar merge so `audit_protocol` passes on aligned `Phases`.
+        //    3-D fold `[3, 3, 4]` feeding a dependent second phase): proves unified `shared_steps`
+        //    emits one `fold_end` (`shfl.sync`) per stage after the vector/scalar merge so
+        //    `audit_protocol` passes on aligned `Phases`.
         let fold_3d = Index::dim(0)
             .times(12)
             .plus(&Index::dim(1).times(4))
             .plus(&Index::dim(2));
         let mut phase_var = make_variance_loops(Vec::new(), 36, fold_3d, Index::default(), true);
         phase_var.parts[0].fold.as_mut().unwrap().dims = vec![3, 3, 4];
+        let phase_double = Loops {
+            inputs: vec![buffer(Ty::F32, 1)],
+            outputs: vec![buffer(Ty::F32, 1)],
+            parts: vec![each(&[1], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
         let phase_kernel = emit_phases(
-            &Phases { phases: vec![phase_var], bound: vec![vec![None]] },
+            &Phases { phases: vec![phase_var, phase_double], bound: vec![vec![None], vec![Some((0, 0))]] },
             TargetSm::Sm100a,
         )
         .expect("2-stage warp-shared fold in Phases must pass audit_protocol");
@@ -6644,11 +6652,13 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
         let p_args = vec![
             ("in0", Argument::Buffer { buffer: 0, first: 0 }),
             ("out0", Argument::Buffer { buffer: 1, first: 0 }),
+            ("out1", Argument::Buffer { buffer: 2, first: 0 }),
         ];
-        let p_out = numbers::launch(&phase_kernel, &p_args, vec![floats(&p_in), vec![0u8; 4]])
+        let p_out = numbers::launch(&phase_kernel, &p_args, vec![floats(&p_in), vec![0u8; 4], vec![0u8; 4]])
             .expect("emulate 2-stage warp fold in Phases");
         let p_mean: f64 = p_in.iter().map(|&v| f64::from(v)).sum::<f64>() / 36.0;
         let p_want: f64 = p_in.iter().map(|&v| (f64::from(v) - p_mean).powi(2)).sum::<f64>() / 36.0;
         assert!((f64::from(read(&p_out.buffers[1])[0]) - p_want).abs() <= 1e-4);
+        assert!((f64::from(read(&p_out.buffers[2])[0]) - 2.0 * p_want).abs() <= 1e-4);
     }
 }
