@@ -3210,13 +3210,14 @@ mod tests {
                 if splits > 0 {
                     attrs.push(("requested_splits".into(), AttrValue::I64(splits)));
                 }
+                let b_dims = if b_kn { [k, n] } else { [n, k] };
                 let plain_req = RegionPlanRequest {
                     composite_name: COMPOSITE_STAGE4_GEMM.into(),
                     composite_version: 1,
                     target: dev,
                     operands: vec![
                         tensor(Dtype::Bf16, &[m, k], false),
-                        tensor(Dtype::Bf16, if b_kn { &[k, n] } else { &[n, k] }, false),
+                        tensor(Dtype::Bf16, &b_dims, false),
                     ],
                     results: vec![tensor(out_dt, &[m, n], false)],
                     attrs,
