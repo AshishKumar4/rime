@@ -12,10 +12,11 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, Pt
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    CollapsedHookOut, CollapsedHooks, RowAbiTables, RowHookRole, RowHookSite, check_param_budget,
-    declare_collapsed_cotangent_outputs, declare_formed_sides_anchoring_cols, declare_sides,
-    emit_load_output_ptrs, emit_load_side_ptrs, emit_program_at, emit_program_preloaded_at,
-    emit_store_parted_output, emit_store_row_output, emit_store_rowsum_output,
+    CollapsedHookOut, CollapsedHooks, OUTPUT_REG, RowAbiTables, RowHookRole, RowHookSite,
+    check_param_budget, declare_collapsed_cotangent_outputs, declare_formed_sides_anchoring_cols,
+    declare_sides, emit_load_output_ptrs, emit_load_side_ptrs, emit_pack_hook_out_elem,
+    emit_program_at, emit_program_preloaded_at, emit_store_parted_output, emit_store_row_output,
+    emit_store_rowsum_output, emit_vec_store_b32, hook_out_io_dtype,
     hooks_symbol_tag_with_epilogue, validate_collapsed_hooks,
 };
 use crate::codegen::rows::plan::{
@@ -1172,6 +1173,28 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
     let vlen_bwd = mhc_collapsed_vec_elems(spec) as usize;
     let vec_bwd_fast = spec.backward && vlen_bwd > 1;
     let vec_align = |elems: usize, bytes: u32| ((elems as u32) * bytes).min(16);
+    // Vectorize backward cotangent `Row`/`Parted` stores into packed `.b32` banks (`<= 32` words
+    // total, reusing the register budget just freed by `%f_sv{s}_{i}` before the cotangent runs).
+    let cot_vec_slots: Option<Vec<ReductionIoDType>> = if vec_bwd_fast && hooks.cotangent.is_some() {
+        let mut slots = Vec::new();
+        let mut words = 0u32;
+        let mut ok = true;
+        for out in cot_outs_slice {
+            let (d, count) = match *out {
+                CollapsedHookOut::Row(d) => (d, 1usize),
+                CollapsedHookOut::Parted(d) => (d, s_cnt as usize),
+                CollapsedHookOut::RowSums(_) => continue,
+            };
+            let Some(dt) = hook_out_io_dtype(d) else { ok = false; break };
+            let bytes = (vlen_bwd as u32) * dt.element_bytes();
+            if !matches!(bytes, 8 | 16 | 32) { ok = false; break; }
+            slots.extend(std::iter::repeat_n(dt, count));
+            words = words.saturating_add((count as u32).saturating_mul(bytes / 4));
+        }
+        (ok && !slots.is_empty() && words <= 32).then_some(slots)
+    } else {
+        None
+    };
     let emit_vec_formed_collapse =
         |body: &mut Vec<String>, fp: &crate::codegen::hooks::Program, dst_x: &[&str], save_streams: bool, tag: &str| {
             let vec_sides = col_vector_sides(fp, dst_x.len() as u32);
@@ -1709,6 +1732,32 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             }
             if hooks.cotangent.is_none() {
                 emit_or_aligned_ptr(&mut body, "%rd_or_ptrs", "%rd_dst_row", io_align);
+            } else if cot_vec_slots.is_some() {
+                for (out_idx, out) in cot_outs_slice.iter().enumerate() {
+                    match *out {
+                        CollapsedHookOut::Row(d) => {
+                            let eb = hook_out_io_dtype(d).expect("vectorized row out").element_bytes();
+                            body.push(format!(
+                                "mul.lo.u64 %rd_tmp, %rd_row_el, {eb}; add.u64 %rd_tmp, {OUTPUT_REG}{out_idx}, %rd_tmp;"
+                            ));
+                            emit_or_aligned_ptr(&mut body, "%rd_or_ptrs", "%rd_tmp", vec_align(vlen_bwd, eb));
+                        }
+                        CollapsedHookOut::Parted(d) => {
+                            let eb = hook_out_io_dtype(d).expect("vectorized parted out").element_bytes();
+                            let al = vec_align(vlen_bwd, eb);
+                            body.push(format!(
+                                "mul.lo.u64 %rd_tmp, %rd_row_el, {}; add.u64 %rd_tmp, {OUTPUT_REG}{out_idx}, %rd_tmp;",
+                                s_cnt * eb
+                            ));
+                            emit_or_aligned_ptr(&mut body, "%rd_or_ptrs", "%rd_tmp", al);
+                            if s_cnt > 1 {
+                                body.push(format!("mul.wide.u32 %rd_tmp, %r_cols, {eb};"));
+                                emit_or_aligned_ptr(&mut body, "%rd_or_ptrs", "%rd_tmp", al);
+                            }
+                        }
+                        CollapsedHookOut::RowSums(_) => {}
+                    }
+                }
             }
             if spec.has_weight {
                 emit_or_aligned_ptr(&mut body, "%rd_or_ptrs", "%rd_w", vec_align(vlen_bwd, w_bytes));
@@ -1798,10 +1847,15 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 };
                 let mut lane_names = Vec::with_capacity(s_cnt as usize);
                 for s in 0..s_cnt {
-                    body.push(format!("add.u32 %r_saddr, %r_pre_base, {};", s * 4));
-                    body.push("ld.shared.f32 %f_ps_out, [%r_saddr];".into());
+                    let ps_reg = if vec.is_some() {
+                        format!("%f_hsv{s}")
+                    } else {
+                        body.push(format!("add.u32 %r_saddr, %r_pre_base, {};", s * 4));
+                        body.push("ld.shared.f32 %f_ps_out, [%r_saddr];".into());
+                        "%f_ps_out".to_owned()
+                    };
                     let reg = format!("%f_hcs{s}");
-                    body.push(format!("mul.f32 {reg}, %f_ps_out, {dx_reg};"));
+                    body.push(format!("mul.f32 {reg}, {ps_reg}, {dx_reg};"));
                     emit_round_to_io_f32(body, &reg, spec.io_dtype);
                     lane_names.push(reg);
                 }
@@ -1818,33 +1872,31 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 };
                 let mut k = 0usize;
                 let mut rs_idx = 0usize;
+                let mut pack_slot = 0usize;
+                let pack_vec = vec.and_then(|(elem_idx, _)| cot_vec_slots.as_deref().map(|slots| (elem_idx, slots)));
                 for (out_idx, out) in outs.iter().enumerate() {
                     match *out {
                         CollapsedHookOut::Row(dt) => {
-                            emit_store_row_output(
-                                body,
-                                out_idx,
-                                &cot_regs[k],
-                                dt,
-                                "%r_row",
-                                col_reg,
-                                "%r_cols",
-                            );
+                            if let Some((elem_idx, slots)) = pack_vec {
+                                emit_pack_hook_out_elem(body, pack_slot, slots[pack_slot], elem_idx, &cot_regs[k]);
+                                pack_slot += 1;
+                            } else {
+                                emit_store_row_output(body, out_idx, &cot_regs[k], dt, "%r_row", col_reg, "%r_cols");
+                            }
                             k += 1;
                         }
                         CollapsedHookOut::Parted(dt) => {
                             for s in 0..s_cnt {
-                                emit_store_parted_output(
-                                    body,
-                                    out_idx,
-                                    &cot_regs[k + s as usize],
-                                    dt,
-                                    "%r_row",
-                                    s,
-                                    s_cnt,
-                                    col_reg,
-                                    "%r_cols",
-                                );
+                                if let Some((elem_idx, slots)) = pack_vec {
+                                    emit_pack_hook_out_elem(
+                                        body, pack_slot, slots[pack_slot], elem_idx, &cot_regs[k + s as usize],
+                                    );
+                                    pack_slot += 1;
+                                } else {
+                                    emit_store_parted_output(
+                                        body, out_idx, &cot_regs[k + s as usize], dt, "%r_row", s, s_cnt, col_reg, "%r_cols",
+                                    );
+                                }
                             }
                             k += s_cnt as usize;
                         }
@@ -1935,8 +1987,13 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 }
                 if hooks.cotangent.is_some() {
                     // Finish all `%f_sv{s}_{i}` reads before invoking the cotangent program so
-                    // per-stream registers do not overlap with hook temporaries.
+                    // per-stream registers do not overlap with hook temporaries, and hoist per-stream
+                    // `pre_base` weights into `%f_hsv{s}` once per vector step.
                     for s in 0..s_cnt {
+                        body.push(format!(
+                            "add.u32 %r_saddr, %r_pre_base, {}; ld.shared.f32 %f_hsv{s}, [%r_saddr];",
+                            s * 4
+                        ));
                         for (i, &dxr) in t_vec[..vlen_bwd].iter().enumerate() {
                             body.push(format!("fma.rn.f32 %f_hdp{s}, %f_sv{s}_{i}, {dxr}, %f_hdp{s};"));
                         }
@@ -1947,6 +2004,47 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                             body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                         }
                         emit_cot_step(&mut body, "%r_hcol", dxr, Some((i as u32, "MCC")));
+                    }
+                    if cot_vec_slots.is_some() {
+                        body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift}; cvt.u64.u32 %rd_optr, %r_hcol;"));
+                        let mut cursor = 0usize;
+                        for (out_idx, out) in cot_outs_slice.iter().enumerate() {
+                            match *out {
+                                CollapsedHookOut::Row(d) => {
+                                    let dt = hook_out_io_dtype(d).expect("vectorized row out");
+                                    let eb = dt.element_bytes();
+                                    body.push(format!(
+                                        "add.u64 %rd_tmp, %rd_row_el, %rd_optr; mul.lo.u64 %rd_tmp, %rd_tmp, {eb}; add.u64 %rd_ptr, {OUTPUT_REG}{out_idx}, %rd_tmp;"
+                                    ));
+                                    emit_vec_store_b32(&mut body, "%rd_ptr", &format!("%r_ho{cursor}_"), vlen_bwd as u32, dt);
+                                    cursor += 1;
+                                }
+                                CollapsedHookOut::Parted(d) => {
+                                    let dt = hook_out_io_dtype(d).expect("vectorized parted out");
+                                    let eb = dt.element_bytes();
+                                    body.push(format!(
+                                        "mul.lo.u64 %rd_tmp, %rd_row_el, {s_cnt}; add.u64 %rd_tmp, %rd_tmp, %rd_optr; mul.lo.u64 %rd_tmp, %rd_tmp, {eb}; add.u64 %rd_ptr, {OUTPUT_REG}{out_idx}, %rd_tmp;"
+                                    ));
+                                    if s_cnt > 1 {
+                                        body.push(format!("mul.wide.u32 %rd_s_off, %r_cols, {eb};"));
+                                    }
+                                    for s in 0..s_cnt {
+                                        if s > 0 {
+                                            body.push("add.u64 %rd_ptr, %rd_ptr, %rd_s_off;".into());
+                                        }
+                                        emit_vec_store_b32(
+                                            &mut body,
+                                            "%rd_ptr",
+                                            &format!("%r_ho{}_", cursor + s as usize),
+                                            vlen_bwd as u32,
+                                            dt,
+                                        );
+                                    }
+                                    cursor += s_cnt as usize;
+                                }
+                                CollapsedHookOut::RowSums(_) => {}
+                            }
+                        }
                     }
                 } else {
                     for s in 0..s_cnt {
@@ -2159,6 +2257,15 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 .count() as u32;
             if num_rowsums > 0 {
                 reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_hrs", num_rowsums * s_cnt));
+            }
+            if let Some(ref slots) = cot_vec_slots {
+                for (slot_idx, &dt) in slots.iter().enumerate() {
+                    let words = ((vlen_bwd as u32) * dt.element_bytes()) / 4;
+                    reg_decls.push(PtxRegDecl::bank(PtxType::B32, format!("%r_ho{slot_idx}_"), words));
+                }
+                if slots.iter().any(|&dt| dt != ReductionIoDType::F32) {
+                    reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_ho_ev", slots.len() as u32));
+                }
             }
         }
     }

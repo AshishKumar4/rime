@@ -462,8 +462,8 @@ pub(crate) fn emit_pack_hook_out_elem(
     }
 }
 
-/// Emits one 64-bit (`v2.b32`) or 128-bit (`v4.b32`) global store from packed registers
-/// `{pfx}0..` for `vec_elems` elements of `dt`.
+/// Emits one 64-bit (`v2.b32`), one 128-bit (`v4.b32`), or two 128-bit (`2 × v4.b32`) global
+/// stores from packed registers `{pfx}0..` for `vec_elems` elements of `dt`.
 pub(crate) fn emit_vec_store_b32(
     body: &mut Vec<String>,
     ptr: &str,
@@ -472,6 +472,10 @@ pub(crate) fn emit_vec_store_b32(
     dt: ReductionIoDType,
 ) {
     match (vec_elems * dt.element_bytes()) / 4 {
+        8 => {
+            body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};"));
+            body.push(format!("st.global.v4.b32 [{ptr} + 16], {{{pfx}4, {pfx}5, {pfx}6, {pfx}7}};"));
+        }
         4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
         2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
         other => unreachable!("unsupported row vector store word count: {other}"),
