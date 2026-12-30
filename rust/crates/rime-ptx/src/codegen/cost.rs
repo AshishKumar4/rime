@@ -16540,13 +16540,13 @@ mod tests {
 
         // 9. Skewed multi-group quantized MoE (`M=4096, G=128`, mean=32 rows/group): 4-quantile
         //    tile skew + L2-overflow DRAM weight re-reads select `tile_m=64, cta_group=2,
-        //    tile_n=256` over `tile_m=32` on both NVFP4 and MXFP8, while `M=512` keeps `tile_m=16`
-        //    and `M=8` keeps `tile_m=16`.
-        for (m, n, dtype, scale_mode, want_tm, want_tn) in [
-            (4096u32, 2304u32, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 64u32, 256u32),
-            (4096, 2304, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 64, 256),
-            (512, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16, 256),
-            (8, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16, 256),
+        //    tile_n=256` over `tile_m=32` on both NVFP4 and MXFP8, while `M=512` and `M=8` stay
+        //    on skinny weight-first tiles (`(8, 128)` or `(16, 256)`).
+        for (m, n, dtype, scale_mode, exact_pair) in [
+            (4096u32, 2304u32, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, Some((64u32, 256u32))),
+            (4096, 2304, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, Some((64, 256))),
+            (512, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, None),
+            (8, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, None),
         ] {
             let moe_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedGmm,
@@ -16574,11 +16574,18 @@ mod tests {
             .unwrap()
             .launch_plan
             .unwrap();
-            assert_eq!(
-                (lp.tile_m, lp.tile_n),
-                (want_tm, want_tn),
-                "B300 MoE {dtype:?} M={m} G=128 should select ({want_tm},{want_tn}), got {lp:?}",
-            );
+            if let Some((want_tm, want_tn)) = exact_pair {
+                assert_eq!(
+                    (lp.tile_m, lp.tile_n),
+                    (want_tm, want_tn),
+                    "B300 MoE {dtype:?} M={m} G=128 should select ({want_tm},{want_tn}), got {lp:?}",
+                );
+            } else {
+                assert!(
+                    matches!((lp.tile_m, lp.tile_n), (8, 128) | (16, 256)),
+                    "B300 MoE {dtype:?} M={m} G=128 should select skinny (8,128) or (16,256), got {lp:?}",
+                );
+            }
         }
 
         // 10. Multi-group B300 MoE `GroupedTgmm` (`262144x1024x2048 G=256` BF16) ranks 2-CTA

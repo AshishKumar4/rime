@@ -21049,6 +21049,7 @@ mod tests {
         let (m, n, k) = (64usize, 128usize, 256usize);
         let pair_spec = Stage4GemmSpec {
             req: GemmPlanRequest {
+                persistent: false,
                 requested_tile_m: 64,
                 requested_tile_n: 128,
                 requested_tile_k: 64,
@@ -21061,7 +21062,7 @@ mod tests {
             .unwrap()
             .expect("zero-memset ordered split partials pair");
         assert!(!pair.zero_scratch);
-        assert_eq!(pair.sums.formal_abi.grid_rules[0], crate::codegen::abi::GridDimRule::Fixed(2));
+        assert_eq!(pair.sums.formal_abi.grid_rules[2], crate::codegen::abi::GridDimRule::Fixed(2));
         assert_eq!(pair.scratch_bytes, (2 * m * n * 4) as u64);
         assert!(!pair.sums.formal_abi.scratch_specs[0].needs_initialized);
         assert!(pair.sums.formal_abi.scratch_specs[0].writes_output);
@@ -21083,7 +21084,7 @@ mod tests {
             .eval_launch(TargetSm::Sm103a, &ops, &[], &[], None)
             .unwrap()
             .grid();
-        assert_eq!(sums_grid, [2, 1, 1]);
+        assert_eq!(sums_grid, [1, 1, 2]);
         let sums_params: Vec<(&str, ParamVal)> = pair
             .sums
             .module
