@@ -1195,7 +1195,7 @@ pub(super) fn emit_bias_rows_zero(body: &mut Vec<String>, spec: &AttentionCodege
 }
 
 /// `dst = src / by` for a constant `by`.
-fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
+pub(super) fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
     if by == 1 {
         body.push(format!("mov.u32 {dst}, {src};"));
     } else if by.is_power_of_two() {
