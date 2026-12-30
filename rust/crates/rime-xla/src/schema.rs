@@ -655,6 +655,7 @@ macro_rules! gemm_attrs {
 const GEMM_DENSE_ATTRS: &[AttrSpec] = gemm_attrs!(
     opt_u32("requested_splits", 0),
     opt_f64_none("out_tensor_scale"),
+    opt_bool("deterministic", false),
     opt_bool("explicit", false),
 );
 

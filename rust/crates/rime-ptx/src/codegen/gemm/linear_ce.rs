@@ -826,12 +826,12 @@ fn build_linear_ce_blackwell(
                 "%r_mt", "%r_smem", "%r_t16", "%r_tma_bars", "%r_mma_bars", "%r_taddr",
                 "%r_arow", "%r_bcol", "%r_lrow", "%r_grow", "%r_tmp", "%r_stage", "%r_par",
                 "%r_kidx", "%r_sbase", "%r_bbase", "%r_boff", "%r_tma_bar", "%r_mma_bar",
-                "%r_kcoord", "%r_koff", "%r_da", "%r_db", "%r_wbase", "%r_tcol", "%r_tgt_col",
+                "%r_kcoord", "%r_koff", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_wbase", "%r_tcol", "%r_tgt_col",
                 "%r_best", "%r_gcol", "%r_off", "%r_lr", "%r_lc", "%r_dst", "%r_remk", "%r_src_row",
                 "%r_cvt", "%r_zcol", "%r_zend", "%r_zal",
             ],
         ),
-        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base"]),
+        PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
@@ -1142,7 +1142,7 @@ fn build_linear_ce_hopper(
                 "%r_M", "%r_V", "%r_K", "%r_kt", "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a",
                 "%r_nt", "%r_mt", "%r_arow", "%r_bcol", "%r_smem", "%r_full_bars", "%r_empty_bars",
                 "%r_stage", "%r_epar", "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar",
-                "%r_sbase", "%r_bbase", "%r_kcoord", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
+                "%r_sbase", "%r_bbase", "%r_kcoord", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol",
                 "%r_tgt_col", "%r_best", "%r_shfl", "%r_cvt",
             ],
@@ -1152,7 +1152,7 @@ fn build_linear_ce_hopper(
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tgt", "%rd_bias", "%rd_out_m", "%rd_out_l",
                 "%rd_out_t", "%rd_out_r", "%rd_out_b", "%rd_out_z", "%rd_smem",
-                "%rd_da", "%rd_db", "%rd_da_base", "%rd_db_base",
+                "%rd_da", "%rd_db",
                 "%rd_ep_off", "%rd_ep_ptr",
             ],
         ),

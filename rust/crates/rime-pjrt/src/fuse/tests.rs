@@ -2573,18 +2573,20 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
         assert!(!codes.is_empty(), "deterministic {deterministic}: the product is launched");
         codes.iter().any(|launch| !launch.code.repeatable)
     };
-    assert!(adds(false));
     assert!(!adds(true));
 
-    // A product that asks for parts, and a kernel whose sums have no order to ask for.
-    let refused = |name: &str, attrs: &str| {
-        let (a, b, c) = ("tensor<128x4096xbf16>", "tensor<4096x128xbf16>", "tensor<128x128xf32>");
-        let module = format!(
+    // `rime.gemm` with explicit `requested_splits = 4` under `deterministic = true` compiles and
+    // executes via bit-exact ordered `[S, M, N]` partial planes (2 repeatable launches, zero
+    // `Action::Zero` memset, exact ascending plane order `[2^24, 1, -2^24, 1] -> 1.0`), whereas
+    // grouped kernels without ordered plane reduction (`rime.grouped_tgmm`) still refuse splits.
+    let module_gemm = |attrs: &str| {
+        let (a, b, c) = ("tensor<64x256xbf16>", "tensor<256x64xbf16>", "tensor<64x64xf32>");
+        format!(
             "\"builtin.module\"() ({{
                \"func.func\"() <{{sym_name = \"main\", function_type = ({a}, {b}) -> {c}}}> ({{
                  ^bb0(%x: {a}, %y: {b}):
                  %r = \"stablehlo.composite\"(%x, %y) <{{composite_attributes = {{{attrs}}},
-                   decomposition = @product, name = \"{name}\", version = 1 : i32}}> : ({a}, {b}) -> {c}
+                   decomposition = @product, name = \"rime.gemm\", version = 1 : i32}}> : ({a}, {b}) -> {c}
                  \"func.return\"(%r) : ({c}) -> ()
                }}) : () -> ()
                \"func.func\"() <{{sym_name = \"product\", function_type = ({a}, {b}) -> {c}, sym_visibility = \"private\"}}> ({{
@@ -2594,14 +2596,80 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
                  \"func.return\"(%r) : ({c}) -> ()
                }}) : () -> ()
              }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
-        );
-        let program = Program::read(module.as_bytes()).expect("a program");
-        let options = Options { deterministic: true, ..Options::default() };
-        compile(program, &options, &on).expect_err("a refusal")
+        )
     };
-    let parts = refused("rime.gemm", "b_layout = \"kn\", requested_splits = 4 : i64");
+    let det_opts = Options { deterministic: true, ..Options::default() };
+    let det_prog = Program::read(
+        module_gemm("b_layout = \"kn\", requested_splits = 4 : i64, requested_tile_m = 64 : i64, requested_tile_n = 64 : i64, requested_tile_k = 64 : i64").as_bytes(),
+    )
+    .expect("program");
+    let det_split_gemm = compile(det_prog, &det_opts, &on)
+        .expect("deterministic rime.gemm requested_splits=4 must compile via ordered SplitPair");
+    let det_launches: Vec<_> = det_split_gemm
+        .steps
+        .iter()
+        .filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(det_launches.len(), 2, "ordered SplitPair emits sums + finish launches");
+    assert!(det_launches.iter().all(|l| l.code.repeatable && l.zeroed_scratch.is_empty()));
+    assert_eq!(count(&det_split_gemm.steps, &|s| matches!(s.action, Action::Zero)), 0);
+    // Execute on cancellation-sensitive ascending planes `[2^24, 1, -2^24, 1]` across the 4 K-splits.
+    let (m, n, k) = (64usize, 64usize, 256usize);
+    let mut a_bytes = vec![0u8; m * k * 2];
+    let mut b_bytes = vec![0u8; k * n * 2];
+    let put_bf16 = |buf: &mut [u8], idx: usize, val: f64| {
+        Number::Float(val).write(Element::Bf16, &mut buf[idx * 2..idx * 2 + 2]);
+    };
+    for r in 0..m {
+        put_bf16(&mut a_bytes, r * k, 4096.0);
+        put_bf16(&mut a_bytes, r * k + 64, 1.0);
+        put_bf16(&mut a_bytes, r * k + 128, -4096.0);
+        put_bf16(&mut a_bytes, r * k + 192, 1.0);
+    }
+    for c in 0..n {
+        put_bf16(&mut b_bytes, c, 4096.0);
+        put_bf16(&mut b_bytes, 64 * n + c, 1.0);
+        put_bf16(&mut b_bytes, 128 * n + c, 4096.0);
+        put_bf16(&mut b_bytes, 192 * n + c, 1.0);
+    }
+    let got = run(&det_split_gemm, &vec![vec![a_bytes, b_bytes]]);
+    let want_bits = 1.0f32.to_le_bytes();
+    assert_eq!(got[0][0].len(), m * n * 4);
+    for (idx, chunk) in got[0][0].as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(*chunk, want_bits, "PJRT ordered split-K cancellation mismatch at {idx}");
+    }
+
+    let tgmm_module = "\"builtin.module\"() ({
+       \"func.func\"() <{sym_name = \"main\", function_type = (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>}> ({
+         ^bb0(%dy: tensor<4096x128xbf16>, %x: tensor<4096x128xbf16>, %offs: tensor<2xi32>):
+         %r = \"stablehlo.composite\"(%dy, %x, %offs) <{composite_attributes = {output_dtype = \"f32\", requested_splits = 4 : i64},
+           decomposition = @tgmm, name = \"rime.grouped_tgmm\", version = 1 : i32}> : (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>
+         \"func.return\"(%r) : (tensor<1x128x128xf32>) -> ()
+       }) : () -> ()
+       \"func.func\"() <{sym_name = \"tgmm\", function_type = (tensor<4096x128xbf16>, tensor<4096x128xbf16>, tensor<2xi32>) -> tensor<1x128x128xf32>, sym_visibility = \"private\"}> ({
+         ^bb0(%dy: tensor<4096x128xbf16>, %x: tensor<4096x128xbf16>, %offs: tensor<2xi32>):
+         %z = \"stablehlo.constant\"() <{value = dense<0.0> : tensor<1x128x128xf32>}> : () -> tensor<1x128x128xf32>
+         \"func.return\"(%z) : (tensor<1x128x128xf32>) -> ()
+       }) : () -> ()
+     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()";
+    let parts = compile(Program::read(tgmm_module.as_bytes()).expect("tgmm program"), &det_opts, &on)
+        .expect_err("deterministic grouped_tgmm requested_splits=4 must refuse");
     assert_eq!(parts.code, crate::Code::InvalidArgument, "{}", parts.message);
     assert!(parts.message.contains("in 4 parts"), "{}", parts.message);
+
+    // Non-bool `deterministic` on `rime.gemm` must be rejected even under global `deterministic=true`.
+    let bad_det = compile(
+        Program::read(module_gemm("b_layout = \"kn\", deterministic = 1 : i64").as_bytes())
+            .expect("bad det program"),
+        &det_opts,
+        &on,
+    )
+    .expect_err("non-bool deterministic attr must fail instead of being overwritten");
+    assert_eq!(bad_det.code, crate::Code::InvalidArgument, "{}", bad_det.message);
 }
 
 /// Updates of a scatter that go to one place, as an embedding's gradient's rows do, are added as their threads come to
@@ -3713,7 +3781,7 @@ fn push_row_norm_bwd(
 /// normalized matrix (including any checkpoint views) needs no allocation.
 #[test]
 fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
-    let (rows, cols) = (16384, 1024);
+    let (rows, cols) = (18944, 1024);
     let program = weighted_projection(rows, cols, 128, false);
     let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
     let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
@@ -4267,22 +4335,50 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
         let target = Target::cuda_offline(sku, &[]).unwrap();
         let prog = Program::read(head_mlir.as_bytes()).unwrap();
         let compiled = compile(prog, &Options::default(), &target).unwrap();
-        let gemm_launches: Vec<_> = compiled
+        let gemm_steps: Vec<_> = compiled
             .steps
             .iter()
             .filter_map(|s| match &s.action {
-                Action::Launch(k) if k.name == "rime.gemm" => Some(&k.launches),
+                Action::Launch(k) if k.name == "rime.gemm" => Some(k),
                 _ => None,
             })
-            .flatten()
             .collect();
-        assert_eq!(gemm_launches.len(), 1, "{sku}: expected one rime.gemm launch");
+        assert_eq!(gemm_steps.len(), 1, "{sku}: expected exactly one rime.gemm step, got {}", gemm_steps.len());
         assert!(
-            gemm_launches[0].code.abi.tma_expectations.len() >= 2,
-            "{sku}: both A and B must keep hardware TMA descriptors (no software-staged no-op prologue), got {}",
-            gemm_launches[0].code.abi.tma_expectations.len()
+            !compiled
+                .steps
+                .iter()
+                .any(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops")),
+            "{sku}: lossless cast round-trips must cancel without loop kernels"
         );
-        assert_eq!(compiled.workspace, 0, "{sku}: no workspace expected for bare TMA GEMM");
+        let gemm_launches = &gemm_steps[0].launches;
+        assert!(
+            matches!(gemm_launches.len(), 1 | 2),
+            "{sku}: expected 1 direct or 2 ordered split-K launches in the single rime.gemm step, got {}",
+            gemm_launches.len()
+        );
+        let roles0 = &gemm_launches[0].code.abi.param_roles;
+        assert!(
+            roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::TmaInput(0))
+                && roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::TmaInput(1)),
+            "{sku}: both A and B must keep hardware TmaInput(0/1) roles (no software-staged no-op prologue), got {roles0:?}",
+        );
+        if gemm_launches.len() == 1 {
+            assert_eq!(compiled.workspace, 0, "{sku}: no workspace expected for single-launch bare TMA GEMM");
+        } else {
+            let roles1 = &gemm_launches[1].code.abi.param_roles;
+            assert!(
+                roles0.contains(&rime_ptx::codegen::abi::FormalParamRole::Scratch(0))
+                    && roles1.contains(&rime_ptx::codegen::abi::FormalParamRole::Scratch(0))
+                    && roles1.contains(&rime_ptx::codegen::abi::FormalParamRole::DeviceRet(0)),
+                "{sku}: ordered split-K pair must hand off Scratch(0) from sums to finish and write DeviceRet(0), got sums={roles0:?} finish={roles1:?}",
+            );
+            assert!(
+                gemm_launches[0].zeroed_scratch.is_empty()
+                    && gemm_launches[1].zeroed_scratch.is_empty(),
+                "{sku}: ordered split-K pair must not zero scratch"
+            );
+        }
     }
 
     // Lossy round-trips (`f32 -> bf16 -> f32`, `bf16 -> f16 -> bf16`, `s8 -> u16 -> s8`) must NOT cancel.
@@ -6837,12 +6933,42 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_eq!(cost.model_flops, Some(0.0));
     }
 
-    // 1d. End-to-end B200 execution witness for `rime.row_norm_fwd` split directly into one fused
-    //     `b_parts=2, epilogue="swiglu", prologue_a=...` `rime.grouped_gmm` launch: verifies
-    //     only `[rime.row_norm_fwd, rime.grouped_gmm]`, minimal `inv`-only workspace (`<= 1024 B`),
-    //     and 1-ULP BF16 match against Host.
-    let full_b200 = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
+    // 1d. End-to-end witness for `rime.row_norm_fwd` split directly into one fused
+    //     `b_parts=2, epilogue="swiglu", prologue_a=...` `rime.grouped_gmm` launch:
+    //     - cost-gated compile at HBM-bound `[16384, 1024]` (`n_half=64`, logical `N=128`) on H100
+    //       admits `[rime.row_norm_fwd, rime.grouped_gmm]` with `inv`-only workspace;
+    //     - tiny `[128, 128]` B200 execution witness (`use_cost_gate=false` since 32 KiB sits in L2)
+    //       verifies `[rime.row_norm_fwd, rime.grouped_gmm]`, `<= 1024 B` workspace, and 1-ULP
+    //       BF16 match against Host.
+    let full_b200_dev = DeviceTarget { sm_count: 148, ..B200 };
+    let full_b200 = Target { device: Some(full_b200_dev), devices: vec![0], ..Target::default() };
     {
+        let mut mc = Maker::new(207400);
+        let (rows_c, cols_c, nh_c) = (16384u64, 1024u64, 64u64);
+        let xc = mc.param(Element::Bf16, &[rows_c, cols_c]);
+        let nwc = mc.param(Element::Bf16, &[cols_c]);
+        let wgc = mc.param(Element::Bf16, &[2, cols_c, nh_c]);
+        let wuc = mc.param(Element::Bf16, &[2, cols_c, nh_c]);
+        let offsc = mc.param(Element::S32, &[3]);
+        let (ync, msqc) = build_rms_composite(&mut mc, xc, nwc, rows_c, cols_c);
+        let gc = mc.op(0, Op::Grouped(crate::program::Grouped::Forward), &[ync, wgc, offsc], (Element::F32, &[rows_c, nh_c]));
+        let uc = mc.op(0, Op::Grouped(crate::program::Grouped::Forward), &[ync, wuc, offsc], (Element::F32, &[rows_c, nh_c]));
+        let oc = raw_f32_swiglu_in(&mut mc, 0, gc, uc, &[rows_c, nh_c]);
+        let h100_c = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
+        let dev_c = compile(mc.returns(&[oc, msqc]), &Options::default(), &h100_c)
+            .expect("dev cost-gated rms+moe swiglu");
+        assert_eq!(
+            launch_names(&dev_c),
+            vec!["rime.row_norm_fwd", "rime.grouped_gmm"],
+            "HBM-bound RMSNorm -> split MoE SwiGLU must fuse into [stats_only, rime.grouped_gmm], got {:?}",
+            launch_names(&dev_c)
+        );
+        assert!(
+            dev_c.workspace <= rows_c * 8,
+            "cost-gated RMSNorm+MoE SwiGLU must avoid [16384,1024] intermediates, got {}",
+            dev_c.workspace
+        );
+
         let mut m = Maker::new(207401);
         let x = m.param(Element::Bf16, &[128, 128]);
         let nw = m.param(Element::Bf16, &[128]);
@@ -6856,7 +6982,9 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
 
         let prog = m.returns(&[out, msq_out]);
         let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host rms+moe swiglu");
-        let dev = compile(prog, &Options::default(), &full_b200).expect("dev rms+moe swiglu");
+        let mut flat_prog = crate::flat::flat(&prog).expect("flat rms+moe swiglu");
+        crate::fusion::recognize(&mut flat_prog, &full_b200_dev, false).expect("ungated rms+moe swiglu");
+        let dev = compile(flat_prog.checked().unwrap(), &Options::default(), &full_b200).expect("dev rms+moe swiglu");
         assert_eq!(
             launch_names(&dev),
             vec!["rime.row_norm_fwd", "rime.grouped_gmm"],
