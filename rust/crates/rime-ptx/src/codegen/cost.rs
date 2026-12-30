@@ -2577,7 +2577,8 @@ fn gemm_work_slices(
                 copier_threads: 32,
                 copier_ilp,
                 l1_stall_ops: 0.0,
-                l2_stall_ops: 0.0,
+                cold_l2_rounds: 0.0,
+                cap_l2_rounds: 0.0,
                 inline_consumer: false,
             },
         ) {
@@ -2616,7 +2617,8 @@ fn gemm_work_slices(
                 copier_threads: 64,
                 copier_ilp,
                 l1_stall_ops: 0.0,
-                l2_stall_ops: 0.0,
+                cold_l2_rounds: 0.0,
+                cap_l2_rounds: 0.0,
                 inline_consumer: false,
             },
         ) {
@@ -2648,6 +2650,7 @@ fn gemm_work_slices(
         if a_staged || b_staged {
             copier_threads = settle_threads_for(family);
             let mut fetch_work = Work::default();
+            let mut fetch_l2_rounds = 0.0f64;
             let elem_bytes = (req.dtype.element_bits() / 8).max(1);
             let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
             let a_local_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan);
@@ -2684,10 +2687,11 @@ fn gemm_work_slices(
                 let c_steps = total_chunks.div_ceil(lanes_per_row);
                 fetch_work.control += steps
                     * 32.0
-                    * (f64::from(r_steps) * 6.0
-                        + f64::from(r_steps.saturating_mul(c_steps)) * 4.0);
+                    * (f64::from(r_steps) * 10.0
+                        + f64::from(r_steps.saturating_mul(c_steps)) * 6.0);
                 fetch_work.shared_bytes += raw_staged_bytes + steps * f64::from(fetch_rows) * 4.0;
                 fetch_work.l2_bytes += raw_staged_bytes;
+                fetch_l2_rounds += steps * f64::from(r_steps);
                 // Share `staging::settle_packed_plan` (`reuse_group` + `scaled_e2m1`) so packed
                 // reads (`g16` NVFP4) distribute `(row, group)` items across `copier_threads`,
                 // reuse held scales across `packing.group`, and use paired `prmt.b32`/HW decode.
@@ -2788,9 +2792,10 @@ fn gemm_work_slices(
                 StagedProducerParams {
                     cta_threads: plan.threads_per_block,
                     copier_threads: 32,
-                    copier_ilp: 4.0,
+                    copier_ilp: 2.0,
                     l1_stall_ops: 0.0,
-                    l2_stall_ops: 0.0,
+                    cold_l2_rounds: fetch_l2_rounds * l2_miss_frac,
+                    cap_l2_rounds: fetch_l2_rounds * (1.0 - l2_miss_frac),
                     inline_consumer: false,
                 },
             ) {
@@ -3720,7 +3725,7 @@ fn tma_ring_service_slices(
     };
     let step_prod_busy = load_busy_s.max(fetch_step_s).max(settle_step_s);
     let step_prod_done = if has_aux {
-        load_done_s.max(fetch_step_s) + aux_bar_s + settle_step_s
+        load_done_s.max(fetch_step_s) + 2.0 * aux_bar_s + settle_step_s
     } else {
         load_done_s
     };
@@ -4000,6 +4005,28 @@ pub const fn is_plain_bf16_dense_deferred_target(target_sm: rime_facts::TargetSm
     )
 }
 
+/// Whether an unhooked dense BF16 request defers to the native reference library on `facts`.
+pub const fn is_plain_bf16_dense_deferred_request(
+    req: &GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> bool {
+    is_plain_bf16_dense_deferred_target(facts.target_sm)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.dtype, MmaDType::Bf16)
+        && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.accumulate
+        && req.persistent
+        && !req.uses_clc
+        && !req.uses_pdl
+        && req.requested_tile_m == 0
+        && req.requested_tile_n == 0
+        && req.requested_tile_k == 0
+        && req.requested_stages == 0
+        && req.requested_splits <= 1
+}
+
 /// Hardware-derived reference runtime in seconds for a plain, unhooked BF16 dense product on a
 /// deferred architecture (`is_plain_bf16_dense_deferred_target`): prices compulsory DRAM traffic,
 /// `2 * M * N * K` 16-bit tensor-core FLOPs, and wave-saturated launch overhead from `rime-facts`
@@ -4008,22 +4035,7 @@ fn plain_bf16_dense_reference_seconds(
     req: &GemmPlanRequest,
     facts: &NvidiaTargetFacts,
 ) -> Option<f64> {
-    if !is_plain_bf16_dense_deferred_target(facts.target_sm)
-        || !matches!(req.kind, GemmKernelKind::Dense)
-        || !matches!(req.dtype, MmaDType::Bf16)
-        || !matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
-        || !matches!(req.epilogue, GemmEpilogue::Plain)
-        || !matches!(req.scale_mode, GemmScaleMode::None)
-        || req.accumulate
-        || !req.persistent
-        || req.uses_clc
-        || req.uses_pdl
-        || req.requested_tile_m != 0
-        || req.requested_tile_n != 0
-        || req.requested_tile_k != 0
-        || req.requested_stages != 0
-        || req.requested_splits > 1
-    {
+    if !is_plain_bf16_dense_deferred_request(req, facts) {
         return None;
     }
     let m = f64::from(req.m);
@@ -5659,12 +5671,13 @@ fn rank_dense_gemm_tiles_pass(
                 }
                 _ => false,
             };
-            // Single-group relayed 2-CTA MN-major TGMM (`blackwell_relays_2cta_peer == true`)
-            // loses to direct 1-CTA `128x256`; defer unpinned `groups == 1` relayed pairs to pass 2
-            // while allowing saturated multi-group MoE TGMM (`groups > 1`) to rank 2-CTA `256x256`
-            // honestly in pass 1 (halving B reads/epilogues and deepening the SMEM ring to 6 stages).
+            // Relayed 2-CTA MN-major TGMM (`blackwell_relays_2cta_peer == true`) serializes every
+            // K-step through peer `pfull_bars` cluster relays and loses to direct 1-CTA `128x256`
+            // on single-group and 32-bit TF32 calls; allow saturated 16-bit multi-group MoE TGMM
+            // (`groups >= 16`) to rank 2-CTA `256x256` in pass 1 while keeping TF32 and small-group
+            // relayed pairs deferred to pass 2.
             let relayed_2cta = req.requested_tile_m == 0
-                && req.groups <= 1
+                && !(matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) && req.groups >= 16)
                 && blackwell_relays_2cta_peer(&req, plan, reads);
             bad_k || bad_swz || relayed_2cta
         } else {
@@ -16603,6 +16616,36 @@ mod tests {
         assert!(
             moe_tgmm_lp.uses_cta_group_2 && moe_tgmm_lp.tile_m == 256 && moe_tgmm_lp.tile_n == 256,
             "B300 G=256 MoE TGMM should select 2-CTA 256x256, got {moe_tgmm_lp:?}",
+        );
+        // 32-bit TF32 multi-group TGMM must stay on direct 1-CTA (never relayed 2-CTA).
+        let tf32_tgmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Tf32,
+            groups: 256,
+            output_dtype: GemmOutputDType::F32,
+            persistent: true,
+            uses_pdl: false,
+            ..request(262_144, 1024, 2048)
+        };
+        let tf32_tgmm_lp = plan_grouped_tgmm_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: tf32_tgmm_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300,
+            Hooks::default(),
+        )
+        .unwrap()
+        .launch_plan
+        .unwrap();
+        assert!(
+            !tf32_tgmm_lp.uses_cta_group_2,
+            "B300 TF32 GroupedTgmm must stay 1-CTA (not relayed 2-CTA), got {tf32_tgmm_lp:?}",
         );
 
         let shallow_acc_req = GemmPlanRequest {

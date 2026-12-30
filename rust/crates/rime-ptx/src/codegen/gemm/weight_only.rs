@@ -2434,8 +2434,8 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
         }
     };
 
+    let q_x_active = tile_m.div_ceil(32);
     let emit_sfb_quarter = |body: &mut Vec<String>, q: u32| {
-        let q_x_active = tile_m.div_ceil(32);
         if q < q_x_active {
             if q == 0 {
                 body.push("mov.u32 %r_lr, %r_lane;".into());
@@ -2472,17 +2472,6 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
                 q * 4,
                 &format!("bx_q{q}"),
             );
-        } else {
-            body.push(format!("mov.b32 %r_wb0, 0x{unit_word:08X};"));
-            body.push(format!("add.u32 %r_dst, %r_sf_r16, {};", sfb_off + q * 4));
-            body.push("add.u32 %r_dst, %r_sbase, %r_dst;".into());
-            for slot in 0..sf_slots {
-                if slot == 0 {
-                    body.push("st.shared.b32 [%r_dst], %r_wb0;".into());
-                } else {
-                    body.push(format!("st.shared.b32 [%r_dst + {}], %r_wb0;", slot * 512));
-                }
-            }
         }
     };
 
@@ -2609,6 +2598,47 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     } else {
         body.push("mul.wide.u32 %rd_sf_stride, %r_N, %r_kblks;".into());
     }
+    body.push("shl.b32 %r_sf_r16, %r_lane, 4;".into());
+    // Hoist static out-of-range `sfb` quarter unit-scale fills (`q >= q_x_active`) out of `L_X_K`:
+    // these SMEM words are never overwritten by any role, so initializing all ring stages once per
+    // CTA eliminates up to 75% of per-K-step `sfb` SMEM stores (`tile_m = 16`).
+    if q_x_active < 4 {
+        body.push(format!("mov.b32 %r_wb0, 0x{unit_word:08X};"));
+        body.push("@!%p_pw0 bra L_X_INIT_W5;".into());
+        for q in [0u32, 2u32] {
+            if q >= q_x_active {
+                for s in 0..stages {
+                    body.push(format!("add.u32 %r_dst, %r_smem, {};", s * stage_stride + sfb_off + q * 4));
+                    body.push("add.u32 %r_dst, %r_dst, %r_sf_r16;".into());
+                    for slot in 0..sf_slots {
+                        if slot == 0 {
+                            body.push("st.shared.b32 [%r_dst], %r_wb0;".into());
+                        } else {
+                            body.push(format!("st.shared.b32 [%r_dst + {}], %r_wb0;", slot * 512));
+                        }
+                    }
+                }
+            }
+        }
+        body.push("bra L_X_INIT_DONE;".into());
+        body.push("L_X_INIT_W5:".into());
+        for q in [1u32, 3u32] {
+            if q >= q_x_active {
+                for s in 0..stages {
+                    body.push(format!("add.u32 %r_dst, %r_smem, {};", s * stage_stride + sfb_off + q * 4));
+                    body.push("add.u32 %r_dst, %r_dst, %r_sf_r16;".into());
+                    for slot in 0..sf_slots {
+                        if slot == 0 {
+                            body.push("st.shared.b32 [%r_dst], %r_wb0;".into());
+                        } else {
+                            body.push(format!("st.shared.b32 [%r_dst + {}], %r_wb0;", slot * 512));
+                        }
+                    }
+                }
+            }
+        }
+        body.push("L_X_INIT_DONE:".into());
+    }
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars_off};"));
     body.push("mov.u32 %r_stage, 0;".into());
@@ -2659,7 +2689,6 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
             body.push(format!("mul.lo.u32 %r_x_mbase, %r_peer, {local_m};"));
         }
     }
-    body.push("shl.b32 %r_sf_r16, %r_lane, 4;".into());
 
     body.push("mov.u32 %r_kidx, 0;".into());
     body.push("L_X_K:".into());

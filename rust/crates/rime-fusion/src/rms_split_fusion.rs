@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rime_ptx::codegen::cost::{
     BlockQuantizePriceOpts, RowPriceSpec, bare_dense_product_seconds_for_mode,
     block_quantize_price_opts, gated_read_price_opts, gemm_product_seconds_for_mode,
-    resolve_row_plan_seconds,
+    is_plain_bf16_dense_deferred_request, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::hooked::{
@@ -912,9 +912,20 @@ fn try_split_row_norm(
                     .filter_map(|s| s.value)
                     .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
                     .sum();
-                let tr_saved_s = b_tr_node.map_or(0.0, |(_, _, bytes)| {
-                    crate::kernel_launch_seconds(target) + (bytes.saturating_mul(2) as f64) / bw
-                });
+                let bare_deferred_to_ref = prod.b_parts == 1
+                    && hooks_bare.a.is_none()
+                    && hooks_bare.b.is_none()
+                    && hooks_bare.epilogue.is_none()
+                    && !prod.epilogue_scales.any()
+                    && !prod.scatter
+                    && is_plain_bf16_dense_deferred_request(&bare_req, &target);
+                let tr_saved_s = if bare_deferred_to_ref {
+                    0.0
+                } else {
+                    b_tr_node.map_or(0.0, |(_, _, bytes)| {
+                        crate::kernel_launch_seconds(target) + (bytes.saturating_mul(2) as f64) / bw
+                    })
+                };
                 let prod_delta_s = match (fused_secs, bare_secs) {
                     (Some(fused_s), Some(bare_s)) => (fused_s - bare_s) - tr_saved_s,
                     _ if options.use_cost_gate => return None,

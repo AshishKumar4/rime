@@ -1711,13 +1711,20 @@ mod tests {
                     );
 
                     // Wide Blackwell projections (`[512, 2304] @ [2304, 5120]`, `[64, 2304] @ [2304, 5120]`,
-                    // and dual-output cast-epilogue `[512, 2304] @ [2304, 1024]`) must decline `rms_split_fusion`
-                    // under honest Warp-4 fetch + serial settle + multi-tile reference roofline pricing.
-                    for &(m, n, dual_ep) in &[(512u64, 5120u64, false), (64, 5120, false), (512, 1024, true)] {
+                    // and dual-output hooked `[512, 2304] @ [2304, 1024]`, both standalone and paired with
+                    // a narrow `[M, 2304] @ [2304, 24]` projection) must decline `rms_split_fusion`.
+                    for &(m, n, dual_ep, with_narrow_peer) in &[
+                        (512u64, 5120u64, false, false),
+                        (64, 5120, false, true),
+                        (512, 1024, true, true),
+                    ] {
                         let mut dg = Graph::default();
                         let (_, dx) = dg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [m, 2304])]);
                         let (_, dsc) = dg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [2304])]);
                         let (_, dw) = dg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [2304, n])]);
+                        let dw_peer = with_narrow_peer.then(|| {
+                            dg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [2304, 24])]).1[0]
+                        });
                         let (_, dnorm) = dg.push_node(
                             Op::Composite {
                                 name: "rime.row_norm_fwd".into(),
@@ -1733,24 +1740,39 @@ mod tests {
                         let mut mattrs = vec![("b_layout".into(), AttrVal::Str("kn".into()))];
                         let mres = if dual_ep {
                             mattrs.push((
-                                "epilogue".into(),
+                                "hook".into(),
                                 AttrVal::Str("h1 l1;lane 0;round bf16 0;o 1 f32;o 1 bf16".into()),
                             ));
                             vec![Shape::new(FusionDtype::F32, [m, n]), Shape::new(FusionDtype::Bf16, [m, n])]
                         } else {
                             vec![Shape::new(FusionDtype::Bf16, [m, n])]
                         };
-                        let (_, dout) = dg.push_node(
+                        let (_, mut dout) = dg.push_node(
                             Op::Composite { name: "rime.gemm".into(), version: 1, attrs: mattrs },
                             vec![dnorm[0], dw[0]],
                             mres,
                         );
+                        if let Some(peer_w) = dw_peer {
+                            let (_, pout) = dg.push_node(
+                                Op::Composite {
+                                    name: "rime.gemm".into(),
+                                    version: 1,
+                                    attrs: vec![
+                                        ("b_layout".into(), AttrVal::Str("kn".into())),
+                                        ("hook".into(), AttrVal::Str("h1 l1;lane 0;round bf16 0;o 1 f32".into())),
+                                    ],
+                                },
+                                vec![dnorm[0], peer_w],
+                                vec![Shape::new(FusionDtype::F32, [m, 24])],
+                            );
+                            dout.extend(pout);
+                        }
                         dg.outputs = dout;
                         let dplan = rewrite_graph_admitted(&dg, target, &RewriteOptions::default())
                             .expect("wide projection split-norm rewrite");
                         assert!(
                             dplan.replacements.is_empty(),
-                            "wide projection [{m},2304]@[2304,{n}] dual_ep={dual_ep} must decline split-norm: {:?}",
+                            "wide projection [{m},2304]@[2304,{n}] dual_ep={dual_ep} peer={with_narrow_peer} must decline split-norm: {:?}",
                             dplan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>()
                         );
                     }
