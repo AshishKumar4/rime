@@ -327,6 +327,8 @@ pub enum Op {
     Place(Space),
     /// The operand, where it is to be split over devices so.
     Constrain(Sharding),
+    /// Identity op restricting sharding propagation to the allowed directions (`sdy.propagation_barrier`).
+    PropagationBarrier { forward: bool, backward: bool },
     /// `body`, run by each device on its part, along the axes `manual`, of each operand, for its part of each result.
     /// Along other axes it is as any part of the program.
     Manual { body: usize, inputs: Vec<Sharding>, outputs: Vec<Sharding>, manual: Vec<Axis> },
@@ -604,6 +606,29 @@ impl Program {
     }
 }
 
+enum RoundtripAxes {
+    Parsed(Module, Vec<AttrId>),
+    Native(Vec<AttrId>),
+}
+
+type RoundtripShardings = (Vec<Sharding>, Option<crate::sharding::Mesh>);
+type ShardingWithMesh = (Sharding, Option<crate::sharding::Mesh>);
+
+struct RoundtripBoundary {
+    shardings: Option<RoundtripShardings>,
+    manual_axes: Option<RoundtripAxes>,
+}
+
+#[derive(Default)]
+struct RoundtripManuals {
+    g2l: HashMap<(usize, usize), RoundtripBoundary>,
+    l2g: HashMap<(usize, usize), RoundtripBoundary>,
+    call_axes: HashMap<(usize, usize), RoundtripAxes>,
+    /// Pre-elision `@Sharding` custom calls (including scalar / single-partition wrappers that
+    /// `op()` lowers to `Op::Same`), for HloShardingV3 `takeGlobalInShardings`.
+    sharding_wrappers: HashMap<(usize, usize), ShardingWithMesh>,
+}
+
 /// Bodies still to be filled, each from a block of the module.
 struct Builder {
     module: Module,
@@ -620,6 +645,8 @@ struct Builder {
     no_fusion: BTreeSet<Value>,
     /// Explicit result shardings carried by `stablehlo.custom_call @xla.sdy.FuncResultSharding`.
     func_result_shardings: HashMap<Value, Sharding>,
+    /// Round-tripped `GlobalToLocalShape`/`LocalToGlobalShape`/call `manual_axes` metadata.
+    roundtrip_manuals: RoundtripManuals,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -642,6 +669,7 @@ impl Builder {
         let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
         let no_fusion = BTreeSet::new();
         let func_result_shardings = HashMap::new();
+        let roundtrip_manuals = RoundtripManuals::default();
         let (replicas, partitions) = (1, 1);
         Self {
             module,
@@ -652,6 +680,7 @@ impl Builder {
             origins,
             no_fusion,
             func_result_shardings,
+            roundtrip_manuals,
             values,
             bodies,
             open,
@@ -763,6 +792,7 @@ impl Builder {
             no_fusion: self.no_fusion,
             links,
         };
+        recover_roundtrip_manuals(&mut program, &self.meshes, &self.module, &self.roundtrip_manuals)?;
         own_constants(&mut program);
         program.checked()
     }
@@ -1027,7 +1057,9 @@ impl Builder {
             return invalid("a body returns nothing");
         };
         for op in ops {
+            let at = self.bodies[body].nodes.len();
             let node = self.node(*op)?;
+            self.record_roundtrip_manual(body, at, *op, &node)?;
             let mut nodes = self.composed(*op, node)?;
             for node in &nodes {
                 let splat = match (&node.op, &node.operands[..]) {
@@ -1556,6 +1588,47 @@ impl Builder {
                         Op::Constrain(sharding)
                     };
                     if ins == outs { Ok(op) } else { misshapen() }
+                }
+                "sdy.data_flow_edge" => {
+                    if ins.len() != 1 || ins != outs {
+                        return misshapen();
+                    }
+                    let op = if let Some(attr) = self.attr(op, "sharding") {
+                        let sharding = self.meshes.sharding(&self.module, attr)?;
+                        if ins[0].dims.is_empty() && sharding.dims.is_empty() {
+                            Op::Same
+                        } else {
+                            Op::Constrain(sharding)
+                        }
+                    } else {
+                        Op::Same
+                    };
+                    Ok(op)
+                }
+                "sdy.propagation_barrier" => {
+                    if ins.len() != 1 || ins != outs {
+                        return misshapen();
+                    }
+                    // Shardy `Sdy_PropagationDirection` is an `I32EnumAttr` (`0=NONE`, `1=FORWARD`,
+                    // `2=BACKWARD`, `3=BOTH`), stored as `i32` `IntegerAttr` in generic MLIR and
+                    // bytecode, and also accepted as `#sdy<propagation_direction ...>`.
+                    let (forward, backward) = match self.value(op, "allowed_direction")? {
+                        Attr::Integer { ty, value }
+                            if matches!(&self.module.types[*ty], Type::Element(el) if el == "i32") =>
+                        {
+                            match *value {
+                                0 => (false, false),
+                                1 => (true, false),
+                                2 => (false, true),
+                                _ => return self.unfit(op, "allowed_direction"),
+                            }
+                        }
+                        Attr::Case(dir) if dir == "NONE" => (false, false),
+                        Attr::Case(dir) if dir == "FORWARD" => (true, false),
+                        Attr::Case(dir) if dir == "BACKWARD" => (false, true),
+                        _ => return self.unfit(op, "allowed_direction"),
+                    };
+                    Ok(Op::PropagationBarrier { forward, backward })
                 }
                 "sdy.constant" => match (ins, outs) {
                     ([], [out]) => self.dense_constant(op, name, out)?.map_or_else(misshapen, Ok),
@@ -2132,13 +2205,93 @@ impl Builder {
             Some(Attr::Array(axes)) => self.meshes.manual(&self.module, axes, &lists)?,
             _ => return self.unfit(op, "manual_axes"),
         };
-        // Within a dimension, a device's own part is of parts next to each other only if the others divide that further.
-        let is_own = |axis: &Axis| manual.iter().any(|own| axis.is_in(*own));
-        let mut dims = inputs.iter().chain(&outputs).flat_map(|sharding| &sharding.dims);
-        if !dims.all(|dim| dim.axes.is_sorted_by_key(|axis| !is_own(axis))) {
+        if !manual_axes_valid(&inputs, &outputs, &manual) {
             return self.unfit(op, "manual_axes");
         }
         Ok(Op::Manual { body: self.region(op, 0)?, inputs, outputs, manual })
+    }
+
+    fn parse_roundtrip_axes(&self, op: OpId) -> Result<Option<RoundtripAxes>, Error> {
+        if let Some(raw) = field(self.frontend_attrs(op), "xla.sdy.manual_axes") {
+            let Attr::String(text) = &self.module.attrs[raw] else {
+                return self.unfit(op, "xla.sdy.manual_axes");
+            };
+            let (parsed, attr_id) = crate::read::parse_attr(text)
+                .map_err(|why| Error::invalid(format!("xla.sdy.manual_axes: {why}")))?;
+            let Attr::Array(attrs) = parsed.attrs[attr_id].clone() else {
+                return self.unfit(op, "xla.sdy.manual_axes");
+            };
+            return Ok(Some(RoundtripAxes::Parsed(parsed, attrs)));
+        }
+        if let Some(attr) = self.attr(op, "sdy.manual_axes").or_else(|| self.attr(op, "xla.sdy.manual_axes")) {
+            let Attr::Array(attrs) = &self.module.attrs[attr] else {
+                return self.unfit(op, "manual_axes");
+            };
+            return Ok(Some(RoundtripAxes::Native(attrs.clone())));
+        }
+        Ok(None)
+    }
+
+    fn parse_roundtrip_shardings(
+        &self,
+        op: OpId,
+        frontend_key: &str,
+        native_key: Option<&str>,
+    ) -> Result<Option<RoundtripShardings>, Error> {
+        if let Some(raw) = field(self.frontend_attrs(op), frontend_key) {
+            let Attr::String(text) = &self.module.attrs[raw] else {
+                return self.unfit(op, frontend_key);
+            };
+            let (parsed, attr_id) = crate::read::parse_attr(text)
+                .map_err(|why| Error::invalid(format!("{frontend_key}: {why}")))?;
+            let shardings = self.meshes.shardings(&parsed, attr_id)?;
+            let mesh = self.meshes.sharding_list_mesh(&parsed, attr_id)?;
+            return Ok(Some((shardings, mesh)));
+        }
+        if let Some(key) = native_key
+            && let Some(attr) = self.attr(op, key)
+        {
+            let shardings = self.meshes.shardings(&self.module, attr)?;
+            let mesh = self.meshes.sharding_list_mesh(&self.module, attr)?;
+            return Ok(Some((shardings, mesh)));
+        }
+        Ok(None)
+    }
+
+    /// Records Shardy round-trip manual-computation boundary metadata (`xla.sdy.GlobalToLocalShape`,
+    /// `xla.sdy.LocalToGlobalShape`, `func.call` `manual_axes`, and pre-elision `@Sharding` wrappers)
+    /// so `recover_roundtrip_manuals` can reconstruct `Op::Manual` after all function bodies are built.
+    fn record_roundtrip_manual(&mut self, body: usize, at: usize, op: OpId, node: &Node) -> Result<(), Error> {
+        match &node.op {
+            Op::Call { .. } => {
+                if let Some(axes) = self.parse_roundtrip_axes(op)? {
+                    self.roundtrip_manuals.call_axes.insert((body, at), axes);
+                }
+            }
+            _ if self.module.ops[op].name == "stablehlo.custom_call" => {
+                match self.text(op, "call_target_name").ok().as_deref() {
+                    Some("Sharding") if node.operands.len() == 1 && node.results.len() == 1 => {
+                        let out = &self.values[node.results[0]];
+                        if let Some(entry) = self.custom_call_sharding_with_mesh(op, out)? {
+                            self.roundtrip_manuals.sharding_wrappers.insert((body, at), entry);
+                        }
+                    }
+                    Some("xla.sdy.GlobalToLocalShape") if matches!(node.op, Op::Unknown(_)) => {
+                        let shardings = self.parse_roundtrip_shardings(op, "xla.sdy.in_shardings", None)?;
+                        let manual_axes = self.parse_roundtrip_axes(op)?;
+                        self.roundtrip_manuals.g2l.insert((body, at), RoundtripBoundary { shardings, manual_axes });
+                    }
+                    Some("xla.sdy.LocalToGlobalShape") if matches!(node.op, Op::Unknown(_)) => {
+                        let shardings = self.parse_roundtrip_shardings(op, "xla.sdy.out_shardings", Some("sdy.sharding"))?;
+                        let manual_axes = self.parse_roundtrip_axes(op)?;
+                        self.roundtrip_manuals.l2g.insert((body, at), RoundtripBoundary { shardings, manual_axes });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Whether `a` and `b` denote the same tensor `(dims, element)` regardless of distinct MLIR
@@ -2532,9 +2685,14 @@ impl Builder {
 
     /// Extracts an explicit [`Sharding`] from an attribute list carrying either `sdy.sharding` or
     /// round-tripped `mhlo.frontend_attributes = {xla.sdy.sharding = "..."}`.
-    fn attr_sharding(&self, attrs: &[(String, AttrId)]) -> Result<Option<Sharding>, Error> {
+    fn attr_sharding_with_mesh(
+        &self,
+        attrs: &[(String, AttrId)],
+    ) -> Result<Option<ShardingWithMesh>, Error> {
         if let Some(attr) = field(attrs, "sdy.sharding") {
-            return Ok(Some(self.single_sharding(&self.module, attr)?));
+            let sharding = self.single_sharding(&self.module, attr)?;
+            let mesh = self.meshes.sharding_attr_mesh(&self.module, attr)?;
+            return Ok(Some((sharding, mesh)));
         }
         if let Some(fa) = field(attrs, "mhlo.frontend_attributes")
             && let Attr::Dict(items) = &self.module.attrs[fa]
@@ -2545,28 +2703,42 @@ impl Builder {
             };
             let (parsed, attr_id) =
                 crate::read::parse_attr(text).map_err(|why| Error::invalid(format!("xla.sdy.sharding: {why}")))?;
-            return Ok(Some(self.single_sharding(&parsed, attr_id)?));
+            let sharding = self.single_sharding(&parsed, attr_id)?;
+            let mesh = self.meshes.sharding_attr_mesh(&parsed, attr_id)?;
+            return Ok(Some((sharding, mesh)));
         }
         Ok(None)
     }
 
-    /// Extracts an explicit [`Sharding`] carried by `stablehlo.custom_call @Sharding` or
-    /// `@xla.sdy.FuncResultSharding` via `sdy.sharding`, `mhlo.frontend_attributes["xla.sdy.sharding"]`,
-    /// or `mhlo.sharding = "{replicated}"`.
-    fn custom_call_sharding(&self, op: OpId, out: &Shape) -> Result<Option<Sharding>, Error> {
-        if let Some(sharding) = self.attr_sharding(&self.module.ops[op].attrs)? {
-            return Ok(Some(sharding));
+    fn attr_sharding(&self, attrs: &[(String, AttrId)]) -> Result<Option<Sharding>, Error> {
+        Ok(self.attr_sharding_with_mesh(attrs)?.map(|(sharding, _)| sharding))
+    }
+
+    /// Extracts an explicit [`Sharding`] (and its mesh if named) carried by
+    /// `stablehlo.custom_call @Sharding` or `@xla.sdy.FuncResultSharding` via `sdy.sharding`,
+    /// `mhlo.frontend_attributes["xla.sdy.sharding"]`, or `mhlo.sharding = "{replicated}"`.
+    fn custom_call_sharding_with_mesh(
+        &self,
+        op: OpId,
+        out: &Shape,
+    ) -> Result<Option<ShardingWithMesh>, Error> {
+        if let Some(found) = self.attr_sharding_with_mesh(&self.module.ops[op].attrs)? {
+            return Ok(Some(found));
         }
         if let Some(mhlo) = self.attr(op, "mhlo.sharding")
             && let Attr::String(text) = &self.module.attrs[mhlo]
             && text.trim() == "{replicated}"
         {
-            return Ok(Some(Sharding {
-                dims: vec![crate::sharding::Dim::default(); out.dims.len()],
-                ..Sharding::default()
-            }));
+            return Ok(Some((
+                Sharding { dims: vec![crate::sharding::Dim::default(); out.dims.len()], ..Sharding::default() },
+                None,
+            )));
         }
         Ok(None)
+    }
+
+    fn custom_call_sharding(&self, op: OpId, out: &Shape) -> Result<Option<Sharding>, Error> {
+        Ok(self.custom_call_sharding_with_mesh(op, out)?.map(|(sharding, _)| sharding))
     }
 
     /// Reads a `replica_groups` attribute whose IDs partition `0..limit` into equal-size groups.
@@ -3069,6 +3241,317 @@ impl Builder {
     }
 }
 
+/// Within a dimension, a device's own manual axes must precede any auto-sharded axes.
+fn manual_axes_valid(inputs: &[Sharding], outputs: &[Sharding], manual: &[Axis]) -> bool {
+    let is_own = |axis: &Axis| manual.iter().any(|own| axis.is_in(*own));
+    inputs
+        .iter()
+        .chain(outputs)
+        .flat_map(|sharding| &sharding.dims)
+        .all(|dim| dim.axes.is_sorted_by_key(|axis| !is_own(axis)))
+}
+
+/// Reconstructs `Op::Manual` nodes from Shardy round-trip `GlobalToLocalShape -> func.call ->
+/// LocalToGlobalShape` sequences (mirroring XLA's `sdy_round_trip/shard_map_import.cc`).
+fn recover_roundtrip_manuals(
+    program: &mut Program,
+    meshes: &Meshes,
+    module: &Module,
+    manuals: &RoundtripManuals,
+) -> Result<(), Error> {
+    if manuals.g2l.is_empty() && manuals.l2g.is_empty() && manuals.call_axes.is_empty() {
+        return Ok(());
+    }
+    // Validate call shapes and reject recursive cycles before expanding/cloning any body, and
+    // walk callees before callers so nested round-trip manuals inside shared callees are
+    // reconstructed before any caller clones them.
+    let order = check_calls(program)?;
+    let mut use_counts: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        for node in &body.nodes {
+            for &v in node.operands.iter().chain(&node.captures) {
+                *use_counts.entry(v).or_insert(0) += 1;
+            }
+        }
+        for &v in &body.results {
+            *use_counts.entry(v).or_insert(0) += 1;
+        }
+    }
+    // Count how many non-rewritten sites reference each body so single-use manual bodies can be
+    // moved directly while shared bodies are cloned with fresh SSA IDs.
+    let mut claimed_bodies: HashSet<usize> = HashSet::new();
+    let mut call_refs: HashMap<usize, usize> = HashMap::new();
+    for body in &program.bodies {
+        for node in &body.nodes {
+            if let Op::Call { function } = node.op {
+                *call_refs.entry(program.functions[function].body).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut copier: Option<crate::flat::Copier> = None;
+    for body_idx in order.into_iter().rev() {
+        let node_count = program.bodies[body_idx].nodes.len();
+        let mut def_at: HashMap<Value, usize> = HashMap::with_capacity(node_count);
+        let mut single_consumer: HashMap<Value, usize> = HashMap::with_capacity(node_count);
+        for (nth, node) in program.bodies[body_idx].nodes.iter().enumerate() {
+            for &r in &node.results {
+                def_at.insert(r, nth);
+            }
+            for &op_v in &node.operands {
+                if use_counts.get(&op_v).copied() == Some(1) {
+                    single_consumer.insert(op_v, nth);
+                }
+            }
+        }
+        let mut removed: HashSet<usize> = HashSet::new();
+        let mut peeled_lanes: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+        let mut replacements: HashMap<usize, Node> = HashMap::new();
+        for call_idx in 0..node_count {
+            if removed.contains(&call_idx) {
+                continue;
+            }
+            let Op::Call { function } = program.bodies[body_idx].nodes[call_idx].op else {
+                continue;
+            };
+            let call_operands = program.bodies[body_idx].nodes[call_idx].operands.clone();
+            let call_results = program.bodies[body_idx].nodes[call_idx].results.clone();
+            // Trace operands backward through positional single-use `Op::Same` lanes (e.g.
+            // variadic VHLO conversion casts) to a single `GlobalToLocalShape` producer.
+            let mut g2l_idx: Option<usize> = None;
+            let mut g2l_lanes: Vec<(usize, usize)> = Vec::new();
+            let mut g2l_ok = true;
+            if !call_operands.is_empty() {
+                let mut traced = Vec::with_capacity(call_operands.len());
+                for &arg in &call_operands {
+                    let mut cur = arg;
+                    while let Some(&n_idx) = def_at.get(&cur) {
+                        let node = &program.bodies[body_idx].nodes[n_idx];
+                        if !removed.contains(&n_idx)
+                            && use_counts.get(&cur).copied() == Some(1)
+                            && matches!(node.op, Op::Same)
+                            && let Some(slot) = node.results.iter().position(|&r| r == cur)
+                            && !peeled_lanes.get(&n_idx).is_some_and(|s| s.contains(&slot))
+                        {
+                            g2l_lanes.push((n_idx, slot));
+                            cur = node.operands[slot];
+                        } else {
+                            break;
+                        }
+                    }
+                    traced.push(cur);
+                }
+                if let Some(&cand) = def_at.get(&traced[0])
+                    && !removed.contains(&cand)
+                    && manuals.g2l.contains_key(&(body_idx, cand))
+                    && program.bodies[body_idx].nodes[cand].results == traced
+                    && traced.iter().all(|v| use_counts.get(v).copied() == Some(1))
+                {
+                    g2l_idx = Some(cand);
+                } else {
+                    g2l_ok = false;
+                }
+            }
+            // Trace results forward through positional single-use `Op::Same` lanes to a single
+            // `LocalToGlobalShape` consumer.
+            let mut l2g_idx: Option<usize> = None;
+            let mut l2g_lanes: Vec<(usize, usize)> = Vec::new();
+            let mut l2g_ok = true;
+            if !call_results.is_empty() {
+                let mut traced = Vec::with_capacity(call_results.len());
+                for &res in &call_results {
+                    let mut cur = res;
+                    while let Some(&c_idx) = single_consumer.get(&cur) {
+                        let node = &program.bodies[body_idx].nodes[c_idx];
+                        if !removed.contains(&c_idx)
+                            && matches!(node.op, Op::Same)
+                            && let Some(slot) = node.operands.iter().position(|&o| o == cur)
+                            && !peeled_lanes.get(&c_idx).is_some_and(|s| s.contains(&slot))
+                        {
+                            let next_v = node.results[slot];
+                            if use_counts.get(&next_v).copied() != Some(1) {
+                                break;
+                            }
+                            l2g_lanes.push((c_idx, slot));
+                            cur = next_v;
+                        } else {
+                            break;
+                        }
+                    }
+                    traced.push(cur);
+                }
+                if let Some(&cand) = single_consumer.get(&traced[0])
+                    && !removed.contains(&cand)
+                    && manuals.l2g.contains_key(&(body_idx, cand))
+                    && program.bodies[body_idx].nodes[cand].operands == traced
+                    && traced.iter().all(|v| use_counts.get(v).copied() == Some(1))
+                {
+                    l2g_idx = Some(cand);
+                } else {
+                    l2g_ok = false;
+                }
+            }
+            let call_axes = manuals.call_axes.get(&(body_idx, call_idx));
+            if !g2l_ok || !l2g_ok || (g2l_idx.is_none() && l2g_idx.is_none() && call_axes.is_none()) {
+                continue;
+            }
+            let g2l_meta = g2l_idx.and_then(|i| manuals.g2l.get(&(body_idx, i)));
+            let l2g_meta = l2g_idx.and_then(|i| manuals.l2g.get(&(body_idx, i)));
+            let mut global_ins = g2l_idx
+                .map(|i| program.bodies[body_idx].nodes[i].operands.clone())
+                .unwrap_or_default();
+            let global_outs = l2g_idx
+                .map(|i| program.bodies[body_idx].nodes[i].results.clone())
+                .unwrap_or_default();
+            let mut wrapper_constrains: Vec<usize> = Vec::new();
+            let (inputs, in_mesh) = match g2l_meta.and_then(|m| m.shardings.as_ref()) {
+                Some((sh, mesh)) => {
+                    if sh.len() != global_ins.len() {
+                        return invalid("xla.sdy.in_shardings count mismatches GlobalToLocalShape operands");
+                    }
+                    (sh.clone(), mesh.as_ref())
+                }
+                None if !global_ins.is_empty() => {
+                    // HloShardingV3 fallback (`takeGlobalInShardings` in shard_map_import.cc):
+                    // recover per-operand `@Sharding` wrappers (recorded before scalar/single-
+                    // partition elision to `Op::Same`) around `g2l`.
+                    let mut sh = Vec::with_capacity(global_ins.len());
+                    let mut unwrapped = Vec::with_capacity(global_ins.len());
+                    let mut found_mesh: Option<&crate::sharding::Mesh> = None;
+                    let mut all_wrapped = true;
+                    for &v in &global_ins {
+                        if let Some(&n_idx) = def_at.get(&v)
+                            && !removed.contains(&n_idx)
+                            && let Some((s, mesh)) = manuals.sharding_wrappers.get(&(body_idx, n_idx))
+                        {
+                            sh.push(s.clone());
+                            if found_mesh.is_none() {
+                                found_mesh = mesh.as_ref();
+                            }
+                            unwrapped.push(program.bodies[body_idx].nodes[n_idx].operands[0]);
+                            let g2l_uses = global_ins.iter().filter(|&&o| o == v).count();
+                            if use_counts.get(&v).copied() == Some(g2l_uses) {
+                                wrapper_constrains.push(n_idx);
+                            }
+                        } else {
+                            all_wrapped = false;
+                            break;
+                        }
+                    }
+                    if !all_wrapped {
+                        return invalid("xla.sdy.GlobalToLocalShape has no xla.sdy.in_shardings");
+                    }
+                    global_ins = unwrapped;
+                    (sh, found_mesh)
+                }
+                None => (Vec::new(), None),
+            };
+            let (outputs, out_mesh) = match l2g_meta.and_then(|m| m.shardings.as_ref()) {
+                Some((sh, mesh)) => {
+                    if sh.len() != global_outs.len() {
+                        return invalid("xla.sdy.out_shardings count mismatches LocalToGlobalShape results");
+                    }
+                    (sh.clone(), mesh.as_ref())
+                }
+                None if !global_outs.is_empty() => {
+                    return invalid("xla.sdy.LocalToGlobalShape has no xla.sdy.out_shardings");
+                }
+                None => (Vec::new(), None),
+            };
+            let axes_src = g2l_meta
+                .and_then(|m| m.manual_axes.as_ref())
+                .or_else(|| l2g_meta.and_then(|m| m.manual_axes.as_ref()))
+                .or(call_axes);
+            let manual = match axes_src {
+                Some(RoundtripAxes::Parsed(parsed, attrs)) => meshes.manual_in(in_mesh.or(out_mesh), parsed, attrs)?,
+                Some(RoundtripAxes::Native(attrs)) => meshes.manual_in(in_mesh.or(out_mesh), module, attrs)?,
+                None => Vec::new(),
+            };
+            if !manual_axes_valid(&inputs, &outputs, &manual) {
+                return invalid("xla.sdy.manual_axes must precede auto-sharded axes");
+            }
+            let callee_body = program.functions[function].body;
+            let main_body = program.functions[program.main].body;
+            let manual_body = if callee_body != main_body
+                && claimed_bodies.insert(callee_body)
+                && call_refs.get(&callee_body).copied().unwrap_or(0) <= 1
+            {
+                callee_body
+            } else {
+                let c = copier.get_or_insert_with(|| crate::flat::Copier::new(program));
+                let src_args = program.bodies[callee_body].args.clone();
+                let src_nodes = program.bodies[callee_body].nodes.clone();
+                let src_results = program.bodies[callee_body].results.clone();
+                let mut new_args = Vec::with_capacity(src_args.len());
+                let mut names = HashMap::with_capacity(src_args.len());
+                for arg in src_args {
+                    let fresh = crate::flat::value(program, program.values[arg].clone());
+                    names.insert(arg, fresh);
+                    new_args.push(fresh);
+                }
+                let copied = c.copy(program, &src_nodes, names);
+                let new_results = src_results
+                    .into_iter()
+                    .map(|v| copied.names.get(&v).copied().unwrap_or(v))
+                    .collect();
+                program.bodies.push(Body { args: new_args, nodes: copied.nodes, results: new_results });
+                program.bodies.len() - 1
+            };
+            if let Some(i) = g2l_idx {
+                removed.insert(i);
+            }
+            if let Some(i) = l2g_idx {
+                removed.insert(i);
+            }
+            for (n_idx, slot) in g2l_lanes.into_iter().chain(l2g_lanes) {
+                peeled_lanes.entry(n_idx).or_default().insert(slot);
+            }
+            removed.extend(wrapper_constrains);
+            replacements.insert(
+                call_idx,
+                Node {
+                    op: Op::Manual { body: manual_body, inputs, outputs, manual },
+                    operands: global_ins,
+                    results: global_outs,
+                    captures: Vec::new(),
+                },
+            );
+        }
+        if !replacements.is_empty() {
+            let old = std::mem::take(&mut program.bodies[body_idx].nodes);
+            let mut next = Vec::with_capacity(old.len());
+            for (idx, mut node) in old.into_iter().enumerate() {
+                if let Some(replacement) = replacements.remove(&idx) {
+                    next.push(replacement);
+                } else if removed.contains(&idx) {
+                    continue;
+                } else if let Some(lanes) = peeled_lanes.get(&idx) {
+                    // Retire a variadic `Op::Same` only when all lanes are absorbed; otherwise
+                    // preserve unabsorbed live sibling lanes intact.
+                    if lanes.len() < node.results.len() {
+                        node.operands = node
+                            .operands
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| (!lanes.contains(&i)).then_some(v))
+                            .collect();
+                        node.results = node
+                            .results
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| (!lanes.contains(&i)).then_some(v))
+                            .collect();
+                        next.push(node);
+                    }
+                } else {
+                    next.push(node);
+                }
+            }
+            program.bodies[body_idx].nodes = next;
+        }
+    }
+    Ok(())
+}
+
 /// Whether the operation `name` gives back a scalar that it takes.
 fn is_nothing(name: &str) -> bool {
     matches!(name, "sdy.sharding_constraint" | "builtin.unrealized_conversion_cast")
@@ -3545,13 +4028,8 @@ mod tests {
                 let program = Program::read(&crate::fixtures::read(&format!("{name}.{form}")));
                 let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
                 let unknown = program.unknown();
-                // Only `manual` in plain VHLO still relies on round-trip GlobalToLocalShape/LocalToGlobalShape.
                 let split = matches!(*name, "manual" | "quantized" | "sharded");
-                assert_eq!(
-                    unknown.is_empty(),
-                    *name != "manual" || form != "1.9.0.plain.mlirbc",
-                    "{name}.{form}: {unknown:?}"
-                );
+                assert!(unknown.is_empty(), "{name}.{form}: {unknown:?}");
                 assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
             }
         }
@@ -3561,6 +4039,141 @@ mod tests {
         let param_shardings = |p: &Program| p.main().params.iter().map(|a| a.sharding.clone()).collect::<Vec<_>>();
         assert_eq!(param_shardings(&sharded_plain), param_shardings(&sharded_generic));
         assert_eq!(sharded_plain.main().results, sharded_generic.main().results);
+
+        // Plain VHLO 1.9.0 round-trip `GlobalToLocalShape -> call -> LocalToGlobalShape`
+        // reconstructs the exact same `Op::Manual` contract as `manual.generic.mlir`.
+        let manual_generic = Program::read(&crate::fixtures::read("manual.generic.mlir")).unwrap();
+        let manual_plain = Program::read(&crate::fixtures::read("manual.1.9.0.plain.mlirbc")).unwrap();
+        let manual_contract = |p: &Program| {
+            p.bodies[p.main().body]
+                .nodes
+                .iter()
+                .filter_map(|n| match &n.op {
+                    Op::Manual { inputs, outputs, manual, .. } => Some((inputs.clone(), outputs.clone(), manual.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(manual_contract(&manual_plain), manual_contract(&manual_generic));
+        assert_eq!(manual_contract(&manual_plain).len(), 1);
+
+        // Variadic `builtin.unrealized_conversion_cast` between `GlobalToLocalShape`/`func.call`/
+        // `LocalToGlobalShape` preserves positional lanes `[a, b]` and keeps unabsorbed sibling
+        // lanes alive.
+        let variadic_manual = r##""builtin.module"() ({
+          "func.func"() <{
+            sym_name = "main",
+            function_type = (tensor<4xf32>, tensor<4xf32>, tensor<2xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<2xf32>)
+          }> ({
+          ^bb0(%a: tensor<4xf32>, %b: tensor<4xf32>, %extra: tensor<2xf32>):
+            %l:2 = "stablehlo.custom_call"(%a, %b) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+              mhlo.frontend_attributes = {
+                xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@m, [{\"d\"}]>, <@m, [{\"d\"}]>]>",
+                xla.sdy.manual_axes = "#sdy<manual_axes{\"d\"}>"
+              }
+            } : (tensor<4xf32>, tensor<4xf32>) -> (tensor<2xf32>, tensor<2xf32>)
+            %c:3 = "builtin.unrealized_conversion_cast"(%l#0, %l#1, %extra) : (tensor<2xf32>, tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>, tensor<2xf32>)
+            %r:2 = "func.call"(%c#0, %c#1) <{callee = @xla.sdy.manual_computation_body}> : (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)
+            %rc:2 = "builtin.unrealized_conversion_cast"(%r#0, %r#1) : (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)
+            %g:2 = "stablehlo.custom_call"(%rc#0, %rc#1) <{call_target_name = "xla.sdy.LocalToGlobalShape"}> {
+              mhlo.frontend_attributes = {
+                xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@m, [{\"d\"}]>, <@m, [{\"d\"}]>]>"
+              }
+            } : (tensor<2xf32>, tensor<2xf32>) -> (tensor<4xf32>, tensor<4xf32>)
+            "func.return"(%g#0, %g#1, %c#2) : (tensor<4xf32>, tensor<4xf32>, tensor<2xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "xla.sdy.manual_computation_body", function_type = (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)}> ({
+          ^bb0(%x0: tensor<2xf32>, %x1: tensor<2xf32>):
+            %s = "stablehlo.add"(%x0, %x1) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+            "func.return"(%s, %x1) : (tensor<2xf32>, tensor<2xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.frontend_attributes = {xla.sdy.meshes = "{m = #sdy.mesh<[\"d\"=2]>}"}, mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+        let vprog = Program::read(variadic_manual.as_bytes()).expect("variadic manual round-trip");
+        assert!(vprog.unknown().is_empty(), "unexpected unknown: {:?}", vprog.unknown());
+        assert_eq!(manual_contract(&vprog).len(), 1);
+        let main_body = &vprog.bodies[vprog.main().body];
+        let manual_node = main_body.nodes.iter().find(|n| matches!(n.op, Op::Manual { .. })).unwrap();
+        assert_eq!(manual_node.operands, vec![main_body.args[0], main_body.args[1]]);
+        // The third lane (`%extra -> %cex`) of the mixed variadic cast survives intact.
+        let kept_same = main_body.nodes.iter().find(|n| matches!(n.op, Op::Same)).unwrap();
+        assert_eq!(kept_same.operands, vec![main_body.args[2]]);
+        assert_eq!(kept_same.results, vec![main_body.results[2]]);
+
+        // HloShardingV3 `@Sharding` wrappers on (tensor + scalar) recover cleanly even though the
+        // scalar wrapper elides to `Op::Same`; a shared outer manual body called twice with a
+        // nested manual in a later-defined body recovers bottom-up with zero remaining Unknowns.
+        let v3_nested = r##""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>, tensor<f32>) -> tensor<4xf32>}> ({
+          ^bb0(%x: tensor<4xf32>, %s: tensor<f32>):
+            %w0 = "stablehlo.custom_call"(%x) <{call_target_name = "Sharding"}> {sdy.sharding = #sdy.sharding<@m, [{"d"}]>} : (tensor<4xf32>) -> tensor<4xf32>
+            %ws = "stablehlo.custom_call"(%s) <{call_target_name = "Sharding"}> {sdy.sharding = #sdy.sharding<@m, []>} : (tensor<f32>) -> tensor<f32>
+            %l0:2 = "stablehlo.custom_call"(%w0, %ws) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+              mhlo.frontend_attributes = {xla.sdy.manual_axes = "#sdy<manual_axes{\"d\"}>"}
+            } : (tensor<4xf32>, tensor<f32>) -> (tensor<2xf32>, tensor<f32>)
+            %r0 = "func.call"(%l0#0, %l0#1) <{callee = @outer_manual}> : (tensor<2xf32>, tensor<f32>) -> tensor<2xf32>
+            %g0 = "stablehlo.custom_call"(%r0) <{call_target_name = "xla.sdy.LocalToGlobalShape"}> {
+              mhlo.frontend_attributes = {xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@m, [{\"d\"}]>]>"}
+            } : (tensor<2xf32>) -> tensor<4xf32>
+            %w1 = "stablehlo.custom_call"(%g0) <{call_target_name = "Sharding"}> {sdy.sharding = #sdy.sharding<@m, [{"d"}]>} : (tensor<4xf32>) -> tensor<4xf32>
+            %ws2 = "stablehlo.custom_call"(%s) <{call_target_name = "Sharding"}> {sdy.sharding = #sdy.sharding<@m, []>} : (tensor<f32>) -> tensor<f32>
+            %l1:2 = "stablehlo.custom_call"(%w1, %ws2) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+              mhlo.frontend_attributes = {xla.sdy.manual_axes = "#sdy<manual_axes{\"d\"}>"}
+            } : (tensor<4xf32>, tensor<f32>) -> (tensor<2xf32>, tensor<f32>)
+            %r1 = "func.call"(%l1#0, %l1#1) <{callee = @outer_manual}> : (tensor<2xf32>, tensor<f32>) -> tensor<2xf32>
+            %g1 = "stablehlo.custom_call"(%r1) <{call_target_name = "xla.sdy.LocalToGlobalShape"}> {
+              mhlo.frontend_attributes = {xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@m, [{\"d\"}]>]>"}
+            } : (tensor<2xf32>) -> tensor<4xf32>
+            "func.return"(%g1) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "outer_manual", function_type = (tensor<2xf32>, tensor<f32>) -> tensor<2xf32>}> ({
+          ^bb0(%a: tensor<2xf32>, %b: tensor<f32>):
+            %li = "stablehlo.custom_call"(%a) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+              mhlo.frontend_attributes = {
+                xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@m, [{}]>]>",
+                xla.sdy.manual_axes = "#sdy<manual_axes{}>"
+              }
+            } : (tensor<2xf32>) -> tensor<2xf32>
+            %ri = "func.call"(%li) <{callee = @inner_manual}> : (tensor<2xf32>) -> tensor<2xf32>
+            %gi = "stablehlo.custom_call"(%ri) <{call_target_name = "xla.sdy.LocalToGlobalShape"}> {
+              mhlo.frontend_attributes = {xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@m, [{}]>]>"}
+            } : (tensor<2xf32>) -> tensor<2xf32>
+            %bb = "stablehlo.broadcast_in_dim"(%b) <{broadcast_dimensions = array<i64>}> : (tensor<f32>) -> tensor<2xf32>
+            %sum = "stablehlo.add"(%gi, %bb) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+            "func.return"(%sum) : (tensor<2xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "inner_manual", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
+          ^bb0(%v: tensor<2xf32>):
+            %y = "stablehlo.negate"(%v) : (tensor<2xf32>) -> tensor<2xf32>
+            "func.return"(%y) : (tensor<2xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.frontend_attributes = {xla.sdy.meshes = "{m = #sdy.mesh<[\"d\"=2]>}"}, mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+        let v3_prog = Program::read(v3_nested.as_bytes()).expect("V3 scalar+tensor & nested shared manual");
+        assert!(v3_prog.unknown().is_empty(), "v3_nested unknown: {:?}", v3_prog.unknown());
+        assert_eq!(manual_contract(&v3_prog).len(), 2);
+
+        // Recursive call inside a round-trip manual wrapper is rejected before cloning.
+        let recursive_manual = r##""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+          ^bb0(%x: tensor<4xf32>):
+            %l = "stablehlo.custom_call"(%x) <{call_target_name = "xla.sdy.GlobalToLocalShape"}> {
+              mhlo.frontend_attributes = {
+                xla.sdy.in_shardings = "#sdy.sharding_per_value<[<@m, [{\"d\"}]>]>",
+                xla.sdy.manual_axes = "#sdy<manual_axes{\"d\"}>"
+              }
+            } : (tensor<4xf32>) -> tensor<2xf32>
+            %r = "func.call"(%l) <{callee = @rec_body}> : (tensor<2xf32>) -> tensor<2xf32>
+            %g = "stablehlo.custom_call"(%r) <{call_target_name = "xla.sdy.LocalToGlobalShape"}> {
+              mhlo.frontend_attributes = {xla.sdy.out_shardings = "#sdy.sharding_per_value<[<@m, [{\"d\"}]>]>"}
+            } : (tensor<2xf32>) -> tensor<4xf32>
+            "func.return"(%g) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "rec_body", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
+          ^bb0(%v: tensor<2xf32>):
+            %y = "func.call"(%v) <{callee = @rec_body}> : (tensor<2xf32>) -> tensor<2xf32>
+            "func.return"(%y) : (tensor<2xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.frontend_attributes = {xla.sdy.meshes = "{m = #sdy.mesh<[\"d\"=2]>}"}, mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
+        assert!(Program::read(recursive_manual.as_bytes()).is_err(), "recursive manual callee must fail");
     }
 
     /// A module whose main takes and returns `ty`, computing `body` from `%a`.

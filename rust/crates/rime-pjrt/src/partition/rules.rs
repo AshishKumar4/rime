@@ -305,7 +305,7 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
             }
         }
         Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma | Op::Convert
-        | Op::Bitcast | Op::Constrain(_) | Op::Place(_) => {
+        | Op::Bitcast | Op::Constrain(_) | Op::PropagationBarrier { .. } | Op::Place(_) => {
             for (dim, size) in outs[0].dims.iter().enumerate().filter(|(_, size)| splits(**size)) {
                 let factor = rule.factor(*size, Role::Each);
                 // Some may be scalars.

@@ -304,6 +304,7 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> 
             Op::While { .. }
             | Op::Case { .. }
             | Op::Constrain(_)
+            | Op::PropagationBarrier { .. }
             | Op::Exchange(_)
             | Op::Manual { .. }
             | Op::PartitionId
