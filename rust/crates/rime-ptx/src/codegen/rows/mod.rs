@@ -9310,16 +9310,17 @@ mod tests {
 
         // 1. Aligned vector (`v4.f32`/`v2.b32`) vs misaligned-`p_query` (`BufFrom(pad=4)`) scalar
         //    fallback across BF16/F16/F32, Anchored/Mixture, shifted/unshifted, last_partial,
-        //    emit_stream, and table-folded + `want_dweights`: every output buffer must be bitwise equal.
-        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols) in &[
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize),
-            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12),
-            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5),
+        //    emit_stream, multi-chunk odd `sources = 5` at multi-warp `64t`, and table-folded +
+        //    `want_dweights`: every output buffer must be bitwise equal.
+        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols, n_src, threads) in &[
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize, 3usize, 32u32),
+            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12, 3, 32),
+            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 5, 64),
         ] {
             let rows = 2usize;
-            let n_src = 3usize;
             let exp_n = if last_partial { n_src - 1 } else { n_src };
             let r_tbl = if table_rows > 0 { table_rows as usize } else { rows };
             let is_anch = matches!(kind, MixedSourcesKind::Anchored);
@@ -9335,7 +9336,7 @@ mod tests {
             let starts: Vec<f32> = (0..n_src).map(|i| 0.2 + 0.15 * (i as f32)).collect();
             let bias: Vec<f32> = (0..r_tbl * n_src * cols).map(|i| (((i * 3 + 2) % 13) as f32 - 6.0) * 0.125).collect();
             let known: Vec<f32> = (0..r_tbl * n_src).map(|i| 0.1 * ((i % 7) as f32 - 3.0)).collect();
-            let valid: Vec<f32> = vec![1.0, 1.0, 1.0];
+            let valid: Vec<f32> = vec![1.0; n_src];
             let state: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 11 + 1) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
             let anchor: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 13 + 5) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
             let dout: Vec<f32> = (0..rows * cols)
@@ -9362,8 +9363,25 @@ mod tests {
                 shifted,
                 accurate: false,
                 uses_pdl: false,
-                threads_per_block: 32,
+                threads_per_block: threads,
                 row_width_hint: cols as u32,
+            };
+            let count_bar_sync = |k: &crate::codegen::ir::GeneratedKernel| {
+                k.module.kernels[0]
+                    .body
+                    .stmts()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            crate::codegen::inst::PtxStmt::Op {
+                                inst: crate::codegen::inst::PtxInst::BarSync { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .count()
             };
             for backward in [false, true] {
                 let opts = MixedSourcesOptions {
@@ -9374,6 +9392,15 @@ mod tests {
                     want_dweights: backward && table_rows > 0,
                 };
                 let k = emit_mixed_sources_ptx_with_options(spec, opts, b200).unwrap();
+                if n_src == 5 && threads == 64 && backward {
+                    // Multi-warp 5-source anchored+stream backward batches all 5*4=20 Pass-1
+                    // scalars into a single `bar.sync 0` per chunk (<= 5 total `bar.sync` vs 13+ unbatched).
+                    assert!(
+                        count_bar_sync(&k) <= 5,
+                        "batched MixedSources bwd must collapse Pass-1 barriers: got {}",
+                        count_bar_sync(&k)
+                    );
+                }
                 let run_ms = |misalign_q: bool| -> Vec<Vec<u8>> {
                     let mut params: Vec<(&str, ParamVal)> = Vec::new();
                     let mut bufs: Vec<Vec<u8>> = Vec::new();

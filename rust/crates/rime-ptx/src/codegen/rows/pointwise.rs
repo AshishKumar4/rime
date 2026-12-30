@@ -27,12 +27,12 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_b32_global_store_from_f32,
-    emit_block_reduce_f32, emit_gate_act_f32, emit_or_aligned_ptr, emit_results_store,
-    emit_round_to_io_f32, emit_row_exit, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v2_global_load_to_f32,
-    emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
-    emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32, emit_vec_global_load_matching,
-    emit_vec_global_store_matching, finalize_planned_row_kernel,
+    emit_block_reduce_f32, emit_block_reduce_f32_batch, emit_gate_act_f32, emit_or_aligned_ptr,
+    emit_results_store, emit_round_to_io_f32, emit_row_exit, emit_scalar_load_to_f32,
+    emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32,
+    emit_v2_global_load_to_f32, emit_v2_global_store_from_f32, emit_v4_global_load_to_f32,
+    emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32,
+    emit_vec_global_load_matching, emit_vec_global_store_matching, finalize_planned_row_kernel,
     finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
     results_per_store, row_legalize_dtype,
 };
@@ -2137,41 +2137,44 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             }
             body.push(format!("add.u32 %r_col, %r_col, {stride}; bra L_cb_p2; L_cb_p2e:"));
 
-            for s in 0..s_cnt {
-                emit_block_reduce_f32(
+            // Batch `dpre[0..S]` and any `RowSums` CTA reductions into existing
+            // `reduce_scratch_bytes` (zero extra SMEM, 4x-8x fewer `bar.sync 0`s on 4-stream mHC).
+            let mut red_regs: Vec<String> = (0..s_cnt).map(|s| format!("%f_hdp{s}")).collect();
+            let mut rs_idx = 0usize;
+            for out in cot_outs_slice {
+                if matches!(*out, CollapsedHookOut::RowSums(_)) {
+                    for s in 0..s_cnt {
+                        red_regs.push(format!("%f_hrs{}", rs_idx * s_cnt as usize + s as usize));
+                    }
+                    rs_idx += 1;
+                }
+            }
+            let max_batch = (plan.reduce_scratch_bytes / (plan.warps_per_block * 4).max(1)).max(1) as usize;
+            let total_chunks = red_regs.len().div_ceil(max_batch);
+            for (c_idx, chunk) in red_regs.chunks(max_batch).enumerate() {
+                let pairs: Vec<(&str, &str)> = chunk.iter().map(|r| (r.as_str(), r.as_str())).collect();
+                emit_block_reduce_f32_batch(
                     &mut body,
-                    &format!("%f_hdp{s}"),
-                    "%f_sum1",
+                    &pairs,
                     ReduceOp::Sum,
                     plan.warps_per_block,
                     0,
-                    &format!("cb_dp_{s}"),
+                    &format!("cb_r{c_idx}"),
+                    c_idx + 1 < total_chunks,
                 );
-                body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cb_dpn_{s};"));
-                body.push(format!("mul.wide.u32 %rd_ptr, %r_row, {}; add.u64 %rd_ptr, %rd_dpre, %rd_ptr;", s_cnt * 4));
-                if s > 0 {
-                    body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", s * 4));
-                }
-                body.push("st.global.f32 [%rd_ptr], %f_sum1;".into());
-                body.push(format!("L_cb_dpn_{s}:"));
+            }
+            body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cb_row_next;".into());
+            body.push(format!("mul.wide.u32 %rd_ptr, %r_row, {}; add.u64 %rd_ptr, %rd_dpre, %rd_ptr;", s_cnt * 4));
+            for s in 0..s_cnt {
+                let addr = if s == 0 { "[%rd_ptr]".to_owned() } else { format!("[%rd_ptr + {}]", s * 4) };
+                body.push(format!("st.global.f32 {addr}, %f_hdp{s};"));
             }
             let mut rs_idx = 0usize;
             for (out_idx, out) in cot_outs_slice.iter().enumerate() {
                 if let CollapsedHookOut::RowSums(dt) = *out {
                     for s in 0..s_cnt {
                         let slot = rs_idx * s_cnt as usize + s as usize;
-                        emit_block_reduce_f32(
-                            &mut body,
-                            &format!("%f_hrs{slot}"),
-                            "%f_sum1",
-                            ReduceOp::Sum,
-                            plan.warps_per_block,
-                            0,
-                            &format!("cb_rs_{out_idx}_{s}"),
-                        );
-                        body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cb_rsn_{out_idx}_{s};"));
-                        emit_store_rowsum_output(&mut body, out_idx, "%f_sum1", dt, "%r_row", s, s_cnt);
-                        body.push(format!("L_cb_rsn_{out_idx}_{s}:"));
+                        emit_store_rowsum_output(&mut body, out_idx, &format!("%f_hrs{slot}"), dt, "%r_row", s, s_cnt);
                     }
                     rs_idx += 1;
                 }
@@ -3692,6 +3695,16 @@ struct MixedSourcesSmemLayout {
     dw_k_tile: u32,
     q_stage_off: u32,
     q_stage_cols: u32,
+    pass1_batch: u32,
+    red_slots: u32,
+}
+
+const fn mixed_sources_pass1_accs(spec: MixedSourcesSpec, opts: MixedSourcesOptions) -> u32 {
+    if !opts.backward {
+        2
+    } else {
+        3 + matches!(spec.kind, MixedSourcesKind::Anchored) as u32 + opts.emit_stream as u32
+    }
 }
 
 /// Conservative per-thread register estimate for [`emit_mixed_sources_ptx_with_options`],
@@ -3718,12 +3731,55 @@ fn validate_mixed_sources_layout(
     // Use `est_regs` strictly for multi-CTA occupancy (`fits_two`) and cost-model ranking, never
     // to reject legal explicit `threads_per_block` launches that fit within hardware register limits.
     let est_regs = mixed_sources_est_regs(opts);
-    let mut head = rime_cute::SmemStorage::new(1).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
-    head.tile(1, plan.reduce_scratch_bytes, 1)
-        .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     // Keep exact `2` (fwd) / `8` (bwd) slots matching `rows/plan.rs`: slot 0 holds `scores -> shares`
     // in place, slot 1 caches `p_starts`, and backward `d_score` reuses retired `dsh` (slot 4).
     let src_slots: u32 = if opts.backward { 8 } else { 2 };
+    let m_acc = mixed_sources_pass1_accs(spec, opts);
+    let warp_bytes = plan.warps_per_block.saturating_mul(4).max(4);
+    let target_cta = if plan.threads_per_block <= 512
+        && plan.threads_per_block * 2 <= facts.resident_threads
+        && est_regs <= facts.block_registers / (plan.threads_per_block * 2)
+    {
+        2u32
+    } else {
+        1u32
+    };
+    let reg_budget = (facts.block_registers / plan.threads_per_block.saturating_mul(target_cta).max(1))
+        .min(facts.thread_registers);
+    let reg_headroom = reg_budget.saturating_sub(8);
+    let src_table_bytes = spec.sources.saturating_mul(src_slots).saturating_mul(4);
+    let r_bytes = if opts.is_table_folded() {
+        opts.table_rows.saturating_mul(4)
+    } else {
+        0
+    };
+    let head_tail_bytes = src_table_bytes.saturating_add(r_bytes);
+    let per_extra_src_regs = m_acc + u32::from(opts.backward);
+    let mut pass1_batch = 1u32;
+    for b in [4u32, 3, 2] {
+        if b <= spec.sources
+            && est_regs.saturating_add((b - 1).saturating_mul(per_extra_src_regs)) <= reg_headroom
+            && b.saturating_mul(m_acc)
+                .saturating_mul(warp_bytes)
+                .max(plan.reduce_scratch_bytes)
+                .saturating_add(head_tail_bytes)
+                <= facts.max_smem_bytes
+        {
+            pass1_batch = b;
+            break;
+        }
+    }
+    let want_red = pass1_batch.saturating_mul(m_acc).saturating_mul(warp_bytes);
+    let red_bytes = if want_red.saturating_add(head_tail_bytes) <= facts.max_smem_bytes {
+        plan.reduce_scratch_bytes.max(want_red)
+    } else {
+        plan.reduce_scratch_bytes
+    };
+    let red_slots = (red_bytes / warp_bytes).max(1);
+    plan.reduce_scratch_bytes = red_bytes;
+    let mut head = rime_cute::SmemStorage::new(1).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    head.tile(1, red_bytes, 1)
+        .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     let shares_off = head
         .tile(spec.sources, src_slots, 4)
         .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
@@ -3753,6 +3809,8 @@ fn validate_mixed_sources_layout(
                 dw_k_tile: 0,
                 q_stage_off: 0,
                 q_stage_cols: 0,
+                pass1_batch,
+                red_slots,
             },
         ));
     }
@@ -3838,6 +3896,8 @@ fn validate_mixed_sources_layout(
             dw_k_tile,
             q_stage_off,
             q_stage_cols,
+            pass1_batch,
+            red_slots,
         },
     ))
 }
@@ -4750,18 +4810,38 @@ pub fn emit_mixed_sources_ptx_with_options(
         }
     };
 
-    // Pass 1: per source s in 0..N, compute sum(v_s^2), sum(v_s * q) -> score_s in SMEM,
-    // plus backward d_share_s / d_vdot_s / d_strdot_s reductions when `opts.backward`.
-    // Both aligned (`vec_mode=true`) and fallback (`vec_mode=false`) share the exact same 4-lane
-    // math over identical `u64` chunks so reductions are bit-exact across alignment.
-    body.push("mov.u32 %r_s, 0;".into());
-    body.push(format!("L_ms_p1: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_ms_sh;"));
-    if opts.backward {
-        body.push("shl.b32 %r_off, %r_s, 2; add.u32 %r_saddr, %r_st_base, %r_off; ld.shared.f32 %f_om, [%r_saddr];".into());
+    // Pass 1: chunk sources in register-budgeted groups of `pass1_batch` (`<= 4`) so `query`,
+    // `dout`, and `dstream` are loaded once per chunk (up to 4x less HBM traffic) and all
+    // `pass1_batch * m_acc` scalars reduce via a single-barrier `emit_block_reduce_f32_batch`.
+    let pass1_batch = layout.pass1_batch;
+    let m_acc = mixed_sources_pass1_accs(spec, opts);
+    let idx_dv: Option<u32> = opts.backward.then_some(2);
+    let idx_dsh: Option<u32> = (opts.backward && is_anchored).then_some(3);
+    let idx_dsd: Option<u32> = (opts.backward && opts.emit_stream).then_some(if is_anchored { 4 } else { 3 });
+    let pa_reg = |b: u32, m: u32| format!("%f_pa{}", b * m_acc + m);
+    let multi_chunks = n_src > pass1_batch;
+    let exact_chunks = n_src.is_multiple_of(pass1_batch);
+    body.push("mov.u32 %r_sbase, 0;".into());
+    if multi_chunks {
+        body.push(format!("L_ms_p1: setp.ge.u32 %p_sd, %r_sbase, {n_src}; @%p_sd bra L_ms_sh;"));
     }
-    body.push("mov.f32 %f_acc0, 0f00000000; mov.f32 %f_acc1, 0f00000000;".into());
-    if opts.backward {
-        body.push("mov.f32 %f_acc2, 0f00000000; mov.f32 %f_acc3, 0f00000000; mov.f32 %f_acc4, 0f00000000;".into());
+    for b in 0..pass1_batch {
+        for m in 0..m_acc {
+            body.push(format!("mov.f32 {}, 0f00000000;", pa_reg(b, m)));
+        }
+        if opts.backward {
+            if b == 0 {
+                body.push("mov.u32 %r_s, %r_sbase;".into());
+            } else {
+                body.push(format!("add.u32 %r_s, %r_sbase, {b};"));
+            }
+            if b > 0 && !exact_chunks {
+                body.push(format!("setp.lt.u32 %p_sd, %r_s, {n_src}; selp.u32 %r_s, %r_s, 0, %p_sd;"));
+            }
+            body.push(format!(
+                "shl.b32 %r_off, %r_s, 2; add.u32 %r_saddr, %r_st_base, %r_off; ld.shared.f32 %f_pom{b}, [%r_saddr];"
+            ));
+        }
     }
     body.push("mul.wide.u32 %rd_col64, %r_tid, 4;".into());
     body.push("@!%p_vec bra L_ms_c1s;".into());
@@ -4774,91 +4854,133 @@ pub fn emit_mixed_sources_ptx_with_options(
         }
         body.push(format!("mul.lo.u64 %rd_coff, %rd_col64, {elem_bytes};"));
         body.push("shl.b64 %rd_fcoff, %rd_col64, 2;".into());
-        emit_load_source_4(&mut body, &tag, vec_mode);
         emit_load_q_4(&mut body, &tag, vec_mode);
         if opts.backward {
             let do_off = if spec.shifted { "%rd_coff" } else { "%rd_fcoff" };
             body.push(format!("add.u64 %rd_ptr, %rd_dout_row, {do_off};"));
             emit_load_4_mode(&mut body, &A0_VEC, "%rd_ptr", out_dt, vec_mode, &format!("{tag}_do"));
-            if is_anchored {
-                emit_load_bias_4(&mut body, &BS_VEC, &tag, vec_mode);
-            }
             if opts.emit_stream {
                 body.push(format!("add.u64 %rd_ptr, %rd_dstr_row, {do_off};"));
                 emit_load_4_mode(&mut body, &A1_VEC, "%rd_ptr", out_dt, vec_mode, &format!("{tag}_ds"));
             }
         }
-        for e in 0..4usize {
-            let pfx = if vec_mode { String::new() } else { format!("@%p_l{e} ") };
-            let vr = V_VEC[e];
-            let qr = Q_VEC[e];
-            body.push(format!("{pfx}fma.rn.f32 %f_acc0, {vr}, {vr}, %f_acc0; {pfx}fma.rn.f32 %f_acc1, {vr}, {qr}, %f_acc1;"));
-            if opts.backward {
-                let dor = A0_VEC[e];
-                body.push(format!("{pfx}mul.f32 %f_tmp, {dor}, {vr}; {pfx}add.f32 %f_acc2, %f_acc2, %f_tmp;"));
-                if is_anchored {
+        for b in 0..pass1_batch {
+            if b == 0 {
+                body.push("mov.u32 %r_s, %r_sbase;".into());
+            } else {
+                body.push(format!("add.u32 %r_s, %r_sbase, {b};"));
+                if !exact_chunks {
+                    body.push(format!("setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_ms_c1{m}_b{b}e;"));
+                }
+            }
+            let btag = format!("{tag}_b{b}");
+            emit_load_source_4(&mut body, &btag, vec_mode);
+            if opts.backward && is_anchored {
+                emit_load_bias_4(&mut body, &BS_VEC, &btag, vec_mode);
+            }
+            let a_sq = pa_reg(b, 0);
+            let a_dot = pa_reg(b, 1);
+            for e in 0..4usize {
+                let pfx = if vec_mode { String::new() } else { format!("@%p_l{e} ") };
+                let vr = V_VEC[e];
+                let qr = Q_VEC[e];
+                body.push(format!("{pfx}fma.rn.f32 {a_sq}, {vr}, {vr}, {a_sq}; {pfx}fma.rn.f32 {a_dot}, {vr}, {qr}, {a_dot};"));
+                if let Some(idv) = idx_dv {
+                    let a_dv = pa_reg(b, idv);
+                    let dor = A0_VEC[e];
+                    body.push(format!("{pfx}mul.f32 %f_tmp, {dor}, {vr}; {pfx}add.f32 {a_dv}, {a_dv}, %f_tmp;"));
+                }
+                if let Some(idsh) = idx_dsh {
+                    let a_dsh = pa_reg(b, idsh);
                     let bsr = BS_VEC[e];
-                    body.push(format!("{pfx}add.f32 %f_bs, %f_om, {bsr}; {pfx}fma.rn.f32 %f_acc3, %f_tmp, %f_bs, %f_acc3;"));
+                    body.push(format!("{pfx}add.f32 %f_bs, %f_pom{b}, {bsr}; {pfx}fma.rn.f32 {a_dsh}, %f_tmp, %f_bs, {a_dsh};"));
                 }
-                if opts.emit_stream {
+                if let Some(idsd) = idx_dsd {
+                    let a_dsd = pa_reg(b, idsd);
                     let dsr = A1_VEC[e];
-                    body.push(format!("{pfx}fma.rn.f32 %f_acc4, {dsr}, {vr}, %f_acc4;"));
+                    body.push(format!("{pfx}fma.rn.f32 {a_dsd}, {dsr}, {vr}, {a_dsd};"));
                 }
+            }
+            if b > 0 && !exact_chunks {
+                body.push(format!("L_ms_c1{m}_b{b}e:"));
             }
         }
         body.push(format!("add.u64 %rd_col64, %rd_col64, {vstride_cols}; bra L_ms_c1{m};"));
     }
     body.push("L_ms_c1e:".into());
-    let slot_b = plan.warps_per_block * 4;
-    emit_block_reduce_f32(&mut body, "%f_acc0", "%f_sq", ReduceOp::Sum, plan.warps_per_block, 0, "ms_sq");
-    emit_block_reduce_f32(&mut body, "%f_acc1", "%f_dot", ReduceOp::Sum, plan.warps_per_block, slot_b, "ms_dt");
-    if opts.backward {
-        emit_block_reduce_f32(&mut body, "%f_acc2", "%f_dv", ReduceOp::Sum, plan.warps_per_block, 0, "ms_dv");
-        if is_anchored {
-            emit_block_reduce_f32(&mut body, "%f_acc3", "%f_dsh", ReduceOp::Sum, plan.warps_per_block, slot_b, "ms_ds");
-        }
-        if opts.emit_stream {
-            emit_block_reduce_f32(&mut body, "%f_acc4", "%f_dsd", ReduceOp::Sum, plan.warps_per_block, 0, "ms_sd");
-        }
+    let all_pa: Vec<String> = (0..pass1_batch * m_acc).map(|i| format!("%f_pa{i}")).collect();
+    let red_chunk = layout.red_slots as usize;
+    let red_chunks = all_pa.len().div_ceil(red_chunk);
+    for (ci, chunk) in all_pa.chunks(red_chunk).enumerate() {
+        let pairs: Vec<(&str, &str)> = chunk.iter().map(|r| (r.as_str(), r.as_str())).collect();
+        emit_block_reduce_f32_batch(
+            &mut body,
+            &pairs,
+            ReduceOp::Sum,
+            plan.warps_per_block,
+            0,
+            &format!("ms_p1_{ci}"),
+            ci + 1 < red_chunks,
+        );
     }
     body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_ms_sn;".into());
-    if spec.accurate {
-        body.push("div.rn.f32 %f_tmp, %f_sq, %f_cols; add.f32 %f_tmp, %f_tmp, %f_eps; sqrt.rn.f32 %f_tmp, %f_tmp; div.rn.f32 %f_inv, 0f3f800000, %f_tmp;".into());
-    } else {
-        body.push("rcp.approx.ftz.f32 %f_tmp, %f_cols; fma.rn.f32 %f_tmp, %f_sq, %f_tmp, %f_eps; rsqrt.approx.ftz.f32 %f_inv, %f_tmp;".into());
-    }
-    body.push("mul.f32 %f_sc, %f_dot, %f_inv; mul.f32 %f_sc, %f_sc, %f_fac;".into());
-    if spec.has_known {
-        body.push("ld.param.u64 %rd_base, [p_known]; cvta.to.global.u64 %rd_base, %rd_base;".into());
-        if !table_folded {
-            body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_base, %rd_tmp;", n_src * 4));
-            body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
-            body.push("ld.global.f32 %f_tmp, [%rd_ptr]; add.f32 %f_sc, %f_sc, %f_tmp;".into());
+    for b in 0..pass1_batch {
+        if b == 0 {
+            body.push("mov.u32 %r_s, %r_sbase;".into());
         } else {
-            body.push("mov.u32 %r_k, 0;".into());
-            body.push(format!("L_kn_l: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_kn_e;"));
-            body.push("shl.b32 %r_off, %r_k, 2; add.u32 %r_saddr, %r_w_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
-            body.push("setp.eq.f32 %p_nz, %f_kw, 0f00000000; @%p_nz bra L_kn_sk;".into());
-            body.push(format!("mad.lo.u32 %r_ks, %r_k, {n_src}, %r_s; mul.wide.u32 %rd_ptr, %r_ks, 4; add.u64 %rd_ptr, %rd_base, %rd_ptr;"));
-            body.push("ld.global.f32 %f_tmp, [%rd_ptr]; fma.rn.f32 %f_sc, %f_kw, %f_tmp, %f_sc; L_kn_sk: add.u32 %r_k, %r_k, 1; bra L_kn_l; L_kn_e:".into());
+            body.push(format!("add.u32 %r_s, %r_sbase, {b};"));
+            if !exact_chunks {
+                body.push(format!("setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_ms_sn;"));
+            }
+        }
+        let r_sq = pa_reg(b, 0);
+        let r_dot = pa_reg(b, 1);
+        if spec.accurate {
+            body.push(format!("div.rn.f32 %f_tmp, {r_sq}, %f_cols; add.f32 %f_tmp, %f_tmp, %f_eps; sqrt.rn.f32 %f_tmp, %f_tmp; div.rn.f32 %f_inv, 0f3f800000, %f_tmp;"));
+        } else {
+            body.push(format!("rcp.approx.ftz.f32 %f_tmp, %f_cols; fma.rn.f32 %f_tmp, {r_sq}, %f_tmp, %f_eps; rsqrt.approx.ftz.f32 %f_inv, %f_tmp;"));
+        }
+        body.push(format!("mul.f32 %f_sc, {r_dot}, %f_inv; mul.f32 %f_sc, %f_sc, %f_fac;"));
+        if spec.has_known {
+            body.push("ld.param.u64 %rd_base, [p_known]; cvta.to.global.u64 %rd_base, %rd_base;".into());
+            if !table_folded {
+                body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; add.u64 %rd_tmp, %rd_base, %rd_tmp;", n_src * 4));
+                body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
+                body.push("ld.global.f32 %f_tmp, [%rd_ptr]; add.f32 %f_sc, %f_sc, %f_tmp;".into());
+            } else {
+                body.push("mov.u32 %r_k, 0;".into());
+                body.push(format!("L_kn_l_{b}: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_kn_e_{b};"));
+                body.push("shl.b32 %r_off, %r_k, 2; add.u32 %r_saddr, %r_w_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+                body.push(format!("setp.eq.f32 %p_nz, %f_kw, 0f00000000; @%p_nz bra L_kn_sk_{b};"));
+                body.push(format!("mad.lo.u32 %r_ks, %r_k, {n_src}, %r_s; mul.wide.u32 %rd_ptr, %r_ks, 4; add.u64 %rd_ptr, %rd_base, %rd_ptr;"));
+                body.push(format!("ld.global.f32 %f_tmp, [%rd_ptr]; fma.rn.f32 %f_sc, %f_kw, %f_tmp, %f_sc; L_kn_sk_{b}: add.u32 %r_k, %r_k, 1; bra L_kn_l_{b}; L_kn_e_{b}:"));
+            }
+        }
+        if spec.has_valid {
+            body.push("ld.param.u64 %rd_base, [p_valid]; cvta.to.global.u64 %rd_base, %rd_base; mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_base, %rd_ptr; ld.global.f32 %f_tmp, [%rd_ptr];".into());
+            body.push("setp.gt.f32 %p_vld, %f_tmp, 0f00000000; selp.f32 %f_sc, %f_sc, 0fff800000, %p_vld;".into());
+        }
+        body.push("shl.b32 %r_off, %r_s, 2; add.u32 %r_saddr, %r_sc_base, %r_off; st.shared.f32 [%r_saddr], %f_sc;".into());
+        if opts.backward {
+            let r_dv = pa_reg(b, idx_dv.unwrap());
+            let r_dsh = idx_dsh.map_or_else(|| r_dv.clone(), |i| pa_reg(b, i));
+            body.push("add.u32 %r_saddr, %r_inv_base, %r_off; st.shared.f32 [%r_saddr], %f_inv;".into());
+            body.push(format!("add.u32 %r_saddr, %r_dot_base, %r_off; st.shared.f32 [%r_saddr], {r_dot};"));
+            body.push(format!("add.u32 %r_saddr, %r_dv_base, %r_off; st.shared.f32 [%r_saddr], {r_dv};"));
+            body.push(format!("add.u32 %r_saddr, %r_dsh_base, %r_off; st.shared.f32 [%r_saddr], {r_dsh};"));
+            if let Some(idsd) = idx_dsd {
+                let r_dsd = pa_reg(b, idsd);
+                body.push(format!("add.u32 %r_saddr, %r_bt_base, %r_off; st.shared.f32 [%r_saddr], {r_dsd};"));
+            }
         }
     }
-    if spec.has_valid {
-        body.push("ld.param.u64 %rd_base, [p_valid]; cvta.to.global.u64 %rd_base, %rd_base; mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_base, %rd_ptr; ld.global.f32 %f_tmp, [%rd_ptr];".into());
-        body.push("setp.gt.f32 %p_vld, %f_tmp, 0f00000000; selp.f32 %f_sc, %f_sc, 0fff800000, %p_vld;".into());
-    }
-    body.push("shl.b32 %r_off, %r_s, 2; add.u32 %r_saddr, %r_sc_base, %r_off; st.shared.f32 [%r_saddr], %f_sc;".into());
-    if opts.backward {
-        body.push("add.u32 %r_saddr, %r_inv_base, %r_off; st.shared.f32 [%r_saddr], %f_inv;".into());
-        body.push("add.u32 %r_saddr, %r_dot_base, %r_off; st.shared.f32 [%r_saddr], %f_dot;".into());
-        body.push("add.u32 %r_saddr, %r_dv_base, %r_off; st.shared.f32 [%r_saddr], %f_dv;".into());
-        let dsh_reg = if is_anchored { "%f_dsh" } else { "%f_dv" };
-        body.push(format!("add.u32 %r_saddr, %r_dsh_base, %r_off; st.shared.f32 [%r_saddr], {dsh_reg};"));
-        if opts.emit_stream {
-            body.push("add.u32 %r_saddr, %r_bt_base, %r_off; st.shared.f32 [%r_saddr], %f_dsd;".into());
+    body.push("L_ms_sn:".into());
+    if multi_chunks {
+        if plan.warps_per_block > 1 {
+            body.push("bar.sync 0;".into());
         }
+        body.push(format!("add.u32 %r_sbase, %r_sbase, {pass1_batch}; bra L_ms_p1;"));
     }
-    body.push("L_ms_sn: add.u32 %r_s, %r_s, 1; bra L_ms_p1;".into());
 
     // Thread 0 computes softmax / anchored `n_valid * softmax` shares into `%r_sh_base[0..N]`
     // (and backward softmax VJP + d_known + d_starts_row + alpha/beta into SMEM).
@@ -5310,10 +5432,9 @@ pub fn emit_mixed_sources_ptx_with_options(
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_eps", "%f_cols", "%f_fac", "%f_acc0", "%f_acc1", "%f_acc2", "%f_acc3", "%f_acc4",
-                "%f_bs", "%f_sq", "%f_dot", "%f_dv", "%f_dsh", "%f_dsd", "%f_inv", "%f_sc", "%f_scale",
-                "%f_tmp", "%f_max", "%f_sum", "%f_vcnt", "%f_om", "%f_bar", "%f_dsc", "%f_al", "%f_bt",
-                "%f_kw", "%f_shfl", "%f_wacc",
+                "%f_eps", "%f_cols", "%f_fac", "%f_bs", "%f_dot", "%f_dv", "%f_dsh", "%f_dsd",
+                "%f_inv", "%f_sc", "%f_scale", "%f_tmp", "%f_max", "%f_sum", "%f_vcnt", "%f_om",
+                "%f_bar", "%f_dsc", "%f_al", "%f_bt", "%f_kw", "%f_shfl", "%f_wacc",
             ],
         ),
         PtxRegDecl::named(PtxType::F32, &V_VEC),
@@ -5328,7 +5449,7 @@ pub fn emit_mixed_sources_ptx_with_options(
                 "%r_sc_base", "%r_sh_base", "%r_st_base", "%r_inv_base", "%r_dot_base", "%r_dsh_base",
                 "%r_dv_base", "%r_al_base", "%r_bt_base", "%r_w_base",
                 "%r_q_base", "%r_dw_base", "%r_dw_tbase",
-                "%r_s", "%r_j", "%r_k", "%r_k0", "%r_klen", "%r_ks", "%r_t",
+                "%r_s", "%r_sbase", "%r_j", "%r_k", "%r_k0", "%r_klen", "%r_ks", "%r_t",
                 "%r_off", "%r_soff", "%r_saddr", "%r_cvt", "%r_align",
             ],
         ),
@@ -5365,7 +5486,9 @@ pub fn emit_mixed_sources_ptx_with_options(
     }
     if opts.backward {
         reg_decls.push(PtxRegDecl::named(PtxType::F32, &DQ_VEC));
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_pom", pass1_batch));
     }
+    reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_pa", pass1_batch * m_acc));
 
     finalize_planned_row_kernel(
         Emitter::MixedSources,
