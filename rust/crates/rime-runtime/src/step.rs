@@ -626,7 +626,8 @@ impl Step {
         };
         let read_slots = resolve(reads)?;
         let write_slots = resolve(writes)?;
-        let mut aliased_roots = Vec::new();
+        let mut seen_res = vec![false; write_slots.len()];
+        let mut seen_op = vec![false; read_slots.len()];
         for &(res, op) in aliases {
             let (Some(&w), Some(&r)) = (write_slots.get(res), read_slots.get(op)) else {
                 return Err(RuntimeError::Buffers(format!(
@@ -635,29 +636,30 @@ impl Step {
                     read_slots.len(),
                 )));
             };
-            if let (Some(w_slot), Some(r_slot)) = (w, r) {
-                let root = Slot::root(&self.slots, w_slot);
-                if root != Slot::root(&self.slots, r_slot) {
+            if seen_res[res] || seen_op[op] {
+                return Err(RuntimeError::Buffers(format!(
+                    "external call alias ({res}, {op}) duplicates an aliased operand or result"
+                )));
+            }
+            seen_res[res] = true;
+            seen_op[op] = true;
+            match (w, r) {
+                (Some(w_slot), Some(r_slot)) => {
+                    if Slot::range(&self.slots, w_slot) != Slot::range(&self.slots, r_slot) {
+                        return Err(RuntimeError::Buffers(format!(
+                            "external call alias ({res}, {op}) points to distinct buffer ranges"
+                        )));
+                    }
+                }
+                (None, None) => {}
+                _ => {
                     return Err(RuntimeError::Buffers(format!(
-                        "external call alias ({res}, {op}) points to distinct buffers"
+                        "external call alias ({res}, {op}) pairs an empty slot with a non-empty buffer"
                     )));
                 }
-                aliased_roots.push(root);
             }
         }
-        let mut accesses = Vec::with_capacity(read_slots.len() + write_slots.len());
-        for &slot in read_slots.iter().flatten() {
-            if !aliased_roots.contains(&Slot::root(&self.slots, slot)) {
-                accesses.push(read(slot));
-            }
-        }
-        for &slot in write_slots.iter().flatten() {
-            if aliased_roots.contains(&Slot::root(&self.slots, slot)) {
-                accesses.push(update(slot));
-            } else {
-                accesses.push(write(slot));
-            }
-        }
+        let accesses = rime_graph::placement::external_call(&read_slots, &write_slots, aliases);
         self.push(accesses, Action::External { reads: read_slots, writes: write_slots, call });
         Ok(())
     }

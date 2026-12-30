@@ -1992,6 +1992,106 @@ fn core_pjrt_buffer_bitcast_uninitialized_clear_stats_and_topology_kind_ids() {
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }
 
+unsafe fn ffi_reg_type_via_api(
+    api: &XLA_FFI_Api,
+    name: &str,
+    existing: i64,
+    deleter: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> i64 {
+    let mut tid = XLA_FFI_TypeId { type_id: existing };
+    let tinfo = XLA_FFI_TypeInfo {
+        struct_size: XLA_FFI_TypeInfo_STRUCT_SIZE,
+        extension_start: null_mut(),
+        deleter,
+    };
+    let mut treg = XLA_FFI_Type_Register_Args {
+        struct_size: XLA_FFI_Type_Register_Args_STRUCT_SIZE,
+        extension_start: null_mut(),
+        name: XLA_FFI_ByteSpan { ptr: name.as_ptr().cast(), len: name.len() },
+        type_id: &raw mut tid,
+        type_info: &raw const tinfo,
+    };
+    // SAFETY: caller passes a valid `XLA_FFI_Api` and stack-pinned args.
+    assert!(unsafe { api.XLA_FFI_Type_Register.unwrap()(&raw mut treg) }.is_null());
+    assert!(tid.type_id > 0);
+    tid.type_id
+}
+
+unsafe fn ffi_set_stage_state(
+    api: &XLA_FFI_Api,
+    ctx: *mut XLA_FFI_InvokeContext,
+    stage: XLA_FFI_ExecutionStage,
+    type_id: i64,
+    state: *mut c_void,
+) -> *mut XLA_FFI_Error {
+    let mut tid = XLA_FFI_TypeId { type_id };
+    let mut args = XLA_FFI_State_Set_Args {
+        struct_size: XLA_FFI_State_Set_Args_STRUCT_SIZE,
+        extension_start: null_mut(),
+        ctx,
+        stage,
+        type_id: &raw mut tid,
+        state,
+    };
+    // SAFETY: caller passes live `api`, `ctx`, and ownership of `state`.
+    unsafe { api.XLA_FFI_State_Set.unwrap()(&raw mut args) }
+}
+
+unsafe fn ffi_get_stage_state(
+    api: &XLA_FFI_Api,
+    ctx: *mut XLA_FFI_InvokeContext,
+    stage: XLA_FFI_ExecutionStage,
+    type_id: i64,
+) -> *mut c_void {
+    let mut tid = XLA_FFI_TypeId { type_id };
+    let mut args = XLA_FFI_State_Get_Args {
+        struct_size: XLA_FFI_State_Get_Args_STRUCT_SIZE,
+        extension_start: null_mut(),
+        ctx,
+        stage,
+        type_id: &raw mut tid,
+        state: null_mut(),
+    };
+    // SAFETY: caller passes live `api` and `ctx`.
+    assert!(unsafe { api.XLA_FFI_State_Get.unwrap()(&raw mut args) }.is_null());
+    args.state
+}
+
+unsafe fn ffi_run_and_device(api: &XLA_FFI_Api, ctx: *mut XLA_FFI_InvokeContext) -> (i32, i64) {
+    let mut oa = XLA_FFI_DeviceOrdinal_Get_Args {
+        struct_size: XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE,
+        extension_start: null_mut(),
+        ctx,
+        device_ordinal: -1,
+    };
+    let mut ra = XLA_FFI_RunId_Get_Args {
+        struct_size: XLA_FFI_RunId_Get_Args_STRUCT_SIZE,
+        extension_start: null_mut(),
+        ctx,
+        run_id: 0,
+    };
+    // SAFETY: caller passes live `api` and `ctx`.
+    unsafe {
+        assert!(api.XLA_FFI_DeviceOrdinal_Get.unwrap()(&raw mut oa).is_null());
+        assert!(api.XLA_FFI_RunId_Get.unwrap()(&raw mut ra).is_null());
+    }
+    (oa.device_ordinal, ra.run_id)
+}
+
+unsafe fn ffi_reg_host_bundle(name: &str, bundle: XLA_FFI_Handler_Bundle, traits: u32) {
+    let plat = "HOST";
+    let mut reg = XLA_FFI_Handler_Register_Args {
+        struct_size: XLA_FFI_Handler_Register_Args_STRUCT_SIZE,
+        extension_start: null_mut(),
+        name: XLA_FFI_ByteSpan { ptr: name.as_ptr().cast(), len: name.len() },
+        platform: XLA_FFI_ByteSpan { ptr: plat.as_ptr().cast(), len: plat.len() },
+        bundle,
+        traits,
+    };
+    // SAFETY: registers a valid HOST handler bundle on the static `XLA_FFI_Api`.
+    assert!(unsafe { ffi::xla_ffi_api().XLA_FFI_Handler_Register.unwrap()(&raw mut reg) }.is_null());
+}
+
 #[test]
 fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_aliases_and_futures() {
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -2073,9 +2173,26 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         // SAFETY: `frame` and `api` are valid per XLA FFI contract.
         unsafe {
             let f = &mut *frame;
+            assert_eq!(f.struct_size, XLA_FFI_CallFrame_STRUCT_SIZE);
+            assert_eq!(f.args.struct_size, XLA_FFI_Args_STRUCT_SIZE);
+            assert_eq!(f.rets.struct_size, XLA_FFI_Rets_STRUCT_SIZE);
+            assert_eq!(f.attrs.struct_size, XLA_FFI_Attrs_STRUCT_SIZE);
             assert_eq!(f.stage, XLA_FFI_ExecutionStage_INSTANTIATE);
             let api = &*f.api;
+            assert_eq!(api.struct_size, XLA_FFI_Api_STRUCT_SIZE);
+            assert_eq!(api.api_version.struct_size, XLA_FFI_Api_Version_STRUCT_SIZE);
             assert_eq!((api.api_version.major_version, api.api_version.minor_version), (0, 5));
+
+            // Exercise `XLA_FFI_Type_Register` with the exact published C constant
+            // `XLA_FFI_Type_Register_Args_STRUCT_SIZE` (which excludes `type_info` in upstream
+            // `c_api.h`) so `inst_deleter` below proves deleters are preserved.
+            let tid = ffi_reg_type_via_api(
+                api,
+                "rime_test_inst_state_v1",
+                INST_TYPE_ID.load(Ordering::Acquire),
+                Some(inst_deleter),
+            );
+            INST_TYPE_ID.store(tid, Ordering::Release);
 
             let (ty_flag, p_flag) = attr_lookup(&f.attrs, "flag");
             assert_eq!(ty_flag, XLA_FFI_AttrType_SCALAR);
@@ -2106,16 +2223,7 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
                 bias: scale as f32 + offset as f32,
                 weights: [ws[0], ws[1], ws[2], ws[3]],
             }));
-            let mut tid = XLA_FFI_TypeId { type_id: INST_TYPE_ID.load(Ordering::Acquire) };
-            let mut set_args = XLA_FFI_State_Set_Args {
-                struct_size: size_of::<XLA_FFI_State_Set_Args>(),
-                extension_start: null_mut(),
-                ctx: f.ctx,
-                stage: XLA_FFI_ExecutionStage_INSTANTIATE,
-                type_id: &raw mut tid,
-                state: state.cast(),
-            };
-            api.XLA_FFI_State_Set.unwrap()(&raw mut set_args)
+            ffi_set_stage_state(api, f.ctx, XLA_FFI_ExecutionStage_INSTANTIATE, tid, state.cast())
         }
     }
 
@@ -2127,18 +2235,10 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         // SAFETY: `frame` is valid during `stage`.
         unsafe {
             let f = &mut *frame;
+            assert_eq!(f.struct_size, XLA_FFI_CallFrame_STRUCT_SIZE);
             assert_eq!(f.stage, stage);
-            let mut tid = XLA_FFI_TypeId { type_id: STAGE_TYPE_ID.load(Ordering::Acquire) };
             let val = Box::into_raw(Box::new(v));
-            let mut set_args = XLA_FFI_State_Set_Args {
-                struct_size: size_of::<XLA_FFI_State_Set_Args>(),
-                extension_start: null_mut(),
-                ctx: f.ctx,
-                stage,
-                type_id: &raw mut tid,
-                state: val.cast(),
-            };
-            (*f.api).XLA_FFI_State_Set.unwrap()(&raw mut set_args)
+            ffi_set_stage_state(&*f.api, f.ctx, stage, STAGE_TYPE_ID.load(Ordering::Acquire), val.cast())
         }
     }
 
@@ -2152,35 +2252,42 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         unsafe { set_stage_int(frame, XLA_FFI_ExecutionStage_INITIALIZE, 3) }
     }
 
+    static SEEN_RUN_IDS: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
     unsafe extern "C" fn ffi_test_execute(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
         // SAFETY: `frame`, `args`, `rets`, and `api` are valid during EXECUTE.
         unsafe {
             let f = &mut *frame;
+            assert_eq!(f.struct_size, XLA_FFI_CallFrame_STRUCT_SIZE);
             assert_eq!(f.stage, XLA_FFI_ExecutionStage_EXECUTE);
             let api = &*f.api;
 
-            let get_state = |stage: XLA_FFI_ExecutionStage, id: i64| -> *mut c_void {
-                let mut tid = XLA_FFI_TypeId { type_id: id };
-                let mut g = XLA_FFI_State_Get_Args {
-                    struct_size: size_of::<XLA_FFI_State_Get_Args>(),
-                    extension_start: null_mut(),
-                    ctx: f.ctx,
-                    stage,
-                    type_id: &raw mut tid,
-                    state: null_mut(),
-                };
-                assert!(api.XLA_FFI_State_Get.unwrap()(&raw mut g).is_null());
-                g.state
-            };
-            let inst = &*get_state(XLA_FFI_ExecutionStage_INSTANTIATE, INST_TYPE_ID.load(Ordering::Acquire))
-                .cast::<InstState>();
-            let prep = *get_state(XLA_FFI_ExecutionStage_PREPARE, STAGE_TYPE_ID.load(Ordering::Acquire)).cast::<i32>();
-            let init = *get_state(XLA_FFI_ExecutionStage_INITIALIZE, STAGE_TYPE_ID.load(Ordering::Acquire)).cast::<i32>();
+            let inst = &*ffi_get_stage_state(
+                api,
+                f.ctx,
+                XLA_FFI_ExecutionStage_INSTANTIATE,
+                INST_TYPE_ID.load(Ordering::Acquire),
+            )
+            .cast::<InstState>();
+            let prep = *ffi_get_stage_state(
+                api,
+                f.ctx,
+                XLA_FFI_ExecutionStage_PREPARE,
+                STAGE_TYPE_ID.load(Ordering::Acquire),
+            )
+            .cast::<i32>();
+            let init = *ffi_get_stage_state(
+                api,
+                f.ctx,
+                XLA_FFI_ExecutionStage_INITIALIZE,
+                STAGE_TYPE_ID.load(Ordering::Acquire),
+            )
+            .cast::<i32>();
             assert_eq!((prep, init), (7, 3));
 
             let mut utid = XLA_FFI_TypeId { type_id: USER_TYPE_ID.load(Ordering::Acquire) };
             let mut uget = XLA_FFI_InvokeContext_Get_Args {
-                struct_size: size_of::<XLA_FFI_InvokeContext_Get_Args>(),
+                struct_size: XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE,
                 extension_start: null_mut(),
                 ctx: f.ctx,
                 type_id: &raw mut utid,
@@ -2190,7 +2297,7 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
             let mult = *uget.data.cast::<f32>();
 
             let mut copt = XLA_FFI_CustomOptions_Get_Args {
-                struct_size: size_of::<XLA_FFI_CustomOptions_Get_Args>(),
+                struct_size: XLA_FFI_CustomOptions_Get_Args_STRUCT_SIZE,
                 extension_start: null_mut(),
                 ctx: f.ctx,
                 attrs: null(),
@@ -2199,14 +2306,10 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
             let (_, p_boost) = attr_lookup(&*copt.attrs, "boost");
             let boost = *(*p_boost.cast::<XLA_FFI_Scalar>()).value.cast::<i64>() as f32;
 
-            let mut ord_args = XLA_FFI_DeviceOrdinal_Get_Args {
-                struct_size: size_of::<XLA_FFI_DeviceOrdinal_Get_Args>(),
-                extension_start: null_mut(),
-                ctx: f.ctx,
-                device_ordinal: -1,
-            };
-            assert!(api.XLA_FFI_DeviceOrdinal_Get.unwrap()(&raw mut ord_args).is_null());
-            assert_eq!(ord_args.device_ordinal, 0);
+            let (ordinal, run_id) = ffi_run_and_device(api, f.ctx);
+            assert_eq!(ordinal, 0);
+            assert!(run_id > 0);
+            SEEN_RUN_IDS.lock().unwrap().push(run_id);
 
             assert_eq!((f.args.size, f.rets.size), (3, 3));
             let arg_tok = &*(*f.args.args).cast::<XLA_FFI_Buffer>();
@@ -2226,15 +2329,16 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
                 aliased[i] += 10.0;
             }
 
-            // Exercise XLA_FFI_Future_Create + SetAvailable + frame.future handoff.
+            // Exercise `XLA_FFI_Future_Create` using the exact published C constant
+            // `XLA_FFI_Future_Create_Args_STRUCT_SIZE` (which stops at `extension_start`).
             let mut fc = XLA_FFI_Future_Create_Args {
-                struct_size: size_of::<XLA_FFI_Future_Create_Args>(),
+                struct_size: XLA_FFI_Future_Create_Args_STRUCT_SIZE,
                 extension_start: null_mut(),
                 future: null_mut(),
             };
             assert!(api.XLA_FFI_Future_Create.unwrap()(&raw mut fc).is_null());
             let mut fs = XLA_FFI_Future_SetAvailable_Args {
-                struct_size: size_of::<XLA_FFI_Future_SetAvailable_Args>(),
+                struct_size: XLA_FFI_Future_SetAvailable_Args_STRUCT_SIZE,
                 extension_start: null_mut(),
                 future: fc.future,
             };
@@ -2248,13 +2352,17 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         // SAFETY: `frame.api` is valid.
         unsafe {
             let mut e = XLA_FFI_Error_Create_Args {
-                struct_size: size_of::<XLA_FFI_Error_Create_Args>(),
+                struct_size: XLA_FFI_Error_Create_Args_STRUCT_SIZE,
                 extension_start: null_mut(),
                 message: c"bad ffi arg".as_ptr(),
                 errc: PJRT_Error_Code_INVALID_ARGUMENT,
             };
             (*(*frame).api).XLA_FFI_Error_Create.unwrap()(&raw mut e)
         }
+    }
+
+    unsafe extern "C" fn ffi_test_gpu_sentinel(_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        panic!("GPU-registered handler must never be dispatched on HOST backend");
     }
 
     unsafe extern "C" fn ffi_test_side_effect(_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
@@ -2298,7 +2406,7 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         let reg_type = |name: &str, id: i64, deleter: Option<unsafe extern "C" fn(*mut c_void)>| {
             let mut info = PJRT_FFI_Type_Info { deleter, serialize: None, deserialize: None };
             let mut a = PJRT_FFI_Type_Register_Args {
-                struct_size: size_of::<PJRT_FFI_Type_Register_Args>(),
+                struct_size: PJRT_FFI_Type_Register_Args_STRUCT_SIZE,
                 extension_start: null_mut(),
                 type_name: name.as_ptr().cast(),
                 type_name_size: name.len(),
@@ -2308,37 +2416,48 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
             let res = outcome(ffi_ext.type_register.unwrap()(&raw mut a));
             (a.type_id, res)
         };
-        let (inst_id, res) = reg_type("rime_test_inst_state_v1", 0, Some(inst_deleter));
-        assert_eq!(res, Ok(()));
-        assert!(inst_id > 0);
-        INST_TYPE_ID.store(inst_id, Ordering::Release);
-        // Same name + same ID succeeds idempotently; conflicting ID fails cleanly.
-        assert_eq!(reg_type("rime_test_inst_state_v1", inst_id, Some(inst_deleter)).1, Ok(()));
-        assert!(reg_type("rime_test_inst_state_v1", inst_id + 99, Some(inst_deleter)).1.is_err());
-
         let (stage_id, res) = reg_type("rime_test_stage_state_v1", 0, Some(stage_deleter));
         assert_eq!(res, Ok(()));
+        assert!(stage_id > 0);
         STAGE_TYPE_ID.store(stage_id, Ordering::Release);
+        // Same name + same ID succeeds idempotently; conflicting ID fails cleanly.
+        assert_eq!(reg_type("rime_test_stage_state_v1", stage_id, Some(stage_deleter)).1, Ok(()));
+        assert!(reg_type("rime_test_stage_state_v1", stage_id + 99, Some(stage_deleter)).1.is_err());
 
         let (user_id, res) = reg_type("rime_test_user_data_v1", 0, None);
         assert_eq!(res, Ok(()));
         USER_TYPE_ID.store(user_id, Ordering::Release);
 
-        // Register full multi-stage typed bundle via PJRT_Gpu_Custom_Call (api_version=1).
+        // Register full multi-stage typed bundle on HOST via `XLA_FFI_Api::XLA_FFI_Handler_Register`.
         let target = "rime_test_ffi_full";
-        let mut reg_full = PJRT_Gpu_Register_Custom_Call_Args {
-            struct_size: size_of::<PJRT_Gpu_Register_Custom_Call_Args>(),
+        ffi_reg_host_bundle(
+            target,
+            XLA_FFI_Handler_Bundle {
+                instantiate: Some(ffi_test_instantiate),
+                prepare: Some(ffi_test_prepare),
+                initialize: Some(ffi_test_initialize),
+                execute: Some(ffi_test_execute),
+                record: None,
+            },
+            XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE,
+        );
+
+        // Register the SAME target name on GPU via `PJRT_Gpu_Custom_Call` with a panicking sentinel
+        // to prove GPU registration never clobbers the HOST handler.
+        let mut reg_gpu = PJRT_Gpu_Register_Custom_Call_Args {
+            struct_size: PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE,
             function_name: target.as_ptr().cast(),
             function_name_size: target.len(),
             api_version: 1,
-            handler_instantiate: ffi_test_instantiate as *mut c_void,
-            handler_prepare: ffi_test_prepare as *mut c_void,
-            handler_initialize: ffi_test_initialize as *mut c_void,
-            handler_execute: ffi_test_execute as *mut c_void,
+            handler_instantiate: null_mut(),
+            handler_prepare: null_mut(),
+            handler_initialize: null_mut(),
+            handler_execute: ffi_test_gpu_sentinel as *mut c_void,
             traits: PJRT_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE as u32,
             handler_record: null_mut(),
         };
-        assert_eq!(outcome(gpu_ext.custom_call.unwrap()(&raw mut reg_full)), Ok(()));
+        assert_eq!(outcome(gpu_ext.custom_call.unwrap()(&raw mut reg_gpu)), Ok(()));
+        assert!(ffi::is_registered(target, true, true) && ffi::is_registered(target, true, false));
 
         // Register error + side-effect handlers via PJRT_FFI_Extension::register_handler.
         for (name, func) in [
@@ -2346,7 +2465,7 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
             ("rime_test_ffi_side_effect", ffi_test_side_effect as *mut c_void),
         ] {
             let mut rh = PJRT_FFI_Register_Handler_Args {
-                struct_size: size_of::<PJRT_FFI_Register_Handler_Args>(),
+                struct_size: PJRT_FFI_Register_Handler_Args_STRUCT_SIZE,
                 target_name: name.as_ptr().cast(),
                 target_name_size: name.len(),
                 handler: func,
@@ -2356,8 +2475,21 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
             };
             assert_eq!(outcome(ffi_ext.register_handler.unwrap()(&raw mut rh)), Ok(()));
         }
+        let mut bad_plat = PJRT_FFI_Register_Handler_Args {
+            struct_size: PJRT_FFI_Register_Handler_Args_STRUCT_SIZE,
+            target_name: b"rime_test_bad_plat".as_ptr().cast(),
+            target_name_size: 18,
+            handler: ffi_test_side_effect as *mut c_void,
+            platform_name: b"UNKNOWN_PLAT".as_ptr().cast(),
+            platform_name_size: 12,
+            traits: 0,
+        };
+        assert_eq!(
+            outcome(ffi_ext.register_handler.unwrap()(&raw mut bad_plat)).unwrap_err().0,
+            PJRT_Error_Code_INVALID_ARGUMENT
+        );
 
-        // Register legacy untyped handler via PJRT_Gpu_Custom_Call (api_version=0).
+        // Register legacy untyped handler on GPU (v2 prefix `struct_size`) and separately on HOST.
         let leg = "rime_test_legacy_scale";
         let mut reg_leg = PJRT_Gpu_Register_Custom_Call_Args {
             struct_size: offset_of!(PJRT_Gpu_Register_Custom_Call_Args, handler_execute) + size_of::<*mut c_void>(),
@@ -2372,6 +2504,8 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
             handler_record: null_mut(),
         };
         assert_eq!(outcome(gpu_ext.custom_call.unwrap()(&raw mut reg_leg)), Ok(()));
+        assert!(ffi::is_registered(leg, false, true) && !ffi::is_registered(leg, false, false));
+        ffi::register_legacy_handler(ffi::FfiPlatform::Host, leg, legacy_test_scale as *mut c_void).unwrap();
     }
 
     // 3. Compile, execute (with ExecuteContext user data + custom_options), serialize/deserialize,
@@ -2404,7 +2538,10 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
         %s = "stablehlo.custom_call"(%r#1) <{
           api_version = 1 : i32,
           call_target_name = "rime_test_legacy_scale",
-          backend_config = "2.0"
+          backend_config = "2.0",
+          operand_layouts = [],
+          result_layouts = [],
+          result_tilings = []
         }> : (tensor<4xf32>) -> tensor<4xf32>
         "func.return"(%s, %r#2) : (tensor<4xf32>, tensor<4xf32>) -> ()
       }) : () -> ()
@@ -2432,7 +2569,7 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
     let mut mult_val = 2.0f32;
     unsafe {
         let mut add = PJRT_FFI_UserData_Add_Args {
-            struct_size: size_of::<PJRT_FFI_UserData_Add_Args>(),
+            struct_size: PJRT_FFI_UserData_Add_Args_STRUCT_SIZE,
             extension_start: null_mut(),
             context: ctx,
             user_data: PJRT_FFI_UserData {
@@ -2480,11 +2617,35 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
     }
     assert_eq!(SIDE_EFFECT_CALLS.load(Ordering::Acquire), 2);
     assert_eq!(STAGE_DELETER_CALLS.load(Ordering::Acquire), 4);
+    let rids = SEEN_RUN_IDS.lock().unwrap().clone();
+    assert_eq!(rids.len(), 2);
+    assert_ne!(rids[0], rids[1], "each logical execution must receive a distinct run_id");
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: reloaded }));
     assert_eq!(INST_DELETER_CALLS.load(Ordering::Acquire), 2);
 
-    // 4. Lossless FFI error code + message propagation.
+    // 4. Explicit non-empty `result_tilings` is rejected cleanly.
+    let tiled_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+      ^bb0(%x: tensor<4xf32>):
+        %y = "stablehlo.custom_call"(%x) <{
+          api_version = 4 : i32,
+          call_target_name = "rime_test_ffi_err",
+          result_tilings = [[dense<[8]> : tensor<1xindex>]]
+        }> : (tensor<4xf32>) -> tensor<4xf32>
+        "func.return"(%y) : (tensor<4xf32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let mut tiled_prog = mlir_program(tiled_mlir);
+    assert_eq!(
+        ask!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw mut tiled_prog }))
+            .1
+            .unwrap_err()
+            .0,
+        PJRT_Error_Code_UNIMPLEMENTED
+    );
+
+    // 5. Lossless FFI error code + message propagation.
     let err_mlir = r#""builtin.module"() ({
       "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
       ^bb0(%x: tensor<4xf32>):
@@ -2516,4 +2677,176 @@ fn pjrt_ffi_and_gpu_custom_call_extensions_round_trip_lifecycle_attrs_context_al
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: x_buf }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: a_buf }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
+fn ffi_per_executable_lifetime_shared_run_ids_and_bitcast_reader_lease() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    // Part 1: 2-device executable with a 3-iteration `stablehlo.while` calling a stateful FFI
+    // handler proves instantiate runs ONCE per executable (not per rank or iteration), deleter runs
+    // ONCE on drop, and all ranks + iterations of one logical execution share the same `run_id`.
+    static INST_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static LOOP_TYPE_ID: AtomicI64 = AtomicI64::new(0);
+    static EVENTS: Mutex<Vec<(i32, i64)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn loop_deleter(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            DROP_COUNT.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: allocated by `loop_instantiate`.
+            drop(unsafe { Box::from_raw(ptr.cast::<i32>()) });
+        }
+    }
+
+    unsafe extern "C" fn loop_instantiate(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        // SAFETY: `frame` and `frame.api` are valid during INSTANTIATE.
+        unsafe {
+            INST_COUNT.fetch_add(1, Ordering::AcqRel);
+            let f = &*frame;
+            let api = &*f.api;
+            let tid = ffi_reg_type_via_api(
+                api,
+                "rime_test_loop_state_v1",
+                LOOP_TYPE_ID.load(Ordering::Acquire),
+                Some(loop_deleter),
+            );
+            LOOP_TYPE_ID.store(tid, Ordering::Release);
+            let val = Box::into_raw(Box::new(10i32));
+            ffi_set_stage_state(api, f.ctx, XLA_FFI_ExecutionStage_INSTANTIATE, tid, val.cast())
+        }
+    }
+
+    unsafe extern "C" fn loop_execute(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        // SAFETY: `frame`, `args`, `rets`, and `api` are valid during EXECUTE.
+        unsafe {
+            let f = &*frame;
+            let api = &*f.api;
+            let delta = *ffi_get_stage_state(
+                api,
+                f.ctx,
+                XLA_FFI_ExecutionStage_INSTANTIATE,
+                LOOP_TYPE_ID.load(Ordering::Acquire),
+            )
+            .cast::<i32>();
+            EVENTS.lock().unwrap().push(ffi_run_and_device(api, f.ctx));
+            let arg = &*(*f.args.args).cast::<XLA_FFI_Buffer>();
+            let ret = &*(*f.rets.rets).cast::<XLA_FFI_Buffer>();
+            *ret.data.cast::<i32>() = *arg.data.cast::<i32>() + delta;
+            null_mut()
+        }
+    }
+
+    // SAFETY: registers a valid HOST handler bundle on the static `XLA_FFI_Api`.
+    unsafe {
+        ffi_reg_host_bundle(
+            "rime_test_loop_add",
+            XLA_FFI_Handler_Bundle {
+                instantiate: Some(loop_instantiate),
+                prepare: None,
+                initialize: None,
+                execute: Some(loop_execute),
+                record: None,
+            },
+            0,
+        );
+    }
+
+    let client = Client::new(Box::new(Host::new(2)));
+    let loop_mlir = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<i32>) -> tensor<i32>}> ({
+      ^bb0(%init: tensor<i32>):
+        %c0 = "stablehlo.constant"() <{value = dense<0> : tensor<i32>}> : () -> tensor<i32>
+        %r:2 = "stablehlo.while"(%c0, %init) ({
+        ^bb0(%i: tensor<i32>, %acc: tensor<i32>):
+          %three = "stablehlo.constant"() <{value = dense<3> : tensor<i32>}> : () -> tensor<i32>
+          %go = "stablehlo.compare"(%i, %three) <{comparison_direction = #stablehlo<comparison_direction LT>}> : (tensor<i32>, tensor<i32>) -> tensor<i1>
+          "stablehlo.return"(%go) : (tensor<i1>) -> ()
+        }, {
+        ^bb0(%i: tensor<i32>, %acc: tensor<i32>):
+          %next = "stablehlo.custom_call"(%acc) <{api_version = 4 : i32, call_target_name = "rime_test_loop_add"}> : (tensor<i32>) -> tensor<i32>
+          %one = "stablehlo.constant"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
+          %j = "stablehlo.add"(%i, %one) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+          "stablehlo.return"(%j, %next) : (tensor<i32>, tensor<i32>) -> ()
+        }) : (tensor<i32>, tensor<i32>) -> (tensor<i32>, tensor<i32>)
+        "func.return"(%r#1) : (tensor<i32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+
+    let exe = client.compile(loop_mlir, &[]).expect("compile 2-device while custom call");
+    assert_eq!(INST_COUNT.load(Ordering::Acquire), 1, "instantiate must run once per executable");
+    let shape_s32 = Shape { element: Element::S32, dims: vec![] };
+    let b0 = client.buffer(0, Space::Device, shape_s32.clone(), &5i32.to_le_bytes()).unwrap();
+    let b1 = client.buffer(1, Space::Device, shape_s32.clone(), &7i32.to_le_bytes()).unwrap();
+
+    for (expected0, expected1) in [(35i32, 37i32), (35i32, 37i32)] {
+        let outs = exe.execute(&[&b0, &b1], &[], &[]).unwrap();
+        for (idx, (bufs, done)) in outs.into_iter().enumerate() {
+            done.wait().unwrap();
+            let mut got = [0u8; 4];
+            bufs[0].read(0, &mut got).unwrap();
+            assert_eq!(i32::from_le_bytes(got), if idx == 0 { expected0 } else { expected1 });
+        }
+    }
+    assert_eq!(INST_COUNT.load(Ordering::Acquire), 1);
+    let evs = EVENTS.lock().unwrap().clone();
+    assert_eq!(evs.len(), 12);
+    let run1 = evs[0].1;
+    let run2 = evs[6].1;
+    assert!(run1 > 0 && run2 > 0 && run1 != run2);
+    assert!(evs[..6].iter().all(|&(_, r)| r == run1));
+    assert!(evs[6..].iter().all(|&(_, r)| r == run2));
+    assert!(evs[..6].iter().any(|&(d, _)| d == 0) && evs[..6].iter().any(|&(d, _)| d == 1));
+    drop(exe);
+    assert_eq!(DROP_COUNT.load(Ordering::Acquire), 1, "instantiate state must drop once with executable");
+
+    // Part 2: bitcasting an in-flight buffer inside a callback and donating the new handle must
+    // inherit the active reader lease and trigger a private copy instead of corrupting the live read.
+    struct BitcastOnCallback {
+        live: Arc<Buffer>,
+        clobber: Executable,
+    }
+    impl crate::client::Transfers for BitcastOnCallback {
+        fn send(&self, _: i64, _: &[u8]) -> Result<(), Error> {
+            let bitcasted = self.live.bitcast(Shape { element: Element::U32, dims: vec![4] })?;
+            let (_, done) = self.clobber.execute(&[&bitcasted], &[], &[])?.remove(0);
+            done.wait()
+        }
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    let c1 = Client::new(Box::new(Host::new(1)));
+    let clobber_mlir = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4xui32>) -> tensor<4xui32>, arg_attrs = [{tf.aliasing_output = 0 : i32}]}> ({
+      ^bb0(%x: tensor<4xui32>):
+        %k = "stablehlo.constant"() <{value = dense<99> : tensor<4xui32>}> : () -> tensor<4xui32>
+        "func.return"(%k) : (tensor<4xui32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let clobber = c1.compile(clobber_mlir, &[]).expect("compile donating clobber");
+    let outer_mlir = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+      ^bb0(%x: tensor<4xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %one = "stablehlo.constant"() <{value = dense<1.0> : tensor<4xf32>}> : () -> tensor<4xf32>
+        %t1 = "stablehlo.send"(%one, %t0) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 2>, is_host_transfer = true}> : (tensor<4xf32>, !stablehlo.token) -> !stablehlo.token
+        %b:2 = "stablehlo.optimization_barrier"(%x, %t1) : (tensor<4xf32>, !stablehlo.token) -> (tensor<4xf32>, !stablehlo.token)
+        %y = "stablehlo.add"(%b#0, %one) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+        "func.return"(%y) : (tensor<4xf32>) -> ()
+      }) : () -> ()
+    }) : () -> ()"#;
+    let outer = c1.compile(outer_mlir, &[]).expect("compile outer transfer reader");
+    let fvals = [1.0f32, 2.0, 3.0, 4.0];
+    let fbytes: Vec<u8> = fvals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let x_buf = Arc::new(c1.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, &fbytes).unwrap());
+    let cb = Arc::new(BitcastOnCallback { live: Arc::clone(&x_buf), clobber });
+    let (outs, done) = outer.execute(&[x_buf.as_ref()], &[], &[cb as Arc<dyn crate::client::Transfers>]).unwrap().remove(0);
+    done.wait().unwrap();
+    let mut out_bytes = [0u8; 16];
+    outs[0].read(0, &mut out_bytes).unwrap();
+    let got: Vec<f32> = out_bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+    assert_eq!(got, [2.0, 3.0, 4.0, 5.0]);
 }

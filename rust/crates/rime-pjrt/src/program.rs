@@ -2600,14 +2600,27 @@ impl Builder {
             self.module.ops[op].operands.iter().map(|&v| !self.is_tensor_value(v)).collect();
         let result_tokens: Vec<bool> =
             self.module.ops[op].results.iter().map(|&v| !self.is_tensor_value(v)).collect();
-        for (attr_name, shapes, tokens) in [
-            ("operand_layouts", ins, &operand_tokens),
-            ("result_layouts", outs, &result_tokens),
+        let layout_array = |name: &str| -> Result<Option<&[AttrId]>, Error> {
+            let Some(id) = self.attr(op, name) else {
+                return Ok(None);
+            };
+            match &self.module.attrs[id] {
+                Attr::Array(items) => Ok(Some(items.as_slice())),
+                _ => Err(self.unfit::<()>(op, name).unwrap_err()),
+            }
+        };
+        let mut op_layouts = layout_array("operand_layouts")?;
+        let mut res_layouts = layout_array("result_layouts")?;
+        // VHLO encodes absent layouts on `custom_call_v1`/`v2` as paired empty arrays `([], [])`.
+        if matches!((op_layouts, res_layouts), (Some([]), Some([]))) {
+            op_layouts = None;
+            res_layouts = None;
+        }
+        for (attr_name, layouts, shapes, tokens) in [
+            ("operand_layouts", op_layouts, ins, &operand_tokens),
+            ("result_layouts", res_layouts, outs, &result_tokens),
         ] {
-            if let Some(id) = self.attr(op, attr_name) {
-                let Attr::Array(items) = &self.module.attrs[id] else {
-                    return self.unfit(op, attr_name);
-                };
+            if let Some(items) = layouts {
                 if items.len() != shapes.len() {
                     return self.unfit(op, attr_name);
                 }
@@ -2624,6 +2637,24 @@ impl Builder {
                             "stablehlo.custom_call to {target} with non-row-major {attr_name}"
                         )));
                     }
+                }
+            }
+        }
+        if let Some(tilings) = layout_array("result_tilings")?
+            && !tilings.is_empty()
+        {
+            if tilings.len() != outs.len() {
+                return self.unfit(op, "result_tilings");
+            }
+            for &item in tilings {
+                match &self.module.attrs[item] {
+                    Attr::Array(tiles) if tiles.is_empty() => {}
+                    Attr::Array(_) => {
+                        return Err(Error::unimplemented(format!(
+                            "stablehlo.custom_call to {target} with explicit result_tilings"
+                        )));
+                    }
+                    _ => return self.unfit(op, "result_tilings"),
                 }
             }
         }

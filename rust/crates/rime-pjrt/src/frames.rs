@@ -582,25 +582,27 @@ fn prewarm_kernels(
 /// The operations of `program` that nothing here computes and that a run of `frame` does: its own, those of the bodies
 /// they go into, and those of the composites among them that are written out; not those of a composite a kernel takes,
 /// whose definition never runs.
-pub(crate) fn unknown(program: &Program, frame: &Frame) -> BTreeSet<String> {
+pub(crate) fn unknown(program: &Program, frame: &Frame, is_gpu: bool) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    unknown_in_frame(program, frame, &mut found);
+    unknown_in_frame(program, frame, is_gpu, &mut found);
     found
 }
 
-fn unknown_in_frame(program: &Program, frame: &Frame, found: &mut BTreeSet<String>) {
+fn unknown_in_frame(program: &Program, frame: &Frame, is_gpu: bool, found: &mut BTreeSet<String>) {
     for work in &frame.work {
         match &work.doing {
-            Doing::Node(node) => unknown_in_node(program, node, found),
+            Doing::Node(node) => unknown_in_node(program, node, is_gpu, found),
             Doing::Loop { turns, body } => {
                 if let Turns::While(condition) = turns {
-                    unknown_in_frame(program, condition, found);
+                    unknown_in_frame(program, condition, is_gpu, found);
                 }
-                unknown_in_frame(program, body, found);
+                unknown_in_frame(program, body, is_gpu, found);
             }
-            Doing::Choose { frames, .. } => frames.iter().for_each(|frame| unknown_in_frame(program, frame, found)),
+            Doing::Choose { frames, .. } => {
+                frames.iter().for_each(|frame| unknown_in_frame(program, frame, is_gpu, found))
+            }
             Doing::CustomCall(call) => {
-                if !crate::ffi::is_registered(&call.target, call.api_version == 4) {
+                if !crate::ffi::is_registered(&call.target, call.api_version == 4, is_gpu) {
                     found.insert(format!("stablehlo.custom_call to {}", call.target));
                 }
             }
@@ -616,12 +618,12 @@ fn unknown_in_frame(program: &Program, frame: &Frame, found: &mut BTreeSet<Strin
     }
 }
 
-fn unknown_in_node(program: &Program, node: &Node, found: &mut BTreeSet<String>) {
+fn unknown_in_node(program: &Program, node: &Node, is_gpu: bool, found: &mut BTreeSet<String>) {
     match &node.op {
         Op::Unknown(name) => {
             found.insert(name.clone());
         }
-        Op::CustomCall(call) if !crate::ffi::is_registered(&call.target, call.api_version == 4) => {
+        Op::CustomCall(call) if !crate::ffi::is_registered(&call.target, call.api_version == 4, is_gpu) => {
             found.insert(format!("stablehlo.custom_call to {}", call.target));
         }
         _ => {}
@@ -632,7 +634,7 @@ fn unknown_in_node(program: &Program, node: &Node, found: &mut BTreeSet<String>)
     };
     for body in node.op.bodies().into_iter().chain(function) {
         for inner in &program.bodies[body].nodes {
-            unknown_in_node(program, inner, found);
+            unknown_in_node(program, inner, is_gpu, found);
         }
     }
 }

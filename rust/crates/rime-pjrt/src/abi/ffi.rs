@@ -4,7 +4,7 @@
 //! isolated inside this module under `abi`'s `unsafe_code` boundary. Callers in `rime-pjrt`,
 //! `rime-pjrt-cuda`, and `rime-pjrt-host` interact solely through the safe types exported here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,7 +13,8 @@ use std::slice;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock};
 
 use crate::abi::types::*;
-use crate::program::{CustomCall, CustomConfig, FfiAttr, Shape};
+use crate::compile::{Action, Compiled, Step};
+use crate::program::{CustomCall, CustomConfig, FfiAttr, Op, Shape};
 use crate::{Code, Error};
 
 /// Device scratch allocator hook supplied by GPU backends (`cuMemAllocFromPoolAsync` /
@@ -98,6 +99,26 @@ fn lookup_type_deleter(type_id: i64) -> Result<Option<DeleterFn>, Error> {
         .ok_or_else(|| Error::internal(format!("Type id {type_id} is not registered with static registry")))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FfiPlatform {
+    Host,
+    Gpu,
+}
+
+impl FfiPlatform {
+    pub(crate) const fn from_is_gpu(is_gpu: bool) -> Self {
+        if is_gpu { Self::Gpu } else { Self::Host }
+    }
+
+    pub(crate) fn parse(name: &str) -> Result<Self, Error> {
+        match name.to_ascii_lowercase().as_str() {
+            "cuda" | "gpu" | "rime_cuda" => Ok(Self::Gpu),
+            "host" | "cpu" | "rime_host" => Ok(Self::Host),
+            _ => Err(Error::invalid(format!("unknown FFI platform `{name}`"))),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RegisteredTyped {
     bundle: XLA_FFI_Handler_Bundle,
@@ -109,13 +130,14 @@ type LegacyCustomCallFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *c
 
 #[derive(Default)]
 struct HandlerRegistry {
-    typed: HashMap<String, RegisteredTyped>,
-    legacy: HashMap<String, LegacyCustomCallFn>,
+    typed: HashMap<(FfiPlatform, String), RegisteredTyped>,
+    legacy: HashMap<(FfiPlatform, String), LegacyCustomCallFn>,
 }
 
 static HANDLER_REGISTRY: LazyLock<RwLock<HandlerRegistry>> = LazyLock::new(RwLock::default);
 
 pub(crate) fn register_typed_handler(
+    platform: FfiPlatform,
     name: &str,
     bundle: XLA_FFI_Handler_Bundle,
     traits: u32,
@@ -124,26 +146,40 @@ pub(crate) fn register_typed_handler(
         return Err(Error::invalid(format!("FFI handler `{name}` requires a non-null execute function")));
     }
     let mut reg = HANDLER_REGISTRY.write().unwrap_or_else(PoisonError::into_inner);
-    reg.typed.insert(name.to_owned(), RegisteredTyped { bundle, traits });
+    reg.typed.insert((platform, name.to_owned()), RegisteredTyped { bundle, traits });
     Ok(())
 }
 
-pub(crate) fn register_legacy_handler(name: &str, handler: *mut c_void) -> Result<(), Error> {
+pub(crate) fn register_legacy_handler(
+    platform: FfiPlatform,
+    name: &str,
+    handler: *mut c_void,
+) -> Result<(), Error> {
     if handler.is_null() {
         return Err(Error::invalid(format!("custom call `{name}` handler cannot be null")));
     }
     // SAFETY: caller registered a C function pointer matching the untyped custom-call ABI.
     let func: LegacyCustomCallFn = unsafe { std::mem::transmute(handler) };
     let mut reg = HANDLER_REGISTRY.write().unwrap_or_else(PoisonError::into_inner);
-    reg.legacy.insert(name.to_owned(), func);
+    reg.legacy.insert((platform, name.to_owned()), func);
     Ok(())
 }
 
-/// Whether `target` is registered in this process for typed FFI (`typed == true`) or legacy custom
-/// call (`typed == false`).
-pub fn is_registered(target: &str, typed: bool) -> bool {
+/// Whether `target` is registered in this process for the selected backend (`is_gpu`) as typed FFI
+/// (`typed == true`) or legacy custom call (`typed == false`).
+pub fn is_registered(target: &str, typed: bool, is_gpu: bool) -> bool {
+    let platform = FfiPlatform::from_is_gpu(is_gpu);
     let reg = HANDLER_REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
-    if typed { reg.typed.contains_key(target) } else { reg.legacy.contains_key(target) }
+    if typed {
+        reg.typed.contains_key(&(platform, target.to_owned()))
+    } else {
+        reg.legacy.contains_key(&(platform, target.to_owned()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn xla_ffi_api() -> &'static XLA_FFI_Api {
+    &XLA_FFI_API.0
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -187,23 +223,25 @@ impl ExecutionContext {
             .ok_or_else(|| Error::not_found(format!("user data for type id {type_id} not found")))
     }
 
-    pub(crate) fn with_custom_options(&self, options: Vec<(String, FfiAttr)>) -> Arc<Self> {
+    pub(crate) fn with_custom_options(&self, options: Vec<(String, FfiAttr)>) -> Result<Arc<Self>, Error> {
         let mut sorted = options;
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let encoded = EncodedAttrs::try_new(&sorted)?;
         let map = self.user_data.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             user_data: Mutex::new(map),
-            custom_options: Some(Arc::new(EncodedAttrs::new(&sorted))),
-        })
+            custom_options: Some(Arc::new(encoded)),
+        }))
     }
 
-    pub(crate) fn from_custom_options(options: Vec<(String, FfiAttr)>) -> Arc<Self> {
+    pub(crate) fn from_custom_options(options: Vec<(String, FfiAttr)>) -> Result<Arc<Self>, Error> {
         let mut sorted = options;
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        Arc::new(Self {
+        let encoded = EncodedAttrs::try_new(&sorted)?;
+        Ok(Arc::new(Self {
             user_data: Mutex::default(),
-            custom_options: Some(Arc::new(EncodedAttrs::new(&sorted))),
-        })
+            custom_options: Some(Arc::new(encoded)),
+        }))
     }
 }
 
@@ -287,8 +325,51 @@ impl Drop for EncodedAttrs {
     }
 }
 
+fn validate_attrs(attrs: &[(String, FfiAttr)]) -> Result<(), Error> {
+    let mut prev: Option<&str> = None;
+    for (name, attr) in attrs {
+        if let Some(p) = prev
+            && name.as_str() <= p
+        {
+            return Err(Error::invalid(format!(
+                "FFI attributes must be strictly sorted and unique (`{p}`, `{name}`)"
+            )));
+        }
+        prev = Some(name.as_str());
+        match attr {
+            FfiAttr::Scalar { element, bytes } => {
+                let want = element.bytes();
+                if want == 0 || bytes.len() != want {
+                    return Err(Error::invalid(format!(
+                        "FFI scalar attribute `{name}` has {} bytes for {element} ({want} expected)",
+                        bytes.len()
+                    )));
+                }
+            }
+            FfiAttr::Array { element, count, bytes } => {
+                let elem_bytes = element.bytes();
+                let expected = usize::try_from(*count).ok().and_then(|c| c.checked_mul(elem_bytes));
+                if elem_bytes == 0 || expected != Some(bytes.len()) {
+                    return Err(Error::invalid(format!(
+                        "FFI array attribute `{name}` has {} bytes for {count} x {element}",
+                        bytes.len()
+                    )));
+                }
+            }
+            FfiAttr::String(_) => {}
+            FfiAttr::Dict(nested) => validate_attrs(nested)?,
+        }
+    }
+    Ok(())
+}
+
 impl EncodedAttrs {
-    fn new(sorted_attrs: &[(String, FfiAttr)]) -> Self {
+    fn try_new(sorted_attrs: &[(String, FfiAttr)]) -> Result<Self, Error> {
+        validate_attrs(sorted_attrs)?;
+        Ok(Self::new_validated(sorted_attrs))
+    }
+
+    fn new_validated(sorted_attrs: &[(String, FfiAttr)]) -> Self {
         let len = sorted_attrs.len();
         let (mut types, mut name_ptrs, mut attr_ptrs) =
             (Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len));
@@ -341,7 +422,7 @@ impl EncodedAttrs {
                     attr_ptrs.push(val_span.cast::<c_void>());
                 }
                 FfiAttr::Dict(nested) => {
-                    let encoded = Self::new(nested);
+                    let encoded = Self::new_validated(nested);
                     let dict_ptr = encoded.raw;
                     dicts.push(encoded);
                     types.push(XLA_FFI_AttrType_DICTIONARY);
@@ -363,7 +444,7 @@ impl EncodedAttrs {
         let attr_ptrs_ptr = Box::into_raw(attr_ptrs_box).cast::<*mut c_void>();
 
         let raw = Box::into_raw(Box::new(XLA_FFI_Attrs {
-            struct_size: size_of::<XLA_FFI_Attrs>(),
+            struct_size: XLA_FFI_Attrs_STRUCT_SIZE,
             extension_start: null_mut(),
             size: len as i64,
             types: if len == 0 { null_mut() } else { types_ptr },
@@ -404,7 +485,7 @@ impl EncodedAttrs {
     }
 }
 
-static EMPTY_ATTRS: LazyLock<EncodedAttrs> = LazyLock::new(|| EncodedAttrs::new(&[]));
+static EMPTY_ATTRS: LazyLock<EncodedAttrs> = LazyLock::new(|| EncodedAttrs::new_validated(&[]));
 
 // ------------------------------------------------------------------------------------------------
 // Stage execution state (`XLA_FFI_State_Set` / `XLA_FFI_State_Get`) and async futures
@@ -564,8 +645,11 @@ unsafe extern "C" fn ffi_error_create(args: *mut XLA_FFI_Error_Create_Args) -> *
     }
     // SAFETY: caller provides valid `XLA_FFI_Error_Create_Args`.
     unsafe {
-        let min = offset_of!(XLA_FFI_Error_Create_Args, errc) + size_of::<XLA_FFI_Error_Code>();
-        if let Err(err) = check_ffi_size((*args).struct_size, min, "XLA_FFI_Error_Create_Args") {
+        if let Err(err) = check_ffi_size(
+            (*args).struct_size,
+            XLA_FFI_Error_Create_Args_STRUCT_SIZE,
+            "XLA_FFI_Error_Create_Args",
+        ) {
             return give_ffi_error(err);
         }
         let code = Code::from_i32((*args).errc).unwrap_or(Code::Internal);
@@ -591,8 +675,7 @@ unsafe extern "C" fn ffi_error_get_details(args: *mut XLA_FFI_Error_GetDetails_A
         }
         let err = &*(*args).error.cast::<FfiError>();
         (*args).message = err.message.as_ptr();
-        let full = offset_of!(XLA_FFI_Error_GetDetails_Args, errc) + size_of::<XLA_FFI_Error_Code>();
-        if size >= full {
+        if size >= XLA_FFI_Error_GetDetails_Args_STRUCT_SIZE {
             (*args).errc = err.code as XLA_FFI_Error_Code;
         }
     }
@@ -604,8 +687,7 @@ unsafe extern "C" fn ffi_error_destroy(args: *mut XLA_FFI_Error_Destroy_Args) {
     }
     // SAFETY: caller owns `args.error` created by `ffi_error_create` and destroys it once.
     unsafe {
-        let min = offset_of!(XLA_FFI_Error_Destroy_Args, error) + size_of::<*mut XLA_FFI_Error>();
-        if (*args).struct_size >= min && !(*args).error.is_null() {
+        if (*args).struct_size >= XLA_FFI_Error_Destroy_Args_STRUCT_SIZE && !(*args).error.is_null() {
             drop(Box::from_raw((*args).error.cast::<FfiError>()));
         }
     }
@@ -639,13 +721,13 @@ unsafe extern "C" fn ffi_handler_register(
         // SAFETY: caller passes either V0 (4-slot bundle) or current (5-slot bundle) args.
         unsafe {
             let v0_size = offset_of!(HandlerRegisterArgsV0, traits) + size_of::<XLA_FFI_Handler_Traits>();
-            let full_size = offset_of!(XLA_FFI_Handler_Register_Args, traits) + size_of::<XLA_FFI_Handler_Traits>();
             let size = (*args).struct_size;
             check_ffi_size(size, v0_size, "XLA_FFI_Handler_Register_Args")?;
-            let (name_span, bundle, traits) = if size == v0_size {
+            let (name_span, platform_span, bundle, traits) = if size == v0_size {
                 let v0 = args.cast::<HandlerRegisterArgsV0>().read_unaligned();
                 (
                     v0.name,
+                    v0.platform,
                     XLA_FFI_Handler_Bundle {
                         instantiate: v0.bundle.instantiate,
                         prepare: v0.bundle.prepare,
@@ -656,11 +738,16 @@ unsafe extern "C" fn ffi_handler_register(
                     v0.traits,
                 )
             } else {
-                check_ffi_size(size, full_size, "XLA_FFI_Handler_Register_Args")?;
-                ((*args).name, (*args).bundle, (*args).traits)
+                check_ffi_size(
+                    size,
+                    XLA_FFI_Handler_Register_Args_STRUCT_SIZE,
+                    "XLA_FFI_Handler_Register_Args",
+                )?;
+                ((*args).name, (*args).platform, (*args).bundle, (*args).traits)
             };
             let name = byte_span_str(name_span)?;
-            register_typed_handler(&name, bundle, traits)
+            let platform = FfiPlatform::parse(&byte_span_str(platform_span)?)?;
+            register_typed_handler(platform, &name, bundle, traits)
         }
     })
 }
@@ -672,8 +759,7 @@ unsafe extern "C" fn ffi_stream_get(args: *mut XLA_FFI_Stream_Get_Args) -> *mut 
         }
         // SAFETY: `ctx` is an `InvokeContext` live for the duration of the FFI invocation.
         unsafe {
-            let min = offset_of!(XLA_FFI_Stream_Get_Args, stream) + size_of::<*mut c_void>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_Stream_Get_Args")?;
+            check_ffi_size((*args).struct_size, XLA_FFI_Stream_Get_Args_STRUCT_SIZE, "XLA_FFI_Stream_Get_Args")?;
             let ctx = (*args).ctx.cast::<InvokeContext<'_>>().as_ref()
                 .ok_or_else(|| Error::invalid("XLA_FFI_InvokeContext is null"))?;
             let stream = ctx.stream.ok_or_else(|| Error::unimplemented("XLA FFI GPU stream on this backend"))?;
@@ -688,19 +774,22 @@ unsafe extern "C" fn ffi_type_register(args: *mut XLA_FFI_Type_Register_Args) ->
         if args.is_null() {
             return Err(Error::invalid("XLA_FFI_Type_Register_Args is null"));
         }
-        // SAFETY: caller provides `name`, `type_id`, and optional `type_info`.
+        // SAFETY: caller provides `name`, `type_id`, and `type_info`; upstream `c_api.h` defines
+        // `XLA_FFI_Type_Register_Args_STRUCT_SIZE` through `type_id` while `Ffi::RegisterTypeId`
+        // populates `type_info` on the full struct.
         unsafe {
-            let min = offset_of!(XLA_FFI_Type_Register_Args, type_id) + size_of::<*mut XLA_FFI_TypeId>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_Type_Register_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_Type_Register_Args_STRUCT_SIZE,
+                "XLA_FFI_Type_Register_Args",
+            )?;
             if (*args).type_id.is_null() {
                 return Err(Error::invalid("XLA_FFI_Type_Register_Args.type_id is null"));
             }
             let name = byte_span_str((*args).name)?;
-            let with_info = offset_of!(XLA_FFI_Type_Register_Args, type_info) + size_of::<*const XLA_FFI_TypeInfo>();
-            let deleter = if (*args).struct_size >= with_info && !(*args).type_info.is_null() {
+            let deleter = if !(*args).type_info.is_null() {
                 let info = &*(*args).type_info;
-                let info_min = offset_of!(XLA_FFI_TypeInfo, deleter) + size_of::<Option<DeleterFn>>();
-                if info.struct_size >= info_min { info.deleter } else { None }
+                if info.struct_size >= XLA_FFI_TypeInfo_STRUCT_SIZE { info.deleter } else { None }
             } else {
                 None
             };
@@ -720,8 +809,11 @@ unsafe extern "C" fn ffi_invoke_context_get(
         }
         // SAFETY: `ctx` is a live `InvokeContext` and `type_id` is a valid pointer.
         unsafe {
-            let min = offset_of!(XLA_FFI_InvokeContext_Get_Args, data) + size_of::<*mut c_void>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_InvokeContext_Get_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE,
+                "XLA_FFI_InvokeContext_Get_Args",
+            )?;
             let ctx = (*args).ctx.cast::<InvokeContext<'_>>().as_ref()
                 .ok_or_else(|| Error::invalid("XLA_FFI_InvokeContext is null"))?;
             let type_id = (*args).type_id.as_ref()
@@ -752,13 +844,12 @@ unsafe extern "C" fn ffi_state_set(args: *mut XLA_FFI_State_Set_Args) -> *mut XL
         // SAFETY: handles both v0.2 (implicit INSTANTIATE stage) and current struct layout.
         unsafe {
             let v02_size = offset_of!(StateArgsV02, state) + size_of::<*mut c_void>();
-            let full_size = offset_of!(XLA_FFI_State_Set_Args, state) + size_of::<*mut c_void>();
             let size = (*args).struct_size;
             let (ctx_ptr, stage, type_id_ptr, state_ptr) = if size == v02_size {
                 let v02 = args.cast::<StateArgsV02>().read_unaligned();
                 (v02.ctx, XLA_FFI_ExecutionStage_INSTANTIATE, v02.type_id, v02.state)
             } else {
-                check_ffi_size(size, full_size, "XLA_FFI_State_Set_Args")?;
+                check_ffi_size(size, XLA_FFI_State_Set_Args_STRUCT_SIZE, "XLA_FFI_State_Set_Args")?;
                 ((*args).ctx, (*args).stage, (*args).type_id, (*args).state)
             };
             let ctx = ctx_ptr.cast::<InvokeContext<'_>>().as_ref()
@@ -778,7 +869,6 @@ unsafe extern "C" fn ffi_state_get(args: *mut XLA_FFI_State_Get_Args) -> *mut XL
         // SAFETY: handles both v0.2 (implicit INSTANTIATE stage) and current struct layout.
         unsafe {
             let v02_size = offset_of!(StateArgsV02, state) + size_of::<*mut c_void>();
-            let full_size = offset_of!(XLA_FFI_State_Get_Args, state) + size_of::<*mut c_void>();
             let size = (*args).struct_size;
             if size == v02_size {
                 let mut v02 = args.cast::<StateArgsV02>().read_unaligned();
@@ -790,7 +880,7 @@ unsafe extern "C" fn ffi_state_get(args: *mut XLA_FFI_State_Get_Args) -> *mut XL
                 args.cast::<StateArgsV02>().write_unaligned(v02);
                 return Ok(());
             }
-            check_ffi_size(size, full_size, "XLA_FFI_State_Get_Args")?;
+            check_ffi_size(size, XLA_FFI_State_Get_Args_STRUCT_SIZE, "XLA_FFI_State_Get_Args")?;
             let ctx = (*args).ctx.cast::<InvokeContext<'_>>().as_ref()
                 .ok_or_else(|| Error::invalid("XLA_FFI_InvokeContext is null"))?;
             let type_id = (*args).type_id.as_ref()
@@ -810,8 +900,11 @@ unsafe extern "C" fn ffi_device_memory_allocate(
         }
         // SAFETY: `ctx` is a live `InvokeContext` for this FFI call.
         unsafe {
-            let min = offset_of!(XLA_FFI_DeviceMemory_Allocate_Args, data) + size_of::<*mut c_void>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_DeviceMemory_Allocate_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_DeviceMemory_Allocate_Args_STRUCT_SIZE,
+                "XLA_FFI_DeviceMemory_Allocate_Args",
+            )?;
             let ctx = (*args).ctx.cast::<InvokeContext<'_>>().as_ref()
                 .ok_or_else(|| Error::invalid("XLA_FFI_InvokeContext is null"))?;
             let scratch = ctx.scratch.ok_or_else(|| {
@@ -837,8 +930,11 @@ unsafe extern "C" fn ffi_device_memory_free(
         }
         // SAFETY: `ctx` is a live `InvokeContext` for this FFI call.
         unsafe {
-            let min = offset_of!(XLA_FFI_DeviceMemory_Free_Args, data) + size_of::<*mut c_void>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_DeviceMemory_Free_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_DeviceMemory_Free_Args_STRUCT_SIZE,
+                "XLA_FFI_DeviceMemory_Free_Args",
+            )?;
             let ctx = (*args).ctx.cast::<InvokeContext<'_>>().as_ref()
                 .ok_or_else(|| Error::invalid("XLA_FFI_InvokeContext is null"))?;
             let scratch = ctx.scratch.ok_or_else(|| {
@@ -858,8 +954,11 @@ unsafe extern "C" fn ffi_thread_pool_schedule(
         }
         // SAFETY: XLA FFI explicitly permits running scheduled tasks inline on the caller thread.
         unsafe {
-            let min = offset_of!(XLA_FFI_ThreadPool_Schedule_Args, data) + size_of::<*mut c_void>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_ThreadPool_Schedule_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_ThreadPool_Schedule_Args_STRUCT_SIZE,
+                "XLA_FFI_ThreadPool_Schedule_Args",
+            )?;
             let task = (*args).task.ok_or_else(|| Error::invalid("XLA_FFI_Task is null"))?;
             task((*args).data);
             Ok(())
@@ -876,8 +975,11 @@ unsafe extern "C" fn ffi_thread_pool_num_threads(
         }
         // SAFETY: caller provides writable `num_threads` output pointer.
         unsafe {
-            let min = offset_of!(XLA_FFI_ThreadPool_NumThreads_Args, num_threads) + size_of::<*mut i64>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_ThreadPool_NumThreads_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_ThreadPool_NumThreads_Args_STRUCT_SIZE,
+                "XLA_FFI_ThreadPool_NumThreads_Args",
+            )?;
             if (*args).num_threads.is_null() {
                 return Err(Error::invalid("num_threads pointer is null"));
             }
@@ -896,9 +998,14 @@ unsafe extern "C" fn ffi_future_create(
         }
         // SAFETY: `Arc::into_raw` hands one refcount to the future settler (`SetAvailable`/`SetError`),
         // while `call_frame->future` lookup uses the same pointer address as key into `FUTURE_WAITERS`.
+        // Note: upstream `c_api.h` defines `XLA_FFI_Future_Create_Args_STRUCT_SIZE` through
+        // `extension_start` while callers pass a full `XLA_FFI_Future_Create_Args` struct.
         unsafe {
-            let min = offset_of!(XLA_FFI_Future_Create_Args, future) + size_of::<*mut XLA_FFI_Future>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_Future_Create_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_Future_Create_Args_STRUCT_SIZE,
+                "XLA_FFI_Future_Create_Args",
+            )?;
             let state = FfiFutureState::new();
             let raw = Arc::into_raw(Arc::clone(&state)) as *mut XLA_FFI_Future;
             FUTURE_WAITERS.lock().unwrap_or_else(PoisonError::into_inner).insert(raw as usize, state);
@@ -919,8 +1026,11 @@ unsafe extern "C" fn ffi_future_set_available(
         }
         // SAFETY: consumes the settler `Arc` refcount allocated by `ffi_future_create`.
         unsafe {
-            let min = offset_of!(XLA_FFI_Future_SetAvailable_Args, future) + size_of::<*mut XLA_FFI_Future>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_Future_SetAvailable_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_Future_SetAvailable_Args_STRUCT_SIZE,
+                "XLA_FFI_Future_SetAvailable_Args",
+            )?;
             if (*args).future.is_null() {
                 return Err(Error::invalid("XLA_FFI_Future is null"));
             }
@@ -940,8 +1050,11 @@ unsafe extern "C" fn ffi_future_set_error(
         }
         // SAFETY: consumes both the settler `Arc` refcount and the `XLA_FFI_Error*` ownership.
         unsafe {
-            let min = offset_of!(XLA_FFI_Future_SetError_Args, error) + size_of::<*mut XLA_FFI_Error>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_Future_SetError_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_Future_SetError_Args_STRUCT_SIZE,
+                "XLA_FFI_Future_SetError_Args",
+            )?;
             if (*args).future.is_null() {
                 return Err(Error::invalid("XLA_FFI_Future is null"));
             }
@@ -963,8 +1076,7 @@ unsafe extern "C" fn ffi_run_id_get(args: *mut XLA_FFI_RunId_Get_Args) -> *mut X
         }
         // SAFETY: `ctx` is a live `InvokeContext`.
         unsafe {
-            let min = offset_of!(XLA_FFI_RunId_Get_Args, run_id) + size_of::<i64>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_RunId_Get_Args")?;
+            check_ffi_size((*args).struct_size, XLA_FFI_RunId_Get_Args_STRUCT_SIZE, "XLA_FFI_RunId_Get_Args")?;
             let ctx = (*args).ctx.cast::<InvokeContext<'_>>().as_ref()
                 .ok_or_else(|| Error::invalid("XLA_FFI_InvokeContext is null"))?;
             (*args).run_id = ctx.run_id;
@@ -982,8 +1094,11 @@ unsafe extern "C" fn ffi_device_ordinal_get(
         }
         // SAFETY: `ctx` is a live `InvokeContext`.
         unsafe {
-            let min = offset_of!(XLA_FFI_DeviceOrdinal_Get_Args, device_ordinal) + size_of::<i32>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_DeviceOrdinal_Get_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE,
+                "XLA_FFI_DeviceOrdinal_Get_Args",
+            )?;
             let ctx = (*args).ctx.cast::<InvokeContext<'_>>().as_ref()
                 .ok_or_else(|| Error::invalid("XLA_FFI_InvokeContext is null"))?;
             (*args).device_ordinal = ctx.device_ordinal;
@@ -1001,9 +1116,11 @@ unsafe extern "C" fn ffi_invoke_context_find_extension(
         }
         // SAFETY: caller provides writable `extension` output pointer.
         unsafe {
-            let min = offset_of!(XLA_FFI_InvokeContext_FindExtension_Args, extension)
-                + size_of::<*const XLA_FFI_Extension>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_InvokeContext_FindExtension_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_InvokeContext_FindExtension_Args_STRUCT_SIZE,
+                "XLA_FFI_InvokeContext_FindExtension_Args",
+            )?;
             (*args).extension = null();
             Ok(())
         }
@@ -1019,8 +1136,11 @@ unsafe extern "C" fn ffi_custom_options_get(
         }
         // SAFETY: `ctx` and its `custom_options` (or `EMPTY_ATTRS`) outlive this invocation.
         unsafe {
-            let min = offset_of!(XLA_FFI_CustomOptions_Get_Args, attrs) + size_of::<*const XLA_FFI_Attrs>();
-            check_ffi_size((*args).struct_size, min, "XLA_FFI_CustomOptions_Get_Args")?;
+            check_ffi_size(
+                (*args).struct_size,
+                XLA_FFI_CustomOptions_Get_Args_STRUCT_SIZE,
+                "XLA_FFI_CustomOptions_Get_Args",
+            )?;
             let ctx = (*args).ctx.cast::<InvokeContext<'_>>().as_ref()
                 .ok_or_else(|| Error::invalid("XLA_FFI_InvokeContext is null"))?;
             let ptr = ctx
@@ -1040,10 +1160,10 @@ struct SyncFfiApi(XLA_FFI_Api);
 unsafe impl Sync for SyncFfiApi {}
 
 static XLA_FFI_API: SyncFfiApi = SyncFfiApi(XLA_FFI_Api {
-    struct_size: size_of::<XLA_FFI_Api>(),
+    struct_size: XLA_FFI_Api_STRUCT_SIZE,
     extension_start: null_mut(),
     api_version: XLA_FFI_Api_Version {
-        struct_size: size_of::<XLA_FFI_Api_Version>(),
+        struct_size: XLA_FFI_Api_Version_STRUCT_SIZE,
         extension_start: null_mut(),
         major_version: XLA_FFI_API_MAJOR,
         minor_version: XLA_FFI_API_MINOR,
@@ -1137,16 +1257,89 @@ unsafe impl Send for FfiInstance {}
 // SAFETY: same as `Send`.
 unsafe impl Sync for FfiInstance {}
 
+/// All instantiated FFI / custom-call handlers belonging to one loaded executable.
+///
+/// Every call site is instantiated once per executable load (shared across all ranks, concurrent
+/// worker instances, and control-flow iterations) and destroyed when the executable drops.
+#[derive(Default)]
+pub struct CompiledFfi {
+    steps: Vec<Arc<FfiInstance>>,
+    nodes: HashMap<(usize, usize), Arc<FfiInstance>>,
+}
+
+impl CompiledFfi {
+    /// Instantiates every custom call in `compiled` once per call site.
+    pub fn instantiate(compiled: &Compiled, is_gpu: bool) -> Result<Arc<Self>, Error> {
+        let mut steps = Vec::new();
+        let mut body_roots = Vec::new();
+        fn walk_steps(
+            compiled: &Compiled,
+            list: &[Step],
+            is_gpu: bool,
+            steps: &mut Vec<Arc<FfiInstance>>,
+            body_roots: &mut Vec<usize>,
+        ) -> Result<(), Error> {
+            for step in list {
+                match &step.action {
+                    Action::CustomCall(call) => {
+                        let operands: Vec<_> = step.reads.iter().map(|&id| compiled.tensors[id].shape.clone()).collect();
+                        let results: Vec<_> = step.writes.iter().map(|&id| compiled.tensors[id].shape.clone()).collect();
+                        steps.push(instantiate(call, &operands, &results, is_gpu)?);
+                    }
+                    Action::Loop { steps: inner, .. } => walk_steps(compiled, inner, is_gpu, steps, body_roots)?,
+                    Action::Define(node) if !is_gpu => body_roots.extend(node.op.bodies()),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        walk_steps(compiled, &compiled.steps, is_gpu, &mut steps, &mut body_roots)?;
+
+        let mut nodes = HashMap::new();
+        if !is_gpu {
+            let mut visited = HashSet::new();
+            while let Some(body_idx) = body_roots.pop() {
+                if !visited.insert(body_idx) {
+                    continue;
+                }
+                for (node_idx, node) in compiled.program.bodies[body_idx].nodes.iter().enumerate() {
+                    if let Op::CustomCall(call) = &node.op {
+                        let operands: Vec<_> =
+                            node.operands.iter().map(|&v| compiled.program.values[v].clone()).collect();
+                        let results: Vec<_> =
+                            node.results.iter().map(|&v| compiled.program.values[v].clone()).collect();
+                        nodes.insert((body_idx, node_idx), instantiate(call, &operands, &results, false)?);
+                    } else {
+                        body_roots.extend(node.op.bodies());
+                    }
+                }
+            }
+        }
+        Ok(Arc::new(Self { steps, nodes }))
+    }
+
+    /// Instantiated handlers for `Action::CustomCall` steps in recursive pre-order of `compiled.steps`.
+    pub fn steps(&self) -> &[Arc<FfiInstance>] {
+        &self.steps
+    }
+
+    /// Instantiated handler for a nested `Op::CustomCall` node inside `compiled.program.bodies`.
+    pub(crate) fn node(&self, body: usize, node: usize) -> Option<&Arc<FfiInstance>> {
+        self.nodes.get(&(body, node))
+    }
+}
+
 /// Instantiates a registered handler for `call` at executable load time.
-pub fn instantiate(
+pub(crate) fn instantiate(
     call: &CustomCall,
     operand_shapes: &[Shape],
     result_shapes: &[Shape],
-    _is_gpu: bool,
+    is_gpu: bool,
 ) -> Result<Arc<FfiInstance>, Error> {
     if operand_shapes.len() != call.operand_tokens.len() || result_shapes.len() != call.result_tokens.len() {
         return Err(Error::internal(format!("custom call `{}` operand/result shape mismatch", call.target)));
     }
+    let platform = FfiPlatform::from_is_gpu(is_gpu);
     let operands: Vec<BufferMeta> = operand_shapes
         .iter()
         .zip(&call.operand_tokens)
@@ -1161,12 +1354,12 @@ pub fn instantiate(
     if call.api_version == 4 {
         let registered = {
             let reg = HANDLER_REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
-            reg.typed.get(&call.target).copied()
+            reg.typed.get(&(platform, call.target.clone())).copied()
         }
         .ok_or_else(|| Error::unimplemented(format!("stablehlo.custom_call to {}", call.target)))?;
         let attrs = match &call.config {
-            CustomConfig::Attrs(list) => EncodedAttrs::new(list),
-            CustomConfig::Opaque(_) => EncodedAttrs::new(&[]),
+            CustomConfig::Attrs(list) => EncodedAttrs::try_new(list)?,
+            CustomConfig::Opaque(_) => EncodedAttrs::new_validated(&[]),
         };
         let instantiate_state = StageState::default();
         if let Some(init_fn) = registered.bundle.instantiate {
@@ -1209,7 +1402,7 @@ pub fn instantiate(
     }
     let func = {
         let reg = HANDLER_REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
-        reg.legacy.get(&call.target).copied()
+        reg.legacy.get(&(platform, call.target.clone())).copied()
     }
     .ok_or_else(|| Error::unimplemented(format!("stablehlo.custom_call to {}", call.target)))?;
     let opaque = match &call.config {
@@ -1237,20 +1430,20 @@ fn invoke_stage(
     let mut ret_types = vec![XLA_FFI_RetType_BUFFER; ret_bufs.len()];
     let mut ret_ptrs: Vec<*mut c_void> = ret_bufs.iter_mut().map(|b| (&raw mut *b).cast::<c_void>()).collect();
     let mut frame = XLA_FFI_CallFrame {
-        struct_size: size_of::<XLA_FFI_CallFrame>(),
+        struct_size: XLA_FFI_CallFrame_STRUCT_SIZE,
         extension_start: null_mut(),
         api: &raw const XLA_FFI_API.0,
         ctx: (invoke_ctx as *mut InvokeContext<'_>).cast::<XLA_FFI_InvokeContext>(),
         stage,
         args: XLA_FFI_Args {
-            struct_size: size_of::<XLA_FFI_Args>(),
+            struct_size: XLA_FFI_Args_STRUCT_SIZE,
             extension_start: null_mut(),
             size: arg_bufs.len() as i64,
             types: if arg_types.is_empty() { null_mut() } else { arg_types.as_mut_ptr() },
             args: if arg_ptrs.is_empty() { null_mut() } else { arg_ptrs.as_mut_ptr() },
         },
         rets: XLA_FFI_Rets {
-            struct_size: size_of::<XLA_FFI_Rets>(),
+            struct_size: XLA_FFI_Rets_STRUCT_SIZE,
             extension_start: null_mut(),
             size: ret_bufs.len() as i64,
             types: if ret_types.is_empty() { null_mut() } else { ret_types.as_mut_ptr() },
@@ -1284,7 +1477,7 @@ impl FfiInstance {
             .iter()
             .zip(ptrs)
             .map(|(meta, &data)| XLA_FFI_Buffer {
-                struct_size: size_of::<XLA_FFI_Buffer>(),
+                struct_size: XLA_FFI_Buffer_STRUCT_SIZE,
                 extension_start: null_mut(),
                 dtype: meta.dtype,
                 data,
@@ -1375,7 +1568,7 @@ impl FfiInstance {
 
     /// Executes the instantiated FFI / custom-call handler on host-resident byte slices (used by
     /// `Host` backend and Miri tests), honoring `output_operand_aliases` in place with zero UB.
-    pub fn execute_host(
+    pub(crate) fn execute_host(
         &self,
         device_ordinal: i32,
         run_id: i64,
@@ -1383,18 +1576,49 @@ impl FfiInstance {
         aliases: &[(usize, usize)],
         exec_ctx: Option<&ExecutionContext>,
     ) -> Result<Vec<Vec<u8>>, Error> {
+        if inputs.len() != self.operands.len() {
+            return Err(Error::invalid(format!(
+                "custom call `{}` input count mismatch ({} vs {})",
+                self.target,
+                inputs.len(),
+                self.operands.len()
+            )));
+        }
+        for (i, (buf, meta)) in inputs.iter().zip(&self.operands).enumerate() {
+            if buf.len() != meta.bytes {
+                return Err(Error::invalid(format!(
+                    "custom call `{}` input {i} byte length {} != expected {}",
+                    self.target,
+                    buf.len(),
+                    meta.bytes
+                )));
+            }
+        }
+        let mut seen_res = vec![false; self.results.len()];
+        let mut seen_op = vec![false; self.operands.len()];
+        for &(res_idx, op_idx) in aliases {
+            if res_idx >= self.results.len()
+                || op_idx >= self.operands.len()
+                || seen_res[res_idx]
+                || seen_op[op_idx]
+                || self.results[res_idx].dtype == XLA_FFI_DataType_TOKEN
+                || self.operands[op_idx].dtype == XLA_FFI_DataType_TOKEN
+                || self.results[res_idx].bytes != self.operands[op_idx].bytes
+            {
+                return Err(Error::invalid(format!(
+                    "custom call `{}` invalid alias ({res_idx}, {op_idx})",
+                    self.target
+                )));
+            }
+            seen_res[res_idx] = true;
+            seen_op[op_idx] = true;
+        }
         let mut outputs: Vec<Vec<u8>> = self
             .results
             .iter()
             .map(|meta| crate::eval::zeroed(meta.bytes))
             .collect::<Result<_, _>>()?;
         for &(res_idx, op_idx) in aliases {
-            if outputs[res_idx].len() != inputs[op_idx].len() {
-                return Err(Error::invalid(format!(
-                    "custom call `{}` alias ({res_idx}, {op_idx}) byte-size mismatch",
-                    self.target
-                )));
-            }
             outputs[res_idx].copy_from_slice(inputs[op_idx]);
         }
         // Acquire each output raw pointer once so aliased (arg, ret) pairs share the exact same
@@ -1422,12 +1646,44 @@ impl FfiInstance {
     }
 
     /// Executes the instantiated FFI / custom-call handler on GPU device addresses on `stream`.
-    pub fn execute_gpu(
+    ///
+    /// # Safety
+    /// - `call.stream` must be a valid CUDA stream handle for `call.device_ordinal`.
+    /// - Each `Some(addr)` in `inputs` and `outputs` must point to accessible device memory on
+    ///   `call.device_ordinal` of at least the declared operand/result byte length, with no
+    ///   overlapping mutable aliases outside the call's declared `output_operand_aliases`.
+    pub unsafe fn execute_gpu(
         &self,
         call: GpuCall<'_>,
         inputs: &[Option<u64>],
         outputs: &[Option<u64>],
     ) -> Result<(), Error> {
+        if inputs.len() != self.operands.len() || outputs.len() != self.results.len() {
+            return Err(Error::invalid(format!(
+                "custom call `{}` GPU pointer count mismatch ({} vs {}, {} vs {})",
+                self.target,
+                inputs.len(),
+                self.operands.len(),
+                outputs.len(),
+                self.results.len()
+            )));
+        }
+        for (i, (addr, meta)) in inputs.iter().zip(&self.operands).enumerate() {
+            if meta.bytes > 0 && addr.is_none() {
+                return Err(Error::invalid(format!(
+                    "custom call `{}` missing GPU address for non-empty input {i}",
+                    self.target
+                )));
+            }
+        }
+        for (i, (addr, meta)) in outputs.iter().zip(&self.results).enumerate() {
+            if meta.bytes > 0 && addr.is_none() {
+                return Err(Error::invalid(format!(
+                    "custom call `{}` missing GPU address for non-empty output {i}",
+                    self.target
+                )));
+            }
+        }
         let to_ptr = |addr: Option<u64>| addr.map_or(null_mut(), |a| a as *mut c_void);
         let input_ptrs: Vec<*mut c_void> = inputs.iter().copied().map(to_ptr).collect();
         let output_ptrs: Vec<*mut c_void> = outputs.iter().copied().map(to_ptr).collect();

@@ -2860,6 +2860,83 @@ pub(crate) struct PJRT_TopologyDescription {
     _opaque: [u8; 0],
 }
 
+// Published `*_STRUCT_SIZE` constants from `pjrt_c_api_{gpu,ffi}_extension.h` and `xla/ffi/api/c_api.h`.
+// Each entry below is verified against the C compiler in `rime-pjrt-client/build.rs`.
+pub(crate) const PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Gpu_Register_Custom_Call_Args, handler_record) + size_of::<*mut c_void>();
+pub(crate) const PJRT_Gpu_Custom_Call_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Gpu_Custom_Call, custom_call_handles_record) + size_of::<bool>();
+pub(crate) const PJRT_FFI_Type_Register_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_FFI_Type_Register_Args, type_info) + size_of::<*mut PJRT_FFI_Type_Info>();
+pub(crate) const PJRT_FFI_UserData_Add_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_FFI_UserData_Add_Args, user_data) + size_of::<PJRT_FFI_UserData>();
+pub(crate) const PJRT_FFI_Register_Handler_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_FFI_Register_Handler_Args, traits) + size_of::<c_int>();
+pub(crate) const PJRT_FFI_Extension_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_FFI_Extension, register_handler)
+        + size_of::<Option<unsafe extern "C" fn(*mut PJRT_FFI_Register_Handler_Args) -> *mut PJRT_Error>>();
+pub(crate) const XLA_FFI_Api_Version_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Api_Version, minor_version) + size_of::<c_int>();
+pub(crate) const XLA_FFI_Error_Create_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Error_Create_Args, errc) + size_of::<XLA_FFI_Error_Code>();
+pub(crate) const XLA_FFI_Error_GetDetails_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Error_GetDetails_Args, errc) + size_of::<XLA_FFI_Error_Code>();
+pub(crate) const XLA_FFI_Error_Destroy_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Error_Destroy_Args, error) + size_of::<*mut XLA_FFI_Error>();
+pub(crate) const XLA_FFI_Buffer_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Buffer, dims) + size_of::<*mut i64>();
+pub(crate) const XLA_FFI_TypeInfo_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_TypeInfo, deleter) + size_of::<Option<unsafe extern "C" fn(*mut c_void)>>();
+pub(crate) const XLA_FFI_Future_Create_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Future_Create_Args, extension_start) + size_of::<*mut XLA_FFI_InternalExtension>();
+pub(crate) const XLA_FFI_Future_SetAvailable_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Future_SetAvailable_Args, future) + size_of::<*mut XLA_FFI_Future>();
+pub(crate) const XLA_FFI_Future_SetError_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Future_SetError_Args, error) + size_of::<*mut XLA_FFI_Error>();
+pub(crate) const XLA_FFI_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Args, args) + size_of::<*mut *mut c_void>();
+pub(crate) const XLA_FFI_Rets_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Rets, rets) + size_of::<*mut *mut c_void>();
+pub(crate) const XLA_FFI_Attrs_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Attrs, attrs) + size_of::<*mut *mut c_void>();
+pub(crate) const XLA_FFI_CallFrame_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_CallFrame, attrs) + size_of::<XLA_FFI_Attrs>();
+pub(crate) const XLA_FFI_Handler_Register_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Handler_Register_Args, traits) + size_of::<XLA_FFI_Handler_Traits>();
+pub(crate) const XLA_FFI_Type_Register_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Type_Register_Args, type_id) + size_of::<*mut XLA_FFI_TypeId>();
+pub(crate) const XLA_FFI_InvokeContext_FindExtension_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_InvokeContext_FindExtension_Args, extension) + size_of::<*const XLA_FFI_Extension>();
+pub(crate) const XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_InvokeContext_Get_Args, data) + size_of::<*mut c_void>();
+pub(crate) const XLA_FFI_CustomOptions_Get_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_CustomOptions_Get_Args, attrs) + size_of::<*const XLA_FFI_Attrs>();
+pub(crate) const XLA_FFI_State_Set_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_State_Set_Args, state) + size_of::<*mut c_void>();
+pub(crate) const XLA_FFI_State_Get_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_State_Get_Args, state) + size_of::<*mut c_void>();
+pub(crate) const XLA_FFI_Stream_Get_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Stream_Get_Args, stream) + size_of::<*mut c_void>();
+pub(crate) const XLA_FFI_DeviceMemory_Allocate_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_DeviceMemory_Allocate_Args, data) + size_of::<*mut c_void>();
+pub(crate) const XLA_FFI_DeviceMemory_Free_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_DeviceMemory_Free_Args, data) + size_of::<*mut c_void>();
+pub(crate) const XLA_FFI_ThreadPool_Schedule_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_ThreadPool_Schedule_Args, data) + size_of::<*mut c_void>();
+pub(crate) const XLA_FFI_ThreadPool_NumThreads_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_ThreadPool_NumThreads_Args, num_threads) + size_of::<*mut i64>();
+pub(crate) const XLA_FFI_RunId_Get_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_RunId_Get_Args, run_id) + size_of::<i64>();
+pub(crate) const XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_DeviceOrdinal_Get_Args, device_ordinal) + size_of::<i32>();
+pub(crate) const XLA_FFI_Metadata_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Metadata, traits) + size_of::<XLA_FFI_Handler_Traits>();
+pub(crate) const XLA_FFI_Metadata_Extension_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Metadata_Extension, metadata) + size_of::<*mut XLA_FFI_Metadata>();
+pub(crate) const XLA_FFI_Api_STRUCT_SIZE: usize =
+    std::mem::offset_of!(XLA_FFI_Api, XLA_FFI_CustomOptions_Get)
+        + size_of::<Option<unsafe extern "C" fn(*mut XLA_FFI_CustomOptions_Get_Args) -> *mut XLA_FFI_Error>>();
+
 /// The size of every struct declared here and the offset of every field, by its name in C.
 pub(crate) fn layout() -> Vec<(&'static str, usize)> {
     macro_rules! of {
@@ -2870,7 +2947,7 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
             )*]
         };
     }
-    of! {
+    let mut entries = of! {
         PJRT_Extension_Base { struct_size type_ next }
         PJRT_Api_Version { struct_size extension_start major_version minor_version }
         PJRT_Error_Destroy_Args { struct_size extension_start error }
@@ -3248,5 +3325,44 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
             XLA_FFI_Future_Create XLA_FFI_Future_SetAvailable XLA_FFI_Future_SetError XLA_FFI_RunId_Get
             XLA_FFI_DeviceOrdinal_Get XLA_FFI_InvokeContext_FindExtension XLA_FFI_CustomOptions_Get
         }
-    }
+    };
+    entries.extend([
+        ("PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE", PJRT_Gpu_Register_Custom_Call_Args_STRUCT_SIZE),
+        ("PJRT_Gpu_Custom_Call_STRUCT_SIZE", PJRT_Gpu_Custom_Call_STRUCT_SIZE),
+        ("PJRT_FFI_Type_Register_Args_STRUCT_SIZE", PJRT_FFI_Type_Register_Args_STRUCT_SIZE),
+        ("PJRT_FFI_UserData_Add_Args_STRUCT_SIZE", PJRT_FFI_UserData_Add_Args_STRUCT_SIZE),
+        ("PJRT_FFI_Register_Handler_Args_STRUCT_SIZE", PJRT_FFI_Register_Handler_Args_STRUCT_SIZE),
+        ("PJRT_FFI_Extension_STRUCT_SIZE", PJRT_FFI_Extension_STRUCT_SIZE),
+        ("XLA_FFI_Api_Version_STRUCT_SIZE", XLA_FFI_Api_Version_STRUCT_SIZE),
+        ("XLA_FFI_Error_Create_Args_STRUCT_SIZE", XLA_FFI_Error_Create_Args_STRUCT_SIZE),
+        ("XLA_FFI_Error_GetDetails_Args_STRUCT_SIZE", XLA_FFI_Error_GetDetails_Args_STRUCT_SIZE),
+        ("XLA_FFI_Error_Destroy_Args_STRUCT_SIZE", XLA_FFI_Error_Destroy_Args_STRUCT_SIZE),
+        ("XLA_FFI_Buffer_STRUCT_SIZE", XLA_FFI_Buffer_STRUCT_SIZE),
+        ("XLA_FFI_TypeInfo_STRUCT_SIZE", XLA_FFI_TypeInfo_STRUCT_SIZE),
+        ("XLA_FFI_Future_Create_Args_STRUCT_SIZE", XLA_FFI_Future_Create_Args_STRUCT_SIZE),
+        ("XLA_FFI_Future_SetAvailable_Args_STRUCT_SIZE", XLA_FFI_Future_SetAvailable_Args_STRUCT_SIZE),
+        ("XLA_FFI_Future_SetError_Args_STRUCT_SIZE", XLA_FFI_Future_SetError_Args_STRUCT_SIZE),
+        ("XLA_FFI_Args_STRUCT_SIZE", XLA_FFI_Args_STRUCT_SIZE),
+        ("XLA_FFI_Rets_STRUCT_SIZE", XLA_FFI_Rets_STRUCT_SIZE),
+        ("XLA_FFI_Attrs_STRUCT_SIZE", XLA_FFI_Attrs_STRUCT_SIZE),
+        ("XLA_FFI_CallFrame_STRUCT_SIZE", XLA_FFI_CallFrame_STRUCT_SIZE),
+        ("XLA_FFI_Handler_Register_Args_STRUCT_SIZE", XLA_FFI_Handler_Register_Args_STRUCT_SIZE),
+        ("XLA_FFI_Type_Register_Args_STRUCT_SIZE", XLA_FFI_Type_Register_Args_STRUCT_SIZE),
+        ("XLA_FFI_InvokeContext_FindExtension_Args_STRUCT_SIZE", XLA_FFI_InvokeContext_FindExtension_Args_STRUCT_SIZE),
+        ("XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE", XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE),
+        ("XLA_FFI_CustomOptions_Get_Args_STRUCT_SIZE", XLA_FFI_CustomOptions_Get_Args_STRUCT_SIZE),
+        ("XLA_FFI_State_Set_Args_STRUCT_SIZE", XLA_FFI_State_Set_Args_STRUCT_SIZE),
+        ("XLA_FFI_State_Get_Args_STRUCT_SIZE", XLA_FFI_State_Get_Args_STRUCT_SIZE),
+        ("XLA_FFI_Stream_Get_Args_STRUCT_SIZE", XLA_FFI_Stream_Get_Args_STRUCT_SIZE),
+        ("XLA_FFI_DeviceMemory_Allocate_Args_STRUCT_SIZE", XLA_FFI_DeviceMemory_Allocate_Args_STRUCT_SIZE),
+        ("XLA_FFI_DeviceMemory_Free_Args_STRUCT_SIZE", XLA_FFI_DeviceMemory_Free_Args_STRUCT_SIZE),
+        ("XLA_FFI_ThreadPool_Schedule_Args_STRUCT_SIZE", XLA_FFI_ThreadPool_Schedule_Args_STRUCT_SIZE),
+        ("XLA_FFI_ThreadPool_NumThreads_Args_STRUCT_SIZE", XLA_FFI_ThreadPool_NumThreads_Args_STRUCT_SIZE),
+        ("XLA_FFI_RunId_Get_Args_STRUCT_SIZE", XLA_FFI_RunId_Get_Args_STRUCT_SIZE),
+        ("XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE", XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE),
+        ("XLA_FFI_Metadata_STRUCT_SIZE", XLA_FFI_Metadata_STRUCT_SIZE),
+        ("XLA_FFI_Metadata_Extension_STRUCT_SIZE", XLA_FFI_Metadata_Extension_STRUCT_SIZE),
+        ("XLA_FFI_Api_STRUCT_SIZE", XLA_FFI_Api_STRUCT_SIZE),
+    ]);
+    entries
 }

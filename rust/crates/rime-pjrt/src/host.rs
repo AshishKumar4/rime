@@ -168,19 +168,20 @@ impl Backend for Host {
             let content = compiled.tensors.iter().map(|tensor| tensor.content(own));
             constants.push(content.collect::<Result<_, _>>()?);
         }
-        let mut calls = Vec::with_capacity(compiled.steps.len());
-        for step in &compiled.steps {
-            let instance = match &step.action {
-                Action::CustomCall(call) => {
-                    let operands: Vec<_> = step.reads.iter().map(|&id| compiled.tensors[id].shape.clone()).collect();
-                    let results: Vec<_> = step.writes.iter().map(|&id| compiled.tensors[id].shape.clone()).collect();
-                    Some(crate::ffi::instantiate(call, &operands, &results, false)?)
-                }
-                _ => None,
-            };
-            calls.push(instance);
-        }
-        Ok(Arc::new(HostProgram { compiled, constants, calls, team }))
+        let ffi = crate::ffi::CompiledFfi::instantiate(&compiled, false)?;
+        let mut next_call = 0usize;
+        let step_calls = compiled
+            .steps
+            .iter()
+            .map(|step| {
+                matches!(step.action, Action::CustomCall(_)).then(|| {
+                    let idx = next_call;
+                    next_call += 1;
+                    idx
+                })
+            })
+            .collect();
+        Ok(Arc::new(HostProgram { compiled, constants, ffi, step_calls, team }))
     }
 }
 
@@ -189,8 +190,10 @@ struct HostProgram {
     compiled: Arc<Compiled>,
     /// By device, what each tensor holds that is constant.
     constants: Vec<Vec<Option<Vec<u8>>>>,
-    /// Instantiated FFI handlers per step index.
-    calls: Vec<Option<Arc<crate::ffi::FfiInstance>>>,
+    /// Executable-scoped FFI instances shared across all ranks and nested control-flow iterations.
+    ffi: Arc<crate::ffi::CompiledFfi>,
+    /// Maps each top-level step index to its index in `ffi.steps()`.
+    step_calls: Vec<Option<usize>>,
 }
 
 /// Where a tensor is during a run.
@@ -206,7 +209,7 @@ impl HostProgram {
     fn run_one(
         &self,
         local: usize,
-        Run { inputs, outputs, after, transfers, context }: Run,
+        Run { inputs, outputs, after, transfers, context, run_id }: Run,
         peers: &dyn Peers,
     ) -> Result<(), Error> {
         after.iter().try_for_each(Event::wait)?;
@@ -250,9 +253,14 @@ impl HostProgram {
             }
             let made = |tensor: &usize| Rc::new(vec![0; tensors[*tensor].shape.bytes()]);
             let results: Vec<Bytes> = match &step.action {
-                Action::Define(node) => {
-                    eval::node_with_context(program, node, ins, peers, transfers.as_deref(), context.as_deref())?
-                }
+                Action::Define(node) => eval::node_with_ffi(
+                    program,
+                    node,
+                    ins,
+                    peers,
+                    transfers.as_deref(),
+                    eval::EvalContext { context: context.as_deref(), ffi: Some(&self.ffi), run_id },
+                )?,
                 Action::Copy => ins,
                 Action::Zero => step.writes.iter().map(made).collect(),
                 &Action::Transfer { channel, to_host } => {
@@ -260,11 +268,12 @@ impl HostProgram {
                     eval::transfer(transfers.as_deref(), channel, to_host, &ins, sizes)?
                 }
                 Action::CustomCall(call) => {
-                    let instance = self.calls[op].as_ref().expect("instantiated custom call");
+                    let call_idx = self.step_calls[op].expect("instantiated custom call");
+                    let instance = &self.ffi.steps()[call_idx];
                     let slices: Vec<&[u8]> = ins.iter().map(|b| &b[..]).collect();
                     let out = instance.execute_host(
                         peers.own() as i32,
-                        0,
+                        run_id,
                         &slices,
                         &call.aliases,
                         context.as_deref(),

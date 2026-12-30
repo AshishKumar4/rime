@@ -481,12 +481,19 @@ impl Backend for Cuda {
 
     fn load(&self, compiled: Arc<Compiled>, team: Team) -> Result<Arc<dyn Loaded>, Error> {
         let devices = team.local_devices().map(|device| self.device(device).cloned()).collect::<Result<_, _>>()?;
-        let program = CudaProgram::load(&compiled, devices, self.order.clone(), &team, 0)?;
+        let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&compiled, true)?;
+        let program = CudaProgram::load(&compiled, devices, self.order.clone(), &team, 0, &ffi)?;
         if program.hosted {
             let code_bytes = program.code_bytes();
             let devices = program.parts.iter().map(|part| part.device.clone()).collect();
             Ok(Arc::new(Interactive {
-                compiled, devices, team, order: self.order.clone(), code_bytes, idle: Mutex::new(vec![(0, program)]),
+                compiled,
+                devices,
+                team,
+                order: self.order.clone(),
+                code_bytes,
+                ffi,
+                idle: Mutex::new(vec![(0, program)]),
             }))
         } else {
             Ok(Arc::new(program))
@@ -633,6 +640,7 @@ struct Interactive {
     devices: Vec<Arc<Device>>,
     order: Arc<Order>,
     code_bytes: usize,
+    ffi: Arc<rime_pjrt::ffi::CompiledFfi>,
     idle: Mutex<Vec<(u64, CudaProgram)>>,
 }
 
@@ -657,8 +665,15 @@ impl Loaded for Interactive {
         let global = invocation.transfers(&self.team);
         let program = match available {
             Some(program) => program,
-            None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone(), &self.team, instance)
-                .inspect_err(|_| { if let Some(owners) = &global { owners.fail(); } })?,
+            None => CudaProgram::load(
+                &self.compiled,
+                self.devices.clone(),
+                self.order.clone(),
+                &self.team,
+                instance,
+                &self.ffi,
+            )
+            .inspect_err(|_| { if let Some(owners) = &global { owners.fail(); } })?,
         };
         let result = program.submit(runs, global);
         if result.is_ok() {
@@ -694,10 +709,16 @@ struct Part {
     code_bytes: usize,
 }
 
+/// Per-execution metadata forwarded to GPU FFI custom calls through `Host::user_context`.
+struct RunEnv {
+    run_id: i64,
+    context: Option<Arc<rime_pjrt::ffi::ExecutionContext>>,
+}
+
 /// A run's transfers, as the runtime calls its host.
 struct Through<'t> {
     transfers: Option<&'t dyn Transfers>,
-    context: Option<&'t Arc<rime_pjrt::ffi::ExecutionContext>>,
+    env: RunEnv,
     failure: Cell<Option<Error>>,
 }
 
@@ -729,22 +750,32 @@ impl Host for Through<'_> {
     }
 
     fn user_context(&self) -> Option<&(dyn Any + Send + Sync)> {
-        self.context.map(|ctx| ctx as &(dyn Any + Send + Sync))
+        Some(&self.env)
     }
 }
 
 /// Stream-ordered CUDA pool scratch allocator passed into `XLA_FFI_DeviceMemory_Allocate`/`Free`.
 struct CudaScratch {
+    context: Arc<Context>,
     device: i32,
     stream: sys::CUstream,
     pool: sys::CUmemoryPool,
     live: Mutex<Vec<u64>>,
 }
 
-// SAFETY: `CUstream` and `CUmemoryPool` handles are thread-safe CUDA driver handles; `live` is mutex-guarded.
+// SAFETY: `CUstream` and `CUmemoryPool` handles are thread-safe CUDA driver handles; `context` is
+// bound before every driver call and `live` is mutex-guarded.
 unsafe impl Send for CudaScratch {}
 // SAFETY: same as `Send`.
 unsafe impl Sync for CudaScratch {}
+
+impl CudaScratch {
+    #[allow(unsafe_code)]
+    fn bind_context(&self) -> Result<(), Error> {
+        // SAFETY: `self.context` is live for the duration of this scratch allocator.
+        unsafe { sys::cuCtxSetCurrent(self.context.cu_ctx()) }.result().map_err(|e| failed(e.into()))
+    }
+}
 
 impl rime_pjrt::ffi::ScratchAllocator for CudaScratch {
     #[allow(unsafe_code)]
@@ -752,8 +783,9 @@ impl rime_pjrt::ffi::ScratchAllocator for CudaScratch {
         if size == 0 {
             return Ok(0);
         }
+        self.bind_context()?;
         let mut ptr: sys::CUdeviceptr = 0;
-        // SAFETY: `self.pool` and `self.stream` are live on the current CUDA context.
+        // SAFETY: `self.context` is current and `self.pool`/`self.stream` belong to it.
         let res = unsafe { sys::cuMemAllocFromPoolAsync(&raw mut ptr, size, self.pool, self.stream) }.result();
         if let Err(err) = res {
             let runtime_err = if err == DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY) {
@@ -773,12 +805,15 @@ impl rime_pjrt::ffi::ScratchAllocator for CudaScratch {
             return Ok(());
         }
         let mut live = lock(&self.live);
-        if let Some(pos) = live.iter().position(|&p| p == ptr) {
-            live.swap_remove(pos);
-        }
-        drop(live);
-        // SAFETY: `ptr` was allocated on `self.pool` and is freed stream-ordered on `self.stream`.
-        unsafe { sys::cuMemFreeAsync(ptr, self.stream) }.result().map_err(|e| failed(e.into()))
+        let pos = live
+            .iter()
+            .position(|&p| p == ptr)
+            .ok_or_else(|| Error::invalid("FFI scratch free of untracked device pointer"))?;
+        self.bind_context()?;
+        // SAFETY: `ptr` is tracked in `self.live` on `self.context`/`self.pool` and freed stream-ordered.
+        unsafe { sys::cuMemFreeAsync(ptr, self.stream) }.result().map_err(|e| failed(e.into()))?;
+        live.swap_remove(pos);
+        Ok(())
     }
 }
 
@@ -786,6 +821,12 @@ impl Drop for CudaScratch {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         let leaked = std::mem::take(self.live.get_mut().unwrap_or_else(PoisonError::into_inner));
+        if leaked.is_empty() {
+            return;
+        }
+        if self.bind_context().is_err() {
+            return;
+        }
         for ptr in leaked {
             // SAFETY: stream-ordered release of any scratch allocation the handler failed to free.
             let _ = unsafe { sys::cuMemFreeAsync(ptr, self.stream) };
@@ -807,6 +848,7 @@ impl Part {
         peer: &Peer<'_>,
         remote: Option<&ProcessLoss>,
         load_workers: usize,
+        ffi: &rime_pjrt::ffi::CompiledFfi,
     ) -> Result<Self, Error> {
         // Release physical workspace pages left idle by previously run executables (such as a
         // cached initializer) before compiling and loading another program on this device.
@@ -862,27 +904,10 @@ impl Part {
         let code_bytes = kernels.iter().map(|(_, launch)| launch.code.ptx.len()).sum();
         let loaded = load_kernels(&device.gpu, kernels, load_workers)?;
         let joined = join(compiled, &device.gpu, peer, remote)?;
-        let mut custom_calls = Vec::new();
-        let mut init_err: Option<Error> = None;
-        for_each(&compiled.steps, &mut |step| {
-            if init_err.is_some() {
-                return;
-            }
-            if let Action::CustomCall(call) = &step.action {
-                let operands: Vec<_> = step.reads.iter().map(|&id| compiled.tensors[id].shape.clone()).collect();
-                let results: Vec<_> = step.writes.iter().map(|&id| compiled.tensors[id].shape.clone()).collect();
-                match rime_pjrt::ffi::instantiate(call, &operands, &results, true) {
-                    Ok(instance) => custom_calls.push(instance),
-                    Err(err) => init_err = Some(err),
-                }
-            }
-        });
-        if let Some(err) = init_err {
-            return Err(err);
-        }
-        let mut custom_iter = custom_calls.into_iter();
+        let mut custom_iter = ffi.steps().iter();
         let mut writer = Writer {
             kernel: &|launch| &loaded[&launch.code.abi],
+            context: Arc::clone(device.gpu.context()),
             own: peer.own(),
             joined: &joined,
             tensors: &compiled.tensors,
@@ -1015,11 +1040,12 @@ fn dtype(element: Element) -> Result<BufferDType, RuntimeError> {
 /// Writes steps down for the runtime.
 struct Writer<'c> {
     kernel: &'c dyn Fn(&Launch) -> &'c LoadedKernel,
+    context: Arc<Context>,
     /// The number of the device, and its communicators by the groups they are of.
     own: u32,
     joined: &'c HashMap<Vec<u32>, Communicator>,
     tensors: &'c [Shaped],
-    custom_calls: &'c mut std::vec::IntoIter<Arc<rime_pjrt::ffi::FfiInstance>>,
+    custom_calls: &'c mut std::slice::Iter<'c, Arc<rime_pjrt::ffi::FfiInstance>>,
 }
 
 impl Writer<'_> {
@@ -1150,25 +1176,32 @@ impl Writer<'_> {
                     step.transfer(*channel, data.and_then(|tensor| values[*tensor]), *to_host)?;
                 }
                 Action::CustomCall(call) => {
-                    let instance = self.custom_calls.next().expect("instantiated custom call");
+                    let instance = Arc::clone(self.custom_calls.next().expect("instantiated custom call"));
+                    let context = Arc::clone(&self.context);
                     let read_vals: Vec<Option<Value>> = operation.reads.iter().map(|&t| values[t]).collect();
                     let write_vals: Vec<Option<Value>> = operation.writes.iter().map(|&t| values[t]).collect();
                     let callback: rime_runtime::ExternalCall = Arc::new(move |ctx| {
                         let scratch = CudaScratch {
+                            context: Arc::clone(&context),
                             device: ctx.device,
                             stream: ctx.stream,
                             pool: ctx.pool,
                             live: Mutex::default(),
                         };
-                        let exec_ctx = ctx
-                            .user_context
-                            .and_then(|u| u.downcast_ref::<Arc<rime_pjrt::ffi::ExecutionContext>>())
-                            .map(Arc::as_ref);
-                        instance
-                            .execute_gpu(
+                        let env = ctx.user_context.and_then(|u| u.downcast_ref::<RunEnv>());
+                        let (run_id, exec_ctx) = match env {
+                            Some(env) => (env.run_id, env.context.as_deref()),
+                            None => (0, None),
+                        };
+                        #[allow(unsafe_code)]
+                        // SAFETY: `ctx.stream` belongs to `ctx.device`, and `ctx.inputs`/`ctx.outputs`
+                        // are bound live device addresses from `Graph::rebind` matching declared shapes
+                        // and `call.aliases`.
+                        unsafe {
+                            instance.execute_gpu(
                                 rime_pjrt::ffi::GpuCall {
                                     device_ordinal: ctx.device,
-                                    run_id: 0,
+                                    run_id,
                                     stream: ctx.stream.cast(),
                                     scratch: &scratch,
                                     exec_ctx,
@@ -1176,10 +1209,11 @@ impl Writer<'_> {
                                 ctx.inputs,
                                 ctx.outputs,
                             )
-                            .map_err(|err| RuntimeError::External {
-                                code: err.code as i32,
-                                message: err.message,
-                            })
+                        }
+                        .map_err(|err| RuntimeError::External {
+                            code: err.code as i32,
+                            message: err.message,
+                        })
                     });
                     step.external_call(&read_vals, &write_vals, &call.aliases, callback)?;
                 }
@@ -1384,9 +1418,9 @@ impl Part {
     /// Mark completion on the same stream before releasing its submission lock.
     fn start(&self, arguments: &[&Tensor], run: &Run, ranks: Option<(&Rendezvous, usize)>) -> Result<Event, Error> {
         if let Some(graph) = &self.graph {
-            let through = (run.transfers.is_some() || run.context.is_some()).then(|| Through {
+            let through = (self.hosted || run.transfers.is_some() || run.context.is_some()).then(|| Through {
                 transfers: run.transfers.as_deref(),
-                context: run.context.as_ref(),
+                env: RunEnv { run_id: run.run_id, context: run.context.clone() },
                 failure: Cell::default(),
             });
             let host = through.as_ref().map(|through| through as &dyn Host);
@@ -1521,7 +1555,14 @@ impl ProcessLoss {
 }
 
 impl CudaProgram {
-    fn load(compiled: &Compiled, devices: Vec<Arc<Device>>, order: Arc<Order>, team: &Team, instance: u64) -> Result<Self, Error> {
+    fn load(
+        compiled: &Compiled,
+        devices: Vec<Arc<Device>>,
+        order: Arc<Order>,
+        team: &Team,
+        instance: u64,
+        ffi: &rime_pjrt::ffi::CompiledFfi,
+    ) -> Result<Self, Error> {
         let loss = team.distributed().then(|| Arc::new(ProcessLoss::default()));
         let watch = loss.as_ref().and_then(|loss| {
             let loss = loss.clone();
@@ -1532,7 +1573,7 @@ impl CudaProgram {
             / devices.len().max(1))
         .max(1);
         let parts = team.build(instance, devices, |peer, device| {
-            let mut part = Part::load(compiled, device, &peer, loss.as_deref(), load_workers)?;
+            let mut part = Part::load(compiled, device, &peer, loss.as_deref(), load_workers, ffi)?;
             if let Some(loss) = &loss {
                 let mut markers = lock(&loss.markers);
                 if loss.stopped.load(Ordering::Acquire) { return Err(rime_pjrt::exchange::left_alone()); }
@@ -1718,7 +1759,7 @@ mod tests {
             let (parts, totals): (Vec<_>, Vec<_>) = built.into_iter().unzip();
             let program = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
             let runs = || (0..2).map(|_| Run {
-                inputs: vec![], outputs: vec![], after: vec![], transfers: None, context: None,
+                inputs: vec![], outputs: vec![], after: vec![], transfers: None, context: None, run_id: 0,
             }).collect::<Vec<_>>();
             let mut invalid = runs();
             let why = Error::invalid("input failed");
@@ -2815,7 +2856,11 @@ mod tests {
         #[repr(C)]
         struct FfiAttrs { struct_size: usize, ext: *mut c_void, size: i64, types: *mut c_int, names: *mut c_void, attrs: *mut c_void }
         #[repr(C)]
+        struct ErrDestroyArgs { struct_size: usize, ext: *mut c_void, err: *mut c_void }
+        #[repr(C)]
         struct StreamArgs { struct_size: usize, ext: *mut c_void, ctx: *mut c_void, stream: *mut c_void }
+        #[repr(C)]
+        struct RunIdArgs { struct_size: usize, ext: *mut c_void, ctx: *mut c_void, run_id: i64 }
         #[repr(C)]
         struct OrdArgs { struct_size: usize, ext: *mut c_void, ctx: *mut c_void, ordinal: i32 }
         #[repr(C)]
@@ -2830,7 +2875,7 @@ mod tests {
             internal: *const c_void,
             err_create: *const c_void,
             err_details: *const c_void,
-            err_destroy: *const c_void,
+            err_destroy: Option<unsafe extern "C" fn(*mut ErrDestroyArgs)>,
             handler_reg: *const c_void,
             stream_get: Option<unsafe extern "C" fn(*mut StreamArgs) -> *mut c_void>,
             type_reg: *const c_void,
@@ -2844,7 +2889,7 @@ mod tests {
             fut_create: *const c_void,
             fut_avail: *const c_void,
             fut_err: *const c_void,
-            run_id: *const c_void,
+            run_id: Option<unsafe extern "C" fn(*mut RunIdArgs) -> *mut c_void>,
             dev_ord: Option<unsafe extern "C" fn(*mut OrdArgs) -> *mut c_void>,
             find_ext: *const c_void,
             custom_opts: *const c_void,
@@ -2863,13 +2908,19 @@ mod tests {
         }
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_RUN_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         unsafe extern "C" fn gpu_scratch_copy(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: `frame`, `f.api`, `f.args`, and `f.rets` are live XLA FFI structs for this call.
             unsafe {
                 let f = &*frame;
+                assert_eq!(f.struct_size, std::mem::offset_of!(CallFrame, attrs) + size_of::<FfiAttrs>());
                 let api = &*f.api;
                 let mut sa = StreamArgs { struct_size: size_of::<StreamArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, stream: std::ptr::null_mut() };
                 assert!(api.stream_get.unwrap()(&raw mut sa).is_null() && !sa.stream.is_null());
-                let mut oa = OrdArgs { struct_size: size_of::<OrdArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, ordinal: -1 };
+                let mut ra = RunIdArgs { struct_size: size_of::<RunIdArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, run_id: 0 };
+                assert!(api.run_id.unwrap()(&raw mut ra).is_null() && ra.run_id > 0);
+                LAST_RUN_ID.store(ra.run_id, Ordering::Release);
+                let mut oa = OrdArgs { struct_size: std::mem::offset_of!(OrdArgs, ordinal) + size_of::<c_int>(), ext: std::ptr::null_mut(), ctx: f.ctx, ordinal: -1 };
                 assert!(api.dev_ord.unwrap()(&raw mut oa).is_null() && oa.ordinal == 0);
                 let mut aa = AllocArgs { struct_size: size_of::<AllocArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, align: 16, data: std::ptr::null_mut() };
                 assert!(api.mem_alloc.unwrap()(&raw mut aa).is_null() && !aa.data.is_null());
@@ -2878,6 +2929,11 @@ mod tests {
                 let stream = sa.stream as sys::CUstream;
                 assert_eq!(sys::cuMemcpyDtoDAsync_v2(aa.data as u64, src.data as u64, 16, stream), sys::cudaError_enum_CUDA_SUCCESS);
                 assert_eq!(sys::cuMemcpyDtoDAsync_v2(dst.data as u64, aa.data as u64, 16, stream), sys::cudaError_enum_CUDA_SUCCESS);
+                let mut bad_free = FreeArgs { struct_size: size_of::<FreeArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, data: 0xdead_beefusize as *mut c_void };
+                let bad_err = api.mem_free.unwrap()(&raw mut bad_free);
+                assert!(!bad_err.is_null(), "untracked scratch free must fail");
+                let mut ed = ErrDestroyArgs { struct_size: size_of::<ErrDestroyArgs>(), ext: std::ptr::null_mut(), err: bad_err };
+                api.err_destroy.unwrap()(&raw mut ed);
                 let mut fa = FreeArgs { struct_size: size_of::<FreeArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, data: aa.data };
                 assert!(api.mem_free.unwrap()(&raw mut fa).is_null());
                 CALLS.fetch_add(1, Ordering::AcqRel);
@@ -2885,7 +2941,7 @@ mod tests {
             }
         }
 
-        // Register via `rime_pjrt_cuda::GetPjrtApi()`'s `PJRT_Gpu_Custom_Call` extension.
+        // SAFETY: `GetPjrtApi` returns a static PJRT API table whose extension list holds valid structs.
         unsafe {
             let hdr = &*crate::GetPjrtApi().cast::<ApiHdr>();
             let mut cur = hdr.ext;
@@ -2931,7 +2987,12 @@ mod tests {
         let x = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, &bytes).unwrap();
         let (outs, done) = prog.execute(&[&x], &[], &[]).unwrap().remove(0);
         done.wait().unwrap();
-        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        let run1 = LAST_RUN_ID.load(Ordering::Acquire);
+        let (_, done2) = prog.execute(&[&x], &[], &[]).unwrap().remove(0);
+        done2.wait().unwrap();
+        let run2 = LAST_RUN_ID.load(Ordering::Acquire);
+        assert_eq!(CALLS.load(Ordering::Acquire), 2);
+        assert!(run1 > 0 && run2 > 0 && run1 != run2, "distinct executions must observe distinct run_ids");
 
         // Zero-copy Buffer::bitcast + Client::uninitialized on real Cuda backend.
         let as_u32 = outs[0].bitcast(Shape { element: Element::U32, dims: vec![4] }).unwrap();

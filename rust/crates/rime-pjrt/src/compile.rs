@@ -666,7 +666,7 @@ pub(crate) fn finish(
         &mut refused,
     )?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
-    let unknown = crate::frames::unknown(&local.program, &main);
+    let unknown = crate::frames::unknown(&local.program, &main, target.device.is_some());
     if !unknown.is_empty() {
         let unknown: Vec<String> = unknown.into_iter().collect();
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));

@@ -1089,7 +1089,7 @@ impl Graph {
         if let State::Unbuilt(prepared) = &mut self.state {
             self.waits_for_host = prepared.capture_all()? == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
-            if prepared.frame.transfers() { return Ok(()); }
+            if prepared.frame.has_host_work() { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => {
@@ -1183,7 +1183,7 @@ impl Graph {
         let mut slots = Vec::new();
         if built.is_ok() {
             cuts.extend_from_slice(BUILT);
-            if let State::Unbuilt(plan) = &graph.state && plan.frame.transfers() {
+            if let State::Unbuilt(plan) = &graph.state && plan.frame.has_host_work() {
                 loop_slots(&plan.frame, &mut slots);
                 cuts.extend(slots.iter().map(|&slot| u8::from(plan.control[slot] == Control::Host)));
             }

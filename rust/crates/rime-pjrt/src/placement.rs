@@ -355,16 +355,12 @@ impl Recording<'_> {
                     let access = id.filter(|id| self.bytes(**id) > 0).map(|&id| if *to_host { read(id) } else { write(id) });
                     self.push(frame, access.into_iter().collect());
                 }
-                Action::CustomCall(_) => {
-                    let accesses = step
-                        .reads
-                        .iter()
-                        .copied()
-                        .filter(|&id| self.bytes(id) > 0)
-                        .map(read)
-                        .chain(step.writes.iter().copied().filter(|&id| self.bytes(id) > 0).map(write))
-                        .collect();
-                    self.push(frame, accesses);
+                Action::CustomCall(call) => {
+                    let reads: Vec<Option<usize>> =
+                        step.reads.iter().map(|&id| (self.bytes(id) > 0).then_some(id)).collect();
+                    let writes: Vec<Option<usize>> =
+                        step.writes.iter().map(|&id| (self.bytes(id) > 0).then_some(id)).collect();
+                    self.push(frame, placement::external_call(&reads, &writes, &call.aliases));
                 }
                 Action::Loop { until: Until::Choice, steps, .. } => {
                     let mut arms = Vec::new();

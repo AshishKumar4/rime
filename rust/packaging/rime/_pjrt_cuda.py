@@ -141,13 +141,13 @@ def _check_pjrt_error(c_api_ptr: int, err_ptr: int | None) -> None:
     # struct_size (0), instance_size (1), extension_start (2), destroy (3), message (4), get_code (5).
     vtable = ctypes.c_void_p.from_address(err_ptr).value
     destroy_fn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(ctypes.c_void_p.from_address(vtable + 3 * ctypes.sizeof(ctypes.c_void_p)).value)
-    msg_fn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_size_t))(
+    msg_fn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t))(
         ctypes.c_void_p.from_address(vtable + 4 * ctypes.sizeof(ctypes.c_void_p)).value
     )
-    msg_ptr = ctypes.c_char_p()
+    msg_ptr = ctypes.c_void_p()
     msg_len = ctypes.c_size_t()
     msg_fn(err_ptr, ctypes.byref(msg_ptr), ctypes.byref(msg_len))
-    msg = ctypes.string_at(msg_ptr, msg_len.value).decode("utf-8", errors="replace") if msg_ptr.value else "PJRT error"
+    msg = ctypes.string_at(msg_ptr.value, msg_len.value).decode("utf-8", errors="replace") if msg_ptr.value else "PJRT error"
     destroy_fn(err_ptr)
     raise RuntimeError(f"rime_cuda PJRT extension error: {msg}")
 

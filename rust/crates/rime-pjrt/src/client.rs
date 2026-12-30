@@ -1,6 +1,7 @@
 //! A PJRT client: devices, buffers on them, and programs compiled to run there.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::compile::{Compiled, Target, compile, fit};
@@ -150,6 +151,8 @@ pub struct Run {
     pub transfers: Option<Arc<dyn Transfers>>,
     /// Per-execution opaque FFI context (user data & custom options), where provided.
     pub context: Option<Arc<crate::ffi::ExecutionContext>>,
+    /// Unique positive identifier shared by all ranks and FFI calls of one logical execution.
+    pub run_id: i64,
 }
 
 /// What a program on one device sends to the host and receives from there, by channel
@@ -470,7 +473,9 @@ pub struct Buffer {
     /// `None` once it was deleted, or a program took it over, neither of which happens while someone reads this.
     memory: RwLock<Option<Arc<dyn Memory>>>,
     ready: Event,
-    holds: Mutex<Holds>,
+    /// Shared across zero-copy [`Buffer::bitcast`] handoffs so active callback reader leases
+    /// survive handle donation and trigger private copies instead of mutating live reads.
+    holds: Arc<Mutex<Holds>>,
 }
 
 #[derive(Default)]
@@ -482,11 +487,11 @@ struct Holds {
     readers: usize,
 }
 
-struct Reading<'a>(&'a Mutex<Holds>);
+struct Reading(Arc<Mutex<Holds>>);
 
-impl Drop for Reading<'_> {
+impl Drop for Reading {
     fn drop(&mut self) {
-        lock(self.0).readers -= 1;
+        lock(&self.0).readers -= 1;
     }
 }
 
@@ -502,8 +507,19 @@ impl Buffer {
         memory: Arc<dyn Memory>,
         ready: Event,
     ) -> Self {
+        Self::with_holds(backend, shape, (device, space), memory, ready, Arc::default())
+    }
+
+    fn with_holds(
+        backend: &Arc<dyn Backend>,
+        shape: Shape,
+        (device, space): (i64, Space),
+        memory: Arc<dyn Memory>,
+        ready: Event,
+        holds: Arc<Mutex<Holds>>,
+    ) -> Self {
         let memory = RwLock::new(Some(memory));
-        Self { backend: Arc::clone(backend), shape, device, space, memory, ready, holds: Mutex::default() }
+        Self { backend: Arc::clone(backend), shape, device, space, memory, ready, holds }
     }
 
     fn holding(backend: &Arc<dyn Backend>, (device, space): (i64, Space), shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
@@ -617,9 +633,10 @@ impl Buffer {
             return Err(Error::invalid("cannot bitcast a buffer while something outside holds its memory"));
         }
         let handed = memory.take().ok_or_else(deleted)?;
+        let shared_holds = Arc::clone(&self.holds);
         drop(holds);
         drop(memory);
-        Ok(Self::new(&self.backend, shape, (self.device, self.space), handed, self.ready.clone()))
+        Ok(Self::with_holds(&self.backend, shape, (self.device, self.space), handed, self.ready.clone(), shared_holds))
     }
 }
 
@@ -829,7 +846,8 @@ impl Executable {
         let place = |nth: usize| std::ptr::from_ref(args[nth]).addr();
         let mut order: Vec<usize> = (0..args.len()).collect();
         order.sort_by_key(|nth| place(*nth));
-        let has_external = has_custom_call(&self.compiled.steps);
+        let has_external = has_custom_call(&self.compiled.program, &self.compiled.steps);
+        let run_id = next_run_id();
         let (mut reading, mut taking) = (Vec::new(), Vec::new());
         let mut leases = Vec::new();
         let mut slots: Vec<Option<Arc<dyn Memory>>> = vec![None; args.len()];
@@ -856,9 +874,8 @@ impl Executable {
                 if transfers.is_empty() && !has_external && !invocation.distributed() {
                     reading.push(memory);
                 } else {
-                    let holds = &args[nth].holds;
-                    lock(holds).readers += 1;
-                    leases.push(Reading(holds));
+                    lock(&args[nth].holds).readers += 1;
+                    leases.push(Reading(Arc::clone(&args[nth].holds)));
                 }
                 of
             };
@@ -902,7 +919,7 @@ impl Executable {
                 })
                 .collect();
             let transfers = transfers.get(nth).cloned();
-            runs.push(Run { inputs: dev_inputs, outputs, after, transfers, context: context.clone() });
+            runs.push(Run { inputs: dev_inputs, outputs, after, transfers, context: context.clone(), run_id });
         }
         let outputs: Vec<Vec<Arc<dyn Memory>>> = runs.iter().map(|run| run.outputs.clone()).collect();
         // Whatever comes of the run, there is no telling what they hold after it.
@@ -921,13 +938,45 @@ impl Executable {
     }
 }
 
-/// Whether `steps` (or any nested loop) contains an external custom call that may invoke host code.
-fn has_custom_call(steps: &[crate::compile::Step]) -> bool {
-    steps.iter().any(|step| match &step.action {
-        crate::compile::Action::CustomCall(_) => true,
-        crate::compile::Action::Loop { steps, .. } => has_custom_call(steps),
-        _ => false,
-    })
+static NEXT_RUN_ID: AtomicI64 = AtomicI64::new(1);
+
+fn next_run_id() -> i64 {
+    NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether `steps` (including nested loops and host `Action::Define` bodies) contains an external
+/// custom call that may invoke user code.
+fn has_custom_call(program: &Program, steps: &[crate::compile::Step]) -> bool {
+    let mut bodies = Vec::new();
+    let mut stack: Vec<&[crate::compile::Step]> = vec![steps];
+    while let Some(slice) = stack.pop() {
+        for step in slice {
+            match &step.action {
+                crate::compile::Action::CustomCall(_) => return true,
+                crate::compile::Action::Loop { steps: inner, .. } => stack.push(inner),
+                crate::compile::Action::Define(node) => {
+                    if matches!(node.op, crate::program::Op::CustomCall(_)) {
+                        return true;
+                    }
+                    bodies.extend(node.op.bodies());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    while let Some(body) = bodies.pop() {
+        if !seen.insert(body) {
+            continue;
+        }
+        for node in &program.bodies[body].nodes {
+            if matches!(node.op, crate::program::Op::CustomCall(_)) {
+                return true;
+            }
+            bodies.extend(node.op.bodies());
+        }
+    }
+    false
 }
 
 /// Copies a tensor between row-major order and any other: `strides` are the bytes from each element to the next along

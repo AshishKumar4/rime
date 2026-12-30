@@ -1840,9 +1840,9 @@ functions! {
             _ => None,
         };
         let exec_ctx = match (base_ctx, custom_opts) {
-            (Some(ctx), Some(opts)) => Some(ctx.with_custom_options(opts)),
+            (Some(ctx), Some(opts)) => Some(ctx.with_custom_options(opts)?),
             (Some(ctx), None) => Some(ctx),
-            (None, Some(opts)) => Some(ffi::ExecutionContext::from_custom_options(opts)),
+            (None, Some(opts)) => Some(ffi::ExecutionContext::from_custom_options(opts)?),
             (None, None) => None,
         };
         // Before the program takes any argument over.
@@ -2211,7 +2211,7 @@ functions! {
 
     fn ffi_register_handler(args: PJRT_FFI_Register_Handler_Args) {
         let name = text((*args).target_name, (*args).target_name_size)?;
-        let _platform = text((*args).platform_name, (*args).platform_name_size)?;
+        let platform = ffi::FfiPlatform::parse(&text((*args).platform_name, (*args).platform_name_size)?)?;
         let execute = as_ffi_handler((*args).handler)
             .ok_or_else(|| Error::invalid("FFI handler cannot be null"))?;
         let bundle = XLA_FFI_Handler_Bundle {
@@ -2221,7 +2221,7 @@ functions! {
             execute: Some(execute),
             record: None,
         };
-        ffi::register_typed_handler(&name, bundle, (*args).traits as u32)?;
+        ffi::register_typed_handler(platform, &name, bundle, (*args).traits as u32)?;
     }
 
     fn gpu_register_custom_call(args: PJRT_Gpu_Register_Custom_Call_Args) {
@@ -2234,7 +2234,7 @@ functions! {
         )
         .unwrap_or(null_mut());
         match (*args).api_version {
-            0 => ffi::register_legacy_handler(&name, (*args).handler_execute)?,
+            0 => ffi::register_legacy_handler(ffi::FfiPlatform::Gpu, &name, (*args).handler_execute)?,
             1 => {
                 let bundle = XLA_FFI_Handler_Bundle {
                     instantiate: as_ffi_handler((*args).handler_instantiate),
@@ -2243,7 +2243,7 @@ functions! {
                     execute: as_ffi_handler((*args).handler_execute),
                     record: as_ffi_handler(record_ptr),
                 };
-                ffi::register_typed_handler(&name, bundle, traits)?;
+                ffi::register_typed_handler(ffi::FfiPlatform::Gpu, &name, bundle, traits)?;
             }
             other => {
                 return Err(Error::unimplemented(format!(
@@ -2472,7 +2472,7 @@ fn extent(element: Element, dims: &[u64], strides: &[i64]) -> Result<usize, Erro
 
 static FFI: Constant<PJRT_FFI_Extension> = Constant(PJRT_FFI_Extension {
     base: PJRT_Extension_Base {
-        struct_size: size_of::<PJRT_FFI_Extension>(),
+        struct_size: PJRT_FFI_Extension_STRUCT_SIZE,
         type_: PJRT_Extension_Type_FFI,
         next: null_mut(),
     },
@@ -2508,7 +2508,7 @@ static LAYOUTS: Constant<PJRT_Layouts_Extension> = Constant(PJRT_Layouts_Extensi
 
 static GPU_CUSTOM_CALL: Constant<PJRT_Gpu_Custom_Call> = Constant(PJRT_Gpu_Custom_Call {
     base: PJRT_Extension_Base {
-        struct_size: size_of::<PJRT_Gpu_Custom_Call>(),
+        struct_size: PJRT_Gpu_Custom_Call_STRUCT_SIZE,
         type_: PJRT_Extension_Type_Gpu_Custom_Call,
         next: (&raw const LAYOUTS).cast_mut().cast(),
     },
