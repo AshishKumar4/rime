@@ -360,3 +360,29 @@ pub fn run_ptx_grid_3d(
     try_run_ptx_stmts(&parsed.stmts, parsed.shared, grid, parsed.cluster, threads, smem_bytes, params, buffers)
         .unwrap_or_else(|why| panic!("{why}"))
 }
+
+/// Builds a swizzled 2D TMA parameter matching `abi.tma_expectations` for `param_index`.
+pub(crate) fn swizzled_tma2d_param(
+    abi: &crate::codegen::abi::FormalKernelAbi,
+    param_index: usize,
+    buf: usize,
+    (rows, cols): (u32, u32),
+    elem_bytes: u32,
+) -> ParamVal {
+    let exp = abi
+        .tma_expectations
+        .iter()
+        .find(|e| usize::from(e.param_index) == param_index)
+        .unwrap_or_else(|| panic!("missing TMA expectation for param {param_index}"));
+    ParamVal::Swizzled(
+        Box::new(ParamVal::Tma2d {
+            buf,
+            rows,
+            cols,
+            box_rows: exp.box_dim[1],
+            box_cols: exp.box_dim[0],
+            elem_bytes,
+        }),
+        exp.swizzle,
+    )
+}

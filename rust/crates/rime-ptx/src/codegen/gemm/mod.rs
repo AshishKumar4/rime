@@ -10,6 +10,7 @@
 //! Zero unmodeled side-door paths: EVERY emitted kernel passes `legalize_nvidia_request` first
 //! and derives exact SMEM, TMEM, thread-block, and cluster budgets mechanically from `spec`.
 
+pub mod bilinear;
 pub mod epilogue;
 pub mod gemv;
 pub mod grouped;
@@ -21,6 +22,12 @@ pub mod ring;
 pub mod specialized;
 pub(crate) mod staging;
 pub(crate) mod weight_only;
+
+pub use bilinear::{
+    BilinearBasisMode, BilinearGemmPlan, BilinearGemmSpec, BilinearProductStep,
+    BilinearQuadrantSource, BilinearStage, EmittedBilinearGemm, emit_bilinear_gemm_kernels,
+    plan_bilinear_gemm,
+};
 
 pub use gemv::{
     SplitKGemvSpec, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_merge_ptx_with_facts,
@@ -51,9 +58,9 @@ pub use hooked::{Hooks, Packing, Plane, Read, Stored};
 pub use persistent::{
     SplitPair, Stage4GemmSpec, emit_stage4_gemm_pair, emit_stage4_gemm_pair_for,
     emit_stage4_gemm_ptx, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_ptx_overwrite,
-    emit_stage4_gemm_ptx_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
-    plan_stage4_gemm_pair_for,
-    plan_stage4_gemm_with_facts,
+    emit_stage4_gemm_ptx_with_facts, emit_stage4_gemm_residual2_with_facts,
+    plan_stage4_gemm_hooked, plan_stage4_gemm_pair, plan_stage4_gemm_pair_for,
+    plan_stage4_gemm_residual2, plan_stage4_gemm_with_facts,
 };
 pub use plan::{
     GEMM_MAX_STAGES, GemmEpilogue, GemmGatherMode,
@@ -825,23 +832,12 @@ mod tests {
         cols: u32,
         elem_bytes: u32,
     ) -> crate::codegen::machine::launch::ParamVal {
-        use crate::codegen::machine::launch::ParamVal;
-        let exp = kernel
-            .formal_abi
-            .tma_expectations
-            .iter()
-            .find(|t| usize::from(t.param_index) == idx)
-            .unwrap();
-        ParamVal::Swizzled(
-            Box::new(ParamVal::Tma2d {
-                buf,
-                rows,
-                cols,
-                box_rows: exp.box_dim[1],
-                box_cols: exp.box_dim[0],
-                elem_bytes,
-            }),
-            exp.swizzle,
+        crate::codegen::machine::launch::swizzled_tma2d_param(
+            &kernel.formal_abi,
+            idx,
+            buf,
+            (rows, cols),
+            elem_bytes,
         )
     }
 
@@ -19165,6 +19161,293 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fused_2slice_residual_nvfp4_sm100_k64_and_sm103_k96_end_to_end() {
+        use crate::codegen::abi::FormalParamRole;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+            run_ptx_grid_3d, swizzled_tma2d_param,
+        };
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::rows::plan::{BlockQuantFormat, BlockQuantizeSpec};
+        use crate::codegen::rows::quantize::{
+            BlockQuantizeOptions, emit_block_quantize_ptx_with_options,
+        };
+        use crate::codegen::tma::{BufferContract, BufferDType};
+
+        let e2m1 = |nibble: u8| -> f64 {
+            let lut = [0.0f64, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+            let mag = lut[(nibble & 7) as usize];
+            if (nibble & 8) != 0 { -mag } else { mag }
+        };
+        let e4m3 = |byte: u8| -> f64 {
+            let sign = if (byte & 0x80) != 0 { -1.0 } else { 1.0 };
+            let exp = ((byte >> 3) & 0x0F) as i32;
+            let mant = (byte & 0x07) as f64;
+            if exp == 0 {
+                sign * (mant / 8.0) * 2.0f64.powi(-6)
+            } else {
+                sign * (1.0 + mant / 8.0) * 2.0f64.powi(exp - 7)
+            }
+        };
+        let decode_plane_untiled = |codes: &[u8], scales: &[u8], plane: usize, rows: usize, k: usize| -> Vec<f64> {
+            let mut out = vec![0.0f64; rows * k];
+            let k_blks = k / 16;
+            for r in 0..rows {
+                let pr = plane * rows + r;
+                for blk in 0..k_blks {
+                    let s = e4m3(scales[pr * k_blks + blk]);
+                    for p in 0..8 {
+                        let byte = codes[pr * (k / 2) + blk * 8 + p];
+                        out[r * k + blk * 16 + 2 * p] = e2m1(byte & 0x0F) * s;
+                        out[r * k + blk * 16 + 2 * p + 1] = e2m1(byte >> 4) * s;
+                    }
+                }
+            }
+            out
+        };
+        let quantize_2slice = |sm: TargetSm, vals: &[f32], rows: usize, k: usize, tiled: bool| -> (Vec<u8>, Vec<u8>) {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let bq_spec = BlockQuantizeSpec {
+                target_sm: sm, io_dtype: ReductionIoDType::Bf16, format: BlockQuantFormat::NvFp4,
+                transpose: false, tiled_scales: tiled, dual_orientation: false,
+                tiled_scales_col: false, batched: false, has_live: false, rounded_to: None,
+                dynamic_tensor_scale: false, fused_gated_swiglu: false, keep_activation: false,
+                accurate: false, uses_pdl: false, threads_per_block: 128,
+            };
+            let kq = emit_block_quantize_ptx_with_options(
+                bq_spec,
+                BlockQuantizeOptions { slices: &[0, 1], slice_planes: true, ..Default::default() },
+                facts,
+            )
+            .unwrap();
+            let sc_len = if tiled {
+                2 * (rows / 128) * (k / 64) * 512
+            } else {
+                2 * rows * (k / 16)
+            };
+            let res = run_ptx_grid(
+                &kq.ptx_text,
+                [rows as u32, (k as u32).div_ceil(kq.threads_per_block)],
+                kq.threads_per_block,
+                kq.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_codes", ParamVal::Buf(1)),
+                    ("p_scales", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(k as u32)),
+                    ("p_tensor_scale", ParamVal::F32(1.0)),
+                ],
+                vec![bf16_bytes(vals), vec![0u8; 2 * rows * (k / 2)], vec![0u8; sc_len]],
+            );
+            (res.buffers[1].clone(), res.buffers[2].clone())
+        };
+
+        // Cover: (1) Sm100a 1-CTA K=64 untiled, (2) Sm100a 2-CTA K=64 tiled,
+        // (3) Sm103a 1-CTA K=96 triple + K=64 tail (K=1024, >=3 stages) tiled,
+        // (4) Sm103a 2-CTA pure K=96 triple (256x128x768, 3 stages) tiled,
+        // (5) Sm103a 4-CTA multicast-A (256x512x1024, persistent, 2 stages -> K=64 overlap),
+        // (6) Sm103a 4-CTA nonpersistent odd N-tile count (256x768x768 -> grid.x = 8 = 2 clusters).
+        for (label, sm, m, n, k, tile_m, tile_n, tiled, want_cluster, persistent, want_k96) in [
+            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false, 1u32, true, false),
+            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2, true, false),
+            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1, true, true),
+            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 128, 768, 256, 128, true, 2, true, true),
+            ("sm103_4cta_2stage_k64", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4, true, false),
+            ("sm103_4cta_nonpersist_odd_n", TargetSm::Sm103a, 256, 768, 768, 256, 256, true, 4, false, false),
+        ] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let a_vals: Vec<f32> = (0..m * k)
+                .map(|i| {
+                    let r = i / k;
+                    let kk = i % k;
+                    let v = ((((r * 13 + kk * 7 + 3) % 41) as f32) - 20.0) * 0.087;
+                    bf16_to_f32(f32_to_bf16(v))
+                })
+                .collect();
+            let b_vals: Vec<f32> = (0..n * k)
+                .map(|i| {
+                    let c = i / k;
+                    let kk = i % k;
+                    let v = ((((c * 17 + kk * 11 + 5) % 37) as f32) - 18.0) * 0.091;
+                    bf16_to_f32(f32_to_bf16(v))
+                })
+                .collect();
+
+            let (a_codes, a_scales) = quantize_2slice(sm, &a_vals, m, k, tiled);
+            let (b_codes, b_scales) = quantize_2slice(sm, &b_vals, n, k, tiled);
+            // Also obtain untiled scales for the independent mathematical 3-term reference.
+            let (_, a_sc_lin) = if tiled { quantize_2slice(sm, &a_vals, m, k, false) } else { (Vec::new(), a_scales.clone()) };
+            let (_, b_sc_lin) = if tiled { quantize_2slice(sm, &b_vals, n, k, false) } else { (Vec::new(), b_scales.clone()) };
+
+            let make_res2_spec = |sm: TargetSm, (m, n, k): (u32, u32, u32), (tm, tn, tk): (u32, u32, u32), out: GemmOutputDType, tiled: bool| {
+                Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        dtype: MmaDType::NvFp4, output_dtype: out, epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::BlockScaledNvFp4, m, n, k, persistent: true,
+                        uses_pdl: false, requested_tile_m: tm, requested_tile_n: tn,
+                        requested_tile_k: tk, requested_splits: 1, ..base_stage4_req()
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: tiled, round_pre_act: false,
+                }
+            };
+            let mut spec = make_res2_spec(sm, (m as u32, n as u32, k as u32), (tile_m, tile_n, 256), GemmOutputDType::F32, tiled);
+            spec.req.persistent = persistent;
+            let (lp, kern) = if want_cluster == 4 {
+                super::persistent::emit_stage4_gemm_residual2_with_cluster_for_test(spec, facts, 4)
+                    .unwrap()
+            } else {
+                let planned = plan_stage4_gemm_residual2(spec, facts, Hooks::default()).unwrap();
+                let lp = planned.launch_plan.unwrap();
+                let kern = emit_stage4_gemm_residual2_with_facts(spec, facts, Hooks::default()).unwrap();
+                (lp, kern)
+            };
+            assert_eq!((lp.tile_m, lp.tile_n, lp.tile_k, lp.cluster_ctas, lp.persistent), (tile_m, tile_n, 256, want_cluster, persistent), "{label}");
+            if want_cluster == 4 {
+                assert_eq!(lp.stages, 2, "{label}: 4-CTA 256x256x256 2-slice must plan 2 stages");
+            }
+            if want_k96 {
+                assert!(lp.stages >= 3, "{label}: K96 fixture must plan >= 3 stages, got {}", lp.stages);
+            }
+            assert!(lp.tmem_columns <= facts.max_tmem_columns, "{label}: tmem {}", lp.tmem_columns);
+            assert!(lp.smem_bytes <= facts.max_smem_bytes, "{label}: smem {}", lp.smem_bytes);
+            assert_eq!(
+                super::ring::k96_triples(sm, spec.req, lp, false),
+                want_k96,
+                "{label}: k96_triples mismatch (stages={})",
+                lp.stages,
+            );
+            let k96_mmas = kern.ptx_text.matches(".kind::mxf4nvf4.block_scale.block16 ").count();
+            let k64_mmas = kern.ptx_text.matches(".kind::mxf4nvf4.block_scale.scale_vec::4X ").count();
+            if want_k96 {
+                assert_eq!(k96_mmas, 24, "{label}: K96 triple loop must emit 24 block16 MMAs, got {k96_mmas}");
+                assert_eq!(k64_mmas, 12, "{label}: K96 kernel must retain 12 K64 tail MMAs, got {k64_mmas}");
+            } else {
+                assert_eq!(k96_mmas, 0, "{label}: K64-only fixture must not emit K96 block16 MMAs, got {k96_mmas}");
+                assert_eq!(k64_mmas, 12, "{label}: K64 loop must emit 12 scale_vec::4X MMAs, got {k64_mmas}");
+            }
+
+            let sf_contract = |rows: usize| {
+                if tiled {
+                    BufferContract {
+                        dtype: BufferDType::F8E4M3Fn,
+                        rank: 4,
+                        dims: [(2 * rows / 128) as u64, (k / 64) as u64, 32, 16, 1],
+                    }
+                } else {
+                    BufferContract {
+                        dtype: BufferDType::F8E4M3Fn,
+                        rank: 2,
+                        dims: [(2 * rows) as u64, (k / 16) as u64, 1, 1, 1],
+                    }
+                }
+            };
+            let args = [
+                BufferContract { dtype: BufferDType::U8, rank: 2, dims: [(2 * m) as u64, (k / 2) as u64, 1, 1, 1] },
+                BufferContract { dtype: BufferDType::U8, rank: 2, dims: [(2 * n) as u64, (k / 2) as u64, 1, 1, 1] },
+                sf_contract(m),
+                sf_contract(n),
+            ];
+            let ret = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
+            let grid = kern.formal_abi.eval_launch(sm, &args, &ret, &[], None).unwrap().grid();
+            if want_cluster == 4 && !persistent {
+                assert_eq!(grid, [8, 1, 1], "{label}: odd 3-tile N must round up to 2 full 4-CTA clusters");
+            }
+            let buffers = vec![a_codes.clone(), b_codes.clone(), a_scales, b_scales, vec![0u8; m * n * 4]];
+            let mut params: Vec<(&str, ParamVal)> = Vec::with_capacity(kern.formal_abi.param_roles.len());
+            for (pidx, (p, role)) in kern.module.kernels[0].params.iter().zip(&kern.formal_abi.param_roles).enumerate() {
+                let name = p.name.as_str();
+                let val = match *role {
+                    FormalParamRole::TmaInput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 0, ((2 * m) as u32, (k / 2) as u32), 1),
+                    FormalParamRole::TmaInput(1) => swizzled_tma2d_param(&kern.formal_abi, pidx, 1, ((2 * n) as u32, (k / 2) as u32), 1),
+                    FormalParamRole::TmaOutput(0) => swizzled_tma2d_param(&kern.formal_abi, pidx, 4, (m as u32, n as u32), 4),
+                    FormalParamRole::DeviceArg(i) => ParamVal::Buf(usize::from(i)),
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(4),
+                    FormalParamRole::ScalarU32 if name == "p_m" => ParamVal::U32(m as u32),
+                    FormalParamRole::ScalarU32 if name == "p_n" => ParamVal::U32(n as u32),
+                    FormalParamRole::ScalarU32 if name == "p_k" => ParamVal::U32(k as u32),
+                    other => panic!("{label}: unexpected role {other:?} ({name})"),
+                };
+                params.push((name, val));
+            }
+            let res = run_ptx_grid_3d(&kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes, &params, buffers);
+            let got = read_f32s(&res.buffers[4]);
+
+            // Verify exact 3-term mathematical equivalence `A0@B0 + A0@B1 + A1@B0` AND Check-1 accuracy vs FP64.
+            let a0 = decode_plane_untiled(&a_codes, &a_sc_lin, 0, m, k);
+            let a1 = decode_plane_untiled(&a_codes, &a_sc_lin, 1, m, k);
+            let b0 = decode_plane_untiled(&b_codes, &b_sc_lin, 0, n, k);
+            let b1 = decode_plane_untiled(&b_codes, &b_sc_lin, 1, n, k);
+            let mut sq_3term = 0.0f64;
+            let mut sq_res2 = 0.0f64;
+            let mut sq_1sl = 0.0f64;
+            let mut sq_fp64 = 0.0f64;
+            for r in (0..m).step_by(17) {
+                for c in (0..n).step_by(19) {
+                    let mut ref_fp64 = 0.0f64;
+                    let mut ref_1sl = 0.0f64;
+                    let mut ref_3term = 0.0f64;
+                    for kk in 0..k {
+                        let av = f64::from(a_vals[r * k + kk]);
+                        let bv = f64::from(b_vals[c * k + kk]);
+                        let a0v = a0[r * k + kk];
+                        let a1v = a1[r * k + kk];
+                        let b0v = b0[c * k + kk];
+                        let b1v = b1[c * k + kk];
+                        ref_fp64 += av * bv;
+                        ref_1sl += a0v * b0v;
+                        ref_3term += a0v * b0v + a0v * b1v + a1v * b0v;
+                    }
+                    let gv = f64::from(got[r * n + c]);
+                    sq_3term += (gv - ref_3term).powi(2);
+                    sq_res2 += (gv - ref_fp64).powi(2);
+                    sq_1sl += (ref_1sl - ref_fp64).powi(2);
+                    sq_fp64 += ref_fp64.powi(2);
+                }
+            }
+            let rel_3term = (sq_3term / sq_fp64.max(1e-30)).sqrt();
+            let rel_res2 = (sq_res2 / sq_fp64.max(1e-30)).sqrt();
+            let rel_1sl = (sq_1sl / sq_fp64.max(1e-30)).sqrt();
+            assert!(
+                rel_3term < 1e-4,
+                "{label}: fused 2-slice diverged from exact 3-term reference: rel_3term={rel_3term:.3e}",
+            );
+            assert!(
+                rel_res2 < rel_1sl * 0.25,
+                "{label}: 2-slice accuracy did not beat 1-slice by 4x: rel_res2={rel_res2:.5} rel_1sl={rel_1sl:.5}",
+            );
+        }
+
+        // CM02 pricing witness on B300 (4096^3): fused 2-slice must beat 3x standalone single-slice.
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let big_spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                dtype: MmaDType::NvFp4, output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                m: 4096, n: 4096, k: 4096, persistent: true, uses_pdl: false, requested_splits: 1,
+                ..base_stage4_req()
+            },
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: true, round_pre_act: false,
+        };
+        let p_res2 = plan_stage4_gemm_residual2(big_spec, b300, Hooks::default()).unwrap().launch_plan.unwrap();
+        let t_res2 = crate::codegen::cost::gemm_residual2_seconds(&big_spec.req, &p_res2, &b300, Hooks::default(), false)
+            .unwrap()
+            .unwrap();
+        let p_1sl = plan_stage4_gemm_with_facts(big_spec, b300).unwrap().launch_plan.unwrap();
+        let t_1sl = crate::codegen::cost::gemm_product_seconds_for(&big_spec.req, &p_1sl, &b300, false, Hooks::default(), false, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            t_res2 < 3.0 * t_1sl && t_res2 > t_1sl,
+            "B300 4096^3 CM02 2-slice must sit between 1x and 3x single-slice: res2={t_res2:.6e} 1sl={t_1sl:.6e}",
+        );
     }
 }
 
