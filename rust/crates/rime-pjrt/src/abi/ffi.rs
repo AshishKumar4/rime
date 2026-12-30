@@ -245,7 +245,7 @@ struct EncodedAttrs {
     raw_words: Vec<(*mut u64, usize)>,
     raw_scalars: Vec<*mut XLA_FFI_Scalar>,
     raw_arrays: Vec<*mut XLA_FFI_Array>,
-    dicts: Vec<EncodedAttrs>,
+    _dicts: Vec<EncodedAttrs>,
 }
 
 // SAFETY: `EncodedAttrs` is immutable after construction; raw pointers inside exclusively own
@@ -380,7 +380,7 @@ impl EncodedAttrs {
             raw_words,
             raw_scalars,
             raw_arrays,
-            dicts,
+            _dicts: dicts,
         }
     }
 
@@ -1091,16 +1091,35 @@ impl BufferMeta {
     }
 }
 
+struct TypedHandler {
+    bundle: XLA_FFI_Handler_Bundle,
+    attrs: EncodedAttrs,
+    instantiate_state: StageState,
+}
+
 enum ResolvedHandler {
-    Typed {
-        bundle: XLA_FFI_Handler_Bundle,
-        attrs: EncodedAttrs,
-        instantiate_state: StageState,
-    },
+    Typed(Box<TypedHandler>),
     Legacy {
         func: LegacyCustomCallFn,
         opaque: Box<[u8]>,
     },
+}
+
+struct CallEnv<'a> {
+    device_ordinal: i32,
+    run_id: i64,
+    stream: Option<*mut c_void>,
+    scratch: Option<&'a dyn ScratchAllocator>,
+    exec_ctx: Option<&'a ExecutionContext>,
+}
+
+/// Runtime environment for a GPU-stream FFI custom call invocation.
+pub struct GpuCall<'a> {
+    pub device_ordinal: i32,
+    pub run_id: i64,
+    pub stream: *mut c_void,
+    pub scratch: &'a dyn ScratchAllocator,
+    pub exec_ctx: Option<&'a ExecutionContext>,
 }
 
 /// Instantiated custom call handler owned by a loaded executable. Runs any `instantiate` handler
@@ -1174,11 +1193,11 @@ pub fn instantiate(
             target: call.target.clone(),
             operands,
             results,
-            handler: ResolvedHandler::Typed {
+            handler: ResolvedHandler::Typed(Box::new(TypedHandler {
                 bundle: registered.bundle,
                 attrs,
                 instantiate_state,
-            },
+            })),
         }));
     }
 
@@ -1277,13 +1296,9 @@ impl FfiInstance {
 
     fn execute_raw(
         &self,
-        device_ordinal: i32,
-        run_id: i64,
-        stream: Option<*mut c_void>,
-        scratch: Option<&dyn ScratchAllocator>,
+        env: CallEnv<'_>,
         input_ptrs: &[*mut c_void],
         output_ptrs: &[*mut c_void],
-        exec_ctx: Option<&ExecutionContext>,
     ) -> Result<(), Error> {
         if input_ptrs.len() != self.operands.len() || output_ptrs.len() != self.results.len() {
             return Err(Error::internal(format!(
@@ -1296,17 +1311,18 @@ impl FfiInstance {
             )));
         }
         match &self.handler {
-            ResolvedHandler::Typed { bundle, attrs, instantiate_state } => {
+            ResolvedHandler::Typed(typed) => {
+                let TypedHandler { bundle, attrs, instantiate_state } = typed.as_ref();
                 let mut arg_bufs = Self::build_buffers(&self.operands, input_ptrs);
                 let mut ret_bufs = Self::build_buffers(&self.results, output_ptrs);
                 let prepare_state = StageState::default();
                 let initialize_state = StageState::default();
                 let mut invoke_ctx = InvokeContext {
-                    device_ordinal,
-                    run_id,
-                    stream,
-                    scratch,
-                    exec_ctx,
+                    device_ordinal: env.device_ordinal,
+                    run_id: env.run_id,
+                    stream: env.stream,
+                    scratch: env.scratch,
+                    exec_ctx: env.exec_ctx,
                     instantiate_state: Some(instantiate_state),
                     prepare_state: Some(&prepare_state),
                     initialize_state: Some(&initialize_state),
@@ -1347,7 +1363,7 @@ impl FfiInstance {
                 let mut buffers: Vec<*mut c_void> = Vec::with_capacity(input_ptrs.len() + output_ptrs.len());
                 buffers.extend_from_slice(input_ptrs);
                 buffers.extend_from_slice(output_ptrs);
-                let stream_ptr = stream.unwrap_or(null_mut());
+                let stream_ptr = env.stream.unwrap_or(null_mut());
                 let buf_ptr = if buffers.is_empty() { null_mut() } else { buffers.as_mut_ptr() };
                 let opaque_ptr = if opaque.is_empty() { null() } else { opaque.as_ptr().cast::<c_char>() };
                 // SAFETY: caller registered legacy 4-arg handler and buffers match declared shapes.
@@ -1400,32 +1416,28 @@ impl FfiInstance {
                 }
             })
             .collect();
-        self.execute_raw(device_ordinal, run_id, None, None, &input_ptrs, &output_ptrs, exec_ctx)?;
+        let env = CallEnv { device_ordinal, run_id, stream: None, scratch: None, exec_ctx };
+        self.execute_raw(env, &input_ptrs, &output_ptrs)?;
         Ok(outputs)
     }
 
     /// Executes the instantiated FFI / custom-call handler on GPU device addresses on `stream`.
     pub fn execute_gpu(
         &self,
-        device_ordinal: i32,
-        run_id: i64,
-        stream: *mut c_void,
-        scratch: &dyn ScratchAllocator,
+        call: GpuCall<'_>,
         inputs: &[Option<u64>],
         outputs: &[Option<u64>],
-        exec_ctx: Option<&ExecutionContext>,
     ) -> Result<(), Error> {
         let to_ptr = |addr: Option<u64>| addr.map_or(null_mut(), |a| a as *mut c_void);
         let input_ptrs: Vec<*mut c_void> = inputs.iter().copied().map(to_ptr).collect();
         let output_ptrs: Vec<*mut c_void> = outputs.iter().copied().map(to_ptr).collect();
-        self.execute_raw(
-            device_ordinal,
-            run_id,
-            Some(stream),
-            Some(scratch),
-            &input_ptrs,
-            &output_ptrs,
-            exec_ctx,
-        )
+        let env = CallEnv {
+            device_ordinal: call.device_ordinal,
+            run_id: call.run_id,
+            stream: Some(call.stream),
+            scratch: Some(call.scratch),
+            exec_ctx: call.exec_ctx,
+        };
+        self.execute_raw(env, &input_ptrs, &output_ptrs)
     }
 }

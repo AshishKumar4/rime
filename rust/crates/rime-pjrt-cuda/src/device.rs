@@ -1166,13 +1166,15 @@ impl Writer<'_> {
                             .map(Arc::as_ref);
                         instance
                             .execute_gpu(
-                                ctx.device,
-                                0,
-                                ctx.stream.cast(),
-                                &scratch,
+                                rime_pjrt::ffi::GpuCall {
+                                    device_ordinal: ctx.device,
+                                    run_id: 0,
+                                    stream: ctx.stream.cast(),
+                                    scratch: &scratch,
+                                    exec_ctx,
+                                },
                                 ctx.inputs,
                                 ctx.outputs,
-                                exec_ctx,
                             )
                             .map_err(|err| RuntimeError::External {
                                 code: err.code as i32,

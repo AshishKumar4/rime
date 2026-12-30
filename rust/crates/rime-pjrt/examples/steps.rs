@@ -85,6 +85,9 @@ fn show(compiled: &Compiled, steps: &[Step], depth: usize, launches: &mut BTreeM
                 let way = if *to_host { "to" } else { "from" };
                 println!("{indent}transfer {way} the host on {channel}: [{reads}] -> [{writes}]");
             }
+            Action::CustomCall(call) => {
+                println!("{indent}custom_call {}: [{reads}] -> [{writes}]", call.target);
+            }
         }
     }
 }
