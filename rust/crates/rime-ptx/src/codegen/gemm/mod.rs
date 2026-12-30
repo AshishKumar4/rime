@@ -20335,6 +20335,10 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
         };
 
+        let grid_x_of = |kern: &GeneratedKernel| match kern.formal_abi.grid_rules[0] {
+            crate::codegen::abi::GridDimRule::Fixed(c) => c,
+            _ => 1,
+        };
         // 1. Ampere (Sm80/Sm86) persistent mma.sync: single-barrier S-1 overlapped ring +
         //    warp-local SMEM-coalesced `st.global.v4.b32` epilogue (aligned fast path, narrow
         //    `64x16` `rows_per_pass > 16` tile, and unaligned tail fallback).
