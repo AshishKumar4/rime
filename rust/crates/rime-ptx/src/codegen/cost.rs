@@ -4064,7 +4064,7 @@ fn plain_bf16_dense_reference_seconds(
             continue;
         }
         let tiles = i64::from(req.m.div_ceil(tile_m).saturating_mul(req.n.div_ceil(tile_n)).max(1));
-        let waves = tiles.div_ceil(sms).max(1) as f64;
+        let waves = ((tiles + sms - 1) / sms).max(1) as f64;
         let ring_floor_s = drain_s + f64::from(k_steps) * mbarrier_s * waves;
         let direct_s = launch_seconds(&work, tiles, &target, 1, 8.0, None) + ring_floor_s;
         if direct_s.is_finite() {
