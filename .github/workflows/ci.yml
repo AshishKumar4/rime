@@ -427,9 +427,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      # The final (non-RC) distribution keeps thin LTO.
+      # The final (non-RC) distribution keeps thin LTO; branch/main CI reuses a rolling incremental target.
       CARGO_PROFILE_RELEASE_LTO: ${{ (inputs.packages_only || !inputs.upload_artifacts) && 'false' || 'thin' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (inputs.packages_only || !inputs.upload_artifacts) && '16' || '4' }}
+      CARGO_INCREMENTAL: ${{ (!inputs.upload_artifacts && !inputs.candidate) && '1' || '0' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (!inputs.upload_artifacts && !inputs.candidate) && '64' || ((inputs.packages_only || !inputs.upload_artifacts) && '16' || '4') }}
     strategy:
       fail-fast: false
       matrix:
@@ -444,13 +445,37 @@ jobs:
         with:
           enable-cache: false
 
+      - name: Cache shared Rust toolchain, registry, and HiGHS
+        if: ${{ !inputs.upload_artifacts && !inputs.candidate }}
+        uses: actions/cache/restore@v4
+        with:
+          path: *rust-base-paths
+          key: *rust-base-key
+          restore-keys: rime-rust-base-
+
+      - name: Restore rolling Rust packages target
+        id: packages-target
+        if: ${{ !inputs.upload_artifacts && !inputs.candidate }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/target
+            ~/.cache/zig
+          key: rime-packages-target-${{ matrix.name }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'tools/ci/setup_env.py') }}-${{ github.sha }}
+          restore-keys: rime-packages-target-${{ matrix.name }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'tools/ci/setup_env.py') }}-
+
       - name: Restore manylinux dependencies from the last successful ancestor release
+        if: ${{ inputs.upload_artifacts || inputs.candidate || steps.packages-target.outputs.cache-matched-key == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           DEPS: wheel-deps-${{ matrix.name }}-glibc${{ matrix.glibc }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml') }}
         run: |
           echo "DEPS=$DEPS" >> "$GITHUB_ENV"
           bash tools/ci/wheel_deps.sh restore
+
+      - name: Give unchanged sources the times they were built with
+        if: ${{ !inputs.upload_artifacts && !inputs.candidate }}
+        run: python3 tools/ci/source_times.py restore ~/.cache/dew/rust/target/source-times.json
 
       - name: Set up Python 3.12 packaging environment
         run: python3 tools/ci/setup_env.py --mode packages
@@ -740,6 +765,19 @@ jobs:
           ]
           assert not skipped, f"unexpected skipped smoke tests: {skipped}"
           PY
+
+      - name: Keep the times of the sources this packages target was built of
+        if: ${{ github.ref == 'refs/heads/main' && !inputs.upload_artifacts && !inputs.candidate }}
+        run: python3 tools/ci/source_times.py keep ~/.cache/dew/rust/target/source-times.json
+
+      - name: Keep main's Rust packages target for every branch
+        if: ${{ github.ref == 'refs/heads/main' && !inputs.upload_artifacts && !inputs.candidate && steps.packages-target.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/dew/rust/target
+            ~/.cache/zig
+          key: ${{ steps.packages-target.outputs.cache-primary-key }}
 
       - name: Keep the manylinux dependencies for the next release
         if: inputs.upload_artifacts || inputs.candidate

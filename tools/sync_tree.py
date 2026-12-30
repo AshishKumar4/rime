@@ -57,12 +57,18 @@ def synced(source: str, kept: str, excepted: frozenset[str] = frozenset()) -> No
         else:
             if os.path.lexists(there) and (os.path.islink(there) or not os.path.isfile(there)):
                 removed(there)
-            if not (os.path.exists(there) and filecmp.cmp(here, there, shallow=False)):
+            existed = os.path.exists(there)
+            if not (existed and filecmp.cmp(here, there, shallow=False)):
                 handle, part = tempfile.mkstemp(dir=kept, prefix=".sync.")
                 os.close(handle)
-                shutil.copyfile(here, part)
+                if existed:
+                    shutil.copyfile(here, part)
+                    shutil.copymode(here, part)
+                else:
+                    shutil.copy2(here, part)
                 os.replace(part, there)
-            shutil.copymode(here, there)
+            else:
+                shutil.copymode(here, there)
     shutil.copymode(source, kept)
 
 

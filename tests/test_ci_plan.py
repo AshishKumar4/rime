@@ -22,7 +22,7 @@ from tools.ci.plan import (
     seeds,
 )
 from tools.ci import kani_share, source_times
-from tools.ci.setup_env import build_env_and_path, stage_cuda_headers
+from tools.ci.setup_env import CUDA_HEADER_MTIME_NS, build_env_and_path, stage_cuda_headers
 from tools.ci.test_bundle import (
     pack_bundle,
     parse_cargo_messages,
@@ -148,7 +148,7 @@ class MergeCreditTests(TestCase):
     def test_a_push_that_moves_no_kept_key_runs_nothing_a_branch_passed(self):
         self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "rust/lean/Rime.lean", "docs/a.md"}), set())
         self.assertEqual(seeds({"rust/lean/lake-manifest.json"}), {"proofs"})
-        self.assertEqual(seeds(None), self.CELLS - {"packages-x86_64", "packages-aarch64"})
+        self.assertEqual(seeds(None), self.CELLS - {"packages-aarch64"})
 
 
 class CiMatrixDerivationTests(TestCase):
@@ -357,6 +357,7 @@ class CiMatrixDerivationTests(TestCase):
             self.assertTrue((cuda_dir / "include" / "cuda.h").is_file())
             self.assertTrue((cuda_dir / "include" / "curand.h").is_file())
             self.assertTrue((cuda_dir / "include" / "crt" / "host_defines.h").is_file())
+            self.assertEqual((cuda_dir / "include" / "cuda.h").stat().st_mtime_ns, CUDA_HEADER_MTIME_NS)
             clang_dir = site / "clang" / "native"
             env_lines, path_entries = build_env_and_path(
                 mode="packages",
@@ -372,6 +373,25 @@ class CiMatrixDerivationTests(TestCase):
             self.assertNotIn(str(base_py), "\n".join(env_lines))
             self.assertEqual(path_entries, [str(zig_dir), str(venv_bin)])
             self.assertNotIn(str(base_bin), path_entries)
+
+    def test_sync_tree_preserves_mtime_for_new_files_and_bumps_modified_files(self):
+        from tools.sync_tree import synced
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = root / "src", root / "dst"
+            src.mkdir()
+            f = src / "lib.rs"
+            f.write_text("v1", encoding="utf-8")
+            old_ns = 1_700_000_000_000_000_000
+            os.utime(f, ns=(old_ns, old_ns))
+            synced(str(src), str(dst))
+            self.assertEqual((dst / "lib.rs").stat().st_mtime_ns, old_ns)
+            # Modifying bytes with an older source mtime must stamp a fresh destination mtime so Cargo rebuilds.
+            f.write_text("v2", encoding="utf-8")
+            os.utime(f, ns=(old_ns - 1_000_000_000, old_ns - 1_000_000_000))
+            synced(str(src), str(dst))
+            self.assertGreater((dst / "lib.rs").stat().st_mtime_ns, old_ns)
 
 
 class TestBundleTests(TestCase):
