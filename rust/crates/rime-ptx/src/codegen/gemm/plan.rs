@@ -4293,6 +4293,18 @@ pub const fn blackwell_swapped_ab_epilogue_box(
     }
 }
 
+const fn swapped_ab_cta_group(req: GemmPlanRequest, requested_cluster: u32) -> u32 {
+    if requested_cluster == 2
+        || (requested_cluster == 0
+            && req.requested_tile_n == 256
+            && matches!(req.requested_tile_m, 16 | 32))
+    {
+        2
+    } else {
+        1
+    }
+}
+
 const fn is_swapped_ab_request(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -4307,11 +4319,7 @@ const fn is_swapped_ab_request(
     {
         return false;
     }
-    let want_2cta = requested_cluster == 2
-        || (requested_cluster == 0
-            && req.requested_tile_n == 256
-            && matches!(req.requested_tile_m, 16 | 32));
-    if want_2cta {
+    if swapped_ab_cta_group(req, requested_cluster) == 2 {
         facts.supports_cta_group_2
             && blackwell_max_active_clusters(facts.multiprocessors, 2) > 0
             && matches!(req.requested_tile_m, 16 | 32 | 64)
@@ -4330,15 +4338,7 @@ fn plan_blackwell_dense_swapped_ab(
     rows: GemmRows,
     requested_cluster: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
-    let cg = if requested_cluster == 2
-        || (requested_cluster == 0
-            && req.requested_tile_n == 256
-            && matches!(req.requested_tile_m, 16 | 32))
-    {
-        2u32
-    } else {
-        1u32
-    };
+    let cg = swapped_ab_cta_group(req, requested_cluster);
     let tile_m = req.requested_tile_m;
     let tile_n = 128 * cg;
     let local_m = tile_m / cg;

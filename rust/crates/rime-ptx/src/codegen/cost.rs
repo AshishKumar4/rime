@@ -2070,20 +2070,15 @@ fn was_a_scale_accounting(
     }
 }
 
-/// Aggregate Role 1 (Warps 4..5 = 64 threads) SMEM/L2 work across all physical CTAs
-/// (`programs = clusters * cta_div`, which `staged_producer_chain` divides per physical CTA).
-fn was_a_role1_work(
-    req: &GemmPlanRequest,
-    plan: &GemmLaunchPlan,
-    tiles_m: i64,
-    tiles_n: i64,
-    b_tiled_scales: bool,
-) -> Work {
-    let acct = was_a_scale_accounting(req, plan, tiles_m, tiles_n, b_tiled_scales);
-    Work {
-        shared_bytes: acct.role1_smem_bytes,
-        l2_bytes: acct.role1_l2_bytes,
-        ..Work::default()
+impl WasAScaleAccounting {
+    /// Aggregate Role 1 (Warps 4..5 = 64 threads) SMEM/L2 work across all physical CTAs
+    /// (`programs = clusters * cta_div`, which `staged_producer_chain` divides per physical CTA).
+    fn role1_work(self) -> Work {
+        Work {
+            shared_bytes: self.role1_smem_bytes,
+            l2_bytes: self.role1_l2_bytes,
+            ..Work::default()
+        }
     }
 }
 
@@ -2634,11 +2629,7 @@ fn gemm_work_slices(
         // gathered) + sfb + flat/partial-quartet sfa via vectorized `v4`/`v2` loads while Warp 6
         // issues hardware 3D TMA `W` (+ 2D TMA `X` when ungathered, + 1D bulk TMA `sfa` when
         // `drain.b_tiled_scales`).
-        let op_work = Work {
-            shared_bytes: acct.role1_smem_bytes,
-            l2_bytes: acct.role1_l2_bytes,
-            ..Work::default()
-        };
+        let op_work = acct.role1_work();
         if let Some(ch) = staged_producer_chain(
             facts,
             programs,
@@ -3422,19 +3413,46 @@ fn tma_ring_service_slices(
         crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) / plan.blackwell_a_mcast_peers()
     };
     let local_b_rows = plan.tile_n / cta_div;
-    let valid_k = if req.kind.is_tgmm() { plan.tile_k } else { plan.tile_k.min(req.k) };
+    let total_k_tiles = if req.kind.is_tgmm() {
+        1u64
+    } else {
+        u64::from(req.k.div_ceil(plan.tile_k).max(1))
+    };
     let placed_row = u64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
-    let valid_placed_row = u64::from(req.dtype.checked_tile_bytes(valid_k)?);
-    let raw_row = |raw: Option<RawOperand>, k_dim: u32, fallback: u64| -> Option<u64> {
+    // Average valid code bytes per row per K-step across the tile's K-loop (keeping full `placed_row`
+    // for hardware TMA destination SMEM bytes while avoiding overbilling partial final K-steps in L2).
+    let valid_placed_row = if req.kind.is_tgmm() {
+        placed_row
+    } else {
+        (u64::from(req.k) * u64::from(req.dtype.element_bits()))
+            .div_ceil(8)
+            .div_ceil(total_k_tiles)
+    };
+    let raw_row_per_step = |raw: Option<RawOperand>, fallback: u64| -> Option<u64> {
         match raw {
-            Some(r) => Some(u64::from(r.row_bytes(k_dim)?)),
+            Some(r) => {
+                if req.kind.is_tgmm() {
+                    Some(u64::from(r.row_bytes(plan.tile_k)?))
+                } else {
+                    let tile_b = u128::from(r.row_bytes(plan.tile_k)?);
+                    let denom = u128::from(plan.tile_k) * u128::from(total_k_tiles);
+                    let avg = tile_b
+                        .saturating_mul(u128::from(req.k))
+                        .div_ceil(denom.max(1));
+                    u64::try_from(avg).ok()
+                }
+            }
             None => Some(fallback),
         }
     };
     let b_raw_row = if req.scale_mode.is_weight_only() {
-        weight_bytes(req.scale_mode, valid_k).ceil() as u64
+        if req.kind.is_tgmm() {
+            weight_bytes(req.scale_mode, plan.tile_k).ceil() as u64
+        } else {
+            (weight_bytes(req.scale_mode, req.k) / (total_k_tiles as f64)).ceil() as u64
+        }
     } else {
-        raw_row(reads.b, valid_k, valid_placed_row)?
+        raw_row_per_step(reads.b, valid_placed_row)?
     };
     let is_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
     let wasa_acct = is_wasa.then(|| was_a_scale_accounting(req, plan, 1, 1, b_tiled_scales));
@@ -3454,7 +3472,7 @@ fn tma_ring_service_slices(
     let mut tma_bytes = 0u64;
     let mut raw_l2_bytes = 0u64;
     for (uses_tma, rows, l2_rows, raw_b) in [
-        (a_tma, u64::from(local_a_rows), valid_a_rows, raw_row(reads.a, valid_k, valid_placed_row)?),
+        (a_tma, u64::from(local_a_rows), valid_a_rows, raw_row_per_step(reads.a, valid_placed_row)?),
         (b_tma, u64::from(local_b_rows), valid_b_rows, b_raw_row),
     ] {
         // Hardware TMA zeroes OOB rows/cols into SMEM without reading them from L2; keep full
@@ -3472,8 +3490,16 @@ fn tma_ring_service_slices(
         tma_bytes = tma_bytes.saturating_add(acct.tma_w_sf_bytes_per_step);
         acct.ring_scale_l2_bytes_per_step
     } else if req.scale_mode.is_block_scaled() {
-        let k_sf = u64::from(valid_k.div_ceil(block_scale_block_size(req.dtype)));
-        valid_a_rows.saturating_add(valid_b_rows).saturating_mul(k_sf)
+        let sf_blk = block_scale_block_size(req.dtype);
+        let k_blks = if req.kind.is_tgmm() {
+            u64::from(plan.tile_k.div_ceil(sf_blk))
+        } else {
+            u64::from(req.k.div_ceil(sf_blk))
+        };
+        valid_a_rows
+            .saturating_add(valid_b_rows)
+            .saturating_mul(k_blks)
+            .div_ceil(total_k_tiles)
     } else {
         0
     };
@@ -15984,7 +16010,7 @@ mod tests {
             // W-scale bytes per M-tile (`128` M-tiles × `64` valid cols × `72` NVFP4 K-blocks),
             // NOT padded `128 * 80` (`128` tile_n × `5 * 16` padded K-blocks).
             let a_lying_n64 = f64::from(narrow_n_req.m) * block_scaled_row_bytes(MmaDType::NvFp4, narrow_n_req.k);
-            let role1_n64 = was_a_role1_work(&narrow_n_req, &narrow_n_plan, 128, 1, false);
+            let role1_n64 = was_a_scale_accounting(&narrow_n_req, &narrow_n_plan, 128, 1, false).role1_work();
             let expected_valid_w_sf = 128.0 * 64.0 * 72.0;
             assert!(
                 (role1_n64.l2_bytes - (a_lying_n64 + expected_valid_w_sf)).abs() < 1e-6,
@@ -16371,8 +16397,8 @@ mod tests {
             )
             .unwrap();
             assert!(wasa_2cta_plan.uses_cta_group_2);
-            let r1_flat = was_a_role1_work(&wasa_2cta_req, &wasa_2cta_plan, 128, 2, false);
-            let r1_tiled = was_a_role1_work(&wasa_2cta_req, &wasa_2cta_plan, 128, 2, true);
+            let r1_flat = was_a_scale_accounting(&wasa_2cta_req, &wasa_2cta_plan, 128, 2, false).role1_work();
+            let r1_tiled = was_a_scale_accounting(&wasa_2cta_req, &wasa_2cta_plan, 128, 2, true).role1_work();
             let k_sf = f64::from(512u32 / 32);
             let exp_x_codes = 2.0 * 4096.0 * 512.0;
             let exp_x_sf = 2.0 * 2.0 * 4096.0 * k_sf;
@@ -16413,7 +16439,7 @@ mod tests {
                 wasa_k160_req, b300, false, GemmReads::NONE, 2,
             )
             .unwrap();
-            let r1_k160_tiled = was_a_role1_work(&wasa_k160_req, &wasa_k160_plan, 128, 2, true);
+            let r1_k160_tiled = was_a_scale_accounting(&wasa_k160_req, &wasa_k160_plan, 128, 2, true).role1_work();
             let exp_k160_x = 2.0 * 4096.0 * 160.0 + 2.0 * 2.0 * 4096.0 * 5.0;
             let exp_k160_partial_w = 128.0 * 512.0 * 1.0;
             assert!(
@@ -16427,6 +16453,13 @@ mod tests {
             let svc_k160_tiled = tma_ring_service_tiled(
                 &wasa_k160_req, &wasa_k160_plan, &b300, GemmReads::NONE, false, true, 148, 1,
             ).unwrap();
+            assert_eq!(
+                svc_k160_flat.raw_l2_bytes,
+                144 * 80 + (32 + 128) * 5 / 2,
+                "MXFP8 K=160 tk=128 (2 steps, 16 X + 128 W valid rows) must average 11,920 B/step L2",
+            );
+            assert_eq!(svc_k160_tiled.raw_l2_bytes, 144 * 80 + (32 * 5 + 512 + 128) / 2);
+            assert_eq!(svc_k160_flat.tma_bytes, 128 * 128, "flat TMA must keep full 128x128 destination box");
             assert_eq!(
                 svc_k160_tiled.tma_bytes - svc_k160_flat.tma_bytes,
                 256,
