@@ -1740,7 +1740,8 @@ impl<'a> Body<'a> {
             self.fold_turns(fold, stage.clone(), (&banks, &sums), 1, 1);
             self.fold_end(fold, stage.clone(), &banks, sums);
         }
-        for (h, (dst, src)) in stage_regs.iter().zip(&self.held).enumerate() {
+        let scalar_held = std::mem::take(&mut self.held);
+        for (h, (dst, src)) in stage_regs.iter().zip(&scalar_held).enumerate() {
             self.set(stage_banks[h], &dst[0], &src[0]);
         }
         if let Some(cache) = &cache {
