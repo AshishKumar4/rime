@@ -724,8 +724,7 @@ impl BufferHandle {
         Box::into_raw(Box::new(Self { buffer, device, memory, element_type, dims, minor_to_major })).cast()
     }
 
-    fn give_token(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
-        let memory = memories[buffer.space() as usize];
+    fn give_token_in_memory(buffer: Buffer, device: *mut PJRT_Device, memory: *mut PJRT_Memory) -> *mut PJRT_Buffer {
         Box::into_raw(Box::new(Self {
             buffer,
             device,
@@ -735,6 +734,23 @@ impl BufferHandle {
             minor_to_major: Vec::new(),
         }))
         .cast()
+    }
+
+    fn give_like(
+        buffer: Buffer,
+        template: &Self,
+        device: *mut PJRT_Device,
+        memory: *mut PJRT_Memory,
+    ) -> *mut PJRT_Buffer {
+        if template.element_type == PJRT_Buffer_Type_TOKEN {
+            Self::give_token_in_memory(buffer, device, memory)
+        } else {
+            Self::give_in_memory(buffer, device, memory)
+        }
+    }
+
+    fn give_token(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
+        Self::give_token_in_memory(buffer, device, memories[buffer.space() as usize])
     }
 
     /// Its handle on `device`, in whichever of `memories` it is in.
@@ -2626,7 +2642,7 @@ functions! {
     fn buffer_donate_with_control_dependency(args: PJRT_Buffer_DonateWithControlDependency_Args) {
         let src: &BufferHandle = behind((*args).buffer)?;
         let (out, dep) = src.buffer.donate_with_control_dependency()?;
-        (*args).out_buffer = BufferHandle::give_in_memory(out, src.device, src.memory);
+        (*args).out_buffer = BufferHandle::give_like(out, src, src.device, src.memory);
         (*args).callback_data = Box::into_raw(Box::new(dep)).cast();
         (*args).dependency_ready_callback = Some(control_dependency_callback);
     }
@@ -2800,12 +2816,14 @@ fn code(code: PJRT_Error_Code) -> Result<Code, Error> {
 fn copy(
     from: &BufferHandle,
     (client, device, space): (&Client, i64, Space),
-    place: (*mut PJRT_Device, [*mut PJRT_Memory; 2]),
+    (dst_device, dst_memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2]),
 ) -> Result<*mut PJRT_Buffer, Error> {
     if !from.buffer.is_of(client) {
         return Err(Error::invalid("a buffer is to be copied to another client"));
     }
-    Ok(BufferHandle::give(from.buffer.copy_to(device, space)?, place))
+    let copied = from.buffer.copy_to(device, space)?;
+    let dst_memory = dst_memories[copied.space() as usize];
+    Ok(BufferHandle::give_like(copied, from, dst_device, dst_memory))
 }
 
 /// XLA's `DeviceAssignmentProto` for one replica of a partition on each of `devices`.

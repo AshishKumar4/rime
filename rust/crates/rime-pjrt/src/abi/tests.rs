@@ -3118,7 +3118,7 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     assert_eq!(run_single_input(loaded, err_buf), Err((PJRT_Error_Code_RESOURCE_EXHAUSTED, err_msg.to_owned())));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: err_buf }));
 
-    // TOKEN CreateErrorBuffer (matching upstream `pjrt_c_api_client.cc`).
+    // TOKEN CreateErrorBuffer preserves TOKEN metadata through CopyToDevice and DonateWithControlDependency.
     let tok_err = get!(Client_CreateErrorBuffer(PJRT_Client_CreateErrorBuffer_Args {
         client,
         error_code: PJRT_Error_Code_INTERNAL,
@@ -3130,9 +3130,32 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     .buffer;
     assert_eq!(get!(Buffer_ElementType(PJRT_Buffer_ElementType_Args { buffer: tok_err })).type_, PJRT_Buffer_Type_TOKEN);
     assert_eq!(get!(Buffer_Dimensions(PJRT_Buffer_Dimensions_Args { buffer: tok_err })).num_dims, 0);
-    let tok_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: tok_err })).event;
+    let dev1 = list(devices.devices, devices.num_devices)[1];
+    let tok_copy = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args { buffer: tok_err, dst_device: dev1 })).dst_buffer;
+    assert_eq!(get!(Buffer_ElementType(PJRT_Buffer_ElementType_Args { buffer: tok_copy })).type_, PJRT_Buffer_Type_TOKEN);
+    let fire_dep = |donated: &PJRT_Buffer_DonateWithControlDependency_Args, code: c_int| {
+        let mut cb = PJRT_Buffer_DonateWithControlDependency_Callback_Args {
+            struct_size: size_of::<PJRT_Buffer_DonateWithControlDependency_Callback_Args>(),
+            callback_data: donated.callback_data,
+            error_code: code,
+            error_message: if code == PJRT_Error_Code_OK { null() } else { err_msg.as_ptr().cast() },
+            error_message_size: if code == PJRT_Error_Code_OK { 0 } else { err_msg.len() },
+        };
+        unsafe { donated.dependency_ready_callback.unwrap()(&raw mut cb) };
+    };
+    let tok_dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
+        buffer: tok_copy,
+    }));
+    assert_eq!(
+        get!(Buffer_ElementType(PJRT_Buffer_ElementType_Args { buffer: tok_dep.out_buffer })).type_,
+        PJRT_Buffer_Type_TOKEN
+    );
+    fire_dep(&tok_dep, PJRT_Error_Code_OK);
+    let tok_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: tok_dep.out_buffer })).event;
     assert_eq!(ask!(Event_Await(PJRT_Event_Await_Args { event: tok_ev })).1.unwrap_err().0, PJRT_Error_Code_INTERNAL);
     get!(Event_Destroy(PJRT_Event_Destroy_Args { event: tok_ev }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: tok_dep.out_buffer }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: tok_copy }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: tok_err }));
 
     // Pre-payload struct_size caller must still succeed.
@@ -3258,16 +3281,6 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
 
     // 3. Buffer_DonateWithControlDependency: non-blocking Execute + ToHostBuffer BEFORE
     //    dependency_ready_callback, plus real Device_PoisonExecution on an in-flight launch_id.
-    let fire_dep = |donated: &PJRT_Buffer_DonateWithControlDependency_Args, code: c_int| {
-        let mut cb = PJRT_Buffer_DonateWithControlDependency_Callback_Args {
-            struct_size: size_of::<PJRT_Buffer_DonateWithControlDependency_Callback_Args>(),
-            callback_data: donated.callback_data,
-            error_code: code,
-            error_message: if code == PJRT_Error_Code_OK { null() } else { err_msg.as_ptr().cast() },
-            error_message_size: if code == PJRT_Error_Code_OK { 0 } else { err_msg.len() },
-        };
-        unsafe { donated.dependency_ready_callback.unwrap()(&raw mut cb) };
-    };
     let src_dep = buffer(client, &[10.0, 20.0, 30.0], &[3], &[]);
     let donated = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
         buffer: src_dep,
@@ -3298,13 +3311,72 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     assert_eq!(values(dep_run_out), vec![11.0, 21.0, 31.0]);
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: dep_run_out }));
 
-    // Device_PoisonExecution poisons the earliest unfinished launch matching `launch_id=42` with payload.
+    // Fulfilling an alias from a pending control-donated buffer preserves host_gated across Execute & CopyTo.
+    let gated_src = buffer(client, &[2.0, 3.0, 4.0], &[3], &[]);
+    let gated_dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
+        buffer: gated_src,
+    }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: gated_src }));
+    let gated_alias = make_alias();
+    assert_eq!(fulfill_without_client(gated_alias.fulfill_alias_buffer_cb, gated_dep.out_buffer), Ok(()));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: gated_dep.out_buffer }));
+    let (ga_out, ga_done) = launch_single_input(loaded, gated_alias.alias_buffer, 0).unwrap();
+    let ga_copy = get!(Buffer_CopyToDevice(PJRT_Buffer_CopyToDevice_Args {
+        buffer: gated_alias.alias_buffer,
+        dst_device: dev1,
+    }))
+    .dst_buffer;
+    let ga_copy_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: ga_copy })).event;
+    assert!(!get!(Event_IsReady(PJRT_Event_IsReady_Args { event: ga_done })).is_ready);
+    assert!(!get!(Event_IsReady(PJRT_Event_IsReady_Args { event: ga_copy_ev })).is_ready);
+    fire_dep(&gated_dep, PJRT_Error_Code_OK);
+    get!(Event_Await(PJRT_Event_Await_Args { event: ga_done }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: ga_done }));
+    get!(Event_Await(PJRT_Event_Await_Args { event: ga_copy_ev }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: ga_copy_ev }));
+    assert_eq!(values(ga_out), vec![3.0, 4.0, 5.0]);
+    assert_eq!(values(ga_copy), vec![2.0, 3.0, 4.0]);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: ga_out }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: ga_copy }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: gated_alias.alias_buffer }));
+
+    // Device_PoisonExecution poisons the earliest unfinished launch matching `launch_id=42` with payload,
+    // without holding the launches lock across re-entrant `Event_OnReady` callbacks.
     let poison_src = buffer(client, &[1.0, 2.0, 3.0], &[3], &[]);
     let poison_dep = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
         buffer: poison_src,
     }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: poison_src }));
     let (poison_out, poison_done) = launch_single_input(loaded, poison_dep.out_buffer, 42).unwrap();
+    let mut reentrant_called = false;
+    struct ReentrantCtx {
+        dev: *mut PJRT_Device,
+        called: *mut bool,
+    }
+    let mut rctx = ReentrantCtx { dev: dev0, called: &raw mut reentrant_called };
+    unsafe extern "C" fn on_poison_reenter(err: *mut PJRT_Error, user: *mut c_void) {
+        let _ = outcome(err);
+        // SAFETY: `user` points to `rctx` on stack until `poison_call` returns.
+        unsafe {
+            let ctx = &*user.cast::<ReentrantCtx>();
+            let msg = "reentrant";
+            let mut args: PJRT_Device_PoisonExecution_Args = std::mem::zeroed();
+            args.struct_size = size_of::<PJRT_Device_PoisonExecution_Args>();
+            args.device = ctx.dev;
+            args.launch_id = 42;
+            args.error_code = PJRT_Error_Code_ABORTED;
+            args.error_message = msg.as_ptr().cast();
+            args.error_message_size = msg.len();
+            assert_eq!(outcome(API.0.Device_PoisonExecution.unwrap()(&raw mut args)), Ok(()));
+            assert!(!args.poisoned);
+            *ctx.called = true;
+        }
+    }
+    get!(Event_OnReady(PJRT_Event_OnReady_Args {
+        event: poison_done,
+        callback: Some(on_poison_reenter),
+        user_arg: (&raw mut rctx).cast(),
+    }));
     let poison_call = |id: i32, with_payload: bool| {
         get!(Device_PoisonExecution(PJRT_Device_PoisonExecution_Args {
             device: dev0,
@@ -3318,6 +3390,7 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
         .poisoned
     };
     assert!(poison_call(42, true));
+    assert!(reentrant_called);
     let poison_out_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: poison_out })).event;
     let (pcode, pmsg, ppayloads) = collect_error_payloads(poison_out_ev);
     assert_eq!(

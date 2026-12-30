@@ -374,16 +374,21 @@ fn is_canonical_row_major_shape_proto(message: &[u8]) -> Result<bool, Error> {
     fields(layout, |number, field| {
         match (number, field) {
             (1, f) => numbers(&f, &mut minor_to_major)?,
-            (6, Field::Bytes(tile)) if !tile.is_empty() => non_canonical = true,
-            (9, Field::Number(v)) if v != 0 => non_canonical = true,
-            (9, Field::Bytes(packed)) if !packed.is_empty() => {
+            // Memory space (8) and default unpadded tail alignment (16 = 0 | 1) are canonical.
+            (8, Field::Number(_)) => {}
+            (16, Field::Number(0 | 1)) => {}
+            (9, Field::Number(0)) => {}
+            (9, Field::Bytes(packed)) => {
                 let mut levels = Vec::new();
                 numbers(&Field::Bytes(packed), &mut levels)?;
                 if levels.iter().any(|&v| v != 0) {
                     non_canonical = true;
                 }
             }
-            _ => {}
+            (6, Field::Bytes(tile)) if tile.is_empty() => {}
+            // Reject packed `element_size_in_bits` (7), padded `tail_padding_alignment_in_elements`
+            // (16 > 1), non-empty `tiles` (6), sparse/non-dense dims, or any other non-default field.
+            _ => non_canonical = true,
         }
         Ok(())
     })?;
@@ -592,5 +597,20 @@ mod tests {
         let mut opts_bad = Vec::new();
         write_bytes_field(&mut opts_bad, 1, &col_major);
         assert_eq!(Options::read(&opts_bad).unwrap_err().code, crate::Code::Unimplemented);
+
+        // Packed `element_size_in_bits` (field 7) and padded `tail_padding_alignment_in_elements` (field 16 > 1)
+        // must be refused as non-canonical caller layouts.
+        for (field_num, val) in [(7u8, 4u64), (16u8, 128u64)] {
+            let mut l = Vec::new();
+            write_packed_varint_field(&mut l, 1, [1, 0]);
+            write_varint_field(&mut l, field_num, val);
+            let mut shape = Vec::new();
+            write_varint_field(&mut shape, 2, 11);
+            write_packed_varint_field(&mut shape, 3, [2, 3]);
+            write_bytes_field(&mut shape, 5, &l);
+            let mut opts = Vec::new();
+            write_bytes_field(&mut opts, 1, &shape);
+            assert_eq!(Options::read(&opts).unwrap_err().code, crate::Code::Unimplemented);
+        }
     }
 }
