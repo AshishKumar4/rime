@@ -3785,11 +3785,21 @@ fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses(
     assert_eq!(add_f32s, 9, "shared BF16 Add must compute once per lane (8 vec + 1 scalar), not twice");
     assert_eq!(bf16x2s, 8, "both 8-wide BF16 outputs must still pack with 4+4 cvt.rn.bf16x2.f32");
     let pack = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect() };
-    let c: Vec<f32> = (0..n as usize).map(|i| ((i % 11) as f32) * 0.5 - 2.0).collect();
-    let out_s = run(&shared_bf16, &[pack(&a), pack(&b), pack(&c)], 0);
-    let want_s0: Vec<u16> = a
+    let mut a_tie = a.clone();
+    let mut b_tie = b.clone();
+    let mut c: Vec<f32> = (0..n as usize).map(|i| ((i % 11) as f32) * 0.5 - 2.0).collect();
+    // Exact BF16 tie cases distinguishing BF16-rounded reuse (`1.0 + 2^-8 -> 1.0`, `* 1.5 -> 1.5`)
+    // from unrounded F32 reuse (`1.00390625 * 1.5 -> 1.5078125`).
+    a_tie[0] = 1.0;
+    b_tie[0] = 2f32.powi(-8);
+    c[0] = 1.5;
+    a_tie[1] = f32::from_bits(0x3f81_0000); // 1.0 + 2^-7 (odd LSB -> rounds up on tie)
+    b_tie[1] = 2f32.powi(-8);
+    c[1] = 1.5;
+    let out_s = run(&shared_bf16, &[pack(&a_tie), pack(&b_tie), pack(&c)], 0);
+    let want_s0: Vec<u16> = a_tie
         .iter()
-        .zip(&b)
+        .zip(&b_tie)
         .map(|(&x, &y)| {
             let x = f32::from_bits(u32::from(f32_to_bf16(x)) << 16);
             let y = f32::from_bits(u32::from(f32_to_bf16(y)) << 16);
@@ -3806,5 +3816,73 @@ fn stores_once_preissues_unconditional_loads_within_budget_and_tracks_node_uses(
         })
         .collect();
     assert_eq!(halves(&out_s[0]), want_s0, "shared BF16 output 0 parity");
-    assert_eq!(halves(&out_s[1]), want_s1, "shared BF16 output 1 parity");
+    assert_eq!(halves(&out_s[1]), want_s1, "shared BF16 output 1 parity (including tie rounding)");
+
+    // 4. `D = 1024` BF16 warp fold + matching `then` fills the entire 16-reg SM103 `FoldCache`
+    //    budget (`4 turns * 8 halves = 32` half-regs). A once-only row store combining `Held` with
+    //    two per-row F32 inputs must NOT opportunistically pre-issue both F32 loads before `ex2`.
+    let (rows, cols) = (8u64, 1024u64);
+    let fold_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+    let then_at = Index::dim(0).times(cols as i64).plus(&Index::dim(2));
+    let fold_part = Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(Ty::F32, 0),
+            Node::Held(0),
+            load(0, fold_at),
+            Node::Convert(Ty::F32, 2),
+            Node::Binary(Binary::Add, 1, 3),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 5),
+            load(1, Index::dim(0)),
+            Node::Unary(Unary::Logistic, 7),
+            load(2, Index::dim(0)),
+            Node::Binary(Binary::Add, 8, 9),
+            Node::Binary(Binary::Add, 1, 10),
+            load(0, then_at.clone()),
+            Node::Convert(Ty::F32, 12),
+            Node::Binary(Binary::Add, 13, 1),
+            Node::Convert(Ty::Bf16, 14),
+        ],
+        fold: Some(Fold { dims: vec![cols], inits: vec![0], next: vec![4], joined: vec![6], then: vec![cols] }),
+        stores: vec![Store::new(0, Index::dim(0), 11), Store::new(1, then_at, 15)],
+    };
+    let fold_loops = Loops {
+        inputs: vec![buffer(Ty::Bf16, rows * cols), buffer(Ty::F32, rows), buffer(Ty::F32, rows)],
+        outputs: vec![buffer(Ty::F32, rows), buffer(Ty::Bf16, rows * cols)],
+        parts: vec![fold_part],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let kf = emit_with_facts(&fold_loops, sm103a).expect("emit D=1024 FoldCache + once-only store");
+    let f_stmts = kf.module.kernels[0].body.stmts().expect("parse FoldCache PTX");
+    let once_ex2 = f_stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::Ex2F32, .. }, .. }))
+        .expect("once-only logistic ex2");
+    let once_store = f_stmts[once_ex2..]
+        .iter()
+        .position(|s| {
+            matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, ty: PtxType::B32, src, .. }, .. }
+                    if src.len() == 1
+            )
+        })
+        .map(|rel| once_ex2 + rel)
+        .expect("once-only scalar F32 store");
+    let once_f32_loads_after_ex2 = f_stmts[once_ex2..once_store]
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. }, .. }
+                    if dst.len() == 1
+            )
+        })
+        .count();
+    assert_eq!(
+        once_f32_loads_after_ex2, 1,
+        "full 16-reg FoldCache must leave once-only second F32 load deferred between ex2 and out0 store"
+    );
 }

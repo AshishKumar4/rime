@@ -455,7 +455,7 @@ fn fold_reg_budget(facts: &NvidiaTargetFacts) -> u64 {
 /// Live 16-bit half-register equivalents occupied by one loaded element of `ty` in `Body::load`:
 /// `Bf16`/`F16` stay packed in `Bank::B16` (1 half-reg), 64-bit values take 2 32-bit regs
 /// (4 half-regs), and all other types unpack into 1 32-bit/predicate register (2 half-regs).
-const fn live_half_regs(ty: Ty) -> u64 {
+pub(super) const fn live_half_regs(ty: Ty) -> u64 {
     match ty {
         Ty::Bf16 | Ty::F16 => 1,
         Ty::S64 | Ty::U64 | Ty::F64 => 4,
@@ -537,6 +537,7 @@ struct FoldCache {
     recording: bool,
     preissue_fold: bool,
     preissue_then: bool,
+    cached_half_regs: u64,
     allowed: HashSet<(usize, Index)>,
     regs: HashMap<(u64, usize, Index, u64), String>,
 }
@@ -1265,6 +1266,7 @@ impl<'a> Body<'a> {
             recording: true,
             preissue_fold,
             preissue_then,
+            cached_half_regs,
             allowed,
             regs: HashMap::new(),
         })
@@ -1342,7 +1344,7 @@ impl<'a> Body<'a> {
         self.known.pop();
     }
 
-    fn emit_stores_once(&mut self, turns: &[bool], count: u64) {
+    fn emit_stores_once(&mut self, turns: &[bool], count: u64, live_cached_half_regs: u64) {
         if turns.iter().all(|&t| t) {
             return;
         }
@@ -1353,7 +1355,7 @@ impl<'a> Body<'a> {
             let first = self.out.op(Bank::Pred, if self.wide { "setp.eq.u64" } else { "setp.eq.u32" }, &[&lane, "0"]);
             self.out.put(format!("@!{first} bra {once};"));
         }
-        self.stores_once(turns, count);
+        self.stores_once(turns, count, live_cached_half_regs);
         self.out.put(format!("{once}:"));
         // What only the first thread of the warp worked out, the others have not.
         if self.warp.is_some() {
@@ -1379,8 +1381,14 @@ impl<'a> Body<'a> {
         let part = self.part;
         // Of those that store at each turn after the fold, the threads of a warp that shares it take every 32nd.
         let turns: Vec<bool> = part.stores.iter().map(|store| self.turns(store)).collect();
-        self.emit_stores_once(&turns, count);
-        if turns.contains(&true) {
+        let has_turns = turns.contains(&true);
+        let live_cached_half_regs = if has_turns {
+            fold_cache.as_ref().map_or(0, |cache| cache.cached_half_regs)
+        } else {
+            0
+        };
+        self.emit_stores_once(&turns, count, live_cached_half_regs);
+        if has_turns {
             self.after_fold(&turns, count, fold_cache);
         }
     }
@@ -1607,12 +1615,14 @@ impl<'a> Body<'a> {
     }
 
     /// The stores that are once for each of `count` steps, those that are not of `turns`.
-    pub(super) fn stores_once(&mut self, turns: &[bool], count: u64) {
+    /// `live_cached_half_regs` accounts for registers already held live across this block
+    /// (`FoldCache` awaiting `after_fold` or tiled transpose SMEM-seeded loads).
+    pub(super) fn stores_once(&mut self, turns: &[bool], count: u64, live_cached_half_regs: u64) {
         let part = self.part;
         // 1. Mandatory preloads: every `in_place` input must be read before any store writes.
         let in_place = |input: usize| self.loops.in_place.iter().any(|&(_, updated)| updated == input);
         let mut preloaded = vec![false; part.nodes.len()];
-        let mut used_half_regs = 0u64;
+        let mut used_half_regs = live_cached_half_regs;
         let old: Vec<usize> = part
             .nodes
             .iter()
