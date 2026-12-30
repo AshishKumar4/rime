@@ -5909,6 +5909,16 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 32, true))),
             ("rec_s4_chunk_bwd_wy_key_f32_dk128_dv128",
              emit_recurrence_chunk_bwd_wy_key_ptx(f32_linear(ChunkBwdWyKey, false, 128, 128, false))),
+            ("rec_s4_chunk_bwd_wy_key_step_decay_bf16",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..tabled(ChunkBwdWyKey, false) })),
+            ("rec_s4_chunk_bwd_wy_key_step_decay_before",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..reading_out(before, ChunkBwdWyKey) })),
+            ("rec_s4_chunk_bwd_wy_key_step_decay_f32_dk256",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 256, 64, false) })),
+            ("rec_s4_chunk_bwd_wy_key_step_decay_f32_dk128_dv32",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 128, 32, false) })),
+            ("rec_s4_chunk_bwd_wy_key_step_decay_f32_acc_dk256",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { step_decay: true, ..f32_linear(ChunkBwdWyKey, false, 256, 64, true) })),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
@@ -5934,6 +5944,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_wu_bwd_table_pkd", by_key(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_wu_bwd_dense_pkd", ChunkRecurrenceBwdSpec { requested_chunks: 0, ..by_key(tabled(ChunkIntra, false)) }),
             ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_wu_bwd_step_decay", ChunkRecurrenceBwdSpec { step_decay: true, ..tabled(ChunkIntra, false) }),
             ("rec_s4_chunk_wu_bwd_dv32", narrow_v(tabled(ChunkIntra, false))),
         ]
         .into_iter()

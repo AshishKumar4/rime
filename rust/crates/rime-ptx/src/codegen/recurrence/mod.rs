@@ -1861,20 +1861,11 @@ mod tests {
                     requested_value_block: vq_c as u32,
                 };
                 let dqdh_spec = ChunkRecurrenceBwdSpec {
-                    target_sm: sm,
-                    io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
-                    reads: false,
                     slots: ChunkSlots { entries: documents as u32, turns: frames.pairs as u32,
                                         ..ChunkSlots::of(given as u32, held as u32) },
-                    gated: false,
-                    readout: ChunkReadout::After,
-                    token_tape: false,
-                    score_tape: false, key_tape: false, query_tape: false,
-                    wide: false,
-                    own: false,
-                    req: dqdh_req,
+                    ..ChunkRecurrenceBwdSpec::plain(sm, ReductionIoDType::Bf16, dqdh_req)
                 };
                 let k1 = emit_recurrence_chunk_bwd_dq_dh_ptx(dqdh_spec).unwrap();
                 // The entering state's gradient, a forked call's given memories' (each slot's block over 7.0,
@@ -2745,10 +2736,8 @@ mod tests {
         {
             let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
             let base_req = mk_bwd_req(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerKeyDim, 128, 64, 64, 32);
-            let base_spec = |req: RecurrencePlanRequest| ChunkRecurrenceBwdSpec {
-                target_sm: TargetSm::Sm90a, io_dtype: ReductionIoDType::Bf16, requested_key_heads: 0,
-                requested_chunks: 0, reads: false, slots: ChunkSlots::NONE, gated: false,
-                readout: ChunkReadout::After, token_tape: false, score_tape: false, key_tape: false, query_tape: false, wide: false, own: false, req,
+            let base_spec = |req: RecurrencePlanRequest| {
+                ChunkRecurrenceBwdSpec::plain(TargetSm::Sm90a, ReductionIoDType::Bf16, req)
             };
             for decay in [DecayKind::PerKeyDim, DecayKind::PerHead] {
                 let req = RecurrencePlanRequest { decay, ..base_req };
