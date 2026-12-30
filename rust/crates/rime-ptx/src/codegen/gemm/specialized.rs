@@ -2511,26 +2511,53 @@ pub fn plan_batched_gemm_with_facts(
     ))
 }
 
-/// Thread-block geometry `(vec4, threads, col_threads, row_threads)` for the ordered Split-K
-/// batched finish kernel (`build_batched_finish`).
+/// Exact grid/block geometry `(vec4, col_blocks, threads, col_threads, row_threads, col_loop)`
+/// for the ordered Split-K batched finish kernel (`build_batched_finish`).
+///
+/// `grid.z = batch` and `grid.y = m / row_threads` (exact power-of-2 divisor of `m`) eliminate
+/// symbolic CTA bounds guards. When `work_cols` divides cleanly by `col_threads`, `grid.x =
+/// work_cols / col_threads` also needs no guard; otherwise `grid.x = 1` so column bounds depend
+/// solely on concrete `%tid.x` (`machine/affine`).
 fn batched_finish_geometry(
     spec: BatchedGemmSpec,
     facts: NvidiaTargetFacts,
-) -> (bool, u32, u32, u32) {
+) -> (bool, u32, u32, u32, u32, bool) {
     let vec4 = spec.n.is_multiple_of(4);
     let work_cols = if vec4 { spec.n / 4 } else { spec.n };
-    let col_threads = work_cols.next_power_of_two().min(256);
     let total_items = u64::from(spec.batch)
         .saturating_mul(u64::from(spec.m))
         .saturating_mul(u64::from(work_cols));
     let target_threads = if total_items >= u64::from(facts.multiprocessors).saturating_mul(128) {
-        128
+        128u32
     } else {
-        64
+        64u32
     };
-    let threads = col_threads.max(target_threads).min(256);
-    let row_threads = (threads / col_threads).max(1);
-    (vec4, threads, col_threads, row_threads)
+    let max_threads = facts.max_threads_per_block.min(256);
+    let (col_blocks, mut col_threads, col_loop) = if work_cols <= max_threads {
+        (1, work_cols.next_power_of_two().min(max_threads), false)
+    } else {
+        let tz = work_cols.trailing_zeros();
+        let exact_ct = (1u32 << tz.min(max_threads.trailing_zeros())).min(max_threads);
+        if exact_ct >= 32 {
+            let blocks = work_cols / exact_ct;
+            if blocks <= crate::codegen::abi::CUDA_MAX_GRID_X {
+                (blocks, exact_ct, false)
+            } else {
+                (1, max_threads, true)
+            }
+        } else {
+            (1, max_threads, true)
+        }
+    };
+    let max_r = (target_threads / col_threads).max(1).min(max_threads / col_threads);
+    let row_threads = 1u32 << spec.m.trailing_zeros().min(max_r.trailing_zeros());
+    if col_threads * row_threads < 32 {
+        // Only reachable when `col_blocks == 1` and `work_cols < 32`: widen `col_threads` to fill
+        // one warp while keeping `grid.x = 1` so the column tail check stays thread-only.
+        col_threads = 32 / row_threads;
+    }
+    let threads = col_threads * row_threads;
+    (vec4, col_blocks, threads, col_threads, row_threads, col_loop)
 }
 
 /// Plans a deterministic 2-launch ordered partial-plane `SplitPair` for Blackwell Split-K 3D
@@ -2703,8 +2730,8 @@ pub fn plan_batched_gemm_pair_with_facts(
 
     // Launch 2 (`finish`): reduces `[B, splits, M, N]` in ascending `0..splits` order and rounds
     // once to `spec.output_dtype` (`F32`/`Bf16`/`F16`).
-    let (vec4, finish_threads, col_threads, row_threads) = batched_finish_geometry(spec, facts);
-    let work_cols = if vec4 { spec.n / 4 } else { spec.n };
+    let (vec4, col_blocks, finish_threads, col_threads, row_threads, col_loop) =
+        batched_finish_geometry(spec, facts);
     let finish_isa = legalize_gemm_aux_request(
         IsaRequest {
             target_sm: spec.target_sm,
@@ -2729,12 +2756,14 @@ pub fn plan_batched_gemm_pair_with_facts(
         spec.output_dtype,
     )?;
     let finish_key = format!(
-        "rime_bgemm_finish_{}_{}_sp{}_t{}_c{}_{}",
+        "rime_bgemm_finish_{}_{}_sp{}_gx{}_t{}_c{}{}_{}",
         spec.output_dtype.tag(),
         if vec4 { "v4" } else { "s1" },
         plan.splits,
+        col_blocks,
         finish_threads,
         col_threads,
+        if col_loop { "_cl" } else { "" },
         arch,
     );
     let finish_name = crate::codegen::ir::kernel_symbol(
@@ -2744,7 +2773,6 @@ pub fn plan_batched_gemm_pair_with_facts(
     let finish_params = vec![
         PtxParam { name: "p_sums".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
         PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
         PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
         PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
     ];
@@ -2754,12 +2782,10 @@ pub fn plan_batched_gemm_pair_with_facts(
             FormalParamRole::DeviceRet(0),
             FormalParamRole::ScalarU32,
             FormalParamRole::ScalarU32,
-            FormalParamRole::ScalarU32,
         ],
         scalar_rules: vec![
             ScalarParamRule::Any,
             ScalarParamRule::Any,
-            ScalarParamRule::Fixed(spec.batch),
             ScalarParamRule::Fixed(spec.m),
             ScalarParamRule::Fixed(spec.n),
         ],
@@ -2776,8 +2802,8 @@ pub fn plan_batched_gemm_pair_with_facts(
         required_block: [finish_threads, 1, 1],
         required_cluster: [1, 1, 1],
         grid_rules: [
-            GridDimRule::Fixed(work_cols.div_ceil(col_threads)),
-            GridDimRule::Fixed(spec.m.div_ceil(row_threads)),
+            GridDimRule::Fixed(col_blocks),
+            GridDimRule::Fixed(spec.m / row_threads),
             GridDimRule::Fixed(spec.batch),
         ],
         smem_bytes: 0,
@@ -2844,14 +2870,12 @@ pub fn emit_batched_gemm_pair_with_facts(
         sums_kernel,
         sums.formal_abi,
     )?;
-    let (vec4, finish_threads, col_threads, row_threads) = batched_finish_geometry(spec, facts);
+    let (vec4, col_blocks, finish_threads, col_threads, row_threads, col_loop) =
+        batched_finish_geometry(spec, facts);
     let finish_kernel = build_batched_finish(
         spec,
         plan.splits,
-        vec4,
-        finish_threads,
-        col_threads,
-        row_threads,
+        (vec4, col_blocks, finish_threads, col_threads, row_threads, col_loop),
         finish.kernel_name,
         finish.params,
     );
@@ -3054,14 +3078,14 @@ fn emit_batched_common_prologue(
 fn build_batched_finish(
     spec: BatchedGemmSpec,
     splits: u32,
-    vec4: bool,
-    threads: u32,
-    col_threads: u32,
-    row_threads: u32,
+    (vec4, col_blocks, threads, col_threads, row_threads, col_loop): (bool, u32, u32, u32, u32, bool),
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
     let out_shift = spec.output_dtype.element_bytes().trailing_zeros();
+    let work_cols = if vec4 { spec.n / 4 } else { spec.n };
+    let col_exact = !col_loop && col_blocks.saturating_mul(col_threads) == work_cols;
+    let has_col_guard = !col_exact || col_loop;
     let use_loop = splits > 32;
     let mut body = Vec::with_capacity(64);
     body.push("// Stage 5.4 Ordered Partial-Plane Batched GEMM Finish (strict 0..splits FP32 sum)".into());
@@ -3069,46 +3093,60 @@ fn build_batched_finish(
     body.push("cvta.to.global.u64 %rd_sums, %rd_sums;".into());
     body.push("ld.param.u64 %rd_out, [p_out];".into());
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    body.push("ld.param.u32 %r_B, [p_batch];".into());
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("mov.u32 %r_b, %ctaid.z;".into());
-    body.push("setp.ge.u32 %p_oob, %r_b, %r_B;".into());
-    body.push("@%p_oob bra L_EXIT;".into());
-    body.push("mov.u32 %r_cx, %ctaid.x;".into());
     body.push("mov.u32 %r_cy, %ctaid.y;".into());
-    if col_threads == 1 {
-        body.push("mov.u32 %r_col, %r_cx;".into());
-        body.push(format!("mad.lo.u32 %r_row, %r_cy, {row_threads}, %r_tid;"));
+    if col_blocks > 1 {
+        body.push("mov.u32 %r_cx, %ctaid.x;".into());
+        if row_threads == 1 {
+            body.push(format!("mad.lo.u32 %r_col, %r_cx, {col_threads}, %r_tid;"));
+            body.push("mov.u32 %r_row, %r_cy;".into());
+        } else {
+            body.push(format!("and.b32 %r_lc, %r_tid, {};", col_threads - 1));
+            body.push(format!("shr.u32 %r_lr, %r_tid, {};", col_threads.trailing_zeros()));
+            body.push(format!("mad.lo.u32 %r_col, %r_cx, {col_threads}, %r_lc;"));
+            body.push(format!("mad.lo.u32 %r_row, %r_cy, {row_threads}, %r_lr;"));
+        }
     } else if row_threads == 1 {
-        body.push(format!("mad.lo.u32 %r_col, %r_cx, {col_threads}, %r_tid;"));
+        body.push("mov.u32 %r_col, %r_tid;".into());
         body.push("mov.u32 %r_row, %r_cy;".into());
     } else {
-        body.push(format!("and.b32 %r_lc, %r_tid, {};", col_threads - 1));
+        body.push(format!("and.b32 %r_col, %r_tid, {};", col_threads - 1));
         body.push(format!("shr.u32 %r_lr, %r_tid, {};", col_threads.trailing_zeros()));
-        body.push(format!("mad.lo.u32 %r_col, %r_cx, {col_threads}, %r_lc;"));
         body.push(format!("mad.lo.u32 %r_row, %r_cy, {row_threads}, %r_lr;"));
     }
     if vec4 {
         body.push("shl.b32 %r_col, %r_col, 2;".into());
     }
-    body.push("setp.ge.u32 %p_oob, %r_col, %r_N;".into());
-    body.push("@%p_oob bra L_EXIT;".into());
-    body.push("setp.ge.u32 %p_oob, %r_row, %r_M;".into());
-    body.push("@%p_oob bra L_EXIT;".into());
 
     body.push("mul.wide.u32 %rd_plane_elems, %r_M, %r_N;".into());
     body.push("shl.b64 %rd_plane_stride, %rd_plane_elems, 2;".into());
-    body.push("mul.wide.u32 %rd_in_plane, %r_row, %r_N;".into());
-    body.push("cvt.u64.u32 %rd_tmp, %r_col;".into());
-    body.push("add.u64 %rd_in_plane, %rd_in_plane, %rd_tmp;".into());
     body.push(format!("mul.lo.u32 %r_tmp, %r_b, {splits};"));
     body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
     body.push("mul.lo.u64 %rd_off, %rd_off, %rd_plane_stride;".into());
+    body.push("add.u64 %rd_sums, %rd_sums, %rd_off;".into());
+    body.push("cvt.u64.u32 %rd_off, %r_b;".into());
+    body.push("mul.lo.u64 %rd_off, %rd_off, %rd_plane_elems;".into());
+    if out_shift > 0 {
+        body.push(format!("shl.b64 %rd_off, %rd_off, {out_shift};"));
+    }
+    body.push("add.u64 %rd_out, %rd_out, %rd_off;".into());
+    body.push("mul.wide.u32 %rd_row_off, %r_row, %r_N;".into());
+
+    if col_loop {
+        body.push("L_COL:".into());
+    }
+    if has_col_guard {
+        body.push("setp.ge.u32 %p_oob, %r_col, %r_N;".into());
+        body.push("@%p_oob bra L_EXIT;".into());
+    }
+
+    body.push("cvt.u64.u32 %rd_tmp, %r_col;".into());
+    body.push("add.u64 %rd_in_plane, %rd_row_off, %rd_tmp;".into());
     body.push("shl.b64 %rd_tmp, %rd_in_plane, 2;".into());
-    body.push("add.u64 %rd_ptr, %rd_sums, %rd_off;".into());
-    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_tmp;".into());
+    body.push("add.u64 %rd_ptr, %rd_sums, %rd_tmp;".into());
 
     // Straight-line unrolled ascending `0..splits` reduction for `splits <= 32` for max load ILP
     // and zero loop overhead; bottom-tested `L_SP` loop for wider splits.
@@ -3164,54 +3202,63 @@ fn build_batched_finish(
         }
     }
 
-    body.push("cvt.u64.u32 %rd_off, %r_b;".into());
-    body.push("mul.lo.u64 %rd_off, %rd_off, %rd_plane_elems;".into());
-    body.push("add.u64 %rd_off, %rd_off, %rd_in_plane;".into());
     if out_shift > 0 {
-        body.push(format!("shl.b64 %rd_off, %rd_off, {out_shift};"));
+        body.push(format!("shl.b64 %rd_off, %rd_in_plane, {out_shift};"));
+        body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
+    } else {
+        body.push("add.u64 %rd_ptr, %rd_out, %rd_in_plane;".into());
     }
-    body.push("add.u64 %rd_out, %rd_out, %rd_off;".into());
 
     if vec4 {
         match spec.output_dtype {
             GemmOutputDType::F32 => {
-                body.push("st.global.v4.f32 [%rd_out], {%f0, %f1, %f2, %f3};".into());
+                body.push("st.global.v4.f32 [%rd_ptr], {%f0, %f1, %f2, %f3};".into());
             }
             GemmOutputDType::Bf16 => {
                 body.push("cvt.rn.bf16x2.f32 %b_vp0, %f1, %f0;".into());
                 body.push("cvt.rn.bf16x2.f32 %b_vp1, %f3, %f2;".into());
-                body.push("st.global.v2.b32 [%rd_out], {%b_vp0, %b_vp1};".into());
+                body.push("st.global.v2.b32 [%rd_ptr], {%b_vp0, %b_vp1};".into());
             }
             GemmOutputDType::F16 => {
                 body.push("cvt.rn.f16x2.f32 %b_vp0, %f1, %f0;".into());
                 body.push("cvt.rn.f16x2.f32 %b_vp1, %f3, %f2;".into());
-                body.push("st.global.v2.b32 [%rd_out], {%b_vp0, %b_vp1};".into());
+                body.push("st.global.v2.b32 [%rd_ptr], {%b_vp0, %b_vp1};".into());
             }
             _ => unreachable!("batched finish admits only F32/Bf16/F16"),
         }
     } else {
         match spec.output_dtype {
             GemmOutputDType::F32 => {
-                body.push("st.global.f32 [%rd_out], %f0;".into());
+                body.push("st.global.f32 [%rd_ptr], %f0;".into());
             }
             GemmOutputDType::Bf16 => {
                 body.push("cvt.rn.bf16.f32 %h0, %f0;".into());
-                body.push("st.global.b16 [%rd_out], %h0;".into());
+                body.push("st.global.b16 [%rd_ptr], %h0;".into());
             }
             GemmOutputDType::F16 => {
                 body.push("cvt.rn.f16.f32 %h0, %f0;".into());
-                body.push("st.global.b16 [%rd_out], %h0;".into());
+                body.push("st.global.b16 [%rd_ptr], %h0;".into());
             }
             _ => unreachable!("batched finish admits only F32/Bf16/F16"),
         }
     }
-    body.push("L_EXIT:".into());
+    if col_loop {
+        let col_step = if vec4 { col_threads * 4 } else { col_threads };
+        body.push(format!("add.u32 %r_col, %r_col, {col_step};"));
+        body.push("bra L_COL;".into());
+    }
+    if has_col_guard {
+        body.push("L_EXIT:".into());
+    }
     body.push("ret;".into());
 
-    let mut preds: Vec<String> = vec!["%p_oob".into()];
+    let mut preds: Vec<String> = Vec::new();
+    if has_col_guard {
+        preds.push("%p_oob".into());
+    }
     let mut u32s: Vec<String> = [
-        "%r_B", "%r_M", "%r_N", "%r_tid", "%r_b", "%r_lc", "%r_lr", "%r_cx", "%r_cy", "%r_col",
-        "%r_row", "%r_tmp",
+        "%r_M", "%r_N", "%r_tid", "%r_b", "%r_lc", "%r_lr", "%r_cx", "%r_cy", "%r_col", "%r_row",
+        "%r_tmp",
     ]
     .into_iter()
     .map(String::from)
@@ -3220,6 +3267,33 @@ fn build_batched_finish(
         preds.push("%p_sp".into());
         u32s.push("%r_sp".into());
     }
+    let mut reg_decls = Vec::new();
+    if !preds.is_empty() {
+        reg_decls.push(PtxRegDecl::Named { ty: PtxType::Pred, names: preds });
+    }
+    reg_decls.extend([
+        PtxRegDecl::named(PtxType::B16, &["%h0"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1"]),
+        PtxRegDecl::Named { ty: PtxType::U32, names: u32s },
+        PtxRegDecl::named(
+            PtxType::U64,
+            &[
+                "%rd_sums",
+                "%rd_out",
+                "%rd_plane_elems",
+                "%rd_plane_stride",
+                "%rd_row_off",
+                "%rd_in_plane",
+                "%rd_tmp",
+                "%rd_off",
+                "%rd_ptr",
+            ],
+        ),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &["%f0", "%f1", "%f2", "%f3", "%f_v0", "%f_v1", "%f_v2", "%f_v3"],
+        ),
+    ]);
     PtxKernel {
         name: kernel_name,
         params,
@@ -3230,29 +3304,7 @@ fn build_batched_finish(
             reqnctapercluster: None,
         },
         extern_shared_sym: None,
-        reg_decls: vec![
-            PtxRegDecl::Named { ty: PtxType::Pred, names: preds },
-            PtxRegDecl::named(PtxType::B16, &["%h0"]),
-            PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1"]),
-            PtxRegDecl::Named { ty: PtxType::U32, names: u32s },
-            PtxRegDecl::named(
-                PtxType::U64,
-                &[
-                    "%rd_sums",
-                    "%rd_out",
-                    "%rd_plane_elems",
-                    "%rd_plane_stride",
-                    "%rd_in_plane",
-                    "%rd_tmp",
-                    "%rd_off",
-                    "%rd_ptr",
-                ],
-            ),
-            PtxRegDecl::named(
-                PtxType::F32,
-                &["%f0", "%f1", "%f2", "%f3", "%f_v0", "%f_v1", "%f_v2", "%f_v3"],
-            ),
-        ],
+        reg_decls,
         body: body.into(),
     }
 }
@@ -4798,8 +4850,11 @@ mod tests {
             assert_eq!(finish_grid[2], batch as u32);
 
             let (ta, tb) = (&pair.sums.formal_abi.tma_expectations[0], &pair.sums.formal_abi.tma_expectations[1]);
-            // Fill scratch with sentinel bytes to prove zero_scratch=false overwrites every element.
-            let sentinel_scratch = vec![0xA5u8; pair.scratch_bytes as usize];
+            // Poison scratch with qNaN to prove `zero_scratch = false` overwrites every element.
+            let nan_bytes = f32::NAN.to_le_bytes();
+            let sentinel_scratch: Vec<u8> = (0..(pair.scratch_bytes as usize) / 4)
+                .flat_map(|_| nan_bytes)
+                .collect();
             let sums_params = [
                 ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: m as u32, cols: k as u32, box_rows: ta.box_dim[1], box_cols: ta.box_dim[0], elem_bytes: 2 }), ta.swizzle)),
                 ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: n as u32, cols: k as u32, box_rows: tb.box_dim[1], box_cols: tb.box_dim[0], elem_bytes: 2 }), tb.swizzle)),
@@ -4821,7 +4876,6 @@ mod tests {
             let finish_params = [
                 ("p_sums", ParamVal::Buf(0)),
                 ("p_out", ParamVal::Buf(1)),
-                ("p_batch", ParamVal::U32(batch as u32)),
                 ("p_m", ParamVal::U32(m as u32)),
                 ("p_n", ParamVal::U32(n as u32)),
             ];
@@ -4860,6 +4914,83 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+
+        // Exercise >32-split looped `L_SP` finish (both exact `vec4` 64x64 and odd/unaligned scalar
+        // 63x62 with thread-only tail guard) plus strided `col_loop` (`N=1030`), certifying both
+        // launches through `machine/affine` and validating exact ascending `0..splits` reduction.
+        for &(m, n, k, expect_gt_32) in &[(64usize, 64usize, 20_480usize, true), (63, 62, 20_480, true), (65, 1030, 512, false)] {
+            let spec = BatchedGemmSpec {
+                target_sm: sm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                batch: 1,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                a_km: false,
+                b_kn: false,
+                accumulate: false,
+                uses_pdl: false,
+                accurate: false,
+                deterministic: true,
+            };
+            let planned = plan_batched_gemm_pair_with_facts(spec, facts).unwrap().unwrap();
+            let splits = planned.sums.launch_plan.unwrap().splits as usize;
+            if expect_gt_32 {
+                assert!(splits > 32, "{m}x{n}x{k} must exercise >32-split loop, got splits={splits}");
+            } else {
+                assert!(splits > 1, "{m}x{n}x{k} must split K, got splits={splits}");
+            }
+            let pair = emit_batched_gemm_pair_with_facts(spec, facts).unwrap().unwrap();
+            let ops = [
+                BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [1, m as u64, k as u64, 1, 1] },
+                BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [1, n as u64, k as u64, 1, 1] },
+            ];
+            let rets = [BufferContract { dtype: BufferDType::F32, rank: 3, dims: [1, m as u64, n as u64, 1, 1] }];
+            let finish_grid = pair.finish.formal_abi.eval_launch(sm, &ops, &rets, &[], None).unwrap().grid();
+            // Verify finish kernel reduces synthetic partial planes in exact ascending `0..splits` order.
+            let mut sums_buf = vec![0u8; splits * m * n * 4];
+            let mut expected = vec![0.0f32; m * n];
+            for sp in 0..splits {
+                for r in 0..m {
+                    for c in 0..n {
+                        let v = if sp == 0 {
+                            16_777_216.0f32
+                        } else {
+                            (((sp * 7 + r * 3 + c * 5) % 11) as f32 - 5.0) * 0.25
+                        };
+                        let idx = (sp * m + r) * n + c;
+                        sums_buf[idx * 4..(idx + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                        expected[r * n + c] += v;
+                    }
+                }
+            }
+            let finish_params = [
+                ("p_sums", ParamVal::Buf(0)),
+                ("p_out", ParamVal::Buf(1)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+            ];
+            let res = run_ptx_grid_3d(
+                &pair.finish.ptx_text,
+                finish_grid,
+                pair.finish.threads_per_block,
+                pair.finish.smem_bytes,
+                &finish_params,
+                vec![sums_buf, vec![0u8; m * n * 4]],
+            );
+            let got = read_f32s(&res.buffers[1]);
+            for idx in 0..m * n {
+                assert_eq!(
+                    got[idx].to_bits(),
+                    expected[idx].to_bits(),
+                    "finish exact ascending sum mismatch on {m}x{n} splits={splits} at {idx}: {} vs {}",
+                    got[idx],
+                    expected[idx]
+                );
             }
         }
     }
