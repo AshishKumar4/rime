@@ -35,7 +35,8 @@ use crate::codegen::gemm::epilogue::{
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
     NMinorB, StageLayout, emit_mma_sync_quad, emit_mma_sync_row_swizzle,
     emit_mma_sync_smem_atomic_reduce_f32, emit_stage_rowmajor_tile_to_smem,
-    emit_step_scale_column, emit_step_scale_row, mma_sync_row_swizzle, reg_quad,
+    emit_step_scale_column, emit_step_scale_row, mma_sync_row_swizzle,
+    mma_sync_smem_atomic_reduce_chunk, reg_quad,
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, legalize_gemm_aux_request,
     legalize_gemm_isa_request, smem_offset_expr, step_scale_registers, step_scale_row,
     validate_gemm_round_pre_act,
@@ -6316,19 +6317,13 @@ fn build_tgmm_mma_sync(
         body.push("add.u64 %rd_b_col_s, %rd_b_col_all, %rd_ep_off;".into());
     }
     let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
-    // Coalesced warp-local SMEM staging for Ampere/Ada/SM120 Split-K TGMM `red.global.add.f32`:
-    // stages each `16 × chunk_n` (`chunk_n ∈ {16, 32}`) F32 slice through retired mainloop SMEM
-    // using XOR-swizzled 8B `st.shared.v2.f32` and rereads consecutive columns per warp so every
-    // `red.global.add.f32` hits full 32-byte L2 cache sectors instead of scattered 8-row fragments.
-    let ep_chunk_n = warp_n.min(32);
-    let ep_warp_bytes = 16 * ep_chunk_n * 4;
-    let smem_split_ep = splits > 1
-        && hooked.is_none()
-        && !spec.epilogue_scales.has_input_scales()
-        && matches!(ep_chunk_n, 16 | 32)
-        && warp_n.is_multiple_of(ep_chunk_n)
-        && (threads_per_block / 32).saturating_mul(ep_warp_bytes) <= plan.smem_bytes;
-    if smem_split_ep {
+    if let Some(ep_chunk_n) = mma_sync_smem_atomic_reduce_chunk(
+        req,
+        plan,
+        hooked.is_some(),
+        spec.epilogue_scales.has_input_scales(),
+        false,
+    ) {
         emit_mma_sync_smem_atomic_reduce_f32(
             &mut body,
             (warp_m, warp_n, m_atoms, n_atoms, ep_chunk_n),

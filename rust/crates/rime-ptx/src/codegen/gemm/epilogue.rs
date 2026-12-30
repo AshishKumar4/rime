@@ -2771,6 +2771,56 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
     }
 }
 
+/// Shared eligibility and chunk width (`Some(ep_chunk_n ∈ {16, 32})`) for Ampere/Ada/SM120
+/// coalesced warp-local SMEM staging of `mma.sync` Split-K `red.global.add.f32`
+/// (`emit_mma_sync_smem_atomic_reduce_f32`), shared across `persistent.rs`, `grouped.rs`, and
+/// `cost.rs` so emission and pricing never drift.
+pub(crate) fn mma_sync_smem_atomic_reduce_chunk(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    has_hook: bool,
+    has_input_scales: bool,
+    ordered_planes: bool,
+) -> Option<u32> {
+    if !matches!(
+        plan.exec_family(),
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+    ) || plan.splits <= 1
+        || ordered_planes
+        || has_hook
+        || has_input_scales
+        || !matches!(req.output_dtype, GemmOutputDType::F32)
+    {
+        return None;
+    }
+    let (warps, warp_n) = if req.kind.is_tgmm() {
+        (plan.threads_per_block / 32, (plan.tile_n / 2).max(8))
+    } else if req.kind.is_dense()
+        && !plan.uses_tma
+        && !req.accumulate
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+    {
+        let (warps_m, warps_n) = crate::codegen::gemm::plan::mma_sync_warp_grid(
+            plan.tile_m,
+            plan.tile_n,
+            plan.warpgroups,
+        );
+        (warps_m * warps_n, (plan.tile_n / warps_n.max(1)).max(8))
+    } else {
+        return None;
+    };
+    let ep_chunk_n = warp_n.min(32);
+    let ep_warp_bytes = 16 * ep_chunk_n * 4;
+    if matches!(ep_chunk_n, 16 | 32)
+        && warp_n.is_multiple_of(ep_chunk_n)
+        && warps.saturating_mul(ep_warp_bytes) <= plan.smem_bytes
+    {
+        Some(ep_chunk_n)
+    } else {
+        None
+    }
+}
+
 /// Coalesced warp-local SMEM staging for Ampere/Ada/SM120 Split-K `mma.sync` `red.global.add.f32`:
 /// stages each `16 × ep_chunk_n` (`ep_chunk_n ∈ {16, 32}`) F32 accumulator slice through retired
 /// mainloop SMEM using XOR-swizzled 8 B `st.shared.v2.f32` and rereads consecutive columns per warp

@@ -3815,6 +3815,29 @@ fn product_price_slices<E>(
                 } else if let Some(ep) = hopper.filter(|_| req.kind.is_tgmm() || req.kind.is_dense()) {
                     let (st, bar) = add_hopper_smem_drain(&mut work, ep, true);
                     (st, bar, 0.0, 0.0)
+                } else if crate::codegen::gemm::epilogue::mma_sync_smem_atomic_reduce_chunk(
+                    product,
+                    *plan,
+                    !pair && hooks.epilogue.is_some(),
+                    drain.has_b_col_scales,
+                    false,
+                )
+                .is_some()
+                {
+                    // `emit_mma_sync_smem_atomic_reduce_f32`: stages each `16 × {16, 32}` F32
+                    // slice through retired mainloop SMEM (XOR-swizzled `st.shared.v2.f32` ->
+                    // unconditional `ld.shared.f32`), issues full-sector coalesced
+                    // `red.global.add.f32`, and ends with one CTA `bar.sync 0`.
+                    let padded_elems = f64::from(rows.div_ceil(plan.tile_m).saturating_mul(plan.tile_m))
+                        * f64::from(cols.div_ceil(plan.tile_n).saturating_mul(plan.tile_n))
+                        * f64::from(groups);
+                    let padded_u = (padded_elems / elements.max(1.0)) * updates;
+                    work.shared_bytes += 2.0 * padded_u;
+                    work.global_reductions += updates / 128.0;
+                    work.l2_bytes += 2.0 * updates - scratch;
+                    work.control += updates / 4.0;
+                    work.integer_operations += 6.0 * updates / 4.0;
+                    (bytes / (128.0 * 4.0), 1.0, 0.0, 0.0)
                 } else {
                     work.global_reductions += updates / 128.0;
                     // Each group of four lanes owns eight adjacent columns,
@@ -15080,6 +15103,101 @@ mod tests {
                 "MXFP4 (/32 scales) must price fewer device_bytes than NVFP4 (/16): mxf4={} nvf4={}",
                 mxf4_work.device_bytes,
                 nvf4_work.device_bytes,
+            );
+        }
+
+        // 2. Ampere `mma.sync` atomic Split-K coalesced SMEM staging (`emit_mma_sync_smem_atomic_reduce_f32`)
+        //    shares eligibility with `cost.rs`: `64x64` (`ep_chunk_n=32`) charges full-sector L2
+        //    (`2*updates - scratch`), zero `partial_reductions`, `2*updates` SMEM staging, and +1
+        //    CTA barrier, whereas scattered fallback (`has_b_col_scales=true` or narrow `64x16`)
+        //    charges `4*updates - scratch` and `partial_reductions > 0`.
+        {
+            let a100 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+            let req64 = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 64,
+                n: 64,
+                k: 512,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 64,
+                requested_tile_n: 64,
+                requested_tile_k: 32,
+                requested_stages: 0,
+                requested_splits: 4,
+            };
+            let plan64 = crate::codegen::gemm::plan::derive_gemm_plan(req64, a100).unwrap();
+            assert_eq!(
+                crate::codegen::gemm::epilogue::mma_sync_smem_atomic_reduce_chunk(
+                    req64, plan64, false, false, false
+                ),
+                Some(32)
+            );
+            let mut coal_w = None;
+            product_price(
+                &req64,
+                &plan64,
+                &a100,
+                false,
+                (GemmReads::NONE, Hooks::default()),
+                DrainMode::default(),
+                |_, _, launches, _| -> Result<f64, ()> {
+                    coal_w = Some(launches[0].work.clone());
+                    Ok(0.0)
+                },
+            )
+            .unwrap();
+            let mut scat_w = None;
+            product_price(
+                &req64,
+                &plan64,
+                &a100,
+                false,
+                (GemmReads::NONE, Hooks::default()),
+                DrainMode { elem_ops: true, has_b_col_scales: true, ..DrainMode::default() },
+                |_, _, launches, _| -> Result<f64, ()> {
+                    scat_w = Some(launches[0].work.clone());
+                    Ok(0.0)
+                },
+            )
+            .unwrap();
+            let (cw, sw) = (coal_w.unwrap(), scat_w.unwrap());
+            let updates = f64::from(64 * 64 * 4 * 4);
+            assert_eq!(cw.partial_reductions, 0.0, "coalesced SMEM atomic split has zero partial sectors");
+            assert!(sw.partial_reductions > 0.0, "scattered fallback must charge partial sectors");
+            assert!(
+                ((sw.l2_bytes - cw.l2_bytes) - 2.0 * updates).abs() < 1e-3,
+                "coalesced L2 delta expected 2*updates={}, got {}",
+                2.0 * updates,
+                sw.l2_bytes - cw.l2_bytes
+            );
+            assert!(
+                ((cw.shared_bytes - sw.shared_bytes) - 2.0 * updates).abs() < 1e-3,
+                "coalesced SMEM delta expected 2*updates={}, got {}",
+                2.0 * updates,
+                cw.shared_bytes - sw.shared_bytes
+            );
+            let c_bars: f64 = cw.chains.iter().map(|c| c.barriers).sum();
+            let s_bars: f64 = sw.chains.iter().map(|c| c.barriers).sum();
+            assert!((c_bars - s_bars - 1.0).abs() < 1e-6, "coalesced drain must add 1 CTA barrier: {c_bars} vs {s_bars}");
+
+            let req16 = GemmPlanRequest { n: 16, requested_tile_n: 16, ..req64 };
+            let plan16 = crate::codegen::gemm::plan::derive_gemm_plan(req16, a100).unwrap();
+            assert_eq!(
+                crate::codegen::gemm::epilogue::mma_sync_smem_atomic_reduce_chunk(
+                    req16, plan16, false, false, false
+                ),
+                None
             );
         }
     }

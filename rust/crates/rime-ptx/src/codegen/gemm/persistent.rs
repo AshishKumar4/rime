@@ -1756,14 +1756,7 @@ fn build_stage4_hopper_wgmma(
     body.push(format!("div.u32 %r_tn, %r_tn, {};", plan.tile_n));
     body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
-    if dense_split_k {
-        body.push(format!("div.u32 %r_kper, %r_kt, {splits};"));
-        body.push(format!("rem.u32 %r_krem, %r_kt, {splits};"));
-    }
     body.push("mul.lo.u32 %r_total_tiles, %r_tm, %r_tn;".into());
-    if dense_split_k && plan.persistent {
-        body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
-    }
     if dense_split_k {
         body.push("mov.u32 %r_kt_total, %r_kt;".into());
         body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
@@ -3496,14 +3489,17 @@ fn build_stage4_mma_sync(
         && (ep_row_bytes / 16).is_power_of_two()
         && (ep_row_bytes / 16) <= 32
         && (warps_m * warps_n).saturating_mul(ep_warp_slice) <= plan.smem_bytes;
-    let ep_chunk_n = warp_out_n.min(32);
-    let ep_split_warp_bytes = 16 * ep_chunk_n * 4;
-    let smem_split_ep = atomic_split
-        && !uses_tma
-        && plain_pair
-        && matches!(ep_chunk_n, 16 | 32)
-        && warp_out_n.is_multiple_of(ep_chunk_n)
-        && (warps_m * warps_n).saturating_mul(ep_split_warp_bytes) <= plan.smem_bytes;
+    let smem_split_chunk = (!legacy_params)
+        .then(|| {
+            crate::codegen::gemm::epilogue::mma_sync_smem_atomic_reduce_chunk(
+                req,
+                plan,
+                hooked.is_some(),
+                spec.epilogue_scales.has_input_scales(),
+                ordered_planes,
+            )
+        })
+        .flatten();
     if smem_v4_ep {
         // Warp-uniform alignment & full-column bounds guard for 16 B `st.global.v4.b32` SMEM staging.
         let eb_shift = ep_elem_bytes.trailing_zeros();
@@ -3524,7 +3520,7 @@ fn build_stage4_mma_sync(
         body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
         body.push("and.pred %p_k_in, %p_k_in, %p_v;".into());
     }
-    if smem_split_ep {
+    if let Some(ep_chunk_n) = smem_split_chunk {
         crate::codegen::gemm::epilogue::emit_mma_sync_smem_atomic_reduce_f32(
             &mut body,
             (warp_m, warp_out_n, m_atoms, n_atoms, ep_chunk_n),
