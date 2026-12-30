@@ -1839,6 +1839,7 @@ fn emit_tile_tma_from_origin(
     slots: [&str; 2],
     bar: &str,
     stage_meta: Option<(&str, u32)>,
+    load_descs: bool,
 ) {
     let bytes = |dtype: MmaDType, rows: u32, width: u32| dtype.checked_tile_bytes(rows * width).unwrap_or(0);
     let grad = grad_tile(spec).0;
@@ -1867,7 +1868,9 @@ fn emit_tile_tma_from_origin(
     ));
     let is_query = !spec.walks_keys();
     for (slot, (map, sym, dtype, width)) in slots.into_iter().zip(tiles) {
-        emit_tma_desc(body, map, sym);
+        if load_descs {
+            emit_tma_desc(body, map, sym);
+        }
         emit_bwd_tma_load(body, spec, is_query, dtype, width, rows, slot, map, ("%r_load_q", "%r_load_bh", "%r_load_head"), bar);
     }
 }
@@ -1882,7 +1885,7 @@ fn emit_tile_tma(
     stage_meta: Option<(&str, u32)>,
 ) {
     emit_tile_origin(body, spec, tile, ("%r_load_q", "%r_load_bh", "%r_load_head"), active_q_off);
-    emit_tile_tma_from_origin(body, spec, slots, bar, stage_meta);
+    emit_tile_tma_from_origin(body, spec, slots, bar, stage_meta, true);
 }
 
 /// Which single tile `emit_single_tile_tma` loads.
@@ -11640,6 +11643,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ["%r_load_slot", "%r_load_do"],
         "%r_load_bar",
         skip_bits.then_some(("%r_stage", stage_meta_off)),
+        false,
     );
     if skip_bits {
         body.extend(["L_H_PROD_AFTER_TMA:".into(), "bar.warp.sync 0xffffffff;".into()]);
