@@ -13,7 +13,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::{PairMode, gemm_product_seconds_mode};
+use rime_ptx::codegen::cost::{
+    GemmQuotedLaunch, PairMode, gemm_product_delta_seconds, gemm_product_seconds_mode,
+};
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called, plan_grouped_tgmm_called,
@@ -2362,15 +2364,20 @@ fn try_fuse_matmul_inner(
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
             let bare_req = GemmPlanRequest { output_dtype, ..base_req };
             let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, bare_mode)| {
-                let fused_s = gemm_product_seconds_mode(
-                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks,
-                    GemmEpilogueScales::default(), fused_mode,
-                ).ok()??;
-                let bare_s = gemm_product_seconds_mode(
-                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(),
-                    GemmEpilogueScales::default(), bare_mode,
-                ).ok()??;
-                Some((fused_s - bare_s) - unfused_extra_s)
+                let delta = gemm_product_delta_seconds(
+                    GemmQuotedLaunch {
+                        req: &bare_req, plan: bare.launch_plan.as_ref()?, b_kn: mm.b_kn,
+                        hooks: Hooks::default(), mode: bare_mode,
+                    },
+                    GemmQuotedLaunch {
+                        req: &req, plan: fused_planned.launch_plan.as_ref()?, b_kn: eff_b_kn,
+                        hooks, mode: fused_mode,
+                    },
+                    &target,
+                    GemmEpilogueScales::default(),
+                )
+                .ok()??;
+                Some(delta - unfused_extra_s)
             });
             match quoted {
                 Some(delta_s) => {
@@ -3266,9 +3273,20 @@ fn score_existing_saved_seconds(
     if !options.use_cost_gate {
         return Some(0.0);
     }
-    let fused_s = quote_existing_gemm(fused.0, fused.1, &target, opts, fused.2, fused.3)?;
-    let bare_s = quote_existing_gemm(bare.0, bare.1, &target, opts, bare.2, bare.3)?;
-    let saved = unfused_extra_s - (fused_s - bare_s);
+    let delta_s = gemm_product_delta_seconds(
+        GemmQuotedLaunch {
+            req: bare.0, plan: bare.1.launch_plan.as_ref()?, b_kn: opts.b_kn,
+            hooks: bare.2, mode: bare.3,
+        },
+        GemmQuotedLaunch {
+            req: fused.0, plan: fused.1.launch_plan.as_ref()?, b_kn: opts.b_kn,
+            hooks: fused.2, mode: fused.3,
+        },
+        &target,
+        opts.epilogue_scales,
+    )
+    .ok()??;
+    let saved = unfused_extra_s - delta_s;
     (saved > 0.0).then_some(saved)
 }
 

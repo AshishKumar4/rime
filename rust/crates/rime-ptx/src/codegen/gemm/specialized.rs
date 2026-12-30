@@ -54,7 +54,7 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
     swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
 fn spec_output_mask(out: GemmOutputDType) -> u16 {
@@ -2621,15 +2621,14 @@ pub fn plan_batched_gemm_pair_with_facts(
         if spec.a_km { 1u8 } else { 2u8 },
         if spec.b_kn { 2u8 } else { 1u8 },
     );
-    let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_m = DimConstraint::EqArgDim { arg: 0, dim: a_m_dim };
-    let eq_n = DimConstraint::EqArgDim { arg: 1, dim: b_n_dim };
-    let eq_k = DimConstraint::EqArgDim { arg: 0, dim: a_k_dim };
-
-    let fix_b = DimConstraint::Fixed(u64::from(spec.batch));
-    let fix_m = DimConstraint::Fixed(u64::from(spec.m));
-    let fix_n = DimConstraint::Fixed(u64::from(spec.n));
-    let fix_k = DimConstraint::Fixed(u64::from(spec.k));
+    let [eq_b, eq_m, eq_n, eq_k] = [
+        DimConstraint::EqArgDim { arg: 0, dim: 0 },
+        DimConstraint::EqArgDim { arg: 0, dim: a_m_dim },
+        DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
+        DimConstraint::EqArgDim { arg: 0, dim: a_k_dim },
+    ];
+    let [fix_b, fix_m, fix_n, fix_k] = [spec.batch, spec.m, spec.n, spec.k]
+        .map(|v| DimConstraint::Fixed(u64::from(v)));
     let a_dims = if spec.a_km {
         [fix_b, fix_k, fix_m, d_any, d_any]
     } else {
@@ -2659,12 +2658,18 @@ pub fn plan_batched_gemm_pair_with_facts(
     };
 
     // Launch 1 (`sums`): writes FP32 partial planes `[B, splits, M, N]` with coalesced stores.
+    let ua_tag = if !batched_blackwell_smem_ep_n_aligned(true, spec.n, GemmOutputDType::F32) {
+        "_ua"
+    } else {
+        ""
+    };
     let sums_key = format!(
-        "rime_bgemm_{}_f32_plain{}{}{}_sp{}_ord_sums_{}x{}x{}_{}",
+        "rime_bgemm_{}_f32_plain{}{}{}{}_sp{}_ord_sums_{}x{}x{}_{}",
         spec.dtype.ptx_elem(),
         if spec.a_km { "_akm" } else { "" },
         if spec.b_kn { "_bkn" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
+        ua_tag,
         plan.splits,
         plan.tile_m,
         plan.tile_n,
@@ -2738,24 +2743,9 @@ pub fn plan_batched_gemm_pair_with_facts(
     let (vec4, col_blocks, finish_threads, col_threads, row_threads, col_loop) =
         batched_finish_geometry(spec, facts);
     let finish_isa = legalize_gemm_aux_request(
-        IsaRequest {
-            target_sm: spec.target_sm,
-            mma_dtype: spec.dtype,
-            tile_m: 16,
-            tile_n: 8,
-            tile_k: 16,
-            stages: 1,
-            smem_bytes: 0,
-            tmem_columns: 0,
-            threads_per_block: finish_threads,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_tma: false,
-            uses_mma: false,
-            uses_cta_group_2: false,
-            uses_clc: false,
-            uses_pdl: false,
-        },
+        crate::codegen::gemm::epilogue::gemm_finish_aux_isa_req(
+            spec.target_sm, spec.dtype, finish_threads,
+        ),
         facts,
         spec.dtype,
         spec.output_dtype,
@@ -3310,19 +3300,22 @@ fn build_batched_finish(
             &["%f0", "%f1", "%f2", "%f3", "%f_v0", "%f_v1", "%f_v2", "%f_v3"],
         ),
     ]);
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: None,
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    }
+    crate::codegen::gemm::epilogue::finish_ptx_kernel(kernel_name, params, threads, reg_decls, body)
+}
+
+/// Whether `build_batched_blackwell`'s warp-local SMEM coalesced store path can emit for `spec`:
+/// whole launches keep `N` dynamic (`AnyPos`) and guard 16 B row alignment at runtime; fixed-`N`
+/// ordered `Sums` launches (`Fixed(spec.n)`) prune the unreachable 16 B aligned branch (and key
+/// `_ua` in `sums_key`) when `n * elem_bytes` is statically not 16 B aligned.
+const fn batched_blackwell_smem_ep_n_aligned(
+    partials_out: bool,
+    n: u32,
+    out_dtype: GemmOutputDType,
+) -> bool {
+    !partials_out
+        || (n as u64)
+            .saturating_mul(out_dtype.element_bytes() as u64)
+            .is_multiple_of(16)
 }
 
 fn build_batched_blackwell(
@@ -3389,7 +3382,8 @@ fn build_batched_blackwell(
             let want_rb = 16u32.saturating_mul(stage_eb);
             let smem_ep = ((tile_m == 64 || tile_m == 128)
                 && want_rb >= 32
-                && plan.smem_bytes >= tile_m * want_rb)
+                && plan.smem_bytes >= tile_m * want_rb
+                && batched_blackwell_smem_ep_n_aligned(partials_out, spec.n, ep_out_dtype))
                 .then_some(BlackwellWarpSmem { off: 0, row_bytes: want_rb });
             let add_in = smem_ep.and(if coalesced_acc {
                 Some(CoalescedAdd::Accumulate("%rd_acc_in"))
@@ -3477,12 +3471,7 @@ fn build_batched_hopper(
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
-    let cfg = batched_contract(
-        spec,
-        plan,
-        "// Stage 5.4 Hopper warp-specialized WGMMA 3D-TMA Batched GEMM",
-        false,
-    );
+    let cfg = batched_contract(spec, plan, "// Stage 5.4 Hopper warp-specialized WGMMA 3D-TMA Batched GEMM", false);
     build_spec_hopper(
         &cfg,
         kernel_name,
@@ -3530,17 +3519,13 @@ fn build_batched_mma_sync(
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
-    let cfg = batched_contract(
-        spec,
-        plan,
-        "// Stage 5.4 Ampere/Ada/SM120 mma.sync 3D Batched GEMM",
-        false,
-    );
+    let cfg = batched_contract(spec, plan, "// Stage 5.4 Ampere/Ada/SM120 mma.sync 3D Batched GEMM", false);
+    let extra_regs = batched_extra_regs(false);
     build_spec_mma_sync(
         &cfg,
         kernel_name,
         params,
-        batched_extra_regs(false),
+        extra_regs,
         |body| {
             emit_batched_common_prologue(body, spec, 1, "L_EXIT", |b| {
                 if plan.uses_tma {
@@ -4763,14 +4748,15 @@ mod tests {
         let gk = emit_batched_gemm_ptx_with_facts(spec, facts).unwrap();
         assert!(gk.ptx_text.contains("red.global.add"));
 
-        for k in [k_plan, 128usize] {
+        let make_ab = |k_len: usize| -> (Vec<f32>, Vec<f32>) {
             let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
-            let a: Vec<f32> = (0..batch * m * k)
-                .map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625))
-                .collect();
-            let b: Vec<f32> = (0..batch * n * k)
-                .map(|i| r_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.0625))
-                .collect();
+            (
+                (0..batch * m * k_len).map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625)).collect(),
+                (0..batch * n * k_len).map(|i| r_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.0625)).collect(),
+            )
+        };
+        for k in [k_plan, 128usize] {
+            let (a, b) = make_ab(k);
             let ops = [
                 BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [batch as u64, m as u64, k as u64, 1, 1] },
                 BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [batch as u64, n as u64, k as u64, 1, 1] },
@@ -4786,19 +4772,29 @@ mod tests {
                 ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
             ];
             let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; batch * m * n * 4]]);
-            let got = read_f32s(&res.buffers[2]);
-            for bi in 0..batch {
-                for r in 0..m {
-                    for c in 0..n {
-                        let exp: f64 = (0..k)
-                            .map(|kk| f64::from(a[(bi * m + r) * k + kk]) * f64::from(b[(bi * n + c) * k + kk]))
-                            .sum();
-                        let actual = f64::from(got[(bi * m + r) * n + c]);
-                        assert!(
-                            (actual - exp).abs() < 2e-3 * exp.abs().max(1.0),
-                            "Split-K BatchedGemm K={k} mismatch at ({bi},{r},{c}): {actual} vs {exp}"
-                        );
-                    }
+            assert_batched_gemm_near(&a, &b, &read_f32s(&res.buffers[2]), (batch, m, n, k), 2e-3, &format!("Split-K BatchedGemm K={k}"));
+        }
+    }
+
+    fn assert_batched_gemm_near(
+        a: &[f32],
+        b: &[f32],
+        got: &[f32],
+        (batch, m, n, k): (usize, usize, usize, usize),
+        tol: f64,
+        label: &str,
+    ) {
+        for bi in 0..batch {
+            for r in 0..m {
+                for c in 0..n {
+                    let exp: f64 = (0..k)
+                        .map(|kk| f64::from(a[(bi * m + r) * k + kk]) * f64::from(b[(bi * n + c) * k + kk]))
+                        .sum();
+                    let actual = f64::from(got[(bi * m + r) * n + c]);
+                    assert!(
+                        (actual - exp).abs() < tol * exp.abs().max(1.0),
+                        "{label} mismatch at ({bi},{r},{c}): {actual} vs {exp}"
+                    );
                 }
             }
         }
@@ -4863,12 +4859,8 @@ mod tests {
             assert_eq!(pair.scratch_bytes, (batch * m * n * 4 * lp.splits as usize) as u64);
 
             let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
-            let a: Vec<f32> = (0..batch * m * k)
-                .map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625))
-                .collect();
-            let b: Vec<f32> = (0..batch * n * k)
-                .map(|i| r_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.0625))
-                .collect();
+            let a: Vec<f32> = (0..batch * m * k).map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625)).collect();
+            let b: Vec<f32> = (0..batch * n * k).map(|i| r_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.0625)).collect();
             let ops = [
                 BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [batch as u64, m as u64, k as u64, 1, 1] },
                 BufferContract { dtype: BufferDType::Bf16, rank: 3, dims: [batch as u64, n as u64, k as u64, 1, 1] },
@@ -4881,42 +4873,22 @@ mod tests {
 
             let (ta, tb) = (&pair.sums.formal_abi.tma_expectations[0], &pair.sums.formal_abi.tma_expectations[1]);
             // Poison scratch with qNaN to prove `zero_scratch = false` overwrites every element.
-            let nan_bytes = f32::NAN.to_le_bytes();
             let sentinel_scratch: Vec<u8> = (0..(pair.scratch_bytes as usize) / 4)
-                .flat_map(|_| nan_bytes)
+                .flat_map(|_| f32::NAN.to_le_bytes())
                 .collect();
             let sums_params = [
                 ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: m as u32, cols: k as u32, box_rows: ta.box_dim[1], box_cols: ta.box_dim[0], elem_bytes: 2 }), ta.swizzle)),
                 ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: n as u32, cols: k as u32, box_rows: tb.box_dim[1], box_cols: tb.box_dim[0], elem_bytes: 2 }), tb.swizzle)),
-                ("p_out", ParamVal::Buf(2)),
-                ("p_batch", ParamVal::U32(batch as u32)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
+                ("p_out", ParamVal::Buf(2)), ("p_batch", ParamVal::U32(batch as u32)),
+                ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
             ];
-            let sums_res = run_ptx_grid_3d(
-                &pair.sums.ptx_text,
-                sums_grid,
-                pair.sums.threads_per_block,
-                pair.sums.smem_bytes,
-                &sums_params,
-                vec![bf16_bytes(&a), bf16_bytes(&b), sentinel_scratch],
-            );
+            let sums_res = run_ptx_grid_3d(&pair.sums.ptx_text, sums_grid, pair.sums.threads_per_block, pair.sums.smem_bytes, &sums_params, vec![bf16_bytes(&a), bf16_bytes(&b), sentinel_scratch]);
             let out_bytes = batch * m * n * (out_dt.element_bytes() as usize);
             let finish_params = [
-                ("p_sums", ParamVal::Buf(0)),
-                ("p_out", ParamVal::Buf(1)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
+                ("p_sums", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)),
+                ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)),
             ];
-            let finish_res = run_ptx_grid_3d(
-                &pair.finish.ptx_text,
-                finish_grid,
-                pair.finish.threads_per_block,
-                pair.finish.smem_bytes,
-                &finish_params,
-                vec![sums_res.buffers[2].clone(), vec![0u8; out_bytes]],
-            );
+            let finish_res = run_ptx_grid_3d(&pair.finish.ptx_text, finish_grid, pair.finish.threads_per_block, pair.finish.smem_bytes, &finish_params, vec![sums_res.buffers[2].clone(), vec![0u8; out_bytes]]);
             let got: Vec<f32> = match out_dt {
                 GemmOutputDType::F32 => read_f32s(&finish_res.buffers[1]),
                 GemmOutputDType::Bf16 => read_bf16s(&finish_res.buffers[1]),
@@ -4928,25 +4900,8 @@ mod tests {
                     .collect(),
                 _ => unreachable!(),
             };
-            let tol = match out_dt {
-                GemmOutputDType::F32 => 2e-3,
-                GemmOutputDType::Bf16 | GemmOutputDType::F16 => 2e-2,
-                _ => unreachable!(),
-            };
-            for bi in 0..batch {
-                for r in 0..m {
-                    for c in 0..n {
-                        let exp: f64 = (0..k)
-                            .map(|kk| f64::from(a[(bi * m + r) * k + kk]) * f64::from(b[(bi * n + c) * k + kk]))
-                            .sum();
-                        let actual = f64::from(got[(bi * m + r) * n + c]);
-                        assert!(
-                            (actual - exp).abs() < tol * exp.abs().max(1.0),
-                            "Ordered SplitPair BatchedGemm {out_dt:?} {batch}x{m}x{n}x{k} mismatch at ({bi},{r},{c}): {actual} vs {exp}"
-                        );
-                    }
-                }
-            }
+            let tol = if out_dt == GemmOutputDType::F32 { 2e-3 } else { 2e-2 };
+            assert_batched_gemm_near(&a, &b, &got, (batch, m, n, k), tol, &format!("Ordered SplitPair BatchedGemm {out_dt:?} {batch}x{m}x{n}x{k}"));
         }
 
         // Distinct symbols when `col_exact` toggles the column tail guard (`N=124` vs `N=128`).

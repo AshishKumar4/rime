@@ -350,9 +350,12 @@ impl Stage4GemmPlan {
     /// the reference):
     /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
     /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
-    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose planned launch splits K
-    ///   (`lp.splits > 1`), shrinks below full 2-warpgroup wide-N WGMMA (`lp.warpgroups < 2` or
-    ///   `lp.tile_n < 192`), or leaves `> 15%` of SMs idle on the final wave on the selected tile.
+    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes where wide 2-WG WGMMA tiles (`128×192`)
+    ///   can populate at least a quarter of the GPU's SMs (`ceil(M/128) * ceil(N/192) >= sms / 4`)
+    ///   yet the planned launch splits K (`lp.splits > 1`), shrinks below full 2-warpgroup wide-N
+    ///   WGMMA (`lp.warpgroups < 2` or `lp.tile_n < 192`), or leaves `> 15%` of SMs idle on the
+    ///   final wave on the selected tile. Narrow-N shapes below that wide-grid floor stay on Rime's
+    ///   single-kernel narrow-N WGMMA (avoiding XLA's two-kernel split-K fallback).
     fn is_plain_bf16_dense_deferred_to_reference(
         &self,
         launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
@@ -367,7 +370,10 @@ impl Stage4GemmPlan {
                     .saturating_mul(n_tiles)
                     .saturating_mul(u64::from(lp.cluster_ctas.max(1)));
                 let waves = out_tiles.div_ceil(sms).max(1);
+                let wide_ctas = u64::from(self.req.m.div_ceil(128))
+                    .saturating_mul(u64::from(self.req.n.div_ceil(192)));
                 self.req.m > 128
+                    && wide_ctas.saturating_mul(4) >= sms
                     && (lp.splits > 1
                         || lp.warpgroups < 2
                         || lp.tile_n < 192
@@ -1941,49 +1947,38 @@ fn build_gemm_plan(
                 None => io_dtype_to_output_dtype(io_dtype),
             };
             Stage4GemmPlan {
-                target_sm,
-                req: GemmPlanRequest {
-                    kind,
-                    dtype: io_dtype.to_mma_dtype(),
-                    output_dtype,
-                    epilogue,
-                    scale_mode,
-                    gather_mode,
-                    m,
-                    n,
-                    k,
-                    groups,
-                    accumulate,
-                    tiled_scales: false,
-                    persistent: false,
-                    uses_pdl,
-                    uses_clc: false,
-                    accurate,
-                    requested_tile_m: 0,
-                    requested_tile_n: 0,
-                    requested_tile_k,
-                    requested_stages: 0,
-                    requested_splits,
-                },
                 out_tensor_scale_bits: w_tensor_scale_bits,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
                 io_dtype,
                 round_pre_act,
-                round_logits: false,
-                emit_best: false,
-                keep_oob_logsumexp: false,
-                store_logits: false,
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                b_tiled_scales: false,
                 hooks: PlanHooks { epilogue: None, a: None, b: read_b },
-                first: false,
-                shared_matrix: false,
-                scatter: false,
-                deterministic: false,
+                ..Stage4GemmPlan::plain_defaults(
+                    target_sm,
+                    GemmPlanRequest {
+                        kind,
+                        dtype: io_dtype.to_mma_dtype(),
+                        output_dtype,
+                        epilogue,
+                        scale_mode,
+                        gather_mode,
+                        m,
+                        n,
+                        k,
+                        groups,
+                        accumulate,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl,
+                        uses_clc: false,
+                        accurate,
+                        requested_tile_m: 0,
+                        requested_tile_n: 0,
+                        requested_tile_k,
+                        requested_stages: 0,
+                        requested_splits,
+                    },
+                    req.target.smem_per_block_optin,
+                    req.target.sm_count,
+                )
             }
         }
         GemmKernelKind::SplitKGemvMerge => {
@@ -3234,6 +3229,8 @@ mod tests {
             ("sm_103a_small", b300, 256, 256, 512, false),
             ("sm_103a_large", b300, 4096, 4096, 4096, false),
             ("sm_90a_skinny", h100, 128, 4096, 512, true),
+            ("sm_90a_narrow_n_512", h100, 512, 512, 4096, true),
+            ("sm_90a_narrow_n_1024", h100, 1024, 512, 4096, true),
             ("sm_90a_filled", h100, 4096, 4096, 4096, true),
             ("sm_90a_subwave_256_4096", h100, 256, 4096, 12288, false),
             ("sm_90a_subwave_256_12288", h100, 256, 12288, 4096, false),

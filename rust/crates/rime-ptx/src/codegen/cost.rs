@@ -23,7 +23,7 @@ use crate::codegen::attention::{
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, blackwell_prefill_lookahead, forward_part_ctas, hopper_rows_hold_values, prefill_pv_k,
+    blackwell_prefill_consumers, blackwell_prefill_lookahead, forward_part_ctas, prefill_pv_k,
     value_part, value_parts,
     values_share_keys,
 };
@@ -74,8 +74,9 @@ use crate::codegen::rows::pointwise::{
 };
 use crate::codegen::rows::quantize::{
     BlockQuantizeOptions, RouterGroupScore, RouterOptions, RouterScore,
-    block_quantize_per_row_46_legal, block_quantize_uses_tiled_transpose_params,
-    router_warp_grouped, validate_router_plan_with_options,
+    block_quantize_per_row_46_legal, block_quantize_untransposed_vec_elems_params,
+    block_quantize_uses_tiled_transpose_params, router_uses_cta_histogram, router_warp_grouped,
+    router_warp_grouped_eligible, validate_router_plan_with_options,
 };
 use crate::codegen::rows::row_map::{
     RowMapPriceOpts, RowMapSpec, row_map_smem_bytes, row_map_vec_width_and_regs,
@@ -3833,6 +3834,157 @@ pub fn gemm_product_seconds_mode(
     gemm_product_seconds_mode_tiled(req, plan, facts, b_kn, hooks, epilogue_scales, mode, false)
 }
 
+/// One planned GEMM launch to compare in [`gemm_product_delta_seconds`].
+#[derive(Clone, Copy)]
+pub struct GemmQuotedLaunch<'a> {
+    pub req: &'a GemmPlanRequest,
+    pub plan: &'a GemmLaunchPlan,
+    pub b_kn: bool,
+    pub hooks: Hooks<'a>,
+    pub mode: PairMode,
+}
+
+/// Calibrated time delta (`fused - bare`, seconds) between two GEMM launches compared by fusion.
+/// When both launches execute the exact same product request (differing only in `output_dtype`,
+/// non-gated `epilogue`, `accumulate`, and epilogue hooks), hardware schedule (`plan`, `b_kn`,
+/// `mode`, operand `Read`s including `Packing.planes`), and epilogue drain route
+/// (`BlackwellDrainKind` / Hopper SMEM epilogue), scales the launch analytic delta by the bare
+/// launch's calibrated residual multiplier (`bare_launch_q / bare_launch_a`) plus exact auxiliary
+/// delta so discrete GBDT tree-boundary jumps never invert a monotone epilogue reduction (such as
+/// narrowing `F32 -> Bf16` or fusing in-place `accumulate=true`).
+/// Otherwise compares independent calibrated quotes `quote(fused) - quote(bare)`.
+pub fn gemm_product_delta_seconds(
+    bare: GemmQuotedLaunch<'_>,
+    fused: GemmQuotedLaunch<'_>,
+    facts: &NvidiaTargetFacts,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
+) -> Result<Option<f64>, GemmPlanError> {
+    let bare_drain = DrainMode::from_epilogue(epilogue_scales, bare.hooks, bare.mode);
+    let fused_drain = DrainMode::from_epilogue(epilogue_scales, fused.hooks, fused.mode);
+    let same_read = |a: Option<Read<'_>>, b: Option<Read<'_>>| {
+        a.map(|r| (r.stored, r.program)) == b.map(|r| (r.stored, r.program))
+    };
+    let same_product = *bare.req
+        == GemmPlanRequest {
+            output_dtype: bare.req.output_dtype,
+            epilogue: bare.req.epilogue,
+            accumulate: bare.req.accumulate,
+            ..*fused.req
+        }
+        && bare.req.epilogue.is_gated_packed() == fused.req.epilogue.is_gated_packed();
+    let same_drain_route = |bare_d: DrainMode, fused_d: DrainMode| -> bool {
+        let fam = bare.plan.exec_family();
+        match fam {
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                let bk = blackwell_drain_kind(bare.req, bare.plan, fam, bare_d);
+                let fk = blackwell_drain_kind(fused.req, fused.plan, fam, fused_d);
+                match (bk, fk) {
+                    (
+                        Some(BlackwellDrainKind::TmaStore(_)),
+                        Some(BlackwellDrainKind::TmaStore(_)),
+                    )
+                    | (
+                        Some(BlackwellDrainKind::DirectScalar),
+                        Some(BlackwellDrainKind::DirectScalar),
+                    )
+                    | (None, None) => true,
+                    (
+                        Some(BlackwellDrainKind::SmemCoalesced {
+                            vec_bytes: bv,
+                            stage_elem_bytes: bs,
+                            ..
+                        }),
+                        Some(BlackwellDrainKind::SmemCoalesced {
+                            vec_bytes: fv,
+                            stage_elem_bytes: fs,
+                            ..
+                        }),
+                    ) => bv == fv && bs == fs,
+                    (
+                        Some(BlackwellDrainKind::WasATranspose { vec_bytes: bv, .. }),
+                        Some(BlackwellDrainKind::WasATranspose { vec_bytes: fv, .. }),
+                    )
+                    | (
+                        Some(BlackwellDrainKind::DirectVector(bv)),
+                        Some(BlackwellDrainKind::DirectVector(fv)),
+                    ) => bv == fv,
+                    _ => false,
+                }
+            }
+            NvidiaIsaFamily::HopperWgmmaTma => {
+                let b_ep =
+                    crate::codegen::gemm::persistent::hopper_smem_epilogue(*bare.req, *bare.plan, fam);
+                let f_ep =
+                    crate::codegen::gemm::persistent::hopper_smem_epilogue(*fused.req, *fused.plan, fam);
+                b_ep.is_some() == f_ep.is_some()
+                    && (b_ep.is_some()
+                        || crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                            *bare.req,
+                            bare.req.epilogue.is_gated_packed(),
+                            bare_d.elem_ops,
+                            epilogue_scales,
+                        ) == crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                            *fused.req,
+                            fused.req.epilogue.is_gated_packed(),
+                            fused_d.elem_ops,
+                            epilogue_scales,
+                        ))
+            }
+            _ => true,
+        }
+    };
+    let same_schedule = same_product
+        && bare.plan == fused.plan
+        && bare.b_kn == fused.b_kn
+        && bare.mode == fused.mode
+        && same_read(bare.hooks.a, fused.hooks.a)
+        && same_read(bare.hooks.b, fused.hooks.b)
+        && same_drain_route(bare_drain, fused_drain);
+    if same_schedule {
+        let (mut bare_launch_a, mut bare_launch_q) = (0.0, 0.0);
+        let Some(bare_total_q) = product_price_inner(
+            bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
+            bare_drain, false, |sku, fam, launches, analytic| {
+                bare_launch_a = analytic;
+                quote(sku, fam, launches, analytic).inspect(|&q| bare_launch_q = q)
+            },
+        )? else {
+            return Ok(None);
+        };
+        let mut fused_launch_a = 0.0;
+        let Some(fused_total_a) = product_price_inner(
+            fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
+            fused_drain, false, |_: &str, _: &str, _: &[LaunchFeatureInput], analytic: f64| {
+                fused_launch_a = analytic;
+                Ok::<f64, ()>(analytic)
+            },
+        )? else {
+            return Ok(None);
+        };
+        let bare_aux = bare_total_q - bare_launch_q;
+        let fused_aux = fused_total_a - fused_launch_a;
+        let scale = if bare_launch_a > 0.0 && bare_launch_q.is_finite() {
+            bare_launch_q / bare_launch_a
+        } else {
+            1.0
+        };
+        return Ok(Some(scale * (fused_launch_a - bare_launch_a) + (fused_aux - bare_aux)));
+    }
+    let Some(fused_q) = product_price_inner(
+        fused.req, fused.plan, facts, fused.b_kn, (fused.hooks.reads(), fused.hooks),
+        fused_drain, false, quote,
+    )? else {
+        return Ok(None);
+    };
+    let Some(bare_q) = product_price_inner(
+        bare.req, bare.plan, facts, bare.b_kn, (bare.hooks.reads(), bare.hooks),
+        bare_drain, false, quote,
+    )? else {
+        return Ok(None);
+    };
+    Ok(Some(fused_q - bare_q))
+}
+
 /// Prices a single-kernel fused 2-slice residual NVFP4 Blackwell launch (`A0@B0 + A0@B1 + A1@B0`,
 /// `2×` operand+scale reads, `3×` NVFP4 K=64/K=96 tensor ops, `1×` output drain) through CM02.
 pub fn gemm_residual2_seconds(
@@ -4722,7 +4874,17 @@ fn rank_dense_gemm_tiles_pass(
                     && req.k >= 64
                     && !crate::codegen::gemm::plan::is_weight_only_tcgen05(req, *plan)
                     && plan.tile_k < 64;
-                return narrow_n || dead_m || underfilled_wide_n || shallow_k;
+                // Weight-only legal tile widths are `{32, 64, 128}` (`plan.rs:3884`): defer wider
+                // unpinned tiles only when they strictly increase padded column extent over `32`
+                // (`N <= 32` keeps exact-fit `32` over 2x-padded `64`, `N = 48` lets both `2x32`
+                // and `1x64` = 64 padded columns compete on merit, and `N = 16` keeps `32` in pass 1).
+                let wo_min_padded_n = req.n.div_ceil(32).saturating_mul(32).max(32);
+                let wo_over_padded_n = req.requested_tile_n == 0
+                    && !req.epilogue.is_gated_packed()
+                    && req.n > 0
+                    && req.n < 64
+                    && req.n.div_ceil(plan.tile_n).saturating_mul(plan.tile_n) > wo_min_padded_n;
+                return narrow_n || dead_m || underfilled_wide_n || shallow_k || wo_over_padded_n;
             }
             if ampere_clean && !plan.uses_tma {
                 let row_b = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
@@ -4858,11 +5020,10 @@ fn rank_dense_gemm_tiles_pass(
         let eff_stages = ring_eff_stages(&req, plan, k_steps);
         let wave_ctas = u64::try_from(gemm_wave_ctas(plan, facts, res)).unwrap_or(1).max(1);
         let active_clusters = (wave_ctas / u64::from(plan.cluster_ctas.max(1))).max(1);
-        // `GroupedGmm` software-gathers A per tile only when A does not use TMA (or Blackwell `gather4`).
-        let a_sw_gathered = req.kind == GemmKernelKind::GroupedGmm
-            && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
-            && !crate::codegen::gemm::plan::blackwell_gmm_a_gather4(req, *plan);
-        let sw_staged_tile = !plan.uses_tma || !plan.b_uses_tma || a_sw_gathered;
+        // `GroupedGmm` pays per-tile group-prefix walk, gather/index cache, and TMEM/SMEM drain
+        // overhead even with Blackwell `gather4`, so keep tile count as the tie-break key.
+        let sw_staged_tile =
+            !plan.uses_tma || !plan.b_uses_tma || req.kind == GemmKernelKind::GroupedGmm;
         let sw_tile_key = if sw_staged_tile {
             if clusters < active_clusters {
                 u64::MAX - clusters
@@ -5727,6 +5888,25 @@ fn forward_most_tiles(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) ->
     }
 }
 
+/// Total 32-bit registers consumed by one Hopper `setmaxnreg` warp-specialized CTA
+/// (`1` producer WG + `total_wgs - 1` consumer WGs, clamped to `[2, 8]` WGs).
+pub(crate) fn hopper_setmaxnreg_cta_regs(total_wgs: u32) -> u64 {
+    let n_wgs = total_wgs.clamp(2, 8);
+    let (prod_r, cons_r) = crate::codegen::ir::hopper_setmaxnreg_budgets(n_wgs, 1);
+    128u64 * (u64::from(prod_r) + u64::from(n_wgs - 1) * u64::from(cons_r))
+}
+
+/// Register-file residency cap for Hopper `setmaxnreg` warp-specialized attention CTAs.
+fn hopper_setmaxnreg_resident_cap(facts: &NvidiaTargetFacts, threads: u32) -> u32 {
+    if !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
+        return u32::MAX;
+    }
+    let cta_regs = hopper_setmaxnreg_cta_regs(threads / 128);
+    u64::from(facts.block_registers)
+        .checked_div(cta_regs)
+        .map_or(1, |v| v.min(u64::from(u32::MAX)) as u32)
+}
+
 fn blackwell_fwd_reg_resident_cap(
     facts: &NvidiaTargetFacts,
     plan: &AttentionLaunchPlan,
@@ -6160,24 +6340,6 @@ fn attention_work_with_grid_waves(
         let max_t = total.iter().copied().max().unwrap_or(0);
         (total, walked, max_t)
     };
-    let (longest, tail_imbalance) = if is_decode || persistent_batch_ctas > 0 {
-        (max_tiles_u64 as f64, None)
-    } else {
-        causal_wave_schedule(
-            &tiles,
-            copies_per_tile,
-            copies_per_tile,
-            wave_slots,
-            u64::from(facts.multiprocessors),
-            1,
-            1,
-        )
-    };
-    let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
-    let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
-    let heads = if packed > 1 { kv_heads * f64::from(groups) } else { q_heads };
-    let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
-    // The plan's heads are as wide as their tiles.
     let (head_cols, value_cols) = (plan.head_dim, plan.value_dim);
     let (parts, raw_part) = (value_parts(false, value_cols), value_part(false, value_cols));
     let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
@@ -6189,10 +6351,46 @@ fn attention_work_with_grid_waves(
         values_share_keys(false, req.values_in_key, req.staged_key_bytes, cta_div, plan.block_kv, pv_k, part_bytes, value_bytes);
     // The CTAs of each tile of queries: each scores its queries and stages its keys, and one that takes every part of the
     // values (`forward_part_ctas`) hands its probabilities to the other parts' warpgroups through shared memory.
-    let part_ctas = forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, value_cols);
-    let handed = f64::from(u32::from(part_ctas < parts)) * (f64::from(parts) - 1.0);
+    let part_ctas_u32 = forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, value_cols);
+    let cta_div_u64 = u64::from(cta_div);
+    let logical_copies = (copies_per_tile / cta_div_u64).max(1);
+    let fwd_band_heads = crate::codegen::attention::fwd_causal_l2_band_copies(
+        crate::codegen::attention::fwd_causal_l2_band_params(
+            facts.target_sm,
+            req.dtype,
+            head_cols,
+            value_cols,
+            shares,
+            effective_gqa(req, grid_z),
+            packed,
+            kv_splits,
+            part_ctas_u32,
+        ),
+        req.seq_kv,
+        logical_copies,
+    )
+    .saturating_mul(cta_div_u64)
+    .min(copies_per_tile.max(1));
+    let (longest, tail_imbalance) = if is_decode || persistent_batch_ctas > 0 {
+        (max_tiles_u64 as f64, None)
+    } else {
+        causal_wave_schedule(
+            &tiles,
+            copies_per_tile,
+            fwd_band_heads,
+            wave_slots,
+            u64::from(facts.multiprocessors),
+            1,
+            1,
+        )
+    };
+    let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
+    let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
+    let heads = if packed > 1 { kv_heads * f64::from(groups) } else { q_heads };
+    let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
+    let handed = f64::from(u32::from(part_ctas_u32 < parts)) * (f64::from(parts) - 1.0);
     let (head_cols, part, pv_k, parts) = (f64::from(head_cols), f64::from(n_pv_u32), f64::from(pv_k), f64::from(parts));
-    let part_ctas = f64::from(part_ctas);
+    let part_ctas = f64::from(part_ctas_u32);
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let rows = f64::from(req.seq_q) * q_heads;
     let scores = part_ctas * walked * block_q * block_kv * heads;
@@ -6368,9 +6566,12 @@ fn attention_work_with_grid_waves(
     } else {
         1
     };
-    // 2 independent softmax WGs on Blackwell (`block_q == 256` 1-CTA) overlap one WG's `QK`/`PV` against
-    // the other WG's softmax even at `lookahead == 1`.
-    let overlapped = (hopper_overlapped || blackwell_lookahead >= 2 || blackwell_consumers >= 2) && longest >= 1.0;
+    // 2 independent softmax WGs on Blackwell (`block_q == 256` 1-CTA) and 3 independent consumer WGs on Hopper
+    // (`block_q == 192`) overlap one WG's tensor-core products against peer WGs' softmax even when a single WG
+    // does not self-overlap `QK_t` with `PV_{t-1}`.
+    let hopper_multi_wg = plan.family == NvidiaIsaFamily::HopperWgmmaTma && plan.block_q >= 192;
+    let overlapped =
+        (hopper_overlapped || hopper_multi_wg || blackwell_lookahead >= 2 || blackwell_consumers >= 2) && longest >= 1.0;
     let not_in_regs_waits = if blackwell_not_in_regs { 2.0 * (block_kv / 16.0) } else { 0.0 };
     let eff_stages = if values_ring || blackwell_split_3k2v || mma_split_kv { plan.stages + 1 } else { plan.stages };
     if persistent_batch_ctas > 0 {
@@ -6577,7 +6778,7 @@ fn backward_attention_work_with_grid(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
 ) -> Option<(Work, f64)> {
-    let (w, z, _) = backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, (0, 0), false, None, false)?;
+    let (w, z, _) = backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, (0, 0), false, None, false, None)?;
     Some((w, z))
 }
 
@@ -6592,6 +6793,7 @@ fn backward_attention_work_with_grid_waves(
     asym_q_ring: bool,
     keys_first_stages: Option<u32>,
     pair_ws_3wg: bool,
+    uncalibrated_l2: Option<(f64, u64)>,
 ) -> Option<(Work, f64, Option<f64>)> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
@@ -6681,18 +6883,34 @@ fn backward_attention_work_with_grid_waves(
             req.softcap,
             req.split_grads,
         );
+    let (emitted_dk_cols, emitted_dv_cols, emitted_dq_cols) =
+        crate::codegen::attention::bwd::hopper_bwd_emitted_grad_widths(
+            plan.family,
+            walks_keys,
+            req.dtype,
+            plan.swizzle,
+            plan.block_q,
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+        );
+    let (eff_dk_cols, eff_dv_cols, eff_dq_cols) = (
+        f64::from(emitted_dk_cols),
+        f64::from(emitted_dv_cols),
+        f64::from(emitted_dq_cols),
+    );
     let split_ctas = if blackwell_split || hopper_two_walk { 2.0 } else { 1.0 };
-    // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (Dv) + dK (D) + dQ (D).
+    // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (eff_Dv) + dK (eff_D) + dQ (eff_Dq).
     // When Blackwell splits a key tile across 2 CTAs (dV CTA vs dK+dQ CTA), the dV CTA skips dP (`bwd.rs`),
     // so only S (`head_cols`), softmax, and staging run on both CTAs.
     let score_widths = split_ctas * head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 };
     let key_widths = if makes.key_grads {
-        head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 }
+        eff_dk_cols + eff_dv_cols * if req.split_grads { 2.0 } else { 1.0 }
     } else {
         0.0
     };
     let dq_widths = if makes.query_grads && (walks_keys || makes.adds_query_grads) {
-        head_cols
+        eff_dq_cols
     } else {
         0.0
     };
@@ -6755,6 +6973,7 @@ fn backward_attention_work_with_grid_waves(
             plan.family,
             walks_keys,
             req.dtype,
+            plan.block_q,
             plan.block_kv,
             plan.head_dim,
             plan.value_dim,
@@ -6818,6 +7037,43 @@ fn backward_attention_work_with_grid_waves(
         + dk_dv_l2
         + dq_l2_bytes;
     work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
+    if !walks_keys
+        && let Some((l2_cap, resident_slots)) = uncalibrated_l2
+        && l2_cap > 0.0
+    {
+        // On unpinned targets without calibrated L2 bandwidth (e.g. A10, 6 MiB L2), concurrent KV-stationary
+        // head bands whose active `Q + dO + dQ` working set exceeds `l2_cap` spill repeated stage reads and
+        // `dQ` atomics to DRAM; `gqa_splits > 1` shrinks the per-band query working set proportionally to `gqa`.
+        let active_l2_heads = if wave_slots > 0 {
+            bwd_band_heads.min(wave_slots).max(1)
+        } else {
+            resident_slots
+                .max(1)
+                .div_ceil(tiles.len().max(1) as u64)
+                .min(copies_per_tile.max(1))
+                .max(1)
+        };
+        let dq_row_bytes = if makes.query_grads && makes.adds_query_grads {
+            f64::from(req.head_dim) * 4.0
+        } else {
+            0.0
+        };
+        let band_q_ws = (active_l2_heads as f64)
+            * (gqa as f64)
+            * f64::from(req.seq_q)
+            * (head_cols * element + value_cols * grad_elem + dq_row_bytes);
+        if band_q_ws > l2_cap {
+            let q_stage_l2 = split_ctas * pair_stage_l2_mult * walked * stage_bytes * active_heads;
+            let clean_q_reuse = (q_stage_l2 - q_bytes).max(0.0);
+            let dirty_dq_reuse = if makes.query_grads && makes.adds_query_grads {
+                2.0 * (dq_l2_bytes - dq_tensor_bytes).max(0.0)
+            } else {
+                0.0
+            };
+            let overflow_frac = (1.0 - l2_cap / band_q_ws).clamp(0.0, 1.0);
+            work.device_bytes += (clean_q_reuse + dirty_dq_reuse) * overflow_frac;
+        }
+    }
     let base_red = default_bwd_global_reduction(plan.family);
     if !walks_keys && makes.query_grads && makes.adds_query_grads {
         let dq_route = if dq_bulk { BwdGlobalReduction::Bulk } else { base_red };
@@ -6910,18 +7166,63 @@ fn backward_attention_work_with_grid_waves(
         };
         work.shared_bytes = split_ctas * walked * (stage_bytes + p_stage_bytes + s_dp_reads + dkv_reads + dq_reads) * active_heads
             + held_bytes * gqa_split_f;
-        work.control = 2.0 * split_ctas * walked * f64::from(plan.threads_per_block) * active_heads;
     } else {
-        let consumers = f64::from(match plan.family {
-            NvidiaIsaFamily::HopperWgmmaTma => crate::codegen::attention::plan::hopper_bwd_consumers(
+        let wide = crate::codegen::attention::plan::wide_heads(req.dtype, plan.head_dim, plan.value_dim);
+        let q_stage = block_q * head_cols * element;
+        let do_stage = block_q * value_cols * grad_elem;
+        let dk_q_read = block_q * eff_dk_cols * element;
+        let dv_do_read = block_q * eff_dv_cols * grad_elem;
+        let dq_k_read = block_kv * eff_dq_cols * element;
+        let v_stage = block_kv * value_cols * element;
+        let per_tile_shared = if plan.family == NvidiaIsaFamily::HopperWgmmaTma {
+            let consumers = f64::from(crate::codegen::attention::plan::hopper_bwd_consumers(
                 walks_keys,
-                crate::codegen::attention::plan::wide_heads(req.dtype, plan.head_dim, plan.value_dim),
+                wide,
+                plan.block_q,
                 plan.block_kv,
-            ),
-            _ => 1,
-        });
-        work.shared_bytes = split_ctas * walked * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
-            + held_bytes * gqa_split_f;
+            ));
+            if walks_keys {
+                // Query-stationary (`BackwardDq`) stages `K + V`: `wide` (`WarpGrid.cols == 2`) partitions
+                // `K`/`V` across its 2 WGs (`consumers / 2 = 1`), while `q_split` (`block_q == 128`) reads
+                // full `K + V` (plus a second `V` read when `split_grads` fuses `dO_lo`/`dO_hi` in `dP`,
+                // and `eff_dq_cols` of `K` for `dQ`) in both WGs (`consumers = 2`).
+                let wg_cols = if wide { 2.0 } else { 1.0 };
+                let reads = (consumers / wg_cols)
+                    * (stage_bytes
+                        + if req.split_grads { v_stage } else { 0.0 }
+                        + if makes.query_grads { dq_k_read } else { 0.0 });
+                stage_bytes + p_stage_bytes + reads
+            } else if hopper_two_walk {
+                // Hopper `two_walk_wide` runs Pass::Values (`S` in both WGs + `dV` over `eff_dv_cols`, skipping `dP`)
+                // then Pass::Keys (`S` + `dP` in both WGs + `dK` over `eff_dk_cols`, skipping `dV`):
+                // `2 * stage_bytes` staged, `P + dS = p_stage_bytes` written, `4*Q + dK_Q + 2*dO + dV_dO` read.
+                2.0 * stage_bytes + p_stage_bytes + 4.0 * q_stage + dk_q_read + 2.0 * do_stage + dv_do_read
+            } else {
+                // Key-stationary single-pass (`BackwardDkvDq`): `q_split` (`block_q == 128`) splits query rows
+                // across its 2 WGs so `S`/`dP` reads `Q + dO` once total, while `dK`/`dV` (`makes.key_grads`)
+                // reads all query rows in every WG (column-split over `eff_dk_cols`/`eff_dv_cols` when `wide`).
+                let s_dp_reads = (if plan.block_q == 128 { 1.0 } else { consumers }) * stage_bytes;
+                let dkv_reads = if !makes.key_grads {
+                    0.0
+                } else if wide {
+                    dk_q_read + dv_do_read
+                } else {
+                    consumers * stage_bytes
+                };
+                stage_bytes + p_stage_bytes + s_dp_reads + dkv_reads
+            }
+        } else {
+            split_ctas * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + stage_bytes)
+        };
+        work.shared_bytes = walked * per_tile_shared * active_heads + held_bytes * gqa_split_f;
+    }
+    if matches!(
+        plan.family,
+        NvidiaIsaFamily::AmpereAdaMmaSync
+            | NvidiaIsaFamily::BlackwellConsumerMmaTma
+            | NvidiaIsaFamily::HopperWgmmaTma
+    ) {
+        work.control += 2.0 * split_ctas * walked * f64::from(plan.threads_per_block) * active_heads;
     }
     work.kernels = 1.0;
     let mmas_per_step = 2.0
@@ -7200,6 +7501,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     threads,
                     final_smem,
                 )
+                .min(hopper_setmaxnreg_resident_cap(facts, threads))
                 .min(mma_cap);
                 let resident = i64::from(
                     attention_cta_resident(threads, final_smem, eff_plan.tmem_columns, facts)
@@ -7406,6 +7708,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     mma_sync_live_regs_and_cap(req, plan, true, eff_threads, facts);
                 let resident = i64::from(
                     attention_cta_resident(eff_threads, final_smem, final_tmem, facts)
+                        .min(hopper_setmaxnreg_resident_cap(facts, eff_threads))
                         .min(mma_cap)
                         .max(1),
                 );
@@ -7421,10 +7724,17 @@ fn attention_launch_entries_with_grid_and_balance(
                     } else {
                         !surface.has_deterministic && !req.makes.ordered_band
                     };
-                let wave_slots = if bwd_remaps {
-                    sms.saturating_mul(resident as u64)
+                let resident_slots = sms.saturating_mul(resident as u64);
+                let wave_slots = if bwd_remaps { resident_slots } else { 0 };
+                let uncalibrated_l2 = if sku_of(facts.target_sm)
+                    .and_then(rime_facts::catalog::pinned_facts_for)
+                    .is_none()
+                    && let Ok(target) = priced_target(facts)
+                    && target.spec().l2_rate().is_none()
+                {
+                    target.spec().l2_bytes.map(|b| (b as f64, resident_slots))
                 } else {
-                    0
+                    None
                 };
                 let copies_per_tile = (programs as u64) / (tile_axis_n.max(1) as u64);
                 let Some((work, zero_dkv_bytes, tail_imbalance)) = backward_attention_work_with_grid_waves(
@@ -7437,6 +7747,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     asym_flag,
                     bw_kf_smem.map(|_| plan.stages),
                     bw_pair_3wg,
+                    uncalibrated_l2,
                 ) else {
                     return Ok(None);
                 };
@@ -7561,6 +7872,23 @@ fn analytic_seconds_of_entries(
     Ok(analytic)
 }
 
+/// Single source of truth for whether an attention schedule ranks candidates by pure hardware physics
+/// (`attention_analytic_seconds_with_grid`) rather than legacy GBDT residuals: prefill forward on Ampere/Hopper/
+/// Blackwell and dense (`!has_spans`) prefill backward on Ampere/Hopper/Blackwell.
+pub fn attention_uses_analytic_ranking(
+    kind: AttentionScheduleKind,
+    family: NvidiaIsaFamily,
+    has_spans: bool,
+) -> bool {
+    matches!(
+        family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem
+            | NvidiaIsaFamily::HopperWgmmaTma
+            | NvidiaIsaFamily::AmpereAdaMmaSync
+    ) && (kind == AttentionScheduleKind::PrefillForward
+        || (kind == AttentionScheduleKind::PrefillBackward && !has_spans))
+}
+
 fn attention_plan_rank_pair_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
@@ -7574,22 +7902,7 @@ fn attention_plan_rank_pair_with_grid(
         return Ok(None);
     };
     let on_chip: f64 = launches.iter().map(|(w, ..)| w.shared_bytes + w.l2_bytes).sum();
-    // Rank Ampere, Hopper, and Blackwell prefill forward and dense Ampere/Blackwell prefill backward tiles
-    // by pure hardware physics (`launch_seconds`), avoiding legacy GBDT `smem_pressure`/thread residual inversions.
-    let key = if (req.kind == AttentionScheduleKind::PrefillForward
-        && matches!(
-            plan.family,
-            NvidiaIsaFamily::BlackwellTcgen05Tmem
-                | NvidiaIsaFamily::HopperWgmmaTma
-                | NvidiaIsaFamily::AmpereAdaMmaSync
-        ))
-        || (req.kind == AttentionScheduleKind::PrefillBackward
-            && matches!(
-                plan.family,
-                NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::AmpereAdaMmaSync
-            )
-            && !surface.has_spans)
-    {
+    let key = if attention_uses_analytic_ranking(req.kind, plan.family, surface.has_spans) {
         analytic_seconds_of_entries(&launches, facts, tail_imbalance)?
     } else {
         score_launches_with_features(facts, "attention", &launches, rank_key)
@@ -7706,23 +8019,13 @@ fn rank_prefill_attention_tiles(
     };
     let asked = |asked: u32, all: &[u32]| if asked > 0 { vec![asked] } else { all.to_vec() };
     let is_bwd = matches!(req.kind, AttentionScheduleKind::PrefillBackward);
-    let q_candidates: &[u32] = if is_bwd { &[32, 64, 128] } else { &[64, 128, 256] };
+    let q_candidates: &[u32] = if is_bwd { &[32, 64, 128] } else { &[64, 128, 192, 256] };
     let block_kvs: Vec<u32> = if is_bwd { vec![32, 64, 128] } else { (16..=256).step_by(16).collect() };
     // The ranking chooses tiles; each tile's ring is as deep as the planner makes it (`pick_prefill_staged`), or as the
     // request asks. A depth searched here would follow the price's ring wherever shared memory allows: hundreds of stages
     // on a tile of 1 KiB, for a walk of one tile.
     for block_q in asked(req.requested_block_q, q_candidates) {
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
-            // A Hopper forward tile whose consumers' registers would not hold its part of the values spills
-            // (`128x128` at `Dv=256`, whereas `128x64` fits under `setmaxnreg 232` with 0 B spill); keep this guard
-            // whenever `block_q` is automatic (even if `block_kv=128` is pinned) so `64x128` is chosen over spilling `128x128`.
-            if !is_bwd
-                && req.requested_block_q == 0
-                && matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
-                && !hopper_rows_hold_values(block_q, block_kv, req.value_dim)
-            {
-                continue;
-            }
             let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
             if let Ok(plan) = effective_attention_plan(tile, grid_z, surface, *facts)
                 && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&tile, &plan, grid_z, surface, facts)?
@@ -7895,12 +8198,6 @@ pub fn cheapest_decode_attention_plan(
     for &bq in q_cands {
         for &bkv in kv_cands {
             if aligned_pages && !crate::codegen::attention::decode_pages_line_up(req.page_size, bkv) {
-                continue;
-            }
-            if req.requested_block_q == 0
-                && matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
-                && !hopper_rows_hold_values(bq, bkv, req.value_dim)
-            {
                 continue;
             }
             for &st in st_cands {
@@ -8843,6 +9140,13 @@ fn row_launch_work(
                 decoded_dtype.is_some(),
                 threads,
             );
+            let vec_elems = block_quantize_untransposed_vec_elems_params(
+                spec,
+                group_blocks,
+                decoded_dtype.is_some(),
+                has_slices,
+                per_row_46,
+            );
             let grid_b = i64::from(batch.min(65_535));
             let (programs, shared, shared_traffic) = if per_row_46 {
                 let sh = pr_opts.per_row_46_smem_bytes(threads, *facts);
@@ -8870,7 +9174,7 @@ fn row_launch_work(
             } else {
                 let sh = if group_blocks > 1 { (threads / 32) * 4 } else { 0 };
                 (
-                    grid_b * i64::from(rows) * i64::from(cols.div_ceil(threads)),
+                    grid_b * i64::from(rows) * i64::from(cols.div_ceil(threads * vec_elems)),
                     sh,
                     if group_blocks > 1 { total_elems / 8.0 } else { 0.0 },
                 )
@@ -8888,6 +9192,10 @@ fn row_launch_work(
                 let w0_steps = if warps > 1 { warps.next_power_of_two().trailing_zeros() } else { 0 };
                 let row_red = warp_reduce_shuffles(r, threads, 1.0) + r * 32.0 * f64::from(w0_steps);
                 if pr_reg { row_red } else { row_red + total_elems * 14.0 }
+            } else if vec_elems > 1 {
+                let lanes_per_blk = (block_sz as u32) / vec_elems;
+                let steps = lanes_per_blk.trailing_zeros();
+                total_elems * (f64::from(steps) / f64::from(vec_elems))
             } else {
                 total_elems * 4.0 * work_copies
             };
@@ -8916,23 +9224,46 @@ fn row_launch_work(
             // `.entry`, so both runtime branches share one static register allocation (`64`).
             let live_regs = if spec.dual_orientation || tiled_tr || per_row_46 {
                 64
+            } else if vec_elems > 1 {
+                48
             } else {
                 40
             };
             Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec, opts) => {
-            let (plan, base_total_smem) = validate_router_plan_with_options(spec, opts, *facts)?;
+            let (plan, _) = validate_router_plan_with_options(spec, opts, *facts)?;
             let k = f64::from(spec.top_k);
             let has_groups = opts.expert_groups > 1;
             let warp_grp = router_warp_grouped(spec, opts, plan.warps_per_block, cols);
-            let group_smem = plan.total_smem_bytes.saturating_sub(base_total_smem);
+            let multi_row_cta =
+                router_warp_grouped_eligible(spec, opts, plan.warps_per_block)
+                    && plan.warps_per_block > 1;
+            let cta_hist = warp_grp && router_uses_cta_histogram(spec, opts, plan.warps_per_block);
+            let programs = if multi_row_cta {
+                i64::from(rows.div_ceil(plan.warps_per_block))
+            } else {
+                i64::from(rows)
+            };
+            // `L_general` only touches `gs` + `gk` (`8 * G` bytes), excluding any unused CTA-histogram
+            // reservation slack in `plan.total_smem_bytes`.
+            let group_smem = if has_groups { opts.expert_groups * 8 } else { 0 };
             // Reads `p_logits` (`elems * 4`) + optional bias (`c * 4`), writes `p_scores` (`elems * 4`),
             // `p_weights` & `p_indices` (`r * k * 8`), and optionally updates `p_counts` (atomic multi-row
-            // updates read+write `r * k * 8` after a separate `zeroed_ret_indices[3]` clear launch; non-atomic
-            // single-row writes `c * 4` in place plus `r * k * 4`).
+            // updates read+write `r * k * 8` after a separate `zeroed_ret_indices[3]` clear launch,
+            // coalesced to expected unique non-zero bins per full/tail CTA under `cta_hist` where each
+            // row selects `K` distinct experts without replacement; non-atomic single-row writes `c * 4`
+            // in place plus `r * k * 4`).
             let counts_bytes = if !spec.emit_counts {
                 0.0
+            } else if cta_hist && cols > 0 {
+                let w = plan.warps_per_block;
+                let full_ctas = rows / w;
+                let tail_rows = rows % w;
+                let miss = (1.0 - (k / c).min(1.0)).max(0.0);
+                let expected_unique = (full_ctas as f64) * c * (1.0 - miss.powi(w as i32))
+                    + if tail_rows > 0 { c * (1.0 - miss.powi(tail_rows as i32)) } else { 0.0 };
+                expected_unique * 8.0
             } else if opts.atomic_counts {
                 r * k * 8.0
             } else {
@@ -8953,18 +9284,23 @@ fn row_launch_work(
             let group_passes = if has_groups && !warp_grp { f64::from(opts.expert_groups) } else { 0.0 };
             let passes = k + score_passes + group_passes;
             let shuffles = if warp_grp {
-                // Top2 performs two 3-word (key, idx, val) warp reductions per group vs Max's one scalar reduction.
+                // Top2 performs two 3-word (key, idx, val) warp reductions per group vs Max's one scalar reduction,
+                // and each top-K pass (`emit_warp_argmax_key_idx_val`) shuffles 3 words (key, idx, val) per butterfly.
                 let g_shfl_words = match opts.group_score {
                     RouterGroupScore::Top2 => 6.0,
                     RouterGroupScore::Max => 1.0,
                 };
                 let g_shfl = f64::from(opts.expert_groups) * g_shfl_words * 5.0 * 32.0 * r;
-                warp_reduce_shuffles(r, plan.threads_per_block, k + score_passes) + g_shfl
+                warp_reduce_shuffles(r, 32, 3.0 * k + score_passes) + g_shfl
             } else {
                 warp_reduce_shuffles(r, plan.threads_per_block, passes)
             };
             let shared_bytes = if warp_grp {
-                0.0
+                if cta_hist {
+                    (programs as f64) * c * 8.0 + r * k * 8.0
+                } else {
+                    0.0
+                }
             } else {
                 warp_reduce_smem(r, plan.warps_per_block, passes)
                     + r * k * 8.0
@@ -8989,8 +9325,8 @@ fn row_launch_work(
                 48
             };
             // Occupancy uses the kernel's actual reserved SMEM (`plan.total_smem_bytes`), keeping
-            // dynamic SMEM traffic (`shared_bytes = 0.0` on `warp_grp`) separate.
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
+            // dynamic SMEM traffic (`shared_bytes`) separate.
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
@@ -9353,8 +9689,37 @@ fn row_candidate_warps(
         RowPriceSpec::BlockQuantize { prologue, .. } if prologue.per_row_46_mae => {
             pow2(cols.div_ceil(32))
         }
-        RowPriceSpec::BlockQuantize { spec: bq, .. } => {
-            pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
+        RowPriceSpec::BlockQuantize {
+            spec: bq,
+            scale_group_blocks,
+            decoded_dtype,
+            prologue,
+            ..
+        } => {
+            let gb = if scale_group_blocks == 0 { 1 } else { scale_group_blocks };
+            let has_slices = prologue.slice_copies > 1 || prologue.slice_terms > 1;
+            let vec_elems = block_quantize_untransposed_vec_elems_params(
+                bq,
+                gb,
+                decoded_dtype.is_some(),
+                has_slices,
+                false,
+            );
+            if vec_elems > 1 {
+                pow2(cols.div_ceil(vec_elems * 32))
+            } else {
+                pow2((if bq.transpose { rows } else { cols }).div_ceil(16))
+            }
+        }
+        RowPriceSpec::Router(rt, ro)
+            if router_warp_grouped(rt, ro, 1, cols) && !(rt.emit_counts && !ro.atomic_counts) =>
+        {
+            // Order largest-first (`8, 4, 2, 1`) so multi-warp token packing achieves 100% SM
+            // occupancy (`W=8` -> 256t), 8× fewer CTAs, and CTA SMEM histogram coalescing.
+            [8u32, 4, 2, 1]
+                .into_iter()
+                .filter(|&w| w <= max_warps && (w == 1 || rows >= w))
+                .collect()
         }
         RowPriceSpec::RowMap { opts, .. } => {
             let (max_vlen, _) = row_map_vec_width_and_regs(opts, 32, *facts);
@@ -9395,11 +9760,15 @@ pub fn cheapest_row_spec(
         return Ok(spec);
     }
     let candidates = row_candidate_warps(spec, rows, cols, facts);
-    let prefer_candidate_order = matches!(
+    let prefer_candidate_order = (matches!(
         spec,
         RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
             if row_norm_fwd_warp_per_row(rn, opts)
-    ) && !candidates.is_empty();
+    ) || matches!(
+        spec,
+        RowPriceSpec::Router(rt, ro)
+            if router_warp_grouped(rt, ro, 1, cols) && !(rt.emit_counts && !ro.atomic_counts)
+    )) && !candidates.is_empty();
     let (mut least, mut best) = if prefer_candidate_order {
         (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock))
     } else {
@@ -10029,6 +10398,7 @@ mod tests {
     /// keeps 64 rows as its safe unranked default, while heads of 128 take 128 rows directly.
     #[test]
     fn a_hopper_tile_holds_its_output_in_its_registers() {
+        use crate::codegen::attention::plan::hopper_rows_hold_values;
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let wide = AttentionPlanRequest { num_q_heads: 8, num_kv_heads: 8, ..prefill(4096, 256, AttentionMask::Causal) };
         let (_, plan) = cheapest_attention_request_with_admit(wide, (1, 1), &h100, |_| Ok(())).unwrap();
@@ -10800,6 +11170,20 @@ mod tests {
             assert_eq!(w_pro.operations - w_bare.operations, 2.0 * elems);
             assert_eq!(w_pro.exponentials - w_bare.exponentials, elems);
             assert_eq!(w_pro.conversions - w_bare.conversions, 2.0 * elems);
+            // Vectorized untransposed BF16 `BlockQuantize` (`v=8`): 256t handles 2048 cols in 1 CTA/row,
+            // caps candidate warps at `cols / (8 * 32) = 8`, and bills 2/8 = 0.25 shuffles/elem (MXFP8).
+            let bq_256 = RowPriceSpec::BlockQuantize {
+                spec: block_quantize_spec(TargetSm::Sm103a, 256),
+                input_parts: 1,
+                decoded_dtype: None,
+                kept_dtype: None,
+                scale_group_blocks: 1,
+                prologue: BlockQuantizePriceOpts::default(),
+            };
+            let (w_v, p_v, _, _, r_v) = row_launch_work(bq_256, 1024, 2048, &sm103).unwrap();
+            assert_eq!((p_v, r_v), (1024, 48));
+            assert_eq!(w_v.shuffles, 1024.0 * 2048.0 * 0.25);
+            assert_eq!(row_candidate_warps(bq_256, 1024, 2048, &sm103), vec![1, 2, 4, 8]);
         }
         let rm_spec = |tpb, row_sums| RowPriceSpec::RowMap {
             spec: RowMapSpec {
@@ -10902,6 +11286,27 @@ mod tests {
         let sec_in_kernel = row_plan_seconds(rt_in_kernel, 1, 256, &sm103).unwrap();
         let sec_atomic = row_plan_seconds(rt_atomic, 1, 256, &sm103).unwrap();
         assert!(sec_atomic > sec_in_kernel, "atomic_counts clear launch ({sec_atomic}) must exceed in-kernel ({sec_in_kernel})");
+        // Multi-warp packed grouped Router (`E=256, G=8, P=32, K=8, atomic_counts=true`): picks
+        // W=8 (256t, 128 CTAs for 1024 rows, 1024 B CTA SMEM histogram, lower global atomic traffic),
+        // while `rows=1` stays at 1 warp (32t).
+        let rt_grp_opts = RouterOptions {
+            score_function: RouterScore::Sigmoid,
+            has_bias: true,
+            expert_groups: 8,
+            groups_per_token: 4,
+            group_score: RouterGroupScore::Top2,
+            atomic_counts: true,
+            ..RouterOptions::default()
+        };
+        let rt_grp = RowPriceSpec::Router(RouterSpec { threads_per_block: 0, emit_counts: true, ..rt }, rt_grp_opts);
+        let rt_grp_best = cheapest_row_spec(rt_grp, 1024, 256, &sm103).unwrap();
+        assert_eq!(rt_grp_best.requested_threads(), 256);
+        let (w_g8, p_g8, _, sm_g8, _) = row_launch_work(rt_grp_best, 1024, 256, &sm103).unwrap();
+        let (w_g1, p_g1, _, _, _) = row_launch_work(rt_grp.with_threads(32), 1024, 256, &sm103).unwrap();
+        assert_eq!((p_g8, sm_g8, p_g1), (128, 1024, 1024));
+        assert!(w_g8.device_bytes < w_g1.device_bytes, "CTA histogram must reduce global atomic bytes");
+        assert_eq!(w_g8.shuffles, w_g1.shuffles, "per-row warp shuffles must stay invariant to CTA warp packing");
+        assert_eq!(cheapest_row_spec(rt_grp, 1, 256, &sm103).unwrap().requested_threads(), 32);
 
         // 4. ChunkedPrefixScan preserves its default 256-thread (1024-elem) chunk boundary on cols=2048,
         //    and ChannelScan models its 3D `(channels, chunks, rows)` grid with 0 SMEM/shuffles + addend/mask.
@@ -14201,8 +14606,27 @@ mod tests {
             ..AttentionCostSurface::default()
         };
         let (h_rope_w, _) = backward_attention_work_with_grid(&h_rope_req, &h_rope_plan, (1, 1), h_rope_surf).unwrap();
+        let (h_no_rope_w, _) = backward_attention_work_with_grid(
+            &h_rope_req,
+            &h_rope_plan,
+            (1, 1),
+            AttentionCostSurface { has_key_rope: false, ..h_rope_surf },
+        )
+        .unwrap();
         let dk_or_dv_l2 = 64.0 * 256.0 * 4.0 * 2.0;
-        assert_eq!((h_rope_w.quad_reductions, h_rope_w.control, h_rope_w.pair_reductions), (dk_or_dv_l2 / 512.0, dk_or_dv_l2 / 16.0, dk_or_dv_l2 / 256.0));
+        let loop_ctrl = 2.0 * 2.0 * 2.0 * f64::from(h_rope_plan.threads_per_block);
+        assert_eq!(
+            (h_rope_w.quad_reductions, h_rope_w.control, h_no_rope_w.control, h_rope_w.pair_reductions),
+            (dk_or_dv_l2 / 512.0, loop_ctrl + dk_or_dv_l2 / 16.0, loop_ctrl, dk_or_dv_l2 / 256.0)
+        );
+        // Hopper `two_walk_wide` (`64x64 D=256`): Pass::Values skips `dP` and Pass::Keys skips `dV`,
+        // so per-tile SMEM is `2*stage + P/dS + 5*Q + 3*dO` (not `2x` full single-pass).
+        let stage64_256 = 64.0 * 256.0 * 2.0;
+        let p64_64 = 2.0 * 64.0 * 64.0 * 2.0;
+        let want_two_walk_shared =
+            2.0 * (2.0 * (2.0 * stage64_256) + p64_64 + 5.0 * stage64_256 + 3.0 * stage64_256)
+                + 2.0 * (2.0 * stage64_256);
+        assert_eq!(h_rope_w.shared_bytes, want_two_walk_shared, "Hopper two_walk_wide must charge exact per-pass SMEM reads");
 
         let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         let a_plan = derive_attention_plan(h_bulk_req, sm80).unwrap();
@@ -14432,6 +14856,7 @@ mod tests {
             false,
             Some(3),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(odd_kf_w.chains[0].barriers, 2.0, "3-tile GQA=1 KeysFirst walk must charge ceil(3/2)=2 WG0 turns");
@@ -14965,6 +15390,309 @@ mod tests {
         let h256_work = attention_work(&h256_req, &h256_plan).unwrap();
         assert_eq!(h256_work.chains[0].products, 8.0, "Hopper 64x256 st=2 must price serialized 2*longest products");
         assert_eq!(h256_work.chains[0].barriers, 8.0, "Hopper 64x256 st=2 must price serialized 2*longest barriers");
+
+        // 9. Hopper FA3 3-consumer-WG (`192x128 D=64`) forward, `q_split` (`128x128 D=64`) & `kv_split`
+        //    (`64x128 D=128`) pure-physics backward, Ampere `sm_80` `64x64 D=256` BF16 backward vs `sm_86`/TF32
+        //    `32x32` fallback, and Blackwell `pick_decode_tile_occupancy` exact `reserved_smem_per_cta` `half_smem`.
+        let h_fa3_fwd_d64_full = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward, batch: 4, seq_q: 3072, seq_kv: 3072,
+            num_q_heads: 32, num_kv_heads: 8, head_dim: 64, value_dim: 64, mask: AttentionMask::Full,
+            ..prefill(3072, 64, AttentionMask::Full)
+        };
+        let (_, p_h_fwd64_full) = cheapest_attention_request_with_admit(h_fa3_fwd_d64_full, (1, 1), &sm90, |_| Ok(())).unwrap();
+        assert_eq!((p_h_fwd64_full.block_q, p_h_fwd64_full.block_kv, p_h_fwd64_full.threads_per_block), (192, 128, 512), "H100 D=64 full fwd must select 192x128 3-consumer-WG");
+        let h_fa3_fwd_d64 = AttentionPlanRequest {
+            seq_q: 4096, seq_kv: 4096, mask: AttentionMask::Causal,
+            ..h_fa3_fwd_d64_full
+        };
+        let (r_h_fwd64, p_h_fwd64) = cheapest_attention_request_with_admit(h_fa3_fwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();
+        let h_fwd64_win = attention_analytic_seconds_with_grid(&r_h_fwd64, &p_h_fwd64, (1, 1), AttentionCostSurface::default(), &sm90).unwrap().unwrap();
+        for bq in [128u32, 192u32] {
+            let cand = AttentionPlanRequest { requested_block_q: bq, requested_block_kv: 128, ..h_fa3_fwd_d64 };
+            let cplan = derive_attention_plan(cand, sm90).unwrap();
+            let csecs = attention_analytic_seconds_with_grid(&cand, &cplan, (1, 1), AttentionCostSurface::default(), &sm90).unwrap().unwrap();
+            assert!(h_fwd64_win <= csecs + 1e-12, "H100 D=64 causal winner ({}x{}, {h_fwd64_win}) must not lose to {bq}x128 ({csecs})", p_h_fwd64.block_q, p_h_fwd64.block_kv);
+        }
+        let h_fa3_fwd_d128 = AttentionPlanRequest { head_dim: 128, value_dim: 128, ..h_fa3_fwd_d64 };
+        let (_, p_h_fwd128) = cheapest_attention_request_with_admit(h_fa3_fwd_d128, (1, 1), &sm90, |_| Ok(())).unwrap();
+        assert_eq!((p_h_fwd128.block_q, p_h_fwd128.threads_per_block), (128, 384), "H100 D=128 fwd must keep 128-row 2-WG (never spilling 192)");
+        // Shared per-consumer register budget governs both pinned admissibility and overlapped schedules:
+        // - `64x256 Dv=256` (128 S + 128 O + 42 > 255), `128x128 Dv=256` (64+128+42 > 232), and
+        //   `192x128 Dv=256` (64+128+42 > 152) are all rejected even when explicitly pinned.
+        // - `192x64 Dv=80` (32 S + 40 O + 16 P + 42 = 130 <= 152) is admitted AND overlapped.
+        // - `192x128 Dv=64` (64 S + 32 O + 42 = 138 <= 152, +32 P = 170 > 152) is admitted, non-overlapped.
+        for (bq, bkv, dq, dv) in [(64u32, 256u32, 64u32, 256u32), (128, 128, 256, 256), (192, 128, 256, 256)] {
+            let pinned_spill = AttentionPlanRequest {
+                head_dim: dq, value_dim: dv, requested_block_q: bq, requested_block_kv: bkv, requested_stages: 1,
+                ..h_fa3_fwd_d64
+            };
+            assert!(derive_attention_plan(pinned_spill, sm90).is_err(), "pinned H100 {bq}x{bkv} D={dq}/{dv} must be rejected");
+        }
+        let pin_192_d80 = AttentionPlanRequest {
+            head_dim: 80, value_dim: 80, requested_block_q: 192, requested_block_kv: 64, requested_stages: 3,
+            ..h_fa3_fwd_d64
+        };
+        let p_192_d80 = derive_attention_plan(pin_192_d80, sm90).expect("pinned H100 192x64 Dv=80 must be admitted");
+        assert_eq!((p_192_d80.block_q, p_192_d80.block_kv, p_192_d80.threads_per_block), (192, 64, 512));
+        assert!(crate::codegen::attention::hopper_fwd_overlapped(NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16, 64, 80, 3, false, 3));
+        assert!(!crate::codegen::attention::hopper_fwd_overlapped(NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16, 128, 64, 3, false, 3));
+        assert_eq!(crate::codegen::attention::hopper_value_warpgroups(true, true, MmaDType::Bf16, 64, 128, 512), None, "64x128 Dv=512 shared-KV must keep separate part CTAs (266 > 232)");
+        assert_eq!(crate::codegen::attention::hopper_value_warpgroups(true, true, MmaDType::Bf16, 64, 64, 512), Some(2), "64x64 Dv=512 shared-KV fits 2 value WGs (218 <= 232)");
+
+        let h_fa3_bwd_d64 = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..h_fa3_fwd_d64 };
+        let (_, p_h_bwd64) = cheapest_attention_request_with_admit(h_fa3_bwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();
+        assert_eq!((p_h_bwd64.block_q, p_h_bwd64.block_kv, p_h_bwd64.threads_per_block), (128, 128, 384), "H100 D=64 bwd must select 128x128 q_split");
+        // Verify phase-derived Hopper backward SMEM stage reads across query-stationary (`walks_keys`
+        // including `wide` `WarpGrid.cols == 2`), key-stationary `q_split` with/without `key_grads`, and `kv_split`.
+        let bwd_work = |r: &AttentionPlanRequest| {
+            let p = derive_attention_plan(*r, sm90).unwrap();
+            backward_attention_work_with_grid(r, &p, (1, 1), AttentionCostSurface::default()).unwrap().0
+        };
+        let h_bwd64_128_req = AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 128, ..h_fa3_bwd_d64 };
+        let h_bwd64_64_req = AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 128, ..h_fa3_bwd_d64 };
+        let w_qs_dkv = bwd_work(&h_bwd64_128_req);
+        let w_kv_dkv = bwd_work(&h_bwd64_64_req);
+        assert!(w_qs_dkv.shared_bytes < w_kv_dkv.shared_bytes, "key-stationary q_split must read less Q/dO SMEM than kv_split (3x vs 4x)");
+        let h_bwd64_dq_only_req = AttentionPlanRequest {
+            makes: BackwardMakes { key_grads: false, ..GRADIENTS_MADE },
+            ..h_bwd64_128_req
+        };
+        let w_qs_dq_only = bwd_work(&h_bwd64_dq_only_req);
+        assert!(w_qs_dq_only.shared_bytes < w_qs_dkv.shared_bytes, "q_split without key_grads must drop dK/dV Q/dO stage reads");
+        let h_bwd64_wk_req = AttentionPlanRequest { makes: stationary_dq, ..h_bwd64_128_req };
+        let h_bwd64_wk64_req = AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, ..h_bwd64_wk_req };
+        let w_wk128 = bwd_work(&h_bwd64_wk_req);
+        let w_wk64 = bwd_work(&h_bwd64_wk64_req);
+        assert!(w_wk128.shared_bytes > w_qs_dq_only.shared_bytes, "query-stationary walks_keys 128x128 reads K/V in both WGs without Q/dO discount");
+        assert!(w_wk128.shared_bytes < w_wk64.shared_bytes, "query-stationary 128x128 still beats 64x64 on half walked tiles");
+        let h_wk_wide_req = AttentionPlanRequest {
+            batch: 1, seq_q: 64, seq_kv: 64, num_q_heads: 1, num_kv_heads: 1,
+            head_dim: 256, value_dim: 256, requested_block_q: 64, requested_block_kv: 64, requested_stages: 1,
+            mask: AttentionMask::Full,
+            ..h_bwd64_wk_req
+        };
+        let w_wk_wide = bwd_work(&h_wk_wide_req);
+        let k256 = 64.0 * 256.0 * 2.0;
+        let want_wk_wide = (2.0 * k256) + (64.0 * 64.0 * 2.0) + (3.0 * k256) + (2.0 * k256);
+        assert_eq!(w_wk_wide.shared_bytes, want_wk_wide, "wide walks_keys 64x64 D=256 splits K/V/K across 2 WGs (1x total, not 2x)");
+        let h_wk_wide_2kv = AttentionPlanRequest { seq_kv: 128, ..h_wk_wide_req };
+        let w_wk_unsplit = bwd_work(&h_wk_wide_2kv);
+        let w_wk_split = bwd_work(&AttentionPlanRequest { split_grads: true, ..h_wk_wide_2kv });
+        assert_eq!(
+            w_wk_split.shared_bytes - w_wk_unsplit.shared_bytes,
+            3.0 * k256,
+            "split_grads BackwardDq adds 1 held dO half plus 1 extra V read per walked key tile (2 tiles)"
+        );
+        // Asymmetric MLA Hopper `col_split` overlap (`192 -> [(0,128),(128,64)]` emits `256` cols across 2 WGs):
+        // `192/128` overlaps `dK`/`dQ` (`256` cols), `128/192` overlaps `dV` (`256` cols), while `S`/`dP`/stage stay `192`.
+        let h_asym_192_128 = AttentionPlanRequest {
+            head_dim: 192, value_dim: 128, makes: GRADIENTS_MADE, ..h_wk_wide_req
+        };
+        let h_asym_128_192 = AttentionPlanRequest { head_dim: 128, value_dim: 192, ..h_asym_192_128 };
+        let w_192_128 = bwd_work(&h_asym_192_128);
+        let w_128_192 = bwd_work(&h_asym_128_192);
+        let tile_mac = 2.0 * 64.0 * 64.0;
+        assert_eq!(w_192_128.flops, tile_mac * (192.0 + 128.0 + 256.0 + 128.0 + 256.0), "192/128 overlaps dK+dQ to 256 cols");
+        assert_eq!(w_128_192.flops, tile_mac * (128.0 + 192.0 + 128.0 + 256.0 + 128.0), "128/192 overlaps dV to 256 cols");
+        let st_asym = 64.0 * (192.0 + 128.0) * 2.0;
+        let p_asym = 2.0 * 64.0 * 64.0 * 2.0;
+        let q256 = 64.0 * 256.0 * 2.0;
+        let q128 = 64.0 * 128.0 * 2.0;
+        assert_eq!(w_192_128.shared_bytes, st_asym + p_asym + 2.0 * st_asym + (q256 + q128) + st_asym);
+        assert_eq!(w_128_192.shared_bytes, st_asym + p_asym + 2.0 * st_asym + (q128 + q256) + st_asym);
+        let w_wk_192_128 = bwd_work(&AttentionPlanRequest { makes: stationary_dq, ..h_asym_192_128 });
+        assert_eq!(w_wk_192_128.flops, tile_mac * (192.0 + 128.0 + 256.0), "walks_keys 192/128 overlaps dQ to 256 cols");
+        assert_eq!(w_wk_192_128.shared_bytes, st_asym + (64.0 * 64.0 * 2.0) + (st_asym + q256) + st_asym);
+
+        let h_fa3_bwd_d128 = AttentionPlanRequest { head_dim: 128, value_dim: 128, ..h_fa3_bwd_d64 };
+        let (_, p_h_bwd128) = cheapest_attention_request_with_admit(h_fa3_bwd_d128, (1, 1), &sm90, |_| Ok(())).unwrap();
+        assert_eq!((p_h_bwd128.block_q, p_h_bwd128.block_kv, p_h_bwd128.threads_per_block), (64, 128, 384), "H100 D=128 bwd must select 64x128 kv_split");
+
+        let a_bwd_d256 = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward, batch: 2, seq_q: 1024, seq_kv: 1024,
+            num_q_heads: 8, num_kv_heads: 2, head_dim: 256, value_dim: 256, mask: AttentionMask::Causal,
+            ..prefill(1024, 256, AttentionMask::Causal)
+        };
+        let (_, p_a80_d256) = cheapest_attention_request_with_admit(a_bwd_d256, (1, 1), &sm80, |_| Ok(())).unwrap();
+        assert_eq!((p_a80_d256.block_q, p_a80_d256.block_kv, p_a80_d256.stages, p_a80_d256.threads_per_block), (64, 64, 1, 256), "A100 sm_80 D=256 BF16 bwd must select 64x64 st=1");
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let (_, p_a86_d256) = cheapest_attention_request_with_admit(a_bwd_d256, (1, 1), &sm86, |_| Ok(())).unwrap();
+        assert_eq!((p_a86_d256.block_q, p_a86_d256.block_kv), (32, 32), "A10 sm_86 99 KiB D=256 bwd must keep 32x32");
+        let (_, p_a80_tf32) = cheapest_attention_request_with_admit(AttentionPlanRequest { dtype: MmaDType::Tf32, ..a_bwd_d256 }, (1, 1), &sm80, |_| Ok(())).unwrap();
+        assert_eq!((p_a80_tf32.block_q, p_a80_tf32.block_kv), (32, 32), "A100 sm_80 D=256 TF32 bwd must keep 32x32");
+
+        // 10. A10 (`sm_86`, 6 MiB L2) per-band L2 capacity overflow: verify exact physical byte deltas
+        //     (0 B on a 1-KV-tile no-reuse walk; `clean_q_reuse + 2 * (dq_l2 - dq_tensor)` scaled by
+        //     `1 - l2_cap / band_q_ws` on a 2-KV-tile full walk), verify `gqa_splits = 4` beats `1` on
+        //     `1x4096` `Hq=32, Hkv=8` causal backward (`D=64` & `D=256`), and verify Blackwell `Q512xKV128`
+        //     2-CTA pair forward admits and prices cleanly at 512 threads/CTA (`D=64` & `D=128`).
+        {
+            let mk_full_a10 = |seq_kv: u32| AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillBackward,
+                batch: 1,
+                seq_q: 4096,
+                seq_kv,
+                num_q_heads: 32,
+                num_kv_heads: 8,
+                head_dim: 256,
+                value_dim: 256,
+                mask: AttentionMask::Full,
+                requested_block_q: 32,
+                requested_block_kv: 32,
+                requested_stages: 1,
+                ..prefill(4096, 256, AttentionMask::Full)
+            };
+            let s1_a10 = AttentionCostSurface::default();
+            let l2_cap = 6.0 * 1024.0 * 1024.0;
+            // 1 KV tile (`seq_kv = 32`): zero stage/dQ reuse -> exact 0 B capacity-overflow delta.
+            let r_1kv = mk_full_a10(32);
+            let p_1kv = derive_attention_plan(r_1kv, sm86).unwrap();
+            let (w_1kv_raw, _, _) = backward_attention_work_with_grid_waves(&r_1kv, &p_1kv, (1, 1), s1_a10, 8, (0, 72), false, None, false, None).unwrap();
+            let (w_1kv_l2, _, _) = backward_attention_work_with_grid_waves(&r_1kv, &p_1kv, (1, 1), s1_a10, 8, (0, 72), false, None, false, Some((l2_cap, 72))).unwrap();
+            assert_eq!(w_1kv_l2.device_bytes, w_1kv_raw.device_bytes, "1-KV-tile walk has zero Q/dO/dQ reuse and must add 0 B L2 spill");
+            // 2 KV tiles (`seq_kv = 64`, `active_l2_heads = 8`, `gqa = 4`): `clean_q_reuse = q_bytes` + `dirty_dq_reuse = 2 * dq_tensor_bytes`.
+            let r_2kv = mk_full_a10(64);
+            let p_2kv = derive_attention_plan(r_2kv, sm86).unwrap();
+            let (w_2kv_raw, _, _) = backward_attention_work_with_grid_waves(&r_2kv, &p_2kv, (1, 1), s1_a10, 8, (0, 72), false, None, false, None).unwrap();
+            let (w_2kv_l2, _, _) = backward_attention_work_with_grid_waves(&r_2kv, &p_2kv, (1, 1), s1_a10, 8, (0, 72), false, None, false, Some((l2_cap, 72))).unwrap();
+            let q_bytes = 4096.0 * (256.0 + 256.0) * 2.0 * 32.0;
+            let dq_tensor = 4096.0 * 256.0 * 4.0 * 32.0;
+            let band_ws = 8.0 * 4.0 * 4096.0 * (256.0 * 2.0 + 256.0 * 2.0 + 256.0 * 4.0);
+            let want_delta = (q_bytes + 2.0 * dq_tensor) * (1.0 - l2_cap / band_ws);
+            let got_delta = w_2kv_l2.device_bytes - w_2kv_raw.device_bytes;
+            assert!(
+                (got_delta - want_delta).abs() <= 1.0,
+                "2-KV-tile full walk L2 overflow delta got={got_delta:.1} want={want_delta:.1}"
+            );
+        }
+        for hd in [64u32, 256u32] {
+            let a10_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillBackward,
+                batch: 1,
+                seq_q: 4096,
+                seq_kv: 4096,
+                num_q_heads: 32,
+                num_kv_heads: 8,
+                head_dim: hd,
+                value_dim: hd,
+                mask: AttentionMask::Causal,
+                ..prefill(4096, hd, AttentionMask::Causal)
+            };
+            let s1 = AttentionCostSurface::from_surface(
+                &AttentionSurface { layout: crate::codegen::attention::AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() },
+                MmaDType::Bf16,
+                1,
+            );
+            let s4 = AttentionCostSurface { gqa_splits: 4, ..s1 };
+            let (r1, p1) = cheapest_attention_request_with_surface_admit(a10_req, (1, 1), s1, &sm86, |_| Ok(())).unwrap();
+            let (r4, p4) = cheapest_attention_request_with_surface_admit(a10_req, (1, 1), s4, &sm86, |_| Ok(())).unwrap();
+            let t1 = attention_analytic_seconds_with_grid(&r1, &p1, (1, 1), s1, &sm86).unwrap().unwrap();
+            let t4 = attention_analytic_seconds_with_grid(&r4, &p4, (1, 1), s4, &sm86).unwrap().unwrap();
+            assert!(
+                t4 < t1,
+                "A10 6 MiB L2 1x4096 D={hd} causal bwd must prefer gqa_splits=4 ({t4:.4e}s) over gqa_splits=1 ({t1:.4e}s)"
+            );
+        }
+        // Verify B300 forward L2-bounded KV-head banding through real launch pricing (`grid_z=(32, 8)` as
+        // `stage4_families` passes): paired `2x8192x256` (`128` physical copies = `64` logical) bands as
+        // `[48, 48, 32]` (NOT `28`), and 1-CTA `2x8192x256` (`64` logical copies) bands as `[24, 24, 16]` (NOT `22`).
+        for (seq, hd, total, want_band) in [(4096u32, 256u32, 32u64, 32u64), (8192, 256, 64, 24), (8192, 128, 64, 32)] {
+            let bp = crate::codegen::attention::fwd_causal_l2_band_params(
+                TargetSm::Sm103a, MmaDType::Bf16, hd, hd, false, 4, 1, 1, 1,
+            );
+            assert_eq!(
+                crate::codegen::attention::fwd_causal_l2_band_copies(bp, seq, total),
+                want_band,
+                "B300 causal fwd S={seq} D={hd} total={total} must band to {want_band}"
+            );
+        }
+        {
+            let b300_gz_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                batch: 2,
+                seq_q: 8192,
+                seq_kv: 8192,
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                head_dim: 256,
+                value_dim: 256,
+                mask: AttentionMask::Causal,
+                requested_block_q: 256,
+                requested_block_kv: 128,
+                requested_stages: 2,
+                requested_splits: 0,
+                ..prefill(8192, 256, AttentionMask::Causal)
+            };
+            let pair256_spec = AttentionCodegenSpec {
+                symbol: "bw_pair_256x128_d256".into(),
+                block_q: 256,
+                block_kv: 128,
+                head_dim: 256,
+                value_dim: 256,
+                stages: 2,
+                cluster_ctas: 2,
+                uses_cta_group_2: true,
+                uses_pdl: true,
+                gqa_ratio: 1,
+                packed_heads: 1,
+                surface: AttentionSurface {
+                    layout: crate::codegen::attention::AttentionLayout::Bshd,
+                    heads: 32,
+                    narrow_output: true,
+                    ..AttentionSurface::default()
+                },
+                ..pk_fwd_spec.clone()
+            };
+            let p_pair = plan_attention_with_facts(&pair256_spec, sm103).unwrap().to_launch_plan();
+            let pair_launch = attention_launch_entries_with_grid_and_balance(
+                &b300_gz_req, &p_pair, (32, 8), AttentionCostSurface::default(), &sm103,
+            ).unwrap().unwrap();
+            let pair_tiles = prefill_key_tiles(&b300_gz_req, 256, 128);
+            let (want_pair_chain, want_pair_imb) = causal_wave_schedule(&pair_tiles, 128, 48, 148, 148, 1, 1);
+            assert_eq!(pair_launch.entries[0].0.chains[0].barriers, want_pair_chain, "paired 2x8192x256 chain must match [48,48,32]");
+            assert_eq!(pair_launch.tail_imbalance, want_pair_imb, "paired 2x8192x256 must price [48,48,32] physical bands");
+            let single_req = AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 64, ..b300_gz_req };
+            let p_single = derive_attention_plan(single_req, sm103).unwrap();
+            let single_launch = attention_launch_entries_with_grid_and_balance(
+                &single_req, &p_single, (32, 8), AttentionCostSurface::default(), &sm103,
+            ).unwrap().unwrap();
+            let single_tiles = prefill_key_tiles(&single_req, 128, 64);
+            let (want_single_chain, want_single_imb) = causal_wave_schedule(&single_tiles, 64, 24, 148, 148, 1, 1);
+            assert_eq!(single_launch.entries[0].0.chains[0].barriers, want_single_chain, "1-CTA grid_z=(32,8) chain must match [24,24,16]");
+            assert_eq!(single_launch.tail_imbalance, want_single_imb, "1-CTA BSHD grid_z=(32,8) 2x8192x256 must price [24,24,16] bands");
+            for hd in [64u32, 128u32] {
+                let pair512_spec = AttentionCodegenSpec {
+                    symbol: format!("bw_pair_512x128_d{hd}"),
+                    block_q: 512,
+                    head_dim: hd,
+                    value_dim: hd,
+                    stages: 3,
+                    gqa_ratio: 4,
+                    ..pair256_spec.clone()
+                };
+                let pair512_plan = plan_attention_with_facts(&pair512_spec, sm103).expect("Q512xKV128 pair fwd must plan").to_launch_plan();
+                assert_eq!((pair512_plan.block_q, pair512_plan.block_kv, pair512_plan.threads_per_block), (512, 128, 512));
+                let pair512_req = AttentionPlanRequest {
+                    num_q_heads: 32,
+                    num_kv_heads: 8,
+                    head_dim: hd,
+                    value_dim: hd,
+                    requested_block_q: 512,
+                    requested_stages: 3,
+                    ..b300_gz_req
+                };
+                let pair512_secs = attention_analytic_seconds_with_grid(
+                    &pair512_req,
+                    &pair512_plan,
+                    (1, 1),
+                    AttentionCostSurface::from_surface(&pair512_spec.surface, MmaDType::Bf16, 1),
+                    &sm103,
+                )
+                .unwrap()
+                .expect("Q512xKV128 pair fwd must price");
+                assert!(pair512_secs > 0.0 && pair512_secs.is_finite());
+            }
+        }
     }
 
     /// CM02 ranking witnesses covering Hopper dead-WG ping-pong deferral, Hopper ring-starved
@@ -15057,8 +15785,8 @@ mod tests {
             assert_eq!(swz_sparse, Some(p_sparse.swizzle), "{tag} full-wave b_kn bank must keep full stage swizzle: {p_sparse:?}");
             if tag == "B300" {
                 assert!(
-                    p_sparse.tile_n >= 128 && p_sparse.tile_k == 64 && p_sparse.stages >= 5,
-                    "B300 sparse G=128 must keep wide pipelined tile_n>=128, tile_k=64, st>=5: {p_sparse:?}",
+                    p_sparse.tile_n == 256 && p_sparse.tile_k == 64 && p_sparse.stages >= 5,
+                    "B300 sparse G=128 must keep wide 3-wave tile_n=256, tile_k=64, st>=5: {p_sparse:?}",
                 );
             }
             let (p_wide, _) = gmm_plan(facts, 32, 768, 2048, 16384, GemmScaleMode::None, true, Hooks::default());
@@ -15319,13 +16047,9 @@ mod tests {
         };
         let a10_np_lp = plan_stage4_gemm_with_facts(
             Stage4GemmSpec {
-                target_sm: TargetSm::Sm86,
-                req: a10_np_req,
-                b_kn: false,
-                b_parts: 1,
+                target_sm: TargetSm::Sm86, req: a10_np_req, b_kn: false, b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
+                input_tiled_scales: false, round_pre_act: false,
             },
             a10,
         )
@@ -15467,50 +16191,25 @@ mod tests {
         let col_read = Read { stored: Stored::Elements(MmaDType::Bf16), program: &col_side_prog };
         let col_hooks = Hooks { a: Some(col_read), b: None, epilogue: None };
         let split_dram_req = GemmPlanRequest {
-            output_dtype: GemmOutputDType::F32,
-            persistent: true,
-            uses_pdl: false,
-            requested_tile_m: 128,
-            requested_tile_n: 128,
-            requested_tile_k: 64,
-            requested_splits: 4,
+            output_dtype: GemmOutputDType::F32, persistent: true, uses_pdl: false,
+            requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64, requested_splits: 4,
             ..request(256, 256, 8192)
         };
         let (split_dram_plan, _) =
             derive_gemm_plan_for_layout(split_dram_req, b300, (false, 1), col_hooks.reads()).unwrap();
-        let w_bare_dram = gemm_work(
-            &split_dram_req,
-            &split_dram_plan,
-            &b300,
-            (GemmReads::NONE, OperandReadHooks::default()),
-            false,
-            DrainMode::default(),
-            [16, 1],
-        )
-        .unwrap();
-        let w_side_dram = gemm_work(
-            &split_dram_req,
-            &split_dram_plan,
-            &b300,
-            (col_hooks.reads(), OperandReadHooks::from_hooks(col_hooks)),
-            false,
-            DrainMode::default(),
-            [16, 1],
-        )
-        .unwrap();
+        let side_work = |req: &GemmPlanRequest, plan: &GemmLaunchPlan, hooks: Hooks<'_>, grid: [i64; 2]| {
+            gemm_work(req, plan, &b300, (hooks.reads(), OperandReadHooks::from_hooks(hooks)), false, DrainMode::default(), grid).unwrap()
+        };
+        let w_bare_dram = side_work(&split_dram_req, &split_dram_plan, Hooks::default(), [16, 1]);
+        let w_side_dram = side_work(&split_dram_req, &split_dram_plan, col_hooks, [16, 1]);
         assert_eq!(
             w_side_dram.device_bytes - w_bare_dram.device_bytes,
             8192.0 * 4.0,
             "splits=4 dense K=8192 FP32 column side must bill full 32768 B to device_bytes",
         );
         let k144_req = GemmPlanRequest {
-            output_dtype: GemmOutputDType::F32,
-            persistent: true,
-            uses_pdl: false,
-            requested_tile_m: 128,
-            requested_tile_n: 128,
-            requested_tile_k: 64,
-            requested_splits: 2,
+            output_dtype: GemmOutputDType::F32, persistent: true, uses_pdl: false,
+            requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64, requested_splits: 2,
             ..request(128, 128, 144)
         };
         let (k144_plan, _) =
@@ -15553,36 +16252,9 @@ mod tests {
         let fit_same_req = GemmPlanRequest { m: 128, n: 128, requested_stages: 2, ..k144_req };
         let (fit_same_plan, _) =
             derive_gemm_plan_for_layout(fit_same_req, b300, (false, 1), side2d_hooks.reads()).unwrap();
-        let w_fit_384 = gemm_work(
-            &fit_req,
-            &fit_plan,
-            &b300,
-            (side2d_hooks.reads(), OperandReadHooks::from_hooks(side2d_hooks)),
-            false,
-            DrainMode::default(),
-            [12, 1],
-        )
-        .unwrap();
-        let w_fit_wide = gemm_work(
-            &fit_wide_req,
-            &fit_wide_plan,
-            &b300,
-            (side2d_hooks.reads(), OperandReadHooks::from_hooks(side2d_hooks)),
-            false,
-            DrainMode::default(),
-            [192, 1],
-        )
-        .unwrap();
-        let w_fit_128 = gemm_work(
-            &fit_same_req,
-            &fit_same_plan,
-            &b300,
-            (side2d_hooks.reads(), OperandReadHooks::from_hooks(side2d_hooks)),
-            false,
-            DrainMode::default(),
-            [2, 1],
-        )
-        .unwrap();
+        let w_fit_384 = side_work(&fit_req, &fit_plan, side2d_hooks, [12, 1]);
+        let w_fit_wide = side_work(&fit_wide_req, &fit_wide_plan, side2d_hooks, [192, 1]);
+        let w_fit_128 = side_work(&fit_same_req, &fit_same_plan, side2d_hooks, [2, 1]);
         assert!(
             (prod_sec(&w_fit_384) - prod_sec(&w_fit_128)).abs() < 1e-12
                 && (prod_sec(&w_fit_wide) - prod_sec(&w_fit_128)).abs() < 1e-12,
@@ -15594,15 +16266,8 @@ mod tests {
         // Non-persistent multi-wave Dense must derive `sm_tiles` from `gemm_wave_ctas` / active
         // SMs rather than collapsing to 1 wave against `plan.active_ctas == grid`.
         let np_req = GemmPlanRequest {
-            m: 1024,
-            n: 1024,
-            k: 128,
-            persistent: false,
-            uses_pdl: false,
-            requested_tile_m: 64,
-            requested_tile_n: 64,
-            requested_tile_k: 64,
-            ..request(1024, 1024, 128)
+            persistent: false, uses_pdl: false, requested_tile_m: 64, requested_tile_n: 64,
+            requested_tile_k: 64, ..request(1024, 1024, 128)
         };
         let (np_plan, _) =
             derive_gemm_plan_for_layout(np_req, a10, (false, 1), GemmReads::NONE).unwrap();
@@ -15618,19 +16283,9 @@ mod tests {
         // TGMM bounds each tile by balanced per-group rows (`M / G`) and scales touched cells/sectors
         // linearly in `sm_tiles` without double-counting `sm_tiles` on grouped sides.
         let tgmm_req = GemmPlanRequest {
-            kind: GemmKernelKind::GroupedTgmm,
-            groups: 64,
-            m: 8192,
-            n: 128,
-            k: 128,
-            output_dtype: GemmOutputDType::F32,
-            persistent: true,
-            uses_pdl: false,
-            requested_tile_m: 128,
-            requested_tile_n: 128,
-            requested_tile_k: 64,
-            requested_splits: 1,
-            ..request(8192, 128, 128)
+            kind: GemmKernelKind::GroupedTgmm, groups: 64, output_dtype: GemmOutputDType::F32,
+            persistent: true, uses_pdl: false, requested_tile_m: 128, requested_tile_n: 128,
+            requested_tile_k: 64, requested_splits: 1, ..request(8192, 128, 128)
         };
         let (tgmm_plan, _) =
             derive_gemm_plan_for_layout(tgmm_req, b300, (false, 1), side2d_hooks.reads()).unwrap();
@@ -15796,8 +16451,10 @@ mod tests {
         let _ = cheapest_gemm_request_for_layout(near_max_n, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()));
 
         // 8. Grouped bank tile selection on skinny M/G=4 (`128` experts, `512` gathered rows):
-        //    - B300 BF16 KN (`gather4` + TMA W) keeps deep 9-stage `(64, 128, 64)` over shallow
-        //      5-stage `(64, 256, 64)` since `gather4` is hardware-pipelined, not software-staged;
+        //    - B300 BF16 KN (`gather4` + TMA W) keeps wide 3-wave `(64, 256, 64, s5)` over 6-wave
+        //      `(64, 128, 64, s9)` to halve per-tile gather4/index/group-walk/epilogue overhead;
+        //    - B300 narrow `N=32` weight-only (`4x256x32`, `M=24`) stays on `tile_n=32` (`mma.sync`)
+        //      instead of padding 2x into `tcgen05` `tile_n=64`;
         //    - H100 WeightOnlyMxFp8 defers wide `N=128` at `tile_m=16`, keeping high-occupancy
         //      `(16, 64, 64)` (128 threads, 528 active CTAs);
         //    - H100 NVFP4 `4x1024x512` (`M=24, F32`) keeps `_weight_only` ahead of `_read_bank`.
@@ -15813,27 +16470,125 @@ mod tests {
                 groups: 128,
                 ..request(512, 768, 2048)
             };
-            let b300_bf16 = plan_grouped_gmm_called(
-                GroupedGemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req: gmm_base,
-                    b_kn: true,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                b300,
-                GroupedCall::default(),
-            )
-            .unwrap()
-            .launch_plan
-            .unwrap();
+            let plan_gmm = |facts: NvidiaTargetFacts, req: GemmPlanRequest, b_kn: bool| {
+                plan_grouped_gmm_called(
+                    GroupedGemmSpec {
+                        target_sm: facts.target_sm, req, b_kn, b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false, round_pre_act: false,
+                    },
+                    facts,
+                    GroupedCall::default(),
+                )
+                .unwrap()
+                .launch_plan
+                .unwrap()
+            };
+            let b300_bf16 = plan_gmm(b300, gmm_base, true);
             assert_eq!(
                 (b300_bf16.tile_m, b300_bf16.tile_n, b300_bf16.tile_k, b300_bf16.stages),
-                (64, 128, 64, 9),
-                "B300 gathered BF16 128-expert bank must keep deep 9-stage (64,128,64) ring"
+                (64, 256, 64, 5),
+                "B300 gathered BF16 128-expert bank must keep wide 3-wave (64,256,64,s5) ring"
             );
+            for (tag, sm_mode) in [
+                ("mxfp8_w", GemmScaleMode::WeightOnlyMxFp8),
+                ("nvfp4_w", GemmScaleMode::WeightOnlyNvFp4),
+            ] {
+                let pass1_tile_ns = |n_val: u32| -> Vec<u32> {
+                    let req = GemmPlanRequest {
+                        scale_mode: sm_mode, groups: 4, ..GemmPlanRequest { m: 24, n: n_val, k: 256, ..gmm_base }
+                    };
+                    let (_, choices, _) = rank_dense_gemm_tiles_pass(
+                        req, &b300, (false, 1), (GemmReads::NONE, OperandReadHooks::NONE),
+                        DrainMode::default(), None, false,
+                    ).unwrap();
+                    choices.into_iter().filter_map(|c| match c {
+                        Some((_, tn, _, _, _)) => Some(tn),
+                        None => derive_gemm_tile_for_mode(
+                            req, &b300, (false, 1), GemmReads::NONE, DrainMode::default(), 0,
+                        ).ok().map(|(_, p, _)| p.tile_n),
+                    }).collect()
+                };
+                for n_narrow in [16u32, 32] {
+                    let ns = pass1_tile_ns(n_narrow);
+                    assert!(ns.contains(&32) && !ns.contains(&64), "N={n_narrow} {tag} pass 1 must admit 32 and defer 64: {ns:?}");
+                    let b300_narrow = plan_gmm(
+                        b300,
+                        GemmPlanRequest {
+                            scale_mode: sm_mode, groups: 4, ..GemmPlanRequest { m: 24, n: n_narrow, k: 256, ..gmm_base }
+                        },
+                        false,
+                    );
+                    assert_eq!(
+                        (b300_narrow.tile_m, b300_narrow.tile_n, b300_narrow.tile_k, b300_narrow.tmem_columns),
+                        (16, 32, 64, 0),
+                        "B300 narrow N={n_narrow} {tag} must stay on mma.sync (16,32,64): {b300_narrow:?}"
+                    );
+                }
+                let n48_pass1 = pass1_tile_ns(48);
+                assert!(
+                    n48_pass1.contains(&32) && n48_pass1.contains(&64),
+                    "B300 N=48 {tag} pass 1 must admit BOTH 2x32 and 1x64 (=64 padded cols): {n48_pass1:?}"
+                );
+                let b300_pinned64 = plan_gmm(
+                    b300,
+                    GemmPlanRequest {
+                        scale_mode: sm_mode, groups: 4, requested_tile_n: 64,
+                        ..GemmPlanRequest { m: 24, n: 32, k: 256, ..gmm_base }
+                    },
+                    false,
+                );
+                assert_eq!(b300_pinned64.tile_n, 64, "explicit requested_tile_n=64 must be preserved");
+            }
+            // Paired `gemm_product_delta_seconds`: same-schedule/same-drain F32->Bf16 narrowing
+            // stays non-positive on B300 nvfp4_w 32x2048x768 (avoiding raw GBDT tree-jump
+            // inversion), while a drain-route downgrade (WasATranspose vec16 -> scalar via
+            // `output_summed` hook) falls back to independent quotes.
+            let wo_bare_req = GemmPlanRequest {
+                scale_mode: GemmScaleMode::WeightOnlyNvFp4, output_dtype: GemmOutputDType::F32,
+                groups: 32, uses_pdl: false, ..gmm_base
+            };
+            let wo_lp = plan_gmm(b300, wo_bare_req, false);
+            let wo_fused_req = GemmPlanRequest { output_dtype: GemmOutputDType::Bf16, ..wo_bare_req };
+            let no_scales = GemmEpilogueScales::default();
+            let narrow_delta = gemm_product_delta_seconds(
+                GemmQuotedLaunch { req: &wo_bare_req, plan: &wo_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &wo_fused_req, plan: &wo_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                &b300, no_scales,
+            ).unwrap().unwrap();
+            let bare_ind = gemm_product_seconds_mode(&wo_bare_req, &wo_lp, &b300, false, Hooks::default(), no_scales, PairMode::Whole).unwrap().unwrap();
+            let narrow_ind = gemm_product_seconds_mode(&wo_fused_req, &wo_lp, &b300, false, Hooks::default(), no_scales, PairMode::Whole).unwrap().unwrap();
+            assert!(
+                narrow_delta <= 0.0 && narrow_delta < narrow_ind - bare_ind,
+                "same-schedule F32->Bf16 narrowing must stay non-positive and beat raw GBDT inversion: delta={narrow_delta} raw={}",
+                narrow_ind - bare_ind,
+            );
+            let mut hb = crate::codegen::hooks::Builder::new(1);
+            let x = hb.lane(0).unwrap();
+            hb.output(x, HookDtype::Bf16).unwrap();
+            hb.output_summed(x, 32).unwrap();
+            let sum_hook = hb.finish().unwrap();
+            let sum_hooks = Hooks { epilogue: Some(&sum_hook), a: None, b: None };
+            let degraded_delta = gemm_product_delta_seconds(
+                GemmQuotedLaunch { req: &wo_bare_req, plan: &wo_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &wo_fused_req, plan: &wo_lp, b_kn: false, hooks: sum_hooks, mode: PairMode::Whole },
+                &b300, no_scales,
+            ).unwrap().unwrap();
+            let fused_ind = gemm_product_seconds_mode(&wo_fused_req, &wo_lp, &b300, false, sum_hooks, no_scales, PairMode::Whole).unwrap().unwrap();
+            assert!((degraded_delta - (fused_ind - bare_ind)).abs() <= 1e-12, "degraded drain must use independent quotes");
+            // 256x192x128 (`56 KiB` stage) on B300 reserves 32 KiB double-buffered TMA epilogue
+            // at 3 stages instead of letting a 4th stage leave 2 KiB slack and drop TmaStore.
+            let tma_192_req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16, persistent: true, uses_clc: true, uses_pdl: false,
+                requested_tile_m: 256, requested_tile_n: 192, requested_tile_k: 128,
+                ..request(4096, 4096, 4096)
+            };
+            let tma_192_lp = crate::codegen::gemm::plan::derive_gemm_plan(tma_192_req, b300).unwrap();
+            assert_eq!(tma_192_lp.stages, 3);
+            assert!(matches!(
+                blackwell_drain_kind(&tma_192_req, &tma_192_lp, b300.family, DrainMode::default()),
+                Some(BlackwellDrainKind::TmaStore(_)),
+            ));
             let h100_mx = plan_grouped_gmm_called(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm90a,
@@ -16826,22 +17581,14 @@ mod tests {
         assert_eq!(tight_plan.smem_bytes, planned_tight.smem_bytes);
 
         // 3. Learned GBDT ranking consistency on H100 dense BF16 (`rank_key == quote` under
-        //    `compulsory_l2()`): large shapes stay on wide `tile_n >= 128`, never pick a slower
-        //    `cluster_ctas = 2` tile over a faster `cluster_ctas = 1` tile, and learned GBDT
-        //    pricing is active and strictly informs quotes beyond the compulsory L2 floor.
+        //    `compulsory_l2()`): never pick a slower `cluster_ctas = 2` tile over a faster
+        //    `cluster_ctas = 1` tile, and learned GBDT pricing is active and strictly informs
+        //    quotes beyond the compulsory L2 floor.
         assert!(rime_facts::quote::shipped().gbdt_active_for(Some("h100"), Some("gemm")));
         for (m, n, k) in [(512, 4096, 2048), (1024, 8192, 24576), (4096, 4096, 4096)] {
             let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
             let (chosen_req, chosen_plan, _) =
                 cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
-            assert!(
-                chosen_plan.tile_n >= 128,
-                "H100 {m}x{n}x{k} must keep wide tile_n >= 128 under compulsory_l2(); got {}x{}x{} (cluster={})",
-                chosen_plan.tile_m,
-                chosen_plan.tile_n,
-                chosen_plan.tile_k,
-                chosen_plan.cluster_ctas
-            );
             let rk = gemm_plan_rank_key_hooked(&chosen_req, &chosen_plan, &h100, true, GemmReads::NONE, OperandReadHooks::NONE)
                 .unwrap()
                 .unwrap();

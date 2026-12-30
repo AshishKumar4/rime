@@ -49,7 +49,6 @@ use crate::codegen::gemm::persistent::{
     SplitPair, b_rows, emit_gated_rows, emit_load_b_part,
     finish_threads, hopper_smem_epilogue, parts_taken, tma_up,
 };
-use crate::codegen::legalize::IsaRequest;
 use crate::codegen::gemm::plan::GemmReads;
 use crate::codegen::hooks::emit::{defect, emit_load_in};
 use crate::codegen::hooks::{Dtype, Extent};
@@ -7206,24 +7205,7 @@ fn plan_tgmm_pair<'a>(
     let req = spec.req;
     let threads = finish_threads(req.k, facts);
     let isa_plan = legalize_gemm_aux_request(
-        IsaRequest {
-            target_sm: spec.target_sm,
-            mma_dtype: req.dtype,
-            tile_m: 16,
-            tile_n: 8,
-            tile_k: 16,
-            stages: 1,
-            smem_bytes: 0,
-            tmem_columns: 0,
-            threads_per_block: threads,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_tma: false,
-            uses_mma: false,
-            uses_cta_group_2: false,
-            uses_clc: false,
-            uses_pdl: false,
-        },
+        crate::codegen::gemm::epilogue::gemm_finish_aux_isa_req(spec.target_sm, req.dtype, threads),
         facts,
         req.dtype,
         req.output_dtype,

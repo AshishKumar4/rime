@@ -54,7 +54,7 @@ use crate::codegen::ir::{
     PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
     swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::{
     BufferDType, TmaDataType, emit_elected_tma_issue, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset,
     tma_physical_inner_elems,
@@ -4529,24 +4529,7 @@ fn plan_pair_mode<'a>(
     let work_cols = if vec4 { out_cols / 4 } else { out_cols };
     let (threads, col_blocks) = finish_geometry(req.m, work_cols, facts);
     let isa_plan = legalize_gemm_aux_request(
-        IsaRequest {
-            target_sm: spec.target_sm,
-            mma_dtype: req.dtype,
-            tile_m: 16,
-            tile_n: 8,
-            tile_k: 16,
-            stages: 1,
-            smem_bytes: 0,
-            tmem_columns: 0,
-            threads_per_block: threads,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_tma: false,
-            uses_mma: false,
-            uses_cta_group_2: false,
-            uses_clc: false,
-            uses_pdl: false,
-        },
+        crate::codegen::gemm::epilogue::gemm_finish_aux_isa_req(spec.target_sm, req.dtype, threads),
         facts,
         req.dtype,
         req.output_dtype,
@@ -5093,19 +5076,7 @@ fn build_dense_finish(
             ],
         ),
     ];
-    PtxKernel {
-        name: kernel_name,
-        params,
-        directives: KernelDirectives {
-            reqntid: Some([threads, 1, 1]),
-            maxntid: None,
-            minnctapersm: None,
-            reqnctapercluster: None,
-        },
-        extern_shared_sym: None,
-        reg_decls,
-        body: body.into(),
-    }
+    crate::codegen::gemm::epilogue::finish_ptx_kernel(kernel_name, params, threads, reg_decls, body)
 }
 
 /// Plans a single-kernel fused 2-slice residual NVFP4 Blackwell `tcgen05` GEMM

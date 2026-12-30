@@ -9711,13 +9711,9 @@ mod tests {
         req.requested_splits = 1;
         let kernel = emit_stage4_gemm_ptx_hooked(
             Stage4GemmSpec {
-                target_sm: TargetSm::Sm80,
-                req,
-                b_kn: false,
-                b_parts: 1,
+                target_sm: TargetSm::Sm80, req, b_kn: false, b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
+                input_tiled_scales: false, round_pre_act: false,
             },
             NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(),
             Hooks {
@@ -21558,27 +21554,12 @@ mod tests {
                        splits: u32| Stage4GemmSpec {
             target_sm: sm,
             req: GemmPlanRequest {
-                kind: GemmKernelKind::Dense,
-                dtype: MmaDType::Bf16,
-                output_dtype: out_dt,
-                epilogue,
-                scale_mode: GemmScaleMode::None,
-                gather_mode: GemmGatherMode::None,
-                m,
-                n,
-                k,
-                groups: 1,
-                accumulate: false,
-                tiled_scales: false,
-                persistent: true,
-                uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
-                requested_tile_m: tm,
-                requested_tile_n: tn,
-                requested_tile_k: tk,
-                requested_stages: 0,
-                requested_splits: splits,
+                kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16, output_dtype: out_dt, epilogue,
+                scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                m, n, k, groups: 1, accumulate: false, tiled_scales: false, persistent: true,
+                uses_pdl: false, uses_clc: false, accurate: false,
+                requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: tk,
+                requested_stages: 0, requested_splits: splits,
             },
             b_kn: false,
             b_parts: 1,
@@ -21726,19 +21707,10 @@ mod tests {
                 vec![("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1))]
             };
             sums_params.extend([
-                ("p_out", ParamVal::Buf(2)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
+                ("p_out", ParamVal::Buf(2)), ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
             ]);
-            let sums_res = run_ptx_grid_3d(
-                &pair.sums.ptx_text,
-                sums_grid,
-                pair.sums.threads_per_block,
-                pair.sums.smem_bytes,
-                &sums_params,
-                vec![bf16_bytes(&a), bf16_bytes(&b), poison],
-            );
+            let sums_res = run_ptx_grid_3d(&pair.sums.ptx_text, sums_grid, pair.sums.threads_per_block, pair.sums.smem_bytes, &sums_params, vec![bf16_bytes(&a), bf16_bytes(&b), poison]);
             let mut finish_bufs = vec![sums_res.buffers[2].clone(), vec![0u8; m * n * 2]];
             let mut finish_params: Vec<(&str, ParamVal)> = Vec::new();
             if has_res {
@@ -21747,20 +21719,11 @@ mod tests {
                 finish_params.push(("p_residual", ParamVal::Buf(ri)));
             }
             finish_params.extend([
-                ("p_sums", ParamVal::Buf(0)),
-                ("p_out", ParamVal::Buf(1)),
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
+                ("p_sums", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)),
+                ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)),
                 ("p_k", ParamVal::U32(k as u32)),
             ]);
-            let finish_res = run_ptx_grid_3d(
-                &pair.finish.ptx_text,
-                finish_grid,
-                pair.finish.threads_per_block,
-                pair.finish.smem_bytes,
-                &finish_params,
-                finish_bufs,
-            );
+            let finish_res = run_ptx_grid_3d(&pair.finish.ptx_text, finish_grid, pair.finish.threads_per_block, pair.finish.smem_bytes, &finish_params, finish_bufs);
             let got = read_bf16s(&finish_res.buffers[1]);
             for r in 0..m {
                 for c in 0..n {
@@ -21784,34 +21747,20 @@ mod tests {
         // 1. Shallow-K single-CTA dense (`K=16`), grouped accumulate (`G=8, K=16`), and many-group
         //    balanced MoE (`M=384, G=384, K=128`, 384 expert tiles >= 2*148) unlock 2 CTAs/SM
         //    (`active_ctas == 2 * sms`) while fitting half-SMEM + half-TMEM.
+        let make_bw_req = |kind, groups, m, n, k, tm, tn, accumulate, stages| GemmPlanRequest {
+            kind, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None, m, n, k, groups, accumulate,
+            tiled_scales: false, persistent: true, uses_pdl: false, uses_clc: false,
+            accurate: false, requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: 64,
+            requested_stages: stages, requested_splits: 1,
+        };
         for (kind, groups, m, n, k, tm, tn, accumulate) in [
             (GemmKernelKind::Dense, 1u32, 262_144u32, 128u32, 16u32, 128u32, 128u32, false),
             (GemmKernelKind::GroupedGmm, 8, 262_144, 512, 16, 64, 128, true),
             (GemmKernelKind::GroupedGmm, 384, 384, 128, 128, 64, 128, false),
         ] {
-            let req = GemmPlanRequest {
-                kind,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::Bf16,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::None,
-                gather_mode: GemmGatherMode::None,
-                m,
-                n,
-                k,
-                groups,
-                accumulate,
-                tiled_scales: false,
-                persistent: true,
-                uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
-                requested_tile_m: tm,
-                requested_tile_n: tn,
-                requested_tile_k: 64,
-                requested_stages: 0,
-                requested_splits: 1,
-            };
+            let req = make_bw_req(kind, groups, m, n, k, tm, tn, accumulate, 0);
             let plan = epilogue::derive_gemm_plan_for_layout_cluster(req, b300, (false, 1), GemmReads::NONE, 1)
                 .unwrap()
                 .0;
@@ -21830,29 +21779,7 @@ mod tests {
         // 2. Deep-K persistent 1-CTA/SM Blackwell `128x128x64` (`stages=3`, `base_smem=97 KiB`
         //    < half-SMEM) claims full remaining epilogue SMEM slack (`>= 32 KiB` double-buffered
         //    2D TMA store) instead of halving at `smem_per_sm / 2` (~17 KiB single buffer).
-        let deep_req = GemmPlanRequest {
-            kind: GemmKernelKind::Dense,
-            dtype: MmaDType::Bf16,
-            output_dtype: GemmOutputDType::Bf16,
-            epilogue: GemmEpilogue::Plain,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
-            m: 4096,
-            n: 4096,
-            k: 4096,
-            groups: 1,
-            accumulate: false,
-            tiled_scales: false,
-            persistent: true,
-            uses_pdl: false,
-            uses_clc: false,
-            accurate: false,
-            requested_tile_m: 128,
-            requested_tile_n: 128,
-            requested_tile_k: 64,
-            requested_stages: 3,
-            requested_splits: 1,
-        };
+        let deep_req = make_bw_req(GemmKernelKind::Dense, 1, 4096, 4096, 4096, 128, 128, false, 3);
         let deep_plan = epilogue::derive_gemm_plan_for_layout_cluster(deep_req, b300, (false, 1), GemmReads::NONE, 1)
             .unwrap()
             .0;

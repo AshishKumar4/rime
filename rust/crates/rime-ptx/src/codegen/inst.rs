@@ -1084,7 +1084,7 @@ pub enum PtxInst<R = Reg> {
     // --- memory barriers ----------------------------------------------------------------------
     MbarInit { addr: Addr<R>, arrivals: Operand<R> },
     /// `mbarrier.arrive`, crediting `expect_tx` more transaction bytes where given.
-    MbarArrive { scope: Scope, addr: Addr<R>, expect_tx: Option<Operand<R>> },
+    MbarArrive { scope: Scope, relaxed: bool, addr: Addr<R>, expect_tx: Option<Operand<R>> },
     MbarTryWait { scope: Scope, pred: R, addr: Addr<R>, parity: Operand<R> },
     /// `fence.proxy.async.shared::{cta,cluster}`: generic shared writes become visible to the async proxy.
     ProxyFence { cluster: bool },
@@ -1323,8 +1323,9 @@ impl<R> PtxInst<R> {
             Self::MbarInit { addr, arrivals } => {
                 PtxInst::MbarInit { addr: addr.map(f), arrivals: arrivals.map(f) }
             }
-            Self::MbarArrive { scope, addr, expect_tx } => PtxInst::MbarArrive {
+            Self::MbarArrive { scope, relaxed, addr, expect_tx } => PtxInst::MbarArrive {
                 scope: *scope,
+                relaxed: *relaxed,
                 addr: addr.map(f),
                 expect_tx: expect_tx.as_ref().map(|tx| tx.map(f)),
             },
@@ -1686,10 +1687,11 @@ impl<R> PtxInst<R> {
             ),
             Self::MbarInit { .. } => "mbarrier.init.shared::cta.b64".into(),
             Self::MbarArrive { scope: Scope::Plain, .. } => "mbarrier.arrive.shared.b64".into(),
-            Self::MbarArrive { scope, expect_tx, .. } => {
+            Self::MbarArrive { scope, relaxed, expect_tx, .. } => {
                 let scope = scope.text();
+                let sem = if *relaxed { "relaxed" } else { "release" };
                 let expect = if expect_tx.is_some() { ".expect_tx" } else { "" };
-                format!("mbarrier.arrive{expect}.release.{scope}.shared::{scope}.b64")
+                format!("mbarrier.arrive{expect}.{sem}.{scope}.shared::{scope}.b64")
             }
             Self::MbarTryWait { scope: Scope::Plain, .. } => "mbarrier.test_wait.parity.shared.b64".into(),
             Self::MbarTryWait { scope, .. } => {
@@ -2365,10 +2367,11 @@ fn parse_mbarrier(opcode: &str, args: &mut Args) -> Option<PtxInst> {
     if !expects && !rest.starts_with("arrive.") {
         return None;
     }
+    let relaxed = rest.contains(".relaxed.");
     args.discard()?;
     let addr = args.addr()?;
     let expect_tx = if expects { Some(args.operand()?) } else { None };
-    Some(PtxInst::MbarArrive { scope, addr, expect_tx })
+    Some(PtxInst::MbarArrive { scope, relaxed, addr, expect_tx })
 }
 
 fn parse_launch_control(opcode: &str, args: &mut Args) -> Option<PtxInst> {

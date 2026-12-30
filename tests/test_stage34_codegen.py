@@ -676,12 +676,12 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 4096, 2560, 5120, epilogue="bias_residual", persistent=True, uses_pdl=True
     )
     assert plan_b300["tmem_turns"] == 2 and plan_b300["tile_n"] >= 128
-    assert plan_b300["cluster_ctas"] == (2 if plan_b300["uses_cta_group_2"] else 1)
+    assert plan_b300["cluster_ctas"] in ((2, 4) if plan_b300["uses_cta_group_2"] else (1,))
     assert plan_b300["grid_block_n"] >= 4
     plan_b300_2cta = rime.codegen_plan_gemm_launch(
         "sm_103a", 4096, 2560, 5120, epilogue="bias_residual", persistent=True, uses_pdl=True, requested_tile_m=256
     )
-    assert plan_b300_2cta["uses_cta_group_2"] is True and plan_b300_2cta["cluster_ctas"] == 2 and plan_b300_2cta["tmem_turns"] == 2
+    assert plan_b300_2cta["uses_cta_group_2"] is True and plan_b300_2cta["cluster_ctas"] in (2, 4) and plan_b300_2cta["tmem_turns"] == 2
 
     # GatheredRows disables 2-CTA cluster multicast; GatheredSteps forces band=1 and derives split-K.
     plan_gmm = rime.codegen_plan_gemm_launch(

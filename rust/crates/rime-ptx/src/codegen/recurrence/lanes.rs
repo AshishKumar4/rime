@@ -303,17 +303,17 @@ pub(super) fn emit_scan_64_f32(
     body.push(format!("@%p_in add.f32 {dst_reg}, {dst_reg}, %f_tmp;"));
 }
 
-/// A normalized head's inverse length, in `%f_inv`. The accurate form rounds the root and division separately.
-pub(super) fn emit_inverse_norm(body: &mut Vec<String>, total: &str, eps_bits: u32, accurate: bool) {
-    body.push(format!("add.f32 %f_inv, {total}, 0f{eps_bits:08x};"));
+/// A normalized head's inverse length, into `dst`. The accurate form rounds the root and division separately.
+pub(super) fn emit_inverse_norm(body: &mut Vec<String>, dst: &str, total: &str, eps_bits: u32, accurate: bool) {
+    body.push(format!("add.f32 {dst}, {total}, 0f{eps_bits:08x};"));
     if accurate {
-        body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
-        body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
+        body.push(format!("sqrt.rn.f32 {dst}, {dst};"));
+        body.push(format!("div.rn.f32 {dst}, 0f3f800000, {dst};"));
     } else if f32::from_bits(eps_bits) >= f32::MIN_POSITIVE {
         // A normal positive epsilon bounds the sum of squares away from the subnormal range.
-        body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
+        body.push(format!("rsqrt.approx.ftz.f32 {dst}, {dst};"));
     } else {
-        body.push("rsqrt.approx.f32 %f_inv, %f_inv;".into());
+        body.push(format!("rsqrt.approx.f32 {dst}, {dst};"));
     }
 }
 
