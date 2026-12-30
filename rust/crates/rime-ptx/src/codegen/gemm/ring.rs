@@ -4745,11 +4745,12 @@ fn build_ws_tcgen05_kernel(
     }
     if residual2 {
         reg_decls.push(PtxRegDecl::named(
+            PtxType::B32,
+            &["%r_tmem_sfa1", "%r_tmem_sfb1"],
+        ));
+        reg_decls.push(PtxRegDecl::named(
             PtxType::U32,
-            &[
-                "%r_sbase1", "%r_arow1", "%r_bcol1", "%r_dcol1",
-                "%r_m2", "%r_n2", "%r_tmem_sfa1", "%r_tmem_sfb1",
-            ],
+            &["%r_sbase1", "%r_arow1", "%r_bcol1", "%r_dcol1", "%r_m2", "%r_n2"],
         ));
         reg_decls.push(PtxRegDecl::named(PtxType::B64, &["%rd_da1", "%rd_db1"]));
     }
