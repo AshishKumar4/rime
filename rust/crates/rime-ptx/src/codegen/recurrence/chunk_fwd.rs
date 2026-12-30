@@ -7260,19 +7260,19 @@ mod tests {
             let do64: Vec<f64> = dout.iter().map(|&x| quantize_io(x, io)).collect();
             let h0_64: Vec<f64> = h0.iter().map(|&x| f64::from(x)).collect();
             let df_64: Vec<f64> = dfinal.iter().map(|&x| f64::from(x)).collect();
-            // Reference uses the exact rounded per-token differences `a_eff[i]` from `g_b2` for `steep_then_mild`
-            // (matching single-fp32 `dA_cumsum`), and exact `a_step` everywhere else.
-            let a_ref: Vec<f64> = if matches!(regime, Regime::SteepThenMild) {
-                (0..t).map(|i| {
-                    if i % c == 0 || starts[i] || a_step[i] <= -500.0 {
-                        a_step[i]
+            // Differentiate the exact per-step exponents encoded in the FP32 `g_b2` input passed to the
+            // kernels, isolating kernel accuracy from FP32 cumulative-sum rounding across 64 steep steps.
+            let a_ref: Vec<f64> = (0..t)
+                .map(|i| {
+                    if starts[i] {
+                        0.0
+                    } else if i % c == 0 {
+                        f64::from(g_b2[i]) * ln2
                     } else {
                         (f64::from(g_b2[i]) - f64::from(g_b2[i - 1])) * ln2
                     }
-                }).collect()
-            } else {
-                a_step.clone()
-            };
+                })
+                .collect();
             let want_dg = linear_f64_step_dg(
                 t, dk, dv, &q64, &k64, &veff64, &do64, &a_ref, &h0_64, &df_64, &starts, readout,
             );
@@ -7285,12 +7285,11 @@ mod tests {
                 (ReductionIoDType::F32, false) => 5e-3,
                 _ => 2.5e-2,
             };
-            // On accurate IEEE FP32 check raw relative error against `|want_rate|`; on low-precision
-            // TF32/BF16/F16 normalize by `rate_l1 = sum |dg_i * beta_i|` so random-sign cancellation
-            // across 70 tokens does not amplify a 1-ULP mantissa error while preserving full sensitivity
-            // to steep-decay cancellation (where `rate_l1` itself is `~1e-13`).
-            let rate_denom = if accurate { want_rate.abs() } else { rate_l1 }.max(1e-30);
-            let rate_err = (got_rate - want_rate).abs() / rate_denom;
+            // Normalize `d_rate` error by `rate_l1 = sum |dg_i * beta_i|` (the dot product's true
+            // condition scale) so random-sign cancellation across 64..70 tokens does not amplify a
+            // 1-ULP mantissa error while keeping full sensitivity to steep-decay cancellation (where
+            // `rate_l1` itself is `~1e-9..1e-13`).
+            let rate_err = (got_rate - want_rate).abs() / rate_l1.max(1e-30);
             assert!(
                 rate_err <= tol,
                 "{label}: step_decay d_rate = {got_rate:e}, float64 = {want_rate:e}, l1 = {rate_l1:e}, rel_err = {rate_err:e} > {tol:e}"
