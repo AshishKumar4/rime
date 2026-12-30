@@ -13701,11 +13701,11 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let near_bf16_1ulp = |found: &Held, want: &Held, compiled: &Compiled| {
         for ((f_buf, w_buf), shape) in found[0].iter().zip(&want[0]).zip(&compiled.results) {
             if shape.element == Element::Bf16 {
-                for (fb, wb) in f_buf.chunks_exact(2).zip(w_buf.chunks_exact(2)) {
-                    let fu = u16::from_le_bytes([fb[0], fb[1]]);
-                    let wu = u16::from_le_bytes([wb[0], wb[1]]);
-                    let ff = Number::read(Element::Bf16, fb).float();
-                    let wf = Number::read(Element::Bf16, wb).float();
+                for (&fb, &wb) in f_buf.as_chunks::<2>().0.iter().zip(w_buf.as_chunks::<2>().0) {
+                    let fu = u16::from_le_bytes(fb);
+                    let wu = u16::from_le_bytes(wb);
+                    let ff = Number::read(Element::Bf16, &fb).float();
+                    let wf = Number::read(Element::Bf16, &wb).float();
                     assert!(
                         ff.is_finite() && wf.is_finite() && bf16_ordered(fu).abs_diff(bf16_ordered(wu)) <= 1,
                         "BF16 > 1 ULP: {ff} (0x{fu:04x}) for {wf} (0x{wu:04x})"
