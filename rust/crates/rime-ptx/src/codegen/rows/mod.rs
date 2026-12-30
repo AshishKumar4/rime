@@ -8919,6 +8919,56 @@ mod tests {
                 assert_eq!(&r_mis.buffers[5][4..], &r_al.buffers[5][..], "4-stream misaligned dpre mismatch");
                 assert_eq!(&r_mis.buffers[8][..4], &[0x5Au8; 4]);
                 assert_eq!(&r_mis.buffers[8][4..], &r_al.buffers[8][..], "4-stream misaligned RowSums mismatch");
+
+                // 16-stream `RowSums(F8E4M3)` (16 B/row) must also pass `audit_protocol`
+                // (`CoalescedStores` via packed `v4.b32` FP8 drains) and match aligned vs `+1` unaligned.
+                let cot_16fp8 = {
+                    let mut b = Builder::new(16);
+                    for s in 0..16u8 {
+                        let l = b.lane(s).unwrap();
+                        b.output(l, HookDtype::F8E4M3).unwrap();
+                    }
+                    b.finish().unwrap()
+                };
+                let outs_16fp8 = [CollapsedHookOut::RowSums(HookDtype::F8E4M3)];
+                let kb_16fp8 = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec { streams: 16, threads_per_block: 64, ..bwd_spec },
+                    CollapsedHooks { cotangent: Some((&cot_16fp8, &outs_16fp8)), ..Default::default() },
+                    b200,
+                )
+                .unwrap();
+                let aud_16fp8 = crate::codegen::protocol::audit_protocol(
+                    &kb_16fp8.module.kernels[0], &kb_16fp8.formal_abi, b200, kb_16fp8.turns,
+                )
+                .expect("16-stream FP8 RowSums bwd must pass protocol audit");
+                assert!(
+                    aud_16fp8.defects.is_empty(),
+                    "16-stream FP8 RowSums bwd must have zero CoalescedStores defects: {:?}",
+                    aud_16fp8.defects
+                );
+                let run_16fp8 = |off_rs: usize| {
+                    let st16 = bf16_bytes(&(0..rows * 16 * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect::<Vec<_>>());
+                    let pre16 = f32_bytes(&(0..rows * 16).map(|i| 0.1 + 0.05 * ((i % 5) as f32)).collect::<Vec<_>>());
+                    let params = [
+                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
+                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
+                        ("p_dpre", ParamVal::Buf(5)), ("p_dw", ParamVal::Buf(6)),
+                        ("p_hook_o0", if off_rs == 0 { ParamVal::Buf(7) } else { ParamVal::BufFrom(7, off_rs) }),
+                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                    ];
+                    run_ptx_grid(
+                        &kb_16fp8.ptx_text, [rows as u32, 1], kb_16fp8.threads_per_block, kb_16fp8.smem_bytes, &params,
+                        vec![
+                            st16, pre16, dy_b.clone(), msq_b.clone(), w_b.clone(),
+                            vec![0u8; rows * 16 * 4], vec![0u8; rows * cols * 4],
+                            vec![0x5Au8; off_rs + rows * 16],
+                        ],
+                    )
+                };
+                let fp8_al = run_16fp8(0);
+                let fp8_mis = run_16fp8(1);
+                assert_eq!(fp8_mis.buffers[7][0], 0x5Au8);
+                assert_eq!(&fp8_mis.buffers[7][1..], &fp8_al.buffers[7][..], "16-stream misaligned FP8 RowSums mismatch");
             }
             let rb_mix = run_bwd(
                 &kb_mix, true, Some(0), cot_bufs(vec![0u8; rows * streams * cols * 4], vec![0u8; rows * cols * 2]), rows, cols,

@@ -2164,10 +2164,33 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 );
             }
             body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cb_row_next;".into());
-            // Vectorize thread-0 `dpre[0..S]` and `RowSums[0..S]` stores (`v4`/`v2`/`b32` with
-            // alignment-safe scalar fallback) so `S >= 4` F32 / `S >= 8` 16-bit drains stay
-            // coalesced (`CoalescedStores`) and issue 4x fewer global stores.
-            let emit_coalesced_row_stores = |body: &mut Vec<String>, regs: &[String], dt: ReductionIoDType, tag: &str| {
+            // Vectorize thread-0 `dpre[0..S]` and `RowSums[0..S]` stores (`F32`/`BF16`/`F16`/`FP8`
+            // via `v4`/`v2`/`b32`/`b16` with alignment-safe scalar fallback) so `S * eb >= 16` drains
+            // stay coalesced (`CoalescedStores`) and issue 4x-16x fewer global stores.
+            #[derive(Clone, Copy)]
+            enum RowSumStoreDt {
+                Io(ReductionIoDType),
+                Fp8(&'static str),
+            }
+            impl RowSumStoreDt {
+                const fn element_bytes(self) -> u32 {
+                    match self {
+                        Self::Io(dt) => dt.element_bytes(),
+                        Self::Fp8(_) => 1,
+                    }
+                }
+            }
+            let emit_fp8_scalar = |body: &mut Vec<String>, ptr: &str, reg: &str, pair: &str| {
+                body.push(format!("cvt.rn.satfinite.{pair}.f32 %h0, {reg}, {reg};"));
+                body.push("mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0; and.b32 %r_cvt, %r_cvt, 255;".into());
+                body.push(format!("st.global.u8 [{ptr}], %r_cvt;"));
+            };
+            let emit_fp8_pack_word = |body: &mut Vec<String>, dst_b32: &str, chunk: &[&str], pair: &str| {
+                body.push(format!("cvt.rn.satfinite.{pair}.f32 %h0, {}, {};", chunk[1], chunk[0]));
+                body.push(format!("cvt.rn.satfinite.{pair}.f32 %h1, {}, {};", chunk[3], chunk[2]));
+                body.push(format!("mov.b32 {dst_b32}, {{%h0, %h1}};"));
+            };
+            let emit_coalesced_row_stores = |body: &mut Vec<String>, regs: &[String], dt: RowSumStoreDt, tag: &str| {
                 let eb = dt.element_bytes();
                 let total_bytes = (regs.len() as u32) * eb;
                 let req_align = if total_bytes >= 16 {
@@ -2176,12 +2199,18 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     8
                 } else if total_bytes >= 4 {
                     4
+                } else if total_bytes >= 2 && eb == 1 {
+                    2
                 } else {
                     1
                 };
+                let emit_one_scalar = |body: &mut Vec<String>, ptr: &str, r: &str| match dt {
+                    RowSumStoreDt::Io(io_dt) => emit_scalar_store_from_f32(body, ptr, r, io_dt),
+                    RowSumStoreDt::Fp8(pair) => emit_fp8_scalar(body, ptr, r, pair),
+                };
                 if req_align <= 1 {
                     if let Some(r0) = regs.first() {
-                        emit_scalar_store_from_f32(body, "%rd_ptr", r0, dt);
+                        emit_one_scalar(body, "%rd_ptr", r0);
                     }
                     return;
                 }
@@ -2200,24 +2229,59 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                         "%rd_ptr2"
                     };
                     let rem_bytes = ((refs.len() - idx) as u32) * eb;
-                    if rem_bytes >= 16 {
-                        let k = (16 / eb) as usize;
-                        emit_v4_global_store_from_f32(body, ptr, &refs[idx..idx + k], dt);
-                        idx += k;
-                        off += 16;
-                    } else if rem_bytes >= 8 {
-                        let k = (8 / eb) as usize;
-                        emit_v2_global_store_from_f32(body, ptr, &refs[idx..idx + k], dt);
-                        idx += k;
-                        off += 8;
-                    } else if rem_bytes >= 4 && eb == 2 {
-                        emit_b32_global_store_from_f32(body, ptr, &refs[idx..idx + 2], dt);
-                        idx += 2;
-                        off += 4;
-                    } else {
-                        emit_scalar_store_from_f32(body, ptr, refs[idx], dt);
-                        idx += 1;
-                        off += eb;
+                    match dt {
+                        RowSumStoreDt::Io(io_dt) => {
+                            if rem_bytes >= 16 {
+                                let k = (16 / eb) as usize;
+                                emit_v4_global_store_from_f32(body, ptr, &refs[idx..idx + k], io_dt);
+                                idx += k;
+                                off += 16;
+                            } else if rem_bytes >= 8 {
+                                let k = (8 / eb) as usize;
+                                emit_v2_global_store_from_f32(body, ptr, &refs[idx..idx + k], io_dt);
+                                idx += k;
+                                off += 8;
+                            } else if rem_bytes >= 4 && eb == 2 {
+                                emit_b32_global_store_from_f32(body, ptr, &refs[idx..idx + 2], io_dt);
+                                idx += 2;
+                                off += 4;
+                            } else {
+                                emit_scalar_store_from_f32(body, ptr, refs[idx], io_dt);
+                                idx += 1;
+                                off += eb;
+                            }
+                        }
+                        RowSumStoreDt::Fp8(pair) => {
+                            if rem_bytes >= 16 {
+                                for w in 0..4usize {
+                                    emit_fp8_pack_word(body, &format!("%b_vp{w}"), &refs[idx + w * 4..idx + w * 4 + 4], pair);
+                                }
+                                body.push(format!("st.global.v4.b32 [{ptr}], {{%b_vp0, %b_vp1, %b_vp2, %b_vp3}};"));
+                                idx += 16;
+                                off += 16;
+                            } else if rem_bytes >= 8 {
+                                for w in 0..2usize {
+                                    emit_fp8_pack_word(body, &format!("%b_vp{w}"), &refs[idx + w * 4..idx + w * 4 + 4], pair);
+                                }
+                                body.push(format!("st.global.v2.b32 [{ptr}], {{%b_vp0, %b_vp1}};"));
+                                idx += 8;
+                                off += 8;
+                            } else if rem_bytes >= 4 {
+                                emit_fp8_pack_word(body, "%b_vp0", &refs[idx..idx + 4], pair);
+                                body.push(format!("st.global.b32 [{ptr}], %b_vp0;"));
+                                idx += 4;
+                                off += 4;
+                            } else if rem_bytes >= 2 {
+                                body.push(format!("cvt.rn.satfinite.{pair}.f32 %h0, {}, {};", refs[idx + 1], refs[idx]));
+                                body.push(format!("st.global.b16 [{ptr}], %h0;"));
+                                idx += 2;
+                                off += 2;
+                            } else {
+                                emit_fp8_scalar(body, ptr, refs[idx], pair);
+                                idx += 1;
+                                off += 1;
+                            }
+                        }
                     }
                 }
                 body.push(format!("bra L_{tag}_dn; L_{tag}_sc:"));
@@ -2228,18 +2292,27 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                         body.push(format!("add.u64 %rd_ptr2, %rd_ptr, {};", (i as u32) * eb));
                         "%rd_ptr2"
                     };
-                    emit_scalar_store_from_f32(body, ptr, r, dt);
+                    emit_one_scalar(body, ptr, r);
                 }
                 body.push(format!("L_{tag}_dn:"));
             };
             body.push(format!("mul.wide.u32 %rd_ptr, %r_row, {}; add.u64 %rd_ptr, %rd_dpre, %rd_ptr;", s_cnt * 4));
             let dpre_regs: Vec<String> = (0..s_cnt).map(|s| format!("%f_hdp{s}")).collect();
-            emit_coalesced_row_stores(&mut body, &dpre_regs, ReductionIoDType::F32, "cb_dp");
+            emit_coalesced_row_stores(&mut body, &dpre_regs, RowSumStoreDt::Io(ReductionIoDType::F32), "cb_dp");
             let mut rs_idx = 0usize;
             for (out_idx, out) in cot_outs_slice.iter().enumerate() {
                 if let CollapsedHookOut::RowSums(dt) = *out {
-                    if let Some(io_dt) = hook_out_io_dtype(dt) {
-                        let eb = io_dt.element_bytes();
+                    let store_dt = if let Some(io_dt) = hook_out_io_dtype(dt) {
+                        Some(RowSumStoreDt::Io(io_dt))
+                    } else if dt == crate::codegen::hooks::Dtype::F8E4M3 {
+                        Some(RowSumStoreDt::Fp8("e4m3x2"))
+                    } else if dt == crate::codegen::hooks::Dtype::F8E5M2 {
+                        Some(RowSumStoreDt::Fp8("e5m2x2"))
+                    } else {
+                        None
+                    };
+                    if let Some(sdt) = store_dt {
+                        let eb = sdt.element_bytes();
                         body.push(format!(
                             "mul.wide.u32 %rd_ptr, %r_row, {}; add.u64 %rd_ptr, {OUTPUT_REG}{out_idx}, %rd_ptr;",
                             s_cnt * eb
@@ -2247,7 +2320,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                         let rs_regs: Vec<String> = (0..s_cnt)
                             .map(|s| format!("%f_hrs{}", rs_idx * s_cnt as usize + s as usize))
                             .collect();
-                        emit_coalesced_row_stores(&mut body, &rs_regs, io_dt, &format!("cb_rs_{out_idx}"));
+                        emit_coalesced_row_stores(&mut body, &rs_regs, sdt, &format!("cb_rs_{out_idx}"));
                     } else {
                         for s in 0..s_cnt {
                             let slot = rs_idx * s_cnt as usize + s as usize;
