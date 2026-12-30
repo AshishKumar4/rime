@@ -3781,7 +3781,7 @@ fn push_row_norm_bwd(
 /// normalized matrix (including any checkpoint views) needs no allocation.
 #[test]
 fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
-    let (rows, cols) = (16384, 1024);
+    let (rows, cols) = (18944, 1024);
     let program = weighted_projection(rows, cols, 128, false);
     let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
     let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
@@ -6928,7 +6928,7 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
     let full_b200 = Target { device: Some(full_b200_dev), devices: vec![0], ..Target::default() };
     {
         let mut mc = Maker::new(207400);
-        let (rows_c, cols_c, nh_c) = (16384u64, 1024u64, 64u64);
+        let (rows_c, cols_c, nh_c) = (18944u64, 1024u64, 64u64);
         let xc = mc.param(Element::Bf16, &[rows_c, cols_c]);
         let nwc = mc.param(Element::Bf16, &[cols_c]);
         let wgc = mc.param(Element::Bf16, &[2, cols_c, nh_c]);

@@ -1610,10 +1610,10 @@ mod tests {
             };
 
         // (i) Dense bf16 + f32-master B + grouped experts + in-graph training + escaped-msq.
-        // Single N-tile `n = 128` over `16384` rows fills B300's SMs and avoids replaying the staged
-        // norm across N tiles; wider multi-N-tile projections (`dense_wide`, `n = 1536`) decline once
-        // compulsory L2 bounds stop hiding the replay cost.
-        let split_rows = 16384u64;
+        // Single N-tile `n = 128` over `18944` rows (`2 × 148 × 64`, 2 full waves on B300's 148 SMs)
+        // avoids wave quantization and N-tile replay; wider multi-N-tile projections (`dense_wide`,
+        // `n = 1536`) decline once compulsory L2 bounds stop hiding the replay cost.
+        let split_rows = 18944u64;
         let split_n = 128u64;
         let push_rms_norm = |graph: &mut Graph, x: ValueId, sc: ValueId, eps: f64| {
             graph.push_node(
@@ -4083,13 +4083,13 @@ mod tests {
                 (g, norm, dg[0], du[0])
             };
 
-            // 9a. Single-N-tile (`16384x1024`, `n_half=64`, logical `N=128`) admits under default
-            //     CM02 cost gate; wide-N (`512x1024`, `n_half=1024`, 16 N-tiles) declines norm
-            //     split (no double-counting SwiGLU savings) while still emitting TMA `b_parts=2`;
-            //     escaping gate falls back to 2 `prologue_a` launches.
+            // 9a. Single-N-tile (`18944x1024`, 2 full waves on 148 SMs, `n_half=64`, logical `N=128`)
+            //     admits under default CM02 cost gate; wide-N (`512x1024`, `n_half=1024`, 16 N-tiles)
+            //     declines norm split (no double-counting SwiGLU savings) while still emitting TMA
+            //     `b_parts=2`; escaping gate falls back to 2 `prologue_a` launches.
             {
-                let (mut g, norm, dg, du) = make_dense_split(16384, 64, false);
-                let out = add_raw_sw(&mut g, dg, du, 16384, 64);
+                let (mut g, norm, dg, du) = make_dense_split(18944, 64, false);
+                let out = add_raw_sw(&mut g, dg, du, 18944, 64);
                 g.outputs = vec![out, norm[1]];
                 let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
                 let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("stats_only norm");

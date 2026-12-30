@@ -1240,7 +1240,7 @@ mod tests {
         use rime_fusion::RewriteOptions;
         use rime_fusion::ir::{AttrVal, Dtype as FusionDtype, Graph, Op as FusionOp, Shape as FusionShape};
         use rime_ptx::codegen::cost::{RowPriceSpec, row_plan_seconds};
-        let (rows, cols, out_n) = (16384u32, 1024u32, 128u32);
+        let (rows, cols, out_n) = (18944u32, 1024u32, 128u32);
         let facts = crate::device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
         let row_norm_s = |backend_config: &[u8]| {
             let plan = Stage4RowsPlan::decode(backend_config).unwrap().0;

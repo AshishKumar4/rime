@@ -2629,6 +2629,28 @@ fn gemm_work(
         decode,
         Some(wave_clusters),
     )?;
+    if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && crate::codegen::gemm::plan::hopper_mcast_2x1(plan)
+        && (!plan.uses_tma || !plan.b_uses_tma)
+        && let Ok(t) = priced_target(facts)
+        && let Some(pf) = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
+        && let (Some(cluster_cyc), Some(clock_hz)) = (
+            pf.sync_cluster_mbarrier_latency.filter(|&c| c > 0),
+            t.spec().loaded_clock_hz().filter(|&c| c > 0.0),
+        )
+    {
+        // `WsRing::settle_staged` with 2x1 multicast (`WsRing::acquiring_cluster`) blocks on
+        // cluster-scoped empty barriers each K-step; upgrade the already-counted `mcast_barriers`
+        // from CTA barrier latency to the measured cluster mbarrier latency (`sync.clusterMbarrierLatency`).
+        let cta_bar = t.spec().barrier_seconds().unwrap_or(0.0);
+        let extra = (f64::from(cluster_cyc) / clock_hz - cta_bar).max(0.0)
+            * f64::from(gemm_cta_k_steps(req, plan));
+        for chain in &mut chains {
+            if chain.products == 0.0 && chain.fences > 0.0 {
+                chain.exposed += extra;
+            }
+        }
+    }
     if !plan.uses_tma
         && !req.scale_mode.is_weight_only()
         && matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync)
