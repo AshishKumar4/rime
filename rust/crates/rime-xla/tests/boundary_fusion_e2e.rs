@@ -3525,8 +3525,41 @@ fn run_compiled_launch(
 ///    float casts while preserving declared rounding sites.
 #[test]
 fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
-    let target = b300_target();
+    let target = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm103a)
+        .expect("sm103a facts");
     let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+
+    let add_rmsnorm = |g: &mut Graph, x: ValueId, w: ValueId, rows: u64, cols: u64, y_dt: FusionDtype, eps: f64| -> Vec<ValueId> {
+        add_node(
+            g,
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(eps)),
+                ],
+            },
+            vec![x, w],
+            vec![Shape::new(y_dt, [rows, cols]), Shape::new(FusionDtype::F32, [rows])],
+        )
+    };
+    let add_mxfp8_bq = |g: &mut Graph, input: ValueId, rows: u64, cols: u64| -> Vec<ValueId> {
+        add_node(
+            g,
+            Op::Composite {
+                name: "rime.block_quantize".into(),
+                version: 1,
+                attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
+            },
+            vec![input],
+            vec![
+                Shape::new(FusionDtype::F8E4M3Fn, [rows, cols]),
+                Shape::new(FusionDtype::F8E8M0Fnu, [rows, cols / 32]),
+            ],
+        )
+    };
 
     let build_raw_rmsnorm = |g: &mut Graph, x: ValueId, w: ValueId, dims: &[u64]| -> (ValueId, ValueId) {
         let rank = dims.len();
@@ -3566,20 +3599,7 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
         let u_out = add_node(&mut g, Op::Dot(ddims), vec![y, w_up], vec![Shape::new(FusionDtype::F32, [m, n_half])])[0];
         let g_act = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![g_out], vec![Shape::new(FusionDtype::F32, [m, n_half])])[0];
         let sw = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![g_act, u_out], vec![Shape::new(FusionDtype::F32, [m, n_half])])[0];
-        let bq = add_node(
-            &mut g,
-            Op::Composite {
-                name: "rime.block_quantize".into(),
-                version: 1,
-                attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
-            },
-            vec![sw],
-            vec![
-                Shape::new(FusionDtype::F8E4M3Fn, [m, n_half]),
-                Shape::new(FusionDtype::F8E8M0Fnu, [m, n_half / 32]),
-            ],
-        );
-        g.outputs = bq;
+        g.outputs = add_mxfp8_bq(&mut g, sw, m, n_half);
         let plan = rewrite_graph_admitted(&g, target, &opts).expect("raw rmsnorm -> swiglu -> mxfp8");
         assert_eq!(plan.replacements.len(), 2, "expected stats_only + fused gemm: {plan:?}");
         let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("stats_only");
@@ -3735,20 +3755,7 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
         let gs = add_node(&mut g, Op::Unary(UnaryOp::Silu), vec![gf], vec![Shape::new(FusionDtype::F32, [rows, half])])[0];
         let gb = add_node(&mut g, Op::Convert, vec![gs], vec![Shape::new(FusionDtype::Bf16, [rows, half])])[0];
         let sw = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![gb, up], vec![Shape::new(FusionDtype::Bf16, [rows, half])])[0];
-        let bq = add_node(
-            &mut g,
-            Op::Composite {
-                name: "rime.block_quantize".into(),
-                version: 1,
-                attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
-            },
-            vec![sw],
-            vec![
-                Shape::new(FusionDtype::F8E4M3Fn, [rows, half]),
-                Shape::new(FusionDtype::F8E8M0Fnu, [rows, half / 32]),
-            ],
-        );
-        g.outputs = bq;
+        g.outputs = add_mxfp8_bq(&mut g, sw, rows, half);
         let plan = rewrite_graph_admitted(&g, target, &opts).expect("raw swiglu -> block_quantize");
         let [rep] = &plan.replacements[..] else { panic!("raw swiglu -> bq: {plan:?}") };
         assert_eq!(rep.composite_name, "rime.block_quantize");
@@ -3787,23 +3794,7 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
         let w_norm = add_param(&mut g, 1, Shape::new(FusionDtype::F32, [k]));
         let w_q = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [n, k]));
         let w_k = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [n, k]));
-        let norm_out = add_node(
-            &mut g,
-            Op::Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                    ("has_weight".into(), AttrVal::Bool(true)),
-                    ("eps".into(), AttrVal::F64(1e-6)),
-                ],
-            },
-            vec![x, w_norm],
-            vec![
-                Shape::new(FusionDtype::F32, [m, k]),
-                Shape::new(FusionDtype::F32, [m]),
-            ],
-        );
+        let norm_out = add_rmsnorm(&mut g, x, w_norm, m, k, FusionDtype::F32, 1e-6);
         let y_q = add_node(&mut g, Op::Convert, vec![norm_out[0]], vec![Shape::new(FusionDtype::Bf16, [m, k])])[0];
         let y_k = add_node(&mut g, Op::Convert, vec![norm_out[0]], vec![Shape::new(FusionDtype::Bf16, [m, k])])[0];
         let ddims = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] };
@@ -3849,37 +3840,9 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
         let mut g = Graph::default();
         let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [rows, cols]));
         let w_norm = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [cols]));
-        let norm_out = add_node(
-            &mut g,
-            Op::Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                    ("has_weight".into(), AttrVal::Bool(true)),
-                    ("eps".into(), AttrVal::F64(1e-6)),
-                ],
-            },
-            vec![x, w_norm],
-            vec![
-                Shape::new(FusionDtype::Bf16, [rows, cols]),
-                Shape::new(FusionDtype::F32, [rows]),
-            ],
-        );
+        let norm_out = add_rmsnorm(&mut g, x, w_norm, rows, cols, FusionDtype::Bf16, 1e-6);
         let y_f32 = add_node(&mut g, Op::Convert, vec![norm_out[0]], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
-        let bq = add_node(
-            &mut g,
-            Op::Composite {
-                name: "rime.block_quantize".into(),
-                version: 1,
-                attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
-            },
-            vec![y_f32],
-            vec![
-                Shape::new(FusionDtype::F8E4M3Fn, [rows, cols]),
-                Shape::new(FusionDtype::F8E8M0Fnu, [rows, cols / 32]),
-            ],
-        );
+        let bq = add_mxfp8_bq(&mut g, y_f32, rows, cols);
         g.outputs = vec![bq[0], bq[1], norm_out[1]];
         let plan = rewrite_graph_admitted(&g, target, &opts).expect("bf16 norm -> f32 cast -> block_quantize");
         assert_eq!(plan.replacements.len(), 2, "expected stats_only + block_quantize: {plan:?}");
@@ -3986,20 +3949,7 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
             let mut g = Graph::default();
             let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [rows, cols]));
             let w = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [cols]));
-            let norm_out = add_node(
-                &mut g,
-                Op::Composite {
-                    name: "rime.row_norm_fwd".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                        ("eps".into(), AttrVal::F64(0.0)),
-                    ],
-                },
-                vec![x, w],
-                vec![Shape::new(FusionDtype::Bf16, [rows, cols]), Shape::new(FusionDtype::F32, [rows])],
-            );
+            let norm_out = add_rmsnorm(&mut g, x, w, rows, cols, FusionDtype::Bf16, 0.0);
             let pre_cvt = if clamped {
                 let lo = add_node(&mut g, Op::Constant(ScalarConst::from_f32(-448.0)), vec![], vec![Shape::new(FusionDtype::Bf16, [])])[0];
                 let hi = add_node(&mut g, Op::Constant(ScalarConst::from_f32(448.0)), vec![], vec![Shape::new(FusionDtype::Bf16, [])])[0];
@@ -4044,20 +3994,7 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
             let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [m, k]));
             let w_norm = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [k]));
             let w_gemm = add_param(&mut g, 2, Shape::new(FusionDtype::F8E4M3Fn, [n, k]));
-            let norm_out = add_node(
-                &mut g,
-                Op::Composite {
-                    name: "rime.row_norm_fwd".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                        ("eps".into(), AttrVal::F64(0.0)),
-                    ],
-                },
-                vec![x, w_norm],
-                vec![Shape::new(FusionDtype::Bf16, [m, k]), Shape::new(FusionDtype::F32, [m])],
-            );
+            let norm_out = add_rmsnorm(&mut g, x, w_norm, m, k, FusionDtype::Bf16, 0.0);
             let y_fp8 = add_node(&mut g, Op::Convert, vec![norm_out[0]], vec![Shape::new(FusionDtype::F8E4M3Fn, [m, k])])[0];
             let ddims = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] };
             let out = add_node(&mut g, Op::Dot(ddims), vec![y_fp8, w_gemm], vec![Shape::new(FusionDtype::F32, [m, n])])[0];
@@ -4172,20 +4109,7 @@ fn compositional_multi_round_cross_template_fusion_compiles_end_to_end() {
             let mut g = Graph::default();
             let x = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [rows, cols]));
             let w = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [cols]));
-            let norm_out = add_node(
-                &mut g,
-                Op::Composite {
-                    name: "rime.row_norm_fwd".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                        ("has_weight".into(), AttrVal::Bool(true)),
-                        ("eps".into(), AttrVal::F64(0.0)),
-                    ],
-                },
-                vec![x, w],
-                vec![Shape::new(FusionDtype::Bf16, [rows, cols]), Shape::new(FusionDtype::F32, [rows])],
-            );
+            let norm_out = add_rmsnorm(&mut g, x, w, rows, cols, FusionDtype::Bf16, 0.0);
             let y_e5m2 = add_node(&mut g, Op::Convert, vec![norm_out[0]], vec![Shape::new(FusionDtype::F8E5M2, [rows, cols])])[0];
             let y_f32 = add_node(&mut g, Op::Convert, vec![y_e5m2], vec![Shape::new(FusionDtype::F32, [rows, cols])])[0];
             g.outputs = vec![y_f32, norm_out[1]];

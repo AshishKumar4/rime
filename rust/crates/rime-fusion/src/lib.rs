@@ -617,6 +617,10 @@ fn verify_composed_plan(
 /// committed in this round alongside their auxiliary real-value maps, dead-view lists, and
 /// `ContractedDag`.
 #[allow(clippy::too_many_arguments)]
+type GroupAdmitFn<'a> = &'a dyn Fn(&[Replacement], &Replacement, &[NodeId]) -> bool;
+type GroupCommitFn<'a> = &'a dyn Fn(&[Replacement], &Replacement);
+
+#[allow(clippy::too_many_arguments)]
 fn run_single_round(
     graph: &Graph,
     index: &GraphIndex,
@@ -625,8 +629,8 @@ fn run_single_round(
     run_recognize: bool,
     admit_single: &dyn Fn(&Replacement) -> bool,
     admit_split_single: &dyn Fn(&Replacement) -> bool,
-    admit_group_outer: &dyn Fn(&[Replacement], &Replacement, &[NodeId]) -> bool,
-    on_group_committed: &dyn Fn(&[Replacement], &Replacement),
+    admit_group_outer: GroupAdmitFn<'_>,
+    on_group_committed: GroupCommitFn<'_>,
     admit_transpose: &dyn Fn(&Replacement) -> bool,
 ) -> (Vec<CommittedRep>, ContractedDag) {
     let mut claimed: HashSet<NodeId> = HashSet::new();
@@ -793,7 +797,7 @@ where
         |deps: &[Replacement], prod: &Replacement, _dead: &[NodeId]| -> bool {
             admit(prod) && deps.iter().all(&admit)
         };
-    let (mut current_committed, mut current_base_dag) = run_single_round(
+    let (mut current_committed, _) = run_single_round(
         graph,
         &base_index,
         target,
@@ -810,15 +814,10 @@ where
         // Re-index `current_base_dag` so `Super(idx)` aligns 1:1 with `current_committed[idx]`
         // (in Round 0 `admit_group` commits dependents before producer while `replacements` pushes
         // producer before dependents).
-        if let Some(aligned_dag) = verify_composed_plan(graph, &base_index, &current_committed) {
-            current_base_dag = aligned_dag;
+        if let Some(mut current_base_dag) = verify_composed_plan(graph, &base_index, &current_committed) {
             let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
             seen_states.insert(plan_state_key(&current_committed));
-            loop {
-                let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag)
-                else {
-                    break;
-                };
+            while let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag) {
                 let virt_index = GraphIndex::build(&mat.graph);
                 let empty_binds: HashSet<ValueId> = HashSet::new();
                 let dep_internal_for_anchor: RefCell<HashMap<NodeId, usize>> =
