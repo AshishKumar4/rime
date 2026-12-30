@@ -1251,19 +1251,7 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
             attr_args.struct_size = size_of::<PJRT_DeviceDescription_Attributes_Args>();
             attr_args.device_description = desc;
             assert_eq!(outcome(CUDA_API.0.DeviceDescription_Attributes.unwrap()(&raw mut attr_args)), Ok(()));
-            let mut out = HashMap::new();
-            for prop in list(attr_args.attributes, attr_args.num_attributes) {
-                let key = string(prop.name, prop.name_size);
-                let (i, s) = if prop.type_ == PJRT_NamedValue_kInt64 {
-                    (prop.value.int64_value, String::new())
-                } else if prop.type_ == PJRT_NamedValue_kString {
-                    (0, string(prop.value.string_value, prop.value_size))
-                } else {
-                    (0, String::new())
-                };
-                out.insert(key, (prop.type_, i, s));
-            }
-            out
+            decode_named_attrs(attr_args.attributes, attr_args.num_attributes)
         }
     };
 
@@ -1351,6 +1339,89 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
     }
     let err = Target::cuda_offline("sm_90", &[]).expect_err("explicit sm_90 must not silently promote to sm_90a");
     assert_eq!(err.code, crate::Code::InvalidArgument);
+
+    // 5. `num_slices` + `devices_per_slice` derives total device count, rejects conflicting counts,
+    //    and `PJRT_TopologyDescription_Attributes` exposes `device_count`, `device_kind`,
+    //    `compute_capability`, `core_count`, and `memory_bytes` (Miri-safe).
+    let read_topo_attrs = |topo: *mut PJRT_TopologyDescription| -> HashMap<String, (PJRT_NamedValue_Type, i64, String)> {
+        // SAFETY: valid standalone topology handle.
+        unsafe {
+            let mut a: PJRT_TopologyDescription_Attributes_Args = std::mem::zeroed();
+            a.struct_size = size_of::<PJRT_TopologyDescription_Attributes_Args>();
+            a.topology = topo;
+            assert_eq!(outcome(CUDA_API.0.TopologyDescription_Attributes.unwrap()(&raw mut a)), Ok(()));
+            decode_named_attrs(a.attributes, a.num_attributes)
+        }
+    };
+    let slice_opts = [int_opt("num_slices", 2), int_opt("devices_per_slice", 4)];
+    let multi_slice = unsafe {
+        let mut args: PJRT_TopologyDescription_Create_Args = std::mem::zeroed();
+        args.struct_size = size_of::<PJRT_TopologyDescription_Create_Args>();
+        args.topology_name = c"b300".as_ptr();
+        args.topology_name_size = 4;
+        args.create_options = slice_opts.as_ptr();
+        args.num_options = slice_opts.len();
+        assert_eq!(outcome(CUDA_API.0.TopologyDescription_Create.unwrap()(&raw mut args)), Ok(()));
+        args.topology
+    };
+    let topo_attrs = read_topo_attrs(multi_slice);
+    assert_eq!(topo_attrs.get("device_count").map(|v| (v.0, v.1)), Some((PJRT_NamedValue_kInt64, 8)));
+    assert_eq!(topo_attrs.get("compute_capability").map(|v| v.2.as_str()), Some("10.3"));
+    assert!(topo_attrs.get("core_count").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0));
+    assert!(topo_attrs.get("memory_bytes").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0));
+    assert!(topo_attrs.get("device_kind").is_some_and(|v| v.0 == PJRT_NamedValue_kString && !v.2.is_empty()));
+    destroy_topo(multi_slice);
+
+    let bad_slices = Target::cuda_offline(
+        "b300:2",
+        &[("num_slices".into(), Value::Integer(2)), ("devices_per_slice".into(), Value::Integer(4))],
+    )
+    .expect_err("conflicting device count and num_slices * devices_per_slice must fail");
+    assert_eq!(bad_slices.code, crate::Code::InvalidArgument);
+    let bad_override = Target::cuda_offline(
+        "b300:2",
+        &[
+            ("num_devices".into(), Value::Integer(8)),
+            ("num_slices".into(), Value::Integer(2)),
+            ("devices_per_slice".into(), Value::Integer(4)),
+        ],
+    )
+    .expect_err("num_devices must not silently overwrite explicit spec count");
+    assert_eq!(bad_override.code, crate::Code::InvalidArgument);
+    let bad_spec_opt = Target::cuda_offline("b300:2", &[("num_devices".into(), Value::Integer(4))])
+        .expect_err("conflicting spec count and num_devices must fail");
+    assert_eq!(bad_spec_opt.code, crate::Code::InvalidArgument);
+    let bad_slice_alias = Target::cuda_offline(
+        "b300",
+        &[
+            ("num_slices".into(), Value::Integer(2)),
+            ("devices_per_slice".into(), Value::Integer(4)),
+            ("slice_size".into(), Value::Integer(8)),
+        ],
+    )
+    .expect_err("conflicting devices_per_slice and slice_size must fail");
+    assert_eq!(bad_slice_alias.code, crate::Code::InvalidArgument);
+}
+
+unsafe fn decode_named_attrs(
+    attrs: *const PJRT_NamedValue,
+    num_attrs: usize,
+) -> HashMap<String, (PJRT_NamedValue_Type, i64, String)> {
+    let mut out = HashMap::new();
+    for prop in list(attrs, num_attrs) {
+        let key = string(prop.name, prop.name_size);
+        let (i, s) = if prop.type_ == PJRT_NamedValue_kInt64 {
+            // SAFETY: union variant matches `PJRT_NamedValue_kInt64`.
+            (unsafe { prop.value.int64_value }, String::new())
+        } else if prop.type_ == PJRT_NamedValue_kString {
+            // SAFETY: union variant matches `PJRT_NamedValue_kString`.
+            (0, string(unsafe { prop.value.string_value }, prop.value_size))
+        } else {
+            (0, String::new())
+        };
+        out.insert(key, (prop.type_, i, s));
+    }
+    out
 }
 
 fn int_opt(name: &'static str, value: i64) -> PJRT_NamedValue {
