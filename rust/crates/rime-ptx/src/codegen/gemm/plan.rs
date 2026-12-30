@@ -4462,11 +4462,12 @@ const fn block_scaled_was_a_try_stages(
     groups: u32,
     tmem_columns: u32,
     cta_group: u32,
+    ep_elem_bytes: u32,
     cap: u32,
     facts: NvidiaTargetFacts,
 ) -> Option<u32> {
     let Ok((_, _, _, _, _, tr)) = block_scaled_was_a_resolved_layout(
-        tile_m, stages, stage_stride, groups, tmem_columns, cta_group, 4, facts,
+        tile_m, stages, stage_stride, groups, tmem_columns, cta_group, ep_elem_bytes, facts,
     ) else {
         return None;
     };
@@ -4490,6 +4491,7 @@ fn block_scaled_was_a_scan_stages(
     groups: u32,
     tmem_columns: u32,
     cta_group: u32,
+    ep_elem_bytes: u32,
     stage_bounds: (u32, u32),
     cap: u32,
     facts: NvidiaTargetFacts,
@@ -4499,7 +4501,7 @@ fn block_scaled_was_a_scan_stages(
     let mut s = max_s;
     while s >= min_s {
         if let Some(smem) = block_scaled_was_a_try_stages(
-            tile_m, s, stage_stride_bytes, groups, tmem_columns, cta_group, cap, facts,
+            tile_m, s, stage_stride_bytes, groups, tmem_columns, cta_group, ep_elem_bytes, cap, facts,
         ) {
             chosen = Some((s, smem));
             break;
@@ -4516,6 +4518,7 @@ fn block_scaled_was_a_pick_stages(
     groups: u32,
     tmem_columns: u32,
     cta_group: u32,
+    ep_elem_bytes: u32,
     k_row_bytes: u32,
     auto_bounds: (u32, u32),
     single_wave: bool,
@@ -4529,6 +4532,7 @@ fn block_scaled_was_a_pick_stages(
             groups,
             tmem_columns,
             cta_group,
+            ep_elem_bytes,
             (1, max_auto),
             facts.max_smem_bytes,
             facts,
@@ -4552,6 +4556,7 @@ fn block_scaled_was_a_pick_stages(
                 groups,
                 tmem_columns,
                 cta_group,
+                ep_elem_bytes,
                 (min_s, max_auto),
                 cap,
                 facts,
@@ -4568,6 +4573,7 @@ fn block_scaled_was_a_pick_stages(
             groups,
             tmem_columns,
             cta_group,
+            ep_elem_bytes,
             (1, max_auto),
             facts.max_smem_bytes,
             facts,
@@ -4575,11 +4581,12 @@ fn block_scaled_was_a_pick_stages(
     }
 }
 
-fn plan_block_scaled_was_a_gmm(
+pub(crate) fn plan_block_scaled_was_a_gmm_with_ep(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
-    rows: GemmRows,
+    a_tma: bool,
     requested_cluster: u32,
+    ep_elem_bytes: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let tile_m = req.requested_tile_m;
     let legal_m = matches!(tile_m, 8 | 16 | 32 | 64);
@@ -4656,6 +4663,7 @@ fn plan_block_scaled_was_a_gmm(
             req.groups,
             tmem_columns,
             cta_group,
+            ep_elem_bytes,
             facts.max_smem_bytes,
             facts,
         ) else {
@@ -4669,6 +4677,7 @@ fn plan_block_scaled_was_a_gmm(
             req.groups,
             tmem_columns,
             cta_group,
+            ep_elem_bytes,
             k_row_bytes,
             (max_auto, max_occ),
             single_wave,
@@ -4688,7 +4697,7 @@ fn plan_block_scaled_was_a_gmm(
         total_tiles.min(sm_cap).max(1).min(u32::MAX as u64) as u32
     };
     let swizzle = if is_fp4 && tile_k == 128 { SwizzleMode::B64 } else { SwizzleMode::B128 };
-    let uses_tma = matches!(req.gather_mode, GemmGatherMode::None) && rows.a_tma;
+    let uses_tma = matches!(req.gather_mode, GemmGatherMode::None) && a_tma;
     Ok(GemmLaunchPlan {
         family: facts.family,
         tile_m,
@@ -4713,6 +4722,21 @@ fn plan_block_scaled_was_a_gmm(
         swizzle,
         active_ctas,
     })
+}
+
+fn plan_block_scaled_was_a_gmm(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    rows: GemmRows,
+    requested_cluster: u32,
+) -> Result<GemmLaunchPlan, GemmPlanError> {
+    plan_block_scaled_was_a_gmm_with_ep(
+        req,
+        facts,
+        rows.a_tma,
+        requested_cluster,
+        block_scaled_was_a_ep_elem_bytes(req, false),
+    )
 }
 
 /// Derives `rime-cute` `SmemStorage` stage byte geometry for Blackwell `tcgen05` weight-only

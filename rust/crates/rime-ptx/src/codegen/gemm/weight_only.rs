@@ -2361,7 +2361,7 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     let k_subtiles = tile_k / k_unit; // 2, 4, or 8
     let sf_tmem_off = turns * tile_m;
     let sfb_tmem_off = sf_tmem_off + 4 * sf_slots;
-    let tc_tiled = tcgen05_tiled_mma(req.dtype, cta_group, tile_n, tile_m, k_unit, true);
+    let tc_tiled = tcgen05_tiled_mma(req.dtype, cta_group as u8, tile_n, tile_m, k_unit, true);
     let base_idesc = cute::tcgen05_idesc(tc_tiled.atom, req.dtype, false, false, None);
     let ctas_per_sm =
         super::plan::block_scaled_was_a_occupancy(facts, plan.smem_bytes, plan.tmem_columns);

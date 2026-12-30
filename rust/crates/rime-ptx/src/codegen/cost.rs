@@ -4174,26 +4174,6 @@ fn gemm_tile(
                         return Err(GemmPlanError::SmemBudgetExceeded);
                     }
                     plan.smem_bytes = base_smem.saturating_add(single_ep);
-                } else if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(req, plan) {
-                    let ep_elem = crate::codegen::gemm::plan::block_scaled_was_a_ep_elem_bytes(
-                        req,
-                        drain.elem_ops,
-                    );
-                    let (_, _, _, _, _, tr) =
-                        crate::codegen::gemm::plan::block_scaled_was_a_resolved_layout(
-                            plan.tile_m,
-                            plan.stages,
-                            plan.stage_stride_bytes,
-                            req.groups,
-                            plan.tmem_columns,
-                            plan.cluster_ctas,
-                            ep_elem,
-                            facts,
-                        )?;
-                    plan.smem_bytes = plan
-                        .stage_stride_bytes
-                        .saturating_mul(plan.stages)
-                        .saturating_add(tr);
                 } else if drain.is_pair() || drain.inline_stores {
                     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
                     let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
@@ -4214,6 +4194,18 @@ fn gemm_tile(
                 plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
             }
             _ => {}
+        }
+    } else if crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(req, plan) {
+        let ep_elem =
+            crate::codegen::gemm::plan::block_scaled_was_a_ep_elem_bytes(req, drain.elem_ops);
+        if ep_elem != crate::codegen::gemm::plan::block_scaled_was_a_ep_elem_bytes(req, false) {
+            plan = crate::codegen::gemm::plan::plan_block_scaled_was_a_gmm_with_ep(
+                req,
+                facts,
+                plan.uses_tma,
+                plan.cluster_ctas,
+                ep_elem,
+            )?;
         }
     }
     Ok((plan, swizzle))
