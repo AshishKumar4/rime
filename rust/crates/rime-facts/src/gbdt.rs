@@ -176,7 +176,7 @@ pub fn extract_residual_features_from_facts(
     rime_seconds: Option<f64>,
     sm_clock_mhz: Option<f64>,
 ) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
-    launch_features(facts, launches, rime_seconds, sm_clock_mhz, |work| work.l2_bytes)
+    launch_features(facts, launches, rime_seconds, sm_clock_mhz)
 }
 
 /// Keep the fitted features on the same transfer estimates used at
@@ -335,9 +335,8 @@ pub(crate) fn launch_features(
     launches: &[LaunchFeatureInput],
     rime_seconds: Option<f64>,
     sm_clock_mhz: Option<f64>,
-    compulsory_l2: impl Fn(&Work) -> f64,
 ) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
-    launch_features_from(facts, launches, rime_seconds, sm_clock_mhz, compulsory_l2)
+    launch_features_from(facts, launches, rime_seconds, sm_clock_mhz)
 }
 
 pub(crate) fn launch_features_from<T: LaunchFeatureView>(
@@ -345,7 +344,6 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
     launches: &[T],
     rime_seconds: Option<f64>,
     sm_clock_mhz: Option<f64>,
-    compulsory_l2: impl Fn(&Work) -> f64,
 ) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
     if launches.is_empty() {
         return Err(BoundsError::InvalidModel(
@@ -397,6 +395,7 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         let w = launch.work;
         let t_dram = demand_time(w.device_bytes, Some(rates.dram_per_s), "device_bytes")?;
         let t_l2 = demand_time(w.l2_bytes, rates.l2_per_s, "l2_bytes")?;
+        let _ = check_nonneg(w.compulsory_l2_bytes, "compulsory_l2_bytes")?;
         let t_shared = demand_time(w.shared_bytes, rates.shared_per_s, "shared_bytes")?;
         // Canonical Work tensor counters (`flops`, `tf32_flops`, `fp8_flops`, `nvfp4_flops`,
         // `nvfp4_k96_flops`) are distinct additive demands on the tensor unit (`work.rs:1302-1306`).
@@ -447,7 +446,7 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
             .fold(0.0f64, f64::max);
         let service = |l2: f64| other.max(l2) * tail + rates.kernel_gap_s;
         lean_total += service(t_l2);
-        floor += service(demand_time(compulsory_l2(w), rates.l2_per_s, "compulsory L2 bytes")?);
+        floor += service(demand_time(w.compulsory_l2(), rates.l2_per_s, "compulsory L2 bytes")?);
 
         for i in 0..8 {
             term_sums[i] += terms[i];

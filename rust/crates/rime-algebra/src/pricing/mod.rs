@@ -823,10 +823,11 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
     })
 }
 
-/// Number of scalar `Work` counters + `extra` summed through Lean-proved `validate::choice::check_choice`.
-const WORK_CHOICE_SUM_WIDTH: usize = 27;
+/// Number of scalar `Work` counters + repeated-L2 savings + `extra` summed through Lean-proved `validate::choice::check_choice`.
+const WORK_CHOICE_SUM_WIDTH: usize = 28;
 
 fn work_choice_sums(w: &Work, extra: f64) -> [f64; WORK_CHOICE_SUM_WIDTH] {
+    let repeated_l2 = (w.l2_bytes - w.compulsory_l2()).max(0.0);
     [
         w.flops,
         w.operations,
@@ -854,12 +855,18 @@ fn work_choice_sums(w: &Work, extra: f64) -> [f64; WORK_CHOICE_SUM_WIDTH] {
         w.quad_reductions,
         w.bulk_reductions,
         w.control,
+        repeated_l2,
         extra,
     ]
 }
 
 fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
     debug_assert_eq!(sums.len(), WORK_CHOICE_SUM_WIDTH);
+    let compulsory_l2_bytes = if sums[26] > 0.0 {
+        (sums[5] - sums[26]).max(0.0)
+    } else {
+        0.0
+    };
     let work = Work {
         flops: sums[0],
         operations: sums[1],
@@ -867,6 +874,7 @@ fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
         conversions: sums[3],
         device_bytes: sums[4],
         l2_bytes: sums[5],
+        compulsory_l2_bytes,
         device_reads: Vec::new(),
         shared_bytes: sums[6],
         tf32_flops: sums[7],
@@ -891,7 +899,7 @@ fn work_from_choice_sums(sums: &[f64], span: f64) -> (Work, f64) {
         control: sums[25],
         chains: Vec::new(),
     };
-    (work, sums[26])
+    (work, sums[27])
 }
 
 fn merge_nonscalar_work(dst: &mut Work, src: &Work) -> Result<(), FactsError> {
@@ -933,6 +941,7 @@ pub fn build_region_choice_problem(
                     conversions: 0.0,
                     device_bytes: 0.0,
                     l2_bytes: 0.0,
+                    compulsory_l2_bytes: 0.0,
                     device_reads: Vec::new(),
                     shared_bytes: 0.0,
                     tf32_flops: 0.0,

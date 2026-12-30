@@ -773,6 +773,7 @@ impl AttentionCodegenSpec {
             stages: self.stages,
             cta_div,
             one_tile: output_over_scores(is_bwd, self.walk_mask(), (self.block_q, self.block_kv), &self.surface),
+            one_walk_tile: self.walked_tiles() <= 1,
             walks_keys: is_bwd && self.walks_keys(),
             key_grads: self.makes_key_grads(),
             query_grads: !self.surface.delta,
@@ -853,15 +854,13 @@ impl AttentionCodegenSpec {
             // When a 1-consumer Blackwell forward CTA (`192` threads) has exact 2-CTA/SM residency
             // in SMEM + TMEM with `block_kv <= 64`, round the producer group to a full warpgroup
             // (`256` threads) so `setmaxnreg (40, 208)` + `.minnctapersm 2` sustains 2 CTAs/SM.
-            let unused_codes_192 =
-                codes::CodeStage::of(self, 0).map_or(0, |stage| stage.unused(family, self.stages));
             if plan::blackwell_fwd_promote_2cta_threads(
                 facts,
                 cta_div,
                 self.block_kv,
                 res.threads_per_block,
                 res.tmem_columns,
-                res.smem_bytes - unused_codes_192,
+                res.smem_bytes,
             ) == 256
             {
                 let input256 = self.blackwell_fwd_input(family, cta_div, 256, facts.max_smem_bytes);
@@ -883,7 +882,7 @@ impl AttentionCodegenSpec {
                         self.block_kv,
                         res.threads_per_block,
                         res.tmem_columns,
-                        smem256 - unused_codes_192,
+                        smem256,
                     ) == 256
                 {
                     res.threads_per_block = 256;
@@ -918,8 +917,7 @@ impl AttentionCodegenSpec {
             check_tma_swizzle_row(self.target_sm, self.dtype, local_dv, v_swz)?;
         }
         // A delta call's walk stages neither `P` nor `dS` (`plan::compute_prefill_smem_for_cfg`, of `query_grads`).
-        let unused_codes = codes::CodeStage::of(self, 0).map_or(0, |stage| stage.unused(family, self.stages));
-        let smem_bytes = res.smem_bytes - unused_codes;
+        let smem_bytes = res.smem_bytes;
         // A Blackwell forward issues a product of 128 rows a softmax warpgroup (both CTAs' rows in a pair).
         let tile_m = if is_blackwell_dc && !is_bwd {
             self.block_q / blackwell_prefill_consumers(local_q)

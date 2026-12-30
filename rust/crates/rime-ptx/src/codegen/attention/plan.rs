@@ -206,8 +206,12 @@ pub struct PrefillTileConfig {
     pub value_dim: u32,
     pub stages: u32,
     pub cta_div: u32,
-    /// Whether every CTA walks a single tile of keys (`walks_one_key_tile`).
+    /// Whether every CTA walks a single tile of keys (`walks_one_key_tile`), allowing TMEM `O` to
+    /// overlay `S` when the surface starts empty and has no KV cache.
     pub one_tile: bool,
+    /// Whether every CTA's key loop walks at most one tile (`walked_tiles() <= 1`), needing only
+    /// a single `CodeStage` area instead of `code_areas(family, stages)`.
+    pub one_walk_tile: bool,
     /// Backward: whether the CTA holds a tile of queries and their output gradient and walks the tiles of keys and values
     /// on its ring (the pass of the queries' gradient, `AttentionDirection::BackwardDq`), staging `dS` alone; else it
     /// holds a tile of keys and values and walks the tiles of queries.
@@ -533,7 +537,8 @@ fn prefill_fwd_smem(
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
-    let smem = smem_reserve(smem, code_areas(cfg.family, cfg.stages), staged_stage)?;
+    let areas = if cfg.one_walk_tile { 1 } else { code_areas(cfg.family, cfg.stages) };
+    let smem = smem_reserve(smem, areas, staged_stage)?;
     let per_stage = match ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages).checked_add(4) {
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -1150,6 +1155,28 @@ fn plan_decode_forward(
     if (heads as u64).saturating_mul(kv_splits as u64).saturating_mul(parts as u64) > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
+    let res = if req.staged_key_bytes > 0 && walks_one_cached_tile(req.mask, tile_tokens, block_kv, kv_splits) {
+        try_prefill_candidate_walk(
+            facts,
+            false,
+            req.dtype,
+            AttentionMask::Full,
+            block_q,
+            block_kv,
+            req.head_dim,
+            req.value_dim,
+            stages,
+            req.keeps_probabilities,
+            req.staged_key_bytes,
+            req.values_in_key,
+            req.makes,
+            req.split_grads,
+            req.accurate,
+            true,
+        )?
+    } else {
+        res
+    };
     Ok(AttentionLaunchPlan {
         family: facts.family,
         block_q,
@@ -1532,6 +1559,27 @@ pub const fn walks_one_key_tile(is_bwd: bool, mask: AttentionMask, block_q: u32,
         AttentionMask::Full | AttentionMask::Causal => 0,
     };
     !is_bwd && window_size == 1 && block_kv.is_multiple_of(block_q)
+}
+
+/// Whether a cached decode CTA walks at most one key tile (`cached_most_tiles(...) <= 1`), so a
+/// coded cache reserves a single `CodeStage` area instead of alternating two.
+pub const fn walks_one_cached_tile(
+    mask: AttentionMask,
+    tile_tokens: u32,
+    block_kv: u32,
+    kv_splits: u32,
+) -> bool {
+    let window_size = match mask {
+        AttentionMask::SlidingWindow { window_size } => window_size,
+        AttentionMask::Full | AttentionMask::Causal => return false,
+    };
+    if window_size == 0 || tile_tokens == 0 || block_kv == 0 {
+        return false;
+    }
+    let splits = if kv_splits == 0 { 1u64 } else { kv_splits as u64 };
+    let keys = (window_size as u64) + (tile_tokens as u64) - 1;
+    let span = keys + (block_kv as u64) - 1;
+    span <= (block_kv as u64) * splits
 }
 
 /// Backward: whether a CTA holds a third tile of probabilities beside `P` and `dS`: on Blackwell, where the bias's gradient
@@ -2329,7 +2377,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
     }
 }
 
-#[allow(clippy::too_many_arguments)] fn try_prefill_candidate(
+#[allow(clippy::too_many_arguments)] fn try_prefill_candidate_walk(
     facts: NvidiaTargetFacts,
     is_bwd: bool,
     dtype: MmaDType,
@@ -2345,6 +2393,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
     makes: BackwardMakes,
     split_grads: bool,
     accurate: bool,
+    one_walk_tile: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     // A backward makes what the request says (`AttentionPlanRequest::makes`); a delta of the output runs a kernel of its
@@ -2363,6 +2412,7 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
             stages,
             cta_div: 1,
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+            one_walk_tile,
             walks_keys: backward_walks_keys(is_bwd, makes),
             key_grads: !is_bwd || makes.key_grads,
             query_grads: !is_bwd || makes_gradients(makes),
@@ -2395,6 +2445,43 @@ pub(crate) const fn blackwell_fwd_promote_2cta_threads(
         return Err(AttentionPlanError::TileUnsupportedOnFamily);
     }
     Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)] fn try_prefill_candidate(
+    facts: NvidiaTargetFacts,
+    is_bwd: bool,
+    dtype: MmaDType,
+    mask: AttentionMask,
+    block_q: u32,
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    stages: u32,
+    keeps: bool,
+    staged: u32,
+    values_in_key: bool,
+    makes: BackwardMakes,
+    split_grads: bool,
+    accurate: bool,
+) -> Result<PrefillResources, AttentionPlanError> {
+    try_prefill_candidate_walk(
+        facts,
+        is_bwd,
+        dtype,
+        mask,
+        block_q,
+        block_kv,
+        head_dim,
+        value_dim,
+        stages,
+        keeps,
+        staged,
+        values_in_key,
+        makes,
+        split_grads,
+        accurate,
+        walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+    )
 }
 
 fn pick_prefill_kv(

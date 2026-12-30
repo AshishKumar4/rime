@@ -55,6 +55,7 @@ impl ExactWorkSum {
             conversions: sw.conversions,
             device_bytes: sw.device_bytes,
             l2_bytes: sw.l2_bytes,
+            compulsory_l2_bytes: sw.compulsory_l2_bytes,
             device_reads: self.device_reads,
             shared_bytes: sw.shared_bytes,
             tf32_flops: sw.tf32_flops,
@@ -93,6 +94,8 @@ struct ScalarWorkSum {
     conversions: ExactSum,
     device_bytes: ExactSum,
     l2_bytes: ExactSum,
+    compulsory_l2_bytes: ExactSum,
+    has_compulsory_l2: bool,
     shared_bytes: ExactSum,
     tf32_flops: ExactSum,
     fp8_flops: ExactSum,
@@ -122,6 +125,8 @@ impl ScalarWorkSum {
         self.conversions.reset();
         self.device_bytes.reset();
         self.l2_bytes.reset();
+        self.compulsory_l2_bytes.reset();
+        self.has_compulsory_l2 = false;
         self.shared_bytes.reset();
         self.tf32_flops.reset();
         self.fp8_flops.reset();
@@ -150,6 +155,10 @@ impl ScalarWorkSum {
         self.conversions.add(w.conversions);
         self.device_bytes.add(w.device_bytes);
         self.l2_bytes.add(w.l2_bytes);
+        if w.compulsory_l2_bytes > 0.0 {
+            self.has_compulsory_l2 = true;
+        }
+        self.compulsory_l2_bytes.add(w.compulsory_l2());
         self.shared_bytes.add(w.shared_bytes);
         self.tf32_flops.add(w.tf32_flops);
         self.fp8_flops.add(w.fp8_flops);
@@ -179,6 +188,7 @@ impl ScalarWorkSum {
             conversions: self.conversions.finish(),
             device_bytes: self.device_bytes.finish(),
             l2_bytes: self.l2_bytes.finish(),
+            compulsory_l2_bytes: if self.has_compulsory_l2 { self.compulsory_l2_bytes.finish() } else { 0.0 },
             shared_bytes: self.shared_bytes.finish(),
             tf32_flops: self.tf32_flops.finish(),
             fp8_flops: self.fp8_flops.finish(),
@@ -313,6 +323,7 @@ pub fn scalar_work_is_monotone_and_certifiable(w: &Work, extra: f64) -> bool {
         && nonneg_finite(w.conversions)
         && nonneg_finite(w.device_bytes)
         && nonneg_finite(w.l2_bytes)
+        && nonneg_finite(w.compulsory_l2_bytes)
         && nonneg_finite(w.shared_bytes)
         && nonneg_finite(w.tf32_flops)
         && nonneg_finite(w.span)

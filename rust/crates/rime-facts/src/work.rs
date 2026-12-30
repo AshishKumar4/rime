@@ -112,6 +112,7 @@ pub const SUMMED_UNITS: &[&str] = &[
     "conversions",
     "device_bytes",
     "l2_bytes",
+    "compulsory_l2_bytes",
     "shared_bytes",
     "tf32_flops",
     "fp8_flops",
@@ -516,6 +517,7 @@ pub struct ScalarWork {
     pub conversions: f64,
     pub device_bytes: f64,
     pub l2_bytes: f64,
+    pub compulsory_l2_bytes: f64,
     pub shared_bytes: f64,
     pub tf32_flops: f64,
     pub fp8_flops: f64,
@@ -559,6 +561,10 @@ pub struct Work {
     pub conversions: f64,
     pub device_bytes: f64,
     pub l2_bytes: f64,
+    /// Distinct L2 bytes that cannot be eliminated by cache reuse (`<= l2_bytes`), used as the
+    /// physical L2 lower bound in `quote` / `extract_residual_features`. `0.0` means unset (all
+    /// `l2_bytes` are compulsory via [`Self::compulsory_l2`]).
+    pub compulsory_l2_bytes: f64,
     pub device_reads: Vec<f64>,
     pub shared_bytes: f64,
     pub tf32_flops: f64,
@@ -585,7 +591,23 @@ pub struct Work {
 }
 
 impl Work {
+    /// Distinct compulsory L2 traffic (`<= l2_bytes`) for physical lower bounds. Falls back to
+    /// `l2_bytes` when `compulsory_l2_bytes` is `0.0` (unset by non-tiled builders).
+    pub fn compulsory_l2(&self) -> f64 {
+        if self.compulsory_l2_bytes > 0.0 {
+            self.compulsory_l2_bytes.smaller(self.l2_bytes)
+        } else {
+            self.l2_bytes
+        }
+    }
+
     fn joined(&self, other: &Self, chains: Vec<Chain>) -> Self {
+        let compulsory_l2_bytes =
+            if self.compulsory_l2_bytes == 0.0 && other.compulsory_l2_bytes == 0.0 {
+                0.0
+            } else {
+                self.compulsory_l2() + other.compulsory_l2()
+            };
         Self {
             flops: self.flops + other.flops,
             operations: self.operations + other.operations,
@@ -593,6 +615,7 @@ impl Work {
             conversions: self.conversions + other.conversions,
             device_bytes: self.device_bytes + other.device_bytes,
             l2_bytes: self.l2_bytes + other.l2_bytes,
+            compulsory_l2_bytes,
             device_reads: by_buffer_add(&self.device_reads, &other.device_reads),
             shared_bytes: self.shared_bytes + other.shared_bytes,
             tf32_flops: self.tf32_flops + other.tf32_flops,
@@ -635,6 +658,7 @@ impl Work {
             conversions: self.conversions * count,
             device_bytes: self.device_bytes * count,
             l2_bytes: self.l2_bytes * count,
+            compulsory_l2_bytes: self.compulsory_l2_bytes * count,
             device_reads: repeated_reads(&self.device_reads, count),
             shared_bytes: self.shared_bytes * count,
             tf32_flops: self.tf32_flops * count,
@@ -670,6 +694,7 @@ impl Work {
             conversions: self.conversions,
             device_bytes: self.device_bytes,
             l2_bytes: self.l2_bytes,
+            compulsory_l2_bytes: self.compulsory_l2_bytes,
             shared_bytes: self.shared_bytes,
             tf32_flops: self.tf32_flops,
             fp8_flops: self.fp8_flops,
@@ -720,6 +745,7 @@ impl Work {
             "conversions" => out.conversions = value,
             "device_bytes" => out.device_bytes = value,
             "l2_bytes" => out.l2_bytes = value,
+            "compulsory_l2_bytes" => out.compulsory_l2_bytes = value,
             "shared_bytes" => out.shared_bytes = value,
             "tf32_flops" => out.tf32_flops = value,
             "span" => out.span = value,
@@ -754,6 +780,9 @@ impl Work {
         self.exponentials = self.exponentials.larger(other.exponentials);
         self.conversions = self.conversions.larger(other.conversions);
         self.device_bytes = self.device_bytes.larger(other.device_bytes);
+        if self.compulsory_l2_bytes > 0.0 || other.compulsory_l2_bytes > 0.0 {
+            self.compulsory_l2_bytes = self.compulsory_l2().larger(other.compulsory_l2());
+        }
         self.l2_bytes = self.l2_bytes.larger(other.l2_bytes);
         self.shared_bytes = self.shared_bytes.larger(other.shared_bytes);
         self.tf32_flops = self.tf32_flops.larger(other.tf32_flops);
@@ -791,6 +820,7 @@ impl Work {
             conversions: count.quotient(self.conversions),
             device_bytes: count.quotient(self.device_bytes),
             l2_bytes: self.l2_bytes,
+            compulsory_l2_bytes: self.compulsory_l2_bytes,
             device_reads: self.device_reads.clone(),
             shared_bytes: count.quotient(self.shared_bytes),
             tf32_flops: count.quotient(self.tf32_flops),
@@ -2721,5 +2751,31 @@ mod tests {
         // `analytic_pieces` / `analytic_spanned` stay unscaled regardless of `fused_scale`.
         assert_eq!(scaled_sched.analytic_pieces(&w), base_sched.pieces(&w));
         assert_eq!(scaled_sched.analytic_spanned(&w), base_sched.spanned(&w));
+
+        // Compulsory L2 traffic (`compulsory_l2`) composes additively across tiled + untiled work,
+        // scales on repetition, and preserves the maximum compulsory demand across `most_works`.
+        let tiled = Work {
+            device_bytes: 100.0,
+            l2_bytes: 400.0,
+            compulsory_l2_bytes: 100.0,
+            ..Work::default()
+        };
+        let untiled = Work { device_bytes: 50.0, l2_bytes: 50.0, ..Work::default() };
+        assert_eq!(tiled.compulsory_l2(), 100.0);
+        assert_eq!(untiled.compulsory_l2(), 50.0);
+        let joined = tiled.add_parallel(&untiled).unwrap();
+        assert_eq!(joined.l2_bytes, 450.0);
+        assert_eq!(joined.compulsory_l2_bytes, 150.0);
+        assert_eq!(joined.compulsory_l2(), 150.0);
+        let both_untiled = untiled.add_parallel(&untiled).unwrap();
+        assert_eq!(both_untiled.compulsory_l2_bytes, 0.0);
+        assert_eq!(both_untiled.compulsory_l2(), 100.0);
+        assert_eq!(tiled.repeated(3.0).compulsory_l2(), 300.0);
+        let wide_untiled = Work { device_bytes: 150.0, l2_bytes: 150.0, ..Work::default() };
+        let widened = most_works(&[tiled.clone(), wide_untiled]).unwrap();
+        assert_eq!(widened.l2_bytes, 400.0);
+        assert_eq!(widened.compulsory_l2(), 150.0);
+        let capped = tiled.with_scalar_field("compulsory_l2_bytes", 999.0).unwrap();
+        assert_eq!(capped.compulsory_l2(), 400.0);
     }
 }

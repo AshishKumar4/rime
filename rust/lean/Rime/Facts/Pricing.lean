@@ -37,6 +37,11 @@ theorem larger_spec (a b : F64) : F64.Insts.Rime_factsWorkSettled.larger a b ⦃
   returns
 
 @[step]
+theorem smaller_spec (a b : F64) : F64.Insts.Rime_factsWorkSettled.smaller a b ⦃ _ => True ⦄ := by
+  unfold F64.Insts.Rime_factsWorkSettled.smaller
+  returns
+
+@[step]
 theorem copied_spec (c : work.Chain) : work.Chain.copied c ⦃ _ => True ⦄ := by
   unfold work.Chain.copied
   step*
@@ -494,6 +499,11 @@ theorem work_clone_spec (w : work.Work) :
   step with clone_reads_spec as ⟨v, hv⟩
   step with clone_chains_spec as ⟨v1, hv1⟩
   simpa using hv1
+
+@[step]
+theorem compulsory_l2_spec (w : work.Work) : work.Work.compulsory_l2 w ⦃ _ => True ⦄ := by
+  unfold work.Work.compulsory_l2
+  step*
 
 @[step]
 theorem joined_spec (a b : work.Work) (chains : alloc.vec.Vec work.Chain) :

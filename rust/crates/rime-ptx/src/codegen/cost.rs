@@ -29,8 +29,8 @@ use crate::codegen::attention::plan::{
 };
 use crate::codegen::certify::EmitError;
 #[cfg(test)]
-use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
-use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout_cluster;
+use crate::codegen::gemm::epilogue::{derive_gemm_plan_for_layout, derive_gemm_plan_for_layout_cluster};
+use crate::codegen::gemm::epilogue::{DenseDestination, derive_gemm_plan_for_destination};
 use crate::codegen::gemm::grouped::{TgmmLoads, tgmm_mn_copy_vectorizes};
 use crate::codegen::gemm::hooked::{Hooked, Hooks, Read, Role, Stored};
 use crate::codegen::gemm::plan::{
@@ -413,6 +413,14 @@ pub(crate) struct DrainMode {
 impl DrainMode {
     pub(crate) const fn is_pair(self) -> bool {
         self.pair.is_pair()
+    }
+
+    pub(crate) const fn dense_destination(self) -> DenseDestination {
+        DenseDestination {
+            scratch: self.is_pair(),
+            elem_ops: self.elem_ops,
+            inline_stores: self.inline_stores,
+        }
     }
 }
 
@@ -2079,6 +2087,7 @@ fn gemv_work(
         work.exponentials += codes * profile.special_ops;
         work.conversions += codes * profile.convs;
     }
+    work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
     work.kernels = 1.0;
     Some(work)
 }
@@ -3020,9 +3029,12 @@ fn gemm_work_slices(
     {
         chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
     }
+    let device_bytes = operands + result + aggregate_side_bytes as f64;
+    let l2_bytes = a_lying + b_lying + result + extra_l2_bytes;
     Some(Work {
-        device_bytes: operands + result + aggregate_side_bytes as f64,
-        l2_bytes: a_lying + b_lying + result + extra_l2_bytes,
+        device_bytes,
+        l2_bytes,
+        compulsory_l2_bytes: l2_bytes.min(device_bytes),
         // `mem.l1BytesPerCycle` (128 B/clk/SM) is the unidirectional LSU SMEM port rate
         // that the shipped GBDT and `staged` counts were calibrated against; raw-slot
         // settle (`moved`) pays two extra LSU transfers (`ld` + `st`), and direct
@@ -3533,7 +3545,7 @@ pub fn gemm_product_seconds_mode(
         (hooks.reads(), hooks),
         drain,
         false,
-        rime_facts::quote::quote_tiled,
+        quote,
     )
 }
 
@@ -3561,7 +3573,7 @@ pub fn gemm_residual2_seconds(
         (hooks.reads(), hooks),
         drain,
         false,
-        rime_facts::quote::quote_tiled,
+        quote,
     )
 }
 
@@ -3869,6 +3881,7 @@ fn product_price_slices<E>(
         let overflow_frac = (1.0 - l2_cap / work.device_bytes).clamp(0.0, 1.0);
         work.device_bytes += (work.l2_bytes - work.device_bytes) * overflow_frac;
     }
+    work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
     let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
     let seconds = score_launches_with_slots(
         facts,
@@ -3891,8 +3904,8 @@ pub fn gemm_plan_rank_key_hooked(
     read_hooks: OperandReadHooks<'_>,
 ) -> Result<Option<f64>, GemmPlanError> {
     // The split count differs by tile. Rank with the same reduction and clear costs included in
-    // the selected launch's quote, keeping full tiled L2 bytes in `rank_key` so wider tiles that
-    // reuse operands in L2 outrank narrow tiles (`tile_n = 32`).
+    // the selected launch's quote (full tiled `l2_bytes` enters analytic + GBDT features, while
+    // `compulsory_l2_bytes` bounds the physics floor).
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
     product_price_inner(req, plan, facts, b_kn, (reads, hooks), DrainMode::default(), true, rank_key)
 }
@@ -4076,104 +4089,6 @@ fn staged_operand_bits_bound(raw: Option<RawOperand>, mma_dtype: MmaDType) -> (u
     }
 }
 
-/// Match a dense tile to the storage that its actual destination
-/// uses before testing residency or ranking it. A scratch pointer or
-/// multi-chunk inline-store epilogue cannot use a double-buffered TMA
-/// epilogue, and a synchronous MMA needs no trailer.
-fn gemm_tile(
-    req: GemmPlanRequest,
-    facts: NvidiaTargetFacts,
-    b_layout: (bool, u8),
-    reads: GemmReads,
-    drain: DrainMode,
-    requested_cluster: u32,
-) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    let (mut plan, swizzle) =
-        derive_gemm_plan_for_layout_cluster(req, facts, b_layout, reads, requested_cluster)?;
-    if req.kind.is_dense() {
-        let family = plan.exec_family();
-        match family {
-            NvidiaIsaFamily::HopperWgmmaTma => {
-                let base_smem =
-                    plan.stages * plan.stage_stride_bytes + gemm_stage_trailer_bytes(plan.stages);
-                let eligible_sums = drain.is_pair()
-                    && !drain.elem_ops
-                    && matches!(req.output_dtype, GemmOutputDType::F32)
-                    && matches!(req.epilogue, GemmEpilogue::Plain)
-                    && !req.accumulate;
-                if drain.is_pair() {
-                    // Scratch reductions and ordered partial planes coalesce through SMEM one
-                    // subtile at a time (no TMA double buffering), so budget one 64-row box per
-                    // consumer warpgroup directly against `max_smem_bytes` (Hopper WGMMA
-                    // `setmaxnreg` always limits residency to 1 CTA/SM).
-                    if eligible_sums {
-                        let avail = facts.max_smem_bytes.saturating_sub(base_smem);
-                        let (atom, _, _) = crate::codegen::gemm::plan::hopper_epilogue_tma_box(
-                            req,
-                            family,
-                            plan.warpgroups,
-                            plan.tile_n,
-                            avail,
-                            plan.uses_tma || plan.b_uses_tma,
-                            plan.persistent,
-                        );
-                        plan.smem_bytes = if atom > 0 {
-                            base_smem.saturating_add(plan.warpgroups.saturating_mul(64 * atom))
-                        } else {
-                            base_smem
-                        };
-                    } else {
-                        plan.smem_bytes = base_smem;
-                    }
-                } else if crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family)
-                    .is_none()
-                {
-                    plan.smem_bytes = base_smem;
-                }
-            }
-            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-                let base_smem = plan
-                    .stage_stride_bytes
-                    .saturating_mul(plan.stages)
-                    .saturating_add(gemm_stage_trailer_bytes(plan.stages));
-                if let Some(ep) = crate::codegen::gemm::persistent::blackwell_smem_epilogue(
-                    req,
-                    plan,
-                    family,
-                    drain.elem_ops,
-                    drain.is_pair(),
-                    drain.inline_stores,
-                ) {
-                    // Trim SMEM to the exact TMA epilogue buffers used (`ep.bufs * ep.sub_bytes`,
-                    // e.g. 64 B hooked chunks use 16 KiB instead of `plan.rs`'s unhooked 32 KiB
-                    // box) so `live-buffers` sees zero unreferenced trailing SMEM.
-                    plan.smem_bytes =
-                        base_smem.saturating_add(ep.bufs.saturating_mul(ep.sub_bytes));
-                } else if drain.is_pair() || drain.inline_stores {
-                    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-                    let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
-                    let (_, _, single_ep) = crate::codegen::gemm::plan::blackwell_epilogue_smem_box(
-                        req,
-                        family,
-                        plan.tile_m,
-                        plan.tile_n,
-                        cta_group,
-                        plan.splits,
-                        ep_slack,
-                        false,
-                    );
-                    plan.smem_bytes = base_smem.saturating_add(single_ep);
-                }
-            }
-            NvidiaIsaFamily::AmpereAdaMmaSync if !plan.uses_tma => {
-                plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
-            }
-            _ => {}
-        }
-    }
-    Ok((plan, swizzle))
-}
-
 type ScoredTile = (f64, KWalk, Option<TileChoice>);
 type RankedPass = (Option<GemmPlanError>, Vec<Option<TileChoice>>, bool);
 
@@ -4280,13 +4195,17 @@ fn derive_gemm_tile_for_mode(
     drain: DrainMode,
     requested_cluster: u32,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    let (mut plan, mut swz) = gemm_tile(asked, *facts, b_layout, reads, drain, requested_cluster)?;
+    let dest = drain.dense_destination();
+    let (mut plan, mut swz) =
+        derive_gemm_plan_for_destination(asked, *facts, b_layout, reads, dest, requested_cluster)?;
     if drain.pair == PairMode::Ordered {
         if asked.requested_splits == 0 {
             let s = ordered_split_count(&asked, facts, &plan);
             if s > 1 && s != plan.splits {
                 let split_asked = GemmPlanRequest { requested_splits: s, ..asked };
-                if let Ok((splan, sswz)) = gemm_tile(split_asked, *facts, b_layout, reads, drain, requested_cluster) {
+                if let Ok((splan, sswz)) = derive_gemm_plan_for_destination(
+                    split_asked, *facts, b_layout, reads, dest, requested_cluster,
+                ) {
                     asked = split_asked;
                     plan = splan;
                     swz = sswz;
@@ -4300,7 +4219,9 @@ fn derive_gemm_tile_for_mode(
             }
             if asked.requested_stages == 0 && plan.stages > cap {
                 let stage_asked = GemmPlanRequest { requested_stages: cap, ..asked };
-                if let Ok((splan, sswz)) = gemm_tile(stage_asked, *facts, b_layout, reads, drain, requested_cluster) {
+                if let Ok((splan, sswz)) = derive_gemm_plan_for_destination(
+                    stage_asked, *facts, b_layout, reads, dest, requested_cluster,
+                ) {
                     asked = stage_asked;
                     plan = splan;
                     swz = sswz;
@@ -5835,6 +5756,7 @@ fn attention_work_with_grid_waves(
         + outputs
         + stats_bytes;
     work.l2_bytes = staged + outputs + sparse_l2;
+    work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
     // Each warpgroup's products read its queries, the keys and the values of a tile, and the probabilities each tile
     // hands over are written once and read by each other part.
     work.shared_bytes = staged
@@ -6323,6 +6245,7 @@ fn backward_attention_work_with_grid_waves(
         + held_bytes * gqa_split_f
         + dk_dv_l2
         + dq_l2_bytes;
+    work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
     let base_red = default_bwd_global_reduction(plan.family);
     if !walks_keys && makes.query_grads && makes.adds_query_grads {
         let dq_route = if dq_bulk { BwdGlobalReduction::Bulk } else { base_red };
@@ -7431,6 +7354,17 @@ fn rows_resident(
 
 /// Validates `spec` against `facts` and returns `(Work, programs, threads, shared_bytes, live_regs)` for `(rows, cols)`.
 fn row_launch_work(
+    spec: RowPriceSpec,
+    rows: u32,
+    cols: u32,
+    facts: &NvidiaTargetFacts,
+) -> Result<(Work, i64, u32, u32, u32), RowSpecError> {
+    let (mut work, programs, threads, shared, live_regs) = row_launch_work_inner(spec, rows, cols, facts)?;
+    work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
+    Ok((work, programs, threads, shared, live_regs))
+}
+
+fn row_launch_work_inner(
     spec: RowPriceSpec,
     rows: u32,
     cols: u32,
@@ -8842,7 +8776,9 @@ mod tests {
         for sm in [TargetSm::Sm80, TargetSm::Sm86, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let rank = |req| {
-                let (plan, _) = gemm_tile(req, facts, (false, 1), GemmReads::NONE, DrainMode::default(), 0).ok()?;
+                let (plan, _) =
+                    derive_gemm_plan_for_destination(req, facts, (false, 1), GemmReads::NONE, DenseDestination::Plain, 0)
+                        .ok()?;
                 gemm_plan_rank_key(&req, &plan, &facts, GemmReads::NONE).unwrap()
             };
             for (m, n, k) in [(1024, 1024, 64), (300, 1000, 256), (128, 4096, 4096)] {
@@ -12255,12 +12191,12 @@ mod tests {
             requested_splits: 4, ..request(128, 128, 8192)
         };
         for sm_facts in [b300, h100] {
-            let (pair_plan, _) = gemm_tile(
+            let (pair_plan, _) = derive_gemm_plan_for_destination(
                 pair_req.fp32_sums(),
                 sm_facts,
                 (false, 1),
                 GemmReads::NONE,
-                DrainMode { pair: PairMode::Atomic, ..DrainMode::default() },
+                DenseDestination { scratch: true, ..DenseDestination::WHOLE },
                 0,
             )
             .unwrap();
@@ -14333,9 +14269,9 @@ mod tests {
             requested_splits: 1,
             ..request(1024, 8192, 320)
         };
-        let bw_hook_drain = DrainMode { elem_ops: true, ..DrainMode::default() };
+        let bw_hook_dest = DenseDestination { elem_ops: true, ..DenseDestination::WHOLE };
         let (bw_hook_plan, _) =
-            gemm_tile(bw_hook_req, b300, (true, 1), GemmReads::NONE, bw_hook_drain, 4).unwrap();
+            derive_gemm_plan_for_destination(bw_hook_req, b300, (true, 1), GemmReads::NONE, bw_hook_dest, 4).unwrap();
         let bw_hook_ep = crate::codegen::gemm::persistent::blackwell_smem_epilogue(
             bw_hook_req,
             bw_hook_plan,
@@ -15017,5 +14953,180 @@ mod tests {
                 nvf4_work.device_bytes,
             );
         }
+    }
+
+    #[test]
+    fn compulsory_l2_and_single_smem_owners_agree_across_gemm_attention_and_rows() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        // 1. F2: GEMM, Attention (fwd + bwd), and multi-pass Rows all set `compulsory_l2_bytes`
+        //    strictly below repeated `l2_bytes` so one unified `quote` prices every family alike.
+        let gemm_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::Bf16,
+            persistent: true,
+            uses_pdl: false,
+            ..request(2048, 4096, 4096)
+        };
+        let (gemm_plan, _) =
+            derive_gemm_plan_for_layout(gemm_req, b300, (false, 1), GemmReads::NONE).unwrap();
+        let (gemm_w, _) =
+            gemm_launch_geometry(&gemm_req, &gemm_plan, &b300, GemmReads::NONE).unwrap();
+        assert!(
+            gemm_w.l2_bytes > gemm_w.device_bytes
+                && gemm_w.compulsory_l2() == gemm_w.device_bytes,
+            "GEMM must bound compulsory L2 to distinct bytes: l2={} dev={} comp={}",
+            gemm_w.l2_bytes,
+            gemm_w.device_bytes,
+            gemm_w.compulsory_l2()
+        );
+
+        let attn_fwd_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            dtype: MmaDType::Bf16,
+            batch: 2,
+            seq_q: 2048,
+            seq_kv: 2048,
+            num_q_heads: 16,
+            num_kv_heads: 4,
+            head_dim: 128,
+            value_dim: 128,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: crate::codegen::attention::plan::GRADIENTS_MADE,
+            split_grads: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let attn_fwd_plan = derive_attention_plan(attn_fwd_req, h100).unwrap();
+        let (attn_fwd_w, _) = attention_work_with_grid(
+            &attn_fwd_req,
+            &attn_fwd_plan,
+            (1, 1),
+            AttentionCostSurface::default(),
+            0,
+            h100.max_smem_bytes,
+        )
+        .unwrap();
+        assert!(
+            attn_fwd_w.l2_bytes > attn_fwd_w.device_bytes
+                && attn_fwd_w.compulsory_l2() == attn_fwd_w.device_bytes,
+            "Attention fwd must cap compulsory L2 at distinct bytes: l2={} dev={} comp={}",
+            attn_fwd_w.l2_bytes,
+            attn_fwd_w.device_bytes,
+            attn_fwd_w.compulsory_l2()
+        );
+
+        let attn_bwd_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            ..attn_fwd_req
+        };
+        let attn_bwd_plan = derive_attention_plan(attn_bwd_req, h100).unwrap();
+        let (attn_bwd_w, _) = backward_attention_work_with_grid(
+            &attn_bwd_req,
+            &attn_bwd_plan,
+            (1, 1),
+            AttentionCostSurface::default(),
+        )
+        .unwrap();
+        assert!(
+            attn_bwd_w.l2_bytes > attn_bwd_w.device_bytes
+                && attn_bwd_w.compulsory_l2() == attn_bwd_w.device_bytes,
+            "Attention bwd must cap compulsory L2 at distinct bytes: l2={} dev={} comp={}",
+            attn_bwd_w.l2_bytes,
+            attn_bwd_w.device_bytes,
+            attn_bwd_w.compulsory_l2()
+        );
+
+        // Wide uncached LayerNorm (Pass-2 reread): `l2_bytes > device_bytes`, `compulsory_l2 == device_bytes`.
+        let wide_ln = RowPriceSpec::RowNorm {
+            spec: RowNormSpec {
+                kind: RowNormKind::LayerNorm,
+                threads_per_block: 256,
+                ..rms_norm_spec(TargetSm::Sm90a, 8192)
+            },
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts::default(),
+        };
+        let (ln_w, _, _, _, _) = row_launch_work(wide_ln, 128, 8192, &h100).unwrap();
+        assert!(
+            ln_w.l2_bytes > ln_w.device_bytes && ln_w.compulsory_l2() == ln_w.device_bytes,
+            "Multi-pass RowNorm must cap compulsory L2 at distinct bytes: l2={} dev={} comp={}",
+            ln_w.l2_bytes,
+            ln_w.device_bytes,
+            ln_w.compulsory_l2()
+        );
+
+        // 2. F3 (Attention): 1-tile sliding-window coded cached decode derives 1 code area directly
+        //    in `derive_attention_plan` (matching `AttentionCodegenSpec::to_isa_request_with_facts`
+        //    without post-hoc `CodeStage::unused` trimming) and uses strictly less SMEM than `Full`.
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionLayout, AttentionSurface, CodeKind, CodeScales, Codes, KeyCache,
+        };
+        let cache = KeyCache {
+            pages: None,
+            sources: false,
+            partials: false,
+            codes: Some(Codes { kind: CodeKind::E4m3, scales: CodeScales::Token }),
+        };
+        let surface = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            heads: 64,
+            cache: Some(cache),
+            ..AttentionSurface::default()
+        };
+        let staged = surface.staged_key_bytes(128, 128);
+        assert!(staged > 0);
+        // `gqa_ratio = 64`, `block_q = 64` -> `packed_heads = 64`, `tile_tokens = 1`; with
+        // `SlidingWindow { window_size: 1 }`, `cached_most_tiles == 1` -> 1 code area (vs 2 for `Full`).
+        let coded_full_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect,
+            batch: 2,
+            seq_q: 1,
+            seq_kv: 256,
+            num_q_heads: 64,
+            num_kv_heads: 1,
+            mask: AttentionMask::Full,
+            staged_key_bytes: staged,
+            requested_block_q: 64,
+            requested_block_kv: 64,
+            requested_stages: 2,
+            ..attn_fwd_req
+        };
+        let coded_win1_req = AttentionPlanRequest {
+            mask: AttentionMask::SlidingWindow { window_size: 1 },
+            ..coded_full_req
+        };
+        let coded_full_plan = derive_attention_plan(coded_full_req, h100).unwrap();
+        let coded_win1_plan = derive_attention_plan(coded_win1_req, h100).unwrap();
+        assert!(
+            coded_win1_plan.smem_bytes < coded_full_plan.smem_bytes,
+            "1-tile coded decode must reserve 1 code area (win1={} < full={})",
+            coded_win1_plan.smem_bytes,
+            coded_full_plan.smem_bytes
+        );
+        let codegen_spec = AttentionCodegenSpec::decoding(
+            "test_coded_win1".into(),
+            TargetSm::Sm90a,
+            &coded_win1_req,
+            &coded_win1_plan,
+            surface,
+        );
+        let (_, codegen_smem, _, _, _) = codegen_spec.to_isa_request_with_facts(h100).unwrap();
+        assert_eq!(
+            coded_win1_plan.smem_bytes, codegen_smem,
+            "planner and codegen must agree on 1-tile coded decode SMEM without post-hoc trimming"
+        );
     }
 }
