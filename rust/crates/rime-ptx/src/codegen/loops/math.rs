@@ -1459,7 +1459,9 @@ impl Writer {
             return Some(if is_f64 {
                 self.w("div.rn.f64", &[&f64_bits(1.0), a])
             } else {
-                let div_op = if matches!(ty, Ty::Bf16 | Ty::F16) { "div.approx.f32" } else { "div.full.f32" };
+                // PTX §9.7.3.8: `div.approx.f32` flushes finite numerators to zero when `|b| > 2^126`,
+                // which breaks BF16's exponent range (`<= 2^127`), so only F16 (`<= 65504`) uses it.
+                let div_op = if ty == Ty::F16 { "div.approx.f32" } else { "div.full.f32" };
                 let inv = self.v(div_op, &[&f32_bits(1.0), a]);
                 self.rounded(ty, inv)
             });
@@ -1582,7 +1584,7 @@ impl Writer {
                     Binary::Subtract => self.v("sub.f32", &[a, b]),
                     Binary::Multiply => self.v("mul.f32", &[a, b]),
                     Binary::Divide => self.v(
-                        if matches!(ty, Ty::Bf16 | Ty::F16) { "div.approx.f32" } else { "div.full.f32" },
+                        if ty == Ty::F16 { "div.approx.f32" } else { "div.full.f32" },
                         &[a, b],
                     ),
                     Binary::Maximum => return self.v("max.NaN.f32", &[a, b]),

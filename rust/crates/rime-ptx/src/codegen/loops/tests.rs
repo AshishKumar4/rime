@@ -5321,15 +5321,53 @@ fn wide_shuffle_uses_mov_b64_pack_and_addresses_use_mad_wide_u32() {
 
 #[test]
 fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+    use crate::codegen::inst::{PtxInst, PtxStmt, RedOp, ScalarOp};
 
     let has_f64 = |loops: &Loops| -> bool {
         let k = emit(loops, TargetSm::Sm90a).expect("emit sm_90a");
-        k.ptx_text.contains(".f64")
+        k.module.kernels[0].body.stmts().expect("parsed").iter().any(|s| {
+            matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if op.is_f64()
+            ) || matches!(s, PtxStmt::Op { inst: PtxInst::RedGlobal { op: RedOp::AddF64, .. }, .. })
+        })
+    };
+    let pow2_f32 = |e: i32| -> f32 {
+        if e >= -126 {
+            f32::from_bits(((e + 127) as u32) << 23)
+        } else {
+            f32::from_bits(1u32 << (e + 149))
+        }
+    };
+    // Exact single-rounded BF16 FMA oracle: BF16 products fit in 16 <= 53 F64 bits without
+    // underflow/overflow, so F64 Knuth TwoSum + round-to-odd avoids double-rounding ties.
+    let exact_bf16_fma = |a: u16, b: u16, c: u16| -> Option<u16> {
+        let to_f64 = |bits: u16| f64::from(f32::from_bits(u32::from(bits) << 16));
+        let (af, bf, cf) = (to_f64(a), to_f64(b), to_f64(c));
+        let prod = af * bf;
+        let sum = prod + cf;
+        if sum.is_nan() {
+            return None;
+        }
+        if sum == 0.0 || sum.is_infinite() {
+            return Some(half(Ty::Bf16, af.mul_add(bf, cf)));
+        }
+        let of_c = sum - prod;
+        let of_p = sum - of_c;
+        let lost = (prod - of_p) + (cf - of_c);
+        let odd_sum = if lost != 0.0 && (sum.to_bits() & 1) == 0 {
+            let bits = sum.to_bits();
+            let adj = if (lost < 0.0) != (sum < 0.0) { bits - 1 } else { bits + 1 };
+            f64::from_bits(adj)
+        } else {
+            sum
+        };
+        Some(half(Ty::Bf16, odd_sum))
     };
 
-    // 1. BF16 FMA emits hardware `fma.rn.bf16x2` (0 `.f64`) and matches exact IEEE single-rounded
-    //    BF16 FMA across random triples, midpoint ties, subnormals, signed zeros, and inf/NaN.
+    // 1. BF16 FMA emits hardware `fma.rn.bf16x2` (0 F64 instructions) and matches exact IEEE
+    //    single-rounded BF16 FMA across random triples, tie-breaking cases, subnormals, signed zeros,
+    //    and inf/NaN.
     let bf16_some = |seed: u32| {
         (0..1024u32).map(move |nth| {
             let bits = (nth.wrapping_add(seed).wrapping_mul(0x9e37_79b9) >> 16) as u16;
@@ -5337,10 +5375,13 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
         })
     };
     let bf16_edges = [
-        (0x3f81u16, 0x3f81u16, 0x3b80u16), // exact midpoint tie near 1
+        (0x3fc0u16, 0x3f83u16, 0x2180u16), // just above tie (0x3fc4.8 + 2^-60) -> 0x3fc5 (f64 double-rounds to 0x3fc4)
+        (0x3fc0, 0x3f83, 0xa180),          // just below tie -> 0x3fc4
+        (0x3f81, 0x3f81, 0x3b80),
         (0x3f81, 0x3f81, 0xbb80),
         (0x0001, 0x3f80, 0x0001),          // BF16 subnormal
         (0x8000, 0x0000, 0x8000),          // -0 * +0 + (-0) = -0
+        (0x0000, 0x0000, 0x0000),          // +0 * +0 + (+0) = +0
         (0x7f80, 0x3f80, 0x3f80),          // +inf * 1 + 1 = +inf
         (0x7f80, 0x0000, 0x3f80),          // +inf * 0 + 1 = NaN
     ];
@@ -5356,8 +5397,8 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
         buffer(Ty::Bf16, bf16_n),
         each(&[bf16_n], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), load(2, Index::dim(0)), Node::Fma(0, 1, 2)]),
     );
+    assert!(!has_f64(&bf16_fma_loops), "BF16 FMA must emit zero F64 ops");
     let bf16_k = emit(&bf16_fma_loops, TargetSm::Sm90a).expect("bf16 fma");
-    assert!(!bf16_k.ptx_text.contains(".f64"), "BF16 FMA must emit zero .f64 ops");
     assert!(
         bf16_k.module.kernels[0].body.stmts().expect("parsed").iter().any(|s| matches!(
             s,
@@ -5370,38 +5411,72 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
     };
     let bf16_got = run(&bf16_fma_loops, &[bf16_col(|t| t.0), bf16_col(|t| t.1), bf16_col(|t| t.2)], 0);
     for ((a, b, c), got) in bf16_triples.iter().zip(halves(&bf16_got[0])) {
-        let to_f64 = |bits: u16| f64::from(f32::from_bits(u32::from(bits) << 16));
-        let want_f64 = to_f64(*a).mul_add(to_f64(*b), to_f64(*c));
-        let want = if want_f64.is_nan() {
-            0x7fc0u16
-        } else {
-            half(Ty::Bf16, want_f64)
-        };
-        if want_f64.is_nan() {
-            assert!(got & 0x7fff > 0x7f80, "expected NaN for {a:#x} * {b:#x} + {c:#x}, got {got:#x}");
-        } else {
-            assert_eq!(got & 0x7fff, want & 0x7fff, "bf16 fma {a:#x} * {b:#x} + {c:#x}");
-            assert!(want & 0x7fff == 0 || got == want, "bf16 fma sign {a:#x} * {b:#x} + {c:#x}");
+        match exact_bf16_fma(*a, *b, *c) {
+            None => assert!(got & 0x7fff > 0x7f80, "expected NaN for {a:#x} * {b:#x} + {c:#x}, got {got:#x}"),
+            Some(want) => assert_eq!(got, want, "bf16 fma {a:#x} * {b:#x} + {c:#x}"),
         }
     }
 
-    // 2. F16 FMA emits zero `.f64` ops (bit-exact parity already checked in `halves_and_single_roundings`).
+    // 2. BF16 Divide and Power(-1.0) keep `div.full.f32` (never `div.approx.f32`, which flushes
+    //    when `|b| > 2^126`), while F16 Divide uses `div.approx.f32` (`|b| <= 65504`).
+    let bf16_div = one(
+        vec![buffer(Ty::Bf16, 64); 2],
+        buffer(Ty::Bf16, 64),
+        each(&[64], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Divide, 0, 1)]),
+    );
+    let bf16_rcp = one(
+        vec![buffer(Ty::Bf16, 64)],
+        buffer(Ty::Bf16, 64),
+        each(
+            &[64],
+            vec![
+                load(0, Index::dim(0)),
+                Node::Const(Ty::Bf16, u64::from(f32_to_bf16(-1.0))),
+                Node::Binary(Binary::Power, 0, 1),
+            ],
+        ),
+    );
+    for loops in [&bf16_div, &bf16_rcp] {
+        let k = emit(loops, TargetSm::Sm90a).expect("bf16 div/rcp");
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed");
+        assert!(
+            stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::DivFullF32, .. }, .. }))
+                && !stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::DivApproxF32, .. }, .. })),
+            "BF16 divide/reciprocal must emit div.full.f32 and never div.approx.f32"
+        );
+    }
+    let f16_div = one(
+        vec![buffer(Ty::F16, 64); 2],
+        buffer(Ty::F16, 64),
+        each(&[64], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Divide, 0, 1)]),
+    );
+    let f16_div_k = emit(&f16_div, TargetSm::Sm90a).expect("f16 div");
+    assert!(
+        f16_div_k.module.kernels[0].body.stmts().expect("parsed").iter().any(|s| matches!(
+            s,
+            PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::DivApproxF32, .. }, .. }
+        )),
+        "F16 divide should emit div.approx.f32"
+    );
+
+    // 3. F16 FMA emits zero F64 ops (bit-exact parity already checked in `halves_and_single_roundings`).
     let f16_fma_loops = one(
         vec![buffer(Ty::F16, 64); 3],
         buffer(Ty::F16, 64),
         each(&[64], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), load(2, Index::dim(0)), Node::Fma(0, 1, 2)]),
     );
-    assert!(!has_f64(&f16_fma_loops), "F16 FMA must emit zero .f64 ops");
+    assert!(!has_f64(&f16_fma_loops), "F16 FMA must emit zero F64 ops");
 
-    // 3. Pure-F32 Cbrt, Atan2, Power, Remainder, Log2 emit zero `.f64` ops and hold tight ULP bounds
-    //    including subnormals (`2^-149`), extreme remainder quotients, and exact powers of two.
+    // 4. Pure-F32 Cbrt, Atan2, Power, Remainder, Log2 emit zero F64 ops and hold tight ULP bounds
+    //    including bit-constructed subnormals (`2^-149..2^-127`), extreme remainder quotients, and
+    //    exact powers of two.
     for op in [Unary::Cbrt, Unary::Log2] {
         let loops = one(
             vec![buffer(Ty::F32, 64)],
             buffer(Ty::F32, 64),
             each(&[64], vec![load(0, Index::dim(0)), Node::Unary(op, 0)]),
         );
-        assert!(!has_f64(&loops), "{op:?} on F32 must emit zero .f64 ops");
+        assert!(!has_f64(&loops), "{op:?} on F32 must emit zero F64 ops");
     }
     for op in [Binary::Power, Binary::Atan2, Binary::Remainder] {
         let loops = one(
@@ -5409,11 +5484,10 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
             buffer(Ty::F32, 64),
             each(&[64], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(op, 0, 1)]),
         );
-        assert!(!has_f64(&loops), "{op:?} on F32 must emit zero .f64 ops");
+        assert!(!has_f64(&loops), "{op:?} on F32 must emit zero F64 ops");
     }
 
-    // Subnormal Cbrt + exact powers-of-two Log2 (`0 ULP` across `-149..=127`).
-    let pow2_vals: Vec<f32> = (-149i32..=127).map(|e| 2.0f32.powi(e)).collect();
+    let pow2_vals: Vec<f32> = (-149i32..=127).map(pow2_f32).collect();
     let log2_loops = one(
         vec![buffer(Ty::F32, pow2_vals.len() as u64)],
         buffer(Ty::F32, pow2_vals.len() as u64),
@@ -5424,11 +5498,12 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
         assert_eq!(got, e as f32, "log2(2^{e}) must be exact 0 ULP");
     }
     let cbrt_sub = [
-        f32::from_bits(1),
-        -f32::from_bits(1),
+        pow2_f32(-149),
+        -pow2_f32(-149),
+        pow2_f32(-135),
+        -pow2_f32(-128),
         f32::MIN_POSITIVE,
         -f32::MIN_POSITIVE,
-        2f32.powi(-135),
         f32::MAX,
         -f32::MAX,
         0.0,
@@ -5448,12 +5523,11 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
         assert!(off(got, want) <= 1, "cbrt({x:e}) got {got:e} want {want:e}");
     }
 
-    // Extreme-exponent exact F32 remainder (`f32::MAX % subnormal` -> 0 ULP).
     let rem_pairs: Vec<(f32, f32)> = vec![
         (f32::MAX, f32::MIN_POSITIVE),
-        (f32::MAX, f32::from_bits(1)),
+        (f32::MAX, pow2_f32(-149)),
         (-f32::MAX, 3.0),
-        (1.0 + f32::EPSILON, 2f32.powi(-16) * (1.0 + f32::EPSILON)),
+        (1.0 + f32::EPSILON, pow2_f32(-16) * (1.0 + f32::EPSILON)),
         (1.0, f32::INFINITY),
         (f32::INFINITY, 1.0),
         (1.0, 0.0),
@@ -5475,11 +5549,6 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
 
 #[test]
 fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
-
-    // 1. D=384 BF16 (`full_turns=1, tail_lanes=16`) and D=192 F32 (`full_turns=1, tail_lanes=16`)
-    //    warp-shared row-sum-scale reuse FoldCache across both full and partial-warp tail turns
-    //    (1 vectorized read of `x` per turn instead of 2) with exact parity on aligned & misaligned buffers.
     let make_row_norm_like = |ty: Ty, rows: u64, cols: u64, unique_then: bool| -> Loops {
         let fold_idx = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
         let then_idx = Index::ravel(&[Index::dim(0), Index::dim(2)], &[rows, cols]);
@@ -5528,21 +5597,41 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
             scalars: Vec::new(),
         }
     };
+    let run_outcome = |loops: &Loops, inputs: &[Vec<u8>]| -> numbers::Outcome {
+        let kernel = emit(loops, TargetSm::Sm90a).expect("emit sm_90a");
+        let mut memory: Vec<Vec<u8>> = inputs.to_vec();
+        let mut places: Vec<(&str, Argument)> = Vec::new();
+        let names: Vec<String> = (0..inputs.len()).map(|i| format!("in{i}")).collect();
+        for (i, _) in inputs.iter().enumerate() {
+            places.push((names[i].as_str(), Argument::Buffer { buffer: i, first: 0 }));
+        }
+        let mut out_names = Vec::new();
+        for (nth, output) in loops.outputs.iter().enumerate() {
+            let own = loops.in_place.iter().find(|(o, _)| *o == nth).map(|(_, i)| *i);
+            let buf = own.unwrap_or_else(|| {
+                memory.push(vec![0xa5; (output.count * output.ty.bytes()) as usize]);
+                memory.len() - 1
+            });
+            out_names.push((format!("out{nth}"), buf));
+        }
+        for (name, buf) in &out_names {
+            places.push((name.as_str(), Argument::Buffer { buffer: *buf, first: 0 }));
+        }
+        numbers::launch(&kernel, &places, memory).expect("emulated run")
+    };
 
-    // D=384 BF16: 1 full turn + 1 tail turn => 2 vectorized `ld.global` on the aligned path (0 reload in `then`).
+    // 1. D=384 BF16 (`full_turns=1, tail_lanes=16`): verify EXECUTED global read bytes from `x`
+    //    equal `1 * 4 * 384 * 2` (proving `FoldCache` reuse across both full and partial-warp tail
+    //    turns; an uncached two-loop implementation reads `2x`), plus aligned & misaligned parity.
     let bf16_384 = make_row_norm_like(Ty::Bf16, 4, 384, false);
-    let k384 = emit(&bf16_384, TargetSm::Sm90a).expect("emit D=384 BF16");
-    let vec_loads_384 = k384.module.kernels[0]
-        .body
-        .stmts()
-        .expect("parsed")
-        .iter()
-        .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() >= 2))
-        .count();
-    assert_eq!(vec_loads_384, 2, "D=384 BF16 FoldCache must read x once per turn (2 vector loads), got {vec_loads_384}");
-
     let bf16_in: Vec<u16> = (0..4 * 384).map(|i| half(Ty::Bf16, ((i % 13) as f64 - 6.0) * 0.25)).collect();
     let bf16_bytes: Vec<u8> = bf16_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_384 = run_outcome(&bf16_384, std::slice::from_ref(&bf16_bytes));
+    assert_eq!(
+        out_384.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+        4 * 384 * 2,
+        "D=384 BF16 FoldCache must execute exactly one pass of global reads from x"
+    );
     for shift in [0u64, 2] {
         let got = run_shifted(&bf16_384, std::slice::from_ref(&bf16_bytes), &[shift, shift]);
         for r in 0..4 {
@@ -5556,20 +5645,11 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
         }
     }
 
-    // D=192 F32 (`full_turns=1, tail_lanes=16`) + D=16 F32 (`full_turns=0, tail_lanes=4`) + 1-D odd D=131 F32 (`rest=3`)
-    // + unique-combine `then` epilogue (verifying both cached read of `x` and read-modify-write of aliased `y`).
+    // 2. D=192 F32 (`full_turns=1, tail_lanes=16`, single-pass FoldCache), D=16 F32 (`full_turns=0,
+    //    tail_lanes=4`), 1-D odd D=131 F32 (`rest=3`, executed 16B stores), and unique-combine `then`
+    //    epilogue (executed 16B stores + aliased read-modify-write parity).
     for (rows, cols, unique_then) in [(3u64, 192u64, false), (2, 16, false), (1, 131, false), (2, 128, true)] {
         let loops = make_row_norm_like(Ty::F32, rows, cols, unique_then);
-        if cols == 131 || unique_then {
-            let k = emit(&loops, TargetSm::Sm90a).expect("emit vectorized then");
-            assert!(
-                k.module.kernels[0].body.stmts().expect("parsed").iter().any(|s| matches!(
-                    s,
-                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() >= 4
-                )),
-                "({rows},{cols},unique={unique_then}) must emit 16B vectorized then stores"
-            );
-        }
         let n = (rows * cols) as usize;
         let x: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
         let seed = if unique_then { 1.5f32 } else { 0.0f32 };
@@ -5578,6 +5658,20 @@ fn partial_warp_fold_cache_and_odd_then_epilogue_vectorize_cleanly() {
         } else {
             vec![floats(&x)]
         };
+        let outcome = run_outcome(&loops, &inputs);
+        if cols == 192 || cols == 16 {
+            assert_eq!(
+                outcome.buffer_read_bytes.get(&0).copied().unwrap_or(0),
+                rows * cols * 4,
+                "D={cols} F32 FoldCache must execute exactly one pass of global reads from x"
+            );
+        }
+        if cols == 131 || unique_then {
+            assert!(
+                outcome.buffer_store_bytes.get(&1).is_some_and(|w| w.contains(&16)),
+                "({rows},{cols},unique={unique_then}) must execute 16B vectorized then stores"
+            );
+        }
         let got = run(&loops, &inputs, 0);
         let got_f = read(&got[0]);
         for r in 0..rows as usize {

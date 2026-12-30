@@ -807,6 +807,42 @@ impl ScalarOp {
             | Self::XorB64 => 64,
         }
     }
+
+    /// Whether this scalar operation executes on 64-bit floating-point operands or results.
+    pub(crate) const fn is_f64(self) -> bool {
+        matches!(
+            self,
+            Self::AbsF64
+                | Self::AddF64
+                | Self::CeilF64
+                | Self::CutF32F64
+                | Self::CvtF32F64
+                | Self::CvtF64F32
+                | Self::CvtF64S32
+                | Self::CvtF64S64
+                | Self::CvtF64U32
+                | Self::CvtF64U64
+                | Self::CvtS32F64
+                | Self::CvtS64F64
+                | Self::CvtU32F64
+                | Self::CvtU64F64
+                | Self::DivF64
+                | Self::FloorF64
+                | Self::FmaF64
+                | Self::MulF64
+                | Self::NegF64
+                | Self::RoundF64
+                | Self::SetpEqF64
+                | Self::SetpGeF64
+                | Self::SetpGtF64
+                | Self::SetpLeF64
+                | Self::SetpLtF64
+                | Self::SetpNeuF64
+                | Self::SqrtF64
+                | Self::SubF64
+                | Self::TruncF64
+        )
+    }
 }
 
 spelled! {
