@@ -2561,9 +2561,6 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
             }
         }
         body.push("bar.warp.sync 0xffffffff;".into());
-        if skip_fall {
-            continue;
-        }
         body.push(format!("bra L_BWS_DONE_{tag}_{sub};"));
         body.push(format!("L_BWS_FALL_{tag}_{sub}:"));
         if let Some(add) = add_in {
