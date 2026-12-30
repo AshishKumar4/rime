@@ -3721,7 +3721,7 @@ fn tma_ring_service_slices(
     } else {
         0.0
     };
-    let step_prod_busy = load_busy_s.max(fetch_step_s).max(settle_step_s);
+    let step_prod_busy = load_busy_s;
     let step_prod_done = if has_aux {
         load_done_s.max(fetch_step_s) + aux_bar_s + settle_step_s
     } else {
@@ -4048,6 +4048,13 @@ fn plain_bf16_dense_reference_seconds(
     work.kernels = 1.0;
     let target = priced_target(facts).ok()?;
     let sms = i64::from(facts.multiprocessors.max(1));
+    let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
+    let mbarrier_s = sku_of(facts.target_sm)
+        .and_then(rime_facts::catalog::pinned_facts_for)
+        .and_then(|p| p.sync_mbarrier_latency)
+        .zip(target.spec().loaded_clock_hz().filter(|&c| c > 0.0))
+        .map_or(0.0, |(cyc, clk)| f64::from(cyc) / clk);
+    let k_steps = req.k.div_ceil(64).max(1);
     let mut best_s = f64::INFINITY;
     for &(tile_m, tile_n) in &[(64u32, 128u32), (128, 128), (128, 256), (256, 256)] {
         if (tile_m < 128 && req.m > 64)
@@ -4057,7 +4064,9 @@ fn plain_bf16_dense_reference_seconds(
             continue;
         }
         let tiles = i64::from(req.m.div_ceil(tile_m).saturating_mul(req.n.div_ceil(tile_n)).max(1));
-        let direct_s = launch_seconds(&work, tiles, &target, 1, 8.0, None);
+        let waves = tiles.div_ceil(sms).max(1) as f64;
+        let ring_floor_s = drain_s + f64::from(k_steps) * mbarrier_s * waves;
+        let direct_s = launch_seconds(&work, tiles, &target, 1, 8.0, None) + ring_floor_s;
         if direct_s.is_finite() {
             best_s = best_s.min(direct_s);
         }
@@ -4071,7 +4080,9 @@ fn plain_bf16_dense_reference_seconds(
                 split_work.device_bytes = base_bytes + reduce_bytes;
                 split_work.l2_bytes = base_bytes + reduce_bytes;
                 split_work.kernels = 2.0;
-                let split_s = launch_seconds(&split_work, tiles * splits, &target, 1, 8.0, None);
+                let split_steps = k_steps.div_ceil(u32::try_from(splits).unwrap_or(1));
+                let split_floor_s = drain_s + f64::from(split_steps) * mbarrier_s;
+                let split_s = launch_seconds(&split_work, tiles * splits, &target, 1, 8.0, None) + split_floor_s;
                 if split_s.is_finite() {
                     best_s = best_s.min(split_s);
                 }

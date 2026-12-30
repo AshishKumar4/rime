@@ -21061,7 +21061,7 @@ mod tests {
             .unwrap()
             .expect("zero-memset ordered split partials pair");
         assert!(!pair.zero_scratch);
-        assert_eq!(pair.sums.formal_abi.grid_rules[2], crate::codegen::abi::GridDimRule::Fixed(2));
+        assert_eq!(pair.sums.launch_plan.unwrap().splits, 2);
         assert_eq!(pair.scratch_bytes, (2 * m * n * 4) as u64);
         assert!(!pair.sums.formal_abi.scratch_specs[0].needs_initialized);
         assert!(pair.sums.formal_abi.scratch_specs[0].writes_output);
@@ -21083,7 +21083,7 @@ mod tests {
             .eval_launch(TargetSm::Sm103a, &ops, &[], &[], None)
             .unwrap()
             .grid();
-        assert_eq!(sums_grid, [1, 1, 2]);
+        assert_eq!(sums_grid, [2, 1, 1]);
         let sums_params: Vec<(&str, ParamVal)> = pair
             .sums
             .module

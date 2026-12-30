@@ -3820,7 +3820,7 @@ const fn blackwell_epilogue_slack_smem(
         return 0;
     }
     let by_tmem = if tmem_columns > 0 { facts.max_tmem_columns / tmem_columns } else { 1 };
-    let max_res = if persistent && !req.uses_clc && !has_staged_reads && req.requested_stages == 0 {
+    let max_res = if persistent && !req.uses_clc && !has_staged_reads {
         if blackwell_shallow_2cta_fits(req, exec_family, facts, tile, tmem_columns, base_smem) {
             2
         } else {
