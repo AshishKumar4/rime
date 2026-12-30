@@ -2164,17 +2164,95 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 );
             }
             body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cb_row_next;".into());
+            // Vectorize thread-0 `dpre[0..S]` and `RowSums[0..S]` stores (`v4`/`v2`/`b32` with
+            // alignment-safe scalar fallback) so `S >= 4` F32 / `S >= 8` 16-bit drains stay
+            // coalesced (`CoalescedStores`) and issue 4x fewer global stores.
+            let emit_coalesced_row_stores = |body: &mut Vec<String>, regs: &[String], dt: ReductionIoDType, tag: &str| {
+                let eb = dt.element_bytes();
+                let total_bytes = (regs.len() as u32) * eb;
+                let req_align = if total_bytes >= 16 {
+                    16u32
+                } else if total_bytes >= 8 {
+                    8
+                } else if total_bytes >= 4 {
+                    4
+                } else {
+                    1
+                };
+                if req_align <= 1 {
+                    if let Some(r0) = regs.first() {
+                        emit_scalar_store_from_f32(body, "%rd_ptr", r0, dt);
+                    }
+                    return;
+                }
+                let refs: Vec<&str> = regs.iter().map(String::as_str).collect();
+                body.push(format!(
+                    "cvt.u32.u64 %r_align, %rd_ptr; and.b32 %r_align, %r_align, {}; setp.eq.u32 %p_done, %r_align, 0; @!%p_done bra L_{tag}_sc;",
+                    req_align - 1
+                ));
+                let mut idx = 0usize;
+                let mut off = 0u32;
+                while idx < refs.len() {
+                    let ptr = if off == 0 {
+                        "%rd_ptr"
+                    } else {
+                        body.push(format!("add.u64 %rd_ptr2, %rd_ptr, {off};"));
+                        "%rd_ptr2"
+                    };
+                    let rem_bytes = ((refs.len() - idx) as u32) * eb;
+                    if rem_bytes >= 16 {
+                        let k = (16 / eb) as usize;
+                        emit_v4_global_store_from_f32(body, ptr, &refs[idx..idx + k], dt);
+                        idx += k;
+                        off += 16;
+                    } else if rem_bytes >= 8 {
+                        let k = (8 / eb) as usize;
+                        emit_v2_global_store_from_f32(body, ptr, &refs[idx..idx + k], dt);
+                        idx += k;
+                        off += 8;
+                    } else if rem_bytes >= 4 && eb == 2 {
+                        emit_b32_global_store_from_f32(body, ptr, &refs[idx..idx + 2], dt);
+                        idx += 2;
+                        off += 4;
+                    } else {
+                        emit_scalar_store_from_f32(body, ptr, refs[idx], dt);
+                        idx += 1;
+                        off += eb;
+                    }
+                }
+                body.push(format!("bra L_{tag}_dn; L_{tag}_sc:"));
+                for (i, &r) in refs.iter().enumerate() {
+                    let ptr = if i == 0 {
+                        "%rd_ptr"
+                    } else {
+                        body.push(format!("add.u64 %rd_ptr2, %rd_ptr, {};", (i as u32) * eb));
+                        "%rd_ptr2"
+                    };
+                    emit_scalar_store_from_f32(body, ptr, r, dt);
+                }
+                body.push(format!("L_{tag}_dn:"));
+            };
             body.push(format!("mul.wide.u32 %rd_ptr, %r_row, {}; add.u64 %rd_ptr, %rd_dpre, %rd_ptr;", s_cnt * 4));
-            for s in 0..s_cnt {
-                let addr = if s == 0 { "[%rd_ptr]".to_owned() } else { format!("[%rd_ptr + {}]", s * 4) };
-                body.push(format!("st.global.f32 {addr}, %f_hdp{s};"));
-            }
+            let dpre_regs: Vec<String> = (0..s_cnt).map(|s| format!("%f_hdp{s}")).collect();
+            emit_coalesced_row_stores(&mut body, &dpre_regs, ReductionIoDType::F32, "cb_dp");
             let mut rs_idx = 0usize;
             for (out_idx, out) in cot_outs_slice.iter().enumerate() {
                 if let CollapsedHookOut::RowSums(dt) = *out {
-                    for s in 0..s_cnt {
-                        let slot = rs_idx * s_cnt as usize + s as usize;
-                        emit_store_rowsum_output(&mut body, out_idx, &format!("%f_hrs{slot}"), dt, "%r_row", s, s_cnt);
+                    if let Some(io_dt) = hook_out_io_dtype(dt) {
+                        let eb = io_dt.element_bytes();
+                        body.push(format!(
+                            "mul.wide.u32 %rd_ptr, %r_row, {}; add.u64 %rd_ptr, {OUTPUT_REG}{out_idx}, %rd_ptr;",
+                            s_cnt * eb
+                        ));
+                        let rs_regs: Vec<String> = (0..s_cnt)
+                            .map(|s| format!("%f_hrs{}", rs_idx * s_cnt as usize + s as usize))
+                            .collect();
+                        emit_coalesced_row_stores(&mut body, &rs_regs, io_dt, &format!("cb_rs_{out_idx}"));
+                    } else {
+                        for s in 0..s_cnt {
+                            let slot = rs_idx * s_cnt as usize + s as usize;
+                            emit_store_rowsum_output(&mut body, out_idx, &format!("%f_hrs{slot}"), dt, "%r_row", s, s_cnt);
+                        }
                     }
                     rs_idx += 1;
                 }

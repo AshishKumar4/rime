@@ -8862,6 +8862,64 @@ mod tests {
                 4 * 2 + 1,
                 "4-stream Parted(F32)+Row(Bf16) must drain via 9 v4.b32 stores within hardware reg budget"
             );
+            // 4-stream `Parted(Bf16)` + `RowSums(F32)` backward must pass `audit_protocol` (incl.
+            // `CoalescedStores` across >=2 rows on both `dpre` and `RowSums`) and agree across
+            // aligned and misaligned (`+4`) `p_dpre`/`p_hook_o1` buffers.
+            if cols == 8 && !accurate {
+                let cot_4rs = {
+                    let mut b = Builder::new(4);
+                    let ls: Vec<_> = (0..4u8).map(|s| b.lane(s).unwrap()).collect();
+                    for &l in &ls {
+                        b.output(l, HookDtype::Bf16).unwrap();
+                    }
+                    for &l in &ls {
+                        b.output(l, HookDtype::F32).unwrap();
+                    }
+                    b.finish().unwrap()
+                };
+                let outs_4rs = [CollapsedHookOut::Parted(HookDtype::Bf16), CollapsedHookOut::RowSums(HookDtype::F32)];
+                let kb_4rs = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec { streams: 4, threads_per_block: 64, ..bwd_spec },
+                    CollapsedHooks { cotangent: Some((&cot_4rs, &outs_4rs)), ..Default::default() },
+                    b200,
+                )
+                .unwrap();
+                let audited_4rs = crate::codegen::protocol::audit_protocol(
+                    &kb_4rs.module.kernels[0], &kb_4rs.formal_abi, b200, kb_4rs.turns,
+                )
+                .expect("4-stream mhc_collapsed_norm bwd must pass protocol audit");
+                assert!(
+                    audited_4rs.defects.is_empty(),
+                    "4-stream mhc_collapsed_norm bwd must have zero overlap/CoalescedStores defects: {:?}",
+                    audited_4rs.defects
+                );
+                let run_4rs = |off_dp: usize, off_rs: usize| {
+                    let st4 = bf16_bytes(&vec![0.5f32; rows * 4 * cols]);
+                    let pre4 = f32_bytes(&[0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25]);
+                    let params = [
+                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
+                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
+                        ("p_dpre", if off_dp == 0 { ParamVal::Buf(5) } else { ParamVal::BufFrom(5, off_dp) }),
+                        ("p_dw", ParamVal::Buf(6)), ("p_hook_o0", ParamVal::Buf(7)),
+                        ("p_hook_o1", if off_rs == 0 { ParamVal::Buf(8) } else { ParamVal::BufFrom(8, off_rs) }),
+                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                    ];
+                    run_ptx_grid(
+                        &kb_4rs.ptx_text, [rows as u32, 1], kb_4rs.threads_per_block, kb_4rs.smem_bytes, &params,
+                        vec![
+                            st4, pre4, dy_b.clone(), msq_b.clone(), w_b.clone(),
+                            vec![0x5Au8; off_dp + rows * 4 * 4], vec![0u8; rows * cols * 4],
+                            vec![0u8; rows * 4 * cols * 2], vec![0x5Au8; off_rs + rows * 4 * 4],
+                        ],
+                    )
+                };
+                let r_al = run_4rs(0, 0);
+                let r_mis = run_4rs(4, 4);
+                assert_eq!(&r_mis.buffers[5][..4], &[0x5Au8; 4]);
+                assert_eq!(&r_mis.buffers[5][4..], &r_al.buffers[5][..], "4-stream misaligned dpre mismatch");
+                assert_eq!(&r_mis.buffers[8][..4], &[0x5Au8; 4]);
+                assert_eq!(&r_mis.buffers[8][4..], &r_al.buffers[8][..], "4-stream misaligned RowSums mismatch");
+            }
             let rb_mix = run_bwd(
                 &kb_mix, true, Some(0), cot_bufs(vec![0u8; rows * streams * cols * 4], vec![0u8; rows * cols * 2]), rows, cols,
             );
