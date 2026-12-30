@@ -5432,6 +5432,20 @@ fn forward_most_tiles(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) ->
     }
 }
 
+/// Register-file residency cap for Hopper `setmaxnreg` warp-specialized attention CTAs
+/// (`1` producer WG + `total_wgs - 1` consumer WGs consuming `128 * (prod + (total_wgs - 1) * cons)` regs/CTA).
+fn hopper_setmaxnreg_resident_cap(facts: &NvidiaTargetFacts, threads: u32) -> u32 {
+    if !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
+        return u32::MAX;
+    }
+    let total_wgs = (threads / 128).max(2);
+    let (prod_r, cons_r) = crate::codegen::ir::hopper_setmaxnreg_budgets(total_wgs, 1);
+    let cta_regs = 128u64 * (u64::from(prod_r) + u64::from(total_wgs - 1) * u64::from(cons_r));
+    u64::from(facts.block_registers)
+        .checked_div(cta_regs)
+        .map_or(1, |v| v.min(u64::from(u32::MAX)) as u32)
+}
+
 fn blackwell_fwd_reg_resident_cap(
     facts: &NvidiaTargetFacts,
     plan: &AttentionLaunchPlan,
@@ -6908,6 +6922,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     threads,
                     final_smem,
                 )
+                .min(hopper_setmaxnreg_resident_cap(facts, threads))
                 .min(mma_cap);
                 let resident = i64::from(
                     attention_cta_resident(threads, final_smem, eff_plan.tmem_columns, facts)
@@ -7114,6 +7129,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     mma_sync_live_regs_and_cap(req, plan, true, eff_threads, facts);
                 let resident = i64::from(
                     attention_cta_resident(eff_threads, final_smem, final_tmem, facts)
+                        .min(hopper_setmaxnreg_resident_cap(facts, eff_threads))
                         .min(mma_cap)
                         .max(1),
                 );

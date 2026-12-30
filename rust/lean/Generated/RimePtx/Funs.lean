@@ -9782,6 +9782,22 @@ def codegen.attention.plan.walk_columns
   | none => ok none
   | some two => ok (U32.checked_add head_dim two)
 
+/-- [rime_ptx::codegen::attention::plan::round_tmem_columns]:
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs' -/
+def codegen.attention.plan.round_tmem_columns
+  (needed : Std.U32) : Result Std.U32 := do
+  if needed <= 32#u32
+  then ok 32#u32
+  else
+    if needed <= 64#u32
+    then ok 64#u32
+    else
+      if needed <= 128#u32
+      then ok 128#u32
+      else if needed <= 256#u32
+           then ok 256#u32
+           else ok 512#u32
+
 /-- [rime_ptx::codegen::attention::plan::dq_packs_ds_in_tmem]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs'
     Visibility: public -/
@@ -9805,18 +9821,7 @@ def codegen.attention.plan.dq_packs_ds_in_tmem
       if base > 512#u32
       then ok false
       else
-        let alloc1 ←
-          if base <= 32#u32
-          then ok 32#u32
-          else
-            if base <= 64#u32
-            then ok 64#u32
-            else
-              if base <= 128#u32
-              then ok 128#u32
-              else if base <= 256#u32
-                   then ok 256#u32
-                   else ok 512#u32
+        let alloc1 ← codegen.attention.plan.round_tmem_columns base
         let i ← codegen.ir.MmaDType.element_bits dtype
         let i1 ← block_kv * i
         let p_cols ← i1 / 32#u32
@@ -10294,18 +10299,7 @@ def codegen.attention.plan.derive_prefill_tmem
             ok (core.result.Result.Err
               codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
           else
-            let cols ←
-              if needed <= 32#u32
-              then ok 32#u32
-              else
-                if needed <= 64#u32
-                then ok 64#u32
-                else
-                  if needed <= 128#u32
-                  then ok 128#u32
-                  else if needed <= 256#u32
-                       then ok 256#u32
-                       else ok 512#u32
+            let cols ← codegen.attention.plan.round_tmem_columns needed
             if cols > max_tmem_columns
             then
               ok (core.result.Result.Err
@@ -10336,18 +10330,7 @@ def codegen.attention.plan.derive_prefill_tmem
               ok (core.result.Result.Err
                 codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
             else
-              let cols ←
-                if v1 <= 32#u32
-                then ok 32#u32
-                else
-                  if v1 <= 64#u32
-                  then ok 64#u32
-                  else
-                    if v1 <= 128#u32
-                    then ok 128#u32
-                    else if v1 <= 256#u32
-                         then ok 256#u32
-                         else ok 512#u32
+              let cols ← codegen.attention.plan.round_tmem_columns v1
               if cols > max_tmem_columns
               then
                 ok (core.result.Result.Err
@@ -10382,18 +10365,7 @@ def codegen.attention.plan.derive_prefill_tmem
                 ok (core.result.Result.Err
                   codegen.attention.plan.AttentionPlanError.TmemBudgetExceeded)
               else
-                let cols ←
-                  if v2 <= 32#u32
-                  then ok 32#u32
-                  else
-                    if v2 <= 64#u32
-                    then ok 64#u32
-                    else
-                      if v2 <= 128#u32
-                      then ok 128#u32
-                      else if v2 <= 256#u32
-                           then ok 256#u32
-                           else ok 512#u32
+                let cols ← codegen.attention.plan.round_tmem_columns v2
                 if cols > max_tmem_columns
                 then
                   ok (core.result.Result.Err
@@ -11979,53 +11951,15 @@ def codegen.attention.plan.output_delta_resources
                       ok false
                   if b
                   then
-                    if rows <= 32#u32
-                    then
-                      ok (core.result.Result.Ok
-                        {
-                          smem_bytes,
-                          tmem_columns := 32#u32,
-                          threads_per_block := 128#u32,
-                          pv_k := rows
-                        })
-                    else
-                      if rows <= 64#u32
-                      then
-                        ok (core.result.Result.Ok
-                          {
-                            smem_bytes,
-                            tmem_columns := 64#u32,
-                            threads_per_block := 128#u32,
-                            pv_k := rows
-                          })
-                      else
-                        if rows <= 128#u32
-                        then
-                          ok (core.result.Result.Ok
-                            {
-                              smem_bytes,
-                              tmem_columns := 128#u32,
-                              threads_per_block := 128#u32,
-                              pv_k := rows
-                            })
-                        else
-                          if rows <= 256#u32
-                          then
-                            ok (core.result.Result.Ok
-                              {
-                                smem_bytes,
-                                tmem_columns := 256#u32,
-                                threads_per_block := 128#u32,
-                                pv_k := rows
-                              })
-                          else
-                            ok (core.result.Result.Ok
-                              {
-                                smem_bytes,
-                                tmem_columns := 512#u32,
-                                threads_per_block := 128#u32,
-                                pv_k := rows
-                              })
+                    let tmem_columns ←
+                      codegen.attention.plan.round_tmem_columns rows
+                    ok (core.result.Result.Ok
+                      {
+                        smem_bytes,
+                        tmem_columns,
+                        threads_per_block := 128#u32,
+                        pv_k := rows
+                      })
                   else
                     if block_q > 64#u32
                     then

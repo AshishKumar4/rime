@@ -973,16 +973,26 @@ fn emit_d_row_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &st
 /// `ptxas` from LICM-hoisting `ptr_lse`/`ptr_d_row`/`ptr_lse_tail` across WGMMA under Hopper's 232-reg
 /// budget), computes `%rd_off` once, issues all 4–6 global loads back-to-back (`[%rd_ptr]` and
 /// `[%rd_ptr + 32]`), and normalizes absent `-inf` LSE only after every load is in flight.
-fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, load_bases: bool, normalize_now: bool) {
+fn emit_two_row_stats_load(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    load_bases: bool,
+    normalize_now: bool,
+    load_drow: bool,
+) {
     let skip_lbl = format!("L_STATS_SKIP_{}", body.len());
     body.extend([
         "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
         "mov.f32 %f_lse0, 0f00000000;".into(),
         "mov.f32 %f_lse1, 0f00000000;".into(),
-        "mov.f32 %f_drow0, 0f00000000;".into(),
-        "mov.f32 %f_drow1, 0f00000000;".into(),
     ]);
+    if load_drow {
+        body.extend([
+            "mov.f32 %f_drow0, 0f00000000;".into(),
+            "mov.f32 %f_drow1, 0f00000000;".into(),
+        ]);
+    }
     surface::emit_lse_tail_zero(body, spec, "0");
     surface::emit_lse_tail_zero(body, spec, "1");
     body.extend([
@@ -1007,7 +1017,7 @@ fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
         ]);
     };
     load_pair(body, load_bases.then_some("ptr_lse"), "%rd_lse_base", ("%f_lse0", "%f_lse1"));
-    if !spec.delta_walks() {
+    if load_drow && !spec.delta_walks() {
         load_pair(body, load_bases.then_some("ptr_d_row"), "%rd_drow_base", ("%f_drow0", "%f_drow1"));
     }
     if spec.keeps_tail() {
@@ -1018,6 +1028,31 @@ fn emit_two_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
         emit_normalize_lse(body, "%f_lse1", "%p_m2");
     }
     body.push(format!("{skip_lbl}:"));
+}
+
+/// Loads `%f_drow0/1` (`D_row`) right before Phase 2 (`dS = P * (dP - D_row)`) so `%f_drow0/1` stay dead
+/// across Phase 1 (`S -> P` + SMEM store) under tight Hopper `setmaxnreg` consumer budgets.
+fn emit_two_row_drow_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if spec.delta_walks() {
+        return;
+    }
+    let skip_lbl = format!("L_DROW_SKIP_{}", body.len());
+    body.extend([
+        "mov.f32 %f_drow0, 0f00000000;".into(),
+        "mov.f32 %f_drow1, 0f00000000;".into(),
+        "setp.lt.u32 %p_in_row, %r_q_tok, %r_seq_q;".into(),
+        format!("@!%p_in_row bra {skip_lbl};"),
+        "setp.lt.u32 %p_m2, %r_q_tok1, %r_seq_q;".into(),
+    ]);
+    surface::emit_stats_row_offset(body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
+    body.extend([
+        "ld.param.u64 %rd_ptr, [ptr_d_row];".into(),
+        "cvta.to.global.u64 %rd_ptr, %rd_ptr;".into(),
+        "add.u64 %rd_ptr, %rd_ptr, %rd_off;".into(),
+        "ld.global.f32 %f_drow0, [%rd_ptr];".into(),
+        "@%p_m2 ld.global.f32 %f_drow1, [%rd_ptr + 32];".into(),
+        format!("{skip_lbl}:"),
+    ]);
 }
 
 /// Emits the turn of query tile `%r_q` of head `%r_bid_bh` at its partial (`takes_turns`): its counter `%rd_turn` (of
@@ -11450,84 +11485,45 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         if !skip_bits {
             body.extend(["elect.sync _|%p_prod, 0xffffffff;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
         }
-        body.extend([
-            "mov.u64 %rd_tmap_k, tmap_k;".into(),
-            "cvta.param.u64 %rd_tmap_k, %rd_tmap_k;".into(),
-            "mov.u64 %rd_tmap_v, tmap_v;".into(),
-            "cvta.param.u64 %rd_tmap_v, %rd_tmap_v;".into(),
-        ]);
     } else {
         emit_elected_tma_issue(&mut body, "%p_done", "L_HP_HELD_DONE", true, |body| {
-            body.extend([
-                "mov.u64 %rd_tmap_k, tmap_k;".into(),
-                "cvta.param.u64 %rd_tmap_k, %rd_tmap_k;".into(),
-                "mov.u64 %rd_tmap_v, tmap_v;".into(),
-                "cvta.param.u64 %rd_tmap_v, %rd_tmap_v;".into(),
-                format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + {kv_bar_off}], {kv_tx_bytes};"),
-            ]);
-            if kv_split {
-                for (slot, map, width, swz) in
-                    [("%r_k_addr", "%rd_tmap_k", head_cols, d_swizzle), ("%r_v_addr", "%rd_tmap_v", value_cols, v_swizzle)]
-                {
+            body.push(format!(
+                "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + {kv_bar_off}], {kv_tx_bytes};"
+            ));
+            let emit_held_kv = |body: &mut Vec<String>, k_slot: &str, v_slot: &str, kv_row: &str, rows: u32| {
+                for (slot, map, sym, width, swz) in [
+                    (k_slot, "%rd_tmap_k", "tmap_k", head_cols, d_swizzle),
+                    (v_slot, "%rd_tmap_v", "tmap_v", value_cols, v_swizzle),
+                ] {
+                    emit_tma_desc(body, map, sym);
                     emit_tma_tile_atoms(
                         body,
                         spec.dtype,
                         swz,
                         width,
-                        64,
+                        rows,
                         slot,
                         map,
-                        surface::tile_rows(spec, "%r_kv_base", "%r_bid_kv", "%r_kv_head"),
+                        surface::tile_rows(spec, kv_row, "%r_bid_kv", "%r_kv_head"),
                         &format!("%r_smem32 + {kv_bar_off}"),
                     );
                 }
+            };
+            if kv_split {
+                emit_held_kv(body, "%r_k_addr", "%r_v_addr", "%r_kv_base", 64);
                 body.extend([
                     "add.u32 %r_kv_hi, %r_kv_base, 64;".into(),
                     format!("add.u32 %r_k_hi, %r_k_addr, {raw_k_half};"),
                     format!("add.u32 %r_v_hi, %r_v_addr, {raw_v_half};"),
                 ]);
-                for (slot, map, width, swz) in
-                    [("%r_k_hi", "%rd_tmap_k", head_cols, d_swizzle), ("%r_v_hi", "%rd_tmap_v", value_cols, v_swizzle)]
-                {
-                    emit_tma_tile_atoms(
-                        body,
-                        spec.dtype,
-                        swz,
-                        width,
-                        64,
-                        slot,
-                        map,
-                        surface::tile_rows(spec, "%r_kv_hi", "%r_bid_kv", "%r_kv_head"),
-                        &format!("%r_smem32 + {kv_bar_off}"),
-                    );
-                }
+                emit_held_kv(body, "%r_k_hi", "%r_v_hi", "%r_kv_hi", 64);
             } else {
-                for (slot, map, width, swz) in
-                    [("%r_k_addr", "%rd_tmap_k", head_cols, d_swizzle), ("%r_v_addr", "%rd_tmap_v", value_cols, v_swizzle)]
-                {
-                    emit_tma_tile_atoms(
-                        body,
-                        spec.dtype,
-                        swz,
-                        width,
-                        spec.block_kv,
-                        slot,
-                        map,
-                        surface::tile_rows(spec, "%r_kv_base", "%r_bid_kv", "%r_kv_head"),
-                        &format!("%r_smem32 + {kv_bar_off}"),
-                    );
-                }
+                emit_held_kv(body, "%r_k_addr", "%r_v_addr", "%r_kv_base", spec.block_kv);
             }
         });
         if !skip_bits {
             body.extend(["elect.sync _|%p_prod, 0xffffffff;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
         }
-        body.extend([
-            "mov.u64 %rd_tmap_q, tmap_q;".into(),
-            "cvta.param.u64 %rd_tmap_q, %rd_tmap_q;".into(),
-            "mov.u64 %rd_tmap_do, tmap_do;".into(),
-            "cvta.param.u64 %rd_tmap_do, %rd_tmap_do;".into(),
-        ]);
     }
     let prod_done = if skip_bits {
         "L_H_PROD_SENTINEL"
@@ -11663,7 +11659,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ["%r_load_slot", "%r_load_do"],
         "%r_load_bar",
         skip_bits.then_some(("%r_stage", stage_meta_off)),
-        false,
+        true,
     );
     if skip_bits {
         body.extend(["L_H_PROD_AFTER_TMA:".into(), "bar.warp.sync 0xffffffff;".into()]);
@@ -11802,8 +11798,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {kv_bar_off}], 0;"),
         "@!%p_done bra L_H_WAIT_HELD;".into(),
     ]);
-    let load_stats = |body: &mut Vec<String>, normalize_now: bool| {
-        emit_two_row_stats_load(body, spec, true, normalize_now);
+    let load_stats = |body: &mut Vec<String>, normalize_now: bool, load_drow: bool| {
+        emit_two_row_stats_load(body, spec, true, normalize_now, load_drow);
     };
     let convert_halves = |body: &mut Vec<String>, tag: &str| {
         if split {
@@ -11820,7 +11816,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         }
     };
     if keys_walk {
-        load_stats(&mut body, true);
+        load_stats(&mut body, true, true);
         if fast_softmax && spec.surface.bias.is_none() {
             body.extend(["neg.f32 %f_lse0, %f_lse0;".into(), "neg.f32 %f_lse1, %f_lse1;".into()]);
         }
@@ -12422,11 +12418,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     };
     let emit_softmax_and_sync = |body: &mut Vec<String>, tag: &str, pass: Pass| {
         if fast_softmax && pass == Pass::Whole {
-            // Overlap `S -> P` (`ex2` + SMEM store) AND `LSE`/`D` global loads with in-flight `dP = dO @ V^T`,
-            // keeping `%f_lse0/1`, `%f_lse_tail0/1`, `%f_drow0/1` (6 regs) completely dead across `S` and `dP` WGMMA!
+            // Overlap `S -> P` (`ex2` + SMEM store) AND `LSE` global loads with in-flight `dP = dO @ V^T`,
+            // deferring `%f_drow0/1` until after `phase1_p` so `%f_drow0/1` stay dead across the 192-acc peak!
             cute::emit_wgmma_wait(body, 1);
             if !keys_walk {
-                load_stats(body, true);
+                load_stats(body, true, false);
             }
             body.extend([
                 "ld.param.f32 %f_scale, [scale_log2e];".into(),
@@ -12440,6 +12436,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             }
             emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg, cached_key_ids, !keys_walk);
             cute::emit_wgmma_wait(body, 0);
+            if !keys_walk {
+                emit_two_row_drow_load(body, spec);
+            }
             if !kv_split {
                 body.push(format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"));
             }
@@ -12449,7 +12448,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         } else {
             cute::emit_wgmma_wait(body, 0);
             if !keys_walk {
-                load_stats(body, true);
+                load_stats(body, true, true);
             }
             body.extend([
                 "ld.param.f32 %f_scale, [scale_log2e];".into(),
@@ -14460,7 +14459,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     // Each row's statistics: a step's (deferring `emit_normalize_lse` until after `S = Q @ K^T` so all 4
     // independent global loads overlap `S`), or once where the CTA holds its queries (`keys_walk`).
     let rows = |body: &mut Vec<String>, normalize_now: bool| {
-        emit_two_row_stats_load(body, spec, false, normalize_now);
+        emit_two_row_stats_load(body, spec, false, normalize_now, true);
     };
     let adds_dq_outer = walk_adds_dq(spec);
     // On non-`q_2frag` KV-stationary backward where `dK + dV + dQ > 160` accumulators (e.g. `sm_86`

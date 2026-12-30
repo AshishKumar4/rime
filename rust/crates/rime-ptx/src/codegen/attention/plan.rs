@@ -1255,10 +1255,26 @@ fn plan_decode_merge(
     })
 }
 
+/// Rounds a Blackwell tensor-memory column count up to the smallest legal `tcgen05.alloc` power of two (`32..=512`).
+const fn round_tmem_columns(needed: u32) -> u32 {
+    if needed <= 32 {
+        32
+    } else if needed <= 64 {
+        64
+    } else if needed <= 128 {
+        128
+    } else if needed <= 256 {
+        256
+    } else {
+        512
+    }
+}
+
 /// The resources of a delta call from the output (`BackwardMakes::delta_of_output`): a CTA of 128 threads a tile of
-/// `block_q` queries (`bwd::build_attention_delta_kernel`). In default mode (`!accurate`), a zero-SMEM, zero-TMEM
-/// coalesced warp-per-row FP32 vector dot product; in `accurate` mode, the backward's own `dP` product over the tile's
-/// `dO` and `min(block_kv, block_q)` rows of `O` with header + aligned tiles (and Blackwell TMEM columns).
+/// `block_q` queries (`bwd::build_attention_delta_kernel`, or 256 threads for `block_q > 64` on Hopper/`mma.sync`).
+/// In default mode (`!accurate`), a zero-SMEM, zero-TMEM coalesced warp-per-row FP32 vector dot product; in `accurate`
+/// mode, the backward's own `dP` product over the tile's `dO` and `min(block_kv, block_q)` rows of `O` with header +
+/// aligned tiles (and Blackwell TMEM columns).
 pub fn output_delta_resources(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
@@ -1294,17 +1310,7 @@ pub fn output_delta_resources(
             pv_k: rows,
         });
     }
-    let tmem_columns = if rows <= 32 {
-        32
-    } else if rows <= 64 {
-        64
-    } else if rows <= 128 {
-        128
-    } else if rows <= 256 {
-        256
-    } else {
-        512
-    };
+    let tmem_columns = round_tmem_columns(rows);
     Ok(PrefillResources { smem_bytes, tmem_columns, threads_per_block: 128, pv_k: rows })
 }
 
@@ -1693,17 +1699,7 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
     if needed > 512 {
         return Err(AttentionPlanError::TmemBudgetExceeded);
     }
-    let cols = if needed <= 32 {
-        32
-    } else if needed <= 64 {
-        64
-    } else if needed <= 128 {
-        128
-    } else if needed <= 256 {
-        256
-    } else {
-        512
-    };
+    let cols = round_tmem_columns(needed);
     if cols > max_tmem_columns {
         Err(AttentionPlanError::TmemBudgetExceeded)
     } else {
@@ -1946,17 +1942,7 @@ pub const fn dq_packs_ds_in_tmem(
     if base > 512 {
         return false;
     }
-    let alloc = if base <= 32 {
-        32
-    } else if base <= 64 {
-        64
-    } else if base <= 128 {
-        128
-    } else if base <= 256 {
-        256
-    } else {
-        512
-    };
+    let alloc = round_tmem_columns(base);
     let p_cols = (block_kv * dtype.element_bits()) / 32;
     base + p_cols <= alloc
 }
