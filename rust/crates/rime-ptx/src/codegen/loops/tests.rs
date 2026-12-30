@@ -4232,3 +4232,230 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
         assert_eq!(read(&out[0]), want, "SM103a red.global.add.v2.f32 parity at shift={shift}");
     }
 }
+
+#[test]
+fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
+    use crate::codegen::inst::{PtxInst, PtxStmt};
+
+    let sm90a = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90a facts");
+    let count_barriers = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { .. }, .. }))
+            .count()
+    };
+    let run_two_bufs = |k: &GeneratedKernel, k_in: Vec<u8>, v_in: Vec<u8>, out_k_bytes: usize, out_v_bytes: usize| {
+        let mut mem = vec![k_in, v_in, vec![0xa5; out_k_bytes], vec![0xa5; out_v_bytes]];
+        let places = HashMap::from([
+            ("in0".into(), 0usize),
+            ("in1".into(), 1usize),
+            ("out0".into(), 2usize),
+            ("out1".into(), 3usize),
+        ]);
+        launch(k, &places, &mut mem, 0);
+        (mem.swap_remove(2), mem.pop().expect("out1"))
+    };
+    let of_f32 = [Ty::F32, Ty::U32];
+    let before_f32_desc = total_order_before(&of_f32, Compare::Gt, false);
+    let of_bf16 = [Ty::Bf16, Ty::U32];
+    let before_bf16_desc = total_order_before(&of_bf16, Compare::Gt, false);
+
+    // 1. Structural resource & O(1) PTX-size checks across 1-warp (512 -> 0 B SMEM, 0 barriers),
+    //    multi-warp (4096 -> 512 B / 2048 B SMEM, 1 barrier, 256 threads), 32K single-pass, and
+    //    tight-SMEM fallback (`max_smem_bytes = 128` shrinking to 1 warp / 0 B SMEM).
+    let k512 = emit_sort(
+        &Sort {
+            of: of_f32.to_vec(),
+            lines: 2,
+            length: 600,
+            pass: Pass { from: 1, to: 512, keep: 8 },
+            before: before_f32_desc.clone(),
+        },
+        &sm90a,
+    )
+    .expect("emit 512->8 streaming top-k");
+    assert_eq!(k512.formal_abi.smem_bytes, 0, "1-warp 512->8 streaming top-k uses 0 B SMEM");
+    assert_eq!(count_barriers(&k512), 0, "1-warp 512->8 streaming top-k uses 0 barriers");
+    assert_eq!(k512.formal_abi.required_block[0], 32);
+
+    let k4096_8 = emit_sort(
+        &Sort {
+            of: of_f32.to_vec(),
+            lines: 4,
+            length: 4150,
+            pass: Pass { from: 1, to: 4096, keep: 8 },
+            before: before_f32_desc.clone(),
+        },
+        &sm90a,
+    )
+    .expect("emit 4096->8 streaming top-k");
+    assert_eq!(k4096_8.formal_abi.smem_bytes, 512, "8-warp 4096->8 F32 top-k uses 512 B SMEM (not 32 KiB)");
+    assert_eq!(count_barriers(&k4096_8), 1, "8-warp 4096->8 top-k uses exactly 1 barrier");
+    assert_eq!(k4096_8.formal_abi.required_block[0], 256);
+
+    let k4096_32 = emit_sort(
+        &Sort {
+            of: of_f32.to_vec(),
+            lines: 2,
+            length: 4096,
+            pass: Pass { from: 1, to: 4096, keep: 32 },
+            before: before_f32_desc.clone(),
+        },
+        &sm90a,
+    )
+    .expect("emit 4096->32 streaming top-k");
+    assert_eq!(k4096_32.formal_abi.smem_bytes, 2048);
+    assert_eq!(count_barriers(&k4096_32), 1);
+
+    let k32k = emit_sort(
+        &Sort {
+            of: of_f32.to_vec(),
+            lines: 1,
+            length: 32_768,
+            pass: Pass { from: 1, to: 32_768, keep: 8 },
+            before: before_f32_desc.clone(),
+        },
+        &sm90a,
+    )
+    .expect("emit 32768->8 single-pass streaming top-k");
+    assert_eq!(k32k.formal_abi.smem_bytes, 512);
+    assert_eq!(count_barriers(&k32k), 1);
+    let k32k_ops = k32k
+        .module
+        .kernels[0]
+        .body
+        .stmts()
+        .expect("parse 32K PTX")
+        .iter()
+        .filter(|s| matches!(s, PtxStmt::Op { .. }))
+        .count();
+    assert!(k32k_ops < 400, "streaming loop keeps 32K top-k PTX O(1), got {k32k_ops} ops");
+
+    let tight_smem = small(TargetSm::Sm90a, 128);
+    let k_tight = emit_sort(
+        &Sort {
+            of: of_f32.to_vec(),
+            lines: 1,
+            length: 4096,
+            pass: Pass { from: 1, to: 4096, keep: 32 },
+            before: before_f32_desc.clone(),
+        },
+        &tight_smem,
+    )
+    .expect("tight-SMEM 4096->32 shrinks to 1 warp");
+    assert_eq!(k_tight.formal_abi.smem_bytes, 0);
+    assert_eq!(k_tight.formal_abi.required_block[0], 32);
+
+    // 2. Exact emulator parity + tie-breaking stability across:
+    //    - 1-warp (`to = 512`, `keep = 2, 8, 32`) on F32 and BF16 with partial last run + ties,
+    //    - `total_slots < 32` (`to = 1024, warps = 2, keep = 4 -> 8 slots`),
+    //    - `total_slots > 32` (`to = 2048, warps = 4, keep = 16 -> 64 slots = 2 SMEM chunks`).
+    let f32_ord = |x: f32| -> u32 {
+        let bits = x.to_bits();
+        if (bits & 0x8000_0000) != 0 { !bits } else { bits ^ 0x8000_0000 }
+    };
+    let check_f32_case = |lines: u64, len: u64, to: u64, keep: u64| {
+        let sort = Sort {
+            of: of_f32.to_vec(),
+            lines,
+            length: len,
+            pass: Pass { from: 1, to, keep },
+            before: before_f32_desc.clone(),
+        };
+        let k = emit_sort(&sort, &sm90a).expect("emit streaming top-k case");
+        let mut k_in = Vec::new();
+        let mut v_in = Vec::new();
+        let mut want_k = Vec::new();
+        let mut want_v = Vec::new();
+        let out_len = sort.pass.left(len);
+        for line in 0..lines as usize {
+            let mut line_vals = Vec::with_capacity(len as usize);
+            for i in 0..len as usize {
+                let val = if i % 29 == 0 {
+                    12.5f32 // repeated ties checking strict index stability
+                } else if i == 3 {
+                    f32::INFINITY
+                } else if i == 7 {
+                    f32::NEG_INFINITY
+                } else if i == 11 {
+                    -0.0f32
+                } else if i == 13 {
+                    0.0f32
+                } else {
+                    (((i * 37 + line * 17) % 199) as f32 - 99.0) * 0.25
+                };
+                let tag = (line as u32) * 100_000 + i as u32;
+                line_vals.push((val, tag));
+                k_in.extend_from_slice(&val.to_bits().to_le_bytes());
+                v_in.extend_from_slice(&tag.to_le_bytes());
+            }
+            for chunk in line_vals.chunks(to as usize) {
+                let mut sorted = chunk.to_vec();
+                sorted.sort_by_key(|&(v, _)| std::cmp::Reverse(f32_ord(v)));
+                for &(v, tag) in sorted.iter().take(keep as usize) {
+                    want_k.extend_from_slice(&v.to_bits().to_le_bytes());
+                    want_v.extend_from_slice(&tag.to_le_bytes());
+                }
+            }
+        }
+        let out_bytes = (lines * out_len * 4) as usize;
+        let (got_k, got_v) = run_two_bufs(&k, k_in, v_in, out_bytes, out_bytes);
+        assert_eq!(got_k, want_k, "streaming top-k F32 keys mismatch (len={len}, to={to}, keep={keep})");
+        assert_eq!(got_v, want_v, "streaming top-k F32 payload stability mismatch (len={len}, to={to}, keep={keep})");
+    };
+
+    check_f32_case(2, 530, 512, 2);
+    check_f32_case(2, 600, 512, 8);
+    check_f32_case(1, 512, 512, 32);
+    check_f32_case(2, 1050, 1024, 4);
+    check_f32_case(1, 2060, 2048, 16);
+
+    // 3. Narrow 16-bit (`wide = false`, 4-byte packed) BF16 multi-warp streaming top-k (`1024 -> 8`,
+    //    `smem_bytes = 128`, `1` barrier) with ties and partial run.
+    let bf16_sort = Sort {
+        of: of_bf16.to_vec(),
+        lines: 2,
+        length: 1030,
+        pass: Pass { from: 1, to: 1024, keep: 8 },
+        before: before_bf16_desc,
+    };
+    let k_bf16 = emit_sort(&bf16_sort, &sm90a).expect("emit 1024->8 BF16 streaming top-k");
+    assert_eq!(k_bf16.formal_abi.smem_bytes, 128);
+    assert_eq!(count_barriers(&k_bf16), 1);
+    let bf16_ord = |bits: u16| -> u16 {
+        if (bits & 0x8000) != 0 { !bits } else { bits ^ 0x8000 }
+    };
+    let mut bk_in = Vec::new();
+    let mut bv_in = Vec::new();
+    let mut bwant_k = Vec::new();
+    let mut bwant_v = Vec::new();
+    for line in 0..2usize {
+        let mut row = Vec::with_capacity(1030);
+        for i in 0..1030usize {
+            let bits = if i % 17 == 0 {
+                f32_to_bf16(3.5)
+            } else {
+                f32_to_bf16(((i * 19 + line * 7) % 97) as f32 - 48.0)
+            };
+            let tag = (line as u32) * 10_000 + i as u32;
+            row.push((bits, tag));
+            bk_in.extend_from_slice(&bits.to_le_bytes());
+            bv_in.extend_from_slice(&tag.to_le_bytes());
+        }
+        for chunk in row.chunks(1024) {
+            let mut sorted = chunk.to_vec();
+            sorted.sort_by_key(|&(b, _)| std::cmp::Reverse(bf16_ord(b)));
+            for &(b, tag) in sorted.iter().take(8) {
+                bwant_k.extend_from_slice(&b.to_le_bytes());
+                bwant_v.extend_from_slice(&tag.to_le_bytes());
+            }
+        }
+    }
+    let b_out = bf16_sort.pass.left(1030);
+    let (bgot_k, bgot_v) = run_two_bufs(&k_bf16, bk_in, bv_in, (2 * b_out * 2) as usize, (2 * b_out * 4) as usize);
+    assert_eq!(bgot_k, bwant_k, "streaming top-k BF16 keys mismatch");
+    assert_eq!(bgot_v, bwant_v, "streaming top-k BF16 payload stability mismatch");
+}

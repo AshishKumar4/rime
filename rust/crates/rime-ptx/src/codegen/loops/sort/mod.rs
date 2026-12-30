@@ -274,28 +274,29 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     };
     sorter.block = sorter.v("mov.u32", &["%ctaid.x"]);
     sorter.thread = sorter.v("mov.u32", &["%tid.x"]);
-    let blocks = if let Some(plan) = bitonic {
+    let (blocks, turns) = if let Some(plan) = bitonic {
         match plan.mode {
-            bitonic::BitonicMode::KeepOne => sorter.bitonic_keep_one(runs, plan.rk),
-            bitonic::BitonicMode::Warp => sorter.bitonic_warp_sorted(runs, plan.rk),
-            bitonic::BitonicMode::Block { stage_payloads } => sorter.bitonic_sorted(runs, plan.rk, stage_payloads),
+            bitonic::BitonicMode::KeepOne => (sorter.bitonic_keep_one(runs, plan.rk), 0),
+            bitonic::BitonicMode::Warp => (sorter.bitonic_warp_sorted(runs, plan.rk), 0),
+            bitonic::BitonicMode::TopK => sorter.bitonic_top_k(runs, plan.rk),
+            bitonic::BitonicMode::Block { stage_payloads } => (sorter.bitonic_sorted(runs, plan.rk, stage_payloads), 0),
         }
     } else if inside {
-        sorter.sorted(runs)?
+        (sorter.sorted(runs)?, 0)
     } else {
-        sorter.merged()?
+        (sorter.merged()?, 0)
     };
     sorter.put("ret;".into());
     let threads = sorter.threads;
     let steps = blocks.checked_mul(threads).ok_or(LoopsError::TooLarge)?;
     let registers = sorter.body.out.registers();
-    // Its loops walk the line in shared memory.
+    // Its loops walk the line in shared memory (or stream fixed chunks in `BitonicMode::TopK`).
     let written = Written {
         body: sorter.body.out.text,
         registers,
         params,
         steps,
-        turns: 0,
+        turns,
         fold_edges: Vec::new(),
         shared_bytes: 0,
     };
