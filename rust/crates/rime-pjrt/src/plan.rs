@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::Error;
 use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
+use crate::exchange::Kind as ExchangeKind;
 use crate::number::Element;
 use crate::program::{Composite, Grouped, Literal, Node, Op, Origin, Program, RematState, Space, Value};
 
 /// Current memory plan report format version.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 /// Legacy cost-analysis key for inline base64 memory plan reports (still accepted by `rime.memory_plan`).
 pub const COST_ANALYSIS_KEY: &str = "rime.memory_plan";
@@ -423,9 +424,34 @@ const STEP_KINDS: [&str; 8] = [
 
 const TENSOR_KINDS: [&str; 4] = ["parameter", "output", "workspace", "temporary"];
 
+const COLLECTIVE_KINDS: [&str; 6] = [
+    "all_gather",
+    "reduce_scatter",
+    "all_reduce",
+    "all_to_all",
+    "ragged_all_to_all",
+    "collective_permute",
+];
+
 /// Resolves a step kind string against the canonical set emitted by [`Plan`].
 pub fn step_kind(name: &str) -> Option<&'static str> {
     STEP_KINDS.iter().copied().find(|&kind| kind == name)
+}
+
+/// Resolves a collective kind string against the canonical set emitted on exchange steps.
+pub fn collective_kind(name: &str) -> Option<&'static str> {
+    COLLECTIVE_KINDS.iter().copied().find(|&kind| kind == name)
+}
+
+fn exchange_collective(kind: &ExchangeKind) -> &'static str {
+    match kind {
+        ExchangeKind::AllGather { .. } => "all_gather",
+        ExchangeKind::ReduceScatter { .. } => "reduce_scatter",
+        ExchangeKind::AllReduce(_) => "all_reduce",
+        ExchangeKind::AllToAll { .. } => "all_to_all",
+        ExchangeKind::RaggedAllToAll => "ragged_all_to_all",
+        ExchangeKind::Permute(_) => "collective_permute",
+    }
 }
 
 /// Whether steps of `kind` consume their `reads` as data by default (excluding scheduling-only
@@ -598,6 +624,13 @@ pub struct Said {
     pub data_reads: Vec<usize>,
     pub fills: Vec<usize>,
     pub write_names: Vec<Option<String>>,
+    /// Collective operation name for `"exchange"` steps (`None` for non-exchange steps).
+    pub collective: Option<&'static str>,
+    /// Partition-ID device groups (XLA `replica_groups` sense) for `"exchange"` steps.
+    pub replica_groups: Vec<Vec<u32>>,
+    /// Whether this device exchange runs asynchronously with at least one data-independent
+    /// compute launch in the same CUDA graph segment.
+    pub overlaps_compute: bool,
 }
 
 impl Said {
@@ -634,11 +667,13 @@ pub struct Lifetime {
     pub complete: bool,
 }
 
-/// A loop: the steps that start and end it, and the tensors of its state that each turn writes a row of.
+/// A loop: the steps that start and end it, its static trip count where known, and the tensors of
+/// its state that each turn writes a row of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Looped {
     pub start: usize,
     pub end: usize,
+    pub trip_count: Option<u32>,
     pub stacked: Vec<usize>,
     pub stack_lifetimes: Vec<Lifetime>,
 }
@@ -662,8 +697,11 @@ pub fn parse_source(source: &str) -> Result<(String, u64), Error> {
 
 /// The plan of `compiled`.
 pub(crate) fn of(compiled: &Compiled) -> Plan {
+    let overlaps = crate::placement::exchange_overlaps(compiled);
+    let mut step_id = 0usize;
     let mut flat = Flattened::default();
-    flatten(compiled, &compiled.steps, &mut flat);
+    flatten(compiled, &compiled.steps, &overlaps, &mut step_id, &mut flat);
+    debug_assert_eq!(step_id, overlaps.len());
     // The lifetime of a backing allocation includes every read of its
     // views. Record intervals in the same traversal for all tensors.
     let mut kinds = vec![("temporary", None); compiled.tensors.len()];
@@ -786,9 +824,17 @@ fn occupants(
 
 /// Adds `steps` to `flat` in the order they run, a loop's turn between its start and its end: each loop to `loops`, and
 /// the tensors that only a kernel's launches use to `scratch`.
-fn flatten(compiled: &Compiled, steps: &[Step], flat: &mut Flattened) {
+fn flatten(
+    compiled: &Compiled,
+    steps: &[Step],
+    overlaps: &[bool],
+    step_id: &mut usize,
+    flat: &mut Flattened,
+) {
     let storage = |id| Tensor::root(&compiled.tensors, id);
     for step in steps {
+        let id = *step_id;
+        *step_id += 1;
         let (reads, writes) = (step.reads.clone(), step.writes.clone());
         let mut write_names = vec![None; writes.len()];
         for &(index, source) in &step.definitions {
@@ -798,6 +844,9 @@ fn flatten(compiled: &Compiled, steps: &[Step], flat: &mut Flattened) {
         }
         let mut fills = Vec::new();
         let mut data_reads = reads.clone();
+        let mut collective = None;
+        let mut replica_groups = Vec::new();
+        let mut overlaps_compute = false;
         let kind = match &step.action {
             Action::Launch(kernel) => {
                 flat.scratch.extend(&step.writes[step.writes.len() - kernel.scratch.len()..]);
@@ -817,25 +866,35 @@ fn flatten(compiled: &Compiled, steps: &[Step], flat: &mut Flattened) {
                 }
                 if matches!(kernel.name.as_str(), "loops" | "sort") { "kernel" } else { "library" }
             }
-            Action::Define(_) => "kernel",
+            Action::Define(_) | Action::Land { .. } => "kernel",
             Action::Copy => "copy",
             Action::Zero => {
                 fills.extend(writes.iter().copied().map(storage));
                 "copy"
             }
-            Action::Exchange(..) | Action::Peer(..) | Action::Land { .. } => "exchange",
+            Action::Exchange(what, _) | Action::Peer(what, _) => {
+                collective = Some(exchange_collective(&what.kind));
+                replica_groups = what.groups.clone();
+                overlaps_compute = overlaps[id];
+                "exchange"
+            }
             Action::Transfer { .. } => "transfer",
             Action::CustomCall(_) => "library",
             Action::Barrier => "barrier",
-            Action::Loop { steps, stacks, .. } => {
+            Action::Loop { until, steps, stacks, .. } => {
                 let start = flat.steps.len();
                 flat.steps.push(Said { kind: "loop_start", reads, ..Said::default() });
                 flat.definitions.push(Vec::new());
-                flatten(compiled, steps, flat);
+                flatten(compiled, steps, overlaps, step_id, flat);
                 let (stacked, complete) = stacks.iter().map(|s| (storage(s.tensor), s.complete)).unzip();
+                let trip_count = match until {
+                    Until::Count(n) => Some(*n),
+                    Until::Zero(_) | Until::Choice => None,
+                };
                 flat.loops.push(Looped {
                     start,
                     end: flat.steps.len(),
+                    trip_count,
                     stacked,
                     stack_lifetimes: Vec::new(),
                 });
@@ -851,7 +910,17 @@ fn flatten(compiled: &Compiled, steps: &[Step], flat: &mut Flattened) {
         let data = |&id: &usize| compiled.tensors[id].shape.bytes() != 0;
         data_reads.retain(data);
         fills.retain(data);
-        flat.steps.push(Said { kind, reads, writes, write_names, data_reads, fills });
+        flat.steps.push(Said {
+            kind,
+            reads,
+            writes,
+            write_names,
+            data_reads,
+            fills,
+            collective,
+            replica_groups,
+            overlaps_compute,
+        });
         flat.definitions.push(step.definitions.clone());
     }
 }
@@ -1058,6 +1127,19 @@ fn tensor_kind_tag(kind: &str) -> u8 {
         .expect("known memory plan tensor kind") as u8
 }
 
+fn collective_kind_tag(kind: Option<&str>) -> u8 {
+    match kind {
+        None => 0,
+        Some(name) => {
+            COLLECTIVE_KINDS
+                .iter()
+                .position(|&k| k == name)
+                .expect("known memory plan collective kind") as u8
+                + 1
+        }
+    }
+}
+
 /// Encodes `plan` as compact binary `RMPL` bytes (no base64).
 pub fn encode_report_bytes(plan: &Plan) -> Vec<u8> {
     let mut w = ReportWriter::new();
@@ -1074,6 +1156,15 @@ pub fn encode_report_bytes(plan: &Plan) -> Vec<u8> {
         for name in &step.write_names {
             w.put_opt_str(name.as_deref());
         }
+        w.put_u8(collective_kind_tag(step.collective));
+        w.put_usize(step.replica_groups.len());
+        for group in &step.replica_groups {
+            w.put_usize(group.len());
+            for &rank in group {
+                w.put_varint(u64::from(rank));
+            }
+        }
+        w.put_u8(u8::from(step.overlaps_compute));
     }
 
     w.put_usize(plan.tensors.len());
@@ -1114,6 +1205,13 @@ pub fn encode_report_bytes(plan: &Plan) -> Vec<u8> {
     for lp in &plan.loops {
         w.put_usize(lp.start);
         w.put_usize(lp.end);
+        match lp.trip_count {
+            None => w.put_u8(0),
+            Some(n) => {
+                w.put_u8(1);
+                w.put_varint(u64::from(n));
+            }
+        }
         w.put_usize_list(&lp.stacked);
         w.put_usize(lp.stack_lifetimes.len());
         for life in &lp.stack_lifetimes {
@@ -1189,7 +1287,42 @@ pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
         for _ in 0..n_names {
             write_names.push(r.read_opt_str()?);
         }
-        steps.push(Said { kind, reads, writes, data_reads, fills, write_names });
+        let collective = match r.read_u8()? {
+            0 => None,
+            tag => Some(*COLLECTIVE_KINDS.get(usize::from(tag - 1)).ok_or_else(|| {
+                Error::invalid(format!("unknown collective kind tag {tag} in memory plan report"))
+            })?),
+        };
+        let n_groups = r.read_usize()?;
+        if n_groups > r.rest.len() {
+            return Err(Error::invalid("replica_groups length exceeds remaining memory plan report bytes"));
+        }
+        let mut replica_groups = Vec::with_capacity(n_groups);
+        for _ in 0..n_groups {
+            let glen = r.read_usize()?;
+            if glen > r.rest.len() {
+                return Err(Error::invalid("replica group length exceeds remaining memory plan report bytes"));
+            }
+            let mut group = Vec::with_capacity(glen);
+            for _ in 0..glen {
+                let id = u32::try_from(r.read_varint()?)
+                    .map_err(|_| Error::invalid("partition id overflow in memory plan report"))?;
+                group.push(id);
+            }
+            replica_groups.push(group);
+        }
+        let overlaps_compute = r.read_bool()?;
+        steps.push(Said {
+            kind,
+            reads,
+            writes,
+            data_reads,
+            fills,
+            write_names,
+            collective,
+            replica_groups,
+            overlaps_compute,
+        });
     }
 
     let n_tensors = r.read_usize()?;
@@ -1261,6 +1394,14 @@ pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
     for _ in 0..n_loops {
         let start = r.read_usize()?;
         let end = r.read_usize()?;
+        let trip_count = if r.read_bool()? {
+            Some(
+                u32::try_from(r.read_varint()?)
+                    .map_err(|_| Error::invalid("trip_count overflow in memory plan report"))?,
+            )
+        } else {
+            None
+        };
         let stacked = r.read_usize_list()?;
         let n_sl = r.read_usize()?;
         if n_sl > r.rest.len() {
@@ -1270,7 +1411,7 @@ pub fn decode_report_bytes(raw: &[u8]) -> Result<Plan, Error> {
         for _ in 0..n_sl {
             stack_lifetimes.push(r.read_lifetime()?);
         }
-        loops.push(Looped { start, end, stacked, stack_lifetimes });
+        loops.push(Looped { start, end, trip_count, stacked, stack_lifetimes });
     }
 
     if !r.rest.is_empty() {
@@ -1334,6 +1475,33 @@ pub fn validate_plan(plan: &Plan) -> Result<(), Error> {
         {
             check_tensor(id, "step operand")?;
         }
+        if step.kind != "exchange" {
+            if step.collective.is_some() || !step.replica_groups.is_empty() || step.overlaps_compute {
+                return Err(Error::invalid(format!(
+                    "non-exchange step {si} ({}) cannot carry collective metadata",
+                    step.kind
+                )));
+            }
+        } else {
+            if let Some(c) = step.collective
+                && collective_kind(c).is_none()
+            {
+                return Err(Error::invalid(format!("unknown collective kind {c:?} on step {si}")));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for group in &step.replica_groups {
+                if group.is_empty() {
+                    return Err(Error::invalid(format!("step {si} has an empty replica_group")));
+                }
+                for &rank in group {
+                    if !seen.insert(rank) {
+                        return Err(Error::invalid(format!(
+                            "step {si} replica_groups repeats partition id {rank}"
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     for (ti, tensor) in plan.tensors.iter().enumerate() {
@@ -1386,12 +1554,24 @@ pub fn validate_plan(plan: &Plan) -> Result<(), Error> {
 pub fn json(plan: &Plan) -> String {
     let list = |items: Vec<String>| items.join(", ");
     let steps = plan.steps.iter().map(|step| {
-        let Said { kind, reads, writes, data_reads, fills, write_names } = step;
+        let Said {
+            kind,
+            reads,
+            writes,
+            data_reads,
+            fills,
+            write_names,
+            collective,
+            replica_groups,
+            overlaps_compute,
+        } = step;
         let name = step.name().map_or_else(|| "null".to_owned(), quoted);
         let names = list(write_names.iter().map(|n| n.as_deref().map_or_else(|| "null".to_owned(), quoted)).collect());
+        let collective = collective.map_or_else(|| "null".to_owned(), quoted);
         format!(
             "{{\"kind\": \"{kind}\", \"reads\": {reads:?}, \"writes\": {writes:?}, \
-             \"data_reads\": {data_reads:?}, \"fills\": {fills:?}, \"name\": {name}, \"write_names\": [{names}]}}"
+             \"data_reads\": {data_reads:?}, \"fills\": {fills:?}, \"name\": {name}, \"write_names\": [{names}], \
+             \"collective\": {collective}, \"replica_groups\": {replica_groups:?}, \"overlaps_compute\": {overlaps_compute}}}"
         )
     });
     let lifetimes = |all: &[Lifetime]| {
@@ -1423,9 +1603,10 @@ pub fn json(plan: &Plan) -> String {
             lifetimes(spans),
         )
     });
-    let loops = plan.loops.iter().map(|Looped { start, end, stacked, stack_lifetimes }| {
+    let loops = plan.loops.iter().map(|Looped { start, end, trip_count, stacked, stack_lifetimes }| {
+        let trip = trip_count.map_or_else(|| "null".to_owned(), |n| n.to_string());
         format!(
-            "{{\"start\": {start}, \"end\": {end}, \"stacked\": {stacked:?}, \"stack_lifetimes\": [{}]}}",
+            "{{\"start\": {start}, \"end\": {end}, \"trip_count\": {trip}, \"stacked\": {stacked:?}, \"stack_lifetimes\": [{}]}}",
             lifetimes(stack_lifetimes)
         )
     });
@@ -1488,6 +1669,11 @@ fn xla_name(element: Element) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile::{Target, compile};
+    use crate::exchange::Exchange;
+    use crate::fuse::tests::Maker;
+    use crate::options::Options;
+    use crate::program::{Binary, Compare, Dot, Unary};
 
     #[test]
     fn report_codec_round_trips_empty_and_rich_plans_and_rejects_bad_format() {
@@ -1502,7 +1688,7 @@ mod tests {
         assert_eq!(decode_report(&empty_enc).unwrap(), empty);
         assert_eq!(
             json(&empty),
-            r#"{"format": 1, "temporary_bytes": 0, "steps": [], "tensors": [], "loops": []}"#
+            format!("{{\"format\": {FORMAT}, \"temporary_bytes\": 0, \"steps\": [], \"tensors\": [], \"loops\": []}}")
         );
 
         let origin = Origin {
@@ -1510,7 +1696,7 @@ mod tests {
             source: Some(("model.py".into(), 42)),
             names: vec!["residual".into(), "attn".into()],
         };
-        let life = Lifetime { storage: 2, first: 0, last: 3, origin: origin.clone(), complete: true };
+        let life = Lifetime { storage: 2, first: 0, last: 4, origin: origin.clone(), complete: true };
         let rich = Plan {
             format: FORMAT,
             temporary_bytes: 65536,
@@ -1522,6 +1708,7 @@ mod tests {
                     data_reads: vec![],
                     fills: vec![],
                     write_names: vec![],
+                    ..Said::default()
                 },
                 Said {
                     kind: "library",
@@ -1530,6 +1717,18 @@ mod tests {
                     data_reads: vec![0],
                     fills: vec![1],
                     write_names: vec![Some("jit(step)/scan/dot".into())],
+                    ..Said::default()
+                },
+                Said {
+                    kind: "exchange",
+                    reads: vec![2],
+                    writes: vec![2],
+                    data_reads: vec![2],
+                    fills: vec![],
+                    write_names: vec![None],
+                    collective: Some("all_reduce"),
+                    replica_groups: vec![vec![0, 1], vec![2, 3]],
+                    overlaps_compute: true,
                 },
                 Said {
                     kind: "loop_end",
@@ -1538,6 +1737,7 @@ mod tests {
                     data_reads: vec![],
                     fills: vec![],
                     write_names: vec![None],
+                    ..Said::default()
                 },
                 Said {
                     kind: "kernel",
@@ -1546,6 +1746,7 @@ mod tests {
                     data_reads: vec![2],
                     fills: vec![],
                     write_names: vec![Some("jit(step)/out".into())],
+                    ..Said::default()
                 },
             ],
             tensors: vec![
@@ -1571,7 +1772,7 @@ mod tests {
                     dtype: "bf16".into(),
                     kind: "output",
                     number: Some(0),
-                    used: Some((1, 3)),
+                    used: Some((1, 4)),
                     origin: Origin::default(),
                     lifetimes: vec![],
                 },
@@ -1584,12 +1785,18 @@ mod tests {
                     dtype: "bf16".into(),
                     kind: "temporary",
                     number: None,
-                    used: Some((0, 3)),
+                    used: Some((0, 4)),
                     origin: origin.clone(),
                     lifetimes: vec![life.clone()],
                 },
             ],
-            loops: vec![Looped { start: 0, end: 2, stacked: vec![2], stack_lifetimes: vec![life] }],
+            loops: vec![Looped {
+                start: 0,
+                end: 3,
+                trip_count: Some(8),
+                stacked: vec![2],
+                stack_lifetimes: vec![life],
+            }],
         };
         let encoded = encode_report(&rich);
         let decoded = decode_report(&encoded).unwrap();
@@ -1602,7 +1809,7 @@ mod tests {
         let err = decode_report(&encode_report(&wrong_fmt)).unwrap_err();
         assert!(err.message.contains("unsupported memory plan report format"), "got: {}", err.message);
 
-        // Structurally invalid references, intervals, paired lengths, and loop markers are refused.
+        // Structurally invalid references, intervals, paired lengths, loop markers, and collective metadata are refused.
         let mut bad_tensor_ref = rich.clone();
         bad_tensor_ref.steps[1].reads.push(99);
         assert!(decode_report(&encode_report(&bad_tensor_ref)).is_err());
@@ -1612,11 +1819,11 @@ mod tests {
         assert!(decode_report(&encode_report(&bad_storage)).is_err());
 
         let mut bad_interval = rich.clone();
-        bad_interval.tensors[2].used = Some((3, 1));
+        bad_interval.tensors[2].used = Some((4, 1));
         assert!(decode_report(&encode_report(&bad_interval)).is_err());
 
         let mut bad_step_oob = rich.clone();
-        bad_step_oob.tensors[2].lifetimes[0].last = 4;
+        bad_step_oob.tensors[2].lifetimes[0].last = 5;
         assert!(decode_report(&encode_report(&bad_step_oob)).is_err());
 
         let mut bad_write_names = rich.clone();
@@ -1624,18 +1831,34 @@ mod tests {
         assert!(decode_report(&encode_report(&bad_write_names)).is_err());
 
         let mut bad_loop_marker = rich.clone();
-        bad_loop_marker.loops[0].end = 3;
+        bad_loop_marker.loops[0].end = 4;
         assert!(decode_report(&encode_report(&bad_loop_marker)).is_err());
 
         let mut bad_loop_pair = rich.clone();
         bad_loop_pair.loops[0].stack_lifetimes.clear();
         assert!(decode_report(&encode_report(&bad_loop_pair)).is_err());
 
+        let mut bad_non_exchange_coll = rich.clone();
+        bad_non_exchange_coll.steps[1].collective = Some("all_gather");
+        assert!(validate_plan(&bad_non_exchange_coll).is_err());
+
+        let mut bad_non_exchange_overlap = rich.clone();
+        bad_non_exchange_overlap.steps[1].overlaps_compute = true;
+        assert!(validate_plan(&bad_non_exchange_overlap).is_err());
+
+        let mut bad_empty_group = rich.clone();
+        bad_empty_group.steps[2].replica_groups.push(Vec::new());
+        assert!(validate_plan(&bad_empty_group).is_err());
+
+        let mut bad_dup_rank = rich.clone();
+        bad_dup_rank.steps[2].replica_groups = vec![vec![0, 1], vec![1, 2]];
+        assert!(validate_plan(&bad_dup_rank).is_err());
+
         // Truncated / non-base64 / bad-magic payloads are refused.
         assert!(decode_report("not!base64").is_err());
         assert!(decode_report(&rime_xla::compile::encode_base64_standard(b"BAD!1234")).is_err());
 
-        // `parse_source` / `step_kind` / `tensor_kind` / `validate_plan` format gate.
+        // `parse_source` / `step_kind` / `collective_kind` / `tensor_kind` / `validate_plan` format gate.
         for (file, line) in [("dir/file.py", 42), ("C:\\a\\b.py", 7), ("", 42)] {
             let origin = Origin { name: None, source: Some((file.into(), line)), names: Vec::new() };
             let formatted = format_source(&origin).unwrap();
@@ -1645,10 +1868,293 @@ mod tests {
         assert!(parse_source("file.py:abc").is_err());
         assert_eq!(step_kind("loop_start"), Some("loop_start"));
         assert_eq!(step_kind("unknown"), None);
+        assert_eq!(collective_kind("all_gather"), Some("all_gather"));
+        assert_eq!(collective_kind("ragged_all_to_all"), Some("ragged_all_to_all"));
+        assert_eq!(collective_kind("unknown"), None);
         assert!(!step_reads_data("barrier") && !step_reads_data("loop_start") && !step_reads_data("loop_end"));
         assert!(step_reads_data("kernel"));
         assert_eq!(tensor_kind("temporary"), Some("temporary"));
         assert_eq!(tensor_kind("unknown"), None);
         assert!(validate_plan(&wrong_fmt).is_err());
+    }
+
+    #[test]
+    fn multi_device_plan_exposes_collectives_groups_overlap_and_loop_trip_counts() {
+        let dev4 = Target::cuda_offline("h100", &[("num_devices".into(), crate::Value::Integer(4))])
+            .expect("offline 4xH100 target");
+        let dev2_nvlink = Target::cuda_offline("h100", &[("num_devices".into(), crate::Value::Integer(2))])
+            .expect("offline 2xH100 target");
+        let dev2_remote = Target::cuda_offline(
+            "h100",
+            &[("num_devices".into(), crate::Value::Integer(2)), ("peers".into(), crate::Value::Bool(false))],
+        )
+        .expect("offline 2xH100 cross-node target");
+        let host4 = Target { devices: vec![0, 1, 2, 3], ..Target::default() };
+        let dot2 = Dot { lhs_contract: vec![1], rhs_contract: vec![0], lhs_batch: vec![], rhs_batch: vec![] };
+
+        let build_spmd = |seed: u64,
+                          n: u32,
+                          in_shapes: &[(Element, &[u64])],
+                          fill: &dyn Fn(&mut Maker, &[Value]) -> Vec<Value>|
+         -> Program {
+            let mut m = Maker::new(seed);
+            let params: Vec<Value> = in_shapes.iter().map(|&(e, d)| m.param(e, d)).collect();
+            let outs = fill(&mut m, &params);
+            let mut prog = m.returns(&outs);
+            prog.partitions = n;
+            prog
+        };
+
+        // 1. Overlapped AllGather (4 devices, groups [[0, 1], [2, 3]]) beside an independent GEMM
+        //    launch on `y @ w`: CUDA reports `overlaps_compute = true`; Host reports `false`.
+        let prog_overlap = build_spmd(
+            213281,
+            4,
+            &[(Element::F32, &[4, 8]), (Element::F32, &[32, 32]), (Element::F32, &[32, 32])],
+            &|m, args| {
+                let ag = m.op(
+                    0,
+                    Op::Exchange(Exchange { kind: ExchangeKind::AllGather { dim: 0 }, groups: vec![vec![0, 1], vec![2, 3]] }),
+                    &[args[0]],
+                    (Element::F32, &[8, 8]),
+                );
+                let y_dot = m.op(0, Op::Dot(dot2.clone()), &[args[1], args[2]], (Element::F32, &[32, 32]));
+                let ag_out = m.op(0, Op::Unary(Unary::Exp), &[ag], (Element::F32, &[8, 8]));
+                vec![ag_out, y_dot]
+            },
+        );
+        let opts4 = Options { partitions: 4, ..Options::default() };
+        let plan_ov_dev = of(&compile(prog_overlap.clone(), &opts4, &dev4).expect("compile overlapped 4xH100"));
+        assert_eq!(decode_report(&encode_report(&plan_ov_dev)).unwrap(), plan_ov_dev);
+        let ag_dev = plan_ov_dev
+            .steps
+            .iter()
+            .find(|s| s.kind == "exchange")
+            .expect("overlapped plan must contain exchange step");
+        assert_eq!(ag_dev.collective, Some("all_gather"));
+        assert_eq!(ag_dev.replica_groups, vec![vec![0, 1], vec![2, 3]]);
+        assert!(ag_dev.overlaps_compute, "AllGather beside independent GEMM must report overlaps_compute=true");
+
+        let plan_ov_host = of(&compile(prog_overlap, &opts4, &host4).expect("compile overlapped Host"));
+        let ag_host = plan_ov_host.steps.iter().find(|s| s.kind == "exchange").expect("host exchange");
+        assert_eq!(ag_host.collective, Some("all_gather"));
+        assert_eq!(ag_host.replica_groups, vec![vec![0, 1], vec![2, 3]]);
+        assert!(!ag_host.overlaps_compute, "Host backend must report overlaps_compute=false");
+
+        // 2. Serialized Launch -> AllReduce([[0, 2], [1, 3]]) -> Launch: `overlaps_compute = false`.
+        let prog_serial = build_spmd(213282, 4, &[(Element::F32, &[8, 8])], &|m, args| {
+            let pre = m.op(0, Op::Unary(Unary::Exp), &[args[0]], (Element::F32, &[8, 8]));
+            let ar = m.op(
+                0,
+                Op::Exchange(Exchange { kind: ExchangeKind::AllReduce(Binary::Add), groups: vec![vec![0, 2], vec![1, 3]] }),
+                &[pre],
+                (Element::F32, &[8, 8]),
+            );
+            let post = m.op(0, Op::Binary(Binary::Multiply), &[ar, ar], (Element::F32, &[8, 8]));
+            vec![post]
+        });
+        let plan_ser = of(&compile(prog_serial, &opts4, &dev4).expect("compile serialized 4xH100"));
+        let ar_step = plan_ser.steps.iter().find(|s| s.kind == "exchange").expect("serialized exchange");
+        assert_eq!(ar_step.collective, Some("all_reduce"));
+        assert_eq!(ar_step.replica_groups, vec![vec![0, 2], vec![1, 3]]);
+        assert!(!ar_step.overlaps_compute, "strictly serialized AllReduce must report overlaps_compute=false");
+
+        // 3. Remaining collective kinds on 2xH100: reduce_scatter, all_to_all, collective_permute,
+        //    NVLink ragged_all_to_all, and cross-node ragged_all_to_all (all_gather + all_to_all + local kernel).
+        let opts2 = Options { partitions: 2, ..Options::default() };
+        let prog_multi_coll = build_spmd(213283, 2, &[(Element::F32, &[4, 8])], &|m, args| {
+            let rs = m.op(
+                0,
+                Op::Exchange(Exchange {
+                    kind: ExchangeKind::ReduceScatter { by: Binary::Add, dim: 0 },
+                    groups: vec![vec![0, 1]],
+                }),
+                &[args[0]],
+                (Element::F32, &[2, 8]),
+            );
+            let a2a = m.op(
+                0,
+                Op::Exchange(Exchange {
+                    kind: ExchangeKind::AllToAll { split: 1, concat: 0 },
+                    groups: vec![vec![0, 1]],
+                }),
+                &[rs],
+                (Element::F32, &[4, 4]),
+            );
+            let cp = m.op(
+                0,
+                Op::Exchange(Exchange {
+                    kind: ExchangeKind::Permute(vec![(0, 1), (1, 0)]),
+                    groups: vec![vec![0, 1]],
+                }),
+                &[a2a],
+                (Element::F32, &[4, 4]),
+            );
+            let out = m.op(0, Op::Reshape, &[cp], (Element::F32, &[2, 8]));
+            vec![out]
+        });
+        let plan_multi = of(&compile(prog_multi_coll, &opts2, &dev2_nvlink).expect("compile multi-collective"));
+        let colls: Vec<(&str, Vec<Vec<u32>>)> = plan_multi
+            .steps
+            .iter()
+            .filter(|s| s.kind == "exchange")
+            .map(|s| (s.collective.expect("every exchange carries collective"), s.replica_groups.clone()))
+            .collect();
+        assert_eq!(
+            colls,
+            vec![
+                ("reduce_scatter", vec![vec![0, 1]]),
+                ("all_to_all", vec![vec![0, 1]]),
+                ("collective_permute", vec![vec![0, 1]]),
+            ]
+        );
+
+        let prog_ragged = build_spmd(
+            213284,
+            2,
+            &[
+                (Element::S32, &[4, 4]),
+                (Element::S32, &[4, 4]),
+                (Element::S32, &[2]),
+                (Element::S32, &[2]),
+                (Element::S32, &[2]),
+                (Element::S32, &[2]),
+            ],
+            &|m, args| {
+                let r = m.op(
+                    0,
+                    Op::Exchange(Exchange { kind: ExchangeKind::RaggedAllToAll, groups: vec![vec![0, 1]] }),
+                    args,
+                    (Element::S32, &[4, 4]),
+                );
+                vec![r]
+            },
+        );
+        let plan_rag_nvlink = of(&compile(prog_ragged.clone(), &opts2, &dev2_nvlink).expect("compile NVLink ragged"));
+        let rag_nv_colls: Vec<Option<&str>> = plan_rag_nvlink
+            .steps
+            .iter()
+            .filter(|s| s.kind == "exchange")
+            .map(|s| s.collective)
+            .collect();
+        assert_eq!(rag_nv_colls, vec![Some("ragged_all_to_all")]);
+
+        let plan_rag_remote = of(&compile(prog_ragged, &opts2, &dev2_remote).expect("compile cross-node ragged"));
+        let mut rag_rem_colls: Vec<Option<&str>> = plan_rag_remote
+            .steps
+            .iter()
+            .filter(|s| s.kind == "exchange")
+            .map(|s| s.collective)
+            .collect();
+        rag_rem_colls.sort();
+        assert_eq!(rag_rem_colls, vec![Some("all_gather"), Some("all_to_all")]);
+        assert!(
+            plan_rag_remote.steps.iter().any(|s| s.kind == "kernel"),
+            "cross-node Action::Land must emit as local kernel step, not untyped exchange"
+        );
+
+        let add_while = |m: &mut Maker,
+                         state: &[Value],
+                         limit: Result<i64, Value>,
+                         step_body: &dyn Fn(&mut Maker, usize, &[Value]) -> Vec<Value>|
+         -> Vec<Value> {
+            let cond = m.body(state);
+            let ci = m.program.bodies[cond].args[0];
+            let lim = match limit {
+                Ok(n) => m.splat(cond, Element::S32, &[], n),
+                Err(v) => v,
+            };
+            let more = m.op(cond, Op::Compare(Compare::Lt), &[ci, lim], (Element::Pred, &[]));
+            m.program.bodies[cond].results = vec![more];
+            let turn = m.body(state);
+            let args = m.program.bodies[turn].args.clone();
+            let one = m.splat(turn, Element::S32, &[], 1);
+            let ni = m.op(turn, Op::Binary(Binary::Add), &[args[0], one], (Element::S32, &[]));
+            let mut next = vec![ni];
+            next.extend(step_body(m, turn, &args[1..]));
+            m.program.bodies[turn].results = next;
+            let outs: Vec<Value> = state.iter().map(|&v| m.like(v)).collect();
+            m.node(0, Op::While { condition: cond, body: turn }, state, outs.clone());
+            outs
+        };
+
+        // 4. Loop trip_count + nested child-frame overlap: static counted `While` (`Some(4)`)
+        //    containing an overlapped AllGather beside independent compute, dynamic `While` (`None`),
+        //    and `Case` (`None`).
+        let prog_loop_ov = build_spmd(
+            213285,
+            2,
+            &[(Element::F32, &[4, 8]), (Element::F32, &[32, 32]), (Element::F32, &[32, 32])],
+            &|m, args| {
+                let i0 = m.splat(0, Element::S32, &[], 0);
+                let w = args[2];
+                let outs = add_while(m, &[i0, args[0], args[1]], Ok(4), &|m, turn, st| {
+                    let ag = m.op(
+                        turn,
+                        Op::Exchange(Exchange { kind: ExchangeKind::AllGather { dim: 0 }, groups: vec![vec![0, 1]] }),
+                        &[st[0]],
+                        (Element::F32, &[8, 8]),
+                    );
+                    let ny = m.op(turn, Op::Dot(dot2.clone()), &[st[1], w], (Element::F32, &[32, 32]));
+                    let ag_exp = m.op(turn, Op::Unary(Unary::Exp), &[ag], (Element::F32, &[8, 8]));
+                    let nx = m.op(
+                        turn,
+                        Op::Slice { start: vec![0, 0], limit: vec![4, 8], stride: vec![1, 1] },
+                        &[ag_exp],
+                        (Element::F32, &[4, 8]),
+                    );
+                    vec![nx, ny]
+                });
+                vec![outs[1], outs[2]]
+            },
+        );
+        let plan_counted = of(&compile(prog_loop_ov, &opts2, &dev2_nvlink).expect("compile counted overlapped while"));
+        assert_eq!(decode_report(&encode_report(&plan_counted)).unwrap(), plan_counted);
+        assert!(
+            plan_counted.loops.iter().any(|l| l.trip_count == Some(4)),
+            "counted 4-trip while loop must expose trip_count=Some(4), got {:?}",
+            plan_counted.loops
+        );
+        let inner_ag = plan_counted
+            .steps
+            .iter()
+            .find(|s| s.kind == "exchange")
+            .expect("counted loop must contain AllGather");
+        assert_eq!(inner_ag.collective, Some("all_gather"));
+        assert!(inner_ag.overlaps_compute, "in-loop AllGather beside independent GEMM must report overlaps_compute=true");
+
+        let dev1 = Target::cuda_offline("h100", &[]).expect("offline 1xH100");
+        let opts1 = Options::default();
+        let mut md = Maker::new(213286);
+        let x = md.param(Element::F32, &[16]);
+        let lim_param = md.param(Element::S32, &[]);
+        let i0 = md.splat(0, Element::S32, &[], 0);
+        let d_outs = add_while(&mut md, &[i0, x], Err(lim_param), &|m, turn, st| {
+            vec![m.op(turn, Op::Unary(Unary::Exp), &[st[0]], (Element::F32, &[16]))]
+        });
+        let plan_dynamic = of(&compile(md.returns(&[d_outs[1]]), &opts1, &dev1).expect("compile dynamic while"));
+        assert_eq!(decode_report(&encode_report(&plan_dynamic)).unwrap(), plan_dynamic);
+        assert!(
+            !plan_dynamic.loops.is_empty() && plan_dynamic.loops.iter().all(|l| l.trip_count.is_none()),
+            "dynamic while loop must expose trip_count=None, got {:?}",
+            plan_dynamic.loops
+        );
+
+        let mut mc = Maker::new(213287);
+        let idx = mc.param(Element::S32, &[]);
+        let x = mc.param(Element::F32, &[16]);
+        let b0 = mc.body(&[]);
+        let y0 = mc.op(b0, Op::Unary(Unary::Exp), &[x], (Element::F32, &[16]));
+        mc.program.bodies[b0].results = vec![y0];
+        let b1 = mc.body(&[]);
+        let y1 = mc.op(b1, Op::Unary(Unary::Negate), &[x], (Element::F32, &[16]));
+        mc.program.bodies[b1].results = vec![y1];
+        let chosen = mc.op(0, Op::Case { bodies: vec![b0, b1] }, &[idx], (Element::F32, &[16]));
+        let plan_case = of(&compile(mc.returns(&[chosen]), &opts1, &dev1).expect("compile case"));
+        assert!(
+            !plan_case.loops.is_empty() && plan_case.loops.iter().all(|l| l.trip_count.is_none()),
+            "conditional Case arms must expose trip_count=None, got {:?}",
+            plan_case.loops
+        );
     }
 }

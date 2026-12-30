@@ -487,7 +487,18 @@ def test_memory_plan_from_records_validates_and_matches_schema():
         "steps": [
             {"kind": "loop_start", "reads": [0], "writes": [], "fills": [], "name": None, "write_names": []},
             {"kind": "kernel", "reads": [0], "writes": [1], "data_reads": [0], "fills": [], "name": "jit(step)/remat/dot", "write_names": ["jit(step)/remat/dot"]},
-            {"kind": "transfer", "reads": [1], "writes": [2], "data_reads": [1], "fills": [], "name": None, "write_names": [None]},
+            {
+                "kind": "exchange",
+                "reads": [1],
+                "writes": [2],
+                "data_reads": [1],
+                "fills": [],
+                "name": None,
+                "write_names": [None],
+                "collective": "all_gather",
+                "replica_groups": [[0, 1], [2, 3]],
+                "overlaps_compute": True,
+            },
             {"kind": "loop_end", "reads": [], "writes": [2], "fills": [], "name": None, "write_names": [None]},
         ],
         "tensors": [
@@ -554,6 +565,7 @@ def test_memory_plan_from_records_validates_and_matches_schema():
             {
                 "start": 0,
                 "end": 3,
+                "trip_count": 6,
                 "stacked": [2],
                 "stack_lifetimes": [
                     {
@@ -579,10 +591,18 @@ def test_memory_plan_from_records_validates_and_matches_schema():
     assert plan.steps[1].kind == "kernel"
     assert plan.steps[1].name == "jit(step)/remat/dot"
     assert plan.steps[1].write_names == ("jit(step)/remat/dot",)
+    assert plan.steps[1].collective is None
+    assert plan.steps[1].replica_groups == ()
+    assert plan.steps[1].overlaps_compute is False
+    assert plan.steps[2].kind == "exchange"
+    assert plan.steps[2].collective == "all_gather"
+    assert plan.steps[2].replica_groups == ((0, 1), (2, 3))
+    assert plan.steps[2].overlaps_compute is True
     assert plan.tensors[1].in_workspace is True
     assert plan.tensors[1].lifetimes[0].source == "model.py:88"
     assert plan.tensors[1].lifetimes[0].names == ("act",)
     assert plan.tensors[2].memory_space == "pinned_host"
+    assert plan.loops[0].trip_count == 6
     assert plan.loops[0].stacked == (2,)
     assert plan.loops[0].stack_lifetimes[0].complete is True
     assert plan.loops[0].stack_lifetimes[0].source == "scan.py:5"
@@ -606,6 +626,14 @@ def test_memory_plan_from_records_validates_and_matches_schema():
         {"steps": [{"kind": "kernel", "writes": [], "name": "orphan"}]},
         {"steps": [{"kind": "kernel", "writes": [0], "name": "a", "write_names": ["b"]}], "tensors": [{"bytes": 4, "dtype": "f32", "kind": "temporary"}]},
         {"steps": [{"kind": "kernel"}, {"kind": "kernel"}], "loops": [{"start": 0, "end": 1}]},
+        {"steps": [{"kind": "kernel", "collective": "all_gather"}]},
+        {"steps": [{"kind": "kernel", "replica_groups": [[0, 1]]}]},
+        {"steps": [{"kind": "kernel", "overlaps_compute": True}]},
+        {"steps": [{"kind": "exchange", "collective": "not_a_collective"}]},
+        {"steps": [{"kind": "exchange", "replica_groups": [[]]}]},
+        {"steps": [{"kind": "exchange", "replica_groups": [[0, 1], [1, 2]]}]},
+        {"steps": [{"kind": "exchange", "overlaps_compute": 1}]},
+        {"steps": [{"kind": "loop_start"}, {"kind": "loop_end"}], "loops": [{"start": 0, "end": 1, "trip_count": True}]},
     ]:
         with pytest.raises(ValueError):
             rime.MemoryPlan.from_records(bad)
