@@ -482,8 +482,11 @@ pub(crate) struct RegisteredPlan(Arc<LivePlan>);
 
 impl RegisteredPlan {
     pub(crate) fn register(compiled: Arc<Compiled>) -> Self {
+        // Include the registry's process-unique static address so distinct loaded PJRT DSOs never
+        // collide on `p{registry:x}-{seq}:{fingerprint}` even when both compile identical-fingerprint modules.
+        let registry = (&raw const LIVE_PLANS).addr();
         let seq = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
-        let id = format!("p{seq}:{}", compiled.fingerprint);
+        let id = format!("p{registry:x}-{seq}:{}", compiled.fingerprint);
         let fp = compiled.fingerprint.clone();
         let entry = Arc::new(LivePlan { id: id.clone(), compiled, encoded: OnceLock::new() });
         let weak = Arc::downgrade(&entry);
@@ -517,25 +520,59 @@ impl Drop for RegisteredPlan {
     }
 }
 
+/// Outcome of looking up a live executable's memory plan by unique plan ID or fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LivePlanLookup {
+    /// No live executable in this registry matches the key.
+    Missing,
+    /// Exactly one live executable matches the key; carries its compact binary `RMPL` bytes.
+    Unique(Vec<u8>),
+    /// Two or more live executables in this registry share this fingerprint.
+    Ambiguous,
+}
+
+/// Looks up the compact binary `RMPL` memory plan bytes for a live compiled, cache-hit
+/// deserialized, or compile-only executable by its unique executable-specific `rime.memory_plan_id`
+/// or by its `compiled.fingerprint`, preserving local fingerprint ambiguity as
+/// [`LivePlanLookup::Ambiguous`] so multi-DSO callers never mistake an ambiguous registry for
+/// missing and return a sibling DSO's plan.
+pub fn lookup_live_plan_bytes(key: &str) -> LivePlanLookup {
+    let found = {
+        let guard = LIVE_PLANS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(plans) = guard.as_ref() else {
+            return LivePlanLookup::Missing;
+        };
+        if let Some(entry) = plans.by_id.get(key).and_then(Weak::upgrade) {
+            Some(entry)
+        } else {
+            let Some(entries) = plans.by_fingerprint.get(key) else {
+                return LivePlanLookup::Missing;
+            };
+            let mut matches = entries.iter().filter_map(Weak::upgrade);
+            let Some(first) = matches.next() else {
+                return LivePlanLookup::Missing;
+            };
+            if matches.next().is_some() {
+                return LivePlanLookup::Ambiguous;
+            }
+            Some(first)
+        }
+    };
+    match found {
+        Some(entry) => LivePlanLookup::Unique(entry.bytes().to_vec()),
+        None => LivePlanLookup::Missing,
+    }
+}
+
 /// Returns the compact binary `RMPL` memory plan bytes for a live compiled, cache-hit
 /// deserialized, or compile-only executable identified either by its unique executable-specific
 /// `rime.memory_plan_id` or (when unambiguous: exactly one live executable matches) by its
 /// `compiled.fingerprint`, computing the plan lazily on first request.
 pub fn live_plan_bytes(key: &str) -> Option<Vec<u8>> {
-    let found = {
-        let guard = LIVE_PLANS.lock().unwrap_or_else(PoisonError::into_inner);
-        let plans = guard.as_ref()?;
-        if let Some(entry) = plans.by_id.get(key).and_then(Weak::upgrade) {
-            Some(entry)
-        } else {
-            let mut matches = plans.by_fingerprint.get(key)?.iter().filter_map(Weak::upgrade);
-            let first = matches.next()?;
-            // Ambiguous fingerprint across multiple live executables: return `None` so callers
-            // fall through to `cost_analysis()["rime.memory_plan_id"]` for the exact executable.
-            matches.next().is_none().then_some(first)
-        }
-    };
-    found.map(|entry| entry.bytes().to_vec())
+    match lookup_live_plan_bytes(key) {
+        LivePlanLookup::Unique(bytes) => Some(bytes),
+        LivePlanLookup::Missing | LivePlanLookup::Ambiguous => None,
+    }
 }
 
 /// What a program holds of memory and when.

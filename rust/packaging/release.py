@@ -183,6 +183,7 @@ _FORBIDDEN_CUDA_NEEDED_PREFIXES = ("libcuda", "libcudart", "libnccl", "libnvidia
 _PJRT_CUDA_REQUIRED_SYMBOLS = frozenset(
     {
         "GetPjrtApi",
+        "rime_pjrt_memory_plan_lookup",
         "rime_pjrt_memory_plan_bytes",
         "rime_pjrt_free_memory_plan_bytes",
     }
