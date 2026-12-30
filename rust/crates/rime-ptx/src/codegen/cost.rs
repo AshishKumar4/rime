@@ -5432,15 +5432,20 @@ fn forward_most_tiles(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) ->
     }
 }
 
-/// Register-file residency cap for Hopper `setmaxnreg` warp-specialized attention CTAs
-/// (`1` producer WG + `total_wgs - 1` consumer WGs consuming `128 * (prod + (total_wgs - 1) * cons)` regs/CTA).
+/// Total 32-bit registers consumed by one Hopper `setmaxnreg` warp-specialized CTA
+/// (`1` producer WG + `total_wgs - 1` consumer WGs, clamped to `[2, 8]` WGs).
+pub(crate) fn hopper_setmaxnreg_cta_regs(total_wgs: u32) -> u64 {
+    let n_wgs = total_wgs.clamp(2, 8);
+    let (prod_r, cons_r) = crate::codegen::ir::hopper_setmaxnreg_budgets(n_wgs, 1);
+    128u64 * (u64::from(prod_r) + u64::from(n_wgs - 1) * u64::from(cons_r))
+}
+
+/// Register-file residency cap for Hopper `setmaxnreg` warp-specialized attention CTAs.
 fn hopper_setmaxnreg_resident_cap(facts: &NvidiaTargetFacts, threads: u32) -> u32 {
     if !matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) {
         return u32::MAX;
     }
-    let total_wgs = (threads / 128).max(2);
-    let (prod_r, cons_r) = crate::codegen::ir::hopper_setmaxnreg_budgets(total_wgs, 1);
-    let cta_regs = 128u64 * (u64::from(prod_r) + u64::from(total_wgs - 1) * u64::from(cons_r));
+    let cta_regs = hopper_setmaxnreg_cta_regs(threads / 128);
     u64::from(facts.block_registers)
         .checked_div(cta_regs)
         .map_or(1, |v| v.min(u64::from(u32::MAX)) as u32)
@@ -6642,8 +6647,18 @@ fn backward_attention_work_with_grid_waves(
             ),
             _ => 1,
         });
-        work.shared_bytes = split_ctas * walked * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
+        // Hopper `q_split` (`block_q == 128`) splits query rows across its 2 consumer WGs so each WG reads
+        // only its half of `Q`/`dO` during `S`/`dP` (`1.0 + 0.5` vs `2.0` for `kv_split` where both WGs read all rows).
+        let stage_readers = if plan.family == NvidiaIsaFamily::HopperWgmmaTma && plan.block_q == 128 {
+            1.5
+        } else {
+            consumers
+        };
+        work.shared_bytes = split_ctas * walked * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + stage_readers * stage_bytes) * active_heads
             + held_bytes * gqa_split_f;
+        if plan.family == NvidiaIsaFamily::HopperWgmmaTma {
+            work.control = 2.0 * split_ctas * walked * f64::from(plan.threads_per_block) * active_heads;
+        }
     }
     work.kernels = 1.0;
     let mmas_per_step = 2.0

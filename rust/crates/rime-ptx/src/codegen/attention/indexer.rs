@@ -731,11 +731,7 @@ fn indexer_cta_resident(lay: IndexerLayout, facts: &NvidiaTargetFacts) -> u32 {
             let live_regs = (base_regs + dot_regs + sum_regs).min(facts.thread_registers);
             u64::from(lay.threads).saturating_mul(u64::from(live_regs))
         }
-        IndexerBackend::HopperWgmma => {
-            let consumers = lay.block_m / 64;
-            let (prod_r, cons_r) = hopper_setmaxnreg_budgets(1 + consumers, 1);
-            128u64 * (u64::from(prod_r) + u64::from(consumers) * u64::from(cons_r))
-        }
+        IndexerBackend::HopperWgmma => cost::hopper_setmaxnreg_cta_regs(1 + lay.block_m / 64),
         IndexerBackend::BlackwellTcgen05 => {
             let (prod_r, cons_r) = blackwell_setmaxnreg_budgets(lay.block_k);
             128u64 * (u64::from(prod_r) + u64::from(cons_r))

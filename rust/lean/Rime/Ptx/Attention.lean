@@ -2076,13 +2076,16 @@ private theorem warpgroups_hold_spec (is_hopper is_bwd wide narrow_d64 : Bool) (
     · cases is_bwd
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         intro _; exact Or.inl ⟨by decide, fun h _ => nomatch h⟩
-      · cases dtype <;> cases wide <;>
-          simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        all_goals intro h
-        all_goals first
-          | exact absurd h (by decide)
-          | exact Or.inl ⟨by decide, fun _ hw => nomatch hw⟩
-          | exact Or.inl ⟨by decide, fun _ _ => Or.inr (by intro he; cases he)⟩
+      · cases dtype
+        case Tf32 =>
+          cases wide
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            intro _; exact Or.inl ⟨by decide, fun _ hw => nomatch hw⟩
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            intro h; exact absurd h (by decide)
+        all_goals
+          cases wide <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;>
+            exact fun _ => Or.inl ⟨by decide, fun _ _ => Or.inr (by intro he; cases he)⟩
     · simp only [↓reduceIte, WP.spec_ok]
       intro _; exact Or.inl ⟨by decide, fun _ _ => Or.inl trivial⟩
   · simp only [h64, ↓reduceIte]
@@ -2746,9 +2749,9 @@ private theorem validate_prefill_tiles_spec
       -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).
       step as ⟨wide, hwide⟩
       have hnarrow :
-          (if head_dim <= 64#u32 then ok (value_dim <= 64#u32) else ok false) ⦃ narrow_d64 =>
+          (if head_dim ≤ 64#u32 then ok (decide (value_dim ≤ 64#u32)) else ok false) ⦃ (narrow_d64 : Bool) =>
             narrow_d64 = true → head_dim.val ≤ 64 ∧ value_dim.val ≤ 64 ⦄ := by
-        by_cases hhd64 : head_dim <= 64#u32
+        by_cases hhd64 : head_dim ≤ 64#u32
         · simp only [hhd64, ↓reduceIte, WP.spec_ok, decide_eq_true_eq]
           intro hvd64; exact ⟨by scalar_tac, by scalar_tac⟩
         · simp only [hhd64, ↓reduceIte, WP.spec_ok]
@@ -3968,7 +3971,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
                   case BlackwellTcgen05Tmem =>
                     simp only [bind_ok, ↓reduceIte]
                     step as ⟨tc, _, htc32, htc512, htc_le⟩
-                    exact ⟨hsm, by decide, htc512, fun _ => ⟨htc32, fun hle => by rw [← hrows]; exact htc_le (by omega)⟩⟩
+                    exact ⟨hsm, by decide, htc512, htc32, fun hle => by rw [← hrows]; exact htc_le (by omega)⟩
                   all_goals
                     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
                     by_cases hq64 : block_q > 64#u32
