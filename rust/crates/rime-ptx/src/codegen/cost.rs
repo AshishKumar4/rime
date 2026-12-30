@@ -14556,13 +14556,34 @@ mod tests {
                 ..prefill(seq, d, mask)
             };
             let (_, fwd_plan) = cheapest_attention_request_with_admit(fwd_req, (1, 1), &sm80, |_| Ok(())).unwrap();
-            let valid_bkv = if d == 64 { matches!(fwd_plan.block_kv, 64 | 128) } else { fwd_plan.block_kv == 64 };
-            assert!(
-                fwd_plan.block_q == 128 && valid_bkv && fwd_plan.stages == 1
-                    && mma_sync_fwd_split_kv_frags(&fwd_req, &fwd_plan, AttentionCostSurface::default()).is_some(),
-                "{tag} sm80 fwd must pick FA2 split-KV 128x{} st=1 (got {fwd_plan:?})",
-                if d == 64 { "{64,128}" } else { "64" },
-            );
+            let got_fwd = (fwd_plan.block_q, fwd_plan.block_kv, fwd_plan.stages);
+            let surf = AttentionCostSurface::default();
+            if d == 64 && mask == AttentionMask::Causal {
+                let p_64 = derive_attention_plan(
+                    AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 64, requested_stages: 1, ..fwd_req },
+                    sm80,
+                ).unwrap();
+                let p_128 = derive_attention_plan(
+                    AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 128, requested_stages: 1, ..fwd_req },
+                    sm80,
+                ).unwrap();
+                assert!(mma_sync_fwd_split_kv_frags(&fwd_req, &p_64, surf).is_some());
+                assert!(mma_sync_fwd_split_kv_frags(&fwd_req, &p_128, surf).is_some());
+                let t_64 = attention_analytic_seconds_with_grid(&fwd_req, &p_64, (1, 1), surf, &sm80).unwrap().unwrap();
+                let t_128 = attention_analytic_seconds_with_grid(&fwd_req, &p_128, (1, 1), surf, &sm80).unwrap().unwrap();
+                let t_win = attention_analytic_seconds_with_grid(&fwd_req, &fwd_plan, (1, 1), surf, &sm80).unwrap().unwrap();
+                let expected = if t_64 <= t_128 { (128, 64, 1) } else { (128, 128, 1) };
+                assert_eq!(got_fwd, expected, "{tag} sm80 fwd must pick faster split-KV contender (64={t_64:.6e}s vs 128={t_128:.6e}s)");
+                assert!(t_win <= t_64.min(t_128) + 1e-12);
+            } else {
+                let want_bkv = if d == 64 { 128 } else { 64 };
+                assert_eq!(
+                    got_fwd,
+                    (128, want_bkv, 1),
+                    "{tag} sm80 fwd must pick FA2 128x{want_bkv} st=1 (got {fwd_plan:?})"
+                );
+                assert!(mma_sync_fwd_split_kv_frags(&fwd_req, &fwd_plan, surf).is_some());
+            }
             let bwd_req = AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillBackward,
                 ..fwd_req
