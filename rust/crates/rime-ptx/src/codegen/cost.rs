@@ -15667,22 +15667,21 @@ mod tests {
                 groups: 128,
                 ..request(512, 768, 2048)
             };
-            let b300_bf16 = plan_grouped_gmm_called(
-                GroupedGemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req: gmm_base,
-                    b_kn: true,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                b300,
-                GroupedCall::default(),
-            )
-            .unwrap()
-            .launch_plan
-            .unwrap();
+            let plan_gmm = |facts: NvidiaTargetFacts, req: GemmPlanRequest, b_kn: bool| {
+                plan_grouped_gmm_called(
+                    GroupedGemmSpec {
+                        target_sm: facts.target_sm, req, b_kn, b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false, round_pre_act: false,
+                    },
+                    facts,
+                    GroupedCall::default(),
+                )
+                .unwrap()
+                .launch_plan
+                .unwrap()
+            };
+            let b300_bf16 = plan_gmm(b300, gmm_base, true);
             assert_eq!(
                 (b300_bf16.tile_m, b300_bf16.tile_n, b300_bf16.tile_k, b300_bf16.stages),
                 (64, 256, 64, 5),
@@ -15692,32 +15691,13 @@ mod tests {
                 ("mxfp8_w", GemmScaleMode::WeightOnlyMxFp8),
                 ("nvfp4_w", GemmScaleMode::WeightOnlyNvFp4),
             ] {
-                let narrow_req = GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    gather_mode: GemmGatherMode::GatheredRows,
-                    scale_mode: sm_mode,
-                    output_dtype: GemmOutputDType::Bf16,
-                    persistent: true,
-                    uses_pdl: true,
-                    groups: 4,
-                    ..request(24, 32, 256)
-                };
-                let b300_narrow = plan_grouped_gmm_called(
-                    GroupedGemmSpec {
-                        target_sm: TargetSm::Sm103a,
-                        req: narrow_req,
-                        b_kn: false,
-                        b_parts: 1,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
-                        round_pre_act: false,
-                    },
+                let b300_narrow = plan_gmm(
                     b300,
-                    GroupedCall::default(),
-                )
-                .unwrap()
-                .launch_plan
-                .unwrap();
+                    GemmPlanRequest {
+                        scale_mode: sm_mode, groups: 4, ..GemmPlanRequest { m: 24, n: 32, k: 256, ..gmm_base }
+                    },
+                    false,
+                );
                 assert_eq!(
                     (b300_narrow.tile_m, b300_narrow.tile_n, b300_narrow.tile_k, b300_narrow.tmem_columns),
                     (16, 32, 64, 0),

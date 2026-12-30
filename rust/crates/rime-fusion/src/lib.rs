@@ -3292,7 +3292,7 @@ mod tests {
                         kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16, output_dtype: out_dt,
                         epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::WeightOnlyNvFp4,
                         gather_mode: GemmGatherMode::GatheredRows, m: 512, n: 768, k: 2048, groups: 32,
-                        accumulate: false, persistent: true, uses_clc: false, uses_pdl: false,
+                        tiled_scales: false, accumulate: false, persistent: true, uses_clc: false, uses_pdl: false,
                         accurate: false, requested_tile_m: 0, requested_tile_n: 0,
                         requested_tile_k: 0, requested_stages: 0, requested_splits: 0,
                     };
