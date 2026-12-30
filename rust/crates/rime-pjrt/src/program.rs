@@ -3788,9 +3788,9 @@ fn lower_device_transfers(
         }
     }
     enum Placement {
-        AtSend,
-        AtRecv { send_tok_used_mid: bool, tainted_mid_tokens: Vec<Value> },
-        AtSendAfterRecv,
+        Send,
+        Recv { send_tok_used_mid: bool, tainted_mid_tokens: Vec<Value> },
+        SendAfterRecv,
     }
     for (body_idx, pairs) in by_body {
         let mut valid_pairs = Vec::with_capacity(pairs.len());
@@ -3860,9 +3860,9 @@ fn lower_device_transfers(
                         }
                     }
                     if !has_mid_fence && !has_mid_recv_dep {
-                        Some(Placement::AtSend)
+                        Some(Placement::Send)
                     } else if !blocked_at_recv {
-                        Some(Placement::AtRecv { send_tok_used_mid, tainted_mid_tokens })
+                        Some(Placement::Recv { send_tok_used_mid, tainted_mid_tokens })
                     } else {
                         None
                     }
@@ -3871,7 +3871,7 @@ fn lower_device_transfers(
                     let recv_outs: HashSet<Value> = nodes[r_idx].results.iter().copied().collect();
                     let used_before_send = (r_idx + 1..=s_idx)
                         .any(|i| node_uses_any(program, &nodes[i], &recv_outs, maps, (body_idx, i)));
-                    (!has_mid_fence && !used_before_send).then_some(Placement::AtSendAfterRecv)
+                    (!has_mid_fence && !used_before_send).then_some(Placement::SendAfterRecv)
                 };
                 if let Some(p) = placement {
                     kept.push((ch, s_idx, r_idx));
@@ -3890,8 +3890,8 @@ fn lower_device_transfers(
         // Sort by ascending exchange emission index so transitive token rewrites compose in
         // strict program order (every `after_r < pos` is already recorded before any `pos` emits).
         let emit_site = |s_idx: usize, r_idx: usize, p: &Placement| match p {
-            Placement::AtSend | Placement::AtSendAfterRecv => s_idx,
-            Placement::AtRecv { .. } => r_idx,
+            Placement::Send | Placement::SendAfterRecv => s_idx,
+            Placement::Recv { .. } => r_idx,
         };
         placements.sort_by_key(|(_, s, r, p)| (emit_site(*s, *r, p), *s, *r));
 
@@ -3912,15 +3912,15 @@ fn lower_device_transfers(
                 let send_tok_out = nodes[*s_idx].results[0];
                 let recv_tok_out = *nodes[*r_idx].results.last().expect("recv token");
                 match placement {
-                    Placement::AtSend | Placement::AtRecv { send_tok_used_mid: true, .. } => {
+                    Placement::Send | Placement::Recv { send_tok_used_mid: true, .. } => {
                         token_def_idx.insert(send_tok_out, *s_idx);
                         token_def_idx.insert(recv_tok_out, *r_idx);
                     }
-                    Placement::AtRecv { send_tok_used_mid: false, .. } => {
+                    Placement::Recv { send_tok_used_mid: false, .. } => {
                         token_def_idx.insert(send_tok_out, *r_idx);
                         token_def_idx.insert(recv_tok_out, *r_idx);
                     }
-                    Placement::AtSendAfterRecv => {
+                    Placement::SendAfterRecv => {
                         token_def_idx.insert(send_tok_out, *s_idx);
                         token_def_idx.insert(recv_tok_out, *s_idx);
                     }
@@ -3973,7 +3973,7 @@ fn lower_device_transfers(
                 }
             };
             match placement {
-                Placement::AtSend => {
+                Placement::Send => {
                     let send_tok_in = apply_renames_before(raw_send_tok_in, s_idx, &post_renames);
                     let recv_tok_in = apply_renames_before(raw_recv_tok_in, s_idx, &post_renames);
                     let mut at_send = Vec::with_capacity(2);
@@ -3986,7 +3986,7 @@ fn lower_device_transfers(
                     emit_at.insert(s_idx, at_send);
                     emit_at.insert(r_idx, vec![after_tokens(&[send_tok_out], recv_tok_out)]);
                 }
-                Placement::AtRecv { send_tok_used_mid, tainted_mid_tokens } => {
+                Placement::Recv { send_tok_used_mid, tainted_mid_tokens } => {
                     let send_tok_in_at_s = apply_renames_before(raw_send_tok_in, s_idx, &post_renames);
                     let send_tok_in_at_r = apply_renames_before(raw_send_tok_in, r_idx, &post_renames);
                     let recv_tok_in_at_r = apply_renames_before(raw_recv_tok_in, r_idx, &post_renames);
@@ -4021,7 +4021,7 @@ fn lower_device_transfers(
                     }
                     emit_at.insert(r_idx, at_recv);
                 }
-                Placement::AtSendAfterRecv => {
+                Placement::SendAfterRecv => {
                     let send_tok_in = apply_renames_before(raw_send_tok_in, s_idx, &post_renames);
                     let recv_tok_in = apply_renames_before(raw_recv_tok_in, s_idx, &post_renames);
                     emit_at.insert(r_idx, Vec::new());
