@@ -633,11 +633,17 @@ fn build_spec_blackwell(
     let by_tmem = if plan.tmem_columns > 0 && facts.max_tmem_columns > 0 {
         facts.max_tmem_columns / plan.tmem_columns
     } else {
-        1
+        facts.resident_blocks.max(1)
     };
     let by_thr = facts.resident_threads / plan.threads_per_block.max(1);
-    let by_regs = facts.block_registers / (plan.threads_per_block * 160).max(1);
-    let min_cta = by_smem.min(by_tmem).min(by_thr).min(by_regs).clamp(1, 3);
+    let by_regs = facts.block_registers
+        / plan.threads_per_block.saturating_mul(facts.thread_registers).max(1);
+    let min_cta = by_smem
+        .min(by_tmem)
+        .min(by_thr)
+        .min(by_regs)
+        .min(facts.resident_blocks.max(1))
+        .max(1);
     finish_spec_kernel(cfg, kernel_name, params, preds, b32s, BW_U32S, extra_tail, 16, &staging, true, min_cta, body.into())
 }
 
@@ -2705,7 +2711,7 @@ fn build_batched_blackwell(
                 if coalesced_acc {
                     Some(CoalescedAdd::Accumulate("%rd_acc_in"))
                 } else if coalesced_res {
-                    Some(CoalescedAdd::Residual { ptr: "%rd_res", side_dtype: spec.output_dtype })
+                    Some(CoalescedAdd::Residual("%rd_res"))
                 } else {
                     None
                 }

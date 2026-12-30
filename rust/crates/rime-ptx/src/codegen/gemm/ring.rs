@@ -1208,29 +1208,22 @@ pub(super) struct BlackwellWarpSmem {
 pub(super) enum CoalescedAdd<'a> {
     /// F32/BF16/F16 `req.accumulate`: supports posted in-place `red.global.add.v4.f32` when `out == acc_in`.
     Accumulate(&'a str),
-    /// F32/BF16/F16 residual add (`GemmEpilogue::ResidualAdd`, including mixed side/output dtypes).
-    Residual { ptr: &'a str, side_dtype: GemmOutputDType },
+    /// F32/BF16/F16 residual add (`GemmEpilogue::ResidualAdd`, matching `out_dtype`).
+    Residual(&'a str),
 }
 
 impl<'a> CoalescedAdd<'a> {
     const fn ptr(self) -> &'a str {
         match self {
-            Self::Accumulate(p) | Self::Residual { ptr: p, .. } => p,
-        }
-    }
-
-    const fn side_dtype(self, out_dtype: GemmOutputDType) -> GemmOutputDType {
-        match self {
-            Self::Accumulate(_) => out_dtype,
-            Self::Residual { side_dtype, .. } => side_dtype,
+            Self::Accumulate(p) | Self::Residual(p) => p,
         }
     }
 }
 
-const fn blackwell_mixed_res_batch(n_subs: u32, passes: u32, side_is_f32: bool, n: u32) -> u32 {
-    if n_subs == 1 && passes >= 4 && passes.is_multiple_of(4) && (!side_is_f32 || n >= 32) {
+const fn blackwell_narrow_add_v4_batch(n_subs: u32, passes: u32) -> u32 {
+    if n_subs == 1 && passes >= 4 && passes.is_multiple_of(4) {
         4
-    } else if n_subs == 1 && passes >= 2 && passes.is_multiple_of(2) && (!side_is_f32 || n >= 16) {
+    } else if n_subs == 1 && passes >= 2 && passes.is_multiple_of(2) {
         2
     } else {
         1
@@ -1386,13 +1379,19 @@ pub(crate) const fn blackwell_smem_coalesced_stage_dtype(
 }
 
 /// Global vector width in bytes emitted by Phase B of `emit_blackwell_smem_coalesced_stores`:
-/// narrow `Bf16`/`F16` accumulate stages four FP32 values (16 B in SMEM) per 8 B global
-/// `ld/st.global.v2.b32`; all other paths emit 16 B `v4` vectors.
+/// narrow `Bf16`/`F16` accumulate or residual-add stages FP32 accumulators (4 B/elem in SMEM)
+/// and pairs two 16 B SMEM loads into 16 B global `ld/st.global.v4.b32` whenever `sub_bytes >= 64`
+/// (`>= 16` cols = `>= 32 B`/row); at `sub_bytes == 32` (8 cols = 16 B/row) it emits 8 B
+/// `ld/st.global.v2.b32` so two lanes cooperate per row. All other paths emit 16 B `v4` vectors.
 pub(crate) const fn blackwell_smem_coalesced_vec_bytes(
     out_dtype: GemmOutputDType,
     has_acc_in: bool,
+    sub_bytes: u32,
 ) -> u32 {
-    if has_acc_in && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
+    if has_acc_in
+        && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
+        && sub_bytes < 64
+    {
         8
     } else {
         16
@@ -1641,37 +1640,8 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     };
     let n = regs.len() as u32;
     let is_acc = matches!(add_in, Some(CoalescedAdd::Accumulate(_)));
-    let mixed_or_narrow_res = match add_in {
-        Some(CoalescedAdd::Residual { ptr, side_dtype })
-            if !dense_split_k
-                && !is_scattered
-                && smem_ep.is_some_and(|ep| ep.row_bytes >= 64)
-                && n.saturating_mul(4).is_multiple_of(64)
-                && (out_dtype != GemmOutputDType::F32 || side_dtype != GemmOutputDType::F32) =>
-        {
-            Some((ptr, side_dtype))
-        }
-        Some(CoalescedAdd::Accumulate(ptr))
-            if !dense_split_k
-                && !is_scattered
-                && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16)
-                && smem_ep.is_some_and(|ep| ep.row_bytes >= 64)
-                && n.saturating_mul(4).is_multiple_of(64) =>
-        {
-            Some((ptr, out_dtype))
-        }
-        _ => None,
-    };
-    let is_mixed_res = mixed_or_narrow_res.is_some();
-    let stage_dtype = if is_mixed_res {
-        GemmOutputDType::F32
-    } else {
-        blackwell_smem_coalesced_stage_dtype(out_dtype, add_in.is_some())
-    };
+    let stage_dtype = blackwell_smem_coalesced_stage_dtype(out_dtype, add_in.is_some());
     let stage_elem_bytes = stage_dtype.element_bytes();
-    let is_narrow_add = !is_mixed_res
-        && add_in.is_some()
-        && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16);
     let sub_bytes: u32 = smem_ep.map_or(0, |ep| {
         blackwell_smem_coalesced_sub_bytes(
             ep.row_bytes,
@@ -1686,14 +1656,13 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     });
     let Some(ep) = smem_ep.filter(|_| sub_bytes > 0) else {
         if let Some(add) = add_in {
-            let side_dt = add.side_dtype(out_dtype);
             for (i, reg) in regs.iter().enumerate() {
                 body.push(format!("add.u32 %r_c1, {col_base_reg}, {i};"));
                 body.push(format!("setp.lt.u32 %p_col_ok, %r_c1, {ldo_reg};"));
                 body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                 body.push(format!("@!%p_store bra L_BWA_NO_{tag}_{i};"));
                 crate::codegen::gemm::epilogue::emit_accumulated(
-                    body, reg, side_dt, add.ptr(), row_reg, "%r_c1", ldo_reg,
+                    body, reg, out_dtype, add.ptr(), row_reg, "%r_c1", ldo_reg,
                 );
                 body.push(format!("L_BWA_NO_{tag}_{i}:"));
             }
@@ -1709,12 +1678,12 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     let warp_shift = warp_bytes.trailing_zeros();
     let sub_elems = sub_bytes / stage_elem_bytes;
     let n_subs = n / sub_elems;
-    let vec_bytes = if is_mixed_res {
-        16
-    } else {
-        blackwell_smem_coalesced_vec_bytes(out_dtype, add_in.is_some())
-    };
-    let vecs = if is_mixed_res { sub_elems / 8 } else { sub_bytes / 16 }; // 2, 4, or 8
+    let vec_bytes = blackwell_smem_coalesced_vec_bytes(out_dtype, add_in.is_some(), sub_bytes);
+    let is_narrow_add_any =
+        add_in.is_some() && matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16);
+    let is_narrow_add_v4 = is_narrow_add_any && vec_bytes == 16;
+    let is_narrow_add = is_narrow_add_any && vec_bytes == 8;
+    let vecs = (sub_elems * elem_bytes) / vec_bytes; // 2, 4, or 8
     let v_shift = vecs.trailing_zeros(); // 1, 2, or 3
     let rows_per_pass = 32 / vecs; // 16, 8, or 4
     let passes = rows_per_warp / rows_per_pass; // 1, 2, 4, or 8
@@ -1758,17 +1727,6 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
         body.push(format!("setp.eq.u32 %p_col_ok, {al_reg}, 0;"));
         body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
         if let Some(add) = add_in {
-            let side_eb = add.side_dtype(out_dtype).element_bytes();
-            if side_eb != elem_bytes {
-                body.push(format!("mul.lo.u32 %r_tmp, {ldo_reg}, {side_eb};"));
-                body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
-                body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
-                body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-                body.push(format!("mul.lo.u32 %r_tmp, %r_dst, {side_eb};"));
-                body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
-                body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
-                body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-            }
             body.push(format!("cvt.u32.u64 %r_ep_al, {};", add.ptr()));
             body.push(format!("and.b32 %r_ep_al, %r_ep_al, {align_mask};"));
             body.push("setp.eq.u32 %p_col_ok, %r_ep_al, 0;".into());
@@ -1803,18 +1761,14 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
             body.push(format!("shr.u32 %r_ep_r, %r_lane, {v_shift};"));
         };
 
-        if let Some((res_ptr, side_dt)) = mixed_or_narrow_res {
-            let side_eb = side_dt.element_bytes();
-            let side_shift = side_eb.trailing_zeros();
-            let side_is_f32 = matches!(side_dt, GemmOutputDType::F32);
-            let side_is_bf16 = matches!(side_dt, GemmOutputDType::Bf16);
-            let out_is_f32 = matches!(out_dtype, GemmOutputDType::F32);
+        if is_narrow_add_v4 {
+            let add_ptr = add_in.unwrap().ptr();
             let cvt_pack = if matches!(out_dtype, GemmOutputDType::Bf16) {
                 "cvt.rn.bf16x2.f32"
             } else {
                 "cvt.rn.f16x2.f32"
             };
-            let batch = blackwell_mixed_res_batch(n_subs, passes, side_is_f32, n);
+            let batch = blackwell_narrow_add_v4_batch(n_subs, passes);
             emit_ep_row_base(body);
             body.push("shl.b32 %r_ep_gv, %r_off, 3;".into());
             body.push("shl.b32 %r_st0, %r_off, 1;".into());
@@ -1850,31 +1804,14 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                     body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                     body.push(format!("shl.b64 %rd_ep_ptr, %rd_ep_off, {eb_shift};"));
                     body.push(format!("add.u64 %rd_ep_ptr{k}, {out_ptr}, %rd_ep_ptr;"));
-                    if side_shift == eb_shift {
-                        body.push(format!("add.u64 %rd_acc_ptr{k}, {res_ptr}, %rd_ep_ptr;"));
-                    } else {
-                        body.push(format!("shl.b64 %rd_ep_ptr, %rd_ep_off, {side_shift};"));
-                        body.push(format!("add.u64 %rd_acc_ptr{k}, {res_ptr}, %rd_ep_ptr;"));
-                    }
+                    body.push(format!("add.u64 %rd_acc_ptr{k}, {add_ptr}, %rd_ep_ptr;"));
                 }
                 for k in 0..batch as usize {
-                    if side_is_f32 {
-                        let f0 = k * 8;
-                        body.push(format!(
-                            "@%p_ep_ok{k} ld.global.v4.f32 {{%f{f0},%f{},%f{},%f{}}}, [%rd_acc_ptr{k}];",
-                            f0 + 1, f0 + 2, f0 + 3
-                        ));
-                        body.push(format!(
-                            "@%p_ep_ok{k} ld.global.v4.f32 {{%f{},%f{},%f{},%f{}}}, [%rd_acc_ptr{k} + 16];",
-                            f0 + 4, f0 + 5, f0 + 6, f0 + 7
-                        ));
-                    } else {
-                        let p0 = k * 4;
-                        body.push(format!(
-                            "@%p_ep_ok{k} ld.global.v4.b32 {{%r_pk{p0},%r_pk{},%r_pk{},%r_pk{}}}, [%rd_acc_ptr{k}];",
-                            p0 + 1, p0 + 2, p0 + 3
-                        ));
-                    }
+                    let p0 = k * 4;
+                    body.push(format!(
+                        "@%p_ep_ok{k} ld.global.v4.b32 {{%r_pk{p0},%r_pk{},%r_pk{},%r_pk{}}}, [%rd_acc_ptr{k}];",
+                        p0 + 1, p0 + 2, p0 + 3
+                    ));
                 }
                 for k in 0..batch {
                     let r_add = (grp + k) * rows_per_pass;
@@ -1892,50 +1829,22 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                         "@%p_ep_ok{k} ld.shared.v4.f32 {{{},{},{},{}}}, [%r_ep_s1];",
                         scratch8[4], scratch8[5], scratch8[6], scratch8[7]
                     ));
-                    let ku = k as usize;
-                    if side_is_f32 {
-                        for (i, sc) in scratch8.iter().enumerate() {
-                            body.push(format!("@%p_ep_ok{k} add.f32 {sc}, {sc}, %f{};", ku * 8 + i));
-                        }
-                    } else {
-                        let p0 = ku * 4;
-                        for p in 0..4usize {
-                            let w = format!("%r_pk{}", p0 + p);
-                            let (lo, hi) = (scratch8[2 * p], scratch8[2 * p + 1]);
-                            if side_is_bf16 {
-                                body.push(format!("@%p_ep_ok{k} shl.b32 %r_tmp, {w}, 16;"));
-                                body.push(format!("@%p_ep_ok{k} mov.b32 %f_ep_tmp, %r_tmp;"));
-                                body.push(format!("@%p_ep_ok{k} and.b32 %r_tmp, {w}, 0xFFFF0000;"));
-                                body.push(format!("@%p_ep_ok{k} mov.b32 %f_ep_tmp2, %r_tmp;"));
-                            } else {
-                                body.push(format!("@%p_ep_ok{k} mov.b32 {{%h0, %h1}}, {w};"));
-                                body.push(format!("@%p_ep_ok{k} cvt.f32.f16 %f_ep_tmp, %h0;"));
-                                body.push(format!("@%p_ep_ok{k} cvt.f32.f16 %f_ep_tmp2, %h1;"));
-                            }
-                            body.push(format!("@%p_ep_ok{k} add.f32 {lo}, {lo}, %f_ep_tmp;"));
-                            body.push(format!("@%p_ep_ok{k} add.f32 {hi}, {hi}, %f_ep_tmp2;"));
-                        }
-                    }
-                    if out_is_f32 {
+                    let p0 = (k as usize) * 4;
+                    let pred = format!("@%p_ep_ok{k} ");
+                    for p in 0..4usize {
+                        let w = format!("%r_pk{}", p0 + p);
+                        crate::codegen::gemm::epilogue::emit_unpack_add_f32_pair(
+                            body, out_dtype, &pred, &w, scratch8[2 * p], scratch8[2 * p + 1],
+                        );
                         body.push(format!(
-                            "@%p_ep_ok{k} st.global.v4.f32 [%rd_ep_ptr{k}], {{{},{},{},{}}};",
-                            scratch8[0], scratch8[1], scratch8[2], scratch8[3]
-                        ));
-                        body.push(format!(
-                            "@%p_ep_ok{k} st.global.v4.f32 [%rd_ep_ptr{k} + 16], {{{},{},{},{}}};",
-                            scratch8[4], scratch8[5], scratch8[6], scratch8[7]
-                        ));
-                    } else {
-                        for p in 0..4usize {
-                            body.push(format!(
-                                "@%p_ep_ok{k} {cvt_pack} %r_pk{p}, {}, {};",
-                                scratch8[2 * p + 1], scratch8[2 * p]
-                            ));
-                        }
-                        body.push(format!(
-                            "@%p_ep_ok{k} st.global.v4.b32 [%rd_ep_ptr{k}], {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"
+                            "{pred}{cvt_pack} {w}, {}, {};",
+                            scratch8[2 * p + 1], scratch8[2 * p]
                         ));
                     }
+                    body.push(format!(
+                        "{pred}st.global.v4.b32 [%rd_ep_ptr{k}], {{%r_pk{p0},%r_pk{},%r_pk{},%r_pk{}}};",
+                        p0 + 1, p0 + 2, p0 + 3
+                    ));
                 }
             }
         } else {
@@ -2251,14 +2160,13 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
         body.push(format!("bra L_BWS_DONE_{tag}_{sub};"));
         body.push(format!("L_BWS_FALL_{tag}_{sub}:"));
         if let Some(add) = add_in {
-            let side_dt = add.side_dtype(out_dtype);
             for (i, reg) in slice.iter().enumerate() {
                 body.push(format!("add.u32 %r_c1, %r_dst, {i};"));
                 body.push(format!("setp.lt.u32 %p_col_ok, %r_c1, {ldo_reg};"));
                 body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                 body.push(format!("@!%p_store bra L_BWA_F_{tag}_{sub}_{i};"));
                 crate::codegen::gemm::epilogue::emit_accumulated(
-                    body, reg, side_dt, add.ptr(), row_reg, "%r_c1", ldo_reg,
+                    body, reg, out_dtype, add.ptr(), row_reg, "%r_c1", ldo_reg,
                 );
                 body.push(format!("L_BWA_F_{tag}_{sub}_{i}:"));
             }
@@ -2555,7 +2463,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             if req.accumulate {
                 CoalescedAdd::Accumulate("%rd_acc_in")
             } else {
-                CoalescedAdd::Residual { ptr: "%rd_res", side_dtype: req.output_dtype }
+                CoalescedAdd::Residual("%rd_res")
             }
         });
         // Scalar tensor scales (`has_a_tensor_scale`/`has_b_tensor_scale`) need no per-element

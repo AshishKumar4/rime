@@ -5439,8 +5439,19 @@ pub(super) fn derive_batched_gemm_plan(
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_m, tile_n, tile_k, cta_group, false)?;
-    let (stages, stage_stride_bytes, base_smem) =
+    let (max_stages, stage_stride_bytes, mut base_smem) =
         gemm_stages(req, exec_family, facts, tile, warpgroups, false, loaded, raw_bytes, splits)?;
+    let useful_stages = k_tiles.div_ceil(splits).max(2);
+    let stages = if req.requested_stages == 0 && useful_stages < max_stages {
+        // Non-persistent `BatchedGemm` / `SYRK` resets to stage 0 per tile, so ring slots beyond
+        // `max(2, ceil(k_tiles / splits))` waste SMEM and lower concurrent CTA occupancy.
+        base_smem = stage_stride_bytes
+            .saturating_mul(useful_stages)
+            .saturating_add(gemm_stage_trailer_bytes(useful_stages));
+        useful_stages
+    } else {
+        max_stages
+    };
     Ok((
         GemmLaunchPlan {
             family: facts.family,

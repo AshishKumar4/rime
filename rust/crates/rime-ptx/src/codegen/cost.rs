@@ -533,6 +533,7 @@ fn blackwell_drain_kind(
         let vec_bytes = crate::codegen::gemm::ring::blackwell_smem_coalesced_vec_bytes(
             req.output_dtype,
             coalesced_acc,
+            sub_bytes,
         );
         return Some(BlackwellDrainKind::SmemCoalesced { sub_bytes, stage_elem_bytes, vec_bytes });
     }
@@ -12446,8 +12447,10 @@ mod tests {
         };
         let rem260_plan = crate::codegen::gemm::plan::derive_gemm_plan(rem260_req.fp32_sums(), b300).unwrap();
         assert!(matches!(blackwell_drain_kind(&rem260_req.fp32_sums(), &rem260_plan, b300.family, DrainMode { pair: PairMode::Atomic, ..DrainMode::default() }), Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, .. })));
-        // Narrow BF16 coalesced accumulate stages FP32 (4 B) in SMEM and drains 8 B `v2.b32`
-        // vectors, doubling SMEM traffic and store vector counts vs plain 16 B BF16 SmemCoalesced.
+        // Narrow BF16 coalesced accumulate stages FP32 (4 B) in SMEM: `sub_bytes >= 64` batches
+        // two 16 B FP32 SMEM loads into 16 B global `v4.b32` vectors (matching plain store counts
+        // while doubling staged SMEM bytes); `sub_bytes == 32` (`tile_n = 16`) uses 8 B `v2.b32`,
+        // doubling global store counts.
         let bf16_acc_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm,
             dtype: MmaDType::Bf16,
@@ -12474,7 +12477,7 @@ mod tests {
         let bf16_acc_plan = crate::codegen::gemm::plan::derive_gemm_plan(bf16_acc_req, b300).unwrap();
         assert_eq!(
             blackwell_drain_kind(&bf16_acc_req, &bf16_acc_plan, b300.family, DrainMode::default()),
-            Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 4, vec_bytes: 8 })
+            Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 4, vec_bytes: 16 })
         );
         let bf16_plain_req = GemmPlanRequest { accumulate: false, ..bf16_acc_req };
         let bf16_plain_plan = crate::codegen::gemm::plan::derive_gemm_plan(bf16_plain_req, b300).unwrap();
@@ -12487,8 +12490,34 @@ mod tests {
         let acc_stores: f64 = acc_w.chains.iter().map(|c| c.stores).sum();
         let plain_stores: f64 = plain_w.chains.iter().map(|c| c.stores).sum();
         assert!(
-            (acc_stores - 2.0 * plain_stores).abs() < 1e-6,
-            "8 B narrow-acc vectors must double store counts: acc={acc_stores} plain={plain_stores}"
+            (acc_stores - plain_stores).abs() < 1e-6,
+            "16 B batched narrow-acc vectors must match plain store counts: acc={acc_stores} plain={plain_stores}"
+        );
+        let bf16_acc_narrow_req = GemmPlanRequest { requested_tile_n: 16, ..bf16_acc_req };
+        let bf16_acc_narrow_plan =
+            crate::codegen::gemm::plan::derive_gemm_plan(bf16_acc_narrow_req, b300).unwrap();
+        let bf16_plain_narrow_req = GemmPlanRequest { accumulate: false, ..bf16_acc_narrow_req };
+        let bf16_plain_narrow_plan =
+            crate::codegen::gemm::plan::derive_gemm_plan(bf16_plain_narrow_req, b300).unwrap();
+        assert_eq!(
+            blackwell_drain_kind(&bf16_acc_narrow_req, &bf16_acc_narrow_plan, b300.family, DrainMode::default()),
+            Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 32, stage_elem_bytes: 4, vec_bytes: 8 })
+        );
+        let narrow_acc_stores: f64 =
+            priced_work(&bf16_acc_narrow_req, &bf16_acc_narrow_plan, &b300, false)
+                .chains
+                .iter()
+                .map(|c| c.stores)
+                .sum();
+        let narrow_plain_stores: f64 =
+            priced_work(&bf16_plain_narrow_req, &bf16_plain_narrow_plan, &b300, false)
+                .chains
+                .iter()
+                .map(|c| c.stores)
+                .sum();
+        assert!(
+            (narrow_acc_stores - 2.0 * narrow_plain_stores).abs() < 1e-6,
+            "8 B sub_bytes=32 narrow-acc vectors must double store counts: acc={narrow_acc_stores} plain={narrow_plain_stores}"
         );
         let ep_bytes_2 = f64::from(bf16_acc_req.m) * f64::from(bf16_acc_req.n) * 2.0;
         let smem_delta = acc_w.shared_bytes - plain_w.shared_bytes;
