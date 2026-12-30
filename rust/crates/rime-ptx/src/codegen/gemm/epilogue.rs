@@ -385,7 +385,7 @@ pub(crate) fn emit_load_block_scale_word(
 pub(crate) fn emit_stage_block_scales_to_smem(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    input_tiled_scales: bool,
+    (a_tiled_scales, b_tiled_scales): (bool, bool),
     tile_n: u32,
     local_n: u32,
     is_swiglu: bool,
@@ -414,7 +414,8 @@ pub(crate) fn emit_stage_block_scales_to_smem(
     // 1. A-scale 512 B panel at `[dst_smem + 0 .. +512)`: interior tiled panels copy directly in
     // one coalesced 16 B/thread `v4.b32` warp transfer (`32 × 16 B = 512 B`, zero bank conflicts);
     // boundary/gathered/untiled panels fall back to the 2-pass word path across warps 6..7.
-    let fast_tiled_panel = input_tiled_scales && n_bytes == 4;
+    let fast_tiled_a = a_tiled_scales && n_bytes == 4;
+    let fast_tiled_b = b_tiled_scales && n_bytes == 4;
     let emit_fast_tiled_512b = |body: &mut Vec<String>,
                                 ptr_reg: &str,
                                 base_reg: &str,
@@ -479,7 +480,7 @@ pub(crate) fn emit_stage_block_scales_to_smem(
         body.push(format!("bra {done_lbl};"));
         body.push(format!("{slow_lbl}:"));
     };
-    if fast_tiled_panel && gather_a.is_none() {
+    if fast_tiled_a && gather_a.is_none() {
         emit_fast_tiled_512b(
             body,
             sfa_ptr_reg,
@@ -527,7 +528,7 @@ pub(crate) fn emit_stage_block_scales_to_smem(
             kblk_bounds,
             n_bytes,
             fast_u32_scales,
-            input_tiled_scales,
+            a_tiled_scales,
             unit_byte,
             "%r_sfa0",
             &format!("ssa_{tag}_{pass}"),
@@ -537,7 +538,7 @@ pub(crate) fn emit_stage_block_scales_to_smem(
         body.push(format!("add.u32 %r_sf_dst, {dst_smem_reg}, %r_sf_dst;"));
         body.push("st.shared.b32 [%r_sf_dst], %r_sfa0;".into());
     }
-    if fast_tiled_panel && gather_a.is_none() {
+    if fast_tiled_a && gather_a.is_none() {
         body.push(format!("L_SSA_DONE_{tag}:"));
     }
 
@@ -547,7 +548,7 @@ pub(crate) fn emit_stage_block_scales_to_smem(
         body.push("mov.u32 %r_sf_ch, 0;".into());
         body.push(format!("L_SFB_CH_{tag}:"));
     }
-    if fast_tiled_panel && !is_swiglu {
+    if fast_tiled_b && !is_swiglu {
         let base_col_reg = if sfb_chunks > 1 {
             body.push("shl.b32 %r_sf_col, %r_sf_ch, 7;".into());
             body.push(format!("add.u32 %r_sf_col, {b_base_col_reg}, %r_sf_col;"));
@@ -609,7 +610,7 @@ pub(crate) fn emit_stage_block_scales_to_smem(
             kblk_bounds,
             n_bytes,
             fast_u32_scales,
-            input_tiled_scales,
+            b_tiled_scales,
             unit_byte,
             "%r_sfb0",
             &format!("ssb_{tag}_{pass}"),
@@ -626,7 +627,7 @@ pub(crate) fn emit_stage_block_scales_to_smem(
         body.push(format!("add.u32 %r_sf_dst, {dst_smem_reg}, %r_sf_dst;"));
         body.push("st.shared.b32 [%r_sf_dst], %r_sfb0;".into());
     }
-    if fast_tiled_panel && !is_swiglu {
+    if fast_tiled_b && !is_swiglu {
         body.push(format!("L_SSB_DONE_{tag}:"));
     }
     if sfb_chunks > 1 {

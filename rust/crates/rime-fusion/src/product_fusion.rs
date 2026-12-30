@@ -4484,7 +4484,14 @@ fn plan_gemm_launch_full(
                 round_pre_act: opts.round_pre_act,
             };
             plan_grouped_gmm_called(
-                gspec, target, GroupedCall { hooks, first: opts.first, scatter: opts.scatter },
+                gspec,
+                target,
+                GroupedCall {
+                    hooks,
+                    first: opts.first,
+                    scatter: opts.scatter,
+                    b_tiled_scales: false,
+                },
             )
             .ok()
             .map(PlannedGemm::single)

@@ -1022,6 +1022,9 @@ pub enum PtxInst<R = Reg> {
         cta_group_2: bool,
         gather4: bool,
     },
+    /// 1D TMA bulk copy from global memory into local CTA shared memory with mbarrier byte completion
+    /// (`cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [dst], [src], bytes, [bar]`).
+    BulkLoad { dst: Addr<R>, src: Addr<R>, bytes: Operand<R>, bar: Addr<R> },
     /// Tiled TMA store of the copy box at `coords` (innermost first) from shared memory at `src`
     /// into the global tensor of `map`, tracked by the bulk async-group (`.bulk_group`).
     TmaStore { map: R, coords: Vec<Operand<R>>, src: Addr<R> },
@@ -1260,6 +1263,12 @@ impl<R> PtxInst<R> {
                 cta_group_2: *cta_group_2,
                 gather4: *gather4,
             },
+            Self::BulkLoad { dst, src, bytes, bar } => PtxInst::BulkLoad {
+                dst: dst.map(f),
+                src: src.map(f),
+                bytes: bytes.map(f),
+                bar: bar.map(f),
+            },
             Self::TmaStore { map, coords, src } => PtxInst::TmaStore {
                 map: f(Use, map),
                 coords: map_operands(coords, f),
@@ -1399,6 +1408,9 @@ impl<R> PtxInst<R> {
             Self::TmaLoad { dst, coords, bar, peers, .. } => {
                 once(&mut dst.base).chain(coords).chain(once(&mut bar.base)).chain(peers).collect()
             }
+            Self::BulkLoad { dst, src, bytes, bar } => {
+                vec![&mut dst.base, &mut src.base, bytes, &mut bar.base]
+            }
             Self::TmaStore { coords, src, .. } | Self::TmaReduceAdd { coords, src, .. } => {
                 coords.iter_mut().chain(once(&mut src.base)).collect()
             }
@@ -1481,6 +1493,7 @@ impl<R> PtxInst<R> {
                 | Self::ProxyFence { .. }
                 | Self::MbarInitFence
                 | Self::TmaLoad { .. }
+                | Self::BulkLoad { .. }
                 | Self::TmaStore { .. }
                 | Self::TmaReduceAdd { .. }
                 | Self::BulkCommit
@@ -1625,6 +1638,9 @@ impl<R> PtxInst<R> {
                     ),
                 }
             }
+            Self::BulkLoad { .. } => {
+                "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes".into()
+            }
             Self::TmaStore { coords, .. } => format!(
                 "cp.async.bulk.tensor.{}d.global.shared::cta.bulk_group",
                 coords.len()
@@ -1768,6 +1784,9 @@ impl<R: Display> Display for PtxInst<R> {
             }
             Self::TmaLoad { dst, map, coords, bar, peers: Some(peers), .. } => {
                 write!(f, " {dst}, [{map}, {}], {bar}, {peers}", Tuple(coords))
+            }
+            Self::BulkLoad { dst, src, bytes, bar } => {
+                write!(f, " {dst}, {src}, {bytes}, {bar}")
             }
             Self::TmaStore { map, coords, src } => {
                 write!(f, " [{map}, {}], {src}", Tuple(coords))
@@ -2386,6 +2405,10 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         (_, "cp.async.bulk.commit_group") => Some(PtxInst::BulkCommit),
         (_, "cp.async.bulk.wait_group") => Some(PtxInst::BulkWait { pending: args.count()?, read: false }),
         (_, "cp.async.bulk.wait_group.read") => Some(PtxInst::BulkWait { pending: args.count()?, read: true }),
+        (_, "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes") => {
+            let (dst, src, bytes, bar) = (args.addr()?, args.addr()?, args.operand()?, args.addr()?);
+            Some(PtxInst::BulkLoad { dst, src, bytes, bar })
+        }
         ("cp", _) if opcode.starts_with("cp.async.bulk.tensor.") && opcode.contains(".global.shared::cta.") => {
             let Arg::Tile(map, coords) = args.left.next()? else {
                 return None;

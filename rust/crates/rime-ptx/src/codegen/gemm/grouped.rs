@@ -103,6 +103,10 @@ pub struct GroupedCall<'a> {
     pub hooks: Hooks<'a>,
     pub first: bool,
     pub scatter: bool,
+    /// When `true` on block-scaled `GroupedGmm`, weight block scales (`p_sfb`) use Blackwell 128×4
+    /// tiled layout `[G, ceil(N/128), ceil(K_blks/4), 32, 16]` independently of activation scales
+    /// (`p_sfa`), which stay flat `[M, K_blks]` unless `spec.input_tiled_scales` is also `true`.
+    pub b_tiled_scales: bool,
 }
 
 /// The register holding the bank's matrix group `%r_g` multiplies: `%r_gw` (`%r_g + %r_first`, set at each
@@ -593,12 +597,15 @@ fn build_gmm_abi_and_params(
         let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
         let logical_div = if is_nvfp4 { 16u16 } else { 32u16 };
         let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
+        let a_tiled = spec.input_tiled_scales;
+        let b_tiled = spec.input_tiled_scales || call.b_tiled_scales;
+        let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
+        let k_scale_tiles =
+            DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
         params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        if spec.input_tiled_scales {
-            let k_scale_tiles =
-                DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        if a_tiled {
             arg_specs.push(FormalBufferSpec {
                 dtype_mask: sf_mask,
                 rank: Some(4),
@@ -611,7 +618,16 @@ fn build_gmm_abi_and_params(
                 ],
                 same_dtype_as_arg: None,
             });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        } else {
+            arg_specs.push(FormalBufferSpec {
+                dtype_mask: sf_mask,
+                rank: Some(2),
+                dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, k_blocks, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            });
+        }
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        if b_tiled {
             arg_specs.push(FormalBufferSpec {
                 dtype_mask: sf_mask,
                 rank: Some(5),
@@ -625,15 +641,6 @@ fn build_gmm_abi_and_params(
                 same_dtype_as_arg: None,
             });
         } else {
-            let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec {
-                dtype_mask: sf_mask,
-                rank: Some(2),
-                dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, k_blocks, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
-            });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
                 dtype_mask: sf_mask,
                 rank: Some(3),
@@ -2323,7 +2330,7 @@ fn build_gmm_mma_sync(
     }
     if is_block_scaled_in {
         body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
-        if spec.input_tiled_scales {
+        if spec.input_tiled_scales || call.b_tiled_scales {
             body.push("add.u32 %r_tmp, %r_N, 127;".into());
             body.push("shr.u32 %r_tmp, %r_tmp, 7;".into());
             body.push("add.u32 %r_sb_k, %r_kblks, 3;".into());
@@ -2517,7 +2524,7 @@ fn build_gmm_mma_sync(
                                 None,
                                 scale_vec,
                                 fast_u32_scales,
-                                spec.input_tiled_scales,
+                                spec.input_tiled_scales || call.b_tiled_scales,
                                 unit_byte,
                                 "%r_sfb",
                                 &format!("gsb_{ks}_{mi0}_{ni}"),
@@ -4208,6 +4215,7 @@ pub fn plan_grouped_gmm_called(
     if (spec.b_kn && (is_block_scaled_in || is_weight_only))
         // Input scales in tiles: block-scaled inputs', or each matrix's step scales one each 128 columns.
         || (spec.input_tiled_scales && !is_block_scaled_in && !spec.req.scale_mode.is_per_step())
+        || (call.b_tiled_scales && !is_block_scaled_in)
         || !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act)
         || !parts_taken(spec.b_parts, spec.req, hooks.b.is_some())
     {
@@ -4321,6 +4329,7 @@ pub fn plan_grouped_gmm_called(
             plan.stage_stride_bytes,
             req.groups,
             plan.tmem_columns,
+            plan.cluster_ctas,
             facts,
         )
         .map_or(plan.tile_m, |v| v.0);
@@ -4342,7 +4351,13 @@ pub fn plan_grouped_gmm_called(
         req.epilogue.tag(),
         if has_gather { "gath" } else { "seq" },
         bs_tag,
-        if spec.input_tiled_scales { "_its" } else { "" },
+        if spec.input_tiled_scales {
+            "_its"
+        } else if call.b_tiled_scales {
+            "_bts"
+        } else {
+            ""
+        },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
         cl_tag,
         if spec.b_kn { "_kn" } else { "" },
@@ -6710,7 +6725,13 @@ fn plan_grouped_tgmm_internal(
         loads.tag(),
         align_tag,
         bs_tag,
-        if spec.input_tiled_scales { "_its" } else { "" },
+        if spec.input_tiled_scales {
+            "_its"
+        } else if call.b_tiled_scales {
+            "_bts"
+        } else {
+            ""
+        },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
         cl_tag,
         sc_tag,
