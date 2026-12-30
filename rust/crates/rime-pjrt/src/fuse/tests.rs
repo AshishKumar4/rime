@@ -13295,22 +13295,24 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
         "func.return"(%y2) : (tensor<2xf32>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let tf_prog = Program::read(token_fence_mlir.as_bytes()).expect("read token-fenced permutations");
-    assert!(tf_prog.unknown().is_empty());
-    let tf_opts = Options { replicas: 1, partitions: 2, ..Options::default() };
-    let tf_dev = compile(
-        tf_prog,
-        &tf_opts,
-        &Target { device: Some(B200), devices: vec![0, 1], ..Target::default() },
-    )
-    .expect("compile token-fenced permutations");
-    let perm_steps = tf_dev
-        .steps
-        .iter()
-        .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::Permute(_))))
-        .count();
+    let count_2p_perms = |label: &str, mlir: &str| -> usize {
+        let prog = Program::read(mlir.as_bytes()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(prog.unknown().is_empty(), "{label}: {:?}", prog.unknown());
+        let opts = Options { replicas: 1, partitions: 2, ..Options::default() };
+        let dev = compile(
+            prog,
+            &opts,
+            &Target { device: Some(B200), devices: vec![0, 1], ..Target::default() },
+        )
+        .unwrap_or_else(|e| panic!("{label} compile: {e}"));
+        dev.steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::Permute(_))))
+            .count()
+    };
     assert_eq!(
-        perm_steps, 2,
+        count_2p_perms("token-fenced permutations", token_fence_mlir),
+        2,
         "token-only live recv must stay alive and host-separated identical permutations must not merge",
     );
 
@@ -13351,20 +13353,50 @@ fn stage6_collectives_device_send_recv_roundtrip_lanes_and_map() {
         "func.return"(%y1) : (tensor<2xf32>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let bf_prog = Program::read(barrier_and_frontier_mlir.as_bytes()).expect("read barrier+frontier d2d");
-    assert!(bf_prog.unknown().is_empty());
-    let bf_dev = compile(
-        bf_prog,
-        &tf_opts,
-        &Target { device: Some(B200), devices: vec![0, 1], ..Target::default() },
-    )
-    .expect("compile barrier+frontier d2d");
-    let bf_perms = bf_dev
-        .steps
-        .iter()
-        .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::Permute(_))))
-        .count();
-    assert_eq!(bf_perms, 2, "both barrier-separated AtRecv and transitive-frontier Exchange must survive");
+    assert_eq!(
+        count_2p_perms("barrier+frontier d2d", barrier_and_frontier_mlir),
+        2,
+        "both barrier-separated AtRecv and transitive-frontier Exchange must survive",
+    );
+
+    // (f) LIFO inner-pair token frontier: `t1 = sendA(t0); t2 = sendB(t1); (_, t3) = recvB(t2);
+    //     (dead, t4) = recvA(t3); host_send(z, t3)` must keep BOTH ExchangeB AND dead-data ExchangeA.
+    let lifo_frontier_mlir = r#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>}> ({
+      ^bb0(%x: tensor<2xf32>, %z: tensor<2xf32>):
+        %t0 = "stablehlo.create_token"() : () -> !stablehlo.token
+        %t1 = "stablehlo.send"(%x, %t0) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %t2 = "stablehlo.send"(%z, %t1) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        %yb, %t3 = "stablehlo.recv"(%t2) <{
+          channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        %dead_ya, %t4 = "stablehlo.recv"(%t3) <{
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          is_host_transfer = false,
+          source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>
+        }> : (!stablehlo.token) -> (tensor<2xf32>, !stablehlo.token)
+        %th = "stablehlo.send"(%z, %t3) <{
+          channel_handle = #stablehlo.channel_handle<handle = 9, type = 2>,
+          is_host_transfer = true
+        }> : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+        "func.return"(%yb) : (tensor<2xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    assert_eq!(
+        count_2p_perms("lifo inner-pair frontier", lifo_frontier_mlir),
+        2,
+        "LIFO inner-pair token feeding host_send must keep both ExchangeB and dead-data ExchangeA",
+    );
 
     // 3. `recover_roundtrip_manuals` with zero-element / constant-folded boundary lanes, unused
     //    `GlobalToLocalShape` lane, standalone constant-folded `LocalToGlobalShape`, and dead `g2l`.

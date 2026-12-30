@@ -3853,10 +3853,7 @@ fn lower_device_transfers(
                                 break;
                             }
                             for &r in &mid.results {
-                                if tainted.insert(r)
-                                    && !active_nodes.contains(&i)
-                                    && program.values[r] == Shape::token()
-                                {
+                                if tainted.insert(r) && program.values[r] == Shape::token() {
                                     tainted_mid_tokens.push(r);
                                 }
                             }
@@ -3886,14 +3883,65 @@ fn lower_device_transfers(
             }
             active = kept;
         };
+        let mut placements = placements;
         if placements.is_empty() {
             continue;
         }
+        // Sort by ascending exchange emission index so transitive token rewrites compose in
+        // strict program order (every `after_r < pos` is already recorded before any `pos` emits).
+        let emit_site = |s_idx: usize, r_idx: usize, p: &Placement| match p {
+            Placement::AtSend | Placement::AtSendAfterRecv => s_idx,
+            Placement::AtRecv { .. } => r_idx,
+        };
+        placements.sort_by_key(|(_, s, r, p)| (emit_site(*s, *r, p), *s, *r));
+
+        let active_nodes: HashSet<usize> = placements.iter().flat_map(|&(_, s, r, _)| [s, r]).collect();
+        let mut token_def_idx: HashMap<Value, usize> = HashMap::new();
+        {
+            let nodes = &program.bodies[body_idx].nodes;
+            for (i, node) in nodes.iter().enumerate() {
+                if !active_nodes.contains(&i) {
+                    for &r in &node.results {
+                        if program.values[r] == Shape::token() {
+                            token_def_idx.insert(r, i);
+                        }
+                    }
+                }
+            }
+            for (_, s_idx, r_idx, placement) in &placements {
+                let send_tok_out = nodes[*s_idx].results[0];
+                let recv_tok_out = *nodes[*r_idx].results.last().expect("recv token");
+                match placement {
+                    Placement::AtSend | Placement::AtRecv { send_tok_used_mid: true, .. } => {
+                        token_def_idx.insert(send_tok_out, *s_idx);
+                        token_def_idx.insert(recv_tok_out, *r_idx);
+                    }
+                    Placement::AtRecv { send_tok_used_mid: false, .. } => {
+                        token_def_idx.insert(send_tok_out, *r_idx);
+                        token_def_idx.insert(recv_tok_out, *r_idx);
+                    }
+                    Placement::AtSendAfterRecv => {
+                        token_def_idx.insert(send_tok_out, *s_idx);
+                        token_def_idx.insert(recv_tok_out, *s_idx);
+                    }
+                }
+            }
+        }
+
+        let apply_renames_before = |mut val: Value, at_idx: usize, post_renames: &[(usize, Value, Value)]| -> Value {
+            for &(after_r, from, to) in post_renames {
+                if at_idx > after_r && val == from {
+                    val = to;
+                }
+            }
+            val
+        };
+
         let mut emit_at: HashMap<usize, Vec<Node>> = HashMap::new();
         let mut post_renames: Vec<(usize, Value, Value)> = Vec::new();
         for (_, s_idx, r_idx, placement) in placements {
             let s_info = &transfers[&(body_idx, s_idx)];
-            let (send_data, send_tok_in, send_tok_out, recv_tok_in, recv_data, recv_tok_out) = {
+            let (send_data, raw_send_tok_in, send_tok_out, raw_recv_tok_in, recv_data, recv_tok_out) = {
                 let nodes = &program.bodies[body_idx].nodes;
                 let send_node = &nodes[s_idx];
                 let recv_node = &nodes[r_idx];
@@ -3926,8 +3974,10 @@ fn lower_device_transfers(
             };
             match placement {
                 Placement::AtSend => {
+                    let send_tok_in = apply_renames_before(raw_send_tok_in, s_idx, &post_renames);
+                    let recv_tok_in = apply_renames_before(raw_recv_tok_in, s_idx, &post_renames);
                     let mut at_send = Vec::with_capacity(2);
-                    let tok_pre = if recv_tok_in == send_tok_out {
+                    let tok_pre = if raw_recv_tok_in == send_tok_out {
                         send_tok_in
                     } else {
                         join_token(program, send_tok_in, recv_tok_in, &mut at_send)
@@ -3937,22 +3987,33 @@ fn lower_device_transfers(
                     emit_at.insert(r_idx, vec![after_tokens(&[send_tok_out], recv_tok_out)]);
                 }
                 Placement::AtRecv { send_tok_used_mid, tainted_mid_tokens } => {
+                    let send_tok_in_at_s = apply_renames_before(raw_send_tok_in, s_idx, &post_renames);
+                    let send_tok_in_at_r = apply_renames_before(raw_send_tok_in, r_idx, &post_renames);
+                    let recv_tok_in_at_r = apply_renames_before(raw_recv_tok_in, r_idx, &post_renames);
                     let mut at_recv = Vec::with_capacity(3 + tainted_mid_tokens.len());
-                    let tok_pre = if !send_tok_used_mid && recv_tok_in == send_tok_out {
-                        send_tok_in
+                    let tok_pre = if !send_tok_used_mid && raw_recv_tok_in == send_tok_out {
+                        send_tok_in_at_r
                     } else {
-                        join_token(program, send_tok_in, recv_tok_in, &mut at_recv)
+                        join_token(program, send_tok_in_at_r, recv_tok_in_at_r, &mut at_recv)
                     };
                     at_recv.push(make_exchange(send_data, tok_pre, recv_data, recv_tok_out));
                     if send_tok_used_mid {
-                        emit_at.insert(s_idx, vec![after_tokens(&[send_tok_in], send_tok_out)]);
-                        // Preserve the full transitive mid-span token frontier for post-`r_idx`
-                        // consumers so a downstream host callback reading any token derived from
-                        // `send_tok_out` keeps the Exchange alive and ordered before it.
+                        emit_at.insert(s_idx, vec![after_tokens(&[send_tok_in_at_s], send_tok_out)]);
+                        // Preserve the full transitive mid-span token frontier (including inner
+                        // pairs whose token is defined strictly before `r_idx`) so downstream
+                        // host callbacks keep this Exchange alive and ordered before them.
+                        let mut seen_cur = HashSet::new();
                         for mid_tok in tainted_mid_tokens {
+                            if token_def_idx.get(&mid_tok).copied().is_none_or(|def| def >= r_idx) {
+                                continue;
+                            }
+                            let cur_tok = apply_renames_before(mid_tok, r_idx, &post_renames);
+                            if !seen_cur.insert(cur_tok) {
+                                continue;
+                            }
                             let post_tok = crate::flat::value(program, Shape::token());
-                            at_recv.push(after_tokens(&[recv_tok_out, mid_tok], post_tok));
-                            post_renames.push((r_idx, mid_tok, post_tok));
+                            at_recv.push(after_tokens(&[recv_tok_out, cur_tok], post_tok));
+                            post_renames.push((r_idx, cur_tok, post_tok));
                         }
                     } else {
                         emit_at.insert(s_idx, Vec::new());
@@ -3961,6 +4022,8 @@ fn lower_device_transfers(
                     emit_at.insert(r_idx, at_recv);
                 }
                 Placement::AtSendAfterRecv => {
+                    let send_tok_in = apply_renames_before(raw_send_tok_in, s_idx, &post_renames);
+                    let recv_tok_in = apply_renames_before(raw_recv_tok_in, s_idx, &post_renames);
                     emit_at.insert(r_idx, Vec::new());
                     let mut at_send = Vec::with_capacity(3);
                     let tok_pre = join_token(program, send_tok_in, recv_tok_in, &mut at_send);
@@ -3974,25 +4037,14 @@ fn lower_device_transfers(
         let mut next = Vec::with_capacity(old.len() + emit_at.len());
         let mut old_to_new: Vec<Option<usize>> = vec![None; old.len()];
         for (idx, mut node) in old.into_iter().enumerate() {
-            for &(after_r, from, to) in &post_renames {
-                if idx > after_r {
-                    rename_in_node(program, &mut node, from, to, maps, (body_idx, idx));
-                }
-            }
-            if let Some(mut repls) = emit_at.remove(&idx) {
-                for &(after_r, from, to) in &post_renames {
-                    if idx > after_r {
-                        for inner in &mut repls {
-                            for op_v in &mut inner.operands {
-                                if *op_v == from {
-                                    *op_v = to;
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(repls) = emit_at.remove(&idx) {
                 next.extend(repls);
             } else {
+                for &(after_r, from, to) in &post_renames {
+                    if idx > after_r {
+                        rename_in_node(program, &mut node, from, to, maps, (body_idx, idx));
+                    }
+                }
                 old_to_new[idx] = Some(next.len());
                 next.push(node);
             }
