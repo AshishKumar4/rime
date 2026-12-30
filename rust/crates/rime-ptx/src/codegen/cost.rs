@@ -1007,6 +1007,49 @@ fn column_sectors(axis: Axis, columns: u32, bytes: u32) -> u64 {
     distinct.min(sector(last) - sector(first) + 1)
 }
 
+/// Distinct 32-byte sectors touched on one row by a single warp LDG across the
+/// `lanes_per_row = (columns / hold_piece).clamp(1, 32)` lanes covering that row in
+/// `staging.rs:620,634,716,728` (lane `pcol` starts at column `pcol * hold_piece`, loading up to
+/// `16 B` when `preloaded_vec` or `elem_bytes` scalar).
+fn row_sectors_per_warp_ldg(
+    col_ax: Axis,
+    columns: u32,
+    elem_bytes: u32,
+    hold_piece: u32,
+    preloaded_vec: bool,
+) -> u64 {
+    let piece = hold_piece.max(1);
+    let lanes_per_row = (columns / piece).clamp(1, 32);
+    let eb = u64::from(elem_bytes.max(1));
+    let width = if preloaded_vec {
+        16u64.min(u64::from(piece).saturating_mul(eb))
+    } else {
+        eb
+    };
+    let sector_bytes = crate::codegen::machine::SECTOR_BYTES;
+    let mut touched: Vec<u64> = Vec::with_capacity(lanes_per_row as usize);
+    for pcol in 0..lanes_per_row {
+        let col = u64::from(pcol) * u64::from(piece);
+        let elem = match col_ax {
+            Axis::Broadcast | Axis::Slot { .. } | Axis::Slots(_) => 0,
+            Axis::Block(span) => col / u64::from(span.max(1)),
+            Axis::Periodic(per) => col % u64::from(per.max(1)),
+            Axis::Member { span, at, count } => {
+                (col / u64::from(span.max(1))) * u64::from(count) + u64::from(at)
+            }
+            Axis::Part { .. } | Axis::Parts(_) => col,
+        };
+        let byte0 = elem.saturating_mul(eb);
+        let byte1 = byte0.saturating_add(width.saturating_sub(1));
+        for sec in (byte0 / sector_bytes)..=(byte1 / sector_bytes) {
+            if !touched.contains(&sec) {
+                touched.push(sec);
+            }
+        }
+    }
+    (touched.len() as u64).max(1)
+}
+
 /// Derives exact [`GatedReadPriceOpts`] for `hooks` over `[rows, cols]` using the shared
 /// [`side_footprint_and_narrow_loads`] footprint model while keeping per-element conversion counts distinct.
 pub fn gated_read_price_opts(
@@ -1469,16 +1512,20 @@ impl HookReadProfile {
                             ext.compulsory_sector_miss_frac(side, entry, sectors)
                         });
                         // Convert CTA-wide 32 B sectors into warp LDG dependency rounds from the
-                        // exact `staging.rs:634` settle lane layout (`lanes_per_row = columns /
-                        // hold_piece`, `rows_per_warp = 32 / lanes_per_row`): each lane loads 16 B
-                        // on vectorized column sides (`preloaded_vec`) or `side.dtype.bytes()`
-                        // scalar, fetching `row_sectors_per_ldg` sectors per row per warp LDG.
+                        // exact `staging.rs:620,634,716,728` settle lane addresses: consecutive
+                        // lanes step by `hold_piece` columns, touching `row_sectors_per_ldg`
+                        // distinct 32 B sectors per row across `rows_per_warp` rows per warp LDG.
                         let lanes_per_row = u64::from((columns / hold_piece.max(1)).clamp(1, 32));
                         let rows_per_warp = (32 / lanes_per_row).max(1);
-                        let lane_bytes =
-                            if preloaded_vec { 16u64 } else { u64::from(side.dtype.bytes()) };
-                        let row_sectors_per_ldg =
-                            (lanes_per_row.saturating_mul(lane_bytes) / 32).min(sectors).max(1);
+                        let row_sectors_per_ldg = row_sectors_per_warp_ldg(
+                            col_ax,
+                            columns,
+                            side.dtype.bytes(),
+                            hold_piece,
+                            preloaded_vec,
+                        )
+                        .min(sectors)
+                        .max(1);
                         let sectors_per_warp_ldg =
                             if matches!(col_ax, crate::codegen::hooks::Axis::Broadcast) {
                                 1.0
@@ -10916,12 +10963,13 @@ mod tests {
         assert_eq!(side_footprint_bytes(read_rms.program, [32768, 2560], 1), 32768 * 4 + 2560 * 4);
 
         // Split RMS statistics and repeated weights touch only the sectors containing their
-        // distinct words in an aligned `[64, 128]` tile (`16` lanes/row, `2` rows/warp).
+        // distinct words in an aligned `[64, 128]` tile (`16` lanes/row, `2` rows/warp,
+        // `hold_piece = 8` columns/lane -> 32 B lane stride on F32 `Axis::EACH`).
         for (col, sectors, warp_sectors) in [
             (Axis::Block(128), 1u64, 2.0f64),
             (Axis::Periodic(16), 2, 4.0),
-            (Axis::Member { span: 16, at: 1, count: 4 }, 4, 4.0),
-            (Axis::EACH, 16, 16.0),
+            (Axis::Member { span: 16, at: 1, count: 4 }, 4, 8.0),
+            (Axis::EACH, 16, 32.0),
         ] {
             assert_eq!(column_sectors(col, 128, 4), sectors, "{col:?}");
             let mut builder = Builder::new(1);
