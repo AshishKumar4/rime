@@ -4338,21 +4338,20 @@ private theorem decode_q_grid_spec
       simp only [WP.spec_ok, h1, ↓reduceIte]; decide
   intro groups hgroups
   step as ⟨q_blks, hqb⟩
-  apply WP.spec_bind (Pₘ := fun (h : Std.U32) =>
-    h.val = (if 1 < packed.val then num_kv_heads.val else num_q_heads.val))
-  · split
-    · rename_i hgt
-      have h1 : 1 < packed.val := by scalar_tac
-      simp only [WP.spec_ok, h1, ↓reduceIte]
-    · rename_i hle
-      have h1 : ¬ 1 < packed.val := by scalar_tac
-      simp only [WP.spec_ok, h1, ↓reduceIte]
-  intro heads hheads
-  simp only [WP.spec_ok]
   have hi1' : i1.val = seq_q.val - 1 := by rw [hi1, U32.cast_U64_val_eq]
   have hi3' : i3.val = (seq_q.val - 1) / tile_tokens.val := by rw [hi3, hi1', U32.cast_U64_val_eq]
-  rw [hqb, U32.cast_U64_val_eq, hqt, hi3', hgroups]
-  exact ⟨rfl, hheads⟩
+  have hqb' : q_blks.val = min U64.max (((seq_q.val - 1) / tile_tokens.val + 1) *
+      (if 1 < packed.val then gqa_ratio.val / packed.val else 1)) := by
+    rw [hqb, U32.cast_U64_val_eq, hqt, hi3', hgroups]
+  split
+  · rename_i hgt
+    have h1 : 1 < packed.val := by scalar_tac
+    rw [WP.spec_ok]
+    exact ⟨hqb', by simp only [h1, ↓reduceIte]⟩
+  · rename_i hle
+    have h1 : ¬ 1 < packed.val := by scalar_tac
+    rw [WP.spec_ok]
+    exact ⟨hqb', by simp only [h1, ↓reduceIte]⟩
 
 /-- `decode_kv_splits` always returns at least 1, returns 1 on `DecodeDirect`, and honors positive
 `requested_splits` on `DecodeSplitKv`. -/
@@ -4378,7 +4377,8 @@ private theorem decode_kv_splits_spec
   · simp only [Bool.false_eq_true, ↓reduceIte]
     have hnd : req.kind ≠ .DecodeDirect := fun h => by have := hb.mpr h; cases this
     by_cases hreq : req.requested_splits > 0#u32
-    · simp only [hreq, ↓reduceIte, WP.spec_ok]
+    · simp only [hreq, ↓reduceIte]
+      rw [WP.spec_ok]
       exact ⟨by scalar_tac, fun h => absurd h hnd, fun _ _ => rfl⟩
     · simp only [hreq, ↓reduceIte]
       have hreq0 : ¬(req.requested_splits.val > 0) := by scalar_tac
@@ -4508,12 +4508,14 @@ private theorem try_req_candidate_spec
         p.1 = req ∧ p.2 = isDecodeForward is_bwd req.kind ⦄ := by
     cases is_bwd
     · cases hkind : req.kind <;>
-        (simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; dsimp only; rw [WP.spec_ok];
+        (simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; dsimp; rw [WP.spec_ok];
          exact ⟨by cases req; cases hkind; rfl, rfl⟩)
-    · simp only [↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]
+      rw [WP.spec_ok]
       exact ⟨rfl, rfl⟩
   apply attn_spec_bind_prod2 hpair
   intro req1 is_decode ⟨hreq1, hdec⟩
+  dsimp only at hreq1 hdec
   subst req1
   subst is_decode
   cases hdec_val : isDecodeForward is_bwd req.kind
@@ -5655,7 +5657,7 @@ private theorem decode_tile_request_spec (req : codegen.attention.plan.Attention
         has_sinks := match req.kind with | .DecodeMerge => false | _ => req.has_sinks,
         page_size := 0#u32, requested_block_q := rows } ⦄ := by
   unfold codegen.attention.plan.decode_tile_request
-  cases req.kind <;> simp only [bind_ok, WP.spec_ok]
+  cases req.kind <;> (simp only [bind_ok]; dsimp; rw [WP.spec_ok])
 
 /-- Whether a forward tile fits a decode (`decode_tile_fits`) is decided without failing. -/
 private theorem decode_tile_fits_spec (req : codegen.attention.plan.AttentionPlanRequest)
@@ -5859,6 +5861,8 @@ private theorem plan_decode_forward_spec
         (by omega) (by scalar_tac))
     intro grid_y heads ⟨hgy, hheads⟩
     rw [htok] at hgy
+    have hgy' : grid_y.val = min 18446744073709551615 qblks_nat := by
+      rw [← U64.max_eq]; exact hgy
     have hheads_pos : 1 ≤ heads.val := by rw [hheads]; split <;> omega
     apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → qblks_nat ≤ 2147483647 ∧ req.batch.val ≤ 65535)
     · split
@@ -5867,11 +5871,10 @@ private theorem plan_decode_forward_spec
         have hqle : grid_y.val ≤ 2147483647 := by
           have : grid_y.val ≤ (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_X).val := by scalar_tac
           rw [U32.cast_U64_val_eq, hx] at this; exact this
-        have hu64 : U64.max = 18446744073709551615 := U64.max_eq
         have hbl : req.batch.val ≤ 65535 := by
           have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
           omega
-        exact ⟨by dsimp only [qblks_nat]; omega, hbl⟩
+        exact ⟨by omega, hbl⟩
       · exact (WP.spec_ok _).mpr (fun h => by cases h)
     intro fits_natural hnat
     apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647 ∧ qblks_nat ≤ 65535)
@@ -5883,8 +5886,7 @@ private theorem plan_decode_forward_spec
         have hqle : grid_y.val ≤ 65535 := by
           have : grid_y.val ≤ (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
           rw [U32.cast_U64_val_eq, hyz_top] at this; exact this
-        have hu64 : U64.max = 18446744073709551615 := U64.max_eq
-        exact ⟨hbl, by dsimp only [qblks_nat]; omega⟩
+        exact ⟨hbl, by omega⟩
       · exact (WP.spec_ok _).mpr (fun h => by cases h)
     intro fits_swapped hsw
     apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true →
@@ -5900,7 +5902,7 @@ private theorem plan_decode_forward_spec
     · exact (WP.spec_ok _).mpr trivial
     rename_i hfits
     have hgrid_ok := hgrid hfits
-    clear hnat hsw hgrid hfits hgy
+    clear hnat hsw hgrid hfits hgy hgy'
     split
     · exact (WP.spec_ok _).mpr trivial
     -- Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split.
@@ -6081,7 +6083,7 @@ private theorem plan_attention_prefill_spec
       have hr1_cand : PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
           req.values_in_key req.makes req.split_grads req.accurate bq bkv req.head_dim req.value_dim st res := by
         have h := hr1.2.2.2
-        rcases hkind with hk | hk <;> simpa [ReqCandOk, hk] using h
+        rcases hkind with hk | hk <;> simpa [ReqCandOk, isDecodeForward, hk] using h
       cases b_delta
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         exact hmk st bq bkv res swizzle true hr1.1 hr1.2.1 (by simp [← hb_delta]) hr1_cand
