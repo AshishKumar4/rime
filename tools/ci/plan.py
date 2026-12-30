@@ -100,9 +100,10 @@ READERS: tuple[tuple[str, frozenset[str]], ...] = (
 SEEDS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     (
         frozenset({"rust/Cargo.lock", "rust/Cargo.toml", "rust-toolchain.toml"}),
-        frozenset({"rust-clippy", "runtime", "emulated-1", *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))}),
+        frozenset({"rust-clippy", "packages-x86_64", "runtime", "emulated-1", *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1))}),
     ),
-    (frozenset({"rust/crates/rime-highs/build.rs", "rust/crates/rime-highs/highs_pin.txt"}), frozenset({"rust-clippy"})),
+    (frozenset({"tools/ci/setup_env.py"}), frozenset({"packages-x86_64"})),
+    (frozenset({"rust/crates/rime-highs/build.rs", "rust/crates/rime-highs/highs_pin.txt"}), frozenset({"rust-clippy", "packages-x86_64"})),
     (frozenset({"rust-toolchain.toml", "tools/rust_toolchain.sh", "tools/verus.sh"}), frozenset({"verus"})),
     (frozenset({"rust/Cargo.lock", "tools/rust_toolchain.sh", "tools/miri.sh"}), frozenset({"miri-boundaries"})),
     (frozenset({"rust/Cargo.lock", "tools/rust_toolchain.sh", "tools/kani.sh"}), frozenset({"crate-proofs"})),

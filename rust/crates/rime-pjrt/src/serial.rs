@@ -36,7 +36,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 24;
+const FORMAT: u32 = 25;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -735,6 +735,7 @@ variants!(Op {
     42 => BitcastBytes,
     43 => CustomCall(call),
     44 => ReplicaId,
+    45 => PropagationBarrier { forward, backward },
 });
 fields!(CustomCall { target, api_version, has_side_effect, config, operand_tokens, result_tokens, aliases });
 variants!(CustomConfig { 0 => Opaque(bytes), 1 => Attrs(attrs) });

@@ -674,6 +674,55 @@ const fn bias_terms(bias: Option<BiasForm>) -> usize {
     }
 }
 
+/// Validates and extracts a [`BandBias`] descriptor from `[values, origins]` operands (`f32` or `bf16`
+/// values `[B|1, H|1, Sq|1, width]` and `s32` origins `[B|1, Sq]`). Shared by `stage4_families` (`rime.attention`)
+/// and `stage4_attention` (vector FlashDecoding) so both enforce the exact same operand contract.
+pub(crate) fn parse_band_bias_operands(
+    operands: &[TensorDesc],
+    (batch, heads, seq_q): (u64, u64, u64),
+    context: &str,
+) -> Result<rime_ptx::codegen::attention::BandBias, String> {
+    if operands.len() < 2 {
+        return Err(format!("{context}: bias=\"band\" requires values and origins operands"));
+    }
+    let (v_op, o_op) = (&operands[0], &operands[1]);
+    if v_op.dims.len() != 4 || o_op.dims.len() != 2 {
+        return Err(format!("{context}: bias=\"band\" requires rank-4 values and rank-2 origins"));
+    }
+    if o_op.dtype != Dtype::S32 {
+        return Err(format!("{context}: bias=\"band\" origins dtype {:?} must be s32", o_op.dtype));
+    }
+    let bf16 = match v_op.dtype {
+        Dtype::F32 => false,
+        Dtype::Bf16 => true,
+        other => return Err(format!("{context}: bias=\"band\" dtype {other:?} must be f32 or bf16")),
+    };
+    if o_op.dims[1] != seq_q {
+        return Err(format!("{context}: band origins hold {} queries, not {seq_q}", o_op.dims[1]));
+    }
+    let own = |extent: u64, full: u64, what: &str| -> Result<bool, String> {
+        if extent == full {
+            Ok(true)
+        } else if extent == 1 {
+            Ok(false)
+        } else {
+            Err(format!("{context}: band bias {what} extent {extent} is neither {full} nor 1"))
+        }
+    };
+    let width = u32::try_from(v_op.dims[3]).map_err(|_| format!("{context}: band too wide"))?;
+    if width == 0 {
+        return Err(format!("{context}: band width must be positive"));
+    }
+    Ok(rime_ptx::codegen::attention::BandBias {
+        width,
+        rows: own(v_op.dims[0], batch, "batch")?,
+        heads: own(v_op.dims[1], heads, "head")?,
+        queries: own(v_op.dims[2], seq_q, "query")?,
+        origin_rows: own(o_op.dims[0], batch, "origin batch")?,
+        bf16,
+    })
+}
+
 /// The bias of form `form` that `operands` (its terms, then a band's origins) hold for a call of `batch` rows of `heads`
 /// query heads, `seq_q` queries and `seq_kv` keys: an extent of 1 shares its terms over that axis.
 fn bias_of(form: BiasForm, operands: &[TensorDesc], (batch, heads, seq_q, seq_kv): (u32, u32, u32, u32)) -> Result<Bias, String> {
@@ -714,18 +763,7 @@ fn bias_of(form: BiasForm, operands: &[TensorDesc], (batch, heads, seq_q, seq_kv
             Ok(Bias::Separable)
         }
         BiasForm::Band => {
-            let (v, o) = (ranked(0, 4)?, ranked(1, 2)?);
-            if o[1] != q {
-                return Err(format!("rime.attention band origins hold {} queries, not {q}", o[1]));
-            }
-            let width = u32::try_from(v[3]).map_err(|_| "rime.attention band too wide".to_string())?;
-            Ok(Bias::Band {
-                width,
-                rows: own(v[0], b, "batch")?,
-                heads: own(v[1], h, "head")?,
-                queries: own(v[2], q, "query")?,
-                origin_rows: own(o[0], b, "origin batch")?,
-            })
+            Ok(parse_band_bias_operands(operands, (b, h, q), "rime.attention")?.into_bias())
         }
     }
 }
@@ -777,8 +815,9 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
         Some(Bias::Key { rows, heads }) => out.extend([1, own(rows, heads, false, false)]),
         Some(Bias::Dense { rows, heads }) => out.extend([2, own(rows, heads, false, false)]),
         Some(Bias::Separable) => out.extend([3, 0]),
-        Some(Bias::Band { width, rows, heads, queries, origin_rows }) => {
-            out.extend([4, own(rows, heads, queries, origin_rows)]);
+        Some(Bias::Band { width, rows, heads, queries, origin_rows, bf16 }) => {
+            let axes = rime_ptx::codegen::attention::BandBias { width, rows, heads, queries, origin_rows, bf16 }.encode_axes();
+            out.extend([4, axes]);
             out.extend_from_slice(&width.to_le_bytes());
         }
     }
@@ -996,16 +1035,21 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
     let flags = cur.read_u8()?;
     let form = cur.read_u8()?;
     let axes = if form == 0 { 0 } else { cur.read_u8()? };
-    if axes >> 4 != 0 {
+    if form != 4 && axes >> 4 != 0 {
         return Err(wire("bias axes", axes));
     }
-    let (rows, heads_own, queries, origin_rows) = (axes & 1 != 0, axes & 2 != 0, axes & 4 != 0, axes & 8 != 0);
+    let (rows, heads_own) = (axes & 1 != 0, axes & 2 != 0);
     let bias = match form {
         0 => None,
         1 => Some(Bias::Key { rows, heads: heads_own }),
         2 => Some(Bias::Dense { rows, heads: heads_own }),
         3 => Some(Bias::Separable),
-        4 => Some(Bias::Band { width: cur.read_u32()?, rows, heads: heads_own, queries, origin_rows }),
+        4 => {
+            let width = cur.read_u32()?;
+            let bb = rime_ptx::codegen::attention::BandBias::decode_axes(axes, width)
+                .map_err(|bad| wire("bias axes", bad))?;
+            Some(bb.into_bias())
+        }
         v => return Err(wire("bias", v)),
     };
     let dropout = if flags & 32 != 0 {
@@ -2042,6 +2086,17 @@ fn build_family_plan(
                         }
                         split_cands
                     };
+                    let score_bwd_candidate = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, cost_surface: AttentionCostSurface| {
+                        if matches!(
+                            products_facts(facts, dtype).family,
+                            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::AmpereAdaMmaSync
+                        ) && !cost_surface.has_spans
+                        {
+                            attention_analytic_seconds_with_grid(r, p, grid_z, cost_surface, &facts)
+                        } else {
+                            attention_plan_seconds_with_surface(r, p, grid_z, cost_surface, &facts)
+                        }
+                    };
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
                         let pass_req = make_plan_req(pass_dir, pass_surface, pass_makes, pinned);
                         let split_cands = bwd_split_cands(pass_dir, pass_surface, pass_makes, pinned, &pass_req);
@@ -2102,13 +2157,7 @@ fn build_family_plan(
                                 admit_for(cand_surface),
                             ) {
                                 Ok((req_ok, plan_ok)) => {
-                                    let secs = match attention_plan_seconds_with_surface(
-                                        &req_ok,
-                                        &plan_ok,
-                                        grid_z,
-                                        cost_surface,
-                                        &facts,
-                                    ) {
+                                    let secs = match score_bwd_candidate(&req_ok, &plan_ok, cost_surface) {
                                         Ok(Some(secs)) => secs,
                                         Ok(None) => {
                                             if first_err.is_none() {
@@ -2262,6 +2311,7 @@ fn build_family_plan(
                             let pair_swizzle = req_swizzle.unwrap_or(SwizzleMode::B128);
                             let mut best_pair: Option<(f64, u32, AttentionLaunchPlan)> = None;
                             for &st in &[2u32, 1u32] {
+                                let mut legalized_st = false;
                                 for &s in &pair_splits {
                                     let cand_surface = AttentionSurface {
                                         gqa_splits: if s > 1 { s } else { 0 },
@@ -2282,6 +2332,7 @@ fn build_family_plan(
                                             return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
                                         }
                                     };
+                                    legalized_st = true;
                                     let pair_plan = planned.to_launch_plan();
                                     let pair_req = AttentionPlanRequest {
                                         requested_block_q: pair_plan.block_q,
@@ -2290,16 +2341,15 @@ fn build_family_plan(
                                         ..base_pair_req
                                     };
                                     let cost_surface = AttentionCostSurface::from_surface(&cand_surface, dtype, s);
-                                    if let Ok(Some(secs)) = attention_plan_seconds_with_surface(
-                                        &pair_req,
-                                        &pair_plan,
-                                        grid_z,
-                                        cost_surface,
-                                        &facts,
-                                    ) && best_pair.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
+                                    if let Ok(Some(secs)) = score_bwd_candidate(&pair_req, &pair_plan, cost_surface)
+                                        && best_pair.as_ref().is_none_or(|&(best_s, _, _)| secs < best_s)
                                     {
                                         best_pair = Some((secs, if s > 1 { s } else { 0 }, pair_plan));
                                     }
+                                }
+                                // Keep the deepest legal pair stage (`st=2` at `D=128`, `st=1` only when `st=2` does not fit at `D=256`).
+                                if legalized_st {
+                                    break;
                                 }
                             }
                             best_pair
@@ -2313,13 +2363,8 @@ fn build_family_plan(
                         }
                         let base_surface = AttentionCostSurface::from_surface(&surface, dtype, 1);
                         let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
-                            match attention_plan_seconds_with_surface(
-                                r,
-                                p,
-                                grid_z,
-                                AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface },
-                                &facts,
-                            ) {
+                            let surf = AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface };
+                            match score_bwd_candidate(r, p, surf) {
                                 Ok(Some(secs)) => Ok(secs),
                                 Ok(None) => Err(format!("Stage 4 prefill attention planner declined: unpriced {label}")),
                                 Err(err) => Err(format!("Stage 4 prefill attention planner declined: {err:?}")),
@@ -2829,6 +2874,15 @@ pub(crate) fn prefers_vector_decode(req: &RegionPlanRequest) -> bool {
         .attrs
         .iter()
         .any(|(k, v)| k == "requested_block_kv" && matches!(*v, AttrValue::I64(n) if n > 0))
+    {
+        return false;
+    }
+    // Vector decode loads relative band bias per key scalarly (`ld.global.u16`), whereas TC forward
+    // decode streams aligned 64-bit chunks with zero warp divergence (`surface.rs`).
+    if req
+        .attrs
+        .iter()
+        .any(|(k, v)| k == "bias" && matches!(v, AttrValue::Str(s) if s == "band"))
     {
         return false;
     }
@@ -5555,7 +5609,7 @@ mod tests {
             else {
                 panic!("expected Attention plan");
             };
-            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (128, 128, 1, 1, false) };
+            let want_auto = if hd == 256 { (128, 128, 1, 2, true) } else { (64, 128, 3, 1, false) };
             assert_eq!(
                 (abq, abkv, ast, actas, acg2),
                 want_auto,
@@ -6102,7 +6156,7 @@ mod tests {
             surface: AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 4,
-                bias: Some(Bias::Band { width: 32, rows: true, heads: true, queries: false, origin_rows: true }),
+                bias: Some(Bias::Band { width: 32, rows: true, heads: true, queries: false, origin_rows: true, bf16: false }),
                 bias_grads: true,
                 deterministic: true,
                 ..AttentionSurface::default()
@@ -6129,6 +6183,21 @@ mod tests {
         assert_eq!(mb_passes.len(), 2);
         let mb_dq_abi = plan_attention_with_facts(&mb_passes[0].0, mb_facts).unwrap().formal_abi;
         let mb_dkv_abi = plan_attention_with_facts(&mb_passes[1].0, mb_facts).unwrap().formal_abi;
+        // Wire round-trip for BF16 `Bias::Band` (bit 4 of bias axes, zero new HLO attributes).
+        let bf16_band = Stage4FamilyPlan::Attention {
+            target_sm: TargetSm::Sm103a, direction: AttentionDirection::Forward, dtype: MmaDType::Bf16,
+            block_q: 64, block_kv: 64, head_dim: 128, value_dim: 128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: 24,
+                bias: Some(Bias::Band { width: 1024, rows: true, heads: true, queries: true, origin_rows: true, bf16: true }),
+                ..AttentionSurface::default()
+            },
+            stages: 2, cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false,
+            uses_pdl: true, mask: AttentionMask::Full, softcap: false, gqa_ratio: 3,
+            swizzle: SwizzleMode::B128, scale_log2e_bits: (0.08838835f32 * std::f32::consts::LOG2_E).to_bits(),
+            softcap_val_bits: None, fill_bits: None, kv_splits: 1, packed_heads: 3, dq_tile: None,
+        };
+        assert_eq!(Stage4FamilyPlan::decode(&bf16_band.encode()).unwrap(), bf16_band);
         assert!(mb_dq_abi.scratch_specs.is_empty(), "Pass 0 BackwardDq must bind no gathered-bias scratch");
         assert_eq!(mb_dkv_abi.scratch_specs.len(), 1);
         let mb_gathered = mb_gathered.expect("ordered band gathers bias grads");
@@ -6606,7 +6675,7 @@ mod tests {
 
     #[test]
     fn stage4_attention_sparse_gqa_packing_and_blackwell_pair_fwd_select_and_compile() {
-        let b300 = target(10, 3, true, 232_448, 148);
+        let b300 = DeviceTarget { sm_count: 148, ..target(10, 3, true, 232_448, 8) };
         let (b, s, hq, hkv, d) = (1u64, 4096u64, 32u64, 4u64, 256u64);
         let words = s.div_ceil(32);
         let run_case = |dir: &str, extra_attrs: &[(&str, AttrValue)], ops: Vec<TensorDesc>, res: Vec<TensorDesc>| {
@@ -6818,12 +6887,19 @@ mod tests {
                         scratch_dir: None,
                     })
                     .unwrap();
+                    if gpu == "B300" && d == 64 {
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d64 bwd must select 512t Tcgen05KeysFirst");
+                    }
                     if gpu == "B300" && d == 128 {
-                        let bsmem = comp.launches.last().unwrap().shared_memory_bytes;
-                        assert_eq!(bsmem, 230_400, "B300 {b}x{s} d128 bwd must emit 230,400 B overlapped ring");
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t Tcgen05KeysFirst");
+                        assert_eq!(bl.shared_memory_bytes, 231_424, "B300 {b}x{s} d128 bwd must emit 231,424 B Tcgen05KeysFirst st=3 ring");
                     }
                     if gpu == "B300" && d == 256 {
-                        assert_eq!(comp.launches.last().unwrap().cluster_dims, [2, 1, 1], "B300 {b}x{s} d256 bwd must use pair_bwd");
+                        let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.cluster_dims, [2, 1, 1], "B300 {b}x{s} d256 bwd must use pair_bwd");
+                        assert_eq!(bl.block_dims, [384, 1, 1], "B300 {b}x{s} d256 pair_bwd must use 384t 3-WG warp specialization");
                     }
                 }
             }

@@ -261,7 +261,7 @@ fn check_clean_cubin(
     let bad_notes: Vec<_> = assembled
         .notes
         .iter()
-        .filter(|n| matches!(n.code.as_str(), "C7507" | "C7508" | "C7511"))
+        .filter(|n| matches!(n.code.as_str(), "C7507" | "C7508" | "C7511" | "C7519"))
         .collect();
     if !bad_notes.is_empty() {
         report.failures.push(format!(
@@ -829,7 +829,7 @@ ptxas: &Path, version: Version) -> Report {
                     layout: AttentionLayout::Bshd,
                     heads: 8,
                     spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                     fill: true,
                     ..AttentionSurface::default()
                 },
@@ -929,7 +929,7 @@ ptxas: &Path, version: Version) -> Report {
                     cache: Some(KeyCache { pages: None, sources: true, partials: false, codes: None }),
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
                     sinks: Some(Sinks::Query),
-                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                     ..decoding
                 },
                 1,
@@ -1687,21 +1687,32 @@ ptxas: &Path, version: Version) -> Report {
                 };
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
-                // Hopper `128x128 st=3` `D=128` forward with FA3 issue-only ping-pong handoff + causal grid remap.
-                let label_h128 = "attn_fwd_d128_128x128_st3_pp_sm90a";
-                let spec_h128 = AttentionCodegenSpec {
-                    symbol: format!("rime_{label_h128}"),
-                    direction: AttentionDirection::Forward,
-                    block_q: 128,
-                    block_kv: 128,
-                    head_dim: 128,
-                    value_dim: 128,
-                    stages: 3,
-                    surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, narrow_output: true, ..AttentionSurface::default() },
-                    ..spec.clone()
-                };
-                let gen_h128 = emit_attention_ptx(&spec_h128).unwrap_or_else(|e| panic!("emit {label_h128}: {e}"));
-                check_clean_cubin(label_h128, &gen_h128, sm, &spec_h128.symbol, ptxas, &scratch, &mut report);
+                // Hopper `128x128 st=3` `D=128` forward (issue-only ping-pong + causal remap) and
+                // `64x128 st=3 D=128` dense backward (`use_rs_dq` + `(24, 240)` `setmaxnreg`).
+                for (lbl, dir, bq, bkv) in [
+                    ("attn_fwd_d128_128x128_st3_pp_sm90a", AttentionDirection::Forward, 128u32, 128u32),
+                    ("attn_bwd_d128_64x128_st3_rsdq_sm90a", AttentionDirection::BackwardDkvDq, 64, 128),
+                ] {
+                    let sp_h = AttentionCodegenSpec {
+                        symbol: format!("rime_{lbl}"),
+                        direction: dir,
+                        block_q: bq,
+                        block_kv: bkv,
+                        head_dim: 128,
+                        value_dim: 128,
+                        stages: 3,
+                        surface: AttentionSurface {
+                            layout: AttentionLayout::Bshd,
+                            heads: 32,
+                            narrow_output: dir == AttentionDirection::Forward,
+                            output_only: dir != AttentionDirection::Forward,
+                            ..AttentionSurface::default()
+                        },
+                        ..spec.clone()
+                    };
+                    let gen_h = emit_attention_ptx(&sp_h).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+                    check_clean_cubin(lbl, &gen_h, sm, &sp_h.symbol, ptxas, &scratch, &mut report);
+                }
             }
             // Blackwell `128x64` `split_bf16_128` ping-pong (including `gqa_splits = 4`) + `dq_asym` at `D=256`,
             // plus `128x128` `D=64` 512-TMEM `disjoint_dq` & `D=128` 230 KiB `asym_q_ring` 1-CTA backward.
@@ -1757,6 +1768,46 @@ ptxas: &Path, version: Version) -> Report {
                     };
                     let emitted = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
                     assert_eq!((emitted.smem_bytes, emitted.tmem_columns), (want_smem, want_tmem), "{lbl}");
+                    check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
+                }
+                // Blackwell Dedicated Correction WG forward (`corr_wg`: 1-WG 384t, 2-WG 512t `3K+2V`, 2-CTA pair 384t),
+                // 4-WG `Tcgen05KeysFirst` backward (`64x128` 512t `D=64/128`, `softcap`, `gqa_splits=4`), and
+                // 3-WG warp-specialized `pair_bwd` (`384t/CTA`, `D=256 st=1` & `D=128 st=2`).
+                for (tag, dir, (bq, bkv, hd, st), pair, softcap, gqa_splits, want_t) in [
+                    ("fwd_corr_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, 0u32, 384u32),
+                    ("fwd_corr_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 512),
+                    ("fwd_corr_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 512),
+                    ("fwd_corr_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 384),
+                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
+                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, 0, 512),
+                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
+                    ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, 0, 384),
+                    ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, 0, 384),
+                ] {
+                    let lbl = format!("attn_{tag}_sm100a");
+                    let sp = AttentionCodegenSpec {
+                        symbol: format!("rime_{lbl}"),
+                        direction: dir,
+                        block_q: bq,
+                        block_kv: bkv,
+                        head_dim: hd,
+                        value_dim: hd,
+                        stages: st,
+                        cluster_ctas: if pair { 2 } else { 1 },
+                        uses_cta_group_2: pair,
+                        softcap,
+                        surface: AttentionSurface {
+                            layout: AttentionLayout::Bshd,
+                            heads: 32,
+                            narrow_output: dir == AttentionDirection::Forward,
+                            output_only: dir != AttentionDirection::Forward,
+                            gqa_splits,
+                            ..AttentionSurface::default()
+                        },
+                        ..spec.clone()
+                    };
+                    let emitted = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+                    assert_eq!(emitted.threads_per_block, want_t, "{lbl}: threads mismatch");
                     check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
                 }
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
@@ -1881,6 +1932,36 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(label, &generated, TargetSm::Sm120a, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+        // Ampere `sm_80` / `sm_86` 1-frag split-KV `D=256` forward & `output_only` `q_2frag` backward.
+        type AmpereCert = (&'static str, TargetSm, &'static str, AttentionDirection, [u32; 4], u32);
+        let ampere_cases: &[AmpereCert] = &[
+            ("fwd_d256_128x96_st1", TargetSm::Sm80, "sm_80", AttentionDirection::Forward, [128, 96, 256, 1], 256),
+            ("bwd_d128_64x128_st2_outonly", TargetSm::Sm80, "sm_80", AttentionDirection::BackwardDkvDq, [64, 128, 128, 2], 256),
+            ("fwd_d256_64x64_st1", TargetSm::Sm86, "sm_86", AttentionDirection::Forward, [64, 64, 256, 1], 128),
+            ("bwd_d128_64x64_st1_outonly", TargetSm::Sm86, "sm_86", AttentionDirection::BackwardDkvDq, [64, 64, 128, 1], 128),
+        ];
+        for &(tag, sm, sm_tag, dir, [bq, bkv, hd, st], want_t) in ampere_cases {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            let lbl = format!("attn_{tag}_{sm_tag}");
+            let sp = AttentionCodegenSpec {
+                symbol: format!("rime_{lbl}"), target_sm: sm, direction: dir, dtype: MmaDType::Bf16,
+                block_q: bq, block_kv: bkv, head_dim: hd, value_dim: hd, stages: st,
+                cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false,
+                uses_pdl: false, mask: AttentionMask::Causal, softcap: false, gqa_ratio: 4,
+                swizzle: SwizzleMode::None, kv_splits: 1, packed_heads: 1,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd, heads: 32,
+                    narrow_output: dir == AttentionDirection::Forward,
+                    output_only: dir != AttentionDirection::Forward,
+                    ..AttentionSurface::default()
+                },
+            };
+            let emitted = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+            assert_eq!(emitted.threads_per_block, want_t, "{lbl}: threads mismatch");
+            check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
         }
     }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
@@ -5594,6 +5675,60 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
         .unwrap();
         check_clean_cubin(tag, &bdir, sm, &bdir.module.kernels[0].name, ptxas, &scratch, &mut report);
     }
+    // Vectorized BF16 `Bias::Band` forward + striped vector FlashDecoding with BF16 `BandBias` & `QuerySinks`
+    // (`0 B` spill on Blackwell `sm_100a`/`sm_103a`).
+    for sm in [TargetSm::Sm100a, TargetSm::Sm103a] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let bf16_band = rime_ptx::codegen::attention::BandBias {
+            width: 1024, rows: true, heads: true, queries: true, origin_rows: true, bf16: true,
+        };
+        let dec_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect, dtype: MmaDType::Bf16, batch: 64, seq_q: 1, seq_kv: 32_768,
+            num_q_heads: 24, num_kv_heads: 8, head_dim: 128, value_dim: 128, page_size: 64,
+            mask: AttentionMask::Full, softcap: false, has_sinks: true, has_doc_ids: false, accurate: false,
+            uses_pdl: true, requested_block_q: 0, requested_block_kv: 0, requested_stages: 0, requested_splits: 1,
+            keeps_probabilities: false, staged_key_bytes: 0, values_in_key: false, makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let d_direct = rime_ptx::codegen::attention::decode::emit_flash_decode_direct_ptx_with_options(
+            FlashDecodeSpec { target_sm: sm, io_dtype: ReductionIoDType::Bf16, req: dec_req, kv_head_major_pages: true, has_spans: true },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: true, band_bias: Some(bf16_band) },
+            facts,
+        )
+        .unwrap();
+        check_clean_cubin(&format!("decode_direct_bf16_band_qsnk_{sm:?}"), &d_direct, sm, &d_direct.module.kernels[0].name, ptxas, &scratch, &mut report);
+        let d_split = rime_ptx::codegen::attention::decode::emit_flash_decode_split_kv_ptx_with_options(
+            FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, batch: 1, has_sinks: false, requested_splits: 8, ..dec_req },
+                kv_head_major_pages: true,
+                has_spans: true,
+            },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: false, band_bias: Some(bf16_band) },
+            facts,
+        )
+        .unwrap();
+        check_clean_cubin(&format!("decode_split_bf16_band_{sm:?}"), &d_split, sm, &d_split.module.kernels[0].name, ptxas, &scratch, &mut report);
+        let bf16_band_fwd = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: format!("rime_attn_fwd_bf16_band_{sm:?}"), target_sm: sm, direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16, block_q: 64, block_kv: 64, head_dim: 128, value_dim: 128, stages: 2,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: true,
+            mask: AttentionMask::Full, softcap: false, gqa_ratio: 3, swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: 24, spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                sinks: Some(Sinks::Query), bias: Some(bf16_band.into_bias()),
+                cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1, packed_heads: 3,
+        })
+        .unwrap();
+        check_clean_cubin(&format!("attn_fwd_bf16_band_{sm:?}"), &bf16_band_fwd, sm, &bf16_band_fwd.module.kernels[0].name, ptxas, &scratch, &mut report);
+    }
     // QSA's selection packed as bits (row 20095), bare and with each query's own run and the documents' ids.
     for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {
         if !ptxas_supports_target(version, sm) {
@@ -6036,6 +6171,11 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerHead))),
             ("rec_s4_chunk_bwd_wy_key_taped_pkd",
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
+            ("rec_s4_chunk_bwd_wy_key_dense_pkd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
+                 token_tape: false, requested_chunks: 0,
+                 ..taped(ChunkBwdWyKey, DecayKind::PerKeyDim)
+             })),
             ("rec_s4_chunk_fwd_h_f32_linear",
              emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64, false))),
             ("rec_s4_chunk_fwd_o_f32_dk256",
@@ -6096,6 +6236,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_wu_bwd_table", tabled(ChunkIntra, false)),
             ("rec_s4_chunk_wu_bwd_table_pkd", by_key(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_wu_bwd_dense_pkd", ChunkRecurrenceBwdSpec { requested_chunks: 0, ..by_key(tabled(ChunkIntra, false)) }),
+            ("rec_s4_chunk_wu_bwd_reads_pkd", reading(by_key(tabled(ChunkIntra, false)))),
             ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_wu_bwd_step_decay", ChunkRecurrenceBwdSpec { step_decay: true, ..tabled(ChunkIntra, false) }),
             ("rec_s4_chunk_wu_bwd_dv32", narrow_v(tabled(ChunkIntra, false))),

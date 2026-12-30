@@ -6024,6 +6024,30 @@ mod tests {
                     bf16_bytes(&w_exp),
                     2,
                 );
+                let el_bias_pro = {
+                    let mut b = Builder::new(2);
+                    let (g, u) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+                    let s = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
+                    let gu = b.binary(Binary::Mul, g, u).unwrap();
+                    let y = b.binary(Binary::Add, gu, s).unwrap();
+                    b.output(y, HookDtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let (e_rows, e_cols) = (2usize, 32usize);
+                let e_in: Vec<f32> = (0..e_rows * 2 * e_cols).map(|i| bf16_to_f32(f32_to_bf16(((i % 15) as f32 - 7.0) * 0.2))).collect();
+                let e_side: Vec<f32> = (0..e_rows * e_cols).map(|i| bf16_to_f32(f32_to_bf16(((i % 11) as f32 - 5.0) * 0.15))).collect();
+                let mut e_exp = vec![0f32; e_rows * e_cols];
+                for r in 0..e_rows {
+                    for c in 0..e_cols {
+                        e_exp[r * e_cols + c] = bf16_to_f32(f32_to_bf16(
+                            e_in[r * 2 * e_cols + c] * e_in[r * 2 * e_cols + e_cols + c] + e_side[r * e_cols + c],
+                        ));
+                    }
+                }
+                check_pr_kept(
+                    ReductionIoDType::Bf16, 32, &el_bias_pro, e_rows, e_cols,
+                    bf16_bytes(&e_in), Some(bf16_bytes(&e_side)), &e_exp, bf16_bytes(&e_exp), 2,
+                );
                 let f32_pro = {
                     let mut b = Builder::new(2);
                     let (g, u) = (b.lane(0).unwrap(), b.lane(1).unwrap());
@@ -7861,6 +7885,180 @@ mod tests {
                 }
             }
         }
+
+        // 4. Streaming (`cols = 2064 > 2048`) BF16 hooked `row_norm_fwd` + `row_norm_bwd` with
+        //    mixed BF16 + multiple F32 column-contiguous hook sides (`epilogue_hook` + `cotangent_hook`):
+        //    proves 128-bit `v4` loads for `%hkvp` (8x BF16) and 4-elem-reloaded `%hkv` (2x4 F32
+        //    without cross-side aliasing), both 16B-aligned and unaligned side pointers.
+        {
+            let mut ep_b = HBuild::new(1);
+            let ypre = ep_b.lane(0).unwrap();
+            let es_bf16 = ep_b.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let es_f32 = ep_b.side(HDt::F32, HIdx::ELEMENT).unwrap();
+            let e_sum = ep_b.binary(HBin::Add, ypre, es_bf16).unwrap();
+            let e_out = ep_b.binary(HBin::Mul, e_sum, es_f32).unwrap();
+            ep_b.output(e_out, HDt::F32).unwrap();
+            let ep_prog = ep_b.finish().unwrap();
+
+            let mut cot_b = HBuild::new(1);
+            let dx_l = cot_b.lane(0).unwrap();
+            let cs_bf16 = cot_b.side(HDt::Bf16, HIdx::ELEMENT).unwrap();
+            let cs_f32_a = cot_b.side(HDt::F32, HIdx::ELEMENT).unwrap();
+            let cs_f32_b = cot_b.side(HDt::F32, HIdx::ELEMENT).unwrap();
+            let c0 = cot_b.binary(HBin::Add, dx_l, cs_bf16).unwrap();
+            let c1 = cot_b.binary(HBin::Mul, cs_f32_a, cs_f32_b).unwrap();
+            let c_out = cot_b.binary(HBin::Add, c0, c1).unwrap();
+            cot_b.output(c_out, HDt::F32).unwrap();
+            let cot_prog = cot_b.finish().unwrap();
+
+            let has_v4_side = |k: &crate::codegen::ir::GeneratedKernel, want_ty: crate::codegen::ir::PtxType, prefix: &str| {
+                k.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
+                    matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Load {
+                                space: crate::codegen::inst::Space::Global,
+                                ty,
+                                dst,
+                                ..
+                            },
+                            ..
+                        } if *ty == want_ty
+                            && dst.len() == 4
+                            && dst[0]
+                                .as_str()
+                                .strip_prefix(prefix)
+                                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                    )
+                })
+            };
+            let stream_spec = RowNormSpec {
+                threads_per_block: 256,
+                row_width_hint: 0,
+                ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
+            };
+            let fwd_ops = RowNormOperands { epilogue_hook: Some(&ep_prog), ..Default::default() };
+            let bwd_ops = RowNormOperands {
+                epilogue_hook: Some(&ep_prog),
+                cotangent_hook: Some(&cot_prog),
+                omit_dx: true,
+                ..Default::default()
+            };
+            let k_fwd = emit_row_norm_fwd_ptx_with_operands(stream_spec, fwd_ops, facts).unwrap();
+            let k_bwd = emit_row_norm_bwd_ptx_with_operands(stream_spec, bwd_ops, facts).unwrap();
+            assert!(
+                has_v4_side(&k_fwd, crate::codegen::ir::PtxType::B32, "%hkvp")
+                    && has_v4_side(&k_fwd, crate::codegen::ir::PtxType::F32, "%hkv"),
+                "fwd must emit both v4.b32 %hkvp and v4.f32 %hkv hook side loads"
+            );
+            assert!(
+                has_v4_side(&k_bwd, crate::codegen::ir::PtxType::B32, "%hkvp")
+                    && has_v4_side(&k_bwd, crate::codegen::ir::PtxType::F32, "%hkv"),
+                "bwd must emit both v4.b32 %hkvp and v4.f32 %hkv hook side loads"
+            );
+
+            let (rows, cols) = (1usize, 2064usize);
+            let x_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.11).sin()).collect::<Vec<_>>());
+            let x = read_bf16s(&x_b);
+            let dy_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.17).cos()).collect::<Vec<_>>());
+            let dy = read_bf16s(&dy_b);
+            let w_b = bf16_bytes(&(0..cols).map(|i| 0.75 + 0.25 * ((i as f32) * 0.05).sin()).collect::<Vec<_>>());
+            let w = read_bf16s(&w_b);
+            let eb_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.09).cos() * 0.4).collect::<Vec<_>>());
+            let eb = read_bf16s(&eb_b);
+            let ef: Vec<f32> = (0..cols).map(|i| 0.6 + 0.3 * ((i as f32) * 0.07).sin()).collect();
+            let cb_b = bf16_bytes(&(0..cols).map(|i| ((i as f32) * 0.03).sin() * 0.5).collect::<Vec<_>>());
+            let cb = read_bf16s(&cb_b);
+            let cfa: Vec<f32> = (0..cols).map(|i| 0.2 + 0.4 * ((i as f32) * 0.13).cos()).collect();
+            let cfb: Vec<f32> = (0..cols).map(|i| -0.3 + 0.5 * ((i as f32) * 0.19).sin()).collect();
+
+            for side_pad in [0usize, 4usize] {
+                let mut ef_buf = vec![0x5Au8; side_pad];
+                ef_buf.extend_from_slice(&f32_bytes(&ef));
+                let mut cfa_buf = vec![0x5Au8; side_pad];
+                cfa_buf.extend_from_slice(&f32_bytes(&cfa));
+                let mut cfb_buf = vec![0x5Au8; side_pad];
+                cfb_buf.extend_from_slice(&f32_bytes(&cfb));
+                let fwd_res = run_ptx_grid(
+                    &k_fwd.ptx_text,
+                    [1, 1],
+                    k_fwd.threads_per_block,
+                    k_fwd.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_y", ParamVal::Buf(1)),
+                        ("p_stat0", ParamVal::Buf(2)),
+                        ("p_w", ParamVal::Buf(3)),
+                        ("p_hook_a0", ParamVal::Buf(4)),
+                        ("p_hook_a1", if side_pad > 0 { ParamVal::BufFrom(5, side_pad) } else { ParamVal::Buf(5) }),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                        ("p_eps", ParamVal::F32(eps as f32)),
+                    ],
+                    vec![
+                        x_b.clone(),
+                        vec![0xFFu8; cols * 2],
+                        vec![0xFFu8; 4],
+                        w_b.clone(),
+                        eb_b.clone(),
+                        ef_buf.clone(),
+                    ],
+                );
+                let got_y = read_bf16s(&fwd_res.buffers[1]);
+                let msq = read_f32s(&fwd_res.buffers[2])[0] as f64;
+                let inv = 1.0 / msq.sqrt();
+                for j in 0..cols {
+                    let ypre = (x[j] as f64) * inv * (w[j] as f64);
+                    let exp_y = (ypre + (eb[j] as f64)) * (ef[j] as f64);
+                    assert!(((got_y[j] as f64) - exp_y).abs() < 2e-2 * exp_y.abs().max(1.0), "stream fwd pad={side_pad} [{j}]");
+                }
+                let bwd_res = run_ptx_grid(
+                    &k_bwd.ptx_text,
+                    [1, 1],
+                    k_bwd.threads_per_block,
+                    k_bwd.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_dy", ParamVal::Buf(1)),
+                        ("p_stat0", ParamVal::Buf(2)),
+                        ("p_w", ParamVal::Buf(3)),
+                        ("p_hook_a0", ParamVal::Buf(4)),
+                        ("p_hook_a1", if side_pad > 0 { ParamVal::BufFrom(5, side_pad) } else { ParamVal::Buf(5) }),
+                        ("p_hook_s0", ParamVal::Buf(6)),
+                        ("p_hook_s1", if side_pad > 0 { ParamVal::BufFrom(7, side_pad) } else { ParamVal::Buf(7) }),
+                        ("p_hook_s2", if side_pad > 0 { ParamVal::BufFrom(8, side_pad) } else { ParamVal::Buf(8) }),
+                        ("p_dw", ParamVal::Buf(9)),
+                        ("p_hook_o0", ParamVal::Buf(10)),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                    ],
+                    vec![
+                        x_b.clone(),
+                        dy_b.clone(),
+                        fwd_res.buffers[2].clone(),
+                        w_b.clone(),
+                        eb_b.clone(),
+                        ef_buf,
+                        cb_b.clone(),
+                        cfa_buf,
+                        cfb_buf,
+                        vec![0xFFu8; cols * 4],
+                        vec![0xFFu8; cols * 4],
+                    ],
+                );
+                let got_o0 = read_f32s(&bwd_res.buffers[10]);
+                let dy_eff: Vec<f64> = (0..cols)
+                    .map(|j| (dy[j] as f64) * (((x[j] as f64) * inv * (w[j] as f64) + (eb[j] as f64)) * (ef[j] as f64)))
+                    .collect();
+                let sum0: f64 = (0..cols).map(|j| dy_eff[j] * (w[j] as f64) * (x[j] as f64) * inv).sum();
+                let corr = -sum0 / (msq * (cols as f64));
+                for j in 0..cols {
+                    let dx = dy_eff[j] * (w[j] as f64) * inv + (x[j] as f64) * corr;
+                    let exp = dx + (cb[j] as f64) + (cfa[j] as f64) * (cfb[j] as f64);
+                    assert!(((got_o0[j] as f64) - exp).abs() < 2.5e-2 * exp.abs().max(1.0), "stream bwd pad={side_pad} [{j}]: got {} exp {exp}", got_o0[j]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -8394,7 +8592,7 @@ mod tests {
         };
         let run_bwd = |k: &crate::codegen::ir::GeneratedKernel,
                        formed: bool,
-                       cotangent: bool,
+                       o0_off: Option<usize>,
                        bufs: Vec<Vec<u8>>,
                        rows: usize,
                        cols: usize| {
@@ -8416,13 +8614,12 @@ mod tests {
                     ("p_w", ParamVal::Buf(4)),
                 ]
             };
-            if cotangent {
-                params.extend([
-                    ("p_dpre", ParamVal::Buf(5)),
-                    ("p_dw", ParamVal::Buf(6)),
-                    ("p_hook_o0", ParamVal::Buf(7)),
-                    ("p_hook_o1", ParamVal::Buf(8)),
-                ]);
+            if let Some(off) = o0_off {
+                let o0 = if off == 0 { ParamVal::Buf(7) } else { ParamVal::BufFrom(7, off) };
+                params.extend([("p_dpre", ParamVal::Buf(5)), ("p_dw", ParamVal::Buf(6)), ("p_hook_o0", o0)]);
+                if bufs.len() > 8 {
+                    params.push(("p_hook_o1", ParamVal::Buf(8)));
+                }
             } else {
                 params.extend([
                     ("p_dstreams", ParamVal::Buf(5)),
@@ -8519,7 +8716,7 @@ mod tests {
             let rb_raw = run_bwd(
                 &kb_raw,
                 false,
-                false,
+                None,
                 vec![
                     st_b.clone(),
                     pre_b.clone(),
@@ -8536,7 +8733,7 @@ mod tests {
             let rb_formed = run_bwd(
                 &kb_formed,
                 true,
-                false,
+                None,
                 vec![
                     pre_b.clone(),
                     dy_b.clone(),
@@ -8580,28 +8777,221 @@ mod tests {
                 b200,
             )
             .unwrap();
-            let rb_both = run_bwd(
-                &kb_both,
-                true,
-                true,
-                vec![
-                    pre_b,
-                    dy_b,
-                    msq_b,
-                    w_b,
-                    st_b.clone(),
-                    vec![0u8; rows * streams * 4],
-                    vec![0u8; rows * cols * 4],
-                    vec![0u8; st_b.len()],
-                    vec![0u8; rows * streams * 4],
-                ],
-                rows,
-                cols,
+            let ho_v4_store_count = |k: &crate::codegen::ir::GeneratedKernel| {
+                k.module.kernels[0].body.stmts().unwrap().iter().filter(|s| {
+                    matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Store {
+                                space: crate::codegen::inst::Space::Global,
+                                ty: crate::codegen::ir::PtxType::B32,
+                                src,
+                                ..
+                            },
+                            ..
+                        } if src.len() == 4
+                            && matches!(src[0], crate::codegen::inst::Operand::Reg(ref r) if r.as_str().starts_with("%r_ho"))
+                    )
+                }).count()
+            };
+            assert_eq!(
+                ho_v4_store_count(&kb_both),
+                streams,
+                "mhc_collapsed_norm bwd cotangent Parted(Bf16) must emit one v4.b32 store per stream"
             );
+            let cot_bufs = |o0: Vec<u8>, o1: Vec<u8>| {
+                vec![
+                    pre_b.clone(), dy_b.clone(), msq_b.clone(), w_b.clone(), st_b.clone(),
+                    vec![0u8; rows * streams * 4], vec![0u8; rows * cols * 4], o0, o1,
+                ]
+            };
+            let rb_both = run_bwd(&kb_both, true, Some(0), cot_bufs(vec![0u8; st_b.len()], vec![0u8; rows * streams * 4]), rows, cols);
             assert_eq!(rb_both.buffers[5], rb_raw.buffers[6], "bwd formed+cot dpre bits mismatch (cols={cols})");
             assert_eq!(rb_both.buffers[6], rb_raw.buffers[7], "bwd formed+cot dw bits mismatch (cols={cols})");
             assert_eq!(rb_both.buffers[7], rb_raw.buffers[5], "bwd formed+cot parted dstreams bits mismatch (cols={cols})");
+            // Unaligned `p_hook_o0` (`BufFrom(..., 2)`) must keep Pass-1 reduction grouping
+            // identical (`dpre`/`dw` bit-exact) and drain cotangent outputs cleanly via scalar stores.
+            let rb_misaligned = run_bwd(
+                &kb_both, true, Some(2), cot_bufs(vec![0x5Au8; 2 + st_b.len()], vec![0u8; rows * streams * 4]), rows, cols,
+            );
+            assert_eq!(rb_misaligned.buffers[5], rb_raw.buffers[6], "bwd misaligned dpre bits mismatch (cols={cols})");
+            assert_eq!(rb_misaligned.buffers[6], rb_raw.buffers[7], "bwd misaligned dw bits mismatch (cols={cols})");
+            assert_eq!(&rb_misaligned.buffers[7][..2], &[0x5Au8; 2]);
+            assert_eq!(&rb_misaligned.buffers[7][2..], &rb_raw.buffers[5][..], "bwd misaligned p_hook_o0 mismatch (cols={cols})");
+            // Mixed widening `Parted(F32)` (`2 x v4.b32` per stream) + `Row(Bf16)` (`v4.b32`) matches raw `dstreams`.
+            let cot_mix = {
+                let mut b = Builder::new(2);
+                let (l0, l1) = (b.lane(0).unwrap(), b.lane(1).unwrap());
+                let sum = b.binary(Binary::Add, l0, l1).unwrap();
+                b.output(l0, HookDtype::F32).unwrap();
+                b.output(l1, HookDtype::F32).unwrap();
+                b.output(sum, HookDtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let mix_outs = [CollapsedHookOut::Parted(HookDtype::F32), CollapsedHookOut::Row(HookDtype::Bf16)];
+            let kb_mix = emit_mhc_collapsed_norm_ptx_hooked(
+                bwd_spec,
+                CollapsedHooks { formed: Some(&formed_id), cotangent: Some((&cot_mix, &mix_outs)), epilogue: None },
+                b200,
+            )
+            .unwrap();
+            assert_eq!(
+                ho_v4_store_count(&kb_mix),
+                streams * 2 + 1,
+                "mhc_collapsed_norm bwd Parted(F32)+Row(Bf16) must emit 2*S + 1 v4.b32 stores"
+            );
+            // 4-stream `Parted(F32)` + `Row(Bf16)` (previously 36 > 32 words) drains in 16B vector groups.
+            let cot_4s = {
+                let mut b = Builder::new(4);
+                let ls: Vec<_> = (0..4u8).map(|s| b.lane(s).unwrap()).collect();
+                for &l in &ls {
+                    b.output(l, HookDtype::F32).unwrap();
+                }
+                let s01 = b.binary(Binary::Add, ls[0], ls[1]).unwrap();
+                b.output(s01, HookDtype::Bf16).unwrap();
+                b.finish().unwrap()
+            };
+            let kb_4s = emit_mhc_collapsed_norm_ptx_hooked(
+                MhcCollapsedNormSpec { streams: 4, threads_per_block: 0, row_width_hint: 4096, ..bwd_spec },
+                CollapsedHooks { cotangent: Some((&cot_4s, &mix_outs)), ..Default::default() },
+                b200,
+            )
+            .unwrap();
+            assert_eq!(
+                ho_v4_store_count(&kb_4s),
+                4 * 2 + 1,
+                "4-stream Parted(F32)+Row(Bf16) must drain via 9 v4.b32 stores within hardware reg budget"
+            );
+            // 4-stream `Parted(Bf16)` + `RowSums(F32)` backward must pass `audit_protocol` (incl.
+            // `CoalescedStores` across >=2 rows on both `dpre` and `RowSums`) and agree across
+            // aligned and misaligned (`+4`) `p_dpre`/`p_hook_o1` buffers.
+            if cols == 8 && !accurate {
+                let cot_4rs = {
+                    let mut b = Builder::new(4);
+                    let ls: Vec<_> = (0..4u8).map(|s| b.lane(s).unwrap()).collect();
+                    for &l in &ls {
+                        b.output(l, HookDtype::Bf16).unwrap();
+                    }
+                    for &l in &ls {
+                        b.output(l, HookDtype::F32).unwrap();
+                    }
+                    b.finish().unwrap()
+                };
+                let outs_4rs = [CollapsedHookOut::Parted(HookDtype::Bf16), CollapsedHookOut::RowSums(HookDtype::F32)];
+                let kb_4rs = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec { streams: 4, threads_per_block: 64, ..bwd_spec },
+                    CollapsedHooks { cotangent: Some((&cot_4rs, &outs_4rs)), ..Default::default() },
+                    b200,
+                )
+                .unwrap();
+                let audited_4rs = crate::codegen::protocol::audit_protocol(
+                    &kb_4rs.module.kernels[0], &kb_4rs.formal_abi, b200, kb_4rs.turns,
+                )
+                .expect("4-stream mhc_collapsed_norm bwd must pass protocol audit");
+                assert!(
+                    audited_4rs.defects.is_empty(),
+                    "4-stream mhc_collapsed_norm bwd must have zero overlap/CoalescedStores defects: {:?}",
+                    audited_4rs.defects
+                );
+                let run_4rs = |off_dp: usize, off_rs: usize| {
+                    let st4 = bf16_bytes(&vec![0.5f32; rows * 4 * cols]);
+                    let pre4 = f32_bytes(&[0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25]);
+                    let params = [
+                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
+                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
+                        ("p_dpre", if off_dp == 0 { ParamVal::Buf(5) } else { ParamVal::BufFrom(5, off_dp) }),
+                        ("p_dw", ParamVal::Buf(6)), ("p_hook_o0", ParamVal::Buf(7)),
+                        ("p_hook_o1", if off_rs == 0 { ParamVal::Buf(8) } else { ParamVal::BufFrom(8, off_rs) }),
+                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                    ];
+                    run_ptx_grid(
+                        &kb_4rs.ptx_text, [rows as u32, 1], kb_4rs.threads_per_block, kb_4rs.smem_bytes, &params,
+                        vec![
+                            st4, pre4, dy_b.clone(), msq_b.clone(), w_b.clone(),
+                            vec![0x5Au8; off_dp + rows * 4 * 4], vec![0u8; rows * cols * 4],
+                            vec![0u8; rows * 4 * cols * 2], vec![0x5Au8; off_rs + rows * 4 * 4],
+                        ],
+                    )
+                };
+                let r_al = run_4rs(0, 0);
+                let r_mis = run_4rs(4, 4);
+                assert_eq!(&r_mis.buffers[5][..4], &[0x5Au8; 4]);
+                assert_eq!(&r_mis.buffers[5][4..], &r_al.buffers[5][..], "4-stream misaligned dpre mismatch");
+                assert_eq!(&r_mis.buffers[8][..4], &[0x5Au8; 4]);
+                assert_eq!(&r_mis.buffers[8][4..], &r_al.buffers[8][..], "4-stream misaligned RowSums mismatch");
+
+                // 16-stream `RowSums(F8E4M3)` (16 B/row) must also pass `audit_protocol`
+                // (`CoalescedStores` via packed `v4.b32` FP8 drains) and match aligned vs `+1` unaligned.
+                let cot_16fp8 = {
+                    let mut b = Builder::new(16);
+                    for s in 0..16u8 {
+                        let l = b.lane(s).unwrap();
+                        b.output(l, HookDtype::F8E4M3).unwrap();
+                    }
+                    b.finish().unwrap()
+                };
+                let outs_16fp8 = [CollapsedHookOut::RowSums(HookDtype::F8E4M3)];
+                let kb_16fp8 = emit_mhc_collapsed_norm_ptx_hooked(
+                    MhcCollapsedNormSpec { streams: 16, threads_per_block: 64, ..bwd_spec },
+                    CollapsedHooks { cotangent: Some((&cot_16fp8, &outs_16fp8)), ..Default::default() },
+                    b200,
+                )
+                .unwrap();
+                let aud_16fp8 = crate::codegen::protocol::audit_protocol(
+                    &kb_16fp8.module.kernels[0], &kb_16fp8.formal_abi, b200, kb_16fp8.turns,
+                )
+                .expect("16-stream FP8 RowSums bwd must pass protocol audit");
+                assert!(
+                    aud_16fp8.defects.is_empty(),
+                    "16-stream FP8 RowSums bwd must have zero CoalescedStores defects: {:?}",
+                    aud_16fp8.defects
+                );
+                let run_16fp8 = |off_rs: usize| {
+                    let st16 = bf16_bytes(&(0..rows * 16 * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect::<Vec<_>>());
+                    let pre16 = f32_bytes(&(0..rows * 16).map(|i| 0.1 + 0.05 * ((i % 5) as f32)).collect::<Vec<_>>());
+                    let params = [
+                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
+                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
+                        ("p_dpre", ParamVal::Buf(5)), ("p_dw", ParamVal::Buf(6)),
+                        ("p_hook_o0", if off_rs == 0 { ParamVal::Buf(7) } else { ParamVal::BufFrom(7, off_rs) }),
+                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
+                    ];
+                    run_ptx_grid(
+                        &kb_16fp8.ptx_text, [rows as u32, 1], kb_16fp8.threads_per_block, kb_16fp8.smem_bytes, &params,
+                        vec![
+                            st16, pre16, dy_b.clone(), msq_b.clone(), w_b.clone(),
+                            vec![0u8; rows * 16 * 4], vec![0u8; rows * cols * 4],
+                            vec![0x5Au8; off_rs + rows * 16],
+                        ],
+                    )
+                };
+                let fp8_al = run_16fp8(0);
+                let fp8_mis = run_16fp8(1);
+                assert_eq!(fp8_mis.buffers[7][0], 0x5Au8);
+                assert_eq!(&fp8_mis.buffers[7][1..], &fp8_al.buffers[7][..], "16-stream misaligned FP8 RowSums mismatch");
+            }
+            let rb_mix = run_bwd(
+                &kb_mix, true, Some(0), cot_bufs(vec![0u8; rows * streams * cols * 4], vec![0u8; rows * cols * 2]), rows, cols,
+            );
+            let rb_mix_mis = run_bwd(
+                &kb_mix, true, Some(4), cot_bufs(vec![0x5Au8; 4 + rows * streams * cols * 4], vec![0u8; rows * cols * 2]), rows, cols,
+            );
+            assert_eq!(&rb_mix_mis.buffers[7][..4], &[0x5Au8; 4]);
+            assert_eq!(&rb_mix_mis.buffers[7][4..], &rb_mix.buffers[7][..], "bwd misaligned Parted(F32) mismatch (cols={cols})");
+            assert_eq!(rb_mix_mis.buffers[8], rb_mix.buffers[8], "bwd misaligned mix Row(Bf16) mismatch (cols={cols})");
             let raw_dstreams = read_bf16s(&rb_raw.buffers[5]);
+            assert_eq!(read_f32s(&rb_mix.buffers[7]), raw_dstreams, "bwd Parted(F32) vec store mismatch (cols={cols})");
+            let raw_ref = raw_dstreams.as_slice();
+            let want_row_sum: Vec<f32> = (0..rows)
+                .flat_map(|r| {
+                    (0..cols).map(move |c| {
+                        let a = raw_ref[(r * streams) * cols + c];
+                        let b = raw_ref[(r * streams + 1) * cols + c];
+                        bf16_to_f32(f32_to_bf16(a + b))
+                    })
+                })
+                .collect();
+            assert_eq!(read_bf16s(&rb_mix.buffers[8]), want_row_sum, "bwd Row(Bf16) vec store mismatch (cols={cols})");
             let got_rowsums = read_f32s(&rb_both.buffers[8]);
             assert_eq!(got_rowsums.len(), rows * streams);
             for r in 0..rows {
@@ -9026,18 +9416,43 @@ mod tests {
             emit_mixed_sources_ptx_with_options(mk_spec(64, 256), tbl_opts, b200).unwrap().module.kernels[0].name,
         );
 
+        // Tight-SMEM `want_dweights` boundary (`Sm86`, 256t, `table_rows=25000` leaves exactly one
+        // 1024 B `dweights` tile past the base head): reduction scratch must stay within budget so
+        // `k_tile >= 1` still plans and emits cleanly.
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let tight_spec = MixedSourcesSpec {
+            target_sm: TargetSm::Sm86,
+            sources: 4,
+            threads_per_block: 256,
+            row_width_hint: 0,
+            ..mk_spec(256, 0)
+        };
+        let tight_opts = MixedSourcesOptions {
+            backward: true,
+            last_partial: false,
+            emit_stream: true,
+            table_rows: 25_000,
+            want_dweights: true,
+        };
+        let tight_k = emit_mixed_sources_ptx_with_options(tight_spec, tight_opts, sm86).unwrap();
+        assert!(tight_k.smem_bytes <= sm86.max_smem_bytes);
+        audit_kernel_ir(&tight_k.module.kernels[0]).unwrap();
+
         // 1. Aligned vector (`v4.f32`/`v2.b32`) vs misaligned-`p_query` (`BufFrom(pad=4)`) scalar
         //    fallback across BF16/F16/F32, Anchored/Mixture, shifted/unshifted, last_partial,
-        //    emit_stream, and table-folded + `want_dweights`: every output buffer must be bitwise equal.
-        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols) in &[
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize),
-            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12),
-            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5),
+        //    emit_stream, hardware-derived `pass1_batch > 4` (`sources = 6` in 1 chunk and
+        //    `sources = 9` across 2 uneven chunks `5 + 4` at `64t`), and table-folded +
+        //    `want_dweights`: every output buffer must be bitwise equal.
+        for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols, n_src, threads) in &[
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize, 3usize, 32u32),
+            (ReductionIoDType::F16, MixedSourcesKind::Mixture, false, false, true, 0, 12, 3, 32),
+            (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5, 3, 32),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 6, 64),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 9, 64),
         ] {
             let rows = 2usize;
-            let n_src = 3usize;
             let exp_n = if last_partial { n_src - 1 } else { n_src };
             let r_tbl = if table_rows > 0 { table_rows as usize } else { rows };
             let is_anch = matches!(kind, MixedSourcesKind::Anchored);
@@ -9053,7 +9468,7 @@ mod tests {
             let starts: Vec<f32> = (0..n_src).map(|i| 0.2 + 0.15 * (i as f32)).collect();
             let bias: Vec<f32> = (0..r_tbl * n_src * cols).map(|i| (((i * 3 + 2) % 13) as f32 - 6.0) * 0.125).collect();
             let known: Vec<f32> = (0..r_tbl * n_src).map(|i| 0.1 * ((i % 7) as f32 - 3.0)).collect();
-            let valid: Vec<f32> = vec![1.0, 1.0, 1.0];
+            let valid: Vec<f32> = vec![1.0; n_src];
             let state: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 11 + 1) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
             let anchor: Vec<f32> = (0..rows * cols).map(|i| quant_io((((i * 13 + 5) % 15) as f32 - 7.0) * 0.25, io_dt)).collect();
             let dout: Vec<f32> = (0..rows * cols)
@@ -9080,8 +9495,25 @@ mod tests {
                 shifted,
                 accurate: false,
                 uses_pdl: false,
-                threads_per_block: 32,
+                threads_per_block: threads,
                 row_width_hint: cols as u32,
+            };
+            let count_bar_sync = |k: &crate::codegen::ir::GeneratedKernel| {
+                k.module.kernels[0]
+                    .body
+                    .stmts()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            crate::codegen::inst::PtxStmt::Op {
+                                inst: crate::codegen::inst::PtxInst::BarSync { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .count()
             };
             for backward in [false, true] {
                 let opts = MixedSourcesOptions {
@@ -9092,6 +9524,16 @@ mod tests {
                     want_dweights: backward && table_rows > 0,
                 };
                 let k = emit_mixed_sources_ptx_with_options(spec, opts, b200).unwrap();
+                if threads == 64 && backward && (n_src == 6 || n_src == 9) {
+                    // `n_src = 6` fits in one hardware-derived Pass-1 chunk (`<= 4` `bar.sync`);
+                    // `n_src = 9` splits into two balanced chunks `5 + 4` (`<= 5` `bar.sync`).
+                    let max_bars = if n_src == 6 { 4 } else { 5 };
+                    assert!(
+                        count_bar_sync(&k) <= max_bars,
+                        "batched MixedSources bwd (n_src={n_src}) must collapse Pass-1 barriers: got {} > {max_bars}",
+                        count_bar_sync(&k)
+                    );
+                }
                 let run_ms = |misalign_q: bool| -> Vec<Vec<u8>> {
                     let mut params: Vec<(&str, ParamVal)> = Vec::new();
                     let mut bufs: Vec<Vec<u8>> = Vec::new();

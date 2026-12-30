@@ -22,7 +22,7 @@ pub struct Meshes {
 
 /// Devices of a program, as places along axes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Mesh {
+pub(crate) struct Mesh {
     axes: Vec<(String, Axis)>,
     /// The device of each number. Empty where that is the number itself.
     devices: Vec<u32>,
@@ -193,22 +193,59 @@ impl Meshes {
         }
     }
 
-    /// The axes named by `attrs`, of the mesh that the first of `shardings` in `lists` is over.
-    pub(crate) fn manual(&self, module: &Module, attrs: &[AttrId], lists: &[AttrId]) -> Result<Vec<Axis>, Error> {
-        let shardings = lists.iter().filter_map(|list| match &module.attrs[*list] {
-            Attr::Array(items) => Some(items),
-            _ => None,
-        });
-        // One without axes is no mesh to find them in.
-        for sharding in shardings.flatten() {
-            if let Attr::Sharding { mesh, .. } = &module.attrs[*sharding] {
+    /// The non-empty mesh referenced by a single sharding or sharding-per-value attribute.
+    pub(crate) fn sharding_attr_mesh(&self, module: &Module, attr: AttrId) -> Result<Option<Mesh>, Error> {
+        match &module.attrs[attr] {
+            Attr::Sharding { mesh, .. } => {
                 let mesh = self.mesh(module, *mesh)?;
-                if !mesh.axes.is_empty() {
-                    return mesh.axes(module, attrs);
+                Ok((!mesh.axes.is_empty()).then_some(mesh))
+            }
+            Attr::Array(_) => self.sharding_list_mesh(module, attr),
+            _ => Ok(None),
+        }
+    }
+
+    /// The first non-empty mesh referenced by any sharding inside `(module, list_attr)`.
+    pub(crate) fn sharding_list_mesh(&self, module: &Module, list_attr: AttrId) -> Result<Option<Mesh>, Error> {
+        if let Attr::Array(items) = &module.attrs[list_attr] {
+            for sharding in items {
+                if let Attr::Sharding { mesh, .. } = &module.attrs[*sharding] {
+                    let mesh = self.mesh(module, *mesh)?;
+                    if !mesh.axes.is_empty() {
+                        return Ok(Some(mesh));
+                    }
                 }
             }
         }
-        if attrs.is_empty() { Ok(Vec::new()) } else { unfit("mesh axis") }
+        Ok(None)
+    }
+
+    /// Resolves `manual_axes` `attrs` inside `mesh` (empty `attrs` needs no mesh).
+    pub(crate) fn manual_in(&self, mesh: Option<&Mesh>, module: &Module, attrs: &[AttrId]) -> Result<Vec<Axis>, Error> {
+        if let Some(mesh) = mesh {
+            return mesh.axes(module, attrs);
+        }
+        if attrs.is_empty() {
+            return Ok(Vec::new());
+        }
+        // When a zero-operand, zero-result manual computation carries manual_axes without any
+        // sharding list, fall back to the program's unique non-empty mesh if one exists.
+        let mut meshes = self.named.values().filter(|m| !m.axes.is_empty());
+        if let (Some(only), None) = (meshes.next(), meshes.next()) {
+            let mesh = self.fitting(only.clone())?;
+            return mesh.axes(module, attrs);
+        }
+        unfit("mesh axis")
+    }
+
+    /// The axes named by `attrs`, of the mesh that the first of `shardings` in `lists` is over.
+    pub(crate) fn manual(&self, module: &Module, attrs: &[AttrId], lists: &[AttrId]) -> Result<Vec<Axis>, Error> {
+        for &list in lists {
+            if let Some(mesh) = self.sharding_list_mesh(module, list)? {
+                return mesh.axes(module, attrs);
+            }
+        }
+        self.manual_in(None, module, attrs)
     }
 
     /// The groups of devices that differ only along some axes of a mesh, those along the last of the axes next to each

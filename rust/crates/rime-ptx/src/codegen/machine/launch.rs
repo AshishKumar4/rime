@@ -77,6 +77,8 @@ pub enum ParamVal {
     },
     /// A tensor map with another swizzle than one as wide as its rows, which the others have.
     Swizzled(Box<ParamVal>, TmaSwizzle),
+    /// A rank-4 BSHD tensor map with a packed head box extent (`box_dims[1] = box_heads`).
+    BoxHeads(Box<ParamVal>, u32),
     /// A writable output tensor map (e.g. FP32 `tmap_dq` for `cp.reduce.async.bulk.tensor.add`).
     Writable(Box<ParamVal>),
 }
@@ -138,6 +140,8 @@ pub struct EvalResult {
     pub mbar_wait_tids: BTreeMap<u32, Vec<usize>>,
     /// Distinct byte widths of executed `st.global` instructions per destination buffer index.
     pub buffer_store_bytes: BTreeMap<usize, std::collections::BTreeSet<u32>>,
+    /// Executed `st.global` `(min_start, max_end)` byte range per `(cluster_origin, destination buffer)`.
+    pub block_store_ranges: BTreeMap<([u32; 3], usize), (usize, usize)>,
 }
 
 fn argument(val: &ParamVal) -> Argument {
@@ -212,6 +216,13 @@ fn argument(val: &ParamVal) -> Argument {
                 Argument::Map(TensorMap { swizzle, ..map })
             }
             other => panic!("{other:?} has no swizzle"),
+        },
+        ParamVal::BoxHeads(ref of, box_heads) => match argument(of) {
+            Argument::Map(mut map) => {
+                map.box_dims[1] = box_heads;
+                Argument::Map(map)
+            }
+            other => panic!("{other:?} has no head box"),
         },
         ParamVal::Writable(ref of) => match argument(of) {
             Argument::Map(map) => Argument::Map(TensorMap { writable: true, ..map }),
@@ -344,6 +355,7 @@ pub fn try_run_ptx_stmts(
         buffers: run.buffers,
         mbar_wait_tids: run.waiters.into_iter().map(|(at, threads)| (at, threads.into_iter().collect())).collect(),
         buffer_store_bytes: run.buffer_store_bytes,
+        block_store_ranges: run.block_store_ranges,
     })
 }
 
