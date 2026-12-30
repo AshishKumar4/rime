@@ -12880,7 +12880,7 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     let (cap_dev, cap_found, cap_wanted) = compare_runs(&cap_prog, B200, true, |_| cap_in.clone());
     assert_eq!(cap_found, cap_wanted);
     // Only the intended TP gather for `%ext` emits communication; `%bias` stays `[2]` per rank.
-    let is_comm = |step: &Step| matches!(step.action, Action::Exchange(_) | Action::Peer(_) | Action::Send(_));
+    let is_comm = |step: &Step| matches!(step.action, Action::Exchange(..) | Action::Peer(..));
     assert_eq!(count(&cap_dev.steps, &is_comm), 1, "only `%ext` needs a TP boundary gather");
     assert_eq!(cap_dev.tensors[cap_dev.inputs[1]].shape.dims, vec![2]);
     assert_eq!(cap_dev.tensors[cap_dev.outputs[0]].shape.dims, vec![2, 2]);
