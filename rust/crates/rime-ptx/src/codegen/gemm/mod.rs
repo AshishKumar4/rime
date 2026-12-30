@@ -20529,7 +20529,7 @@ mod tests {
                 let mut aligned_spec = spec;
                 aligned_spec.req.n = 136;
                 let aligned_kern = emit_stage4_gemm_ptx_with_facts(aligned_spec, facts).unwrap();
-                assert_eq!(kern.kernel_name, aligned_kern.kernel_name);
+                assert_eq!(kern.symbol, aligned_kern.symbol);
                 assert_eq!(kern.ptx_text, aligned_kern.ptx_text);
             }
             let stmts = kern.module.kernels[0].body.stmts().unwrap();

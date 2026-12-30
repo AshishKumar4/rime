@@ -16318,7 +16318,7 @@ mod tests {
             );
             // Verify M=48 partial-pin `64x256` keeps 2-CTA swapped-AB reachable alongside ordinary
             // `cl=0`, and small-K BF16 (`K=32`) + TF32 (`K=32`) auto `tile_k` defaults survive.
-            for (label, probe_req, expect_cl2) in [
+            for (label, probe_req, expect_cl2, expect_tk) in [
                 (
                     "M=48 partial-pin 64x256",
                     GemmPlanRequest {
@@ -16327,6 +16327,7 @@ mod tests {
                         ..skinny_dense_req
                     },
                     true,
+                    None,
                 ),
                 (
                     "K=32 small-K BF16 swapped-AB",
@@ -16336,6 +16337,7 @@ mod tests {
                         ..skinny_dense_req
                     },
                     true,
+                    Some(32),
                 ),
                 (
                     "K=32 TF32 swapped-AB",
@@ -16346,6 +16348,7 @@ mod tests {
                         ..skinny_dense_req
                     },
                     false,
+                    Some(32),
                 ),
             ] {
                 let probe_lp = plan_stage4_gemm_with_facts(
@@ -16365,8 +16368,9 @@ mod tests {
                 .unwrap();
                 assert!(
                     crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(probe_req, probe_lp)
-                        && (!expect_cl2 || probe_lp.uses_cta_group_2),
-                    "{label}: expected swapped-AB (cl2={expect_cl2}), got {probe_lp:?}",
+                        && (!expect_cl2 || probe_lp.uses_cta_group_2)
+                        && expect_tk.is_none_or(|tk| probe_lp.tile_k == tk),
+                    "{label}: expected swapped-AB (cl2={expect_cl2}, tk={expect_tk:?}), got {probe_lp:?}",
                 );
             }
 
