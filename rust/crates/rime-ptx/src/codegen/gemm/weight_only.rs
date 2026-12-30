@@ -2287,6 +2287,29 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     } else {
         body.push(format!("mul.wide.u32 %rd_sf_stride, {sfb_n_reg}, %r_kblks;"));
     }
+    let q_x_active = tile_m.div_ceil(32); // 1 for M=16/32, 2 for M=64
+    body.push("shl.b32 %r_sf_r16, %r_lane, 4;".into());
+    // Hoist static out-of-range `sfb` quarter unit-scale fills (`q >= q_x_active`) out of `L_X_K`:
+    // no role overwrites these SMEM words, eliminating up to 75% of per-K-step `sfb` stores.
+    if q_x_active < 4 {
+        body.push(format!("mov.b32 %r_wb0, 0x{unit_word:08X};"));
+        for q in q_x_active..4u32 {
+            for s in 0..stages {
+                body.push(format!(
+                    "add.u32 %r_dst, %r_smem, {};",
+                    s * stage_stride + sfb_off + q * 4
+                ));
+                body.push("add.u32 %r_dst, %r_dst, %r_sf_r16;".into());
+                for slot in 0..sf_slots {
+                    if slot == 0 {
+                        body.push("st.shared.b32 [%r_dst], %r_wb0;".into());
+                    } else {
+                        body.push(format!("st.shared.b32 [%r_dst + {}], %r_wb0;", slot * 512));
+                    }
+                }
+            }
+        }
+    }
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars_off};"));
     body.push("mov.u32 %r_stage, 0;".into());
@@ -2310,7 +2333,6 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
     }
 
     let x_rows_per_iter = emit_was_a_x_coords(&mut body, k_row_bytes);
-    body.push("shl.b32 %r_sf_r16, %r_lane, 4;".into());
 
     body.push("mov.u32 %r_kidx, 0;".into());
     body.push("L_X_K:".into());
@@ -2323,58 +2345,44 @@ pub(crate) fn build_tcgen05_block_scaled_was_a(
 
     emit_was_a_x_load_batches(&mut body, tile_m, x_rows_per_iter, k_row_bytes, 0, swizzle, has_gather);
 
-    // Stage `sf_slots` 512 B `sfb` panels (`X` block scales -> `%r_sbase + sfb_off + slot * 512`)
-    // and `sf_slots` 512 B `sfa` panels (`W` block scales -> `%r_sbase + sfa_off + slot * 512`).
+    // Stage active `sf_slots` 512 B `sfb` panels (`X` block scales -> `%r_sbase + sfb_off + slot * 512`;
+    // out-of-range quarters `q >= q_x_active` were statically initialized above) and `sfa` panels.
     body.push(format!("mul.lo.u32 %r_kblk, %r_kidx, {};", sf_slots * 4));
-    let q_x_active = tile_m.div_ceil(32); // 1 for M=16/32, 2 for M=64
-    for q in 0..4u32 {
-        if q < q_x_active {
-            if q == 0 {
-                body.push("mov.u32 %r_lr, %r_lane;".into());
-            } else {
-                body.push(format!("add.u32 %r_lr, %r_lane, {};", q * 32));
-            }
-            if (q + 1) * 32 > tile_m {
-                body.push(format!("setp.lt.u32 %p_v, %r_lr, {tile_m};"));
-            }
-            if has_gather {
-                body.push("mov.u32 %r_src_row, 0xFFFFFFFF;".into());
-                body.push("shl.b32 %r_dst, %r_lr, 2;".into());
-                body.push("add.u32 %r_dst, %r_gath_base, %r_dst;".into());
-                if (q + 1) * 32 > tile_m {
-                    body.push("@%p_v ld.shared.u32 %r_src_row, [%r_dst];".into());
-                } else {
-                    body.push("ld.shared.u32 %r_src_row, [%r_dst];".into());
-                }
-                body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
-            } else {
-                body.push("add.u32 %r_src_row, %r_arow, %r_lr;".into());
-                body.push("setp.lt.u32 %p_r_in, %r_src_row, %r_gend;".into());
-                if (q + 1) * 32 > tile_m {
-                    body.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
-                }
-            }
-            emit_stage_flat_scale_slots(
-                &mut body,
-                "%rd_sfa",
-                "%r_src_row",
-                "%p_r_in",
-                sfb_off,
-                q * 4,
-                &format!("bx_q{q}"),
-            );
+    for q in 0..q_x_active {
+        if q == 0 {
+            body.push("mov.u32 %r_lr, %r_lane;".into());
         } else {
-            body.push(format!("mov.b32 %r_wb0, 0x{unit_word:08X};"));
-            body.push(format!("add.u32 %r_dst, %r_sf_r16, {};", sfb_off + q * 4));
-            body.push("add.u32 %r_dst, %r_sbase, %r_dst;".into());
-            for slot in 0..sf_slots {
-                if slot == 0 {
-                    body.push("st.shared.b32 [%r_dst], %r_wb0;".into());
-                } else {
-                    body.push(format!("st.shared.b32 [%r_dst + {}], %r_wb0;", slot * 512));
-                }
+            body.push(format!("add.u32 %r_lr, %r_lane, {};", q * 32));
+        }
+        if (q + 1) * 32 > tile_m {
+            body.push(format!("setp.lt.u32 %p_v, %r_lr, {tile_m};"));
+        }
+        if has_gather {
+            body.push("mov.u32 %r_src_row, 0xFFFFFFFF;".into());
+            body.push("shl.b32 %r_dst, %r_lr, 2;".into());
+            body.push("add.u32 %r_dst, %r_gath_base, %r_dst;".into());
+            if (q + 1) * 32 > tile_m {
+                body.push("@%p_v ld.shared.u32 %r_src_row, [%r_dst];".into());
+            } else {
+                body.push("ld.shared.u32 %r_src_row, [%r_dst];".into());
+            }
+            body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
+        } else {
+            body.push("add.u32 %r_src_row, %r_arow, %r_lr;".into());
+            body.push("setp.lt.u32 %p_r_in, %r_src_row, %r_gend;".into());
+            if (q + 1) * 32 > tile_m {
+                body.push("and.pred %p_r_in, %p_r_in, %p_v;".into());
             }
         }
+        emit_stage_flat_scale_slots(
+            &mut body,
+            "%rd_sfa",
+            "%r_src_row",
+            "%p_r_in",
+            sfb_off,
+            q * 4,
+            &format!("bx_q{q}"),
+        );
     }
 
     let bcol_sf = if parted { "%r_bcol_loc" } else { "%r_bcol" };

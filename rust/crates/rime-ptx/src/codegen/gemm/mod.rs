@@ -20857,6 +20857,211 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wave3_coalesced_residual_batched_epilogue_and_ampere_tgmm_splitk_match_truth() {
+        use crate::codegen::inst::{PtxInst, PtxStmt, RedOp, Space};
+        use crate::codegen::machine::launch::{
+            ParamVal, read_bf16s, read_f32s, run_ptx_grid, run_ptx_grid_3d,
+        };
+        let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let mut b300_1 = b300;
+        b300_1.multiprocessors = 1;
+
+        // 1. Blackwell Dense BF16 coalesced Phase-B `ResidualAdd` and 16B batched `v4.b32` `accumulate`.
+        for &(is_acc, ep) in &[(false, GemmEpilogue::ResidualAdd), (true, GemmEpilogue::Plain)] {
+            let (m, n, k) = (128usize, 128usize, 64usize);
+            let kern = emit_stage4_gemm_ptx_with_facts(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::Bf16, epilogue: ep,
+                        scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                        m: m as u32, n: n as u32, k: k as u32, groups: 1, accumulate: is_acc,
+                        tiled_scales: false, persistent: false, uses_pdl: false, uses_clc: false,
+                        accurate: false, requested_tile_m: 128, requested_tile_n: 128,
+                        requested_tile_k: 64, requested_stages: 2, requested_splits: 1,
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
+                },
+                b300_1,
+            )
+            .unwrap();
+            let stmts = kern.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() == 4
+                )) && stmts.iter().any(|s| matches!(
+                    s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                )),
+                "Blackwell dense BF16 acc={is_acc} ep={ep:?} must emit 16B v4 Phase-B loads+stores",
+            );
+            let a: Vec<f32> = (0..m).flat_map(|r| (0..k).map(move |kk| r_bf16((((r * 13 + kk * 5 + 1) % 11) as f32 - 5.0) * 0.0625))).collect();
+            let b: Vec<f32> = (0..n).flat_map(|c| (0..k).map(move |kk| r_bf16((((c * 7 + kk * 3 + 2) % 9) as f32 - 4.0) * 0.0625))).collect();
+            let side: Vec<f32> = (0..m).flat_map(|r| (0..n).map(move |c| r_bf16((((r * 11 + c * 3 + 5) % 15) as f32 - 7.0) * 0.125))).collect();
+            let (ae, be) = (kern.formal_abi.tma_expectations[0], kern.formal_abi.tma_expectations[1]);
+            let side_param = if is_acc { "p_acc_in" } else { "p_residual" };
+            let res = run_ptx_grid(
+                &kern.ptx_text, [1, 1], kern.threads_per_block, kern.smem_bytes,
+                &[
+                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: ae.box_dim[1], box_cols: ae.box_dim[0], elem_bytes: 2 }), ae.swizzle)),
+                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: n as u32, cols: k as u32, box_rows: be.box_dim[1], box_cols: be.box_dim[0], elem_bytes: 2 }), be.swizzle)),
+                    (side_param, ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_m", ParamVal::U32(m as u32)), ("p_n", ParamVal::U32(n as u32)), ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b), bf16_bytes(&side), vec![0x55u8; m * n * 2]],
+            );
+            let got = read_bf16s(&res.buffers[3]);
+            for r in [0usize, 15, 31, 64, 97, 127] {
+                for c in [0usize, 7, 31, 64, 95, 127] {
+                    let dot: f64 = (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b[c * k + kk])).sum();
+                    let want = f64::from(r_bf16(dot as f32 + side[r * n + c]));
+                    let g = f64::from(got[r * n + c]);
+                    assert!((g - want).abs() <= 2e-2 * want.abs().max(1.0), "dense bw acc={is_acc} ({r},{c}): {g} vs {want}");
+                }
+            }
+        }
+
+        // 2. Blackwell `BatchedGemm` warp-local SMEM coalesced `ResidualAdd` across BOTH Layout F
+        //    (`M=53 -> tile_m=64`, verifying `%p_row_base` guard) and Layout D (`M=128 -> tile_m=128`).
+        for &(bm, bn, bk) in &[(53usize, 64usize, 128usize), (128, 64, 128)] {
+            let batch = 2usize;
+            let bspec = BatchedGemmSpec {
+                target_sm: TargetSm::Sm103a, dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::ResidualAdd,
+                batch: batch as u32, m: bm as u32, n: bn as u32, k: bk as u32,
+                a_km: false, b_kn: false, accumulate: false, uses_pdl: false,
+                accurate: false, deterministic: true,
+            };
+            let bplan = plan_batched_gemm_with_facts(bspec, b300).unwrap().launch_plan.unwrap();
+            let bkern = emit_batched_gemm_ptx_with_facts(bspec, b300).unwrap();
+            assert!(
+                bkern.module.kernels[0].directives.minnctapersm.unwrap_or(0) >= 2,
+                "BatchedGemm M={bm} should size minnctapersm >= 2 when SMEM/TMEM allow, got {:?}",
+                bkern.module.kernels[0].directives.minnctapersm,
+            );
+            let bstmts = bkern.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                bstmts.iter().any(|s| matches!(
+                    s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, dst, .. }, .. } if dst.len() == 4
+                )) && bstmts.iter().any(|s| matches!(
+                    s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                )),
+                "BatchedGemm M={bm} ResidualAdd must emit 16B v4 coalesced residual load+store",
+            );
+            let ba: Vec<f32> = (0..batch * bm * bk).map(|i| r_bf16((((i * 11 + 3) % 13) as f32 - 6.0) * 0.0625)).collect();
+            let bb: Vec<f32> = (0..batch * bn * bk).map(|i| r_bf16((((i * 7 + 5) % 11) as f32 - 5.0) * 0.0625)).collect();
+            let bres_in: Vec<f32> = (0..batch * bm * bn).map(|i| r_bf16((((i * 5 + 1) % 15) as f32 - 7.0) * 0.125)).collect();
+            let (ae, be) = (bkern.formal_abi.tma_expectations[0], bkern.formal_abi.tma_expectations[1]);
+            let out = run_ptx_grid_3d(
+                &bkern.ptx_text,
+                [bn.div_ceil(bplan.tile_n as usize) as u32, bm.div_ceil(bplan.tile_m as usize) as u32, batch as u32],
+                bkern.threads_per_block, bkern.smem_bytes,
+                &[
+                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: ae.box_dim[1], box_cols: ae.box_dim[0], elem_bytes: 2 }), ae.swizzle)),
+                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: be.box_dim[1], box_cols: be.box_dim[0], elem_bytes: 2 }), be.swizzle)),
+                    ("p_residual", ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_batch", ParamVal::U32(batch as u32)), ("p_m", ParamVal::U32(bm as u32)),
+                    ("p_n", ParamVal::U32(bn as u32)), ("p_k", ParamVal::U32(bk as u32)),
+                ],
+                vec![bf16_bytes(&ba), bf16_bytes(&bb), bf16_bytes(&bres_in), vec![0x55u8; batch * bm * bn * 2]],
+            );
+            let bgot = read_bf16s(&out.buffers[3]);
+            for bi in 0..batch {
+                for r in [0usize, 15, 16, bm / 2, bm - 1] {
+                    for c in [0usize, 7, 16, bn / 2, bn - 1] {
+                        let dot: f64 = (0..bk)
+                            .map(|kk| f64::from(ba[(bi * bm + r) * bk + kk]) * f64::from(bb[(bi * bn + c) * bk + kk]))
+                            .sum();
+                        let idx = (bi * bm + r) * bn + c;
+                        let want = f64::from(r_bf16(dot as f32 + bres_in[idx]));
+                        let g = f64::from(bgot[idx]);
+                        assert!((g - want).abs() <= 2e-2 * want.abs().max(1.0), "batched M={bm} b={bi} ({r},{c}): {g} vs {want}");
+                    }
+                }
+            }
+        }
+
+        // 3. Ampere (`Sm80`/`Sm86`) Split-K `GroupedTgmm` coalesced XOR-swizzled SMEM `red.global.add.f32`
+        //    across both `ep_chunk_n=32` (`tile_n=64`) and `ep_chunk_n=16` (`tile_n=32`) with ragged
+        //    groups (including an empty group) and non-aligned `N=53, K=45`.
+        for &(sm, tn) in &[(TargetSm::Sm80, 64u32), (TargetSm::Sm86, 32u32)] {
+            let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            facts.multiprocessors = 2;
+            let (m_tok, n_dim, k_dim, groups) = (51usize, 53usize, 45usize, 3usize);
+            let offs: [i32; 4] = [0, 19, 19, 51];
+            let tk = emit_grouped_tgmm_ptx_with_facts(
+                GroupedGemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedTgmm, dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::F32, epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                        m: m_tok as u32, n: n_dim as u32, k: k_dim as u32, groups: groups as u32,
+                        accumulate: false, tiled_scales: false, persistent: true, uses_pdl: false,
+                        uses_clc: false, accurate: false, requested_tile_m: 64,
+                        requested_tile_n: tn, requested_tile_k: 32, requested_stages: 2,
+                        requested_splits: 2,
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
+                },
+                facts,
+            )
+            .unwrap();
+            let tstmts = tk.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                tstmts.iter().any(|s| matches!(
+                    s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Shared, src, .. }, .. } if src.len() == 2
+                )) && tstmts.iter().any(|s| matches!(
+                    s, PtxStmt::Op { inst: PtxInst::RedGlobal { op: RedOp::AddF32, src, .. }, .. } if src.len() == 1
+                )),
+                "{sm:?} tn={tn} TGMM split-K must stage via st.shared.v2.f32 and coalesce red.global.add.f32",
+            );
+            let dy: Vec<f32> = (0..m_tok).flat_map(|t| (0..n_dim).map(move |ni| r_bf16((((t * 13 + ni * 7 + 1) % 11) as f32 - 5.0) * 0.0625))).collect();
+            let x: Vec<f32> = (0..m_tok).flat_map(|t| (0..k_dim).map(move |ki| r_bf16((((t * 5 + ki * 11 + 3) % 9) as f32 - 4.0) * 0.0625))).collect();
+            let gx = match tk.formal_abi.grid_rules[0] {
+                crate::codegen::abi::GridDimRule::Fixed(c) => c,
+                _ => 2,
+            };
+            let tr = run_ptx_grid(
+                &tk.ptx_text, [gx, 1], tk.threads_per_block, tk.smem_bytes,
+                &[
+                    ("p_dy", ParamVal::Buf(0)), ("p_x", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)), ("p_dw", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups as u32)), ("p_n", ParamVal::U32(n_dim as u32)),
+                    ("p_k", ParamVal::U32(k_dim as u32)), ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    ("p_m_src", ParamVal::U32(m_tok as u32)),
+                ],
+                vec![
+                    bf16_bytes(&dy), bf16_bytes(&x),
+                    offs.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![0u8; groups * n_dim * k_dim * 4],
+                ],
+            );
+            let dw = read_f32s(&tr.buffers[3]);
+            for g in 0..groups {
+                let (gs, ge) = (offs[g] as usize, offs[g + 1] as usize);
+                for ni in [0usize, 7, 16, 31, n_dim - 1] {
+                    for ki in [0usize, 1, 15, 31, k_dim - 1] {
+                        let want: f64 = (gs..ge)
+                            .map(|t| f64::from(dy[t * n_dim + ni]) * f64::from(x[t * k_dim + ki]))
+                            .sum();
+                        let got = f64::from(dw[(g * n_dim + ni) * k_dim + ki]);
+                        assert!(
+                            (got - want).abs() <= 2e-3 * want.abs().max(1.0),
+                            "{sm:?} tn={tn} tgmm split-K g={g} ({ni},{ki}): {got} vs {want}",
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
