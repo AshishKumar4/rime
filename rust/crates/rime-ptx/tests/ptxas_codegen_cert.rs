@@ -26,7 +26,8 @@ use rime_ptx::codegen::gemm::{
     emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called,
     emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_called, GroupedCall,
-    emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_residual2_with_facts, Hooks,
+    emit_stage4_gemm_pair_for, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_residual2_with_facts,
+    Hooks,
     emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
     emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, plan_bilinear_gemm,
 };
@@ -5187,6 +5188,71 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             report.failures.push(format!(
                 "{label} ({sm}): expected <= {max_regs} regs for target occupancy, got {regs}"
             ));
+        }
+    }
+    for (sm, label_prefix, epilogue, tm, tn, tk, atomic_only) in [
+        (TargetSm::Sm80, "gemm_s4_sm80_splitk_f32", GemmEpilogue::Plain, 64u32, 64u32, 32u32, true),
+        (TargetSm::Sm86, "gemm_s4_sm86_splitk_ord_res_bf16", GemmEpilogue::ResidualAdd, 64, 64, 32, false),
+        (TargetSm::Sm120a, "gemm_s4_sm120a_splitk_ord_bf16", GemmEpilogue::Plain, 64, 64, 64, false),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let facts = NvidiaTargetFacts::for_sm(sm).expect("facts");
+        let spec = Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                output_dtype: if atomic_only { GemmOutputDType::F32 } else { GemmOutputDType::Bf16 },
+                epilogue,
+                m: 64,
+                n: 64,
+                k: 2048,
+                persistent: true,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                requested_splits: 4,
+                ..default_req(false)
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        if atomic_only {
+            let k_sp = emit_stage4_gemm_ptx(spec).expect("sm80 atomic split-k");
+            check_clean_cubin(
+                label_prefix,
+                &k_sp,
+                sm,
+                &k_sp.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        } else {
+            let pair = emit_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
+                .expect("ordered split-k pair")
+                .expect("ordered split-k pair active");
+            check_clean_cubin(
+                &format!("{label_prefix}_sums"),
+                &pair.sums,
+                sm,
+                &pair.sums.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+            check_clean_cubin(
+                &format!("{label_prefix}_finish"),
+                &pair.finish,
+                sm,
+                &pair.finish.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
         }
     }
     report

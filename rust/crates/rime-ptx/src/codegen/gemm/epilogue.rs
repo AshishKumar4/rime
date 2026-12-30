@@ -2771,6 +2771,119 @@ pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
     }
 }
 
+/// Coalesced warp-local SMEM staging for Ampere/Ada/SM120 Split-K `mma.sync` `red.global.add.f32`:
+/// stages each `16 × ep_chunk_n` (`ep_chunk_n ∈ {16, 32}`) F32 accumulator slice through retired
+/// mainloop SMEM using XOR-swizzled 8 B `st.shared.v2.f32` and rereads consecutive columns per warp
+/// so every `red.global.add.f32` hits full 32-byte L2 cache sectors instead of scattered 8-row
+/// fragments. Shared by Ampere/Ada dense Split-K (`persistent.rs`) and TGMM Split-K (`grouped.rs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_mma_sync_smem_atomic_reduce_f32<FReduce>(
+    body: &mut Vec<String>,
+    (warp_m, warp_n, m_atoms, n_atoms, ep_chunk_n): (u32, u32, u32, u32, u32),
+    (base_row, base_col, row_lim, col_lim): (&str, &str, &str, &str),
+    (ep_base, ep_swz, slot): (&str, &str, &str),
+    tag_prefix: &str,
+    mut emit_reduce: FReduce,
+) where
+    FReduce: FnMut(&mut Vec<String>, &str, &str, &str, &str),
+{
+    debug_assert!(matches!(ep_chunk_n, 16 | 32));
+    let ep_warp_bytes = 16 * ep_chunk_n * 4;
+    let row_bytes_ep = ep_chunk_n * 4;
+    let row_shift_ep = row_bytes_ep.trailing_zeros(); // 6 (64 B) or 7 (128 B)
+    let swz_mask = (ep_chunk_n / 8) - 1; // 1 (16 cols) or 3 (32 cols)
+    let chunk_atoms = ep_chunk_n / 8; // 2 or 4
+    let n_chunks = warp_n / ep_chunk_n;
+    body.push(format!("mad.lo.u32 {ep_base}, %r_w, {ep_warp_bytes}, %r_smem;"));
+    body.push(format!("and.b32 {ep_swz}, %r_grp, {swz_mask};"));
+    body.push(format!("shl.b32 {ep_swz}, {ep_swz}, 5;"));
+    body.push(format!("shl.b32 {slot}, %r_grp, {row_shift_ep};"));
+    body.push(format!("add.u32 {slot}, {ep_base}, {slot};"));
+    body.push(format!("mad.lo.u32 %r_rbase, %r_wmi, {warp_m}, {base_row};"));
+    body.push(format!("mad.lo.u32 %r_cbase, %r_wni, {warp_n}, {base_col};"));
+    for mi in 0..m_atoms {
+        for nc in 0..n_chunks {
+            for ai in 0..chunk_atoms {
+                let ni = nc * chunk_atoms + ai;
+                let fb = (mi * n_atoms + ni) * 4;
+                body.push("shl.b32 %r_dst, %r_pr, 2;".into());
+                if ai > 0 {
+                    body.push(format!("add.u32 %r_dst, %r_dst, {};", ai * 32));
+                }
+                body.push(format!("xor.b32 %r_dst, %r_dst, {ep_swz};"));
+                body.push(format!("add.u32 %r_dst, {slot}, %r_dst;"));
+                body.push(format!("st.shared.v2.f32 [%r_dst], {{%f{fb}, %f{}}};", fb + 1));
+                body.push(format!(
+                    "st.shared.v2.f32 [%r_dst + {}], {{%f{}, %f{}}};",
+                    8 * row_bytes_ep,
+                    fb + 2,
+                    fb + 3
+                ));
+            }
+            body.push("bar.warp.sync 0xffffffff;".into());
+            if ep_chunk_n == 32 {
+                body.push(format!("add.u32 %r_gcol, %r_cbase, {};", nc * 32));
+                body.push("add.u32 %r_gcol, %r_gcol, %r_ln;".into());
+                body.push(format!("setp.lt.u32 %p_col_ok, %r_gcol, {col_lim};"));
+                body.push("shl.b32 %r_tmp, %r_ln, 2;".into());
+                for r in 0..16u32 {
+                    let swz_off = (r & 3) * 32;
+                    if swz_off == 0 {
+                        body.push("mov.u32 %r_dst, %r_tmp;".into());
+                    } else {
+                        body.push(format!("xor.b32 %r_dst, %r_tmp, {swz_off};"));
+                    }
+                    body.push(format!("add.u32 %r_dst, {ep_base}, %r_dst;"));
+                    let row_off = r * row_bytes_ep;
+                    if row_off == 0 {
+                        body.push("ld.shared.f32 %f_ep_tmp, [%r_dst];".into());
+                    } else {
+                        body.push(format!("ld.shared.f32 %f_ep_tmp, [%r_dst + {row_off}];"));
+                    }
+                    body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16 + r));
+                    body.push(format!("setp.lt.u32 %p_r0_ok, %r_gr0, {row_lim};"));
+                    body.push("and.pred %p_store, %p_r0_ok, %p_col_ok;".into());
+                    let tag = format!("L_{tag_prefix}_{mi}_{nc}_{r}");
+                    body.push(format!("@!%p_store bra {tag};"));
+                    emit_reduce(body, "%f_ep_tmp", "%r_gr0", "%r_gcol", &tag);
+                    body.push(format!("{tag}:"));
+                }
+            } else {
+                body.push("shr.u32 %r_lr, %r_ln, 4;".into());
+                body.push("and.b32 %r_tmp, %r_ln, 15;".into());
+                body.push(format!("add.u32 %r_gcol, %r_cbase, {};", nc * 16));
+                body.push("add.u32 %r_gcol, %r_gcol, %r_tmp;".into());
+                body.push(format!("setp.lt.u32 %p_col_ok, %r_gcol, {col_lim};"));
+                body.push("shl.b32 %r_tmp, %r_tmp, 2;".into());
+                body.push("shl.b32 %r_dst, %r_lr, 5;".into());
+                body.push("xor.b32 %r_tmp, %r_tmp, %r_dst;".into());
+                body.push(format!("shl.b32 %r_dst, %r_lr, {row_shift_ep};"));
+                body.push("add.u32 %r_tmp, %r_tmp, %r_dst;".into());
+                body.push(format!("add.u32 %r_tmp, {ep_base}, %r_tmp;"));
+                for p in 0..8u32 {
+                    let row_off = p * 2 * row_bytes_ep;
+                    if row_off == 0 {
+                        body.push("ld.shared.f32 %f_ep_tmp, [%r_tmp];".into());
+                    } else {
+                        body.push(format!("ld.shared.f32 %f_ep_tmp, [%r_tmp + {row_off}];"));
+                    }
+                    body.push(format!("add.u32 %r_gr0, %r_rbase, {};", mi * 16 + p * 2));
+                    body.push("add.u32 %r_gr0, %r_gr0, %r_lr;".into());
+                    body.push(format!("setp.lt.u32 %p_r0_ok, %r_gr0, {row_lim};"));
+                    body.push("and.pred %p_store, %p_r0_ok, %p_col_ok;".into());
+                    let tag = format!("L_{tag_prefix}16_{mi}_{nc}_{p}");
+                    body.push(format!("@!%p_store bra {tag};"));
+                    emit_reduce(body, "%f_ep_tmp", "%r_gr0", "%r_gcol", &tag);
+                    body.push(format!("{tag}:"));
+                }
+            }
+            body.push("bar.warp.sync 0xffffffff;".into());
+        }
+    }
+    // Release retired epilogue SMEM before the next persistent tile writes into `smem_pool`.
+    body.push("bar.sync 0;".into());
+}
+
 /// Shared vectorized pair accumulate (optional `acc_in_ptr`) + store (`out_ptr`) for both
 /// accumulator rows (`%r_gr0` / `%r_gr1`, registers `base_reg..base_reg + 4`) of one 8-column
 /// WGMMA / `mma.sync` atom (`Bf16`/`F16`/`F32`).

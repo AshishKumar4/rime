@@ -21498,6 +21498,270 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ampere_and_sm120_dense_split_k_behavioral_ptx_eval() {
+        use crate::codegen::inst::{PtxInst, PtxStmt, RedOp, Space};
+        use crate::codegen::ir::PtxType;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
+        };
+        use crate::codegen::tma::{BufferContract, BufferDType};
+
+        let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let draw_bf16 = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| r_bf16((((i * seed + 3) % 13) as f32 - 6.0) * 0.0625))
+                .collect()
+        };
+        let has_red_f32 = |k: &GeneratedKernel| -> bool {
+            k.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
+                matches!(s, PtxStmt::Op { inst: PtxInst::RedGlobal { op: RedOp::AddF32, .. }, .. })
+            })
+        };
+        let has_shared_v2_f32 = |k: &GeneratedKernel| -> bool {
+            k.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op {
+                        inst: PtxInst::Store { space: Space::Shared, ty: PtxType::F32, src, .. },
+                        ..
+                    } if src.len() == 2
+                )
+            })
+        };
+
+        let mk_spec = |sm: TargetSm,
+                       m: u32,
+                       n: u32,
+                       k: u32,
+                       out_dt: GemmOutputDType,
+                       epilogue: GemmEpilogue,
+                       tm: u32,
+                       tn: u32,
+                       tk: u32,
+                       splits: u32| Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: out_dt,
+                epilogue,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m,
+                n,
+                k,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                requested_stages: 0,
+                requested_splits: splits,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+
+        // 1. Atomic F32 Split-K on Sm80 (coalesced SMEM st.shared.v2.f32 + red.global.add.f32),
+        //    Sm86 narrow 64x16 (warp_n=8 scalar red.global.add.f32 fallback), and Sm120a (TMA
+        //    WsRing persistent Split-K); each runs both full K and runtime-short K (empty splits!).
+        for &(sm, m, n, k_plan, k_short, tm, tn, tk, expect_tma, expect_smem_coal) in &[
+            (TargetSm::Sm80, 64usize, 64usize, 512usize, 32usize, 64u32, 64u32, 32u32, false, true),
+            (TargetSm::Sm86, 64, 16, 512, 32, 64, 16, 32, false, false),
+            (TargetSm::Sm120a, 64, 64, 512, 64, 64, 64, 64, true, false),
+        ] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let spec = mk_spec(
+                sm, m as u32, n as u32, k_plan as u32, GemmOutputDType::F32, GemmEpilogue::Plain,
+                tm, tn, tk, 4,
+            );
+            let planned = plan_stage4_gemm_with_facts(spec, facts).unwrap();
+            let lp = planned.launch_plan.unwrap();
+            assert_eq!(lp.splits, 4, "{sm:?} atomic split-K must honor splits=4");
+            assert_eq!(lp.uses_tma, expect_tma, "{sm:?} uses_tma");
+            assert_eq!(planned.formal_abi.zeroed_ret_indices, vec![0]);
+            let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            assert!(has_red_f32(&kern), "{sm:?} atomic split-K must emit red.global.add.f32");
+            assert_eq!(
+                has_shared_v2_f32(&kern),
+                expect_smem_coal,
+                "{sm:?} ({m}x{n}) coalesced SMEM atomic staging expectation"
+            );
+
+            for k in [k_plan, k_short] {
+                let a = draw_bf16(m * k, 5);
+                let b = draw_bf16(n * k, 7);
+                let ops = [
+                    BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [m as u64, k as u64, 1, 1, 1] },
+                    BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [n as u64, k as u64, 1, 1, 1] },
+                ];
+                let rets = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
+                let grid = kern.formal_abi.eval_launch(sm, &ops, &rets, &[], None).unwrap().grid();
+                let mut params: Vec<(&str, ParamVal)> = if expect_tma {
+                    let (ta, tb) = (
+                        &kern.formal_abi.tma_expectations[0],
+                        &kern.formal_abi.tma_expectations[1],
+                    );
+                    vec![
+                        ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: ta.box_dim[1], box_cols: ta.box_dim[0], elem_bytes: 2 }), ta.swizzle)),
+                        ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: n as u32, cols: k as u32, box_rows: tb.box_dim[1], box_cols: tb.box_dim[0], elem_bytes: 2 }), tb.swizzle)),
+                    ]
+                } else {
+                    vec![("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1))]
+                };
+                params.extend([
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                ]);
+                let res = run_ptx_grid_3d(
+                    &kern.ptx_text,
+                    grid,
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &params,
+                    vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
+                );
+                let got = read_f32s(&res.buffers[2]);
+                for r in 0..m {
+                    for c in 0..n {
+                        let exp: f64 = (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b[c * k + kk])).sum();
+                        let actual = f64::from(got[r * n + c]);
+                        assert!(
+                            (actual - exp).abs() < 2e-3 * exp.abs().max(1.0),
+                            "{sm:?} atomic split-K K={k} mismatch at ({r},{c}): {actual} vs {exp}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Deterministic ordered partial-plane SplitPair on Sm80 (v4 ResidualAdd), Sm86 (odd
+        //    65x66 scalar Plain), and Sm120a (TMA WsRing Plain): zero atomics, zero memset,
+        //    qNaN-poisoned scratch, verified by `verify_launch_scratch_coverage`.
+        for &(sm, m, n, k, epilogue, tm, tn, tk, expect_tma) in &[
+            (TargetSm::Sm80, 64usize, 64usize, 512usize, GemmEpilogue::ResidualAdd, 64u32, 64u32, 32u32, false),
+            (TargetSm::Sm86, 65, 66, 512, GemmEpilogue::Plain, 64, 64, 32, false),
+            (TargetSm::Sm120a, 64, 64, 512, GemmEpilogue::Plain, 64, 64, 64, true),
+        ] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let spec = mk_spec(
+                sm, m as u32, n as u32, k as u32, GemmOutputDType::Bf16, epilogue, tm, tn, tk, 4,
+            );
+            let planned = plan_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{sm:?} expected deterministic ordered SplitPair"));
+            let lp = planned.sums.launch_plan.unwrap();
+            assert_eq!(lp.splits, 4);
+            assert_eq!(lp.uses_tma, expect_tma);
+            let pair = emit_stage4_gemm_pair_for(spec, facts, Hooks::default(), true)
+                .unwrap()
+                .unwrap();
+            assert!(!pair.zero_scratch);
+            assert!(pair.sums.formal_abi.zeroed_ret_indices.is_empty());
+            assert!(pair.finish.formal_abi.zeroed_ret_indices.is_empty());
+            assert!(!has_red_f32(&pair.sums) && !has_red_f32(&pair.finish));
+            assert_eq!(pair.scratch_bytes, (4 * m * n * 4) as u64);
+
+            let has_res = epilogue.has_residual();
+            let a = draw_bf16(m * k, 5);
+            let b = draw_bf16(n * k, 7);
+            let res_vals = draw_bf16(m * n, 11);
+            let sums_ops = [
+                BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [m as u64, k as u64, 1, 1, 1] },
+                BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [n as u64, k as u64, 1, 1, 1] },
+            ];
+            let mut finish_ops = sums_ops.to_vec();
+            if has_res {
+                finish_ops.push(BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] });
+            }
+            let rets = [BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
+            crate::codegen::protocol::verify_launch_scratch_coverage(
+                &pair.sums.module.kernels[0], &pair.sums.formal_abi, sm, &sums_ops, &[], &[],
+            ).unwrap();
+            crate::codegen::protocol::verify_launch_scratch_coverage(
+                &pair.finish.module.kernels[0], &pair.finish.formal_abi, sm, &finish_ops, &rets, &[],
+            ).unwrap();
+
+            let sums_grid = pair.sums.formal_abi.eval_launch(sm, &sums_ops, &[], &[], None).unwrap().grid();
+            let finish_grid = pair.finish.formal_abi.eval_launch(sm, &finish_ops, &rets, &[], None).unwrap().grid();
+            let nan_bytes = f32::NAN.to_le_bytes();
+            let poison: Vec<u8> = (0..(pair.scratch_bytes as usize) / 4).flat_map(|_| nan_bytes).collect();
+            let mut sums_params: Vec<(&str, ParamVal)> = if expect_tma {
+                let (ta, tb) = (
+                    &pair.sums.formal_abi.tma_expectations[0],
+                    &pair.sums.formal_abi.tma_expectations[1],
+                );
+                vec![
+                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: ta.box_dim[1], box_cols: ta.box_dim[0], elem_bytes: 2 }), ta.swizzle)),
+                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: n as u32, cols: k as u32, box_rows: tb.box_dim[1], box_cols: tb.box_dim[0], elem_bytes: 2 }), tb.swizzle)),
+                ]
+            } else {
+                vec![("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1))]
+            };
+            sums_params.extend([
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ]);
+            let sums_res = run_ptx_grid_3d(
+                &pair.sums.ptx_text,
+                sums_grid,
+                pair.sums.threads_per_block,
+                pair.sums.smem_bytes,
+                &sums_params,
+                vec![bf16_bytes(&a), bf16_bytes(&b), poison],
+            );
+            let mut finish_bufs = vec![sums_res.buffers[2].clone(), vec![0u8; m * n * 2]];
+            let mut finish_params: Vec<(&str, ParamVal)> = Vec::new();
+            if has_res {
+                let ri = finish_bufs.len();
+                finish_bufs.push(bf16_bytes(&res_vals));
+                finish_params.push(("p_residual", ParamVal::Buf(ri)));
+            }
+            finish_params.extend([
+                ("p_sums", ParamVal::Buf(0)),
+                ("p_out", ParamVal::Buf(1)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ]);
+            let finish_res = run_ptx_grid_3d(
+                &pair.finish.ptx_text,
+                finish_grid,
+                pair.finish.threads_per_block,
+                pair.finish.smem_bytes,
+                &finish_params,
+                finish_bufs,
+            );
+            let got = read_bf16s(&finish_res.buffers[1]);
+            for r in 0..m {
+                for c in 0..n {
+                    let mut exp: f64 = (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b[c * k + kk])).sum();
+                    if has_res {
+                        exp += f64::from(res_vals[r * n + c]);
+                    }
+                    let actual = f64::from(got[r * n + c]);
+                    assert!(
+                        (actual - exp).abs() < 2e-2 * exp.abs().max(1.0),
+                        "{sm:?} ordered SplitPair ({m}x{n}x{k} {epilogue:?}) mismatch at ({r},{c}): {actual} vs {exp}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]

@@ -2332,16 +2332,12 @@ fn numbers_splits(tiles: u64, splits: u32) -> bool {
 
 /// Whether parts of K may be summed by different blocks, which add to an FP32 output that a launch of its own has
 /// zeroed, or the caller has filled.
-fn gemm_splits_k(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
+fn gemm_splits_k(req: GemmPlanRequest, _exec_family: NvidiaIsaFamily) -> bool {
     if !matches!(req.output_dtype, GemmOutputDType::F32) || req.scale_mode.is_per_step() {
         return false;
     }
     req.kind.is_tgmm()
         || (req.kind.is_dense()
-            && matches!(
-                exec_family,
-                NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-            )
             && matches!(req.epilogue, GemmEpilogue::Plain)
             && !req.accumulate
             && !req.uses_clc)

@@ -4275,10 +4275,10 @@ fn ordered_sums_stage_cap(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     let splits = plan.splits.max(1);
     let max_steps = k_tiles.div_ceil(splits).max(1);
     if plan.persistent
-        && matches!(
+        && (matches!(
             plan.exec_family(),
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
-        )
+        ) || (matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellConsumerMmaTma) && plan.uses_tma))
     {
         let tiles_m = req.m.div_ceil(plan.tile_m);
         let tiles_n = req.n.div_ceil(plan.tile_n.saturating_mul(plan.blackwell_a_mcast_peers()));
