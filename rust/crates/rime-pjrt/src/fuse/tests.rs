@@ -12335,11 +12335,11 @@ fn rime_no_fusion_keeps_forced_portable_contractions_out_of_native_gemm() {
     let (compiled_mixed, found_mixed, wanted_mixed) = both_on(&mixed, &mut Random(101), B200);
     let mixed_names = launch_names(&compiled_mixed);
     assert!(
-        mixed_names.iter().any(|&n| n == "rime.gemm"),
+        mixed_names.contains(&"rime.gemm"),
         "adjacent rime_no_fusion=\"0\" dot must still use native rime.gemm; got {mixed_names:?}"
     );
     assert!(
-        mixed_names.iter().any(|&n| n == "loops"),
+        mixed_names.contains(&"loops"),
         "rime_no_fusion=\"1\" dot must run in portable loops and not CSE into native rime.gemm; got {mixed_names:?}"
     );
     near(&found_mixed, &wanted_mixed, &compiled_mixed);

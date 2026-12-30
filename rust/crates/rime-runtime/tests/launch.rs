@@ -2733,54 +2733,56 @@ fn graph_incremental_bind_reuses_fixed_launches_across_retry_and_single_arg_relo
     let mut driver = Driver::take();
     let gpu = Gpu::open(1).unwrap();
     let mut stream = gpu.stream().unwrap();
-    let kernel = gpu.load(&copy_kernel(4)).unwrap();
+    let kernel = load(&gpu, &norm());
 
-    let fixed_src = gpu.uninitialized(&mut stream, BufferDType::F32, &[4]).unwrap();
-    let fixed_dst = gpu.uninitialized(&mut stream, BufferDType::F32, &[4]).unwrap();
-    let arg_src_a = gpu.uninitialized(&mut stream, BufferDType::F32, &[4]).unwrap();
-    let arg_src_b = gpu.uninitialized(&mut stream, BufferDType::F32, &[4]).unwrap();
-    let arg_dst_a = gpu.uninitialized(&mut stream, BufferDType::F32, &[4]).unwrap();
-    let arg_dst_b = gpu.uninitialized(&mut stream, BufferDType::F32, &[4]).unwrap();
-    let wrong_shape = gpu.uninitialized(&mut stream, BufferDType::F32, &[8]).unwrap();
-    fixed_src.write(&mut stream, &[1.0f32, 2.0, 3.0, 4.0]).unwrap();
-    arg_src_a.write(&mut stream, &[10.0f32, 20.0, 30.0, 40.0]).unwrap();
-    arg_src_b.write(&mut stream, &[50.0f32, 60.0, 70.0, 80.0]).unwrap();
+    let [fixed_x, fixed_y, fixed_sum] = norm_buffers(&gpu, &mut stream);
+    let [arg_x_a, arg_y_a, arg_sum_a] = norm_buffers(&gpu, &mut stream);
+    let [arg_x_b, arg_y_b, arg_sum_b] = norm_buffers(&gpu, &mut stream);
+    let wrong_shape = gpu.zeros(&mut stream, BufferDType::Bf16, &[4, 2560]).unwrap();
     stream.synchronize().unwrap();
 
     // Mix a static non-argument launch (bound once during `prepare`) with an argument launch
     // (bound on first replay), then verify rejected first replay, successful retry, single-arg
-    // relocation (fast path skipping dirty sort/dedup), and dual-arg relocation.
+    // relocation (fast path skipping dirty sort/dedup), and multi-arg relocation.
     let mut step = Step::new();
-    let fs = step.tensor(&fixed_src);
-    let fd = step.tensor(&fixed_dst);
-    let ws = step.workspace(BufferDType::F32, &[4]).unwrap();
-    let a_in = step.argument(BufferDType::F32, &[4]).unwrap();
-    let a_out = step.argument(BufferDType::F32, &[4]).unwrap();
-    step.launch(&kernel, &[fs], &[ws]).unwrap();
-    step.launch(&kernel, &[ws], &[fd]).unwrap();
-    step.launch(&kernel, &[a_in], &[a_out]).unwrap();
+    let [fx, fy, fsum] = [&fixed_x, &fixed_y, &fixed_sum].map(|t| step.tensor(t));
+    let ws_y = step.workspace(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let ax = step.argument(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let ay = step.argument(BufferDType::Bf16, &[3, 2560]).unwrap();
+    let asum = step.argument(BufferDType::F32, &[3]).unwrap();
+    step.launch(&kernel, &[fx], &[ws_y, fsum], &[EPS]).unwrap();
+    step.copy(ws_y, fy).unwrap();
+    step.launch(&kernel, &[ax], &[ay, asum], &[EPS]).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
 
     // First attempt fails validation (wrong argument shape) before building.
-    assert!(stream.replay_with(&mut graph, &[&wrong_shape, &arg_dst_a], None).is_err());
+    assert!(stream.replay_with(&mut graph, &[&wrong_shape, &arg_y_a, &arg_sum_a], None).is_err());
 
-    // Retry with valid arguments builds and executes both fixed and argument launches.
-    stream.replay_with(&mut graph, &[&arg_src_a, &arg_dst_a], None).unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(fixed_dst.to_host::<f32>(&mut stream).unwrap(), [1.0, 2.0, 3.0, 4.0]);
-    assert_eq!(arg_dst_a.to_host::<f32>(&mut stream).unwrap(), [10.0, 20.0, 30.0, 40.0]);
+    let assert_replay = |driver: &Driver, stream: &mut Stream, graph: &mut Graph, args: [&Tensor; 3]| {
+        let before = driver.launches().len();
+        stream.replay_with(graph, &args, None).unwrap();
+        stream.synchronize().unwrap();
+        let all = driver.launches();
+        let recent = &all[before..];
+        assert_eq!(recent.len(), 2);
+        let has_fixed = recent.iter().any(|l| {
+            let p = pointers(l);
+            p[0] == address(&fixed_x) && p[2] == address(&fixed_sum)
+        });
+        let has_arg = recent.iter().any(|l| {
+            let p = pointers(l);
+            p[..3] == [address(args[0]), address(args[1]), address(args[2])]
+        });
+        assert!(has_fixed, "static fixed launch must keep its pre-bound pointers");
+        assert!(has_arg, "argument launch must carry relocated argument pointers");
+    };
 
-    // Single-argument relocation (`arg_src_a -> arg_src_b`, destination unchanged).
-    stream.replay_with(&mut graph, &[&arg_src_b, &arg_dst_a], None).unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(arg_dst_a.to_host::<f32>(&mut stream).unwrap(), [50.0, 60.0, 70.0, 80.0]);
+    // Retry builds and executes both fixed and argument launches; then single-arg and multi-arg relocations.
+    assert_replay(&driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_a, &arg_sum_a]);
+    assert_replay(&driver, &mut stream, &mut graph, [&arg_x_b, &arg_y_a, &arg_sum_a]);
+    assert_replay(&driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_b, &arg_sum_b]);
 
-    // Multi-argument relocation (`arg_src_a` -> `arg_dst_b`).
-    stream.replay_with(&mut graph, &[&arg_src_a, &arg_dst_b], None).unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(arg_dst_b.to_host::<f32>(&mut stream).unwrap(), [10.0, 20.0, 30.0, 40.0]);
-
-    drop((graph, wrong_shape, arg_dst_b, arg_dst_a, arg_src_b, arg_src_a, fixed_dst, fixed_src, kernel, stream, gpu));
+    drop((graph, wrong_shape, arg_sum_b, arg_y_b, arg_x_b, arg_sum_a, arg_y_a, arg_x_a, fixed_sum, fixed_y, fixed_x, kernel, stream, gpu));
     driver.assert_no_misuse();
 }
 

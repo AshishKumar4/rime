@@ -4152,7 +4152,7 @@ fn count_ptx_ops(k: &GeneratedKernel) -> usize {
 fn count_scalar_ops(k: &GeneratedKernel, pred: impl Fn(crate::codegen::inst::ScalarOp) -> bool) -> usize {
     use crate::codegen::inst::{PtxInst, PtxStmt};
     let stmts = k.module.kernels[0].body.stmts().expect("parse PTX");
-    stmts.into_iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op))).count()
+    stmts.iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op))).count()
 }
 
 #[test]
