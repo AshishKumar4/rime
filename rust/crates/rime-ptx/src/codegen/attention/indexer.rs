@@ -1596,7 +1596,7 @@ fn emit_ws_producer(
     (ptid_reg, prod_threads): (&str, u32),
     exit_lbl: &str,
 ) {
-    let (q_tma, vec8, q_refills, _, _, _, total_steps) = ws_indexer_flags(spec, lay, prod_threads);
+    let (q_tma, vec8, q_refills, _, _, _, _) = ws_indexer_flags(spec, lay, prod_threads);
     let tid_cfg = (ptid_reg, prod_threads);
     let q_tx_bytes = lay.block_m * lay.k_chunk * 2;
 

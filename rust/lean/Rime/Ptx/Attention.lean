@@ -2319,6 +2319,65 @@ private theorem probability_slot_bytes_spec (dtype : codegen.ir.MmaDType) (block
   · simp only [WP.spec_ok]
   · step as ⟨c, _⟩
 
+@[step]
+private theorem hopper_fwd_consumer_regs_fit_spec (consumer_wgs block_kv value_dim extra_regs : Std.U32) :
+    codegen.attention.plan.hopper_fwd_consumer_regs_fit consumer_wgs block_kv value_dim extra_regs ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.hopper_fwd_consumer_regs_fit
+  have htot :
+      (if consumer_wgs >= 7#u32 then ok 8#u32 else 1#u32 + consumer_wgs) ⦃ t => t.val ≤ 8 ⦄ := by
+    by_cases h7 : consumer_wgs >= 7#u32
+    · simp only [h7, ↓reduceIte, WP.spec_ok]; decide
+    · simp only [h7, ↓reduceIte]
+      step as ⟨t, ht⟩
+      scalar_tac
+  apply WP.spec_bind htot
+  intro total_wgs _
+  apply WP.spec_bind (hopper_setmaxnreg_budgets_spec total_wgs 1#u32)
+  rintro ⟨_, raw_cap⟩ _
+  have hcap : (if raw_cap > 255#u32 then ok 255#u32 else ok raw_cap) ⦃ cap => cap.val ≤ 255 ⦄ := by
+    by_cases h255 : raw_cap > 255#u32
+    · simp only [h255, ↓reduceIte, WP.spec_ok]; decide
+    · simp only [h255, ↓reduceIte, WP.spec_ok]; scalar_tac
+  apply WP.spec_bind hcap
+  intro cap hcap_le
+  step as ⟨vp, _⟩
+  step as ⟨half_part, _⟩
+  have ho : (if half_part < 4#u32 then ok 4#u32 else ok half_part) ⦃ _ => True ⦄ := by
+    split <;> simp only [WP.spec_ok]
+  apply WP.spec_bind ho
+  intro o_regs _
+  step as ⟨tile_groups, _⟩
+  have hs : (if tile_groups < 2#u32 then ok 2#u32 else ok tile_groups) ⦃ _ => True ⦄ := by
+    split <;> simp only [WP.spec_ok]
+  apply WP.spec_bind hs
+  intro s_groups _
+  by_cases ho_gt : o_regs > cap
+  · simp only [ho_gt, ↓reduceIte, WP.spec_ok]
+  · simp only [ho_gt, ↓reduceIte]
+    step as ⟨free, hfree⟩
+    step as ⟨i1, hi1⟩
+    by_cases hs_gt : s_groups > i1
+    · simp only [hs_gt, ↓reduceIte, WP.spec_ok]
+    · simp only [hs_gt, ↓reduceIte]
+      have hs_bound : s_groups.val * 4 ≤ free.val := by scalar_tac
+      step as ⟨i2, hi2⟩
+      step as ⟨rem, hrem⟩
+      by_cases he_gt : extra_regs > rem
+      · simp only [he_gt, ↓reduceIte, WP.spec_ok]
+      · simp only [he_gt, ↓reduceIte]
+        step as ⟨i3, _⟩
+
+@[step]
+private theorem hopper_rows_hold_values_spec (block_q block_kv value_dim : Std.U32) :
+    codegen.attention.plan.hopper_rows_hold_values block_q block_kv value_dim ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.hopper_rows_hold_values
+  step as ⟨raw_wgs, _⟩
+  have hcons : (if raw_wgs = 0#u32 then ok 1#u32 else ok raw_wgs) ⦃ _ => True ⦄ := by
+    split <;> simp only [WP.spec_ok]
+  apply WP.spec_bind hcons
+  intro cons_wgs _
+  exact hopper_fwd_consumer_regs_fit_spec cons_wgs block_kv value_dim 0#u32
+
 /-- The consumer warpgroups of a Hopper forward that takes every part of its values (`hopper_value_warpgroups`): at least
 one, and at most seven, which with the loader's are a CTA's 1024 threads. -/
 @[step]
@@ -2352,31 +2411,12 @@ private theorem hopper_value_warpgroups_spec (hopper_forward shares : Bool) (dty
                 have hw1 : 1 ≤ rows.val * parts.val := Nat.mul_pos hr0' hpos
                 step as ⟨warpgroups, hwg⟩
                 rw [← hwg] at hw7 hw1
-                step as ⟨total, _⟩
-                apply WP.spec_bind (hopper_setmaxnreg_budgets_spec total 1#u32)
-                rintro ⟨_, registers⟩ _
-                step as ⟨vpart, _⟩
-                step as ⟨half_part, _⟩
-                apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-                · split <;> simp only [WP.spec_ok]
-                intro outputs _
-                step as ⟨tile_groups, _⟩
-                apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-                · split <;> simp only [WP.spec_ok]
-                intro score_groups _
                 step as ⟨words, _⟩
+                step as ⟨fits, _⟩
                 split
                 · simp only [WP.spec_ok]
-                · step as ⟨free, _⟩
-                  step as ⟨quarter, _⟩
-                  split
-                  · simp only [WP.spec_ok]
-                  · step as ⟨held, _⟩
-                    step as ⟨left, _⟩
-                    split
-                    · simp only [WP.spec_ok]
-                    · simp only [WP.spec_ok]
-                      exact ⟨hw1, hw7⟩
+                  exact ⟨hw1, hw7⟩
+                · simp only [WP.spec_ok]
           · simp only [WP.spec_ok]
     · simp only [WP.spec_ok]
   · simp only [WP.spec_ok]
@@ -2503,68 +2543,6 @@ private theorem hopper_bwd_consumers_spec (walks_keys wide : Bool) (local_q bloc
       · split <;> simp only [WP.spec_ok] <;> exact ⟨by decide, by decide⟩
       · exact ⟨by decide, by decide⟩
   · simp only [↓reduceIte, WP.spec_ok]; exact ⟨by decide, by decide⟩
-
-@[step]
-private theorem hopper_fwd_consumer_regs_fit_spec (consumer_wgs block_kv value_dim extra_regs : Std.U32) :
-    codegen.attention.plan.hopper_fwd_consumer_regs_fit consumer_wgs block_kv value_dim extra_regs ⦃ _ => True ⦄ := by
-  unfold codegen.attention.plan.hopper_fwd_consumer_regs_fit
-  have htot :
-      (if consumer_wgs >= 7#u32 then ok 8#u32 else 1#u32 + consumer_wgs) ⦃ t => t.val ≤ 8 ⦄ := by
-    by_cases h7 : consumer_wgs >= 7#u32
-    · simp only [h7, ↓reduceIte, WP.spec_ok]; decide
-    · simp only [h7, ↓reduceIte]
-      step as ⟨t, ht⟩
-      scalar_tac
-  apply WP.spec_bind htot
-  intro total_wgs _
-  apply WP.spec_bind (hopper_setmaxnreg_budgets_spec total_wgs 1#u32)
-  intro p hp
-  rcases p with ⟨_, raw_cap⟩
-  simp only
-  have hcap : (if raw_cap > 255#u32 then ok 255#u32 else ok raw_cap) ⦃ cap => cap.val ≤ 255 ⦄ := by
-    by_cases h255 : raw_cap > 255#u32
-    · simp only [h255, ↓reduceIte, WP.spec_ok]; decide
-    · simp only [h255, ↓reduceIte, WP.spec_ok]; scalar_tac
-  apply WP.spec_bind hcap
-  intro cap hcap_le
-  step as ⟨vp, _⟩
-  step as ⟨half_part, _⟩
-  have ho : (if half_part < 4#u32 then ok 4#u32 else ok half_part) ⦃ _ => True ⦄ := by
-    split <;> simp only [WP.spec_ok]
-  apply WP.spec_bind ho
-  intro o_regs _
-  step as ⟨tile_groups, _⟩
-  have hs : (if tile_groups < 2#u32 then ok 2#u32 else ok tile_groups) ⦃ _ => True ⦄ := by
-    split <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hs
-  intro s_groups _
-  by_cases ho_gt : o_regs > cap
-  · simp only [ho_gt, ↓reduceIte, WP.spec_ok]
-  · simp only [ho_gt, ↓reduceIte]
-    step as ⟨free, hfree⟩
-    step as ⟨i1, hi1⟩
-    by_cases hs_gt : s_groups > i1
-    · simp only [hs_gt, ↓reduceIte, WP.spec_ok]
-    · simp only [hs_gt, ↓reduceIte]
-      have hs_bound : s_groups.val * 4 ≤ free.val := by scalar_tac
-      step as ⟨i2, hi2⟩
-      step as ⟨rem, hrem⟩
-      by_cases he_gt : extra_regs > rem
-      · simp only [he_gt, ↓reduceIte, WP.spec_ok]
-      · simp only [he_gt, ↓reduceIte]
-        step as ⟨i3, _⟩
-        simp only [WP.spec_ok]
-
-@[step]
-private theorem hopper_rows_hold_values_spec (block_q block_kv value_dim : Std.U32) :
-    codegen.attention.plan.hopper_rows_hold_values block_q block_kv value_dim ⦃ _ => True ⦄ := by
-  unfold codegen.attention.plan.hopper_rows_hold_values
-  step as ⟨raw_wgs, _⟩
-  have hcons : (if raw_wgs = 0#u32 then ok 1#u32 else ok raw_wgs) ⦃ _ => True ⦄ := by
-    split <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hcons
-  intro cons_wgs _
-  exact hopper_fwd_consumer_regs_fit_spec cons_wgs block_kv value_dim 0#u32
 
 @[step]
 private theorem validate_prefill_tiles_spec

@@ -14659,6 +14659,8 @@ mod tests {
         assert_eq!((p_192_d80.block_q, p_192_d80.block_kv, p_192_d80.threads_per_block), (192, 64, 512));
         assert!(crate::codegen::attention::hopper_fwd_overlapped(NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16, 64, 80, 3, false, 3));
         assert!(!crate::codegen::attention::hopper_fwd_overlapped(NvidiaIsaFamily::HopperWgmmaTma, MmaDType::Bf16, 128, 64, 3, false, 3));
+        assert_eq!(crate::codegen::attention::hopper_value_warpgroups(true, true, MmaDType::Bf16, 64, 128, 512), None, "64x128 Dv=512 shared-KV must keep separate part CTAs (234 > 232)");
+        assert_eq!(crate::codegen::attention::hopper_value_warpgroups(true, true, MmaDType::Bf16, 64, 64, 512), Some(2), "64x64 Dv=512 shared-KV fits 2 value WGs (218 <= 232)");
 
         let h_fa3_bwd_d64 = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..h_fa3_fwd_d64 };
         let (_, p_h_bwd64) = cheapest_attention_request_with_admit(h_fa3_bwd_d64, (1, 1), &sm90, |_| Ok(())).unwrap();

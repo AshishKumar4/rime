@@ -8179,10 +8179,9 @@ def codegen.attention.plan.hopper_fwd_consumer_regs_fit
   (extra_regs : Std.U32) :
   Result Bool
   := do
-  let total_wgs ←
-    if consumer_wgs >= 7#u32
-    then ok 8#u32
-    else 1#u32 + consumer_wgs
+  let total_wgs ← if consumer_wgs >= 7#u32
+                    then ok 8#u32
+                    else 1#u32 + consumer_wgs
   let (_, raw_cap) ← codegen.ir.hopper_setmaxnreg_budgets total_wgs 1#u32
   let cap ← if raw_cap > 255#u32
               then ok 255#u32
@@ -10502,36 +10501,15 @@ def codegen.attention.plan.hopper_value_warpgroups
               then ok none
               else
                 let warpgroups ← rows * parts
-                let i1 ← 1#u32 + warpgroups
-                let (_, registers) ←
-                  codegen.ir.hopper_setmaxnreg_budgets i1 1#u32
-                let i2 ← codegen.attention.plan.value_part false value_dim
-                let half_part ← i2 / 2#u32
-                let outputs ←
-                  if half_part < 4#u32
-                  then ok 4#u32
-                  else ok half_part
-                let tile_groups ← block_kv / 8#u32
-                let score_groups ←
-                  if tile_groups < 2#u32
-                  then ok 2#u32
-                  else ok tile_groups
                 let words ←
                   codegen.attention.plan.hopper_probability_words dtype
                     block_kv
-                if outputs > registers
-                then ok none
-                else
-                  let free ← registers - outputs
-                  let i3 ← free / 4#u32
-                  if score_groups > i3
-                  then ok none
-                  else
-                    let i4 ← score_groups * 4#u32
-                    let i5 ← free - i4
-                    if words > i5
-                    then ok none
-                    else ok (some warpgroups)
+                let b1 ←
+                  codegen.attention.plan.hopper_fwd_consumer_regs_fit
+                    warpgroups block_kv value_dim words
+                if b1
+                then ok (some warpgroups)
+                else ok none
           else ok none
     else ok none
   else ok none

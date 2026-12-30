@@ -950,7 +950,8 @@ pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
 /// Whether a Hopper forward tile fits its per-consumer register budget (`hopper_setmaxnreg_budgets(1 + consumer_wgs, 1)`)
 /// with `extra_regs` additional live registers (`0` for serial `QK -> softmax -> PV`, `hopper_probability_words`
 /// for overlapped `PV_{t-1} || QK_t`) beside the consumer loop's 42 live scalar registers.
-/// Single source of truth shared by `hopper_rows_hold_values` (legalization) and `hopper_fwd_overlapped` (schedule).
+/// Single source of truth shared by `hopper_rows_hold_values` (legalization), `hopper_fwd_overlapped` (schedule),
+/// and `hopper_value_warpgroups` (shared-KV value parts).
 pub const fn hopper_fwd_consumer_regs_fit(
     consumer_wgs: u32,
     block_kv: u32,
@@ -1438,21 +1439,8 @@ pub const fn hopper_value_warpgroups(
         return None;
     }
     let warpgroups = rows * parts;
-    let (_, registers) = hopper_setmaxnreg_budgets(1 + warpgroups, 1);
-    // A thread's fragments: of the output's part, two columns a register; of the scores, four registers each 8 keys.
-    let half_part = value_part(false, value_dim) / 2;
-    let outputs = if half_part < 4 { 4 } else { half_part };
-    let tile_groups = block_kv / 8;
-    let score_groups = if tile_groups < 2 { 2 } else { tile_groups };
     let words = hopper_probability_words(dtype, block_kv);
-    if outputs > registers {
-        return None;
-    }
-    let free = registers - outputs;
-    if score_groups > free / 4 {
-        return None;
-    }
-    if words > free - score_groups * 4 {
+    if !hopper_fwd_consumer_regs_fit(warpgroups, block_kv, value_dim, words) {
         return None;
     }
     Some(warpgroups)
