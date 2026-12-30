@@ -2006,16 +2006,7 @@ pub(crate) fn emit_stage_cached_gathered_rows(
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
         }
-        if whole {
-            body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
-        } else {
-            for byte in (0..16).step_by(elem_bytes as usize) {
-                body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
-                body.push(format!("mov.{zero} {elem}, 0;"));
-                body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
-                body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
-            }
-        }
+        emit_stage_16b_or_scalar(body, whole, elem_bytes, (ty, elem, zero), "%rd_ep_ptr", 0);
         if looped {
             if invariant_k {
                 body.push(format!("add.u32 %r_lr, %r_lr, {row_step};"));
@@ -2027,6 +2018,148 @@ pub(crate) fn emit_stage_cached_gathered_rows(
         }
     }
     body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+fn emit_stage_16b_or_scalar(
+    body: &mut Vec<String>,
+    whole: bool,
+    elem_bytes: u32,
+    (ty, elem, zero): (&str, &str, &str),
+    src_ptr: &str,
+    dst_off: u32,
+) {
+    if whole {
+        body.push(format!(
+            "cp.async.cg.shared.global {}, [{src_ptr}], 16, %r_remk;",
+            at("%r_dst", dst_off)
+        ));
+    } else {
+        for byte in (0..16).step_by(elem_bytes as usize) {
+            body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
+            body.push(format!("mov.{zero} {elem}, 0;"));
+            body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at(src_ptr, byte)));
+            body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", dst_off + byte)));
+        }
+    }
+}
+
+/// Coalesced `SwizzleMode::B128` gathered-A stager for Blackwell `tcgen05` when `row_bytes` is a
+/// multiple of 128 bytes: groups of 8 consecutive lanes load one contiguous 128-byte cache line per
+/// row (`src_row` fetched once across all 128 B atoms) and write zero-bank-conflict `B128`-swizzled
+/// SMEM directly matching `tcgen05.mma` `SwizzleMode::B128`. For `n_atoms <= 2`, K-bounds and
+/// pre-biased global pointers are hoisted branchlessly once outside the row loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stage_cached_gathered_rows_b128(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (tile_rows, tile_k): (u32, u32),
+    threads: u32,
+    sbase: &str,
+    gptr: &str,
+    (k_bytes, k_off): (&str, &str),
+    (rows, valid_bytes): (&str, &str),
+    aligned: &str,
+    tag: &str,
+) {
+    let (elem_bytes, ty, elem, zero) = match dtype {
+        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
+        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
+    };
+    let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
+    assert!(
+        row_bytes > 0 && row_bytes.is_multiple_of(128) && tile_rows.is_multiple_of(8) && threads.is_multiple_of(8),
+        "B128 gathered-A stage requires 128B row multiple and 8-row/8-lane alignment ({tile_rows}x{row_bytes}, t={threads})"
+    );
+    let n_atoms = row_bytes / 128;
+    let atom_stride = tile_rows * 128;
+    let row_step = threads / 8;
+    let dst_step = row_step * 128;
+
+    if row_bytes.is_power_of_two() {
+        body.push(format!("shr.u32 %r_ep_rb, {valid_bytes}, {};", row_bytes.trailing_zeros()));
+    } else {
+        body.push(format!("div.u32 %r_ep_rb, {valid_bytes}, {row_bytes};"));
+    }
+    body.push("shr.u32 %r_st0, %r_t16, 4;".into());
+    body.push("shr.u32 %r_off, %r_st0, 3;".into());
+    body.push("setp.ge.u32 %p_v, %r_off, %r_ep_rb;".into());
+    body.push(format!("@%p_v bra L_B128_DONE_{tag};"));
+    body.push("and.b32 %r_ep_gv, %r_st0, 7;".into());
+    body.push("xor.b32 %r_tmp, %r_ep_gv, %r_off;".into());
+    body.push("and.b32 %r_tmp, %r_tmp, 7;".into());
+    body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+    body.push("shl.b32 %r_dst, %r_off, 7;".into());
+    body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+    body.push(format!("add.u32 %r_dst, %r_dst, {sbase};"));
+    body.push("shl.b32 %r_ep_gv, %r_ep_gv, 4;".into());
+    let len_regs = ["%r_st0", "%r_st1"];
+    let ptr_regs = ["%rd_ep_ptr0", "%rd_ep_ptr1"];
+    if n_atoms <= 2 {
+        for atom in 0..n_atoms as usize {
+            if atom == 0 {
+                body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
+            } else {
+                body.push("add.u32 %r_lc, %r_lc, 128;".into());
+            }
+            body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+            body.push(format!("sub.u32 {}, {k_bytes}, %r_lc;", len_regs[atom]));
+            body.push(format!("min.u32 {}, {}, 16;", len_regs[atom], len_regs[atom]));
+            body.push(format!("selp.u32 {}, {}, 0, %p_k_in;", len_regs[atom], len_regs[atom]));
+            body.push("selp.u32 %r_tmp, %r_lc, 0, %p_k_in;".into());
+            body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
+            body.push(format!("add.u64 {}, {gptr}, %rd_ep_off;", ptr_regs[atom]));
+        }
+    }
+    body.push(format!("@!{aligned} bra L_B128_SCAL_{tag};"));
+
+    for whole in [true, false] {
+        let walk = if whole { format!("L_B128_VEC_{tag}") } else { format!("L_B128_SCAL_{tag}") };
+        if !whole {
+            body.push(format!("bra L_B128_DONE_{tag};"));
+        }
+        body.push(format!("{walk}:"));
+        body.push("shl.b32 %r_remk, %r_off, 2;".into());
+        body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
+        body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
+        body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
+        body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
+        body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
+        if n_atoms <= 2 {
+            for atom in 0..n_atoms as usize {
+                body.push(format!("selp.u32 %r_remk, {}, 0, %p_r_in;", len_regs[atom]));
+                body.push(format!("add.u64 %rd_st_tmp, {}, %rd_ep_off;", ptr_regs[atom]));
+                emit_stage_16b_or_scalar(
+                    body, whole, elem_bytes, (ty, elem, zero), "%rd_st_tmp", atom as u32 * atom_stride,
+                );
+            }
+        } else {
+            body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+            for atom in 0..n_atoms {
+                if atom == 0 {
+                    body.push(format!("add.u32 %r_lc, {k_off}, %r_ep_gv;"));
+                } else {
+                    body.push("add.u32 %r_lc, %r_lc, 128;".into());
+                }
+                body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+                body.push("and.pred %p_v, %p_r_in, %p_k_in;".into());
+                body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
+                body.push("min.u32 %r_remk, %r_remk, 16;".into());
+                body.push("selp.u32 %r_remk, %r_remk, 0, %p_v;".into());
+                body.push("selp.u32 %r_tmp, %r_lc, 0, %p_v;".into());
+                body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
+                body.push("add.u64 %rd_st_tmp, %rd_ep_ptr, %rd_ep_off;".into());
+                emit_stage_16b_or_scalar(
+                    body, whole, elem_bytes, (ty, elem, zero), "%rd_st_tmp", atom * atom_stride,
+                );
+            }
+        }
+        body.push(format!("add.u32 %r_off, %r_off, {row_step};"));
+        body.push(format!("add.u32 %r_dst, %r_dst, {dst_step};"));
+        body.push("setp.lt.u32 %p_v, %r_off, %r_ep_rb;".into());
+        body.push(format!("@%p_v bra {walk};"));
+    }
+    body.push(format!("L_B128_DONE_{tag}:"));
 }
 
 /// Writes the rows of a gathered operand's tile once (`emit_stage_cached_gathered_rows` reads them each K step) to

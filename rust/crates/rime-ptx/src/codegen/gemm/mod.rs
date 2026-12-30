@@ -20690,6 +20690,79 @@ mod tests {
             )),
             "TGMM epilogue pointers must be sunk past init bar.sync 0 / role dispatch",
         );
+
+        // 6. Blackwell coalesced B128 gathered-A staging (1-atom `tile_k=64` + 2-atom `tile_k=128`
+        //    with partial-K tails): B read hook sets `!b_uses_tma` so `a_copied && a_copied_b128`
+        //    executes 8-lane 128B `cp.async.cg` directly into B128 SMEM vs fp64 truth.
+        for &(tk, k_dim) in &[(64u32, 136usize), (128u32, 144usize)] {
+            let (ms, mo, ng, nn) = (18usize, 22usize, 2usize, 64usize);
+            let b128_k = emit_grouped_gmm_ptx_called(
+                GroupedGemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::GatheredRows,
+                        m: mo as u32, n: nn as u32, k: k_dim as u32, groups: ng as u32,
+                        accumulate: false, tiled_scales: false, persistent: true,
+                        uses_pdl: false, uses_clc: false, accurate: false,
+                        requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: tk,
+                        requested_stages: 2, requested_splits: 1,
+                    },
+                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false, round_pre_act: false,
+                },
+                b300_1,
+                GroupedCall {
+                    hooks: Hooks {
+                        b: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
+                        ..Hooks::default()
+                    },
+                    ..GroupedCall::default()
+                },
+            )
+            .unwrap();
+            let b128_stmts = b128_k.module.kernels[0].body.stmts().unwrap();
+            assert!(
+                b128_k.formal_abi.tma_expectations.is_empty()
+                    && b128_stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::CpAsync { .. }, .. })),
+                "tile_k={tk} B128 gathered GMM must stage gathered A via cp.async.cg (no gather4 TMA)",
+            );
+            let ga: Vec<f32> = (0..ms * k_dim).map(|i| r_bf16((((i * 3 + 1) % 9) as f32 - 4.0) * 0.125)).collect();
+            let gw: Vec<f32> = (0..ng * nn * k_dim).map(|i| r_bf16((((i * 5 + 2) % 7) as f32 - 3.0) * 0.125)).collect();
+            let w_scale: Vec<f32> = (0..nn).map(|c| 0.5 + (c % 4) as f32 * 0.25).collect();
+            let offs: [u32; 3] = [0, 10, 20];
+            let gath: Vec<i32> = (0..mo).map(|r| ((r * 7 + 2) % ms) as i32).collect();
+            let gp = [
+                ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)), ("p_gather", ParamVal::Buf(3)), ("p_out", ParamVal::Buf(4)),
+                ("p_groups", ParamVal::U32(ng as u32)), ("p_n", ParamVal::U32(nn as u32)),
+                ("p_k", ParamVal::U32(k_dim as u32)), ("p_m_src", ParamVal::U32(ms as u32)),
+                ("p_m_out", ParamVal::U32(mo as u32)), ("p_hook_b0", ParamVal::Buf(5)),
+            ];
+            let gr = run_ptx_grid(
+                &b128_k.ptx_text, [1, 1], b128_k.threads_per_block, b128_k.smem_bytes, &gp,
+                vec![
+                    bf16_bytes(&ga), bf16_bytes(&gw),
+                    offs.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    gath.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![0xCDu8; mo * nn * 2],
+                    w_scale.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ],
+            );
+            let out = read_bf16s(&gr.buffers[4]);
+            for r in [0usize, 9, 10, 19, 20, 21] {
+                let grp = if r < 10 { Some(0usize) } else if r < 20 { Some(1usize) } else { None };
+                let sr = gath[r] as usize;
+                for c in [0usize, 15, 63] {
+                    let want = grp.map_or(0.0, |g| {
+                        (0..k_dim).map(|kk| f64::from(ga[sr * k_dim + kk]) * f64::from(r_bf16(gw[(g * nn + c) * k_dim + kk] * w_scale[c]))).sum()
+                    });
+                    let got = f64::from(out[r * nn + c]);
+                    assert!((got - want).abs() <= 2e-2 * want.abs().max(1.0), "B128 gather tk={tk} k={k_dim} ({r},{c}): {got} vs {want}");
+                }
+            }
+        }
     }
 }
 
