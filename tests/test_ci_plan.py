@@ -20,6 +20,7 @@ from tools.ci.plan import (
     credit,
     extract_passed_cells,
     seeds,
+    settled,
 )
 from tools.ci import kani_share, source_times
 from tools.ci.setup_env import CUDA_HEADER_MTIME_NS, build_env_and_path, stage_cuda_headers
@@ -149,6 +150,22 @@ class MergeCreditTests(TestCase):
         self.assertEqual(seeds({"rust/crates/rime-ptx/src/lib.rs", "rust/lean/Rime.lean", "docs/a.md"}), set())
         self.assertEqual(seeds({"rust/lean/lake-manifest.json"}), {"proofs"})
         self.assertEqual(seeds(None), self.CELLS - {"packages-aarch64"})
+
+    def test_mains_push_makes_the_builds_branches_start_from_and_runs_no_test(self):
+        def pushed(passed: set[str], seeded: set[str]) -> dict:
+            return compute_ci_plan(ref="refs/heads/main", job_input="", upload_artifacts=False, packages_only=False,
+                                   candidate=False, run_number=4, passed_cells=settled(passed, seeded), keeps=True)
+
+        def runs(plan: dict) -> set[str]:
+            return {name for name, given in plan.items() if given and given is not plan["lane"] and name != "jobs"}
+
+        merged = pushed(set(), set())
+        self.assertEqual(runs(merged), {"run_clippy", "run_rust_build", "run_packages", "packages_matrix", "run_proofs",
+                                        "run_runtime", "runtime_tests", "emulated_shares"})
+        self.assertEqual(merged["emulated_shares"], ["1/2"])
+        # What its branch passed on the same sources it leaves too, but the toolchain that a moved key makes again.
+        self.assertEqual(runs(pushed(set(self.CELLS), set())), set())
+        self.assertEqual(runs(pushed(set(self.CELLS), {"verus", "miri-boundaries"})), {"run_verus", "run_miri", "miri_matrix"})
 
 
 class CiMatrixDerivationTests(TestCase):

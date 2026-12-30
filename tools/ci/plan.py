@@ -120,6 +120,13 @@ SEEDS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
 that the branch it merged had passed: no run kept the new key's entry, and every branch after installed or built it again."""
 
 
+KEEPERS = frozenset({"rust-clippy", "packages-x86_64", "runtime", "emulated-1", "proofs"})
+"""The cells that keep a build for every branch to start from, which main alone leaves, beside the test binaries' (`rust-*`,
+whose build main makes and whose tests it does not run). Main's push runs these and no other: each merge ran all 24 jobs
+again, 88 minutes of the 40 runners the account's repositories share (2026-12-30). A release's candidate runs all of CI on
+its commit, and the release again (release.yml)."""
+
+
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -154,6 +161,13 @@ def seeds(changed: Iterable[str] | None) -> set[str]:
     `SEEDS`, whose caches main alone keeps, under keys these paths make."""
     changed = None if changed is None else set(changed)
     return {cell for paths, cells in SEEDS if changed is None or changed & paths for cell in cells}
+
+
+def settled(passed: set[str], seeded: set[str]) -> set[str]:
+    """The cells main's push leaves, of which `passed` passed already: all but those of `seeded` and the builds it keeps
+    (`KEEPERS`) that no run of the same sources made."""
+    built = KEEPERS | {cell for cell in CELLS if cell.startswith("rust-")}
+    return (passed | CELLS - built) - seeded
 
 
 def extract_passed_cells(job_names: Iterable[str]) -> set[str]:
@@ -225,8 +239,10 @@ def compute_ci_plan(
     candidate: bool,
     run_number: int,
     passed_cells: set[str],
+    keeps: bool = False,
 ) -> dict[str, Any]:
-    """Derive exact per-job run flags and missing-cell matrices for `ci.yml`."""
+    """Derive exact per-job run flags and missing-cell matrices for `ci.yml`. A run that only `keeps` builds the tests of
+    what no run has passed, and runs none."""
     effective_job = (job_input or "").strip() or "all"
     if effective_job not in VALID_JOBS:
         raise ValueError(f"unsupported ci job input: {effective_job!r}")
@@ -243,6 +259,7 @@ def compute_ci_plan(
                 for i in range(1, RUST_SHARD_COUNT + 1)
             ]
         )
+        rust_build = not packages_only
         packages_matrix = [dict(PACKAGE_X86_64), dict(PACKAGE_AARCH64)]
         run_verus = not packages_only
         miri_matrix = [] if packages_only else [{"crates": crates} for crates in MIRI_CELLS.values()]
@@ -261,6 +278,7 @@ def compute_ci_plan(
             if want_rust
             else []
         )
+        rust_build, rust_tests_matrix = bool(rust_tests_matrix), [] if keeps else rust_tests_matrix
         packages_matrix = (
             [dict(PACKAGE_X86_64)]
             if effective_job in ("all", "packages") and "packages-x86_64" not in passed_cells
@@ -290,7 +308,8 @@ def compute_ci_plan(
         "lane": lane,
         "jobs": " ".join(sorted(passed_cells)),
         "run_clippy": run_clippy,
-        "run_rust_build": bool(rust_tests_matrix),
+        "run_rust_build": rust_build,
+        "run_rust_tests": bool(rust_tests_matrix),
         "rust_tests_matrix": rust_tests_matrix,
         "run_packages": bool(packages_matrix),
         "packages_matrix": packages_matrix,
@@ -330,12 +349,13 @@ def main(argv: list[str] | None = None) -> int:
     candidate = _parse_bool(os.environ.get("INPUT_CANDIDATE", ""))
 
     passed_cells: set[str] = set()
+    keeps = event_name == "push" and ref == "refs/heads/main" and not upload_artifacts
     if not upload_artifacts:
         passed_cells = credit(args.repo, head_sha, recent_runs(repository, current_run_id),
                               lambda run_id: passed_jobs(repository, run_id))
-        if event_name == "push" and ref == "refs/heads/main":
-            passed_cells -= seeds(_diff_paths_no_renames(args.repo, before_sha, head_sha))
         print(f"passed already: {' '.join(sorted(passed_cells)) or 'nothing'}")
+        if keeps:
+            passed_cells = settled(passed_cells, seeds(_diff_paths_no_renames(args.repo, before_sha, head_sha)))
 
     plan = compute_ci_plan(
         ref=ref,
@@ -345,6 +365,7 @@ def main(argv: list[str] | None = None) -> int:
         candidate=candidate,
         run_number=run_number,
         passed_cells=passed_cells,
+        keeps=keeps,
     )
 
     serialized: dict[str, str] = {}
