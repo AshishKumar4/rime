@@ -4111,6 +4111,36 @@ const fn block_scaled_was_a_try_stages(
     }
 }
 
+fn block_scaled_was_a_scan_stages(
+    tile_m: u32,
+    stage_stride_bytes: u32,
+    groups: u32,
+    tmem_columns: u32,
+    min_s: u32,
+    max_s: u32,
+    cap: u32,
+    facts: NvidiaTargetFacts,
+) -> Option<(u32, u32)> {
+    let mut chosen = None;
+    let mut s = max_s;
+    while s >= min_s {
+        if let Some(smem) = block_scaled_was_a_try_stages(
+            tile_m,
+            s,
+            stage_stride_bytes,
+            groups,
+            tmem_columns,
+            cap,
+            facts,
+        ) {
+            chosen = Some((s, smem));
+            break;
+        }
+        s -= 1;
+    }
+    chosen
+}
+
 fn block_scaled_was_a_pick_stages(
     tile_m: u32,
     stage_stride_bytes: u32,
@@ -4121,47 +4151,51 @@ fn block_scaled_was_a_pick_stages(
     single_wave: bool,
     facts: NvidiaTargetFacts,
 ) -> Option<(u32, u32)> {
-    if !single_wave {
-        let mut occ = max_occ;
-        while occ >= 2 {
-            let cap = weight_only_cta_smem_cap(facts, occ);
-            let min_s = if occ >= 3 && max_auto >= 3 { 3u32 } else { 2u32 };
-            if cap > 0 {
-                let mut s = max_auto;
-                while s >= min_s {
-                    if let Some(smem) = block_scaled_was_a_try_stages(
-                        tile_m,
-                        s,
-                        stage_stride_bytes,
-                        groups,
-                        tmem_columns,
-                        cap,
-                        facts,
-                    ) {
-                        return Some((s, smem));
-                    }
-                    s -= 1;
-                }
-            }
-            occ -= 1;
-        }
-    }
-    let mut s = max_auto;
-    while s >= 1 {
-        if let Some(smem) = block_scaled_was_a_try_stages(
+    if single_wave {
+        return block_scaled_was_a_scan_stages(
             tile_m,
-            s,
             stage_stride_bytes,
             groups,
             tmem_columns,
+            1,
+            max_auto,
             facts.max_smem_bytes,
             facts,
-        ) {
-            return Some((s, smem));
-        }
-        s -= 1;
+        );
     }
-    None
+    let mut chosen = None;
+    let mut occ = max_occ;
+    while occ >= 2 && chosen.is_none() {
+        let cap = weight_only_cta_smem_cap(facts, occ);
+        let min_s = if occ >= 3 && max_auto >= 3 { 3u32 } else { 2u32 };
+        if cap > 0 {
+            chosen = block_scaled_was_a_scan_stages(
+                tile_m,
+                stage_stride_bytes,
+                groups,
+                tmem_columns,
+                min_s,
+                max_auto,
+                cap,
+                facts,
+            );
+        }
+        occ -= 1;
+    }
+    if chosen.is_some() {
+        chosen
+    } else {
+        block_scaled_was_a_scan_stages(
+            tile_m,
+            stage_stride_bytes,
+            groups,
+            tmem_columns,
+            1,
+            max_auto,
+            facts.max_smem_bytes,
+            facts,
+        )
+    }
 }
 
 fn plan_block_scaled_was_a_gmm(
