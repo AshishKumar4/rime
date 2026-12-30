@@ -2005,42 +2005,21 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         }
         emit_load_chunk(body, spec, c, chunk, "%rd_load");
         emit_scalar_rows(body, true);
-        // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a
-        // head's of every head, `[B, T, H, D]`, in 64 bits).
-        let mut copy = |src: &str, off: u32, row: (u32, u32, u64), core: bool, tail: Tail, tag: &str| {
-            let (row_bytes, smem_row_bytes, stride_bytes) = row;
-            body.push(format!("add.u32 %r_load_dst, %r_sbase, {off};"));
-            body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
-            body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
-            emit_copy_rows(
-                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes, core, tail, THREADS,
-                &format!("{tag}_{suffix}"),
-            );
-        };
-        let mut copy_tokens = |src: &str, off: u32, cols: u32, smem_cols: u32, stride_elems: u64, tag: &str| {
-            if spec.mixed_whole() {
-                body.push(format!("add.u32 %r_load_dst, %r_sbase, {off};"));
-                body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {};", stride_elems * u64::from(io_eb)));
-                body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
-                emit_stage_tile(
-                    body, Staged::Widened(spec.io_dtype), "%rd_load_src", "%r_load_dst",
-                    (c, "%r_valid_ld"), (cols, smem_cols), stride_elems, false, THREADS,
-                    &format!("{tag}_{suffix}"),
-                );
-            } else {
-                copy(src, off, (cols * eb, smem_cols * eb, stride_elems * u64::from(eb)), core_matrix, Tail::Zeros("%r_valid_ld"), tag);
-            }
-        };
-        let heads = |of: u32, bytes: u32| u64::from(of) * u64::from(bytes);
         if matches!(req.decay, DecayKind::PerKeyDim) && !terminal_g {
-            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, heads(hv, dk * 4)),
-                 false, Tail::Last("%r_last_ld"), "G");
+            let stride_bytes = u64::from(hv) * u64::from(dk) * 4;
+            body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", layout.g_off));
+            body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
+            body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
+            emit_copy_rows(
+                body, "%rd_load_src", "%r_load_dst", c, dk * 4, dk * 4, stride_bytes,
+                false, Tail::Last("%r_last_ld"), THREADS, &format!("G_{suffix}"),
+            );
         }
-        copy_tokens("%rd_k", layout.k_off, dk, dk_pad, token_stride(hk, dk), "K");
+        super::chunk_bwd::emit_ring_load_tokens(body, spec, core_matrix, "%rd_k", layout.k_off, dk, dk_pad, token_stride(hk, dk), THREADS, &format!("K_{suffix}"));
         if delta {
-            copy_tokens("%rd_w", layout.w_off, dk, dk_pad, token_stride(hv, dk), "W");
+            super::chunk_bwd::emit_ring_load_tokens(body, spec, core_matrix, "%rd_w", layout.w_off, dk, dk_pad, token_stride(hv, dk), THREADS, &format!("W_{suffix}"));
         }
-        copy_tokens("%rd_u_v", layout.u_off, bv, bv, token_stride(hv, dv), "U");
+        super::chunk_bwd::emit_ring_load_tokens(body, spec, core_matrix, "%rd_u_v", layout.u_off, bv, bv, token_stride(hv, dv), THREADS, &format!("U_{suffix}"));
     };
     let step = |body: &mut Vec<String>| {
         for (slot, off) in slots {
@@ -8372,7 +8351,7 @@ mod tests {
                 let ok = emit_recurrence_chunk_fwd_o_ptx(mk_spec(
                     RecurrenceKernelKind::ChunkOutput, run_io, false, score_tape, wide, false, readout,
                 )).unwrap();
-                let bv_o = ok.launch_plan.unwrap().value_block as usize;
+                let GridDimRule::Fixed(v_blocks_o) = ok.formal_abi.grid_rules[2] else { panic!("expected fixed O value blocks") };
                 let (mut n, mut b) = with_tbl(&["p_q", "p_k", "p_v_new", "p_h_chunks", "p_g"], vec![qb.clone(), kb.clone(), vb.clone(), hc.clone(), g_b.clone()]);
                 let at = n.len();
                 let out_eb = if wide || run_io == ReductionIoDType::F32 { 4 } else { eb };
@@ -8382,7 +8361,7 @@ mod tests {
                     n.push("p_scores");
                     b.push(vec![0u8; ROWS * t * c * 4]);
                 }
-                let o_out = run_chunk_test_kernel(&ok, [nc as u32, ROWS as u32, (dv / bv_o) as u32], BATCH as u32, t, &n, b);
+                let o_out = run_chunk_test_kernel(&ok, [nc as u32, ROWS as u32, v_blocks_o], BATCH as u32, t, &n, b);
                 let out = o_out[at].clone();
                 let scores = if score_tape { Some(o_out[at + 1].clone()) } else { None };
 
@@ -8460,7 +8439,16 @@ mod tests {
                 base.req.has_state_out = matches!(kind, RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh);
                 base
             };
-            let run_delta = |run_io: ReductionIoDType| {
+            let widen_bf16_bytes = |raw: &[u8]| -> Vec<u8> {
+                let vals: Vec<f32> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| bf16_to_f32(u16::from_le_bytes(pair)))
+                    .collect();
+                f32_bytes(&vals)
+            };
+            let run_delta = |run_io: ReductionIoDType, vn_override: Option<Vec<u8>>, dvn_override: Option<Vec<u8>>| {
                 let eb = run_io.element_bytes() as usize;
                 let (qb, kb, wb, ub, dob) = if run_io == ReductionIoDType::F32 {
                     (f32_bytes(&q_f32), f32_bytes(&k_f32), f32_bytes(&w_f32), f32_bytes(&u_f32), f32_bytes(&do_f32))
@@ -8472,7 +8460,7 @@ mod tests {
                 let h_out = run_chunk_test_kernel(
                     &hk, [hx, hy, 1], BATCH as u32, t,
                     &["p_k", "p_w", "p_u", "p_g", "p_h0", "p_h_chunks", "p_v_new", "p_h_final"],
-                    vec![kb.clone(), wb.clone(), ub.clone(), g_b.clone(), h0_b.clone(), vec![0u8; ROWS * nc * dk * dv * 4], vec![0u8; ROWS * t * dv * eb], vec![0u8; ROWS * dk * dv * 4]],
+                    vec![kb.clone(), wb.clone(), ub, g_b.clone(), h0_b.clone(), vec![0u8; ROWS * nc * dk * dv * 4], vec![0u8; ROWS * t * dv * eb], vec![0u8; ROWS * dk * dv * 4]],
                 );
                 let (hc, vn, hf) = (h_out[5].clone(), h_out[6].clone(), h_out[7].clone());
                 let dqk = emit_recurrence_chunk_bwd_dq_dh_ptx(mk_delta(RecurrenceKernelKind::ChunkBwdDqDh, run_io)).unwrap();
@@ -8483,19 +8471,21 @@ mod tests {
                     vec![qb.clone(), kb.clone(), dob.clone(), wb, g_b.clone(), dhf_b.clone(), vec![0u8; ROWS * nc * dk * dv * 4], vec![0u8; ROWS * dk * dv * 4], vec![0u8; ROWS * t * dv * eb]],
                 );
                 let (dhc, dh0, dvn) = (dq_out[6].clone(), dq_out[7].clone(), dq_out[8].clone());
+                let wy_vn = vn_override.unwrap_or_else(|| vn.clone());
+                let wy_dvn = dvn_override.unwrap_or_else(|| dvn.clone());
                 let wyk = emit_recurrence_chunk_bwd_wy_key_ptx(mk_delta(RecurrenceKernelKind::ChunkBwdWyKey, run_io)).unwrap();
                 let wy_out = run_chunk_test_kernel(
                     &wyk, [nc as u32, ROWS as u32, 1], BATCH as u32, t,
                     &["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_dv_new", "p_g", "p_dq", "p_dk", "p_dw", "p_dg"],
-                    vec![qb, kb, ub, dob, hc.clone(), dhc.clone(), u_16_or_f32(&u_16, &u_f32, run_io), g_b.clone(), vec![0u8; ROWS * t * dk * eb], vec![0u8; ROWS * t * dk * eb], vec![0u8; ROWS * t * dk * eb], vec![0u8; ROWS * t * 4]],
+                    vec![qb, kb, wy_vn, dob, hc.clone(), dhc.clone(), wy_dvn, g_b.clone(), vec![0u8; ROWS * t * dk * eb], vec![0u8; ROWS * t * dk * eb], vec![0u8; ROWS * t * dk * eb], vec![0u8; ROWS * t * 4]],
                 );
                 (hc, vn, hf, dhc, dh0, dvn, wy_out[8].clone(), wy_out[9].clone(), wy_out[10].clone(), wy_out[11].clone())
             };
-            fn u_16_or_f32(u16b: &[u8], uf32: &[f32], io: ReductionIoDType) -> Vec<u8> {
-                if io == ReductionIoDType::F32 { f32_bytes(uf32) } else { u16b.to_vec() }
-            }
-            let (hc_w, vn_w, hf_w, dhc_w, dh0_w, dvn_w, dq_w, dk_w, dw_w, dg_w) = run_delta(ReductionIoDType::Bf16);
-            let (hc_r, vn_r, hf_r, dhc_r, dh0_r, dvn_r, dq_r, dk_r, dw_r, dg_r) = run_delta(ReductionIoDType::F32);
+            let (hc_w, vn_w, hf_w, dhc_w, dh0_w, dvn_w, dq_w, dk_w, dw_w, dg_w) =
+                run_delta(ReductionIoDType::Bf16, None, None);
+            assert_ne!(vn_w, dvn_w, "V_new and dV_new must be distinct buffers for wy_key");
+            let (hc_r, vn_r, hf_r, dhc_r, dh0_r, dvn_r, dq_r, dk_r, dw_r, dg_r) =
+                run_delta(ReductionIoDType::F32, Some(widen_bf16_bytes(&vn_w)), Some(widen_bf16_bytes(&dvn_w)));
             assert_eq!(hc_w, hc_r, "delta whole H_chunks");
             assert_eq!(hf_w, hf_r, "delta whole H_final");
             assert_eq!(vn_w, round_f32_bytes(&vn_r, ReductionIoDType::Bf16), "delta whole V_new");

@@ -1259,6 +1259,40 @@ pub(super) fn emit_stage_tile(
 }
 
 
+/// Stages a chunk operand tile in a ring `load` step: widens 16-bit global tokens into F32 SMEM
+/// via `emit_stage_tile(Staged::Widened)` when `spec.mixed_whole()`, else uses `emit_copy_rows`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_ring_load_tokens(
+    body: &mut Vec<String>,
+    spec: ChunkRecurrenceBwdSpec,
+    core_matrix: bool,
+    src: &str,
+    stage_off: u32,
+    cols: u32,
+    smem_cols: u32,
+    stride_elems: u64,
+    threads: u32,
+    tag: &str,
+) {
+    let io_eb = spec.io_dtype.element_bytes();
+    let eb = chunk_elem_bytes(spec.req.dtype);
+    let stride_bytes = stride_elems * u64::from(io_eb);
+    body.push(format!("add.u32 %r_load_dst, %r_sbase, {stage_off};"));
+    body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
+    body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
+    if spec.mixed_whole() {
+        emit_stage_tile(
+            body, Staged::Widened(spec.io_dtype), "%rd_load_src", "%r_load_dst",
+            (CHUNK, "%r_valid_ld"), (cols, smem_cols), stride_elems, false, threads, tag,
+        );
+    } else {
+        emit_copy_rows(
+            body, "%rd_load_src", "%r_load_dst", CHUNK, cols * eb, smem_cols * eb, stride_bytes,
+            core_matrix, Tail::Zeros("%r_valid_ld"), threads, tag,
+        );
+    }
+}
+
 pub(super) const COPY_U32: [&str; 3] = ["%r_cp", "%r_src_sz", "%r_lr_src"];
 pub(super) const COPY_PRED: [&str; 2] = ["%p_cp_done", "%p_cp_row"];
 
@@ -2971,7 +3005,7 @@ pub fn emit_scaled_query_adjoint(
         }
         // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
         // of every head, `token_stride`, in 64 bits).
-        let mut copy = |src: &str, off: u32, row: (u32, u32, u64), core: bool, tail: Tail, tag: &str| {
+        let copy = |body: &mut Vec<String>, src: &str, off: u32, row: (u32, u32, u64), core: bool, tail: Tail, tag: &str| {
             let (row_bytes, smem_row_bytes, stride_bytes) = row;
             body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", off - layout.g_off));
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
@@ -2981,36 +3015,22 @@ pub fn emit_scaled_query_adjoint(
                 plan.threads_per_block, &format!("{tag}_{suffix}"),
             );
         };
-        let mut copy_tokens = |src: &str, off: u32, cols: u32, smem_cols: u32, stride_elems: u64, tag: &str| {
-            if spec.mixed_whole() {
-                body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", off - layout.g_off));
-                body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {};", stride_elems * u64::from(io_eb)));
-                body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
-                emit_stage_tile(
-                    body, Staged::Widened(spec.io_dtype), "%rd_load_src", "%r_load_dst",
-                    (c, "%r_valid_ld"), (cols, smem_cols), stride_elems, false,
-                    plan.threads_per_block, &format!("{tag}_{suffix}"),
-                );
-            } else {
-                copy(src, off, (cols * eb, smem_cols * eb, stride_elems * u64::from(eb)), core_matrix, Tail::Zeros("%r_valid_ld"), tag);
-            }
-        };
         if matches!(req.decay, DecayKind::PerKeyDim) && !terminal_g {
-            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4),
+            copy(body, "%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4),
                  false, Tail::Last("%r_last_ld"), "G");
         }
         if !striped_dk {
-            copy_tokens("%rd_q", layout.q_off, dk, dk_pad, token_stride(hk, dk), "Q");
-            copy_tokens("%rd_k", layout.k_off, dk, dk_pad, token_stride(hk, dk), "K");
+            emit_ring_load_tokens(body, spec, core_matrix, "%rd_q", layout.q_off - layout.g_off, dk, dk_pad, token_stride(hk, dk), plan.threads_per_block, &format!("Q_{suffix}"));
+            emit_ring_load_tokens(body, spec, core_matrix, "%rd_k", layout.k_off - layout.g_off, dk, dk_pad, token_stride(hk, dk), plan.threads_per_block, &format!("K_{suffix}"));
         }
         if !late_do {
-            copy_tokens("%rd_do_v", layout.do_off, bv, bv, token_stride(hv, dv), "DO");
+            emit_ring_load_tokens(body, spec, core_matrix, "%rd_do_v", layout.do_off - layout.g_off, bv, bv, token_stride(hv, dv), plan.threads_per_block, &format!("DO_{suffix}"));
         }
         if staged_w {
-            copy_tokens("%rd_w", layout.w_off, dk, dk_pad, token_stride(hv, dk), "W");
+            emit_ring_load_tokens(body, spec, core_matrix, "%rd_w", layout.w_off - layout.g_off, dk, dk_pad, token_stride(hv, dk), plan.threads_per_block, &format!("W_{suffix}"));
         }
         if staged_s {
-            copy("%rd_scores", layout.s_off, (c * eb, c * eb, token_stride(hv, c) * u64::from(eb)), core_matrix, Tail::Zeros("%r_valid_ld"), "SC");
+            copy(body, "%rd_scores", layout.s_off, (c * eb, c * eb, token_stride(hv, c) * u64::from(eb)), core_matrix, Tail::Zeros("%r_valid_ld"), "SC");
         }
     };
     let step = |body: &mut Vec<String>| {
@@ -3089,8 +3109,8 @@ pub fn emit_scaled_query_adjoint(
 
         // The query, key and carry have read their last exponents. A one-stage walk
         // can use those bytes for dO. Each delayed copy reads this chunk's token span.
-        let delayed = |body: &mut Vec<String>, source: &str, tmap: &str, dest: &str, heads_cnt: u32, width: u32,
-                       columns: (u32, u32), start: u32, col_reg: Option<&str>, tag: &str| {
+        let delayed = |body: &mut Vec<String>, staged: Staged, source: &str, tmap: &str, dest: &str, heads_cnt: u32,
+                       width: u32, columns: (u32, u32), start: u32, col_reg: Option<&str>, tag: &str| {
             if uses_tma {
                 let smem_cols = columns.1;
                 emit_elected_tma_issue(body, "%p_tma", &format!("L_DTMA_{tag}"), false, |body| {
@@ -3110,7 +3130,6 @@ pub fn emit_scaled_query_adjoint(
                 body.push("xor.b32 %r_dpar, %r_dpar, 1;".into());
                 return;
             }
-            let staged = if tmap == "p_scores" { Staged::tokens(req.dtype) } else { Staged::spec_tokens(spec) };
             let src_eb = if matches!(staged, Staged::Widened(_)) { io_eb } else { eb };
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_cidx, {};", token_stride(heads_cnt, width) * u64::from(src_eb)));
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {source};"));
@@ -3126,6 +3145,8 @@ pub fn emit_scaled_query_adjoint(
             }
             body.push("bar.sync 0;".into());
         };
+        let tok_staged = Staged::spec_tokens(spec);
+        let score_staged = Staged::tokens(req.dtype);
         let scale_q_tile = |body: &mut Vec<String>, width: u32, pitch: u32| {
             emit_scale_query_tile(body, spec, core_matrix, width, pitch, "%f_qv", "%f_kv");
         };
@@ -3200,7 +3221,7 @@ pub fn emit_scaled_query_adjoint(
             // without reloading `Q`/`K` from HBM): each 64-key stripe updates `S`, `K @ dH`, and `dH`.
             body.push("bar.sync 0;".into());
             if late_do {
-                delayed(body, "%rd_do_v", "p_do", "%r_do_addr", hv, dv, (bv, bv), 0, Some("%r_voff"), "DO");
+                delayed(body, tok_staged, "%rd_do_v", "p_do", "%r_do_addr", hv, dv, (bv, bv), 0, Some("%r_voff"), "DO");
             }
             if scaled {
                 emit_write_scales(body, spec);
@@ -3208,8 +3229,8 @@ pub fn emit_scaled_query_adjoint(
             let kdh_target = if carry.direct() { SLICE } else { Accumulators::Scratch };
             for d0 in (0..dk_pad).step_by(c as usize) {
                 let cols = (dk - d0).min(c);
-                delayed(body, "%rd_q", "p_q", "%r_q_addr", hk, dk, (cols, c), d0, None, &format!("QS_{d0}"));
-                delayed(body, "%rd_k", "p_k", "%r_k_addr", hk, dk, (cols, c), d0, None, &format!("KS_{d0}"));
+                delayed(body, tok_staged, "%rd_q", "p_q", "%r_q_addr", hk, dk, (cols, c), d0, None, &format!("QS_{d0}"));
+                delayed(body, tok_staged, "%rd_k", "p_k", "%r_k_addr", hk, dk, (cols, c), d0, None, &format!("KS_{d0}"));
                 if !spec.score_tape {
                     emit_rec_bwd_tc_mma_ss(
                         body, family, GRAM, req.dtype, req.accurate, c, c,
@@ -3239,7 +3260,7 @@ pub fn emit_scaled_query_adjoint(
                 }
             }
             if spec.score_tape {
-                delayed(body, "%rd_scores", "p_scores", "%r_q_addr", hv, c, (c, c), 0, None, "SCORES");
+                delayed(body, score_staged, "%rd_scores", "p_scores", "%r_q_addr", hv, c, (c, c), 0, None, "SCORES");
             } else {
                 scores.emit(body, family, spec);
                 store_gram_tile(body);
@@ -3257,7 +3278,7 @@ pub fn emit_scaled_query_adjoint(
             if req.delta_rule {
                 for d0 in (0..dk_pad).step_by(c as usize) {
                     let cols = (dk - d0).min(c);
-                    delayed(body, "%rd_w", "p_w", "%r_k_addr", hv, dk, (cols, c), d0, None, &format!("WS_{d0}"));
+                    delayed(body, tok_staged, "%rd_w", "p_w", "%r_k_addr", hv, dk, (cols, c), d0, None, &format!("WS_{d0}"));
                     carry.update(body, spec, &[(d0, ("%r_k_addr", 0, c * eb), "%r_do_addr")], Contribution::Erase);
                     body.push("bar.sync 0;".into());
                 }
@@ -3377,7 +3398,7 @@ pub fn emit_scaled_query_adjoint(
                 body.push("bar.sync 0;".into());
             }
             if late_do {
-                delayed(body, "%rd_do_v", "p_do", "%r_do_addr", hv, dv, (bv, bv), 0, Some("%r_voff"), "DO");
+                delayed(body, tok_staged, "%rd_do_v", "p_do", "%r_do_addr", hv, dv, (bv, bv), 0, Some("%r_voff"), "DO");
             }
 
             // 5. Accumulate `dH_c[dk_pad, bv] += Q_dec^T @ dO_c` in 64-row × <=64-col tensor-core tiles!
@@ -3398,7 +3419,7 @@ pub fn emit_scaled_query_adjoint(
             // `S` replaces `Q_c`, whose last product is done, once its rows are decayed and cut off at the diagonal.
             if spec.score_tape {
                 if !staged_s {
-                    delayed(body, "%rd_scores", "p_scores", gram, hv, c, (c, c), 0, None, "SCORES");
+                    delayed(body, score_staged, "%rd_scores", "p_scores", gram, hv, c, (c, c), 0, None, "SCORES");
                 }
             } else if !by_threads {
                 store_gram_tile(body);
@@ -3474,7 +3495,7 @@ pub fn emit_scaled_query_adjoint(
                     // The last dV product also retired the packed state, large enough
                     // for all of W when the value block spans at least one chunk.
                     body.push("mov.u32 %r_w_addr, %r_dh16_addr;".into());
-                    delayed(body, "%rd_w", "p_w", "%r_w_addr", hv, dk, (dk, dk_pad), 0, None, "W");
+                    delayed(body, tok_staged, "%rd_w", "p_w", "%r_w_addr", hv, dk, (dk, dk_pad), 0, None, "W");
                 }
                 if by_threads && !terminal_g && !staged_w {
                     for d_stripe in 0..(dk_pad / 64) {
@@ -3485,7 +3506,7 @@ pub fn emit_scaled_query_adjoint(
                         }
                         // The final dV slice retired the keywise Gram matrix. Its single tile holds one
                         // stripe of W through all value slices, independently of the prefetch ring.
-                        delayed(body, "%rd_w", "p_w", gram, hv, dk, ((dk - d0).min(c), c), d0, None, &format!("W_{d_stripe}"));
+                        delayed(body, tok_staged, "%rd_w", "p_w", gram, hv, dk, ((dk - d0).min(c), c), d0, None, &format!("W_{d_stripe}"));
                         carry.update(body, spec, &[(d0, (gram, 0, c * eb), "%r_do_addr")], Contribution::Erase);
                     }
                 } else {

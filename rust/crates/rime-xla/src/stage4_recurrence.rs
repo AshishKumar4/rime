@@ -509,7 +509,8 @@ impl Stage4RecurrencePlan {
                     | Stage4RecurrenceKind::ChunkBwdDqDh
                     | Stage4RecurrenceKind::ChunkBwdWyKey
             ) || matches!(self.decay, DecayKind::PerKeyDim)
-                || self.token_tape)
+                || self.token_tape
+                || matches!(self.io_dtype, ReductionIoDType::F32))
         {
             return Err(format!("whole fp32 intermediates unsupported for {:?}", self.kind));
         }
@@ -1665,7 +1666,9 @@ fn build_recurrence_plan(
             };
             let wide = !is_wy_key && attrs.declares("wide") && attrs.take_bool("wide", false)?;
             let step_decay = is_wy_key && attrs.declares("step_decay") && attrs.take_bool("step_decay", false)?;
-            let whole = attrs.declares("whole") && attrs.take_bool("whole", false)?;
+            let whole = attrs.declares("whole")
+                && attrs.take_bool("whole", false)?
+                && !matches!(io_dtype, ReductionIoDType::F32);
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1767,7 +1770,8 @@ fn build_recurrence_plan(
                 && attrs.take_bool("step_decay", false)?;
             let whole = matches!(kind, Stage4RecurrenceKind::ChunkFwdH | Stage4RecurrenceKind::ChunkFwdO)
                 && attrs.declares("whole")
-                && attrs.take_bool("whole", false)?;
+                && attrs.take_bool("whole", false)?
+                && !matches!(io_dtype, ReductionIoDType::F32);
             let readout = match readout_of(&mut attrs)? {
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
@@ -3819,5 +3823,30 @@ mod tests {
             ("q_scale".into(), AttrValue::F64(0.5)),
         ]);
         assert!(!matches!(plan_region(&bad_qscale), Ok(PlanOutcome::Accepted(_))), "whole rejects q_scale != 1.0");
+        // F32 inputs already use FP32 intermediates: `whole=true` canonicalizes to the single
+        // `whole=false` RXR4 encoding, and a manual `whole=true` trailer on F32 is rejected.
+        let mut f32_whole = request(
+            COMPOSITE_RECURRENCE_CHUNK_O,
+            vec![
+                tensor(Dtype::F32, &[b, t, hk, d]),
+                tensor(Dtype::F32, &[b, t, hk, d]),
+                tensor(Dtype::F32, &[b, t, hv, d]),
+                chunks(),
+                gates(),
+            ],
+            vec![tensor(Dtype::F32, &[b, t, hv, d])],
+            false,
+        );
+        let PlanOutcome::Accepted(f32_plain) = plan_region(&f32_whole).unwrap() else {
+            panic!("plain f32 ChunkFwdO must be accepted");
+        };
+        f32_whole.attrs.push(("whole".into(), AttrValue::Bool(true)));
+        let PlanOutcome::Accepted(f32_with_whole) = plan_region(&f32_whole).unwrap() else {
+            panic!("f32 ChunkFwdO with whole=true must canonicalize and be accepted");
+        };
+        assert_eq!(f32_with_whole.backend_config, f32_plain.backend_config);
+        let mut bad_f32_wire = f32_plain.backend_config.clone();
+        bad_f32_wire.push(1u8);
+        assert!(Stage4RecurrencePlan::decode(&bad_f32_wire).is_err(), "F32 RXR4 must reject redundant whole trailer");
     }
 }
