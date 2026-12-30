@@ -11820,9 +11820,9 @@ mod tests {
             attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), both_surf, &sm90).unwrap().remove(0);
         assert!(w_both.flops > w_bare.flops && w_both.operations > w_bare.operations);
         assert_eq!(w_both.exponentials, 2.0 * w_bare.exponentials);
-        // Hopper `two_walk_wide` holds K+V in SMEM across both walks and repeats only the Q+dO ring loads:
-        // 528 causal tiles × 32 heads × 64 rows × (256 + 256) BF16 cols × 2 B = 1,107,296,256 B (zero extra held KV).
-        assert_eq!(w_both.l2_bytes - w_bare.l2_bytes, 1_107_296_256.0);
+        // Hopper `two_walk_wide` holds K+V in SMEM across both walks and repeats Q+dO ring loads plus LSE/D/tail stats:
+        // 528 causal tiles × 32 heads × 64 rows × ((256 + 256) BF16 × 2 B + 3 FP32 × 4 B) = 1,120,272,384 B (zero extra held KV).
+        assert_eq!(w_both.l2_bytes - w_bare.l2_bytes, 1_107_296_256.0 + 12_976_128.0);
         // `bare_surf` uses global longest-first causal remap (`18.0` barriers/wave across 8 waves), whereas
         // `both_surf` (`has_spans`) disables causal remap and runs two sequential walks (`2 * 32.0 = 64.0`).
         assert_eq!((w_bare.chains[0].barriers, w_both.chains[0].barriers), (18.0, 64.0));
@@ -14093,8 +14093,14 @@ mod tests {
             assert_eq!(planned.threads_per_block, 384);
             let stage_bytes = 128.0 * f64::from(2 * hd) * 2.0;
             let chain = &work.chains[0];
-            assert_eq!(chain.stages.get(), 2, "pair bwd overlaps TMA behind compute at st={st}");
-            assert!((chain.copy_bytes / chain.copies - 0.5 * want_mult * stage_bytes).abs() < 1.0);
+            assert_eq!(chain.stages.get(), st, "pair bwd chain ring stages must match honest st={st}");
+            if st >= 2 {
+                assert!((chain.copy_bytes / chain.copies - 0.5 * want_mult * stage_bytes).abs() < 1.0);
+            } else {
+                let held_cta_bytes = 0.5 * 128.0 * (3.0 * f64::from(hd)) * 2.0;
+                let per_tile = (chain.whole_copy_bytes - held_cta_bytes) / (chain.whole_copies - 1.0);
+                assert!((per_tile - 0.5 * want_mult * stage_bytes).abs() < 1.0);
+            }
             let quote = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan| {
                 attention_plan_seconds_with_surface(r, p, grid_z, surface, &sm103).unwrap().unwrap()
             };

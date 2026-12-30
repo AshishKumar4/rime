@@ -7181,6 +7181,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     ]);
     wait_bar(&mut body, "%r_bar", "%r_parity", true, "COMP_PE");
     body.extend([
+        "fence.proxy.async.shared::cta;".into(),
         "L_PK64_COMP_P_FREE:".into(),
         format!("mad.lo.u32 %r_st_addr, %r_stage, {KF_STATS_STAGE_BYTES}, %r_smem32;"),
         "shl.b32 %r_step_a, %r_half, 7;".into(),

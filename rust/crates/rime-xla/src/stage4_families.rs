@@ -6764,20 +6764,24 @@ mod tests {
         assert_eq!((cluster_ctas, uses_cta_group_2, block_q, block_kv, packed_heads), (2, true, 256, 128, 1));
         assert_eq!(dense_comp.launches.len(), 1);
 
-        // 1b. Dense causal D=256 backward on B300 automatically selects two-pass (`BackwardDq` 1-CTA +
-        //     `Tcgen05PairedKeys64` 2-CTA `64x128 st=2` `384t/CTA`) over `st=1` single-pass `pair_bwd`.
-        let mut dense_bwd_ops = dense_ops.clone();
-        dense_bwd_ops.extend([
-            tensor(Dtype::Bf16, &[b, s, hq, d], false),
-            tensor(Dtype::F32, &[b, hq, s], false),
-            tensor(Dtype::F32, &[b, hq, s], false),
-            tensor(Dtype::F32, &[b, hq, s], false),
-            tensor(Dtype::F32, &[b, s, hq, d], false),
-        ]);
+        // 1b. Dense causal `2x8192x256` (`GQA=4`) backward on B300 automatically selects two-pass
+        //     (`BackwardDq` 1-CTA + `Tcgen05PairedKeys64` 2-CTA `64x128 st=2` `384t/CTA`) over `st=1`
+        //     single-pass `pair_bwd`.
+        let (b2, s2, hkv2) = (2u64, 8192u64, 8u64);
+        let dense_bwd_ops = vec![
+            tensor(Dtype::Bf16, &[b2, s2, hq, d], false),
+            tensor(Dtype::Bf16, &[b2, s2, hkv2, d], false),
+            tensor(Dtype::Bf16, &[b2, s2, hkv2, d], false),
+            tensor(Dtype::Bf16, &[b2, s2, hq, d], false),
+            tensor(Dtype::F32, &[b2, hq, s2], false),
+            tensor(Dtype::F32, &[b2, hq, s2], false),
+            tensor(Dtype::F32, &[b2, hq, s2], false),
+            tensor(Dtype::F32, &[b2, s2, hq, d], false),
+        ];
         let dense_bwd_res = vec![
-            tensor(Dtype::F32, &[b, s, hq, d], false),
-            tensor(Dtype::F32, &[b, s, hkv, d], false),
-            tensor(Dtype::F32, &[b, s, hkv, d], false),
+            tensor(Dtype::F32, &[b2, s2, hq, d], false),
+            tensor(Dtype::F32, &[b2, s2, hkv2, d], false),
+            tensor(Dtype::F32, &[b2, s2, hkv2, d], false),
         ];
         let (bwd256_plan, bwd256_comp) = run_case(
             "backward",
