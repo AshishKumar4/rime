@@ -1043,6 +1043,11 @@ impl CausalBandPartition {
             lo_copies: self.lo_copies.saturating_mul(mult).min(cap),
         }
     }
+
+    /// Widest band in this partition (`hi_copies` when `hi_bands > 0`, else `lo_copies`).
+    pub(crate) const fn widest_band_copies(self) -> u64 {
+        if self.hi_bands > 0 { self.hi_copies } else { self.lo_copies }
+    }
 }
 
 /// Exact balanced head-band partition matching [`emit_causal_tile_outer_remap_banded`]:

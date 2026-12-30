@@ -6356,6 +6356,14 @@ fn backward_attention_work_with_grid_waves(
             plan.value_dim,
             makes.key_grads,
         );
+    let bwd_group_x: u64 = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
+        && !walks_keys
+        && (plan.uses_cta_group_2 || blackwell_split)
+    {
+        2
+    } else {
+        1
+    };
     let bwd_bands = if matches!(
         plan.family,
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
@@ -6380,8 +6388,8 @@ fn backward_attention_work_with_grid_waves(
                 copies_per_tile,
             )
         } else {
-            let gx = if plan.uses_cta_group_2 || blackwell_split { 2u32 } else { 1u32 };
-            let logical_copies = (copies_per_tile / u64::from(gx)).max(1);
+            let gx = bwd_group_x as u32;
+            let logical_copies = (copies_per_tile / bwd_group_x).max(1);
             crate::codegen::attention::bwd::bwd_causal_l2_bands(
                 crate::codegen::attention::bwd::bwd_causal_l2_band_params(
                     target_sm,
@@ -6397,7 +6405,7 @@ fn backward_attention_work_with_grid_waves(
                 tiles.len() as u64,
                 logical_copies,
             )
-            .scaled(u64::from(gx), copies_per_tile)
+            .scaled(bwd_group_x, copies_per_tile)
         }
     } else {
         CausalBandPartition::uniform(copies_per_tile)
@@ -6598,11 +6606,24 @@ fn backward_attention_work_with_grid_waves(
     } else {
         1.5
     };
+    let stat_words = if makes.delta_of_output { 2.0 } else { 3.0 };
+    let stats_dram_bytes = stat_words * f64::from(req.seq_q) * q_heads * 4.0;
+    let stats_tile_l2 = if bw_pair_keys64 {
+        2.0 * block_q * stat_words * 4.0
+    } else {
+        split_ctas * block_q * stat_words * 4.0
+    };
+    let stats_l2_bytes = if walks_keys {
+        stats_dram_bytes
+    } else {
+        walked * stats_tile_l2 * active_heads
+    };
     work.exponentials = scores * q_sfu_mult;
     work.operations = 7.0 * scores * q_sfu_mult + split_ops;
     work.conversions = 2.0 * scores * q_sfu_mult;
-    work.device_bytes = kv_bytes + q_bytes + dk_dv_dram + dq_dram_bytes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
+    work.device_bytes = kv_bytes + q_bytes + dk_dv_dram + dq_dram_bytes + stats_dram_bytes;
     work.l2_bytes = split_ctas * pair_stage_l2_mult * walked * stage_bytes * active_heads
+        + stats_l2_bytes
         + held_bytes * gqa_split_f
         + dk_dv_l2
         + dq_l2_bytes;
@@ -6615,12 +6636,13 @@ fn backward_attention_work_with_grid_waves(
         // head bands whose active `Q + dO + dQ` working set exceeds `l2_cap` spill repeated stage reads and
         // `dQ` atomics to DRAM; `gqa_splits > 1` shrinks the per-band query working set proportionally to `gqa`.
         let active_l2_heads = if wave_slots > 0 {
-            bwd_band_heads.min(wave_slots).max(1)
+            bwd_bands.widest_band_copies().min(wave_slots).div_ceil(bwd_group_x).max(1)
         } else {
             resident_slots
                 .max(1)
                 .div_ceil(tiles.len().max(1) as u64)
                 .min(copies_per_tile.max(1))
+                .div_ceil(bwd_group_x)
                 .max(1)
         };
         let dq_row_bytes = if makes.query_grads && makes.adds_query_grads {
@@ -6782,7 +6804,14 @@ fn backward_attention_work_with_grid_waves(
                 stage_bytes + p_stage_bytes + s_dp_reads + dkv_reads
             }
         } else {
-            split_ctas * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + stage_bytes)
+            // Keys-first kernels (`Tcgen05KeysFirst` 1-CTA and `Tcgen05PairedKeys64` 2-CTA, per CTA)
+            // stage `LSE + D + lse_tail` (`768 B`/CTA) into SMEM and read it back in Compute WGs.
+            let kf_stats_shared = if bw_keys_first || bw_pair_keys64 {
+                2.0 * stats_tile_l2
+            } else {
+                0.0
+            };
+            split_ctas * (pair_stage_l2_mult * stage_bytes + p_stage_bytes + stage_bytes) + kf_stats_shared
         };
         work.shared_bytes = walked * per_tile_shared * active_heads + held_bytes * gqa_split_f;
     }
@@ -15347,6 +15376,25 @@ mod tests {
                 crate::codegen::attention::bwd::bwd_causal_l2_bands(Some((20_480, 148)), 4096, 32, 16),
                 CausalBandPartition { hi_bands: 1, hi_copies: 6, lo_copies: 5 },
             );
+            // Verify `Tcgen05PairedKeys64` prices 3 FP32 stats (`LSE + D + lse_tail`) in DRAM,
+            // per-CTA L2 reads (`2 * 768 B` per walked tile), and SMEM write+read (`4 * 768 B`).
+            let pk_stats_req = AttentionPlanRequest {
+                batch: 1, seq_q: 64, seq_kv: 128, num_q_heads: 1, num_kv_heads: 1,
+                mask: AttentionMask::Full,
+                ..dkv_req
+            };
+            let (w_pk64, _, _) = backward_attention_work_with_grid_waves(
+                &pk_stats_req, &pk64_plan, (1, 1), b_surf_cost, 2, (148, 148, TargetSm::Sm103a),
+                false, None, false, true, None,
+            ).unwrap();
+            let q_b = 64.0 * 512.0 * 2.0;
+            let kv_b = 128.0 * 512.0 * 2.0;
+            let dkv_b = 128.0 * 512.0 * 4.0;
+            let stats_dram = 3.0 * 64.0 * 4.0;
+            let stats_pair_tile = 2.0 * 3.0 * 64.0 * 4.0;
+            assert_eq!(w_pk64.device_bytes, kv_b + q_b + dkv_b + stats_dram);
+            assert_eq!(w_pk64.l2_bytes, 2.0 * q_b + stats_pair_tile + kv_b + dkv_b);
+            assert_eq!(w_pk64.shared_bytes, 2.0 * q_b + 2.0 * 64.0 * 128.0 * 2.0 + q_b + 2.0 * stats_pair_tile + kv_b);
         }
     }
 
