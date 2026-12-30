@@ -4933,7 +4933,7 @@ fn rank_dense_gemm_tiles_pass(
         && reads.b.is_none()
         && !drain.elem_ops
         && crate::codegen::gemm::plan::blackwell_dense_swapped_ab_eligible(req, *facts, b_layout.1)
-        && req.m <= 32;
+        && req.m <= 64;
     let wasa_eligible = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && reads.a.is_none()
         && reads.b.is_none()
@@ -4984,9 +4984,10 @@ fn rank_dense_gemm_tiles_pass(
             let mut ms = if wasa_eligible {
                 vec![8, 16, 32, 64, 128]
             } else if swapped_ab_eligible {
-                // Cover skinny `M <= 32` in one swapped-AB M-tile without slicing into smaller
-                // M-tiles that redundantly re-read B across L2.
-                vec![req.m.next_power_of_two().clamp(8, 32), 64, 128]
+                // Cover skinny `M <= 64` in one swapped-AB M-tile (keeping `cl=2` `64x256`
+                // reachable at `M=33..64`) without slicing into smaller M-tiles that re-read B.
+                let one_m = req.m.next_power_of_two().clamp(8, 64);
+                if one_m < 64 { vec![one_m, 64, 128] } else { vec![64, 128] }
             } else {
                 vec![64, 128]
             };
@@ -5201,9 +5202,13 @@ fn rank_dense_gemm_tiles_pass(
                     if req.requested_tile_k > 0 {
                         vec![req.requested_tile_k]
                     } else if matches!(req.dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2) {
-                        vec![128, 256]
+                        vec![0, 256]
+                    } else if matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) {
+                        vec![0, 128]
+                    } else if matches!(req.dtype, MmaDType::Tf32) {
+                        vec![0, 64]
                     } else {
-                        vec![64, 128]
+                        vec![0]
                     }
                 } else if ampere_tgmm_k64 {
                     if u64::from(k_step) <= max_k { vec![k_step] } else { Vec::new() }
@@ -16311,6 +16316,59 @@ mod tests {
                 crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(skinny_dense_req.fp32_sums(), skinny_pair_lp),
                 "B300 skinny SplitPair 16x4096x4096 should select swapped-AB, got {skinny_pair_lp:?}",
             );
+            // Verify M=48 partial-pin `64x256` keeps 2-CTA swapped-AB reachable alongside ordinary
+            // `cl=0`, and small-K BF16 (`K=32`) + TF32 (`K=32`) auto `tile_k` defaults survive.
+            for (label, probe_req, expect_cl2) in [
+                (
+                    "M=48 partial-pin 64x256",
+                    GemmPlanRequest {
+                        m: 48, n: 16384, k: 4096,
+                        requested_tile_m: 64, requested_tile_n: 256,
+                        ..skinny_dense_req
+                    },
+                    true,
+                ),
+                (
+                    "K=32 small-K BF16 swapped-AB",
+                    GemmPlanRequest {
+                        m: 16, n: 16384, k: 32,
+                        requested_tile_m: 16, requested_tile_n: 256,
+                        ..skinny_dense_req
+                    },
+                    true,
+                ),
+                (
+                    "K=32 TF32 swapped-AB",
+                    GemmPlanRequest {
+                        m: 16, n: 16384, k: 32,
+                        dtype: MmaDType::Tf32, output_dtype: GemmOutputDType::F32,
+                        requested_tile_m: 16, requested_tile_n: 128,
+                        ..skinny_dense_req
+                    },
+                    false,
+                ),
+            ] {
+                let probe_lp = plan_stage4_gemm_with_facts(
+                    Stage4GemmSpec {
+                        target_sm: TargetSm::Sm103a,
+                        req: probe_req,
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    b300,
+                )
+                .unwrap()
+                .launch_plan
+                .unwrap();
+                assert!(
+                    crate::codegen::gemm::plan::is_blackwell_dense_swapped_ab(probe_req, probe_lp)
+                        && (!expect_cl2 || probe_lp.uses_cta_group_2),
+                    "{label}: expected swapped-AB (cl2={expect_cl2}), got {probe_lp:?}",
+                );
+            }
 
             // Swapped-AB `16x256x64` fully pinned (`cl=0` auto-promotes to `cl=2`) and prices
             // `bw_columns == 32` columns/step (NOT 128), while `64x256x64` at `cl=0` preserves

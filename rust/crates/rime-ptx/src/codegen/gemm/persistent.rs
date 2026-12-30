@@ -2740,6 +2740,19 @@ fn build_stage4_hopper_wgmma(
 /// Emits Stage 4 `2×2` warp-grid `mma.sync` persistent GEMM for Ampere (`sm_80`/`sm_86`),
 /// Ada (`sm_89`), and Blackwell Consumer (`sm_120a`) with arbitrary `(M, N, K)` boundary masking,
 /// planar-snake L2 swizzle, `StepScales1x128`, and full fused epilogues.
+/// Whether `build_stage4_mma_sync`'s warp-local SMEM `v4` epilogue can emit for `req`:
+/// whole launches keep `N` dynamic (`AnyPos` ABI) and guard alignment at runtime; fixed-`N`
+/// ordered `Sums` launches (`DimConstraint::Fixed(req.n)`) prune the unreachable `v4` branch
+/// when `out_n` is statically unaligned (and key `_ua` in the symbol).
+const fn mma_sync_smem_v4_ep_n_aligned(ordered_planes: bool, req: GemmPlanRequest) -> bool {
+    if !ordered_planes {
+        return true;
+    }
+    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+    let vec_elems = 16 / req.output_dtype.element_bytes();
+    vec_elems > 0 && out_n.is_multiple_of(vec_elems)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_stage4_mma_sync(
     spec: Stage4GemmSpec,
@@ -3480,14 +3493,13 @@ fn build_stage4_mma_sync(
     let ep_row_bytes = warp_out_n * ep_elem_bytes;
     let ep_row_stride = ep_row_bytes + 16;
     let ep_warp_slice = 16 * ep_row_stride;
-    let out_n_ep = if is_swiglu { req.n / 2 } else { req.n };
     let smem_v4_ep = !uses_tma
         && !req.accumulate
         && !atomic_split
         && plain_pair
         && ep_row_bytes >= 16
         && ep_row_bytes.is_multiple_of(16)
-        && (out_n_ep * ep_elem_bytes).is_multiple_of(16)
+        && mma_sync_smem_v4_ep_n_aligned(ordered_planes, req)
         && (ep_row_bytes / 16).is_power_of_two()
         && (ep_row_bytes / 16) <= 32
         && (warps_m * warps_n).saturating_mul(ep_warp_slice) <= plan.smem_bytes;
@@ -4135,7 +4147,20 @@ fn plan_dense(
     let hook_tag = hooks.tag();
     let cl_tag = if plan.cluster_ctas > 1 { format!("_cl{}", plan.cluster_ctas) } else { String::new() };
     let sums_tag = match launch {
-        Launch::Sums { ordered: true } => format!("sums_ord_s{}_", plan.splits),
+        Launch::Sums { ordered: true } => {
+            let ua = if !plan.uses_tma
+                && matches!(
+                    exec_family,
+                    NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
+                )
+                && !mma_sync_smem_v4_ep_n_aligned(true, spec.req)
+            {
+                "ua_"
+            } else {
+                ""
+            };
+            format!("sums_ord_s{}_{ua}", plan.splits)
+        }
         Launch::Sums { ordered: false } => format!("sums_s{}_", plan.splits),
         Launch::Whole | Launch::Finish { .. } => {
             if plan.splits > 1 {

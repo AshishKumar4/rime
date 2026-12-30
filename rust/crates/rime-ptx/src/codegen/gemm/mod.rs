@@ -11299,14 +11299,14 @@ mod tests {
         };
 
         // 1-SM persistent Blackwell `sm_100a` 256-thread 3-role `RingPipeline`:
-        // 128x256x256 BF16 with tile 128x64x64, stages=3, tmem_turns=2 -> ONE CTA runs 4 tiles
-        // × 4 K-steps = 16 K-steps, wrapping BOTH the 3-stage SMEM ring (>5×) and the 2-turn TMEM
-        // ring (2×) with early `tmem_empty` release and coalesced `st.global.v4.b32` stores.
+        // 128x512x256 BF16 with tile 128x64x64, stages=3, tmem_turns=2 -> 2 resident CTAs each run
+        // 4 tiles × 4 K-steps = 16 K-steps, wrapping BOTH the 3-stage SMEM ring (>5×) and the
+        // 2-turn TMEM ring (2× per CTA) with early `tmem_empty` release and 2D TMA store epilogue.
         let mut facts_1sm = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         facts_1sm.multiprocessors = 1;
         let req = GemmPlanRequest {
             m: 128,
-            n: 256,
+            n: 512,
             k: 256,
             dtype: MmaDType::Bf16,
             output_dtype: GemmOutputDType::Bf16,
@@ -11343,7 +11343,7 @@ mod tests {
         // `blackwell_epilogue_slack_smem` reserves double-buffered TMA epilogue SMEM on 2-CTA/SM tier.
         assert!(k.ptx_text.contains("cp.async.bulk.tensor.2d.global.shared::cta"));
 
-        let (m, n, kk) = (128usize, 256usize, 256usize);
+        let (m, n, kk) = (128usize, 512usize, 256usize);
         let a: Vec<f32> = (0..m * kk)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.0625)))
             .collect();
@@ -11388,7 +11388,7 @@ mod tests {
         );
         let got = read_bf16s(&res.buffers[2]);
         for r in [0usize, 31, 64, 95, 127] {
-            for c in [0usize, 15, 63, 64, 127, 128, 191, 192, 255] {
+            for c in [0usize, 15, 63, 64, 127, 128, 255, 320, 447, 511] {
                 let mut acc = 0.0f32;
                 for p in 0..kk {
                     acc += a[r * kk + p] * b[c * kk + p];
@@ -20525,15 +20525,20 @@ mod tests {
                 input_tiled_scales: false, round_pre_act: false,
             };
             let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            if sm == TargetSm::Sm80 && n == 135 {
+                let mut aligned_spec = spec;
+                aligned_spec.req.n = 136;
+                let aligned_kern = emit_stage4_gemm_ptx_with_facts(aligned_spec, facts).unwrap();
+                assert_eq!(kern.kernel_name, aligned_kern.kernel_name);
+                assert_eq!(kern.ptx_text, aligned_kern.ptx_text);
+            }
             let stmts = kern.module.kernels[0].body.stmts().unwrap();
-            let has_v4_global = stmts.iter().any(|s| matches!(
-                s,
-                PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
-            ));
-            let row_aligned_16 = (n * out_dt.element_bytes() as usize).is_multiple_of(16);
-            assert_eq!(
-                has_v4_global, row_aligned_16,
-                "{sm:?} {out_dt:?} N={n}: 16 B st.global.v4.b32 warp-local SMEM epilogue must match row alignment",
+            assert!(
+                stmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                )),
+                "{sm:?} {out_dt:?} N={n}: whole launch keeps dynamic-N st.global.v4.b32 warp-local SMEM epilogue",
             );
             let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
             let a: Vec<f32> = (0..m * k).map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625)).collect();
@@ -20727,12 +20732,8 @@ mod tests {
             ("p_m_src", ParamVal::U32(gm_src as u32)), ("p_m_out", ParamVal::U32(gm_out as u32)),
             ("p_hook_a0", ParamVal::Buf(5)),
         ];
-        let gath_grid_x = match gath_hooked.formal_abi.grid_rules[0] {
-            crate::codegen::abi::GridDimRule::Fixed(count) => count,
-            _ => 1,
-        };
         let gres = run_ptx_grid(
-            &gath_hooked.ptx_text, [gath_grid_x, 1], gath_hooked.threads_per_block, gath_hooked.smem_bytes, &gparams,
+            &gath_hooked.ptx_text, [grid_x_of(&gath_hooked), 1], gath_hooked.threads_per_block, gath_hooked.smem_bytes, &gparams,
             vec![
                 bf16_bytes(&ga), bf16_bytes(&gw),
                 goff.iter().flat_map(|v| v.to_le_bytes()).collect(),
