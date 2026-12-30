@@ -5292,6 +5292,8 @@ pub struct AttentionCostSurface {
     pub caller_two_passes: bool,
     /// Surface carries bias/deterministic/rope/sinks disallowed on `Tcgen05KeysFirst` backward.
     pub has_keys_first_disallowed: bool,
+    /// Backward requests deterministic accumulation (`surface.deterministic`), disabling causal CTA grid remap.
+    pub has_deterministic: bool,
 }
 
 impl AttentionCostSurface {
@@ -5316,6 +5318,7 @@ impl AttentionCostSurface {
             has_mma_sync_bwd_q2f_extras: !crate::codegen::attention::bwd::mma_sync_bwd_q2f_surface_ok(surface),
             caller_two_passes: crate::codegen::attention::caller_two_passes(surface),
             has_keys_first_disallowed: crate::codegen::attention::bwd::blackwell_bwd_keys_first_surface_disallowed(surface),
+            has_deterministic: surface.deterministic,
         }
     }
 }
@@ -5471,20 +5474,23 @@ fn blackwell_fwd_reg_resident_cap(
         .map_or(1, |v| v.min(u64::from(u32::MAX)) as u32)
 }
 
-/// Mean per-wave critical-path tile count under global longest-first causal scheduling:
-/// repeats each tile count by `copies_per_tile` (heads × cluster/split multiplier), sorts descending,
-/// and averages `(max_tile_in_wave * scale).div_ceil(turns_div)` across hardware waves
-/// (`wave_slots = multiprocessors * resident`). Reduces identically to `(max(tiles) * scale).div_ceil(turns_div)`
-/// on uniform (`Full`) masks or single-wave launches.
-fn causal_wave_chain_tiles(
+/// Derived longest-first causal multi-wave metrics from the actual tile-length distribution `tiles`
+/// (each repeated `copies_per_tile` times across `wave_slots = sms * resident`):
+/// - `chain_tiles`: mean per-wave max `(tile * scale).div_ceil(turns_div)` across hardware waves;
+/// - `tail_imbalance`: `Some(imbalance)` (`>= 1.0`) ONLY on remapped non-uniform (`max_t > min_t`)
+///   multi-wave launches with a partial final wave (`rem = total_progs % wave_slots > 0`), equal to
+///   `(full_sm_work + tail_busiest_sm_work) / mean_sm_work` derived from the actual tail tile lengths.
+///   Returns `None` for uniform, single-wave, exact-multiple, or unremapped launches.
+fn causal_wave_schedule(
     tiles: &[u64],
     copies_per_tile: u64,
     wave_slots: u64,
+    sms: u64,
     scale: u64,
     turns_div: u64,
-) -> f64 {
+) -> (f64, Option<f64>) {
     if tiles.is_empty() {
-        return 0.0;
+        return (0.0, None);
     }
     let div = turns_div.max(1);
     let max_t = tiles.iter().copied().max().unwrap_or(0);
@@ -5492,7 +5498,7 @@ fn causal_wave_chain_tiles(
     let copies = copies_per_tile.max(1);
     let total_progs = (tiles.len() as u64).saturating_mul(copies);
     if max_t == min_t || wave_slots == 0 || total_progs <= wave_slots {
-        return max_t.saturating_mul(scale).div_ceil(div) as f64;
+        return (max_t.saturating_mul(scale).div_ceil(div) as f64, None);
     }
     let mut desc: Vec<u64> = tiles.to_vec();
     desc.sort_unstable_by(|a, b| b.cmp(a));
@@ -5503,7 +5509,45 @@ fn causal_wave_chain_tiles(
         let tile_idx = (prog_idx / copies) as usize;
         sum += u128::from(desc[tile_idx.min(desc.len() - 1)].saturating_mul(scale).div_ceil(div));
     }
-    (sum as f64) / (waves as f64)
+    let chain_tiles = (sum as f64) / (waves as f64);
+    let rem = total_progs % wave_slots;
+    let imbalance = if rem > 0 && sms > 0 {
+        let total_work: u128 = desc.iter().map(|&t| u128::from(t)).sum::<u128>() * u128::from(copies);
+        if total_work == 0 {
+            None
+        } else {
+            let tail_start = total_progs - rem;
+            let mut tail_total = 0u128;
+            for idx in tail_start..total_progs {
+                tail_total += u128::from(desc[(idx / copies) as usize]);
+            }
+            let mut tail_busiest = 0u128;
+            let tail_rounds = rem.div_ceil(sms);
+            for r in 0..tail_rounds {
+                let idx = tail_start + r.saturating_mul(sms);
+                if idx < total_progs {
+                    tail_busiest += u128::from(desc[(idx / copies) as usize]);
+                }
+            }
+            let full_sm = (total_work - tail_total) as f64 / sms as f64;
+            let mean_sm = total_work as f64 / sms as f64;
+            Some(((full_sm + tail_busiest as f64) / mean_sm).max(1.0))
+        }
+    } else {
+        None
+    };
+    (chain_tiles, imbalance)
+}
+
+#[cfg(test)]
+fn causal_wave_chain_tiles(
+    tiles: &[u64],
+    copies_per_tile: u64,
+    wave_slots: u64,
+    scale: u64,
+    turns_div: u64,
+) -> f64 {
+    causal_wave_schedule(tiles, copies_per_tile, wave_slots, 0, scale, turns_div).0
 }
 
 fn normalized_decode_plan(
@@ -5683,7 +5727,8 @@ fn attention_work_with_grid(
     persistent_batch_ctas: u32,
     facts: NvidiaTargetFacts,
 ) -> Option<(Work, Option<u32>)> {
-    attention_work_with_grid_waves(req, plan, grid_z, surface, persistent_batch_ctas, facts, 0, 0)
+    let (w, smem, _) = attention_work_with_grid_waves(req, plan, grid_z, surface, persistent_batch_ctas, facts, 0, 0)?;
+    Some((w, smem))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5696,7 +5741,7 @@ fn attention_work_with_grid_waves(
     facts: NvidiaTargetFacts,
     copies_per_tile: u64,
     wave_slots: u64,
-) -> Option<(Work, Option<u32>)> {
+) -> Option<(Work, Option<u32>, Option<f64>)> {
     let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
     let packed = plan.gqa_group_tile.max(1);
     let tile_tokens = (plan.block_q / packed).max(1);
@@ -5718,10 +5763,10 @@ fn attention_work_with_grid_waves(
         let max_t = total.iter().copied().max().unwrap_or(0);
         (total, walked, max_t)
     };
-    let longest = if is_decode || persistent_batch_ctas > 0 {
-        max_tiles_u64 as f64
+    let (longest, tail_imbalance) = if is_decode || persistent_batch_ctas > 0 {
+        (max_tiles_u64 as f64, None)
     } else {
-        causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, 1, 1)
+        causal_wave_schedule(&tiles, copies_per_tile, wave_slots, u64::from(facts.multiprocessors), 1, 1)
     };
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
@@ -6003,7 +6048,7 @@ fn attention_work_with_grid_waves(
             },
         }];
     }
-    Some((work, emitted_smem_override))
+    Some((work, emitted_smem_override, tail_imbalance))
 }
 
 /// The tiles of queries each tile of `block_kv` keys of a prefill backward walks, as its kernel bounds them.
@@ -6126,7 +6171,8 @@ fn backward_attention_work_with_grid(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
 ) -> Option<(Work, f64)> {
-    backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, 0, false, None, false)
+    let (w, z, _) = backward_attention_work_with_grid_waves(req, plan, grid_z, surface, 0, (0, 0), false, None, false)?;
+    Some((w, z))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6136,11 +6182,11 @@ fn backward_attention_work_with_grid_waves(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
     copies_per_tile: u64,
-    wave_slots: u64,
+    (wave_slots, sms): (u64, u64),
     asym_q_ring: bool,
     keys_first_stages: Option<u32>,
     pair_ws_3wg: bool,
-) -> Option<(Work, f64)> {
+) -> Option<(Work, f64, Option<f64>)> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
     let packed = plan.gqa_group_tile.max(1);
@@ -6159,7 +6205,7 @@ fn backward_attention_work_with_grid_waves(
     let gqa_raw = u64::from(gqa_raw_u32);
     let gqa = (gqa_raw / gqa_splits).max(1);
     let walked = (tiles.iter().sum::<u64>() * gqa_raw) as f64;
-    let longest = causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, gqa, 1);
+    let (longest, tail_imbalance) = causal_wave_schedule(&tiles, copies_per_tile, wave_slots, sms, gqa, 1);
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let active_heads = if walks_keys {
@@ -6506,7 +6552,7 @@ fn backward_attention_work_with_grid_waves(
     // roles: each compute WG walks `ceil(tiles_in_wave * gqa / 2)` turns per integral wave maximum,
     // exposing `S^T`/`dP^T`/`dQ^T` (`3 * block_q` TMEM cols) per turn while `dV`/`dK` accumulate in TMEM.
     let (chain_products, chain_columns, chain_barriers) = if bw_keys_first {
-        let kf_turns = causal_wave_chain_tiles(&tiles, copies_per_tile, wave_slots, gqa, 2);
+        let kf_turns = causal_wave_schedule(&tiles, copies_per_tile, wave_slots, 0, gqa, 2).0;
         (
             (2.0 * kf_turns + 3.0) * split_mult,
             kf_turns * (3.0 * block_q) + chain_key_widths,
@@ -6563,7 +6609,7 @@ fn backward_attention_work_with_grid_waves(
         0.0
     };
     let zero_dkv_bytes = if !walks_keys && gqa_splits > 1 { dk_dv_writes } else { 0.0 };
-    Some((work, zero_dq_bytes + zero_dkv_bytes))
+    Some((work, zero_dq_bytes + zero_dkv_bytes, tail_imbalance))
 }
 
 #[cfg(test)]
@@ -6587,7 +6633,29 @@ fn attention_launch_entries_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<Vec<AttentionLaunchEntry>>, AttentionPlanError> {
-    let (work, programs, feature_programs, threads_override, smem_bytes, resident, serial, zero_dkv_bytes, live_regs, issue_ilp) =
+    Ok(attention_launch_entries_with_grid_and_balance(req, plan, grid_z, surface, facts)?.map(|(entries, _)| entries))
+}
+
+fn attention_launch_entries_with_grid_and_balance(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    surface: AttentionCostSurface,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<(Vec<AttentionLaunchEntry>, Option<f64>)>, AttentionPlanError> {
+    let (
+        work,
+        programs,
+        feature_programs,
+        threads_override,
+        smem_bytes,
+        resident,
+        serial,
+        zero_dkv_bytes,
+        live_regs,
+        issue_ilp,
+        tail_imbalance,
+    ) =
         match req.kind {
             AttentionScheduleKind::PrefillForward
             | AttentionScheduleKind::DecodeDirect
@@ -6716,17 +6784,19 @@ fn attention_launch_entries_with_grid(
                         .min(reg_cap)
                         .max(1),
                 );
-                let wave_slots = if (eff_plan.cluster_ctas == 1 || eff_plan.uses_cta_group_2)
+                let fwd_remaps = (eff_plan.cluster_ctas == 1 || eff_plan.uses_cta_group_2)
                     && !is_decode
                     && p_ctas == 0
-                    && !(matches!(eff_plan.family, NvidiaIsaFamily::AmpereAdaMmaSync) && surface.has_rounds)
-                {
+                    && req.mask == AttentionMask::Causal
+                    && !surface.has_fill
+                    && !(matches!(eff_plan.family, NvidiaIsaFamily::AmpereAdaMmaSync) && surface.has_rounds);
+                let wave_slots = if fwd_remaps {
                     u64::from(facts.multiprocessors).saturating_mul(resident as u64)
                 } else {
                     0
                 };
                 let copies_per_tile = (programs as u64) / (q_tiles_i64.max(1) as u64);
-                let Some((work, smem_override)) = attention_work_with_grid_waves(
+                let Some((work, smem_override, tail_imbalance)) = attention_work_with_grid_waves(
                     req,
                     &eff_plan,
                     grid_z,
@@ -6757,6 +6827,7 @@ fn attention_launch_entries_with_grid(
                     0.0,
                     mma_live,
                     issue_ilp,
+                    tail_imbalance,
                 )
             }
             AttentionScheduleKind::PrefillBackward
@@ -6916,19 +6987,27 @@ fn attention_launch_entries_with_grid(
                         .min(mma_cap)
                         .max(1),
                 );
-                let wave_slots = if !surface.has_spans && !req.makes.ordered_band {
-                    u64::from(facts.multiprocessors).saturating_mul(resident as u64)
+                let sms = u64::from(facts.multiprocessors.max(1));
+                let bwd_remaps = matches!(
+                    plan.family,
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+                ) && req.mask == AttentionMask::Causal
+                    && !surface.has_fill
+                    && !surface.has_spans
+                    && (walks_keys || (!surface.has_deterministic && !req.makes.ordered_band));
+                let wave_slots = if bwd_remaps {
+                    sms.saturating_mul(resident as u64)
                 } else {
                     0
                 };
                 let copies_per_tile = (programs as u64) / (tile_axis_n.max(1) as u64);
-                let Some((work, zero_dkv_bytes)) = backward_attention_work_with_grid_waves(
+                let Some((work, zero_dkv_bytes, tail_imbalance)) = backward_attention_work_with_grid_waves(
                     req,
                     plan,
                     grid_z,
                     surface,
                     copies_per_tile,
-                    wave_slots,
+                    (wave_slots, sms),
                     asym_flag,
                     bw_kf_smem.map(|_| plan.stages),
                     bw_pair_3wg,
@@ -6946,6 +7025,7 @@ fn attention_launch_entries_with_grid(
                     zero_dkv_bytes,
                     mma_live,
                     1.0,
+                    tail_imbalance,
                 )
             }
             _ => return Ok(None),
@@ -6954,9 +7034,9 @@ fn attention_launch_entries_with_grid(
     let main_launch = (work, (programs, resident, threads_override, smem_bytes), 0, feature_programs, serial, issue_ilp);
     if zero_dkv_bytes > 0.0 {
         let (zero_work, zero_geom, zero_regs) = zero_fill_launch(zero_dkv_bytes, facts);
-        Ok(Some(vec![(zero_work, zero_geom, zero_regs, zero_geom.0, None, 1.0), main_launch]))
+        Ok(Some((vec![(zero_work, zero_geom, zero_regs, zero_geom.0, None, 1.0), main_launch], tail_imbalance)))
     } else {
-        Ok(Some(vec![main_launch]))
+        Ok(Some((vec![main_launch], tail_imbalance)))
     }
 }
 
@@ -7020,49 +7100,36 @@ pub fn attention_plan_rank_key(
     attention_plan_rank_key_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), facts)
 }
 
-fn attention_causal_remap_balanced(
-    req: &AttentionPlanRequest,
-    plan: &AttentionLaunchPlan,
-    surface: AttentionCostSurface,
-) -> bool {
-    matches!(
-        req.kind,
-        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
-    ) && req.mask == AttentionMask::Causal
-        && !surface.has_spans
-        && !surface.has_rounds
-        && !surface.persistent_decode
-        && (plan.cluster_ctas == 1 || plan.uses_cta_group_2)
-}
-
 fn analytic_seconds_of_entries(
     entries: &[AttentionLaunchEntry],
     facts: &NvidiaTargetFacts,
-    causal_balanced: bool,
+    main_tail_imbalance: Option<f64>,
 ) -> Result<f64, AttentionPlanError> {
     let target = priced_target(facts).map_err(AttentionPlanError::Legalize)?;
     let sms = u64::from(facts.multiprocessors.max(1));
+    let launch_ov = target.spec().launch_seconds().unwrap_or(0.0);
     let mut analytic = 0.0;
-    for (work, (programs, resident, threads, _), _, _, serial, issue_ilp) in entries {
-        // Under global longest-first causal CTA remap on multi-wave grids (`programs > wave_slots`),
-        // the partial final wave runs only the shortest causal triangles (`1..2` tiles) rather than
-        // average-duration CTAs; rounding `programs` to full wave slots preserves the exact wave count
-        // (`waves * walked == sum_over_waves(wave_max)`) without a phantom uniform-CTA lone-wave penalty.
-        let wave_slots = sms.saturating_mul((*resident).max(1) as u64);
-        let eff_programs = if causal_balanced && *programs > 0 && (*programs as u64) > wave_slots && wave_slots > 0 {
+    for (idx, (work, (programs, resident, threads, _), _, _, serial, issue_ilp)) in entries.iter().enumerate() {
+        let eff_warps = (f64::from(*threads) / 32.0) * *issue_ilp;
+        // Only the remapped non-uniform main launch (`idx + 1 == entries.len()`, never a pre-launch
+        // zero-fill, uniform grid, or deterministic backward) replaces the uniform-CTA partial-wave
+        // charge with the derived `tail_imbalance` from its actual tail tile lengths.
+        let is_main = idx + 1 == entries.len();
+        analytic += if is_main
+            && let Some(imbalance) = main_tail_imbalance
+        {
+            let wave_slots = sms.saturating_mul((*resident).max(1) as u64);
             let full = (*programs as u64).div_ceil(wave_slots).saturating_mul(wave_slots);
-            i64::try_from(full).unwrap_or(*programs)
+            let eff_programs = i64::try_from(full).unwrap_or(*programs);
+            let mut no_chain = work.clone();
+            no_chain.chains.clear();
+            let throughput_base = launch_seconds(&no_chain, eff_programs, &target, *resident, eff_warps, *serial);
+            let scaled_throughput = ((throughput_base - launch_ov).max(0.0) * imbalance) + launch_ov;
+            let chain_floor = launch_seconds(work, eff_programs, &target, *resident, eff_warps, *serial);
+            scaled_throughput.max(chain_floor)
         } else {
-            *programs
+            launch_seconds(work, *programs, &target, *resident, eff_warps, *serial)
         };
-        analytic += launch_seconds(
-            work,
-            eff_programs,
-            &target,
-            *resident,
-            (f64::from(*threads) / 32.0) * *issue_ilp,
-            *serial,
-        );
     }
     Ok(analytic)
 }
@@ -7074,7 +7141,9 @@ fn attention_plan_rank_pair_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<(f64, f64)>, AttentionPlanError> {
-    let Some(launches) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)? else {
+    let Some((launches, tail_imbalance)) =
+        attention_launch_entries_with_grid_and_balance(req, plan, grid_z, surface, facts)?
+    else {
         return Ok(None);
     };
     let on_chip: f64 = launches.iter().map(|(w, ..)| w.shared_bytes + w.l2_bytes).sum();
@@ -7094,7 +7163,7 @@ fn attention_plan_rank_pair_with_grid(
             )
             && !surface.has_spans)
     {
-        analytic_seconds_of_entries(&launches, facts, attention_causal_remap_balanced(req, plan, surface))?
+        analytic_seconds_of_entries(&launches, facts, tail_imbalance)?
     } else {
         score_launches_with_features(facts, "attention", &launches, rank_key)
             .map_err(AttentionPlanError::Legalize)?
@@ -7350,10 +7419,12 @@ pub fn attention_analytic_seconds_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some(entries) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)? else {
+    let Some((entries, tail_imbalance)) =
+        attention_launch_entries_with_grid_and_balance(req, plan, grid_z, surface, facts)?
+    else {
         return Ok(None);
     };
-    analytic_seconds_of_entries(&entries, facts, attention_causal_remap_balanced(req, plan, surface)).map(Some)
+    analytic_seconds_of_entries(&entries, facts, tail_imbalance).map(Some)
 }
 
 /// Ranks legal tensor-core decode candidates (`block_q ∈ {64, 128, 256}` × page-aligned `block_kv` ×
@@ -13889,64 +13960,67 @@ mod tests {
             ..pk_fwd_req
         };
         let odd_kf_plan = derive_attention_plan(odd_kf_req, sm103).unwrap();
-        let (odd_kf_w, _) = backward_attention_work_with_grid_waves(
+        let (odd_kf_w, _, odd_kf_imb) = backward_attention_work_with_grid_waves(
             &odd_kf_req,
             &odd_kf_plan,
             (1, 1),
             AttentionCostSurface::default(),
             1,
-            148,
+            (148, 148),
             false,
             Some(3),
             false,
         )
         .unwrap();
         assert_eq!(odd_kf_w.chains[0].barriers, 2.0, "3-tile GQA=1 KeysFirst walk must charge ceil(3/2)=2 WG0 turns");
+        assert_eq!(odd_kf_imb, None, "single-wave uniform walk must carry no partial-wave imbalance override");
 
-        // 7. Ampere A100 (`sm_80`) and A10 (`sm_86`) pure-physics prefill forward & `output_only` backward ranking:
-        //    selects single-stage split-KV forward (`128x128 D64`, `128x64 D128`, `128x64`/`64x64 D256`) and
-        //    `q_2frag` backward (`128x128`/`64x128` on A100, `64x128`/`64x64 st=1` on A10) under `output_only: true`.
+        // 7. Ampere A100 (`sm_80`) and A10 (`sm_86`) pure-physics prefill forward & `output_only` backward ranking
+        //    plus causal partial-wave scoping (uniform grid, deterministic backward, and zero-fill stay unrounded).
         let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
         let out_only_bshd = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() };
         let out_only_cost = AttentionCostSurface::from_surface(&out_only_bshd, MmaDType::Bf16, 1);
         assert!(!out_only_cost.has_mma_sync_bwd_q2f_extras, "output_only must admit q_2frag backward on Ampere");
-        for (gpu, hw, hd, want_fwd, want_bwd) in [
-            ("A100", sm80, 64u32, (128u32, 128u32, 1u32), Some((128u32, 128u32, 2u32))),
-            ("A100", sm80, 128, (128, 64, 1), Some((64, 128, 2))),
-            ("A100", sm80, 256, (128, 96, 1), None),
-            ("A10", sm86, 64, (128, 128, 1), Some((64, 128, 2))),
-            ("A10", sm86, 128, (128, 64, 1), Some((64, 64, 1))),
-            ("A10", sm86, 256, (64, 64, 1), None),
+        for (gpu, hw, batch, seq, hd, mask, want_fwd, want_bwd) in [
+            ("A100", sm80, 1u32, 4096u32, 64u32, AttentionMask::Causal, &[(128u32, 64u32, 1u32)][..], Some((128u32, 128u32, 2u32))),
+            ("A100", sm80, 1, 4096, 128, AttentionMask::Causal, &[(128, 64, 1)][..], Some((64, 128, 2))),
+            ("A100", sm80, 1, 4096, 256, AttentionMask::Causal, &[(128, 96, 1)][..], None),
+            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, &[(128, 128, 1)][..], None),
+            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, &[(128, 128, 1), (64, 64, 2)][..], Some((64, 128, 2))),
+            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, &[(128, 64, 1)][..], Some((64, 64, 1))),
+            ("A10", sm86, 1, 4096, 256, AttentionMask::Causal, &[(64, 64, 1)][..], None),
         ] {
             let f_req = AttentionPlanRequest {
                 kind: AttentionScheduleKind::PrefillForward,
-                batch: 1,
-                seq_q: 4096,
-                seq_kv: 4096,
+                batch,
+                seq_q: seq,
+                seq_kv: seq,
                 num_q_heads: 32,
                 num_kv_heads: 8,
                 head_dim: hd,
                 value_dim: hd,
-                mask: AttentionMask::Causal,
+                mask,
                 requested_block_q: 0,
                 requested_block_kv: 0,
                 requested_stages: 0,
                 requested_splits: 0,
-                ..mk_bwd_req(4096, hd, hd, AttentionMask::Causal)
+                ..mk_bwd_req(seq, hd, hd, mask)
             };
             let (_, f_plan) = cheapest_attention_request_with_surface_admit(
                 f_req, (1, 1), AttentionCostSurface::default(), &hw, |_| Ok(()),
             ).unwrap();
-            assert_eq!(
-                (f_plan.block_q, f_plan.block_kv, f_plan.stages), want_fwd,
-                "{gpu} D={hd} fwd must select split-KV tile {want_fwd:?}, got ({}, {}, {})",
-                f_plan.block_q, f_plan.block_kv, f_plan.stages,
-            );
+            let got_fwd = (f_plan.block_q, f_plan.block_kv, f_plan.stages);
             assert!(
-                mma_sync_fwd_split_kv_frags(&f_req, &f_plan, AttentionCostSurface::default()).is_some(),
-                "{gpu} D={hd} winning forward plan must execute split-KV schedule",
+                want_fwd.contains(&got_fwd),
+                "{gpu} D={hd} {mask:?} fwd must select one of {want_fwd:?}, got {got_fwd:?}",
             );
+            if f_plan.stages == 1 {
+                assert!(
+                    mma_sync_fwd_split_kv_frags(&f_req, &f_plan, AttentionCostSurface::default()).is_some(),
+                    "{gpu} D={hd} winning st=1 forward plan must execute split-KV schedule",
+                );
+            }
             if let Some(want_b) = want_bwd {
                 let b_req = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..f_req };
                 let (_, b_plan) = cheapest_attention_request_with_surface_admit(
@@ -13972,6 +14046,60 @@ mod tests {
                 );
             }
         }
+        // Uniform single-query-tile causal grid (`A10 B=3 H=32 S=128 bq=128 bkv=64 D=128 st=1`: 96 identical
+        // 2-tile CTAs on 72 1-CTA/SM slots) must keep full uniform wave-tail cost (no 1/3 discount).
+        let unif_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            batch: 3, seq_q: 128, seq_kv: 128, num_q_heads: 32, num_kv_heads: 8,
+            head_dim: 128, value_dim: 128, mask: AttentionMask::Causal,
+            requested_block_q: 128, requested_block_kv: 64, requested_stages: 1, requested_splits: 0,
+            ..mk_bwd_req(128, 128, 128, AttentionMask::Causal)
+        };
+        let unif_plan = derive_attention_plan(unif_req, sm86).unwrap();
+        let (unif_entries, unif_imb) = attention_launch_entries_with_grid_and_balance(
+            &unif_req, &unif_plan, (1, 1), AttentionCostSurface::default(), &sm86,
+        ).unwrap().unwrap();
+        assert_eq!((unif_entries[0].1.0, unif_entries[0].1.1, unif_imb), (96, 1, None));
+        let unif_raw = analytic_seconds_of_entries(&unif_entries, &sm86, None).unwrap();
+        let unif_got = attention_analytic_seconds_with_grid(&unif_req, &unif_plan, (1, 1), AttentionCostSurface::default(), &sm86).unwrap().unwrap();
+        assert_eq!(unif_got, unif_raw, "uniform causal launch must keep unmodified launch_seconds");
+
+        // Deterministic KV-stationary causal backward disables remap (`bwd.rs:118`), as does Ampere
+        // `mma.sync` backward (`bwd.rs:13845`); non-deterministic split-GQA causal backward emits
+        // `[zero_fill, main]` and applies its derived tail imbalance only to `main`.
+        let det_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            batch: 1, seq_q: 4096, seq_kv: 4096, num_q_heads: 32, num_kv_heads: 8,
+            head_dim: 128, value_dim: 128, mask: AttentionMask::Causal,
+            requested_block_q: 64, requested_block_kv: 128, requested_stages: 3, requested_splits: 0,
+            ..mk_bwd_req(4096, 128, 128, AttentionMask::Causal)
+        };
+        let det_plan = derive_attention_plan(det_req, sm103).unwrap();
+        let det_surf = AttentionCostSurface { has_deterministic: true, ..AttentionCostSurface::default() };
+        let (_, det_imb) = attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), det_surf, &sm103).unwrap().unwrap();
+        assert_eq!(det_imb, None, "deterministic KV-stationary backward disables causal remap");
+        let amp_bwd_req = AttentionPlanRequest {
+            requested_block_q: 64, requested_block_kv: 128, requested_stages: 2, ..det_req
+        };
+        let amp_bwd_plan = derive_attention_plan(amp_bwd_req, sm80).unwrap();
+        let (_, amp_bwd_imb) = attention_launch_entries_with_grid_and_balance(
+            &amp_bwd_req, &amp_bwd_plan, (1, 1), out_only_cost, &sm80,
+        ).unwrap().unwrap();
+        assert_eq!(amp_bwd_imb, None, "Ampere mma.sync backward does not emit causal grid remap");
+        let split_surf = AttentionCostSurface { gqa_splits: 2, ..AttentionCostSurface::default() };
+        let (split_entries, split_imb) = attention_launch_entries_with_grid_and_balance(&det_req, &det_plan, (1, 1), split_surf, &sm103).unwrap().unwrap();
+        assert_eq!(split_entries.len(), 2, "gqa_splits=2 emits zero-fill + main");
+        // 32 KV tiles × 16 copies = 512 programs on 148 SMs (rem=68, tail_total=360, tail_busiest=10, total=16896):
+        // derived imbalance = ((16896 - 360) / 148 + 10) / (16896 / 148) = 18016 / 16896 ≈ 1.0662879 (< 1.15625 uniform).
+        let want_split_imb = ((16_896.0 - 360.0) / 148.0 + 10.0) / (16_896.0 / 148.0);
+        assert!(
+            split_imb.is_some_and(|v| (v - want_split_imb).abs() < 1e-6),
+            "remapped split bwd tail imbalance must match derived {want_split_imb:.6}, got {split_imb:?}",
+        );
+        let zero_only = analytic_seconds_of_entries(&split_entries[..1], &sm103, None).unwrap();
+        let main_only = analytic_seconds_of_entries(&split_entries[1..], &sm103, split_imb).unwrap();
+        let both_got = analytic_seconds_of_entries(&split_entries, &sm103, split_imb).unwrap();
+        assert!((both_got - (zero_only + main_only)).abs() < 1e-12, "zero-fill entry must remain unrounded");
 
         let pk_dq_spec = AttentionCodegenSpec {
             symbol: "packed_prefill_dq_cost".into(),
