@@ -33,7 +33,7 @@ struct BodyInterner {
 
 /// Structured CSE key replacing `format!("{op:?}")` string allocations.
 #[derive(PartialEq, Eq, Hash)]
-enum SettingKey {
+pub(crate) enum SettingKey {
     Bool(bool),
     Integer(i64),
     Float(u64),

@@ -5883,6 +5883,11 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerHead))),
             ("rec_s4_chunk_bwd_wy_key_taped_pkd",
              emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
+            ("rec_s4_chunk_bwd_wy_key_dense_pkd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
+                 token_tape: false, requested_chunks: 0,
+                 ..taped(ChunkBwdWyKey, DecayKind::PerKeyDim)
+             })),
             ("rec_s4_chunk_fwd_h_f32_linear",
              emit_recurrence_chunk_fwd_h_ptx(f32_linear(ChunkState, true, 64, 64, false))),
             ("rec_s4_chunk_fwd_o_f32_dk256",
@@ -5943,6 +5948,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_wu_bwd_table", tabled(ChunkIntra, false)),
             ("rec_s4_chunk_wu_bwd_table_pkd", by_key(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_wu_bwd_dense_pkd", ChunkRecurrenceBwdSpec { requested_chunks: 0, ..by_key(tabled(ChunkIntra, false)) }),
+            ("rec_s4_chunk_wu_bwd_reads_pkd", reading(by_key(tabled(ChunkIntra, false)))),
             ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_wu_bwd_step_decay", ChunkRecurrenceBwdSpec { step_decay: true, ..tabled(ChunkIntra, false) }),
             ("rec_s4_chunk_wu_bwd_dv32", narrow_v(tabled(ChunkIntra, false))),
