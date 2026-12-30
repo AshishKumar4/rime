@@ -901,35 +901,6 @@ pub(crate) fn emit_coalesced_row_stores(
     ldo_reg: &str,
     tag: &str,
 ) {
-    emit_coalesced_row_stores_opt(
-        body,
-        regs,
-        out_dtype,
-        dense_split_k,
-        vec_red,
-        false,
-        out_ptr,
-        row_reg,
-        col_base_reg,
-        ldo_reg,
-        tag,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_coalesced_row_stores_opt(
-    body: &mut Vec<String>,
-    regs: &[String],
-    out_dtype: GemmOutputDType,
-    dense_split_k: bool,
-    vec_red: bool,
-    guaranteed_aligned_16: bool,
-    out_ptr: &str,
-    row_reg: &str,
-    col_base_reg: &str,
-    ldo_reg: &str,
-    tag: &str,
-) {
     let n = regs.len() as u32;
     let vec_bytes = blackwell_coalesced_vec_bytes(out_dtype, n, dense_split_k, vec_red);
     if vec_bytes > 0 {
@@ -1044,26 +1015,6 @@ fn emit_coalesced_row_stores_opt(
             body.push(format!("setp.eq.u32 %p_store, {al_reg}, 0;"));
             body.push(format!("@!%p_store bra {fail_label};"));
         };
-
-        if guaranteed_aligned_16 && !dense_split_k {
-            // ABI-certified aligned full-tile overwrite (`[splits, M, N]` FP32 partials): zero
-            // runtime alignment/tail branches so every store is unconditional and provably affine.
-            body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
-            body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
-            body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_reg};"));
-            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-            if elem_bytes == 4 {
-                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-            } else if elem_bytes == 2 {
-                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
-            }
-            body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
-            for v in 0..n_vec {
-                emit_vec_group(body, v);
-            }
-            body.push(format!("L_V4D_{tag}:"));
-            return;
-        }
 
         body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
         body.push(format!("setp.lt.u32 %p_col_ok, {col_base_reg}, {ldo_reg};"));
@@ -1937,49 +1888,6 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     is_scattered: bool,
     tag: &str,
 ) {
-    emit_blackwell_smem_coalesced_stores_opt(
-        body,
-        smem_ep,
-        local_m,
-        layout_b,
-        regs,
-        out_dtype,
-        dense_split_k,
-        vec_red,
-        false,
-        out_ptr,
-        add_in,
-        row_reg,
-        arow_base_reg,
-        col_base_reg,
-        ldo_reg,
-        row_lim_reg,
-        is_scattered,
-        tag,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_blackwell_smem_coalesced_stores_opt(
-    body: &mut Vec<String>,
-    smem_ep: Option<BlackwellWarpSmem>,
-    local_m: u32,
-    layout_b: bool,
-    regs: &[String],
-    out_dtype: GemmOutputDType,
-    dense_split_k: bool,
-    vec_red: bool,
-    guaranteed_aligned_16: bool,
-    out_ptr: &str,
-    add_in: Option<CoalescedAdd<'_>>,
-    row_reg: &str,
-    arow_base_reg: &str,
-    col_base_reg: &str,
-    ldo_reg: &str,
-    row_lim_reg: &str,
-    is_scattered: bool,
-    tag: &str,
-) {
     let elem_bytes: u32 = match out_dtype {
         GemmOutputDType::F32 => 4,
         GemmOutputDType::Bf16 | GemmOutputDType::F16 => 2,
@@ -2053,8 +1961,8 @@ fn emit_blackwell_smem_coalesced_stores_opt(
                 body.push(format!("L_BWA_NO_{tag}_{i}:"));
             }
         }
-        emit_coalesced_row_stores_opt(
-            body, regs, out_dtype, dense_split_k, vec_red, guaranteed_aligned_16, out_ptr, row_reg, col_base_reg, ldo_reg, tag,
+        emit_coalesced_row_stores(
+            body, regs, out_dtype, dense_split_k, vec_red, out_ptr, row_reg, col_base_reg, ldo_reg, tag,
         );
         return;
     };
@@ -2100,27 +2008,24 @@ fn emit_blackwell_smem_coalesced_stores_opt(
         } else {
             body.push(format!("add.u32 %r_dst, {col_base_reg}, {sub_off};"));
         }
-        let skip_fall = guaranteed_aligned_16 && !dense_split_k && add_in.is_none() && !is_scattered;
-        if !skip_fall {
-            // Warp-uniform alignment & wrap-free full-column bounds guard.
-            body.push(format!("setp.lt.u32 %p_col_ok, %r_dst, {ldo_reg};"));
-            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-            body.push(format!("sub.u32 %r_tmp, {ldo_reg}, %r_dst;"));
-            body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {sub_elems};"));
-            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-            body.push(format!("mul.lo.u32 %r_tmp, {ldo_reg}, {elem_bytes};"));
-            body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
-            body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
-            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-            body.push(format!("mul.lo.u32 %r_tmp, %r_dst, {elem_bytes};"));
-            body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
-            body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
-            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-            body.push(format!("cvt.u32.u64 {al_reg}, {out_ptr};"));
-            body.push(format!("and.b32 {al_reg}, {al_reg}, {align_mask};"));
-            body.push(format!("setp.eq.u32 %p_col_ok, {al_reg}, 0;"));
-            body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-        }
+        // Warp-uniform alignment & wrap-free full-column bounds guard.
+        body.push(format!("setp.lt.u32 %p_col_ok, %r_dst, {ldo_reg};"));
+        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+        body.push(format!("sub.u32 %r_tmp, {ldo_reg}, %r_dst;"));
+        body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {sub_elems};"));
+        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+        body.push(format!("mul.lo.u32 %r_tmp, {ldo_reg}, {elem_bytes};"));
+        body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
+        body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+        body.push(format!("mul.lo.u32 %r_tmp, %r_dst, {elem_bytes};"));
+        body.push(format!("and.b32 %r_tmp, %r_tmp, {align_mask};"));
+        body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+        body.push(format!("cvt.u32.u64 {al_reg}, {out_ptr};"));
+        body.push(format!("and.b32 {al_reg}, {al_reg}, {align_mask};"));
+        body.push(format!("setp.eq.u32 %p_col_ok, {al_reg}, 0;"));
+        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
         if let Some(add) = add_in {
             let side_eb = add.side_dtype(out_dtype).element_bytes();
             if side_eb != elem_bytes {
@@ -2704,7 +2609,6 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
     local_m: u32,
     local_n: u32,
     dense_split_k: bool,
-    guaranteed_aligned_16: bool,
     out_ptr: &str,
     from_step_acc: bool,
     tma_ep: Option<BlackwellTmaEpilogue>,
@@ -2752,7 +2656,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 layout_b.then_some(out_tile_n / 2), "%r_arow", "%r_gcol", tag,
             );
         } else {
-            emit_blackwell_smem_coalesced_stores_opt(
+            emit_blackwell_smem_coalesced_stores(
                 body,
                 smem_ep,
                 local_m,
@@ -2761,7 +2665,6 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 req.output_dtype,
                 dense_split_k,
                 vec_red,
-                guaranteed_aligned_16,
                 out_ptr,
                 add_in,
                 element.stored,
@@ -5226,7 +5129,6 @@ fn build_ws_tcgen05_kernel(
             local_m,
             local_n,
             ep_reduce,
-            cfg.ordered_planes && req.n.is_multiple_of(4),
             ep_out_ptr,
             from_step_acc,
             if from_step_acc { None } else { cfg.tma_ep },

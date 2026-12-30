@@ -20998,10 +20998,10 @@ mod tests {
             }
         };
 
-        // 1. Tiny decode projections (`M<=64, K<=1024`) stay single-launch direct overwrite
-        //    (zero split-K finish, zero memset), and deep narrow decode (`64x256x2304`) avoids
-        //    memsets on both F32 (direct overwrite) and BF16 (direct or zero-memset partials).
-        for (m, n, k) in [(64u32, 256u32, 1024u32), (64, 512, 1024), (32, 512, 1024)] {
+        // 1. Shallow tiny decode projections (`M<=64, K<=512`) stay single-launch direct overwrite
+        //    (zero split-K finish, zero memset), and deeper narrow decode (`64x256x1024`, `64x256x2304`)
+        //    avoids memsets on both F32 (direct overwrite) and BF16 (direct or zero-memset ordered planes).
+        for (m, n, k) in [(64u32, 256u32, 512u32), (64, 512, 512), (32, 512, 512)] {
             let bf16_spec = make_spec(m, n, k, GemmOutputDType::Bf16, 0);
             assert!(
                 plan_stage4_gemm_pair(bf16_spec, b300, Hooks::default()).unwrap().is_none(),
@@ -21019,18 +21019,20 @@ mod tests {
             );
             assert!(f32_planned.formal_abi.zeroed_ret_indices.is_empty());
         }
-        if let Some(deep_pair) = plan_stage4_gemm_pair(
-            make_spec(64, 256, 2304, GemmOutputDType::Bf16, 0),
-            b300,
-            Hooks::default(),
-        )
-        .unwrap()
-        {
-            assert!(
-                !deep_pair.zero_scratch
-                    && !deep_pair.sums.formal_abi.scratch_specs[0].needs_initialized,
-                "B300 64x256x2304 BF16 split must use zero-memset ordered partial planes"
-            );
+        for (m, n, k) in [(64u32, 256u32, 1024u32), (64, 256, 2304)] {
+            if let Some(deep_pair) = plan_stage4_gemm_pair(
+                make_spec(m, n, k, GemmOutputDType::Bf16, 0),
+                b300,
+                Hooks::default(),
+            )
+            .unwrap()
+            {
+                assert!(
+                    !deep_pair.zero_scratch
+                        && !deep_pair.sums.formal_abi.scratch_specs[0].needs_initialized,
+                    "B300 {m}x{n}x{k} BF16 split must use zero-memset ordered partial planes"
+                );
+            }
         }
         // 64x256x2304 F32 (only 2 tiles on 148 SMs, 36 K-steps, no finish kernel) may legally
         // split directly into its 64 KiB F32 output or stay direct.

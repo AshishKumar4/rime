@@ -3812,6 +3812,7 @@ const fn blackwell_epilogue_slack_smem(
     facts: NvidiaTargetFacts,
     tile: (u32, u32, u32, u32),
     persistent: bool,
+    has_staged_reads: bool,
     tmem_columns: u32,
     base_smem: u32,
 ) -> u32 {
@@ -3819,7 +3820,7 @@ const fn blackwell_epilogue_slack_smem(
         return 0;
     }
     let by_tmem = if tmem_columns > 0 { facts.max_tmem_columns / tmem_columns } else { 1 };
-    let max_res = if persistent && !req.uses_clc {
+    let max_res = if persistent && !req.uses_clc && !has_staged_reads && req.requested_stages == 0 {
         if blackwell_shallow_2cta_fits(req, exec_family, facts, tile, tmem_columns, base_smem) {
             2
         } else {
@@ -3930,6 +3931,7 @@ fn plan_gemm_rows_cluster_once(
             facts,
             (tile_m, tile_n, tile_k, cluster_ctas),
             persistent,
+            raw_bytes > 0,
             tmem_columns,
             base_smem,
         )
@@ -5716,6 +5718,7 @@ pub(super) fn derive_batched_gemm_plan(
         .saturating_mul(u64::from(req.n))
         .saturating_mul(4);
     let splits = if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
         && loaded.a_tma
         && loaded.b_tma
         && matches!(req.output_dtype, GemmOutputDType::F32)

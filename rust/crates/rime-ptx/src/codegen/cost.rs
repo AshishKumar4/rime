@@ -2650,7 +2650,6 @@ fn gemm_work_slices(
         if a_staged || b_staged {
             copier_threads = settle_threads_for(family);
             let mut fetch_work = Work::default();
-            let mut fetch_l2_rounds = 0.0f64;
             let elem_bytes = (req.dtype.element_bits() / 8).max(1);
             let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
             let a_local_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan);
@@ -2687,11 +2686,10 @@ fn gemm_work_slices(
                 let c_steps = total_chunks.div_ceil(lanes_per_row);
                 fetch_work.control += steps
                     * 32.0
-                    * (f64::from(r_steps) * 10.0
-                        + f64::from(r_steps.saturating_mul(c_steps)) * 6.0);
+                    * (f64::from(r_steps) * 6.0
+                        + f64::from(r_steps.saturating_mul(c_steps)) * 4.0);
                 fetch_work.shared_bytes += raw_staged_bytes + steps * f64::from(fetch_rows) * 4.0;
                 fetch_work.l2_bytes += raw_staged_bytes;
-                fetch_l2_rounds += steps * f64::from(r_steps);
                 // Share `staging::settle_packed_plan` (`reuse_group` + `scaled_e2m1`) so packed
                 // reads (`g16` NVFP4) distribute `(row, group)` items across `copier_threads`,
                 // reuse held scales across `packing.group`, and use paired `prmt.b32`/HW decode.
@@ -2792,10 +2790,10 @@ fn gemm_work_slices(
                 StagedProducerParams {
                     cta_threads: plan.threads_per_block,
                     copier_threads: 32,
-                    copier_ilp: 2.0,
+                    copier_ilp: 4.0,
                     l1_stall_ops: 0.0,
-                    cold_l2_rounds: fetch_l2_rounds * l2_miss_frac,
-                    cap_l2_rounds: fetch_l2_rounds * (1.0 - l2_miss_frac),
+                    cold_l2_rounds: 0.0,
+                    cap_l2_rounds: 0.0,
                     inline_consumer: false,
                 },
             ) {
@@ -3725,7 +3723,7 @@ fn tma_ring_service_slices(
     };
     let step_prod_busy = load_busy_s.max(fetch_step_s).max(settle_step_s);
     let step_prod_done = if has_aux {
-        load_done_s.max(fetch_step_s) + 2.0 * aux_bar_s + settle_step_s
+        load_done_s.max(fetch_step_s) + aux_bar_s + settle_step_s
     } else {
         load_done_s
     };
@@ -4467,17 +4465,6 @@ fn product_price_slices<E>(
                     .unwrap_or(fixed)
                     .max(launch);
                 auxiliary += zero + handoff + scratch / rate;
-            }
-            let out_tiles = u64::from(rows.div_ceil(plan.tile_m))
-                .saturating_mul(u64::from(cols.div_ceil(plan.tile_n)));
-            if req.kind.is_dense()
-                && rows <= plan.tile_m
-                && out_tiles < u64::from(facts.multiprocessors.max(1))
-                && plan.splits > 1
-                && let Some(red_cyc) = pinned_facts.and_then(|p| p.sync_red_release_gpu)
-                && let Some(clock_hz) = spec.loaded_clock_hz().filter(|&c| c > 0.0)
-            {
-                auxiliary += f64::from(plan.splits - 1) * (f64::from(red_cyc) / clock_hz);
             }
             if pair {
                 auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;

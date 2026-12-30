@@ -1188,7 +1188,7 @@ ptxas: &Path, version: Version) -> Report {
             for bf16 in [false, true] {
                 let dspec = AttentionCodegenSpec {
                     symbol: format!(
-                        "rime_attn_fwd_decode_band{}_carried_{sm:?}_cutlass",
+                        "rime_attn_fwd_decode_band{}_carried_{sm:?}",
                         if bf16 { "_bf16" } else { "" }
                     ),
                     target_sm: sm,

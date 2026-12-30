@@ -16969,7 +16969,7 @@ pub(crate) mod tests {
                 gqa_ratio: 1,
                 swizzle: SwizzleMode::B128,
                 surface: AttentionSurface {
-                    layout: AttentionLayout::Bshd,
+                    layout: AttentionLayout::Bhsd,
                     heads: 1,
                     bias: Some(Bias::Band {
                         width: band_w as u32,
