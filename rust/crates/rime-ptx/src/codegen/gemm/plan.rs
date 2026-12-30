@@ -3705,6 +3705,7 @@ fn plan_gemm_rows_cluster_once(
     requested_cluster: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     if block_scaled_was_a_eligible(req, facts, rows.b_n_minor, 1)
+        && rows.b_tma
         && requested_cluster <= 1
         && matches!(req.requested_tile_m, 16 | 32 | 64)
     {
@@ -3922,6 +3923,7 @@ pub const fn block_scaled_was_a_eligible(
             GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::BlockScaledMxFp8
         )
         && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && facts.supports_tma
         && !b_kn
         && b_parts == 1
         && !req.uses_clc

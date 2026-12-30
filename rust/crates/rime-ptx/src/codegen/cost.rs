@@ -4481,9 +4481,12 @@ fn rank_dense_gemm_tiles_pass(
     } else {
         match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let mut ms = if crate::codegen::gemm::plan::block_scaled_was_a_eligible(
-                req, *facts, b_layout.0, b_layout.1,
-            ) {
+            let mut ms = if reads.a.is_none()
+                && reads.b.is_none()
+                && crate::codegen::gemm::plan::block_scaled_was_a_eligible(
+                    req, *facts, b_layout.0, b_layout.1,
+                )
+            {
                 vec![16, 32, 64, 128]
             } else {
                 vec![64, 128]
@@ -4626,9 +4629,12 @@ fn rank_dense_gemm_tiles_pass(
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
-        let is_wasa_m = crate::codegen::gemm::plan::block_scaled_was_a_eligible(
-            req, *facts, b_layout.0, b_layout.1,
-        ) && matches!(tile_m, 16 | 32 | 64);
+        let is_wasa_m = reads.a.is_none()
+            && reads.b.is_none()
+            && crate::codegen::gemm::plan::block_scaled_was_a_eligible(
+                req, *facts, b_layout.0, b_layout.1,
+            )
+            && matches!(tile_m, 16 | 32 | 64);
         let n_iter: Vec<u32> = if is_wasa_m {
             if req.requested_tile_n == 0 || req.requested_tile_n == 128 {
                 vec![128]

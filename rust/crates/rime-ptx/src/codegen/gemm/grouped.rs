@@ -4081,6 +4081,11 @@ pub fn plan_grouped_gmm_called(
         {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
+        if super::plan::is_block_scaled_tcgen05_was_a(req, *plan)
+            && (hooks.a.is_some() || hooks.b.is_some())
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         hooks.sums_on(ef, plan, req)?;
         hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
         // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
