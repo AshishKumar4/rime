@@ -6371,7 +6371,8 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         for (val, label) in [(sum2, "from_cse"), (dus, "from_dus"), (id_conv, "from_conv"), (full_slice, "from_slice")] {
             maker.program.origins.insert(val, crate::program::Origin { names: vec![label.into()], ..Default::default() });
         }
-        // Non-constant barrier-seeded full-tensor DUS must NOT be folded (preserves barrier edge).
+        // Non-constant barrier-seeded full-tensor DUS folds to `sum1` fenced behind an `Op::Barrier`
+        // that retains its dependency on `bx` from the original multi-result barrier.
         let bx = maker.value(Element::F32, &[4, 8]);
         let by = maker.value(Element::F32, &[4, 8]);
         maker.node(0, Op::Barrier, &[x, y], vec![bx, by]);
@@ -6386,10 +6387,25 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
                 "missing checkpoint label `{label}` on canonical root: {kept_names:?}"
             );
         }
-        assert_eq!(prog.bodies[0].results[1], barrier_dus, "barrier-seeded full-tensor DUS must NOT fold");
         assert!(
-            prog.bodies[0].nodes.iter().any(|n| n.results == [barrier_dus] && matches!(n.op, Op::DynamicUpdateSlice)),
-            "barrier-seeded DUS node must stay in body"
+            !prog.bodies[0].nodes.iter().any(|n| matches!(n.op, Op::DynamicUpdateSlice)),
+            "barrier-seeded full-tensor DUS must fold away its DUS node"
+        );
+        let fenced_res = prog.bodies[0].results[1];
+        assert_ne!(fenced_res, sum1, "folded barrier-seeded DUS must stay fenced behind bx");
+        let fence = prog.bodies[0]
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Barrier) && n.results.first() == Some(&fenced_res))
+            .expect("result 1 must come from a fencing Op::Barrier");
+        assert_eq!(fence.operands.first(), Some(&sum1), "fence must forward sum1");
+        assert!(fence.operands.contains(&bx), "fence must preserve dependency on original barrier result bx");
+        assert!(
+            prog.bodies[0]
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, Op::Barrier) && n.results.contains(&bx) && n.results.contains(&by)),
+            "original multi-result barrier producing (bx, by) must remain intact"
         );
     }
 
@@ -11187,47 +11203,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     // - Q RoPE, K scatter, and residual add split into >= 6 select-free 64-wide parts;
     // - `pad_out` folds away `Select`/`Start::Padded`;
     // - `odd_out` keeps 1 unsplit `Select` part because 3 is not 16-byte aligned.
-    let loop_target = rime_xla::loops::LoopTarget::new(
-        b300.device.as_ref().expect("b300 device"),
-        b300.sku().as_deref(),
-    )
-    .expect("loop target");
-    let fuse_frame = |program: &Program, donated: &[(usize, usize)]| -> crate::frames::Frame {
-        let mut local = crate::partition::partition(program, &opts, &b300, true).expect("partition b300");
-        crate::simplify::simplify(&mut local.program).expect("simplify");
-        let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let hosted = crate::spaces::hosted(&local.program).expect("hosted");
-        let mut fresh = HashMap::new();
-        let main = crate::frames::frames(
-            &mut local,
-            &hosted,
-            Some(loop_target.parallelism()),
-            (&b300, false),
-            &mut without,
-            &mut declined,
-            &mut refused,
-        )
-        .expect("frames");
-        let viewable: HashSet<Value> = main.args.iter().copied().collect();
-        let constants = crate::flat::constants(&local.program);
-        let aliases: Vec<(Value, Value)> = donated
-            .iter()
-            .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
-            .collect();
-        let mut fuser = Fuser {
-            program: &mut local.program,
-            parallel: loop_target.parallelism(),
-            views: Views::default(),
-            constants,
-            viewable: &viewable,
-            updated: HashMap::new(),
-            refused: BTreeSet::new(),
-            hosted: &hosted,
-            fresh: &mut fresh,
-        };
-        fuser.frame(main, &aliases)
-    };
-    let fused_frame = fuse_frame(&prog, &[(1, 4), (2, 6)]);
+    let fused_frame = fuse_main_frame(&prog, &b300, &[(1, 4), (2, 6)]);
     let mut split_64_parts = 0usize;
     let mut select_parts_128 = 0usize;
     let mut pad_selects = 0usize;
@@ -11406,7 +11382,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let scale_prog = ms.returns(&[outer_out, inner_out]);
     let scale_compiled = compile(scale_prog.clone(), &opts, &b300).expect("compile scale prog");
     scale_compiled.program.clone().checked().expect("scale prog checked");
-    let sfused = fuse_frame(&scale_prog, &[]);
+    let sfused = fuse_main_frame(&scale_prog, &b300, &[]);
     let mut total_parts = 0usize;
     let mut outer_parts = 0usize;
     let mut outer_selects = 0usize;
@@ -11477,7 +11453,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let dcompiled = compile(dprog.clone(), &opts, &b300).expect("compile decode 3-way concat scatter");
     dcompiled.program.clone().checked().expect("decode prog checked");
     assert_eq!(dcompiled.outputs[1], dcompiled.inputs[2], "donated kv_cache must stay in place");
-    let dfused = fuse_frame(&dprog, &[(1, 2)]);
+    let dfused = fuse_main_frame(&dprog, &b300, &[(1, 2)]);
     let loop_works: Vec<_> = dfused
         .work
         .iter()
@@ -11529,7 +11505,7 @@ fn rope_concat_convert_kv_scatter_and_inplace_residual_split_vectorized_with_hos
     let nprog = mn.returns(&[o5, o3_unaligned]);
     let ncompiled = compile(nprog.clone(), &opts, &b300).expect("compile n-way concat prog");
     ncompiled.program.clone().checked().expect("n-way prog checked");
-    let nfused = fuse_frame(&nprog, &[]);
+    let nfused = fuse_main_frame(&nprog, &b300, &[]);
     let mut split5_f32_parts = 0usize;
     let mut unaligned_root_parts = 0usize;
     for work in &nfused.work {
@@ -12152,6 +12128,160 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
     }
 }
 
+/// Runs `partition -> simplify -> frames -> Fuser::frame` on `program` for `target`, returning the
+/// fused main `Frame` for structural inspection of `Doing::Loops` parts without duplicating setup.
+fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)]) -> crate::frames::Frame {
+    let opts = Options::default();
+    let loop_target = rime_xla::loops::LoopTarget::new(
+        target.device.as_ref().expect("target device"),
+        target.sku().as_deref(),
+    )
+    .expect("loop target");
+    let mut local = crate::partition::partition(program, &opts, target, true).expect("partition");
+    crate::simplify::simplify(&mut local.program).expect("simplify");
+    let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let hosted = crate::spaces::hosted(&local.program).expect("hosted");
+    let mut fresh = HashMap::new();
+    let main = crate::frames::frames(
+        &mut local,
+        &hosted,
+        Some(loop_target.parallelism()),
+        (target, false),
+        &mut without,
+        &mut declined,
+        &mut refused,
+    )
+    .expect("frames");
+    let viewable: HashSet<Value> = main.args.iter().copied().collect();
+    let constants = crate::flat::constants(&local.program);
+    let aliases: Vec<(Value, Value)> = donated
+        .iter()
+        .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
+        .collect();
+    let mut fuser = Fuser {
+        program: &mut local.program,
+        parallel: loop_target.parallelism(),
+        views: Views::default(),
+        constants,
+        viewable: &viewable,
+        updated: HashMap::new(),
+        refused: BTreeSet::new(),
+        hosted: &hosted,
+        fresh: &mut fresh,
+    };
+    fuser.frame(main, &aliases)
+}
+
+/// Standalone and consumer-fused zero-interior `Op::Pad` (including negative truncating `low`,
+/// innermost-axis vocab/feature padding, and outer-axis row padding) split into separate aligned
+/// data and zero-read pad parts so loads and stores stay 16-byte vectorized with exact Host parity.
+#[test]
+fn pad_splits_into_vectorized_data_and_zero_read_pad_parts() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let b300 = Target::cuda_offline("b300:1", &[]).expect("b300");
+    let fused_loops = |program: &Program| -> Vec<rime_xla::loops::Loops> {
+        fuse_main_frame(program, &b300, &[])
+            .work
+            .into_iter()
+            .filter_map(|w| match w.doing {
+                crate::frames::Doing::Loops(loops) => Some(*loops),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Standalone innermost-axis BF16 pad `[32, 64] -> [32, 80]` (`low=[0, 8], high=[0, 8]`)
+    //    splits into 3 aligned parts (`[8, 64, 8]`): zero `Node::Start` in any part, zero loads
+    //    of `x` in the two pad strips, and full 16B alignment on the data strip.
+    {
+        let mut m = Maker::new(81);
+        let x = m.param(Element::Bf16, &[32, 64]);
+        let pad_v = m.param(Element::Bf16, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, 8], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::Bf16, &[32, 80]),
+        );
+        let prog = m.returns(&[padded]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 3, "innermost Pad [32,64]->[32,80] must split into 3 parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Start { .. }))),
+            "split Pad must eliminate all Start::Padded clamps"
+        );
+        let pad_only_parts = loops[0]
+            .parts
+            .iter()
+            .filter(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Load { input, .. } if loops[0].inputs[*input].count > 1)))
+            .count();
+        assert_eq!(pad_only_parts, 2, "both low and high pad strips must read zero elements from x");
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(launch_names(&compiled), vec!["loops"]);
+        assert_eq!(found, wanted, "innermost-axis Pad [32,64]->[32,80] must match Host");
+    }
+
+    // 2. Consumer-fused `Convert(Pad(x))` with negative truncating `low = [0, -8]` on `[16, 72]`
+    //    BF16 -> `[16, 80]` F32 splits `[0..64)` data + `[64..80)` pad in one vectorized launch.
+    {
+        let mut m = Maker::new(82);
+        let x = m.param(Element::Bf16, &[16, 72]);
+        let pad_v = m.param(Element::Bf16, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, -8], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::Bf16, &[16, 80]),
+        );
+        let wide = m.op(0, Op::Convert, &[padded], (Element::F32, &[16, 80]));
+        let prog = m.returns(&[wide]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 2, "fused Convert(Pad) with negative low must split into 2 parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, rime_xla::loops::Node::Start { .. }))),
+            "fused Convert(Pad) must eliminate Start::Padded"
+        );
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(launch_names(&compiled), vec!["loops"]);
+        assert_eq!(found, wanted, "fused Convert(Pad) with negative low must match Host");
+    }
+
+    // 3. Standalone outer-axis pad `[32, 64] -> [48, 64]` (`low=[8, 0], high=[8, 0]`) splits into
+    //    3 parts so padded rows read zero elements from `x`, and misaligned innermost pad `[16, 63] ->
+    //    [16, 64]` still executes bit-exact without breaking store alignment.
+    {
+        let mut m = Maker::new(83);
+        let x = m.param(Element::F32, &[32, 64]);
+        let pad_v = m.param(Element::F32, &[]);
+        let out_outer = m.op(
+            0,
+            Op::Pad { low: vec![8, 0], interior: vec![0, 0] },
+            &[x, pad_v],
+            (Element::F32, &[48, 64]),
+        );
+        let x_odd = m.param(Element::Bf16, &[16, 63]);
+        let pad_h = m.param(Element::Bf16, &[]);
+        let out_odd = m.op(
+            0,
+            Op::Pad { low: vec![0, 0], interior: vec![0, 0] },
+            &[x_odd, pad_h],
+            (Element::Bf16, &[16, 64]),
+        );
+        let prog = m.returns(&[out_outer, out_odd]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(
+            loops[0].parts.len(),
+            4,
+            "outer-axis Pad must split into 3 parts while misaligned odd-innermost Pad stays 1 part"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "outer-axis and odd-innermost Pad must match Host");
+    }
+}
+
 /// StableHLO `Op::Transpose` (pure batched `[3, 50, 40] -> [3, 40, 50]`, `NCHW -> NHWC`, and
 /// fused `Convert(Transpose) + bias`) lowers through Stage 6 into coalesced bank-conflict-free
 /// tiled SMEM `rime_loops` (`smem_bytes == 4224`, `bar.sync 0`) with exact Host parity.
@@ -12188,4 +12318,188 @@ fn tiled_transpose_lowers_pure_and_fused_stablehlo_transposes_through_smem() {
         "all three transposes must lower to 4224 B tiled SMEM loops"
     );
     assert_eq!(found, wanted, "tiled SMEM StableHLO transposes must match Host bit-for-bit");
+}
+
+/// Small zero-seeded and splat-seeded in-place `Op::Scatter` chains (such as MoE inverse-perm
+/// scatter after routing) inline their fill directly into a single-block `Doing::Phases` launch
+/// with zero `Action::Zero` memset launches and zero materialized constant buffer reads.
+#[test]
+fn small_zero_and_splat_scatters_inline_fill_into_phases_without_memset() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let scatter_unique = Op::Scatter(Scatter {
+        unique: true,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: None,
+    });
+    let scatter_add = Op::Scatter(Scatter {
+        unique: false,
+        to: vec![Along { at: None, start: Some(0), size: 1 }],
+        starts: vec![Some(0)],
+        by: Some(Binary::Add),
+    });
+
+    // 1. Two small `Scatter`s sharing one zero splat constant (so `initial_zeros` emits
+    //    `Doing::Zero` for each): a partial bijective `unique: true` scatter (`64` rows into
+    //    `128` destinations leaving 64 untouched `0` slots observable) and a `unique: false`
+    //    atomic-add scatter. Each `Zero + Scatter` collapses into `Doing::Phases` with zero
+    //    `Action::Zero` steps and exact Host parity.
+    {
+        let mut m = Maker::new(91);
+        let key_a = m.param(Element::S32, &[]);
+        let idx_b = m.param(Element::S32, &[128, 1]);
+        let upd_a = m.param(Element::S32, &[64]);
+        let upd_b = m.param(Element::S32, &[128]);
+        let zeros = m.splat(0, Element::S32, &[128], 0);
+        let mask_scalar = m.splat(0, Element::S32, &[], 127);
+        let key_m = m.op(0, Op::Binary(Binary::And), &[key_a, mask_scalar], (Element::S32, &[]));
+        let key_b = m.op(0, Op::Broadcast { dims: vec![] }, &[key_m], (Element::S32, &[64, 1]));
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[64, 1]));
+        // `iota(64) ^ (key & 127)` maps 64 distinct indices into `0..128`, leaving 64 untouched 0s.
+        let idx_a_m = m.op(0, Op::Binary(Binary::Xor), &[iota, key_b], (Element::S32, &[64, 1]));
+        let mask_vec = m.splat(0, Element::S32, &[128, 1], 127);
+        let idx_b_m = m.op(0, Op::Binary(Binary::And), &[idx_b, mask_vec], (Element::S32, &[128, 1]));
+        let out_a = m.op(0, scatter_unique.clone(), &[zeros, idx_a_m, upd_a], (Element::S32, &[128]));
+        let out_b = m.op(0, scatter_add, &[zeros, idx_b_m, upd_b], (Element::S32, &[128]));
+        let prog = m.returns(&[out_a, out_b]);
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(
+            count(&compiled.steps, &|s| matches!(s.action, Action::Zero)),
+            0,
+            "small zero-seeded Scatters must inline fill into Phases with zero Action::Zero"
+        );
+        assert!(
+            compiled.steps.len() <= 2,
+            "shared zero-seeded small Scatters should fuse into <= 2 launches, got {}",
+            compiled.steps.len()
+        );
+        assert_eq!(found, wanted, "inlined zero-seeded Scatters must match Host");
+    }
+
+    // 2. Two partial bijective `Scatter`s (`32` rows into `64` destinations, leaving 32 observable
+    //    `-1` slots in each) sharing one `-1` splat seed (plus returning the seed itself): the
+    //    first update cannot overwrite the shared seed and uses a zero-read `splat_of(-1)` phase
+    //    instead of `copy_of` reading the materialized seed buffer from HBM.
+    {
+        let mut m = Maker::new(92);
+        let key_a = m.param(Element::S32, &[]);
+        let key_b = m.param(Element::S32, &[]);
+        let upd_a = m.param(Element::S32, &[32]);
+        let upd_b = m.param(Element::S32, &[32]);
+        let minus_one = m.splat(0, Element::S32, &[64], -1);
+        let mask = m.splat(0, Element::S32, &[], 63);
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[32, 1]));
+        let idx_for = |m: &mut Maker, key: Value| {
+            let km = m.op(0, Op::Binary(Binary::And), &[key, mask], (Element::S32, &[]));
+            let kb = m.op(0, Op::Broadcast { dims: vec![] }, &[km], (Element::S32, &[32, 1]));
+            m.op(0, Op::Binary(Binary::Xor), &[iota, kb], (Element::S32, &[32, 1]))
+        };
+        let idx_a = idx_for(&mut m, key_a);
+        let idx_b = idx_for(&mut m, key_b);
+        let out_a = m.op(0, scatter_unique.clone(), &[minus_one, idx_a, upd_a], (Element::S32, &[64]));
+        let out_b = m.op(0, scatter_unique, &[minus_one, idx_b, upd_b], (Element::S32, &[64]));
+        let prog = m.returns(&[minus_one, out_a, out_b]);
+        let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+        let frame = fuse_main_frame(&prog, &target, &[]);
+        assert_eq!(frame.work.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases work item");
+        let Doing::Phases(phases) = &frame.work[0].doing else {
+            panic!("expected Doing::Phases for shared -1 partial Scatters");
+        };
+        let zero_read_fills = phases
+            .phases
+            .iter()
+            .filter(|p| {
+                p.inputs.is_empty()
+                    && p.parts.iter().all(|part| part.nodes.iter().all(|n| matches!(n, loops::Node::Const(..))))
+            })
+            .count();
+        assert_eq!(
+            zero_read_fills, 3,
+            "returned -1 seed and both partial Scatter copies must all be 0-input Const fills (zero seed buffer reads)"
+        );
+        let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(compiled.steps.len(), 1, "shared -1 seed + two partial Scatters must fuse into 1 Phases launch");
+        assert!(
+            compiled.tensors.iter().all(|t| t.constant.is_none()),
+            "shared -1 splat Scatters must not materialize a constant buffer in HBM"
+        );
+        assert_eq!(found, wanted, "shared -1 partial Scatters must match Host (including 32 untouched -1 slots)");
+        let minus_one_bytes = (-1i32).to_le_bytes();
+        assert!(
+            found[0][1].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            "out_a must retain at least 32 untouched -1 slots"
+        );
+        assert!(
+            found[0][2].as_chunks::<4>().0.iter().filter(|c| **c == minus_one_bytes).count() >= 32,
+            "out_b must retain at least 32 untouched -1 slots"
+        );
+    }
+}
+
+/// Folding `Open` parts split along their innermost own axis when asking for an `Op::Concatenate`
+/// (e.g. merged Q+K RMSNorm `Reduce(Concat(Q, K, dim=2), dim=3)`) or zero-interior `Op::Pad`
+/// (e.g. padded row reduction `Reduce(Pad(x), dim=last)`), eliminating `Start::Padded` / `Select`
+/// and dead-branch reads inside the fold loop while matching Host bit-for-bit.
+#[test]
+fn folding_parts_split_inner_own_concat_and_pad_without_select_or_padded_reads() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+    let fused_loops = |prog: &Program| -> Vec<Loops> {
+        fuse_main_frame(prog, &target, &[])
+            .work
+            .into_iter()
+            .filter_map(|w| match w.doing {
+                Doing::Loops(loops) => Some(*loops),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. `Reduce(Add, dim=3)` over `Concat(Q:[4, 1, 16, 128], K:[4, 1, 4, 128], dim=2)` splits
+    //    into 2 direct warp-fold parts (`[4, 1, 16]` reading Q, `[4, 1, 4]` reading K) with zero
+    //    `Select` and zero `Start` nodes inside the fold loop.
+    {
+        let mut m = Maker::new(93);
+        let q = m.param(Element::Bf16, &[4, 1, 16, 128]);
+        let k = m.param(Element::Bf16, &[4, 1, 4, 128]);
+        let cat = m.op(0, Op::Concatenate { dim: 2 }, &[q, k], (Element::Bf16, &[4, 1, 20, 128]));
+        let cat_f = m.op(0, Op::Convert, &[cat], (Element::F32, &[4, 1, 20, 128]));
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[cat_f, cat_f], (Element::F32, &[4, 1, 20, 128]));
+        let sum = m.reduce(0, sq, &[3], Binary::Add, 0);
+        let prog = m.returns(&[sum]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 2, "Concat-fed warp fold must split into Q and K parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, loops::Node::Select(..) | loops::Node::Start { .. }))),
+            "split Concat warp fold must emit zero Select/Start nodes"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "split Concat warp fold must match Host");
+    }
+
+    // 2. `Reduce(Add, dim=2)` over `Pad(x:[4, 12, 128], low=[0, 2, 0], high=[0, 2, 0])` splits
+    //    into 3 warp-fold parts so the 2 low-pad and 2 high-pad rows emit zero loads from `x`.
+    {
+        let mut m = Maker::new(94);
+        let x = m.param(Element::F32, &[4, 12, 128]);
+        let pad_v = m.param(Element::F32, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, 2, 0], interior: vec![0, 0, 0] },
+            &[x, pad_v],
+            (Element::F32, &[4, 16, 128]),
+        );
+        let sum = m.reduce(0, padded, &[2], Binary::Add, 0);
+        let prog = m.returns(&[sum]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 3, "Pad-fed warp fold must split into low/data/high parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, loops::Node::Select(..) | loops::Node::Start { .. }))),
+            "split Pad warp fold must emit zero Select/Start nodes"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "split Pad warp fold must match Host");
+    }
 }
