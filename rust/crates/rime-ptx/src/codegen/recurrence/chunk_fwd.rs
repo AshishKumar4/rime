@@ -34,7 +34,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
     Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
     COPY_U32, COPY_PRED, STAGE_U32, STAGE_PRED, STAGE_B32, SmemAccumMode, Staged, Tail, decay_tag,
-    ChunkReadout, chunk_uses_core_matrix, emit_copy_rows, emit_g_tma_tail_fixup, emit_mbar_init, emit_mbar_wait,
+    ChunkReadout, emit_copy_rows, emit_g_tma_tail_fixup, emit_mbar_init, emit_mbar_wait,
     emit_query_exponent, emit_stage_tile, emit_tma_4d_load,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
     MatrixResult, accurate_reg_decls, decay_columns, emit_exp2_f32, emit_rec_bwd_tc_mma_ss, emit_tile_addr,
@@ -1054,13 +1054,9 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout) = plan_chunk_fwd_wu_internal(spec, facts)?;
-    let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let req = spec.req;
-    let family = plan.family;
-    let core_matrix = chunk_uses_core_matrix(family, spec);
-    let (c, dk, dv, hv, hk) = (CHUNK, req.key_dim, req.value_dim, req.num_heads, spec.key_heads());
+    let ChunkFwdVars { req, family, dtype, core_matrix, c, dk, dv, hv, hk, .. } =
+        ChunkFwdVars::from(spec, &planned)?;
     let dk_pad = align_up(dk, 64);
-    let dtype = req.dtype;
     let ex2 = "ex2.approx.ftz.f32";
     let decays = !matches!(req.decay, DecayKind::None);
     let by_key = matches!(req.decay, DecayKind::PerKeyDim);
@@ -3384,13 +3380,9 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout) = plan_chunk_wu_bwd_internal(spec, facts)?;
-    let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let req = spec.req;
-    let family = plan.family;
-    let core_matrix = chunk_uses_core_matrix(family, spec);
-    let (c, dk, dv, hv, hk) = (CHUNK, req.key_dim, req.value_dim, req.num_heads, spec.key_heads());
+    let ChunkFwdVars { req, family, dtype, core_matrix, c, dk, dv, hv, hk, .. } =
+        ChunkFwdVars::from(spec, &planned)?;
     let dk_pad = align_up(dk, 64);
-    let dtype = req.dtype;
     let ex2 = "ex2.approx.ftz.f32";
     let by_head = matches!(req.decay, DecayKind::PerHead);
     let by_key = matches!(req.decay, DecayKind::PerKeyDim);
