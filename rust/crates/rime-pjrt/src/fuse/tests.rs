@@ -12518,7 +12518,7 @@ fn rime_no_fusion_keeps_forced_portable_contractions_out_of_native_gemm() {
     near(&found_mixed, &wanted_mixed, &compiled_mixed);
 
     // K-major `[K, M] x [K, N]` contraction marked `rime_no_fusion = "1"` must stay out of both
-    // `promote_tgmm_dots` (`rime.grouped_tgmm`) and `rime.gemm`, emitting zero native `rime.*` launches.
+    // `prepare_dots_for_fusion` (`rime.grouped_tgmm`) and `rime.gemm`, emitting zero native `rime.*` launches.
     let km_mlir = format!(
         "\"builtin.module\"() ({{
            \"func.func\"() <{{sym_name = \"main\", function_type = ({t}, {t}) -> {t_f32}}}> ({{
@@ -12805,4 +12805,63 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     let (_, gen_found, _) = both_as(&manual_generic, &mut Random(107), B200, true);
     assert_eq!(plain_found, plain_wanted);
     assert_eq!(plain_found, gen_found);
+}
+
+#[test]
+fn matrix_first_dot_with_canceling_transpose_fuses_rms_prologue_and_epilogue() {
+    let (rows, cols, out_cols) = (256u64, 192u64, 128u64);
+    let build = |no_fusion_transpose: bool| -> Program {
+        let mut maker = Maker::new(207320);
+        let x = maker.param(Element::Bf16, &[rows, cols]);
+        let sc = maker.param(Element::F32, &[cols]);
+        let w = maker.param(Element::Bf16, &[cols, out_cols]);
+        let bias = maker.param(Element::F32, &[out_cols]);
+        let fwd_comp = row_norm_fwd_composite(&mut maker, (rows, cols), x, sc, false);
+        let y = maker.value(Element::Bf16, &[rows, cols]);
+        let msq = maker.value(Element::F32, &[rows]);
+        maker.node(0, Op::Composite(fwd_comp), &[x, sc], vec![y, msq]);
+        // Matrix-first `einsum("dv,bd->bv", w, y)`: `dot(w [cols, out_cols], y [rows, cols])`
+        // produces `[out_cols, rows]`, followed by its sole canceling `Transpose([1, 0])`.
+        let dot = Dot { contract: vec![(0, 1)], ..Dot::default() };
+        let d = maker.op(0, Op::Dot(dot), &[w, y], (Element::F32, &[out_cols, rows]));
+        let t = maker.op(0, Op::Transpose { dims: vec![1, 0] }, &[d], (Element::F32, &[rows, out_cols]));
+        if no_fusion_transpose {
+            maker.program.no_fusion.insert(t);
+        }
+        let bias_b = maker.op(0, Op::Broadcast { dims: vec![1] }, &[bias], (Element::F32, &[rows, out_cols]));
+        let added = maker.op(0, Op::Binary(Binary::Add), &[t, bias_b], (Element::F32, &[rows, out_cols]));
+        let out = maker.op(0, Op::Convert, &[added], (Element::Bf16, &[rows, out_cols]));
+        maker.returns(&[out, msq])
+    };
+
+    // Fusible canceling transpose swaps before `fusion::recognize`, unlocking both RMSNorm
+    // prologue split and bias+cast epilogue fusion in native launches with zero `loops`.
+    let prog = build(false);
+    let (compiled, found, wanted) = both_on(&prog, &mut Random(207321), B200);
+    compiled.program.clone().checked().expect("fused matrix-first program must stay well-typed");
+    let names = launch_names(&compiled);
+    assert!(
+        names.contains(&"rime.row_norm_fwd")
+            && names.contains(&"rime.gemm")
+            && names.iter().all(|&n| matches!(n, "rime.row_norm_fwd" | "rime.gemm")),
+        "matrix-first dot + canceling transpose must fuse RMSNorm prologue and bias+cast epilogue; got {names:?}"
+    );
+    let norm = compiled
+        .steps
+        .iter()
+        .find(|step| matches!(&step.action, Action::Launch(k) if k.name == "rime.row_norm_fwd"))
+        .expect("stats-only row_norm_fwd");
+    assert!(norm.writes.iter().all(|&t| compiled.tensors[t].shape.bytes() <= rows as usize * 4));
+    assert!(!compiled.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
+    near(&found, &wanted, &compiled);
+
+    // When the consumer transpose is marked `no_fusion`, pre-fusion swap must not bypass it.
+    let blocked = build(true);
+    let (compiled_blocked, blocked_found, blocked_wanted) = both_on(&blocked, &mut Random(207322), B200);
+    let blocked_names = launch_names(&compiled_blocked);
+    assert!(
+        blocked_names.contains(&"loops"),
+        "no_fusion consumer transpose must remain unfused as a portable loop; got {blocked_names:?}"
+    );
+    near(&blocked_found, &blocked_wanted, &compiled_blocked);
 }
