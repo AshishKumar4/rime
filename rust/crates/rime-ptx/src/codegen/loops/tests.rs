@@ -5328,7 +5328,7 @@ fn wide_shuffle_uses_mov_b64_pack_and_addresses_use_mad_wide_u32() {
     let f64_in: Vec<f64> = (0..(rows * cols) as usize)
         .map(|i| (((i * 19) % 23) as f64 - 11.0) * 0.125)
         .collect();
-    let u64_in: Vec<u64> = (0..(rows * cols) as u64)
+    let u64_in: Vec<u64> = (0..rows * cols)
         .map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (i << 33) ^ 0x1234_5678_9abc_def0)
         .collect();
     let f64_bytes: Vec<u8> = f64_in.iter().flat_map(|v| v.to_le_bytes()).collect();
