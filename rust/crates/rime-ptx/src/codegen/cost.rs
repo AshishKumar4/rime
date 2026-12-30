@@ -294,8 +294,11 @@ fn blackwell_tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, reads: G
 }
 
 /// Expected M-row tile count across `req.groups` ragged expert groups (shared by `gemm_tiles`
-/// and `gemm_work`). Balanced groups distribute `req.m` into `rem` groups of `base + 1` rows and
-/// `active_g - rem` groups of `base` rows.
+/// and `gemm_work`). Unscaled dense/BF16 groups use balanced allocation (`rem` groups of `base + 1`
+/// and `active_g - rem` groups of `base`); multi-group quantized MoE (`active_g >= 8`, mean
+/// `>= 4` rows/group) models token-conserving load skew across four quartiles
+/// (`{0.4μ, 0.8μ, 1.2μ, 1.6μ}`) so skewed experts splitting across multiple `tile_m` bands price
+/// their true tile count and weight re-reads instead of assuming zero routing variance.
 fn grouped_m_tiles(req: &GemmPlanRequest, tile_m: u32) -> u64 {
     let groups = product_groups(req);
     if groups <= 1 {
@@ -304,6 +307,26 @@ fn grouped_m_tiles(req: &GemmPlanRequest, tile_m: u32) -> u64 {
     let active_g = req.m.min(groups);
     if active_g == 0 {
         return 0;
+    }
+    if req.kind == GemmKernelKind::GroupedGmm
+        && (req.scale_mode.is_block_scaled() || req.scale_mode.is_weight_only())
+        && active_g >= 8
+        && req.m >= active_g.saturating_mul(4)
+    {
+        let mu = req.m / active_g;
+        let q = active_g / 4;
+        let rem_g = active_g % 4;
+        let c0 = ((mu * 2) / 5).max(1);
+        let c1 = ((mu * 4) / 5).max(1);
+        let c2 = ((mu * 6) / 5).max(1);
+        let c3 = mu.saturating_mul(4).saturating_sub(c0 + c1 + c2).max(1);
+        let base_tiles = u64::from(q)
+            * (u64::from(c0.div_ceil(tile_m))
+                + u64::from(c1.div_ceil(tile_m))
+                + u64::from(c2.div_ceil(tile_m))
+                + u64::from(c3.div_ceil(tile_m)));
+        let tail_tiles = u64::from(rem_g) * u64::from(mu.div_ceil(tile_m));
+        return base_tiles + tail_tiles;
     }
     let base = req.m / active_g;
     let rem = req.m % active_g;
@@ -1850,8 +1873,26 @@ fn gemm_work(
                     .saturating_mul(plan.blackwell_a_mcast_peers()),
             );
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = f64::from(req.m) * a_row(req.k)?
-                + f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
+            let w_bank = f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
+            // Multi-M-tile expert groups re-read their weight bank (`tm - groups` extra passes);
+            // when the expert weight table exceeds L2 capacity, those extra reads miss L2 to HBM.
+            let w_reread_dram = if req.kind == GemmKernelKind::GroupedGmm && tm > i64::from(groups) {
+                let l2_cap = priced_target(facts)
+                    .ok()
+                    .and_then(|t| t.spec().l2_bytes)
+                    .filter(|&b| b > 0)
+                    .map(|b| b as f64);
+                match l2_cap {
+                    Some(l2_b) if w_bank > l2_b => {
+                        let miss_frac = 1.0 - l2_b / w_bank;
+                        miss_frac * (tm - i64::from(groups)) as f64 * f64::from(req.n) * b_row(req.k)?
+                    }
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            let ops = f64::from(req.m) * a_row(req.k)? + w_bank + w_reread_dram;
             let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
             let res = f64::from(req.m) * output_row_bytes(req.output_dtype, out_n);
             (tm, tn, d, ops, res)
@@ -15179,5 +15220,48 @@ mod tests {
             )
             .unwrap(),
         );
+
+        // 9. Skewed multi-group quantized MoE (`M=4096, G=128`, mean=32 rows/group): 4-quantile
+        //    tile skew + L2-overflow DRAM weight re-reads select `tile_m=64, cta_group=2,
+        //    tile_n=256` over `tile_m=32` on both NVFP4 and MXFP8, while `M=512` keeps `tile_m=16`
+        //    and `M=8` keeps `tile_m=8`.
+        for (m, dtype, scale_mode, want_tm, want_tn) in [
+            (4096u32, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 64u32, 256u32),
+            (4096, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 64, 256),
+            (512, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16, 256),
+            (8, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 8, 128),
+        ] {
+            let moe_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype,
+                output_dtype: GemmOutputDType::Bf16,
+                scale_mode,
+                groups: 128,
+                persistent: true,
+                uses_pdl: false,
+                ..request(m, 2304, 2304)
+            };
+            let lp = crate::codegen::gemm::plan_grouped_gmm_called(
+                GroupedGemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: moe_req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                b300,
+                crate::codegen::gemm::GroupedCall::default(),
+            )
+            .unwrap()
+            .launch_plan
+            .unwrap();
+            assert_eq!(
+                (lp.tile_m, lp.tile_n),
+                (want_tm, want_tn),
+                "B300 MoE {dtype:?} M={m} G=128 should select ({want_tm},{want_tn}), got {lp:?}",
+            );
+        }
     }
 }

@@ -17748,6 +17748,217 @@ mod tests {
                     }
                 }
             }
+            // Sparse multi-group `cta_group::2` (`tile_n=256, tile_k=512, b_tiled_scales=true,
+            // first=true`) NVFP4 witnesses across empty, singleton, multi-tile, and >32-row
+            // groups crossing the CTA-0/CTA-1 `local_m=32` boundary plus unrouted tail rows.
+            for &(tile_m, gathered, use_hook) in &[
+                (16u32, true, true),
+                (64u32, false, true),
+            ] {
+                let (groups, first_off, n_val, k_val) = (16usize, 2u32, 512usize, 1152usize);
+                let bank_groups = groups + first_off as usize;
+                // Group sizes: [0, 1, 0, 2, 3, 0, 1, 0, 7, 0, 1, 17, 0, 1, 35, 0] -> sum=68; +4 unrouted tail = 72.
+                let offsets: [u32; 17] = [0, 0, 1, 1, 3, 6, 6, 7, 7, 14, 14, 15, 32, 32, 33, 68, 68];
+                let (m_src, m_out) = (24usize, 72usize);
+                let a_rows = if gathered { m_src } else { m_out };
+                let gather: Vec<i32> = (0..m_out).map(|i| ((i * 5 + 3) % m_src) as i32).collect();
+                let k_blks = k_val / 16;
+                let mut a_codes = vec![0u8; a_rows * (k_val / 2)];
+                let mut a_sf = vec![0u8; a_rows * k_blks];
+                for r in 0..a_rows {
+                    for kb in 0..k_blks {
+                        a_sf[r * k_blks + kb] = sf_pool[(r * 3 + kb * 5 + 1) % sf_pool.len()];
+                    }
+                    for kk in 0..k_val {
+                        let nib = ((r * 7 + kk * 3 + 1) & 15) as u8;
+                        a_codes[r * (k_val / 2) + (kk >> 1)] |= nib << ((kk & 1) * 4);
+                    }
+                }
+                let mut w_codes = vec![0u8; bank_groups * n_val * (k_val / 2)];
+                let mut w_sf = vec![0u8; bank_groups * n_val * k_blks];
+                for g in 0..bank_groups {
+                    for r in 0..n_val {
+                        for kb in 0..k_blks {
+                            w_sf[(g * n_val + r) * k_blks + kb] =
+                                sf_pool[(g * 2 + r * 3 + kb * 4 + 2) % sf_pool.len()];
+                        }
+                        for kk in 0..k_val {
+                            let nib = ((g * 5 + r * 7 + kk * 11 + 3) & 15) as u8;
+                            w_codes[(g * n_val + r) * (k_val / 2) + (kk >> 1)] |= nib << ((kk & 1) * 4);
+                        }
+                    }
+                }
+                let mut w_sf_tiled = Vec::new();
+                let rt = n_val.div_ceil(128);
+                let kt = k_blks.div_ceil(4);
+                for g in 0..bank_groups {
+                    let mut gt = vec![0x38u8; rt * kt * 512];
+                    let base = g * n_val * k_blks;
+                    for r in 0..n_val {
+                        for kb in 0..k_blks {
+                            let t = (r / 128) * kt + (kb / 4);
+                            let off = t * 512 + (r % 32) * 16 + ((r / 32) % 4) * 4 + (kb % 4);
+                            gt[off] = w_sf[base + r * k_blks + kb];
+                        }
+                    }
+                    w_sf_tiled.extend_from_slice(&gt);
+                }
+                let row_scales: Vec<f32> = (0..m_out).map(|i| 0.25 + (i % 7) as f32 * 0.125).collect();
+                let exp_scales: Vec<f32> = (0..groups).map(|g| 0.5 + (g % 5) as f32 * 0.125).collect();
+                let mut sm103_2 = b300_full;
+                sm103_2.multiprocessors = 2;
+                let wasa_spec = GroupedGemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm,
+                        dtype: MmaDType::NvFp4,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                        gather_mode: if gathered { GemmGatherMode::GatheredRows } else { GemmGatherMode::None },
+                        m: m_out as u32,
+                        n: n_val as u32,
+                        k: k_val as u32,
+                        groups: groups as u32,
+                        persistent: true,
+                        uses_pdl: false,
+                        uses_clc: false,
+                        accumulate: false,
+                        accurate: false,
+                        tiled_scales: false,
+                        requested_tile_m: tile_m,
+                        requested_tile_n: 256,
+                        requested_tile_k: 512,
+                        requested_stages: 2,
+                        requested_splits: 1,
+                    },
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                let call = GroupedCall {
+                    hooks: Hooks { epilogue: use_hook.then_some(&scale_hook), ..Hooks::default() },
+                    first: true,
+                    scatter: false,
+                    b_tiled_scales: true,
+                };
+                let kern = emit_grouped_gmm_ptx_called(wasa_spec, sm103_2, call).unwrap();
+                let grid_x = match kern.formal_abi.grid_rules[0] {
+                    crate::codegen::abi::GridDimRule::Fixed(c) => c,
+                    _ => 2,
+                };
+                let w_exp = kern.formal_abi.tma_expectations.iter().find(|e| e.param_index == 1).unwrap();
+                let a_param = if let Some(a_exp) = kern.formal_abi.tma_expectations.iter().find(|e| e.param_index == 0) {
+                    (
+                        "tmap_a",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma2d {
+                                buf: 0,
+                                rows: a_rows as u32,
+                                cols: (k_val / 2) as u32,
+                                box_rows: a_exp.box_dim[1],
+                                box_cols: a_exp.box_dim[0],
+                                elem_bytes: 1,
+                            }),
+                            a_exp.swizzle,
+                        ),
+                    )
+                } else {
+                    ("p_a", ParamVal::Buf(0))
+                };
+                let mut param_list: Vec<(&str, ParamVal)> = vec![
+                    a_param,
+                    (
+                        "tmap_w",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma3d {
+                                buf: 1,
+                                batches: bank_groups as u32,
+                                rows: n_val as u32,
+                                cols: (k_val / 2) as u32,
+                                box_rows: w_exp.box_dim[1],
+                                box_cols: w_exp.box_dim[0],
+                                elem_bytes: 1,
+                            }),
+                            w_exp.swizzle,
+                        ),
+                    ),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_sfa", ParamVal::Buf(3)),
+                    ("p_sfb", ParamVal::Buf(4)),
+                ];
+                let mut bufs: Vec<Vec<u8>> = vec![
+                    a_codes.clone(),
+                    w_codes.clone(),
+                    offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    a_sf.clone(),
+                    w_sf_tiled,
+                ];
+                if gathered {
+                    param_list.push(("p_gather", ParamVal::Buf(bufs.len())));
+                    bufs.push(gather.iter().flat_map(|v| v.to_le_bytes()).collect());
+                }
+                let out_idx = bufs.len();
+                param_list.push(("p_out", ParamVal::Buf(out_idx)));
+                bufs.push(vec![0xCDu8; m_out * n_val * 2]);
+                param_list.extend([
+                    ("p_groups", ParamVal::U32(groups as u32)),
+                    ("p_n", ParamVal::U32(n_val as u32)),
+                    ("p_k", ParamVal::U32(k_val as u32)),
+                    ("p_m_src", ParamVal::U32(a_rows as u32)),
+                    ("p_m_out", ParamVal::U32(m_out as u32)),
+                ]);
+                if use_hook {
+                    param_list.push(("p_hook_s0", ParamVal::Buf(bufs.len())));
+                    bufs.push(row_scales.iter().flat_map(|v| v.to_le_bytes()).collect());
+                    param_list.push(("p_hook_s1", ParamVal::Buf(bufs.len())));
+                    bufs.push(exp_scales.iter().flat_map(|v| v.to_le_bytes()).collect());
+                }
+                param_list.push(("p_first", ParamVal::Buf(bufs.len())));
+                bufs.push(first_off.to_le_bytes().to_vec());
+                param_list.push(("p_bank", ParamVal::U32(bank_groups as u32)));
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [grid_x, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &param_list,
+                    bufs,
+                );
+                let got = read_bf16s(&res.buffers[out_idx]);
+                for r in 0..m_out {
+                    let grp = (0..groups).find(|&g| (r as u32) >= offsets[g] && (r as u32) < offsets[g + 1]);
+                    for c in (0..n_val).step_by(17) {
+                        let want = if let Some(g) = grp {
+                            let bg = g + first_off as usize;
+                            let sr = if gathered { gather[r] as usize } else { r };
+                            let mut acc = 0.0f64;
+                            for kk in 0..k_val {
+                                let an = (a_codes[sr * (k_val / 2) + (kk >> 1)] >> ((kk & 1) * 4)) & 15;
+                                let asf = e4m3fn_to_f32(a_sf[sr * k_blks + kk / 16]) as f64;
+                                let wn = (w_codes[(bg * n_val + c) * (k_val / 2) + (kk >> 1)] >> ((kk & 1) * 4)) & 15;
+                                let wsf = e4m3fn_to_f32(w_sf[(bg * n_val + c) * k_blks + kk / 16]) as f64;
+                                acc += e2m1_lut[an as usize] * asf * e2m1_lut[wn as usize] * wsf;
+                            }
+                            let val = if use_hook {
+                                (acc as f32) * (row_scales[r] * exp_scales[g])
+                            } else {
+                                acc as f32
+                            };
+                            bf16_to_f32(f32_to_bf16(val)) as f64
+                        } else {
+                            0.0
+                        };
+                        let gv = got[r * n_val + c] as f64;
+                        assert!(
+                            (gv - want).abs() <= 2e-2 * want.abs().max(1.0),
+                            "W-as-A sparse G16 tm={tile_m} gath={gathered} ({r},{c}): got {gv} want {want}"
+                        );
+                    }
+                }
+            }
             // MXFP8 W-as-A behavioral PTX witnesses: 1-CTA (`tile_n=128, tile_k=128`) and
             // 2-CTA `cta_group::2` (`tile_n=256, tile_k=256`, 2D TMA X + 1D bulk TMA `b_tiled_scales`).
             for &(tile_m, tile_n, tile_k, n_val, b_tiled) in &[
