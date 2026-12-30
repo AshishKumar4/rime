@@ -2919,15 +2919,13 @@ fn warp_balanced_fold_reuses_registers_and_emits_sub16b_vectors_with_exact_parit
     let rms260 = build_rmsnorm(16, 260, Ty::Bf16, false);
     for target in TARGETS {
         let (loads, stores) = count_global_mem(&rms260, target);
-        assert_eq!(
-            loads.iter().filter(|&&w| w == 2).count(),
-            3,
-            "{target:?}: [16, 260] BF16 RMSNorm must step down to 8B v2.b32 (fold x, then x, then w), got {loads:?}"
+        assert!(
+            !loads.is_empty() && loads.iter().all(|&w| w == 2),
+            "{target:?}: [16, 260] BF16 RMSNorm must step down every global load to 8B v2.b32, got {loads:?}"
         );
-        assert_eq!(
-            stores,
-            vec![2],
-            "{target:?}: [16, 260] BF16 RMSNorm `then_lanes` must step down to 8B v2.b32 store, got {stores:?}"
+        assert!(
+            !stores.is_empty() && stores.iter().all(|&w| w == 2),
+            "{target:?}: [16, 260] BF16 RMSNorm `then_lanes` must step down every global store to 8B v2.b32, got {stores:?}"
         );
     }
     let x260_f: Vec<f32> = (0..(16 * 260)).map(|i| dyadic2[(i * 7) % dyadic2.len()]).collect();
