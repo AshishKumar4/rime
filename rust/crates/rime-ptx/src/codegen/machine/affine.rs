@@ -5692,8 +5692,8 @@ mod tests {
 
     /// A forward walk's checkpoints, a thread's 4 bytes of every 8 a turn (no turn's writes contiguous with the
     /// next's), read back by a reverse walk down to the first turn: `first` the forward walk's first turn,
-    /// `trip` its last plus one.
-    fn checkpoints_read_back(first: u32, trip: u32) -> Vec<String> {
+    /// `trip` its last plus one, and `addr` the PTX instruction(s) computing `%rd_ptr` from `%rd_base` and `%r_k`.
+    fn checkpoints_read_back(first: u32, trip: u32, addr: &str) -> Vec<String> {
         let program = format!(
             "ld.param.u64 %rd_s, [p_scratch];
              mov.u32 %r_tid, %tid.x;
@@ -5703,16 +5703,14 @@ mod tests {
              mov.f32 %f0, 0f3F800000;
              mov.u32 %r_k, {first};
              L_F:
-             mul.wide.u32 %rd_k, %r_k, 256;
-             add.u64 %rd_ptr, %rd_base, %rd_k;
+             {addr}
              st.global.f32 [%rd_ptr], %f0;
              add.u32 %r_k, %r_k, 1;
              setp.lt.u32 %p_more, %r_k, {trip};
              @%p_more bra L_F;
              mov.u32 %r_k, {last};
              L_B:
-             mul.wide.u32 %rd_k, %r_k, 256;
-             add.u64 %rd_ptr, %rd_base, %rd_k;
+             {addr}
              ld.global.f32 %f1, [%rd_ptr];
              setp.eq.u32 %p_done, %r_k, 0;
              @%p_done bra L_BE;
@@ -5730,46 +5728,27 @@ mod tests {
         // 50,000 turns a walk, 32 threads: stepped turn by turn the reverse walk alone runs 350,000 steps a
         // thread, past MAX_STEPS. Its reads reach the forward walk's first turn, which the top level ran before
         // summarizing the rest: the forward walk's lattice joined by that turn's write proves them whole.
+        // Exercise both unfused `mul.wide + add` and fused 64-bit pointer-base MAD forms directly.
         let trip = 50_000;
-        let lines = checkpoints_read_back(0, trip);
-        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        run_affine(&lines, [1, 1, 1], 32, u64::from(trip) * 256, false, false)
-            .expect("a reverse walk over every checkpoint the forward walk wrote must certify");
-
-        // The fused 64-bit address MAD forms (`mad.wide.u32` and `mad.lo.u64` on a pointer base)
-        // must preserve buffer provenance through `run_affine` identically to `mul + add`.
-        for (label, fused) in [
-            ("mad.wide.u32", vec!["mad.wide.u32 %rd_ptr, %r_k, 256, %rd_base;"]),
-            ("mad.lo.u64", vec!["cvt.u64.u32 %rd_k, %r_k;", "mad.lo.u64 %rd_ptr, %rd_k, 256, %rd_base;"]),
+        for (label, addr) in [
+            ("mul.wide+add", "mul.wide.u32 %rd_k, %r_k, 256;\nadd.u64 %rd_ptr, %rd_base, %rd_k;"),
+            ("mad.wide.u32", "mad.wide.u32 %rd_ptr, %r_k, 256, %rd_base;"),
+            ("mad.lo.u64", "cvt.u64.u32 %rd_k, %r_k;\nmad.lo.u64 %rd_ptr, %rd_k, 256, %rd_base;"),
         ] {
-            let rewrite = |first: u32| -> Vec<String> {
-                let mut out = Vec::new();
-                for line in checkpoints_read_back(first, trip) {
-                    if line == "mul.wide.u32 %rd_k, %r_k, 256;" {
-                        out.extend(fused.iter().map(|s| (*s).to_string()));
-                    } else if line != "add.u64 %rd_ptr, %rd_base, %rd_k;" {
-                        out.push(line);
-                    }
-                }
-                out
-            };
-            let ok_lines = rewrite(0);
-            let ok_refs: Vec<&str> = ok_lines.iter().map(String::as_str).collect();
+            let ok = checkpoints_read_back(0, trip, addr);
+            let ok_refs: Vec<&str> = ok.iter().map(String::as_str).collect();
             run_affine(&ok_refs, [1, 1, 1], 32, u64::from(trip) * 256, false, false)
-                .unwrap_or_else(|e| panic!("{label} fused checkpoints must certify: {e}"));
-            let bad_lines = rewrite(1);
-            let bad_refs: Vec<&str> = bad_lines.iter().map(String::as_str).collect();
+                .unwrap_or_else(|e| panic!("{label}: reverse walk over every written checkpoint must certify: {e}"));
+
+            // The forward walk from its second turn writes no first checkpoint: the reverse walk's last read is of
+            // bytes nothing wrote, and the joined lattice holds none of them.
+            let bad = checkpoints_read_back(1, 100, addr);
+            let bad_refs: Vec<&str> = bad.iter().map(String::as_str).collect();
             assert!(
-                run_affine(&bad_refs, [1, 1, 1], 32, u64::from(trip) * 256, false, false).is_err(),
-                "{label} fused checkpoints missing turn 0 must still be rejected",
+                run_affine(&bad_refs, [1, 1, 1], 32, 100 * 256, false, false).is_err(),
+                "{label}: missing first checkpoint must be rejected",
             );
         }
-
-        // The forward walk from its second turn writes no first checkpoint: the reverse walk's last read is of
-        // bytes nothing wrote, and the joined lattice holds none of them.
-        let lines = checkpoints_read_back(1, 100);
-        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        assert!(run_affine(&lines, [1, 1, 1], 32, 100 * 256, false, false).is_err());
     }
 
     #[test]
