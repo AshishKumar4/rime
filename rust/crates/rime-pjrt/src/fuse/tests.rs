@@ -6352,7 +6352,7 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
     //    `M=256, V=16384`.
     {
         let h100 = Target { device: Some(DeviceTarget { sm_major: 9, sm_count: 132, ..B200 }), devices: vec![0], ..Target::default() };
-        let compile_vocab_pair = |seed: u64, m: usize, vocab: usize| -> Compiled {
+        let compile_vocab_pair = |seed: u64, m: u64, vocab: u64| -> Compiled {
             let mut maker = Maker::new(seed);
             let dy = maker.param(Element::Bf16, &[m, vocab]);
             let h = maker.param(Element::Bf16, &[m, 2560]);
