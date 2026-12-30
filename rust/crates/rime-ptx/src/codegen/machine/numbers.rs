@@ -78,6 +78,8 @@ pub struct Outcome {
     pub buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
     /// Executed `st.global` `(min_start, max_end)` byte range per `(cluster_origin, destination buffer)`.
     pub block_store_ranges: BTreeMap<([u32; 3], usize), (usize, usize)>,
+    /// Total bytes read by executed `ld.global` instructions per source buffer index.
+    pub buffer_read_bytes: BTreeMap<usize, u64>,
 }
 
 /// Launches the kernel with statements `body`, whose shared memory is called `shared`, and runs its clusters one after
@@ -165,6 +167,7 @@ pub fn run(
         buffer_store_bytes: BTreeMap::new(),
         block_store_ranges: BTreeMap::new(),
         current_origin: [0; 3],
+        buffer_read_bytes: BTreeMap::new(),
     };
     let mut coverage = Coverage::new(&program, shape.shared_bytes);
     coverage.begin([(&launch, Vec::new())]);
@@ -193,6 +196,7 @@ pub fn run(
         waiters: numbers.waiters,
         buffer_store_bytes: numbers.buffer_store_bytes,
         block_store_ranges: numbers.block_store_ranges,
+        buffer_read_bytes: numbers.buffer_read_bytes,
     })
 }
 
@@ -237,6 +241,7 @@ pub(crate) struct Numbers {
     buffer_store_bytes: BTreeMap<usize, BTreeSet<u32>>,
     block_store_ranges: BTreeMap<([u32; 3], usize), (usize, usize)>,
     current_origin: [u32; 3],
+    buffer_read_bytes: BTreeMap<usize, u64>,
 }
 
 type Row = [u64; LANES];
@@ -365,6 +370,13 @@ impl Numbers {
                 let bytes = ty.bytes() as usize;
                 if bytes > 8 {
                     return Err("loads more into a register than this keeps".into());
+                }
+                let width = ty.bytes() * dst.len() as u32;
+                for lane in lanes(mask) {
+                    let at = machine.known(machine.global_addr((c, w, lane), addr), "an address")?;
+                    if let Some((buf_idx, _)) = machine.launch.place(at, width) {
+                        *self.buffer_read_bytes.entry(buf_idx).or_default() += u64::from(width);
+                    }
                 }
                 for (nth, reg) in dst.iter().enumerate() {
                     let vals = row(&mut |lane| {

@@ -650,13 +650,15 @@ fn paired_sincos(part: &Part, uses: &[u32]) -> Vec<bool> {
     mask.into_iter().map(|m| m == 3).collect()
 }
 
-/// Register cache carrying unrolled warp-fold loads (`1..=AHEAD` full-warp turns) into a matching
-/// unrolled `then` epilogue (e.g. `D = 64..1024` BF16 Q/K-norm/RMSNorm, `D = 64..512` F32 router
-/// softmax) so shared inputs are read from HBM once within the target SM's register budget.
+/// Register cache carrying unrolled warp-fold loads (full-warp turns plus optional partial-warp
+/// tail turn) into a matching unrolled `then` epilogue (e.g. `D = 64..1024` BF16 including
+/// `192/384/640/896`, `D = 64..512` F32 including `192/320/448`) so shared inputs are read from
+/// HBM once within the target SM's occupancy register budget.
 struct FoldCache {
     fold_axis: usize,
     then_axis: usize,
-    turns: u64,
+    full_turns: u64,
+    tail_lanes: u64,
     turn: u64,
     recording: bool,
     preissue_fold: bool,
@@ -670,6 +672,7 @@ pub(super) struct Body<'a> {
     pub(super) out: Writer,
     fold_reg_budget: u64,
     thread_registers: u32,
+    sums: bool,
     loops: &'a Loops,
     /// The base address of each input and output.
     pub(super) inputs: Vec<String>,
@@ -858,6 +861,7 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
         (loops.inputs.len(), loops.outputs.len()),
         &loops.scalars,
         wide,
+        device.sums,
         facts,
     );
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
@@ -939,6 +943,7 @@ pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: P
         (given.len(), stored.len()),
         &all_scalars,
         wide,
+        device.sums,
         facts,
     );
     let (kernel_inputs, kernel_outputs, kernel_scalars) = (body.inputs.clone(), body.outputs.clone(), body.scalars.clone());
@@ -1007,6 +1012,7 @@ impl<'a> Body<'a> {
         (inputs, outputs): (usize, usize),
         scalar_tys: &[Ty],
         wide: bool,
+        sums: bool,
         facts: &NvidiaTargetFacts,
     ) -> (Self, Vec<String>) {
         let mut out = Writer::new(facts.target_sm);
@@ -1040,6 +1046,7 @@ impl<'a> Body<'a> {
             out,
             fold_reg_budget: fold_reg_budget(facts),
             thread_registers: facts.thread_registers,
+            sums,
             loops,
             inputs,
             outputs,
@@ -1312,8 +1319,9 @@ impl<'a> Body<'a> {
         steps.saturating_mul(live_half_regs(self.types[nth]))
     }
 
-    /// Builds a [`FoldCache`] when `fold` and `then` are matching 1-D full-warp vector passes of
-    /// `1..=AHEAD` turns whose live cached registers fit within the target SM's occupancy budget.
+    /// Builds a [`FoldCache`] when `fold` and `then` are matching 1-D vectorized warp passes
+    /// (zero or more full-warp turns plus an optional partial-warp tail turn) whose live cached
+    /// registers fit within the target SM's occupancy register budget.
     fn plan_fold_cache(
         &self,
         fold: &Fold,
@@ -1327,15 +1335,14 @@ impl<'a> Body<'a> {
         if lanes <= 1 || then_lanes != lanes {
             return None;
         }
-        let stride = WARP * lanes;
         let extent = fold.dims[0];
-        if extent == 0 || !extent.is_multiple_of(stride) {
+        if extent == 0 || !extent.is_multiple_of(lanes) {
             return None;
         }
-        let unrolled_turns = extent / stride;
-        if unrolled_turns > AHEAD {
-            return None;
-        }
+        let whole = extent / lanes;
+        let full_turns = whole / WARP;
+        let tail_lanes = whole % WARP;
+        let total_turns = full_turns + u64::from(tail_lanes > 0);
         let reg_budget = self.fold_reg_budget;
         let fold_axis = part.dims.len();
         let fold_needs = needs_of(part, Some(fold_axis), true, lanes);
@@ -1354,7 +1361,7 @@ impl<'a> Body<'a> {
         for &nth in &fold_loads {
             let per_turn = self.load_half_regs(nth, &fold_needs, lanes);
             fold_preissue_half_regs =
-                fold_preissue_half_regs.saturating_add(unrolled_turns.saturating_mul(per_turn));
+                fold_preissue_half_regs.saturating_add(full_turns.saturating_mul(per_turn));
             if let Node::Load { input, at } = &part.nodes[nth]
                 && !mutated_in_place[*input]
                 && !at.depends(&|atom| matches!(atom, Atom::Start(..)))
@@ -1375,26 +1382,28 @@ impl<'a> Body<'a> {
                 } else {
                     let per_turn = self.load_half_regs(nth, &then_needs, then_lanes);
                     uncached_then_half_regs =
-                        uncached_then_half_regs.saturating_add(unrolled_turns.saturating_mul(per_turn));
+                        uncached_then_half_regs.saturating_add(full_turns.saturating_mul(per_turn));
                 }
             }
         }
         let cached_half_regs: u64 = allowed
             .iter()
-            .map(|key| unrolled_turns.saturating_mul(cacheable[key]))
+            .map(|key| total_turns.saturating_mul(cacheable[key]))
             .fold(0u64, u64::saturating_add);
         let cached_regs = cached_half_regs.div_ceil(2);
-        if cached_regs > reg_budget || (allowed.is_empty() && unrolled_turns > 1) {
+        if cached_regs > reg_budget || allowed.is_empty() {
             return None;
         }
-        let preissue_fold = unrolled_turns > 1 && fold_preissue_half_regs.div_ceil(2) <= reg_budget;
-        let preissue_then = unrolled_turns > 1
+        let preissue_fold = full_turns > 1 && full_turns <= AHEAD && fold_preissue_half_regs.div_ceil(2) <= reg_budget;
+        let preissue_then = full_turns > 1
+            && full_turns <= AHEAD
             && self.loops.in_place.is_empty()
             && cached_half_regs.saturating_add(uncached_then_half_regs).div_ceil(2) <= reg_budget;
         Some(FoldCache {
             fold_axis,
             then_axis: then_first,
-            turns: unrolled_turns,
+            full_turns,
+            tail_lanes,
             turn: 0,
             recording: true,
             preissue_fold,
@@ -1405,12 +1414,14 @@ impl<'a> Body<'a> {
         })
     }
 
-    /// Assigns `0` to every register recorded in `cache.regs` along the misaligned scalar fallback
-    /// path so a single shared post-merge `fold_end` (`shfl.sync`) preserves strict CFG
-    /// definite-assignment without duplicating `shfl.sync` instructions.
-    fn zero_init_fold_cache(&mut self, cache: &FoldCache) {
+    /// Assigns `0` to cached registers in `cache.regs` (all turns when `only_turn` is `None`, or a
+    /// single partial-warp tail turn on inactive lanes) to preserve strict CFG definite-assignment.
+    fn zero_init_fold_cache(&mut self, cache: &FoldCache, only_turn: Option<u64>) {
         let mut regs: BTreeMap<&str, Bank> = BTreeMap::new();
-        for ((_, input, _, _), reg) in &cache.regs {
+        for ((turn, input, _, _), reg) in &cache.regs {
+            if only_turn.is_some_and(|want| *turn != want) {
+                continue;
+            }
             let ty = self.loops.inputs[*input].ty;
             let bank = if is_half(ty) { Bank::B16 } else { Bank::of(ty) };
             regs.insert(reg.as_str(), bank);
@@ -1464,7 +1475,7 @@ impl<'a> Body<'a> {
         self.needs = needs_of(part, self.axis, true, 1);
         self.fold_turns(fold, (&banks, &sums), 1, 1);
         if let Some(cache) = &cache {
-            self.zero_init_fold_cache(cache);
+            self.zero_init_fold_cache(cache, None);
         }
         self.out.put(format!("{done}:"));
         self.known = before;
@@ -1655,10 +1666,16 @@ impl<'a> Body<'a> {
         let all: u64 = then.iter().product();
         let mut lanes = warp_balanced_lanes(width, all);
         while lanes > 1 {
-            if extent.is_multiple_of(lanes) {
+            if then.len() == 1 || extent.is_multiple_of(lanes) {
                 let vec_needs = needs_of(part, Some(axis), false, lanes);
                 if stores.iter().all(|store| {
-                    store_vectorizes(store, &self.loops.outputs, (axis, lanes), (&self.extents, &vec_needs), (false, false, false))
+                    store_vectorizes(
+                        store,
+                        &self.loops.outputs,
+                        (axis, lanes),
+                        (&self.extents, &vec_needs),
+                        (true, self.sums, false),
+                    )
                 }) {
                     return lanes;
                 }
@@ -1666,6 +1683,12 @@ impl<'a> Body<'a> {
             lanes /= 2;
         }
         1
+    }
+
+    fn turn_offsets(&mut self, at: &str, stride: u64, count: u64) -> Vec<String> {
+        (0..count)
+            .map(|t| if t == 0 { at.to_owned() } else { self.index_op("add", &[at, &(t * stride).to_string()]) })
+            .collect()
     }
 
     /// The turns after the fold of a warp that shares it, each thread, `lane` of it, a vector of `lanes` steps along the
@@ -1698,17 +1721,36 @@ impl<'a> Body<'a> {
         let (whole, rest) = (all / lanes, all % lanes);
         let start = self.index_op("mul.lo", &[lane, &lanes.to_string()]);
         let at = self.copy(self.bank(), &start);
-        let unrolled = self
+        let cached = self
             .fold_cache
             .as_ref()
-            .filter(|c| !c.recording && rest == 0 && whole == c.turns * WARP && c.turns > 1)
-            .map(|c| (c.turns, c.preissue_then));
-        if let Some((unrolled_turns, preissue)) = unrolled {
+            .filter(|c| !c.recording && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
+            .map(|c| (c.full_turns, c.tail_lanes, c.preissue_then));
+        if let Some((full_turns, tail_lanes, preissue)) = cached {
             let stride = WARP * lanes;
-            let ats: Vec<String> = (0..unrolled_turns)
-                .map(|t| if t == 0 { at.clone() } else { self.index_op("add", &[&at, &(t * stride).to_string()]) })
-                .collect();
-            self.then_unrolled_turns(turns, (roots, lanes), (then, first), (&ats, stride), preissue);
+            if full_turns == 1 {
+                if let Some(cache) = &mut self.fold_cache {
+                    cache.turn = 0;
+                }
+                self.emit_then_stores(turns, (then, first), &at, lanes);
+            } else if full_turns > 1 {
+                let ats = self.turn_offsets(&at, stride, full_turns);
+                self.then_unrolled_turns(turns, (roots, lanes), (then, first), (&ats, stride), preissue);
+            }
+            if tail_lanes > 0 {
+                let done_tail = self.out.label();
+                self.leave_unless_below(lane, tail_lanes, &done_tail);
+                if let Some(cache) = &mut self.fold_cache {
+                    cache.turn = full_turns;
+                }
+                let tail_at = if full_turns == 0 {
+                    at.clone()
+                } else {
+                    self.index_op("add", &[&at, &(full_turns * stride).to_string()])
+                };
+                self.emit_then_stores(turns, (then, first), &tail_at, lanes);
+                self.out.put(format!("{done_tail}:"));
+            }
         } else if whole > 0 && whole <= WARP {
             let past = (whole < WARP).then(|| {
                 let label = self.out.label();
@@ -2075,17 +2117,47 @@ impl<'a> Body<'a> {
                         let at = if by == 1 { lane.clone() } else { self.index_op("mul.lo", &[lane, &by.to_string()]) };
                         let at = self.copy(self.bank(), &at);
                         self.counters[axis].clone_from(&at);
-                        let unrolled = self
+                        let cached = self
                             .fold_cache
                             .as_ref()
-                            .filter(|c| c.recording && rest == 0 && whole == c.turns * WARP && c.turns > 1)
-                            .map(|c| (c.turns, c.preissue_fold));
-                        if let Some((unrolled_turns, preissue)) = unrolled {
+                            .filter(|c| c.recording && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
+                            .map(|c| (c.full_turns, c.tail_lanes, c.preissue_fold));
+                        if let Some((full_turns, tail_lanes, preissue)) = cached {
                             let stride = WARP * by;
-                            let ats: Vec<String> = (0..unrolled_turns)
-                                .map(|t| if t == 0 { at.clone() } else { self.index_op("add", &[&at, &(t * stride).to_string()]) })
-                                .collect();
-                            self.fold_unrolled_turns(fold, (banks, sums), axis, (&ats, stride), steps, preissue);
+                            if full_turns == 1 {
+                                if let Some(cache) = &mut self.fold_cache {
+                                    cache.turn = 0;
+                                }
+                                self.known.push(HashMap::new());
+                                self.fold_once(fold, banks, sums, steps);
+                                self.known.pop();
+                            } else if full_turns > 1 {
+                                let ats = self.turn_offsets(&at, stride, full_turns);
+                                self.fold_unrolled_turns(fold, (banks, sums), axis, (&ats, stride), steps, preissue);
+                            }
+                            if tail_lanes > 0 {
+                                let (else_tail, done_tail) = (self.out.label(), self.out.label());
+                                self.leave_unless_below(lane, tail_lanes, &else_tail);
+                                if let Some(cache) = &mut self.fold_cache {
+                                    cache.turn = full_turns;
+                                }
+                                let tail_at = if full_turns == 0 {
+                                    at.clone()
+                                } else {
+                                    self.index_op("add", &[&at, &(full_turns * stride).to_string()])
+                                };
+                                self.counters[axis].clone_from(&tail_at);
+                                self.known.push(HashMap::new());
+                                self.fold_once(fold, banks, sums, steps);
+                                self.known.pop();
+                                self.out.put(format!("bra {done_tail};"));
+                                self.out.put(format!("{else_tail}:"));
+                                if let Some(cache) = self.fold_cache.take() {
+                                    self.zero_init_fold_cache(&cache, Some(full_turns));
+                                    self.fold_cache = Some(cache);
+                                }
+                                self.out.put(format!("{done_tail}:"));
+                            }
                         } else if whole > 0 && whole <= WARP {
                             let past = (whole < WARP).then(|| {
                                 let label = self.out.label();
@@ -2552,11 +2624,12 @@ impl<'a> Body<'a> {
                         | Binary::Subtract
                         | Binary::Multiply
                         | Binary::Divide
+                        | Binary::Power
                         | Binary::Maximum
                         | Binary::Minimum
                 ) && self.node_uses[node] <= 1 =>
             {
-                self.emit_binary(*op, Ty::F32, *a, *b, step)
+                self.emit_binary(*op, ty, false, *a, *b, step)
             }
             _ => self.node(node, step),
         }
@@ -2776,19 +2849,19 @@ impl<'a> Body<'a> {
         register
     }
 
-    fn emit_binary(&mut self, op: Binary, eval_ty: Ty, a: usize, b: usize, step: u64) -> String {
+    fn emit_binary(&mut self, op: Binary, eval_ty: Ty, round: bool, a: usize, b: usize, step: u64) -> String {
         let const_b = match self.part.nodes[b] {
             Node::Const(rhs_ty, bits) => Some((rhs_ty, bits)),
             _ => None,
         };
         let a_reg = self.node(a, step);
         if let Some(rhs) = const_b
-            && let Some(val) = self.out.binary_const(op, eval_ty, &a_reg, rhs)
+            && let Some(val) = self.out.binary_const(op, eval_ty, round, &a_reg, rhs)
         {
             val
         } else {
             let b_reg = self.node(b, step);
-            self.out.binary(op, eval_ty, &a_reg, &b_reg)
+            self.out.binary_in(op, eval_ty, round, &a_reg, &b_reg)
         }
     }
 
@@ -2851,7 +2924,7 @@ impl<'a> Body<'a> {
                 let a = self.node(*a, step);
                 self.out.unary(*op, of, &a)
             }
-            Node::Binary(op, a, b) => self.emit_binary(*op, ty, *a, *b, step),
+            Node::Binary(op, a, b) => self.emit_binary(*op, ty, true, *a, *b, step),
             Node::Compare(op, a, b) => {
                 let of = self.types[*a];
                 let (a, b) = (self.node(*a, step), self.node(*b, step));
