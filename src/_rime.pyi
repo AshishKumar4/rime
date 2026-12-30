@@ -1115,6 +1115,7 @@ def assemble_and_inspect(
 ) -> AssembledCubinDict: ...
 MEMORY_PLAN_FORMAT: int
 MEMORY_PLAN_COST_ANALYSIS_KEY: str
+MEMORY_PLAN_ID_COST_ANALYSIS_KEY: str
 
 class TensorLifetime:
     @property

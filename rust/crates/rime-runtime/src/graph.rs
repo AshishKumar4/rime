@@ -230,9 +230,16 @@ impl Bindings {
         Self { fixed, moved: Vec::with_capacity(count), spans: Vec::with_capacity(count) }
     }
 
-    /// Nothing in the layout changes until every new binding is valid. A replay with stable addresses
-    /// needs only the contract, context and address check on each external argument.
-    fn locate(&mut self, layout: &mut Layout, args: &[Argument], given: &[&Tensor], context: &Arc<Context>) -> Result<(), RuntimeError> {
+    /// Validates new external bindings against fixed buffers and simultaneous swaps without mutating
+    /// `layout.addresses`, recording changed slots in `self.moved` for atomic commit after
+    /// workspace admission succeeds.
+    fn validate(
+        &mut self,
+        layout: &Layout,
+        args: &[Argument],
+        given: &[&Tensor],
+        context: &Arc<Context>,
+    ) -> Result<(), RuntimeError> {
         self.moved.clear();
         for (index, (arg, tensor)) in args.iter().zip(given).enumerate() {
             let (expected, got) = (arg.contract, tensor.contract());
@@ -274,13 +281,18 @@ impl Bindings {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Commits the previously validated `self.moved` addresses into `layout`. Infallible so
+    /// address publication and dirty-node registration happen together as one atomic step.
+    fn commit(&self, layout: &mut Layout, args: &[Argument]) {
         for &(index, at) in &self.moved {
             layout.addresses[args[index].slot] = at;
             for &(view, offset) in &args[index].views {
                 layout.addresses[view] = at + offset;
             }
         }
-        Ok(())
     }
 }
 
@@ -828,20 +840,36 @@ impl Graph {
         if expected != got {
             return Err(RuntimeError::Arguments { expected, got });
         }
-        self.bindings.locate(&mut self.layout, &self.arguments, arguments, self.gpu.context())?;
+        self.bindings.validate(&self.layout, &self.arguments, arguments, self.gpu.context())?;
         let lease = self.lease_workspace()?;
         match &mut self.state {
             State::Unbuilt(prepared) => {
-                prepared.bind(&self.layout, true)?;
+                self.bindings.commit(&mut self.layout, &self.arguments);
+                if let Err(err) = prepared.bind(&self.layout, true) {
+                    for arg in &self.arguments {
+                        self.layout.addresses[arg.slot] = 0;
+                        for &(view, _) in &arg.views {
+                            self.layout.addresses[view] = 0;
+                        }
+                    }
+                    return Err(err);
+                }
                 self.build()?;
             }
             State::Built { executable, uses, users, dirty } => {
+                // Commit moved addresses and mark all affected graph nodes atomically after
+                // workspace admission succeeds, so a failed workspace remap never desyncs
+                // `layout.addresses` from the live CUDA graph parameters.
+                self.bindings.commit(&mut self.layout, &self.arguments);
+                let was_empty = dirty.is_empty();
                 for &(index, _) in &self.bindings.moved {
                     dirty.extend_from_slice(&users[self.arguments[index].slot]);
                 }
                 if !dirty.is_empty() {
-                    dirty.sort_unstable();
-                    dirty.dedup();
+                    if !was_empty || self.bindings.moved.len() > 1 {
+                        dirty.sort_unstable();
+                        dirty.dedup();
+                    }
                     rebind(&self.gpu, &self.layout, executable, uses, dirty)?;
                     dirty.clear();
                 }
@@ -1422,10 +1450,16 @@ fn components(peers: &[Vec<Vec<usize>>], ranks: Option<&[u32]>) -> Result<Vec<Bo
 
 impl Prepared {
     /// Finds the parameters of all launches, and checks that what each operation writes is apart from what else it
-    /// uses. Operations that use arguments are left out unless those are `given`.
+    /// uses. When `given` is false (`Graph::prepare`), binds every non-argument operation once and reserves `None`
+    /// slots for argument operations. When `given` is true (first replay), binds and validates only argument-using
+    /// operations in place so static non-argument launches are never re-bound.
     fn bind(&mut self, layout: &Layout, given: bool) -> Result<(), RuntimeError> {
-        self.works.clear();
-        bind_all(layout, &self.frame, given, &mut self.works)
+        if !given {
+            self.works.clear();
+            return bind_all(layout, &self.frame, false, &mut self.works, &mut 0);
+        }
+        let mut cursor = 0;
+        bind_all(layout, &self.frame, true, &mut self.works, &mut cursor)
     }
 
     /// Has NCCL make its part of the graph. Nothing that could fail comes before it, which would leave other ranks
@@ -1505,9 +1539,11 @@ fn bind_all(
     frame: &Frame,
     given: bool,
     works: &mut Vec<Option<Work>>,
+    cursor: &mut usize,
 ) -> Result<(), RuntimeError> {
     for node in &frame.nodes {
-        let known = given || !layout.uses_arguments(node);
+        let uses_args = layout.uses_arguments(node);
+        let check_now = if given { uses_args } else { !uses_args };
         match &node.action {
             Action::Launch {
                 kernel,
@@ -1516,16 +1552,26 @@ fn bind_all(
                 rets,
                 scratch,
             } => {
-                let bound = known.then(|| layout.bind(kernel, certified, args, rets, scratch));
-                works.push(bound.transpose()?);
+                if !given {
+                    let bound = (!uses_args).then(|| layout.bind(kernel, certified, args, rets, scratch));
+                    works.push(bound.transpose()?);
+                } else {
+                    let slot = *cursor;
+                    *cursor += 1;
+                    if uses_args {
+                        works[slot] = Some(layout.bind(kernel, certified, args, rets, scratch)?);
+                    } else {
+                        debug_assert!(works[slot].is_some(), "non-argument launch must be bound in prepare");
+                    }
+                }
             }
-            Action::Copy { .. } | Action::Collective { .. } | Action::Send { .. } if known => {
+            Action::Copy { .. } | Action::Collective { .. } | Action::Send { .. } if check_now => {
                 layout.check_apart(&node.accesses)?
             }
-            Action::Test { flag, .. } if known => {
+            Action::Test { flag, .. } if check_now => {
                 layout.flag(*flag)?;
             }
-            Action::Loop { body, .. } => bind_all(layout, body, given, works)?,
+            Action::Loop { body, .. } => bind_all(layout, body, given, works, cursor)?,
             _ => {}
         }
     }

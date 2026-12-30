@@ -100,11 +100,11 @@ impl Writer<'_> {
     fn values(&mut self, values: &[Value]) {
         self.out.write_u64(values.len() as u64);
         for value in values {
-            let value = self.same.get(value).unwrap_or(value);
-            let literal = self.constants.get(value).copied();
+            let value = *self.same.get(value).unwrap_or(value);
+            let literal = self.constants.get(&value).copied();
             self.out.write_bool(literal.is_some());
             if let Some(literal) = literal {
-                let shape = &self.program.values[*value];
+                let shape = &self.program.values[value];
                 let new = self.literals.len() as u64;
                 let number = *self.literals.entry((literal, shape)).or_insert(new);
                 self.out.write_u64(number);
@@ -113,13 +113,16 @@ impl Writer<'_> {
                     self.out.write_bool(literal.splat);
                     self.out.write_bytes(&literal.bytes);
                 }
+                if self.program.no_fusion.contains(&value) {
+                    self.out.write_str("no_fusion");
+                }
                 continue;
             }
             let new = self.values.len() as u64;
-            let number = *self.values.entry(*value).or_insert(new);
+            let number = *self.values.entry(value).or_insert(new);
             self.out.write_u64(number);
             if number == new {
-                self.shape(&self.program.values[*value]);
+                self.shape(&self.program.values[value]);
             }
         }
     }
@@ -146,6 +149,9 @@ impl Writer<'_> {
         }
         for node in nodes() {
             self.values(&node.operands);
+            if self.program.is_no_fusion(node) {
+                self.out.write_str("no_fusion");
+            }
             self.op(&node.op);
             self.values(&node.results);
         }

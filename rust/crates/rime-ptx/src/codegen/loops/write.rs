@@ -2556,8 +2556,7 @@ impl<'a> Body<'a> {
                         | Binary::Minimum
                 ) && self.node_uses[node] <= 1 =>
             {
-                let (a, b) = (self.node(*a, step), self.node(*b, step));
-                self.out.binary(*op, Ty::F32, &a, &b)
+                self.emit_binary(*op, Ty::F32, *a, *b, step)
             }
             _ => self.node(node, step),
         }
@@ -2777,6 +2776,22 @@ impl<'a> Body<'a> {
         register
     }
 
+    fn emit_binary(&mut self, op: Binary, eval_ty: Ty, a: usize, b: usize, step: u64) -> String {
+        let const_b = match self.part.nodes[b] {
+            Node::Const(rhs_ty, bits) => Some((rhs_ty, bits)),
+            _ => None,
+        };
+        let a_reg = self.node(a, step);
+        if let Some(rhs) = const_b
+            && let Some(val) = self.out.binary_const(op, eval_ty, &a_reg, rhs)
+        {
+            val
+        } else {
+            let b_reg = self.node(b, step);
+            self.out.binary(op, eval_ty, &a_reg, &b_reg)
+        }
+    }
+
     /// The register that holds node `node`, in step `step` of the vector.
     fn node(&mut self, node: usize, step: u64) -> String {
         let step = if self.needs[node].axis { step } else { 0 };
@@ -2836,10 +2851,7 @@ impl<'a> Body<'a> {
                 let a = self.node(*a, step);
                 self.out.unary(*op, of, &a)
             }
-            Node::Binary(op, a, b) => {
-                let (a, b) = (self.node(*a, step), self.node(*b, step));
-                self.out.binary(*op, ty, &a, &b)
-            }
+            Node::Binary(op, a, b) => self.emit_binary(*op, ty, *a, *b, step),
             Node::Compare(op, a, b) => {
                 let of = self.types[*a];
                 let (a, b) = (self.node(*a, step), self.node(*b, step));
