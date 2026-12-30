@@ -60,6 +60,27 @@ fn wire_dt(dt: FusionDtype) -> WireDtype {
     }
 }
 
+fn compile_planned_region(
+    name: &str,
+    target: DeviceTarget,
+    plan: rime_xla::wire::RegionPlanResponse,
+    operands: Vec<TensorDesc>,
+    results: Vec<TensorDesc>,
+) -> Vec<rime_xla::wire::KernelLaunchSpec> {
+    let compiled = compile_kernel(&CompileKernelRequest {
+        backend_config: plan.backend_config,
+        target,
+        operands,
+        results,
+        output_aliases: plan.output_aliases,
+        ptxas_path: None,
+        scratch_dir: None,
+    })
+    .unwrap_or_else(|e| panic!("compile_kernel failed for {name}: {e}"));
+    assert!(!compiled.launches.is_empty(), "{name} emitted zero launches");
+    compiled.launches
+}
+
 fn compile_admitted_replacement(
     target: DeviceTarget,
     rep: &rime_fusion::ir::Replacement,
@@ -87,18 +108,7 @@ fn compile_admitted_replacement(
             minor_to_major: lay.clone(),
         })
         .collect();
-    let compiled = compile_kernel(&CompileKernelRequest {
-        backend_config: plan.backend_config,
-        target,
-        operands,
-        results,
-        output_aliases: plan.output_aliases,
-        ptxas_path: None,
-        scratch_dir: None,
-    })
-    .unwrap_or_else(|e| panic!("compile_kernel failed for {}: {e}", rep.composite_name));
-    assert!(!compiled.launches.is_empty(), "{} emitted zero launches", rep.composite_name);
-    compiled.launches
+    compile_planned_region(&rep.composite_name, target, plan, operands, results)
 }
 
 #[test]
@@ -2980,18 +2990,7 @@ fn boundary_fusion_e2e_compiles_dq_dh_cast_decode_merge_and_routed_block_quantiz
             else {
                 panic!("expected native admission for {name}");
             };
-            let compiled = compile_kernel(&CompileKernelRequest {
-                backend_config: plan.backend_config,
-                target,
-                operands,
-                results,
-                output_aliases: plan.output_aliases,
-                ptxas_path: None,
-                scratch_dir: None,
-            })
-            .unwrap_or_else(|e| panic!("compile_kernel failed for {name}: {e}"));
-            assert!(!compiled.launches.is_empty(), "{name} emitted zero launches");
-            compiled.launches
+            compile_planned_region(name, target, plan, operands, results)
         };
 
         // 2a. B300 public BF16 BSHD split-decode cell (`B=1, Sq=1, Hq=16, Hkv=4, K=1024, D=128`)
