@@ -866,6 +866,11 @@ fn flatten(
                 }
                 if matches!(kernel.name.as_str(), "loops" | "sort") { "kernel" } else { "library" }
             }
+            Action::Define(Node { op: Op::Exchange(what), .. }) => {
+                collective = Some(exchange_collective(&what.kind));
+                replica_groups = what.groups.clone();
+                "exchange"
+            }
             Action::Define(_) | Action::Land { .. } => "kernel",
             Action::Copy => "copy",
             Action::Zero => {
@@ -2039,11 +2044,15 @@ mod tests {
             "cross-node Action::Land must emit as local kernel step, not untyped exchange"
         );
 
-        let add_while = |m: &mut Maker,
-                         state: &[Value],
-                         limit: Result<i64, Value>,
-                         step_body: &dyn Fn(&mut Maker, usize, &[Value]) -> Vec<Value>|
-         -> Vec<Value> {
+        fn add_while<F>(
+            m: &mut Maker,
+            state: &[Value],
+            limit: Result<i64, Value>,
+            step_body: F,
+        ) -> Vec<Value>
+        where
+            F: FnOnce(&mut Maker, usize, &[Value]) -> Vec<Value>,
+        {
             let cond = m.body(state);
             let ci = m.program.bodies[cond].args[0];
             let lim = match limit {
@@ -2062,7 +2071,7 @@ mod tests {
             let outs: Vec<Value> = state.iter().map(|&v| m.like(v)).collect();
             m.node(0, Op::While { condition: cond, body: turn }, state, outs.clone());
             outs
-        };
+        }
 
         // 4. Loop trip_count + nested child-frame overlap: static counted `While` (`Some(4)`)
         //    containing an overlapped AllGather beside independent compute, dynamic `While` (`None`),
@@ -2074,7 +2083,7 @@ mod tests {
             &|m, args| {
                 let i0 = m.splat(0, Element::S32, &[], 0);
                 let w = args[2];
-                let outs = add_while(m, &[i0, args[0], args[1]], Ok(4), &|m, turn, st| {
+                let outs = add_while(m, &[i0, args[0], args[1]], Ok(4), |m, turn, st| {
                     let ag = m.op(
                         turn,
                         Op::Exchange(Exchange { kind: ExchangeKind::AllGather { dim: 0 }, groups: vec![vec![0, 1]] }),
@@ -2109,13 +2118,14 @@ mod tests {
         assert_eq!(inner_ag.collective, Some("all_gather"));
         assert!(inner_ag.overlaps_compute, "in-loop AllGather beside independent GEMM must report overlaps_compute=true");
 
+        // Dynamic `Until::Zero` loop + conditional `Case` expose `trip_count = None`.
         let dev1 = Target::cuda_offline("h100", &[]).expect("offline 1xH100");
         let opts1 = Options::default();
         let mut md = Maker::new(213286);
         let x = md.param(Element::F32, &[16]);
         let lim_param = md.param(Element::S32, &[]);
         let i0 = md.splat(0, Element::S32, &[], 0);
-        let d_outs = add_while(&mut md, &[i0, x], Err(lim_param), &|m, turn, st| {
+        let d_outs = add_while(&mut md, &[i0, x], Err(lim_param), |m, turn, st| {
             vec![m.op(turn, Op::Unary(Unary::Exp), &[st[0]], (Element::F32, &[16]))]
         });
         let plan_dynamic = of(&compile(md.returns(&[d_outs[1]]), &opts1, &dev1).expect("compile dynamic while"));

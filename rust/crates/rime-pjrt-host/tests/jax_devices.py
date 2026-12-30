@@ -391,7 +391,7 @@ with jax.default_device(RIME[0]):
     live_id = live_cost["rime.memory_plan_id"]
     assert isinstance(live_id, str) and len(live_id) > 0
     live_report = _fetch_plan_bytes(live_id)
-    assert live_report.startswith(b"RMPL\x01\x00\x00\x00")
+    assert live_report.startswith(b"RMPL\x02\x00\x00\x00")
     if live_rt.fingerprint is not None:
         assert _fetch_plan_bytes(live_rt.fingerprint) == live_report
 
@@ -428,8 +428,8 @@ with jax.default_device(RIME[0]):
     empty_cost = empty_compiled.runtime_executable().cost_analysis()
     assert "rime.memory_plan" not in empty_cost
     empty_report = _fetch_plan_bytes(empty_cost["rime.memory_plan_id"])
-    # Format 1, 0 strings, 0 temporary_bytes, 0 steps, 0 tensors, 0 loops.
-    assert empty_report == b"RMPL" + (1).to_bytes(4, "little") + bytes(5)
+    # Format 2, 0 strings, 0 temporary_bytes, 0 steps, 0 tensors, 0 loops.
+    assert empty_report == b"RMPL" + (2).to_bytes(4, "little") + bytes(5)
     assert empty_cost["flops"] == 0.0 and empty_cost["hardware_flops"] == 0.0
     assert empty_cost["model_flops"] == 0.0 and empty_cost["bounded_flops"] == 0.0
     assert empty_cost["unsized_launches"] == 0.0

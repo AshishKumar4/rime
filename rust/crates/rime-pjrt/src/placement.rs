@@ -119,8 +119,10 @@ enum OpRole {
     Launch,
     /// Non-launch compute-stream work (copy, zero, scratch zero, loop counter).
     Compute,
-    /// Asynchronous multi-rank collective on the network stream, carrying its pre-order step ID.
-    Network(usize),
+    /// Asynchronous multi-rank collective on the network stream, carrying its pre-order step ID
+    /// and whether the runtime may host-capture it (NCCL `Action::Collective` -> `true`; device
+    /// `Peer` / `RaggedAllToAll` `Action::Send` -> `false`, matching `rime-runtime/src/graph.rs`).
+    Network { step_id: usize, host_capturable: bool },
     /// Host-synchronized CUDA graph boundary (`Transfer`, `CustomCall`, or host-controlled loop).
     HostCut,
     /// Scheduling-only op (barrier, loop condition check, empty device loop).
@@ -131,19 +133,23 @@ enum OpRole {
 struct FrameSummary {
     has_launch: bool,
     has_network: bool,
+    has_host_capturable_network: bool,
     has_host_cut: bool,
 }
 
-/// Marks in `overlaps` every `OpRole::Network(step_id)` op in one frame that can execute
-/// concurrently with at least one `OpRole::Launch` op in the same CUDA graph segment (between
-/// `OpRole::HostCut` boundaries), derived directly from `Placement::local.waits`.
+/// Marks in `overlaps` every `OpRole::Network` op in one frame that can execute concurrently with
+/// at least one `OpRole::Launch` op in the same CUDA graph segment (between `OpRole::HostCut`
+/// boundaries), derived directly from `Placement::local.waits`.
 fn analyze_frame_overlaps(roles: &[OpRole], waits: &[Vec<usize>], overlaps: &mut [bool]) -> FrameSummary {
     debug_assert_eq!(roles.len(), waits.len());
     let mut summary = FrameSummary::default();
     for &role in roles {
         match role {
             OpRole::Launch => summary.has_launch = true,
-            OpRole::Network(_) => summary.has_network = true,
+            OpRole::Network { host_capturable, .. } => {
+                summary.has_network = true;
+                summary.has_host_capturable_network |= host_capturable;
+            }
             OpRole::HostCut => summary.has_host_cut = true,
             OpRole::Compute | OpRole::Other => {}
         }
@@ -163,7 +169,7 @@ fn analyze_frame_overlaps(roles: &[OpRole], waits: &[Vec<usize>], overlaps: &mut
         }
         let seg = &roles[seg_start..seg_end];
         let n = seg.len();
-        let has_net = seg.iter().any(|r| matches!(r, OpRole::Network(_)));
+        let has_net = seg.iter().any(|r| matches!(r, OpRole::Network { .. }));
         if has_net {
             let mut launch_ord: Vec<Option<usize>> = vec![None; n];
             let mut num_launches = 0usize;
@@ -200,7 +206,7 @@ fn analyze_frame_overlaps(roles: &[OpRole], waits: &[Vec<usize>], overlaps: &mut
                     min_after[i] = best;
                 }
                 for (i, &role) in seg.iter().enumerate() {
-                    if let OpRole::Network(step_id) = role {
+                    if let OpRole::Network { step_id, .. } = role {
                         let lo = max_before[i].map_or(0, |b| b + 1);
                         let hi = min_after[i].unwrap_or(num_launches);
                         if lo < hi {
@@ -216,12 +222,12 @@ fn analyze_frame_overlaps(roles: &[OpRole], waits: &[Vec<usize>], overlaps: &mut
 }
 
 /// Computes per-step `overlaps_compute` flags (indexed by pre-order [`Step`] traversal matching
-/// `plan::flatten`) directly from [`Compiled::schedule`] (`Placement::local.waits`), sharing
-/// `Recording`'s exact step-to-op lowering so placement and overlap reporting cannot drift.
-pub(crate) fn exchange_overlaps(compiled: &Compiled) -> Vec<bool> {
-    let total = count_steps(&compiled.steps);
+/// `plan::flatten`) directly from `schedule` (`Placement::local.waits`), sharing `Recording`'s
+/// exact step-to-op lowering so placement and overlap reporting cannot drift.
+fn exchange_overlaps_for(steps: &[Step], tensors: &[Tensor], schedule: &Schedule) -> Vec<bool> {
+    let total = count_steps(steps);
     let mut overlaps = vec![false; total];
-    let Schedule::Device { classes, placements } = &compiled.schedule else {
+    let Schedule::Device { classes, placements } = schedule else {
         return overlaps;
     };
     for (class_idx, class_plans) in placements.iter().enumerate() {
@@ -229,12 +235,12 @@ pub(crate) fn exchange_overlaps(compiled: &Compiled) -> Vec<bool> {
             continue;
         };
         let mut recording = Recording {
-            tensors: &compiled.tensors,
+            tensors,
             rank: rank as u32,
             mode: Mode::Overlap { placements: class_plans.iter(), overlaps: &mut overlaps, step_id: 0 },
         };
         let mut frame = Frame::Overlap(Vec::new());
-        let _ = recording.add(&mut frame, &compiled.steps);
+        let _ = recording.add(&mut frame, steps);
         let Frame::Overlap(roles) = frame else { unreachable!() };
         let Mode::Overlap { mut placements, overlaps, step_id } = recording.mode else { unreachable!() };
         debug_assert_eq!(step_id, total);
@@ -244,6 +250,11 @@ pub(crate) fn exchange_overlaps(compiled: &Compiled) -> Vec<bool> {
         debug_assert!(placements.next().is_none());
     }
     overlaps
+}
+
+/// Computes per-step `overlaps_compute` flags for `compiled`.
+pub(crate) fn exchange_overlaps(compiled: &Compiled) -> Vec<bool> {
+    exchange_overlaps_for(&compiled.steps, &compiled.tensors, &compiled.schedule)
 }
 
 struct PlanState {
@@ -465,7 +476,7 @@ impl Recording<'_> {
         if self.bytes(result) > 0 && self.bytes(rows) > 0 {
             let make = || vec![read(rows), read(start), read(size), read(land), update(result)];
             if joined {
-                self.push(frame, OpRole::Network(step_id), |_, state, _| {
+                self.push(frame, OpRole::Network { step_id, host_capturable: false }, |_, state, _| {
                     let mut accesses = make();
                     accesses.push(write(state.network()));
                     Ok(accesses)
@@ -487,13 +498,13 @@ impl Recording<'_> {
                     self.copy(frame, from, to)?;
                 }
             } else if matches!(what.kind, Kind::AllReduce(_)) {
-                self.push(frame, OpRole::Network(step_id), |_, state, frame_id| {
+                self.push(frame, OpRole::Network { step_id, host_capturable: false }, |_, state, frame_id| {
                     let network = state.network();
                     let words = state.place(frame_id, size_of::<u32>() as u64 * group.len() as u64);
                     Ok(placement::word_maximum(step.reads[0], step.writes[0], words, network))
                 })?;
             } else if step.reads.iter().any(|&id| self.bytes(id) != 0) {
-                self.push(frame, OpRole::Network(step_id), |tensors, state, _| {
+                self.push(frame, OpRole::Network { step_id, host_capturable: false }, |tensors, state, _| {
                     let network = state.network();
                     let nonempty = pairs.filter(|&(from, _)| tensors[from].shape.bytes() > 0);
                     Ok(placement::distribution(nonempty, network))
@@ -526,7 +537,7 @@ impl Recording<'_> {
             pairs.push((a, b));
         }
         if !pairs.is_empty() {
-            self.push(frame, OpRole::Network(step_id), |tensors, state, _| {
+            self.push(frame, OpRole::Network { step_id, host_capturable: true }, |tensors, state, _| {
                 let mut accesses = Vec::with_capacity(pairs.len() * 2 + 1);
                 for &(a, b) in &pairs {
                     state.exchanged.insert(root_of(tensors, a));
@@ -600,7 +611,9 @@ impl Recording<'_> {
                     .next()
                     .map(|p| analyze_frame_overlaps(&child_roles, &p.local.waits, overlaps))
                     .unwrap_or_default();
-                let role = if summary.has_host_cut || (matches!(until, Until::Zero(_)) && summary.has_network) {
+                let role = if summary.has_host_cut
+                    || (matches!(until, Until::Zero(_)) && summary.has_host_capturable_network)
+                {
                     OpRole::HostCut
                 } else if summary.has_launch {
                     OpRole::Launch
@@ -704,5 +717,104 @@ impl Recording<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::Tensor;
+    use crate::number::Element;
+    use crate::program::{Binary, Shape, Space};
+
+    #[test]
+    fn dynamic_loop_cuts_overlap_only_for_host_capturable_collectives() {
+        let shape = |dims: &[u64]| Shape { element: Element::U32, dims: dims.to_vec() };
+        let tensor = |dims: &[u64]| Tensor {
+            shape: shape(dims),
+            constant: None,
+            space: Space::Device,
+            in_workspace: false,
+            origin: None,
+            within: None,
+        };
+        // 0: x_in, 1: x_ag, 2: flag, 3: r_rows, 4: r_out, 5..8: ragged descriptors, 9: y_rows, 10: y_out.
+        let tensors = vec![
+            tensor(&[4, 4]),
+            tensor(&[8, 4]),
+            tensor(&[1]),
+            tensor(&[4, 4]),
+            tensor(&[4, 4]),
+            tensor(&[2]),
+            tensor(&[2]),
+            tensor(&[2]),
+            tensor(&[2]),
+            tensor(&[4, 4]),
+            tensor(&[4, 4]),
+        ];
+        let memory = vec![Memory::Elsewhere; tensors.len()];
+        let groups = vec![vec![0, 1]];
+        let step = |action: Action, reads: Vec<usize>, writes: Vec<usize>| Step {
+            action,
+            reads,
+            writes,
+            definitions: Vec::new(),
+            assembling: Vec::new(),
+            recomputed: false,
+        };
+        let outer_ag = step(
+            Action::Exchange(Exchange { kind: Kind::AllGather { dim: 0 }, groups: groups.clone() }, vec![shape(&[4, 4])]),
+            vec![0],
+            vec![1],
+        );
+        // Independent local compute launch (`Action::Land`) after the dynamic loop.
+        let outer_launch = step(
+            Action::Land { sources: 2, shapes: vec![shape(&[4, 4]); 5] },
+            vec![9, 10, 5, 6, 7],
+            vec![10],
+        );
+
+        let check_inner = |inner_step: Step| -> bool {
+            let steps = vec![
+                outer_ag.clone(),
+                step(
+                    Action::Loop {
+                        until: Until::Zero(2),
+                        own: Vec::new(),
+                        steps: vec![inner_step],
+                        stacks: Vec::new(),
+                    },
+                    vec![2],
+                    Vec::new(),
+                ),
+                outer_launch.clone(),
+            ];
+            let schedule = device(&steps, &tensors, &memory, 2).expect("device schedule");
+            exchange_overlaps_for(&steps, &tensors, &schedule)[0]
+        };
+
+        // Device-side Peer AllReduce (word_maximum) and RaggedAllToAll inside `Until::Zero` stay
+        // device-side (`Action::Send`), so `outer_ag` can still overlap `outer_launch`.
+        let peer_loop = step(
+            Action::Peer(Exchange { kind: Kind::AllReduce(Binary::Maximum), groups: groups.clone() }, vec![shape(&[1])]),
+            vec![2],
+            vec![2],
+        );
+        assert!(check_inner(peer_loop), "Peer dynamic loop must not be treated as a host cut");
+
+        let ragged_loop = step(
+            Action::Exchange(Exchange { kind: Kind::RaggedAllToAll, groups: groups.clone() }, vec![shape(&[4, 4]); 6]),
+            vec![3, 4, 5, 6, 7, 8],
+            vec![4],
+        );
+        assert!(check_inner(ragged_loop), "RaggedAllToAll dynamic loop must not be treated as a host cut");
+
+        // NCCL AllReduce inside `Until::Zero` may host-capture (`Control::Host`), cutting the graph.
+        let nccl_loop = step(
+            Action::Exchange(Exchange { kind: Kind::AllReduce(Binary::Add), groups }, vec![shape(&[4, 4])]),
+            vec![3],
+            vec![4],
+        );
+        assert!(!check_inner(nccl_loop), "NCCL AllReduce dynamic loop must cut cross-loop overlap");
     }
 }
