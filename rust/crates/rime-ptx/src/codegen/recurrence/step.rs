@@ -576,7 +576,7 @@ impl StepStripe {
         // Budget held state registers beside pointers, v/vhat/dv/y vectors, and ptxas k/q/g
         // scheduling headroom, keeping strong CTA/SM residency and zero spills across sm_80..sm_120a.
         let budget = facts.thread_registers.min(facts.block_registers / threads);
-        let available_regs = budget.saturating_sub(48).min(128);
+        let available_regs = budget.saturating_sub(48);
         let fits_held = |cols: u32| -> bool {
             let r = 32 / cols;
             let depth = req.key_dim.div_ceil(r);
@@ -5049,11 +5049,16 @@ mod staged_tests {
             out
         };
 
-        // 1. Vectorized `v4.f32` `RecurrentStep` (BF16 + F32, `Dv=64, Dk=64`, PerKeyDim delta + skip
-        //    + active mask): aligned `LDG.E.128`/`STG.E.128` matches unaligned (`+4B` state, `+2B`
-        //    BF16 v/out) bit-for-bit and matches independent float64 reference.
-        for io_dt in [ReductionIoDType::Bf16, ReductionIoDType::F32] {
-            let (batch, heads, dk, dv) = (2usize, 2usize, 64usize, 64usize);
+        // 1. `RecurrentStep` (BF16 + F32 `Dv=64` vectorized `v4.f32`, plus BF16 odd `Dv=65` scalar
+        //    fallback; PerKeyDim delta + skip + active mask): aligned `LDG.E.128`/`STG.E.128` matches
+        //    independent input/output unaligned shifts (`+4B` state_in / `+4B` state_out / `+2B` v /
+        //    `+2B` out) bit-for-bit and matches independent float64 reference.
+        for (io_dt, dv) in [
+            (ReductionIoDType::Bf16, 64usize),
+            (ReductionIoDType::F32, 64usize),
+            (ReductionIoDType::Bf16, 65usize),
+        ] {
+            let (batch, heads, dk) = (2usize, 2usize, 64usize);
             let spec = RecurrenceStepSpec {
                 target_sm: sm,
                 io_dtype: io_dt,
@@ -5078,7 +5083,6 @@ mod staged_tests {
                     uses_pdl: false,
                     requested_chunk_size: 1,
                     requested_value_block: dv as u32,
-                    requested_stages: 1,
                 },
             };
             let k = emit_recurrence_step_ptx_with_facts(spec, facts).unwrap();
@@ -5118,18 +5122,18 @@ mod staged_tests {
             let skip: Vec<f32> = (0..heads).map(|h| 0.2 - 0.35 * (h as f32)).collect();
             let active = vec![1u8, 0u8];
 
-            let run_one = |st_shift: usize, io_shift: usize| {
+            let run_one = |sin_sh: usize, sout_sh: usize, v_sh: usize, o_sh: usize| {
                 let bufs = vec![
                     to_io(&q),
                     to_io(&kv),
-                    prepend(io_shift, &to_io(&v)),
-                    prepend(st_shift, &f32_bytes(&st_in)),
+                    prepend(v_sh, &to_io(&v)),
+                    prepend(sin_sh, &f32_bytes(&st_in)),
                     f32_bytes(&g),
                     f32_bytes(&beta),
                     f32_bytes(&skip),
                     active.clone(),
-                    prepend(io_shift, &vec![0xAAu8; batch * heads * dv * io_dt.element_bytes() as usize]),
-                    prepend(st_shift, &vec![0xAAu8; batch * heads * dk * dv * 4]),
+                    prepend(o_sh, &vec![0xAAu8; batch * heads * dv * io_dt.element_bytes() as usize]),
+                    prepend(sout_sh, &vec![0xAAu8; batch * heads * dk * dv * 4]),
                 ];
                 let res = run_ptx_grid(
                     &k.ptx_text,
@@ -5139,33 +5143,38 @@ mod staged_tests {
                     &[
                         ("p_q", ParamVal::Buf(0)),
                         ("p_k", ParamVal::Buf(1)),
-                        ("p_v", if io_shift > 0 { ParamVal::BufFrom(2, io_shift) } else { ParamVal::Buf(2) }),
-                        ("p_state_in", if st_shift > 0 { ParamVal::BufFrom(3, st_shift) } else { ParamVal::Buf(3) }),
+                        ("p_v", if v_sh > 0 { ParamVal::BufFrom(2, v_sh) } else { ParamVal::Buf(2) }),
+                        ("p_state_in", if sin_sh > 0 { ParamVal::BufFrom(3, sin_sh) } else { ParamVal::Buf(3) }),
                         ("p_g", ParamVal::Buf(4)),
                         ("p_beta", ParamVal::Buf(5)),
                         ("p_skip", ParamVal::Buf(6)),
                         ("p_active", ParamVal::Buf(7)),
-                        ("p_out", if io_shift > 0 { ParamVal::BufFrom(8, io_shift) } else { ParamVal::Buf(8) }),
-                        ("p_state_out", if st_shift > 0 { ParamVal::BufFrom(9, st_shift) } else { ParamVal::Buf(9) }),
+                        ("p_out", if o_sh > 0 { ParamVal::BufFrom(8, o_sh) } else { ParamVal::Buf(8) }),
+                        ("p_state_out", if sout_sh > 0 { ParamVal::BufFrom(9, sout_sh) } else { ParamVal::Buf(9) }),
                         ("p_batch", ParamVal::U32(batch as u32)),
                     ],
                     bufs,
                 );
-                (res.buffers[8][io_shift..].to_vec(), res.buffers[9][st_shift..].to_vec())
+                (res.buffers[8][o_sh..].to_vec(), res.buffers[9][sout_sh..].to_vec())
             };
-            let (out_al, st_al) = run_one(0, 0);
-            let (out_un, st_un) = run_one(4, io_dt.element_bytes() as usize);
-            assert_eq!(out_al, out_un, "{io_dt:?} step v4 aligned vs unaligned out mismatch");
-            assert_eq!(st_al, st_un, "{io_dt:?} step v4 aligned vs unaligned state mismatch");
+            let io_sh = io_dt.element_bytes() as usize;
+            let (out_al, st_al) = run_one(0, 0, 0, 0);
+            if dv.is_multiple_of(4) {
+                for (sin_sh, sout_sh, v_sh, o_sh) in [(4, 0, io_sh, 0), (0, 4, 0, io_sh)] {
+                    let (out_un, st_un) = run_one(sin_sh, sout_sh, v_sh, o_sh);
+                    assert_eq!(out_al, out_un, "{io_dt:?} dv={dv} shifts=({sin_sh},{sout_sh},{v_sh},{o_sh}) out mismatch");
+                    assert_eq!(st_al, st_un, "{io_dt:?} dv={dv} shifts=({sin_sh},{sout_sh},{v_sh},{o_sh}) state mismatch");
+                }
+            }
 
             let got_out = from_io(&out_al);
             let got_st = read_f32s(&st_al);
             let tol = if io_dt == ReductionIoDType::Bf16 { 1.5e-2 } else { 1e-4 };
-            for b in 0..batch {
-                for h in 0..heads {
+            for (b, &act) in active.iter().enumerate() {
+                for (h, &sk) in skip.iter().enumerate() {
                     let bh = b * heads + h;
                     for j in 0..dv {
-                        if active[b] == 0 {
+                        if act == 0 {
                             assert_eq!(got_out[bh * dv + j], 0.0);
                             for i in 0..dk {
                                 let idx = (bh * dk + i) * dv + j;
@@ -5181,13 +5190,13 @@ mod staged_tests {
                             vhat += f64::from(kv[bh * dk + i]) * hd;
                         }
                         let dval = (f64::from(v[bh * dv + j]) - vhat) * f64::from(beta[bh]);
-                        let mut y = f64::from(skip[h]) * f64::from(v[bh * dv + j]);
+                        let mut y = f64::from(sk) * f64::from(v[bh * dv + j]);
                         for i in 0..dk {
                             let hn = h_dec[i] + f64::from(kv[bh * dk + i]) * dval;
                             let idx = (bh * dk + i) * dv + j;
                             assert!(
                                 (f64::from(got_st[idx]) - hn).abs() <= 2e-4 * hn.abs().max(1.0),
-                                "{io_dt:?} st[{idx}] got={} want={hn}",
+                                "{io_dt:?} dv={dv} st[{idx}] got={} want={hn}",
                                 got_st[idx]
                             );
                             y += f64::from(q[bh * dk + i]) * hn;
@@ -5195,7 +5204,7 @@ mod staged_tests {
                         let go = f64::from(got_out[bh * dv + j]);
                         assert!(
                             (go - y).abs() <= tol * y.abs().max(1.0),
-                            "{io_dt:?} out[{bh},{j}] got={go} want={y}"
+                            "{io_dt:?} dv={dv} out[{bh},{j}] got={go} want={y}"
                         );
                     }
                 }
@@ -5203,7 +5212,7 @@ mod staged_tests {
         }
 
         // 2. Vectorized `v4.f32` `RecurrentStepPool` (fork `src=[0,0], dst=[0,1]` + untouched slot 2)
-        //    aligned vs `+4B` unaligned parity.
+        //    aligned vs independent `+4B` input/output shifts parity.
         {
             let (batch, slots, heads, dk, dv) = (2usize, 3usize, 1usize, 16usize, 16usize);
             let spec = RecurrenceStepSpec {
@@ -5230,7 +5239,6 @@ mod staged_tests {
                     uses_pdl: false,
                     requested_chunk_size: 1,
                     requested_value_block: dv as u32,
-                    requested_stages: 1,
                 },
             };
             let k = emit_recurrence_step_pool_ptx_with_facts(spec, facts).unwrap();
@@ -5260,7 +5268,7 @@ mod staged_tests {
             let kv: Vec<f32> = (0..batch * dk).map(|i| rbf16(((i % 5) as f32 - 2.0) * 0.1)).collect();
             let v: Vec<f32> = (0..batch * dv).map(|i| rbf16(((i % 9) as f32 - 4.0) * 0.1)).collect();
             let pool: Vec<f32> = (0..slots * dk * dv).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
-            let run_pool = |shift: usize| {
+            let run_pool = |sin_sh: usize, sout_sh: usize| {
                 let res = run_ptx_grid(
                     &k.ptx_text,
                     [launch.grid()[0], launch.grid()[1]],
@@ -5270,13 +5278,13 @@ mod staged_tests {
                         ("p_q", ParamVal::Buf(0)),
                         ("p_k", ParamVal::Buf(1)),
                         ("p_v", ParamVal::Buf(2)),
-                        ("p_state_in", if shift > 0 { ParamVal::BufFrom(3, shift) } else { ParamVal::Buf(3) }),
+                        ("p_state_in", if sin_sh > 0 { ParamVal::BufFrom(3, sin_sh) } else { ParamVal::Buf(3) }),
                         ("p_src_slots", ParamVal::Buf(4)),
                         ("p_dst_slots", ParamVal::Buf(5)),
                         ("p_g", ParamVal::Buf(6)),
                         ("p_beta", ParamVal::Buf(7)),
                         ("p_out", ParamVal::Buf(8)),
-                        ("p_state_out", if shift > 0 { ParamVal::BufFrom(9, shift) } else { ParamVal::Buf(9) }),
+                        ("p_state_out", if sout_sh > 0 { ParamVal::BufFrom(9, sout_sh) } else { ParamVal::Buf(9) }),
                         ("p_batch", ParamVal::U32(batch as u32)),
                         ("p_num_slots", ParamVal::U32(slots as u32)),
                     ],
@@ -5284,21 +5292,23 @@ mod staged_tests {
                         bf16_bytes(&q),
                         bf16_bytes(&kv),
                         bf16_bytes(&v),
-                        prepend(shift, &f32_bytes(&pool)),
+                        prepend(sin_sh, &f32_bytes(&pool)),
                         s32_bytes(&[0, 0]),
                         s32_bytes(&[0, 1]),
                         f32_bytes(&[-0.2, -0.3]),
                         f32_bytes(&[0.4, 0.6]),
                         vec![0xAAu8; batch * dv * 2],
-                        prepend(shift, &vec![0xAAu8; slots * dk * dv * 4]),
+                        prepend(sout_sh, &vec![0xAAu8; slots * dk * dv * 4]),
                     ],
                 );
-                (res.buffers[8].clone(), res.buffers[9][shift..].to_vec())
+                (res.buffers[8].clone(), res.buffers[9][sout_sh..].to_vec())
             };
-            let (po_al, ps_al) = run_pool(0);
-            let (po_un, ps_un) = run_pool(4);
-            assert_eq!(po_al, po_un, "pool v4 aligned vs unaligned out mismatch");
-            assert_eq!(ps_al, ps_un, "pool v4 aligned vs unaligned state mismatch");
+            let (po_al, ps_al) = run_pool(0, 0);
+            for (sin_sh, sout_sh) in [(4, 0), (0, 4)] {
+                let (po_un, ps_un) = run_pool(sin_sh, sout_sh);
+                assert_eq!(po_al, po_un, "pool v4 shifts=({sin_sh},{sout_sh}) out mismatch");
+                assert_eq!(ps_al, ps_un, "pool v4 shifts=({sin_sh},{sout_sh}) state mismatch");
+            }
             let slot2 = &read_f32s(&ps_al)[2 * dk * dv..];
             assert_eq!(slot2, &pool[2 * dk * dv..], "untouched pool slot 2 must be preserved");
         }
