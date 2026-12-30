@@ -455,6 +455,8 @@ impl Part {
                 debug_assert_eq!(dst_fold.dims, src_fold.dims);
                 debug_assert_eq!(dst_fold.then, src_fold.then);
                 debug_assert_eq!(first_fold_warp, Some(src_fold.joined.is_empty()));
+                debug_assert_eq!(src_fold.next.len(), src_fold.inits.len());
+                debug_assert!(src_fold.joined.is_empty() || src_fold.joined.len() == src_fold.inits.len());
                 for (h, &i) in src_fold.inits.iter().enumerate() {
                     dst_fold.inits[held_map[h]] = id(i);
                 }
@@ -904,6 +906,8 @@ impl Loops {
                 if Self::parts_compatible(&self.parts[i], &self.parts[j])
                     && self.part_shareable(&self.parts[j])
                     && self.parts_share_tensor_load(&self.parts[i], &self.parts[j])
+                    && self.parts[i].check(self).is_ok()
+                    && self.parts[j].check(self).is_ok()
                 {
                     let combined = Part::together(&[&self.parts[i], &self.parts[j]]);
                     let pa = self.simplified_vector_profile(&self.parts[i]);

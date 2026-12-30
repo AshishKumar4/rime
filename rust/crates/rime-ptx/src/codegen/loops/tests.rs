@@ -6609,7 +6609,7 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
             in_place: Vec::new(),
             scalars: Vec::new(),
         };
-        let merged = var_loops.beside(lse_loops, &[0]);
+        let merged = var_loops.clone().beside(lse_loops.clone(), &[0]);
         assert_eq!(merged.parts.len(), 1, "two 2-stage folds sharing x must merge into 1 Part");
         assert_eq!(
             merged.parts[0].fold.as_ref().map(|f| f.stages.as_slice()),
@@ -6635,5 +6635,15 @@ fn chained_multi_stage_fold_caches_one_pass_for_softmax_layernorm_and_variance()
             assert!((f64::from(got_var[r]) - var).abs() <= 1e-4, "merged var r={r}");
             assert!((f64::from(got_lse[r]) - lse).abs() <= 1e-4, "merged lse r={r}");
         }
+        // Malformed 2-stage inputs to `beside` (missing `next` entry or out-of-range `Held`) must
+        // neither panic nor silently repair into `Const(0)` — they remain malformed until `emit`.
+        let mut missing_next = var_loops.clone();
+        missing_next.parts[0].fold.as_mut().unwrap().next.pop();
+        let bad_missing = missing_next.beside(lse_loops.clone(), &[0]);
+        assert!(emit(&bad_missing, TargetSm::Sm90a).is_err(), "missing next in beside must remain malformed");
+        let mut bad_held = var_loops;
+        bad_held.parts[0].nodes.push(Node::Held(9));
+        let bad_oob = bad_held.beside(lse_loops, &[0]);
+        assert!(emit(&bad_oob, TargetSm::Sm90a).is_err(), "out-of-range Held in beside must remain malformed");
     }
 }

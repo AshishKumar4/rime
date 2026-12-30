@@ -1530,9 +1530,10 @@ impl<'a> Body<'a> {
             (needs, loads)
         });
         // Track the first fold stage where each cacheable `(input, canon, axis)` load appears, and
-        // promote any candidate reused by a later fold stage or `then` into `promoted`.
+        // promote any candidate reused by a later fold stage or `then` with its distinct reuse
+        // pass count (`>= 2`).
         let mut seen_candidate: HashMap<(usize, Index, bool), (usize, u64)> = HashMap::new();
-        let mut promoted: HashMap<(usize, Index), (usize, u64)> = HashMap::new();
+        let mut promoted: HashMap<(usize, Index), (usize, u64, u64, usize)> = HashMap::new();
         for (s, (stage_needs, stage_loads)) in stage_plans.iter().enumerate() {
             for &nth in stage_loads {
                 if let Node::Load { input, at } = &part.nodes[nth]
@@ -1544,7 +1545,15 @@ impl<'a> Body<'a> {
                     let axis = stage_needs[nth].axis;
                     if let Some(&(first_s, per_turn)) = seen_candidate.get(&(*input, canon.clone(), axis)) {
                         if first_s < s {
-                            promoted.entry((*input, canon)).or_insert((first_s, per_turn));
+                            promoted
+                                .entry((*input, canon))
+                                .and_modify(|(_, _, reuses, last_s)| {
+                                    if *last_s != s {
+                                        *reuses += 1;
+                                        *last_s = s;
+                                    }
+                                })
+                                .or_insert((first_s, per_turn, 2, s));
                         }
                     } else {
                         let per_turn = self.load_half_regs(nth, stage_needs, cache_lanes);
@@ -1554,13 +1563,22 @@ impl<'a> Body<'a> {
             }
         }
         if let Some((then_needs, then_loads)) = &then_plan {
+            let then_tag = stages.len();
             for &nth in then_loads {
                 if let Node::Load { input, at } = &part.nodes[nth]
                     && !at.depends(&|atom| matches!(atom, Atom::Start(..)))
                 {
                     let canon = canonicalize_flat_index(at, then_first, then_len, &then_map, &flat_extents);
                     if let Some(&(first_s, per_turn)) = seen_candidate.get(&(*input, canon.clone(), then_needs[nth].axis)) {
-                        promoted.entry((*input, canon)).or_insert((first_s, per_turn));
+                        promoted
+                            .entry((*input, canon))
+                            .and_modify(|(_, _, reuses, last_s)| {
+                                if *last_s != then_tag {
+                                    *reuses += 1;
+                                    *last_s = then_tag;
+                                }
+                            })
+                            .or_insert((first_s, per_turn, 2, then_tag));
                     }
                 }
             }
@@ -1568,23 +1586,61 @@ impl<'a> Body<'a> {
         if promoted.is_empty() {
             return None;
         }
-        // Admit cached loads in deterministic `(first_stage, input, cost)` order within `reg_budget`
-        // so earlier-stage primary inputs are always prioritized and extra later-stage loads never
-        // disable Stage-0 caching.
-        let mut ordered: Vec<((usize, Index), usize, u64)> = promoted
+        // Prioritize per-row HBM matrix streams (indices depending on an outer row counter) and
+        // largest total saved HBM bytes over small L1/L2-resident row-broadcast vectors (e.g.
+        // LayerNorm `gamma`), breaking remaining ties deterministically by stage, reg cost, input,
+        // and canonical `Index`.
+        struct Candidate {
+            key: (usize, Index),
+            varies_by_row: bool,
+            saved_bytes: u64,
+            first_s: usize,
+            cost: u64,
+        }
+        let mut ordered: Vec<Candidate> = promoted
             .into_iter()
-            .map(|(key, (first_s, per_turn))| (key, first_s, total_turns.saturating_mul(per_turn)))
+            .map(|(key, (first_s, per_turn, reuses, _))| {
+                let varies_by_row = key.1.depends(&|atom| matches!(atom, Atom::Dim(d) if *d < fold_first));
+                let buf = self.loops.inputs[key.0];
+                let saved_bytes = reuses
+                    .saturating_sub(1)
+                    .saturating_mul(buf.count.saturating_mul(buf.ty.bytes()));
+                Candidate {
+                    key,
+                    varies_by_row,
+                    saved_bytes,
+                    first_s,
+                    cost: total_turns.saturating_mul(per_turn),
+                }
+            })
             .collect();
-        ordered.sort_by(|a, b| (a.1, a.0.0, a.2, &a.0.1).cmp(&(b.1, b.0.0, b.2, &b.0.1)));
+        ordered.sort_by(|a, b| {
+            (
+                std::cmp::Reverse(a.varies_by_row),
+                std::cmp::Reverse(a.saved_bytes),
+                a.first_s,
+                a.cost,
+                a.key.0,
+                &a.key.1,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.varies_by_row),
+                    std::cmp::Reverse(b.saved_bytes),
+                    b.first_s,
+                    b.cost,
+                    b.key.0,
+                    &b.key.1,
+                ))
+        });
         let mut first_stage: HashMap<(usize, Index), usize> = HashMap::new();
         let mut stage_cached_half_regs = vec![0u64; stages.len()];
         let mut cached_half_regs = 0u64;
-        for (key, first_s, cost) in ordered {
-            let next_total = cached_half_regs.saturating_add(cost);
+        for cand in ordered {
+            let next_total = cached_half_regs.saturating_add(cand.cost);
             if next_total.div_ceil(2) <= reg_budget {
                 cached_half_regs = next_total;
-                stage_cached_half_regs[first_s] = stage_cached_half_regs[first_s].saturating_add(cost);
-                first_stage.insert(key, first_s);
+                stage_cached_half_regs[cand.first_s] = stage_cached_half_regs[cand.first_s].saturating_add(cand.cost);
+                first_stage.insert(cand.key, cand.first_s);
             }
         }
         if first_stage.is_empty() {

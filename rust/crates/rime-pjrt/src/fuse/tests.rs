@@ -61,6 +61,16 @@ fn entry(code: &Code) -> (Vec<&str>, Option<&str>, Vec<PtxStmt>) {
 /// `memory`, each tensor at some address of its own: its PTX run as its ABI derives the launch from the tensors it was
 /// compiled for (`eval_launch`), tensor maps among its parameters.
 fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize, usize)], memory: &mut [Vec<u8>]) {
+    let _ = launch_reads(kernel, reads, writes, scratch, memory);
+}
+
+fn launch_reads(
+    kernel: &Launch,
+    reads: &[usize],
+    writes: &[usize],
+    scratch: &[(usize, usize)],
+    memory: &mut [Vec<u8>],
+) -> HashMap<usize, u64> {
     let mut tensors: Vec<usize> = reads.iter().chain(writes).chain(scratch.iter().map(|(tensor, _)| tensor)).copied().collect();
     tensors.sort_unstable();
     tensors.dedup();
@@ -130,6 +140,11 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         assert!(written || memory[*tensor] == bytes, "{} writes what it reads", code.symbol);
         memory[*tensor] = bytes;
     }
+    tensors
+        .iter()
+        .enumerate()
+        .map(|(buf_idx, &tensor)| (tensor, after.buffer_read_bytes.get(&buf_idx).copied().unwrap_or(0)))
+        .collect()
 }
 
 /// A kernel that cannot be launched here, and why.
@@ -14219,6 +14234,18 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     }
 
     // 5. Chained multi-stage warp-shared folds (`Fold::stages`):
+    let single_launch_reads = |compiled: &Compiled| -> HashMap<usize, u64> {
+        let step = compiled
+            .steps
+            .iter()
+            .find(|s| matches!(s.action, Action::Launch(_)))
+            .expect("single loops launch");
+        let Action::Launch(kernel) = &step.action else {
+            unreachable!();
+        };
+        let mut mem: Vec<Vec<u8>> = compiled.tensors.iter().map(|t| vec![0u8; t.shape.bytes()]).collect();
+        launch_reads(kernel, &step.reads, &step.writes, &[], &mut mem)
+    };
     let fold_summaries = |frame: &Frame| -> Vec<(usize, Vec<usize>)> {
         frame
             .work
@@ -14350,6 +14377,22 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         assert_eq!(launch_names(&c_lnb), vec!["loops"]);
         assert_eq!(c_lnb.workspace, 0);
         near(&f_lnb, &w_lnb, &c_lnb);
+        let lnb_reads = single_launch_reads(&c_lnb);
+        assert_eq!(
+            lnb_reads[&c_lnb.inputs[0]],
+            rows * cols * 4,
+            "LayerNorm bwd must read per-row dy matrix 1x from HBM"
+        );
+        assert_eq!(
+            lnb_reads[&c_lnb.inputs[1]],
+            rows * cols * 4,
+            "LayerNorm bwd must read per-row x matrix 1x from HBM (not evicted by broadcast gamma)"
+        );
+        assert_eq!(
+            lnb_reads[&c_lnb.inputs[4]],
+            2 * rows * cols * 4,
+            "row-broadcast gamma must yield FoldCache slot to per-row dy and x matrices"
+        );
     }
 
     //    (e) Masked Softmax (`max(x)` -> `sum(exp(x - max) * mask)` -> `exp(x - max) * mask / sum`):
@@ -14378,5 +14421,8 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         assert_eq!(launch_names(&c_ms), vec!["loops"]);
         assert_eq!(c_ms.workspace, 0);
         near(&f_ms, &w_ms, &c_ms);
+        let ms_reads = single_launch_reads(&c_ms);
+        assert_eq!(ms_reads[&c_ms.inputs[0]], rows * cols * 4, "masked Softmax must read x 1x from HBM");
+        assert_eq!(ms_reads[&c_ms.inputs[1]], rows * cols * 4, "masked Softmax must read mask 1x from HBM");
     }
 }
