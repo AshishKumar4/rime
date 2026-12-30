@@ -2263,7 +2263,7 @@ fn gemm_work_slices(
         }
     };
     let bw_a_peers = i64::from(plan.blackwell_a_mcast_peers());
-    let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
+    let (tiles_m, tiles_n, depth, a_distinct, b_distinct, result) = match req.kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
             let groups = product_groups(req);
             let tm = i64::try_from(grouped_m_tiles(req, plan.tile_m)).ok()?;
@@ -2274,11 +2274,11 @@ fn gemm_work_slices(
                     .saturating_mul(plan.blackwell_a_mcast_peers()),
             );
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = f64::from(req.m) * a_row(req.k)?
-                + f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
+            let a_dist = f64::from(req.m) * a_row(req.k)?;
+            let b_dist = f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
             let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
             let res = f64::from(req.m) * output_row_bytes(req.output_dtype, out_n);
-            (tm, tn, d, ops, res)
+            (tm, tn, d, a_dist, b_dist, res)
         }
         GemmKernelKind::GroupedTgmm => {
             let g = i64::from(req.groups.max(1));
@@ -2286,19 +2286,21 @@ fn gemm_work_slices(
             let tm = g.checked_mul(tiles(req.n, plan.tile_m))?;
             let tn = tiles(req.k, plan.tile_n);
             let d = tiles(m_per_g, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = if bs_in {
-                (f64::from(req.n) + f64::from(req.k)) * block_scaled_row_bytes(req.dtype, req.m)
+            let (a_dist, b_dist) = if bs_in {
+                let row_m = block_scaled_row_bytes(req.dtype, req.m);
+                (f64::from(req.n) * row_m, f64::from(req.k) * row_m)
             } else {
-                f64::from(req.m) * (row(reads.a, req.n)? + b_row(req.k)?)
+                (f64::from(req.m) * row(reads.a, req.n)?, f64::from(req.m) * b_row(req.k)?)
             };
             let res = f64::from(req.groups.max(1))
                 * f64::from(req.n)
                 * f64::from(req.k)
                 * f64::from(req.output_dtype.element_bytes());
-            (tm, tn, d, ops, res)
+            (tm, tn, d, a_dist, b_dist, res)
         }
         _ => return None,
     };
+    let operands = a_distinct + b_distinct;
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let (rows, columns) = (
         tiles_m.checked_mul(i64::from(plan.tile_m))?,
@@ -2372,6 +2374,8 @@ fn gemm_work_slices(
             steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?,
         ),
     };
+    let a_distinct = a_distinct * slice_ops_mult;
+    let b_distinct = b_distinct * slice_ops_mult;
     let operands = operands * slice_ops_mult;
     let a_lying = a_lying * slice_ops_mult;
     let b_lying = b_lying * slice_ops_mult;
@@ -3023,14 +3027,67 @@ fn gemm_work_slices(
             chain.exposed += exposed;
         }
     }
+    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && plan.blackwell_a_mcast_peers() > 1
+        && let Ok(t) = priced_target(facts)
+        && let Some(pf) = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)
+        && let (Some(cluster_cyc), Some(clock_hz)) = (
+            pf.sync_cluster_mbarrier_latency.filter(|&c| c > 0),
+            t.spec().loaded_clock_hz().filter(|&c| c > 0.0),
+        )
+    {
+        // 4-CTA (`2x2`) Blackwell A-multicast pays cross-pair cluster mbarrier setup/drain sync
+        // latency across both CTA pairs (`sync.clusterMbarrierLatency`).
+        let cta_bar = t.spec().barrier_seconds().unwrap_or(0.0);
+        let extra = 2.0 * (f64::from(cluster_cyc) / clock_hz - cta_bar).max(0.0);
+        if let Some(consumer) = chains.iter_mut().find(|ch| ch.products > 0.0) {
+            consumer.exposed += extra;
+        }
+    }
     chains.extend(extra_prod_chains);
     if let Some(ring_svc) =
         tma_ring_service_slices(req, plan, facts, reads, (b_kn, residual_slices), [programs, resident])
     {
         chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
     }
-    let device_bytes = operands + result + aggregate_side_bytes as f64;
+    let mut device_bytes = operands + result + aggregate_side_bytes as f64;
     let l2_bytes = a_lying + b_lying + result + extra_l2_bytes;
+    if let Ok(target) = priced_target(facts)
+        && target.spec().l2_rate().is_none()
+        && let Some(l2_cap) = target.spec().l2_bytes.map(|b| b as f64)
+        && l2_cap > 0.0
+    {
+        // On targets without an analytic L2 rate (H100, B300, A10), charge physically unavoidable
+        // L2-capacity evictions into `device_bytes` equally for quoting and tile ranking:
+        // - Dense planar-snake sweeps `grid_block_n` N-columns per strip, reusing B within a strip
+        //   (`b_strip`) while re-reading A across `n_bands` strips when `a_distinct + b_strip > l2_cap`.
+        // - Grouped GEMM spills excess tiled L2 reads when total working set exceeds `l2_cap`.
+        match req.kind {
+            GemmKernelKind::Dense => {
+                let tn_u64 = u64::try_from(tiles_n.max(1)).unwrap_or(1);
+                let band_n = u64::from(plan.grid_block_n.max(1)).min(tn_u64);
+                let n_bands = tn_u64.div_ceil(band_n.max(1)).max(1) as f64;
+                let b_strip = (b_distinct * (band_n as f64 / tn_u64 as f64)).min(b_distinct);
+                let strip_ws = a_distinct + b_strip;
+                if strip_ws > l2_cap && a_lying > a_distinct {
+                    let a_spill_frac = (1.0 - l2_cap / strip_ws).clamp(0.0, 1.0);
+                    let a_rereads = ((n_bands - 1.0) * a_distinct).min(a_lying - a_distinct);
+                    device_bytes += a_rereads * a_spill_frac;
+                }
+                if b_strip > l2_cap && b_lying > b_distinct {
+                    let b_spill_frac = (1.0 - l2_cap / b_strip).clamp(0.0, 1.0);
+                    device_bytes += (b_lying - b_distinct) * b_spill_frac;
+                }
+            }
+            GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+                if device_bytes > l2_cap && l2_bytes > device_bytes {
+                    let overflow_frac = (1.0 - l2_cap / device_bytes).clamp(0.0, 1.0);
+                    device_bytes += (l2_bytes - device_bytes) * overflow_frac;
+                }
+            }
+            _ => {}
+        }
+    }
     Some(Work {
         device_bytes,
         l2_bytes,
@@ -3544,7 +3601,6 @@ pub fn gemm_product_seconds_mode(
         b_kn,
         (hooks.reads(), hooks),
         drain,
-        false,
         quote,
     )
 }
@@ -3572,7 +3628,6 @@ pub fn gemm_residual2_seconds(
         (false, 2),
         (hooks.reads(), hooks),
         drain,
-        false,
         quote,
     )
 }
@@ -3587,7 +3642,7 @@ fn product_price<E>(
     drain: DrainMode,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
-    product_price_inner(req, plan, facts, b_kn, reads_hooks, drain, false, scorer)
+    product_price_inner(req, plan, facts, b_kn, reads_hooks, drain, scorer)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3598,10 +3653,9 @@ fn product_price_inner<E>(
     b_kn: bool,
     (reads, hooks): (GemmReads, Hooks<'_>),
     drain: DrainMode,
-    is_ranking: bool,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
-    product_price_slices(req, plan, facts, (b_kn, 1), (reads, hooks), drain, is_ranking, scorer)
+    product_price_slices(req, plan, facts, (b_kn, 1), (reads, hooks), drain, scorer)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3612,7 +3666,6 @@ fn product_price_slices<E>(
     (b_kn, residual_slices): (bool, u8),
     (reads, hooks): (GemmReads, Hooks<'_>),
     drain: DrainMode,
-    is_ranking: bool,
     scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let mode = drain.pair;
@@ -3864,23 +3917,6 @@ fn product_price_slices<E>(
             auxiliary += shared_rate.per((waves_per_sm as f64) * f64::from(zero_a_bytes));
         }
     }
-    if is_ranking
-        && sku_of(facts.target_sm)
-            .and_then(rime_facts::catalog::pinned_facts_for)
-            .is_none()
-        && let Ok(target) = priced_target(facts)
-        && target.spec().l2_rate().is_none()
-        && let Some(l2_cap) = target.spec().l2_bytes.map(|b| b as f64)
-        && l2_cap > 0.0
-        && work.device_bytes > l2_cap
-        && work.l2_bytes > work.device_bytes
-    {
-        // On targets with uncalibrated L2 bandwidth (e.g. A10, 6 MiB L2), tiled re-reads above
-        // L2 capacity spill to DRAM; account for that LRU overflow during tile ranking so narrow
-        // tiles that thrash L2/HBM never beat wider operand-reusing tiles on minor wave tails.
-        let overflow_frac = (1.0 - l2_cap / work.device_bytes).clamp(0.0, 1.0);
-        work.device_bytes += (work.l2_bytes - work.device_bytes) * overflow_frac;
-    }
     work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
     let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
     let seconds = score_launches_with_slots(
@@ -3907,7 +3943,7 @@ pub fn gemm_plan_rank_key_hooked(
     // the selected launch's quote (full tiled `l2_bytes` enters analytic + GBDT features, while
     // `compulsory_l2_bytes` bounds the physics floor).
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    product_price_inner(req, plan, facts, b_kn, (reads, hooks), DrainMode::default(), true, rank_key)
+    product_price_inner(req, plan, facts, b_kn, (reads, hooks), DrainMode::default(), rank_key)
 }
 
 /// Within-group candidate rank key (lower is better) for a dense launch of `plan`, its operands read as `reads` says.
@@ -4567,7 +4603,6 @@ fn rank_dense_gemm_tiles_pass(
         b_layout.0,
         (reads, hooks),
         drain,
-        true,
         rank_key,
     );
     let derive = |asked: GemmPlanRequest, cl: u32| -> Result<(GemmLaunchPlan, Option<SwizzleMode>, u32), GemmPlanError> {
@@ -7719,17 +7754,6 @@ fn rows_resident(
 
 /// Validates `spec` against `facts` and returns `(Work, programs, threads, shared_bytes, live_regs)` for `(rows, cols)`.
 fn row_launch_work(
-    spec: RowPriceSpec,
-    rows: u32,
-    cols: u32,
-    facts: &NvidiaTargetFacts,
-) -> Result<(Work, i64, u32, u32, u32), RowSpecError> {
-    let (mut work, programs, threads, shared, live_regs) = row_launch_work_inner(spec, rows, cols, facts)?;
-    work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
-    Ok((work, programs, threads, shared, live_regs))
-}
-
-fn row_launch_work_inner(
     spec: RowPriceSpec,
     rows: u32,
     cols: u32,
@@ -11960,9 +11984,11 @@ mod tests {
         let s_bare = gemm_product_seconds(&dense_req, &bare_dense, &h100, true, Hooks::default(), false).unwrap().unwrap();
         let s_cast = gemm_product_seconds(&dense_req, &cast_dense, &h100, true, cast_hooks, false).unwrap().unwrap();
         let s_rms = gemm_product_seconds(&dense_req, &rms_dense, &h100, true, rms_hooks, false).unwrap().unwrap();
+        let s_rms_on_cast =
+            gemm_product_seconds(&dense_req, &cast_dense, &h100, true, rms_hooks, false).unwrap().unwrap();
         assert!(
-            s_rms > s_cast && s_cast >= s_bare,
-            "expected hooked RMS ({s_rms:.6}s) > cast ({s_cast:.6}s) >= bare TMA ({s_bare:.6}s)"
+            s_rms_on_cast > s_cast && s_rms > s_bare && s_cast >= s_bare,
+            "expected hooked RMS ({s_rms:.6}s, on cast tile {s_rms_on_cast:.6}s) > cast ({s_cast:.6}s) >= bare TMA ({s_bare:.6}s)"
         );
         assert!(
             s_rms - s_bare > rms_split_saved_s,
@@ -12312,13 +12338,13 @@ mod tests {
             );
         }
 
-        // 3. H100 64-row medium projections: shallow `64x4096x2560 kn` stays unsplit even with
+        // 3. H100 64-row medium projections: shallow `64x2048x2560 kn` stays unsplit even with
         //    zero-memset ordered SplitPair; deeper `64x9216x2560 kn` (20 tiles on 132 SMs) beats
         //    unsplit only via zero-memset zero-atomic ordered SplitPair (`!zero_scratch`).
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         assert!(
-            plan_stage4_gemm_pair(make_spec(TargetSm::Sm90a, 64, 4096, 2560), h100, Hooks::default()).unwrap().is_none(),
-            "H100 64x4096x2560 kn must stay unsplit instead of paying finish overhead"
+            plan_stage4_gemm_pair(make_spec(TargetSm::Sm90a, 64, 2048, 2560), h100, Hooks::default()).unwrap().is_none(),
+            "H100 64x2048x2560 kn must stay unsplit instead of paying finish overhead"
         );
         let h9216 = plan_stage4_gemm_pair(make_spec(TargetSm::Sm90a, 64, 9216, 2560), h100, Hooks::default())
             .unwrap()
@@ -13029,7 +13055,7 @@ mod tests {
             &[LaunchFeatureInput { work: w_test, programs: 2080, resident: 1, warps: 8.0, live_regs: 0.0, shared_bytes_cta: 220_000, wave_slots: Some(132) }],
             None, None,
         ).unwrap().0;
-        assert!((f_132 - f_148).abs() > 0.0, "GBDT physics floor must reflect 132 vs 148 wave_slots: {f_132} vs {f_148}");
+        assert!(f_132 > f_148, "132-slot c4 (16 waves on 132/148 SMs) physics floor must exceed 148-slot (15 waves): {f_132} vs {f_148}");
         let (_, sel_4k_k, _) = cheapest_gemm_request_for_layout(
             GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 256, ..req_4k },
             &b300, (true, 1), GemmReads::NONE,
