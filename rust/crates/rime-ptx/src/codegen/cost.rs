@@ -16718,8 +16718,8 @@ mod tests {
             .unwrap();
             assert_eq!(
                 (b300_bf16.tile_m, b300_bf16.tile_n, b300_bf16.tile_k, b300_bf16.stages),
-                (64, 128, 64, 9),
-                "B300 gathered BF16 128-expert bank must keep deep 9-stage (64,128,64) ring"
+                (64, 256, 64, 5),
+                "B300 gathered BF16 128-expert bank with B128 cp.async A-copy must pick 5-stage (64,256,64) to halve gathered A traffic"
             );
             let h100_mx = plan_grouped_gmm_called(
                 GroupedGemmSpec {

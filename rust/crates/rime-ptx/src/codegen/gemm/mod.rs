@@ -21249,7 +21249,7 @@ mod tests {
                 },
                 ..pair_spec
             };
-            let res_pair = emit_stage4_gemm_pair(res_spec, b300, Hooks::default())
+            let res_pair = emit_stage4_gemm_pair_for(res_spec, b300, Hooks::default(), true)
                 .unwrap()
                 .expect("residual partial pair");
             assert!(
