@@ -3582,7 +3582,7 @@ pub fn emit_scaled_query_adjoint(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ]);
     if by_threads {
-        reg_decls.extend(gram::registers());
+        reg_decls.extend(gram::registers(false));
     } else if eb == 2 {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_gram", c / 4));
     }
@@ -4935,9 +4935,22 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     //    - `PerHead`/`None`: pack causal decayed `dS[C, C]` into `smem_ds` (16-bit) and execute
     //      tensor-core `dQ += dS @ K_c` and `dK += dS^T @ Q_c`!
     //    - `PerKeyDim` (KDA): exact FP32 relative-exponent accumulation with zero `exp2(-g)` overflow!
+    let hopper_wgmma_gram = family == NvidiaIsaFamily::HopperWgmmaTma
+        && req.dtype == MmaDType::Bf16
+        && req.decay == DecayKind::PerKeyDim
+        && dk == CHUNK
+        && vq >= 128
+        && core_matrix
+        && !prefetch
+        && !matches!(spec.readout, ChunkReadout::Apart { .. });
     if matches!(req.decay, DecayKind::PerKeyDim) {
         let keys = gram::Gradient::Readout { width: dk };
-        gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys);
+        let hopper_offdiag = hopper_wgmma_gram.then_some(gram::HopperOffDiag {
+            ds16_off: sa_off + 8192,
+            scratch_off: sb_off + 8192,
+            col_off: 0,
+        });
+        gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys, hopper_offdiag);
         body.push("bar.sync 0;".into());
     } else {
         // For 16-bit `step_decay` (both unstriped and striped), evaluate full-head intra-chunk
@@ -5143,7 +5156,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
     if req.decay == DecayKind::PerKeyDim {
-        reg_decls.extend(gram::registers());
+        reg_decls.extend(gram::registers(hopper_wgmma_gram));
     } else {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
