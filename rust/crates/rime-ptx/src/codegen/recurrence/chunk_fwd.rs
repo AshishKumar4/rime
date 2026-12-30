@@ -8427,6 +8427,7 @@ mod tests {
         let cases = [
             ("sm90_bf16_gated_fast_t70", TargetSm::Sm90a, ReductionIoDType::Bf16, 64usize, 64usize, 70usize, false, false, true, false, ChunkReadout::After, true),
             ("sm103_f16_gated_acc_packed", TargetSm::Sm103a, ReductionIoDType::F16, 48, 32, 70, true, true, true, true, ChunkReadout::Before, true),
+            ("sm86_bf16_sync_score_t70", TargetSm::Sm86, ReductionIoDType::Bf16, 32, 32, 70, false, false, true, false, ChunkReadout::After, true),
             ("sm86_bf16_striped_dk256", TargetSm::Sm86, ReductionIoDType::Bf16, 256, 64, 64, false, true, false, false, ChunkReadout::After, false),
         ];
         for (label, sm, io, dk, dv, t, packed, accurate, score_tape, wide, readout, step_decay) in cases {
