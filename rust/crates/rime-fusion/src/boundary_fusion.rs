@@ -1028,7 +1028,7 @@ impl SwigluQuantFusion {
         let (planned, mode) = plan_gemm_launch(target, req, launch_opts, hooks)?;
         gemm_product_seconds_mode(
             &req, planned.launch_plan.as_ref()?, &target, self.fused_b_kn, hooks,
-            launch_opts.epilogue_scales.has_b_column_scales, mode,
+            launch_opts.epilogue_scales, mode,
         )
         .ok()
     }
@@ -1054,7 +1054,8 @@ impl SwigluQuantFusion {
             };
             let (planned, mode) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
             gemm_product_seconds_mode(
-                &bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(), false, mode,
+                &bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(),
+                GemmEpilogueScales::default(), mode,
             )
             .ok()?
         };

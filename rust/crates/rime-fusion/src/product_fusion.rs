@@ -2363,10 +2363,12 @@ fn try_fuse_matmul_inner(
             let bare_req = GemmPlanRequest { output_dtype, ..base_req };
             let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, bare_mode)| {
                 let fused_s = gemm_product_seconds_mode(
-                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks, false, fused_mode,
+                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks,
+                    GemmEpilogueScales::default(), fused_mode,
                 ).ok()??;
                 let bare_s = gemm_product_seconds_mode(
-                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(), false, bare_mode,
+                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(),
+                    GemmEpilogueScales::default(), bare_mode,
                 ).ok()??;
                 Some((fused_s - bare_s) - unfused_extra_s)
             });
@@ -3516,7 +3518,7 @@ fn quote_existing_gemm(
         target,
         opts.b_kn,
         hooks,
-        opts.epilogue_scales.has_b_column_scales,
+        opts.epilogue_scales,
         mode,
     )
     .ok()?

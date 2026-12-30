@@ -400,19 +400,37 @@ impl PairMode {
 }
 
 /// Epilogue drain mode carried across tile ranking, cache keys, and quotes so Blackwell TMA vs
-/// LSU drain pricing matches `persistent::blackwell_smem_epilogue` exactly.
+/// LSU drain pricing and `mma.sync` coalesced SMEM reduction pricing match emission exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) struct DrainMode {
     pub(crate) elem_ops: bool,
     pub(crate) pair: PairMode,
     pub(crate) inline_stores: bool,
     pub(crate) has_b_col_scales: bool,
+    pub(crate) has_input_scales: bool,
     pub(crate) blocks_was_a_vec16: bool,
 }
 
 impl DrainMode {
     pub(crate) const fn is_pair(self) -> bool {
         self.pair.is_pair()
+    }
+
+    pub(crate) fn from_epilogue(
+        scales: crate::codegen::gemm::GemmEpilogueScales,
+        hooks: Hooks<'_>,
+        pair: PairMode,
+    ) -> Self {
+        let whole = !pair.is_pair();
+        Self {
+            elem_ops: whole && (scales.has_b_column_scales || hooks.epilogue.is_some()),
+            pair,
+            inline_stores: whole && hooks.epilogue_has_inline_stores(),
+            has_b_col_scales: whole && scales.has_b_column_scales,
+            has_input_scales: whole && scales.has_input_scales(),
+            blocks_was_a_vec16: whole
+                && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
+        }
     }
 }
 
@@ -3500,22 +3518,30 @@ pub fn gemm_product_seconds(
     hooks: Hooks<'_>,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    gemm_product_seconds_for(req, plan, facts, b_kn, hooks, false, pair)
+    gemm_product_seconds_for(
+        req,
+        plan,
+        facts,
+        b_kn,
+        hooks,
+        crate::codegen::gemm::GemmEpilogueScales::default(),
+        pair,
+    )
 }
 
-/// [`gemm_product_seconds`] carrying `has_b_column_scales` so Blackwell epilogue drain pricing
-/// matches `persistent::blackwell_smem_epilogue` on scaled F8E4M3 outputs.
+/// [`gemm_product_seconds`] carrying `epilogue_scales` so Blackwell epilogue drain and `mma.sync`
+/// atomic reduction pricing match emitted PTX on scaled outputs.
 pub fn gemm_product_seconds_for(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
     b_kn: bool,
     hooks: Hooks<'_>,
-    has_b_column_scales: bool,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
     let mode = if pair { PairMode::Atomic } else { PairMode::Whole };
-    gemm_product_seconds_mode(req, plan, facts, b_kn, hooks, has_b_column_scales, mode)
+    gemm_product_seconds_mode(req, plan, facts, b_kn, hooks, epilogue_scales, mode)
 }
 
 /// [`gemm_product_seconds_for`] with an explicit split-K [`PairMode`] (`Whole`, `Atomic`, or `Ordered`).
@@ -3525,17 +3551,10 @@ pub fn gemm_product_seconds_mode(
     facts: &NvidiaTargetFacts,
     b_kn: bool,
     hooks: Hooks<'_>,
-    has_b_column_scales: bool,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
     mode: PairMode,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let drain = DrainMode {
-        elem_ops: !mode.is_pair() && (has_b_column_scales || hooks.epilogue.is_some()),
-        pair: mode,
-        inline_stores: !mode.is_pair() && hooks.epilogue_has_inline_stores(),
-        has_b_col_scales: !mode.is_pair() && has_b_column_scales,
-        blocks_was_a_vec16: !mode.is_pair()
-            && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
-    };
+    let drain = DrainMode::from_epilogue(epilogue_scales, hooks, mode);
     product_price_inner(
         req,
         plan,
@@ -3555,15 +3574,9 @@ pub fn gemm_residual2_seconds(
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
     hooks: Hooks<'_>,
-    has_b_column_scales: bool,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let drain = DrainMode {
-        elem_ops: has_b_column_scales || hooks.epilogue.is_some(),
-        pair: PairMode::Whole,
-        inline_stores: hooks.epilogue_has_inline_stores(),
-        has_b_col_scales: has_b_column_scales,
-        blocks_was_a_vec16: crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
-    };
+    let drain = DrainMode::from_epilogue(epilogue_scales, hooks, PairMode::Whole);
     product_price_slices(
         req,
         plan,
@@ -3819,7 +3832,7 @@ fn product_price_slices<E>(
                     product,
                     *plan,
                     !pair && hooks.epilogue.is_some(),
-                    drain.has_b_col_scales,
+                    drain.has_input_scales,
                     false,
                 )
                 .is_some()
@@ -15107,11 +15120,14 @@ mod tests {
         }
 
         // 2. Ampere `mma.sync` atomic Split-K coalesced SMEM staging (`emit_mma_sync_smem_atomic_reduce_f32`)
-        //    shares eligibility with `cost.rs`: `64x64` (`ep_chunk_n=32`) charges full-sector L2
-        //    (`2*updates - scratch`), zero `partial_reductions`, `2*updates` SMEM staging, and +1
-        //    CTA barrier, whereas scattered fallback (`has_b_col_scales=true` or narrow `64x16`)
-        //    charges `4*updates - scratch` and `partial_reductions > 0`.
+        //    shares `DrainMode::from_epilogue` across ranking and quoting: `64x64` plain (`ep_chunk_n=32`)
+        //    charges full-sector L2 (`2*updates - scratch`), zero `partial_reductions`, `2*updates` SMEM,
+        //    and +1 CTA barrier, whereas tensor-scale-only (`has_ab_tensor_scale`), column-scale-only
+        //    (`has_b_column_scales`), and narrow `64x16` (`None`) charge scattered `4*updates - scratch`
+        //    and `partial_reductions > 0` identically through `DrainMode::from_epilogue` and
+        //    `gemm_product_seconds_mode`.
         {
+            use crate::codegen::gemm::GemmEpilogueScales;
             let a100 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
             let req64 = GemmPlanRequest {
                 kind: GemmKernelKind::Dense,
@@ -15143,53 +15159,66 @@ mod tests {
                 ),
                 Some(32)
             );
-            let mut coal_w = None;
-            product_price(
-                &req64,
-                &plan64,
-                &a100,
-                false,
-                (GemmReads::NONE, Hooks::default()),
-                DrainMode::default(),
-                |_, _, launches, _| -> Result<f64, ()> {
-                    coal_w = Some(launches[0].work.clone());
-                    Ok(0.0)
-                },
-            )
-            .unwrap();
-            let mut scat_w = None;
-            product_price(
-                &req64,
-                &plan64,
-                &a100,
-                false,
-                (GemmReads::NONE, Hooks::default()),
-                DrainMode { elem_ops: true, has_b_col_scales: true, ..DrainMode::default() },
-                |_, _, launches, _| -> Result<f64, ()> {
-                    scat_w = Some(launches[0].work.clone());
-                    Ok(0.0)
-                },
-            )
-            .unwrap();
-            let (cw, sw) = (coal_w.unwrap(), scat_w.unwrap());
+            let price_work = |scales: GemmEpilogueScales| {
+                let mut w = None;
+                let drain = DrainMode::from_epilogue(scales, Hooks::default(), PairMode::Whole);
+                product_price(
+                    &req64,
+                    &plan64,
+                    &a100,
+                    false,
+                    (GemmReads::NONE, Hooks::default()),
+                    drain,
+                    |_, _, launches, _| -> Result<f64, ()> {
+                        w = Some(launches[0].work.clone());
+                        Ok(0.0)
+                    },
+                )
+                .unwrap();
+                w.unwrap()
+            };
+            let plain_sc = GemmEpilogueScales::default();
+            let tensor_sc = GemmEpilogueScales { has_ab_tensor_scale: true, ..plain_sc };
+            let col_sc = GemmEpilogueScales { has_b_column_scales: true, ..plain_sc };
+            // Verify W-as-A `has_b_col_scales` stays false when only tensor scale is set.
+            let tensor_drain = DrainMode::from_epilogue(tensor_sc, Hooks::default(), PairMode::Whole);
+            assert!(!tensor_drain.has_b_col_scales && tensor_drain.has_input_scales);
+
+            let cw = price_work(plain_sc);
             let updates = f64::from(64 * 64 * 4 * 4);
             assert_eq!(cw.partial_reductions, 0.0, "coalesced SMEM atomic split has zero partial sectors");
-            assert!(sw.partial_reductions > 0.0, "scattered fallback must charge partial sectors");
-            assert!(
-                ((sw.l2_bytes - cw.l2_bytes) - 2.0 * updates).abs() < 1e-3,
-                "coalesced L2 delta expected 2*updates={}, got {}",
-                2.0 * updates,
-                sw.l2_bytes - cw.l2_bytes
-            );
-            assert!(
-                ((cw.shared_bytes - sw.shared_bytes) - 2.0 * updates).abs() < 1e-3,
-                "coalesced SMEM delta expected 2*updates={}, got {}",
-                2.0 * updates,
-                cw.shared_bytes - sw.shared_bytes
-            );
-            let c_bars: f64 = cw.chains.iter().map(|c| c.barriers).sum();
-            let s_bars: f64 = sw.chains.iter().map(|c| c.barriers).sum();
-            assert!((c_bars - s_bars - 1.0).abs() < 1e-6, "coalesced drain must add 1 CTA barrier: {c_bars} vs {s_bars}");
+            for (label, sc) in [("tensor_scale", tensor_sc), ("col_scale", col_sc)] {
+                let sw = price_work(sc);
+                assert!(sw.partial_reductions > 0.0, "{label}: scattered fallback must charge partial sectors");
+                assert!(
+                    ((sw.l2_bytes - cw.l2_bytes) - 2.0 * updates).abs() < 1e-3,
+                    "{label}: coalesced L2 delta expected 2*updates={}, got {}",
+                    2.0 * updates,
+                    sw.l2_bytes - cw.l2_bytes
+                );
+                assert!(
+                    ((cw.shared_bytes - sw.shared_bytes) - 2.0 * updates).abs() < 1e-3,
+                    "{label}: coalesced SMEM delta expected 2*updates={}, got {}",
+                    2.0 * updates,
+                    cw.shared_bytes - sw.shared_bytes
+                );
+                let c_bars: f64 = cw.chains.iter().map(|c| c.barriers).sum();
+                let s_bars: f64 = sw.chains.iter().map(|c| c.barriers).sum();
+                assert!(
+                    (c_bars - s_bars - 1.0).abs() < 1e-6,
+                    "{label}: coalesced drain must add 1 CTA barrier: {c_bars} vs {s_bars}"
+                );
+                let q_plain = gemm_product_seconds_mode(
+                    &req64, &plan64, &a100, false, Hooks::default(), plain_sc, PairMode::Whole,
+                ).unwrap().unwrap();
+                let q_sc = gemm_product_seconds_mode(
+                    &req64, &plan64, &a100, false, Hooks::default(), sc, PairMode::Whole,
+                ).unwrap().unwrap();
+                assert!(
+                    (q_plain - q_sc).abs() > 0.0,
+                    "{label}: gemm_product_seconds_mode must distinguish scaled scattered vs plain coalesced ({q_plain} vs {q_sc})"
+                );
+            }
 
             let req16 = GemmPlanRequest { n: 16, requested_tile_n: 16, ..req64 };
             let plan16 = crate::codegen::gemm::plan::derive_gemm_plan(req16, a100).unwrap();

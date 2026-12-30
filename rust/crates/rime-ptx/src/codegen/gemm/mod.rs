@@ -19467,11 +19467,15 @@ mod tests {
             input_tiled_scales: true, round_pre_act: false,
         };
         let p_res2 = plan_stage4_gemm_residual2(big_spec, b300, Hooks::default()).unwrap().launch_plan.unwrap();
-        let t_res2 = crate::codegen::cost::gemm_residual2_seconds(&big_spec.req, &p_res2, &b300, Hooks::default(), false)
+        let t_res2 = crate::codegen::cost::gemm_residual2_seconds(
+            &big_spec.req, &p_res2, &b300, Hooks::default(), GemmEpilogueScales::default(),
+        )
             .unwrap()
             .unwrap();
         let p_1sl = plan_stage4_gemm_with_facts(big_spec, b300).unwrap().launch_plan.unwrap();
-        let t_1sl = crate::codegen::cost::gemm_product_seconds_for(&big_spec.req, &p_1sl, &b300, false, Hooks::default(), false, false)
+        let t_1sl = crate::codegen::cost::gemm_product_seconds_for(
+            &big_spec.req, &p_1sl, &b300, false, Hooks::default(), GemmEpilogueScales::default(), false,
+        )
             .unwrap()
             .unwrap();
         assert!(

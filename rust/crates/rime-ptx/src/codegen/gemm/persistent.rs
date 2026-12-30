@@ -4104,17 +4104,15 @@ fn plan_dense(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
-    let ep_drain = crate::codegen::cost::DrainMode {
-        elem_ops: finish.is_none()
-            && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
-        pair: match finish {
+    let ep_drain = crate::codegen::cost::DrainMode::from_epilogue(
+        spec.epilogue_scales,
+        hooks,
+        match finish {
             None => crate::codegen::cost::PairMode::Whole,
             Some((_, _, false)) => crate::codegen::cost::PairMode::Atomic,
             Some((_, _, true)) => crate::codegen::cost::PairMode::Ordered,
         },
-        inline_stores: finish.is_none() && hooks.epilogue_has_inline_stores(),
-        ..crate::codegen::cost::DrainMode::default()
-    };
+    );
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
         &facts,
@@ -4482,7 +4480,7 @@ fn plan_pair_mode<'a>(
         &facts,
         spec.b_kn,
         hooks,
-        spec.epilogue_scales.has_b_column_scales,
+        spec.epilogue_scales,
         pair_mode,
     )?;
     if let Some(whole_seconds) = direct {
@@ -4626,7 +4624,7 @@ fn plan_pair<'a>(
                         &facts,
                         spec.b_kn,
                         hooks,
-                        spec.epilogue_scales.has_b_column_scales,
+                        spec.epilogue_scales,
                         crate::codegen::cost::PairMode::Whole,
                     )?;
                     Some(s)
@@ -5273,7 +5271,7 @@ fn plan_stage4_gemm_residual2_inner(
                 &plan,
                 &facts,
                 hooks,
-                spec.epilogue_scales.has_b_column_scales,
+                spec.epilogue_scales,
             ) {
                 Ok(Some(s)) if s.is_finite() => s,
                 _ => continue,

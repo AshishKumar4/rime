@@ -4186,13 +4186,11 @@ pub fn plan_grouped_gmm_called(
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        crate::codegen::cost::DrainMode {
-            elem_ops: spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some(),
-            pair: crate::codegen::cost::PairMode::Whole,
-            inline_stores: hooks.epilogue_has_inline_stores(),
-            has_b_col_scales: spec.epilogue_scales.has_b_column_scales,
-            blocks_was_a_vec16: super::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
-        },
+        crate::codegen::cost::DrainMode::from_epilogue(
+            spec.epilogue_scales,
+            hooks,
+            crate::codegen::cost::PairMode::Whole,
+        ),
         None,
         admit_plan,
     )?;
@@ -6589,12 +6587,11 @@ fn plan_grouped_tgmm_internal(
         (false, 1),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        crate::codegen::cost::DrainMode {
-            elem_ops: !is_sums && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some()),
-            pair: crate::codegen::cost::PairMode::Whole,
-            inline_stores: !is_sums && hooks.epilogue_has_inline_stores(),
-            ..crate::codegen::cost::DrainMode::default()
-        },
+        crate::codegen::cost::DrainMode::from_epilogue(
+            if is_sums { GemmEpilogueScales::default() } else { spec.epilogue_scales },
+            if is_sums { Hooks { epilogue: None, ..hooks } } else { hooks },
+            crate::codegen::cost::PairMode::Whole,
+        ),
         None,
         admit_plan,
     )?;
@@ -7180,11 +7177,23 @@ fn plan_tgmm_pair<'a>(
         if let Ok(whole) = plan_grouped_tgmm_internal(spec, facts, hooks, false)
             && let Some(whole_plan) = whole.launch_plan
         {
-            let single = crate::codegen::cost::gemm_product_seconds(
-                &spec.req, &whole_plan, &facts, false, hooks, false,
+            let single = crate::codegen::cost::gemm_product_seconds_mode(
+                &spec.req,
+                &whole_plan,
+                &facts,
+                false,
+                hooks,
+                spec.epilogue_scales,
+                crate::codegen::cost::PairMode::Whole,
             )?;
-            let split = crate::codegen::cost::gemm_product_seconds(
-                &spec.req, &sums_plan, &facts, false, hooks, true,
+            let split = crate::codegen::cost::gemm_product_seconds_mode(
+                &spec.req,
+                &sums_plan,
+                &facts,
+                false,
+                hooks,
+                spec.epilogue_scales,
+                crate::codegen::cost::PairMode::Atomic,
             )?;
             if let (Some(single_s), Some(split_s)) = (single, split)
                 && split_s >= single_s
