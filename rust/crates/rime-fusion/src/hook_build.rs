@@ -1518,9 +1518,6 @@ pub(crate) fn capture_packed_two_part_row_prologue(
     let mut worklist = vec![root_nid];
     let mut slice_leaves: Vec<ValueId> = Vec::new();
     while let Some(nid) = worklist.pop() {
-        if dag_set.len() > 64 {
-            return None;
-        }
         for &op in &graph.node(nid).operands {
             if index.scalar_const(graph, op).is_some() {
                 continue;

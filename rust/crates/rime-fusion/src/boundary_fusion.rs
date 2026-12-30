@@ -2462,20 +2462,13 @@ struct MatchedOutputGate {
     nodes: Vec<NodeId>,
 }
 
-/// Matches exact FP32 gate activation `act(g)` in `sigmoid`, `silu`, `softplus`, or `softplus2`
-/// (`attention/surface.rs` widens the gate operand to FP32, computes `act(g)` in FP32, and multiplies
-/// FP32 `O`; never strips a narrowing cast on `act(g)` itself).
-fn match_gate_activation(
+/// Strips optional per-head `[..., 1] -> [..., Dv]` broadcasts on an FP32 value.
+fn strip_per_head_bcasts(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
-    val: ValueId,
-) -> Option<(&'static str, ValueId, Vec<NodeId>)> {
-    if graph.value_shape(val).dtype != Dtype::F32 {
-        return None;
-    }
-    // Strip optional per-head broadcast `[..., 1] -> [..., Dv]` on the FP32 activation result.
-    let mut cur = val;
+    mut cur: ValueId,
+) -> (ValueId, Vec<NodeId>) {
     let mut bcast_tail = Vec::new();
     while let Some((bid, _)) = index.producer_of(cur) {
         if claimed.contains(&bid) {
@@ -2488,7 +2481,8 @@ fn match_gate_activation(
         let cur_dims = &graph.value_shape(cur).dims;
         let src_dims = &graph.value_shape(src).dims;
         let same_prefix = src_dims.len() == cur_dims.len()
-            && dims.as_slice() == (0..cur_dims.len()).collect::<Vec<_>>().as_slice()
+            && dims.len() == cur_dims.len()
+            && dims.iter().enumerate().all(|(i, &d)| d == i)
             && src_dims[..src_dims.len() - 1] == cur_dims[..cur_dims.len() - 1]
             && src_dims.last() == Some(&1);
         if !same_prefix {
@@ -2496,6 +2490,53 @@ fn match_gate_activation(
         }
         bcast_tail.push(bid);
         cur = src;
+    }
+    (cur, bcast_tail)
+}
+
+/// Matches exact FP32 gate activation `act(g) [* scale]` in `sigmoid`, `silu`, `softplus`, or
+/// `softplus2` (`log2(1 + 2^x)`), preserving the exact `O * (act(G) * scale)` multiply order of
+/// `attention/surface.rs` & `attention/decode.rs`.
+fn match_gate_activation(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    val: ValueId,
+) -> Option<(&'static str, ValueId, Option<f64>, Vec<NodeId>)> {
+    if graph.value_shape(val).dtype != Dtype::F32 {
+        return None;
+    }
+    let (mut cur, mut bcast_outer) = strip_per_head_bcasts(graph, index, claimed, val);
+    let mut output_scale = None;
+    let mut scale_node = None;
+    let mut bcast_inner = Vec::new();
+
+    // Optional scalar `output_scale` multiplying `act(g)` directly before multiplying `O`.
+    if let Some((mid, _)) = index.producer_of(cur)
+        && !claimed.contains(&mid)
+        && matches!(graph.node(mid).op, Op::Binary(BinaryOp::Mul))
+        && graph.node(mid).operands.len() == 2
+    {
+        let mn = graph.node(mid);
+        let pair = if let Some(sc) = index.scalar_const(graph, mn.operands[1]).and_then(|c| c.as_f64()) {
+            Some((mn.operands[0], sc))
+        } else {
+            index
+                .scalar_const(graph, mn.operands[0])
+                .and_then(|c| c.as_f64())
+                .map(|sc| (mn.operands[1], sc))
+        };
+        if let Some((inner, sc)) = pair
+            && sc.is_finite()
+            && graph.value_shape(inner).dtype == Dtype::F32
+            && graph.value_shape(inner).dims == graph.value_shape(cur).dims
+        {
+            output_scale = Some(sc);
+            scale_node = Some(mid);
+            let (stripped, inner_bcasts) = strip_per_head_bcasts(graph, index, claimed, inner);
+            cur = stripped;
+            bcast_inner = inner_bcasts;
+        }
     }
 
     let (act, raw_g, act_nodes) = match_gate_act_core(graph, index, claimed, cur)?;
@@ -2514,9 +2555,14 @@ fn match_gate_activation(
         }
     }
     nodes.extend(act_nodes);
-    bcast_tail.reverse();
-    nodes.extend(bcast_tail);
-    Some((act, g, nodes))
+    bcast_inner.reverse();
+    nodes.extend(bcast_inner);
+    if let Some(mid) = scale_node {
+        nodes.push(mid);
+    }
+    bcast_outer.reverse();
+    nodes.extend(bcast_outer);
+    Some((act, g, output_scale, nodes))
 }
 
 fn match_gate_act_core(
@@ -2548,13 +2594,6 @@ fn match_gate_act_core(
                 sn.push(nid);
                 return Some(("silu", g, sn));
             }
-            // `softplus2(x) = softplus(x) * softplus(x)`
-            if a == b
-                && let Some((g, mut spn)) = match_softplus_val(graph, index, claimed, a)
-            {
-                spn.push(nid);
-                return Some(("softplus2", g, spn));
-            }
             None
         }
         _ => {
@@ -2563,6 +2602,9 @@ fn match_gate_act_core(
             }
             if let Some((g, spn)) = match_softplus_val(graph, index, claimed, val) {
                 return Some(("softplus", g, spn));
+            }
+            if let Some((g, sp2n)) = match_softplus2_val(graph, index, claimed, val) {
+                return Some(("softplus2", g, sp2n));
             }
             None
         }
@@ -2590,6 +2632,41 @@ fn match_softplus_val(
     Some((x, nodes))
 }
 
+/// Matches base-2 softplus `log2(1 + 2^x)` (`attention/surface.rs::GateAct::Softplus2`).
+fn match_softplus2_val(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    val: ValueId,
+) -> Option<(ValueId, Vec<NodeId>)> {
+    let (log2_id, _) = index.producer_of(val)?;
+    if claimed.contains(&log2_id) || !matches!(graph.node(log2_id).op, Op::Unary(UnaryOp::Log2)) {
+        return None;
+    }
+    let sum_v = graph.node(log2_id).operands[0];
+    let (add_id, _) = index.producer_of(sum_v)?;
+    if claimed.contains(&add_id)
+        || !matches!(graph.node(add_id).op, Op::Binary(BinaryOp::Add))
+        || graph.node(add_id).operands.len() != 2
+    {
+        return None;
+    }
+    let add_n = graph.node(add_id);
+    let exp2_v = if index.scalar_const(graph, add_n.operands[0]).and_then(|c| c.as_f64()) == Some(1.0) {
+        add_n.operands[1]
+    } else if index.scalar_const(graph, add_n.operands[1]).and_then(|c| c.as_f64()) == Some(1.0) {
+        add_n.operands[0]
+    } else {
+        return None;
+    };
+    let (exp2_id, _) = index.producer_of(exp2_v)?;
+    if claimed.contains(&exp2_id) || !matches!(graph.node(exp2_id).op, Op::Unary(UnaryOp::Exp2)) {
+        return None;
+    }
+    let x = graph.node(exp2_id).operands[0];
+    Some((x, vec![exp2_id, add_id, log2_id]))
+}
+
 fn match_attention_output_gate(
     graph: &Graph,
     index: &GraphIndex,
@@ -2613,7 +2690,9 @@ fn match_attention_output_gate(
             continue;
         }
         let other = if un.operands[0] == o_val { un.operands[1] } else { un.operands[0] };
-        let Some((act, gate_val, act_nodes)) = match_gate_activation(graph, index, claimed, other) else {
+        let Some((act, gate_val, output_scale, act_nodes)) =
+            match_gate_activation(graph, index, claimed, other)
+        else {
             continue;
         };
         let gate_sh = graph.value_shape(gate_val);
@@ -2625,34 +2704,12 @@ fn match_attention_output_gate(
         if last_g != expected_dims[rank - 1] && last_g != 1 {
             continue;
         }
-        let mut mul_out = un.results[0];
+        let mul_out = un.results[0];
         if graph.value_shape(mul_out).dtype != o_sh.dtype || graph.value_shape(mul_out).dims != expected_dims {
             continue;
         }
         let mut nodes = act_nodes;
         nodes.push(u);
-
-        // Optional scalar `output_scale` right after the gate multiply.
-        let mut output_scale = None;
-        if !index.is_graph_output(mul_out) && index.users_of(mul_out).len() == 1 {
-            let su = index.users_of(mul_out)[0];
-            if !claimed.contains(&su)
-                && matches!(graph.node(su).op, Op::Binary(BinaryOp::Mul))
-                && graph.node(su).operands.len() == 2
-            {
-                let sn = graph.node(su);
-                let sc_op = if sn.operands[0] == mul_out { sn.operands[1] } else { sn.operands[0] };
-                if let Some(sc) = index.scalar_const(graph, sc_op).and_then(|c| c.as_f64())
-                    && sc.is_finite()
-                    && graph.value_shape(sn.results[0]).dtype == o_sh.dtype
-                    && graph.value_shape(sn.results[0]).dims == expected_dims
-                {
-                    output_scale = Some(sc);
-                    mul_out = sn.results[0];
-                    nodes.push(su);
-                }
-            }
-        }
 
         // Walk consumer-first so removing an escaping helper leaves its upstream producers live too.
         let mut region: HashSet<NodeId> = nodes.iter().copied().collect();
@@ -3820,7 +3877,7 @@ fn try_fuse_decode_merge(
     if o_sh.dtype != Dtype::F32 || o_sh.rank() != 3 {
         return None;
     }
-    let [bh, sq, dv] = [o_sh.dims[0], o_sh.dims[1], o_sh.dims[2]];
+    let [bh, sq, _dv] = [o_sh.dims[0], o_sh.dims[1], o_sh.dims[2]];
     let known_heads = match (attr_str(orig_attrs, "sinks"), attr_str(orig_attrs, "initial")) {
         (Some("head"), _) => Some(*graph.value_shape(*node.operands.get(2)?).dims.first()?),
         (Some("query"), _) => Some(*graph.value_shape(*node.operands.get(2)?).dims.get(2)?),
@@ -5493,6 +5550,60 @@ mod tests {
             assert_eq!(plan.replacements.len(), 1, "batched side-free prologue: {plan:?}");
             assert!(attr_str(&plan.replacements[0].attrs, "prologue").is_some());
             assert_eq!(plan.replacements[0].operands[0].value, Some(x));
+        }
+
+        // 4. `softplus2` matches `log2(1 + 2^x)` (NOT `softplus(x)^2`) and `output_scale` matches
+        //    `O * (act(G) * scale)` without reassociating `(O * act(G)) * scale`.
+        {
+            let build_sp = |base2: bool, post_scale: bool, inner_scale: bool| {
+                let mut g = Graph::default();
+                let po = g.add_param(0, Shape::new(Dtype::F32, [8, 1, 4, 64]));
+                let plse = g.add_param(1, Shape::new(Dtype::F32, [8, 1, 4]));
+                let gate = g.add_param(2, Shape::new(Dtype::F32, [8, 1, 64]));
+                let m = g.add_node(
+                    Op::Composite { name: "rime.attention_decode_merge".into(), version: 1, attrs: vec![] },
+                    vec![po, plse],
+                    vec![Shape::new(Dtype::F32, [8, 1, 64]), Shape::new(Dtype::F32, [8, 1])],
+                );
+                let one = g.add_node(Op::Constant(ScalarConst::from_f32(1.0)), vec![], vec![Shape::new(Dtype::F32, [])])[0];
+                let one_b = g.add_node(Op::Broadcast { dims: vec![] }, vec![one], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                let act = if base2 {
+                    let e = g.add_node(Op::Unary(UnaryOp::Exp2), vec![gate], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                    let s = g.add_node(Op::Binary(BinaryOp::Add), vec![one_b, e], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                    g.add_node(Op::Unary(UnaryOp::Log2), vec![s], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0]
+                } else {
+                    let e = g.add_node(Op::Unary(UnaryOp::Exp), vec![gate], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                    let s = g.add_node(Op::Binary(BinaryOp::Add), vec![one_b, e], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                    let sp = g.add_node(Op::Unary(UnaryOp::Log), vec![s], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                    g.add_node(Op::Binary(BinaryOp::Mul), vec![sp, sp], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0]
+                };
+                let sc = g.add_node(Op::Constant(ScalarConst::from_f32(0.5)), vec![], vec![Shape::new(Dtype::F32, [])])[0];
+                let sc_b = g.add_node(Op::Broadcast { dims: vec![] }, vec![sc], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                let factor = if inner_scale {
+                    g.add_node(Op::Binary(BinaryOp::Mul), vec![act, sc_b], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0]
+                } else {
+                    act
+                };
+                let mut out = g.add_node(Op::Binary(BinaryOp::Mul), vec![m[0], factor], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                if post_scale {
+                    out = g.add_node(Op::Binary(BinaryOp::Mul), vec![out, sc_b], vec![Shape::new(Dtype::F32, [8, 1, 64])])[0];
+                }
+                g.outputs = vec![out, m[1]];
+                g
+            };
+            // `O * (log2(1 + 2^g) * 0.5)` -> `gate="softplus2", output_scale=0.5`.
+            let ok = rewrite_graph(&build_sp(true, false, true), b300_facts(), &RewriteOptions::default());
+            assert_eq!(ok.replacements.len(), 1);
+            assert_eq!(attr_str(&ok.replacements[0].attrs, "gate"), Some("softplus2"));
+            assert_eq!(attr_f64(&ok.replacements[0].attrs, "output_scale"), Some(0.5));
+            // `(O * log2(1 + 2^g)) * 0.5` -> fuses gate WITHOUT reassociating `output_scale`.
+            let no_reassoc = rewrite_graph(&build_sp(true, true, false), b300_facts(), &RewriteOptions::default());
+            assert_eq!(no_reassoc.replacements.len(), 1);
+            assert_eq!(attr_str(&no_reassoc.replacements[0].attrs, "gate"), Some("softplus2"));
+            assert_eq!(attr_f64(&no_reassoc.replacements[0].attrs, "output_scale"), None);
+            // `O * (softplus(g)^2)` must NOT match `softplus2`.
+            let sq_sp = rewrite_graph(&build_sp(false, false, false), b300_facts(), &RewriteOptions::default());
+            assert!(sq_sp.replacements.is_empty(), "softplus(x)^2 must not match softplus2: {sq_sp:?}");
         }
     }
 }

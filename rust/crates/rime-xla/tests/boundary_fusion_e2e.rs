@@ -3043,6 +3043,11 @@ fn boundary_fusion_e2e_compiles_dq_dh_cast_decode_merge_and_routed_block_quantiz
         g.outputs = if is_nvfp4 { vec![bq[0], bq[1], bq[2], act] } else { bq };
         let plan = rewrite_graph_admitted(&g, target, &opts).expect("2-part routed block_quantize");
         let [rep] = &plan.replacements[..] else { panic!("is_nvfp4={is_nvfp4}: {plan:?}") };
+        assert_eq!(rep.composite_name, "rime.block_quantize");
+        assert!(rep.attrs.iter().any(|(k, v)| k == "input_parts" && *v == AttrVal::I64(2)));
+        assert_eq!(rep.operands.len(), 2);
+        assert_eq!(rep.operands[0].value, Some(packed));
+        assert_eq!(rep.operands[1].value, Some(rw));
         compile_admitted_replacement(target, rep);
     }
     {

@@ -240,12 +240,6 @@ where
             replacements.push(rep);
         }
     }
-    if options.recognize_patterns {
-        replacements.extend(recognize::recognize_stage(
-            recognize::RecognizeStage::Swiglu,
-            graph, &index, target, options, &safe_admit, &mut claimed,
-        ));
-    }
     if options.fuse_row_hooks {
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
@@ -261,6 +255,14 @@ where
         ) {
             replacements.push(rep);
         }
+    }
+    if options.recognize_patterns {
+        replacements.extend(recognize::recognize_stage(
+            recognize::RecognizeStage::Swiglu,
+            graph, &index, target, options, &safe_admit, &mut claimed,
+        ));
+    }
+    if options.fuse_products || options.fuse_row_hooks {
         let commit_transpose_group =
             |erased: &[(NodeId, ValueId, ValueId)],
              rebinds: &[(NodeId, ValueId, ValueId)],
