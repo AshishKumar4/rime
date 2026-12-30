@@ -374,6 +374,8 @@ impl Drop for Invocation {
 impl Invocation {
     pub fn distributed(&self) -> bool { self.entry.is_some() }
 
+    pub(crate) fn launch_id(&self) -> i32 { self.launch }
+
     fn agree(&mut self, mine: Vec<u8>, ordered: bool) -> Submission {
         let Some((across, entry)) = self.entry.take() else { return Ok((Vec::new(), None)) };
         let group = (0..across.participants.len() as u32).collect();

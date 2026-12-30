@@ -36,7 +36,7 @@ use rime_xla::wire::DeviceTarget;
 
 use crate::client::{
     AliasFulfill, AsyncH2DManager, Backend, Buffer, Client, ControlDependency, CopyRawFuture, Event, Executable, Held,
-    Transfers, is_row_major_contiguous, strided,
+    MetadataValue, Transfers, is_row_major_contiguous, strided,
 };
 use crate::cluster::{Location, Processes, Store};
 use crate::compile::Target;
@@ -497,6 +497,7 @@ struct BufferHandle {
     buffer: Buffer,
     device: *mut PJRT_Device,
     memory: *mut PJRT_Memory,
+    element_type: PJRT_Buffer_Type,
     dims: Vec<i64>,
     minor_to_major: Vec<i64>,
 }
@@ -717,9 +718,23 @@ struct ExecuteContextHandle {
 
 impl BufferHandle {
     fn give_in_memory(buffer: Buffer, device: *mut PJRT_Device, memory: *mut PJRT_Memory) -> *mut PJRT_Buffer {
+        let element_type = buffer.shape().element.code();
         let dims: Vec<i64> = buffer.shape().dims.iter().map(|size| *size as i64).collect();
         let minor_to_major = (0..dims.len() as i64).rev().collect();
-        Box::into_raw(Box::new(Self { buffer, device, memory, dims, minor_to_major })).cast()
+        Box::into_raw(Box::new(Self { buffer, device, memory, element_type, dims, minor_to_major })).cast()
+    }
+
+    fn give_token(buffer: Buffer, (device, memories): (*mut PJRT_Device, [*mut PJRT_Memory; 2])) -> *mut PJRT_Buffer {
+        let memory = memories[buffer.space() as usize];
+        Box::into_raw(Box::new(Self {
+            buffer,
+            device,
+            memory,
+            element_type: PJRT_Buffer_Type_TOKEN,
+            dims: Vec::new(),
+            minor_to_major: Vec::new(),
+        }))
+        .cast()
     }
 
     /// Its handle on `device`, in whichever of `memories` it is in.
@@ -1288,7 +1303,7 @@ unsafe fn parse_error_with_payloads(
 }
 
 /// Decodes a non-OK error inside a void C callback (never panicking on malformed caller inputs).
-unsafe fn callback_error(error_code: PJRT_Error_Code, msg: *const c_char, msg_size: usize) -> Error {
+unsafe fn decode_callback_error(error_code: PJRT_Error_Code, msg: *const c_char, msg_size: usize) -> Error {
     // SAFETY: caller provides `msg` valid for `msg_size` bytes when `msg_size > 0`.
     let code = code(error_code).unwrap_or(Code::Unknown);
     let message = unsafe { text(msg, msg_size) }.unwrap_or_default();
@@ -1310,7 +1325,11 @@ unsafe extern "C" fn copy_raw_future_callback(args: *mut PJRT_Buffer_CopyRawToHo
             }
             let future = *Box::from_raw((*args).callback_data.cast::<CopyRawFuture>());
             if (*args).error_code != PJRT_Error_Code_OK {
-                future.complete(Err(callback_error((*args).error_code, (*args).error_message, (*args).error_message_size)));
+                future.complete(Err(decode_callback_error(
+                    (*args).error_code,
+                    (*args).error_message,
+                    (*args).error_message_size,
+                )));
                 return;
             }
             let size = future.transfer_size();
@@ -1345,7 +1364,11 @@ unsafe extern "C" fn control_dependency_callback(args: *mut PJRT_Buffer_DonateWi
             if (*args).error_code == PJRT_Error_Code_OK {
                 dep.complete(Ok(()));
             } else {
-                dep.complete(Err(callback_error((*args).error_code, (*args).error_message, (*args).error_message_size)));
+                dep.complete(Err(decode_callback_error(
+                    (*args).error_code,
+                    (*args).error_message,
+                    (*args).error_message_size,
+                )));
             }
         }
     }));
@@ -1635,12 +1658,6 @@ functions! {
         )
         .unwrap_or(null_mut());
         let layout = if !device_layout.is_null() { device_layout } else { (*args).shape_layout };
-        let (shape, _) = validate_device_shape(
-            (*args).shape_element_type,
-            (*args).shape_dims,
-            (*args).shape_num_dims,
-            layout,
-        )?;
         let error = parse_error_with_payloads(
             (*args).error_code,
             (*args).error_message,
@@ -1648,8 +1665,22 @@ functions! {
             payload,
             num_payload,
         )?;
-        let buffer = client.client.error_buffer(device, space, shape, error);
-        (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
+        if (*args).shape_element_type == PJRT_Buffer_Type_TOKEN {
+            if (*args).shape_num_dims != 0 || !layout.is_null() {
+                return Err(Error::invalid("token error buffers do not carry dimensions or a layout"));
+            }
+            let buffer = client.client.error_buffer(device, space, Shape::token(), error);
+            (*args).buffer = BufferHandle::give_token(buffer, client.place(device)?);
+        } else {
+            let (shape, _) = validate_device_shape(
+                (*args).shape_element_type,
+                (*args).shape_dims,
+                (*args).shape_num_dims,
+                layout,
+            )?;
+            let buffer = client.client.error_buffer(device, space, shape, error);
+            (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
+        }
     }
 
     fn client_create_alias_buffer(args: PJRT_Client_CreateAliasBuffer_Args) {
@@ -1667,14 +1698,11 @@ functions! {
     }
 
     fn client_fulfill_alias_buffer(args: PJRT_Client_FulfillAliasBuffer_Args) {
+        // Upstream OpenXLA's C API client omits `args.client`, initializing only the callback,
+        // status, and buffer/message fields (`pjrt_c_api_client.cc`). Do not read `args.client`;
+        // `fulfill.fulfill_buffer` validates source client identity against the alias's backend.
         present((*args).fulfill_alias_buffer_cb)?;
         let fulfill = *Box::from_raw((*args).fulfill_alias_buffer_cb.cast::<AliasFulfill>());
-        let client: &ClientHandle = behind((*args).client)?;
-        if !fulfill.is_of(&client.client) {
-            let err = Error::invalid("alias callback belongs to another client");
-            fulfill.fulfill_error(err.clone());
-            return Err(err);
-        }
         if (*args).status_code == PJRT_Error_Code_OK {
             let source: &BufferHandle = behind((*args).buffer)?;
             fulfill.fulfill_buffer(&source.buffer)?;
@@ -1772,13 +1800,29 @@ functions! {
     }
 
     fn async_h2d_add_metadata(args: PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args) {
-        let _: &AsyncH2DHandle = behind((*args).transfer_manager)?;
-        for entry in elements((*args).transfer_metadata, (*args).num_metadata)? {
+        let handle: &AsyncH2DHandle = behind((*args).transfer_manager)?;
+        let raw = elements((*args).transfer_metadata, (*args).num_metadata)?;
+        let mut parsed = Vec::with_capacity(raw.len());
+        for entry in raw {
             if entry.struct_size < PJRT_NamedValue::SIZE {
                 return Err(Error::invalid("a transfer metadata entry is smaller than this PJRT version expects"));
             }
-            let _ = text(entry.name, entry.name_size)?;
+            let key = text(entry.name, entry.name_size)?;
+            let val = match entry.type_ {
+                PJRT_NamedValue_kString => {
+                    MetadataValue::Bytes(elements(entry.value.string_value.cast::<u8>(), entry.value_size)?.to_vec())
+                }
+                PJRT_NamedValue_kInt64 => MetadataValue::Integer(entry.value.int64_value),
+                PJRT_NamedValue_kInt64List => {
+                    MetadataValue::Integers(elements(entry.value.int64_array_value, entry.value_size)?.to_vec())
+                }
+                PJRT_NamedValue_kFloat => MetadataValue::Float(entry.value.float_value),
+                PJRT_NamedValue_kBool => MetadataValue::Bool(entry.value.bool_value),
+                other => return Err(Error::invalid(format!("unknown transfer metadata value type {other}"))),
+            };
+            parsed.push((key, val));
         }
+        handle.manager.add_metadata(parsed);
     }
 
     fn client_view(args: PJRT_Client_CreateViewOfDeviceBuffer_Args) {
@@ -2011,20 +2055,19 @@ functions! {
     }
 
     fn device_poison_execution(args: PJRT_Device_PoisonExecution_Args) {
-        let _: &DeviceHandle = behind((*args).device)?;
+        let device: &DeviceHandle = behind((*args).device)?;
         let payload = field(args, offset_of!(PJRT_Device_PoisonExecution_Args, payload), |a| &a.payload)
             .unwrap_or(null());
         let num_payload = field(args, offset_of!(PJRT_Device_PoisonExecution_Args, num_payload), |a| &a.num_payload)
             .unwrap_or(0);
-        let _ = parse_error_with_payloads(
+        let error = parse_error_with_payloads(
             (*args).error_code,
             (*args).error_message,
             (*args).error_message_size,
             payload,
             num_payload,
         )?;
-        // Executions dispatch eagerly without a deferred launch queue to poison retroactively.
-        (*args).poisoned = false;
+        (*args).poisoned = device.client()?.poison_execution(device.id, (*args).launch_id, error);
     }
 
     fn device_create_async_tracking_event(args: PJRT_Device_CreateAsyncTrackingEvent_Args) {
@@ -2442,7 +2485,7 @@ functions! {
     }
 
     fn buffer_type(args: PJRT_Buffer_ElementType_Args) {
-        (*args).type_ = behind::<_, BufferHandle>((*args).buffer)?.buffer.shape().element.code();
+        (*args).type_ = behind::<_, BufferHandle>((*args).buffer)?.element_type;
     }
 
     fn buffer_dims(args: PJRT_Buffer_Dimensions_Args) {
@@ -2765,22 +2808,13 @@ fn copy(
     Ok(BufferHandle::give(from.buffer.copy_to(device, space)?, place))
 }
 
-/// Adds field `number` to a protocol buffer message: the integers in `values`, one after the other.
-fn packed(message: &mut Vec<u8>, number: u8, values: impl IntoIterator<Item = u64>) {
-    let mut all = Vec::new();
-    values.into_iter().for_each(|value| crate::options::write_varint(&mut all, value));
-    message.push(number << 3 | 2);
-    crate::options::write_varint(message, all.len() as u64);
-    message.append(&mut all);
-}
-
 /// XLA's `DeviceAssignmentProto` for one replica of a partition on each of `devices`.
 fn assignment(devices: &[i64]) -> Vec<u8> {
     let mut message = vec![0x08, 1, 0x10];
     crate::options::write_varint(&mut message, devices.len() as u64);
     for device in devices {
         let mut one = Vec::new();
-        packed(&mut one, 1, [*device as u64]);
+        crate::options::write_packed_varint_field(&mut one, 1, [*device as u64]);
         message.push(0x1a);
         crate::options::write_varint(&mut message, one.len() as u64);
         message.append(&mut one);
@@ -2802,11 +2836,11 @@ fn sharding(split: &Split) -> Vec<u8> {
     // Of the type `OTHER`, which the next two fields explain.
     let mut message = vec![0x08, 3];
     let subgroups = [shares, copies].into_iter().filter(|&n| n > 1);
-    packed(&mut message, 3, split.counts.iter().copied().chain(subgroups));
-    packed(&mut message, 4, devices.into_iter().map(|device| device as u64));
+    crate::options::write_packed_varint_field(&mut message, 3, split.counts.iter().copied().chain(subgroups));
+    crate::options::write_packed_varint_field(&mut message, 4, devices.into_iter().map(|device| device as u64));
     if shares > 1 {
         // Subgroup dimensions in OpSharding order, unreduced then replicated.
-        packed(&mut message, 8, [6].into_iter().chain((copies > 1).then_some(0)));
+        crate::options::write_packed_varint_field(&mut message, 8, [6].into_iter().chain((copies > 1).then_some(0)));
     } else if copies > 1 {
         // The last dimension counts copies.
         message.extend([0x30, 1]);
