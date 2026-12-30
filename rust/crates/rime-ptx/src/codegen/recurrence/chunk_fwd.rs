@@ -3957,6 +3957,21 @@ mod tests {
         keys
     }
 
+    fn run_chunk_test_kernel(
+        kern: &GeneratedKernel,
+        grid: [u32; 3],
+        batch: u32,
+        seq: usize,
+        names: &[&str],
+        bufs: Vec<Vec<u8>>,
+    ) -> Vec<Vec<u8>> {
+        let mut raw: Vec<(&str, ParamVal)> =
+            names.iter().enumerate().map(|(i, &n)| (n, ParamVal::Buf(i))).collect();
+        raw.extend([("p_batch", ParamVal::U32(batch)), ("p_seq", ParamVal::U32(seq as u32))]);
+        let bound = bind_head_tma_params(kern, &raw);
+        run_ptx_grid_3d(&kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes, &bound, bufs).buffers
+    }
+
     fn wu_spec(sm: TargetSm, decay: DecayKind, seq_len: u32, key_dim: u32, value_dim: u32) -> ChunkRecurrenceBwdSpec {
         let req = RecurrencePlanRequest {
             kind: RecurrenceKernelKind::ChunkIntra,
@@ -6845,11 +6860,7 @@ mod tests {
         let dhf: Vec<f32> = (0..ROWS * dk * dv).map(|_| (draw() - 0.5) as f32 * 0.25).collect();
 
         let launch = |kernel: &GeneratedKernel, grid: [u32; 3], names: &[&str], bufs: Vec<Vec<u8>>| {
-            let mut raw: Vec<(&str, ParamVal)> =
-                names.iter().enumerate().map(|(i, &name)| (name, ParamVal::Buf(i))).collect();
-            raw.extend([("p_batch", ParamVal::U32(BATCH as u32)), ("p_seq", ParamVal::U32(t as u32))]);
-            let params = bind_head_tma_params(kernel, &raw);
-            run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, bufs).buffers
+            run_chunk_test_kernel(kernel, grid, BATCH as u32, t, names, bufs)
         };
         let assert_close = |label: &str, got: &[f32], want: &[f32], tol: f32| {
             assert_eq!(got.len(), want.len(), "{label} length");
@@ -7128,7 +7139,7 @@ mod tests {
                         q128.clone(), k128.clone(), v128.clone(), h128.clone(), g128.clone(),
                         vec![0u8; c * 128 * 2], vec![0u8; c * 128 * 2],
                     ];
-                    run_kernel(kern, [1, 1, 1], 1, c, &n, b)
+                    run_chunk_test_kernel(kern, [1, 1, 1], 1, c, &n, b)
                 };
                 let (out90, out103) = (run_o128(&ko90), run_o128(&ko103));
                 assert_close("Dk=Dv=128 Sm103a vs Sm90a cfwd_o O", &read_bf16s(&out103[5]), &read_bf16s(&out90[5]), 6e-3);
@@ -7615,13 +7626,7 @@ mod tests {
             ResetsOnEdges,
         }
 
-        let run_kernel = |kern: &GeneratedKernel, grid: [u32; 3], batch: u32, t: usize, names: &[&str], bufs: Vec<Vec<u8>>| {
-            let mut raw: Vec<(&str, ParamVal)> =
-                names.iter().enumerate().map(|(i, &n)| (n, ParamVal::Buf(i))).collect();
-            raw.extend([("p_batch", ParamVal::U32(batch)), ("p_seq", ParamVal::U32(t as u32))]);
-            let bound = bind_head_tma_params(kern, &raw);
-            run_ptx_grid_3d(&kern.ptx_text, grid, kern.threads_per_block, kern.smem_bytes, &bound, bufs).buffers
-        };
+        let run_kernel = run_chunk_test_kernel;
 
         let cases = [
             ("sm86_f32_decays_near_zero", TargetSm::Sm86, ReductionIoDType::F32, 16usize, 16usize, 70usize, Regime::DecaysNearZero, ChunkReadout::After, false, true),
