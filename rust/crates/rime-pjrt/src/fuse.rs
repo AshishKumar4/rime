@@ -310,6 +310,7 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> 
             | Op::After
             | Op::Send { .. }
             | Op::Recv { .. }
+            | Op::CustomCall(_)
             // Others stand for these here (`composed::for_kernels`).
             | Op::Order(_)
             | Op::Sort { .. }

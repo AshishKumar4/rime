@@ -407,6 +407,7 @@ const BLOCK_QUANTIZE_ATTRS: &[AttrSpec] = &[
     opt_str_none("kept_dtype", IO_DTYPE_NAMES),
     opt_u32("scale_group_blocks", 1),
     opt_i64_list("slices"),
+    opt_bool("slice_planes", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
@@ -655,6 +656,7 @@ macro_rules! gemm_attrs {
 const GEMM_DENSE_ATTRS: &[AttrSpec] = gemm_attrs!(
     opt_u32("requested_splits", 0),
     opt_f64_none("out_tensor_scale"),
+    opt_bool("deterministic", false),
     opt_bool("explicit", false),
 );
 

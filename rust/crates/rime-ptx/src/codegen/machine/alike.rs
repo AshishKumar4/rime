@@ -211,7 +211,7 @@ fn width(op: ScalarOp, srcs: &[u32], stays: &dyn Fn(u32) -> bool) -> Option<u32>
         MovB32 | MovS32 | MovU32 | AddU32 | SubU32 | SelpB32 | SelpU32 | CvtU32U64 => Some(32),
         MovB64 | MovU64 | AddU64 | SubU64 | SelpB64 | CvtU64U32 | CvtaGlobalU64 => Some(64),
         MulLoU32 | MadLoU32 if one_moves() => Some(32),
-        MulLoU64 | MadLoU64 | MulWideU32 if one_moves() => Some(64),
+        MulLoU64 | MadLoU64 | MulWideU32 | MadWideU32 if one_moves() => Some(64),
         ShlB32 if stays(srcs[1]) => Some(32),
         ShlB64 if stays(srcs[1]) => Some(64),
         _ => None,
@@ -606,7 +606,7 @@ impl Machine<'_> {
         guarded
             && match op {
                 ShlB32 | ShlB64 => !made(srcs[0]) || none(srcs[1]),
-                MulLoU32 | MadLoU32 | MulLoU64 | MadLoU64 | MulWideU32 => {
+                MulLoU32 | MadLoU32 | MulLoU64 | MadLoU64 | MulWideU32 | MadWideU32 => {
                     !pair.iter().any(|src| made(*src)) || pair.iter().filter(|src| !made(**src)).all(|src| none(*src))
                 }
                 SelpB32 | SelpU32 | SelpB64 => srcs.get(2).is_none_or(|pred| truth(*pred)),

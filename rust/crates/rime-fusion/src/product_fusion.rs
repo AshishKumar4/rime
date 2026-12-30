@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::{gemm_product_seconds, gemm_product_seconds_for};
+use rime_ptx::codegen::cost::{PairMode, gemm_product_seconds_mode};
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called, plan_grouped_tgmm_called,
@@ -21,7 +21,7 @@ use rime_ptx::codegen::gemm::grouped::{
 };
 use rime_ptx::codegen::gemm::hooked::{Hooks, Packing, Read, Stored, multiplied_as};
 use rime_ptx::codegen::gemm::persistent::{
-    SplitPair, Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair,
+    SplitPair, Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair_for,
 };
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -62,6 +62,7 @@ pub(crate) struct GemmControls {
     pub(crate) requested_stages: u32,
     pub(crate) requested_splits: u32,
     pub(crate) explicit: bool,
+    pub(crate) deterministic: bool,
 }
 
 impl GemmControls {
@@ -72,7 +73,7 @@ impl GemmControls {
         key: &str,
         val: &AttrVal,
         allow_splits: bool,
-        allow_explicit: bool,
+        allow_dense_only: bool,
     ) -> Option<bool> {
         let req_u32 = |v: &AttrVal| -> Option<u32> {
             let AttrVal::I64(x) = v else { return None };
@@ -100,9 +101,13 @@ impl GemmControls {
             "requested_tile_k" => self.requested_tile_k = req_u32(val)?,
             "requested_stages" => self.requested_stages = req_u32(val)?,
             "requested_splits" if allow_splits => self.requested_splits = req_u32(val)?,
-            "explicit" if allow_explicit => {
+            "explicit" if allow_dense_only => {
                 let AttrVal::Bool(b) = val else { return None };
                 self.explicit = *b;
+            }
+            "deterministic" if allow_dense_only => {
+                let AttrVal::Bool(b) = val else { return None };
+                self.deterministic = *b;
             }
             _ => return Some(false),
         }
@@ -156,6 +161,9 @@ impl GemmControls {
         if !grouped && self.explicit {
             attrs.push(("explicit".to_owned(), AttrVal::Bool(true)));
         }
+        if !grouped && self.deterministic {
+            attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+        }
         if self.uses_pdl {
             attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
         }
@@ -193,6 +201,7 @@ impl Default for GemmControls {
             requested_stages: 0,
             requested_splits: 0,
             explicit: false,
+            deterministic: false,
         }
     }
 }
@@ -536,7 +545,7 @@ pub fn fuse_products(
             out.push(rep);
             continue;
         }
-        let (mut mm, require_hook) = match &node.op {
+        let (mm, require_hook) = match &node.op {
             Op::Dot(dims) => match match_dense_matmul(graph, node.id, dims) {
                 Some(mm) => (mm, false),
                 None => continue,
@@ -586,11 +595,6 @@ pub fn fuse_products(
             }
             _ => continue,
         };
-        // Where runs are to agree, a dense product sums its depth in one part; one that asks for more stays as it is.
-        if options.deterministic && mm.grouped.is_none() {
-            let Some(splits) = deterministic_splits(mm.controls.requested_splits) else { continue };
-            mm.controls.requested_splits = splits;
-        }
         if let Some(found) = try_fuse_matmul_inner(
             graph,
             index,
@@ -2027,10 +2031,7 @@ pub(crate) fn try_fuse_matmul_with_synthetic_a(
     mm: &DenseMatmul,
     synthetic_a: PrologueCapture,
 ) -> Option<SyntheticGemmCandidate> {
-    let mut mm_adj = mm.clone();
-    if options.deterministic && mm_adj.grouped.is_none() {
-        mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
-    }
+    let mm_adj = mm.clone();
     try_fuse_matmul_inner(
         graph,
         index,
@@ -2185,7 +2186,6 @@ fn try_fuse_matmul_inner(
         let read_b = cb
             .filter(|_| !b_is_identity)
             .map(|b| Read { stored: b.root_stored, program: &b.hook.program });
-
         // When B has no prologue, or only a coordinate-free elementwise prologue (such as an
         // f32-master -> bf16 cast), absorb a private 2D `[1, 0]` or grouped 3D `[0, 2, 1]` weight
         // `Op::Transpose` by flipping `b_layout`, so post-product boundary fusion does not miss
@@ -2229,8 +2229,10 @@ fn try_fuse_matmul_inner(
         };
 
         let first = mm.grouped_extras.first_val.is_some();
+        let effective_det = mm.grouped.is_none() && (options.deterministic || mm.controls.deterministic);
         let launch_opts = |plan_b_kn: bool| GemmLaunchOptions {
             first,
+            deterministic: effective_det,
             ..GemmLaunchOptions::plain(plan_b_kn)
         };
         let try_plan = |plan_req: GemmPlanRequest, plan_b_kn: bool, plan_hooks: Hooks<'_>| {
@@ -2241,7 +2243,7 @@ fn try_fuse_matmul_inner(
             req,
             hooks,
             planned: fused_planned,
-            is_split: fused_is_split,
+            mode: fused_mode,
             use_inplace_acc,
         }) = plan_hooked_or_acc_gemm(
             target,
@@ -2349,12 +2351,12 @@ fn try_fuse_matmul_inner(
             };
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
             let bare_req = GemmPlanRequest { output_dtype, ..base_req };
-            let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, split)| {
-                let fused_s = gemm_product_seconds(
-                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks, fused_is_split,
+            let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, bare_mode)| {
+                let fused_s = gemm_product_seconds_mode(
+                    &req, fused_planned.launch_plan.as_ref()?, &target, eff_b_kn, hooks, false, fused_mode,
                 ).ok()??;
-                let bare_s = gemm_product_seconds(
-                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(), split,
+                let bare_s = gemm_product_seconds_mode(
+                    &bare_req, bare.launch_plan.as_ref()?, &target, mm.b_kn, Hooks::default(), false, bare_mode,
                 ).ok()??;
                 Some((fused_s - bare_s) - unfused_extra_s)
             });
@@ -2390,10 +2392,11 @@ fn try_fuse_matmul_inner(
             ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
         ];
         mm.grouped_extras.push_attrs(&mut attrs);
-        mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
+        GemmControls { deterministic: effective_det, ..mm.controls }
+            .push_attrs(&mut attrs, mm.grouped.is_some());
         push_product_hook_attrs(
             &mut attrs, index, use_inplace_acc, ce, ca, a_is_identity, cb, b_is_identity,
-            &[mm.m, mm.n], req.output_dtype, &fused_planned, fused_is_split, &operands, &replaced_set,
+            &[mm.m, mm.n], req.output_dtype, &fused_planned, fused_mode.is_pair(), &operands, &replaced_set,
         );
 
         let n_rep = replaced_nodes.len();
@@ -2757,8 +2760,7 @@ fn reuse_add_operand(
 
     let mut kept = Vec::with_capacity(attrs.len() + 2);
     let mut trailing = 0;
-    let deterministic = name == "rime.gemm" && options.deterministic;
-    let mut splits = 0;
+    let mut det_in = false;
     for (key, value) in attrs {
         match (key.as_str(), value) {
             ("hook", _)
@@ -2772,15 +2774,17 @@ fn reuse_add_operand(
             ("prologue_a" | "prologue_b", AttrVal::Str(text)) => {
                 trailing += HookProgram::parse(text).ok()?.sides().len();
             }
-            ("requested_splits", AttrVal::I64(n)) if deterministic => {
-                splits = u32::try_from(*n).ok()?;
+            ("deterministic", AttrVal::Bool(b)) if name == "rime.gemm" => {
+                det_in |= *b;
                 continue;
             }
+            ("deterministic", _) => return None,
             ("accurate", _) if options.accurate => continue,
             _ => {}
         }
         kept.push((key.clone(), value.clone()));
     }
+    let deterministic = name == "rime.gemm" && (options.deterministic || det_in);
     let side_at = node.operands.len().checked_sub(1 + trailing)?;
     let acc = node.operands[side_at];
     if graph.value_shape(acc) != shape || index.is_graph_output(acc)
@@ -2789,10 +2793,8 @@ fn reuse_add_operand(
     {
         return None;
     }
-    // Either representation can finish split FP32 sums by adding
-    // the operand. Keep the caller's split policy in both cases.
     if deterministic {
-        kept.push(("requested_splits".to_owned(), AttrVal::I64(deterministic_splits(splits)?.into())));
+        kept.push(("deterministic".to_owned(), AttrVal::Bool(true)));
     }
     if options.accurate {
         kept.push(("accurate".to_owned(), AttrVal::Bool(true)));
@@ -2887,7 +2889,7 @@ struct PlannedHookedGemm<'a> {
     req: GemmPlanRequest,
     hooks: Hooks<'a>,
     planned: PlannedGemmKernel,
-    is_split: bool,
+    mode: PairMode,
     use_inplace_acc: bool,
 }
 
@@ -2903,19 +2905,19 @@ fn plan_hooked_or_acc_gemm<'a>(
     if try_inplace_acc {
         let acc_req = GemmPlanRequest { accumulate: true, ..base_req };
         let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
-        if let Some((planned, is_split)) = plan_gemm_launch(target, acc_req, launch_opts, acc_hooks) {
+        if let Some((planned, mode)) = plan_gemm_launch(target, acc_req, launch_opts, acc_hooks) {
             return Some(PlannedHookedGemm {
                 req: acc_req,
                 hooks: acc_hooks,
                 planned,
-                is_split,
+                mode,
                 use_inplace_acc: true,
             });
         }
     }
     let hooks = Hooks { epilogue: ce.map(|e| &e.hook.program), a: read_a, b: read_b };
-    let (planned, is_split) = plan_gemm_launch(target, base_req, launch_opts, hooks)?;
-    Some(PlannedHookedGemm { req: base_req, hooks, planned, is_split, use_inplace_acc: false })
+    let (planned, mode) = plan_gemm_launch(target, base_req, launch_opts, hooks)?;
+    Some(PlannedHookedGemm { req: base_req, hooks, planned, mode, use_inplace_acc: false })
 }
 
 fn push_prologue_attrs(
@@ -3233,8 +3235,8 @@ fn score_existing_saved_seconds(
     opts: GemmLaunchOptions,
     io: (ValueId, ValueId, ValueId),
     cand: &ExistingHookCandidate<'_>,
-    bare: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, bool),
-    fused: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, bool),
+    bare: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, PairMode),
+    fused: (&GemmPlanRequest, &PlannedGemmKernel, Hooks<'_>, PairMode),
 ) -> Option<f64> {
     let unfused_extra_s = score_hooked_unfused_extra_seconds(
         graph,
@@ -3438,17 +3440,21 @@ fn filter_existing_base_attrs(
     out_dtype_tag: &str,
     accurate: bool,
     requested_splits: u32,
+    deterministic: bool,
 ) -> Vec<(String, AttrVal)> {
     let mut attrs: Vec<(String, AttrVal)> = orig_attrs
         .iter()
         .filter(|(k, _)| {
-            !matches!(k.as_str(), "output_dtype" | "accurate" | "requested_splits")
+            !matches!(k.as_str(), "output_dtype" | "accurate" | "requested_splits" | "deterministic")
                 && !(has_epilogue && matches!(k.as_str(), "epilogue" | "accumulate" | "inplace"))
         })
         .cloned()
         .collect();
     attrs.push(("output_dtype".to_owned(), AttrVal::Str(out_dtype_tag.to_owned())));
     attrs.push(("accurate".to_owned(), AttrVal::Bool(accurate)));
+    if deterministic {
+        attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+    }
     if requested_splits > 0 {
         attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(requested_splits))));
     }
@@ -3488,16 +3494,16 @@ fn quote_existing_gemm(
     target: &NvidiaTargetFacts,
     opts: GemmLaunchOptions,
     hooks: Hooks<'_>,
-    pair: bool,
+    mode: PairMode,
 ) -> Option<f64> {
-    gemm_product_seconds_for(
+    gemm_product_seconds_mode(
         req,
         planned.launch_plan.as_ref()?,
         target,
         opts.b_kn,
         hooks,
         opts.epilogue_scales.has_b_column_scales,
-        pair,
+        mode,
     )
     .ok()?
 }
@@ -3509,7 +3515,7 @@ fn plan_and_validate_existing_gemm(
     req: GemmPlanRequest,
     opts: GemmLaunchOptions,
     hooks: Hooks<'_>,
-) -> Option<(PlannedGemmKernel, bool)> {
+) -> Option<(PlannedGemmKernel, PairMode)> {
     let planned = plan_gemm_launch_full(target, req, opts, hooks)?;
     planned.validate_node(graph, node, target).then(|| planned.into_launch())
 }
@@ -3523,14 +3529,16 @@ struct PlannedPairFinish {
 struct PlannedGemm {
     launch: PlannedGemmKernel,
     pair: Option<Box<PlannedPairFinish>>,
+    mode: PairMode,
 }
 
 impl PlannedGemm {
     fn single(launch: PlannedGemmKernel) -> Self {
-        Self { launch, pair: None }
+        Self { launch, pair: None, mode: PairMode::Whole }
     }
 
     fn from_pair(pair: SplitPair<PlannedGemmKernel>) -> Self {
+        let mode = pair.pair_mode();
         Self {
             launch: pair.sums,
             pair: Some(Box::new(PlannedPairFinish {
@@ -3538,11 +3546,12 @@ impl PlannedGemm {
                 sums_operands: pair.sums_operands,
                 finish_operands: pair.finish_operands,
             })),
+            mode,
         }
     }
 
-    fn into_launch(self) -> (PlannedGemmKernel, bool) {
-        (self.launch, self.pair.is_some())
+    fn into_launch(self) -> (PlannedGemmKernel, PairMode) {
+        (self.launch, self.mode)
     }
 
     /// Validates an existing composite `node`'s operands and results directly against the planned
@@ -3715,9 +3724,7 @@ fn try_fuse_existing_product(
     if launch_opts.b_parts == 2 && graph.value_shape(node.operands[2]) != graph.value_shape(node.operands[1]) {
         return None;
     }
-    if options.deterministic && !grouped {
-        controls.requested_splits = deterministic_splits(controls.requested_splits)?;
-    }
+    launch_opts.deterministic = !grouped && (options.deterministic || controls.deterministic);
 
     let a_sh = graph.value_shape(node.operands[0]);
     let b_sh = graph.value_shape(node.operands[1]);
@@ -3875,7 +3882,7 @@ fn try_fuse_existing_product(
         options.accurate || controls.accurate,
         if grouped { 0 } else { controls.requested_splits },
     );
-    let (bare_planned, bare_is_split) =
+    let (bare_planned, bare_mode) =
         plan_and_validate_existing_gemm(graph, node, target, bare_req, launch_opts, bare_hooks)?;
 
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
@@ -3901,7 +3908,7 @@ fn try_fuse_existing_product(
             req: fused_req,
             hooks: fused_hooks,
             planned: fused_planned,
-            is_split: fused_is_split,
+            mode: fused_mode,
             use_inplace_acc,
         }) = plan_hooked_or_acc_gemm(
             target,
@@ -3919,8 +3926,8 @@ fn try_fuse_existing_product(
         let Some(saved_seconds) = score_existing_saved_seconds(
             graph, index, target, options, launch_opts,
             (node.operands[0], node.operands[1], out_val), &cand,
-            (&bare_req, &bare_planned, bare_hooks, bare_is_split),
-            (&fused_req, &fused_planned, fused_hooks, fused_is_split),
+            (&bare_req, &bare_planned, bare_hooks, bare_mode),
+            (&fused_req, &fused_planned, fused_hooks, fused_mode),
         ) else {
             continue;
         };
@@ -3939,11 +3946,12 @@ fn try_fuse_existing_product(
             cand.primary_out_dtype.tag(),
             options.accurate || controls.accurate,
             if grouped { 0 } else { controls.requested_splits },
+            !grouped && launch_opts.deterministic,
         );
         push_product_hook_attrs(
             &mut attrs, index, use_inplace_acc, cand.ce, cand.ca, cand.a_is_identity,
             cand.cb, cand.b_is_identity, &[m_raw, n_raw], cand.primary_out_dtype,
-            &fused_planned, fused_is_split, &operands, &cand.replaced_set,
+            &fused_planned, fused_mode.is_pair(), &operands, &cand.replaced_set,
         );
         record_existing_candidate(
             &mut candidates,
@@ -4207,7 +4215,7 @@ fn try_fuse_grouped_tgmm(
         round_pre_act: false,
     };
     let bare_req = make_req(bare_out_dtype, false, controls.requested_splits);
-    let (bare_planned, bare_is_split) =
+    let (bare_planned, bare_mode) =
         plan_and_validate_existing_gemm(graph, node, target, bare_req, launch_opts, bare_hooks)?;
     let bare_splits = bare_planned.launch_plan.as_ref()?.splits;
     let elem_idx = if groups_u64 > 1 {
@@ -4246,9 +4254,9 @@ fn try_fuse_grouped_tgmm(
             let acc_req = make_req(cand.primary_out_dtype, true, controls.requested_splits);
             let acc_hooks = Hooks { epilogue: None, a: cand.read_a, b: cand.read_b };
             plan_gemm_launch(target, acc_req, launch_opts, acc_hooks)
-                .map(|(planned, is_split)| (acc_req, planned, acc_hooks, is_split, true, false))
+                .map(|(planned, mode)| (acc_req, planned, acc_hooks, mode, true, false))
         });
-        let (fused_req, fused_planned, fused_hooks, fused_is_split, use_inplace_acc, pin_single_split) =
+        let (fused_req, fused_planned, fused_hooks, fused_mode, use_inplace_acc, pin_single_split) =
             if let Some(chosen) = acc_chosen {
                 chosen
             } else if let Some(e) = cand.ce {
@@ -4262,7 +4270,7 @@ fn try_fuse_grouped_tgmm(
                     plan_grouped_tgmm_called(make_spec(single_req), target, hooks)
                         .ok()
                         .filter(|p| p.launch_plan.as_ref().is_some_and(|lp| lp.splits == 1))
-                        .map(|p| (single_req, p, false, true))
+                        .map(|p| (single_req, p, PairMode::Whole, true))
                 } else {
                     None
                 };
@@ -4274,15 +4282,18 @@ fn try_fuse_grouped_tgmm(
                     plan_grouped_tgmm_pair(make_spec(pair_req), target, hooks)
                         .ok()
                         .flatten()
-                        .map(|pair| (pair_req, pair.sums, true, false))
+                        .map(|pair| {
+                            let mode = pair.pair_mode();
+                            (pair_req, pair.sums, mode, false)
+                        })
                 } else {
                     None
                 };
                 let Some(chosen) = (match (single_cand, pair_cand) {
                     (Some(s), Some(p)) => {
                         match (
-                            quote_existing_gemm(&s.0, &s.1, &target, launch_opts, hooks, false),
-                            quote_existing_gemm(&p.0, &p.1, &target, launch_opts, hooks, true),
+                            quote_existing_gemm(&s.0, &s.1, &target, launch_opts, hooks, s.2),
+                            quote_existing_gemm(&p.0, &p.1, &target, launch_opts, hooks, p.2),
                         ) {
                             (Some(ss), Some(ps)) if ps < ss => Some(p),
                             (None, Some(_)) => Some(p),
@@ -4299,19 +4310,19 @@ fn try_fuse_grouped_tgmm(
             } else {
                 let pro_req = make_req(cand.primary_out_dtype, false, controls.requested_splits);
                 let pro_hooks = Hooks { epilogue: None, a: cand.read_a, b: cand.read_b };
-                let Some((pro_planned, pro_is_split)) =
+                let Some((pro_planned, pro_mode)) =
                     plan_gemm_launch(target, pro_req, launch_opts, pro_hooks)
                 else {
                     continue;
                 };
-                (pro_req, pro_planned, pro_hooks, pro_is_split, false, false)
+                (pro_req, pro_planned, pro_hooks, pro_mode, false, false)
             };
 
         let Some(saved_seconds) = score_existing_saved_seconds(
             graph, index, target, options, launch_opts,
             (a_val, b_val, out_val), &cand,
-            (&bare_req, &bare_planned, bare_hooks, bare_is_split),
-            (&fused_req, &fused_planned, fused_hooks, fused_is_split),
+            (&bare_req, &bare_planned, bare_hooks, bare_mode),
+            (&fused_req, &fused_planned, fused_hooks, fused_mode),
         ) else {
             continue;
         };
@@ -4331,6 +4342,7 @@ fn try_fuse_grouped_tgmm(
             cand.primary_out_dtype.tag(),
             options.accurate || controls.accurate,
             eff_splits,
+            false,
         );
         if use_inplace_acc {
             accumulate_in_place(&mut out_attrs);
@@ -4378,6 +4390,7 @@ pub(crate) struct GemmLaunchOptions {
     pub(crate) round_pre_act: bool,
     pub(crate) first: bool,
     pub(crate) scatter: bool,
+    pub(crate) deterministic: bool,
 }
 
 impl GemmLaunchOptions {
@@ -4390,6 +4403,7 @@ impl GemmLaunchOptions {
             round_pre_act: false,
             first: false,
             scatter: false,
+            deterministic: false,
         }
     }
 }
@@ -4432,14 +4446,24 @@ fn plan_gemm_launch_full(
             }
         }
         GemmKernelKind::Dense => {
-            let dense_spec = Stage4GemmSpec {
+            let mut dense_spec = Stage4GemmSpec {
                 target_sm: target.target_sm, req, b_kn: opts.b_kn, b_parts: opts.b_parts,
                 epilogue_scales: opts.epilogue_scales, input_tiled_scales: opts.input_tiled_scales,
                 round_pre_act: opts.round_pre_act,
             };
-            match plan_stage4_gemm_pair(dense_spec, target, hooks) {
+            match plan_stage4_gemm_pair_for(dense_spec, target, hooks, opts.deterministic) {
                 Ok(Some(pair)) => Some(PlannedGemm::from_pair(pair)),
-                Ok(None) => plan_stage4_gemm_hooked(dense_spec, target, hooks).ok().map(PlannedGemm::single),
+                Ok(None) => {
+                    if opts.deterministic {
+                        if dense_spec.req.requested_splits > 1 {
+                            return None;
+                        }
+                        dense_spec.req.requested_splits = 1;
+                    }
+                    plan_stage4_gemm_hooked(dense_spec, target, hooks)
+                        .ok()
+                        .map(PlannedGemm::single)
+                }
                 Err(_) => None,
             }
         }
@@ -4449,13 +4473,13 @@ fn plan_gemm_launch_full(
 
 /// Plans a `Dense` (`rime.gemm`), `GroupedGmm` (`rime.grouped_gmm`), or `GroupedTgmm`
 /// (`rime.grouped_tgmm`) launch (including split-K pairs) against `target`, returning
-/// `(planned_kernel, is_split_pair)` when admitted.
+/// `(planned_kernel, pair_mode)` when admitted.
 pub(crate) fn plan_gemm_launch(
     target: NvidiaTargetFacts,
     req: GemmPlanRequest,
     opts: GemmLaunchOptions,
     hooks: Hooks<'_>,
-) -> Option<(PlannedGemmKernel, bool)> {
+) -> Option<(PlannedGemmKernel, PairMode)> {
     plan_gemm_launch_full(target, req, opts, hooks).map(PlannedGemm::into_launch)
 }
 

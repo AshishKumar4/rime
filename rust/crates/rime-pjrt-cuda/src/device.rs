@@ -19,7 +19,7 @@ use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers};
 use rime_pjrt::kernel::{Kernel, KernelParamBinding, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
-use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
+use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, IntoResult, RawDeviceBuffer, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Step, Stream, Tensor};
 use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Rendezvous, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
@@ -89,6 +89,9 @@ fn failed(why: RuntimeError) -> Error {
         }
         // Another rank failed, which says why itself.
         RuntimeError::Peer { .. } => rime_pjrt::exchange::left_alone(),
+        RuntimeError::External { code, message } => {
+            Error::with_code(rime_pjrt::Code::from_i32(code).unwrap_or(rime_pjrt::Code::Internal), message)
+        }
         why => Error::internal(why.to_string()),
     }
 }
@@ -369,6 +372,10 @@ impl Backend for Cuda {
         }))
     }
 
+    fn clear_memory_stats(&self, device: i64) -> Result<(), Error> {
+        self.device(device)?.gpu.clear_memory_stats().map_err(failed)
+    }
+
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
         let device = Arc::clone(self.device(device)?);
         let dims = [bytes as u64];
@@ -474,12 +481,19 @@ impl Backend for Cuda {
 
     fn load(&self, compiled: Arc<Compiled>, team: Team) -> Result<Arc<dyn Loaded>, Error> {
         let devices = team.local_devices().map(|device| self.device(device).cloned()).collect::<Result<_, _>>()?;
-        let program = CudaProgram::load(&compiled, devices, self.order.clone(), &team, 0)?;
+        let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&compiled, true)?;
+        let program = CudaProgram::load(&compiled, devices, self.order.clone(), &team, 0, &ffi)?;
         if program.hosted {
             let code_bytes = program.code_bytes();
             let devices = program.parts.iter().map(|part| part.device.clone()).collect();
             Ok(Arc::new(Interactive {
-                compiled, devices, team, order: self.order.clone(), code_bytes, idle: Mutex::new(vec![(0, program)]),
+                compiled,
+                devices,
+                team,
+                order: self.order.clone(),
+                code_bytes,
+                ffi,
+                idle: Mutex::new(vec![(0, program)]),
             }))
         } else {
             Ok(Arc::new(program))
@@ -568,28 +582,28 @@ impl Memory for CudaMemory {
             return Ok(self.device.ends.delivery(after, |then| then(&[])));
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
-        let (staging, mut work) = if tensor.is_pinned_host() && after.is_ok() {
-            let mut work = lock(&self.device.work);
-            work.release_finished().map_err(failed)?;
-            let direct = {
-                let mut reads = lock(&self.device.reads);
-                tensor.read_pinned_to_host(&mut reads, at, len)
-            };
-            match direct {
-                Ok(Some(bytes)) => {
-                    drop(work);
-                    return Ok(self.device.ends.delivery(after, move |then| then(&bytes)));
+        // For an already-ready `pinned_host` buffer (`after.is_ok()`, after `end_of` released any
+        // prior `work` write lease), lease the pinned source directly without touching the main
+        // `device.work` submission lock, syncing, or double-copying through an intermediate Vec.
+        // Deliver synchronously inside `Delivery` (outside `Buffer::memory`'s lock) and drop the
+        // lease immediately before returning `Event::over(Ok(()))` so subsequent writes/donations
+        // after `read_then` returns never race a background thread.
+        if tensor.is_pinned_host() && after.is_ok() {
+            match tensor.try_lease_pinned_read(at, len) {
+                Ok(Some(lease)) => {
+                    return Ok(Box::new(move |then| {
+                        then(lease.as_slice());
+                        drop(lease);
+                        Event::over(Ok(()))
+                    }));
                 }
                 Ok(None)
-                | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {
-                    (self.device.gpu.transfer_staging(len).map_err(failed)?, work)
-                }
+                | Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY))) => {}
                 Err(err) => return Err(failed(err)),
             }
-        } else {
-            let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
-            (staging, lock(&self.device.work))
-        };
+        }
+        let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
+        let mut work = lock(&self.device.work);
         staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
         let marker = work.mark().map_err(failed)?;
         drop(work);
@@ -626,6 +640,7 @@ struct Interactive {
     devices: Vec<Arc<Device>>,
     order: Arc<Order>,
     code_bytes: usize,
+    ffi: Arc<rime_pjrt::ffi::CompiledFfi>,
     idle: Mutex<Vec<(u64, CudaProgram)>>,
 }
 
@@ -650,8 +665,15 @@ impl Loaded for Interactive {
         let global = invocation.transfers(&self.team);
         let program = match available {
             Some(program) => program,
-            None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone(), &self.team, instance)
-                .inspect_err(|_| { if let Some(owners) = &global { owners.fail(); } })?,
+            None => CudaProgram::load(
+                &self.compiled,
+                self.devices.clone(),
+                self.order.clone(),
+                &self.team,
+                instance,
+                &self.ffi,
+            )
+            .inspect_err(|_| { if let Some(owners) = &global { owners.fail(); } })?,
         };
         let result = program.submit(runs, global);
         if result.is_ok() {
@@ -661,6 +683,8 @@ impl Loaded for Interactive {
     }
 
     fn code_bytes(&self) -> usize { self.code_bytes }
+
+    fn has_external_calls(&self) -> bool { !self.ffi.is_empty() }
 }
 
 struct CudaProgram {
@@ -687,9 +711,16 @@ struct Part {
     code_bytes: usize,
 }
 
+/// Per-execution metadata forwarded to GPU FFI custom calls through `Host::user_context`.
+struct RunEnv {
+    run_id: i64,
+    context: Option<Arc<rime_pjrt::ffi::ExecutionContext>>,
+}
+
 /// A run's transfers, as the runtime calls its host.
 struct Through<'t> {
-    transfers: &'t dyn Transfers,
+    transfers: Option<&'t dyn Transfers>,
+    env: RunEnv,
     failure: Cell<Option<Error>>,
 }
 
@@ -703,11 +734,107 @@ impl Through<'_> {
 
 impl Host for Through<'_> {
     fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String> {
-        self.transfers.send(channel, bytes).map_err(|why| self.failed(why))
+        let Some(transfers) = self.transfers else {
+            return Err(self.failed(Error::invalid(format!(
+                "a program that transfers on channel {channel} is run with no transfers"
+            ))));
+        };
+        transfers.send(channel, bytes).map_err(|why| self.failed(why))
     }
 
     fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), String> {
-        self.transfers.receive(channel, into).map_err(|why| self.failed(why))
+        let Some(transfers) = self.transfers else {
+            return Err(self.failed(Error::invalid(format!(
+                "a program that transfers on channel {channel} is run with no transfers"
+            ))));
+        };
+        transfers.receive(channel, into).map_err(|why| self.failed(why))
+    }
+
+    fn user_context(&self) -> Option<&(dyn Any + Send + Sync)> {
+        Some(&self.env)
+    }
+}
+
+/// Stream-ordered CUDA pool scratch allocator passed into `XLA_FFI_DeviceMemory_Allocate`/`Free`.
+struct CudaScratch {
+    context: Arc<Context>,
+    device: i32,
+    stream: sys::CUstream,
+    pool: sys::CUmemoryPool,
+    live: Mutex<Vec<u64>>,
+}
+
+#[allow(unsafe_code)]
+// SAFETY: `CUstream` and `CUmemoryPool` handles are thread-safe CUDA driver handles; `context` is
+// bound before every driver call and `live` is mutex-guarded.
+unsafe impl Send for CudaScratch {}
+#[allow(unsafe_code)]
+// SAFETY: same as `Send`.
+unsafe impl Sync for CudaScratch {}
+
+impl CudaScratch {
+    #[allow(unsafe_code)]
+    fn bind_context(&self) -> Result<(), Error> {
+        // SAFETY: `self.context` is live for the duration of this scratch allocator.
+        unsafe { sys::cuCtxSetCurrent(self.context.cu_ctx()) }.result().map_err(|e| failed(e.into()))
+    }
+}
+
+impl rime_pjrt::ffi::ScratchAllocator for CudaScratch {
+    #[allow(unsafe_code)]
+    fn allocate(&self, size: usize, _alignment: usize) -> Result<u64, Error> {
+        if size == 0 {
+            return Ok(0);
+        }
+        self.bind_context()?;
+        let mut ptr: sys::CUdeviceptr = 0;
+        // SAFETY: `self.context` is current and `self.pool`/`self.stream` belong to it.
+        let res = unsafe { sys::cuMemAllocFromPoolAsync(&raw mut ptr, size, self.pool, self.stream) }.result();
+        if let Err(err) = res {
+            let runtime_err = if err == DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY) {
+                RuntimeError::OutOfMemory { device: self.device, bytes: size as u64, host: false }
+            } else {
+                RuntimeError::Driver(err)
+            };
+            return Err(failed(runtime_err));
+        }
+        lock(&self.live).push(ptr);
+        Ok(ptr)
+    }
+
+    #[allow(unsafe_code)]
+    fn free(&self, ptr: u64, _size: usize) -> Result<(), Error> {
+        if ptr == 0 {
+            return Ok(());
+        }
+        let mut live = lock(&self.live);
+        let pos = live
+            .iter()
+            .position(|&p| p == ptr)
+            .ok_or_else(|| Error::invalid("FFI scratch free of untracked device pointer"))?;
+        self.bind_context()?;
+        // SAFETY: `ptr` is tracked in `self.live` on `self.context`/`self.pool` and freed stream-ordered.
+        unsafe { sys::cuMemFreeAsync(ptr, self.stream) }.result().map_err(|e| failed(e.into()))?;
+        live.swap_remove(pos);
+        Ok(())
+    }
+}
+
+impl Drop for CudaScratch {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        let leaked = std::mem::take(self.live.get_mut().unwrap_or_else(PoisonError::into_inner));
+        if leaked.is_empty() {
+            return;
+        }
+        if self.bind_context().is_err() {
+            return;
+        }
+        for ptr in leaked {
+            // SAFETY: stream-ordered release of any scratch allocation the handler failed to free.
+            let _ = unsafe { sys::cuMemFreeAsync(ptr, self.stream) };
+        }
     }
 }
 
@@ -725,6 +852,7 @@ impl Part {
         peer: &Peer<'_>,
         remote: Option<&ProcessLoss>,
         load_workers: usize,
+        ffi: &rime_pjrt::ffi::CompiledFfi,
     ) -> Result<Self, Error> {
         // Release physical workspace pages left idle by previously run executables (such as a
         // cached initializer) before compiling and loading another program on this device.
@@ -780,16 +908,19 @@ impl Part {
         let code_bytes = kernels.iter().map(|(_, launch)| launch.code.ptx.len()).sum();
         let loaded = load_kernels(&device.gpu, kernels, load_workers)?;
         let joined = join(compiled, &device.gpu, peer, remote)?;
-        let writer = Writer {
+        let mut custom_iter = ffi.steps().iter();
+        let mut writer = Writer {
             kernel: &|launch| &loaded[&launch.code.abi],
+            context: Arc::clone(device.gpu.context()),
             own: peer.own(),
             joined: &joined,
             tensors: &compiled.tensors,
+            custom_calls: &mut custom_iter,
         };
         writer.add(&mut step, &compiled.steps, &mut values).map_err(failed)?;
-        let transfers = step.has_transfers();
+        let hosted = step.has_host_work();
         let writes = compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0));
-        let graph = if writes || transfers {
+        let graph = if writes || hosted {
             let graph = if compiled.communicates() {
                 device.gpu.compile_among(&mut stream, step, exchange_all(peer, compiled.program.partitions))
             } else {
@@ -802,7 +933,7 @@ impl Part {
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
         let cancel = graph.as_ref().and_then(|graph| lock(graph).cancellation());
-        Ok(Self { device, hosted: transfers, graph, cancel, joined: joined.into_values().collect(), given, code_bytes, watch: None })
+        Ok(Self { device, hosted, graph, cancel, joined: joined.into_values().collect(), given, code_bytes, watch: None })
     }
 }
 
@@ -913,10 +1044,12 @@ fn dtype(element: Element) -> Result<BufferDType, RuntimeError> {
 /// Writes steps down for the runtime.
 struct Writer<'c> {
     kernel: &'c dyn Fn(&Launch) -> &'c LoadedKernel,
+    context: Arc<Context>,
     /// The number of the device, and its communicators by the groups they are of.
     own: u32,
     joined: &'c HashMap<Vec<u32>, Communicator>,
     tensors: &'c [Shaped],
+    custom_calls: &'c mut std::slice::Iter<'c, Arc<rime_pjrt::ffi::FfiInstance>>,
 }
 
 impl Writer<'_> {
@@ -939,7 +1072,7 @@ impl Writer<'_> {
     /// Adds `operations` to `step`, on `values`, which has one for each tensor that has bytes but for those that loops
     /// have of their own, and views, made as they are used.
     fn add(
-        &self,
+        &mut self,
         step: &mut Step,
         operations: &[Operation],
         values: &mut [Option<Value>],
@@ -1045,6 +1178,48 @@ impl Writer<'_> {
                 Action::Transfer { channel, to_host } => {
                     let data = if *to_host { operation.reads.first() } else { operation.writes.first() };
                     step.transfer(*channel, data.and_then(|tensor| values[*tensor]), *to_host)?;
+                }
+                Action::CustomCall(call) => {
+                    let instance = Arc::clone(self.custom_calls.next().expect("instantiated custom call"));
+                    let context = Arc::clone(&self.context);
+                    let read_vals: Vec<Option<Value>> = operation.reads.iter().map(|&t| values[t]).collect();
+                    let write_vals: Vec<Option<Value>> = operation.writes.iter().map(|&t| values[t]).collect();
+                    let callback: rime_runtime::ExternalCall = Arc::new(move |ctx| {
+                        let scratch = CudaScratch {
+                            context: Arc::clone(&context),
+                            device: ctx.device,
+                            stream: ctx.stream,
+                            pool: ctx.pool,
+                            live: Mutex::default(),
+                        };
+                        let env = ctx.user_context.and_then(|u| u.downcast_ref::<RunEnv>());
+                        let (run_id, exec_ctx) = match env {
+                            Some(env) => (env.run_id, env.context.as_deref()),
+                            None => (0, None),
+                        };
+                        #[allow(unsafe_code)]
+                        // SAFETY: `ctx.stream` belongs to `ctx.device`, and `ctx.inputs`/`ctx.outputs`
+                        // are bound live device addresses from `Graph::rebind` matching declared shapes
+                        // and `call.aliases`.
+                        unsafe {
+                            instance.execute_gpu(
+                                rime_pjrt::ffi::GpuCall {
+                                    device_ordinal: ctx.device,
+                                    run_id,
+                                    stream: ctx.stream.cast(),
+                                    scratch: &scratch,
+                                    exec_ctx,
+                                },
+                                ctx.inputs,
+                                ctx.outputs,
+                            )
+                        }
+                        .map_err(|err| RuntimeError::External {
+                            code: err.code as i32,
+                            message: err.message,
+                        })
+                    });
+                    step.external_call(&read_vals, &write_vals, &call.aliases, callback)?;
                 }
                 // A program for a device has none that is computed so.
                 Action::Define(_) => {}
@@ -1247,7 +1422,11 @@ impl Part {
     /// Mark completion on the same stream before releasing its submission lock.
     fn start(&self, arguments: &[&Tensor], run: &Run, ranks: Option<(&Rendezvous, usize)>) -> Result<Event, Error> {
         if let Some(graph) = &self.graph {
-            let through = run.transfers.as_deref().map(|transfers| Through { transfers, failure: Cell::default() });
+            let through = (self.hosted || run.transfers.is_some() || run.context.is_some()).then(|| Through {
+                transfers: run.transfers.as_deref(),
+                env: RunEnv { run_id: run.run_id, context: run.context.clone() },
+                failure: Cell::default(),
+            });
             let host = through.as_ref().map(|through| through as &dyn Host);
             let mut graph = lock(graph);
             let error = |why| through.as_ref().and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why));
@@ -1380,7 +1559,14 @@ impl ProcessLoss {
 }
 
 impl CudaProgram {
-    fn load(compiled: &Compiled, devices: Vec<Arc<Device>>, order: Arc<Order>, team: &Team, instance: u64) -> Result<Self, Error> {
+    fn load(
+        compiled: &Compiled,
+        devices: Vec<Arc<Device>>,
+        order: Arc<Order>,
+        team: &Team,
+        instance: u64,
+        ffi: &rime_pjrt::ffi::CompiledFfi,
+    ) -> Result<Self, Error> {
         let loss = team.distributed().then(|| Arc::new(ProcessLoss::default()));
         let watch = loss.as_ref().and_then(|loss| {
             let loss = loss.clone();
@@ -1391,7 +1577,7 @@ impl CudaProgram {
             / devices.len().max(1))
         .max(1);
         let parts = team.build(instance, devices, |peer, device| {
-            let mut part = Part::load(compiled, device, &peer, loss.as_deref(), load_workers)?;
+            let mut part = Part::load(compiled, device, &peer, loss.as_deref(), load_workers, ffi)?;
             if let Some(loss) = &loss {
                 let mut markers = lock(&loss.markers);
                 if loss.stopped.load(Ordering::Acquire) { return Err(rime_pjrt::exchange::left_alone()); }
@@ -1577,7 +1763,7 @@ mod tests {
             let (parts, totals): (Vec<_>, Vec<_>) = built.into_iter().unzip();
             let program = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
             let runs = || (0..2).map(|_| Run {
-                inputs: vec![], outputs: vec![], after: vec![], transfers: None,
+                inputs: vec![], outputs: vec![], after: vec![], transfers: None, context: None, run_id: 0,
             }).collect::<Vec<_>>();
             let mut invalid = runs();
             let why = Error::invalid("input failed");
@@ -2396,8 +2582,9 @@ mod tests {
             let (pinned, offload) = cuda.duplicate(&other, (0, Space::PinnedHost), &ready).unwrap();
             let (restored, on_device) = cuda.duplicate(&pinned, (device, Space::Device), &offload).unwrap();
             offload.wait().unwrap();
-            // Direct zero-DMA read and ready `start_read` snapshot on `Space::PinnedHost`,
-            // ensuring a later overwrite does not mutate the already-snapshotted `start_read` bytes.
+            // Direct zero-DMA read and ready `start_read` lease on `Space::PinnedHost`:
+            // while the `PinnedReadLease` is live, concurrent GPU writes are rejected; once
+            // delivered synchronously, the lease drops immediately so subsequent writes succeed.
             let mut pin_got = [0; 6];
             pinned.read(1, &mut pin_got).unwrap();
             assert_eq!(pin_got, [device as u8; 6]);
@@ -2405,12 +2592,14 @@ mod tests {
             assert!(pinned.start_read(0, usize::MAX, &Event::over(Ok(()))).is_err());
             let (pin_tell, pin_told) = channel();
             let pin_delivery = pinned.start_read(2, 4, &offload).unwrap();
+            assert!(pinned.write(&[0x55; 8]).is_err(), "active pinned read lease must exclude GPU writes");
+            let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
+            assert!(pin_done.is_ok(), "ready pinned_host delivery completes synchronously and drops its lease");
             let pin_overwrite = pinned.write(&[0x55; 8]).unwrap();
             // Even a safe `Memory` caller passing an already-ready event while `pin_overwrite` is
             // still queued on `work` orders cleanly without racing via lease check + fallback.
             let (after_tell, after_told) = channel();
             let after_delivery = pinned.start_read(0, 4, &Event::over(Ok(()))).unwrap();
-            let pin_done = pin_delivery(Box::new(move |bytes| pin_tell.send(bytes.to_vec()).unwrap()));
             let after_done = after_delivery(Box::new(move |bytes| after_tell.send(bytes.to_vec()).unwrap()));
             pin_done.wait().unwrap();
             pin_overwrite.wait().unwrap();
@@ -2619,7 +2808,229 @@ mod tests {
         assert_eq!(held.peak_allocated, Some(2 * TENSOR + EXTRA + ws_bytes));
         let (pool_now, pool_most) = held.pool.expect("pool stats");
         assert!(pool_now >= held.in_use && pool_most >= pool_now);
+        cuda.clear_memory_stats(0).expect("clear_memory_stats");
+        let cleared = cuda.memory(0).expect("memory stats after clear").expect("held stats");
+        assert_eq!(cleared.in_use, 2 * TENSOR);
+        assert_eq!(cleared.peak, Some(2 * TENSOR));
+        assert_eq!(cleared.peak_allocated, Some(2 * TENSOR));
+        assert_eq!(cleared.reserved, Some((0, 0)));
         drop((src, dst, graph));
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device or the stand-in driver"]
+    #[allow(unsafe_code)]
+    fn cuda_ffi_custom_call_uses_stream_scratch_allocator_and_bitcast() {
+        use std::ffi::{c_char, c_int, c_void};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Minimal C-ABI mirror of the subset of PJRT_Gpu_Custom_Call & XLA_FFI_CallFrame exercised
+        // through `crate::GetPjrtApi()`, proving the real `rime_pjrt_cuda` plugin wires extensions
+        // and GPU stream/scratch allocation end to end.
+        #[repr(C)]
+        struct ExtBase { struct_size: usize, ty: c_int, next: *mut ExtBase }
+        #[repr(C)]
+        struct ApiHdr { struct_size: usize, ext: *mut ExtBase }
+        #[repr(C)]
+        struct GpuRegArgs {
+            struct_size: usize,
+            name: *const c_char,
+            name_size: usize,
+            api_version: c_int,
+            inst: *mut c_void,
+            prep: *mut c_void,
+            init: *mut c_void,
+            exec: *mut c_void,
+            traits: u32,
+            rec: *mut c_void,
+        }
+        #[repr(C)]
+        struct GpuExt {
+            base: ExtBase,
+            custom_call: Option<unsafe extern "C" fn(*mut GpuRegArgs) -> *mut c_void>,
+            handles_traits: bool,
+            handles_record: bool,
+        }
+        #[repr(C)]
+        struct ApiVer { struct_size: usize, ext: *mut c_void, maj: c_int, min: c_int }
+        #[repr(C)]
+        struct FfiBuf { struct_size: usize, ext: *mut c_void, dtype: c_int, data: *mut c_void, rank: i64, dims: *mut i64 }
+        #[repr(C)]
+        struct FfiVec { struct_size: usize, ext: *mut c_void, size: i64, types: *mut c_int, ptrs: *mut *mut c_void }
+        #[repr(C)]
+        struct FfiAttrs { struct_size: usize, ext: *mut c_void, size: i64, types: *mut c_int, names: *mut c_void, attrs: *mut c_void }
+        #[repr(C)]
+        struct ErrDestroyArgs { struct_size: usize, ext: *mut c_void, err: *mut c_void }
+        #[repr(C)]
+        struct StreamArgs { struct_size: usize, ext: *mut c_void, ctx: *mut c_void, stream: *mut c_void }
+        #[repr(C)]
+        struct RunIdArgs { struct_size: usize, ext: *mut c_void, ctx: *mut c_void, run_id: i64 }
+        #[repr(C)]
+        struct OrdArgs { struct_size: usize, ext: *mut c_void, ctx: *mut c_void, ordinal: i32 }
+        #[repr(C)]
+        struct AllocArgs { struct_size: usize, ext: *mut c_void, ctx: *mut c_void, size: usize, align: usize, data: *mut c_void }
+        #[repr(C)]
+        struct FreeArgs { struct_size: usize, ext: *mut c_void, ctx: *mut c_void, size: usize, data: *mut c_void }
+        #[repr(C)]
+        struct FfiApi {
+            struct_size: usize,
+            ext: *mut c_void,
+            ver: ApiVer,
+            internal: *const c_void,
+            err_create: *const c_void,
+            err_details: *const c_void,
+            err_destroy: Option<unsafe extern "C" fn(*mut ErrDestroyArgs)>,
+            handler_reg: *const c_void,
+            stream_get: Option<unsafe extern "C" fn(*mut StreamArgs) -> *mut c_void>,
+            type_reg: *const c_void,
+            ctx_get: *const c_void,
+            state_set: *const c_void,
+            state_get: *const c_void,
+            mem_alloc: Option<unsafe extern "C" fn(*mut AllocArgs) -> *mut c_void>,
+            mem_free: Option<unsafe extern "C" fn(*mut FreeArgs) -> *mut c_void>,
+            tp_sched: *const c_void,
+            tp_num: *const c_void,
+            fut_create: *const c_void,
+            fut_avail: *const c_void,
+            fut_err: *const c_void,
+            run_id: Option<unsafe extern "C" fn(*mut RunIdArgs) -> *mut c_void>,
+            dev_ord: Option<unsafe extern "C" fn(*mut OrdArgs) -> *mut c_void>,
+            find_ext: *const c_void,
+            custom_opts: *const c_void,
+        }
+        #[repr(C)]
+        struct CallFrame {
+            struct_size: usize,
+            ext: *mut c_void,
+            api: *const FfiApi,
+            ctx: *mut c_void,
+            stage: c_int,
+            args: FfiVec,
+            rets: FfiVec,
+            attrs: FfiAttrs,
+            future: *mut c_void,
+        }
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_RUN_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        unsafe extern "C" fn gpu_scratch_copy(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: `frame`, `f.api`, `f.args`, and `f.rets` are live XLA FFI structs for this call.
+            unsafe {
+                let f = &*frame;
+                assert_eq!(f.struct_size, std::mem::offset_of!(CallFrame, attrs) + size_of::<FfiAttrs>());
+                let api = &*f.api;
+                let mut sa = StreamArgs { struct_size: size_of::<StreamArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, stream: std::ptr::null_mut() };
+                assert!(api.stream_get.unwrap()(&raw mut sa).is_null() && !sa.stream.is_null());
+                let mut ra = RunIdArgs { struct_size: size_of::<RunIdArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, run_id: 0 };
+                assert!(api.run_id.unwrap()(&raw mut ra).is_null() && ra.run_id > 0);
+                LAST_RUN_ID.store(ra.run_id, Ordering::Release);
+                let mut oa = OrdArgs { struct_size: std::mem::offset_of!(OrdArgs, ordinal) + size_of::<c_int>(), ext: std::ptr::null_mut(), ctx: f.ctx, ordinal: -1 };
+                assert!(api.dev_ord.unwrap()(&raw mut oa).is_null() && oa.ordinal == 0);
+                let mut aa = AllocArgs { struct_size: size_of::<AllocArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, align: 16, data: std::ptr::null_mut() };
+                assert!(api.mem_alloc.unwrap()(&raw mut aa).is_null() && !aa.data.is_null());
+                let src = &*(*f.args.ptrs).cast::<FfiBuf>();
+                let dst = &*(*f.rets.ptrs).cast::<FfiBuf>();
+                let stream = sa.stream as sys::CUstream;
+                assert_eq!(sys::cuMemcpyDtoDAsync_v2(aa.data as u64, src.data as u64, 16, stream), sys::cudaError_enum_CUDA_SUCCESS);
+                assert_eq!(sys::cuMemcpyDtoDAsync_v2(dst.data as u64, aa.data as u64, 16, stream), sys::cudaError_enum_CUDA_SUCCESS);
+                let mut bad_free = FreeArgs { struct_size: size_of::<FreeArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, data: 0xdead_beefusize as *mut c_void };
+                let bad_err = api.mem_free.unwrap()(&raw mut bad_free);
+                assert!(!bad_err.is_null(), "untracked scratch free must fail");
+                let mut ed = ErrDestroyArgs { struct_size: size_of::<ErrDestroyArgs>(), ext: std::ptr::null_mut(), err: bad_err };
+                api.err_destroy.unwrap()(&raw mut ed);
+                let mut fa = FreeArgs { struct_size: size_of::<FreeArgs>(), ext: std::ptr::null_mut(), ctx: f.ctx, size: 16, data: aa.data };
+                assert!(api.mem_free.unwrap()(&raw mut fa).is_null());
+                CALLS.fetch_add(1, Ordering::AcqRel);
+                std::ptr::null_mut()
+            }
+        }
+
+        // SAFETY: `GetPjrtApi` returns a static PJRT API table whose extension list holds valid structs.
+        unsafe {
+            let hdr = &*crate::GetPjrtApi().cast::<ApiHdr>();
+            let mut cur = hdr.ext;
+            let mut gpu_ext: *const GpuExt = std::ptr::null();
+            while !cur.is_null() {
+                if (*cur).ty == 0 {
+                    gpu_ext = cur.cast();
+                    break;
+                }
+                cur = (*cur).next;
+            }
+            assert!(!gpu_ext.is_null() && (*gpu_ext).handles_traits && (*gpu_ext).handles_record);
+            let target = "rime_cuda_test_scratch_copy";
+            let mut reg = GpuRegArgs {
+                struct_size: size_of::<GpuRegArgs>(),
+                name: target.as_ptr().cast(),
+                name_size: target.len(),
+                api_version: 1,
+                inst: std::ptr::null_mut(),
+                prep: std::ptr::null_mut(),
+                init: std::ptr::null_mut(),
+                exec: gpu_scratch_copy as *mut c_void,
+                traits: 0,
+                rec: std::ptr::null_mut(),
+            };
+            assert!((*gpu_ext).custom_call.unwrap()(&raw mut reg).is_null());
+        }
+
+        let client = Client::new(Box::new(Cuda::open().expect("open cuda")));
+        let mlir = br#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
+          ^bb0(%x: tensor<4xf32>):
+            %y = "stablehlo.custom_call"(%x) <{
+              api_version = 4 : i32,
+              call_target_name = "rime_cuda_test_scratch_copy"
+            }> : (tensor<4xf32>) -> tensor<4xf32>
+            "func.return"(%y) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let prog = client.compile(mlir, &[]).expect("compile cuda ffi");
+        let vals = [1.0f32, -2.5, 3.25, 8.0];
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, &bytes).unwrap();
+        let (outs, done) = prog.execute(&[&x], &[], &[]).unwrap().remove(0);
+        done.wait().unwrap();
+        let run1 = LAST_RUN_ID.load(Ordering::Acquire);
+        let (_, done2) = prog.execute(&[&x], &[], &[]).unwrap().remove(0);
+        done2.wait().unwrap();
+        let run2 = LAST_RUN_ID.load(Ordering::Acquire);
+        assert_eq!(CALLS.load(Ordering::Acquire), 2);
+        assert!(run1 > 0 && run2 > 0 && run1 != run2, "distinct executions must observe distinct run_ids");
+
+        // Zero-copy Buffer::bitcast + Client::uninitialized on real Cuda backend.
+        let as_u32 = outs[0].bitcast(Shape { element: Element::U32, dims: vec![4] }).unwrap();
+        assert!(outs[0].is_deleted());
+        let mut got = [0u8; 16];
+        as_u32.read(0, &mut got).unwrap();
+        let words: Vec<u32> = got.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+        assert_eq!(words, vals.map(f32::to_bits));
+        let uninit = client.uninitialized(0, Space::Device, Shape { element: Element::U8, dims: vec![32] }).unwrap();
+        assert_eq!(uninit.shape().bytes(), 32);
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device or the stand-in driver"]
+    fn ready_pinned_host_start_read_delivers_without_work_lock_or_staging() {
+        let cuda = Cuda::open().expect("open cuda backend");
+        let dev = cuda.device(0).expect("device 0");
+        let payload: Vec<u8> = (0u8..64).collect();
+        let (mem, ready) = cuda
+            .allocate_from_host(0, Space::PinnedHost, &payload)
+            .expect("pinned host buffer");
+        assert!(ready.is_ok(), "pinned_host allocation is immediately ready");
+        // Hold the main GPU submission lock across the entire async read + delivery so any
+        // attempt by `start_read` to lock `device.work` deadlocks immediately.
+        let _hold_work = lock(&dev.work);
+        let delivery = mem.start_read(8, 24, &ready).expect("start_read ready pinned_host");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        let done = delivery(Box::new(move |bytes| {
+            lock(&sink).extend_from_slice(bytes);
+        }));
+        done.wait().expect("pinned delivery completes without work lock");
+        assert_eq!(*lock(&got), payload[8..32]);
+        drop(_hold_work);
     }
 
     #[test]

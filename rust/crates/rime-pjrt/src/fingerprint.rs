@@ -100,11 +100,11 @@ impl Writer<'_> {
     fn values(&mut self, values: &[Value]) {
         self.out.write_u64(values.len() as u64);
         for value in values {
-            let value = self.same.get(value).unwrap_or(value);
-            let literal = self.constants.get(value).copied();
+            let value = *self.same.get(value).unwrap_or(value);
+            let literal = self.constants.get(&value).copied();
             self.out.write_bool(literal.is_some());
             if let Some(literal) = literal {
-                let shape = &self.program.values[*value];
+                let shape = &self.program.values[value];
                 let new = self.literals.len() as u64;
                 let number = *self.literals.entry((literal, shape)).or_insert(new);
                 self.out.write_u64(number);
@@ -113,13 +113,16 @@ impl Writer<'_> {
                     self.out.write_bool(literal.splat);
                     self.out.write_bytes(&literal.bytes);
                 }
+                if self.program.no_fusion.contains(&value) {
+                    self.out.write_str("no_fusion");
+                }
                 continue;
             }
             let new = self.values.len() as u64;
-            let number = *self.values.entry(*value).or_insert(new);
+            let number = *self.values.entry(value).or_insert(new);
             self.out.write_u64(number);
             if number == new {
-                self.shape(&self.program.values[*value]);
+                self.shape(&self.program.values[value]);
             }
         }
     }
@@ -146,6 +149,9 @@ impl Writer<'_> {
         }
         for node in nodes() {
             self.values(&node.operands);
+            if self.program.is_no_fusion(node) {
+                self.out.write_str("no_fusion");
+            }
             self.op(&node.op);
             self.values(&node.results);
         }
@@ -274,9 +280,68 @@ impl Writer<'_> {
                 }
                 self.inner(program.functions[*function].body);
             }
+            Op::CustomCall(call) => {
+                self.out.write_str("custom_call");
+                self.out.write_str(&call.target);
+                self.out.write_u32(call.api_version);
+                self.out.write_bool(call.has_side_effect);
+                self.custom_config(&call.config);
+                self.numbers(call.operand_tokens.iter().map(|&b| u64::from(b)));
+                self.numbers(call.result_tokens.iter().map(|&b| u64::from(b)));
+                self.out.write_u64(call.aliases.len() as u64);
+                for &(r, o) in &call.aliases {
+                    self.out.write_u64(r as u64);
+                    self.out.write_u64(o as u64);
+                }
+            }
             Op::Unknown(name) => {
                 self.out.write_str("unknown");
                 self.out.write_str(name);
+            }
+        }
+    }
+
+    fn custom_config(&mut self, config: &crate::program::CustomConfig) {
+        match config {
+            crate::program::CustomConfig::Opaque(bytes) => {
+                self.out.write_u8(0);
+                self.out.write_bytes(bytes);
+            }
+            crate::program::CustomConfig::Attrs(attrs) => {
+                self.out.write_u8(1);
+                self.out.write_u64(attrs.len() as u64);
+                for (name, val) in attrs {
+                    self.out.write_str(name);
+                    self.ffi_attr(val);
+                }
+            }
+        }
+    }
+
+    fn ffi_attr(&mut self, attr: &crate::program::FfiAttr) {
+        match attr {
+            crate::program::FfiAttr::Scalar { element, bytes } => {
+                self.out.write_u8(0);
+                self.out.write_i64(i64::from(element.code()));
+                self.out.write_bytes(bytes);
+            }
+            crate::program::FfiAttr::Array { element, count, bytes } => {
+                self.out.write_u8(1);
+                self.out.write_i64(i64::from(element.code()));
+                self.out.write_u64(*count as u64);
+                self.out.write_bytes(bytes);
+            }
+            crate::program::FfiAttr::String(val) => {
+                self.out.write_u8(2);
+                self.out.write_str(val);
+            }
+            crate::program::FfiAttr::Dict(entries) => {
+                self.out.write_u8(3);
+                self.out.write_u64(entries.len() as u64);
+                for (name, val) in entries {
+                    self.out.write_str(name);
+                    self.ffi_attr(val);
+                }
             }
         }
     }

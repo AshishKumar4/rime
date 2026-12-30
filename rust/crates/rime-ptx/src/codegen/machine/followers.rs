@@ -59,8 +59,8 @@ impl Run<'_> {
             })
             && ours.buffers.len() == theirs.buffers.len()
             && buffers.all(|(a, b)| {
-                (a.writable, a.initialized, a.is_scratch, a.words.is_some(), a.word_bytes)
-                    == (b.writable, b.initialized, b.is_scratch, b.words.is_some(), b.word_bytes)
+                (a.writable, a.initialized, a.is_scratch, a.unique_writes, a.words.is_some(), a.word_bytes)
+                    == (b.writable, b.initialized, b.is_scratch, b.unique_writes, b.words.is_some(), b.word_bytes)
             })
     }
 }
@@ -404,6 +404,10 @@ impl<'a> Followers<'a> {
             ScalarOp::MulWideU32 => {
                 let (moving, [a, b]) = product(true)?;
                 ([a, b, 0], Range::NarrowSource(moving))
+            }
+            ScalarOp::MadWideU32 => {
+                let (moving, [a, b]) = product(true)?;
+                ([a, b, 1], Range::NarrowSource(moving))
             }
             _ => return None,
         };

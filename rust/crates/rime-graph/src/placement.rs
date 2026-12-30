@@ -320,6 +320,34 @@ pub fn launch(
     inputs.chain(results).chain(scratch_accesses(scratch, bytes)).collect()
 }
 
+/// An external call reads its non-aliased inputs, updates its aliased outputs in place, and writes
+/// its remaining outputs. Callers validate that every `(res, op)` pair in `aliases` maps to the
+/// exact same storage range.
+pub fn external_call(reads: &[Option<usize>], writes: &[Option<usize>], aliases: &[(usize, usize)]) -> Vec<Access> {
+    let mut aliased_read = vec![false; reads.len()];
+    let mut aliased_write = vec![false; writes.len()];
+    for &(res, op) in aliases {
+        if res < aliased_write.len() && op < aliased_read.len() {
+            aliased_write[res] = true;
+            aliased_read[op] = true;
+        }
+    }
+    let mut accesses = Vec::with_capacity(reads.len() + writes.len());
+    for (op, slot) in reads.iter().enumerate() {
+        if let Some(slot) = *slot
+            && !aliased_read[op]
+        {
+            accesses.push(read(slot));
+        }
+    }
+    for (res, slot) in writes.iter().enumerate() {
+        if let Some(slot) = *slot {
+            accesses.push(if aliased_write[res] { update(slot) } else { write(slot) });
+        }
+    }
+    accesses
+}
+
 /// For one-hot conditional loops, the last arm completes every slot
 /// unconditionally written by each alternative before its first read.
 pub fn alternatives(arms: &[Vec<Access>], last: &mut [Access]) {
