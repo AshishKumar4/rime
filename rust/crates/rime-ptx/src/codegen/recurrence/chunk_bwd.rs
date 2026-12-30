@@ -5385,8 +5385,11 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     if hoist_do {
         if qk_ring || !async_v || !req.delta_rule {
             body.push("@!%p_first_stripe bra L_P0_DONE;".into());
-            arrived(&mut body, if qk_ring { 2 } else { 1 });
+            emit_cp_async_wait(&mut body, if qk_ring { 2 } else { 1 });
             body.push("L_P0_DONE:".into());
+            if !req.delta_rule {
+                publish(&mut body);
+            }
         }
         body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
     }

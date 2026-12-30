@@ -8076,8 +8076,10 @@ mod tests {
         // stripe `dQ`/`dK` from the QK ring, hoisted `V_new` preservation across `pairs.finish`,
         // `dG` steep-decay accuracy, and `dW` parity against unstriped `Sm103a`.
         let read_f16s = |b: &[u8]| -> Vec<f32> {
-            b.chunks_exact(2)
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
                 .collect()
         };
         let check_near = |lbl: &str, got: &[f32], want: &[f32], tol: f32| {
@@ -8125,12 +8127,11 @@ mod tests {
                 if delta_rule {
                     dv_new[vc] = 1.0;
                     dv_new[64 * dv + vc] = 0.5;
-                    h_chunks[(dk - 1) * dv + vc] = 0.5;
                 }
                 let mut g_b2 = vec![-26.0f32; t];
                 g_b2[0] = 0.0;
-                for tok in 64..t {
-                    g_b2[tok] = -0.25 * ((tok - 64) as f32);
+                for (i, slot) in g_b2[64..t].iter_mut().enumerate() {
+                    *slot = -0.25 * (i as f32);
                 }
                 let base = wu_spec(TargetSm::Sm86, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
                 let spec = ChunkRecurrenceBwdSpec {
