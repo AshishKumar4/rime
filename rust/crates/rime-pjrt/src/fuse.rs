@@ -715,7 +715,13 @@ impl Open {
         while let Some(Made::Same(next)) = self.known.get(cur) {
             cur = next;
         }
-        cur == expected
+        cur.0 == expected.0
+            && cur.1.len() == expected.1.len()
+            && cur
+                .1
+                .iter()
+                .zip(&expected.1)
+                .all(|(a, b)| a.over(&self.dims) == b.over(&self.dims))
     }
 
     /// Checks that a non-folding `Open` part only references values in `targets` at indices

@@ -14181,33 +14181,39 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
     let same_loops = launch_names(&c_same).into_iter().filter(|&n| n == "loops").count();
     assert_eq!(same_loops, 1, "same-index donated z = x + (x*x) must fuse into 1 multi-output launch; got {:?}", launch_names(&c_same));
 
-    //    (f) Saved fold + Reshape feeding a GEMM (`s = reduce_sum(x[1024, 256], 1)` +
-    //        `GEMM(reshape(s, [32, 32]), w)`, returning `(s, gemm)`): `fuse_fold_into_consumers`
-    //        must NOT merge the pure linear `Reshape` copy into `s` (which would emit a 2-store
-    //        loop and defeat `views.same`).
-    let mut m_rs = Maker::new(207361);
-    let rs_x = m_rs.param(Element::Bf16, &[1024, 256]);
-    let rs_w = m_rs.param(Element::Bf16, &[32, 64]);
-    let rs_xf = m_rs.op(0, Op::Convert, &[rs_x], (Element::F32, &[1024, 256]));
-    let rs_sum_f = m_rs.reduce(0, rs_xf, &[1], Binary::Add, 0);
-    let rs_sum = m_rs.op(0, Op::Convert, &[rs_sum_f], (Element::Bf16, &[1024]));
-    let rs_mat = m_rs.op(0, Op::Reshape, &[rs_sum], (Element::Bf16, &[32, 32]));
-    let rs_g = m_rs.op(0, Op::Dot(rdot), &[rs_mat, rs_w], (Element::Bf16, &[32, 64]));
-    let rs_prog = m_rs.returns(&[rs_sum, rs_g]);
-    let rs_frame = fuse_main_frame(&rs_prog, &b200_target, &[]);
-    let fold_loop_outputs: Vec<usize> = rs_frame
-        .work
-        .iter()
-        .filter_map(|w| match &w.doing {
-            Doing::Loops(loops) => Some(loops.outputs.len()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        fold_loop_outputs,
-        vec![1],
-        "saved fold + Reshape feeding GEMM must stay a 1-output fold with zero-copy views.same; got {fold_loop_outputs:?}"
-    );
-    let (c_rs, f_rs, w_rs) = both_on(&rs_prog, &mut Random(207362), B200);
-    near_bf16_1ulp(&f_rs, &w_rs, &c_rs);
+    //    (f) Saved fold + Reshape (`[32, 32]` feeding GEMM and singleton `[1, 1024]` feeding
+    //        `Op::Barrier`, returning `(s, consumer)`): `fuse_fold_into_consumers` must NOT merge
+    //        the pure linear `Reshape` copy into `s` (which would emit a 2-store loop and defeat
+    //        `views.same`), including when singleton dims normalize `1024*d0 + d1` to `d1`.
+    for (seed, mat_dims, use_gemm) in [(207361u64, [32u64, 32], true), (207363, [1, 1024], false)] {
+        let mut m_rs = Maker::new(seed);
+        let rs_x = m_rs.param(Element::Bf16, &[1024, 256]);
+        let rs_w = use_gemm.then(|| m_rs.param(Element::Bf16, &[mat_dims[1], 64]));
+        let rs_xf = m_rs.op(0, Op::Convert, &[rs_x], (Element::F32, &[1024, 256]));
+        let rs_sum_f = m_rs.reduce(0, rs_xf, &[1], Binary::Add, 0);
+        let rs_sum = m_rs.op(0, Op::Convert, &[rs_sum_f], (Element::Bf16, &[1024]));
+        let rs_mat = m_rs.op(0, Op::Reshape, &[rs_sum], (Element::Bf16, &mat_dims));
+        let rs_use = if let Some(w) = rs_w {
+            m_rs.op(0, Op::Dot(rdot.clone()), &[rs_mat, w], (Element::Bf16, &[mat_dims[0], 64]))
+        } else {
+            m_rs.op(0, Op::Barrier, &[rs_mat], (Element::Bf16, &mat_dims))
+        };
+        let rs_prog = m_rs.returns(&[rs_sum, rs_use]);
+        let rs_frame = fuse_main_frame(&rs_prog, &b200_target, &[]);
+        let fold_loop_outputs: Vec<usize> = rs_frame
+            .work
+            .iter()
+            .filter_map(|w| match &w.doing {
+                Doing::Loops(loops) => Some(loops.outputs.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fold_loop_outputs,
+            vec![1],
+            "saved fold + Reshape({mat_dims:?}) must stay a 1-output fold with zero-copy views.same; got {fold_loop_outputs:?}"
+        );
+        let (c_rs, f_rs, w_rs) = both_on(&rs_prog, &mut Random(seed + 1), B200);
+        near_bf16_1ulp(&f_rs, &w_rs, &c_rs);
+    }
 }
