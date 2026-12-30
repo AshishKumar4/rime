@@ -4258,13 +4258,14 @@ fn emit_step_decay_intra_reduce(body: &mut Vec<String>, scratch: &str, reg_off: 
 /// Computes exact cancellation-free intra-chunk step decay contribution
 /// `dintra[k] = sum_{i: k-1 < upper_end(i)} sum_{j < k} dS_dec[i, j] * (Q[i] · K[j])`
 /// strictly excluding the zero-decay diagonal (`j == i` for `After`, `j == i - 1` for `Before`),
-/// using one `64×64×dk` contraction `CB = Q @ K^T` into `%f_c0..31` and zero-subtraction 4-lane
-/// row prefix scans.
+/// using `CB = Q @ K^T` into `%f_c0..31` and zero-subtraction 4-lane row prefix scans.
 ///
-/// When `raw_f32` is true (`eb == 2 && !striped`), reads unrounded FP32 `dS_raw` from `%r_ds_addr`
-/// before packing and leaves each warp's 16 column sums in `%f_c16..31` (untouched by `L_DS_PACKED`)
-/// for [`emit_step_decay_intra_reduce`] after `L_DS_PACKED`. Otherwise reads `dS_dec` from
-/// `%r_ds_addr` (`emit_tile_addr`) and reduces immediately through `%r_dq_addr` into `%f_dintra`.
+/// When `raw_f32` is true (`eb == 2`, both unstriped and striped on stripe 0), reads unrounded FP32
+/// `dS_raw` from `%r_ds_addr` before packing (summing `CB = sum_s Q_s @ K_s^T` across all key
+/// stripes when `dk < width` so F16 never underflows `dS_dec`), and leaves each warp's 16 column
+/// sums in `%f_c16..31` (untouched by `L_DS_PACKED`) for [`emit_step_decay_intra_reduce`] after
+/// `L_DS_PACKED`. Otherwise (`eb == 4`) reads full-FP32 `dS_dec` from `%r_ds_addr` after
+/// `emit_gradient_rows` and reduces immediately through `%r_dq_addr` into `%f_dintra`.
 #[allow(clippy::too_many_arguments)]
 fn emit_step_decay_intra(
     body: &mut Vec<String>,
@@ -4272,9 +4273,12 @@ fn emit_step_decay_intra(
     family: NvidiaIsaFamily,
     core_matrix: bool,
     dk: u32,
+    width: u32,
+    threads: u32,
     raw_f32: bool,
 ) {
     let req = spec.req;
+    let hk = spec.key_heads();
     let eb = chunk_elem_bytes(req.dtype);
     let eb_shift = eb.trailing_zeros();
     let documents = documents_within(spec);
@@ -4284,13 +4288,54 @@ fn emit_step_decay_intra(
         _ => None,
     };
 
-    // 1. `CB[64, 64] = Q[64, dk] @ K[64, dk]^T` directly into `%f_c0..31`.
+    // 1. `CB[64, 64] = sum_s Q_s[64, dk] @ K_s[64, dk]^T` directly into `%f_c0..31`.
     emit_rec_bwd_tc_mma_ss(
         body, family, SLICE, req.dtype, req.accurate, CHUNK, dk,
         "%r_sa_addr", 0, CHUNK, dk * eb, false,
         "%r_sb_addr", 0, CHUNK, dk * eb, false,
         false, false,
     );
+    if raw_f32 && dk < width {
+        let publish = |body: &mut Vec<String>| {
+            if core_matrix {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push("bar.sync 0;".into());
+        };
+        for s in (dk..width).step_by(dk as usize) {
+            body.push("bar.sync 0;".into());
+            body.push(format!("add.u64 %rd_off4, %rd_q_c, {};", s * eb));
+            emit_stage_tile(
+                body, Staged::tokens(req.dtype), "%rd_off4", "%r_sa_addr", (CHUNK, "%r_valid"), (dk, dk),
+                token_stride(hk, width), core_matrix, threads, &format!("SDQ_{s}"),
+            );
+            body.push(format!("add.u64 %rd_off4, %rd_k_c, {};", s * eb));
+            emit_stage_tile(
+                body, Staged::tokens(req.dtype), "%rd_off4", "%r_sb_addr", (CHUNK, "%r_valid"), (dk, dk),
+                token_stride(hk, width), core_matrix, threads, &format!("SDK_{s}"),
+            );
+            publish(body);
+            if family == NvidiaIsaFamily::HopperWgmmaTma {
+                body.push("wgmma.fence.sync.aligned;".into());
+            }
+            emit_rec_bwd_tc_mma_ss(
+                body, family, SLICE, req.dtype, req.accurate, CHUNK, dk,
+                "%r_sa_addr", 0, CHUNK, dk * eb, false,
+                "%r_sb_addr", 0, CHUNK, dk * eb, false,
+                true, false,
+            );
+        }
+        body.push("bar.sync 0;".into());
+        emit_stage_tile(
+            body, Staged::tokens(req.dtype), "%rd_q_c", "%r_sa_addr", (CHUNK, "%r_valid"), (dk, dk),
+            token_stride(hk, width), core_matrix, threads, "SDQ_0",
+        );
+        emit_stage_tile(
+            body, Staged::tokens(req.dtype), "%rd_k_c", "%r_sb_addr", (CHUNK, "%r_valid"), (dk, dk),
+            token_stride(hk, width), core_matrix, threads, "SDK_0",
+        );
+        publish(body);
+    }
 
     // 2. Multiply by strict-lower `dS_dec` and run exact zero-subtraction 4-lane prefix scan per row.
     for (ri, row_r) in ["%r_row0", "%r_row1"].into_iter().enumerate() {
@@ -4418,8 +4463,8 @@ fn emit_step_decay_finish(
     let before = matches!(spec.readout, ChunkReadout::Before);
 
     body.push("bar.sync 0;".into());
-    if eb == 4 || striped {
-        emit_step_decay_intra(body, spec, family, core_matrix, dk, false);
+    if eb == 4 {
+        emit_step_decay_intra(body, spec, family, core_matrix, dk, width, THREADS, false);
         body.push("bar.sync 0;".into());
     }
     // Deposit `p_row[0..64]` at `%r_dq_addr + 0`, `n_row[0..64]` at `%r_dq_addr + 256`,
@@ -4872,14 +4917,15 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         gram::pull(&mut body, spec, core_matrix, plan.threads_per_block, keys);
         body.push("bar.sync 0;".into());
     } else {
-        // For non-striped 16-bit `step_decay`, evaluate intra-chunk `M = CB * dS_raw * 2^(g_q - g)`
-        // in full FP32 BEFORE `dS` narrows to 16-bit (prevents F16 underflow on steep decays).
-        let early_sd_intra = spec.step_decay && eb == 2 && !striped;
-        if early_sd_intra {
-            emit_step_decay_intra(&mut body, spec, family, core_matrix, dk, true);
-        }
+        // For 16-bit `step_decay` (both unstriped and striped), evaluate full-head intra-chunk
+        // `M = CB * dS_raw * 2^(g_q - g)` in FP32 on stripe 0 BEFORE `dS` narrows to 16-bit
+        // (eliminates F16 underflow on steep decays across all key stripes).
+        let early_sd_intra = spec.step_decay && eb == 2;
         if striped {
             body.push("@!%p_first_stripe bra L_DS_PACKED;".into());
+        }
+        if early_sd_intra {
+            emit_step_decay_intra(&mut body, spec, family, core_matrix, dk, width, threads, true);
         }
         // A lane keeps four consecutive columns, including their exponents,
         // across its rows. Retain the packed quads until every fp32 read has
@@ -4934,6 +4980,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
 
         if striped {
             body.push("L_DS_PACKED:".into());
+            if early_sd_intra {
+                body.push("@!%p_first_stripe mov.f32 %f_dintra, 0f00000000;".into());
+            }
         }
         // Tensor-core `dQ[64, dk] += dS[64, 64] @ K_c[64, dk]` (`b_mn = true`!)
         // and `dK[64, dk] += dS^T[64, 64] @ Q_c[64, dk]` (`a_mn = true, b_mn = true`!).
