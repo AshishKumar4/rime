@@ -937,10 +937,60 @@ impl ExecutableHandle {
     }
 }
 
+/// Return codes of [`memory_plan_lookup`].
+pub const MEMORY_PLAN_LOOKUP_MISSING: u8 = 0;
+pub const MEMORY_PLAN_LOOKUP_UNIQUE: u8 = 1;
+pub const MEMORY_PLAN_LOOKUP_AMBIGUOUS: u8 = 2;
+
+/// Status-preserving lookup of a live executable's compact binary `RMPL` memory plan by unique
+/// `rime.memory_plan_id` or `executable.fingerprint`.
+///
+/// Returns [`MEMORY_PLAN_LOOKUP_MISSING`] (`0`), [`MEMORY_PLAN_LOOKUP_UNIQUE`] (`1`, writing a
+/// heap-allocated byte buffer into `out_ptr`/`out_len` released via [`free_memory_plan_bytes`]),
+/// or [`MEMORY_PLAN_LOOKUP_AMBIGUOUS`] (`2`) when multiple live executables share `id`.
+///
+/// # Safety
+///
+/// `id` must be valid for reads of `id_len` bytes when `id_len > 0`; `out_ptr` and `out_len` must
+/// be valid aligned writable pointers.
+pub unsafe extern "C" fn memory_plan_lookup(
+    id: *const u8,
+    id_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> u8 {
+    if out_ptr.is_null() || out_len.is_null() || (id_len > 0 && id.is_null()) {
+        return MEMORY_PLAN_LOOKUP_MISSING;
+    }
+    let slice = if id_len == 0 {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `id` is valid for reads of `id_len` bytes.
+        unsafe { std::slice::from_raw_parts(id, id_len) }
+    };
+    let Ok(key) = std::str::from_utf8(slice) else {
+        return MEMORY_PLAN_LOOKUP_MISSING;
+    };
+    let bytes = match crate::plan::lookup_live_plan_bytes(key) {
+        crate::plan::LivePlanLookup::Missing => return MEMORY_PLAN_LOOKUP_MISSING,
+        crate::plan::LivePlanLookup::Ambiguous => return MEMORY_PLAN_LOOKUP_AMBIGUOUS,
+        crate::plan::LivePlanLookup::Unique(bytes) => bytes,
+    };
+    let boxed: Box<[u8]> = bytes.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed).cast::<u8>();
+    // SAFETY: caller guarantees `out_ptr` and `out_len` are valid writable pointers.
+    unsafe {
+        *out_ptr = ptr;
+        *out_len = len;
+    }
+    MEMORY_PLAN_LOOKUP_UNIQUE
+}
+
 /// Looks up a live compiled, cache-hit deserialized, or compile-only executable's compact binary
 /// `RMPL` memory plan by its fingerprint (`rime.memory_plan_id` or `executable.fingerprint`).
 ///
-/// On hit, writes a heap-allocated byte buffer into `out_ptr`/`out_len` (released via
+/// On unique hit, writes a heap-allocated byte buffer into `out_ptr`/`out_len` (released via
 /// [`free_memory_plan_bytes`]) and returns `true`.
 ///
 /// # Safety
@@ -953,30 +1003,8 @@ pub unsafe extern "C" fn memory_plan_bytes(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> bool {
-    if out_ptr.is_null() || out_len.is_null() || (id_len > 0 && id.is_null()) {
-        return false;
-    }
-    let slice = if id_len == 0 {
-        &[]
-    } else {
-        // SAFETY: caller guarantees `id` is valid for reads of `id_len` bytes.
-        unsafe { std::slice::from_raw_parts(id, id_len) }
-    };
-    let Ok(fingerprint) = std::str::from_utf8(slice) else {
-        return false;
-    };
-    let Some(bytes) = crate::plan::live_plan_bytes(fingerprint) else {
-        return false;
-    };
-    let boxed: Box<[u8]> = bytes.into_boxed_slice();
-    let len = boxed.len();
-    let ptr = Box::into_raw(boxed).cast::<u8>();
-    // SAFETY: caller guarantees `out_ptr` and `out_len` are valid writable pointers.
-    unsafe {
-        *out_ptr = ptr;
-        *out_len = len;
-    }
-    true
+    // SAFETY: delegates pointer contract unchanged to `memory_plan_lookup`.
+    unsafe { memory_plan_lookup(id, id_len, out_ptr, out_len) == MEMORY_PLAN_LOOKUP_UNIQUE }
 }
 
 /// Releases a byte buffer previously returned by [`memory_plan_bytes`].

@@ -186,6 +186,7 @@ def _host_xla_cdylib_args(tmp_path: Path) -> list[str]:
                 soname=b"librime_pjrt_cuda.so",
                 syms=(
                     b"GetPjrtApi",
+                    b"rime_pjrt_memory_plan_lookup",
                     b"rime_pjrt_memory_plan_bytes",
                     b"rime_pjrt_free_memory_plan_bytes",
                 ),
@@ -444,6 +445,7 @@ def test_a_wheel_of_a_bad_version_or_library_is_refused(tmp_path: Path) -> None:
             soname=b"librime_pjrt_cuda.so",
             syms=(
                 b"GetPjrtApi",
+                b"rime_pjrt_memory_plan_lookup",
                 b"rime_pjrt_memory_plan_bytes",
                 b"rime_pjrt_free_memory_plan_bytes",
             ),
