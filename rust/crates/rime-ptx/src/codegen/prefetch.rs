@@ -263,11 +263,13 @@ pub(crate) fn emit_split_ring(
     body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
     body.push("@%p_kdone bra L_RING_JOIN;".into());
     emit_stage(body);
-    body.push(format!("setp.lt.u32 %p_ring_skip, %r_kidx, {};", ring.stages));
-    body.push("@%p_ring_skip bra L_STAGE_FREE;".into());
-    let free_bar = emit_free_bar(body, staging, "%r_mma_bar");
-    emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par");
-    body.push("L_STAGE_FREE:".into());
+    if ring.refills {
+        body.push(format!("setp.lt.u32 %p_ring_skip, %r_kidx, {};", ring.stages));
+        body.push("@%p_ring_skip bra L_STAGE_FREE;".into());
+        let free_bar = emit_free_bar(body, staging, "%r_mma_bar");
+        emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par");
+        body.push("L_STAGE_FREE:".into());
+    }
     if staging.is_empty() {
         load(body, "%r_kidx", "");
     } else {

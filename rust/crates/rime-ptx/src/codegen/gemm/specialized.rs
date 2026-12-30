@@ -198,6 +198,7 @@ struct SpecContract {
     b_kn: bool,
     a_km_swz: Option<SwizzleMode>,
     b_kn_swz: Option<SwizzleMode>,
+    ring_refills: bool,
 }
 
 #[derive(Default)]
@@ -551,7 +552,13 @@ fn build_spec_blackwell(
     body.push("tcgen05.fence::after_thread_sync;".into());
     body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
 
-    let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
+    let ring = StepRing {
+        stages,
+        stage_stride,
+        steps: "%r_kt",
+        smem: "%r_smem",
+        refills: cfg.ring_refills,
+    };
     let bars = SplitBarriers { loaded: "%r_tma_bars", freed: "%r_mma_bars", done: "%r_done", pair: None };
     let load = |body: &mut Vec<String>, step: &str, _: &str| {
         body.push(format!(
@@ -894,7 +901,13 @@ fn build_spec_mma_sync(
     for fi in 0..total_acc {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
-    let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
+    let ring = StepRing {
+        stages,
+        stage_stride,
+        steps: "%r_kt",
+        smem: "%r_smem",
+        refills: cfg.ring_refills,
+    };
     let copies = if plan.uses_tma {
         Copies::Tma { bars: "%r_bars", bar: "%r_fbar" }
     } else {
@@ -1373,6 +1386,7 @@ fn syrk_contract(spec: SyrkSpec, plan: GemmLaunchPlan, banner: &'static str) -> 
         b_kn: spec.a_km,
         a_km_swz,
         b_kn_swz: a_km_swz,
+        ring_refills: true,
     }
 }
 
@@ -1985,6 +1999,7 @@ fn chained_contract(spec: &ChainedGemmSpec, plan: GemmLaunchPlan, banner: &'stat
         b_kn: false,
         a_km_swz: None,
         b_kn_swz: None,
+        ring_refills: true,
     }
 }
 
@@ -3508,7 +3523,12 @@ fn emit_batched_ptr_offsets(body: &mut Vec<String>, spec: BatchedGemmSpec, parti
     }
 }
 
-fn batched_contract(spec: BatchedGemmSpec, plan: GemmLaunchPlan, banner: &'static str) -> SpecContract {
+fn batched_contract(
+    spec: BatchedGemmSpec,
+    plan: GemmLaunchPlan,
+    banner: &'static str,
+    ring_refills: bool,
+) -> SpecContract {
     let (a_km_swz, b_kn_swz) = batched_mn_swizzles(
         plan.exec_family(),
         spec.dtype,
@@ -3535,6 +3555,7 @@ fn batched_contract(spec: BatchedGemmSpec, plan: GemmLaunchPlan, banner: &'stati
         b_kn: spec.b_kn,
         a_km_swz,
         b_kn_swz,
+        ring_refills,
     }
 }
 
@@ -3811,7 +3832,14 @@ fn build_batched_blackwell(
     let ep_out_dtype = if partials_out { GemmOutputDType::F32 } else { spec.output_dtype };
     let split_k = !partials_out && plan.splits > 1;
     let vec_red = target_reduces_vectors(spec.target_sm);
-    let cfg = batched_contract(spec, plan, "// Stage 5.4 Blackwell tcgen05 3D-TMA Batched GEMM");
+    let ring_refills = !partials_out
+        || spec.k.div_ceil(plan.tile_k).div_ceil(plan.splits.max(1)) > plan.stages;
+    let cfg = batched_contract(
+        spec,
+        plan,
+        "// Stage 5.4 Blackwell tcgen05 3D-TMA Batched GEMM",
+        ring_refills,
+    );
     build_spec_blackwell(
         &cfg,
         facts,
@@ -3951,7 +3979,7 @@ fn build_batched_hopper(
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
-    let cfg = batched_contract(spec, plan, "// Stage 5.4 Hopper warp-specialized WGMMA 3D-TMA Batched GEMM");
+    let cfg = batched_contract(spec, plan, "// Stage 5.4 Hopper warp-specialized WGMMA 3D-TMA Batched GEMM", true);
     build_spec_hopper(
         &cfg,
         kernel_name,
@@ -3999,7 +4027,7 @@ fn build_batched_mma_sync(
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
-    let cfg = batched_contract(spec, plan, "// Stage 5.4 Ampere/Ada/SM120 mma.sync 3D Batched GEMM");
+    let cfg = batched_contract(spec, plan, "// Stage 5.4 Ampere/Ada/SM120 mma.sync 3D Batched GEMM", true);
     build_spec_mma_sync(
         &cfg,
         kernel_name,

@@ -5875,20 +5875,7 @@ fn rank_dense_gemm_tiles_pass(
             } else {
                 has_part_rows = true;
             }
-            // On clean unhooked dense Blackwell products with wide 64-aligned N, search 64-col
-            // tiles rather than 8-col odd widths (`240`/`224`) that pad waves on power-of-two N.
-            let n_step = if matches!(req.kind, GemmKernelKind::Dense)
-                && req.requested_tile_n == 0
-                && reads.a.is_none()
-                && reads.b.is_none()
-                && out_n >= 128
-                && out_n.is_multiple_of(64)
-            {
-                64
-            } else {
-                8
-            };
-            (ms, n_step, 256, 256 * 256, 16)
+            (ms, 8, 256, 256 * 256, 16)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             let can_cluster =
@@ -6014,12 +6001,12 @@ fn rank_dense_gemm_tiles_pass(
         let clusters: &[u32] = if wasa_fp4 {
             if req.requested_tile_n == 256 { &[2] } else { &[1] }
         } else if wasa_tile {
-            if tile_m == 8 { &[1] } else { &[1, 2] }
+            if req.requested_tile_n == 128 || tile_m == 8 || req.n < 256 { &[1] } else { &[2] }
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && tile_m == 128
             && matches!(req.kind, GemmKernelKind::Dense)
         {
-            &[0, 2, 4]
+            if bw_c4_loses_sms && req.m >= 2048 { &[0, 2] } else { &[0, 2, 4] }
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
             && tile_m == 256
             && matches!(req.kind, GemmKernelKind::Dense)
@@ -6046,22 +6033,27 @@ fn rank_dense_gemm_tiles_pass(
         } else if wasa_tile {
             if req.requested_tile_n > 0 {
                 vec![req.requested_tile_n]
-            } else if tile_m == 8 {
+            } else if tile_m == 8 || req.n < 256 {
                 vec![128]
             } else {
-                vec![128, 256]
+                vec![256]
             }
         } else {
             let mut ns: Vec<u32> = sides(req.requested_tile_n, n_step, max_n).collect();
+            // On large-M, wide power-of-256 plain unhooked Blackwell 2-CTA dense products, drop
+            // non-dividing widths above 128 (`240`/`224`/`192`) so `256×256×128 cl=2` wins cleanly.
             if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
                 && matches!(req.kind, GemmKernelKind::Dense)
                 && req.requested_tile_n == 0
+                && reads.a.is_none()
+                && reads.b.is_none()
+                && matches!(req.epilogue, GemmEpilogue::Plain)
                 && eff_m == 256
                 && req.m >= 2048
-                && out_n >= 256
+                && out_n >= 2048
                 && out_n.is_multiple_of(256)
             {
-                ns.retain(|&tn| tn != 192);
+                ns.retain(|&tn| tn <= 128 || out_n.is_multiple_of(tn));
             }
             ns
         };
