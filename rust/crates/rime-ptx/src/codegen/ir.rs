@@ -1442,7 +1442,7 @@ mod tests {
         let commit = "wgmma.commit_group.sync.aligned;";
         let wait0 = "wgmma.wait_group.sync.aligned 0;";
         let wait1 = "wgmma.wait_group.sync.aligned 1;";
-        let wgmma_case = |ops: &[&str]| -> Vec<&str> {
+        let wgmma_case = |ops: &[&'static str]| -> Vec<&'static str> {
             let mut v = Vec::with_capacity(ops.len() + 3);
             v.push("wgmma.fence.sync.aligned;");
             v.extend_from_slice(ops);
