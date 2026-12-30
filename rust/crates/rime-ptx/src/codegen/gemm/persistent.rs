@@ -3433,6 +3433,7 @@ fn build_stage4_mma_sync(
         warp_out_n,
         n_atoms,
         eff_atoms,
+        smem_base_off: 0,
         row_lim_reg: "%r_M",
         ldo_reg: "%r_ldo",
         pair_b32: "%b_qpair",

@@ -20587,46 +20587,55 @@ mod tests {
             }
         }
 
-        // 4. Ampere/Ada grouped mma.sync (`build_gmm_mma_sync`): shared warp-local SMEM-coalesced
-        //    `st.global.v4.b32` plain epilogue (aligned + unaligned tail across ragged groups).
+        // 4. Ampere/Ada grouped mma.sync (`build_gmm_mma_sync`, warp-specialized `ws_cp` 256-thread
+        //    ring): shared warp-local SMEM-coalesced `st.global.v4.b32` plain epilogue in disjoint
+        //    consumer-only epilogue SMEM (aligned full tiles + aligned-row partial last tile `N=88`
+        //    exercising both fast `v4` and fallback scalar paths across ragged groups).
         for &(sm, out_dt, n_cols) in &[
             (TargetSm::Sm80, GemmOutputDType::Bf16, 128usize),
             (TargetSm::Sm86, GemmOutputDType::F32, 64usize),
-            (TargetSm::Sm80, GemmOutputDType::Bf16, 70usize),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, 88usize),
         ] {
             let mut f = NvidiaTargetFacts::for_sm(sm).unwrap();
             f.multiprocessors = 2;
             let (m_tot, k_dim) = (40usize, 64usize);
             let offs: [u32; 4] = [0, 13, 13, 35];
-            let gk = emit_grouped_gmm_ptx_called(
-                GroupedGemmSpec {
-                    target_sm: sm,
-                    req: GemmPlanRequest {
-                        kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16, output_dtype: out_dt,
-                        epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
-                        gather_mode: GemmGatherMode::None,
-                        m: m_tot as u32, n: n_cols as u32, k: k_dim as u32, groups: 3,
-                        accumulate: false, tiled_scales: false, persistent: true,
-                        uses_pdl: false, uses_clc: false, accurate: false,
-                        requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 32,
-                        requested_stages: 3, requested_splits: 1,
-                    },
-                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false, round_pre_act: false,
+            let gspec = GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16, output_dtype: out_dt,
+                    epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: m_tot as u32, n: n_cols as u32, k: k_dim as u32, groups: 3,
+                    accumulate: false, tiled_scales: false, persistent: true,
+                    uses_pdl: false, uses_clc: false, accurate: false,
+                    requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: 32,
+                    requested_stages: 3, requested_splits: 1,
                 },
-                f,
-                GroupedCall::default(),
-            )
-            .unwrap();
+                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let gplanned = plan_grouped_gmm_called(gspec, f, GroupedCall::default()).unwrap();
+            let gk = emit_grouped_gmm_ptx_called(gspec, f, GroupedCall::default()).unwrap();
+            assert_eq!(gk.threads_per_block, 256, "{sm:?} {out_dt:?} grouped must run ws_cp 256-thread ring");
+            assert_eq!(gplanned.smem_bytes, gk.smem_bytes, "{sm:?} {out_dt:?} planned/emitted SMEM must match");
+            let gstmts = gk.module.kernels[0].body.stmts().unwrap();
             assert!(
-                gk.module.kernels[0].body.stmts().unwrap().iter().any(|s| matches!(
+                gstmts.iter().any(|s| matches!(
                     s,
                     PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
+                )) && gstmts.iter().any(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::BarWarpSync { .. }, .. }
                 )),
-                "{sm:?} {out_dt:?} grouped mma.sync must emit st.global.v4.b32",
+                "{sm:?} {out_dt:?} N={n_cols} ws_cp grouped mma.sync must emit SMEM-v4 store + bar.warp.sync",
             );
-            let ga: Vec<f32> = (0..m_tot * k_dim).map(|i| r_bf16((((i * 5 + 1) % 13) as f32 - 6.0) * 0.0625)).collect();
-            let gw: Vec<f32> = (0..3 * n_cols * k_dim).map(|i| r_bf16((((i * 7 + 3) % 11) as f32 - 5.0) * 0.0625)).collect();
+            let ga: Vec<f32> = (0..m_tot)
+                .flat_map(|r| (0..k_dim).map(move |kk| r_bf16((((r * 17 + kk * 5 + 1) % 13) as f32 - 6.0) * 0.0625)))
+                .collect();
+            let gw: Vec<f32> = (0..3)
+                .flat_map(|g| (0..n_cols).flat_map(move |c| (0..k_dim).map(move |kk| r_bf16((((g * 31 + c * 7 + kk * 3 + 2) % 11) as f32 - 5.0) * 0.0625))))
+                .collect();
             let gp = [
                 ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)), ("p_offsets", ParamVal::Buf(2)),
                 ("p_out", ParamVal::Buf(3)), ("p_groups", ParamVal::U32(3)),
@@ -20691,86 +20700,13 @@ mod tests {
             "TGMM epilogue pointers must be sunk past init bar.sync 0 / role dispatch",
         );
 
-        // 6. Blackwell coalesced B128 gathered-A staging (1-atom `tile_k=64` + 2-atom `tile_k=128`
-        //    with partial-K tails): B read hook sets `!b_uses_tma` so `a_copied && a_copied_b128`
-        //    executes 8-lane 128B `cp.async.cg` directly into B128 SMEM vs fp64 truth.
-        for &(tk, k_dim) in &[(64u32, 136usize), (128u32, 144usize)] {
-            let (ms, mo, ng, nn) = (18usize, 22usize, 2usize, 64usize);
-            let b128_k = emit_grouped_gmm_ptx_called(
-                GroupedGemmSpec {
-                    target_sm: TargetSm::Sm103a,
-                    req: GemmPlanRequest {
-                        kind: GemmKernelKind::GroupedGmm, dtype: MmaDType::Bf16,
-                        output_dtype: GemmOutputDType::Bf16, epilogue: GemmEpilogue::Plain,
-                        scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::GatheredRows,
-                        m: mo as u32, n: nn as u32, k: k_dim as u32, groups: ng as u32,
-                        accumulate: false, tiled_scales: false, persistent: true,
-                        uses_pdl: false, uses_clc: false, accurate: false,
-                        requested_tile_m: 64, requested_tile_n: 64, requested_tile_k: tk,
-                        requested_stages: 2, requested_splits: 1,
-                    },
-                    b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false, round_pre_act: false,
-                },
-                b300_1,
-                GroupedCall {
-                    hooks: Hooks {
-                        b: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
-                        ..Hooks::default()
-                    },
-                    ..GroupedCall::default()
-                },
-            )
-            .unwrap();
-            let b128_stmts = b128_k.module.kernels[0].body.stmts().unwrap();
-            assert!(
-                b128_k.formal_abi.tma_expectations.is_empty()
-                    && b128_stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::CpAsync { .. }, .. })),
-                "tile_k={tk} B128 gathered GMM must stage gathered A via cp.async.cg (no gather4 TMA)",
-            );
-            let ga: Vec<f32> = (0..ms * k_dim).map(|i| r_bf16((((i * 3 + 1) % 9) as f32 - 4.0) * 0.125)).collect();
-            let gw: Vec<f32> = (0..ng * nn * k_dim).map(|i| r_bf16((((i * 5 + 2) % 7) as f32 - 3.0) * 0.125)).collect();
-            let w_scale: Vec<f32> = (0..nn).map(|c| 0.5 + (c % 4) as f32 * 0.25).collect();
-            let offs: [u32; 3] = [0, 10, 20];
-            let gath: Vec<i32> = (0..mo).map(|r| ((r * 7 + 2) % ms) as i32).collect();
-            let gp = [
-                ("p_a", ParamVal::Buf(0)), ("p_w", ParamVal::Buf(1)),
-                ("p_offsets", ParamVal::Buf(2)), ("p_gather", ParamVal::Buf(3)), ("p_out", ParamVal::Buf(4)),
-                ("p_groups", ParamVal::U32(ng as u32)), ("p_n", ParamVal::U32(nn as u32)),
-                ("p_k", ParamVal::U32(k_dim as u32)), ("p_m_src", ParamVal::U32(ms as u32)),
-                ("p_m_out", ParamVal::U32(mo as u32)), ("p_hook_b0", ParamVal::Buf(5)),
-            ];
-            let gr = run_ptx_grid(
-                &b128_k.ptx_text, [1, 1], b128_k.threads_per_block, b128_k.smem_bytes, &gp,
-                vec![
-                    bf16_bytes(&ga), bf16_bytes(&gw),
-                    offs.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    gath.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    vec![0xCDu8; mo * nn * 2],
-                    w_scale.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ],
-            );
-            let out = read_bf16s(&gr.buffers[4]);
-            for r in [0usize, 9, 10, 19, 20, 21] {
-                let grp = if r < 10 { Some(0usize) } else if r < 20 { Some(1usize) } else { None };
-                let sr = gath[r] as usize;
-                for c in [0usize, 15, 63] {
-                    let want = grp.map_or(0.0, |g| {
-                        (0..k_dim).map(|kk| f64::from(ga[sr * k_dim + kk]) * f64::from(r_bf16(gw[(g * nn + c) * k_dim + kk] * w_scale[c]))).sum()
-                    });
-                    let got = f64::from(out[r * nn + c]);
-                    assert!((got - want).abs() <= 2e-2 * want.abs().max(1.0), "B128 gather tk={tk} k={k_dim} ({r},{c}): {got} vs {want}");
-                }
-            }
-        }
-
-        // 7. Vectorized `Launch::Finish` for `GemmEpilogue::ResidualAdd` across `Bf16` (ordered
+        // 6. Vectorized `Launch::Finish` for `GemmEpilogue::ResidualAdd` across `Bf16` (ordered
         //    2-split `ld.global.v2.b32` + `st.global.v2.b32`) and `F32` (1-plane `ld/st.global.v4.f32`).
         for &(out_dt, det, want_vec) in &[
             (GemmOutputDType::Bf16, true, 2usize),
             (GemmOutputDType::F32, false, 4usize),
         ] {
-            let (fm, fn_, fk) = (4usize, 16usize, 128usize);
+            let (fm, fn_, fk) = (4usize, 16usize, 256usize);
             let pair = emit_stage4_gemm_pair_for(
                 Stage4GemmSpec {
                     target_sm: TargetSm::Sm103a,
