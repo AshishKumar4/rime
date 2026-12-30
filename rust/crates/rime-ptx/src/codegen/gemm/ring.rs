@@ -5011,6 +5011,26 @@ pub(crate) fn blackwell_tgmm_direct_2cta_tma(
     }
 }
 
+/// Whether a Blackwell `tcgen05` 2-CTA `GroupedTgmm` uses direct paired TMA on full interior
+/// stages and routes only expert-terminal partial tail stages through local `tmad_bars` + peer
+/// `pfull_bars` zeroing. Shared between `build_ws_tcgen05_tgmm_kernel` and CM02 `cost.rs`.
+pub(crate) fn blackwell_tgmm_mn_paired_tail(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    loads: TgmmLoads,
+) -> bool {
+    if !blackwell_tgmm_direct_2cta_tma(req, plan, loads) {
+        return false;
+    }
+    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    match loads {
+        TgmmLoads::MnMajor { a, b } if !has_step_scales => {
+            a.tma && b.tma && (!a.gather4 || !b.gather4)
+        }
+        _ => false,
+    }
+}
+
 /// Mode A (`WarpSpecializedTcgen05`) 256-thread 3-role Blackwell `tcgen05` `RingPipeline` for
 /// MoE weight-gradient `grouped_tgmm` (`dW[G, N, K]`, its operands loaded as `loads` says: unscaled rows by TMA
 /// MN-major, each step's rows past its part of the group zeroed, or through a coalesced transpose; block-scaled
@@ -5144,7 +5164,11 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let mn_direct_interior = mn_major.is_some() && uses_tmad && !is_block_scaled_in;
     let has_aux_stager = !(tma_direct_full && copied.is_empty());
     let direct_2cta_tma = blackwell_tgmm_direct_2cta_tma(req, plan, loads);
-    let mn_paired_tail = cta_group == 2 && direct_2cta_tma && mn_direct_interior && copied.is_empty();
+    let mn_paired_tail = blackwell_tgmm_mn_paired_tail(req, plan, loads);
+    debug_assert_eq!(
+        mn_paired_tail,
+        cta_group == 2 && direct_2cta_tma && mn_direct_interior && copied.is_empty(),
+    );
     let uses_pfull_bars = cta_group == 2 && (!direct_2cta_tma || mn_paired_tail);
     let g4_batch_cap: u32 = ((stage_stride * stages + gemm_stage_trailer_bytes(stages))
         .saturating_sub(gather_buf_off)

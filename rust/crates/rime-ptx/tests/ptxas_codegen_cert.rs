@@ -3966,6 +3966,48 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     &mut report,
                 );
             }
+            if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                let paired_tgmm = emit_grouped_tgmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedTgmm,
+                            dtype: MmaDType::Bf16,
+                            output_dtype: GemmOutputDType::F32,
+                            epilogue: GemmEpilogue::Plain,
+                            gather_mode: GemmGatherMode::None,
+                            m: 1024,
+                            n: 256,
+                            k: 256,
+                            groups: 4,
+                            persistent: true,
+                            requested_tile_m: 256,
+                            requested_tile_n: 128,
+                            requested_tile_k: 64,
+                            ..base_req
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                    Hooks::default(),
+                )
+                .unwrap();
+                assert_eq!(paired_tgmm.formal_abi.required_cluster, [2, 1, 1]);
+                assert!(paired_tgmm.ptx_text.contains("L_TMA_PAIR_TAIL:"));
+                check_clean_cubin(
+                    "gemm_s4_tgmm_2cta_paired_interior_bf16",
+                    &paired_tgmm,
+                    sm,
+                    &paired_tgmm.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
         }
 
         let gmm_geglu = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,

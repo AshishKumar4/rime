@@ -270,18 +270,35 @@ pub(crate) fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
     multiplied(mode_work_field(mode), flops).ok()
 }
 
+/// Per-group row slice assigned to one split of a `GroupedTgmm` launch.
+fn tgmm_split_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
+    req.m.div_ceil(req.groups.max(1)).div_ceil(plan.splits.max(1))
+}
+
 /// Longest per-CTA K-step walk for one tile (`ring.rs:1788-91` divides dense K tiles across splits;
 /// `grouped.rs` divides each group's rows across TGMM splits).
 fn gemm_cta_k_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     match req.kind {
-        GemmKernelKind::GroupedTgmm => {
-            let m_per_g = req.m.div_ceil(req.groups.max(1));
-            let split_rows = m_per_g.div_ceil(plan.splits.max(1));
-            split_rows.div_ceil(plan.tile_k)
-        }
+        GemmKernelKind::GroupedTgmm => tgmm_split_rows(req, plan).div_ceil(plan.tile_k),
         GemmKernelKind::Dense => req.k.div_ceil(plan.tile_k).div_ceil(plan.splits.max(1)),
         _ => req.k.div_ceil(plan.tile_k),
     }
+}
+
+/// Whether a 2-CTA paired-interior MN-major `GroupedTgmm` executes one terminal partial-tail peer
+/// `pfull_bars` relay on the balanced per-group slice (`split_rows % tile_k != 0`).
+fn blackwell_tgmm_has_partial_tail(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    reads: GemmReads,
+) -> bool {
+    req.kind == GemmKernelKind::GroupedTgmm
+        && crate::codegen::gemm::ring::blackwell_tgmm_mn_paired_tail(
+            *req,
+            *plan,
+            TgmmLoads::planned(*req, *plan, reads),
+        )
+        && !tgmm_split_rows(req, plan).is_multiple_of(plan.tile_k)
 }
 
 /// Interior MN-major TMA stages arrive directly on `full_bars` (no aux handoff); only non-TMA
@@ -816,6 +833,9 @@ fn gemm_chains_with_decode(
             let barriers = if blackwell_relays_2cta_peer(req, plan, reads) {
                 // Relayed 2-CTA GroupedGmm/GroupedTgmm peer relays each K-step via cluster `pfull_bars`.
                 steps
+            } else if blackwell_tgmm_has_partial_tail(req, plan, reads) {
+                // Paired-interior 2-CTA MN-major TGMM relays only its terminal partial tail stage.
+                1.0
             } else {
                 0.0
             };
@@ -3076,11 +3096,15 @@ fn tma_ring_service_slices(
         }
         load_done_s = load_done_s.max(g4_fixed + g4_busy);
     }
-    if blackwell_relays_2cta_peer(req, plan, reads)
-        && let Some(relay_cyc) = pinned.and_then(|p| p.sync_cluster_mbarrier_latency)
-    {
-        // Peer CTA waits for full stage completion (TMA or gather4) before signaling leader `pfull_bars`.
-        load_done_s += f64::from(relay_cyc) / boost_clock_hz;
+    if let Some(relay_cyc) = pinned.and_then(|p| p.sync_cluster_mbarrier_latency) {
+        let relay_s = f64::from(relay_cyc) / boost_clock_hz;
+        if blackwell_relays_2cta_peer(req, plan, reads) {
+            // Peer CTA waits for full stage completion (TMA or gather4) before signaling leader `pfull_bars`.
+            load_done_s += relay_s;
+        } else if blackwell_tgmm_has_partial_tail(req, plan, reads) {
+            // Only the single terminal partial tail stage out of `k_steps` relays via `pfull_bars`.
+            load_done_s += relay_s / f64::from(gemm_cta_k_steps(req, plan).max(1));
+        }
     }
 
     let local_m = u64::from(plan.tile_m / cta_div);
@@ -13561,6 +13585,12 @@ mod tests {
             assert!(
                 !blackwell_relays_2cta_peer(&pinned_2cta, &p2, GemmReads::NONE),
                 "plain MN-major 2-CTA TGMM now uses direct paired interior TMA (zero per-step relay)",
+            );
+            let chains_plain = gemm_chains(&pinned_2cta, &p2, p2.exec_family(), GemmReads::NONE, DrainMode::default(), true).unwrap();
+            let want_tail_bar = if m.is_multiple_of(p2.tile_k) { 0.0 } else { 1.0 };
+            assert_eq!(
+                chains_plain[0].barriers, want_tail_bar,
+                "paired-interior 2-CTA TGMM {m}x{n}x{k} must charge 0 aligned / 1 partial-tail barrier: {chains_plain:?}",
             );
             let hooked_reads = GemmReads { a: Some(RawOperand::Elements(MmaDType::Bf16)), b: None };
             let (p2_hook, _) = derive_gemm_plan_for_layout(pinned_2cta, b300, (false, 1), hooked_reads).unwrap();
