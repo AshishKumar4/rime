@@ -14,6 +14,7 @@
 //! once its rows have moved on, which is before the tensor cores have read them.
 //! What multiplies the stage does not see a difference, so it is the same code for either way of loading.
 
+use crate::codegen::cute::{self, CopyAtom};
 use crate::codegen::gemm::epilogue::{TileRowSource, emit_resolve_tile_row};
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Plane, Read, Role, Stored, element_type};
 use crate::codegen::hooks::emit::{Run, defect, emit_load, emit_load_in};
@@ -1679,7 +1680,7 @@ fn emit_copy_rows(
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
             body.push("add.u64 %rd_ep_ptr, %rd_ep_off, %rd_ep_ptr;".into());
             if piece == 16 {
-                body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
+                cute::emit_cp_async(body, CopyAtom::CpAsync { bytes: 16, cache_global: true }, "%r_dst", "%rd_ep_ptr", Some("%r_remk"));
             } else {
                 let (ty, held) = match piece {
                     1 => ("u8", "%r_sg_tmp"),

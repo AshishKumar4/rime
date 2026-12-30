@@ -21,6 +21,10 @@ use crate::codegen::abi::{
     ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::cute::{
+    self, CopyAtom, MmaAtom, Tcgen05A, Tcgen05LdShape, Tcgen05Operands, TmaClusterMode,
+    TmaCopyMode, WgmmaA,
+};
 use crate::codegen::prefetch::{
     Copies, SplitBarriers, StepRing, emit_producer, emit_shared_ring, emit_split_ring,
     insert_tmem_free, one_tile, with_ring_registers,
@@ -29,8 +33,9 @@ use crate::codegen::gemm::ring::WsRing;
 use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, TileRowSource, StageLayout, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
-    legalize_gemm_aux_request, legalize_gemm_isa_request,
+    PlannedGemmKernel, StageLayout, TileRowSource, emit_mma_sync_quad, emit_stage_rowmajor_tile_to_smem,
+    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr, spec_ring_bar_offsets,
+    tcgen05_tile_spec,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
 use crate::codegen::gemm::plan::{
@@ -41,7 +46,7 @@ use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
@@ -426,24 +431,11 @@ fn emit_lce_tma_2d(
         if atom > 0 {
             body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
         }
-        let a_off = atom * a_atom_bytes;
-        let b_off = atom * b_atom_bytes;
-        let a_dst = if a_off == 0 {
-            format!("[{a_base_reg}]")
-        } else {
-            format!("[{a_base_reg} + {a_off}]")
-        };
-        let b_dst = if b_off == 0 {
-            format!("[{b_base_reg}]")
-        } else {
-            format!("[{b_base_reg} + {b_off}]")
-        };
-        body.push(format!(
-            "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
-        ));
-        body.push(format!(
-            "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {b_dst}, [%rd_tmap_b, {{{k_reg}, {n_reg}}}], [{bar_reg}];"
-        ));
+        let a_dst = smem_offset_expr(a_base_reg, atom * a_atom_bytes);
+        let b_dst = smem_offset_expr(b_base_reg, atom * b_atom_bytes);
+        let mode = TmaCopyMode::Load { bar: bar_reg, cluster: TmaClusterMode::Local };
+        cute::emit_tma_copy(body, 2, mode, &a_dst, "%rd_tmap_a", &[k_reg, m_reg]);
+        cute::emit_tma_copy(body, 2, mode, &b_dst, "%rd_tmap_b", &[k_reg, n_reg]);
     }
 }
 
@@ -491,18 +483,15 @@ fn build_linear_ce_blackwell(
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let tx_bytes = a_bytes + b_bytes;
-    let stage_stride = plan.stage_stride_bytes;
-    let stages = plan.stages;
-    let tma_bars = stage_stride * stages;
-    let mma_bars = tma_bars + stages * 8;
-    let tmem_addr_off = mma_bars + stages * 8;
-    let idesc = encode_tcgen05_idesc(req.dtype, plan.tile_m, plan.tile_n);
+    let (stage_stride, stages) = (plan.stage_stride_bytes, plan.stages);
+    let (tma_bars, mma_bars, tmem_addr_off) = spec_ring_bar_offsets(plan);
+    let (tk_step, tc_kind, tc_tiled, idesc) =
+        tcgen05_tile_spec(req.dtype, 1, plan.tile_m, plan.tile_n, false, false, false);
     let desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
     };
     let (desc_a, desc_b) = (desc(plan.tile_m), desc(plan.tile_n));
-    let tk_step = req.dtype.tcgen05_k();
     let k_subtiles = (plan.tile_k / tk_step).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(tk_step).unwrap_or(16);
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
@@ -513,7 +502,6 @@ fn build_linear_ce_blackwell(
         &[("%r_arow", "%r_M", plan.tile_m, 0), ("%r_bcol", "%r_V", plan.tile_n, a_bytes)],
     );
 
-    let tc_kind = req.dtype.tcgen05_kind();
     let subtile_off =
         |rows: u32, ks: u32| tma_atom_subtile_offset(rows, atom_bytes, k_sub_stride_bytes, ks);
     let tile_n = plan.tile_n;
@@ -634,9 +622,10 @@ fn build_linear_ce_blackwell(
                 } else if ks == 1 {
                     body.push("setp.eq.u32 %p_acc, %r_kidx, %r_kidx;".into());
                 }
-                body.push(format!(
-                    "tcgen05.mma.cta_group::1.{tc_kind} [%r_tmem], {da}, {db}, %r_idesc, %p_acc;"
-                ));
+                cute::emit_tcgen05_mma(body, tc_tiled, Tcgen05Operands {
+                    pred: None, d_tmem: "%r_tmem", a: Tcgen05A::SmemDesc(da), b_desc: db,
+                    idesc_reg: "%r_idesc", acc_pred: "%p_acc", scale_tmem: None, kind: tc_kind, collector: None,
+                });
             },
         );
     };
@@ -672,7 +661,8 @@ fn build_linear_ce_blackwell(
     } else {
         8u32
     };
-    let regs_tuple = (0..drain).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
+    let drain_regs: Vec<String> = (0..drain).map(|i| format!("%f{i}")).collect();
+    let drain_refs: Vec<&str> = drain_regs.iter().map(String::as_str).collect();
     let emit_chunk_body = |body: &mut Vec<String>, tag: &str, next_lbl: &str| {
         body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
         body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
@@ -771,16 +761,16 @@ fn build_linear_ce_blackwell(
         body.push(format!("setp.ge.u32 %p_lce_done, %r_off, {loop_limit};"));
         body.push("@%p_lce_done bra L_P1_DONE;".into());
         body.push("add.u32 %r_tcol, %r_wbase, %r_off;".into());
-        body.push(format!("tcgen05.ld.sync.aligned.32x32b.x{drain}.b32 {{{regs_tuple}}}, [%r_tcol];"));
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        cute::emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &drain_refs, "%r_tcol");
+        cute::emit_tcgen05_wait_ld(&mut body);
         emit_chunk_body(&mut body, "L", "L_P1_NEXT");
         body.push(format!("add.u32 %r_off, %r_off, {drain};"));
         body.push("bra L_P1_LOOP;".into());
         body.push("L_P1_DONE:".into());
     }
     body.push("add.u32 %r_tcol, %r_wbase, %r_off;".into());
-    body.push(format!("tcgen05.ld.sync.aligned.32x32b.x{drain}.b32 {{{regs_tuple}}}, [%r_tcol];"));
-    body.push("tcgen05.wait::ld.sync.aligned;".into());
+    cute::emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &drain_refs, "%r_tcol");
+    cute::emit_tcgen05_wait_ld(&mut body);
     let drained = body.len();
     emit_chunk_body(&mut body, "T", "L_P1_TAIL_DONE");
 
@@ -1004,10 +994,7 @@ fn build_linear_ce_hopper(
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
-    let acc_tuple: String = (0..n_acc_regs)
-        .map(|i| format!("%f{i}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let wgmma_atom = MmaAtom::wgmma(cute::mma_operand_type(req.dtype), plan.tile_n, wk);
     WsRing::start(&mut body);
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
     let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
@@ -1021,7 +1008,18 @@ fn build_linear_ce_hopper(
             .collect();
         crate::codegen::ir::emit_smem_desc_steps(
             body, "%r_sbase", a_cwg_reg, (desc_a, desc_b), &offsets, |body, _, da, db| {
-                body.push(format_hopper_wgmma_ss_inst(req.dtype, plan.tile_n, wk, &acc_tuple, da, db));
+                cute::emit_wgmma_atom(
+                    body,
+                    wgmma_atom,
+                    req.dtype,
+                    WgmmaA::SmemDesc(da),
+                    db,
+                    "%f",
+                    0,
+                    true,
+                    false,
+                    false,
+                );
             },
         );
     };
@@ -1392,9 +1390,15 @@ fn build_linear_ce_mma_sync(
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
                 }
                 body.push("add.u32 %r_aaddr, %r_aaddr, %r_sbase;".into());
-                body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
+                let a_regs = ["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"];
+                cute::emit_ldmatrix(
+                    body,
+                    CopyAtom::LdMatrix { matrices: 4, transpose: false },
+                    &a_regs,
+                    "%r_aaddr",
+                );
                 if req.dtype == MmaDType::Tf32 {
-                    crate::codegen::attention::emit_tf32_nearest(body, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"]);
+                    crate::codegen::attention::emit_tf32_nearest(body, &a_regs);
                 }
                 for ni in 0..n_atoms {
                     let b_in_atom = ni * 8 * atom_bytes + sub_in_atom;
@@ -1405,20 +1409,17 @@ fn build_linear_ce_mma_sync(
                     emit_tma_swizzle(body, "%r_baddr", "%r_swz_r", swizzle);
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
                     body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
-                    body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                    let b_regs = ["%r_fb0", "%r_fb1"];
+                    cute::emit_ldmatrix(
+                        body,
+                        CopyAtom::LdMatrix { matrices: 2, transpose: false },
+                        &b_regs,
+                        "%r_baddr",
+                    );
                     if req.dtype == MmaDType::Tf32 {
-                        crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
+                        crate::codegen::attention::emit_tf32_nearest(body, &b_regs);
                     }
-                    let fb = (mi * n_atoms + ni) * 4;
-                    let d_reg = format!("{{%f{fb},%f{},%f{},%f{}}}", fb + 1, fb + 2, fb + 3);
-                    body.push(req.dtype.mma_sync_instruction(
-                        &d_reg,
-                        "{%r_fa0,%r_fa1,%r_fa2,%r_fa3}",
-                        "{%r_fb0,%r_fb1}",
-                        &d_reg,
-                        "%r_sfa",
-                        "%r_sfb",
-                    ));
+                    emit_mma_sync_quad(body, req.dtype, "%f", (mi * n_atoms + ni) * 4, 0, b_regs, false);
                 }
             }
         }

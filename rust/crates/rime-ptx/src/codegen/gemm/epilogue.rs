@@ -8,6 +8,9 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{DimConstraint, FormalKernelAbi};
+use crate::codegen::cute::{
+    self, CopyAtom, MmaAtom, MmaSyncScale, Tcgen05Kind, TiledMma, TmaClusterMode, TmaCopyMode,
+};
 use crate::codegen::hooks::emit::{Site, defect, emit};
 use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
 use crate::codegen::gemm::plan::{
@@ -639,43 +642,6 @@ pub(crate) fn emit_stage_block_scales_to_smem(
     }
 }
 
-/// Formats a Hopper `wgmma.mma_async.sync.aligned` SS-mode instruction with dtype-exact trailing
-/// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, ta, tb)`, an
-/// operand transposed where it lies MN-major, whereas FP8 and TF32 take only `(1, 1, 1)` (K-major only in Hopper
-/// WGMMA hardware).
-pub fn format_hopper_wgmma_ss_inst_major(
-    dtype: MmaDType,
-    n: u32,
-    k: u32,
-    acc_list: &str,
-    desc_a: &str,
-    desc_b: &str,
-    (trans_a, trans_b): (bool, bool),
-) -> String {
-    let dt = dtype.ptx_elem();
-    let (ta, tb) = (u8::from(trans_a), u8::from(trans_b));
-    match dtype {
-        MmaDType::Bf16 | MmaDType::F16 => format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1, {ta}, {tb};"
-        ),
-        _ => format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1;"
-        ),
-    }
-}
-
-/// Formats a K-major Hopper `wgmma.mma_async.sync.aligned` SS-mode instruction (`trans_b = 0`).
-pub fn format_hopper_wgmma_ss_inst(
-    dtype: MmaDType,
-    n: u32,
-    k: u32,
-    acc_list: &str,
-    desc_a: &str,
-    desc_b: &str,
-) -> String {
-    format_hopper_wgmma_ss_inst_major(dtype, n, k, acc_list, desc_a, desc_b, (false, false))
-}
-
 /// How an N-minor B (`B[K, N]`, `W[G, K, N]`) lies in the stages of `plan`; `None` where it lies K-minor, transposed.
 pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<SwizzleMode> {
     let (_, box_n) = super::plan::derive_gemm_box_mn(plan, req.epilogue);
@@ -989,31 +955,77 @@ pub enum TmaLoadCluster<'a> {
     Paired2CtaPeerSlicedA { a_mask: &'a str, npeer: &'a str },
 }
 
-impl<'a> TmaLoadCluster<'a> {
-    pub fn scope_tail(self) -> (&'static str, String) {
-        match self {
-            Self::Local => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
-            Self::Multicast(mask) | Self::PeerSlicedMulticast { mask, .. } => (
-                "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
-                format!(", {mask}"),
-            ),
-            Self::Paired2Cta => (
-                "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes",
-                String::new(),
-            ),
-            Self::Paired2CtaPeerSlicedA { a_mask, .. } => (
-                "cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster",
-                format!(", {a_mask}"),
-            ),
-        }
+/// Maps a GEMM `(MmaDType, block_scaled)` pair to its typed Blackwell [`Tcgen05Kind`].
+pub(crate) const fn tcgen05_kind_for(dtype: MmaDType, block_scaled: bool) -> Tcgen05Kind {
+    match (dtype, block_scaled) {
+        (MmaDType::Bf16 | MmaDType::F16, _) => Tcgen05Kind::F16,
+        (MmaDType::Tf32, _) => Tcgen05Kind::Tf32,
+        (MmaDType::F8E4M3 | MmaDType::F8E5M2, true) => Tcgen05Kind::Mxf8f6f4,
+        (MmaDType::F8E4M3 | MmaDType::F8E5M2, false) => Tcgen05Kind::F8f6f4,
+        (MmaDType::NvFp4, _) => Tcgen05Kind::Mxf4Nvf4,
+        (MmaDType::MxFp4, _) => Tcgen05Kind::Mxf4,
     }
+}
 
-    pub fn gather4_scope(self) -> &'static str {
+/// Builds a verified Blackwell `tcgen05` [`TiledMma`] for one CTA/pair MMA atom.
+pub(crate) const fn tcgen05_tiled_mma(
+    dtype: MmaDType,
+    cta_group: u8,
+    tile_m: u32,
+    tile_n: u32,
+    atom_k: u32,
+    block_scaled: bool,
+) -> TiledMma {
+    let atom = MmaAtom::tcgen05(
+        cute::mma_operand_type(dtype),
+        cta_group,
+        tile_m,
+        tile_n,
+        atom_k,
+        block_scaled,
+    );
+    match TiledMma::new(atom, [1, 1, 1], [1, 1, 1]) {
+        Some(tiled) => tiled,
+        None => panic!("invalid tcgen05 TiledMma dimensions"),
+    }
+}
+
+/// Derives `(k_unit, tc_kind, tc_tiled, idesc)` for a Blackwell `tcgen05.mma` tile from one owner.
+pub(crate) const fn tcgen05_tile_spec(
+    dtype: MmaDType,
+    cta_group: u8,
+    tile_m: u32,
+    tile_n: u32,
+    block_scaled: bool,
+    a_mn_major: bool,
+    b_mn_major: bool,
+) -> (u32, Tcgen05Kind, TiledMma, u32) {
+    let k_unit = dtype.tcgen05_k();
+    let tc_kind = tcgen05_kind_for(dtype, block_scaled);
+    let tc_tiled = tcgen05_tiled_mma(dtype, cta_group, tile_m, tile_n, k_unit, block_scaled);
+    let idesc = cute::tcgen05_idesc(tc_tiled.atom, dtype, a_mn_major, b_mn_major, None);
+    (k_unit, tc_kind, tc_tiled, idesc)
+}
+
+/// Derives `(tma_bars, mma_bars, tmem_addr_off)` trailer byte offsets for single-tile Blackwell rings.
+pub(crate) const fn spec_ring_bar_offsets(plan: GemmLaunchPlan) -> (u32, u32, u32) {
+    let tma_bars = plan.stage_stride_bytes * plan.stages;
+    let mma_bars = tma_bars + plan.stages * 8;
+    let tmem_addr_off = mma_bars + plan.stages * 8;
+    (tma_bars, mma_bars, tmem_addr_off)
+}
+
+impl<'a> TmaLoadCluster<'a> {
+    pub const fn to_cute(self) -> TmaClusterMode<'a> {
         match self {
-            Self::Paired2Cta => {
-                "shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
+            Self::Local => TmaClusterMode::Local,
+            Self::Multicast(mask) | Self::PeerSlicedMulticast { mask, .. } => {
+                TmaClusterMode::Multicast(mask)
             }
-            _ => "shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes",
+            Self::Paired2Cta => TmaClusterMode::Paired2Cta,
+            Self::Paired2CtaPeerSlicedA { a_mask, .. } => {
+                TmaClusterMode::Paired2CtaMulticast(a_mask)
+            }
         }
     }
 }
@@ -1128,7 +1140,7 @@ pub(crate) fn emit_tma_gather4_atoms(
     let atom_plane_bytes = total_rows * atom_bytes;
     let quartet_bytes = 4 * atom_bytes;
     let num_quartets = chunk_rows / 4;
-    let scope = cluster.gather4_scope();
+    let g4_cta_group = if matches!(cluster, TmaLoadCluster::Paired2Cta) { 2 } else { 1 };
 
     body.push(format!("mov.u32 %r_g4_ptr, {gbuf_reg};"));
     let row_off_bytes = row_offset * atom_bytes;
@@ -1149,13 +1161,18 @@ pub(crate) fn emit_tma_gather4_atoms(
         };
         let atom_off = atom * atom_plane_bytes;
         let dst = if atom_off == 0 {
-            "[%r_g4_dst]".to_string()
+            "%r_g4_dst".to_string()
         } else {
-            format!("[%r_g4_dst + {atom_off}]")
+            format!("%r_g4_dst + {atom_off}")
         };
-        body.push(format!(
-            "cp.async.bulk.tensor.2d.{scope} {dst}, [{map_reg}, {{{col_use}, %r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}}], [{bar_reg}];"
-        ));
+        cute::emit_tma_copy(
+            body,
+            2,
+            TmaCopyMode::Gather4 { bar: bar_reg, cta_group: g4_cta_group },
+            &dst,
+            map_reg,
+            &[col_use, "%r_g4_y0", "%r_g4_y1", "%r_g4_y2", "%r_g4_y3"],
+        );
     }
     body.push("add.u32 %r_g4_ptr, %r_g4_ptr, 16;".into());
     body.push(format!("add.u32 %r_g4_dst, %r_g4_dst, {quartet_bytes};"));
@@ -1257,21 +1274,30 @@ impl KnTmaBAtoms {
         } else {
             body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", self.b_atom_elems));
         }
-        let off = idx * self.b_atom_smem_bytes;
-        let dst = if off == 0 {
-            format!("[{b_base_reg}]")
-        } else {
-            format!("[{b_base_reg} + {off}]")
-        };
-        let (scope, tail) = cluster.scope_tail();
-        let (dim, coords) = if let Some(g) = g_reg {
-            ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
-        } else {
-            ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
-        };
-        body.push(format!(
-            "cp.async.bulk.tensor.{dim}.{scope} {dst}, [{map}, {coords}], [{bar_reg}]{tail};"
-        ));
+        let mode = TmaCopyMode::Load { bar: bar_reg, cluster: cluster.to_cute() };
+        emit_tma_kn_atom(body, mode, b_base_reg, idx * self.b_atom_smem_bytes, map, k_reg, g_reg);
+    }
+}
+
+/// Formats an inline shared-memory address expression for [`cute::emit_tma_copy`] (`base` or `base + off`).
+pub(crate) fn smem_offset_expr(base: &str, off: u32) -> String {
+    if off == 0 { base.to_string() } else { format!("{base} + {off}") }
+}
+
+fn emit_tma_kn_atom(
+    body: &mut Vec<String>,
+    mode: TmaCopyMode<'_>,
+    base_reg: &str,
+    off: u32,
+    map: &str,
+    k_reg: &str,
+    g_reg: Option<&str>,
+) {
+    let dst = smem_offset_expr(base_reg, off);
+    if let Some(g) = g_reg {
+        cute::emit_tma_copy(body, 3, mode, &dst, map, &["%r_bcol_u", k_reg, g]);
+    } else {
+        cute::emit_tma_copy(body, 2, mode, &dst, map, &["%r_bcol_u", k_reg]);
     }
 }
 
@@ -1297,17 +1323,9 @@ pub fn emit_tma_kn_b_atoms(
     cluster: TmaLoadCluster<'_>,
 ) {
     let kn = KnTmaBAtoms::new(dtype, b_swz, tile_k, rows_b, is_gated);
-    let (scope, tail) = cluster.scope_tail();
+    let mode = TmaCopyMode::Load { bar: bar_reg, cluster: cluster.to_cute() };
     let emit_atom = |body: &mut Vec<String>, base_reg: &str, off: u32, map: &str| {
-        let dst = if off == 0 { format!("[{base_reg}]") } else { format!("[{base_reg} + {off}]") };
-        let (dim, coords) = if let Some(g) = g_reg {
-            ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
-        } else {
-            ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
-        };
-        body.push(format!(
-            "cp.async.bulk.tensor.{dim}.{scope} {dst}, [{map}, {coords}], [{bar_reg}]{tail};"
-        ));
+        emit_tma_kn_atom(body, mode, base_reg, off, map, k_reg, g_reg);
     };
 
     if let TmaLoadCluster::PeerSlicedMulticast { rank, .. } = cluster {
@@ -1975,20 +1993,37 @@ pub(crate) fn emit_stage_rows(
             body.push(format!("add.u64 %rd_ep_off, %rd_ep_off, {row_base};"));
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
             body.push("add.u64 %rd_ep_ptr, %rd_ep_off, %rd_ep_ptr;".into());
-            if whole {
-                body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
-            } else {
-                for byte in (0..16).step_by(elem_bytes as usize) {
-                    body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
-                    body.push(format!("mov.{zero} {elem}, 0;"));
-                    body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
-                    body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
-                }
-            }
+            emit_cp_async_or_scalar_piece(body, whole, elem_bytes, zero, ty, elem);
             body.push(format!("L_{path}_{tag}_{v}:"));
         }
     }
     body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+fn emit_cp_async_or_scalar_piece(
+    body: &mut Vec<String>,
+    whole: bool,
+    elem_bytes: u32,
+    zero: &str,
+    ty: &str,
+    elem: &str,
+) {
+    if whole {
+        cute::emit_cp_async(
+            body,
+            CopyAtom::CpAsync { bytes: 16, cache_global: true },
+            "%r_dst",
+            "%rd_ep_ptr",
+            Some("%r_remk"),
+        );
+    } else {
+        for byte in (0..16).step_by(elem_bytes as usize) {
+            body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
+            body.push(format!("mov.{zero} {elem}, 0;"));
+            body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
+            body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
+        }
+    }
 }
 
 /// Copies a gathered `[tile_rows, tile_k]` tile to `sbase` as the tensor cores' core matrices lay it
@@ -2113,16 +2148,7 @@ pub(crate) fn emit_stage_cached_gathered_rows(
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
         }
-        if whole {
-            body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
-        } else {
-            for byte in (0..16).step_by(elem_bytes as usize) {
-                body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
-                body.push(format!("mov.{zero} {elem}, 0;"));
-                body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
-                body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
-            }
-        }
+        emit_cp_async_or_scalar_piece(body, whole, elem_bytes, zero, ty, elem);
         if looped {
             if invariant_k {
                 body.push(format!("add.u32 %r_lr, %r_lr, {row_step};"));
@@ -2317,7 +2343,12 @@ impl NMinorB {
             body.push(format!("add.u32 %r_nb_p, %r_nb_p, {at};"));
         }
         body.push(format!("add.u32 %r_nb_p, %r_nb_p, {sbase};"));
-        body.push(format!("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{{},{}}}, [%r_nb_p];", regs[0], regs[1]));
+        cute::emit_ldmatrix(
+            body,
+            CopyAtom::LdMatrix { matrices: 2, transpose: true },
+            &regs,
+            "%r_nb_p",
+        );
     }
 }
 
@@ -2715,6 +2746,134 @@ pub(crate) fn emit_plain_pair_acc_store(
             emit_epilogue_store_f32(body, vals[sub], out_dtype, out_ptr, row_u32, col_reg, ld_out_u32);
         },
     );
+}
+
+/// Formats a 4-register consecutive bank `[prefix{base}, prefix{base+1}, prefix{base+2}, prefix{base+3}]`.
+pub(crate) fn reg_quad(prefix: &str, base: u32) -> [String; 4] {
+    [
+        format!("{prefix}{base}"),
+        format!("{prefix}{}", base + 1),
+        format!("{prefix}{}", base + 2),
+        format!("{prefix}{}", base + 3),
+    ]
+}
+
+/// Emits one `mma.sync` atom accumulating `a_slot` (`%r_fa[slot*4..+4]`) × `b_regs` into
+/// `{acc_prefix}[acc_base..+4]`, with provided block scales `(%r_sfab{slot}, %r_sfb)` when
+/// `block_scaled`, or constant unit scales `(%r_sfa, %r_sfb)` for unscaled FP4 (`NvFp4`/`MxFp4`).
+pub(crate) fn emit_mma_sync_quad(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    acc_prefix: &str,
+    acc_base: u32,
+    a_slot: u32,
+    b_regs: [&str; 2],
+    block_scaled: bool,
+) {
+    let fa = reg_quad("%r_fa", a_slot * 4);
+    let fd = reg_quad(acc_prefix, acc_base);
+    let a_refs = [fa[0].as_str(), fa[1].as_str(), fa[2].as_str(), fa[3].as_str()];
+    let d_refs = [fd[0].as_str(), fd[1].as_str(), fd[2].as_str(), fd[3].as_str()];
+    let sfa_reg = format!("%r_sfab{a_slot}");
+    let scale = if block_scaled {
+        MmaSyncScale::BlockScaled { sfa: &sfa_reg, sfb: "%r_sfb" }
+    } else if dtype.is_block_scaled_fp4() {
+        MmaSyncScale::BlockScaled { sfa: "%r_sfa", sfb: "%r_sfb" }
+    } else {
+        MmaSyncScale::None
+    };
+    cute::emit_mma_sync_atom(body, dtype, &d_refs, &a_refs, &b_regs, &d_refs, scale);
+}
+
+/// Loads one `m16k16` (`ldmatrix.sync.aligned.m8n8.x4`) A fragment into `%r_fa[slot*4..slot*4+4]`
+/// with optional TMA/XOR row swizzle and TF32 rounding (shared by dense and grouped `mma.sync`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_mma_sync_load_a_x4(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    sbase: &str,
+    swz_reg: &str,
+    (uses_tma, swizzle, row_swz): (bool, SwizzleMode, (StageLayout, u32)),
+    (a_in_atom, a_blk_off): (u32, u32),
+    slot: u32,
+) {
+    let fa = reg_quad("%r_fa", slot * 4);
+    body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
+    if a_in_atom > 0 {
+        body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
+    }
+    emit_mma_sync_row_swizzle(body, "%r_aaddr", swz_reg, uses_tma, swizzle, row_swz);
+    if a_blk_off > 0 {
+        body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
+    }
+    body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
+    let refs = [fa[0].as_str(), fa[1].as_str(), fa[2].as_str(), fa[3].as_str()];
+    cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: false }, &refs, "%r_aaddr");
+    if dtype == MmaDType::Tf32 {
+        crate::codegen::attention::emit_tf32_nearest(body, &refs);
+    }
+}
+
+/// Ping-pong B-fragment register bank for `mma.sync` double-buffering (`%r_fb0..1` / `%r_fb2..3`).
+pub(crate) const fn mma_sync_fb_pair(bank: u32) -> [&'static str; 2] {
+    if bank & 1 == 0 { ["%r_fb0", "%r_fb1"] } else { ["%r_fb2", "%r_fb3"] }
+}
+
+/// Loads one `n8k16` (`ldmatrix.sync.aligned.m8n8.x2`) B fragment into `fb` with optional TMA/XOR
+/// row swizzle (shared by dense and grouped `mma.sync` paths).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_mma_sync_load_b_x2(
+    body: &mut Vec<String>,
+    sbase: &str,
+    swz_reg: &str,
+    (uses_tma, swizzle, row_swz): (bool, SwizzleMode, (StageLayout, u32)),
+    (b_in_atom, b_blk_off): (u32, u32),
+    fb: [&str; 2],
+) {
+    body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+    if b_in_atom > 0 {
+        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+    }
+    emit_mma_sync_row_swizzle(body, "%r_baddr", swz_reg, uses_tma, swizzle, row_swz);
+    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_blk_off};"));
+    body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+    cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 2, transpose: false }, &fb, "%r_baddr");
+}
+
+/// Shared register double-buffered `mma.sync` K-subtile loop (`A` ping-pong across `%r_fa0..7` /
+/// `%r_fa8..15` and `B` ping-pong across `%r_fb0..1` / `%r_fb2..3`) hiding `ldmatrix` SMEM latency
+/// behind tensor-core issue across dense (`persistent.rs`) and grouped (`grouped.rs`) emitters.
+pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (m_atoms, n_atoms, k_subtiles): (u32, u32, u32),
+    mut load_a: FLoadA,
+    mut load_b: FLoadB,
+) where
+    FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
+    FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 2]),
+{
+    for mi in 0..m_atoms {
+        load_a(body, 0, mi, mi);
+    }
+    for ks in 0..k_subtiles {
+        let a_base = (ks & 1) * 2;
+        load_b(body, ks, 0, mma_sync_fb_pair(0));
+        for ni in 0..n_atoms {
+            let cur_fb = mma_sync_fb_pair(ni);
+            if ni + 1 < n_atoms {
+                load_b(body, ks, ni + 1, mma_sync_fb_pair(ni + 1));
+            } else if ks + 1 < k_subtiles {
+                let next_a_base = ((ks + 1) & 1) * 2;
+                for mi in 0..m_atoms {
+                    load_a(body, ks + 1, mi, next_a_base + mi);
+                }
+            }
+            for mi in 0..m_atoms {
+                emit_mma_sync_quad(body, dtype, "%f", (mi * n_atoms + ni) * 4, a_base + mi, cur_fb, false);
+            }
+        }
+    }
 }
 
 /// Shared vectorized pair accumulate (optional `acc_in_ptr`) + store (`out_ptr`) for both

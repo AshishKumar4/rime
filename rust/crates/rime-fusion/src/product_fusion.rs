@@ -1534,6 +1534,7 @@ fn try_fuse_batched_matmul(
                 accumulate,
                 uses_pdl: false,
                 accurate: options.accurate,
+                deterministic: options.deterministic,
             };
             let Ok(planned) = plan_batched_gemm_with_facts(spec, target) else {
                 continue;
@@ -1546,6 +1547,9 @@ fn try_fuse_batched_matmul(
                 ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
                 ("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned())),
             ];
+            if options.deterministic {
+                attrs.push(("deterministic".to_owned(), AttrVal::Bool(true)));
+            }
             if a_km {
                 attrs.push(("a_layout".to_owned(), AttrVal::Str("km".to_owned())));
             }
