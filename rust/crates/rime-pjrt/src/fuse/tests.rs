@@ -12359,7 +12359,15 @@ fn rime_no_fusion_keeps_forced_portable_contractions_out_of_native_gemm() {
          }}) : () -> ()"
     );
     let km = Program::read(km_mlir.as_bytes()).expect("read K-major rime_no_fusion MLIR");
+    let km_native_mlir = km_mlir.replace("rime_no_fusion = \"1\"", "rime_no_fusion = \"0\"");
+    let km_native = Program::read(km_native_mlir.as_bytes()).expect("read K-major native MLIR");
+    let b200_target = Target { device: Some(B200), ..Target::default() };
+    let compiled_km_native = compile(km_native, &Options::default(), &b200_target).expect("compile K-major native");
     let (compiled_km, found_km, wanted_km) = both_on(&km, &mut Random(102), B200);
+    assert_ne!(
+        compiled_km.fingerprint, compiled_km_native.fingerprint,
+        "rime_no_fusion=\"1\" must distinguish program fingerprint from unmarked/\"0\" program"
+    );
     let km_names = launch_names(&compiled_km);
     assert!(
         !km_names.is_empty() && km_names.iter().all(|&n| n == "loops"),

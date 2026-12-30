@@ -2758,7 +2758,7 @@ fn graph_incremental_bind_reuses_fixed_launches_across_retry_and_single_arg_relo
     // First attempt fails validation (wrong argument shape) before building.
     assert!(stream.replay_with(&mut graph, &[&wrong_shape, &arg_y_a, &arg_sum_a], None).is_err());
 
-    let assert_replay = |driver: &Driver, stream: &mut Stream, graph: &mut Graph, args: [&Tensor; 3]| {
+    let assert_replay = |driver: &mut Driver, stream: &mut Stream, graph: &mut Graph, args: [&Tensor; 3]| {
         let before = driver.launches().len();
         stream.replay_with(graph, &args, None).unwrap();
         stream.synchronize().unwrap();
@@ -2778,9 +2778,9 @@ fn graph_incremental_bind_reuses_fixed_launches_across_retry_and_single_arg_relo
     };
 
     // Retry builds and executes both fixed and argument launches; then single-arg and multi-arg relocations.
-    assert_replay(&driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_a, &arg_sum_a]);
-    assert_replay(&driver, &mut stream, &mut graph, [&arg_x_b, &arg_y_a, &arg_sum_a]);
-    assert_replay(&driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_b, &arg_sum_b]);
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_a, &arg_sum_a]);
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_b, &arg_y_a, &arg_sum_a]);
+    assert_replay(&mut driver, &mut stream, &mut graph, [&arg_x_a, &arg_y_b, &arg_sum_b]);
 
     drop((graph, wrong_shape, arg_sum_b, arg_y_b, arg_x_b, arg_sum_a, arg_y_a, arg_x_a, fixed_sum, fixed_y, fixed_x, kernel, stream, gpu));
     driver.assert_no_misuse();
@@ -2828,32 +2828,52 @@ fn graph_workspace_remap_failure_preserves_bindings_and_pinned_read_lease_exclud
     assert_eq!(dst_b.to_host::<f32>(&mut stream).unwrap(), vals_b, "new dst_b must receive src_b");
     assert_eq!(dst_a.to_host::<f32>(&mut stream).unwrap(), sentinel_a, "old dst_a must remain untouched");
 
-    // 2. `Tensor::try_lease_pinned_read` holds a non-blocking cross-stream read lease without
-    //    syncing or allocating, rejecting concurrent cross-stream writers until dropped.
+    // 2. `Tensor::try_lease_pinned_read` holds a non-blocking dedicated-identity host read lease
+    //    without syncing or allocating, rejecting unwaited writes on *any* stream and excluding
+    //    subsequent writes on both the same stream and other streams while allowing concurrent reads.
     let mut other = gpu.stream().unwrap();
     let pinned = gpu.pinned(BufferDType::U8, &[64]).unwrap();
     pinned.write(&mut stream, &[42u8; 64]).unwrap();
+    assert!(
+        matches!(
+            pinned.try_lease_pinned_read(8, 16),
+            Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
+        ),
+        "unwaited write on same stream must block try_lease_pinned_read"
+    );
     stream.synchronize().unwrap();
     let before_pins = driver.journal().len();
-    let lease = pinned.try_lease_pinned_read(&other, 8, 16).unwrap().expect("pinned read lease");
+    let lease = pinned.try_lease_pinned_read(8, 16).unwrap().expect("pinned read lease");
+    let lease2 = pinned.try_lease_pinned_read(24, 16).unwrap().expect("concurrent read lease");
     assert_eq!(lease.as_slice(), &[42u8; 16]);
+    assert_eq!(lease2.as_slice(), &[42u8; 16]);
     assert!(
         !driver.journal()[before_pins..].iter().any(|l| l.starts_with("pin ") || l.contains("Sync")),
         "try_lease_pinned_read must not allocate staging or synchronize"
     );
+    for writer in [&mut stream, &mut other] {
+        assert!(
+            matches!(
+                pinned.write(writer, &[99u8; 64]),
+                Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
+            ),
+            "active pinned read lease must exclude every GPU writer (same and cross stream)"
+        );
+    }
+    drop(lease);
     assert!(
         matches!(
             pinned.write(&mut stream, &[99u8; 64]),
             Err(RuntimeError::Driver(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_READY)))
         ),
-        "active pinned read lease must exclude concurrent cross-stream writers"
+        "remaining concurrent read lease must keep excluding writers"
     );
-    drop(lease);
+    drop(lease2);
     pinned.write(&mut stream, &[99u8; 64]).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(pinned.to_host::<u8>(&mut other).unwrap(), [99u8; 64]);
-    assert!(matches!(pinned.try_lease_pinned_read(&other, 60, 8), Err(RuntimeError::Outside { .. })));
-    assert!(src_a.try_lease_pinned_read(&other, 0, 16).unwrap().is_none());
+    assert!(matches!(pinned.try_lease_pinned_read(60, 8), Err(RuntimeError::Outside { .. })));
+    assert!(src_a.try_lease_pinned_read(0, 16).unwrap().is_none());
 
     drop((pinned, other, graph, dst_b, src_b, dst_a, src_a, stream, gpu));
     driver.assert_no_misuse();

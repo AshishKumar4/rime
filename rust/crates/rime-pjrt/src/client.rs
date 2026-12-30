@@ -414,7 +414,7 @@ impl Client {
         let loaded = self.backend.load(Arc::clone(&compiled), team.clone())?;
         let backend = Arc::clone(&self.backend);
         let target_device = backend.target().device;
-        let _live_plan = crate::plan::RegisteredPlan::register(Arc::clone(&compiled));
+        let live_plan = crate::plan::RegisteredPlan::register(Arc::clone(&compiled));
         Ok(Executable {
             backend: Some(backend),
             target_device,
@@ -425,7 +425,7 @@ impl Client {
             code,
             options,
             loaded: Mutex::new(Some(loaded)),
-            _live_plan,
+            live_plan,
         })
     }
 
@@ -629,8 +629,8 @@ pub struct Executable {
     options: Vec<u8>,
     /// `None` once deleted, or for an offline AOT executable not bound to a live client.
     loaded: Mutex<Option<Arc<dyn Loaded>>>,
-    /// Keeps this executable registered for opt-in native `rime.memory_plan` lookup until dropped.
-    _live_plan: crate::plan::RegisteredPlan,
+    /// Keeps this executable registered under a unique ID for opt-in native `rime.memory_plan` lookup.
+    live_plan: crate::plan::RegisteredPlan,
 }
 
 impl Executable {
@@ -641,7 +641,7 @@ impl Executable {
         let compiled = Arc::new(compiled);
         let team = Team::new(&devices, &target.topology, None, &compiled.fingerprint)?;
         let local = team.local_devices().collect();
-        let _live_plan = crate::plan::RegisteredPlan::register(Arc::clone(&compiled));
+        let live_plan = crate::plan::RegisteredPlan::register(Arc::clone(&compiled));
         Ok(Self {
             backend: None,
             target_device: target.device,
@@ -652,8 +652,12 @@ impl Executable {
             code: code.to_vec(),
             options: options.to_vec(),
             loaded: Mutex::new(None),
-            _live_plan,
+            live_plan,
         })
+    }
+
+    pub(crate) fn plan_id(&self) -> &str {
+        self.live_plan.id()
     }
 
     pub fn compiled(&self) -> &Compiled {

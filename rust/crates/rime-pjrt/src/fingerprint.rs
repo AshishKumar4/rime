@@ -113,6 +113,9 @@ impl Writer<'_> {
                     self.out.write_bool(literal.splat);
                     self.out.write_bytes(&literal.bytes);
                 }
+                if self.program.no_fusion.contains(value) {
+                    self.out.write_str("no_fusion");
+                }
                 continue;
             }
             let new = self.values.len() as u64;
@@ -146,6 +149,9 @@ impl Writer<'_> {
         }
         for node in nodes() {
             self.values(&node.operands);
+            if self.program.is_no_fusion(node) {
+                self.out.write_str("no_fusion");
+            }
             self.op(&node.op);
             self.values(&node.results);
         }

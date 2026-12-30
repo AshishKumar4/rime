@@ -1069,7 +1069,12 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
     }));
     let live_fp = string(fp_args.executable_fingerprint, fp_args.executable_fingerprint_size);
     let (live_id, live_plan) = read_plan(live_exec);
-    assert_eq!(live_id, live_fp);
+    assert_ne!(live_id, live_fp, "executable plan_id must be executable-specific");
+    assert_eq!(
+        fetch_live_plan(&live_fp),
+        Some(live_plan.clone()),
+        "unambiguous single live executable must resolve directly by fingerprint"
+    );
     assert_eq!(live_plan.format, crate::plan::FORMAT);
     assert!(!live_plan.tensors.is_empty());
 
@@ -1094,10 +1099,20 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
     }))
     .executable;
     let (cached_id, cached_plan) = read_plan(cached_exec);
-    assert_eq!(cached_id, live_id);
+    assert_ne!(cached_id, live_id, "distinct live handles must receive distinct plan IDs");
     assert_eq!(cached_plan, live_plan);
+    assert!(
+        fetch_live_plan(&live_fp).is_none(),
+        "ambiguous fingerprint with two live handles must return None so callers fall through to plan_id"
+    );
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: cached_exec }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: cached_loaded }));
+    assert!(fetch_live_plan(&cached_id).is_none());
+    assert_eq!(
+        fetch_live_plan(&live_fp),
+        Some(live_plan.clone()),
+        "once duplicate handle drops, remaining live handle resolves cleanly by fingerprint again"
+    );
     assert!(
         fetch_live_plan(&live_id).is_some(),
         "destroying duplicate cached handle must keep live handle registered"
@@ -1105,11 +1120,12 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: live_exec }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: live_loaded }));
     assert!(
-        fetch_live_plan(&live_id).is_none(),
+        fetch_live_plan(&live_id).is_none() && fetch_live_plan(&live_fp).is_none(),
         "destroying all handles for an executable must unregister its live memory plan"
     );
 
-    // 4. Offline compile-only executable (`TopologyDescription_Create` + `PJRT_Compile`).
+    // 4. Offline compile-only executable (`TopologyDescription_Create` + `PJRT_Compile`), plus
+    //    disambiguation of two concurrent executables sharing one fingerprint with distinct origins.
     let topo_name = "offline_host:2";
     let topo = get!(TopologyDescription_Create(PJRT_TopologyDescription_Create_Args {
         topology_name: topo_name.as_ptr().cast(),
@@ -1124,6 +1140,38 @@ fn executable_cost_analysis_exposes_memory_plan_across_live_cached_offline_and_e
     .executable;
     let (offline_id, offline_plan) = read_plan(offline_exec);
     assert_eq!(offline_plan, live_plan);
+
+    let mlir_with_origin = |tag: &str| {
+        format!(
+            r#""builtin.module"() ({{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}}> ({{
+                ^bb0(%x: tensor<4xf32>):
+                %y = "stablehlo.add"(%x, %x) {{mhlo.frontend_attributes = {{checkpoint_name.0.{tag} = ""}}}} : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                "func.return"(%y) : (tensor<4xf32>) -> ()
+              }}) : () -> ()
+            }}) : () -> ()"#
+        )
+    };
+    let src_a = mlir_with_origin("alpha_ckpt");
+    let src_b = mlir_with_origin("beta_ckpt");
+    let prog_a = mlir_program(&src_a);
+    let prog_b = mlir_program(&src_b);
+    let exec_a = get!(Compile(PJRT_Compile_Args { topology: topo, program: &raw const prog_a })).executable;
+    let exec_b = get!(Compile(PJRT_Compile_Args { topology: topo, program: &raw const prog_b })).executable;
+    let (id_a, plan_a) = read_plan(exec_a);
+    let (id_b, plan_b) = read_plan(exec_b);
+    assert_ne!(id_a, id_b);
+    let fp_a = id_a.split_once(':').expect("plan id format").1;
+    let fp_b = id_b.split_once(':').expect("plan id format").1;
+    assert_eq!(fp_a, fp_b, "origin-only difference shares fingerprint");
+    assert!(fetch_live_plan(fp_a).is_none(), "ambiguous shared fingerprint must not guess between plans");
+    let names_of = |p: &crate::plan::Plan| -> Vec<String> {
+        p.tensors.iter().flat_map(|t| t.lifetimes.iter().flat_map(|l| l.origin.names.clone())).collect()
+    };
+    assert!(names_of(&plan_a).contains(&"alpha_ckpt".to_owned()) && !names_of(&plan_a).contains(&"beta_ckpt".to_owned()));
+    assert!(names_of(&plan_b).contains(&"beta_ckpt".to_owned()) && !names_of(&plan_b).contains(&"alpha_ckpt".to_owned()));
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exec_a }));
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exec_b }));
     get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: offline_exec }));
     assert!(fetch_live_plan(&offline_id).is_none());
 

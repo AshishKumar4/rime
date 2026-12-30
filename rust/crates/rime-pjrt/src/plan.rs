@@ -8,6 +8,7 @@
 //! of its state that each turn writes a row of, as a scan stacks what its turns make.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::Error;
@@ -444,6 +445,7 @@ pub fn of_serialized(bytes: &[u8]) -> Result<Plan, Error> {
 }
 
 struct LivePlan {
+    id: String,
     compiled: Arc<Compiled>,
     encoded: OnceLock<Vec<u8>>,
 }
@@ -454,46 +456,77 @@ impl LivePlan {
     }
 }
 
-static LIVE_PLANS: Mutex<Option<HashMap<String, Vec<Weak<LivePlan>>>>> = Mutex::new(None);
+#[derive(Default)]
+struct LivePlans {
+    by_id: HashMap<String, Weak<LivePlan>>,
+    by_fingerprint: HashMap<String, Vec<Weak<LivePlan>>>,
+}
+
+static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
+static LIVE_PLANS: Mutex<Option<LivePlans>> = Mutex::new(None);
 
 /// RAII registration exposing a live [`Compiled`] executable's memory plan on demand via
 /// [`live_plan_bytes`] without computing or encoding it during `PJRT_Executable_GetCostAnalysis`.
+///
+/// Each live executable receives a unique executable-specific [`Self::id`] (`by_id`) so distinct
+/// live executables sharing one `compiled.fingerprint` (e.g. differing in source origins,
+/// checkpoint names, or memory-constrained remat variants) never return each other's report.
 pub(crate) struct RegisteredPlan(Arc<LivePlan>);
 
 impl RegisteredPlan {
     pub(crate) fn register(compiled: Arc<Compiled>) -> Self {
-        let id = compiled.fingerprint.clone();
-        let entry = Arc::new(LivePlan { compiled, encoded: OnceLock::new() });
+        let seq = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
+        let id = format!("p{seq}:{}", compiled.fingerprint);
+        let fp = compiled.fingerprint.clone();
+        let entry = Arc::new(LivePlan { id: id.clone(), compiled, encoded: OnceLock::new() });
+        let weak = Arc::downgrade(&entry);
         let mut guard = LIVE_PLANS.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = guard.get_or_insert_with(HashMap::new).entry(id).or_default();
+        let plans = guard.get_or_insert_with(LivePlans::default);
+        plans.by_id.insert(id, Weak::clone(&weak));
+        let slot = plans.by_fingerprint.entry(fp).or_default();
         slot.retain(|w| w.strong_count() > 0);
-        slot.push(Arc::downgrade(&entry));
+        slot.push(weak);
         Self(entry)
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.0.id
     }
 }
 
 impl Drop for RegisteredPlan {
     fn drop(&mut self) {
         let mut guard = LIVE_PLANS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(map) = guard.as_mut()
-            && let Some(slot) = map.get_mut(&self.0.compiled.fingerprint)
-        {
-            let mine = Arc::as_ptr(&self.0);
-            slot.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), mine));
-            if slot.is_empty() {
-                map.remove(&self.0.compiled.fingerprint);
+        if let Some(plans) = guard.as_mut() {
+            plans.by_id.remove(&self.0.id);
+            if let Some(slot) = plans.by_fingerprint.get_mut(&self.0.compiled.fingerprint) {
+                let mine = Arc::as_ptr(&self.0);
+                slot.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), mine));
+                if slot.is_empty() {
+                    plans.by_fingerprint.remove(&self.0.compiled.fingerprint);
+                }
             }
         }
     }
 }
 
 /// Returns the compact binary `RMPL` memory plan bytes for a live compiled, cache-hit
-/// deserialized, or compile-only executable identified by `fingerprint`, computing the plan
-/// lazily on first request.
-pub fn live_plan_bytes(fingerprint: &str) -> Option<Vec<u8>> {
+/// deserialized, or compile-only executable identified either by its unique executable-specific
+/// `rime.memory_plan_id` or (when unambiguous: exactly one live executable matches) by its
+/// `compiled.fingerprint`, computing the plan lazily on first request.
+pub fn live_plan_bytes(key: &str) -> Option<Vec<u8>> {
     let found = {
         let guard = LIVE_PLANS.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.as_ref()?.get(fingerprint)?.iter().find_map(Weak::upgrade)
+        let plans = guard.as_ref()?;
+        if let Some(entry) = plans.by_id.get(key).and_then(Weak::upgrade) {
+            Some(entry)
+        } else {
+            let mut matches = plans.by_fingerprint.get(key)?.iter().filter_map(Weak::upgrade);
+            let first = matches.next()?;
+            // Ambiguous fingerprint across multiple live executables: return `None` so callers
+            // fall through to `cost_analysis()["rime.memory_plan_id"]` for the exact executable.
+            matches.next().is_none().then_some(first)
+        }
     };
     found.map(|entry| entry.bytes().to_vec())
 }

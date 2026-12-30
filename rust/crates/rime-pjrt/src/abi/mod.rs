@@ -905,14 +905,15 @@ impl ExecutableHandle {
                 value_size: 1,
             };
             let mut props = Vec::with_capacity(6);
+            let plan_id = self.executable.plan_id();
             props.push(PJRT_NamedValue {
                 struct_size: size_of::<PJRT_NamedValue>(),
                 extension_start: null_mut(),
                 name: crate::plan::PLAN_ID_COST_ANALYSIS_KEY.as_ptr().cast(),
                 name_size: crate::plan::PLAN_ID_COST_ANALYSIS_KEY.len(),
                 type_: PJRT_NamedValue_kString,
-                value: PJRT_NamedValue_Value { string_value: compiled.fingerprint.as_ptr().cast() },
-                value_size: compiled.fingerprint.len(),
+                value: PJRT_NamedValue_Value { string_value: plan_id.as_ptr().cast() },
+                value_size: plan_id.len(),
             });
             props.push(float_prop(crate::plan::FLOPS_KEY, cost.hardware_flops));
             props.push(float_prop(crate::plan::HARDWARE_FLOPS_KEY, cost.hardware_flops));

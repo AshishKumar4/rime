@@ -390,11 +390,10 @@ with jax.default_device(RIME[0]):
     assert "rime.memory_plan" not in live_cost
     live_id = live_cost["rime.memory_plan_id"]
     assert isinstance(live_id, str) and len(live_id) > 0
-    if live_rt.fingerprint is not None:
-        fp_str = live_rt.fingerprint.decode("utf-8") if isinstance(live_rt.fingerprint, bytes) else live_rt.fingerprint
-        assert fp_str == live_id
     live_report = _fetch_plan_bytes(live_id)
     assert live_report.startswith(b"RMPL\x01\x00\x00\x00")
+    if live_rt.fingerprint is not None:
+        assert _fetch_plan_bytes(live_rt.fingerprint) == live_report
 
     payload, in_tree, out_tree = serialize_executable.serialize(live_compiled)
     cached_compiled = serialize_executable.deserialize_and_load(
@@ -402,7 +401,7 @@ with jax.default_device(RIME[0]):
     )
     cached_cost = cached_compiled.runtime_executable().cost_analysis()
     assert "rime.memory_plan" not in cached_cost
-    assert cached_cost["rime.memory_plan_id"] == live_id
+    assert cached_cost["rime.memory_plan_id"] != live_id
     assert _fetch_plan_bytes(cached_cost["rime.memory_plan_id"]) == live_report
 
     topo = topologies.TopologyDescription.deserialize(

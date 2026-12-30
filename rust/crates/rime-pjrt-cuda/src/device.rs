@@ -572,11 +572,7 @@ impl Memory for CudaMemory {
         // prior `work` write lease), lease the pinned source directly without touching the main
         // `device.work` submission lock, syncing, or double-copying through an intermediate Vec.
         if tensor.is_pinned_host() && after.is_ok() {
-            let leased = {
-                let reads = lock(&self.device.reads);
-                tensor.try_lease_pinned_read(&reads, at, len)
-            };
-            match leased {
+            match tensor.try_lease_pinned_read(at, len) {
                 Ok(Some(lease)) => {
                     return Ok(self.device.ends.delivery(after, move |then| then(lease.as_slice())));
                 }
