@@ -57,13 +57,36 @@ fn entry(code: &Code) -> (Vec<&str>, Option<&str>, Vec<PtxStmt>) {
     (params, shared, parse_ptx_body(&body).unwrap_or_else(|why| refused(&code.symbol, why)))
 }
 
-/// What `kernel` leaves in what it `writes` and in its `scratch` (each a tensor and the byte its parameter starts at), of
-/// `memory`, each tensor at some address of its own: its PTX run as its ABI derives the launch from the tensors it was
-/// compiled for (`eval_launch`), tensor maps among its parameters.
-fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize, usize)], memory: &mut [Vec<u8>]) {
-    let _ = launch_reads(kernel, reads, writes, scratch, memory);
+fn launch_kernel(
+    kernel: &crate::kernel::Kernel,
+    reads: &[usize],
+    writes: &[usize],
+    memory: &mut [Vec<u8>],
+) -> HashMap<usize, u64> {
+    for (nth, from) in reads.iter().enumerate() {
+        let to = writes.iter().position(|to| to == from);
+        assert!(to.is_none_or(|to| kernel.allows_alias(to, nth)), "a kernel writes what it reads");
+    }
+    assert!(kernel.updates.iter().all(|(to, from)| writes[*to] == reads[*from]));
+    let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
+    let at = |of: &[usize], nths: &[u32]| nths.iter().map(|nth| of[*nth as usize]).collect::<Vec<usize>>();
+    let mut read_bytes: HashMap<usize, u64> = HashMap::new();
+    for each in &kernel.launches {
+        let own: Vec<(usize, usize)> = each.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
+        for zero in &each.zeroed_scratch {
+            let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
+            memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
+        }
+        for (tensor, bytes) in launch_reads(each, &at(reads, &each.operands), &at(results, &each.results), &own, memory) {
+            *read_bytes.entry(tensor).or_insert(0) += bytes;
+        }
+    }
+    read_bytes
 }
 
+/// What `kernel` leaves in what it `writes` and in its `scratch` (each a tensor and the byte its parameter starts at), of
+/// `memory`, each tensor at some address of its own: its PTX run as its ABI derives the launch from the tensors it was
+/// compiled for (`eval_launch`), tensor maps among its parameters, returning executed read bytes per tensor.
 fn launch_reads(
     kernel: &Launch,
     reads: &[usize],
@@ -259,21 +282,7 @@ fn steps(
                 }
             }
             Action::Launch(kernel) => {
-                for (nth, from) in reads.iter().enumerate() {
-                    let to = writes.iter().position(|to| to == from);
-                    assert!(to.is_none_or(|to| kernel.allows_alias(to, nth)), "a kernel writes what it reads");
-                }
-                assert!(kernel.updates.iter().all(|(to, from)| writes[*to] == reads[*from]));
-                let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
-                let at = |of: &[usize], nths: &[u32]| nths.iter().map(|nth| of[*nth as usize]).collect::<Vec<usize>>();
-                for each in &kernel.launches {
-                    let own: Vec<(usize, usize)> = each.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
-                    for zero in &each.zeroed_scratch {
-                        let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
-                        memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
-                    }
-                    launch(each, &at(reads, &each.operands), &at(results, &each.results), &own, memory);
-                }
+                let _ = launch_kernel(kernel, reads, writes, memory);
             }
             Action::Loop { until, own, steps: turn, .. } => {
                 let mut taken = 0;
@@ -14235,16 +14244,19 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
 
     // 5. Chained multi-stage warp-shared folds (`Fold::stages`):
     let single_launch_reads = |compiled: &Compiled| -> HashMap<usize, u64> {
-        let step = compiled
+        let launch_steps: Vec<&Step> = compiled
             .steps
             .iter()
-            .find(|s| matches!(s.action, Action::Launch(_)))
-            .expect("single loops launch");
+            .filter(|s| matches!(s.action, Action::Launch(_)))
+            .collect();
+        assert_eq!(launch_steps.len(), 1, "expected exactly one launch step");
+        let step = launch_steps[0];
         let Action::Launch(kernel) = &step.action else {
             unreachable!();
         };
+        assert_eq!(kernel.launches.len(), 1, "expected exactly one Launch inside kernel");
         let mut mem: Vec<Vec<u8>> = compiled.tensors.iter().map(|t| vec![0u8; t.shape.bytes()]).collect();
-        launch_reads(kernel, &step.reads, &step.writes, &[], &mut mem)
+        launch_kernel(kernel, &step.reads, &step.writes, &mut mem)
     };
     let fold_summaries = |frame: &Frame| -> Vec<(usize, Vec<usize>)> {
         frame
