@@ -436,6 +436,7 @@ fn codegen_emit_attention_ptx<'py>(
                 heads: bias_heads,
                 queries: band_queries,
                 origin_rows: band_origin_rows,
+                bf16: false,
             }),
             Some(other) => return Err(val_err(format!("unknown attention bias {other:?}"))),
         },

@@ -260,7 +260,7 @@ fn check_clean_cubin(
     let bad_notes: Vec<_> = assembled
         .notes
         .iter()
-        .filter(|n| matches!(n.code.as_str(), "C7507" | "C7508" | "C7511"))
+        .filter(|n| matches!(n.code.as_str(), "C7507" | "C7508" | "C7511" | "C7519"))
         .collect();
     if !bad_notes.is_empty() {
         report.failures.push(format!(
@@ -802,7 +802,7 @@ ptxas: &Path, version: Version) -> Report {
                     layout: AttentionLayout::Bshd,
                     heads: 8,
                     spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                     fill: true,
                     ..AttentionSurface::default()
                 },
@@ -902,7 +902,7 @@ ptxas: &Path, version: Version) -> Report {
                     cache: Some(KeyCache { pages: None, sources: true, partials: false, codes: None }),
                     spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
                     sinks: Some(Sinks::Query),
-                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true, bf16: false }),
                     ..decoding
                 },
                 1,
@@ -5555,6 +5555,60 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
         })
         .unwrap();
         check_clean_cubin(tag, &bdir, sm, &bdir.module.kernels[0].name, ptxas, &scratch, &mut report);
+    }
+    // Vectorized BF16 `Bias::Band` forward + striped vector FlashDecoding with BF16 `BandBias` & `QuerySinks`
+    // (`0 B` spill on Blackwell `sm_100a`/`sm_103a`).
+    for sm in [TargetSm::Sm100a, TargetSm::Sm103a] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let bf16_band = rime_ptx::codegen::attention::BandBias {
+            width: 1024, rows: true, heads: true, queries: true, origin_rows: true, bf16: true,
+        };
+        let dec_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect, dtype: MmaDType::Bf16, batch: 64, seq_q: 1, seq_kv: 32_768,
+            num_q_heads: 24, num_kv_heads: 8, head_dim: 128, value_dim: 128, page_size: 64,
+            mask: AttentionMask::Full, softcap: false, has_sinks: true, has_doc_ids: false, accurate: false,
+            uses_pdl: true, requested_block_q: 0, requested_block_kv: 0, requested_stages: 0, requested_splits: 1,
+            keeps_probabilities: false, staged_key_bytes: 0, values_in_key: false, makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let d_direct = rime_ptx::codegen::attention::decode::emit_flash_decode_direct_ptx_with_options(
+            FlashDecodeSpec { target_sm: sm, io_dtype: ReductionIoDType::Bf16, req: dec_req, kv_head_major_pages: true, has_spans: true },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: true, band_bias: Some(bf16_band) },
+            facts,
+        )
+        .unwrap();
+        check_clean_cubin(&format!("decode_direct_bf16_band_qsnk_{sm:?}"), &d_direct, sm, &d_direct.module.kernels[0].name, ptxas, &scratch, &mut report);
+        let d_split = rime_ptx::codegen::attention::decode::emit_flash_decode_split_kv_ptx_with_options(
+            FlashDecodeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                req: AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, batch: 1, has_sinks: false, requested_splits: 8, ..dec_req },
+                kv_head_major_pages: true,
+                has_spans: true,
+            },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: false, band_bias: Some(bf16_band) },
+            facts,
+        )
+        .unwrap();
+        check_clean_cubin(&format!("decode_split_bf16_band_{sm:?}"), &d_split, sm, &d_split.module.kernels[0].name, ptxas, &scratch, &mut report);
+        let bf16_band_fwd = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: format!("rime_attn_fwd_bf16_band_{sm:?}"), target_sm: sm, direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16, block_q: 64, block_kv: 64, head_dim: 128, value_dim: 128, stages: 2,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: true,
+            mask: AttentionMask::Full, softcap: false, gqa_ratio: 3, swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd, heads: 24, spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                sinks: Some(Sinks::Query), bias: Some(bf16_band.into_bias()),
+                cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1, packed_heads: 3,
+        })
+        .unwrap();
+        check_clean_cubin(&format!("attn_fwd_bf16_band_{sm:?}"), &bf16_band_fwd, sm, &bf16_band_fwd.module.kernels[0].name, ptxas, &scratch, &mut report);
     }
     // QSA's selection packed as bits (row 20095), bare and with each query's own run and the documents' ids.
     for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {
