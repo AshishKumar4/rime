@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
+use super::transpose::{self, TransposePlan};
 use super::{Parallelism, StreamGrid};
 use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
@@ -27,6 +28,8 @@ pub(super) struct Written {
     pub(super) fold_edges: Vec<u64>,
     /// The most turns a thread takes around a fold, which walks no memory of its own (`certify_kernel_turning`).
     pub(super) turns: u64,
+    /// Dynamic shared memory bytes required by tiled transpose parts (0 when no part uses SMEM).
+    pub(super) shared_bytes: u64,
 }
 
 /// How the steps of a part are shared out.
@@ -42,6 +45,8 @@ struct Shares {
     warp: bool,
     /// Threads with complete, contiguous loads in the fold's prefetch window.
     streaming: Option<StreamGrid>,
+    /// Coalesced 2D tiled shared-memory transpose plan when active for this part.
+    tiled: Option<TransposePlan>,
 }
 
 impl Shares {
@@ -273,7 +278,19 @@ pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffe
 /// When `vectorize_non_folding` is false (the whole `Loops` already fits in one
 /// scalar block `<= BLOCK`), non-folding parts stay scalar to preserve full warp
 /// parallelism and avoid sub-warp PTX unrolling.
-fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding: bool) -> Shares {
+fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding: bool, allow_tiled: bool) -> Shares {
+    if allow_tiled && let Some(plan) = transpose::plan(part, loops, device) {
+        let threads = plan.total_tiles * super::BLOCK;
+        return Shares {
+            axis: None,
+            folds: false,
+            lanes: 1,
+            threads,
+            warp: false,
+            streaming: None,
+            tiled: Some(plan),
+        };
+    }
     let kept = part.dims.len();
     let extents = part.extents();
     let loads = || {
@@ -365,7 +382,7 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
     } else {
         (None, 1, false, None)
     };
-    let mut found = Shares { axis, folds, lanes, threads: 0, warp, streaming };
+    let mut found = Shares { axis, folds, lanes, threads: 0, warp, streaming, tiled: None };
     found.threads = outer.saturating_mul(found.along(part)).saturating_mul(if warp { WARP } else { 1 });
     found
 }
@@ -512,7 +529,7 @@ pub(super) struct Body<'a> {
     lanes: u64,
     folds: bool,
     /// The registers of the counters. The axis' is where the vector starts.
-    counters: Vec<String>,
+    pub(super) counters: Vec<String>,
     /// Whether loads may be of whole vectors.
     vectors: bool,
     /// The column steps one thread owns, when the fold narrows the load.
@@ -534,12 +551,20 @@ pub(super) struct Body<'a> {
 }
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
-/// The step each part of `shares` starts at, the first of a warp where its threads share folds, and the steps of all.
+/// The step each part of `shares` starts at, aligned to a whole CTA (`BLOCK`) for tiled SMEM
+/// transposes or a warp (`WARP`) for warp-shared folds, and the total steps of all parts.
 fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     let mut starts = Vec::with_capacity(shares.len());
     let mut steps = Some(0u64);
     for part in shares {
-        let start = steps.and_then(|end| if part.warp { end.checked_next_multiple_of(WARP) } else { Some(end) });
+        let align = if part.tiled.is_some() {
+            super::BLOCK
+        } else if part.warp {
+            WARP
+        } else {
+            1
+        };
+        let start = steps.and_then(|end| if align > 1 { end.checked_next_multiple_of(align) } else { Some(end) });
         starts.push(start.unwrap_or(0));
         steps = start.and_then(|start| start.checked_add(part.threads));
     }
@@ -547,7 +572,7 @@ fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     Ok((starts, steps))
 }
 
-fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
+fn distribution(loops: &Loops, device: Parallelism, allow_tiled: bool) -> Vec<Shares> {
     // Prefer scalar when the entire `Loops` already fits within one block (`<= BLOCK` threads),
     // retaining vector packing whenever scalar threads would exceed one block (including multipart
     // phases that pack into one block and multi-block layout loops below `device.resident`).
@@ -565,8 +590,17 @@ fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
     let mut all: Vec<_> = loops
         .parts
         .iter()
-        .map(|part| shares(part, loops, device, vectorize_non_folding))
+        .map(|part| shares(part, loops, device, vectorize_non_folding, allow_tiled))
         .collect();
+    // If tiling multi-part loops would exceed the CUDA X-grid ceiling, fall back to untiled so
+    // tiling never refuses a launch that standard vectorized loops can emit.
+    if allow_tiled
+        && all.iter().any(|part| part.tiled.is_some())
+        && !laid_out(&all)
+            .is_ok_and(|(_, steps)| steps.div_ceil(super::BLOCK) <= u64::from(super::CUDA_MAX_GRID_X))
+    {
+        return distribution(loops, device, false);
+    }
     // Split remainders share one grid with the longer pieces. Only
     // parts with the same issue window contribute to its coverage.
     let mut active = HashMap::new();
@@ -578,7 +612,7 @@ fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
     }
     for (part, chosen) in loops.parts.iter().zip(&mut all) {
         if let Some(grid) = chosen.streaming && active[&grid] < grid.threads {
-            *chosen = shares(part, loops, Parallelism { stream: None, ..device }, vectorize_non_folding);
+            *chosen = shares(part, loops, Parallelism { stream: None, ..device }, vectorize_non_folding, allow_tiled);
         }
     }
     all
@@ -626,7 +660,7 @@ fn covers_results(loops: &Loops) -> bool {
 }
 
 pub(super) fn steps(loops: &Loops, device: Parallelism) -> Result<u64, LoopsError> {
-    Ok(laid_out(&distribution(loops, device))?.1)
+    Ok(laid_out(&distribution(loops, device, true))?.1)
 }
 
 /// Maximum increment added to a loop counter in one step (`AHEAD * WARP * VECTOR`), reserving
@@ -648,7 +682,12 @@ fn part_counters_exceed_u32(part: &Part) -> bool {
 }
 
 pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
-    let shares = distribution(loops, device);
+    let shares = distribution(loops, device, true);
+    let shared_bytes = shares
+        .iter()
+        .filter_map(|s| s.tiled.as_ref().map(|plan| plan.smem_bytes))
+        .max()
+        .unwrap_or(0);
     let (starts, steps) = laid_out(&shares)?;
     let threads = super::threads(steps);
     let max_step = steps.checked_next_multiple_of(threads);
@@ -676,7 +715,7 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     let mut done = 0;
     let mut fold_edges = Vec::new();
     for ((part, shares), first) in loops.parts.iter().zip(&shares).zip(starts) {
-        if shares.warp && shares.threads != 0 {
+        if (shares.warp || shares.tiled.is_some()) && shares.threads != 0 {
             fold_edges.extend([first, first + shares.threads - 1]);
         }
         let next = body.out.label();
@@ -716,13 +755,13 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     if !fold_edges.is_empty() && !covers_results(loops) {
         fold_edges.clear();
     }
-    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges })
+    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges, shared_bytes })
 }
 
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
 /// laid out from its first thread on, as `write` lays out those of one.
 pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
-    let shares: Vec<_> = phases.phases.iter().map(|loops| distribution(loops, device)).collect();
+    let shares: Vec<_> = phases.phases.iter().map(|loops| distribution(loops, device, false)).collect();
     // Where each part's threads start in its phase, and how many the most of any phase takes.
     let mut starts: Vec<Vec<u64>> = Vec::with_capacity(shares.len());
     let mut steps = 0u64;
@@ -797,7 +836,7 @@ pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: P
     });
     let turns = turns.fold(0u64, u64::saturating_add);
     // All phases execute in one block.
-    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges: Vec::new() })
+    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges: Vec::new(), shared_bytes: 0 })
 }
 
 impl<'a> Body<'a> {
@@ -965,6 +1004,10 @@ impl<'a> Body<'a> {
         step: &str,
         end: &str,
     ) -> Result<(), LoopsError> {
+        if let Some(plan) = &shares.tiled {
+            self.emit_transpose(part, plan, step, end)?;
+            return Ok(());
+        }
         let kept = part.dims.len();
         self.part = part;
         self.extents = part.extents();
@@ -1501,8 +1544,34 @@ impl<'a> Body<'a> {
             (axis, saved_lanes, needs, folds, vectors, known);
     }
 
+    /// Resets per-part codegen state for a scalar/tiled part without exposing internal field types.
+    pub(super) fn begin_tiled_part(&mut self, part: &'a Part) -> Result<(), LoopsError> {
+        self.part = part;
+        self.extents = part.extents();
+        self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
+        self.axis = None;
+        self.folds = false;
+        self.stream_lanes = None;
+        self.vectors = false;
+        self.lanes = 1;
+        self.warp = None;
+        self.fold_cache = None;
+        self.needs = needs_of(part, None, true, 1);
+        self.counters = vec![String::new(); self.extents.len()];
+        self.known = vec![HashMap::new()];
+        Ok(())
+    }
+
+    pub(super) fn push_scope(&mut self) {
+        self.known.push(HashMap::new());
+    }
+
+    pub(super) fn pop_scope(&mut self) {
+        self.known.pop();
+    }
+
     /// The stores that are once for each of `count` steps, those that are not of `turns`.
-    fn stores_once(&mut self, turns: &[bool], count: u64) {
+    pub(super) fn stores_once(&mut self, turns: &[bool], count: u64) {
         let part = self.part;
         // What it takes from memory that stores go to, before any of them.
         let in_place = |input: &usize| self.loops.in_place.iter().any(|(_, updated)| updated == input);
@@ -1965,7 +2034,7 @@ impl<'a> Body<'a> {
 
     /// Where the element at `at` of the buffer at `base` is, in step `step` of the vector: a register, and how many
     /// bytes from there.
-    fn address(&mut self, key: (usize, bool), at: &Index, (base, bytes): (&str, u64), step: u64) -> (String, i64) {
+    pub(super) fn address(&mut self, key: (usize, bool), at: &Index, (base, bytes): (&str, u64), step: u64) -> (String, i64) {
         let by = self.axis.map_or(Some(0), |axis| {
             if self.lanes > 1 {
                 aligned_step(at, axis, self.lanes, &self.extents, &self.needs).map(|(stride, _)| stride)
@@ -2085,7 +2154,7 @@ impl<'a> Body<'a> {
     }
 
     /// Element `nth` of those that a word holds, which is not of floats of 16 bits.
-    fn element(&mut self, ty: Ty, word: &str, nth: u64) -> String {
+    pub(super) fn element(&mut self, ty: Ty, word: &str, nth: u64) -> String {
         let bits = 8 * ty.bytes();
         if bits >= 32 {
             return word.to_owned();
@@ -2105,6 +2174,53 @@ impl<'a> Body<'a> {
         }
         let val = self.node(of, step);
         if ty == Ty::Pred { self.out.op(Bank::B32, "selp.b32", &["1", "0", &val]) } else { val }
+    }
+
+    /// Whether `node` (of 16-bit float type) carries raw bits directly without F32 arithmetic, so
+    /// signaling NaNs and bitcasts must bypass `cvt.rn.{bf16,f16}x2.f32` rounding.
+    fn is_raw_half(&self, node: usize) -> bool {
+        let ty = self.types[node];
+        match &self.part.nodes[node] {
+            Node::Load { .. }
+            | Node::Const(_, _)
+            | Node::Param(_)
+            | Node::Select(_, _, _)
+            | Node::Bitcast(_, _) => true,
+            Node::Convert(_, a) => self.types[*a] == ty,
+            _ => false,
+        }
+    }
+
+    /// Unrounded F32 register for a 16-bit float `node` before narrowing to `ty`, avoiding a
+    /// redundant `cvt.rn.{bf16,f16}.f32` + `cvt.f32.{bf16,f16}` round-trip when `node` is only
+    /// narrowed straight into memory.
+    fn half_store_f32(&mut self, node: usize, step: u64) -> String {
+        let step = if self.needs[node].axis { step } else { 0 };
+        if let Some(reg) = self.find(&Known::Node(node, step)) {
+            return reg;
+        }
+        let ty = self.types[node];
+        match &self.part.nodes[node] {
+            Node::Convert(_, a) if self.types[*a] == Ty::F32 || (is_half(self.types[*a]) && self.types[*a] != ty) => {
+                self.node(*a, step)
+            }
+            Node::Binary(op, a, b)
+                if matches!(
+                    op,
+                    Binary::Add
+                        | Binary::Subtract
+                        | Binary::Multiply
+                        | Binary::Divide
+                        | Binary::Maximum
+                        | Binary::Minimum
+                ) && !self.part.nodes.iter().any(|other| operands(other).contains(&node))
+                    && self.part.stores.iter().filter(|s| s.of == node).count() <= 1 =>
+            {
+                let (a, b) = (self.node(*a, step), self.node(*b, step));
+                self.out.binary(*op, Ty::F32, &a, &b)
+            }
+            _ => self.node(node, step),
+        }
     }
 
     fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
@@ -2130,12 +2246,24 @@ impl<'a> Body<'a> {
             None => (false, 1),
         };
         let tried = atomic.filter(|by| reduction(*by, ty).is_none());
+        let pack_half_pairs =
+            vectors && is_half(ty) && atomic.is_none() && (exclusive.is_some() || !self.is_raw_half(*of));
         let mut step = 0;
         while step < count {
             let elements = if vectors { per } else { 1 };
             let mut values = Vec::with_capacity(elements as usize);
-            for step in step..step + elements {
-                values.push(if exclusive.is_some() { self.node(*of, step) } else { self.bits(ty, *of, step) });
+            if pack_half_pairs && exclusive.is_none() {
+                if !self.needs[*of].axis {
+                    values.push(self.half_store_f32(*of, step));
+                } else {
+                    for s in step..step + elements {
+                        values.push(self.half_store_f32(*of, s));
+                    }
+                }
+            } else {
+                for s in step..step + elements {
+                    values.push(if exclusive.is_some() { self.node(*of, s) } else { self.bits(ty, *of, s) });
+                }
             }
             let (address, offset) = self.address((nth, true), at, (&base, ty.bytes()), step);
             let to = place(&address, offset);
@@ -2155,10 +2283,13 @@ impl<'a> Body<'a> {
                     done = Some(skip);
                 }
                 let old = if vectors { self.load_vector(ty, &to, per) } else { vec![self.load_element(ty, &to)] };
+                let combine_ty = if is_half(ty) { Ty::F32 } else { ty };
                 for (was, value) in old.into_iter().zip(&mut values) {
                     let was = if is_half(ty) { self.out.widen(ty, &was) } else { was };
-                    let new = self.out.binary(by, ty, &was, value);
-                    *value = if is_half(ty) {
+                    let new = self.out.binary(by, combine_ty, &was, value);
+                    *value = if pack_half_pairs {
+                        new
+                    } else if is_half(ty) {
                         self.out.narrow(ty, &new)
                     } else if ty == Ty::Pred {
                         self.out.op(Bank::B32, "selp.b32", &["1", "0", &new])
@@ -2175,7 +2306,21 @@ impl<'a> Body<'a> {
                     format!("red.global.{} {to}, {};", op.text(), values[0])
                 }
             } else if vectors {
-                let words = self.words(ty, &values);
+                let words = if pack_half_pairs {
+                    if exclusive.is_none() && !self.needs[*of].axis {
+                        let word = self.out.narrow_pair(ty, &values[0], &values[0]);
+                        vec![word; (elements / 2) as usize]
+                    } else {
+                        values
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|[lo, hi]| self.out.narrow_pair(ty, lo, hi))
+                            .collect()
+                    }
+                } else {
+                    self.words(ty, &values)
+                };
                 let bits = if ty.bytes() == 8 { 64 } else { 32 };
                 if words.len() == 1 {
                     format!("st.global.b{bits} {to}, {};", words[0])
@@ -2246,6 +2391,14 @@ impl<'a> Body<'a> {
         }
     }
 
+    pub(super) fn know_node(&mut self, node: usize, register: &str) {
+        self.know(Known::Node(node, 0), register);
+    }
+
+    pub(super) fn know_raw(&mut self, node: usize, register: &str) {
+        self.know(Known::Raw(node, 0), register);
+    }
+
     /// The register that holds the bits of node `node`, a float of 16, in step `step` of the vector. Where it is only
     /// moved they are what they were: to be a float of 32 on the way would change what is no number.
     fn raw(&mut self, node: usize, step: u64) -> String {
@@ -2276,7 +2429,7 @@ impl<'a> Body<'a> {
                 self.out.op(Bank::B16, "cvt.u16.u32", &[&word])
             }
             _ => {
-                let val = self.node(node, step);
+                let val = self.half_store_f32(node, step);
                 self.out.narrow(ty, &val)
             }
         };

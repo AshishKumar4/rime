@@ -12000,9 +12000,6 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
     }
 }
 
-/// Standalone and consumer-fused zero-interior `Op::Pad` (including negative truncating `low`,
-/// innermost-axis vocab/feature padding, and outer-axis row padding) split into separate aligned
-/// data and zero-read pad parts so loads and stores stay 16-byte vectorized with exact Host parity.
 /// Runs `partition -> simplify -> frames -> Fuser::frame` on `program` for `target`, returning the
 /// fused main `Frame` for structural inspection of `Doing::Loops` parts without duplicating setup.
 fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)]) -> crate::frames::Frame {
@@ -12047,6 +12044,9 @@ fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)
     fuser.frame(main, &aliases)
 }
 
+/// Standalone and consumer-fused zero-interior `Op::Pad` (including negative truncating `low`,
+/// innermost-axis vocab/feature padding, and outer-axis row padding) split into separate aligned
+/// data and zero-read pad parts so loads and stores stay 16-byte vectorized with exact Host parity.
 #[test]
 fn pad_splits_into_vectorized_data_and_zero_read_pad_parts() {
     let one_sm = DeviceTarget { sm_count: 1, ..B200 };
@@ -12152,4 +12152,42 @@ fn pad_splits_into_vectorized_data_and_zero_read_pad_parts() {
         let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
         assert_eq!(found, wanted, "outer-axis and odd-innermost Pad must match Host");
     }
+}
+
+/// StableHLO `Op::Transpose` (pure batched `[3, 50, 40] -> [3, 40, 50]`, `NCHW -> NHWC`, and
+/// fused `Convert(Transpose) + bias`) lowers through Stage 6 into coalesced bank-conflict-free
+/// tiled SMEM `rime_loops` (`smem_bytes == 4224`, `bar.sync 0`) with exact Host parity.
+#[test]
+fn tiled_transpose_lowers_pure_and_fused_stablehlo_transposes_through_smem() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let mut m = Maker::new(73);
+    let x = m.param(Element::Bf16, &[3, 50, 40]);
+    let t_batched = m.op(0, Op::Transpose { dims: vec![0, 2, 1] }, &[x], (Element::Bf16, &[3, 40, 50]));
+
+    let w = m.param(Element::Bf16, &[96, 64]);
+    let bias = m.param(Element::F32, &[96]);
+    let wt = m.op(0, Op::Transpose { dims: vec![1, 0] }, &[w], (Element::Bf16, &[64, 96]));
+    let wt32 = m.op(0, Op::Convert, &[wt], (Element::F32, &[64, 96]));
+    let bias_b = m.op(0, Op::Broadcast { dims: vec![1] }, &[bias], (Element::F32, &[64, 96]));
+    let fused = m.op(0, Op::Binary(Binary::Add), &[wt32, bias_b], (Element::F32, &[64, 96]));
+
+    let nchw = m.param(Element::F32, &[2, 32, 8, 8]);
+    let nhwc = m.op(0, Op::Transpose { dims: vec![0, 2, 3, 1] }, &[nchw], (Element::F32, &[2, 8, 8, 32]));
+
+    let prog = m.returns(&[t_batched, fused, nhwc]);
+    let (compiled, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+    let launches: Vec<_> = compiled
+        .steps
+        .iter()
+        .flat_map(|s| match &s.action {
+            Action::Launch(k) => k.launches.iter().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(!launches.is_empty());
+    assert!(
+        launches.iter().all(|l| l.code.abi.smem_bytes == 4224),
+        "all three transposes must lower to 4224 B tiled SMEM loops"
+    );
+    assert_eq!(found, wanted, "tiled SMEM StableHLO transposes must match Host bit-for-bit");
 }
