@@ -107,11 +107,8 @@ fn plan_passes(
                 && (length <= bitonic::WARP_MAX_TO || wanted < bitonic::WARP_MAX_TO)
             {
                 bitonic::WARP_MAX_TO
-            } else if let Some(bmax) = bitonic::block_max_to(packed_bytes, facts)
-                && wanted <= bmax
-                && (length <= bmax || wanted < bmax)
-            {
-                bmax
+            } else if let Some(btile) = bitonic::block_tile_for(length, wanted, packed_bytes, facts) {
+                btile
             } else {
                 return Err(err);
             }

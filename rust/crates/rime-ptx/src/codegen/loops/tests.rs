@@ -2274,9 +2274,39 @@ fn radix_sort_keys_descending_and_stability() {
                     want_h2_last.extend_from_slice(&(tag + 12).to_le_bytes());
                 }
             }
-            let h2_out = sorted_by(&of_heavy, (2, 1024, 512), before_heavy, h2_tensors, &sm86);
+            let h2_out = sorted_by(&of_heavy, (2, 1024, 512), before_heavy.clone(), h2_tensors, &sm86);
             assert_eq!(h2_out[0], want_h2_k, "sm86 100B 1024->512 keys");
             assert_eq!(h2_out[12], want_h2_last, "sm86 100B 1024->512 last payload");
+
+            // Heavy SM86 100 B/elem at `length = 8192, wanted = 4096` (exceeds 3-CTA 4096 preference,
+            // must grow to 1-CTA legal `to = 8192`, 512 threads, 64 KiB SMEM <= 99 KiB), plus
+            // multi-pass `length = 16384, wanted = 4096` and over-ceiling `16384 -> 8192` refusal.
+            let heavy_8k = passes_for(8192, 4096, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 8192->4096");
+            assert_eq!(heavy_8k, vec![Pass { from: 1, to: 8192, keep: 4096 }]);
+            let k_heavy_8k = emit_sort(
+                &Sort { of: of_heavy.clone(), lines: 1, length: 8192, pass: heavy_8k[0], before: before_heavy.clone() },
+                &sm86,
+            )
+            .expect("emit sm86 100B 8192->4096");
+            assert_eq!(k_heavy_8k.formal_abi.required_block[0], 512);
+            assert_eq!(k_heavy_8k.formal_abi.smem_bytes, 65_536);
+            let heavy_16k = passes_for(16384, 4096, &of_heavy, &before_heavy, &sm86).expect("sm86 100B 16384->4096");
+            assert_eq!(
+                heavy_16k,
+                vec![Pass { from: 1, to: 8192, keep: 4096 }, Pass { from: 4096, to: 8192, keep: 4096 }]
+            );
+            for (len, &pass) in [(16384u64, &heavy_16k[0]), (8192, &heavy_16k[1])] {
+                let k = emit_sort(
+                    &Sort { of: of_heavy.clone(), lines: 1, length: len, pass, before: before_heavy.clone() },
+                    &sm86,
+                )
+                .expect("emit sm86 100B 16384->4096 stage");
+                assert_eq!(k.formal_abi.smem_bytes, 65_536);
+            }
+            assert!(matches!(
+                passes_for(16384, 8192, &of_heavy, &before_heavy, &sm86),
+                Err(LoopsError::TooLarge)
+            ));
         }
     }
 

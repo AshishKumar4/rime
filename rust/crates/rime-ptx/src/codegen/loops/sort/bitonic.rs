@@ -221,10 +221,11 @@ pub(super) fn keep_one_max_to(facts: &NvidiaTargetFacts) -> Option<u64> {
     Some((max_warps * 32 * OWN).min((u16::MAX as u64).div_ceil(2)))
 }
 
-/// Maximum `to` run width handled by key-only SMEM `BitonicMode::Block { stage_payloads: false }`
-/// without requiring legacy double-buffered payload SMEM (`tile(bytes, facts)`), mirroring
-/// `tile`'s `TILES`-CTA residency preference.
-pub(super) fn block_max_to(packed_bytes: u64, facts: &NvidiaTargetFacts) -> Option<u64> {
+/// Key-only SMEM tile width for `BitonicMode::Block { stage_payloads: false }` when legacy
+/// double-buffered `tile(bytes, facts)` overflows: prefers the largest `TILES`-CTA residency
+/// tile when it can complete `(length, wanted)` without exceeding itself, otherwise grows to
+/// the smallest legal width up to the hardware single-CTA ceiling (`fits(size, 1)`).
+pub(super) fn block_tile_for(length: u64, wanted: u64, packed_bytes: u64, facts: &NvidiaTargetFacts) -> Option<u64> {
     let memory = u64::from(facts.max_smem_bytes);
     let max_threads = u64::from(facts.max_threads_per_block);
     let resident = u64::from(facts.resident_threads);
@@ -235,9 +236,14 @@ pub(super) fn block_max_to(packed_bytes: u64, facts: &NvidiaTargetFacts) -> Opti
             && tiles * (n * packed_bytes).next_multiple_of(128) <= memory
             && tiles * (n / OWN) <= resident
     };
-    let sizes = std::iter::successors(Some(least), |size| Some(2 * size));
-    let most = sizes.take_while(|&size| fits(size, super::TILES)).last();
-    most.or_else(|| fits(least, 1).then_some(least))
+    let covers = |tile: u64| wanted <= tile && (length <= tile || wanted < tile);
+    let sizes = || std::iter::successors(Some(least), |size| Some(2 * size));
+    if let Some(preferred) = sizes().take_while(|&size| fits(size, super::TILES)).last()
+        && covers(preferred)
+    {
+        return Some(preferred);
+    }
+    sizes().take_while(|&size| fits(size, 1)).find(|&size| covers(size))
 }
 
 /// Plans zero-SMEM `keep == 1`, zero-SMEM subgroup/warp register bitonic (`2 <= to < 32 * OWN`),
