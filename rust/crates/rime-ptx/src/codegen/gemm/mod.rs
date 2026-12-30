@@ -19953,22 +19953,19 @@ mod tests {
                 exp.swizzle,
             )
         };
+        let params = [
+            ("tmap_a", tma_param("tmap_a", 0, n_dim)), ("tmap_b", tma_param("tmap_b", 1, k_dim)),
+            ("p_offsets", ParamVal::Buf(2)), ("p_dw", ParamVal::Buf(3)),
+            ("p_groups", ParamVal::U32(groups as u32)), ("p_n", ParamVal::U32(n_dim as u32)),
+            ("p_k", ParamVal::U32(k_dim as u32)), ("p_m_tok", ParamVal::U32(m_tok as u32)),
+            ("p_m_src", ParamVal::U32(m_tok as u32)),
+        ];
         let res = run_ptx_grid(
             &kern.ptx_text,
             [2, 1],
             kern.threads_per_block,
             kern.smem_bytes,
-            &[
-                ("tmap_a", tma_param("tmap_a", 0, n_dim)),
-                ("tmap_b", tma_param("tmap_b", 1, k_dim)),
-                ("p_offsets", ParamVal::Buf(2)),
-                ("p_dw", ParamVal::Buf(3)),
-                ("p_groups", ParamVal::U32(groups as u32)),
-                ("p_n", ParamVal::U32(n_dim as u32)),
-                ("p_k", ParamVal::U32(k_dim as u32)),
-                ("p_m_tok", ParamVal::U32(m_tok as u32)),
-                ("p_m_src", ParamVal::U32(m_tok as u32)),
-            ],
+            &params,
             vec![
                 bf16_bytes(&dy),
                 bf16_bytes(&x),
