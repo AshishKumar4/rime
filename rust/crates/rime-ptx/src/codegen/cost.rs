@@ -1631,15 +1631,20 @@ fn staged_producer_chain(
         let thread_denom = cta_programs as f64 * f64::from(copier_threads);
         let warp_denom = cta_programs as f64 * copier_warps;
         let l1_secs = ((l1_stall_ops / thread_denom) * f64::from(l1_cyc) / clock_hz) / warps_per_smsp;
-        let cold_l2_secs = ((cold_l2_rounds / (warp_denom * copier_ilp.max(1.0)))
-            * f64::from(l2_cyc)
-            / clock_hz)
-            / warps_per_smsp;
+        // Each settle iteration issues at most two concurrent side loads (e.g. row stat + col weight);
+        // inline consumers overlap cold rounds inside their decode/MMA window (`max`), while
+        // dedicated settle warps stall serially on unhidden cold rounds (`+ cold_l2_secs`).
+        let cold_mlp = copier_ilp.clamp(1.0, 2.0);
+        let cold_l2_secs =
+            ((cold_l2_rounds / (warp_denom * cold_mlp)) * f64::from(l2_cyc) / clock_hz)
+                / warps_per_smsp;
         let cap_l2_secs =
             ((cap_l2_rounds / warp_denom) * f64::from(l2_cyc) / clock_hz) / warps_per_smsp;
-        // L1-resident hits and pipelined compulsory cold loads overlap with copier ALU/issue
-        // (`max`); true L1 capacity spills stall every step serially (`+ cap_l2_secs`).
-        prod_secs = prod_secs.max(l1_secs + cold_l2_secs) + cap_l2_secs;
+        prod_secs = if inline_consumer {
+            prod_secs.max(l1_secs + cold_l2_secs) + cap_l2_secs
+        } else {
+            prod_secs.max(l1_secs) + cold_l2_secs + cap_l2_secs
+        };
     }
     let seconds = if inline_consumer && copier_threads == cta_threads {
         let exposed = (prod_secs - exec_secs).max(0.0);
@@ -3216,7 +3221,7 @@ fn product_price_inner<E>(
                         (cyc > 0).then(|| ((inst as f64) * (units as f64) / (cyc as f64)) * clk)
                     })
             });
-            work.device_bytes += (updates - scratch) * spill_frac;
+            work.device_bytes += updates - scratch;
             work.l2_bytes += updates - scratch;
             if let Some(ep) = hopper.filter(|_| req.kind.is_dense()) {
                 let (coal_stores, wg_bars) = add_hopper_smem_drain(&mut work, ep, false);
@@ -3279,8 +3284,8 @@ fn product_price_inner<E>(
                     } else {
                         // When `store_reduce` is uncalibrated (e.g. Blackwell B200/B300),
                         // `persistent.rs` still executes `fence.proxy.async.shared::cta` +
-                        // `cp.async.bulk.wait_group` per subtile around `cp.reduce.async.bulk`.
-                        (subtiles, subtiles, subtiles, bytes)
+                        // PRE/POST `cp.async.bulk.wait_group` per subtile around `cp.reduce.async.bulk`.
+                        (subtiles, 2.0 * subtiles, subtiles, bytes)
                     }
                 } else if let Some(BlackwellDrainKind::SmemCoalesced { sub_bytes, .. }) = bw_drain {
                     // `ring.rs:1468-1470,1649-1667` stages full `sub_bytes / 4` F32 subchunks through SMEM
