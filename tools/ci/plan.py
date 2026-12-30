@@ -12,7 +12,9 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-RUST_SHARD_COUNT = 5
+RUST_SHARD_COUNT = 8
+"""The runners the workspace's tests share. Where the auditor changed, every kernel is audited again: 33 minutes of a
+runner's time (2026-12-30), whose longest share of five was the median run's longest job."""
 VALID_JOBS = frozenset({"all", "rust", "packages", "verus", "miri", "kani", "lean"})
 
 PACKAGE_X86_64 = {"name": "linux-x86_64", "os": "ubuntu-latest", "glibc": "2.28"}
@@ -22,13 +24,21 @@ ALGEBRA_KANI_SHARES = 4
 """The runners rime-algebra's harnesses share (`tools/ci/kani_share.py`): 25 minutes of a checker's time, the dearest 2.3,
 of which a runner's two cores do two minutes a minute."""
 
+PTX_KANI_SHARES = 3
+"""The runners rime-ptx's harnesses share, its two dearest apart: they take four and three minutes, beside others on two
+cores longer (2026-12-30)."""
+
 KANI_CELLS: tuple[tuple[str, dict[str, str]], ...] = (
     *(
         (f"algebra-proofs-{i}", {"part": f"rime-algebra {i}/{ALGEBRA_KANI_SHARES}", "crates": "rime-algebra",
                                  "share": f"{i}/{ALGEBRA_KANI_SHARES}"})
         for i in range(1, ALGEBRA_KANI_SHARES + 1)
     ),
-    ("ptx-proofs", {"part": "rime-ptx", "crates": "rime-ptx"}),
+    *(
+        (f"ptx-proofs-{i}", {"part": f"rime-ptx {i}/{PTX_KANI_SHARES}", "crates": "rime-ptx",
+                             "share": f"{i}/{PTX_KANI_SHARES}"})
+        for i in range(1, PTX_KANI_SHARES + 1)
+    ),
     (
         "crate-proofs",
         {
@@ -38,8 +48,8 @@ KANI_CELLS: tuple[tuple[str, dict[str, str]], ...] = (
     ),
 )
 
-MIRI_CELLS = {"miri-pjrt": "rime-pjrt", "miri-boundaries": "rime-ffi rime-xla rime-fs"}
-"""The crates each Miri job checks (tools/miri_checks.sh)."""
+MIRI_CELLS = {"miri-pjrt": "rime-pjrt", "miri-xla": "rime-xla", "miri-boundaries": "rime-ffi rime-fs"}
+"""The crates each Miri job checks (tools/miri_checks.sh), rime-xla's alone, one test of which is half of all."""
 
 EMULATED_SHARES = {"emulated-1": "1/2", "emulated-2": "2/2"}
 """The shares of the checks of JAX on an emulated GPU (rime-pjrt-cuda's tests/jax_client.py)."""

@@ -377,9 +377,8 @@ jobs:
             --share "${{ matrix.share }}" \
             -- --nocapture
 
-      # Beside the share of the shortest tests.
       - name: Run JAX on the PJRT plugin for the host
-        if: ${{ !cancelled() && matrix.share == '3/5' }}
+        if: ${{ !cancelled() && matrix.share == '1/8' }}
         run: |
           set -euo pipefail
           plugin="$RUNNER_TEMP/rust-tests/release/librime_pjrt_host.so"

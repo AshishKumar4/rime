@@ -13,8 +13,9 @@ from pathlib import Path
 from unittest import TestCase
 
 from tools.ci.plan import (
-    ALGEBRA_KANI_SHARES,
     JOB_NAME_TO_CELL,
+    KANI_CELLS,
+    MIRI_CELLS,
     RUST_SHARD_COUNT,
     compute_ci_plan,
     credit,
@@ -99,7 +100,7 @@ class MergeCreditTests(TestCase):
             ("rust/verus/rime_fs_abi.rs", {"verus", "packages-x86_64", "packages-aarch64"}),
             ("tools/kani.shared.py", self.CELLS),
             (".github/workflows/runtime.yml", {"runtime", "emulated-1", "emulated-2"}),
-            ("tools/miri_checks.sh", {"miri-pjrt", "miri-boundaries"}),
+            ("tools/miri_checks.sh", {*MIRI_CELLS}),
             ("tests/test_calibrator.py", {"packages-x86_64", "packages-aarch64"}),
         ):
             with tempfile.TemporaryDirectory() as tmp:
@@ -196,23 +197,18 @@ class CiMatrixDerivationTests(TestCase):
         self.assertTrue(plan["run_verus"])
         self.assertTrue(plan["run_miri"])
         self.assertTrue(plan["run_kani"])
-        self.assertEqual(len(plan["kani_matrix"]), ALGEBRA_KANI_SHARES + 2)
+        self.assertEqual(len(plan["kani_matrix"]), len(KANI_CELLS))
         self.assertTrue(plan["run_extraction"] and plan["run_proofs"])
         self.assertTrue(plan["run_runtime"])
 
     def test_partial_credit_schedules_only_missing_test_and_kani_cells(self):
         passed = {
             "rust-clippy",
-            "rust-1",
-            "rust-2",
-            "rust-3",
-            "rust-4",
+            *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT)),
             "packages-x86_64",
             "verus",
-            "miri-pjrt",
-            "miri-boundaries",
-            *(f"algebra-proofs-{i}" for i in range(1, ALGEBRA_KANI_SHARES + 1)),
-            "ptx-proofs",
+            *MIRI_CELLS,
+            *(cell for cell, _ in KANI_CELLS if cell != "crate-proofs"),
             "extraction",
             "proofs",
             "runtime",
@@ -229,7 +225,8 @@ class CiMatrixDerivationTests(TestCase):
         )
         self.assertFalse(plan["run_clippy"])
         self.assertTrue(plan["run_rust_build"])
-        self.assertEqual(plan["rust_tests_matrix"], [{"part": "tests 5/5", "share": "5/5"}])
+        last = f"{RUST_SHARD_COUNT}/{RUST_SHARD_COUNT}"
+        self.assertEqual(plan["rust_tests_matrix"], [{"part": f"tests {last}", "share": last}])
         self.assertFalse(plan["run_packages"])
         self.assertFalse(plan["run_verus"])
         self.assertFalse(plan["run_miri"])
@@ -315,11 +312,8 @@ class CiMatrixDerivationTests(TestCase):
             *(f"rust-{i}" for i in range(1, RUST_SHARD_COUNT + 1)),
             "packages-x86_64",
             "verus",
-            "miri-pjrt",
-            "miri-boundaries",
-            *(f"algebra-proofs-{i}" for i in range(1, ALGEBRA_KANI_SHARES + 1)),
-            "ptx-proofs",
-            "crate-proofs",
+            *MIRI_CELLS,
+            *(cell for cell, _ in KANI_CELLS),
             "extraction",
             "proofs",
             "runtime",
