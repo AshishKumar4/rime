@@ -420,6 +420,7 @@ structure work.Work where
   conversions : F64
   device_bytes : F64
   l2_bytes : F64
+  compulsory_l2_bytes : F64
   device_reads : alloc.vec.Vec F64
   shared_bytes : F64
   tf32_flops : F64
@@ -454,6 +455,7 @@ structure work.ScalarWork where
   conversions : F64
   device_bytes : F64
   l2_bytes : F64
+  compulsory_l2_bytes : F64
   shared_bytes : F64
   tf32_flops : F64
   fp8_flops : F64

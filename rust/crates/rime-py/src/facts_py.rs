@@ -934,7 +934,8 @@ impl PyWork {
         quad_reductions=0.0,
         bulk_reductions=0.0,
         control=0.0,
-        chains=vec![]
+        chains=vec![],
+        compulsory_l2_bytes=0.0
     ))]
     fn new(
         flops: f64,
@@ -966,6 +967,7 @@ impl PyWork {
         bulk_reductions: f64,
         control: f64,
         chains: Vec<PyChain>,
+        compulsory_l2_bytes: f64,
     ) -> Self {
         Self {
             inner: Work {
@@ -975,6 +977,7 @@ impl PyWork {
                 conversions,
                 device_bytes,
                 l2_bytes,
+                compulsory_l2_bytes,
                 device_reads,
                 shared_bytes,
                 tf32_flops,
@@ -1008,6 +1011,8 @@ impl PyWork {
     #[getter] fn conversions(&self) -> f64 { self.inner.conversions }
     #[getter] fn device_bytes(&self) -> f64 { self.inner.device_bytes }
     #[getter] fn l2_bytes(&self) -> f64 { self.inner.l2_bytes }
+    #[getter] fn compulsory_l2_bytes(&self) -> f64 { self.inner.compulsory_l2_bytes }
+    #[getter] fn compulsory_l2(&self) -> f64 { self.inner.compulsory_l2() }
     #[getter]
     fn device_reads<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, &self.inner.device_reads)
@@ -1114,6 +1119,7 @@ impl PyWork {
             w.conversions,
             w.device_bytes,
             w.l2_bytes,
+            w.compulsory_l2_bytes,
             w.shared_bytes,
             w.tf32_flops,
             w.span,
@@ -1189,6 +1195,7 @@ impl PyWork {
                 w.bulk_reductions.into_pyobject(py)?.into_any(),
                 w.control.into_pyobject(py)?.into_any(),
                 chains.into_pyobject(py)?.into_any(),
+                w.compulsory_l2_bytes.into_pyobject(py)?.into_any(),
             ],
         )?;
         (cls, args).into_pyobject(py)
