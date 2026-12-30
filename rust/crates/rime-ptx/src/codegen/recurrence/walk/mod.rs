@@ -1385,16 +1385,6 @@ impl WalkBody<'_> {
             }
         } else {
             for (v, lane) in as_.iter().enumerate() {
-                if v > 0
-                    && self.layout.vec.is_multiple_of(group)
-                    && !v.is_multiple_of(group as usize)
-                {
-                    let src_lane = &as_[v - (v % group as usize)];
-                    for (dst, src) in lane.iter().zip(src_lane) {
-                        body.push(format!("mov.f32 {dst}, {src};"));
-                    }
-                    continue;
-                }
                 if v == 0 {
                     body.push(format!("div.u32 %r_gc, %r_c, {group}; cvt.u64.u32 %rd_gc, %r_gc;"));
                 } else {
@@ -1917,7 +1907,6 @@ mod tests {
             (1, 7, 64, false, 1, 0),
             (3, 64, 32, true, 1, 0),
             (2, 200, 96, true, 32, 0),
-            (1, 48, 64, false, 2, 0),
             (1, 90, 96, false, 3, 48),
             (2, 50, 200, true, 100, 0),
             (1, 33, 1024, true, 512, 0),
