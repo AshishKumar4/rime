@@ -399,7 +399,45 @@ fn template(
 /// A pipelined `cp.async` ring's template (`emit_pipelined_mma_sync_k_loop`).
 fn pipelined(ring: &RingSkeleton) -> Template {
     let RingSkeleton { tag, stages, stride, kt, refills } = ring;
-    let lines: Vec<String> = if *stages > 1 {
+    let lines: Vec<String> = if *stages >= 3 && *refills {
+        let prefill = stages - 1;
+        vec![
+            "mov.u32 %r_stage, 0;".into(),
+            "mov.u32 %r_pstage, 0;".into(),
+            "mov.u32 %r_pk, 0;".into(),
+            "mov.u32 %r_kidx, 0;".into(),
+            format!("setp.eq.u32 %p_kdone, {kt}, 0;"),
+            format!("@%p_kdone bra L_K_DONE_{tag};"),
+            format!("L_K_LOOP_{tag}:"),
+            format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"),
+            format!("@%p_kdone bra L_ISSUE_{tag};"),
+            format!("cp.async.wait_group {};", stages - 2),
+            "bar.sync 0;".into(),
+            format!("L_ISSUE_{tag}:"),
+            format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+            format!("@!%p_pref bra L_REF_COM_{tag};"),
+            format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
+            "<issue>".into(),
+            format!("L_REF_COM_{tag}:"),
+            "cp.async.commit_group;".into(),
+            "add.u32 %r_pstage, %r_pstage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"),
+            "@%p_wrap mov.u32 %r_pstage, 0;".into(),
+            "add.u32 %r_pk, %r_pk, 1;".into(),
+            format!("@%p_kdone bra L_K_NEXT_{tag};"),
+            format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
+            "<compute>".into(),
+            "add.u32 %r_stage, %r_stage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
+            "@%p_wrap mov.u32 %r_stage, 0;".into(),
+            "add.u32 %r_kidx, %r_kidx, 1;".into(),
+            format!("L_K_NEXT_{tag}:"),
+            format!("setp.lt.u32 %p_kdone, %r_kidx, {kt};"),
+            format!("@%p_kdone bra L_K_LOOP_{tag};"),
+            format!("L_K_DONE_{tag}:"),
+            "bar.sync 0;".into(),
+        ]
+    } else if *stages > 1 {
         let mut lines = vec![
             "mov.u32 %r_stage, 0;".into(),
             "mov.u32 %r_pstage, 0;".into(),
@@ -1613,16 +1651,17 @@ mod tests {
     #[test]
     fn a_pipelined_ring_off_its_template_is_refused() {
         let (ring4, rings4) = pipelined_kernel(4, None);
+        let (ring2, rings2) = pipelined_kernel(2, None);
         let (ring1, rings1) = pipelined_kernel(1, None);
-        let cases: [(&str, Vec<PtxStmt>, &[Ring]); 17] = [
+        let cases: [(&str, Vec<PtxStmt>, &[Ring]); 19] = [
             ("a deleted commit", edited(&ring4, "cp.async.commit_group;", &[], false), &rings4),
             ("an extra commit", edited(&ring4, "cp.async.commit_group;", &["cp.async.commit_group;"], true), &rings4),
             ("a guarded commit", edited(&ring4, "cp.async.commit_group;", &["@%p_row cp.async.commit_group;"], false), &rings4),
-            ("a shallower wait", edited(&ring4, "cp.async.wait_group 3;", &["cp.async.wait_group 2;"], false), &rings4),
-            ("a deleted wait", edited(&ring4, "cp.async.wait_group 3;", &[], false), &rings4),
+            ("a shallower wait", edited(&ring4, "cp.async.wait_group 2;", &["cp.async.wait_group 1;"], false), &rings4),
+            ("a deleted wait", edited(&ring4, "cp.async.wait_group 2;", &[], false), &rings4),
             ("a guarded wait", edited(&ring1, "cp.async.wait_group 0;", &["@%p_row cp.async.wait_group 0;"], false), &rings1),
             ("a deleted barrier after the wait", without_nth(&ring4, "bar.sync 0;", 0), &rings4),
-            ("a deleted release", without_nth(&ring4, "bar.sync 0;", 1), &rings4),
+            ("a deleted exit drain barrier", without_nth(&ring4, "bar.sync 0;", 1), &rings4),
             ("a deleted wrap", edited(&ring4, "@%p_wrap mov.u32 %r_stage, 0;", &[], false), &rings4),
             ("a deleted start", edited(&ring1, "mov.u32 %r_stage, 0;", &[], false), &rings1),
             ("a start skipped by a branch", prefixed(&ring1, "@%p_row bra L_TILE;"), &rings1),
@@ -1630,7 +1669,9 @@ mod tests {
             ("a stage that synchronizes", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["bar.sync 1, 128;"], true), &rings4),
             ("a stage that writes a counter", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["mov.u32 %r_stage, 2;"], true), &rings4),
             ("a stage leaving the ring", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["@%p_row bra L_TILE;"], true), &rings4),
-            ("a branch into a stage", edited(&ring4, "L_TILE:", &["@%p_row bra L_COPY_T_P;"], true), &rings4),
+            ("a branch into a single-loop stage", edited(&ring4, "L_TILE:", &["@%p_row bra L_COPY_T_M;"], true), &rings4),
+            ("a branch into a 2-stage prologue stage", edited(&ring2, "L_TILE:", &["@%p_row bra L_COPY_T_P;"], true), &rings2),
+            ("a 2-stage deleted release barrier", without_nth(&ring2, "bar.sync 0;", 1), &rings2),
             ("a stage that ends the steps", edited(&ring4, "add.u32 %r_acc, %r_acc, 1;", &["mov.u32 %r_kt, 0;"], true), &rings4),
         ];
         for (what, stmts, rings) in &cases {

@@ -34,7 +34,7 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group,
     emit_bank_group, emit_gmm_tma_atoms, emit_load_first, extend_bank_group_registers,
-    emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_pos_ceil_div_u32,
+    emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands_kind, emit_pos_ceil_div_u32,
     emit_scattered_row, emit_tgmm_grid_setup, emit_tgmm_mn_rows_copy,
     emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, scatter_registers,
     tgmm_copy_registers, tgmm_element, tgmm_mn_copies, tgmm_reads, tgmm_stage_registers,
@@ -172,6 +172,48 @@ where
     // Whether the loop issues the steps past those its prologue issued: never where its prologue's reach them all.
     let refills = steps.is_none_or(|kt| kt > stages);
     let ring = RingSkeleton { tag: tag.into(), stages, stride: stage_stride, kt: kt_reg.into(), refills };
+    if stages >= 3 && refills {
+        // Single-loop CUTLASS `S - 1` overlapped ring: warms up `stages - 1` slots without waiting, then
+        // runs one `bar.sync 0` per K-step (`wait_group (stages - 2); bar.sync 0; issue(k + S - 1); compute(k)`).
+        // Keeping one `cp.async.commit_group` and one back-edge ensures all `stages` slots form one ring
+        // across every runtime K depth (`kt >= 1`), with `>= 2` loads in flight and all `stages` live.
+        let prefill = stages - 1;
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_pstage, 0;".into());
+        body.push("mov.u32 %r_pk, 0;".into());
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push(format!("setp.eq.u32 %p_kdone, {kt_reg}, 0;"));
+        body.push(format!("@%p_kdone bra L_K_DONE_{tag};"));
+        body.push(format!("L_K_LOOP_{tag}:"));
+        body.push(format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"));
+        body.push(format!("@%p_kdone bra L_ISSUE_{tag};"));
+        body.push(format!("cp.async.wait_group {};", stages - 2));
+        body.push("bar.sync 0;".into());
+        body.push(format!("L_ISSUE_{tag}:"));
+        body.push(format!("setp.lt.u32 %p_pref, %r_pk, {kt_reg};"));
+        body.push(format!("@!%p_pref bra L_REF_COM_{tag};"));
+        body.push(format!("mad.lo.u32 %r_psbase, %r_pstage, {stage_stride}, %r_smem;"));
+        emit_issue_stage(body, "%r_pk", "%r_psbase", "%r_pbar", &format!("{tag}_M"));
+        body.push(format!("L_REF_COM_{tag}:"));
+        body.push("cp.async.commit_group;".into());
+        body.push("add.u32 %r_pstage, %r_pstage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_pstage, 0;".into());
+        body.push("add.u32 %r_pk, %r_pk, 1;".into());
+        body.push(format!("@%p_kdone bra L_K_NEXT_{tag};"));
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+        emit_compute_stage(body, "%r_kidx", "%r_sbase");
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push(format!("L_K_NEXT_{tag}:"));
+        body.push(format!("setp.lt.u32 %p_kdone, %r_kidx, {kt_reg};"));
+        body.push(format!("@%p_kdone bra L_K_LOOP_{tag};"));
+        body.push(format!("L_K_DONE_{tag}:"));
+        body.push("bar.sync 0;".into());
+        return ring;
+    }
     if stages > 1 {
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_pstage, 0;".into());
@@ -3226,77 +3268,12 @@ fn build_ws_tcgen05_kernel(
         body.push("griddepcontrol.wait;".into());
     }
 
-    // 0. Parameter loads (Dense vs GroupedGmm).
-    if a_uses_tma {
-        body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
-        body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
-    } else {
-        body.push("ld.param.u64 %rd_a, [p_a];".into());
-        body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
-    }
+    // 0. Shared parameter loads (role-private 64-bit pointers are sunk into L_ROLE_TMA / L_ROLE_AUX /
+    //    L_ROLE_EPILOGUE to keep uniform registers off unrelated roles and prevent UR spills).
     if is_gmm {
-        if b_uses_tma {
-            body.push("mov.u64 %rd_tmap_w, tmap_w;".into());
-            body.push("cvta.param.u64 %rd_tmap_w, %rd_tmap_w;".into());
-        } else {
-            body.push("ld.param.u64 %rd_w, [p_w];".into());
-            body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
-        }
         body.push("ld.param.u64 %rd_off, [p_offsets];".into());
         body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
         emit_load_first(&mut body, bg);
-        emit_load_scatter(&mut body, call.scatter);
-    } else if b_uses_tma {
-        body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
-        body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
-    } else {
-        body.push("ld.param.u64 %rd_b, [p_b];".into());
-        body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
-    }
-    emit_load_b_part(&mut body, cfg.b_parts, b_uses_tma, if is_gmm { "w" } else { "b" });
-    if is_block_scaled_in || has_step_scales {
-        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
-        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
-        let sfb_reg = if is_gmm { "%rd_sfb_all" } else { "%rd_sfb" };
-        body.push(format!("ld.param.u64 {sfb_reg}, [p_sfb];"));
-        body.push(format!("cvta.to.global.u64 {sfb_reg}, {sfb_reg};"));
-        if plain_parted_bs {
-            body.push("ld.param.u64 %rd_sfb1_all, [p_sfb1];".into());
-            body.push("cvta.to.global.u64 %rd_sfb1_all, %rd_sfb1_all;".into());
-        }
-    }
-    if has_gather {
-        body.push("ld.param.u64 %rd_gath, [p_gather];".into());
-        body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
-    }
-    if req.epilogue.has_bias() {
-        let bias_reg = if is_gmm { "%rd_bias_all" } else { "%rd_bias" };
-        body.push(format!("ld.param.u64 {bias_reg}, [p_bias];"));
-        body.push(format!("cvta.to.global.u64 {bias_reg}, {bias_reg};"));
-    }
-    if req.epilogue.has_residual() {
-        body.push("ld.param.u64 %rd_res, [p_residual];".into());
-        body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
-    }
-    if req.accumulate {
-        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
-        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
-    }
-    emit_load_epilogue_scales(&mut body, cfg.epilogue_scales, is_gmm);
-    if cfg.tma_ep.is_some() {
-        body.push("mov.u64 %rd_tmap_out, tmap_out;".into());
-        body.push("cvta.param.u64 %rd_tmap_out, %rd_tmap_out;".into());
-    } else {
-        let out_param = if cfg.legacy_params { "out_ptr" } else { "p_out" };
-        body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
-        body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    }
-    hooks.loads(&mut body);
-    if req.output_dtype.is_block_quant() {
-        body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
-        body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
-    }
-    if is_gmm {
         body.push("ld.param.u32 %r_G, [p_groups];".into());
         body.push("ld.param.u32 %r_N, [p_n];".into());
         body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -3309,11 +3286,6 @@ fn build_ws_tcgen05_kernel(
             plan.tile_m,
             plan.tile_k,
         );
-        if matches!(req.output_dtype, GemmOutputDType::NvFp4)
-            && !cfg.epilogue_scales.has_out_tensor_scale_buf
-        {
-            body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
-        }
     }
     emit_gated_rows(&mut body, is_swiglu, cfg.b_parts);
     if plain_parted_bs {
@@ -3840,6 +3812,21 @@ fn build_ws_tcgen05_kernel(
         }
     };
 
+    let emit_load_sf_ptrs = |body: &mut Vec<String>| {
+        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
+        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
+        let sfb_reg = if is_gmm { "%rd_sfb_all" } else { "%rd_sfb" };
+        body.push(format!("ld.param.u64 {sfb_reg}, [p_sfb];"));
+        body.push(format!("cvta.to.global.u64 {sfb_reg}, {sfb_reg};"));
+        if plain_parted_bs {
+            body.push("ld.param.u64 %rd_sfb1_all, [p_sfb1];".into());
+            body.push("cvta.to.global.u64 %rd_sfb1_all, %rd_sfb1_all;".into());
+        }
+    };
+    let emit_load_gather = |body: &mut Vec<String>| {
+        body.push("ld.param.u64 %rd_gath, [p_gather];".into());
+        body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
+    };
     // 2. Role dispatch (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA, `warps 6..7` aux/rejoin).
     body.push("setp.lt.u32 %p_role, %r_warp, 4;".into());
     body.push("@%p_role bra L_ROLE_EPILOGUE;".into());
@@ -3865,6 +3852,32 @@ fn build_ws_tcgen05_kernel(
         if !plan.uses_clc && staging.is_empty() && !a_gather4 {
             body.push("elect.sync _|%p_role, 0xffffffff;".into());
             body.push("@!%p_role bra L_REJOIN;".into());
+        }
+        if a_uses_tma {
+            body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
+            body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
+        } else if !a_copied {
+            body.push("ld.param.u64 %rd_a, [p_a];".into());
+            body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
+        }
+        if is_gmm {
+            if b_uses_tma {
+                body.push("mov.u64 %rd_tmap_w, tmap_w;".into());
+                body.push("cvta.param.u64 %rd_tmap_w, %rd_tmap_w;".into());
+            } else {
+                body.push("ld.param.u64 %rd_w, [p_w];".into());
+                body.push("cvta.to.global.u64 %rd_w, %rd_w;".into());
+            }
+        } else if b_uses_tma {
+            body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
+            body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
+        } else {
+            body.push("ld.param.u64 %rd_b, [p_b];".into());
+            body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
+        }
+        emit_load_b_part(&mut body, cfg.b_parts, b_uses_tma, if is_gmm { "w" } else { "b" });
+        if has_gather && (a_gather4 || (!a_uses_tma && !a_copied)) {
+            emit_load_gather(&mut body);
         }
         if a_gather4 {
             body.push(format!("add.u32 %r_g4_buf, %r_smem, {gathered_rows_off};"));
@@ -4037,6 +4050,17 @@ fn build_ws_tcgen05_kernel(
         body.push("sub.u32 %r_tid, %r_tid, 192;".into());
         body.push("shl.b32 %r_t16, %r_tid, 4;".into());
         if a_copied {
+            body.push("ld.param.u64 %rd_a, [p_a];".into());
+            body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
+        }
+        if is_block_scaled_in {
+            emit_load_sf_ptrs(&mut body);
+        }
+        if has_gather && (a_copied || is_block_scaled_in || !a_uses_tma) {
+            emit_load_gather(&mut body);
+        }
+        hooks.loads_operands(&mut body);
+        if a_copied {
             // Its pieces copied whole where the operand and its rows start 16 bytes apart.
             body.push(format!("add.u32 %r_gathered, %r_smem, {gathered_rows_off};"));
             body.push("cvt.u32.u64 %r_tmp, %rd_a;".into());
@@ -4048,7 +4072,7 @@ fn build_ws_tcgen05_kernel(
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_par, 0;".into());
         emit_role_init(&mut body);
-        emit_role_begin(&mut body, "AUX", "L_REJOIN", true, false, true);
+        emit_role_begin(&mut body, "AUX", "L_REJOIN", true, false, is_block_scaled_in);
         if a_copied {
             emit_cache_gathered_rows(
                 &mut body,
@@ -4157,8 +4181,14 @@ fn build_ws_tcgen05_kernel(
                 emit_sf_plane(&mut body, ("%r_arow1", "%r_m2"), None, ("%r_dcol1", "%r_n2"), ("ws1", "L_WS_SF_SLOT1"));
             }
         }
+        // `staging.emit_settle` already issues `fence.proxy.async.shared::cta` after all staged
+        // operand writes (and any prior `a_copied` stores); emit a trailing fence only when no
+        // settle ran or block-scale writes followed it.
+        let needs_tail_fence = staging.is_empty() || is_block_scaled_in;
         if aux_writes {
-            body.push("fence.proxy.async.shared::cta;".into());
+            if needs_tail_fence {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             if a_copied {
@@ -4167,7 +4197,9 @@ fn build_ws_tcgen05_kernel(
             }
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
         } else {
-            body.push("fence.proxy.async.shared::cta;".into());
+            if needs_tail_fence {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
             body.push("bar.warp.sync 0xffffffff;".into());
             body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
@@ -4383,6 +4415,51 @@ fn build_ws_tcgen05_kernel(
     // ROLE 4: Epilogue Consumer (warps 0..3, threads 0..127; preserves `%r_tid` TMEM row map!)
     // ============================================================================================
     body.push("L_ROLE_EPILOGUE:".into());
+    let emit_load_epilogue_ptrs = |body: &mut Vec<String>, include_tma_out: bool| {
+        if include_tma_out && cfg.tma_ep.is_some() {
+            body.push("mov.u64 %rd_tmap_out, tmap_out;".into());
+            body.push("cvta.param.u64 %rd_tmap_out, %rd_tmap_out;".into());
+        } else {
+            let out_param = if cfg.legacy_params { "out_ptr" } else { "p_out" };
+            body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
+            body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
+        }
+        if req.epilogue.has_residual() {
+            body.push("ld.param.u64 %rd_res, [p_residual];".into());
+            body.push("cvta.to.global.u64 %rd_res, %rd_res;".into());
+        }
+        if req.accumulate {
+            body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
+            body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+        }
+        if is_gmm {
+            emit_load_scatter(body, call.scatter);
+        }
+        hooks.loads_epilogue(body);
+    };
+    if has_step_scales {
+        emit_load_sf_ptrs(&mut body);
+        if has_gather {
+            emit_load_gather(&mut body);
+        }
+    }
+    if req.epilogue.has_bias() {
+        let bias_reg = if is_gmm { "%rd_bias_all" } else { "%rd_bias" };
+        body.push(format!("ld.param.u64 {bias_reg}, [p_bias];"));
+        body.push(format!("cvta.to.global.u64 {bias_reg}, {bias_reg};"));
+    }
+    emit_load_epilogue_scales(&mut body, cfg.epilogue_scales, is_gmm);
+    emit_load_epilogue_ptrs(&mut body, true);
+    if req.output_dtype.is_block_quant() {
+        body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
+        body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
+    }
+    if !is_gmm
+        && matches!(req.output_dtype, GemmOutputDType::NvFp4)
+        && !cfg.epilogue_scales.has_out_tensor_scale_buf
+    {
+        body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
+    }
     if layout_b {
         body.push("and.b32 %r_lrow, %r_tid, 63;".into());
         body.push("setp.eq.u32 %p_row_base, %r_tid, %r_tid;".into());
@@ -4675,6 +4752,9 @@ fn build_ws_tcgen05_kernel(
 
     body.push("L_EXIT:".into());
     if is_gmm {
+        // Warps 4..7 skipped `L_ROLE_EPILOGUE` where output/epilogue pointers were sunk to cut
+        // mainloop uniform register pressure; reload them across all warps for tail fill.
+        emit_load_epilogue_ptrs(&mut body, false);
         body.push("mov.u32 %r_tid, %tid.x;".into());
         let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
         let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
@@ -5262,24 +5342,10 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    emit_load_tgmm_operands(&mut body, loads);
+    // Role-private 64-bit pointers (`tmap_{a,b}`, `p_{dy,x}`, `p_sfa`/`p_sfb`, gathers, `p_dw`,
+    // `p_acc_in`, epilogue scales, hooks) are sunk into L_ROLE_TMA / L_ROLE_AUX / L_ROLE_EPILOGUE.
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    if is_block_scaled_in || has_step_scales {
-        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
-        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
-        body.push("ld.param.u64 %rd_sfb, [p_sfb];".into());
-        body.push("cvta.to.global.u64 %rd_sfb, %rd_sfb;".into());
-    }
-    emit_load_tgmm_gathers(&mut body, gathers);
-    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
-    if req.accumulate {
-        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
-        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
-    }
-    body.push("ld.param.u64 %rd_dw, [p_dw];".into());
-    hooks.loads(&mut body);
-    body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
     body.push("ld.param.u32 %r_G, [p_groups];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     body.push("ld.param.u32 %r_K, [p_k];".into());
@@ -5416,8 +5482,18 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     // ROLE 1 (TMA): warp 4 issues 2D TMA / `tile::gather4` `lhs`/`rhs` -> `full_bars` or `tma_done`
     // ============================================================================================
+    let emit_tgmm_sf_ptrs = |body: &mut Vec<String>| {
+        body.push("ld.param.u64 %rd_sfa, [p_sfa];".into());
+        body.push("cvta.to.global.u64 %rd_sfa, %rd_sfa;".into());
+        body.push("ld.param.u64 %rd_sfb, [p_sfb];".into());
+        body.push("cvta.to.global.u64 %rd_sfb, %rd_sfb;".into());
+    };
     if uses_tma {
         body.push("L_ROLE_TMA:".into());
+        emit_load_tgmm_operands_kind(&mut body, loads, Some(true));
+        if has_g4 {
+            emit_load_tgmm_gathers(&mut body, gathers);
+        }
         if has_g4 {
             body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
             body.push(format!("add.u32 %r_g4_buf, %r_smem, {gather_buf_off};"));
@@ -5610,6 +5686,14 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     if has_aux_stager {
     body.push("L_ROLE_AUX:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
+    emit_load_tgmm_operands_kind(&mut body, loads, Some(false));
+    if is_block_scaled_in {
+        emit_tgmm_sf_ptrs(&mut body);
+    }
+    if !uses_tma || !copied.is_empty() || is_block_scaled_in {
+        emit_load_tgmm_gathers(&mut body, gathers);
+    }
+    hooks.loads_operands(&mut body);
     // Tail-only MN-major TMA zeroer (`mn_direct_interior`): skips interior full stages and wakes
     // only on tiles whose `(send - sstart) % tile_k != 0`, tracking per-stage parity in `%r_tstep`.
     let emit_mn_tail_zeroer =
@@ -6027,6 +6111,17 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ROLE 4: Epilogue Consumer (warps 0..3) — early `tmem_empty` release + `st.global.v4` / `red`
     // ============================================================================================
     body.push("L_ROLE_EPILOGUE:".into());
+    if has_step_scales {
+        emit_tgmm_sf_ptrs(&mut body);
+    }
+    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
+    if req.accumulate {
+        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
+        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+    }
+    body.push("ld.param.u64 %rd_dw, [p_dw];".into());
+    body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
+    hooks.loads_epilogue(&mut body);
     emit_tcgen05_local_row_map(
         &mut body, local_m, "%r_tid", "%r_warp", "%r_lrow", "%p_row_base", "%r_tmp",
     );

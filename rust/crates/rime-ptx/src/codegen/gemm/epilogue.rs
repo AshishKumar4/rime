@@ -2610,6 +2610,126 @@ pub(crate) fn emit_plain_pair_acc_store(
     );
 }
 
+/// Loads one `m16k16` (`ldmatrix.sync.aligned.m8n8.x4`) A fragment into `%r_fa[slot*4..slot*4+4]`
+/// with optional TMA/XOR row swizzle and TF32 rounding (shared by dense and grouped `mma.sync`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_mma_sync_load_a_x4(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    sbase: &str,
+    swz_reg: &str,
+    (uses_tma, swizzle, row_swz): (bool, SwizzleMode, (StageLayout, u32)),
+    (a_in_atom, a_blk_off): (u32, u32),
+    slot: u32,
+) {
+    let fa = [
+        format!("%r_fa{}", slot * 4),
+        format!("%r_fa{}", slot * 4 + 1),
+        format!("%r_fa{}", slot * 4 + 2),
+        format!("%r_fa{}", slot * 4 + 3),
+    ];
+    body.push("add.u32 %r_aaddr, %r_wm, %r_la;".into());
+    if a_in_atom > 0 {
+        body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_in_atom};"));
+    }
+    emit_mma_sync_row_swizzle(body, "%r_aaddr", swz_reg, uses_tma, swizzle, row_swz);
+    if a_blk_off > 0 {
+        body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_blk_off};"));
+    }
+    body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
+    body.push(format!(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [%r_aaddr];",
+        fa[0], fa[1], fa[2], fa[3]
+    ));
+    if dtype == MmaDType::Tf32 {
+        let refs = [fa[0].as_str(), fa[1].as_str(), fa[2].as_str(), fa[3].as_str()];
+        crate::codegen::attention::emit_tf32_nearest(body, &refs);
+    }
+}
+
+/// Ping-pong B-fragment register bank for `mma.sync` double-buffering (`%r_fb0..1` / `%r_fb2..3`).
+pub(crate) const fn mma_sync_fb_pair(bank: u32) -> [&'static str; 2] {
+    if bank & 1 == 0 { ["%r_fb0", "%r_fb1"] } else { ["%r_fb2", "%r_fb3"] }
+}
+
+/// Loads one `n8k16` (`ldmatrix.sync.aligned.m8n8.x2`) B fragment into `fb` with optional TMA/XOR
+/// row swizzle (shared by `build_gmm_mma_sync` double-buffered and fallback paths).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_mma_sync_load_b_x2(
+    body: &mut Vec<String>,
+    sbase: &str,
+    swz_reg: &str,
+    (uses_tma, swizzle, row_swz): (bool, SwizzleMode, (StageLayout, u32)),
+    (b_in_atom, b_blk_off): (u32, u32),
+    fb: [&str; 2],
+) {
+    body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+    if b_in_atom > 0 {
+        body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+    }
+    emit_mma_sync_row_swizzle(body, "%r_baddr", swz_reg, uses_tma, swizzle, row_swz);
+    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_blk_off};"));
+    body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+    body.push(format!(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{},{}}}, [%r_baddr];",
+        fb[0], fb[1]
+    ));
+}
+
+/// Shared register double-buffered `mma.sync` K-subtile loop (`A` ping-pong across `%r_fa0..7` /
+/// `%r_fa8..15` and `B` ping-pong across `%r_fb0..1` / `%r_fb2..3`) hiding `ldmatrix` SMEM latency
+/// behind tensor-core issue across dense (`persistent.rs`) and grouped (`grouped.rs`) emitters.
+pub(crate) fn emit_mma_sync_dbl_k_subtiles<FLoadA, FLoadB>(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (m_atoms, n_atoms, k_subtiles): (u32, u32, u32),
+    mut load_a: FLoadA,
+    mut load_b: FLoadB,
+) where
+    FLoadA: FnMut(&mut Vec<String>, u32, u32, u32),
+    FLoadB: FnMut(&mut Vec<String>, u32, u32, [&str; 2]),
+{
+    for mi in 0..m_atoms {
+        load_a(body, 0, mi, mi);
+    }
+    for ks in 0..k_subtiles {
+        let a_base = (ks & 1) * 2;
+        load_b(body, ks, 0, mma_sync_fb_pair(0));
+        for ni in 0..n_atoms {
+            let cur_fb = mma_sync_fb_pair(ni);
+            if ni + 1 < n_atoms {
+                load_b(body, ks, ni + 1, mma_sync_fb_pair(ni + 1));
+            } else if ks + 1 < k_subtiles {
+                let next_a_base = ((ks + 1) & 1) * 2;
+                for mi in 0..m_atoms {
+                    load_a(body, ks + 1, mi, next_a_base + mi);
+                }
+            }
+            let b_list = format!("{{{},{}}}", cur_fb[0], cur_fb[1]);
+            for mi in 0..m_atoms {
+                let slot = a_base + mi;
+                let a_list = format!(
+                    "{{%r_fa{},%r_fa{},%r_fa{},%r_fa{}}}",
+                    slot * 4,
+                    slot * 4 + 1,
+                    slot * 4 + 2,
+                    slot * 4 + 3
+                );
+                let fbase = (mi * n_atoms + ni) * 4;
+                let d_reg = format!("{{%f{fbase},%f{},%f{},%f{}}}", fbase + 1, fbase + 2, fbase + 3);
+                body.push(dtype.mma_sync_instruction(
+                    &d_reg,
+                    &a_list,
+                    &b_list,
+                    &d_reg,
+                    "%r_sfa",
+                    "%r_sfb",
+                ));
+            }
+        }
+    }
+}
+
 /// Shared vectorized pair accumulate (optional `acc_in_ptr`) + store (`out_ptr`) for both
 /// accumulator rows (`%r_gr0` / `%r_gr1`, registers `base_reg..base_reg + 4`) of one 8-column
 /// WGMMA / `mma.sync` atom (`Bf16`/`F16`/`F32`).

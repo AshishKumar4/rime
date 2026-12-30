@@ -84,6 +84,7 @@ pub enum Stage4GemmExtKind {
         b_kn: bool,
         accumulate: bool,
         accurate: bool,
+        deterministic: bool,
     },
 }
 
@@ -151,7 +152,7 @@ impl Stage4GemmExtPlan {
                 uses_pdl: self.uses_pdl,
             }),
             Stage4GemmExtKind::BatchedGemm {
-                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
             } => Stage4GemmExtSpec::BatchedGemm(BatchedGemmSpec {
                 target_sm: self.target_sm,
                 dtype: *dtype,
@@ -166,6 +167,7 @@ impl Stage4GemmExtPlan {
                 accumulate: *accumulate,
                 uses_pdl: self.uses_pdl,
                 accurate: *accurate,
+                deterministic: *deterministic,
             }),
         };
         Ok((spec, facts))
@@ -249,7 +251,7 @@ impl Stage4GemmExtPlan {
                 write_wire(&mut out, has_bias)?;
             }
             Stage4GemmExtKind::BatchedGemm {
-                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
             } => {
                 out.push(TAG_BATCHED_GEMM);
                 write_wire(&mut out, dtype)?;
@@ -260,7 +262,7 @@ impl Stage4GemmExtPlan {
                 }
                 write_wire(&mut out, accumulate)?;
                 write_wire(&mut out, accurate)?;
-                let layout_flags = u8::from(*a_km) | (u8::from(*b_kn) << 1);
+                let layout_flags = u8::from(*a_km) | (u8::from(*b_kn) << 1) | (u8::from(*deterministic) << 2);
                 if layout_flags != 0 {
                     out.push(layout_flags);
                 }
@@ -342,19 +344,19 @@ impl Stage4GemmExtPlan {
                 let k = cur.read_u32()?;
                 let accumulate = cur.read_bool()?;
                 let accurate = cur.read_bool()?;
-                let (a_km, b_kn) = if cur.remaining() > 0 {
+                let (a_km, b_kn, deterministic) = if cur.remaining() > 0 {
                     let flags = cur.read_u8()?;
-                    if flags == 0 || flags > 3 {
+                    if flags == 0 || flags > 7 {
                         return Err(XlaError::Wire(format!(
                             "invalid BatchedGemm layout trailer 0x{flags:02x}"
                         )));
                     }
-                    ((flags & 1) != 0, (flags & 2) != 0)
+                    ((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0)
                 } else {
-                    (false, false)
+                    (false, false, false)
                 };
                 Stage4GemmExtKind::BatchedGemm {
-                    dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
+                    dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
                 }
             }
             other => {
@@ -685,6 +687,7 @@ fn build_plan(
                 attrs.take_accumulate_and_inplace(req.has_inplace_accumulator)?;
             want_inplace = inplace;
             let accurate = attrs.take_bool("accurate", false)?;
+            let deterministic = attrs.take_bool("deterministic", false)?;
             let (a_m_dim, a_k_dim) = if a_km { (2, 1) } else { (1, 2) };
             let (b_n_dim, b_k_dim) = if b_kn { (2, 1) } else { (1, 2) };
             let (Ok(batch), Ok(m), Ok(n), Ok(k)) = (
@@ -705,7 +708,7 @@ fn build_plan(
                 ));
             }
             Stage4GemmExtKind::BatchedGemm {
-                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate,
+                dtype, output_dtype, epilogue, batch, m, n, k, a_km, b_kn, accumulate, accurate, deterministic,
             }
         }
         other => return Ok(Err(format!("unsupported specialized GEMM composite {other:?}"))),
@@ -1142,20 +1145,22 @@ mod tests {
                 b_kn: false,
                 accumulate: true,
                 accurate: false,
+                deterministic: false,
             },
         };
         assert_eq!(Stage4GemmExtPlan::decode(PRIOR_BATCHED_BYTES).unwrap(), mk_nk);
         assert_eq!(mk_nk.encode().unwrap().as_slice(), PRIOR_BATCHED_BYTES);
         let mut km_kn = mk_nk;
-        if let Stage4GemmExtKind::BatchedGemm { ref mut a_km, ref mut b_kn, .. } = km_kn.kind {
+        if let Stage4GemmExtKind::BatchedGemm { ref mut a_km, ref mut b_kn, ref mut deterministic, .. } = km_kn.kind {
             *a_km = true;
             *b_kn = true;
+            *deterministic = true;
         }
         let trailer_bytes = km_kn.encode().unwrap();
         assert_eq!(trailer_bytes.len(), PRIOR_BATCHED_BYTES.len() + 1);
-        assert_eq!(*trailer_bytes.last().unwrap(), 0x03);
+        assert_eq!(*trailer_bytes.last().unwrap(), 0x07);
         assert_eq!(Stage4GemmExtPlan::decode(&trailer_bytes).unwrap(), km_kn);
-        for bad_trailer in [0x00u8, 0x04u8] {
+        for bad_trailer in [0x00u8, 0x08u8] {
             let mut bad_wire = PRIOR_BATCHED_BYTES.to_vec();
             bad_wire.push(bad_trailer);
             assert!(
