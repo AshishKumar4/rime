@@ -14,7 +14,7 @@ pub(super) fn read(text: &str) -> Result<Module, Malformed> {
 
 /// Parses a single standalone MLIR attribute from text (such as a stringified `#sdy.sharding`
 /// or `#sdy.sharding_per_value` carried inside `mhlo.frontend_attributes`).
-pub(super) fn parse_attr(text: &str) -> Result<(Module, AttrId), Malformed> {
+pub(crate) fn parse_attr(text: &str) -> Result<(Module, AttrId), Malformed> {
     let mut module = Module::default();
     let mut parser = Parser::new(text, &mut module)?;
     let attr = parser.attr()?;

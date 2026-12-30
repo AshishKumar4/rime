@@ -437,7 +437,7 @@ impl Writer<'_> {
                     let last = self.from.bodies[*condition].results[0];
                     let condition = self.body(*condition, &|_| self.layout.of[&last])?;
                     let body = self.body(*body, &state)?;
-                    if !self.per_rank {
+                    if !self.per_rank && self.from.replicas == 1 {
                         self.shared.insert(condition);
                     }
                     self.finish(Op::While { condition, body }, operands, &node.results);
@@ -446,7 +446,7 @@ impl Writer<'_> {
                     let index = self.get(node.operands[0], &Held::default())?;
                     let result = |nth: usize| self.layout.of[&node.results[nth]];
                     let bodies: Vec<usize> = bodies.iter().map(|body| self.body(*body, &result)).collect::<Result<_, _>>()?;
-                    if !self.per_rank {
+                    if !self.per_rank && self.from.replicas == 1 {
                         self.shared.extend(bodies.first());
                     }
                     self.finish(Op::Case { bodies }, vec![index], &node.results);

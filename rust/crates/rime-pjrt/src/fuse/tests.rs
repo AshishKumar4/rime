@@ -12663,9 +12663,9 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         assert_eq!(read_f32(&h_found[d][0]), want_dp);
     }
 
-    // 4. Shardy dialect ops (`sdy.constant`, `sdy.reshard`, `sdy.data_flow_edge`, `sdy.propagation_barrier`)
-    //    and `custom_call @xla.sdy.FuncResultSharding` / `@Sharding` under `partitions = 2`.
-    let sdy_mlir = r#""builtin.module"() ({
+    // 4. Shardy dialect ops (`sdy.constant`, `sdy.reshard`) and `custom_call @xla.sdy.FuncResultSharding`
+    //    / `@Sharding` under `partitions = 2`.
+    let sdy_mlir = r##""builtin.module"() ({
       "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "m"}> : () -> ()
       "func.func"() <{
         sym_name = "main",
@@ -12677,10 +12677,7 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         %c = "sdy.constant"() <{value = dense<2.0> : tensor<4x4xf32>}> : () -> tensor<4x4xf32>
         %sum = "stablehlo.add"(%x, %c) : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
         %r = "sdy.reshard"(%sum) <{sharding = #sdy.sharding<@m, [{}, {"d"}]>}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
-        %e = "sdy.data_flow_edge"(%r) <{sharding = #sdy.sharding<@m, [{}, {"d"}]>}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
-        %e_plain = "sdy.data_flow_edge"(%e) : (tensor<4x4xf32>) -> tensor<4x4xf32>
-        %b = "sdy.propagation_barrier"(%e_plain) <{allowed_direction = #sdy<propagation_direction FORWARD>}> : (tensor<4x4xf32>) -> tensor<4x4xf32>
-        %out0 = "stablehlo.custom_call"(%b) <{call_target_name = "xla.sdy.FuncResultSharding", has_side_effect = true}> {
+        %out0 = "stablehlo.custom_call"(%r) <{call_target_name = "xla.sdy.FuncResultSharding", has_side_effect = true}> {
           mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding_per_value<[<@m, [{\"d\"}, {}]>]>"}
         } : (tensor<4x4xf32>) -> tensor<4x4xf32>
         %mid = "stablehlo.custom_call"(%sum) <{call_target_name = "Sharding"}> {
@@ -12691,7 +12688,7 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
         } : (tensor<4x4xf32>) -> tensor<4x4xf32>
         "func.return"(%out0, %out1) : (tensor<4x4xf32>, tensor<4x4xf32>) -> ()
       }) : () -> ()
-    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"##;
     let sdy_prog = Program::read(sdy_mlir.as_bytes()).expect("read sdy dialect & custom_call sharding MLIR");
     assert!(sdy_prog.unknown().is_empty(), "unexpected unknown ops: {:?}", sdy_prog.unknown());
     let (sdy_dev, s_found, s_wanted) = both_as(&sdy_prog, &mut Random(105), B200, true);
@@ -12701,21 +12698,23 @@ fn multi_replica_collectives_and_shardy_dialect_ops_run_end_to_end() {
     assert_eq!(sdy_dev.tensors[sdy_dev.outputs[1]].shape.dims, vec![4, 4]);
     assert_eq!(s_found[0][1], s_found[1][1]);
 
-    // Unsupported legacy GSPMD `mhlo.sharding` without `sdy.sharding` remains explicitly `Op::Unknown`,
-    // and malformed `xla.sdy.sharding` fails parsing as `InvalidArgument`.
+    // Unsupported legacy GSPMD `mhlo.sharding` without `sdy.sharding` and directional
+    // `sdy.propagation_barrier` remain explicitly `Op::Unknown`, while malformed `xla.sdy.sharding`
+    // fails parsing as `InvalidArgument`.
     let legacy_gspmd = r#""builtin.module"() ({
       "func.func"() <{sym_name = "main", function_type = (tensor<4xf32>) -> tensor<4xf32>}> ({
       ^bb0(%x: tensor<4xf32>):
         %y = "stablehlo.custom_call"(%x) <{call_target_name = "Sharding"}> {mhlo.sharding = "{devices=[2]0,1}"} : (tensor<4xf32>) -> tensor<4xf32>
-        "func.return"(%y) : (tensor<4xf32>) -> ()
+        %z = "sdy.propagation_barrier"(%y) <{allowed_direction = #sdy<propagation_direction NONE>}> : (tensor<4xf32>) -> tensor<4xf32>
+        "func.return"(%z) : (tensor<4xf32>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
     assert_eq!(
         Program::read(legacy_gspmd.as_bytes()).unwrap().unknown(),
-        vec!["stablehlo.custom_call that asks for a sharding"]
+        vec!["sdy.propagation_barrier", "stablehlo.custom_call that asks for a sharding"]
     );
     let bad_fa = sdy_mlir.replace(
-        r#"xla.sdy.sharding = "#sdy.sharding_per_value<[<@m, [{\"d\"}, {}]>]>""#,
+        r##"xla.sdy.sharding = "#sdy.sharding_per_value<[<@m, [{\"d\"}, {}]>]>""##,
         r#"xla.sdy.sharding = "not_a_sharding""#,
     );
     assert!(Program::read(bad_fa.as_bytes()).is_err());

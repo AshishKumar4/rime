@@ -704,8 +704,12 @@ impl ClientHandle {
         let places = executable.local_devices().iter().map(|device| self.place(*device));
         let (devices, memories) = places.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
         let topology = &self.client.backend().target().topology;
-        let numbers = (0..).zip(executable.devices()).filter_map(|(partition, &id)| {
-            (topology.location(id)?.process == topology.process).then_some(PJRT_LogicalDeviceIds { replica: 0, partition })
+        let partitions = executable.compiled().program.partitions as c_int;
+        let numbers = (0 as c_int..).zip(executable.devices()).filter_map(|(rank, &id)| {
+            (topology.location(id)?.process == topology.process).then_some(PJRT_LogicalDeviceIds {
+                replica: rank / partitions,
+                partition: rank % partitions,
+            })
         });
         let numbers = numbers.collect();
         Ok(Box::into_raw(Box::new(LoadedHandle { executable, devices, memories, numbers })).cast())

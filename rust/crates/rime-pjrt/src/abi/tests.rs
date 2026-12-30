@@ -3658,6 +3658,14 @@ fn multi_replica_pjrt_abi_assignment_and_counts() {
     .executable;
     assert_eq!(get!(Executable_NumReplicas(PJRT_Executable_NumReplicas_Args { executable: exe21 })).num_replicas, 2);
     assert_eq!(get!(Executable_NumPartitions(PJRT_Executable_NumPartitions_Args { executable: exe21 })).num_partitions, 1);
+    let logical = get!(LoadedExecutable_AddressableDeviceLogicalIds(
+        PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args { executable: loaded }
+    ));
+    let pairs: Vec<(i32, i32)> = list(logical.addressable_device_logical_ids, logical.num_addressable_device_logical_ids)
+        .iter()
+        .map(|id| (id.replica, id.partition))
+        .collect();
+    assert_eq!(pairs, vec![(0, 0), (1, 0)]);
     let assigned = get!(LoadedExecutable_GetDeviceAssignment(
         PJRT_LoadedExecutable_GetDeviceAssignment_Args { executable: loaded }
     ));

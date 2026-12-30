@@ -829,4 +829,23 @@ mod tests {
             Some(Attr::Integer { ty: 1, value: 7 })
         );
     }
+
+    #[test]
+    fn sdy_reshard_and_constant_bytecode_properties_decode() {
+        let mut reader = Reader {
+            version: version::NEWEST,
+            strings: Vec::new(),
+            dialects: Vec::new(),
+            op_names: Vec::new(),
+            // AttrId 0 -> prefix-varint 0x01, AttrId 1 -> prefix-varint 0x03.
+            properties: vec![&[0x01u8], &[0x03u8]],
+            named: Vec::new(),
+            module: Module {
+                attrs: vec![Attr::Unit, Attr::Unit],
+                ..Module::default()
+            },
+        };
+        assert_eq!(reader.properties("sdy", "reshard", 0).unwrap(), vec![("sharding".into(), 0)]);
+        assert_eq!(reader.properties("sdy", "constant", 1).unwrap(), vec![("value".into(), 1)]);
+    }
 }

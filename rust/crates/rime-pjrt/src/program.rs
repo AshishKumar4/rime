@@ -1480,9 +1480,7 @@ impl Builder {
                     }
                     _ => misshapen(),
                 },
-                "builtin.unrealized_conversion_cast" | "sdy.propagation_barrier" => {
-                    if ins == outs { Ok(Op::Same) } else { misshapen() }
-                }
+                "builtin.unrealized_conversion_cast" => if ins == outs { Ok(Op::Same) } else { misshapen() },
                 "sdy.sharding_constraint" | "sdy.reshard" => {
                     let sharding = self.attr(op, "sharding").map(|attr| self.meshes.sharding(&self.module, attr));
                     let sharding = sharding.unwrap_or_else(|| self.unfit(op, "sharding"))?;
@@ -1493,22 +1491,6 @@ impl Builder {
                         Op::Constrain(sharding)
                     };
                     if ins == outs { Ok(op) } else { misshapen() }
-                }
-                "sdy.data_flow_edge" => {
-                    if ins != outs || ins.len() != 1 {
-                        return misshapen();
-                    }
-                    match self.attr(op, "sharding") {
-                        Some(attr) => {
-                            let sharding = self.meshes.sharding(&self.module, attr)?;
-                            Ok(if ins[0].dims.is_empty() && sharding.dims.is_empty() {
-                                Op::Same
-                            } else {
-                                Op::Constrain(sharding)
-                            })
-                        }
-                        None => Ok(Op::Same),
-                    }
                 }
                 "sdy.constant" => match (ins, outs) {
                     ([], [out]) => self.dense_constant(op, name, out)?.map_or_else(misshapen, Ok),
