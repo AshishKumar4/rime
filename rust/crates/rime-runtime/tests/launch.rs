@@ -2961,9 +2961,9 @@ fn clear_memory_stats_resets_peaks_and_external_call_runs_between_rebound_graphs
     // 3. `external_call` alias validation rejects distinct slices of one root and half-missing pairs,
     //    and zero-buffer multi-rank external calls stay unbuilt for `Graph::coordinate`.
     let mut bad = Step::new();
-    let root = bad.workspace(BufferDType::U8, &[128]).unwrap();
-    let lo = bad.within(root, 0, BufferDType::U8, &[64]).unwrap();
-    let hi = bad.within(root, 64, BufferDType::U8, &[64]).unwrap();
+    let root = bad.workspace(BufferDType::U8, &[512]).unwrap();
+    let lo = bad.within(root, 0, BufferDType::U8, &[256]).unwrap();
+    let hi = bad.within(root, 256, BufferDType::U8, &[256]).unwrap();
     let noop: rime_runtime::ExternalCall = Arc::new(|_| Ok(()));
     assert!(bad.external_call(&[Some(lo)], &[Some(hi)], &[(0, 0)], Arc::clone(&noop)).is_err());
     assert!(bad.external_call(&[Some(lo)], &[None], &[(0, 0)], Arc::clone(&noop)).is_err());

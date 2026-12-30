@@ -2765,12 +2765,17 @@ fn ffi_per_executable_lifetime_shared_run_ids_and_bitcast_reader_lease() {
           "stablehlo.return"(%go) : (tensor<i1>) -> ()
         }, {
         ^bb0(%i: tensor<i32>, %acc: tensor<i32>):
-          %next = "stablehlo.custom_call"(%acc) <{api_version = 4 : i32, call_target_name = "rime_test_loop_add"}> : (tensor<i32>) -> tensor<i32>
+          %next = "stablehlo.composite"(%acc) <{composite_attributes = {}, decomposition = @step_add, name = "test.step_add", version = 1 : i32}> : (tensor<i32>) -> tensor<i32>
           %one = "stablehlo.constant"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
           %j = "stablehlo.add"(%i, %one) : (tensor<i32>, tensor<i32>) -> tensor<i32>
           "stablehlo.return"(%j, %next) : (tensor<i32>, tensor<i32>) -> ()
         }) : (tensor<i32>, tensor<i32>) -> (tensor<i32>, tensor<i32>)
         "func.return"(%r#1) : (tensor<i32>) -> ()
+      }) : () -> ()
+      "func.func"() <{sym_name = "step_add", function_type = (tensor<i32>) -> tensor<i32>, sym_visibility = "private"}> ({
+      ^bb0(%x: tensor<i32>):
+        %y = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_test_loop_add"}> : (tensor<i32>) -> tensor<i32>
+        "func.return"(%y) : (tensor<i32>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
 

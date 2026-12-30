@@ -313,4 +313,8 @@ impl Loaded for HostProgram {
     fn code_bytes(&self) -> usize {
         0
     }
+
+    fn has_external_calls(&self) -> bool {
+        !self.ffi.is_empty()
+    }
 }

@@ -1,6 +1,5 @@
 //! A PJRT client: devices, buffers on them, and programs compiled to run there.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
@@ -176,6 +175,12 @@ pub trait Loaded: Send + Sync {
 
     /// Bytes of machine code it is.
     fn code_bytes(&self) -> usize;
+
+    /// Whether this loaded executable invokes external FFI / custom-call host callbacks that could
+    /// mutate or donate caller buffer handles during execution.
+    fn has_external_calls(&self) -> bool {
+        false
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -846,7 +851,7 @@ impl Executable {
         let place = |nth: usize| std::ptr::from_ref(args[nth]).addr();
         let mut order: Vec<usize> = (0..args.len()).collect();
         order.sort_by_key(|nth| place(*nth));
-        let has_external = has_custom_call(&self.compiled.program, &self.compiled.steps);
+        let has_external = loaded.has_external_calls();
         let run_id = next_run_id();
         let (mut reading, mut taking) = (Vec::new(), Vec::new());
         let mut leases = Vec::new();
@@ -942,41 +947,6 @@ static NEXT_RUN_ID: AtomicI64 = AtomicI64::new(1);
 
 fn next_run_id() -> i64 {
     NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Whether `steps` (including nested loops and host `Action::Define` bodies) contains an external
-/// custom call that may invoke user code.
-fn has_custom_call(program: &Program, steps: &[crate::compile::Step]) -> bool {
-    let mut bodies = Vec::new();
-    let mut stack: Vec<&[crate::compile::Step]> = vec![steps];
-    while let Some(slice) = stack.pop() {
-        for step in slice {
-            match &step.action {
-                crate::compile::Action::CustomCall(_) => return true,
-                crate::compile::Action::Loop { steps: inner, .. } => stack.push(inner),
-                crate::compile::Action::Define(node) => {
-                    if matches!(node.op, crate::program::Op::CustomCall(_)) {
-                        return true;
-                    }
-                    bodies.extend(node.op.bodies());
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut seen = HashSet::new();
-    while let Some(body) = bodies.pop() {
-        if !seen.insert(body) {
-            continue;
-        }
-        for node in &program.bodies[body].nodes {
-            if matches!(node.op, crate::program::Op::CustomCall(_)) {
-                return true;
-            }
-            bodies.extend(node.op.bodies());
-        }
-    }
-    false
 }
 
 /// Copies a tensor between row-major order and any other: `strides` are the bytes from each element to the next along

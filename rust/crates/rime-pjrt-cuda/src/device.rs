@@ -683,6 +683,8 @@ impl Loaded for Interactive {
     }
 
     fn code_bytes(&self) -> usize { self.code_bytes }
+
+    fn has_external_calls(&self) -> bool { !self.ffi.is_empty() }
 }
 
 struct CudaProgram {

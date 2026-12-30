@@ -4,7 +4,7 @@
 //! isolated inside this module under `abi`'s `unsafe_code` boundary. Callers in `rime-pjrt`,
 //! `rime-pjrt-cuda`, and `rime-pjrt-host` interact solely through the safe types exported here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock};
 
 use crate::abi::types::*;
 use crate::compile::{Action, Compiled, Step};
-use crate::program::{CustomCall, CustomConfig, FfiAttr, Op, Shape};
+use crate::program::{Composite, CustomCall, CustomConfig, FfiAttr, Op, Shape};
 use crate::{Code, Error};
 
 /// Device scratch allocator hook supplied by GPU backends (`cuMemAllocFromPoolAsync` /
@@ -1287,7 +1287,12 @@ impl CompiledFfi {
                         steps.push(instantiate(call, &operands, &results, is_gpu)?);
                     }
                     Action::Loop { steps: inner, .. } => walk_steps(compiled, inner, is_gpu, steps, body_roots)?,
-                    Action::Define(node) if !is_gpu => body_roots.extend(node.op.bodies()),
+                    Action::Define(node) if !is_gpu => {
+                        if let Op::Call { function } | Op::Composite(Composite { function, .. }) = node.op {
+                            body_roots.push(compiled.program.functions[function].body);
+                        }
+                        body_roots.extend(node.op.bodies());
+                    }
                     _ => {}
                 }
             }
@@ -1296,12 +1301,8 @@ impl CompiledFfi {
         walk_steps(compiled, &compiled.steps, is_gpu, &mut steps, &mut body_roots)?;
 
         let mut nodes = HashMap::new();
-        if !is_gpu {
-            let mut visited = HashSet::new();
-            while let Some(body_idx) = body_roots.pop() {
-                if !visited.insert(body_idx) {
-                    continue;
-                }
+        if !is_gpu && !body_roots.is_empty() {
+            for body_idx in crate::frames::within(&compiled.program, &body_roots) {
                 for (node_idx, node) in compiled.program.bodies[body_idx].nodes.iter().enumerate() {
                     if let Op::CustomCall(call) = &node.op {
                         let operands: Vec<_> =
@@ -1309,13 +1310,16 @@ impl CompiledFfi {
                         let results: Vec<_> =
                             node.results.iter().map(|&v| compiled.program.values[v].clone()).collect();
                         nodes.insert((body_idx, node_idx), instantiate(call, &operands, &results, false)?);
-                    } else {
-                        body_roots.extend(node.op.bodies());
                     }
                 }
             }
         }
         Ok(Arc::new(Self { steps, nodes }))
+    }
+
+    /// Whether this executable contains no custom-call instances.
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty() && self.nodes.is_empty()
     }
 
     /// Instantiated handlers for `Action::CustomCall` steps in recursive pre-order of `compiled.steps`.

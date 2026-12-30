@@ -1077,7 +1077,7 @@ pub(crate) fn within(program: &Program, bodies: &[usize]) -> Vec<usize> {
         }
         found.push(body);
         for node in &program.bodies[body].nodes {
-            if let Op::Composite(Composite { function, .. }) = node.op {
+            if let Op::Call { function } | Op::Composite(Composite { function, .. }) = node.op {
                 open.push(program.functions[function].body);
             }
             open.extend(node.op.bodies());
