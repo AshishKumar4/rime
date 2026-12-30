@@ -293,6 +293,9 @@ pub struct Extent {
 }
 
 const fn reduce_extent_ratio(num: u16, den: u16) -> (u16, u16) {
+    if num == 0 || den == 0 {
+        return (num, den);
+    }
     let (mut a, mut b) = (num, den);
     while b != 0 {
         let r = a % b;
@@ -329,6 +332,9 @@ impl Extent {
     /// Its runs of `span`, each one value (`ceil(extent / span)`): none where the ABI states no such divisor
     /// (`div * span` past 16 bits, or an unreduced numerator `> 1`).
     pub fn runs(self, span: u16) -> Option<DimConstraint> {
+        if self.mul == 0 || self.div == 0 || span == 0 {
+            return None;
+        }
         let (arg, dim) = (self.arg, self.dim);
         if span == 1 {
             return Some(self.whole());
