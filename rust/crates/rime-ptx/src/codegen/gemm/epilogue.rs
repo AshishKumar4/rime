@@ -649,6 +649,24 @@ pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<S
     super::plan::gemm_n_minor_swizzle(plan.family, req.dtype, box_n, plan.swizzle)
 }
 
+/// Dense GEMM output destination characteristics that determine epilogue shared-memory staging
+/// inside [`derive_gemm_plan_for_destination`], so planning, pricing, and emission share one
+/// authoritative `plan.smem_bytes` owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct DenseDestination {
+    /// Writing split-K FP32 sums into a separate scratch buffer (`Launch::Sums`) rather than the
+    /// final output tensor.
+    pub scratch: bool,
+    /// Per-element epilogue work (`has_b_column_scales || hooks.epilogue.is_some()`).
+    pub elem_ops: bool,
+    /// Epilogue hook contains inline global stores that cannot share multi-chunk TMA staging.
+    pub inline_stores: bool,
+}
+
+impl DenseDestination {
+    pub const WHOLE: Self = Self { scratch: false, elem_ops: false, inline_stores: false };
+}
+
 /// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, in `b_parts` buffers side by side along N
 /// (`Stage4GemmSpec::b_parts`, each row a part's columns), its operands `reads` names read through element
 /// programs, for dense `rime.gemm`, grouped `rime.grouped_gmm`, XLA planning and Python's `codegen_plan_gemm_launch`.
@@ -659,14 +677,27 @@ pub fn derive_gemm_plan_for_layout(
     layout: (bool, u8),
     reads: GemmReads,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    derive_gemm_plan_for_layout_cluster(req, facts, layout, reads, 0)
+    derive_gemm_plan_for_destination(req, facts, layout, reads, DenseDestination::WHOLE, 0)
 }
 
 pub fn derive_gemm_plan_for_layout_cluster(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
+    layout: (bool, u8),
+    reads: GemmReads,
+    requested_cluster: u32,
+) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    derive_gemm_plan_for_destination(req, facts, layout, reads, DenseDestination::WHOLE, requested_cluster)
+}
+
+/// Single authoritative planner for GEMM layout, cluster, and destination-specific dense epilogue
+/// shared memory (`plan.smem_bytes`).
+pub fn derive_gemm_plan_for_destination(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
     (b_kn, b_parts): (bool, u8),
     reads: GemmReads,
+    dest: DenseDestination,
     requested_cluster: u32,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if b_kn
@@ -693,7 +724,7 @@ pub fn derive_gemm_plan_for_layout_cluster(
     } else {
         reads
     };
-    let plan = super::plan::derive_gemm_plan_for_b_cluster(req, facts, b_kn, reads, requested_cluster)?;
+    let mut plan = super::plan::derive_gemm_plan_for_b_cluster(req, facts, b_kn, reads, requested_cluster)?;
     let b_kn_swz = if b_kn { gemm_kn_b_swizzle(req, plan) } else { None };
     let (tma_box_m, tma_box_n) = super::plan::derive_gemm_tma_box_mn(plan, req.epilogue);
     if plan.uses_tma {
@@ -715,6 +746,106 @@ pub fn derive_gemm_plan_for_layout_cluster(
         };
         crate::codegen::abi::derive_expected_tma_spec(1, 2, b_outer, b_inner, req.dtype, b_swz)
             .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    }
+    if req.kind.is_dense() {
+        let family = plan.exec_family();
+        let trailer = super::plan::gemm_stage_trailer_bytes(plan.stages);
+        match family {
+            NvidiaIsaFamily::HopperWgmmaTma => {
+                let base_smem = plan.stages * plan.stage_stride_bytes + trailer;
+                if dest.scratch {
+                    // Scratch reductions and ordered partial planes coalesce through SMEM one
+                    // subtile at a time (no TMA double buffering), budgeting one 64-row box per
+                    // consumer warpgroup directly against `max_smem_bytes`.
+                    let eligible_sums = !dest.elem_ops
+                        && matches!(req.output_dtype, GemmOutputDType::F32)
+                        && matches!(req.epilogue, GemmEpilogue::Plain)
+                        && !req.accumulate;
+                    if eligible_sums {
+                        let avail = facts.max_smem_bytes.saturating_sub(base_smem);
+                        let (atom, _, _) = super::plan::hopper_epilogue_tma_box(
+                            req,
+                            family,
+                            plan.warpgroups,
+                            plan.tile_n,
+                            avail,
+                            plan.uses_tma || plan.b_uses_tma,
+                            plan.persistent,
+                        );
+                        plan.smem_bytes = if atom > 0 {
+                            base_smem.saturating_add(plan.warpgroups.saturating_mul(64 * atom))
+                        } else {
+                            base_smem
+                        };
+                    } else {
+                        plan.smem_bytes = base_smem;
+                    }
+                } else if super::persistent::hopper_smem_epilogue(req, plan, family).is_none() {
+                    plan.smem_bytes = base_smem;
+                }
+            }
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                let base_smem = plan
+                    .stage_stride_bytes
+                    .saturating_mul(plan.stages)
+                    .saturating_add(trailer);
+                if let Some(ep) = super::persistent::blackwell_smem_epilogue(
+                    req,
+                    plan,
+                    family,
+                    dest.elem_ops,
+                    dest.scratch,
+                    dest.inline_stores,
+                ) {
+                    // Trim SMEM to the exact TMA epilogue buffers used (`ep.bufs * ep.sub_bytes`,
+                    // e.g. 64 B hooked chunks use 16 KiB instead of `plan.rs`'s unhooked 32 KiB
+                    // box) so `live-buffers` sees zero unreferenced trailing SMEM.
+                    plan.smem_bytes = base_smem.saturating_add(ep.bufs.saturating_mul(ep.sub_bytes));
+                } else if super::plan::is_blackwell_dense_swapped_ab(req, plan) {
+                    let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
+                    let (_, _, single_ep) = super::plan::blackwell_swapped_ab_epilogue_box(
+                        req.output_dtype,
+                        plan.tile_m,
+                        ep_slack,
+                        false,
+                        plan.persistent,
+                    );
+                    if single_ep == 0 {
+                        return Err(GemmPlanError::SmemBudgetExceeded);
+                    }
+                    plan.smem_bytes = base_smem.saturating_add(single_ep);
+                } else if dest.scratch || dest.inline_stores {
+                    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+                    let ep_slack = plan.smem_bytes.saturating_sub(base_smem);
+                    let (_, _, single_ep) = super::plan::blackwell_epilogue_smem_box(
+                        req,
+                        family,
+                        plan.tile_m,
+                        plan.tile_n,
+                        cta_group,
+                        plan.splits,
+                        ep_slack,
+                        false,
+                    );
+                    plan.smem_bytes = base_smem.saturating_add(single_ep);
+                }
+            }
+            NvidiaIsaFamily::AmpereAdaMmaSync if !plan.uses_tma => {
+                plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
+            }
+            _ => {}
+        }
+    } else if super::plan::is_block_scaled_tcgen05_was_a(req, plan) {
+        let ep_elem = super::plan::block_scaled_was_a_ep_elem_bytes(req, dest.elem_ops);
+        if ep_elem != super::plan::block_scaled_was_a_ep_elem_bytes(req, false) {
+            plan = super::plan::plan_block_scaled_was_a_gmm_with_ep(
+                req,
+                facts,
+                plan.uses_tma,
+                plan.cluster_ctas,
+                ep_elem,
+            )?;
+        }
     }
     Ok((plan, b_kn_swz))
 }
