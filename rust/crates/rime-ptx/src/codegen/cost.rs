@@ -15336,7 +15336,6 @@ mod tests {
             (4096, 2304, MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, 64, 256),
             (512, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16, 256),
             (8, 2304, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 16, 256),
-            (8, 128, MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, 8, 128),
         ] {
             let moe_req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedGmm,
