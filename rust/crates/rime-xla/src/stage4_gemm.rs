@@ -357,14 +357,17 @@ impl Stage4GemmPlan {
             TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a => true,
             TargetSm::Sm90a => launch.is_some_and(|lp| {
                 let sms = u64::from(self.sm_count.max(1));
-                let out_tiles = u64::from(self.req.m.div_ceil(lp.tile_m))
-                    .saturating_mul(u64::from(self.req.n.div_ceil(lp.tile_n)))
+                let m_tiles = u64::from(self.req.m.div_ceil(lp.tile_m));
+                let n_tiles = u64::from(self.req.n.div_ceil(lp.tile_n));
+                let out_tiles = m_tiles
+                    .saturating_mul(n_tiles)
                     .saturating_mul(u64::from(lp.cluster_ctas.max(1)));
                 let waves = out_tiles.div_ceil(sms).max(1);
                 self.req.m > 128
                     && (lp.splits > 1
                         || lp.warpgroups < 2
                         || lp.tile_n < 192
+                        || (m_tiles == 1 && lp.tile_n < 256)
                         || out_tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85))
             }),
             _ => false,
