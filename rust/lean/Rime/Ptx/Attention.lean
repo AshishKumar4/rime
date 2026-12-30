@@ -4077,14 +4077,11 @@ private theorem walks_one_cached_tile_spec
   | SlidingWindow window_size =>
     dsimp only
     by_cases hw : window_size = 0#u32
-    · have hw0 : window_size.val = 0 := by scalar_tac
-      simp [hw, hw0]
+    · simp [hw]
     · by_cases ht : tile_tokens = 0#u32
-      · have ht0 : tile_tokens.val = 0 := by scalar_tac
-        simp [hw, ht, ht0]
+      · simp [hw, ht]
       · by_cases hb : block_kv = 0#u32
-        · have hb0 : block_kv.val = 0 := by scalar_tac
-          simp [hw, ht, hb, hb0]
+        · simp [hw, ht, hb]
         · have hw0 : window_size.val ≠ 0 := by scalar_tac
           have ht0 : tile_tokens.val ≠ 0 := by scalar_tac
           have hb0 : block_kv.val ≠ 0 := by scalar_tac
@@ -4097,16 +4094,11 @@ private theorem walks_one_cached_tile_spec
           have hbk_le : block_kv.val ≤ 4294967295 := by scalar_tac
           have hks_le : kv_splits.val ≤ 4294967295 := by scalar_tac
           by_cases hsp : kv_splits = 0#u32
-          · have hsp0 : kv_splits.val = 0 := by scalar_tac
-            simp only [hsp, hsp0, ↓reduceIte]
+          · simp only [hsp, ↓reduceIte]
             step*
-            simp only [WP.spec_ok, decide_eq_decide]
-            omega
           · have hsp0 : kv_splits.val ≠ 0 := by scalar_tac
             simp only [hsp, hsp0, ↓reduceIte]
             step*
-            simp only [WP.spec_ok, decide_eq_decide]
-            omega
 
 private theorem try_prefill_candidate_walk_spec
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
@@ -5474,6 +5466,44 @@ private theorem plan_decode_merge_spec
       fun h => by simp [hkind] at h,
       fun h => by simp [hkind] at h⟩
 
+private theorem decode_walk_resources_spec
+    (facts : codegen.legalize.NvidiaTargetFacts) (req : codegen.attention.plan.AttentionPlanRequest)
+    (block_q block_kv stages tile_tokens kv_splits : Std.U32)
+    (res : codegen.attention.plan.PrefillResources)
+    (hcand : PrefillCandOkWalk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val
+      req.values_in_key req.makes req.split_grads req.accurate false block_q block_kv req.head_dim req.value_dim stages res) :
+    codegen.attention.plan.decode_walk_resources facts req block_q block_kv stages tile_tokens kv_splits res ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok res1 =>
+        PrefillCandOkWalk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val
+          req.values_in_key req.makes req.split_grads req.accurate
+          (decide (0 < req.staged_key_bytes.val) && walksOneCachedTile req.mask tile_tokens.val block_kv.val kv_splits.val)
+          block_q block_kv req.head_dim req.value_dim stages res1 ⦄ := by
+  unfold codegen.attention.plan.decode_walk_resources
+  by_cases hst_pos : req.staged_key_bytes > 0#u32
+  · simp only [hst_pos, ↓reduceIte]
+    have hst_nat : 0 < req.staged_key_bytes.val := by scalar_tac
+    apply WP.spec_bind (walks_one_cached_tile_spec req.mask tile_tokens block_kv kv_splits)
+    intro b_one hb_one
+    cases b_one
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      rw [← hb_one]
+      simpa using hcand
+    · simp only [↓reduceIte]
+      apply WP.spec_mono (try_prefill_candidate_walk_spec facts false req.dtype .Full block_q block_kv
+        req.head_dim req.value_dim stages req.keeps_probabilities req.staged_key_bytes req.values_in_key
+        req.makes req.split_grads req.accurate true)
+      intro rr hrr
+      cases rr with
+      | Err _ => trivial
+      | Ok res1 =>
+        rw [← hb_one]
+        simpa [hst_nat] using hrr
+  · simp only [hst_pos, ↓reduceIte, WP.spec_ok]
+    have hst_zero : ¬(0 < req.staged_key_bytes.val) := by scalar_tac
+    simpa [hst_zero] using hcand
+
 /-- A decode on the prefill forward (`plan_decode_forward`) of a `DecodeSplitKv` or `DecodeDirect` call: every invariant
 of `AttentionPlanOk`, the decode's own in `DecodeForwardOk`. -/
 private theorem plan_decode_forward_spec
@@ -5705,22 +5735,14 @@ private theorem plan_decode_forward_spec
       clear hgrid_ok
       have := Nat.le_mul_of_pos_left kv_splits.val hheads_pos
       omega
-    have hfinish : ∀ (res1 : codegen.attention.plan.PrefillResources),
-        PrefillCandOkWalk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val
-          req.values_in_key req.makes req.split_grads req.accurate
-          (decide (0 < req.staged_key_bytes.val) && walksOneCachedTile req.mask (block_q.val / packed.val) block_kv.val kv_splits.val)
-          block_q block_kv req.head_dim req.value_dim stages res1 →
-        (do
-          let sm ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
-          ok (core.result.Result.Ok {
-            family := facts.family, block_q, block_kv, head_dim := req.head_dim, value_dim := req.value_dim,
-            gqa_ratio := gqa, gqa_packed_q := packed > 1#u32, gqa_group_tile := packed,
-            uses_tensor_core := true, stages, cluster_ctas := 1#u32, uses_cta_group_2 := false,
-            threads_per_block := res1.threads_per_block, smem_bytes := res1.smem_bytes,
-            tmem_columns := res1.tmem_columns, kv_splits, page_size := req.page_size, swizzle := sm }))
-        ⦃ r => match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
-      intro res1 hcand1
-      obtain ⟨_, _, hsm_max1, htp128_1, htp1024_1, htp_hw1, htm_hw1, htm512_1, _⟩ := hcand1
+    apply WP.spec_bind (decode_walk_resources_spec facts req block_q block_kv stages tile_tokens kv_splits res hcand)
+    intro rr hrr
+    cases rr with
+    | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+    | Ok res1 =>
+      simp only [attn_try_branch_ok, bind_ok]
+      rw [htok] at hrr
+      obtain ⟨_, _, hsm_max1, htp128_1, htp1024_1, htp_hw1, htm_hw1, htm512_1, _⟩ := hrr
       apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
       intro sm _
       simp only [WP.spec_ok]
@@ -5733,35 +5755,8 @@ private theorem plan_decode_forward_spec
         fun _ => ⟨rfl, fun h => (by cases h)⟩, hpdl_ok,
         fun _ h => (by cases h), fun h => False.elim (hnot_dm h),
         fun hd => ⟨hk_dir hd, fun h => (by cases h)⟩,
-        fun _ _ => ⟨hdoc_f, hp1, by unfold decodeQBlks; dsimp only; exact hgrid_ok, ⟨res1, hcand1, rfl, rfl, rfl⟩, by rw [← hheads, ← hparts]; exact hhkp⟩,
+        fun _ _ => ⟨hdoc_f, hp1, by unfold decodeQBlks; dsimp only; exact hgrid_ok, ⟨res1, hrr, rfl, rfl, rfl⟩, by rw [← hheads, ← hparts]; exact hhkp⟩,
         fun h => False.elim (hnot_pf h), fun h => False.elim (hnot_pb h)⟩
-    by_cases hst_pos : req.staged_key_bytes > 0#u32
-    · simp only [hst_pos, ↓reduceIte]
-      have hst_nat : 0 < req.staged_key_bytes.val := by scalar_tac
-      apply WP.spec_bind (walks_one_cached_tile_spec req.mask tile_tokens block_kv kv_splits)
-      intro b_one hb_one
-      cases b_one
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        have hfl : (decide (0 < req.staged_key_bytes.val) && walksOneCachedTile req.mask (block_q.val / packed.val) block_kv.val kv_splits.val) = false := by
-          rw [← htok, ← hb_one]; simp
-        exact hfinish res (by rw [hfl]; exact hcand)
-      · simp only [↓reduceIte]
-        apply WP.spec_bind (try_prefill_candidate_walk_spec facts false req.dtype .Full block_q block_kv
-          req.head_dim req.value_dim stages req.keeps_probabilities req.staged_key_bytes req.values_in_key
-          req.makes req.split_grads req.accurate true)
-        intro rr hrr
-        cases rr with
-        | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-        | Ok res1 =>
-          simp only [attn_try_branch_ok, bind_ok]
-          have htr : (decide (0 < req.staged_key_bytes.val) && walksOneCachedTile req.mask (block_q.val / packed.val) block_kv.val kv_splits.val) = true := by
-            rw [← htok, ← hb_one]; simp [hst_nat]
-          exact hfinish res1 (by rw [htr]; exact hrr)
-    · simp only [hst_pos, ↓reduceIte]
-      have hst_zero : ¬(0 < req.staged_key_bytes.val) := by scalar_tac
-      have hfl : (decide (0 < req.staged_key_bytes.val) && walksOneCachedTile req.mask (block_q.val / packed.val) block_kv.val kv_splits.val) = false := by
-        simp [hst_zero]
-      exact hfinish res (by rw [hfl]; exact hcand)
 
 private theorem plan_attention_prefill_spec
     (req : codegen.attention.plan.AttentionPlanRequest)

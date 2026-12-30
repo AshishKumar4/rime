@@ -1096,6 +1096,43 @@ fn pick_decode_key_tile(
     }
 }
 
+/// Re-derives coded-cache decode resources with one code-staging area when the bounded sliding
+/// window visits at most one key tile per CTA.
+#[allow(clippy::too_many_arguments)]
+fn decode_walk_resources(
+    facts: NvidiaTargetFacts,
+    req: AttentionPlanRequest,
+    block_q: u32,
+    block_kv: u32,
+    stages: u32,
+    tile_tokens: u32,
+    kv_splits: u32,
+    res: PrefillResources,
+) -> Result<PrefillResources, AttentionPlanError> {
+    if req.staged_key_bytes > 0 && walks_one_cached_tile(req.mask, tile_tokens, block_kv, kv_splits) {
+        try_prefill_candidate_walk(
+            facts,
+            false,
+            req.dtype,
+            AttentionMask::Full,
+            block_q,
+            block_kv,
+            req.head_dim,
+            req.value_dim,
+            stages,
+            req.keeps_probabilities,
+            req.staged_key_bytes,
+            req.values_in_key,
+            req.makes,
+            req.split_grads,
+            req.accurate,
+            true,
+        )
+    } else {
+        Ok(res)
+    }
+}
+
 /// The plan of a decode call (`DecodeDirect` or `DecodeSplitKv`) on the prefill forward over a cache
 /// (`AttentionSurface::cache`, where `decode_runs_on_forward`): a tile packs a key head's query heads, `gqa_group_tile`
 /// of them (`decode_packed_heads`), over `block_q / gqa_group_tile` queries, so that its keys stream once for all of
@@ -1155,28 +1192,7 @@ fn plan_decode_forward(
     if (heads as u64).saturating_mul(kv_splits as u64).saturating_mul(parts as u64) > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
-    let res = if req.staged_key_bytes > 0 && walks_one_cached_tile(req.mask, tile_tokens, block_kv, kv_splits) {
-        try_prefill_candidate_walk(
-            facts,
-            false,
-            req.dtype,
-            AttentionMask::Full,
-            block_q,
-            block_kv,
-            req.head_dim,
-            req.value_dim,
-            stages,
-            req.keeps_probabilities,
-            req.staged_key_bytes,
-            req.values_in_key,
-            req.makes,
-            req.split_grads,
-            req.accurate,
-            true,
-        )?
-    } else {
-        res
-    };
+    let res = decode_walk_resources(facts, req, block_q, block_kv, stages, tile_tokens, kv_splits, res)?;
     Ok(AttentionLaunchPlan {
         family: facts.family,
         block_q,

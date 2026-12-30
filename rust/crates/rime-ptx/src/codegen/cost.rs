@@ -8777,7 +8777,7 @@ mod tests {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let rank = |req| {
                 let (plan, _) =
-                    derive_gemm_plan_for_destination(req, facts, (false, 1), GemmReads::NONE, DenseDestination::Plain, 0)
+                    derive_gemm_plan_for_destination(req, facts, (false, 1), GemmReads::NONE, DenseDestination::WHOLE, 0)
                         .ok()?;
                 gemm_plan_rank_key(&req, &plan, &facts, GemmReads::NONE).unwrap()
             };
@@ -15128,5 +15128,54 @@ mod tests {
             coded_win1_plan.smem_bytes, codegen_smem,
             "planner and codegen must agree on 1-tile coded decode SMEM without post-hoc trimming"
         );
+
+        // 3. Learned GBDT ranking consistency on H100 dense BF16 (`rank_key == quote` under
+        //    `compulsory_l2()`): large shapes stay on wide `tile_n >= 128`, never pick a slower
+        //    `cluster_ctas = 2` tile over a faster `cluster_ctas = 1` tile, and learned GBDT
+        //    pricing is active and strictly informs quotes beyond the compulsory L2 floor.
+        assert!(rime_facts::quote::shipped().gbdt_active_for(Some("h100"), Some("gemm")));
+        for (m, n, k) in [(512, 4096, 2048), (1024, 8192, 24576), (4096, 4096, 4096)] {
+            let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
+            let (chosen_req, chosen_plan, _) =
+                cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
+            assert!(
+                chosen_plan.tile_n >= 128,
+                "H100 {m}x{n}x{k} must keep wide tile_n >= 128 under compulsory_l2(); got {}x{}x{} (cluster={})",
+                chosen_plan.tile_m,
+                chosen_plan.tile_n,
+                chosen_plan.tile_k,
+                chosen_plan.cluster_ctas
+            );
+            let rk = gemm_plan_rank_key_hooked(&chosen_req, &chosen_plan, &h100, true, GemmReads::NONE, OperandReadHooks::NONE)
+                .unwrap()
+                .unwrap();
+            let qt = gemm_product_seconds(&chosen_req, &chosen_plan, &h100, true, Hooks::default(), false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                (rk - qt).abs() <= 1e-12 * qt.max(1.0),
+                "H100 {m}x{n}x{k}: rank_key ({rk}) must match quote ({qt})"
+            );
+            if let Ok((c2_plan, _)) = derive_gemm_plan_for_destination(
+                GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 128, requested_tile_k: 64, ..req },
+                h100,
+                (true, 1),
+                GemmReads::NONE,
+                DenseDestination::WHOLE,
+                2,
+            ) {
+                let c2_qt = gemm_product_seconds(&req, &c2_plan, &h100, true, Hooks::default(), false)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    qt <= c2_qt * (1.0 + 1e-12),
+                    "H100 {m}x{n}x{k}: chosen {}x{}x{} (c={}, {qt:.6e}s) must not be slower than 2x1 cluster ({c2_qt:.6e}s)",
+                    chosen_plan.tile_m,
+                    chosen_plan.tile_n,
+                    chosen_plan.tile_k,
+                    chosen_plan.cluster_ctas,
+                );
+            }
+        }
     }
 }

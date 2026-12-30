@@ -509,7 +509,15 @@ theorem compulsory_l2_spec (w : work.Work) : work.Work.compulsory_l2 w ⦃ _ => 
 theorem joined_spec (a b : work.Work) (chains : alloc.vec.Vec work.Chain) :
     work.Work.joined a b chains ⦃ r => r.chains = chains ⦄ := by
   unfold work.Work.joined
-  step*
+  apply WP.spec_bind (Pₘ := fun _ => True)
+  · split
+    · apply WP.spec_bind (Pₘ := fun _ => True)
+      · split <;> step*
+      · intro _ _
+        simp only [WP.spec_ok]
+    · step*
+  · rintro ⟨other1, compulsory_l2_bytes⟩ _
+    step*
 
 /-- `Work::add_parallel`: both works' chains, kept; `Ok` where they fit one allocation. -/
 @[step]
@@ -595,13 +603,19 @@ theorem widened_spec (a b : work.Work) :
       (ChainsFit (a.chains.length + b.chains.length) → ∃ w, r = .Ok w) ⦄ := by
   unfold work.Work.widened
   step*
-  split_try
-  · simp only [okThen_ok]
-    simp only [deref_length] at r_post
-    exact ⟨r_post, fun _ => ⟨_, rfl⟩⟩
-  · refine ⟨trivial, fun hfit => ?_⟩
-    have := r_post1 (by simpa only [deref_length] using hfit)
-    simp at this
+  apply WP.spec_bind (Pₘ := fun _ => True)
+  · split
+    · step*
+    · split <;> step*
+  · intro _ _
+    step*
+    split_try
+    · simp only [okThen_ok]
+      simp only [deref_length] at r_post
+      exact ⟨r_post, fun _ => ⟨_, rfl⟩⟩
+    · refine ⟨trivial, fun hfit => ?_⟩
+      have := r_post1 (by simpa only [deref_length] using hfit)
+      simp at this
 
 /-- `most_works`'s loop: every work widened into the kept one; `Ok` where all their chains fit one
 allocation. -/
