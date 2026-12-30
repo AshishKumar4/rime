@@ -2334,11 +2334,11 @@ impl<'a> Body<'a> {
     }
 
     fn element_address_in(&mut self, base: &str, index: &str, bytes: u64, wide: bool) -> String {
-        if bytes == 1 && wide {
-            return self.out.op(Bank::B64, "add.u64", &[base, index]);
+        if !wide {
+            return self.out.op(Bank::B64, "mad.wide.u32", &[index, &bytes.to_string(), base]);
         }
-        let op = if wide { "mad.lo.u64" } else { "mad.wide.u32" };
-        self.out.op(Bank::B64, op, &[index, &bytes.to_string(), base])
+        let offset = self.out.op(Bank::B64, "mul.lo.u64", &[index, &bytes.to_string()]);
+        self.out.op(Bank::B64, "add.u64", &[base, &offset])
     }
 
     /// Where the element at `at` of the buffer at `base` is, in step `step` of the vector: a register, and how many
