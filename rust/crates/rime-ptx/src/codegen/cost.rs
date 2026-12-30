@@ -3079,11 +3079,11 @@ fn gemm_work_slices(
                     device_bytes += (b_lying - b_distinct) * b_spill_frac;
                 }
             }
-            GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
-                if device_bytes > l2_cap && l2_bytes > device_bytes {
-                    let overflow_frac = (1.0 - l2_cap / device_bytes).clamp(0.0, 1.0);
-                    device_bytes += (l2_bytes - device_bytes) * overflow_frac;
-                }
+            GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+                if device_bytes > l2_cap && l2_bytes > device_bytes =>
+            {
+                let overflow_frac = (1.0 - l2_cap / device_bytes).clamp(0.0, 1.0);
+                device_bytes += (l2_bytes - device_bytes) * overflow_frac;
             }
             _ => {}
         }
@@ -15736,7 +15736,7 @@ mod tests {
             (1, 1),
             AttentionCostSurface::default(),
             0,
-            h100.max_smem_bytes,
+            h100,
         )
         .unwrap();
         assert!(
@@ -15769,7 +15769,8 @@ mod tests {
             attn_bwd_w.compulsory_l2()
         );
 
-        // Wide uncached LayerNorm (Pass-2 reread): `l2_bytes > device_bytes`, `compulsory_l2 == device_bytes`.
+        // Wide uncached LayerNorm (Pass-2 reread): non-tiled row kernels leave `compulsory_l2_bytes`
+        // unset (`0.0`) so `compulsory_l2()` retains full `l2_bytes > device_bytes`.
         let wide_ln = RowPriceSpec::RowNorm {
             spec: RowNormSpec {
                 kind: RowNormKind::LayerNorm,
@@ -15782,8 +15783,10 @@ mod tests {
         };
         let (ln_w, _, _, _, _) = row_launch_work(wide_ln, 128, 8192, &h100).unwrap();
         assert!(
-            ln_w.l2_bytes > ln_w.device_bytes && ln_w.compulsory_l2() == ln_w.device_bytes,
-            "Multi-pass RowNorm must cap compulsory L2 at distinct bytes: l2={} dev={} comp={}",
+            ln_w.l2_bytes > ln_w.device_bytes
+                && ln_w.compulsory_l2_bytes == 0.0
+                && ln_w.compulsory_l2() == ln_w.l2_bytes,
+            "Non-tiled multi-pass RowNorm must retain full compulsory L2: l2={} dev={} comp={}",
             ln_w.l2_bytes,
             ln_w.device_bytes,
             ln_w.compulsory_l2()
