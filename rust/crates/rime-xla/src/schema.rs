@@ -835,6 +835,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_u32("ranks", 1),
     opt_bool("wide", false),
     opt_bool("whole", false),
+    opt_bool("step_exponents", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -858,6 +859,7 @@ const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     opt_u32("ranks", 1),
     opt_bool("wide", false),
     opt_bool("whole", false),
+    opt_bool("step_exponents", false),
     opt_bool("has_own", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -885,6 +887,7 @@ const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     opt_u32("slots_turns", 0),
     opt_bool("independent", false),
     opt_bool("whole", false),
+    opt_bool("step_exponents", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -899,6 +902,7 @@ const RECURRENCE_CHUNK_WU_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_bool("has_reads", false),
     opt_bool("key_tape", false),
+    opt_bool("step_exponents", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -913,6 +917,7 @@ const RECURRENCE_CHUNK_WY_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_bool("has_reads", false),
     opt_bool("step_decay", false),
+    opt_bool("step_exponents", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -927,6 +932,7 @@ const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     opt_u32("ranks", 1),
     opt_bool("step_decay", false),
     opt_bool("whole", false),
+    opt_bool("step_exponents", false),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
