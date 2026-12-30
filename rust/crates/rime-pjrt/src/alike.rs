@@ -38,10 +38,15 @@ pub(crate) fn check(
     if wanted.is_empty() {
         return;
     }
-    let devices = program.partitions;
+    let devices = program.devices();
+    let partitions = program.partitions;
     let args = inputs.iter().enumerate().map(|(i, split)| match split {
         _ if local.contains(&i) => (0..devices).collect(),
-        Some(split) => by(split.places.iter().enumerate().map(|(rank, tile)| (tile, split.shares.get(rank)))),
+        Some(split) => by((0..devices).map(|rank| {
+            let p = (rank % partitions) as usize;
+            (rank / partitions, &split.places[p], split.shares.get(p))
+        })),
+        None if program.replicas > 1 => by((0..devices).map(|rank| rank / partitions)),
         None => vec![0; devices as usize],
     });
     let args = args.collect();
@@ -168,7 +173,11 @@ impl Alike<'_> {
 
     /// The groups of `node`'s results: by what each device computes, where that is known now, else by what from.
     fn node(&mut self, node: &Node, reads: &[Value]) -> Vec<Groups> {
-        let own = if matches!(node.op, Op::PartitionId) { (0..self.devices).collect() } else { self.of(reads) };
+        let own = if matches!(node.op, Op::PartitionId | Op::ReplicaId) {
+            (0..self.devices).collect()
+        } else {
+            self.of(reads)
+        };
         let groups = vec![own.clone(); node.results.len()];
         if !node.results.iter().any(|value| self.wanted.contains(value)) || !self.is_exact(node, reads) {
             return groups;

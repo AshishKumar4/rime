@@ -165,7 +165,7 @@ impl Backend for Host {
     fn load(&self, compiled: Arc<Compiled>, team: Team) -> Result<Arc<dyn Loaded>, Error> {
         let mut constants = Vec::with_capacity(team.ranks().len());
         for &own in team.ranks() {
-            let content = compiled.tensors.iter().map(|tensor| tensor.content(own));
+            let content = compiled.tensors.iter().map(|tensor| tensor.content(own, compiled.program.partitions));
             constants.push(content.collect::<Result<_, _>>()?);
         }
         let ffi = crate::ffi::CompiledFfi::instantiate(&compiled, false)?;
