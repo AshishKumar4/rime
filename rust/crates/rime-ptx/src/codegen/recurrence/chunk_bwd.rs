@@ -5020,7 +5020,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     {
         if prefetch && vq >= 128 {
             Some(gram::OffDiagTc { family, ds16_off: sb_off, scratch_off: sb_off + 8192, scratch_pitch: CHUNK, col_off: 0 })
-        } else if prefetch {
+        } else if prefetch && !hoist_v {
             Some(gram::OffDiagTc { family, ds16_off: sa_off, scratch_off: sb_off, scratch_pitch: CHUNK, col_off: 0 })
         } else if vq >= 128 {
             Some(gram::OffDiagTc { family, ds16_off: sa_off + 8192, scratch_off: sb_off + 8192, scratch_pitch: CHUNK, col_off: 0 })
@@ -5043,6 +5043,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             body.push("@!%p_first_stripe bra L_DS_PACKED;".into());
         }
         if early_sd_intra {
+            if qk_ring {
+                head(&mut body, hk, "%r_hk", width, eb, &["q", "k"]);
+            }
             emit_step_decay_intra(&mut body, spec, family, core_matrix, dk, width, threads, true);
         }
         // A lane keeps four consecutive columns, including their exponents,

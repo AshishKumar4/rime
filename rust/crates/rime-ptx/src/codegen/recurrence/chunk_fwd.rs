@@ -7156,6 +7156,31 @@ mod tests {
                     let (g, w) = if idx == 3 { (read_f32s(&o86[idx]), read_f32s(&o90s[idx])) } else { (read_bf16s(&o86[idx]), read_bf16s(&o90s[idx])) };
                     assert_close(lbl, &g, &w, 8e-3);
                 }
+                // Striped non-delta (`hoist_v = true`, `vq == 64 < 128`) on `Sm103a`: `sa_off`
+                // holds hoisted `V_new` across stripes, so `offdiag_tc` must not clobber `sa_off`.
+                let mut s_hv = mk_h(TargetSm::Sm103a, RecurrenceKernelKind::ChunkBwdWyKey, readout, false);
+                s_hv.req.value_dim = 64;
+                s_hv.req.delta_rule = false;
+                let k_hv103 = emit_recurrence_chunk_bwd_wy_key_ptx(s_hv).unwrap();
+                let k_hv90 = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec { target_sm: TargetSm::Sm90a, ..s_hv }).unwrap();
+                let (hv64_h, hdo64_h, hst64_h, hdh64_h) = (
+                    bf16_bytes(&hdraw(ht * 64, 51)), bf16_bytes(&hdraw(ht * 64, 53)),
+                    f32_bytes(&hdraw(hnc * 128 * 64, 57)), f32_bytes(&hdraw(hnc * 128 * 64, 59)),
+                );
+                let run_wy_lin = |k: &GeneratedKernel| {
+                    let n = ["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_g", "p_dq", "p_dk", "p_dg"];
+                    let b = vec![
+                        hq.clone(), hk.clone(), hv64_h.clone(), hdo64_h.clone(),
+                        hst64_h.clone(), hdh64_h.clone(), hg.clone(),
+                        vec![0u8; ht * 128 * 2], vec![0u8; ht * 128 * 2], vec![0u8; ht * 128 * 4],
+                    ];
+                    hrun(k, &n, b).split_off(7)
+                };
+                let (ohv103, ohv90) = (run_wy_lin(&k_hv103), run_wy_lin(&k_hv90));
+                for (idx, lbl) in [(0, "wy_hv.dq"), (1, "wy_hv.dk"), (2, "wy_hv.dg")] {
+                    let (g, w) = if idx == 2 { (read_f32s(&ohv103[idx]), read_f32s(&ohv90[idx])) } else { (read_bf16s(&ohv103[idx]), read_bf16s(&ohv90[idx])) };
+                    assert_close(lbl, &g, &w, 8e-3);
+                }
                 let (hv64, hdw64) = (bf16_bytes(&hdraw(ht * 64, 17)), bf16_bytes(&hdraw(ht * 64, 29)));
                 let mut s_wu86 = mk_h(TargetSm::Sm86, RecurrenceKernelKind::ChunkIntra, ChunkReadout::After, false);
                 s_wu86.req.key_dim = 64;
