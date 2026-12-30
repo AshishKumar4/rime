@@ -465,6 +465,15 @@ impl Sorter<'_> {
         }
     }
 
+    fn gather_store_winner(&mut self, wide: bool, packed: &str, run: &super::Run, to: u64, dst_idx: &str) {
+        let last = self.v("sub.u32", &[&run.count, "1"]);
+        let last = self.v("min.u32", &[&last, &(to - 1).to_string()]);
+        let orig = self.unpack_orig_idx(wide, packed);
+        let orig_safe = self.v("min.u32", &[&orig, &last]);
+        let src_idx = self.somewhere(&run.first, &orig_safe);
+        self.gather_store_all_tensors(&src_idx, dst_idx);
+    }
+
     fn gather_store_all_tensors(&mut self, src_idx: &str, dst_idx: &str) {
         for tensor in 0..self.sort.of.len() {
             let (ty, in_base, out_base) = (
@@ -621,12 +630,7 @@ impl Sorter<'_> {
         let empty = self.p("setp.eq.u32", &[&run.count, "0"]);
         let skip = self.p("or.pred", &[&not_leader, &empty]);
         self.put(format!("@{skip} bra {done};"));
-        let last = self.v("sub.u32", &[&run.count, "1"]);
-        let last = self.v("min.u32", &[&last, &(to - 1).to_string()]);
-        let orig = self.unpack_orig_idx(wide, &best);
-        let orig_safe = self.v("min.u32", &[&orig, &last]);
-        let src_idx = self.somewhere(&run.first, &orig_safe);
-        self.gather_store_all_tensors(&src_idx, &run.to);
+        self.gather_store_winner(wide, &best, &run, to, &run.to);
         self.put(format!("{done}:"));
         blocks
     }
@@ -913,14 +917,9 @@ impl Sorter<'_> {
         };
         let done = self.body.out.label();
         self.put(format!("@{skip} bra {done};"));
-        let last = self.v("sub.u32", &[&run.count, "1"]);
-        let last = self.v("min.u32", &[&last, &(to - 1).to_string()]);
-        let orig = self.unpack_orig_idx(wide, &best);
-        let orig_safe = self.v("min.u32", &[&orig, &last]);
-        let src_idx = self.somewhere(&run.first, &orig_safe);
         let lane_idx = self.index(&lane);
         let dst_idx = self.body.index_op("add", &[&run.to, &lane_idx]);
-        self.gather_store_all_tensors(&src_idx, &dst_idx);
+        self.gather_store_winner(wide, &best, &run, to, &dst_idx);
         self.put(format!("{done}:"));
         (runs, chunks)
     }
