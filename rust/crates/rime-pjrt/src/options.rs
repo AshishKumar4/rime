@@ -120,6 +120,70 @@ fn write_bytes_field(out: &mut Vec<u8>, field_number: u8, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// XLA `Layout::kHostMemorySpace` (`xla/layout.h`).
+pub(crate) const XLA_HOST_MEMORY_SPACE: i64 = 5;
+
+fn write_packed_i64_field(out: &mut Vec<u8>, field_number: u8, values: impl IntoIterator<Item = u64>) {
+    let mut packed = Vec::new();
+    for v in values {
+        write_varint(&mut packed, v);
+    }
+    write_bytes_field(out, field_number, &packed);
+}
+
+/// Serializes an `xla::ShapeProto` (`xla/xla_data.proto`):
+/// `2: PrimitiveType element_type`, `3: repeated int64 dimensions`,
+/// `5: LayoutProto layout { 1: repeated int64 minor_to_major, 8: int64 memory_space }`.
+///
+/// Pass `memory_space = None` for layout-less token shapes; pass `Some(ms)` (`0` for device,
+/// `5` for pinned host) for canonical row-major array shapes (always emitting field `5`, even
+/// when empty for a scalar in memory space 0, so `Shape::FromProto` preserves `has_layout()`).
+pub(crate) fn write_shape_proto(element_type: i32, dims: &[u64], memory_space: Option<i64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dims.len() * 4 + 24);
+    write_varint_field(&mut out, 2, element_type as u64);
+    write_packed_i64_field(&mut out, 3, dims.iter().copied());
+    if let Some(ms) = memory_space {
+        let mut layout = Vec::with_capacity(dims.len() * 2 + 12);
+        write_packed_i64_field(&mut layout, 1, (0..dims.len() as u64).rev());
+        write_varint_field(&mut layout, 8, ms as u64);
+        write_varint(&mut out, (5u64 << 3) | 2);
+        write_varint(&mut out, layout.len() as u64);
+        out.extend_from_slice(&layout);
+    }
+    out
+}
+
+/// Decodes an `xla::ShapeProto` produced by [`write_shape_proto`] into
+/// `(element_type, dimensions, optional (minor_to_major, memory_space))`.
+#[cfg(test)]
+pub(crate) fn read_shape_proto(message: &[u8]) -> Result<(i32, Vec<i64>, Option<(Vec<i64>, i64)>), Error> {
+    let mut element_type = 0i32;
+    let mut dims = Vec::new();
+    let mut layout = None;
+    fields(message, |number, field| {
+        match (number, field) {
+            (2, Field::Number(v)) => element_type = v as i32,
+            (3, field) => numbers(&field, &mut dims)?,
+            (5, Field::Bytes(bytes)) => {
+                let mut minor_to_major = Vec::new();
+                let mut memory_space = 0i64;
+                fields(bytes, |lnum, lfield| {
+                    match (lnum, lfield) {
+                        (1, lf) => numbers(&lf, &mut minor_to_major)?,
+                        (8, Field::Number(v)) => memory_space = v as i64,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                layout = Some((minor_to_major, memory_space));
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok((element_type, dims, layout))
+}
+
 /// Serializes `stream_executor.MemoryAllocationFailure` (`xla/stream_executor/error_payloads.proto`):
 /// `1: int64 device_ordinal`, `2: uint64 requested_bytes`, `3: bool host`, `4: string allocator`.
 pub(crate) fn write_memory_allocation_failure(
@@ -439,5 +503,15 @@ mod tests {
                 (ord, req, host, alloc.to_owned()),
             );
         }
+    }
+
+    #[test]
+    fn shape_proto_round_trips_arrays_scalars_and_tokens() {
+        let arr = write_shape_proto(11, &[2, 3, 4], Some(XLA_HOST_MEMORY_SPACE));
+        assert_eq!(read_shape_proto(&arr).expect("array shape"), (11, vec![2, 3, 4], Some((vec![2, 1, 0], 5))));
+        let scalar = write_shape_proto(11, &[], Some(0));
+        assert_eq!(read_shape_proto(&scalar).expect("scalar shape"), (11, vec![], Some((vec![], 0))));
+        let token = write_shape_proto(17, &[], None);
+        assert_eq!(read_shape_proto(&token).expect("token shape"), (17, vec![], None));
     }
 }

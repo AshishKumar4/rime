@@ -2874,3 +2874,515 @@ fn ffi_per_executable_lifetime_shared_run_ids_and_bitcast_reader_lease() {
     let got: Vec<f32> = out_bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
     assert_eq!(got, [2.0, 3.0, 4.0, 5.0]);
 }
+
+fn bytes_mlir_program(mlir: &[u8]) -> PJRT_Program {
+    PJRT_Program {
+        struct_size: size_of::<PJRT_Program>(),
+        extension_start: null_mut(),
+        code: mlir.as_ptr().cast_mut().cast(),
+        code_size: mlir.len(),
+        format: c"mlir".as_ptr(),
+        format_size: 4,
+    }
+}
+
+fn run_single_input(loaded: *mut PJRT_LoadedExecutable, input: *mut PJRT_Buffer) -> Result<Vec<f32>, (c_int, String)> {
+    let arguments = [input];
+    let mut results = [null_mut()];
+    let mut done = [null_mut()];
+    let (given, wanted) = (arguments.as_ptr(), results.as_mut_ptr());
+    let mut exec_opts: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+    exec_opts.struct_size = size_of::<PJRT_ExecuteOptions>();
+    let (_, res) = ask!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: loaded,
+        options: &raw mut exec_opts,
+        argument_lists: &raw const given,
+        num_devices: 1,
+        num_args: 1,
+        output_lists: &raw const wanted,
+        device_complete_events: done.as_mut_ptr(),
+    }));
+    res?;
+    let (_, wait_res) = ask!(Event_Await(PJRT_Event_Await_Args { event: done[0] }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: done[0] }));
+    if let Err(err) = wait_res {
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: results[0] }));
+        return Err(err);
+    }
+    let out = values(results[0]);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: results[0] }));
+    Ok(out)
+}
+
+#[test]
+fn client_load_compile_options_canonical_shape_tracking_and_poison() {
+    let client = open();
+    let devices = get!(Client_Devices(PJRT_Client_Devices_Args { client }));
+    let dev0 = list(devices.devices, devices.num_devices)[0];
+
+    // 1. Offline compile with non-empty CompileOptionsProto -> Executable_GetCompileOptions -> Client_Load -> Execute.
+    let topo_name = "offline_host:2";
+    let topo = get!(TopologyDescription_Create(PJRT_TopologyDescription_Create_Args {
+        topology_name: topo_name.as_ptr().cast(),
+        topology_name_size: topo_name.len(),
+    }))
+    .topology;
+    let mlir = crate::fixtures::read("add_one.1.27.3.mixed.mlirbc");
+    let prog = bytes_mlir_program(&mlir);
+    let compile_opts = crate::fixtures::read("compile_options.pb");
+    let offline = get!(Compile(PJRT_Compile_Args {
+        topology: topo,
+        program: &raw const prog,
+        compile_options: compile_opts.as_ptr().cast(),
+        compile_options_size: compile_opts.len(),
+    }))
+    .executable;
+
+    let got_opts = get!(Executable_GetCompileOptions(PJRT_Executable_GetCompileOptions_Args {
+        executable: offline,
+    }));
+    let opts_bytes = list(got_opts.serialized_bytes.cast::<u8>(), got_opts.serialized_bytes_size);
+    assert_eq!(opts_bytes, compile_opts.as_slice());
+    // SAFETY: `serialized_compile_options` and its deleter came directly from `Executable_GetCompileOptions`.
+    unsafe {
+        got_opts.serialized_compile_options_deleter.expect("deleter")(got_opts.serialized_compile_options);
+    }
+
+    // Load directly onto the live client (reusing stored options when `compile_options` is null).
+    let loaded = get!(Client_Load(PJRT_Client_Load_Args { client, executable: offline })).loaded_executable;
+    let input = buffer(client, &[1.0, 2.5, -1.0], &[3], &[]);
+    assert_eq!(run_single_input(loaded, input), Ok(vec![2.0, 3.5, 0.0]));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: input }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: offline }));
+
+    // 2. TopologyDescription_MakeCanonicalShapeForMemorySpace (device, pinned_host, scalar, token, invalid).
+    let check_shape = |kind_id: c_int, elem: PJRT_Buffer_Type, dims: &[i64]| {
+        let out = get!(TopologyDescription_MakeCanonicalShapeForMemorySpace(
+            PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args {
+                topology: topo,
+                memory_space_kind_id: kind_id,
+                dims: if dims.is_empty() { null() } else { dims.as_ptr() },
+                num_dims: dims.len(),
+                element_type: elem,
+            }
+        ));
+        let bytes = list(out.serialized_shape.cast::<u8>(), out.serialized_shape_size).to_vec();
+        // SAFETY: `serialized_shape` and its deleter came directly from MakeCanonicalShapeForMemorySpace.
+        unsafe { out.serialized_shape_deleter.expect("deleter")(out.serialized_shape) };
+        crate::options::read_shape_proto(&bytes).expect("valid ShapeProto")
+    };
+    assert_eq!(
+        check_shape(Space::Device as c_int, Element::Bf16.code(), &[2, 4, 8]),
+        (Element::Bf16.xla_ffi_dtype(), vec![2, 4, 8], Some((vec![2, 1, 0], 0)))
+    );
+    assert_eq!(
+        check_shape(Space::PinnedHost as c_int, Element::F32.code(), &[3, 5]),
+        (Element::F32.xla_ffi_dtype(), vec![3, 5], Some((vec![1, 0], crate::options::XLA_HOST_MEMORY_SPACE)))
+    );
+    assert_eq!(
+        check_shape(Space::Device as c_int, Element::F32.code(), &[]),
+        (Element::F32.xla_ffi_dtype(), vec![], Some((vec![], 0)))
+    );
+    assert_eq!(check_shape(Space::Device as c_int, PJRT_Buffer_Type_TOKEN, &[]), (XLA_FFI_DataType_TOKEN, vec![], None));
+    let (_, bad_kind) = ask!(TopologyDescription_MakeCanonicalShapeForMemorySpace(
+        PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args {
+            topology: topo,
+            memory_space_kind_id: 99,
+            element_type: Element::F32.code(),
+        }
+    ));
+    assert_eq!(bad_kind.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: topo }));
+
+    // 3. Device_CreateAsyncTrackingEvent / Destroy + Device_PoisonExecution.
+    let desc = "step-trace";
+    let tracked = get!(Device_CreateAsyncTrackingEvent(PJRT_Device_CreateAsyncTrackingEvent_Args {
+        device: dev0,
+        description: desc.as_ptr().cast(),
+        description_size: desc.len(),
+    }))
+    .event;
+    assert!(!tracked.is_null());
+    get!(AsyncTrackingEvent_Destroy(PJRT_AsyncTrackingEvent_Destroy_Args { event: tracked }));
+
+    let msg = "aborted launch";
+    let poisoned = get!(Device_PoisonExecution(PJRT_Device_PoisonExecution_Args {
+        device: dev0,
+        launch_id: 7,
+        error_code: PJRT_Error_Code_ABORTED,
+        error_message: msg.as_ptr().cast(),
+        error_message_size: msg.len(),
+    }));
+    assert!(!poisoned.poisoned);
+    let (_, ok_poison) = ask!(Device_PoisonExecution(PJRT_Device_PoisonExecution_Args {
+        device: dev0,
+        launch_id: 7,
+        error_code: PJRT_Error_Code_OK,
+    }));
+    assert_eq!(ok_poison.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
+fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
+    let client = open();
+    let devices = get!(Client_Devices(PJRT_Client_Devices_Args { client }));
+    let dev0 = list(devices.devices, devices.num_devices)[0];
+    let mem0 = get!(Device_DefaultMemory(PJRT_Device_DefaultMemory_Args { device: dev0 })).memory;
+
+    let mlir = crate::fixtures::read("add_one.1.27.3.mixed.mlirbc");
+    let prog = bytes_mlir_program(&mlir);
+    let loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const prog })).executable;
+
+    // 1. Client_CreateErrorBuffer (full struct with binary payload + older pre-payload struct_size).
+    let err_msg = "injected error";
+    let key = "rime.test.payload";
+    let val = b"\x01\x02\x00\xff";
+    let payload = PJRT_NamedValue {
+        struct_size: size_of::<PJRT_NamedValue>(),
+        extension_start: null_mut(),
+        name: key.as_ptr().cast(),
+        name_size: key.len(),
+        type_: PJRT_NamedValue_kString,
+        value: PJRT_NamedValue_Value { string_value: val.as_ptr().cast() },
+        value_size: val.len(),
+    };
+    let dims3 = [3i64];
+    let err_buf = get!(Client_CreateErrorBuffer(PJRT_Client_CreateErrorBuffer_Args {
+        client,
+        error_code: PJRT_Error_Code_RESOURCE_EXHAUSTED,
+        error_message: err_msg.as_ptr().cast(),
+        error_message_size: err_msg.len(),
+        shape_dims: dims3.as_ptr(),
+        shape_num_dims: 1,
+        shape_element_type: Element::F32.code(),
+        memory: mem0,
+        payload: &raw const payload,
+        num_payload: 1,
+    }))
+    .buffer;
+    let ready_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: err_buf })).event;
+    assert!(get!(Event_IsReady(PJRT_Event_IsReady_Args { event: ready_ev })).is_ready);
+    // Inspect payload directly on the PJRT_Error from Event_Error.
+    let mut err_args: PJRT_Event_Error_Args = unsafe { std::mem::zeroed() };
+    err_args.struct_size = size_of::<PJRT_Event_Error_Args>();
+    err_args.event = ready_ev;
+    let raw_err = unsafe { API.0.Event_Error.unwrap()(&raw mut err_args) };
+    assert!(!raw_err.is_null());
+    let mut seen_payloads: Vec<(String, Vec<u8>)> = Vec::new();
+    unsafe extern "C" fn collect_payload(
+        k: *const c_char,
+        ks: usize,
+        v: *const c_char,
+        vs: usize,
+        user: *mut c_void,
+    ) {
+        // SAFETY: `user` points to `seen_payloads` for the duration of `Error_ForEachPayload`.
+        unsafe {
+            let out = &mut *user.cast::<Vec<(String, Vec<u8>)>>();
+            out.push((string(k, ks), list(v.cast::<u8>(), vs).to_vec()));
+        }
+    }
+    get!(Error_ForEachPayload(PJRT_Error_ForEachPayload_Args {
+        error: raw_err,
+        visitor: Some(collect_payload),
+        user_arg: (&raw mut seen_payloads).cast(),
+    }));
+    assert_eq!(seen_payloads, vec![(key.to_owned(), val.to_vec())]);
+    assert_eq!(outcome(raw_err), Err((PJRT_Error_Code_RESOURCE_EXHAUSTED, err_msg.to_owned())));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: ready_ev }));
+    assert_eq!(run_single_input(loaded, err_buf), Err((PJRT_Error_Code_RESOURCE_EXHAUSTED, err_msg.to_owned())));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: err_buf }));
+
+    // Pre-payload struct_size caller must still succeed.
+    let mut old_err_args: PJRT_Client_CreateErrorBuffer_Args = unsafe { std::mem::zeroed() };
+    old_err_args.struct_size = PJRT_Client_CreateErrorBuffer_Args::SIZE;
+    old_err_args.client = client;
+    old_err_args.error_code = PJRT_Error_Code_ABORTED;
+    old_err_args.error_message = err_msg.as_ptr().cast();
+    old_err_args.error_message_size = err_msg.len();
+    old_err_args.shape_dims = dims3.as_ptr();
+    old_err_args.shape_num_dims = 1;
+    old_err_args.shape_element_type = Element::F32.code();
+    old_err_args.memory = mem0;
+    assert_eq!(outcome(unsafe { API.0.Client_CreateErrorBuffer.unwrap()(&raw mut old_err_args) }), Ok(()));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: old_err_args.buffer }));
+
+    // 2. Client_CreateAliasBuffer + Client_FulfillAliasBuffer (live, chained, error, self-cycle, drop-before-fulfill).
+    let make_alias = || {
+        get!(Client_CreateAliasBuffer(PJRT_Client_CreateAliasBuffer_Args {
+            client,
+            memory: mem0,
+            shape_dims: dims3.as_ptr(),
+            shape_num_dims: 1,
+            shape_element_type: Element::F32.code(),
+        }))
+    };
+    let alias1 = make_alias();
+    let ev_a1 = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: alias1.alias_buffer })).event;
+    assert!(!get!(Event_IsReady(PJRT_Event_IsReady_Args { event: ev_a1 })).is_ready);
+    let alias_chain = make_alias();
+    get!(Client_FulfillAliasBuffer(PJRT_Client_FulfillAliasBuffer_Args {
+        client,
+        buffer: alias1.alias_buffer,
+        status_code: PJRT_Error_Code_OK,
+        fulfill_alias_buffer_cb: alias_chain.fulfill_alias_buffer_cb,
+    }));
+    let real1 = buffer(client, &[4.0, 5.0, 6.0], &[3], &[]);
+    get!(Client_FulfillAliasBuffer(PJRT_Client_FulfillAliasBuffer_Args {
+        client,
+        buffer: real1,
+        status_code: PJRT_Error_Code_OK,
+        fulfill_alias_buffer_cb: alias1.fulfill_alias_buffer_cb,
+    }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: real1 }));
+    get!(Event_Await(PJRT_Event_Await_Args { event: ev_a1 }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: ev_a1 }));
+    assert_eq!(values(alias1.alias_buffer), vec![4.0, 5.0, 6.0]);
+    assert_eq!(run_single_input(loaded, alias_chain.alias_buffer), Ok(vec![5.0, 6.0, 7.0]));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: alias1.alias_buffer }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: alias_chain.alias_buffer }));
+
+    // Self-cycle rejected cleanly, and fulfilling an already-destroyed alias does not UAF.
+    let alias_self = make_alias();
+    let (_, cyc) = ask!(Client_FulfillAliasBuffer(PJRT_Client_FulfillAliasBuffer_Args {
+        client,
+        buffer: alias_self.alias_buffer,
+        status_code: PJRT_Error_Code_OK,
+        fulfill_alias_buffer_cb: alias_self.fulfill_alias_buffer_cb,
+    }));
+    assert_eq!(cyc.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: alias_self.alias_buffer }));
+
+    let alias_dropped = make_alias();
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: alias_dropped.alias_buffer }));
+    get!(Client_FulfillAliasBuffer(PJRT_Client_FulfillAliasBuffer_Args {
+        client,
+        status_code: PJRT_Error_Code_ABORTED,
+        error_message: err_msg.as_ptr().cast(),
+        error_message_size: err_msg.len(),
+        fulfill_alias_buffer_cb: alias_dropped.fulfill_alias_buffer_cb,
+    }));
+
+    // 3. Buffer_DonateWithControlDependency (happy path + error propagation).
+    let fire_dep = |donated: &PJRT_Buffer_DonateWithControlDependency_Args, code: c_int| {
+        let mut cb = PJRT_Buffer_DonateWithControlDependency_Callback_Args {
+            struct_size: size_of::<PJRT_Buffer_DonateWithControlDependency_Callback_Args>(),
+            callback_data: donated.callback_data,
+            error_code: code,
+            error_message: if code == PJRT_Error_Code_OK { null() } else { err_msg.as_ptr().cast() },
+            error_message_size: if code == PJRT_Error_Code_OK { 0 } else { err_msg.len() },
+        };
+        unsafe { donated.dependency_ready_callback.unwrap()(&raw mut cb) };
+    };
+    let src_dep = buffer(client, &[10.0, 20.0, 30.0], &[3], &[]);
+    let donated = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
+        buffer: src_dep,
+    }));
+    assert!(get!(Buffer_IsDeleted(PJRT_Buffer_IsDeleted_Args { buffer: src_dep })).is_deleted);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: src_dep }));
+    let dep_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: donated.out_buffer })).event;
+    assert!(!get!(Event_IsReady(PJRT_Event_IsReady_Args { event: dep_ev })).is_ready);
+    fire_dep(&donated, PJRT_Error_Code_OK);
+    get!(Event_Await(PJRT_Event_Await_Args { event: dep_ev }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: dep_ev }));
+    assert_eq!(run_single_input(loaded, donated.out_buffer), Ok(vec![11.0, 21.0, 31.0]));
+
+    let err_dep_src = buffer(client, &[1.0, 2.0, 3.0], &[3], &[]);
+    let donated_err = get!(Buffer_DonateWithControlDependency(PJRT_Buffer_DonateWithControlDependency_Args {
+        buffer: err_dep_src,
+    }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: err_dep_src }));
+    fire_dep(&donated_err, PJRT_Error_Code_CANCELLED);
+    let dep_err_ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: donated_err.out_buffer })).event;
+    let (_, dep_err_res) = ask!(Event_Await(PJRT_Event_Await_Args { event: dep_err_ev }));
+    assert_eq!(dep_err_res.unwrap_err().0, PJRT_Error_Code_CANCELLED);
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: dep_err_ev }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: donated_err.out_buffer }));
+
+    // 4. Buffer_CopyRawToHostFuture: survives deletion of source buffer before callback fires + 0-byte + error callback.
+    let raw_fut = get!(Buffer_CopyRawToHostFuture(PJRT_Buffer_CopyRawToHostFuture_Args {
+        buffer: donated.out_buffer,
+        offset: 4,
+        transfer_size: 8,
+    }));
+    let zero_fut = get!(Buffer_CopyRawToHostFuture(PJRT_Buffer_CopyRawToHostFuture_Args {
+        buffer: donated.out_buffer,
+        offset: 0,
+        transfer_size: 0,
+    }));
+    let err_fut = get!(Buffer_CopyRawToHostFuture(PJRT_Buffer_CopyRawToHostFuture_Args {
+        buffer: donated.out_buffer,
+        offset: 0,
+        transfer_size: 4,
+    }));
+    get!(Buffer_Delete(PJRT_Buffer_Delete_Args { buffer: donated.out_buffer }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: donated.out_buffer }));
+    let finish_raw = |fut: PJRT_Buffer_CopyRawToHostFuture_Args, code: c_int, dst: *mut c_void| {
+        let mut cb = PJRT_Buffer_CopyRawToHostFuture_Callback_Args {
+            struct_size: size_of::<PJRT_Buffer_CopyRawToHostFuture_Callback_Args>(),
+            callback_data: fut.callback_data,
+            error_code: code,
+            error_message: if code == PJRT_Error_Code_OK { null() } else { err_msg.as_ptr().cast() },
+            error_message_size: if code == PJRT_Error_Code_OK { 0 } else { err_msg.len() },
+            dst,
+        };
+        unsafe { fut.future_ready_callback.unwrap()(&raw mut cb) };
+        let (_, wait_res) = ask!(Event_Await(PJRT_Event_Await_Args { event: fut.event }));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: fut.event }));
+        wait_res
+    };
+    let mut dst_slice = [0f32; 2];
+    assert_eq!(finish_raw(raw_fut, PJRT_Error_Code_OK, dst_slice.as_mut_ptr().cast()), Ok(()));
+    assert_eq!(dst_slice, [20.0, 30.0]);
+    assert_eq!(finish_raw(zero_fut, PJRT_Error_Code_OK, null_mut()), Ok(()));
+    assert_eq!(finish_raw(err_fut, PJRT_Error_Code_DEADLINE_EXCEEDED, null_mut()).unwrap_err().0, PJRT_Error_Code_DEADLINE_EXCEEDED);
+
+    // 5. AsyncHostToDeviceTransferManager: single-shot, multi-chunk, strided TransferLiteral, SetBufferError, incomplete Destroy.
+    let dims4 = [4i64];
+    let dims23 = [2i64, 3];
+    let dims2 = [2i64];
+    let make_spec = |dims: &[i64]| PJRT_ShapeSpec {
+        struct_size: size_of::<PJRT_ShapeSpec>(),
+        extension_start: null_mut(),
+        dims: dims.as_ptr(),
+        num_dims: dims.len(),
+        element_type: Element::F32.code(),
+    };
+    let mut specs = [make_spec(&dims3), make_spec(&dims4), make_spec(&dims23), make_spec(&dims2), make_spec(&dims2)];
+    let mgr = get!(Client_CreateBuffersForAsyncHostToDevice(
+        PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+            client,
+            shape_specs: specs.as_mut_ptr(),
+            num_shape_specs: specs.len(),
+            memory: mem0,
+        }
+    ))
+    .transfer_manager;
+    assert_eq!(
+        get!(AsyncHostToDeviceTransferManager_Device(PJRT_AsyncHostToDeviceTransferManager_Device_Args {
+            transfer_manager: mgr,
+        }))
+        .device_out,
+        dev0
+    );
+    assert_eq!(
+        get!(AsyncHostToDeviceTransferManager_BufferCount(
+            PJRT_AsyncHostToDeviceTransferManager_BufferCount_Args { transfer_manager: mgr }
+        ))
+        .buffer_count,
+        5
+    );
+    assert_eq!(
+        get!(AsyncHostToDeviceTransferManager_BufferSize(
+            PJRT_AsyncHostToDeviceTransferManager_BufferSize_Args { transfer_manager: mgr, buffer_index: 2 }
+        ))
+        .buffer_size,
+        24
+    );
+    get!(AsyncHostToDeviceTransferManager_AddMetadata(
+        PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args {
+            transfer_manager: mgr,
+            transfer_metadata: &raw const payload,
+            num_metadata: 1,
+        }
+    ));
+    let bufs: Vec<*mut PJRT_Buffer> = (0..5)
+        .map(|i| {
+            get!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+                PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args {
+                    transfer_manager: mgr,
+                    buffer_index: i,
+                }
+            ))
+            .buffer_out
+        })
+        .collect();
+    // Second retrieve on same slot fails with FailedPrecondition.
+    let (_, dup_ret) = ask!(AsyncHostToDeviceTransferManager_RetrieveBuffer(
+        PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer_Args { transfer_manager: mgr, buffer_index: 0 }
+    ));
+    assert_eq!(dup_ret.unwrap_err().0, PJRT_Error_Code_FAILED_PRECONDITION);
+
+    let send_chunk = |idx: c_int, data: &[f32], offset: i64, is_last: bool| {
+        let td = get!(AsyncHostToDeviceTransferManager_TransferData(
+            PJRT_AsyncHostToDeviceTransferManager_TransferData_Args {
+                transfer_manager: mgr,
+                buffer_index: idx,
+                data: data.as_ptr().cast(),
+                offset,
+                transfer_size: size_of_val(data) as i64,
+                is_last_transfer: is_last,
+            }
+        ));
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: td.done_with_h2d_transfer }));
+    };
+    send_chunk(0, &[7.0, 8.0, 9.0], 0, true);
+    send_chunk(1, &[1.0, 2.0], 0, false);
+    send_chunk(1, &[3.0, 4.0], 8, true);
+
+    // Buffer 2: TransferLiteral with column-major [2, 3] layout (`minor_to_major = [0, 1]`).
+    let col_major = [1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0];
+    let m2m = [0i64, 1];
+    let mut col_layout = PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+                extension_start: null_mut(),
+                minor_to_major: m2m.as_ptr(),
+                minor_to_major_size: m2m.len(),
+                tile_dims: null(),
+                tile_dim_sizes: null(),
+                num_tiles: 0,
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+    };
+    let tl2 = get!(AsyncHostToDeviceTransferManager_TransferLiteral(
+        PJRT_AsyncHostToDeviceTransferManager_TransferLiteral_Args {
+            transfer_manager: mgr,
+            buffer_index: 2,
+            data: col_major.as_ptr().cast(),
+            shape_dims: dims23.as_ptr(),
+            shape_num_dims: 2,
+            shape_element_type: Element::F32.code(),
+            shape_layout: &raw mut col_layout,
+        }
+    ));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: tl2.done_with_h2d_transfer }));
+
+    // Buffer 3: SetBufferError.
+    get!(AsyncHostToDeviceTransferManager_SetBufferError(
+        PJRT_AsyncHostToDeviceTransferManager_SetBufferError_Args {
+            transfer_manager: mgr,
+            buffer_index: 3,
+            error_code: PJRT_Error_Code_DATA_LOSS,
+            error_message: err_msg.as_ptr().cast(),
+            error_message_size: err_msg.len(),
+        }
+    ));
+
+    // Buffer 4 left incomplete when manager is destroyed -> auto-cancels with CANCELLED.
+    get!(AsyncHostToDeviceTransferManager_Destroy(
+        PJRT_AsyncHostToDeviceTransferManager_Destroy_Args { transfer_manager: mgr }
+    ));
+
+    assert_eq!(run_single_input(loaded, bufs[0]), Ok(vec![8.0, 9.0, 10.0]));
+    assert_eq!(values(bufs[1]), vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(values(bufs[2]), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    for (buf, want_code) in [(bufs[3], PJRT_Error_Code_DATA_LOSS), (bufs[4], PJRT_Error_Code_CANCELLED)] {
+        let ev = get!(Buffer_ReadyEvent(PJRT_Buffer_ReadyEvent_Args { buffer: buf })).event;
+        let (_, res) = ask!(Event_Await(PJRT_Event_Await_Args { event: ev }));
+        assert_eq!(res.unwrap_err().0, want_code);
+        get!(Event_Destroy(PJRT_Event_Destroy_Args { event: ev }));
+    }
+    for buf in bufs {
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: buf }));
+    }
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}

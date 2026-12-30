@@ -7,7 +7,7 @@ use crate::compile::{Compiled, Target, compile, fit};
 use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
 use crate::options::Options;
 use crate::program::{Program, Shape, Space};
-use crate::{Element, Error, serial};
+use crate::{Code, Element, Error, serial};
 
 /// What runs compiled programs.
 pub trait Backend: Send + Sync {
@@ -377,7 +377,7 @@ impl Client {
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
         let (compiled, devices) = compile_assigned(self.backend.target(), code, options)?;
-        self.load(compiled, (code.to_vec(), options.to_vec()), devices)
+        self.load(Arc::new(compiled), (code.to_vec(), options.to_vec()), devices)
     }
 
     /// The executable that `bytes`, which [`Executable::serialize`] made, are, with nothing compiled: on the devices it
@@ -385,10 +385,36 @@ impl Client {
     /// this plugin made, or that are for another kind of device, are refused.
     pub fn deserialize(&self, bytes: &[u8], options: Option<&[u8]>) -> Result<Executable, Error> {
         let (compiled, made) = serial::read(bytes, self.backend.target().device.as_ref())?;
-        let given = options.map_or_else(|| made.options.clone(), <[u8]>::to_vec);
-        let (asked, own) = (Options::read(&given)?, Options::read(&made.options)?);
+        self.load_compiled(LoadedCompiled::Owned(compiled), made.code, made.options, made.devices, options)
+    }
+
+    /// Loads an already-compiled [`Executable`] (e.g. from offline [`Executable::compile_offline`])
+    /// onto this client, reusing its compiled plan when target, memory budget, and options match.
+    pub fn load_executable(&self, executable: &Executable, options: Option<&[u8]>) -> Result<Executable, Error> {
+        if executable.target_device != self.backend.target().device {
+            return Err(Error::invalid("executable was compiled for a different device target"));
+        }
+        self.load_compiled(
+            LoadedCompiled::Shared(Arc::clone(&executable.compiled)),
+            executable.code.clone(),
+            executable.options.clone(),
+            executable.devices.clone(),
+            options,
+        )
+    }
+
+    fn load_compiled(
+        &self,
+        compiled: LoadedCompiled,
+        made_code: Vec<u8>,
+        made_options: Vec<u8>,
+        made_devices: Vec<i64>,
+        options: Option<&[u8]>,
+    ) -> Result<Executable, Error> {
+        let given = options.map_or_else(|| made_options.clone(), <[u8]>::to_vec);
+        let (asked, own) = (Options::read(&given)?, Options::read(&made_options)?);
         // On the devices asked for, else those it was compiled for, however it comes to be compiled.
-        let devices = if asked.devices.is_empty() { made.devices } else { asked.devices.clone() };
+        let devices = if asked.devices.is_empty() { made_devices } else { asked.devices.clone() };
         let devices = self.devices_for(asked.partitions, &devices)?;
         // Compiled under other options, or where its devices had more memory than the assigned devices have: compiled
         // again as it would be here.
@@ -396,22 +422,34 @@ impl Client {
             == (own.replicas, own.partitions, &own.inputs, &own.outputs, own.deterministic);
         let target = self.backend.target();
         let (limit, _) = target.memory_for(&devices);
-        let fits = limit.is_none_or(|most| compiled.bytes() <= most);
-        if !fits || !alike || compiled.sku != target.sku() || !target.same_routes(&compiled.steps, &devices) {
+        let fits = limit.is_none_or(|most| compiled.as_ref().bytes() <= most);
+        if !fits || !alike || compiled.as_ref().sku != target.sku() || !target.same_routes(&compiled.as_ref().steps, &devices) {
             let options = Options { devices: devices.clone(), ..asked };
-            let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
-            return self.load(compiled, (made.code, given), devices);
+            let recompiled = compile(Program::read(&made_code)?, &options, self.backend.target())?;
+            return self.load(Arc::new(recompiled), (made_code, given), devices);
         }
-        fit(&compiled.program, &asked)?;
-        let mut compiled = compiled;
-        if self.cluster.is_some() {
+        fit(&compiled.as_ref().program, &asked)?;
+        let compiled = if self.cluster.is_some() {
             // The binary may have come from another device order, or
             // even a topology with other links that it never used.
             let options = Options { devices: devices.clone(), ..asked };
-            let digest = crate::fingerprint::fingerprint(&Program::read(&made.code)?, &options, target);
-            compiled.fingerprint = rime_canon::framing::to_hex(&digest);
-        }
-        self.load(compiled, (made.code, given), devices)
+            let digest = crate::fingerprint::fingerprint(&Program::read(&made_code)?, &options, target);
+            let fp = rime_canon::framing::to_hex(&digest);
+            match compiled {
+                LoadedCompiled::Owned(mut owned) => {
+                    owned.fingerprint = fp;
+                    Arc::new(owned)
+                }
+                LoadedCompiled::Shared(shared) if shared.fingerprint == fp => shared,
+                LoadedCompiled::Shared(_) => {
+                    let recompiled = compile(Program::read(&made_code)?, &options, self.backend.target())?;
+                    Arc::new(recompiled)
+                }
+            }
+        } else {
+            compiled.into_arc()
+        };
+        self.load(compiled, (made_code, given), devices)
     }
 
     /// The devices that a program for `count` runs on: those `asked` for, or the first `count`.
@@ -420,8 +458,7 @@ impl Client {
     }
 
     /// `compiled`, made of `code` under `options`, ready to run on `devices`.
-    fn load(&self, compiled: Compiled, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
-        let compiled = Arc::new(compiled);
+    fn load(&self, compiled: Arc<Compiled>, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
         let participating = self.cluster.as_ref().filter(|_| compiled.communicates());
         let team = Team::new(&devices, &self.backend.target().topology, participating, &compiled.fingerprint)?;
         let local = team.local_devices().collect();
@@ -454,6 +491,39 @@ impl Client {
         Ok(Buffer::new(&self.backend, shape, (device, space), memory, Event::over(Ok(()))))
     }
 
+    /// A tensor in `device`'s memory `space` carrying a failed readiness future without allocating memory.
+    pub fn error_buffer(&self, device: i64, space: Space, shape: Shape, error: Error) -> Buffer {
+        Buffer::error(&self.backend, shape, (device, space), error)
+    }
+
+    /// Creates a placeholder alias buffer fulfilled asynchronously via the returned [`AliasFulfill`].
+    pub fn create_alias_buffer(&self, device: i64, space: Space, shape: Shape) -> (Buffer, AliasFulfill) {
+        let slot = Arc::new(AliasSlot::default());
+        let buf = Buffer {
+            backend: Arc::clone(&self.backend),
+            shape: shape.clone(),
+            device,
+            space,
+            memory: RwLock::new(Some(Backing::Alias(Arc::clone(&slot)))),
+            ready: slot.ready.clone(),
+            holds: Arc::default(),
+        };
+        let fulfill = AliasFulfill { slot, backend: Arc::clone(&self.backend), shape, device, space, done: false };
+        (buf, fulfill)
+    }
+
+    /// Creates a streaming async host-to-device transfer manager for `shapes` on `(device, space)`.
+    pub fn create_async_h2d_manager(&self, device: i64, space: Space, shapes: Vec<Shape>) -> AsyncH2DManager {
+        let slots = shapes
+            .into_iter()
+            .map(|shape| {
+                let (buffer, fulfill) = self.create_alias_buffer(device, space, shape.clone());
+                Mutex::new(TransferSlot { shape, staging: None, buffer: Some(buffer), fulfill: Some(fulfill) })
+            })
+            .collect();
+        AsyncH2DManager { backend: Arc::clone(&self.backend), device, space, slots }
+    }
+
     /// A tensor of `shape` in `device`'s memory `space` from `address` on, by rows, which another owns: see
     /// [`Backend::view`].
     pub fn view(
@@ -468,6 +538,414 @@ impl Client {
     }
 }
 
+enum LoadedCompiled {
+    Owned(Compiled),
+    Shared(Arc<Compiled>),
+}
+
+impl LoadedCompiled {
+    fn as_ref(&self) -> &Compiled {
+        match self {
+            Self::Owned(c) => c,
+            Self::Shared(c) => c,
+        }
+    }
+
+    fn into_arc(self) -> Arc<Compiled> {
+        match self {
+            Self::Owned(c) => Arc::new(c),
+            Self::Shared(c) => c,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Backing {
+    Live(Arc<dyn Memory>),
+    Error(Error),
+    Alias(Arc<AliasSlot>),
+}
+
+#[derive(Default)]
+struct AliasSlot {
+    resolved: Mutex<Option<Result<(Arc<dyn Memory>, Option<Arc<Mutex<Holds>>>), Error>>>,
+    ready: Event,
+}
+
+impl AliasSlot {
+    fn set_error(&self, err: Error) {
+        let mut slot = lock(&self.resolved);
+        if slot.is_none() {
+            *slot = Some(Err(err.clone()));
+            drop(slot);
+            self.ready.set(Err(err));
+        }
+    }
+
+    fn set_live(&self, memory: Arc<dyn Memory>, source_holds: Option<Arc<Mutex<Holds>>>, source_ready: Event) {
+        let mut slot = lock(&self.resolved);
+        if slot.is_none() {
+            *slot = Some(Ok((memory, source_holds)));
+            let ready = self.ready.clone();
+            drop(slot);
+            source_ready.on_over(move |res| {
+                ready.set(res);
+            });
+        }
+    }
+
+    fn resolved(&self) -> Result<(Arc<dyn Memory>, Option<Arc<Mutex<Holds>>>), Error> {
+        match lock(&self.resolved).as_ref() {
+            Some(Ok((mem, holds))) => Ok((Arc::clone(mem), holds.as_ref().map(Arc::clone))),
+            Some(Err(err)) => Err(err.clone()),
+            None => Err(Error::precondition("alias buffer has not been fulfilled yet")),
+        }
+    }
+
+    fn resolved_memory(&self) -> Result<Arc<dyn Memory>, Error> {
+        self.resolved().map(|(mem, _)| mem)
+    }
+}
+
+/// One-shot callback handle fulfilling an alias [`Buffer`] with a live buffer or error.
+pub struct AliasFulfill {
+    slot: Arc<AliasSlot>,
+    backend: Arc<dyn Backend>,
+    shape: Shape,
+    device: i64,
+    space: Space,
+    done: bool,
+}
+
+impl AliasFulfill {
+    pub fn is_of(&self, client: &Client) -> bool {
+        same(&self.backend, &client.backend)
+    }
+
+    pub fn fulfill_buffer(mut self, source: &Buffer) -> Result<(), Error> {
+        self.done = true;
+        if !same(&source.backend, &self.backend) {
+            let err = Error::invalid("alias fulfillment buffer belongs to another client");
+            self.slot.set_error(err.clone());
+            return Err(err);
+        }
+        if source.device != self.device || source.space != self.space || source.shape != self.shape {
+            let err = Error::invalid(format!(
+                "alias fulfillment buffer ({:?} on device {} {}) does not match alias ({:?} on device {} {})",
+                source.shape, source.device, source.space.name(), self.shape, self.device, self.space.name(),
+            ));
+            self.slot.set_error(err.clone());
+            return Err(err);
+        }
+        let guard = source.memory.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(backing) = guard.as_ref().cloned() else {
+            let err = deleted();
+            self.slot.set_error(err.clone());
+            return Err(err);
+        };
+        let source_ready = source.ready.clone();
+        let source_holds = Arc::clone(&source.holds);
+        drop(guard);
+        match backing {
+            Backing::Live(mem) => self.slot.set_live(mem, Some(source_holds), source_ready),
+            Backing::Error(err) => self.slot.set_error(err),
+            Backing::Alias(other) => {
+                if Arc::ptr_eq(&self.slot, &other) {
+                    let err = Error::invalid("cannot fulfill an alias buffer with itself");
+                    self.slot.set_error(err.clone());
+                    return Err(err);
+                }
+                let target = Arc::clone(&self.slot);
+                source_ready.on_over(move |res| match res {
+                    Ok(()) => match other.resolved() {
+                        Ok((mem, holds)) => target.set_live(mem, holds.or(Some(source_holds)), Event::over(Ok(()))),
+                        Err(err) => target.set_error(err),
+                    },
+                    Err(err) => target.set_error(err),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fulfill_error(mut self, error: Error) {
+        self.done = true;
+        self.slot.set_error(error);
+    }
+
+    fn fulfill_raw(mut self, memory: Arc<dyn Memory>, ready: Event) {
+        self.done = true;
+        self.slot.set_live(memory, None, ready);
+    }
+}
+
+impl Drop for AliasFulfill {
+    fn drop(&mut self) {
+        if !self.done {
+            self.slot.set_error(Error::with_code(
+                Code::Cancelled,
+                "alias buffer callback dropped before fulfillment",
+            ));
+        }
+    }
+}
+
+/// One-shot callback handle completing a [`Buffer::donate_with_control_dependency`] transfer.
+pub struct ControlDependency {
+    source_ready: Event,
+    out_ready: Event,
+    done: bool,
+}
+
+impl ControlDependency {
+    pub fn complete(mut self, outcome: Result<(), Error>) {
+        self.done = true;
+        match outcome {
+            Ok(()) => {
+                let out_ready = self.out_ready.clone();
+                self.source_ready.on_over(move |res| {
+                    out_ready.set(res);
+                });
+            }
+            Err(err) => {
+                self.out_ready.set(Err(err));
+            }
+        }
+    }
+}
+
+impl Drop for ControlDependency {
+    fn drop(&mut self) {
+        if !self.done {
+            self.out_ready.set(Err(Error::with_code(
+                Code::Cancelled,
+                "control dependency callback dropped before completion",
+            )));
+        }
+    }
+}
+
+/// One-shot callback handle completing a [`Buffer::copy_raw_future`] host copy once `dst` is ready.
+pub struct CopyRawFuture {
+    backing: Backing,
+    ready: Event,
+    at: usize,
+    len: usize,
+    done: Event,
+    lease: Option<Reading>,
+    finished: bool,
+}
+
+impl CopyRawFuture {
+    pub fn transfer_size(&self) -> usize {
+        self.len
+    }
+
+    pub fn complete(mut self, result: Result<Then, Error>) {
+        self.finished = true;
+        let lease = self.lease.take();
+        match result {
+            Err(err) => {
+                drop(lease);
+                self.done.set(Err(err));
+            }
+            Ok(then) => match &self.backing {
+                Backing::Error(err) => {
+                    drop(lease);
+                    self.done.set(Err(err.clone()));
+                }
+                Backing::Live(mem) => {
+                    let ev = match mem.start_read(self.at, self.len, &self.ready) {
+                        Ok(pending) => pending(then),
+                        Err(err) => Event::over(Err(err)),
+                    };
+                    let done = self.done.clone();
+                    ev.on_over(move |res| {
+                        drop(lease);
+                        done.set(res);
+                    });
+                }
+                Backing::Alias(slot) => {
+                    let ev = alias_read_then(Arc::clone(slot), self.ready.clone(), self.at, self.len, then, lease);
+                    let done = self.done.clone();
+                    ev.on_over(move |res| {
+                        done.set(res);
+                    });
+                }
+            },
+        }
+    }
+}
+
+impl Drop for CopyRawFuture {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.lease.take());
+            self.done.set(Err(Error::with_code(
+                Code::Cancelled,
+                "raw host copy future dropped before completion",
+            )));
+        }
+    }
+}
+
+struct TransferSlot {
+    shape: Shape,
+    staging: Option<Vec<u8>>,
+    buffer: Option<Buffer>,
+    fulfill: Option<AliasFulfill>,
+}
+
+/// Streaming host-to-device transfer manager backing `PJRT_AsyncHostToDeviceTransferManager`.
+pub struct AsyncH2DManager {
+    backend: Arc<dyn Backend>,
+    device: i64,
+    space: Space,
+    slots: Vec<Mutex<TransferSlot>>,
+}
+
+impl AsyncH2DManager {
+    pub fn buffer_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn slot(&self, index: usize) -> Result<&Mutex<TransferSlot>, Error> {
+        self.slots.get(index).ok_or_else(|| {
+            Error::invalid(format!("buffer index {index} out of range for {} buffers", self.slots.len()))
+        })
+    }
+
+    pub fn buffer_size(&self, index: usize) -> Result<usize, Error> {
+        Ok(lock(self.slot(index)?).shape.bytes())
+    }
+
+    pub fn retrieve_buffer(&self, index: usize) -> Result<Buffer, Error> {
+        lock(self.slot(index)?)
+            .buffer
+            .take()
+            .ok_or_else(|| Error::precondition(format!("buffer {index} was already retrieved")))
+    }
+
+    pub fn transfer_data(&self, index: usize, offset: usize, bytes: &[u8], is_last: bool) -> Result<Event, Error> {
+        let mut slot = lock(self.slot(index)?);
+        if slot.fulfill.is_none() {
+            return Err(Error::precondition(format!("transfer for buffer {index} already finished")));
+        }
+        let total = slot.shape.bytes();
+        let end = offset.checked_add(bytes.len()).filter(|&end| end <= total).ok_or_else(|| {
+            Error::invalid(format!("{} bytes at offset {offset} exceed buffer size {total}", bytes.len()))
+        })?;
+        // Single-shot full transfer fast path: skip intermediate host staging buffer.
+        if is_last && slot.staging.is_none() && offset == 0 && end == total {
+            let fulfill = slot.fulfill.take().expect("checked above");
+            drop(slot);
+            return self.upload_and_fulfill(fulfill, bytes);
+        }
+        let staging = match slot.staging.as_mut() {
+            Some(buf) => buf,
+            None => slot.staging.insert(crate::eval::zeroed(total)?),
+        };
+        staging[offset..end].copy_from_slice(bytes);
+        if !is_last {
+            return Ok(Event::over(Ok(())));
+        }
+        let full = slot.staging.take().expect("staging allocated");
+        let fulfill = slot.fulfill.take().expect("checked above");
+        drop(slot);
+        self.upload_and_fulfill(fulfill, &full)
+    }
+
+    pub fn transfer_literal(&self, index: usize, shape: &Shape, bytes: &[u8]) -> Result<Event, Error> {
+        let mut slot = lock(self.slot(index)?);
+        if slot.fulfill.is_none() {
+            return Err(Error::precondition(format!("transfer for buffer {index} already finished")));
+        }
+        if slot.shape != *shape {
+            return Err(Error::invalid(format!(
+                "literal shape {:?} does not match expected buffer shape {:?}",
+                shape, slot.shape
+            )));
+        }
+        if bytes.len() != shape.bytes() {
+            return Err(Error::invalid(format!(
+                "{} literal bytes do not match buffer size {}",
+                bytes.len(),
+                shape.bytes()
+            )));
+        }
+        slot.staging = None;
+        let fulfill = slot.fulfill.take().expect("checked above");
+        drop(slot);
+        self.upload_and_fulfill(fulfill, bytes)
+    }
+
+    pub fn set_buffer_error(&self, index: usize, error: Error) -> Result<(), Error> {
+        let mut slot = lock(self.slot(index)?);
+        slot.staging = None;
+        let fulfill = slot
+            .fulfill
+            .take()
+            .ok_or_else(|| Error::precondition(format!("transfer for buffer {index} already finished")))?;
+        drop(slot);
+        fulfill.fulfill_error(error);
+        Ok(())
+    }
+
+    fn upload_and_fulfill(&self, fulfill: AliasFulfill, bytes: &[u8]) -> Result<Event, Error> {
+        match self.backend.allocate_from_host(self.device, self.space, bytes) {
+            Ok((memory, ready)) => {
+                fulfill.fulfill_raw(memory, ready);
+                // `bytes` was synchronously copied into the backend's upload buffer/device.
+                Ok(Event::over(Ok(())))
+            }
+            Err(err) => {
+                fulfill.fulfill_error(err.clone());
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Schedules a read against an [`AliasSlot`] once `ready` (covering both alias fulfillment and any
+/// control dependency) completes, holding `lease` until the read finishes.
+fn alias_read_then(
+    slot: Arc<AliasSlot>,
+    ready: Event,
+    at: usize,
+    len: usize,
+    then: Then,
+    lease: Option<Reading>,
+) -> Event {
+    let out = Event::default();
+    let out_done = out.clone();
+    ready.on_over(move |res| match res {
+        Err(err) => {
+            drop(lease);
+            out_done.set(Err(err));
+        }
+        Ok(()) => match slot.resolved_memory() {
+            Err(err) => {
+                drop(lease);
+                out_done.set(Err(err));
+            }
+            Ok(mem) => match mem.start_read(at, len, &Event::over(Ok(()))) {
+                Ok(pending) => {
+                    let ev = pending(then);
+                    ev.on_over(move |r| {
+                        drop(lease);
+                        out_done.set(r);
+                    });
+                }
+                Err(err) => {
+                    drop(lease);
+                    out_done.set(Err(err));
+                }
+            },
+        },
+    });
+    out
+}
+
 /// A tensor on a device.
 pub struct Buffer {
     backend: Arc<dyn Backend>,
@@ -476,7 +954,7 @@ pub struct Buffer {
     /// Which of the device's memories it is in.
     space: Space,
     /// `None` once it was deleted, or a program took it over, neither of which happens while someone reads this.
-    memory: RwLock<Option<Arc<dyn Memory>>>,
+    memory: RwLock<Option<Backing>>,
     ready: Event,
     /// Shared across zero-copy [`Buffer::bitcast`] handoffs so active callback reader leases
     /// survive handle donation and trigger private copies instead of mutating live reads.
@@ -493,6 +971,13 @@ struct Holds {
 }
 
 struct Reading(Arc<Mutex<Holds>>);
+
+impl Reading {
+    fn acquire(holds: &Arc<Mutex<Holds>>) -> Self {
+        lock(holds).readers += 1;
+        Self(Arc::clone(holds))
+    }
+}
 
 impl Drop for Reading {
     fn drop(&mut self) {
@@ -512,19 +997,44 @@ impl Buffer {
         memory: Arc<dyn Memory>,
         ready: Event,
     ) -> Self {
-        Self::with_holds(backend, shape, (device, space), memory, ready, Arc::default())
+        Self::with_backing(backend, shape, (device, space), Backing::Live(memory), ready, Arc::default())
     }
 
-    fn with_holds(
+    fn error(
         backend: &Arc<dyn Backend>,
         shape: Shape,
         (device, space): (i64, Space),
-        memory: Arc<dyn Memory>,
+        error: Error,
+    ) -> Self {
+        let ready = Event::over(Err(error.clone()));
+        Self::with_backing(backend, shape, (device, space), Backing::Error(error), ready, Arc::default())
+    }
+
+    fn with_backing(
+        backend: &Arc<dyn Backend>,
+        shape: Shape,
+        (device, space): (i64, Space),
+        backing: Backing,
         ready: Event,
         holds: Arc<Mutex<Holds>>,
     ) -> Self {
-        let memory = RwLock::new(Some(memory));
+        let memory = RwLock::new(Some(backing));
         Self { backend: Arc::clone(backend), shape, device, space, memory, ready, holds }
+    }
+
+    fn resolve_live(&self) -> Result<Arc<dyn Memory>, Error> {
+        let backing = {
+            let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+            guard.as_ref().ok_or_else(deleted)?.clone()
+        };
+        match backing {
+            Backing::Live(mem) => Ok(mem),
+            Backing::Error(err) => Err(err),
+            Backing::Alias(slot) => {
+                slot.ready.wait()?;
+                slot.resolved_memory()
+            }
+        }
     }
 
     fn holding(backend: &Arc<dyn Backend>, (device, space): (i64, Space), shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
@@ -560,15 +1070,17 @@ impl Buffer {
 
     /// Where its elements start in its device's memory, for a caller that reaches them there itself.
     pub fn address(&self) -> Result<u64, Error> {
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(memory.as_ref().ok_or_else(deleted)?.address())
+        Ok(self.resolve_live()?.address())
     }
 
     /// Something outside holds a reference to its memory, which lives until it lets go of it
     /// ([`Self::let_go`]).
     pub fn hold(&self) -> Result<(), Error> {
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        let memory = Arc::clone(memory.as_ref().ok_or_else(deleted)?);
+        let memory = self.resolve_live()?;
+        let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            return Err(deleted());
+        }
         lock(&self.holds).external.push(memory);
         Ok(())
     }
@@ -595,8 +1107,7 @@ impl Buffer {
             return Err(Error::invalid(format!("{} bytes from byte {at} of a buffer of {all}", into.len())));
         }
         self.ready().wait()?;
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        memory.as_ref().ok_or_else(deleted)?.read(at, into)
+        self.resolve_live()?.read(at, into)
     }
 
     /// Gives `then` its `len` bytes from `at` on, in row-major order, once they are there, without waiting for that here:
@@ -606,19 +1117,73 @@ impl Buffer {
         if at.checked_add(len).is_none_or(|end| end > all) {
             return Err(Error::invalid(format!("{len} bytes from byte {at} of a buffer of {all}")));
         }
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        let pending = memory.as_ref().ok_or_else(deleted)?.start_read(at, len, &self.ready)?;
-        drop(memory);
-        Ok(pending(then))
+        let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_ref().ok_or_else(deleted)? {
+            Backing::Live(memory) => {
+                let pending = memory.start_read(at, len, &self.ready)?;
+                drop(guard);
+                Ok(pending(then))
+            }
+            Backing::Error(err) => {
+                let err = err.clone();
+                drop(guard);
+                Ok(Event::over(Err(err)))
+            }
+            Backing::Alias(slot) => {
+                let slot = Arc::clone(slot);
+                let ready = self.ready.clone();
+                let lease = Reading::acquire(&self.holds);
+                drop(guard);
+                Ok(alias_read_then(slot, ready, at, len, then, Some(lease)))
+            }
+        }
+    }
+
+    /// Prepares a deferred raw host copy of `[at..at + len)` whose destination arrives later via
+    /// [`CopyRawFuture::complete`], holding a reader lease across donation/deletion until done.
+    pub fn copy_raw_future(&self, at: usize, len: usize) -> Result<(Event, CopyRawFuture), Error> {
+        let all = self.shape.bytes();
+        if at.checked_add(len).is_none_or(|end| end > all) {
+            return Err(Error::invalid(format!("{len} bytes from byte {at} of a buffer of {all}")));
+        }
+        let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        let backing = guard.as_ref().ok_or_else(deleted)?.clone();
+        let lease = Reading::acquire(&self.holds);
+        let ready = self.ready.clone();
+        drop(guard);
+        let done = Event::default();
+        let future = CopyRawFuture {
+            backing,
+            ready,
+            at,
+            len,
+            done: done.clone(),
+            lease: Some(lease),
+            finished: false,
+        };
+        Ok((done, future))
     }
 
     /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
     /// or its own, as a copy apart from it (JAX's `device_put(..., may_alias=False)`).
     pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
-        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        let memory = memory.as_ref().ok_or_else(deleted)?;
-        let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready)?;
-        Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
+        let backing = {
+            let guard = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+            guard.as_ref().ok_or_else(deleted)?.clone()
+        };
+        match backing {
+            Backing::Error(err) => Ok(Self::error(&self.backend, self.shape.clone(), (device, space), err)),
+            Backing::Live(memory) => {
+                let (copy, ready) = self.backend.duplicate(&memory, (device, space), &self.ready)?;
+                Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
+            }
+            Backing::Alias(slot) => {
+                self.ready.wait()?;
+                let memory = slot.resolved_memory()?;
+                let (copy, ready) = self.backend.duplicate(&memory, (device, space), &Event::over(Ok(())))?;
+                Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
+            }
+        }
     }
 
     /// Metadata-only zero-copy bitcast to `shape` (exact same on-device byte size), donating this
@@ -641,7 +1206,32 @@ impl Buffer {
         let shared_holds = Arc::clone(&self.holds);
         drop(holds);
         drop(memory);
-        Ok(Self::with_holds(&self.backend, shape, (self.device, self.space), handed, self.ready.clone(), shared_holds))
+        Ok(Self::with_backing(&self.backend, shape, (self.device, self.space), handed, self.ready.clone(), shared_holds))
+    }
+
+    /// Donates this buffer into a new handle whose readiness waits on both this buffer's producer
+    /// event and an external [`ControlDependency`].
+    pub fn donate_with_control_dependency(&self) -> Result<(Self, ControlDependency), Error> {
+        let mut memory = self.memory.write().unwrap_or_else(PoisonError::into_inner);
+        let holds = lock(&self.holds);
+        if !holds.external.is_empty() {
+            return Err(Error::invalid("cannot donate a buffer while something outside holds its memory"));
+        }
+        let handed = memory.take().ok_or_else(deleted)?;
+        let shared_holds = Arc::clone(&self.holds);
+        drop(holds);
+        drop(memory);
+        let out_ready = Event::default();
+        let out_buf = Self::with_backing(
+            &self.backend,
+            self.shape.clone(),
+            (self.device, self.space),
+            handed,
+            out_ready.clone(),
+            shared_holds,
+        );
+        let dep = ControlDependency { source_ready: self.ready.clone(), out_ready, done: false };
+        Ok((out_buf, dep))
     }
 }
 
@@ -731,6 +1321,10 @@ impl Executable {
 
     pub fn code(&self) -> &[u8] {
         &self.code
+    }
+
+    pub fn options(&self) -> &[u8] {
+        &self.options
     }
 
     /// Bytes that [`Client::deserialize`] makes it of again, in another process of this build of the plugin.
@@ -845,6 +1439,20 @@ impl Executable {
                 aliases[own].is_some() && is_kept(own)
             })
             .collect();
+        // Wait for any alias-buffer arguments before taking address-ordered buffer locks so
+        // fulfillment callbacks never invert lock order.
+        for arg in args {
+            let alias = {
+                let guard = arg.memory.read().unwrap_or_else(PoisonError::into_inner);
+                match guard.as_ref() {
+                    Some(Backing::Alias(slot)) => Some(Arc::clone(slot)),
+                    _ => None,
+                }
+            };
+            if let Some(slot) = alias {
+                slot.ready.wait()?;
+            }
+        }
         // Take the handles in address order. A callback can delete or
         // donate the same handle, so keep the bytes without holding a
         // handle lock across user code.
@@ -856,35 +1464,66 @@ impl Executable {
         let (mut reading, mut taking) = (Vec::new(), Vec::new());
         let mut leases = Vec::new();
         let mut slots: Vec<Option<Arc<dyn Memory>>> = vec![None; args.len()];
+        let resolve_backing =
+            |backing: Option<&Backing>| -> Result<(Arc<dyn Memory>, Option<Arc<Mutex<Holds>>>), Error> {
+                match backing.ok_or_else(deleted)? {
+                    Backing::Live(mem) => Ok((Arc::clone(mem), None)),
+                    Backing::Error(err) => Err(err.clone()),
+                    Backing::Alias(slot) => slot.resolved(),
+                }
+            };
         for same in order.chunk_by(|a, b| place(*a) == place(*b)) {
             let nth = same[0];
-            let memory = if let Some(&nth) = same.iter().find(|&&nth| is_taken(nth)) {
+            let mem = if let Some(&nth) = same.iter().find(|&&nth| is_taken(nth)) {
                 if same.len() > 1 {
                     let own = of(nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
                 }
                 let memory = args[nth].memory.write().unwrap_or_else(PoisonError::into_inner);
-                let holds = lock(&args[nth].holds);
-                if !holds.external.is_empty() {
-                    let own = of(nth).0;
-                    return Err(Error::invalid(format!("argument {own} is taken over by a result while something outside holds its memory")));
+                let (mem, source_holds) = resolve_backing(memory.as_ref())?;
+                {
+                    let holds = lock(&args[nth].holds);
+                    if !holds.external.is_empty() {
+                        let own = of(nth).0;
+                        return Err(Error::invalid(format!(
+                            "argument {own} is taken over by a result while something outside holds its memory"
+                        )));
+                    }
+                    if holds.readers != 0 {
+                        kept.push(nth);
+                    }
                 }
-                if holds.readers != 0 { kept.push(nth); }
-                let of = memory.clone();
+                if let Some(ref extra) = source_holds
+                    && !Arc::ptr_eq(extra, &args[nth].holds)
+                {
+                    let holds = lock(extra);
+                    if !holds.external.is_empty() {
+                        let own = of(nth).0;
+                        return Err(Error::invalid(format!(
+                            "argument {own} is taken over by a result while something outside holds its memory"
+                        )));
+                    }
+                    if holds.readers != 0 && !kept.contains(&nth) {
+                        kept.push(nth);
+                    }
+                }
                 taking.push(memory);
-                of
+                mem
             } else {
                 let memory = args[nth].memory.read().unwrap_or_else(PoisonError::into_inner);
-                let of = memory.clone();
+                let (mem, source_holds) = resolve_backing(memory.as_ref())?;
                 if transfers.is_empty() && !has_external && !invocation.distributed() {
                     reading.push(memory);
                 } else {
-                    lock(&args[nth].holds).readers += 1;
-                    leases.push(Reading(Arc::clone(&args[nth].holds)));
+                    leases.push(Reading::acquire(&args[nth].holds));
+                    if let Some(extra) = source_holds
+                        && !Arc::ptr_eq(&extra, &args[nth].holds)
+                    {
+                        leases.push(Reading::acquire(&extra));
+                    }
                 }
-                of
+                mem
             };
-            let mem = memory.ok_or_else(deleted)?;
             for &idx in &same[1..] {
                 slots[idx] = Some(Arc::clone(&mem));
             }
