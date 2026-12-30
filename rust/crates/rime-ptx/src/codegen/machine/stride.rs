@@ -83,7 +83,7 @@ fn of_result(op: ScalarOp, srcs: &[u32], held: impl Fn(u32) -> u32, number: impl
         | MaxS32 | MaxU64 | MaxS64 | RemU32 | RemU64 | SelpU16 | SelpU32 | SelpB32 | SelpB64 => of(0).min(of(1)),
         AndB32 | AndB64 => of(0).max(of(1)),
         MulLoU32 | MulLoU64 | MulWideU32 => (of(0) + of(1)).min(ALL),
-        MadLoU32 | MadLoU64 => (of(0) + of(1)).min(of(2)),
+        MadLoU32 | MadLoU64 | MadWideU32 => (of(0) + of(1)).min(of(2)),
         ShlB32 | ShlB64 => (of(0) + shift().unwrap_or(0)).min(ALL),
         ShrU32 | ShrU64 => shift().map_or(0, |by| of(0).saturating_sub(by)),
         _ => 0,

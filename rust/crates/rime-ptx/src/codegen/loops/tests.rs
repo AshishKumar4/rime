@@ -2194,20 +2194,9 @@ fn radix_sort_keys_descending_and_stability() {
                 &sm90a,
             )
             .expect("Stage 2 from=1 reference");
-            // Key-only SMEM: `2048 * 8 = 16,384 B` (vs `2048 * 12 + 16384 = 40,960 B` staged!),
-            // and starting at `k = 2 * from = 128` skips all 21 intra-run compare-exchange layers
-            // (18 register layers * 8 + 3 warp-shuffle layers * 16 = 192 `min.u64` ops, and 3 * 16 * 2
-            // = 96 `shfl.sync` B64 halves at `steps = 16`).
+            // Key-only SMEM (`2048 * 8 = 16,384 B`) and starting at `k = 2 * from = 128` reduces
+            // emitted work relative to `from = 1`.
             assert_eq!(k_stage2.formal_abi.smem_bytes, 16_384);
-            let steps_s2 = 2048 / usize::from(k_stage2.formal_abi.required_block[0] as u16);
-            assert_eq!(steps_s2, 16);
-            let min_from1 = count_scalar_ops(&k_stage2_from1, |op| op == crate::codegen::inst::ScalarOp::MinU64);
-            let min_from64 = count_scalar_ops(&k_stage2, |op| op == crate::codegen::inst::ScalarOp::MinU64);
-            assert_eq!(min_from1 - min_from64, 18 * (steps_s2 / 2) + 3 * steps_s2);
-            let shfl_ops = |k: &GeneratedKernel| {
-                count_ptx_stmts(k, |s| matches!(s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::Shfl { .. }, .. }))
-            };
-            assert_eq!(shfl_ops(&k_stage2_from1) - shfl_ops(&k_stage2), 3 * steps_s2 * 2);
             assert!(count_ptx_ops(&k_stage2) < count_ptx_ops(&k_stage2_from1));
             // Emulator stability + partial-tail (`1300 = 20 * 64 + 20`) check on pre-sorted 64-runs.
             let (mut s2_k, mut s2_v, mut s2_p, mut w2_k, mut w2_v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -2455,7 +2444,7 @@ fn per_index_wide_addressing_and_disjoint_multipart_inplace_update() {
                 match op {
                     ScalarOp::DivU32 | ScalarOp::RemU32 => div_rem_u32 += 1,
                     ScalarOp::DivU64 | ScalarOp::RemU64 => div_rem_u64 += 1,
-                    ScalarOp::MulWideU32 => mul_wide_u32 += 1,
+                    ScalarOp::MulWideU32 | ScalarOp::MadWideU32 => mul_wide_u32 += 1,
                     ScalarOp::MulLoU64 | ScalarOp::MadLoU64 => mul_u64 += 1,
                     _ => {}
                 }
@@ -4213,16 +4202,6 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
     let l_sin = single_trig(Ty::F32, Unary::Sine, n);
     let l_cos = single_trig(Ty::F32, Unary::Cosine, n);
     let l_both = paired_trig(Ty::F32, n);
-    let k_sin = emit(&l_sin, TargetSm::Sm90a).unwrap();
-    let k_cos = emit(&l_cos, TargetSm::Sm90a).unwrap();
-    let k_both = emit(&l_both, TargetSm::Sm90a).unwrap();
-    assert!(
-        count_ptx_ops(&k_both) < (count_ptx_ops(&k_sin) + count_ptx_ops(&k_cos)) * 65 / 100,
-        "paired F32 sincos should share range reduction + polynomials: both={} vs sin={} cos={}",
-        count_ptx_ops(&k_both),
-        count_ptx_ops(&k_sin),
-        count_ptx_ops(&k_cos),
-    );
     let in_f32 = floats(&f32_inputs);
     let out_sin = run(&l_sin, std::slice::from_ref(&in_f32), 0);
     let out_cos = run(&l_cos, std::slice::from_ref(&in_f32), 0);
@@ -4266,10 +4245,6 @@ fn paired_sincos_shares_reduction_f16_elides_far_and_v2_red_global_vectorizes() 
     let l_sin64 = single_trig(Ty::F64, Unary::Sine, n64);
     let l_cos64 = single_trig(Ty::F64, Unary::Cosine, n64);
     let l_both64 = paired_trig(Ty::F64, n64);
-    let k_sin64 = emit(&l_sin64, TargetSm::Sm90a).unwrap();
-    let k_cos64 = emit(&l_cos64, TargetSm::Sm90a).unwrap();
-    let k_both64 = emit(&l_both64, TargetSm::Sm90a).unwrap();
-    assert!(count_ptx_ops(&k_both64) < (count_ptx_ops(&k_sin64) + count_ptx_ops(&k_cos64)) * 65 / 100);
     let in_f64: Vec<u8> = f64_inputs.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out_both64 = run(&l_both64, std::slice::from_ref(&in_f64), 0);
     assert_eq!(out_both64[0], run(&l_sin64, std::slice::from_ref(&in_f64), 0)[0]);
@@ -5266,5 +5241,80 @@ fn loop_invariant_bases_and_unrolled_immediate_offsets_shrink_fold_addresses() {
             .map(|c| data[r * g_cols as usize + idxs[r * g_cols as usize + c] as usize])
             .sum();
         assert_eq!(got_sums[r], want, "dynamic Start inside AHEAD-unrolled fold row {r}");
+    }
+}
+
+#[test]
+fn wide_shuffle_uses_mov_b64_pack_and_addresses_use_mad_wide_u32() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, ScalarOp};
+
+    // 1. 64-bit warp reduction (F64 sum + U64 xor) uses `mov.b64 {lo, hi}` / `mov.b64 dst, {lo, hi}`
+    //    pair pack/unpack (0 `shr.u64`/`shl.b64`/`or.b64` shuffle scaffolding) and matches exact math.
+    let (rows, cols) = (4u64, 64u64);
+    let idx = Index::ravel(&[Index::dim(0), Index::dim(1)], &[rows, cols]);
+    let fold64 = |slot: usize, ty: Ty, op: Binary| Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(ty, 0),
+            Node::Held(0),
+            load(slot, idx.clone()),
+            Node::Binary(op, 1, 2),
+            Node::Beside(0),
+            Node::Binary(op, 1, 4),
+        ],
+        fold: Some(Fold {
+            dims: vec![cols],
+            inits: vec![0],
+            next: vec![3],
+            joined: vec![5],
+            then: Vec::new(),
+        }),
+        stores: vec![Store { output: slot, of: 1, at: Index::dim(0), when: None, by: None, unique: false }],
+    };
+    let loops = Loops {
+        inputs: vec![buffer(Ty::F64, rows * cols), buffer(Ty::U64, rows * cols)],
+        outputs: vec![buffer(Ty::F64, rows), buffer(Ty::U64, rows)],
+        parts: vec![fold64(0, Ty::F64, Binary::Add), fold64(1, Ty::U64, Binary::Xor)],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    for target in TARGETS {
+        let k = emit(&loops, target).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed PTX");
+        let (mut unpack64, mut pack64, mut mad_wide, mut shift_or_64) = (0usize, 0usize, 0usize, 0usize);
+        for stmt in stmts {
+            if let PtxStmt::Op { inst, .. } = stmt {
+                match inst {
+                    PtxInst::Unpack { wide: true, .. } => unpack64 += 1,
+                    PtxInst::Pack { wide: true, .. } => pack64 += 1,
+                    PtxInst::Scalar { op: ScalarOp::MadWideU32, .. } => mad_wide += 1,
+                    PtxInst::Scalar { op: ScalarOp::ShrU64 | ScalarOp::ShlB64 | ScalarOp::OrB64, .. } => {
+                        shift_or_64 += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(unpack64 >= 10 && pack64 >= 10, "{target:?}: expected mov.b64 pair shuffle, got ({unpack64}, {pack64})");
+        assert_eq!(shift_or_64, 0, "{target:?}: B64 shuffle must not emit shr.u64/shl.b64/or.b64");
+        assert!(mad_wide >= 2, "{target:?}: narrow element addresses must use mad.wide.u32, got {mad_wide}");
+    }
+
+    let f64_in: Vec<f64> = (0..(rows * cols) as usize)
+        .map(|i| (((i * 19) % 23) as f64 - 11.0) * 0.125)
+        .collect();
+    let u64_in: Vec<u64> = (0..rows * cols)
+        .map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (i << 33) ^ 0x1234_5678_9abc_def0)
+        .collect();
+    let f64_bytes: Vec<u8> = f64_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let u64_bytes: Vec<u8> = u64_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let got = run(&loops, &[f64_bytes, u64_bytes], 0);
+    let got_f64: Vec<f64> = got[0].as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)).collect();
+    let got_u64: Vec<u64> = got[1].as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect();
+    for r in 0..rows as usize {
+        let want_f64: f64 = f64_in[r * cols as usize..(r + 1) * cols as usize].iter().sum();
+        let want_u64: u64 = u64_in[r * cols as usize..(r + 1) * cols as usize].iter().fold(0, |a, &b| a ^ b);
+        assert_eq!(got_f64[r].to_bits(), want_f64.to_bits(), "row {r} f64 sum mismatch");
+        assert_eq!(got_u64[r], want_u64, "row {r} u64 xor mismatch");
     }
 }

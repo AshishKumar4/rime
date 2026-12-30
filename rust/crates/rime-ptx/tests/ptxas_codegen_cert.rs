@@ -20,12 +20,15 @@ use rime_ptx::codegen::attention::{
 use rime_ptx::codegen::gemm::{
     BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx, emit_chained_gemm_ptx,
     emit_syrk_ptx,
-    GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
-    GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx,
+    BilinearBasisMode, BilinearGemmSpec, GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales,
+    GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+    GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, emit_bilinear_gemm_kernels,
+    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called,
+    emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_called, GroupedCall,
-    emit_stage4_gemm_ptx_hooked, Hooks, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
-    emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
+    emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_residual2_with_facts, Hooks,
+    emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
+    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, plan_bilinear_gemm,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -3057,9 +3060,10 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
-            for (label, accurate, transpose) in [
-                ("rows_nvfp4_slices_tiled_fast", false, false),
-                ("rows_nvfp4_slices_tiled_acc", true, true),
+            for (label, accurate, transpose, slice_planes, slices) in [
+                ("rows_nvfp4_slices_tiled_fast", false, false, false, &[0u8, 1, 0][..]),
+                ("rows_nvfp4_slices_tiled_acc", true, true, false, &[0u8, 1, 0][..]),
+                ("rows_nvfp4_slices_planes_tiled", false, false, true, &[0u8, 1][..]),
             ] {
                 let fp4_sl = emit_block_quantize_ptx_with_options(
                     BlockQuantizeSpec {
@@ -3071,7 +3075,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                         accurate,
                         ..bq_base
                     },
-                    BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
+                    BlockQuantizeOptions { slices, slice_planes, ..Default::default() },
                     NvidiaTargetFacts::for_sm(sm).unwrap(),
                 )
                 .unwrap();
@@ -3198,6 +3202,80 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+
+            for (label, tm, tn, k_dim) in [
+                ("gemm_s4_blackwell_nvfp4_res2_1cta", 128u32, 128u32, 1024u32),
+                ("gemm_s4_blackwell_nvfp4_res2_2cta", 256u32, 256u32, 768u32),
+            ] {
+                let res2 = emit_stage4_gemm_residual2_with_facts(
+                    Stage4GemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            dtype: MmaDType::NvFp4,
+                            scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                            output_dtype: GemmOutputDType::Bf16,
+                            epilogue: GemmEpilogue::Plain,
+                            m: 1024,
+                            n: 1024,
+                            k: k_dim,
+                            requested_tile_m: tm,
+                            requested_tile_n: tn,
+                            requested_tile_k: 256,
+                            ..base_req
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: true,
+                        round_pre_act: false,
+                    },
+                    NvidiaTargetFacts::for_sm(sm).unwrap(),
+                    Hooks::default(),
+                )
+                .unwrap();
+                check_clean_cubin(label, &res2, sm, &res2.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+            if sm == TargetSm::Sm103a {
+                let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+                for (blabel, basis) in [
+                    ("gemm_s4_bilinear_ks", BilinearBasisMode::KarstadtSchwartz),
+                    ("gemm_s4_bilinear_ks_h2", BilinearBasisMode::KarstadtSchwartzH2),
+                ] {
+                    let bplan = plan_bilinear_gemm(
+                        BilinearGemmSpec {
+                            target_sm: sm,
+                            dtype: MmaDType::Bf16,
+                            output_dtype: GemmOutputDType::Bf16,
+                            m: 1024,
+                            n: 1024,
+                            k: 1024,
+                            basis,
+                            accurate: false,
+                            uses_pdl: pdl,
+                        },
+                        facts,
+                    )
+                    .unwrap();
+                    let bemit = emit_bilinear_gemm_kernels(&bplan, facts).unwrap();
+                    for (tag, kern) in [
+                        (format!("{blabel}_basis_a"), &bemit.basis_a),
+                        (format!("{blabel}_basis_b"), &bemit.basis_b),
+                    ] {
+                        check_clean_cubin(&tag, kern, sm, &kern.module.kernels[0].name, ptxas, &scratch, &mut report);
+                    }
+                    for (step, kern) in bplan.steps.iter().zip(&bemit.steps) {
+                        check_clean_cubin(
+                            &format!("{blabel}_m{}", step.index),
+                            kern,
+                            sm,
+                            &kern.module.kernels[0].name,
+                            ptxas,
+                            &scratch,
+                            &mut report,
+                        );
+                    }
+                }
+            }
 
             let nvfp4_acc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
             req: GemmPlanRequest {
@@ -3786,6 +3864,61 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (label, dt, sc, gm, m_val, k_val, tm, tk, its) in [
+                ("gmm_wasa_nvfp4_32x128x256_gath", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 32u32, 256u32, false),
+                ("gmm_wasa_nvfp4_16x128x256_c1_tiled", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::GatheredRows, 8u32, 1152u32, 16u32, 256u32, true),
+                ("gmm_wasa_nvfp4_16x128x128_seq", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, GemmGatherMode::None, 4096u32, 2304u32, 16u32, 128u32, false),
+                ("gmm_wasa_mxfp8_32x128x128_gath", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, GemmGatherMode::GatheredRows, 4096u32, 2304u32, 32u32, 128u32, false),
+            ] {
+                let k = emit_grouped_gmm_ptx_with_facts(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedGmm,
+                            dtype: dt,
+                            output_dtype: GemmOutputDType::Bf16,
+                            epilogue: GemmEpilogue::Plain,
+                            scale_mode: sc,
+                            gather_mode: gm,
+                            m: m_val,
+                            n: 2304,
+                            k: k_val,
+                            groups: 128,
+                            persistent: true,
+                            uses_pdl: pdl,
+                            uses_clc: false,
+                            accumulate: false,
+                            accurate: false,
+                            tiled_scales: false,
+                            requested_tile_m: tm,
+                            requested_tile_n: 128,
+                            requested_tile_k: tk,
+                            requested_stages: 0,
+                            requested_splits: 1,
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: its,
+                        round_pre_act: false,
+                    },
+                    facts,
+                )
+                .unwrap();
+                check_clean_cubin(
+                    label,
+                    &k,
+                    sm,
+                    &k.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+        }
+
         let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
         req: GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,
@@ -3864,6 +3997,61 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     &hooked_tgmm,
                     sm,
                     &hooked_tgmm.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+            if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                let paired_tgmm = emit_grouped_tgmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedTgmm,
+                            dtype: MmaDType::Bf16,
+                            output_dtype: GemmOutputDType::F32,
+                            epilogue: GemmEpilogue::Plain,
+                            gather_mode: GemmGatherMode::None,
+                            m: 1024,
+                            n: 256,
+                            k: 256,
+                            groups: 4,
+                            persistent: true,
+                            requested_tile_m: 256,
+                            requested_tile_n: 128,
+                            requested_tile_k: 64,
+                            ..base_req
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                    Hooks::default(),
+                )
+                .unwrap();
+                assert_eq!(paired_tgmm.formal_abi.required_cluster, [2, 1, 1]);
+                {
+                    use rime_ptx::codegen::inst::{PtxInst, PtxStmt};
+                    let stmts = paired_tgmm.module.kernels[0].body.stmts().unwrap();
+                    assert!(
+                        stmts.iter().any(|s| matches!(
+                            s,
+                            PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: true, .. }, .. }
+                        )) && stmts.iter().any(|s| matches!(
+                            s,
+                            PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: false, .. }, .. }
+                        )),
+                        "2-CTA paired-interior TGMM cert must exercise both paired interior and local tail TMA loads",
+                    );
+                }
+                check_clean_cubin(
+                    "gemm_s4_tgmm_2cta_paired_interior_bf16",
+                    &paired_tgmm,
+                    sm,
+                    &paired_tgmm.module.kernels[0].name,
                     ptxas,
                     &scratch,
                     &mut report,

@@ -11,6 +11,7 @@ use crate::errors::val_err;
 
 #[cfg(target_os = "linux")]
 mod live_plugin_plan {
+    use rime_pjrt::plan::LivePlanLookup;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
     const RTLD_LAZY: c_int = 1;
@@ -23,7 +24,7 @@ mod live_plugin_plan {
     }
 
     type IterateCb = unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut c_void) -> c_int;
-    type GetPlanFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> bool;
+    type LookupPlanFn = unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut usize) -> u8;
     type FreePlanFn = unsafe extern "C" fn(*mut u8, usize);
 
     unsafe extern "C" {
@@ -37,7 +38,7 @@ mod live_plugin_plan {
         fn dlclose(handle: *mut c_void) -> c_int;
     }
 
-    unsafe extern "C" fn collect_plugins(info: *mut DlPhdrInfo, size: usize, data: *mut c_void) -> c_int {
+    unsafe extern "C" fn collect_loaded_dsos(info: *mut DlPhdrInfo, size: usize, data: *mut c_void) -> c_int {
         if size < size_of::<DlPhdrInfo>() || info.is_null() || data.is_null() {
             return 0;
         }
@@ -48,63 +49,277 @@ mod live_plugin_plan {
         }
         // SAFETY: `dlpi_name` is a NUL-terminated path string while the callback executes.
         let name = unsafe { CStr::from_ptr(name_ptr) };
-        if name.to_bytes().windows(9).any(|w| w == b"rime_pjrt") {
+        let bytes = name.to_bytes();
+        // Skip the main executable (empty name) and virtual DSOs; do NOT filter by filename
+        // because PJRT plugins may be registered under any filename via `PJRT_NAMES_AND_LIBRARY_PATHS`.
+        if !bytes.is_empty() && !bytes.starts_with(b"linux-vdso") {
             paths.push(name.to_owned());
         }
         0
     }
 
-    pub(super) fn lookup(id: &str) -> Option<Vec<u8>> {
+    fn loaded_dso_paths() -> Vec<CString> {
         let mut paths: Vec<CString> = Vec::new();
-        // SAFETY: `collect_plugins` only borrows `paths` synchronously during `dl_iterate_phdr`.
+        // SAFETY: `collect_loaded_dsos` only borrows `paths` synchronously during `dl_iterate_phdr`.
         unsafe {
-            dl_iterate_phdr(collect_plugins, (&raw mut paths).cast::<c_void>());
+            dl_iterate_phdr(collect_loaded_dsos, (&raw mut paths).cast::<c_void>());
         }
+        paths
+    }
+
+    fn lookup_in_handle(handle: *mut c_void, key: &str, legacy_is_ambiguous: bool) -> LivePlanLookup {
+        // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
+        let free_sym = unsafe { dlsym(handle, c"rime_pjrt_free_memory_plan_bytes".as_ptr()) };
+        if free_sym.is_null() {
+            return LivePlanLookup::Missing;
+        }
+        // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
+        let lookup_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_lookup".as_ptr()) };
+        if lookup_sym.is_null() {
+            // Legacy bool-only providers cannot distinguish Missing from Ambiguous and omit the
+            // per-registry ID discriminator; treat them as indeterminate on bare-fingerprint scans
+            // and skip them for exact-ID lookups rather than returning a sibling DSO's plan.
+            if legacy_is_ambiguous {
+                // SAFETY: `handle` is a valid open shared library handle and the symbol name is NUL-terminated.
+                let legacy_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_bytes".as_ptr()) };
+                if !legacy_sym.is_null() {
+                    return LivePlanLookup::Ambiguous;
+                }
+            }
+            return LivePlanLookup::Missing;
+        }
+        // SAFETY: symbols are exported by `rime_pjrt::export_memory_plan_abi!` with these exact signatures.
+        let lookup: LookupPlanFn = unsafe { std::mem::transmute(lookup_sym) };
+        // SAFETY: symbols are exported by `rime_pjrt::export_memory_plan_abi!` with these exact signatures.
+        let free: FreePlanFn = unsafe { std::mem::transmute(free_sym) };
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0usize;
+        // SAFETY: `key` is a valid UTF-8 byte slice and `ptr`/`len` are valid out-pointers.
+        let status = unsafe { lookup(key.as_ptr(), key.len(), &raw mut ptr, &raw mut len) };
+        match status {
+            rime_pjrt::MEMORY_PLAN_LOOKUP_UNIQUE => {
+                let bytes = if len == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: `lookup` wrote a valid allocation of `len` bytes into `ptr`.
+                    unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+                };
+                // SAFETY: `ptr` and `len` came directly from the matching `lookup` call in this DSO.
+                unsafe { free(ptr, len) };
+                LivePlanLookup::Unique(bytes)
+            }
+            rime_pjrt::MEMORY_PLAN_LOOKUP_AMBIGUOUS => LivePlanLookup::Ambiguous,
+            _ => LivePlanLookup::Missing,
+        }
+    }
+
+    /// Visits every distinct already-loaded DSO handle across `paths` (deduplicated by `dlopen`
+    /// handle identity so symlinks or repeated paths are queried at most once), closing each
+    /// temporary `RTLD_NOLOAD` handle before returning.
+    fn visit_loaded_handles(
+        paths: impl IntoIterator<Item = CString>,
+        seen: &mut Vec<usize>,
+        mut visit: impl FnMut(*mut c_void) -> bool,
+    ) {
         for path in paths {
-            // SAFETY: `path` is a NUL-terminated path of an already-loaded shared library; `RTLD_NOLOAD`
-            // never loads new objects and we close every non-null handle before returning.
+            // SAFETY: `path` is NUL-terminated; `RTLD_NOLOAD` never loads new DSOs and every
+            // non-null handle is closed before moving on.
             let handle = unsafe { dlopen(path.as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
             if handle.is_null() {
                 continue;
             }
-            let get_sym = unsafe { dlsym(handle, c"rime_pjrt_memory_plan_bytes".as_ptr()) };
-            let free_sym = unsafe { dlsym(handle, c"rime_pjrt_free_memory_plan_bytes".as_ptr()) };
-            let mut found = None;
-            if !get_sym.is_null() && !free_sym.is_null() {
-                // SAFETY: symbols are exported by `rime_pjrt::export_memory_plan_abi!` with these exact signatures.
-                let get: GetPlanFn = unsafe { std::mem::transmute(get_sym) };
-                let free: FreePlanFn = unsafe { std::mem::transmute(free_sym) };
-                let mut ptr = std::ptr::null_mut();
-                let mut len = 0usize;
-                if unsafe { get(id.as_ptr(), id.len(), &raw mut ptr, &raw mut len) } {
-                    let bytes = if len == 0 {
-                        Vec::new()
-                    } else {
-                        // SAFETY: `get` wrote a valid allocation of `len` bytes into `ptr`.
-                        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
-                    };
-                    unsafe { free(ptr, len) };
-                    found = Some(bytes);
-                }
-            }
+            let addr = handle.addr();
+            let keep_going = if seen.contains(&addr) {
+                true
+            } else {
+                seen.push(addr);
+                visit(handle)
+            };
+            // SAFETY: `handle` was returned by `dlopen` above and is closed exactly once.
             unsafe { dlclose(handle) };
-            if found.is_some() {
-                return found;
+            if !keep_going {
+                break;
             }
         }
-        None
+    }
+
+    /// Looks up a process-unique executable plan ID (`p{registry}-{seq}:{fp}`), checking
+    /// `preferred_paths` first and falling back to all loaded DSOs by exported symbol.
+    pub(super) fn lookup_by_id(id: &str, preferred_paths: &[CString]) -> Option<Vec<u8>> {
+        let mut seen = Vec::new();
+        let search = |paths: Vec<CString>, seen: &mut Vec<usize>| {
+            let mut found = None;
+            visit_loaded_handles(paths, seen, |handle| {
+                if let LivePlanLookup::Unique(bytes) = lookup_in_handle(handle, id, false) {
+                    found = Some(bytes);
+                    return false;
+                }
+                true
+            });
+            found
+        };
+        search(preferred_paths.to_vec(), &mut seen).or_else(|| search(loaded_dso_paths(), &mut seen))
+    }
+
+    /// Looks up a plan by `compiled.fingerprint` across all distinct loaded DSOs, returning
+    /// `Some` only when exactly one live executable in the entire process (including `local_lookup`)
+    /// matches `fp`. Local or cross-DSO ambiguity immediately returns `None`.
+    pub(super) fn lookup_unique_fingerprint(fp: &str, local_lookup: LivePlanLookup) -> Option<Vec<u8>> {
+        let mut found = match local_lookup {
+            LivePlanLookup::Missing => None,
+            LivePlanLookup::Unique(bytes) => Some(bytes),
+            LivePlanLookup::Ambiguous => return None,
+        };
+        let mut seen = Vec::new();
+        let mut ambiguous = false;
+        visit_loaded_handles(loaded_dso_paths(), &mut seen, |handle| {
+            match lookup_in_handle(handle, fp, true) {
+                LivePlanLookup::Missing => true,
+                LivePlanLookup::Ambiguous => {
+                    ambiguous = true;
+                    false
+                }
+                LivePlanLookup::Unique(bytes) => {
+                    if found.is_some() {
+                        ambiguous = true;
+                        return false;
+                    }
+                    found = Some(bytes);
+                    true
+                }
+            }
+        });
+        (!ambiguous).then_some(found).flatten()
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod live_plugin_plan {
-    pub(super) fn lookup(_id: &str) -> Option<Vec<u8>> {
+    use rime_pjrt::plan::LivePlanLookup;
+    use std::ffi::CString;
+
+    pub(super) fn lookup_by_id(_id: &str, _preferred_paths: &[CString]) -> Option<Vec<u8>> {
         None
+    }
+
+    pub(super) fn lookup_unique_fingerprint(_fp: &str, local_lookup: LivePlanLookup) -> Option<Vec<u8>> {
+        match local_lookup {
+            LivePlanLookup::Unique(bytes) => Some(bytes),
+            LivePlanLookup::Missing | LivePlanLookup::Ambiguous => None,
+        }
     }
 }
 
-fn lookup_live_memory_plan(id: &str) -> Option<Result<rime_pjrt::plan::Plan, String>> {
-    let raw = rime_pjrt::plan::live_plan_bytes(id).or_else(|| live_plugin_plan::lookup(id))?;
+fn push_unique_string(out: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !out.contains(&name) {
+        out.push(name);
+    }
+}
+
+fn push_device_platforms(out: &mut Vec<String>, dev: &Bound<'_, PyAny>) {
+    if let Ok(p) = dev.getattr("platform").and_then(|v| v.extract::<String>()) {
+        push_unique_string(out, p);
+    }
+    if let Ok(p) = dev
+        .getattr("client")
+        .and_then(|c| c.getattr("platform"))
+        .and_then(|v| v.extract::<String>())
+    {
+        push_unique_string(out, p);
+    }
+}
+
+/// Collects candidate JAX platform names owning `source` / `target` (covering live
+/// `PyLoadedExecutable`, `jax.stages.Compiled`, and compile-only `PyExecutable` via device
+/// shardings).
+fn owning_platforms(source: &Bound<'_, PyAny>, target: &Bound<'_, PyAny>) -> Vec<String> {
+    let mut plats = Vec::new();
+    for obj in [target, source] {
+        if let Ok(plat) = obj
+            .getattr("client")
+            .and_then(|c| c.getattr("platform"))
+            .and_then(|p| p.extract::<String>())
+        {
+            push_unique_string(&mut plats, plat);
+        }
+    }
+    if let Ok(devs) = target.call_method0("devices")
+        && let Ok(iter) = devs.try_iter()
+        && let Some(dev) = iter.flatten().next()
+    {
+        push_device_platforms(&mut plats, &dev);
+    }
+    for attr in ["in_shardings", "out_shardings"] {
+        if let Ok(shardings) = source.getattr(attr)
+            && let Ok(iter) = shardings.try_iter()
+        {
+            for sh in iter.flatten().take(2) {
+                if let Ok(devs) = sh.getattr("device_set")
+                    && let Ok(diter) = devs.try_iter()
+                    && let Some(dev) = diter.flatten().next()
+                {
+                    push_device_platforms(&mut plats, &dev);
+                }
+            }
+        }
+    }
+    plats
+}
+
+fn push_unique_path_str(paths: &mut Vec<std::ffi::CString>, s: &str) {
+    if let Ok(cs) = std::ffi::CString::new(s)
+        && !cs.as_bytes().is_empty()
+        && !paths.contains(&cs)
+    {
+        paths.push(cs);
+    }
+}
+
+/// Prioritizes `PJRT_NAMES_AND_LIBRARY_PATHS` entries for `source` / `target` (matching platform
+/// names first, then remaining env-registered plugin libraries) as a fast path for exact plan-ID
+/// lookup, without assuming any substring in the plugin's filename.
+fn preferred_plugin_paths(
+    source: &Bound<'_, PyAny>,
+    target: &Bound<'_, PyAny>,
+) -> Vec<std::ffi::CString> {
+    let mut paths = Vec::new();
+    let platforms = owning_platforms(source, target);
+    let env_entries: Vec<(String, String)> = std::env::var("PJRT_NAMES_AND_LIBRARY_PATHS")
+        .ok()
+        .map(|val| {
+            val.split(',')
+                .filter_map(|entry| {
+                    let (name, path) = entry.split_once(':')?;
+                    let (name, path) = (name.trim(), path.trim());
+                    (!name.is_empty() && !path.is_empty()).then(|| (name.to_owned(), path.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for plat in &platforms {
+        for (name, path) in &env_entries {
+            if name == plat {
+                push_unique_path_str(&mut paths, path);
+            }
+        }
+    }
+    for (_, path) in &env_entries {
+        push_unique_path_str(&mut paths, path);
+    }
+    paths
+}
+
+fn lookup_live_memory_plan_by_id(
+    id: &str,
+    preferred_paths: &[std::ffi::CString],
+) -> Option<Result<rime_pjrt::plan::Plan, String>> {
+    let raw = rime_pjrt::plan::live_plan_bytes(id).or_else(|| live_plugin_plan::lookup_by_id(id, preferred_paths))?;
+    Some(rime_pjrt::plan::decode_report_bytes(&raw).map_err(|why| why.message))
+}
+
+fn lookup_live_memory_plan_by_fingerprint(fp: &str) -> Option<Result<rime_pjrt::plan::Plan, String>> {
+    let local = rime_pjrt::plan::lookup_live_plan_bytes(fp);
+    let raw = live_plugin_plan::lookup_unique_fingerprint(fp, local)?;
     Some(rime_pjrt::plan::decode_report_bytes(&raw).map_err(|why| why.message))
 }
 
@@ -439,68 +654,76 @@ fn memory_plan(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<MemoryPlan
         } else {
             source.clone()
         };
-        if let Some(fp) = executable_fingerprint(&target)?
-            && let Some(live) = lookup_live_memory_plan(&fp)
-        {
-            return MemoryPlan::from_rust(py, live.map_err(val_err)?);
-        }
-        let raw_cost = target.call_method0("cost_analysis")?;
-        let mapping = if let Ok(list) = raw_cost.downcast::<PyList>() {
-            if list.len() != 1 {
-                return Err(val_err(format!(
-                    "expected a single cost_analysis mapping, got {} entries",
-                    list.len()
-                )));
+        let preferred_paths = preferred_plugin_paths(source, &target);
+        // Resolve the executable's exact per-registry `rime.memory_plan_id` from `cost_analysis()`
+        // FIRST so distinct loaded PJRT plugins compiling identical-fingerprint modules never
+        // resolve a sibling plugin's plan via cross-DSO fingerprint fallback.
+        let mut plan_from_cost: Option<rime_pjrt::plan::Plan> = None;
+        if target.hasattr("cost_analysis")? {
+            let raw_cost = target.call_method0("cost_analysis")?;
+            let mapping = if let Ok(list) = raw_cost.downcast::<PyList>() {
+                if list.len() != 1 {
+                    return Err(val_err(format!(
+                        "expected a single cost_analysis mapping, got {} entries",
+                        list.len()
+                    )));
+                }
+                list.get_item(0)?
+            } else {
+                raw_cost
+            };
+            if !mapping.is_none() {
+                match mapping.get_item(rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY) {
+                    Ok(id_obj) => {
+                        let id = id_obj.downcast::<PyString>().map_err(|_| {
+                            val_err(format!(
+                                "executable cost_analysis[`{}`] must be a string",
+                                rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY
+                            ))
+                        })?;
+                        let id_str = id.to_str()?;
+                        let live = lookup_live_memory_plan_by_id(id_str, &preferred_paths).ok_or_else(|| {
+                            val_err(format!(
+                                "live Rime executable for `{}`={id_str:?} is not registered in this process",
+                                rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY
+                            ))
+                        })?;
+                        plan_from_cost = Some(live.map_err(val_err)?);
+                    }
+                    Err(err) if err.is_instance_of::<PyKeyError>(py) => {
+                        match mapping.get_item(rime_pjrt::plan::COST_ANALYSIS_KEY) {
+                            Ok(payload) => {
+                                let text = payload.downcast::<PyString>().map_err(|_| {
+                                    val_err(format!(
+                                        "executable cost_analysis[`{}`] must be a string",
+                                        rime_pjrt::plan::COST_ANALYSIS_KEY
+                                    ))
+                                })?;
+                                plan_from_cost = Some(
+                                    rime_pjrt::plan::decode_report(text.to_str()?)
+                                        .map_err(|why| val_err(why.message))?,
+                                );
+                            }
+                            Err(err2) if err2.is_instance_of::<PyKeyError>(py) => {}
+                            Err(err2) => return Err(err2),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-            list.get_item(0)?
+        }
+        if let Some(plan) = plan_from_cost {
+            plan
+        } else if let Some(fp) = executable_fingerprint(&target)?
+            && let Some(live) = lookup_live_memory_plan_by_fingerprint(&fp)
+        {
+            live.map_err(val_err)?
         } else {
-            raw_cost
-        };
-        if mapping.is_none() {
             return Err(val_err(format!(
                 "executable cost_analysis does not carry `{}` or `{}`",
                 rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY,
                 rime_pjrt::plan::COST_ANALYSIS_KEY,
             )));
-        }
-        match mapping.get_item(rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY) {
-            Ok(id_obj) => {
-                let id = id_obj.downcast::<PyString>().map_err(|_| {
-                    val_err(format!(
-                        "executable cost_analysis[`{}`] must be a string",
-                        rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY
-                    ))
-                })?;
-                let id_str = id.to_str()?;
-                let live = lookup_live_memory_plan(id_str).ok_or_else(|| {
-                    val_err(format!(
-                        "live Rime executable for `{}`={id_str:?} is not registered in this process",
-                        rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY
-                    ))
-                })?;
-                live.map_err(val_err)?
-            }
-            Err(err) if err.is_instance_of::<PyKeyError>(py) => {
-                let payload = match mapping.get_item(rime_pjrt::plan::COST_ANALYSIS_KEY) {
-                    Ok(v) => v,
-                    Err(err2) if err2.is_instance_of::<PyKeyError>(py) => {
-                        return Err(val_err(format!(
-                            "executable cost_analysis does not carry `{}` or `{}`",
-                            rime_pjrt::plan::PLAN_ID_COST_ANALYSIS_KEY,
-                            rime_pjrt::plan::COST_ANALYSIS_KEY,
-                        )));
-                    }
-                    Err(err2) => return Err(err2),
-                };
-                let text = payload.downcast::<PyString>().map_err(|_| {
-                    val_err(format!(
-                        "executable cost_analysis[`{}`] must be a string",
-                        rime_pjrt::plan::COST_ANALYSIS_KEY
-                    ))
-                })?;
-                rime_pjrt::plan::decode_report(text.to_str()?).map_err(|why| val_err(why.message))?
-            }
-            Err(err) => return Err(err),
         }
     };
     MemoryPlan::from_rust(py, parsed)

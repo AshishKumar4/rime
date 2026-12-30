@@ -1068,6 +1068,7 @@ fn try_split_row_norm(
                     kept_dtype: parsed.kept_dtype,
                     scale_group_blocks: parsed.scale_group_blocks,
                     slices: &[],
+                    slice_planes: false,
                 };
                 plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
                 let (rep, _side_bytes) = build_norm_row_consumer_replacement(
