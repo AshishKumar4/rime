@@ -3086,10 +3086,10 @@ pub fn emit_scaled_query_adjoint(
     if req.has_state_out {
         emit_load_global_ptr(&mut body, "%rd_dhf", "p_dh_final");
     }
-    emit_load_global_ptr(&mut body, "%rd_dhc", "p_dh_chunks");
-    emit_load_global_ptr(&mut body, "%rd_dh0", "p_dh0");
-    emit_load_global_ptr(&mut body, "%rd_dvn", "p_dv_new");
     let (forked, given, held) = (spec.slots.forked(), spec.slots.given, spec.slots.held);
+    if forked {
+        emit_load_global_ptr(&mut body, "%rd_dh0", "p_dh0");
+    }
     // A slot's block's gradient (`emit_slot_block`): the given memories', or the held ones' where the call stores
     // any.
     let slot_tables = ("%rd_dh0", if held > 0 { "%rd_held" } else { "%rd_dh0" });
@@ -3140,7 +3140,6 @@ pub fn emit_scaled_query_adjoint(
     }
     let wide_dvn = spec.wide || io_eb == 4;
     let dvn_eb: u32 = if wide_dvn { 4 } else { 2 };
-    columns.push(("%rd_dvn", "%r_h", u64::from(dv) * u64::from(dvn_eb)));
     emit_heads(&mut body, spec, &columns);
 
     body.push("mov.u64 %rd_smem, smem_cbwd;".into());
@@ -3169,13 +3168,14 @@ pub fn emit_scaled_query_adjoint(
     emit_non_bw_lane_setup(&mut body);
 
     // Initialize `smem_dh_f32[dk_pad, bv]` from `p_dh_final[bh, :, v_off..]` or `0.0`.
-    emit_wide_index_bytes(&mut body, "%rd_dh_bh", "%r_bh", state_head_bytes(dk, dv, 4));
-    body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
+    // Keep `p_dh0` / `%rd_dh0_h`, `p_dh_chunks` / `%rd_dhc_c`, and `p_dv_new` / `%rd_dvn_c` out
+    // of uniform-register live ranges across the chunk mainloop so Blackwell stays at 0 UR spills.
     let tape_bytes = spec.tape_dtype().element_bytes();
-    body.push(format!("mul.wide.u32 %rd_voff_tape, %r_voff, {tape_bytes};"));
-    body.push("add.u64 %rd_dh0_h, %rd_dh0, %rd_dh_bh;".into());
-    body.push("add.u64 %rd_dh0_h, %rd_dh0_h, %rd_voff_f32;".into());
+    if req.has_state_out || forked || entered {
+        body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
+    }
     if req.has_state_out {
+        emit_wide_index_bytes(&mut body, "%rd_dh_bh", "%r_bh", state_head_bytes(dk, dv, 4));
         body.push("add.u64 %rd_dhf_h, %rd_dhf, %rd_dh_bh;".into());
         body.push("add.u64 %rd_dhf_h, %rd_dhf_h, %rd_voff_f32;".into());
     }
@@ -3337,6 +3337,34 @@ pub fn emit_scaled_query_adjoint(
             }
         }
     };
+    let coalesce_tape =
+        carry.registers && spec.tape_dtype() != ReductionIoDType::F32 && bv.is_multiple_of(8);
+    let emit_dhc_c = |body: &mut Vec<String>| {
+        emit_load_global_ptr(body, "%rd_dhc", "p_dh_chunks");
+        body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
+        body.push("cvt.u64.u32 %rd_tmp, %r_cidx;".into());
+        body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
+        body.push(format!("mul.lo.u64 %rd_dhc_c, %rd_bhc, {};", state_head_bytes(dk, dv, tape_bytes)));
+        body.push("add.u64 %rd_dhc_c, %rd_dhc, %rd_dhc_c;".into());
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {tape_bytes};"));
+        body.push("add.u64 %rd_dhc_c, %rd_dhc_c, %rd_tmp;".into());
+    };
+    let emit_dvn_c = |body: &mut Vec<String>| {
+        emit_load_global_ptr(body, "%rd_dvn", "p_dv_new");
+        emit_wide_index_bytes(body, "%rd_tmp", "%r_h", u64::from(dv) * u64::from(dvn_eb));
+        body.push("add.u64 %rd_dvn, %rd_dvn, %rd_tmp;".into());
+        if uses_tma && spec.requested_chunks == 0 {
+            body.push("mul.wide.u32 %rd_dvn_c, %r_b, %r_T;".into());
+            body.push(format!("mul.wide.u32 %rd_tmp, %r_cidx, {c};"));
+            body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_dvn_c, {};", token_stride(hv, dv) * u64::from(dvn_eb)));
+        } else {
+            body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", token_stride(hv, dv) * u64::from(dvn_eb)));
+        }
+        body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {dvn_eb};"));
+        body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_tmp;".into());
+    };
     let step = |body: &mut Vec<String>| {
         body.push("mov.u32 %r_g_addr, %r_sbase;".into());
         body.push(format!(
@@ -3346,9 +3374,6 @@ pub fn emit_scaled_query_adjoint(
         if !striped_dk {
             body.push(format!("add.u32 %r_q_addr, %r_sbase, {};", layout.q_off - layout.g_off));
             body.push(format!("add.u32 %r_k_addr, %r_sbase, {};", layout.k_off - layout.g_off));
-        }
-        if staged_w {
-            body.push(format!("add.u32 %r_w_addr, %r_sbase, {};", layout.w_off - layout.g_off));
         }
         if staged_s {
             body.push(format!("add.u32 %r_s_addr, %r_sbase, {};", layout.s_off - layout.g_off));
@@ -3360,17 +3385,12 @@ pub fn emit_scaled_query_adjoint(
         if uses_tma && by_threads && !terminal_g {
             emit_g_tma_tail_fixup(body, dk, threads, "CBD");
         }
-        body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_cidx;".into());
-        body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_dhc_c, %rd_bhc, {};", state_head_bytes(dk, dv, tape_bytes)));
-        body.push("add.u64 %rd_dhc_c, %rd_dhc, %rd_dhc_c;".into());
-        body.push("add.u64 %rd_dhc_c, %rd_dhc_c, %rd_voff_tape;".into());
         if spec.requested_chunks > 0 {
             // A gap in the table has no token span. It only owns a zero slice
             // of the adjoint tape, not a second copy of the live carry.
             body.push("setp.ne.u32 %p_in, %r_valid, 0;".into());
             body.push("@%p_in bra L_PRESENT;".into());
+            emit_dhc_c(body);
             body.push("mov.f32 %f_tmp, 0f00000000;".into());
             // A quad's four zeros take as many 32-bit words as an element has bytes.
             let words = vec!["%f_tmp"; tape_bytes as usize].join(", ");
@@ -3382,10 +3402,6 @@ pub fn emit_scaled_query_adjoint(
             body.push("L_PRESENT:".into());
             emit_chunk_starts(body, spec, "%r_cidx");
         }
-        body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", token_stride(hv, dv) * u64::from(dvn_eb)));
-        body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {dvn_eb};"));
-        body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_tmp;".into());
         if forked {
             // The chunk's forks entry, read once: the slot its document entered (`%r_fload`, its gradient added at
             // the chunk's end) and the held slot it leaves (`%r_fstore`).
@@ -3410,6 +3426,9 @@ pub fn emit_scaled_query_adjoint(
         }
 
         emit_prepare_step_exponents(body, spec, true, true);
+        if !coalesce_tape {
+            emit_dhc_c(body);
+        }
         carry.publish(body, spec);
 
         // The query, key and carry have read their last exponents. A one-stage walk
@@ -3586,6 +3605,7 @@ pub fn emit_scaled_query_adjoint(
                 "%r_do_addr", 0, c, bv * eb, true,
                 true, false,
             );
+            emit_dvn_c(body);
             store_dvn_slice(body, bv, 0, true);
             if req.delta_rule {
                 for d0 in (0..dk_pad).step_by(c as usize) {
@@ -3627,6 +3647,9 @@ pub fn emit_scaled_query_adjoint(
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
+            if coalesce_tape {
+                emit_dhc_c(body);
+            }
             carry.store_tape_coalesced(body, spec, "%rd_dhc_c", "%r_dh16_addr", threads, "DH_V4");
 
             // The tape already consumed the terminal decay. The readout
@@ -3740,6 +3763,7 @@ pub fn emit_scaled_query_adjoint(
             // 6. Compute `dV_new[C, bv] = S^T @ dO_c + K_dec @ dH_{c+1}` in `n_tile <= 64` slices on
             //    tensor cores and write directly to `p_dv_new[bh, c*C.., v_off..]`. The delta rule needs it again, so each
             //    slice also replaces that of `dO_c`, which nothing reads any more.
+            emit_dvn_c(body);
             let mut bv_off = 0u32;
             while bv_off < bv {
                 let nt = (bv - bv_off).min(64);
@@ -3801,6 +3825,9 @@ pub fn emit_scaled_query_adjoint(
             //    `store_dvn_slice`'s final slice already fenced and synced `%r_do_addr` (and retired
             //    `%r_dh16_addr`/`gram`); `DVN_V4` only reads `%r_do_addr`, so no extra barrier is needed.
             if req.delta_rule {
+                if staged_w {
+                    body.push(format!("add.u32 %r_w_addr, %r_sbase, {};", layout.w_off - layout.g_off));
+                }
                 if (!by_threads || terminal_g) && !staged_w {
                     // The last dV product also retired the packed state, large enough
                     // for all of W when the value block spans at least one chunk.
@@ -3908,6 +3935,11 @@ pub fn emit_scaled_query_adjoint(
 
     // Store final `dH_0[bh, :, v_off..]` to `p_dh0` (a forked call's slots took their gradients as they went).
     if !forked {
+        emit_load_global_ptr(&mut body, "%rd_dh0", "p_dh0");
+        emit_wide_index_bytes(&mut body, "%rd_dh_bh", "%r_bh", state_head_bytes(dk, dv, 4));
+        body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
+        body.push("add.u64 %rd_dh0_h, %rd_dh0, %rd_dh_bh;".into());
+        body.push("add.u64 %rd_dh0_h, %rd_dh0_h, %rd_voff_f32;".into());
         carry.store_state(&mut body, (dk, dv), "%rd_dh0_h", "ST_DH0");
     }
 
@@ -3991,7 +4023,7 @@ pub fn emit_scaled_query_adjoint(
             PtxType::U64,
             &[
                 "%rd_q", "%rd_k", "%rd_do", "%rd_w", "%rd_g", "%rd_dhf", "%rd_dhc", "%rd_dh0",
-                "%rd_dvn", "%rd_scores", "%rd_smem", "%rd_dh_bh", "%rd_voff_f32", "%rd_voff_tape", "%rd_dh0_h",
+                "%rd_dvn", "%rd_scores", "%rd_smem", "%rd_dh_bh", "%rd_voff_f32", "%rd_dh0_h",
                 "%rd_dhf_h", "%rd_tmp", "%rd_cidx", "%rd_load", "%rd_load_src", "%rd_do_v",
                 "%rd_dvn_c", "%rd_bhc", "%rd_dhc_c", "%rd_off",
                 "%rd_ptr", "%rd_tmap",
