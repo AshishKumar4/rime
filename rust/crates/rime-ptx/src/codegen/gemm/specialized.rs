@@ -3373,14 +3373,12 @@ fn build_batched_blackwell(
                 && want_rb >= 32
                 && plan.smem_bytes >= tile_m * want_rb)
                 .then_some(BlackwellWarpSmem { off: 0, row_bytes: want_rb });
-            let add_in = smem_ep.and_then(|_| {
-                if coalesced_acc {
-                    Some(CoalescedAdd::Accumulate("%rd_acc_in"))
-                } else if coalesced_res {
-                    Some(CoalescedAdd::Residual("%rd_res"))
-                } else {
-                    None
-                }
+            let add_in = smem_ep.and(if coalesced_acc {
+                Some(CoalescedAdd::Accumulate("%rd_acc_in"))
+            } else if coalesced_res {
+                Some(CoalescedAdd::Residual("%rd_res"))
+            } else {
+                None
             });
             let needs_b_elem = !partials_out
                 && add_in.is_none()

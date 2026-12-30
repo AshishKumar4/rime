@@ -2835,12 +2835,10 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             dense_split_k,
             is_scattered,
         );
-        let phase_b_add = coalesced_add.then(|| {
-            if req.accumulate {
-                CoalescedAdd::Accumulate("%rd_acc_in")
-            } else {
-                CoalescedAdd::Residual("%rd_res")
-            }
+        let phase_b_add = coalesced_add.then_some(if req.accumulate {
+            CoalescedAdd::Accumulate("%rd_acc_in")
+        } else {
+            CoalescedAdd::Residual("%rd_res")
         });
         // Scalar tensor scales (`has_a_tensor_scale`/`has_b_tensor_scale`) need no per-element
         // bounds checks or side loads: keep full 32-col TMEM drain and apply one combined multiply.

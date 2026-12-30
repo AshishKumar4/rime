@@ -3259,7 +3259,10 @@ const fn blackwell_epilogue_slack_smem(
     if base_smem == 0 || base_smem >= facts.max_smem_bytes {
         return 0;
     }
-    let by_tmem = if tmem_columns > 0 { facts.max_tmem_columns / tmem_columns } else { 1 };
+    let by_tmem = match facts.max_tmem_columns.checked_div(tmem_columns) {
+        Some(v) => v,
+        None => 1,
+    };
     let max_res = if persistent && !req.uses_clc && !has_staged_reads {
         if blackwell_shallow_2cta_fits(req, exec_family, facts, tile, tmem_columns, base_smem) {
             2
@@ -3273,7 +3276,10 @@ const fn blackwell_epilogue_slack_smem(
         1
     } else {
         let cta_base = base_smem.saturating_add(facts.reserved_smem_per_cta);
-        let by_smem = if cta_base > 0 { facts.smem_per_sm / cta_base } else { 1 };
+        let by_smem = match facts.smem_per_sm.checked_div(cta_base) {
+            Some(v) => v,
+            None => 1,
+        };
         if by_smem < max_res { by_smem } else { max_res }
     };
     let cap = if res_tier <= 1 {
@@ -4301,8 +4307,10 @@ const fn is_swapped_ab_request(
     {
         return false;
     }
-    let want_2cta =
-        requested_cluster == 2 || (requested_cluster == 0 && req.requested_tile_n == 256);
+    let want_2cta = requested_cluster == 2
+        || (requested_cluster == 0
+            && req.requested_tile_n == 256
+            && matches!(req.requested_tile_m, 16 | 32));
     if want_2cta {
         facts.supports_cta_group_2
             && blackwell_max_active_clusters(facts.multiprocessors, 2) > 0
@@ -4322,7 +4330,11 @@ fn plan_blackwell_dense_swapped_ab(
     rows: GemmRows,
     requested_cluster: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
-    let cg = if requested_cluster == 2 || (requested_cluster == 0 && req.requested_tile_n == 256) {
+    let cg = if requested_cluster == 2
+        || (requested_cluster == 0
+            && req.requested_tile_n == 256
+            && matches!(req.requested_tile_m, 16 | 32))
+    {
         2u32
     } else {
         1u32
