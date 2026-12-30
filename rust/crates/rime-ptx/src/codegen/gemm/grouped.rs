@@ -130,6 +130,11 @@ impl GroupedCall<'_> {
             BankGroup::PerGroup
         }
     }
+
+    pub(crate) const fn bank_group_reg(self) -> (BankGroup, &'static str) {
+        let bg = self.bank_group();
+        (bg, bank_group(bg))
+    }
 }
 
 /// The register holding the bank's matrix group `%r_g` multiplies: `%r_gw` (`%r_g + %r_first`
@@ -1006,10 +1011,9 @@ fn build_gmm_hopper(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (hooks, bg) = (call.hooks, call.bank_group());
+    let (bg, gw) = call.bank_group_reg();
+    let (hooks, req) = (call.hooks, spec.req);
     let hooked = hooks.epilogue();
-    let gw = bank_group(bg);
-    let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
     // Blockwise FP8 (`StepScales1x128`): each 128-deep step's products summed apart, then scaled by its rows' and
@@ -1966,12 +1970,11 @@ fn build_gmm_mma_sync(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (hooks, bg) = (call.hooks, call.bank_group());
+    let (bg, gw) = call.bank_group_reg();
+    let (hooks, req) = (call.hooks, spec.req);
     let hooked = hooks.epilogue();
-    let gw = bank_group(bg);
     // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), spec.req.accurate);
-    let req = spec.req;
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
     let is_mxfp8 = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
@@ -3139,10 +3142,9 @@ fn build_gmm_weight_only(
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
 ) -> PtxKernel {
-    let (hooks, bg) = (call.hooks, call.bank_group());
+    let (bg, gw) = call.bank_group_reg();
+    let (hooks, req) = (call.hooks, spec.req);
     let hooked = hooks.epilogue();
-    let gw = bank_group(bg);
-    let req = spec.req;
     let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let supports_fp8 = facts.supports_fp8;
     // BF16 activations decode two E2M1 weights per single `fma.rn.bf16x2`:
