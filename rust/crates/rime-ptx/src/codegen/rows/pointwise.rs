@@ -3744,9 +3744,31 @@ fn validate_mixed_sources_layout(
     } else {
         1u32
     };
-    let reg_budget = (facts.block_registers / plan.threads_per_block.saturating_mul(target_cta).max(1))
-        .min(facts.thread_registers);
+    // Derive Pass-1 source chunk size from the hardware register budget that preserves target SM
+    // occupancy (at least 25% of `resident_threads` whenever `est_regs` allows it, matching
+    // `GatherRow`), balanced evenly across `ceil(sources / cap)` chunks with zero static cap.
+    let max_cta_by_est = (facts.block_registers
+        / plan.threads_per_block.saturating_mul(est_regs).max(1))
+    .max(1);
+    let target_res_threads = plan
+        .threads_per_block
+        .saturating_mul(target_cta)
+        .max(
+            (facts.resident_threads / 4)
+                .min(plan.threads_per_block.saturating_mul(max_cta_by_est)),
+        )
+        .max(1);
+    let reg_budget = (facts.block_registers / target_res_threads).min(facts.thread_registers);
     let reg_headroom = reg_budget.saturating_sub(8);
+    let per_extra_src_regs = m_acc + u32::from(opts.backward);
+    let max_by_regs = 1u32.saturating_add(reg_headroom.saturating_sub(est_regs) / per_extra_src_regs);
+    let cap = max_by_regs.min(spec.sources).max(1);
+    let chunks = spec.sources.div_ceil(cap);
+    let pass1_batch = spec.sources.div_ceil(chunks);
+
+    // Reserve `head` alignment (128 B) plus the minimum 1-tile `dweights` buffer (`threads * 4`)
+    // and preserve `half_cap` 2-CTA occupancy before growing reduction scratch; when SMEM is
+    // tight, fall back to the largest affordable `red_slots` and chunk `emit_block_reduce_f32_batch`.
     let src_table_bytes = spec.sources.saturating_mul(src_slots).saturating_mul(4);
     let r_bytes = if opts.is_table_folded() {
         opts.table_rows.saturating_mul(4)
@@ -3754,24 +3776,26 @@ fn validate_mixed_sources_layout(
         0
     };
     let head_tail_bytes = src_table_bytes.saturating_add(r_bytes);
-    let per_extra_src_regs = m_acc + u32::from(opts.backward);
-    let mut pass1_batch = 1u32;
-    for b in [4u32, 3, 2] {
-        if b <= spec.sources
-            && est_regs.saturating_add((b - 1).saturating_mul(per_extra_src_regs)) <= reg_headroom
-            && b.saturating_mul(m_acc)
-                .saturating_mul(warp_bytes)
-                .max(plan.reduce_scratch_bytes)
-                .saturating_add(head_tail_bytes)
-                <= facts.max_smem_bytes
-        {
-            pass1_batch = b;
-            break;
-        }
-    }
+    let min_dw_bytes = if opts.want_dweights {
+        plan.threads_per_block.saturating_mul(4)
+    } else {
+        0
+    };
+    let half_cap = facts.max_smem_bytes / 2;
+    let base_head = plan
+        .reduce_scratch_bytes
+        .checked_add(head_tail_bytes)
+        .map(|v| align_up(v, 128));
+    let smem_cap = match base_head.and_then(|v| v.checked_add(min_dw_bytes)) {
+        Some(v) if v <= half_cap => half_cap,
+        _ => facts.max_smem_bytes,
+    };
+    let max_head = smem_cap.saturating_sub(min_dw_bytes) & !127;
+    let avail_red = max_head.saturating_sub(head_tail_bytes);
     let want_red = pass1_batch.saturating_mul(m_acc).saturating_mul(warp_bytes);
-    let red_bytes = if want_red.saturating_add(head_tail_bytes) <= facts.max_smem_bytes {
-        plan.reduce_scratch_bytes.max(want_red)
+    let red_bytes = if avail_red >= plan.reduce_scratch_bytes {
+        plan.reduce_scratch_bytes
+            .max((want_red.min(avail_red) / warp_bytes) * warp_bytes)
     } else {
         plan.reduce_scratch_bytes
     };

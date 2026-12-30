@@ -9308,9 +9308,32 @@ mod tests {
             emit_mixed_sources_ptx_with_options(mk_spec(64, 256), tbl_opts, b200).unwrap().module.kernels[0].name,
         );
 
+        // Tight-SMEM `want_dweights` boundary (`Sm86`, 256t, `table_rows=25000` leaves exactly one
+        // 1024 B `dweights` tile past the base head): reduction scratch must stay within budget so
+        // `k_tile >= 1` still plans and emits cleanly.
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let tight_spec = MixedSourcesSpec {
+            target_sm: TargetSm::Sm86,
+            sources: 4,
+            threads_per_block: 256,
+            row_width_hint: 0,
+            ..mk_spec(256, 0)
+        };
+        let tight_opts = MixedSourcesOptions {
+            backward: true,
+            last_partial: false,
+            emit_stream: true,
+            table_rows: 25_000,
+            want_dweights: true,
+        };
+        let tight_k = emit_mixed_sources_ptx_with_options(tight_spec, tight_opts, sm86).unwrap();
+        assert!(tight_k.smem_bytes <= sm86.max_smem_bytes);
+        audit_kernel_ir(&tight_k.module.kernels[0]).unwrap();
+
         // 1. Aligned vector (`v4.f32`/`v2.b32`) vs misaligned-`p_query` (`BufFrom(pad=4)`) scalar
         //    fallback across BF16/F16/F32, Anchored/Mixture, shifted/unshifted, last_partial,
-        //    emit_stream, multi-chunk odd `sources = 5` at multi-warp `64t`, and table-folded +
+        //    emit_stream, hardware-derived `pass1_batch > 4` (`sources = 6` in 1 chunk and
+        //    `sources = 9` across 2 uneven chunks `5 + 4` at `64t`), and table-folded +
         //    `want_dweights`: every output buffer must be bitwise equal.
         for &(io_dt, kind, shifted, last_partial, emit_stream, table_rows, cols, n_src, threads) in &[
             (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0u32, 16usize, 3usize, 32u32),
@@ -9318,7 +9341,8 @@ mod tests {
             (ReductionIoDType::F32, MixedSourcesKind::Anchored, true, true, true, 4, 8, 3, 32),
             (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, false, false, 4, 16, 3, 32),
             (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 4, 5, 3, 32),
-            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 5, 64),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 6, 64),
+            (ReductionIoDType::Bf16, MixedSourcesKind::Anchored, true, true, true, 0, 32, 9, 64),
         ] {
             let rows = 2usize;
             let exp_n = if last_partial { n_src - 1 } else { n_src };
@@ -9392,12 +9416,13 @@ mod tests {
                     want_dweights: backward && table_rows > 0,
                 };
                 let k = emit_mixed_sources_ptx_with_options(spec, opts, b200).unwrap();
-                if n_src == 5 && threads == 64 && backward {
-                    // Multi-warp 5-source anchored+stream backward batches all 5*4=20 Pass-1
-                    // scalars into a single `bar.sync 0` per chunk (<= 5 total `bar.sync` vs 13+ unbatched).
+                if threads == 64 && backward && (n_src == 6 || n_src == 9) {
+                    // `n_src = 6` fits in one hardware-derived Pass-1 chunk (`<= 4` `bar.sync`);
+                    // `n_src = 9` splits into two balanced chunks `5 + 4` (`<= 5` `bar.sync`).
+                    let max_bars = if n_src == 6 { 4 } else { 5 };
                     assert!(
-                        count_bar_sync(&k) <= 5,
-                        "batched MixedSources bwd must collapse Pass-1 barriers: got {}",
+                        count_bar_sync(&k) <= max_bars,
+                        "batched MixedSources bwd (n_src={n_src}) must collapse Pass-1 barriers: got {} > {max_bars}",
                         count_bar_sync(&k)
                     );
                 }
