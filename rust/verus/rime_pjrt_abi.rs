@@ -1,3 +1,5 @@
+#![feature(proc_macro_hygiene)]
+
 //! Unbounded Verus SMT verification harness for `rime-pjrt`'s production `unsafe` PJRT & XLA FFI
 //! C-ABI boundary (`rust/crates/rime-pjrt/src/abi/pjrt_abi.rs` + shared
 //! `rust/crates/rime-ffi/src/abi_primitives.rs`).
