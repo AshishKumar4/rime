@@ -123,7 +123,8 @@ pub(crate) fn partition(
 /// point, including in loops and branches.
 fn rank_operations(program: &Program, body: usize) -> bool {
     program.bodies[body].nodes.iter().any(|node| match &node.op {
-        Op::Exchange(_) | Op::PartitionId => true,
+        Op::PartitionId => true,
+        Op::Exchange(what) => !what.is_uniform_cross_replica(program.partitions),
         Op::Manual { .. } => false,
         op => op.bodies().into_iter().any(|nested| rank_operations(program, nested)),
     })
@@ -194,12 +195,14 @@ impl Moved {
     /// Has each argument and result of local `program` that the caller has in another order of the devices be as it
     /// has them: split so, its parts moved to where the program has them as it starts, and back as it ends.
     fn place(&self, program: &mut Program, inputs: &mut [Option<Split>], outputs: &mut [Option<Split>]) {
-        let (main, devices) = (program.main().body, program.partitions);
+        let (main, replicas, partitions) = (program.main().body, program.replicas, program.partitions);
         // Of each number of the mesh, the device that gives its part and the one that gets it.
         let exchange = |from: &[u32], to: &[u32]| {
-            let pairs: Vec<(u32, u32)> = from.iter().copied().zip(to.iter().copied()).collect();
-            let joined: Vec<[u32; 2]> = pairs.iter().map(|(from, to)| [*from, *to]).collect();
-            let groups = together(devices, joined.iter().map(|pair| &pair[..]));
+            let pairs: Vec<(u32, u32)> = (0..replicas)
+                .flat_map(|r| from.iter().copied().zip(to.iter().copied()).map(move |(a, b)| (r * partitions + a, r * partitions + b)))
+                .collect();
+            let joined: Vec<[u32; 2]> = pairs.iter().map(|&(from, to)| [from, to]).collect();
+            let groups = together(replicas * partitions, joined.iter().map(|pair| &pair[..]));
             Op::Exchange(Exchange { kind: Kind::Permute(pairs), groups })
         };
         for (nth, theirs) in &self.params {
@@ -329,14 +332,15 @@ fn play_between(program: &mut Program, body: usize, theirs: &[u32], ours: &[u32]
     plays.iter().enumerate().for_each(|(device, player)| played[*player as usize] = device as u32);
     let table: Vec<u8> = played.iter().flat_map(|device| device.to_le_bytes()).collect();
     let player = |device: &mut u32| *device = plays[*device as usize];
+    let global_player = |device: &mut u32| *device = (*device / devices) * devices + plays[(*device % devices) as usize];
     for body in within(program, &[body]) {
         let mut nodes = Vec::with_capacity(program.bodies[body].nodes.len());
         for mut node in std::mem::take(&mut program.bodies[body].nodes) {
             match &mut node.op {
                 Op::Exchange(Exchange { kind, groups }) => {
-                    groups.iter_mut().flatten().for_each(player);
+                    groups.iter_mut().flatten().for_each(global_player);
                     if let Kind::Permute(pairs) = kind {
-                        pairs.iter_mut().for_each(|(from, to)| [from, to].into_iter().for_each(player));
+                        pairs.iter_mut().for_each(|(from, to)| [from, to].into_iter().for_each(global_player));
                     }
                 }
                 Op::Constrain(sharding) => {

@@ -106,6 +106,20 @@ impl Meshes {
         }
     }
 
+    /// Registers a round-tripped `xla.sdy.meshes` entry, allowing an identical mesh already
+    /// declared by a top-level `sdy.mesh` op while still rejecting conflicting definitions.
+    pub(crate) fn add_roundtrip(&mut self, name: String, module: &Module, attr: AttrId) -> Result<(), Error> {
+        let mesh = Mesh::read(module, attr)?;
+        match self.named.get(&name) {
+            Some(existing) if *existing == mesh => Ok(()),
+            Some(_) => Err(Error::invalid(format!("two meshes are named {name}"))),
+            None => {
+                self.named.insert(name, mesh);
+                Ok(())
+            }
+        }
+    }
+
     /// The mesh that `attr` is, or names. One without axes is any number of devices that all do the same.
     fn mesh(&self, module: &Module, attr: AttrId) -> Result<Mesh, Error> {
         let name = match &module.attrs[attr] {

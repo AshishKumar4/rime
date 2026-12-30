@@ -11,6 +11,8 @@ mod vhlo;
 
 use std::fmt;
 
+pub(crate) use text::parse_attr;
+
 /// Reads a module in either form.
 pub(crate) fn module(code: &[u8]) -> Result<Module, Malformed> {
     if code.starts_with(bytecode::MAGIC) {

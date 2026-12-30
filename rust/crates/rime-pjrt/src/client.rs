@@ -477,7 +477,7 @@ impl Client {
         let (asked, own) = (Options::read(&given)?, Options::read(&made_options)?);
         // On the devices asked for, else those it was compiled for, however it comes to be compiled.
         let devices = if asked.devices.is_empty() { made_devices } else { asked.devices.clone() };
-        let devices = self.devices_for(asked.partitions, &devices)?;
+        let devices = self.devices_for(asked.devices_count()?, &devices)?;
         // Compiled under other options, or where its devices had more memory than the assigned devices have: compiled
         // again as it would be here.
         let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs, asked.deterministic)
@@ -1592,7 +1592,7 @@ fn devices_for_list(available: &[i64], count: u32, asked: &[i64]) -> Result<Vec<
 /// and compilation plans against the assigned devices' memory budget.
 fn compile_assigned(target: &Target, code: &[u8], options: &[u8]) -> Result<(Compiled, Vec<i64>), Error> {
     let read = Options::read(options)?;
-    let devices = devices_for_list(&target.devices, read.partitions, &read.devices)?;
+    let devices = devices_for_list(&target.devices, read.devices_count()?, &read.devices)?;
     let compile_options = Options { devices: devices.clone(), ..read };
     let compiled = compile(Program::read(code)?, &compile_options, target)?;
     Ok((compiled, devices))

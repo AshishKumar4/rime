@@ -10,7 +10,7 @@ use crate::{Code as ErrorCode, Error};
 
 /// `compiled`, made of `code` under its options for its devices of `target`, written and read back, which is what it was.
 fn again(compiled: &Compiled, target: Option<&DeviceTarget>) -> Compiled {
-    let devices: Vec<i64> = (0..i64::from(compiled.program.partitions)).collect();
+    let devices: Vec<i64> = (0..i64::from(compiled.program.devices())).collect();
     let bytes = write(compiled, (b"its code", b"its options"), &devices, target).expect("bytes");
     let (back, made) = read(&bytes, target).expect("an executable");
     assert_eq!(made, Made { code: b"its code".to_vec(), options: b"its options".to_vec(), devices });
@@ -21,7 +21,7 @@ fn again(compiled: &Compiled, target: Option<&DeviceTarget>) -> Compiled {
 /// Arguments for each device of `compiled`.
 fn arguments(compiled: &Compiled, random: &mut Random) -> Held {
     let each = |_| compiled.inputs.iter().map(|tensor| random.tensor(&compiled.tensors[*tensor].shape)).collect();
-    (0..compiled.program.partitions).map(each).collect()
+    (0..compiled.program.devices()).map(each).collect()
 }
 
 /// JAX's programs, on one device and on eight, compiled by definition and for a device with Rime's kernels: steps that

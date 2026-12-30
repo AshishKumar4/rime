@@ -261,7 +261,8 @@ fn enter(
             let (of, to) = (shapes(&node.operands), shapes(&node.results));
             let results = match &node.op {
                 Op::Exchange(what) => exchange(program, what, &of, &ins, &to, peers, &node.results)?,
-                Op::PartitionId => vec![peers.own().to_le_bytes().to_vec()],
+                Op::PartitionId => vec![(peers.own() % program.partitions).to_le_bytes().to_vec()],
+                Op::ReplicaId => vec![(peers.own() / program.partitions).to_le_bytes().to_vec()],
                 op => compute(program, op, &of, &ins, &to)?,
             };
             return Ok(Entered::Done(results.into_iter().map(Rc::new).collect()));

@@ -704,8 +704,12 @@ impl ClientHandle {
         let places = executable.local_devices().iter().map(|device| self.place(*device));
         let (devices, memories) = places.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
         let topology = &self.client.backend().target().topology;
-        let numbers = (0..).zip(executable.devices()).filter_map(|(partition, &id)| {
-            (topology.location(id)?.process == topology.process).then_some(PJRT_LogicalDeviceIds { replica: 0, partition })
+        let partitions = executable.compiled().program.partitions as c_int;
+        let numbers = (0 as c_int..).zip(executable.devices()).filter_map(|(rank, &id)| {
+            (topology.location(id)?.process == topology.process).then_some(PJRT_LogicalDeviceIds {
+                replica: rank / partitions,
+                partition: rank % partitions,
+            })
         });
         let numbers = numbers.collect();
         Ok(Box::into_raw(Box::new(LoadedHandle { executable, devices, memories, numbers })).cast())
@@ -2252,7 +2256,12 @@ functions! {
             unsafe { drop_handle::<_, Vec<u8>>(assignment) };
         }
         let loaded: &LoadedHandle = behind((*args).executable)?;
-        let assignment = Box::new(assignment(loaded.executable.devices()));
+        let compiled = loaded.executable.compiled();
+        let assignment = Box::new(assignment(
+            compiled.program.replicas,
+            compiled.program.partitions,
+            loaded.executable.devices(),
+        ));
         ((*args).serialized_bytes, (*args).serialized_bytes_size) = (assignment.as_ptr().cast(), assignment.len());
         (*args).serialized_device_assignment = Box::into_raw(assignment).cast();
         (*args).serialized_device_assignment_deleter = Some(delete);
@@ -2418,11 +2427,13 @@ functions! {
     }
 
     fn executable_replicas(args: PJRT_Executable_NumReplicas_Args) {
-        (*args).num_replicas = 1;
+        let compiled = behind::<_, ExecutableHandle>((*args).executable)?.executable.compiled();
+        (*args).num_replicas = compiled.program.replicas as usize;
     }
 
     fn executable_partitions(args: PJRT_Executable_NumPartitions_Args) {
-        (*args).num_partitions = behind::<_, ExecutableHandle>((*args).executable)?.executable.devices().len();
+        let compiled = behind::<_, ExecutableHandle>((*args).executable)?.executable.compiled();
+        (*args).num_partitions = compiled.program.partitions as usize;
     }
 
     fn executable_outputs(args: PJRT_Executable_NumOutputs_Args) {
@@ -2855,16 +2866,20 @@ fn copy(
     Ok(BufferHandle::give_like(copied, from, dst_device, dst_memory))
 }
 
-/// XLA's `DeviceAssignmentProto` for one replica of a partition on each of `devices`.
-fn assignment(devices: &[i64]) -> Vec<u8> {
-    let mut message = vec![0x08, 1, 0x10];
-    crate::options::write_varint(&mut message, devices.len() as u64);
-    for device in devices {
+/// XLA's `DeviceAssignmentProto` for `replicas` replicas of `partitions` partitions laid out
+/// replica-major in `devices` (`devices[r * partitions + p]`).
+fn assignment(replicas: u32, partitions: u32, devices: &[i64]) -> Vec<u8> {
+    let mut message = Vec::new();
+    crate::options::write_varint_field(&mut message, 1, u64::from(replicas));
+    crate::options::write_varint_field(&mut message, 2, u64::from(partitions));
+    for p in 0..partitions as usize {
         let mut one = Vec::new();
-        crate::options::write_packed_varint_field(&mut one, 1, [*device as u64]);
-        message.push(0x1a);
-        crate::options::write_varint(&mut message, one.len() as u64);
-        message.append(&mut one);
+        crate::options::write_packed_varint_field(
+            &mut one,
+            1,
+            (0..replicas as usize).map(|r| devices[r * partitions as usize + p] as u64),
+        );
+        crate::options::write_bytes_field(&mut message, 3, &one);
     }
     message
 }

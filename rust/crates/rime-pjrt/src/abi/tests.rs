@@ -332,7 +332,7 @@ fn a_program_runs_and_everything_it_gave_is_let_go_of() {
     let assigned = get!(LoadedExecutable_GetDeviceAssignment(PJRT_LoadedExecutable_GetDeviceAssignment_Args {
         executable: loaded,
     }));
-    assert_eq!(list(assigned.serialized_bytes.cast::<u8>(), assigned.serialized_bytes_size), assignment(&[0]));
+    assert_eq!(list(assigned.serialized_bytes.cast::<u8>(), assigned.serialized_bytes_size), assignment(1, 1, &[0]));
     // SAFETY: it was just given out, and is not used again.
     unsafe {
         assigned.serialized_device_assignment_deleter.expect("a function")(assigned.serialized_device_assignment);
@@ -809,7 +809,7 @@ fn every_code_comes_back() {
 /// As XLA writes them down: numbers of fields, and lengths of what is packed.
 #[test]
 fn messages_say_which_device_has_what() {
-    assert_eq!(assignment(&[2, 300]), [8, 1, 16, 2, 26, 3, 10, 1, 2, 26, 4, 10, 2, 172, 2]);
+    assert_eq!(assignment(1, 2, &[2, 300]), [8, 1, 16, 2, 26, 3, 10, 1, 2, 26, 4, 10, 2, 172, 2]);
     // Four devices, of which the first and third have the first half of the rows.
     let split = Split { counts: vec![2, 1], places: vec![vec![0, 0], vec![1, 0], vec![0, 0], vec![1, 0]], shares: Vec::new() };
     assert_eq!(sharding(&split), [8, 3, 26, 3, 2, 1, 2, 34, 4, 0, 2, 1, 3, 48, 1]);
@@ -3602,4 +3602,126 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: donating_loaded }));
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
+fn multi_replica_pjrt_abi_assignment_and_counts() {
+    let encode_opts = |replicas: u32, partitions: u32, devices: &[i64]| -> (Vec<u8>, Vec<u8>) {
+        let da = assignment(replicas, partitions, devices);
+        let mut ebo = Vec::new();
+        crate::options::write_varint_field(&mut ebo, 4, u64::from(replicas));
+        crate::options::write_varint_field(&mut ebo, 5, u64::from(partitions));
+        crate::options::write_bytes_field(&mut ebo, 9, &da);
+        let mut opts_bytes = Vec::new();
+        crate::options::write_bytes_field(&mut opts_bytes, 3, &ebo);
+        (da, opts_bytes)
+    };
+
+    // 1. Live 2-device `R = 2, P = 1` (`pmap`) through `Client_DefaultDeviceAssignment`,
+    //    `Client_Compile`, `Executable_NumReplicas`/`NumPartitions`, and `GetDeviceAssignment`.
+    let client = open();
+    let mut default_ids = [-1i32; 2];
+    get!(Client_DefaultDeviceAssignment(PJRT_Client_DefaultDeviceAssignment_Args {
+        client,
+        num_replicas: 2,
+        num_partitions: 1,
+        default_assignment_size: default_ids.len(),
+        default_assignment: default_ids.as_mut_ptr(),
+    }));
+    assert_eq!(default_ids, [0, 1]);
+
+    let pmap_mlir = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<f32>) -> (tensor<ui32>, tensor<f32>)}> ({
+      ^bb0(%x: tensor<f32>):
+        %r = "stablehlo.replica_id"() : () -> tensor<ui32>
+        %s = "stablehlo.all_reduce"(%x) <{replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+          %c = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%c) : (tensor<f32>) -> ()
+        }) : (tensor<f32>) -> tensor<f32>
+        "func.return"(%r, %s) : (tensor<ui32>, tensor<f32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
+    let (da21, opts21) = encode_opts(2, 1, &[0, 1]);
+    assert_eq!(crate::options::Options::read(&opts21).expect("read 2x1 opts").devices, vec![0, 1]);
+    let prog21 = mlir_program_bytes(pmap_mlir);
+    let loaded = get!(Client_Compile(PJRT_Client_Compile_Args {
+        client,
+        program: &raw const prog21,
+        compile_options: opts21.as_ptr().cast(),
+        compile_options_size: opts21.len(),
+    }))
+    .executable;
+    let exe21 = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args {
+        loaded_executable: loaded,
+    }))
+    .executable;
+    assert_eq!(get!(Executable_NumReplicas(PJRT_Executable_NumReplicas_Args { executable: exe21 })).num_replicas, 2);
+    assert_eq!(get!(Executable_NumPartitions(PJRT_Executable_NumPartitions_Args { executable: exe21 })).num_partitions, 1);
+    let logical = get!(LoadedExecutable_AddressableDeviceLogicalIds(
+        PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args { executable: loaded }
+    ));
+    let pairs: Vec<(i32, i32)> = list(logical.addressable_device_logical_ids, logical.num_addressable_device_logical_ids)
+        .iter()
+        .map(|id| (id.replica, id.partition))
+        .collect();
+    assert_eq!(pairs, vec![(0, 0), (1, 0)]);
+    let assigned = get!(LoadedExecutable_GetDeviceAssignment(
+        PJRT_LoadedExecutable_GetDeviceAssignment_Args { executable: loaded }
+    ));
+    assert_eq!(list(assigned.serialized_bytes.cast::<u8>(), assigned.serialized_bytes_size), da21);
+    // SAFETY: `serialized_device_assignment` and deleter came directly from GetDeviceAssignment.
+    unsafe { assigned.serialized_device_assignment_deleter.expect("deleter")(assigned.serialized_device_assignment) };
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exe21 }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+
+    // 2. Offline 4-device hybrid `R = 2, P = 2` through `Compile`, checking `NumReplicas == 2`,
+    //    `NumPartitions == 2`, and `Options::read` round-trip of the 2x2 `DeviceAssignmentProto`.
+    let topo_name = "offline_host:2";
+    let opt_name = "num_devices";
+    let topo_opt = PJRT_NamedValue {
+        struct_size: size_of::<PJRT_NamedValue>(),
+        extension_start: null_mut(),
+        name: opt_name.as_ptr().cast(),
+        name_size: opt_name.len(),
+        type_: PJRT_NamedValue_kInt64,
+        value: PJRT_NamedValue_Value { int64_value: 4 },
+        value_size: 1,
+    };
+    let topo = get!(TopologyDescription_Create(PJRT_TopologyDescription_Create_Args {
+        topology_name: topo_name.as_ptr().cast(),
+        topology_name_size: topo_name.len(),
+        create_options: &raw const topo_opt,
+        num_options: 1,
+    }))
+    .topology;
+    let hybrid_mlir = br#""builtin.module"() ({
+      "func.func"() <{sym_name = "main", function_type = (tensor<f32>) -> (tensor<ui32>, tensor<ui32>, tensor<f32>)}> ({
+      ^bb0(%x: tensor<f32>):
+        %r = "stablehlo.replica_id"() : () -> tensor<ui32>
+        %p = "stablehlo.partition_id"() : () -> tensor<ui32>
+        %s = "stablehlo.all_reduce"(%x) <{replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+          %c = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%c) : (tensor<f32>) -> ()
+        }) : (tensor<f32>) -> tensor<f32>
+        "func.return"(%r, %p, %s) : (tensor<ui32>, tensor<ui32>, tensor<f32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
+    let (_, opts22) = encode_opts(2, 2, &[0, 1, 2, 3]);
+    let parsed22 = crate::options::Options::read(&opts22).expect("read 2x2 opts");
+    assert_eq!((parsed22.replicas, parsed22.partitions, parsed22.devices), (2, 2, vec![0, 1, 2, 3]));
+    let prog22 = mlir_program_bytes(hybrid_mlir);
+    let exe22 = get!(Compile(PJRT_Compile_Args {
+        topology: topo,
+        program: &raw const prog22,
+        compile_options: opts22.as_ptr().cast(),
+        compile_options_size: opts22.len(),
+    }))
+    .executable;
+    assert_eq!(get!(Executable_NumReplicas(PJRT_Executable_NumReplicas_Args { executable: exe22 })).num_replicas, 2);
+    assert_eq!(get!(Executable_NumPartitions(PJRT_Executable_NumPartitions_Args { executable: exe22 })).num_partitions, 2);
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exe22 }));
+    get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: topo }));
 }
