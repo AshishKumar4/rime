@@ -244,10 +244,12 @@ struct DispatchQueues {
     /// Non-blocking internal state/error/alias/deregistration continuations.
     internal: VecDeque<(Callback, Result<(), Error>)>,
     /// Potentially blocking deferred submissions (`duplicate`, `loaded.run`) routed off `Ends` via
-    /// the caller's executor on `Event::dispatch`, or drained before user callbacks on `Event::set`.
+    /// the caller's executor on `Event::dispatch`, or drained before deliveries/user callbacks on `Event::set`.
     submit: VecDeque<Release>,
-    /// External user callbacks (`Event::on_over` / `PJRT_Event_OnReady`) and user host-read
-    /// deliveries (`read_then`), always isolated behind internal/submit progress.
+    /// Host-read deliveries (`read_then`), drained after `submit` and before `user` `on_over`
+    /// callbacks on `Event::set` (or routed off `Ends` via `send` on `Event::dispatch`).
+    deliver: VecDeque<Release>,
+    /// External user callbacks (`Event::on_over` / `PJRT_Event_OnReady`), always dispatched last.
     user: VecDeque<Release>,
 }
 
@@ -284,15 +286,16 @@ fn enqueue_submit(work: Release) {
     }
 }
 
-/// Schedules user delivery work (`read_then`'s `then` callback): inside an active dispatch frame,
-/// queues it in `user` so it stays off CUDA `Ends` and never runs ahead of sibling copies/executes.
-fn enqueue_user(work: Release) {
+/// Schedules host-read delivery work (`read_then`'s `then` callback): inside an active dispatch
+/// frame, queues it in `deliver` so it stays off CUDA `Ends`, runs after sibling `submit` work,
+/// and settles before external `Event::on_over` callbacks run.
+fn enqueue_delivery(work: Release) {
     let mut pending = Some(work);
     ACTIVE_DISPATCH.with(|slot| {
         if let Some(queues) = slot.borrow_mut().as_mut()
             && let Some(job) = pending.take()
         {
-            queues.user.push_back(job);
+            queues.deliver.push_back(job);
         }
     });
     if let Some(job) = pending {
@@ -498,6 +501,7 @@ impl Event {
                 *slot.borrow_mut() = Some(DispatchQueues {
                     internal: local_internal,
                     submit: VecDeque::new(),
+                    deliver: VecDeque::new(),
                     user: local_user,
                 });
                 false
@@ -514,7 +518,7 @@ impl Event {
                 if let Some((cont, res)) = q.internal.pop_front() {
                     Some(Box::new(move || cont(res)) as Release)
                 } else if inline_submit {
-                    q.submit.pop_front()
+                    q.submit.pop_front().or_else(|| q.deliver.pop_front())
                 } else {
                     None
                 }
@@ -524,10 +528,16 @@ impl Event {
             };
             step();
         }
-        let (submit_work, user_callbacks) = ACTIVE_DISPATCH.with(|slot| {
+        let (submit_work, deliver_work, user_callbacks) = ACTIVE_DISPATCH.with(|slot| {
             slot.borrow_mut()
                 .as_mut()
-                .map(|q| (std::mem::take(&mut q.submit), std::mem::take(&mut q.user)))
+                .map(|q| {
+                    (
+                        std::mem::take(&mut q.submit),
+                        std::mem::take(&mut q.deliver),
+                        std::mem::take(&mut q.user),
+                    )
+                })
                 .unwrap_or_default()
         });
         // Clear the thread-local frame before dispatching through `send` so any re-entrant
@@ -535,6 +545,9 @@ impl Event {
         // potentially blocking runs on a completion-polling thread like CUDA `Ends`.
         drop(guard);
         for work in submit_work {
+            send(work);
+        }
+        for work in deliver_work {
             send(work);
         }
         for callback in user_callbacks {
@@ -1488,7 +1501,7 @@ fn start_backing_read(
                 Err(err) => {
                     out_done.set(Err(err));
                 }
-                Ok(()) => enqueue_user(Box::new(move || match backing.resolved_handle() {
+                Ok(()) => enqueue_delivery(Box::new(move || match backing.resolved_handle() {
                     Err(err) => {
                         out_done.set(Err(err));
                     }
@@ -3012,31 +3025,68 @@ mod tests {
             vec![Err(Error::invalid("reentrant err")), Err(Error::invalid("reentrant err"))]
         );
 
-        // Non-inline `Event::dispatch` (CUDA `Ends` model): error propagation runs inline, while
-        // deferred `enqueue_submit` and `enqueue_user` work are routed to `send` in order without
-        // blocking the `dispatch` caller thread.
+        // Non-inline `Event::dispatch` (CUDA `Ends` model): deferred submissions and host-read
+        // deliveries must NOT execute on the `dispatch` thread — they route through `send` in
+        // submit -> delivery -> user order, while inline `Event::set` drains submit + delivery
+        // (and their nested completions) before external `on_over` callbacks can await them.
         let ends_ev = Event::default();
-        let trace = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let t_sub = Arc::clone(&trace);
-        let t_usr = Arc::clone(&trace);
-        let t_cb = Arc::clone(&trace);
-        ends_ev.on_internal(move |_| {
-            lock(&t_sub).push("internal");
-            let t_sub_run = Arc::clone(&t_sub);
-            enqueue_submit(Box::new(move || lock(&t_sub_run).push("submit")));
-            enqueue_user(Box::new(move || lock(&t_usr).push("user_delivery")));
+        let submit_done = Event::default();
+        let deliver_done = Event::default();
+        let on_over_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let submit_done_cb = submit_done.clone();
+        let deliver_done_cb = deliver_done.clone();
+        let on_over_ran_cb = Arc::clone(&on_over_ran);
+        ends_ev.on_over(move |_| {
+            on_over_ran_cb.store(true, Ordering::Release);
         });
-        ends_ev.on_over(move |_| lock(&t_cb).push("on_over"));
+        ends_ev.on_internal(move |_| {
+            let s = submit_done_cb.clone();
+            let d = deliver_done_cb.clone();
+            enqueue_submit(Box::new(move || {
+                s.set(Ok(()));
+            }));
+            enqueue_delivery(Box::new(move || {
+                assert!(submit_done_cb.is_ok(), "submit must be dispatched ahead of delivery");
+                d.set(Ok(()));
+            }));
+        });
         let mut dispatched: Vec<Release> = Vec::new();
         assert!(ends_ev.dispatch(Ok(()), |call| dispatched.push(call)));
-        // Only pure internal continuation ran on the dispatch thread; submit + user deliveries
-        // were queued onto `send` (never blocking `Ends`).
-        assert_eq!(*lock(&trace), vec!["internal"]);
+        // Neither submission, delivery, nor external callback ran on the `dispatch` thread.
+        assert!(submit_done.outcome().is_none());
+        assert!(deliver_done.outcome().is_none());
+        assert!(!on_over_ran.load(Ordering::Acquire));
         assert_eq!(dispatched.len(), 3);
         for job in dispatched {
             job();
         }
-        assert_eq!(*lock(&trace), vec!["internal", "submit", "user_delivery", "on_over"]);
+        assert!(submit_done.is_ok() && deliver_done.is_ok() && on_over_ran.load(Ordering::Acquire));
+
+        // Inline `Event::set(Ok)`: external `on_over` registered FIRST awaits both the deferred
+        // submission event AND the host-read delivery event without deadlocking.
+        let inline_ev = Event::default();
+        let inline_sub = Event::default();
+        let inline_del = Event::default();
+        let awaited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sub_wait, del_wait, awaited_cb) = (inline_sub.clone(), inline_del.clone(), Arc::clone(&awaited));
+        inline_ev.on_over(move |_| {
+            sub_wait.wait().expect("deferred submission must finish before OnReady");
+            del_wait.wait().expect("delivery must finish before OnReady");
+            awaited_cb.store(true, Ordering::Release);
+        });
+        inline_ev.on_internal(move |_| {
+            let s = inline_sub.clone();
+            let d = inline_del.clone();
+            enqueue_submit(Box::new(move || {
+                s.set(Ok(()));
+            }));
+            enqueue_delivery(Box::new(move || {
+                assert!(inline_sub.is_ok(), "sibling submit must finish before delivery");
+                d.set(Ok(()));
+            }));
+        });
+        assert!(inline_ev.set(Ok(())));
+        assert!(awaited.load(Ordering::Acquire));
     }
 
     #[test]

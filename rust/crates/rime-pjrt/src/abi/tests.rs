@@ -3725,13 +3725,17 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
         wait_fn: unsafe extern "C" fn(*mut PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) -> *mut PJRT_Error,
         bufs: std::cell::Cell<[*mut PJRT_Buffer; 3]>,
         count: std::cell::Cell<usize>,
+        await_ev: std::cell::Cell<*mut PJRT_Event>,
         codes_out: std::cell::RefCell<Vec<c_int>>,
+        ev_code_out: std::cell::Cell<Option<c_int>>,
     }
     let reent_ctx = ReentWaitCtx {
         wait_fn: wait_stream_fn,
         bufs: std::cell::Cell::new([h2d_reent_dep.out_buffer, null_mut(), null_mut()]),
         count: std::cell::Cell::new(1),
+        await_ev: std::cell::Cell::new(null_mut()),
         codes_out: std::cell::RefCell::new(Vec::new()),
+        ev_code_out: std::cell::Cell::new(None),
     };
     unsafe extern "C" fn on_h2d_reent_wait(err: *mut PJRT_Error, user: *mut c_void) {
         let _ = outcome(err);
@@ -3750,6 +3754,14 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
                 Err((c, _)) => c,
             };
             ctx.codes_out.borrow_mut().push(code);
+        }
+        let ev = ctx.await_ev.get();
+        if !ev.is_null() {
+            let code = match ask!(Event_Await(PJRT_Event_Await_Args { event: ev })).1 {
+                Ok(()) => PJRT_Error_Code_OK,
+                Err((c, _)) => c,
+            };
+            ctx.ev_code_out.set(Some(code));
         }
     }
     get!(Event_OnReady(PJRT_Event_OnReady_Args {
@@ -3773,9 +3785,10 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: h2d_reent_dep.out_buffer }));
 
     // Reentrancy through internal continuations on BOTH failure AND success:
-    // OnReady(src) registered before CopyToDevice(copy_b), CopyToDevice(copy_c), and Execute(exec_d),
-    // and OnReady(copy_b) registered before sibling copy_c & exec_d; plus read_then on the success
-    // path isolated behind sibling copy_b / copy_c / exec_d submission.
+    // OnReady(src) registered before Buffer_ToHostBuffer(d2h_ev), CopyToDevice(copy_b),
+    // CopyToDevice(copy_c), and Execute(exec_d) directly awaits d2h_ev and wait_stream(copy_b,
+    // copy_c, exec_d_out); OnReady(copy_b) registered before sibling copy_c & exec_d awaits
+    // d2h_ev and wait_stream(copy_c, exec_d_out) — zero deadlock in either Ok or Err.
     for (buf_idx, src_buf, expect_code) in [
         (3, h2d_dag_a, PJRT_Error_Code_ABORTED),
         (4, h2d_ok_dag, PJRT_Error_Code_OK),
@@ -3785,7 +3798,9 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
             wait_fn: wait_stream_fn,
             bufs: std::cell::Cell::new([null_mut(); 3]),
             count: std::cell::Cell::new(0),
+            await_ev: std::cell::Cell::new(null_mut()),
             codes_out: std::cell::RefCell::new(Vec::new()),
+            ev_code_out: std::cell::Cell::new(None),
         };
         get!(Event_OnReady(PJRT_Event_OnReady_Args {
             event: dag_a_ev,
@@ -3809,7 +3824,9 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
             wait_fn: wait_stream_fn,
             bufs: std::cell::Cell::new([null_mut(); 3]),
             count: std::cell::Cell::new(0),
+            await_ev: std::cell::Cell::new(null_mut()),
             codes_out: std::cell::RefCell::new(Vec::new()),
+            ev_code_out: std::cell::Cell::new(None),
         };
         get!(Event_OnReady(PJRT_Event_OnReady_Args {
             event: copy_b_ev,
@@ -3824,8 +3841,10 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
         let (exec_d_out, exec_d_done) = launch_single_input(loaded, copy_c, 0).unwrap();
         dag_a_ctx.bufs.set([copy_b, copy_c, exec_d_out]);
         dag_a_ctx.count.set(3);
+        dag_a_ctx.await_ev.set(d2h_ev);
         dag_b_ctx.bufs.set([copy_c, exec_d_out, null_mut()]);
         dag_b_ctx.count.set(2);
+        dag_b_ctx.await_ev.set(d2h_ev);
         if expect_code == PJRT_Error_Code_OK {
             let vals = [10.0f32, 20.0, 30.0];
             let td = get!(AsyncHostToDeviceTransferManager_TransferData(
@@ -3839,7 +3858,6 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
                 }
             ));
             get!(Event_Destroy(PJRT_Event_Destroy_Args { event: td.done_with_h2d_transfer }));
-            get!(Event_Await(PJRT_Event_Await_Args { event: d2h_ev }));
             assert_eq!(host_copy_dst, vals);
             assert_eq!(values(exec_d_out), vec![11.0, 21.0, 31.0]);
         } else {
@@ -3852,10 +3870,11 @@ fn error_alias_control_dependency_raw_future_and_async_h2d_buffers() {
                     error_message_size: err_msg.len(),
                 }
             ));
-            assert_eq!(ask!(Event_Await(PJRT_Event_Await_Args { event: d2h_ev })).1.unwrap_err().0, expect_code);
         }
         assert_eq!(*dag_a_ctx.codes_out.borrow(), vec![expect_code; 3]);
+        assert_eq!(dag_a_ctx.ev_code_out.get(), Some(expect_code));
         assert_eq!(*dag_b_ctx.codes_out.borrow(), vec![expect_code; 2]);
+        assert_eq!(dag_b_ctx.ev_code_out.get(), Some(expect_code));
         get!(Event_Destroy(PJRT_Event_Destroy_Args { event: d2h_ev }));
         get!(Event_Destroy(PJRT_Event_Destroy_Args { event: dag_a_ev }));
         get!(Event_Destroy(PJRT_Event_Destroy_Args { event: copy_b_ev }));
