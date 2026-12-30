@@ -785,6 +785,20 @@ mod tests {
         }
     }
 
+    fn sm90_target() -> DeviceTarget {
+        DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 132,
+            clock_mhz: 1980,
+            smem_per_block_optin: 227 * 1024,
+            l2_bytes: 50 * 1024 * 1024,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 0,
+        }
+    }
+
     fn a100_target() -> DeviceTarget {
         DeviceTarget {
             sm_major: 8,
@@ -1832,17 +1846,7 @@ mod tests {
         //   cost gate (2x norm replay beats writing `[2048, 2048]`).
         // - On B300 (`sm_103a`), two-N-tile `N=260` replays the norm 3x and declines under CM02
         //   while `use_cost_gate=false` still plans and compiles all 3 kernels to B300 PTX.
-        let sm90_target = DeviceTarget {
-            sm_major: 9,
-            sm_minor: 0,
-            arch_suffix: ArchSuffix::Accelerated,
-            sm_count: 132,
-            clock_mhz: 1980,
-            smem_per_block_optin: 227 * 1024,
-            l2_bytes: 50 * 1024 * 1024,
-            driver_ptx_major: 8,
-            driver_ptx_minor: 5,
-        };
+        let sm90_target = sm90_target();
         let build_hc_fwd = |hc_rows: u64, down_n: u64| {
             let flat_rows = hc_rows / 4;
             let mut hcg = Graph::default();
@@ -4100,17 +4104,7 @@ mod tests {
         //    verifying CM02 single-N-tile admission vs wide-N decline, `norm.accurate` &
         //    `uses_pdl` propagation, escaping-gate fallback, and explicit split-K preservation.
         {
-            let sm90 = DeviceTarget {
-                sm_major: 9,
-                sm_minor: 0,
-                arch_suffix: ArchSuffix::Accelerated,
-                sm_count: 132,
-                clock_mhz: 1980,
-                smem_per_block_optin: 227 * 1024,
-                l2_bytes: 50 * 1024 * 1024,
-                driver_ptx_major: 8,
-                driver_ptx_minor: 5,
-            };
+            let sm90 = sm90_target();
             let opts_nogate = RewriteOptions { use_cost_gate: false, ..opts };
             let add_norm_shaped = |g: &mut Graph, x: rime_fusion::ir::ValueId, w: rime_fusion::ir::ValueId, rows: u64, cols: u64, acc: bool| {
                 let mut attrs = vec![
