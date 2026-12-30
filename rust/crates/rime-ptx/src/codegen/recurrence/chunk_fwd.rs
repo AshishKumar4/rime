@@ -595,8 +595,8 @@ fn stage_exponents(body: &mut Vec<String>, dk: u32, hv: u32) {
 /// The entire first stage is one group, including the key exponents.
 /// A wait orders this lane's writes before the other warps consume them.
 fn publish_copies(body: &mut Vec<String>, core: bool) {
-    body.push("cp.async.commit_group;".into());
-    body.push("cp.async.wait_group 0;".into());
+    crate::codegen::cute::emit_cp_async_commit(body);
+    crate::codegen::cute::emit_cp_async_wait(body, 0);
     publish_tiles(body, core);
 }
 
@@ -1829,7 +1829,13 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 body.push("shl.b32 %r_idx, %r_tid, 2;".into());
                 body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
                 if async_copy {
-                    body.push("cp.async.ca.shared.global [%r_saddr], [%rd_load_src], 4;".into());
+                    crate::codegen::cute::emit_cp_async(
+                        body,
+                        crate::codegen::cute::CopyAtom::CpAsync { bytes: 4, cache_global: false },
+                        "%r_saddr",
+                        "%rd_load_src",
+                        None,
+                    );
                 } else {
                     body.push("ld.global.f32 %f_tmp, [%rd_load_src];".into());
                     body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());

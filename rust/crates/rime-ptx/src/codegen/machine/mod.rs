@@ -4564,14 +4564,27 @@ impl<'a> Machine<'a> {
     // --- tensor memory ------------------------------------------------------------------------
 
     /// Cells of `columns` columns from address `at` (row in the high half, column in the low): all
-    /// rows for a product, or the 32 rows that a load or store by warp `slot` may name.
+    /// rows for a product, or the 32 rows that a load or store by warp `slot` may name (`half_row`
+    /// allows `16x256b` accesses targeting the upper 16 rows `slot * 32 + 16`).
     fn cells(&self, c: usize, at: u32, columns: u32, slot: Option<usize>) -> Step<Cells> {
+        self.cells_with_half(c, at, columns, slot, false)
+    }
+
+    fn cells_with_half(
+        &self,
+        c: usize,
+        at: u32,
+        columns: u32,
+        slot: Option<usize>,
+        allow_half_row: bool,
+    ) -> Step<Cells> {
         let Some(tmem) = self.ctas[c].tmem.as_ref().filter(|t| !t.freed) else {
             return Err("tensor memory is not allocated".into());
         };
         let (row, at) = (semantics::tmem_lane(at), semantics::tmem_column(at));
         let expected = slot.unwrap_or(0) * LANES;
-        if row as usize != expected {
+        let row_ok = row as usize == expected || (allow_half_row && row as usize == expected + 16);
+        if !row_ok {
             return Err(format!("names tensor-memory row {row}, not {expected}"));
         }
         let end = u64::from(at) + u64::from(columns);
@@ -5632,7 +5645,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::CpAsync { dst, src, bytes, src_bytes } => {
+            PtxInst::CpAsync { dst, src, bytes, src_bytes, .. } => {
                 self.copy_async((c, w), pc, mask, (dst, src, *bytes, src_bytes.as_ref()))?;
                 Ok(Next::Advance)
             }
@@ -6077,13 +6090,15 @@ impl<'a> Machine<'a> {
                     tmem.freed = true;
                 }
             }
-            PtxInst::Tcgen05Ld { dst, addr } => {
+            PtxInst::Tcgen05Ld { shape, dst, addr } => {
                 let at = self.warp_uniform(c, w, addr)?;
                 let ticket = match self.ctas[c].warps[w].tmem_reads {
                     Some(ticket) => ticket,
                     None => self.open_ticket(Some(Queue::TensorMemory(self.warp_comp(c, w)))),
                 };
-                let cells = self.cells(c, at, dst.len() as u32, Some(w % GROUP_WARPS))?;
+                let cols = (dst.len() / shape.regs_per_rep()) as u32 * shape.cols_per_rep();
+                let allow_half = matches!(shape, crate::codegen::inst::Tcgen05LdShape::S16x256b);
+                let cells = self.cells_with_half(c, at, cols, Some(w % GROUP_WARPS), allow_half)?;
                 let by = Agent {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
@@ -6099,13 +6114,15 @@ impl<'a> Machine<'a> {
                     warp.regs.fill(reg, ALL_LANES, val);
                 }
             }
-            PtxInst::Tcgen05St { addr, src } => {
+            PtxInst::Tcgen05St { shape, addr, src } => {
                 let at = self.warp_uniform(c, w, addr)?;
                 let ticket = match self.ctas[c].warps[w].tmem_writes {
                     Some(ticket) => ticket,
                     None => self.open_ticket(Some(Queue::TensorMemory(self.warp_comp(c, w)))),
                 };
-                let cells = self.cells(c, at, src.len() as u32, Some(w % GROUP_WARPS))?;
+                let cols = (src.len() / shape.regs_per_rep()) as u32 * shape.cols_per_rep();
+                let allow_half = matches!(shape, crate::codegen::inst::Tcgen05LdShape::S16x256b);
+                let cells = self.cells_with_half(c, at, cols, Some(w % GROUP_WARPS), allow_half)?;
                 let by = Agent {
                     queue: Some(Queue::TensorMemory(self.warp_comp(c, w))),
                     ..leader
@@ -7239,7 +7256,7 @@ impl<'a> Machine<'a> {
         inst: &PtxInst<u32>,
     ) -> Step<()> {
         let (c, w, lane) = place;
-        let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate } = inst else {
+        let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate, .. } = inst else {
             return Err("is not a tensor product".into());
         };
         let ctas = self.product_ctas(c, *group)?;

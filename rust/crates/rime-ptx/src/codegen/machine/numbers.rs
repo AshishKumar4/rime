@@ -444,7 +444,7 @@ impl Numbers {
                 })?;
                 results.registers.push((w, *dst, mask, vals));
             }
-            PtxInst::CpAsync { dst, src, bytes: cp_bytes, src_bytes } => {
+            PtxInst::CpAsync { dst, src, bytes: cp_bytes, src_bytes, .. } => {
                 let cp = *cp_bytes as usize;
                 for lane in lanes(mask) {
                     let bytes = src_bytes.as_ref().map_or(Ok(cp as u64), |bytes| known(lane, bytes))? as usize;
@@ -585,18 +585,18 @@ impl Numbers {
                     }
                 }
             }
-            PtxInst::Tcgen05Ld { dst, addr } => {
+            PtxInst::Tcgen05Ld { shape, dst, addr } => {
                 let at = machine.warp_uniform(c, w, addr)?;
                 for (nth, reg) in (0..).zip(dst) {
-                    let vals = row(&mut |lane| Ok((*self.cell(c, moved(at, w, lane, nth))?).into()))?;
+                    let vals = row(&mut |lane| Ok((*self.cell(c, moved(*shape, at, w, lane, nth))?).into()))?;
                     results.registers.push((w, *reg, mask, vals));
                 }
             }
-            PtxInst::Tcgen05St { addr, src } => {
+            PtxInst::Tcgen05St { shape, addr, src } => {
                 let at = machine.warp_uniform(c, w, addr)?;
                 for (nth, reg) in (0..).zip(src) {
                     for lane in lanes(mask) {
-                        *self.cell(c, moved(at, w, lane, nth))? = held(lane, *reg)? as u32;
+                        *self.cell(c, moved(*shape, at, w, lane, nth))? = held(lane, *reg)? as u32;
                     }
                 }
             }
@@ -628,7 +628,7 @@ impl Numbers {
 
     fn tensor_product(&mut self, machine: &Machine<'_>, place: Lane, inst: &PtxInst<u32>) -> Step<()> {
         let (c, w, lane) = place;
-        let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate } = inst else {
+        let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate, .. } = inst else {
             return Err("is not a tensor product".into());
         };
         let held = |reg: u32| machine.known(machine.ctas[c].warps[w].regs.get(reg, lane), "a descriptor");
@@ -947,12 +947,28 @@ impl TensorMap {
     }
 }
 
-/// The lane and the column that `lane` of warp `w` moves its register `nth` to or from. An address in the first 32 lanes
-/// stands for those of the warp.
-const fn moved(at: u32, w: usize, lane: usize, nth: u32) -> (u32, u32) {
+/// The lane and the column that `lane` of warp `w` moves its register `nth` to or from, matching
+/// `NV/Async/Tcgen05.lean` `Shape.pos`. An address in the first 32 lanes stands for those of the warp.
+const fn moved(
+    shape: crate::codegen::inst::Tcgen05LdShape,
+    at: u32,
+    w: usize,
+    lane: usize,
+    nth: u32,
+) -> (u32, u32) {
     let first = semantics::tmem_lane(at);
     let first = if first < 32 { (w % GROUP_WARPS * LANES) as u32 + first } else { first };
-    (first + lane as u32, semantics::tmem_column(at) + nth)
+    let col0 = semantics::tmem_column(at);
+    match shape {
+        crate::codegen::inst::Tcgen05LdShape::S32x32b => (first + lane as u32, col0 + nth),
+        crate::codegen::inst::Tcgen05LdShape::S16x256b => {
+            let t = lane as u32;
+            (
+                first + t / 4 + 8 * ((nth % 4) / 2),
+                col0 + 8 * (nth / 4) + 2 * (t % 4) + (nth % 2),
+            )
+        }
+    }
 }
 
 /// The products of two rows, one after the other added to `sum`.

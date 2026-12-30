@@ -503,7 +503,7 @@ fn emit_smem_desc_pack(
 /// masked descriptor via [`emit_smem_desc_pack`]; subsequent steps advance bits `[13:0]` in place
 /// via `add.u64 {desc_reg}, {desc_reg}, {(off - prev) >> 4};` with zero carry into LBO bits
 /// `[29:16]`, keeping descriptors uniform across unrolled `tcgen05` / `wgmma` K-loops.
-pub(crate) fn emit_smem_desc_step(
+pub fn emit_smem_desc_step(
     body: &mut Vec<String>,
     (desc_reg, desc_base_expr): (&str, &str),
     (base_reg, off, prev_off): (&str, u32, Option<u32>),
@@ -561,7 +561,7 @@ fn emit_smem_desc_field_base(
 
 /// Builds a 64-bit Hopper/Blackwell SMEM matrix descriptor base once per stage from `base_reg`
 /// (+ optional `extra_reg` + `base_off`), masked to bits `[13:0]` and OR'd with `template`.
-pub(crate) fn emit_smem_desc_base(
+pub fn emit_smem_desc_base(
     body: &mut Vec<String>,
     dst64: &str,
     tmp32: &str,
@@ -622,7 +622,7 @@ pub(crate) fn emit_hopper_consumer_entry(
 /// for every `(a_off, b_off)` pair. Each distinct offset adds `(off - base) >> 4` independently
 /// in `u32` before `cvt.u64.u32` + `or.b64` with the constant descriptor template — avoiding any
 /// serialized 64-bit `add.u64` carry chain (`IADD3.X`) across tight Hopper/Blackwell MMA loops.
-pub(crate) fn emit_smem_desc_steps(
+pub fn emit_smem_desc_steps(
     body: &mut Vec<String>,
     base_reg: &str,
     a_extra: Option<&str>,
@@ -769,7 +769,7 @@ pub const fn encode_tcgen05_idesc(dtype: MmaDType, tile_m: u32, tile_n: u32) -> 
 ///   of each warp hold valid rows `warp * 16 + lane` (`0..63`); lanes `16..31` are unused
 ///   (`active_pred = false`) and must predicate off SMEM/global writes without branching around
 ///   `.sync.aligned` TMEM instructions.
-pub(crate) fn emit_tcgen05_local_row_map(
+pub fn emit_tcgen05_local_row_map(
     body: &mut Vec<String>,
     local_m: u32,
     tid_reg: &str,
