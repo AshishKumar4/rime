@@ -252,6 +252,29 @@ fn stores_vectorize(
         .all(|store| store_vectorizes(store, outputs, (axis, width), (extents, needs), (true, sums, streaming)))
 }
 
+/// Widest power-of-two column vector width `<= max_width` along `axis` that satisfies
+/// `stores_vectorize` and keeps `outer * Shares::vectors(extent, width) >= min_threads`
+/// (descending `width -> width/2 -> ... -> 2` instead of dropping straight to scalar `1`).
+fn select_column_lanes(
+    part: &Part,
+    outputs: &[Buffer],
+    (axis, extent, outer): (usize, u64, u64),
+    (extents, max_width): (&[u64], u64),
+    (sums, min_threads): (bool, u64),
+) -> u64 {
+    let mut width = max_width;
+    while width > 1 {
+        if min_threads == 0 || outer.saturating_mul(Shares::vectors(extent, width)) >= min_threads {
+            let vec_needs = needs_of(part, Some(axis), true, width);
+            if stores_vectorize(part, outputs, (axis, width), (extents, &vec_needs), (sums, false)) {
+                return width;
+            }
+        }
+        width /= 2;
+    }
+    1
+}
+
 /// Exact non-folding column vector lane width that [`shares`] selects for a simplified `part`
 /// (with `vectorize_non_folding = true`), returning `1` when any store forces scalar emission.
 pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
@@ -262,15 +285,7 @@ pub(super) fn non_folding_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffe
     let extents = part.extents();
     let raw_needs = needs_of(part, Some(axis), true, 1);
     let width = column_vector_width(part, (inputs, outputs), (axis, extent), (&extents, &raw_needs));
-    if width == 1 {
-        return 1;
-    }
-    let vec_needs = needs_of(part, Some(axis), true, width);
-    if stores_vectorize(part, outputs, (axis, width), (&extents, &vec_needs), (false, false)) {
-        width
-    } else {
-        1
-    }
+    select_column_lanes(part, outputs, (axis, extent, 1), (&extents, width), (false, 0))
 }
 
 /// How the steps of one part are shared out. A split fold's long pieces and
@@ -328,20 +343,29 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
             }).max_by_key(|(bytes, _)| *bytes)
         });
         let (largest, stream) = candidates.map_or((largest, None), |(bytes, grid)| (bytes, Some(grid)));
-        let width = stream.map_or(width, |grid| grid.lanes);
-        if stream.is_none()
-            && (width == 1
-                || if part.fold.is_some() {
-                    outer.saturating_mul(Shares::vectors(extent, width)) < device.resident
-                } else {
-                    !vectorize_non_folding
-                })
-        {
+        if let Some(grid) = stream {
+            let width = grid.lanes;
+            let vec_needs = needs_of(part, Some(axis), true, width);
+            let whole = stores_vectorize(part, &loops.outputs, (axis, width), (&extents, &vec_needs), (device.sums, true));
+            return whole.then_some((axis, width, largest, Some(grid)));
+        }
+        if part.fold.is_none() && !vectorize_non_folding {
             return None;
         }
-        let vec_needs = needs_of(part, Some(axis), true, width);
-        let whole = stores_vectorize(part, &loops.outputs, (axis, width), (&extents, &vec_needs), (device.sums, stream.is_some()));
-        whole.then_some((axis, width, largest, stream))
+        let min_threads = if part.fold.is_some() { device.resident } else { 0 };
+        let chosen = select_column_lanes(
+            part,
+            &loops.outputs,
+            (axis, extent, outer),
+            (&extents, width),
+            (device.sums, min_threads),
+        );
+        if chosen <= 1 {
+            return None;
+        }
+        let vec_needs = needs_of(part, Some(axis), true, chosen);
+        let largest = widest(axis, chosen, &vec_needs);
+        Some((axis, chosen, largest, None))
     });
     let along_it = fold.and_then(|extent| {
         let fold_spec = part.fold.as_ref()?;

@@ -12191,3 +12191,71 @@ fn tiled_transpose_lowers_pure_and_fused_stablehlo_transposes_through_smem() {
     );
     assert_eq!(found, wanted, "tiled SMEM StableHLO transposes must match Host bit-for-bit");
 }
+
+/// Folding `Open` parts split along their innermost own axis when asking for an `Op::Concatenate`
+/// (e.g. merged Q+K RMSNorm `Reduce(Concat(Q, K, dim=2), dim=3)`) or zero-interior `Op::Pad`
+/// (e.g. padded row reduction `Reduce(Pad(x), dim=last)`), eliminating `Start::Padded` / `Select`
+/// and dead-branch reads inside the fold loop while matching Host bit-for-bit.
+#[test]
+fn folding_parts_split_inner_own_concat_and_pad_without_select_or_padded_reads() {
+    let one_sm = DeviceTarget { sm_count: 1, ..B200 };
+    let target = Target { device: Some(one_sm), devices: vec![0], ..Target::default() };
+    let fused_loops = |prog: &Program| -> Vec<Loops> {
+        fuse_main_frame(prog, &target, &[])
+            .work
+            .into_iter()
+            .filter_map(|w| match w.doing {
+                Doing::Loops(loops) => Some(*loops),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. `Reduce(Add, dim=3)` over `Concat(Q:[4, 1, 16, 128], K:[4, 1, 4, 128], dim=2)` splits
+    //    into 2 direct warp-fold parts (`[4, 1, 16]` reading Q, `[4, 1, 4]` reading K) with zero
+    //    `Select` and zero `Start` nodes inside the fold loop.
+    {
+        let mut m = Maker::new(93);
+        let q = m.param(Element::Bf16, &[4, 1, 16, 128]);
+        let k = m.param(Element::Bf16, &[4, 1, 4, 128]);
+        let cat = m.op(0, Op::Concatenate { dim: 2 }, &[q, k], (Element::Bf16, &[4, 1, 20, 128]));
+        let cat_f = m.op(0, Op::Convert, &[cat], (Element::F32, &[4, 1, 20, 128]));
+        let sq = m.op(0, Op::Binary(Binary::Multiply), &[cat_f, cat_f], (Element::F32, &[4, 1, 20, 128]));
+        let sum = m.reduce(0, sq, &[3], Binary::Add, 0);
+        let prog = m.returns(&[sum]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 2, "Concat-fed warp fold must split into Q and K parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, loops::Node::Select(..) | loops::Node::Start { .. }))),
+            "split Concat warp fold must emit zero Select/Start nodes"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "split Concat warp fold must match Host");
+    }
+
+    // 2. `Reduce(Add, dim=2)` over `Pad(x:[4, 12, 128], low=[0, 2, 0], high=[0, 2, 0])` splits
+    //    into 3 warp-fold parts so the 2 low-pad and 2 high-pad rows emit zero loads from `x`.
+    {
+        let mut m = Maker::new(94);
+        let x = m.param(Element::F32, &[4, 12, 128]);
+        let pad_v = m.param(Element::F32, &[]);
+        let padded = m.op(
+            0,
+            Op::Pad { low: vec![0, 2, 0], interior: vec![0, 0, 0] },
+            &[x, pad_v],
+            (Element::F32, &[4, 16, 128]),
+        );
+        let sum = m.reduce(0, padded, &[2], Binary::Add, 0);
+        let prog = m.returns(&[sum]);
+        let loops = fused_loops(&prog);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].parts.len(), 3, "Pad-fed warp fold must split into low/data/high parts");
+        assert!(
+            loops[0].parts.iter().all(|p| !p.nodes.iter().any(|n| matches!(n, loops::Node::Select(..) | loops::Node::Start { .. }))),
+            "split Pad warp fold must emit zero Select/Start nodes"
+        );
+        let (_, found, wanted) = both_on(&prog, &mut m.random, one_sm);
+        assert_eq!(found, wanted, "split Pad warp fold must match Host");
+    }
+}

@@ -253,14 +253,124 @@ enum IdentityRewrite {
     Const(Literal, Vec<Value>),
 }
 
+/// Maximum representable non-negative value of a signed integer `Element`.
+fn signed_max(el: Element) -> Option<u64> {
+    (el.class() == Class::Signed).then(|| (1u64 << (el.width() - 1)) - 1)
+}
+
+/// Evaluates `x <op> rhs` when `x` is a provably non-negative signed integer (`x >= 0`).
+const fn compare_nonneg(op: Compare, rhs: i128) -> Option<bool> {
+    match op {
+        Compare::Lt if rhs <= 0 => Some(false),
+        Compare::Ge if rhs <= 0 => Some(true),
+        Compare::Le if rhs < 0 => Some(false),
+        Compare::Gt if rhs < 0 => Some(true),
+        Compare::Eq if rhs < 0 => Some(false),
+        Compare::Ne if rhs < 0 => Some(true),
+        _ => None,
+    }
+}
+
+const fn flip_compare(op: Compare) -> Compare {
+    match op {
+        Compare::Lt => Compare::Gt,
+        Compare::Le => Compare::Ge,
+        Compare::Gt => Compare::Lt,
+        Compare::Ge => Compare::Le,
+        Compare::Eq => Compare::Eq,
+        Compare::Ne => Compare::Ne,
+    }
+}
+
+/// Records signed-integer results of `node` that are mathematically guaranteed `>= 0`
+/// (ignoring overflow-prone ops like `Add`/`Multiply`/`Abs` and divide-by-zero).
+fn record_nonneg(
+    program: &Program,
+    node: &Node,
+    known: &HashMap<Value, Literal>,
+    nonneg: &mut HashSet<Value>,
+) {
+    if matches!(node.op, Op::Barrier) {
+        for (&op, &res) in node.operands.iter().zip(&node.results) {
+            if nonneg.contains(&op) {
+                nonneg.insert(res);
+            }
+        }
+        return;
+    }
+    let [dst] = node.results[..] else { return };
+    let dst_shape = &program.values[dst];
+    let dst_el = dst_shape.element;
+    let Some(max_signed) = signed_max(dst_el) else { return };
+    let int_val = |v: Value| {
+        let lit = known.get(&v)?;
+        (lit.splat && program.values[v].element.is_integer())
+            .then(|| Number::read(program.values[v].element, &lit.bytes).integer(program.values[v].element))
+    };
+    let is_nonneg = match (&node.op, &node.operands[..]) {
+        (Op::Constant(lit), []) => {
+            lit.splat && Number::read(dst_el, &lit.bytes).integer(dst_el) >= 0
+        }
+        (Op::Iota { dim }, []) => {
+            let ext = dst_shape.dims[*dim];
+            ext == 0 || ext - 1 <= max_signed
+        }
+        (
+            Op::Reshape
+            | Op::Broadcast { .. }
+            | Op::Transpose { .. }
+            | Op::Slice { .. }
+            | Op::Reverse { .. }
+            | Op::Place(_)
+            | Op::Same,
+            &[src],
+        ) => program.values[src].element == dst_el && nonneg.contains(&src),
+        (Op::Gather(_), &[src, _]) => program.values[src].element == dst_el && nonneg.contains(&src),
+        (Op::DynamicSlice, [src, ..]) => program.values[*src].element == dst_el && nonneg.contains(src),
+        (Op::Concatenate { .. }, ops) => ops
+            .iter()
+            .all(|v| program.values[*v].count() == 0 || nonneg.contains(v)),
+        (Op::Pad { .. }, &[src, pad_val]) => nonneg.contains(&src) && nonneg.contains(&pad_val),
+        (Op::Select, &[_, yes, no]) => nonneg.contains(&yes) && nonneg.contains(&no),
+        (Op::DynamicUpdateSlice, [base, upd, ..]) => nonneg.contains(base) && nonneg.contains(upd),
+        (Op::Scatter(s), &[base, _, upd]) => s.by.is_none() && nonneg.contains(&base) && nonneg.contains(&upd),
+        (Op::Binary(Binary::Maximum | Binary::And), &[a, b]) => nonneg.contains(&a) || nonneg.contains(&b),
+        (Op::Binary(Binary::Minimum | Binary::Or | Binary::Xor), &[a, b]) => {
+            nonneg.contains(&a) && nonneg.contains(&b)
+        }
+        (Op::Binary(Binary::ShiftRightArithmetic), &[a, _]) => nonneg.contains(&a),
+        (Op::Binary(Binary::ShiftRightLogical), &[a, b]) => {
+            nonneg.contains(&a) || int_val(b).is_some_and(|k| k >= 1)
+        }
+        (Op::Binary(Binary::Divide), &[a, b]) => {
+            nonneg.contains(&a) && int_val(b).is_some_and(|d| d > 0)
+        }
+        (Op::Binary(Binary::Remainder), &[a, _]) => nonneg.contains(&a),
+        (Op::Unary(Unary::Popcnt | Unary::LeadingZeros), &[_]) => u64::from(dst_el.width()) <= max_signed,
+        (Op::Convert, &[src]) => {
+            let src_el = program.values[src].element;
+            src_el == Element::Pred
+                || (src_el.class() == Class::Unsigned && src_el.width() < dst_el.width())
+                || (src_el.class() == Class::Signed
+                    && src_el.width() <= dst_el.width()
+                    && nonneg.contains(&src))
+        }
+        _ => false,
+    };
+    if is_nonneg {
+        nonneg.insert(dst);
+    }
+}
+
 /// Recognizes bit-exact integer/`Pred` algebraic identities, bit-exact unary involutions/
-/// idempotences (`Not(Not)`, `Negate(Negate)`, `Abs(Abs)`), and value-exact (`!bit_observed`)
-/// floating-point identities (`* 1.0`, `/ 1.0`, `Negate(Negate)`, `Abs(Abs)`).
+/// idempotences (`Not(Not)`, `Negate(Negate)`, `Abs(Abs)`), signed non-negative comparisons,
+/// and value-exact (`!bit_observed`) floating-point identities (`* 1.0`, `/ 1.0`, `Negate(Negate)`, `Abs(Abs)`).
 fn algebraic_identity(
     program: &Program,
     node: &Node,
     known: &HashMap<Value, Literal>,
     unaries: &HashMap<Value, (Unary, Value)>,
+    nonneg: &HashSet<Value>,
     hosted: &HashSet<Value>,
     bit_observed: &HashSet<Value>,
 ) -> Option<IdentityRewrite> {
@@ -320,6 +430,20 @@ fn algebraic_identity(
         {
             let truth = matches!(op, Compare::Eq | Compare::Le | Compare::Ge);
             Some(IdentityRewrite::Const(splat_lit(Element::Pred, i64::from(truth)), vec![a]))
+        }
+        (Op::Compare(op), &[a, b]) if program.values[a].element.class() == Class::Signed => {
+            let truth = if nonneg.contains(&a)
+                && let Some(rhs) = int_val(b)
+            {
+                compare_nonneg(*op, rhs)
+            } else if nonneg.contains(&b)
+                && let Some(lhs) = int_val(a)
+            {
+                compare_nonneg(flip_compare(*op), lhs)
+            } else {
+                None
+            };
+            truth.map(|t| IdentityRewrite::Const(splat_lit(Element::Pred, i64::from(t)), vec![a, b]))
         }
         (Op::Binary(op), &[a, b]) if dst_el.is_integer() => match op {
             Binary::Add | Binary::Or | Binary::Xor if int_val(b) == Some(0) => {
@@ -902,6 +1026,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
     let mut known: HashMap<Value, Literal> = HashMap::new();
+    let mut nonneg: HashSet<Value> = HashSet::new();
     let mut pre_known: HashMap<Value, Literal> = HashMap::new();
     let mut pure_operands: HashMap<Value, Vec<Value>> = HashMap::new();
     let mut barrier_peers: HashMap<Value, Vec<Value>> = HashMap::new();
@@ -1365,7 +1490,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
             }
             // Bit-exact integer/`Pred` identities and value-exact (`!bit_observed`) float identities.
-            if let Some(rewrite) = algebraic_identity(program, &node, &known, &unaries, &hosted, &bit_observed) {
+            if let Some(rewrite) = algebraic_identity(program, &node, &known, &unaries, &nonneg, &hosted, &bit_observed) {
                 let dst = node.results[0];
                 match rewrite {
                     IdentityRewrite::Forward(value, discarded) => {
@@ -2032,6 +2157,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     }
                     known.insert(v, literal.clone());
                 }
+                record_nonneg(program, &node, &known, &mut nonneg);
                 if let Some(key) = key(program, &node, &mut bodies, &mut transfers_cache) {
                     if let Some(first) = seen.get(&key) {
                         for (&from, &to) in node.results.iter().zip(first.iter()) {
@@ -3317,6 +3443,100 @@ mod tests {
             simp2,
             inputs2,
             "DUS/DS/Pad/Iota/unary simplifications must match raw eval bit-for-bit",
+        );
+    }
+
+    #[test]
+    fn signed_nonneg_dataflow_elides_negative_index_wraparound_and_respects_overflow_bounds() {
+        let mut m = Maker::new(95);
+        let x = m.param(Element::S32, &[4]);
+        let y = m.param(Element::S32, &[4]);
+        let u16_in = m.param(Element::U16, &[4]);
+        let pred_in = m.param(Element::Pred, &[4]);
+        let zero = m.splat(0, Element::S32, &[4], 0);
+        let neg_one = m.splat(0, Element::S32, &[4], -1);
+        let mask = m.splat(0, Element::S32, &[4], 63);
+        let four = m.splat(0, Element::S32, &[4], 4);
+        let one = m.splat(0, Element::S32, &[4], 1);
+        let dim_size = m.splat(0, Element::S32, &[4], 128);
+
+        // Positive JAX wraparound pattern `select(idx < 0, idx + 128, idx)` on provably non-negative
+        // producers (`Iota`, `Maximum(x, 0)`, `And(x, 63)`, `Remainder`, `Divide(.., 4)`,
+        // `ShiftRightLogical(x, 1)`, `Convert(U16 -> S32)`, `Convert(Pred -> S32)`, `Popcnt`).
+        let iota = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[4]));
+        let clamped = m.op(0, Op::Binary(Binary::Maximum), &[x, zero], (Element::S32, &[4]));
+        let masked = m.op(0, Op::Binary(Binary::And), &[x, mask], (Element::S32, &[4]));
+        let rem_v = m.op(0, Op::Binary(Binary::Remainder), &[clamped, y], (Element::S32, &[4]));
+        let div_pos = m.op(0, Op::Binary(Binary::Divide), &[clamped, four], (Element::S32, &[4]));
+        let srl_v = m.op(0, Op::Binary(Binary::ShiftRightLogical), &[x, one], (Element::S32, &[4]));
+        let from_u16 = m.op(0, Op::Convert, &[u16_in], (Element::S32, &[4]));
+        let from_pred = m.op(0, Op::Convert, &[pred_in], (Element::S32, &[4]));
+        let pop_v = m.op(0, Op::Unary(Unary::Popcnt), &[x], (Element::S32, &[4]));
+        let sel_nn = m.op(0, Op::Select, &[pred_in, iota, masked], (Element::S32, &[4]));
+        let mut wrap = |v: Value| -> Value {
+            let lt0 = m.op(0, Op::Compare(Compare::Lt), &[v, zero], (Element::Pred, &[4]));
+            let shifted = m.op(0, Op::Binary(Binary::Add), &[v, dim_size], (Element::S32, &[4]));
+            m.op(0, Op::Select, &[lt0, shifted, v], (Element::S32, &[4]))
+        };
+        let w_sel = wrap(sel_nn);
+        let w_rem = wrap(rem_v);
+        let w_div = wrap(div_pos);
+        let w_srl = wrap(srl_v);
+        let w_u16 = wrap(from_u16);
+        let w_pred = wrap(from_pred);
+        let w_pop = wrap(pop_v);
+        let cmp_ge0 = m.op(0, Op::Compare(Compare::Ge), &[clamped, zero], (Element::Pred, &[4]));
+        let cmp_ne_m1 = m.op(0, Op::Compare(Compare::Ne), &[clamped, neg_one], (Element::Pred, &[4]));
+        let cmp_m1_lt = m.op(0, Op::Compare(Compare::Lt), &[neg_one, clamped], (Element::Pred, &[4]));
+
+        // Soundness negative controls (MUST NOT fold):
+        // - `Add(nonneg, nonneg)` can overflow negative (`i32::MAX + 1 == i32::MIN`),
+        // - `Divide(nonneg, y)` can return `-1` when `y == 0` or negative when `y < 0`,
+        // - `Abs(x)` is negative for `x == i32::MIN`,
+        // - `Iota` on `S8` of length `200 > 127` wraps negative.
+        let sum_ovf = m.op(0, Op::Binary(Binary::Add), &[clamped, clamped], (Element::S32, &[4]));
+        let cmp_ovf = m.op(0, Op::Compare(Compare::Lt), &[sum_ovf, zero], (Element::Pred, &[4]));
+        let div_unk = m.op(0, Op::Binary(Binary::Divide), &[clamped, y], (Element::S32, &[4]));
+        let cmp_div_unk = m.op(0, Op::Compare(Compare::Lt), &[div_unk, zero], (Element::Pred, &[4]));
+        let abs_v = m.op(0, Op::Unary(Unary::Abs), &[x], (Element::S32, &[4]));
+        let cmp_abs = m.op(0, Op::Compare(Compare::Lt), &[abs_v, zero], (Element::Pred, &[4]));
+        let iota_s8 = m.op(0, Op::Iota { dim: 0 }, &[], (Element::S8, &[200]));
+        let zero_s8 = m.splat(0, Element::S8, &[200], 0);
+        let cmp_s8 = m.op(0, Op::Compare(Compare::Lt), &[iota_s8, zero_s8], (Element::Pred, &[200]));
+
+        let orig = m.returns(&[
+            w_sel, w_rem, w_div, w_srl, w_u16, w_pred, w_pop, cmp_ge0, cmp_ne_m1, cmp_m1_lt,
+            cmp_ovf, cmp_div_unk, cmp_abs, cmp_s8,
+        ]);
+        let mut simp = orig.clone();
+        simplify(&mut simp).expect("simplify nonneg");
+        let body = simp.body_of(simp.main);
+        assert_eq!(body.results[0], sel_nn, "Select(nonneg < 0, +128, nonneg) must fold to sel_nn");
+        assert_eq!(body.results[1], rem_v, "Remainder(nonneg, y) wraparound must fold");
+        assert_eq!(body.results[2], div_pos, "Divide(nonneg, 4) wraparound must fold");
+        assert_eq!(body.results[3], srl_v, "ShiftRightLogical(x, 1) wraparound must fold");
+        assert_eq!(body.results[4], from_u16, "Convert(U16 -> S32) wraparound must fold");
+        assert_eq!(body.results[5], from_pred, "Convert(Pred -> S32) wraparound must fold");
+        assert_eq!(body.results[6], pop_v, "Popcnt(x) wraparound must fold");
+        let remaining_compares = body.nodes.iter().filter(|n| matches!(n.op, Op::Compare(_))).count();
+        assert_eq!(
+            remaining_compares, 4,
+            "exactly the 4 negative-control compares (Add overflow, unknown Divide, Abs(MIN), wrapping S8 Iota) must remain"
+        );
+
+        let i32s = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let u16s = |xs: &[u16]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let inputs = vec![vec![
+            i32s(&[i32::MIN, -1, 0, i32::MAX]),
+            i32s(&[0, -3, 5, -1]),
+            u16s(&[0, 1, 32768, 65535]),
+            vec![0, 1, 1, 0],
+        ]];
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            inputs,
+            "signed nonneg simplification must match raw eval on MIN/MAX/0/-1",
         );
     }
 }
