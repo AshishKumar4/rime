@@ -36,7 +36,8 @@ use crate::codegen::gemm::epilogue::{
     NMinorB, StageLayout, emit_mma_sync_quad, emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem,
     emit_step_scale_column, emit_step_scale_row, mma_sync_row_swizzle, reg_quad,
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, legalize_gemm_aux_request,
-    legalize_gemm_isa_request, step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
+    legalize_gemm_isa_request, smem_offset_expr, step_scale_registers, step_scale_row,
+    validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e2m1_nib_to_f32, emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
 use crate::codegen::gemm::hooked::{
@@ -278,9 +279,6 @@ pub(crate) fn emit_gmm_tma_atoms(
     cluster: TmaLoadCluster<'_>,
 ) {
     let tma_mode = TmaCopyMode::Load { bar: bar_reg, cluster: cluster.to_cute() };
-    let smem_at = |base: &str, off: u32| {
-        if off == 0 { base.to_string() } else { format!("{base} + {off}") }
-    };
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
     let num_atoms = k_row_bytes.checked_div(atom_bytes).unwrap_or(1);
@@ -323,7 +321,7 @@ pub(crate) fn emit_gmm_tma_atoms(
             body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
         }
         if load_a {
-            let a_dst = smem_at(a_base_reg, atom * a_atom_bytes);
+            let a_dst = smem_offset_expr(a_base_reg, atom * a_atom_bytes);
             cute::emit_tma_copy(body, 2, tma_mode, &a_dst, "%rd_tmap_a", &[k_reg, m_reg]);
         }
         if b_kn_swz.is_some() || !load_b {
@@ -332,8 +330,8 @@ pub(crate) fn emit_gmm_tma_atoms(
         let b_off = atom * b_atom_bytes;
         if swiglu_b_segments == 2 {
             let seg_bytes = (rows_b / 2) * atom_bytes;
-            let dst0 = smem_at(b_base_reg, b_off);
-            let dst1 = smem_at(b_base_reg, b_off + seg_bytes);
+            let dst0 = smem_offset_expr(b_base_reg, b_off);
+            let dst1 = smem_offset_expr(b_base_reg, b_off + seg_bytes);
             cute::emit_tma_copy(body, 3, tma_mode, &dst0, b_map, &[k_reg, n_reg, g_reg]);
             cute::emit_tma_copy(body, 3, tma_mode, &dst1, up_map, &[k_reg, "%r_bcol_u", g_reg]);
         } else if swiglu_b_segments == 4 {
@@ -344,11 +342,11 @@ pub(crate) fn emit_gmm_tma_atoms(
                 (2, "%r_bcol_g1", b_map),
                 (3, "%r_bcol_u1", up_map),
             ] {
-                let dst = smem_at(b_base_reg, b_off + sidx * q_bytes);
+                let dst = smem_offset_expr(b_base_reg, b_off + sidx * q_bytes);
                 cute::emit_tma_copy(body, 3, tma_mode, &dst, map, &[k_reg, row_r, g_reg]);
             }
         } else {
-            let b_dst = smem_at(b_base_reg, b_off);
+            let b_dst = smem_offset_expr(b_base_reg, b_off);
             cute::emit_tma_copy(body, 3, tma_mode, &b_dst, b_map, &[k_reg, n_reg, g_reg]);
         }
     }

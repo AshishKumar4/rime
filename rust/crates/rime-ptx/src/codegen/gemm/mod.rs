@@ -604,40 +604,66 @@ mod tests {
             assert!(generated.ptx_text.contains(&format!(".target {}", sm.ptx_arch_name().unwrap())));
         }
 
-        // Block-scaled FP4 (`NvFp4` & `MxFp4`) on both `sm_100a` (tcgen05) and `sm_120a` (mma.sync).
-        for (sm, dtype, swizzle, needle) in [
+        // Block-scaled FP4 (`NvFp4` & `MxFp4`) on both `sm_100a` (tcgen05) and `sm_120a` (mma.sync,
+        // exercising both direct `m_atoms=4, k_subtiles=1` and double-buffered `m_atoms=2, k_subtiles=2`
+        // unit-scale paths).
+        for (sm, dtype, tile_m, tile_k, swizzle, needle) in [
             (
                 TargetSm::Sm100a,
                 MmaDType::NvFp4,
+                128,
+                64,
                 SwizzleMode::B32,
                 "kind::mxf4nvf4.block_scale.scale_vec::4X",
             ),
             (
                 TargetSm::Sm100a,
                 MmaDType::MxFp4,
+                128,
+                64,
                 SwizzleMode::B32,
                 "kind::mxf4.block_scale.scale_vec::2X",
             ),
             (
                 TargetSm::Sm120a,
                 MmaDType::NvFp4,
+                128,
+                64,
                 SwizzleMode::None,
                 "kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3",
             ),
             (
                 TargetSm::Sm120a,
                 MmaDType::MxFp4,
+                128,
+                64,
+                SwizzleMode::None,
+                "kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0",
+            ),
+            (
+                TargetSm::Sm120a,
+                MmaDType::NvFp4,
+                64,
+                128,
+                SwizzleMode::None,
+                "kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3",
+            ),
+            (
+                TargetSm::Sm120a,
+                MmaDType::MxFp4,
+                64,
+                128,
                 SwizzleMode::None,
                 "kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0",
             ),
         ] {
             let fp4 = GemmCodegenSpec {
-                symbol: format!("rime_gemm_fp4_{}", sm.ptx_arch_name().unwrap()),
+                symbol: format!("rime_gemm_fp4_{}_{tile_m}_{tile_k}", sm.ptx_arch_name().unwrap()),
                 target_sm: sm,
                 dtype,
-                tile_m: 128,
+                tile_m,
                 tile_n: 64,
-                tile_k: 64,
+                tile_k,
                 stages: 2,
                 cluster_ctas: 1,
                 allow_nonportable_cluster: false,

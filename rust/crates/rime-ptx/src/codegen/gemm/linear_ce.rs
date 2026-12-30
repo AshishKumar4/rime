@@ -34,7 +34,8 @@ use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, StageLayout, TileRowSource, emit_mma_sync_quad, emit_stage_rowmajor_tile_to_smem,
-    legalize_gemm_aux_request, legalize_gemm_isa_request, tcgen05_kind_for, tcgen05_tiled_mma,
+    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr, tcgen05_kind_for,
+    tcgen05_tiled_mma,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
 use crate::codegen::gemm::plan::{
@@ -45,7 +46,7 @@ use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_idesc, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
@@ -430,18 +431,8 @@ fn emit_lce_tma_2d(
         if atom > 0 {
             body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
         }
-        let a_off = atom * a_atom_bytes;
-        let b_off = atom * b_atom_bytes;
-        let a_dst = if a_off == 0 {
-            a_base_reg.to_string()
-        } else {
-            format!("{a_base_reg} + {a_off}")
-        };
-        let b_dst = if b_off == 0 {
-            b_base_reg.to_string()
-        } else {
-            format!("{b_base_reg} + {b_off}")
-        };
+        let a_dst = smem_offset_expr(a_base_reg, atom * a_atom_bytes);
+        let b_dst = smem_offset_expr(b_base_reg, atom * b_atom_bytes);
         let mode = TmaCopyMode::Load { bar: bar_reg, cluster: TmaClusterMode::Local };
         cute::emit_tma_copy(body, 2, mode, &a_dst, "%rd_tmap_a", &[k_reg, m_reg]);
         cute::emit_tma_copy(body, 2, mode, &b_dst, "%rd_tmap_b", &[k_reg, n_reg]);
@@ -497,13 +488,15 @@ fn build_linear_ce_blackwell(
     let tma_bars = stage_stride * stages;
     let mma_bars = tma_bars + stages * 8;
     let tmem_addr_off = mma_bars + stages * 8;
-    let idesc = encode_tcgen05_idesc(req.dtype, plan.tile_m, plan.tile_n);
+    let tk_step = req.dtype.tcgen05_k();
+    let tc_kind = tcgen05_kind_for(req.dtype, false);
+    let tc_tiled = tcgen05_tiled_mma(req.dtype, 1, plan.tile_m, plan.tile_n, tk_step, false);
+    let idesc = cute::tcgen05_idesc(tc_tiled.atom, req.dtype, false, false, None);
     let desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
     };
     let (desc_a, desc_b) = (desc(plan.tile_m), desc(plan.tile_n));
-    let tk_step = req.dtype.tcgen05_k();
     let k_subtiles = (plan.tile_k / tk_step).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(tk_step).unwrap_or(16);
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
@@ -514,8 +507,6 @@ fn build_linear_ce_blackwell(
         &[("%r_arow", "%r_M", plan.tile_m, 0), ("%r_bcol", "%r_V", plan.tile_n, a_bytes)],
     );
 
-    let tc_kind = tcgen05_kind_for(req.dtype, false);
-    let tc_tiled = tcgen05_tiled_mma(req.dtype, 1, plan.tile_m, plan.tile_n, tk_step, false);
     let subtile_off =
         |rows: u32, ks: u32| tma_atom_subtile_offset(rows, atom_bytes, k_sub_stride_bytes, ks);
     let tile_n = plan.tile_n;

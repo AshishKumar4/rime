@@ -1142,18 +1142,30 @@ impl KnTmaBAtoms {
         } else {
             body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {};", self.b_atom_elems));
         }
-        let off = idx * self.b_atom_smem_bytes;
-        let dst = if off == 0 {
-            b_base_reg.to_string()
-        } else {
-            format!("{b_base_reg} + {off}")
-        };
         let mode = TmaCopyMode::Load { bar: bar_reg, cluster: cluster.to_cute() };
-        if let Some(g) = g_reg {
-            cute::emit_tma_copy(body, 3, mode, &dst, map, &["%r_bcol_u", k_reg, g]);
-        } else {
-            cute::emit_tma_copy(body, 2, mode, &dst, map, &["%r_bcol_u", k_reg]);
-        }
+        emit_tma_kn_atom(body, mode, b_base_reg, idx * self.b_atom_smem_bytes, map, k_reg, g_reg);
+    }
+}
+
+/// Formats an inline shared-memory address expression for [`cute::emit_tma_copy`] (`base` or `base + off`).
+pub(crate) fn smem_offset_expr(base: &str, off: u32) -> String {
+    if off == 0 { base.to_string() } else { format!("{base} + {off}") }
+}
+
+fn emit_tma_kn_atom(
+    body: &mut Vec<String>,
+    mode: TmaCopyMode<'_>,
+    base_reg: &str,
+    off: u32,
+    map: &str,
+    k_reg: &str,
+    g_reg: Option<&str>,
+) {
+    let dst = smem_offset_expr(base_reg, off);
+    if let Some(g) = g_reg {
+        cute::emit_tma_copy(body, 3, mode, &dst, map, &["%r_bcol_u", k_reg, g]);
+    } else {
+        cute::emit_tma_copy(body, 2, mode, &dst, map, &["%r_bcol_u", k_reg]);
     }
 }
 
@@ -1181,12 +1193,7 @@ pub fn emit_tma_kn_b_atoms(
     let kn = KnTmaBAtoms::new(dtype, b_swz, tile_k, rows_b, is_gated);
     let mode = TmaCopyMode::Load { bar: bar_reg, cluster: cluster.to_cute() };
     let emit_atom = |body: &mut Vec<String>, base_reg: &str, off: u32, map: &str| {
-        let dst = if off == 0 { base_reg.to_string() } else { format!("{base_reg} + {off}") };
-        if let Some(g) = g_reg {
-            cute::emit_tma_copy(body, 3, mode, &dst, map, &["%r_bcol_u", k_reg, g]);
-        } else {
-            cute::emit_tma_copy(body, 2, mode, &dst, map, &["%r_bcol_u", k_reg]);
-        }
+        emit_tma_kn_atom(body, mode, base_reg, off, map, k_reg, g_reg);
     };
 
     if let TmaLoadCluster::PeerSlicedMulticast { rank, .. } = cluster {
@@ -2612,7 +2619,8 @@ pub(crate) fn reg_quad(prefix: &str, base: u32) -> [String; 4] {
 }
 
 /// Emits one `mma.sync` atom accumulating `a_slot` (`%r_fa[slot*4..+4]`) × `b_regs` into
-/// `{acc_prefix}[acc_base..+4]`, with optional block scale `(%r_sfab{slot}, %r_sfb)`.
+/// `{acc_prefix}[acc_base..+4]`, with provided block scales `(%r_sfab{slot}, %r_sfb)` when
+/// `block_scaled`, or constant unit scales `(%r_sfa, %r_sfb)` for unscaled FP4 (`NvFp4`/`MxFp4`).
 pub(crate) fn emit_mma_sync_quad(
     body: &mut Vec<String>,
     dtype: MmaDType,
@@ -2629,6 +2637,8 @@ pub(crate) fn emit_mma_sync_quad(
     let sfa_reg = format!("%r_sfab{a_slot}");
     let scale = if block_scaled {
         MmaSyncScale::BlockScaled { sfa: &sfa_reg, sfb: "%r_sfb" }
+    } else if dtype.is_block_scaled_fp4() {
+        MmaSyncScale::BlockScaled { sfa: "%r_sfa", sfb: "%r_sfb" }
     } else {
         MmaSyncScale::None
     };

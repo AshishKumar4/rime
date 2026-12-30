@@ -58,8 +58,7 @@ use crate::codegen::gemm::staging::{
 };
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
-    core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
-    encode_tcgen05_idesc_scaled, encode_tcgen05_idesc_scaled_k96, encode_tcgen05_smem_desc,
+    core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_smem_desc,
     encode_tcgen05_smem_desc_abs, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
@@ -2800,6 +2799,7 @@ fn emit_sm103_k96_triple_loop(
         body.push(format!("cvt.u64.u32 {dst64}, {tmp32};"));
         body.push(format!("or.b64 {dst64}, {dst64}, {desc_abs_template};"));
     };
+    let tiled_k96 = tcgen05_tiled_mma(MmaDType::NvFp4, cta_group as u8, tile_m, tile_n, 96, true);
     let emit_mma_k96 = |body: &mut Vec<String>,
                         start_reg: &str,
                         start_off: u32,
@@ -2809,7 +2809,9 @@ fn emit_sm103_k96_triple_loop(
                         first_of_triple: bool| {
         emit_abs_desc(body, "%rd_da", "%r_da", start_reg, start_off, lbo_reg, 0);
         emit_abs_desc(body, "%rd_db", "%r_db", start_reg, a_bytes + start_off, lbo_reg, a_bytes);
-        let idesc_val = encode_tcgen05_idesc_scaled_k96(tile_m, tile_n, sf_id, sf_id);
+        let idesc_val = cute::tcgen05_idesc(
+            tiled_k96.atom, MmaDType::NvFp4, false, false, Some((sf_id, sf_id)),
+        );
         body.push(format!("mov.u32 %r_idesc, {idesc_val};"));
         if first_of_triple {
             body.push("setp.ne.u32 %p_acc, %r_kidx, %r_kstart;".into());
@@ -2821,7 +2823,6 @@ fn emit_sm103_k96_triple_loop(
             "add.u32 %r_tmem_sfb, %r_tmem_base, {};",
             sfb_tmem_off + sf_q * sfb_q_stride
         ));
-        let tiled_k96 = tcgen05_tiled_mma(MmaDType::NvFp4, cta_group as u8, tile_m, tile_n, 96, true);
         let emit_k96_op = |body: &mut Vec<String>, a: &str, b: &str, sfa: &str, sfb: &str| {
             cute::emit_tcgen05_mma(
                 body,
@@ -3197,13 +3198,14 @@ fn build_ws_tcgen05_kernel(
     let direct_2cta_tma = super::plan::blackwell_direct_2cta_tma(req, plan);
     debug_assert_eq!(direct_2cta_tma, cta_group == 2 && has_tma_producer && !has_aux_stager);
 
-    let idesc = if is_block_scaled_tc {
-        encode_tcgen05_idesc_scaled(req.dtype, plan.tile_m, plan.tile_n, false, false)
-    } else if cfg.b_kn_swz.is_some() {
-        encode_tcgen05_idesc_major(req.dtype, plan.tile_m, plan.tile_n, false, true)
-    } else {
-        encode_tcgen05_idesc(req.dtype, plan.tile_m, plan.tile_n)
-    };
+    let k_unit = req.dtype.tcgen05_k();
+    let tc_kind = tcgen05_kind_for(req.dtype, is_block_scaled_tc);
+    let tc_tiled = tcgen05_tiled_mma(
+        req.dtype, cta_group as u8, plan.tile_m, plan.tile_n, k_unit, is_block_scaled_tc,
+    );
+    let idesc = cute::tcgen05_idesc(
+        tc_tiled.atom, req.dtype, false, !is_block_scaled_tc && cfg.b_kn_swz.is_some(), None,
+    );
     let k_minor_desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, plan.swizzle)
@@ -3223,7 +3225,6 @@ fn build_ws_tcgen05_kernel(
     // Linear 512 B `[32, 16]` descriptor for `tcgen05.cp.32x128b.warpx4` (NV/Async/Tcgen05.lean).
     let desc_sf_template = encode_tcgen05_smem_desc(0, 128, 128, 0, SwizzleMode::None);
 
-    let k_unit = req.dtype.tcgen05_k();
     let k_subtiles = (plan.tile_k / k_unit).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(k_unit).unwrap_or(16);
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
@@ -3231,10 +3232,6 @@ fn build_ws_tcgen05_kernel(
         let seg_n = if is_swiglu { local_n / 2 } else { local_n };
         stage_atom_bytes(req.dtype, swz, seg_n)
     });
-    let tc_kind = tcgen05_kind_for(req.dtype, is_block_scaled_tc);
-    let tc_tiled = tcgen05_tiled_mma(
-        req.dtype, cta_group as u8, plan.tile_m, plan.tile_n, k_unit, is_block_scaled_tc,
-    );
     let (blk_shift, blk_size, scale_vec) = if matches!(req.dtype, MmaDType::NvFp4) {
         (4u32, 16u32, 4u32)
     } else if matches!(req.dtype, MmaDType::MxFp4) {
@@ -5247,11 +5244,13 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let taddr_off = tmem_empty_bars_off + turns * 8;
     let gather_buf_off = (taddr_off + 8).next_multiple_of(16);
 
-    let idesc = if is_block_scaled_tc {
-        encode_tcgen05_idesc_scaled(req.dtype, tile_m, tile_n, false, false)
-    } else {
-        encode_tcgen05_idesc_major(req.dtype, tile_m, tile_n, mn_major.is_some(), mn_major.is_some())
-    };
+    let k_unit = req.dtype.tcgen05_k();
+    let tc_kind = tcgen05_kind_for(req.dtype, is_block_scaled_tc);
+    let tc_tiled = tcgen05_tiled_mma(
+        req.dtype, cta_group as u8, tile_m, tile_n, k_unit, is_block_scaled_tc,
+    );
+    let mn_flag = !is_block_scaled_tc && mn_major.is_some();
+    let idesc = cute::tcgen05_idesc(tc_tiled.atom, req.dtype, mn_flag, mn_flag, None);
     let (lbo_tma, sbo_tma) = swizzle_lbo_sbo(plan.swizzle);
     let desc_tile = if uses_tma {
         encode_tcgen05_smem_desc(0, lbo_tma, sbo_tma, 0, plan.swizzle)
@@ -5328,14 +5327,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     };
     let copies_land_async = copied.iter().any(|(copy, _)| copy.cp_async_bytes().is_some());
     let desc_sf_template = encode_tcgen05_smem_desc(0, 128, 128, 0, SwizzleMode::None);
-    let k_unit = req.dtype.tcgen05_k();
     let k_subtiles = (tile_k / k_unit).max(1);
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(k_unit).unwrap_or(16);
     let atom_bytes = tma_atom_bytes(req.dtype, plan.swizzle, tile_k);
-    let tc_kind = tcgen05_kind_for(req.dtype, is_block_scaled_tc);
-    let tc_tiled = tcgen05_tiled_mma(
-        req.dtype, cta_group as u8, tile_m, tile_n, k_unit, is_block_scaled_tc,
-    );
     let (blk_shift, blk_size, scale_vec) = if matches!(req.dtype, MmaDType::NvFp4) {
         (4u32, 16u32, 4u32)
     } else if matches!(req.dtype, MmaDType::MxFp4) {

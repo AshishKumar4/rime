@@ -31,7 +31,8 @@ use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, StageLayout, TileRowSource, TmaLoadCluster, emit_epilogue_elem_f32,
     emit_epilogue_load_f32, emit_epilogue_store_f32, emit_mma_sync_quad,
     emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
-    epilogue_side_elem_bytes, legalize_gemm_isa_request, tcgen05_kind_for, tcgen05_tiled_mma,
+    epilogue_side_elem_bytes, legalize_gemm_isa_request, smem_offset_expr, tcgen05_kind_for,
+    tcgen05_tiled_mma,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
@@ -44,7 +45,7 @@ use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
     PtxType, SwizzleMode, checked_align_up, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_idesc_major, encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
@@ -105,12 +106,7 @@ fn emit_single_tma_atoms(
         if atom > 0 {
             body.push(format!("add.u32 %r_kcur, %r_kcur, {atom_elems};"));
         }
-        let off = dst_extra_off + atom * atom_tile_bytes;
-        let dst = if off == 0 {
-            dst_base_reg.to_string()
-        } else {
-            format!("{dst_base_reg} + {off}")
-        };
+        let dst = smem_offset_expr(dst_base_reg, dst_extra_off + atom * atom_tile_bytes);
         let mode = TmaCopyMode::Load { bar: bar_reg, cluster: TmaClusterMode::Local };
         if let Some(breg) = batch_reg {
             cute::emit_tma_copy(body, 3, mode, &dst, tmap_reg, &["%r_kcur", row_reg, breg]);
@@ -472,12 +468,15 @@ fn build_spec_blackwell(
     let tma_bars = stage_stride * stages;
     let mma_bars = tma_bars + stages * 8;
     let tmem_addr_off = mma_bars + stages * 8;
-    let idesc = encode_tcgen05_idesc_major(
+    let k_unit = cfg.dtype.tcgen05_k();
+    let tc_kind = tcgen05_kind_for(cfg.dtype, false);
+    let tc_tiled = tcgen05_tiled_mma(cfg.dtype, 1, tile_m, tile_n, k_unit, false);
+    let idesc = cute::tcgen05_idesc(
+        tc_tiled.atom,
         cfg.dtype,
-        tile_m,
-        tile_n,
         cfg.a_km_swz.is_some(),
         cfg.b_kn_swz.is_some(),
+        None,
     );
     let k_minor_desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
@@ -489,15 +488,12 @@ fn build_spec_blackwell(
     };
     let desc_a = cfg.a_km_swz.map_or_else(|| k_minor_desc(tile_m), mn_major_desc);
     let desc_b = cfg.b_kn_swz.map_or_else(|| k_minor_desc(tile_n), mn_major_desc);
-    let k_unit = cfg.dtype.tcgen05_k();
     let k_subtiles = (tile_k / k_unit).max(1);
     let k_sub_stride_bytes = cfg.dtype.checked_tile_bytes(k_unit).unwrap_or(16);
     let atom_bytes = stage_atom_bytes(cfg.dtype, plan.swizzle, tile_k);
     let a_mn_atom_bytes = cfg.a_km_swz.map(|swz| stage_atom_bytes(cfg.dtype, swz, tile_m));
     let b_mn_atom_bytes = cfg.b_kn_swz.map(|swz| stage_atom_bytes(cfg.dtype, swz, tile_n));
     let staging = spec_staging(cfg, a_bytes, b_bytes);
-    let tc_kind = tcgen05_kind_for(cfg.dtype, false);
-    let tc_tiled = tcgen05_tiled_mma(cfg.dtype, 1, tile_m, tile_n, k_unit, false);
 
     let mut body = Vec::with_capacity(300);
     let mut drained = 0;
