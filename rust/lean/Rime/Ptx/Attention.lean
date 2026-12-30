@@ -4507,9 +4507,21 @@ private theorem try_req_candidate_spec
          ok ({ req with kind := ask }, b)) ⦃ p =>
         p.1 = req ∧ p.2 = isDecodeForward is_bwd req.kind ⦄ := by
     cases is_bwd
-    · cases hkind : req.kind <;>
-        (simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; dsimp; rw [WP.spec_ok];
-         exact ⟨by cases req; cases hkind; rfl, rfl⟩)
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hkind_pair :
+          (match req.kind with
+           | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
+           | .PrefillBackward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillBackward, false)
+           | .DecodeSplitKv => ok (codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv, true)
+           | .DecodeMerge => ok (codegen.attention.plan.AttentionScheduleKind.DecodeMerge, false)
+           | .DecodeDirect => ok (codegen.attention.plan.AttentionScheduleKind.DecodeDirect, true)) ⦃ q =>
+            q.1 = req.kind ∧ q.2 = isDecodeForward false req.kind ⦄ := by
+        cases req.kind <;> simp [isDecodeForward]
+      apply attn_spec_bind_prod2 hkind_pair
+      intro ask b ⟨hask, hb⟩
+      dsimp only at hask hb
+      rw [WP.spec_ok]
+      exact ⟨by cases req; cases hask; rfl, hb⟩
     · simp only [↓reduceIte]
       rw [WP.spec_ok]
       exact ⟨rfl, rfl⟩
@@ -4533,7 +4545,6 @@ private theorem try_req_candidate_spec
           have hkv_n : 0 < req.num_kv_heads.val := by scalar_tac
           have hdiv : (req.num_q_heads / req.num_kv_heads) ⦃ _ => True ⦄ := by
             step as ⟨_, _⟩
-            trivial
           apply WP.spec_bind (wp_spec_with_eq hdiv)
           rintro gqa ⟨_, hgqa_eq⟩
           apply WP.spec_bind (wp_spec_with_eq (decode_packed_heads_pos gqa block_q))
@@ -5657,7 +5668,25 @@ private theorem decode_tile_request_spec (req : codegen.attention.plan.Attention
         has_sinks := match req.kind with | .DecodeMerge => false | _ => req.has_sinks,
         page_size := 0#u32, requested_block_q := rows } ⦄ := by
   unfold codegen.attention.plan.decode_tile_request
-  cases req.kind <;> (simp only [bind_ok]; dsimp; rw [WP.spec_ok])
+  have hkp :
+      (match req.kind with
+       | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward,
+           codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv)
+       | .PrefillBackward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillBackward,
+           codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv)
+       | .DecodeSplitKv => ok (codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv,
+           codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv)
+       | .DecodeMerge => ok (codegen.attention.plan.AttentionScheduleKind.DecodeMerge,
+           codegen.attention.plan.AttentionScheduleKind.DecodeSplitKv)
+       | .DecodeDirect => ok (codegen.attention.plan.AttentionScheduleKind.DecodeDirect,
+           codegen.attention.plan.AttentionScheduleKind.DecodeDirect)) ⦃ p =>
+        p.1 = req.kind ∧ p.2 = (match req.kind with | .DecodeDirect => .DecodeDirect | _ => .DecodeSplitKv) ⦄ := by
+    cases req.kind <;> simp
+  apply attn_spec_bind_prod2 hkp
+  intro ask kind ⟨hask, hkind_eq⟩
+  dsimp only at hask hkind_eq
+  rw [hask, hkind_eq]
+  cases req.kind <;> (rw [WP.spec_ok])
 
 /-- Whether a forward tile fits a decode (`decode_tile_fits`) is decided without failing. -/
 private theorem decode_tile_fits_spec (req : codegen.attention.plan.AttentionPlanRequest)
