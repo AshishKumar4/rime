@@ -346,8 +346,9 @@ impl Stage4GemmPlan {
     /// the reference):
     /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
     /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
-    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose planned launch either splits K
-    ///   (`lp.splits > 1`) or leaves `> 15%` of SMs idle on the final wave on the selected tile.
+    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes whose planned launch splits K
+    ///   (`lp.splits > 1`), shrinks below full 2-warpgroup wide-N WGMMA (`lp.warpgroups < 2` or
+    ///   `lp.tile_n < 128`), or leaves `> 15%` of SMs idle on the final wave on the selected tile.
     fn is_plain_bf16_dense_deferred_to_reference(
         &self,
         launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
@@ -362,6 +363,8 @@ impl Stage4GemmPlan {
                 let waves = out_tiles.div_ceil(sms).max(1);
                 self.req.m > 128
                     && (lp.splits > 1
+                        || lp.warpgroups < 2
+                        || lp.tile_n < 128
                         || out_tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85))
             }),
             _ => false,
@@ -3194,7 +3197,7 @@ mod tests {
             ("sm_103a", b300, 256, 256, 512, false),
             ("sm_90a_skinny", h100, 128, 4096, 512, true),
             ("sm_90a_filled", h100, 4096, 4096, 4096, true),
-            ("sm_90a_subwave_256", h100, 256, 2048, 4096, false),
+            ("sm_90a_subwave_256", h100, 256, 4096, 12288, false),
             ("sm_90a_subwave_512", h100, 512, 4096, 4096, false),
             ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false),
         ] {

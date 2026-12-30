@@ -3179,7 +3179,9 @@ fn build_gmm_weight_only(
     let stages = plan.stages;
     let gather_smem_off = stages * stage_stride;
     debug_assert!(!has_gather || gather_smem_off + tile_m * 4 <= plan.smem_bytes);
-    let reuse_scales_4 = async_scales && (2..=4).contains(&stages);
+    // Keep `stages >= 3` (single-barrier `S-1` ring) stage-local in `psbase` so every stage owns a
+    // disjoint SMEM slice without writing stage-2 scales into stage-0's scale buffer.
+    let reuse_scales_4 = async_scales && stages == 2;
     let dt_tag = req.dtype.ptx_elem(); // "bf16" or "f16"
     let pack_op = if matches!(req.dtype, MmaDType::Bf16) {
         "cvt.rn.bf16x2.f32"
