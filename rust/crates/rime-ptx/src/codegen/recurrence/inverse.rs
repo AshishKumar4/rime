@@ -129,16 +129,10 @@ fn merge_pairs(body: &mut Vec<String>, c: u32, side: u32, base: &str, tid: &str,
         for r in 0..rows {
             body.push(format!("mov.f32 %f_tcol{r}, 0f00000000;"));
         }
-        if !negate && side > 32 {
-            // `L` is lower triangular: warps owning columns `>= 32` skip the upper-triangle zero prefix.
-            body.push(format!("and.b32 %r_inv_k, {tid}, {};", (side - 1) & !31));
-            body.push("shl.b32 %r_inv_off, %r_inv_k, 2; add.u32 %r_inv_left, %r_inv_left, %r_inv_off;".into());
-            body.push(format!("mad.lo.u32 %r_inv_right, %r_inv_k, {pitch}, %r_inv_right;"));
-        } else {
-            body.push("mov.u32 %r_inv_k, 0;".into());
-        }
+        body.push("mov.u32 %r_inv_k, 0;".into());
         if negate {
-            // `R` is lower triangular: strip `s` only reads `k < (s + 1) * rows` (multiple of 4).
+            // `R` is lower triangular: strip `s` only reads `k < (s + 1) * rows` (multiple of 4;
+            // divergence-free at `side == 32`, and halves warp 0's iterations at `side == 16`).
             body.push("add.u32 %r_inv_first, %r_inv_idx, 1;".into());
             body.push(format!("mul.lo.u32 %r_inv_first, %r_inv_first, {rows};"));
         }
