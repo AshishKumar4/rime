@@ -103,21 +103,25 @@ vstd::prelude::verus! {
             g > 0,
             bytes % g != 0,
         ensures
-            (bytes + (g - bytes % g)) % g == 0,
+            ((bytes + (g - bytes % g)) as nat) % g == 0,
     {
-        let q = bytes / g;
-        let r = bytes % g;
-        assert(bytes == q * g + r) by (nonlinear_arith)
+        let q: int = (bytes / g) as int;
+        let r: int = (bytes % g) as int;
+        let gi: int = g as int;
+        assert(bytes as int == q * gi + r && 0 < r < gi) by (nonlinear_arith)
             requires
-                g > 0,
-                q == bytes / g,
-                r == bytes % g;
-        assert(bytes + (g - r) == (q + 1) * g) by (nonlinear_arith)
+                gi > 0,
+                q == (bytes / g) as int,
+                r == (bytes % g) as int,
+                bytes % g != 0;
+        assert((bytes as int) + (gi - r) == (q + 1) * gi) by (nonlinear_arith)
             requires
-                bytes == q * g + r;
-        assert(((q + 1) * g) % g == 0) by (nonlinear_arith)
+                bytes as int == q * gi + r;
+        assert((((q + 1) * gi) as nat) % g == 0) by (nonlinear_arith)
             requires
-                g > 0;
+                gi > 0,
+                q >= 0,
+                g as int == gi;
     }
 
     proof fn lemma_no_smaller_multiple(bytes: nat, g: nat, cand: nat)
@@ -129,32 +133,33 @@ vstd::prelude::verus! {
         ensures
             cand >= bytes + (g - bytes % g),
     {
-        let q_b = bytes / g;
-        let r_b = bytes % g;
-        let q_c = cand / g;
-        assert(bytes == q_b * g + r_b && 0 < r_b < g) by (nonlinear_arith)
+        let q_b: int = (bytes / g) as int;
+        let r_b: int = (bytes % g) as int;
+        let q_c: int = (cand / g) as int;
+        let gi: int = g as int;
+        assert(bytes as int == q_b * gi + r_b && 0 < r_b < gi) by (nonlinear_arith)
             requires
-                g > 0,
-                q_b == bytes / g,
-                r_b == bytes % g,
+                gi > 0,
+                q_b == (bytes / g) as int,
+                r_b == (bytes % g) as int,
                 bytes % g != 0;
-        assert(cand == q_c * g) by (nonlinear_arith)
+        assert(cand as int == q_c * gi) by (nonlinear_arith)
             requires
-                g > 0,
-                q_c == cand / g,
+                gi > 0,
+                q_c == (cand / g) as int,
                 cand % g == 0;
         assert(q_c >= q_b + 1) by (nonlinear_arith)
             requires
-                g > 0,
+                gi > 0,
                 r_b > 0,
-                q_c * g >= q_b * g + r_b;
-        assert(q_c * g >= (q_b + 1) * g) by (nonlinear_arith)
+                q_c * gi >= q_b * gi + r_b;
+        assert(q_c * gi >= (q_b + 1) * gi) by (nonlinear_arith)
             requires
-                g > 0,
+                gi > 0,
                 q_c >= q_b + 1;
-        assert((q_b + 1) * g == bytes + (g - r_b)) by (nonlinear_arith)
+        assert((q_b + 1) * gi == (bytes as int) + (gi - r_b)) by (nonlinear_arith)
             requires
-                bytes == q_b * g + r_b;
+                bytes as int == q_b * gi + r_b;
     }
 
     proof fn lemma_aligned_sum_multiple(a: nat, b: nat, g: nat)
@@ -165,22 +170,26 @@ vstd::prelude::verus! {
         ensures
             (a + b) % g == 0,
     {
-        let qa = a / g;
-        let qb = b / g;
-        assert(a == qa * g && b == qb * g) by (nonlinear_arith)
+        let qa: int = (a / g) as int;
+        let qb: int = (b / g) as int;
+        let gi: int = g as int;
+        assert(a as int == qa * gi && b as int == qb * gi) by (nonlinear_arith)
             requires
-                g > 0,
-                qa == a / g,
-                qb == b / g,
+                gi > 0,
+                qa == (a / g) as int,
+                qb == (b / g) as int,
                 a % g == 0,
                 b % g == 0;
-        assert(a + b == (qa + qb) * g) by (nonlinear_arith)
+        assert((a + b) as int == (qa + qb) * gi) by (nonlinear_arith)
             requires
-                a == qa * g,
-                b == qb * g;
-        assert(((qa + qb) * g) % g == 0) by (nonlinear_arith)
+                a as int == qa * gi,
+                b as int == qb * gi;
+        assert((((qa + qb) * gi) as nat) % g == 0) by (nonlinear_arith)
             requires
-                g > 0;
+                gi > 0,
+                qa >= 0,
+                qb >= 0,
+                g as int == gi;
     }
 }
 
@@ -388,7 +397,15 @@ pub const fn checked_slice_span(at: usize, len: usize, total: usize) -> Option<u
     ensures
         match ret {
             Some((element_size, width, value)) => {
-                (element_size == 1 || element_size == 2 || element_size == 4)
+                let best: u32 = if address % 4 == 0 && bytes % 4 == 0 {
+                    4u32
+                } else if address % 2 == 0 && bytes % 2 == 0 {
+                    2u32
+                } else {
+                    1u32
+                };
+                element_size == best
+                    && (element_size == 1 || element_size == 2 || element_size == 4)
                     && address % (element_size as u64) == 0
                     && (width as nat) * (element_size as nat) == bytes as nat
                     && value == fill_value_spec(byte, element_size)
@@ -467,28 +484,26 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
     while i < n {
         let (start, end) = sorted[i];
         if start <= cur_end {
-            let old_end = cur_end;
-            if end > cur_end {
-                cur_end = end;
-            }
+            let prev_end = cur_end;
+            cur_end = if end > prev_end { end } else { prev_end };
             proof! {
                 assert forall|addr: u64|
                     (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
                         <==> (exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1)
                 by {
                     if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end) {
-                        if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < old_end) {
+                        if addr_in_ranges(out@, addr) || (cur_start <= addr && addr < prev_end) {
                             let k = choose|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1;
                             assert(0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1);
                         } else {
-                            assert(old_end <= addr && addr < cur_end);
+                            assert(prev_end <= addr && addr < cur_end);
                             assert(sorted@[i as int].0 <= addr && addr < sorted@[i as int].1);
                         }
                     }
                     if exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1 {
                         let k = choose|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1;
                         if k < i as int {
-                            assert(addr_in_ranges(out@, addr) || (cur_start <= addr && addr < old_end));
+                            assert(addr_in_ranges(out@, addr) || (cur_start <= addr && addr < prev_end));
                         } else {
                             assert(cur_start <= start && start <= addr && addr < end && end <= cur_end);
                         }
@@ -496,14 +511,13 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
                 };
             }
         } else {
-            let prev_start = cur_start;
-            let prev_end = cur_end;
-            let prev_len = out.len();
-            out.push((prev_start, prev_end));
+            let prev = (cur_start, cur_end);
+            out.push(prev);
             cur_start = start;
             cur_end = end;
             proof! {
-                assert(out@[prev_len as int] == (prev_start, prev_end));
+                let prev_len: int = out@.len() - 1;
+                assert(out@[prev_len] == prev);
                 assert forall|addr: u64|
                     (addr_in_ranges(out@, addr) || (cur_start <= addr && addr < cur_end))
                         <==> (exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1)
@@ -513,10 +527,10 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
                             assert(sorted@[i as int].0 <= addr && addr < sorted@[i as int].1);
                         } else {
                             let idx = choose|idx: int| 0 <= idx < out@.len() && out@[idx].0 <= addr && addr < out@[idx].1;
-                            if idx < prev_len as int {
+                            if idx < prev_len {
                                 assert(exists|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1);
                             } else {
-                                assert(prev_start <= addr && addr < prev_end);
+                                assert(prev.0 <= addr && addr < prev.1);
                                 assert(exists|k: int| 0 <= k < i && sorted@[k].0 <= addr && addr < sorted@[k].1);
                             }
                         }
@@ -524,8 +538,8 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
                     if exists|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1 {
                         let k = choose|k: int| 0 <= k < (i as int) + 1 && sorted@[k].0 <= addr && addr < sorted@[k].1;
                         if k < i as int {
-                            if prev_start <= addr && addr < prev_end {
-                                assert(out@[prev_len as int].0 <= addr && addr < out@[prev_len as int].1);
+                            if prev.0 <= addr && addr < prev.1 {
+                                assert(out@[prev_len].0 <= addr && addr < out@[prev_len].1);
                             } else {
                                 let idx = choose|idx: int| 0 <= idx < prev_len && out@[idx].0 <= addr && addr < out@[idx].1;
                                 assert(out@[idx].0 <= addr && addr < out@[idx].1);
@@ -539,14 +553,14 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
         }
         i += 1;
     }
-    let last_len = out.len();
     out.push((cur_start, cur_end));
     proof! {
-        assert(out@[last_len as int] == (cur_start, cur_end));
+        let last_len: int = out@.len() - 1;
+        assert(out@[last_len] == (cur_start, cur_end));
         assert forall|addr: u64| addr_in_ranges(out@, addr) <==> addr_in_ranges(sorted@, addr) by {
             if addr_in_ranges(out@, addr) {
                 let idx = choose|idx: int| 0 <= idx < out@.len() && out@[idx].0 <= addr && addr < out@[idx].1;
-                if idx < last_len as int {
+                if idx < last_len {
                     assert(addr_in_ranges(sorted@, addr));
                 } else {
                     assert(cur_start <= addr && addr < cur_end);
@@ -555,7 +569,7 @@ pub fn merge_sorted_nonempty_ranges(sorted: &[(u64, u64)]) -> Vec<(u64, u64)> {
             }
             if addr_in_ranges(sorted@, addr) {
                 if cur_start <= addr && addr < cur_end {
-                    assert(out@[last_len as int].0 <= addr && addr < out@[last_len as int].1);
+                    assert(out@[last_len].0 <= addr && addr < out@[last_len].1);
                 } else {
                     let idx = choose|idx: int| 0 <= idx < last_len && out@[idx].0 <= addr && addr < out@[idx].1;
                     assert(out@[idx].0 <= addr && addr < out@[idx].1);

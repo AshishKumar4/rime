@@ -183,12 +183,16 @@ pub(crate) fn apart_writes<T: Eq>(
     Ok(())
 }
 
+fn overlap_error((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> RuntimeError {
+    RuntimeError::Buffers(format!(
+        "of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, which overlap, one is written"
+    ))
+}
+
 /// Checks that two ranges of memory, one of which is written, share none of it.
 pub(crate) fn apart((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> Result<(), RuntimeError> {
     if rime_graph::overlap(a, a_bytes, b, b_bytes) {
-        return Err(RuntimeError::Buffers(format!(
-            "of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, which overlap, one is written"
-        )));
+        return Err(overlap_error((a, a_bytes), (b, b_bytes)));
     }
     Ok(())
 }
@@ -235,6 +239,7 @@ impl Bindings {
         context: &Arc<Context>,
     ) -> Result<(), RuntimeError> {
         self.moved.clear();
+        self.spans.clear();
         for (index, (arg, tensor)) in args.iter().zip(given).enumerate() {
             let (expected, got) = (arg.contract, tensor.contract());
             if expected != got {
@@ -245,40 +250,30 @@ impl Bindings {
                 return Err(INVALID_CONTEXT.into());
             }
             let at = storage.cu_deviceptr();
-            if at != layout.addresses[arg.slot] {
-                crate::tensor::aligned(at, arg.alignment)?;
-                let bytes = layout.slots[arg.slot].bytes;
-                if crate::runtime_abi::checked_device_offset(at, 0, bytes).is_none() {
-                    return Err(RuntimeError::Buffers(format!(
-                        "buffer of {bytes} bytes at {at:#x} wraps 64-bit address space"
-                    )));
-                }
-                let ranges = &self.fixed[usize::from(!arg.written)];
-                if let Some((start, end)) = crate::runtime_abi::find_sorted_range_overlap(ranges, at, bytes) {
-                    apart((at, bytes), (start, end - start))?;
-                }
-                self.moved.push((index, at));
-            }
-        }
-        if self.moved.is_empty() {
-            return Ok(());
-        }
-        // Validate simultaneous swaps against the new set. In start order, only the previous span
-        // reaching furthest matters, among writers for a read and among all for a write.
-        self.spans.clear();
-        for (arg, tensor) in args.iter().zip(given) {
-            let at = tensor.storage().cu_deviceptr();
             let bytes = layout.slots[arg.slot].bytes;
             if crate::runtime_abi::checked_device_offset(at, 0, bytes).is_none() {
                 return Err(RuntimeError::Buffers(format!(
                     "buffer of {bytes} bytes at {at:#x} wraps 64-bit address space"
                 )));
             }
+            if at != layout.addresses[arg.slot] {
+                crate::tensor::aligned(at, arg.alignment)?;
+                let ranges = &self.fixed[usize::from(!arg.written)];
+                if let Some((start, end)) = crate::runtime_abi::find_sorted_range_overlap(ranges, at, bytes) {
+                    return Err(overlap_error((at, bytes), (start, end - start)));
+                }
+                self.moved.push((index, at));
+            }
             self.spans.push((at, bytes, arg.written));
         }
+        if self.moved.is_empty() {
+            return Ok(());
+        }
+        // Validate simultaneous swaps against the new set. In start order, only the previous span
+        // reaching furthest matters, among writers for a read and among all for a write.
         self.spans.sort_unstable_by_key(|&(at, _, _)| at);
         if let Some(ov) = crate::runtime_abi::find_sorted_spans_write_overlap(&self.spans) {
-            apart((ov.a, ov.a_bytes), (ov.b, ov.b_bytes))?;
+            return Err(overlap_error((ov.a, ov.a_bytes), (ov.b, ov.b_bytes)));
         }
         Ok(())
     }
@@ -982,7 +977,7 @@ impl Graph {
             let bytes = size(&plan.plan)?;
             match shared.as_ref().filter(|_| !private) {
                 Some(shared) => {
-                    bases.0 = shared.base();
+                    bases.0 = shared.validate_reservation(bytes)?;
                     deferred_shared = Some((Arc::clone(shared), bytes));
                 }
                 None => {

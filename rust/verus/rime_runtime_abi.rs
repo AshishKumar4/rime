@@ -165,52 +165,52 @@ fn verify_graph_bindings_disjointness(
     at: u64,
     bytes: u64,
     spans: &[(u64, u64, bool)],
-) {
-    if ranges_sorted_nonempty(raw_fixed@) {
-        let merged = merge_sorted_nonempty_ranges(raw_fixed);
-        assert(ranges_sorted_disjoint(merged@));
-        let hit = find_sorted_range_overlap(merged.as_slice(), at, bytes);
-        match hit {
-            Some((s, e)) => {
-                assert(intervals_overlap_spec(at, bytes, s, (e - s) as u64));
-                proof {
-                    let witness: u64 = if at >= s { at } else { s };
-                    assert(at <= witness && (witness as nat) < (at as nat) + (bytes as nat));
-                    assert(s <= witness && witness < e);
-                    assert(addr_in_ranges(merged@, witness));
-                    assert(addr_in_ranges(raw_fixed@, witness));
-                }
+)
+    requires
+        ranges_sorted_nonempty(raw_fixed@),
+        spans_sorted_nonwrapping(spans@),
+{
+    let merged = merge_sorted_nonempty_ranges(raw_fixed);
+    assert(ranges_sorted_disjoint(merged@));
+    let hit = find_sorted_range_overlap(merged.as_slice(), at, bytes);
+    match hit {
+        Some((s, e)) => {
+            assert(intervals_overlap_spec(at, bytes, s, (e - s) as u64));
+            proof {
+                let witness: u64 = if at >= s { at } else { s };
+                assert(at <= witness && (witness as nat) < (at as nat) + (bytes as nat));
+                assert(s <= witness && witness < e);
+                assert(addr_in_ranges(merged@, witness));
+                assert(addr_in_ranges(raw_fixed@, witness));
             }
-            None => {
-                proof {
-                    assert forall|i: int, addr: u64|
-                        0 <= i < raw_fixed@.len()
-                            && raw_fixed@[i].0 <= addr
-                            && addr < raw_fixed@[i].1
-                            ==> !(at <= addr && (addr as nat) < (at as nat) + (bytes as nat))
-                    by {
-                        assert(addr_in_ranges(raw_fixed@, addr));
-                        assert(addr_in_ranges(merged@, addr));
-                        let m = choose|m: int| 0 <= m < merged@.len() && merged@[m].0 <= addr && addr < merged@[m].1;
-                        assert(!intervals_overlap_spec(at, bytes, merged@[m].0, (merged@[m].1 - merged@[m].0) as u64));
-                    };
-                }
+        }
+        None => {
+            proof {
+                assert forall|i: int, addr: u64|
+                    0 <= i < raw_fixed@.len()
+                        && raw_fixed@[i].0 <= addr
+                        && addr < raw_fixed@[i].1
+                        ==> !(at <= addr && (addr as nat) < (at as nat) + (bytes as nat))
+                by {
+                    assert(addr_in_ranges(raw_fixed@, addr));
+                    assert(addr_in_ranges(merged@, addr));
+                    let m = choose|m: int| 0 <= m < merged@.len() && merged@[m].0 <= addr && addr < merged@[m].1;
+                    assert(!intervals_overlap_spec(at, bytes, merged@[m].0, (merged@[m].1 - merged@[m].0) as u64));
+                };
             }
         }
     }
 
-    if spans_sorted_nonwrapping(spans@) {
-        let conflict = find_sorted_spans_write_overlap(spans);
-        match conflict {
-            Some(ov) => {
-                assert(exists|i: int, j: int|
-                    spans_write_conflict_pair(spans@, i, j)
-                        && (spans@[i].0, spans@[i].1) == (ov.a, ov.a_bytes)
-                        && (spans@[j].0, spans@[j].1) == (ov.b, ov.b_bytes));
-            }
-            None => {
-                assert(forall|i: int, j: int| !spans_write_conflict_pair(spans@, i, j));
-            }
+    let conflict = find_sorted_spans_write_overlap(spans);
+    match conflict {
+        Some(ov) => {
+            assert(exists|i: int, j: int|
+                spans_write_conflict_pair(spans@, i, j)
+                    && (spans@[i].0, spans@[i].1) == (ov.a, ov.a_bytes)
+                    && (spans@[j].0, spans@[j].1) == (ov.b, ov.b_bytes));
+        }
+        None => {
+            assert(forall|i: int, j: int| !spans_write_conflict_pair(spans@, i, j));
         }
     }
 }

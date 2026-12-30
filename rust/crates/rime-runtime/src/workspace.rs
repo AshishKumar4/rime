@@ -200,6 +200,21 @@ impl Workspace {
         self.base
     }
 
+    /// Validates that a deferred lease of `bytes` fits within the reserved VMM address range
+    /// `[self.base, self.base + self.reserved)` without wrapping `u64`, returning `self.base`.
+    pub(crate) fn validate_reservation(&self, bytes: usize) -> Result<sys::CUdeviceptr, RuntimeError> {
+        let wanted = align_up_granularity(bytes, self.granularity).ok_or(RuntimeError::OutOfMemory {
+            device: self.context.cu_device(),
+            bytes: bytes as u64,
+            host: false,
+        })?;
+        workspace_map_address(self.base, self.reserved, 0, wanted).ok_or(RuntimeError::OutOfMemory {
+            device: self.context.cu_device(),
+            bytes: bytes as u64,
+            host: false,
+        })
+    }
+
     /// Releases physical pieces past the largest active in-flight lease back to the driver
     /// without changing `self.base`. Returns whether any physical memory was unmapped.
     pub(crate) fn trim(&self) -> Result<bool, DriverError> {
@@ -315,11 +330,9 @@ impl Workspace {
     /// Unmaps the pieces at its end that no lease reaches. Nothing runs that uses them: each lease is held by every
     /// submission of the graph whose it is, until it is done.
     fn shrink(&self, held: &mut Held) {
-        let keep = held
-            .leases
-            .iter()
-            .max()
-            .map_or(0, |&end| align_up_granularity(end, self.granularity).unwrap_or(self.reserved));
+        // Every piece size is a multiple of `self.granularity`, so comparing the aligned boundary
+        // `mapped - bytes` directly against the raw maximum lease end is exact without re-rounding.
+        let keep = held.leases.iter().max().copied().unwrap_or(0);
         while let Some(&(handle, bytes)) = held.pieces.last() {
             let mapped = mapped(held);
             let Some((_, address)) = workspace_unmap_offset(self.base, mapped, keep, bytes) else {
