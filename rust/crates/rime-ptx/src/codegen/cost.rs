@@ -5387,9 +5387,10 @@ fn mma_sync_live_regs_and_cap(
         let part = value_part(false, plan.value_dim);
         let o_regs = m_frags * (part / 8).max(1) * 4;
         let s_regs = m_frags * (plan.block_kv / 8).max(1) * 4;
-        let p_regs = if m_frags == 2 { m_frags * (plan.block_kv / 16).max(1) * 4 } else { 0 };
-        let base_overhead = if m_frags == 2 { 56 } else { 40 };
-        o_regs + s_regs + p_regs + base_overhead
+        // In 2-frag split-KV (`m_frags == 2`), `%f_s` dies into `%r_p` before `%f_t` runs,
+        // so `s_regs` and `p_regs` never overlap at peak live registers.
+        let base_overhead = if m_frags == 2 { 32 } else { 40 };
+        o_regs + s_regs + base_overhead
     };
     let live = crate::codegen::ir::align_up(raw_live, 8).min(facts.thread_registers);
     let warp_regs = crate::codegen::ir::align_up(live.saturating_mul(32), 256);
@@ -6380,7 +6381,6 @@ fn backward_attention_work_with_grid_waves(
     } else {
         0.0
     };
-    let mut q2f_st1_overlap = false;
     if matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
         let warps = (plan.threads_per_block / 32).max(1);
         let kv_2frag = crate::codegen::attention::bwd::mma_sync_bwd_kv_2frag_shape(
@@ -6413,7 +6413,6 @@ fn backward_attention_work_with_grid_waves(
                 req.value_dim,
                 plan.value_dim,
             );
-        q2f_st1_overlap = q_2frag && plan.stages == 1;
         let (q_rows, q_cols) = if q_2frag {
             let qr = (plan.block_q / 32).max(1);
             (f64::from(qr), f64::from((warps / qr).max(1)))
@@ -6538,7 +6537,7 @@ fn backward_attention_work_with_grid_waves(
     // beyond the active turns is `kf_st - 1` (`st=2` stalls on refill, `st=3/4` overlaps 1-2 tiles ahead).
     let eff_stages = if let Some(kf_st) = keys_first_stages {
         kf_st.saturating_sub(1).max(1)
-    } else if split_bf16_128 || dq_asym || asym_q_ring || blackwell_pair || q2f_st1_overlap {
+    } else if split_bf16_128 || dq_asym || asym_q_ring || blackwell_pair {
         plan.stages.max(2)
     } else {
         plan.stages
@@ -7021,16 +7020,44 @@ pub fn attention_plan_rank_key(
     attention_plan_rank_key_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), facts)
 }
 
+fn attention_causal_remap_balanced(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    surface: AttentionCostSurface,
+) -> bool {
+    matches!(
+        req.kind,
+        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
+    ) && req.mask == AttentionMask::Causal
+        && !surface.has_spans
+        && !surface.has_rounds
+        && !surface.persistent_decode
+        && (plan.cluster_ctas == 1 || plan.uses_cta_group_2)
+}
+
 fn analytic_seconds_of_entries(
     entries: &[AttentionLaunchEntry],
     facts: &NvidiaTargetFacts,
+    causal_balanced: bool,
 ) -> Result<f64, AttentionPlanError> {
     let target = priced_target(facts).map_err(AttentionPlanError::Legalize)?;
+    let sms = u64::from(facts.multiprocessors.max(1));
     let mut analytic = 0.0;
     for (work, (programs, resident, threads, _), _, _, serial, issue_ilp) in entries {
+        // Under global longest-first causal CTA remap on multi-wave grids (`programs > wave_slots`),
+        // the partial final wave runs only the shortest causal triangles (`1..2` tiles) rather than
+        // average-duration CTAs; rounding `programs` to full wave slots preserves the exact wave count
+        // (`waves * walked == sum_over_waves(wave_max)`) without a phantom uniform-CTA lone-wave penalty.
+        let wave_slots = sms.saturating_mul((*resident).max(1) as u64);
+        let eff_programs = if causal_balanced && *programs > 0 && (*programs as u64) > wave_slots && wave_slots > 0 {
+            let full = (*programs as u64).div_ceil(wave_slots).saturating_mul(wave_slots);
+            i64::try_from(full).unwrap_or(*programs)
+        } else {
+            *programs
+        };
         analytic += launch_seconds(
             work,
-            *programs,
+            eff_programs,
             &target,
             *resident,
             (f64::from(*threads) / 32.0) * *issue_ilp,
@@ -7067,7 +7094,7 @@ fn attention_plan_rank_pair_with_grid(
             )
             && !surface.has_spans)
     {
-        analytic_seconds_of_entries(&launches, facts)?
+        analytic_seconds_of_entries(&launches, facts, attention_causal_remap_balanced(req, plan, surface))?
     } else {
         score_launches_with_features(facts, "attention", &launches, rank_key)
             .map_err(AttentionPlanError::Legalize)?
@@ -7326,7 +7353,7 @@ pub fn attention_analytic_seconds_with_grid(
     let Some(entries) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)? else {
         return Ok(None);
     };
-    analytic_seconds_of_entries(&entries, facts).map(Some)
+    analytic_seconds_of_entries(&entries, facts, attention_causal_remap_balanced(req, plan, surface)).map(Some)
 }
 
 /// Ranks legal tensor-core decode candidates (`block_q ∈ {64, 128, 256}` × page-aligned `block_kv` ×
