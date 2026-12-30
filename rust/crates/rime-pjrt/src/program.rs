@@ -681,6 +681,19 @@ impl Builder {
             return invalid("mhlo.num_replicas * mhlo.num_partitions overflows device count");
         }
         self.meshes.devices = self.partitions;
+        if let Some(raw) = field(self.frontend_attrs(root), "xla.sdy.meshes") {
+            let Attr::String(text) = &self.module.attrs[raw] else {
+                return self.unfit(root, "mhlo.frontend_attributes");
+            };
+            let (parsed, attr_id) =
+                crate::read::parse_attr(text).map_err(|why| Error::invalid(format!("xla.sdy.meshes: {why}")))?;
+            let Attr::Dict(entries) = &parsed.attrs[attr_id] else {
+                return invalid("xla.sdy.meshes is not a dictionary of meshes");
+            };
+            for (name, mesh) in entries {
+                self.meshes.add(name.clone(), &parsed, *mesh)?;
+            }
+        }
         let mut functions = Vec::new();
         for op in ops {
             match self.module.ops[op].name.as_str() {
@@ -966,9 +979,7 @@ impl Builder {
             let all: Option<Vec<_>> = items.iter().map(one).collect();
             all.filter(|all| all.len() == count).map_or_else(|| self.unfit(op, name), Ok)
         };
-        let sharding = |attrs: &[(String, AttrId)]| -> Result<Option<Sharding>, Error> {
-            field(attrs, "sdy.sharding").map(|attr| self.meshes.sharding(&self.module, attr)).transpose()
-        };
+        let sharding = |attrs: &[(String, AttrId)]| self.attr_sharding(attrs);
         let space = |attrs: &[(String, AttrId)]| -> Result<Space, Error> {
             let Some(attr) = field(attrs, "mhlo.memory_kind") else {
                 return Ok(Space::Device);
@@ -2519,20 +2530,32 @@ impl Builder {
         }
     }
 
-    /// Extracts an explicit [`Sharding`] carried by `stablehlo.custom_call @Sharding` or
-    /// `@xla.sdy.FuncResultSharding` via `sdy.sharding`, `mhlo.frontend_attributes["xla.sdy.sharding"]`,
-    /// or `mhlo.sharding = "{replicated}"`.
-    fn custom_call_sharding(&self, op: OpId, out: &Shape) -> Result<Option<Sharding>, Error> {
-        if let Some(attr) = self.attr(op, "sdy.sharding") {
+    /// Extracts an explicit [`Sharding`] from an attribute list carrying either `sdy.sharding` or
+    /// round-tripped `mhlo.frontend_attributes = {xla.sdy.sharding = "..."}`.
+    fn attr_sharding(&self, attrs: &[(String, AttrId)]) -> Result<Option<Sharding>, Error> {
+        if let Some(attr) = field(attrs, "sdy.sharding") {
             return Ok(Some(self.single_sharding(&self.module, attr)?));
         }
-        if let Some(raw_id) = field(self.frontend_attrs(op), "xla.sdy.sharding") {
+        if let Some(fa) = field(attrs, "mhlo.frontend_attributes")
+            && let Attr::Dict(items) = &self.module.attrs[fa]
+            && let Some(raw_id) = field(items, "xla.sdy.sharding")
+        {
             let Attr::String(text) = &self.module.attrs[raw_id] else {
-                return self.unfit(op, "mhlo.frontend_attributes");
+                return invalid("mhlo.frontend_attributes has an unusable xla.sdy.sharding");
             };
             let (parsed, attr_id) =
                 crate::read::parse_attr(text).map_err(|why| Error::invalid(format!("xla.sdy.sharding: {why}")))?;
             return Ok(Some(self.single_sharding(&parsed, attr_id)?));
+        }
+        Ok(None)
+    }
+
+    /// Extracts an explicit [`Sharding`] carried by `stablehlo.custom_call @Sharding` or
+    /// `@xla.sdy.FuncResultSharding` via `sdy.sharding`, `mhlo.frontend_attributes["xla.sdy.sharding"]`,
+    /// or `mhlo.sharding = "{replicated}"`.
+    fn custom_call_sharding(&self, op: OpId, out: &Shape) -> Result<Option<Sharding>, Error> {
+        if let Some(sharding) = self.attr_sharding(&self.module.ops[op].attrs)? {
+            return Ok(Some(sharding));
         }
         if let Some(mhlo) = self.attr(op, "mhlo.sharding")
             && let Attr::String(text) = &self.module.attrs[mhlo]
@@ -3522,12 +3545,22 @@ mod tests {
                 let program = Program::read(&crate::fixtures::read(&format!("{name}.{form}")));
                 let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
                 let unknown = program.unknown();
-                // Without Shardy's own operations, what each device does is hidden in calls that nothing here knows.
+                // Only `manual` in plain VHLO still relies on round-trip GlobalToLocalShape/LocalToGlobalShape.
                 let split = matches!(*name, "manual" | "quantized" | "sharded");
-                assert_eq!(unknown.is_empty(), !split || form != "1.9.0.plain.mlirbc", "{name}.{form}: {unknown:?}");
+                assert_eq!(
+                    unknown.is_empty(),
+                    *name != "manual" || form != "1.9.0.plain.mlirbc",
+                    "{name}.{form}: {unknown:?}"
+                );
                 assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
             }
         }
+        // Plain VHLO 1.9.0 round-trip sharding metadata matches generic `sdy` ops directly.
+        let sharded_generic = Program::read(&crate::fixtures::read("sharded.generic.mlir")).unwrap();
+        let sharded_plain = Program::read(&crate::fixtures::read("sharded.1.9.0.plain.mlirbc")).unwrap();
+        let param_shardings = |p: &Program| p.main().params.iter().map(|a| a.sharding.clone()).collect::<Vec<_>>();
+        assert_eq!(param_shardings(&sharded_plain), param_shardings(&sharded_generic));
+        assert_eq!(sharded_plain.main().results, sharded_generic.main().results);
     }
 
     /// A module whose main takes and returns `ty`, computing `body` from `%a`.
