@@ -2368,7 +2368,7 @@ mod tests {
         .unwrap();
         let sr_res = run_ptx_grid_3d(
             &single_r.ptx_text,
-            [r as u32, (d / 128) as u32, b as u32],
+            [r as u32, d.div_ceil(128 * 4) as u32, b as u32],
             single_r.threads_per_block,
             single_r.smem_bytes,
             &[
@@ -2530,7 +2530,7 @@ mod tests {
             );
             let r_outs = run_2d(
                 &kr,
-                [rows as u32, cols.div_ceil(128) as u32],
+                [rows as u32, cols.div_ceil(128 * (16 / io_dt.element_bytes() as usize)) as u32],
                 &[("p_codes", rows * cols), ("p_scales", rows * (cols / 32))],
             );
             let c_outs = run_2d(
@@ -5541,7 +5541,7 @@ mod tests {
                 let run_mx = |kern: &crate::codegen::ir::GeneratedKernel| {
                     run_ptx_grid(
                         &kern.ptx_text,
-                        [1, (256 / kern.threads_per_block).max(1)],
+                        [1, 256u32.div_ceil(kern.threads_per_block * 4)],
                         kern.threads_per_block,
                         kern.smem_bytes,
                         &[
@@ -10826,5 +10826,367 @@ mod tests {
             rt_32.module.kernels[0].name, rt_128.module.kernels[0].name,
             "threads_per_block must disambiguate router symbol"
         );
+    }
+
+    #[test]
+    fn block_quantize_untransposed_vectorized_matches_scalar_fallback() {
+        let sm = TargetSm::Sm103a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let make_vals = |n: usize, dt: ReductionIoDType, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let v = ((((i * 31 + 11) % 97) as f32) - 48.0) * scale;
+                    match dt {
+                        ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(v)),
+                        ReductionIoDType::F16 => f16_to_f32(f32_to_f16(v)),
+                        ReductionIoDType::F32 => v,
+                    }
+                })
+                .collect()
+        };
+        let encode_vals = |vals: &[f32], dt: ReductionIoDType| -> Vec<u8> {
+            match dt {
+                ReductionIoDType::Bf16 => bf16_bytes(vals),
+                ReductionIoDType::F16 => vals.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
+                ReductionIoDType::F32 => f32_bytes(vals),
+            }
+        };
+        let prepend = |n: usize, bytes: &[u8]| -> Vec<u8> {
+            let mut out = vec![0xA5u8; n];
+            out.extend_from_slice(bytes);
+            out
+        };
+
+        // 1. Plain + fused_gated_swiglu + keep_activation + ceil_pow2_scale + tiled_scales +
+        //    accurate NVFP4 + multi-CTA grid.y > 1 (`cols=512, 32t`): aligned 128-bit vectorized
+        //    fast path matches unaligned scalar fallback bit-for-bit across BF16, F16, and F32.
+        let cases: &[(&str, ReductionIoDType, BlockQuantFormat, bool, bool, bool, bool, bool, usize, usize)] = &[
+            ("mxfp8_bf16_gated_kept_tiled_grid2", ReductionIoDType::Bf16, BlockQuantFormat::MxFp8, true, true, true, false, false, 3, 512),
+            ("mxfp8_f16_cp2_linear", ReductionIoDType::F16, BlockQuantFormat::MxFp8, false, false, false, false, true, 2, 256),
+            ("mxfp8_f32_ocp_grid4", ReductionIoDType::F32, BlockQuantFormat::MxFp8, false, false, false, false, false, 2, 512),
+            ("nvfp4_bf16_fast_tiled_grid2", ReductionIoDType::Bf16, BlockQuantFormat::NvFp4, true, false, false, false, false, 2, 512),
+            ("nvfp4_bf16_acc_linear", ReductionIoDType::Bf16, BlockQuantFormat::NvFp4, false, false, false, true, false, 2, 256),
+            ("nvfp4_f32_acc_gated_kept", ReductionIoDType::F32, BlockQuantFormat::NvFp4, false, true, true, true, false, 2, 128),
+        ];
+        for &(label, io_dt, fmt, tiled, gated, keep, accurate, cp2, rows, cols) in cases {
+            let is_fp4 = matches!(fmt, BlockQuantFormat::NvFp4);
+            let parts = if gated { 2 } else { 1 };
+            let blk = if is_fp4 { 16 } else { 32 };
+            let vec_elems = 16 / io_dt.element_bytes();
+            let spec = BlockQuantizeSpec {
+                target_sm: sm,
+                io_dtype: io_dt,
+                format: fmt,
+                transpose: false,
+                tiled_scales: tiled,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: true,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
+                fused_gated_swiglu: gated,
+                keep_activation: keep,
+                accurate,
+                uses_pdl: false,
+                threads_per_block: 32,
+            };
+            let opts = BlockQuantizeOptions { ceil_pow2_scale: cp2, ..Default::default() };
+            let k = emit_block_quantize_ptx_with_options(spec, opts, facts).unwrap();
+            let audited = crate::codegen::protocol::audit_protocol(
+                &k.module.kernels[0], &k.formal_abi, facts, k.turns,
+            )
+            .expect(label);
+            assert!(audited.defects.is_empty(), "{label} defects: {:?}", audited.defects);
+            let expected_gy = (cols as u32).div_ceil(32 * vec_elems);
+            let vals = make_vals(rows * parts * cols, io_dt, if cp2 { 11.5 } else { 0.13 });
+            let x_b = encode_vals(&vals, io_dt);
+            let live_b = s32_bytes(&[(rows - 1) as i32]);
+            let code_len = rows * if is_fp4 { cols / 2 } else { cols };
+            let scale_len = if tiled {
+                rows.div_ceil(128) * (cols / (4 * blk)) * 512
+            } else {
+                rows * (cols / blk)
+            };
+            let kept_len = rows * cols * (io_dt.element_bytes() as usize);
+
+            let run_one = |shift_x: usize| {
+                let mut params = vec![
+                    ("p_x", if shift_x > 0 { ParamVal::BufFrom(0, shift_x) } else { ParamVal::Buf(0) }),
+                    ("p_live", ParamVal::Buf(1)),
+                    ("p_codes", ParamVal::Buf(2)),
+                    ("p_scales", ParamVal::Buf(3)),
+                ];
+                let mut bufs = vec![
+                    prepend(shift_x, &x_b),
+                    live_b.clone(),
+                    vec![0x5Au8; code_len],
+                    vec![0x5Au8; scale_len],
+                ];
+                if keep {
+                    params.push(("p_kept", ParamVal::Buf(bufs.len())));
+                    bufs.push(vec![0x5Au8; kept_len]);
+                }
+                params.extend([
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ]);
+                if is_fp4 {
+                    params.push(("p_tensor_scale", ParamVal::F32(0.35)));
+                }
+                let res = run_ptx_grid(&k.ptx_text, [rows as u32, expected_gy], k.threads_per_block, k.smem_bytes, &params, bufs);
+                let kept_out = if keep { Some(res.buffers[4].clone()) } else { None };
+                (res.buffers[2].clone(), res.buffers[3].clone(), kept_out)
+            };
+            let (vc, vs, vk) = run_one(0);
+            let (sc, ss, sk) = run_one(io_dt.element_bytes() as usize);
+            assert_eq!(vc, sc, "{label}: vectorized codes differ from scalar fallback");
+            assert_eq!(vs, ss, "{label}: vectorized scales differ from scalar fallback");
+            assert_eq!(vk, sk, "{label}: vectorized kept differs from scalar fallback");
+        }
+
+        // 2. 2-part prologue with both `Index::ROW` F32 and `Index::COL` F32 + BF16 sides +
+        //    `kept_dtype=F32` + `has_live=true` (past-live row runs `prologue(0, 0)`): aligned
+        //    vectorized (`col_vector_sides` + `ld.global.v4`) matches unaligned scalar bit-for-bit.
+        let mut pb = Builder::new(2);
+        let l0 = pb.lane(0).unwrap();
+        let l1 = pb.lane(1).unwrap();
+        let rw = pb.side(HookDtype::F32, Index::ROW).unwrap();
+        let cw = pb.side(HookDtype::F32, Index::COL).unwrap();
+        let cb = pb.side(HookDtype::Bf16, Index::COL).unwrap();
+        let p0 = pb.binary(Binary::Mul, l0, l1).unwrap();
+        let p1 = pb.binary(Binary::Mul, p0, rw).unwrap();
+        let p2 = pb.binary(Binary::Add, p1, cw).unwrap();
+        let p3 = pb.binary(Binary::Add, p2, cb).unwrap();
+        pb.output(p3, HookDtype::F32).unwrap();
+        let pro = pb.finish().unwrap();
+
+        let (rows, cols) = (3usize, 128usize);
+        let k_pro = emit_block_quantize_ptx_with_options(
+            BlockQuantizeSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::NvFp4,
+                transpose: false,
+                tiled_scales: false,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: true,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
+                fused_gated_swiglu: false,
+                keep_activation: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 32,
+            },
+            BlockQuantizeOptions {
+                prologue: Some(&pro),
+                input_parts: 2,
+                kept_dtype: Some(ReductionIoDType::F32),
+                ..Default::default()
+            },
+            facts,
+        )
+        .unwrap();
+        let audited = crate::codegen::protocol::audit_protocol(
+            &k_pro.module.kernels[0], &k_pro.formal_abi, facts, k_pro.turns,
+        )
+        .unwrap();
+        assert!(audited.defects.is_empty(), "prologue vec defects: {:?}", audited.defects);
+        let x_b = bf16_bytes(&make_vals(rows * 2 * cols, ReductionIoDType::Bf16, 0.11));
+        let rw_b = f32_bytes(&[0.75, 1.25, 0.5]);
+        let cw_b = f32_bytes(&make_vals(cols, ReductionIoDType::F32, 0.05));
+        let cb_b = bf16_bytes(&make_vals(cols, ReductionIoDType::Bf16, 0.03));
+        let run_pro = |shift: usize| {
+            let res = run_ptx_grid(
+                &k_pro.ptx_text,
+                [rows as u32, 1],
+                k_pro.threads_per_block,
+                k_pro.smem_bytes,
+                &[
+                    ("p_x", if shift > 0 { ParamVal::BufFrom(0, shift) } else { ParamVal::Buf(0) }),
+                    ("p_live", ParamVal::Buf(1)),
+                    ("p_hook_a0", ParamVal::Buf(2)),
+                    ("p_hook_a1", ParamVal::Buf(3)),
+                    ("p_hook_a2", ParamVal::Buf(4)),
+                    ("p_codes", ParamVal::Buf(5)),
+                    ("p_scales", ParamVal::Buf(6)),
+                    ("p_kept", ParamVal::Buf(7)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_tensor_scale", ParamVal::F32(0.4)),
+                ],
+                vec![
+                    prepend(shift, &x_b),
+                    s32_bytes(&[2]),
+                    rw_b.clone(),
+                    cw_b.clone(),
+                    cb_b.clone(),
+                    vec![0u8; rows * (cols / 2)],
+                    vec![0u8; rows * (cols / 16)],
+                    vec![0u8; rows * cols * 4],
+                ],
+            );
+            (res.buffers[5].clone(), res.buffers[6].clone(), res.buffers[7].clone())
+        };
+        let (vc, vs, vk) = run_pro(0);
+        let (sc, ss, sk) = run_pro(2);
+        assert_eq!(vc, sc, "prologue vec codes mismatch");
+        assert_eq!(vs, ss, "prologue vec scales mismatch");
+        assert_eq!(vk, sk, "prologue vec kept mismatch");
+    }
+
+    #[test]
+    fn router_multi_warp_packed_and_cta_histogram_matches_single_warp() {
+        let sm = TargetSm::Sm103a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let make_inputs = |rows: usize, experts: usize| -> (Vec<f32>, Vec<f32>) {
+            let logits = (0..rows * experts)
+                .map(|i| (((i * 43 + 17) % 103) as f32 - 51.0) * 0.06)
+                .collect();
+            let bias = (0..experts)
+                .map(|e| (((e * 19 + 7) % 37) as f32 - 18.0) * 0.03)
+                .collect();
+            (logits, bias)
+        };
+        let run_router = |k: &crate::codegen::ir::GeneratedKernel,
+                          grid_x: u32,
+                          rows: usize,
+                          experts: usize,
+                          top_k: usize,
+                          logits: &[f32],
+                          bias: &[f32]| {
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [grid_x, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_bias", ParamVal::Buf(1)),
+                    ("p_weights", ParamVal::Buf(2)),
+                    ("p_indices", ParamVal::Buf(3)),
+                    ("p_scores", ParamVal::Buf(4)),
+                    ("p_counts", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_experts", ParamVal::U32(experts as u32)),
+                ],
+                vec![
+                    f32_bytes(logits),
+                    f32_bytes(bias),
+                    vec![0u8; rows * top_k * 4],
+                    vec![0u8; rows * top_k * 4],
+                    vec![0u8; rows * experts * 4],
+                    vec![0u8; experts * 4],
+                ],
+            );
+            (
+                res.buffers[2].clone(),
+                res.buffers[3].clone(),
+                res.buffers[4].clone(),
+                read_u32s(&res.buffers[5]),
+            )
+        };
+
+        // 1. DeepSeek V3 (`E=256, G=8, P=32, groups_per_token=4, top_k=8`, `Sigmoid`+`Top2` and
+        //    `Softmax`+`Max`) with non-multiple `rows=19` at `W=8` (256t, `grid.x = 3`, CTA 2 has
+        //    5 tail inactive warps crossing both CTA-SMEM histogram barriers): bit-exact parity vs 32t.
+        for (label, score_fn, gscore, eps_val) in [
+            ("packed_256_sig_top2_w8_hist", RouterScore::Sigmoid, RouterGroupScore::Top2, 0.05f32),
+            ("packed_256_sm_max_w8_hist", RouterScore::Softmax, RouterGroupScore::Max, 0.0f32),
+        ] {
+            let (rows, experts, top_k) = (19usize, 256usize, 8usize);
+            let opts = RouterOptions {
+                score_function: score_fn,
+                has_bias: true,
+                bias_in_weights: false,
+                expert_groups: 8,
+                groups_per_token: 4,
+                group_score: gscore,
+                excluded_group_score_bits: Some(0.0f32.to_bits()),
+                weight_sum_epsilon_bits: eps_val.to_bits(),
+                weight_sum_min_bits: 0.0f32.to_bits(),
+                atomic_counts: true,
+            };
+            let base = RouterSpec {
+                target_sm: sm,
+                top_k: top_k as u32,
+                renormalize: true,
+                emit_counts: true,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+            };
+            let k1 = emit_router_ptx_with_options(base, opts, facts).unwrap();
+            let k8 = emit_router_ptx_with_options(
+                RouterSpec { threads_per_block: 256, ..base },
+                opts,
+                facts,
+            )
+            .unwrap();
+            assert_eq!(k8.smem_bytes, 1024, "{label}: 256-expert CTA histogram must reserve 1024 B");
+            assert_eq!(
+                k8.formal_abi.grid_rules[0],
+                crate::codegen::abi::GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 8, mul: 1 }
+            );
+            let audited = crate::codegen::protocol::audit_protocol(
+                &k8.module.kernels[0], &k8.formal_abi, facts, k8.turns,
+            )
+            .expect(label);
+            assert!(audited.defects.is_empty(), "{label} defects: {:?}", audited.defects);
+            let (logits, bias) = make_inputs(rows, experts);
+            let (w1, i1, s1, c1) = run_router(&k1, rows as u32, rows, experts, top_k, &logits, &bias);
+            let (w8, i8, s8, c8) = run_router(&k8, (rows as u32).div_ceil(8), rows, experts, top_k, &logits, &bias);
+            assert_eq!(w8, w1, "{label}: weights mismatch");
+            assert_eq!(i8, i1, "{label}: indices mismatch");
+            assert_eq!(s8, s1, "{label}: scores mismatch");
+            assert_eq!(c8, c1, "{label}: CTA-histogram counts mismatch");
+            assert_eq!(c8.iter().sum::<u32>(), (rows * top_k) as u32);
+        }
+
+        // 2. Runtime `P > 32` fallback (`E=144, G=4, P=36, rows=6, W=4 -> grid.x=2`): exercises
+        //    multi-row `L_general` (`L_row_loop`) across both full (4-row) and tail (2-row) CTAs.
+        let (rows, experts, top_k) = (6usize, 144usize, 4usize);
+        let opts = RouterOptions {
+            score_function: RouterScore::Softmax,
+            has_bias: true,
+            bias_in_weights: false,
+            expert_groups: 4,
+            groups_per_token: 2,
+            group_score: RouterGroupScore::Top2,
+            excluded_group_score_bits: None,
+            weight_sum_epsilon_bits: 0.0f32.to_bits(),
+            weight_sum_min_bits: 0.0f32.to_bits(),
+            atomic_counts: true,
+        };
+        let base = RouterSpec {
+            target_sm: sm,
+            top_k: top_k as u32,
+            renormalize: true,
+            emit_counts: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+        };
+        let k1 = emit_router_ptx_with_options(base, opts, facts).unwrap();
+        let k4 = emit_router_ptx_with_options(
+            RouterSpec { threads_per_block: 128, ..base },
+            opts,
+            facts,
+        )
+        .unwrap();
+        let (logits, bias) = make_inputs(rows, experts);
+        let (w1, i1, s1, c1) = run_router(&k1, rows as u32, rows, experts, top_k, &logits, &bias);
+        let (w4, i4, s4, c4) = run_router(&k4, (rows as u32).div_ceil(4), rows, experts, top_k, &logits, &bias);
+        assert_eq!(i4, i1, "P>32 multi-row L_general indices mismatch");
+        assert_eq!(c4, c1, "P>32 multi-row L_general counts mismatch");
+        for (idx, (&a, &b)) in read_f32s(&w4).iter().zip(read_f32s(&w1).iter()).enumerate() {
+            assert!((a - b).abs() <= 1e-5, "P>32 weight[{idx}] {a} vs {b}");
+        }
+        for (idx, (&a, &b)) in read_f32s(&s4).iter().zip(read_f32s(&s1).iter()).enumerate() {
+            assert!((a - b).abs() <= 1e-5, "P>32 score[{idx}] {a} vs {b}");
+        }
     }
 }

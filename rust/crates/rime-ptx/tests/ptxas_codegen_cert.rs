@@ -3043,6 +3043,37 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        let rt_packed = rime_ptx::codegen::rows::emit_router_ptx_with_options(
+            RouterSpec {
+                target_sm: sm,
+                top_k: 8,
+                renormalize: true,
+                emit_counts: true,
+                accurate: false,
+                uses_pdl: pdl,
+                threads_per_block: 256,
+            },
+            rime_ptx::codegen::rows::RouterOptions {
+                score_function: rime_ptx::codegen::rows::RouterScore::Sigmoid,
+                has_bias: true,
+                expert_groups: 8,
+                groups_per_token: 4,
+                group_score: rime_ptx::codegen::rows::RouterGroupScore::Top2,
+                atomic_counts: true,
+                ..Default::default()
+            },
+            NvidiaTargetFacts::for_sm(sm).unwrap(),
+        )
+        .unwrap();
+        check_clean_cubin(
+            "rows_router_grouped_256t_hist",
+            &rt_packed,
+            sm,
+            &rt_packed.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
         for (tag, kind, out_dt, routes, hw, hi, tpb, width) in [
             ("rows_gather_sum_k8", GatherRowKind::GatherSum, ReductionIoDType::Bf16, 8u32, true, true, 128u32, 2560u32),
             ("rows_gather_sum_k16_f32out_256t", GatherRowKind::GatherSum, ReductionIoDType::F32, 16u32, true, true, 256u32, 4096u32),
@@ -3285,6 +3316,31 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             )
             .unwrap();
             check_clean_cubin("rows_mxfp8_dual_ceil_pow2", &k_cp2_dual, sm, &k_cp2_dual.module.kernels[0].name, ptxas, &scratch, &mut report);
+            for (tag, acc, pro) in [
+                ("rows_nvfp4_untransposed_vec_fast", false, None),
+                ("rows_nvfp4_untransposed_vec_acc", true, None),
+                ("rows_nvfp4_untransposed_vec_pro2", false, Some(&pr46_pro)),
+            ] {
+                let k_nv = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        format: BlockQuantFormat::NvFp4,
+                        io_dtype: ReductionIoDType::Bf16,
+                        transpose: false,
+                        tiled_scales: true,
+                        accurate: acc,
+                        keep_activation: pro.is_some(),
+                        ..bq_base
+                    },
+                    BlockQuantizeOptions {
+                        prologue: pro,
+                        input_parts: if pro.is_some() { 2 } else { 1 },
+                        ..Default::default()
+                    },
+                    pr46_facts,
+                )
+                .unwrap();
+                check_clean_cubin(tag, &k_nv, sm, &k_nv.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
         }
     }
     report
