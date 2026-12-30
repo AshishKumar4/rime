@@ -14112,17 +14112,32 @@ mod tests {
         let out_only_bshd = AttentionSurface { layout: AttentionLayout::Bshd, heads: 32, output_only: true, ..AttentionSurface::default() };
         let out_only_cost = AttentionCostSurface::from_surface(&out_only_bshd, MmaDType::Bf16, 1);
         assert!(!out_only_cost.has_mma_sync_bwd_q2f_extras, "output_only must admit q_2frag backward on Ampere");
+        let assert_is_q2f = |b_req: AttentionPlanRequest, plan: &AttentionLaunchPlan, label: &str| {
+            let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, b_req.makes);
+            let kv_2f = crate::codegen::attention::bwd::mma_sync_bwd_kv_2frag_shape(
+                false, walks_keys, b_req.makes.key_grads, b_req.dtype, b_req.split_grads, false,
+                plan.threads_per_block, plan.block_kv, plan.head_dim, plan.value_dim,
+            );
+            assert!(
+                crate::codegen::attention::bwd::mma_sync_bwd_q_2frag_shape(
+                    kv_2f, b_req.makes.adds_query_grads, b_req.dtype, plan.stages, b_req.mask, b_req.softcap,
+                    plan.gqa_group_tile, plan.block_q, plan.block_kv,
+                    b_req.head_dim, plan.head_dim, b_req.value_dim, plan.value_dim,
+                ),
+                "{label} must execute q_2frag schedule",
+            );
+        };
         for (gpu, hw, batch, seq, hd, mask, want_fwd, want_bwd) in [
-            ("A100", sm80, 1u32, 4096u32, 64u32, AttentionMask::Causal, Some((128u32, 64u32, 1u32)), Some((128u32, 128u32, 2u32))),
-            ("A100", sm80, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some((64, 128, 2))),
+            ("A100", sm80, 1u32, 4096u32, 64u32, AttentionMask::Causal, Some((128u32, 64u32, 1u32)), Some(((128u32, 128u32, 2u32), true))),
+            ("A100", sm80, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some(((64, 128, 2), true))),
             ("A100", sm80, 1, 4096, 256, AttentionMask::Causal, Some((128, 96, 1)), None),
-            // A10 (`sm_86`) has no pinned L2/atomic/clocked catalog facts yet (`l2_rate == None`), so its
-            // pure-physics backward ranking is witnessed on `B=9 S=1024 Full` (exact 72-SM waves, zero causal
-            // diagonal bias) where `shared` + `on_chip` cleanly select `q_2frag` `(64, 128, 2)` and `(64, 64, 1)`.
-            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, Some((128, 128, 1)), Some((64, 128, 2))),
-            ("A10", sm86, 9, 1024, 128, AttentionMask::Full, Some((128, 64, 1)), Some((64, 64, 1))),
-            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, None, None),
-            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), None),
+            // A10 (`sm_86`) has no pinned L2/atomic/clocked catalog facts yet (`l2_rate == None`): `B=9 S=1024 Full`
+            // (exact 72-SM waves) selects `q_2frag` directly, while `1x4096 Causal` compares the selector winner
+            // against both admitted `q_2frag` and `32x32 st=2` contenders.
+            ("A10", sm86, 9, 1024, 64, AttentionMask::Full, Some((128, 128, 1)), Some(((64, 128, 2), true))),
+            ("A10", sm86, 9, 1024, 128, AttentionMask::Full, Some((128, 64, 1)), Some(((64, 64, 1), true))),
+            ("A10", sm86, 1, 4096, 64, AttentionMask::Causal, None, Some(((64, 128, 2), false))),
+            ("A10", sm86, 1, 4096, 128, AttentionMask::Causal, Some((128, 64, 1)), Some(((64, 64, 1), false))),
             ("A10", sm86, 1, 4096, 256, AttentionMask::Causal, Some((64, 64, 1)), None),
         ] {
             let f_req = AttentionPlanRequest {
@@ -14177,29 +14192,43 @@ mod tests {
                 assert_eq!(got_fwd, expected, "A10 D=64 Causal must pick faster contender (split={t_split:.6e}s vs st2={t_st2:.6e}s)");
                 assert!(t_win <= t_split.min(t_st2) + 1e-12);
             }
-            if let Some(want_b) = want_bwd {
+            if let Some((q2f_tile, exact)) = want_bwd {
                 let b_req = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..f_req };
                 let (_, b_plan) = cheapest_attention_request_with_surface_admit(
                     b_req, (1, 1), out_only_cost, &hw, |_| Ok(()),
                 ).unwrap();
-                assert_eq!(
-                    (b_plan.block_q, b_plan.block_kv, b_plan.stages), want_b,
-                    "{gpu} D={hd} output_only bwd must select q_2frag tile {want_b:?}, got ({}, {}, {})",
-                    b_plan.block_q, b_plan.block_kv, b_plan.stages,
-                );
-                let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, b_req.makes);
-                let kv_2f = crate::codegen::attention::bwd::mma_sync_bwd_kv_2frag_shape(
-                    false, walks_keys, b_req.makes.key_grads, b_req.dtype, b_req.split_grads, false,
-                    b_plan.threads_per_block, b_plan.block_kv, b_plan.head_dim, b_plan.value_dim,
-                );
-                assert!(
-                    crate::codegen::attention::bwd::mma_sync_bwd_q_2frag_shape(
-                        kv_2f, b_req.makes.adds_query_grads, b_req.dtype, b_plan.stages, b_req.mask, b_req.softcap,
-                        b_plan.gqa_group_tile, b_plan.block_q, b_plan.block_kv,
-                        b_req.head_dim, b_plan.head_dim, b_req.value_dim, b_plan.value_dim,
-                    ),
-                    "{gpu} D={hd} winning backward plan must execute q_2frag schedule",
-                );
+                let got_bwd = (b_plan.block_q, b_plan.block_kv, b_plan.stages);
+                if exact {
+                    assert_eq!(
+                        got_bwd, q2f_tile,
+                        "{gpu} D={hd} {mask:?} output_only bwd must select q_2frag tile {q2f_tile:?}, got {got_bwd:?}",
+                    );
+                    assert_is_q2f(b_req, &b_plan, &format!("{gpu} D={hd} {mask:?} winning bwd"));
+                } else {
+                    let p_q2f = derive_attention_plan(
+                        AttentionPlanRequest {
+                            requested_block_q: q2f_tile.0,
+                            requested_block_kv: q2f_tile.1,
+                            requested_stages: q2f_tile.2,
+                            ..b_req
+                        },
+                        hw,
+                    ).unwrap();
+                    assert_is_q2f(b_req, &p_q2f, &format!("{gpu} D={hd} {mask:?} q_2frag contender"));
+                    let p_32 = derive_attention_plan(
+                        AttentionPlanRequest { requested_block_q: 32, requested_block_kv: 32, requested_stages: 2, ..b_req },
+                        hw,
+                    ).unwrap();
+                    let t_q2f = attention_analytic_seconds_with_grid(&b_req, &p_q2f, (1, 1), out_only_cost, &hw).unwrap().unwrap();
+                    let t_32 = attention_analytic_seconds_with_grid(&b_req, &p_32, (1, 1), out_only_cost, &hw).unwrap().unwrap();
+                    let t_win = attention_analytic_seconds_with_grid(&b_req, &b_plan, (1, 1), out_only_cost, &hw).unwrap().unwrap();
+                    let expected = if t_q2f <= t_32 { q2f_tile } else { (32, 32, 2) };
+                    assert_eq!(
+                        got_bwd, expected,
+                        "{gpu} D={hd} {mask:?} bwd must pick faster contender (q2f={t_q2f:.6e}s vs 32x32={t_32:.6e}s)",
+                    );
+                    assert!(t_win <= t_q2f.min(t_32) + 1e-12);
+                }
             }
         }
         // Uniform single-query-tile causal grid (`A10 B=3 H=32 S=128 bq=128 bkv=64 D=128 st=1`: 96 identical
