@@ -2624,6 +2624,7 @@ impl<'a> Body<'a> {
                         | Binary::Subtract
                         | Binary::Multiply
                         | Binary::Divide
+                        | Binary::Power
                         | Binary::Maximum
                         | Binary::Minimum
                 ) && self.node_uses[node] <= 1 =>

@@ -5450,14 +5450,47 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
         buffer(Ty::F16, 64),
         each(&[64], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Divide, 0, 1)]),
     );
-    let f16_div_k = emit(&f16_div, TargetSm::Sm90a).expect("f16 div");
-    assert!(
-        f16_div_k.module.kernels[0].body.stmts().expect("parsed").iter().any(|s| matches!(
-            s,
-            PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::DivApproxF32, .. }, .. }
-        )),
-        "F16 divide should emit div.approx.f32"
+    let f16_rcp = one(
+        vec![buffer(Ty::F16, 64)],
+        buffer(Ty::F16, 64),
+        each(
+            &[64],
+            vec![
+                load(0, Index::dim(0)),
+                Node::Const(Ty::F16, u64::from(f32_to_f16(-1.0))),
+                Node::Binary(Binary::Power, 0, 1),
+            ],
+        ),
     );
+    for loops in [&f16_div, &f16_rcp] {
+        let k = emit(loops, TargetSm::Sm90a).expect("f16 div/rcp");
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed");
+        assert!(
+            stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::DivApproxF32, .. }, .. }))
+                && !stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op: ScalarOp::DivFullF32, .. }, .. })),
+            "F16 divide/reciprocal must emit div.approx.f32"
+        );
+    }
+    // Single-use 16-bit reciprocal stores must narrow directly without an intermediate narrow+widen round-trip.
+    for (loops, narrow_op, div_op) in [
+        (&bf16_rcp, ScalarOp::CvtBf16F32, ScalarOp::DivFullF32),
+        (&f16_rcp, ScalarOp::CvtF16F32, ScalarOp::DivApproxF32),
+    ] {
+        let k = emit(loops, TargetSm::Sm90a).expect("half rcp");
+        let stmts = k.module.kernels[0].body.stmts().expect("parsed");
+        let div_count = stmts
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if *op == div_op))
+            .count();
+        let narrow_count = stmts
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if *op == narrow_op))
+            .count();
+        assert_eq!(
+            narrow_count, div_count,
+            "single-use reciprocal store must emit one narrow per divide (no double-narrow round-trip), got narrow={narrow_count} div={div_count}"
+        );
+    }
 
     // 3. F16 FMA emits zero F64 ops (bit-exact parity already checked in `halves_and_single_roundings`).
     let f16_fma_loops = one(
