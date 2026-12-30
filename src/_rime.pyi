@@ -2907,6 +2907,7 @@ def codegen_emit_block_quantize_ptx(
     slice_planes: bool = False,
     per_row_46_mae: bool = False,
     row_width_hint: int = 0,
+    ceil_pow2_scale: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_map_ptx(
     target_sm: str,

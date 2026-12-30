@@ -332,6 +332,7 @@ pub struct BlockQuantizePlanOpts {
     pub slice_planes: bool,
     pub per_row_46_mae: bool,
     pub row_width_hint: u32,
+    pub ceil_pow2_scale: bool,
 }
 
 impl Default for BlockQuantizePlanOpts {
@@ -346,6 +347,7 @@ impl Default for BlockQuantizePlanOpts {
             slice_planes: false,
             per_row_46_mae: false,
             row_width_hint: 0,
+            ceil_pow2_scale: false,
         }
     }
 }
@@ -912,6 +914,7 @@ impl Stage4RowsPlan {
                     slice_planes: opts.slice_planes,
                     per_row_46_mae: opts.per_row_46_mae,
                     row_width_hint: opts.row_width_hint,
+                    ceil_pow2_scale: opts.ceil_pow2_scale,
                 },
             ),
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
@@ -1009,6 +1012,16 @@ impl Stage4RowsPlan {
                 let gb = if opts.scale_group_blocks == 0 { 1 } else { opts.scale_group_blocks };
                 if gb != 1 && gb != 4 {
                     return Err("BlockQuantize scale_group_blocks must be 1 or 4".into());
+                }
+                if opts.ceil_pow2_scale
+                    && (!matches!(spec.format, BlockQuantFormat::MxFp8)
+                        || gb != 1
+                        || opts.per_row_46_mae)
+                {
+                    return Err(
+                        "BlockQuantize ceil_pow2_scale requires mxfp8 with scale_group_blocks == 1"
+                            .into(),
+                    );
                 }
                 if opts.slice_planes && (opts.slices.is_empty() || opts.slices.as_slice() == [0]) {
                     return Err("BlockQuantize slice_planes requires non-empty slices".into());
@@ -1350,6 +1363,7 @@ impl Stage4RowsPlan {
                 let BlockQuantizePlanOpts {
                     prologue, input_parts, decoded_dtype, kept_dtype,
                     scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
+                    ceil_pow2_scale,
                 } = opts;
                 out.push(TAG_BLOCK_QUANTIZE);
                 write_wire(&mut out, &spec.io_dtype)?;
@@ -1368,6 +1382,23 @@ impl Stage4RowsPlan {
                 if *per_row_46_mae && (*slice_planes || has_slices) {
                     return Err(XlaError::Wire(
                         "BlockQuantize per_row_46_mae is incompatible with slices".into(),
+                    ));
+                }
+                if *per_row_46_mae && !matches!(spec.format, BlockQuantFormat::NvFp4) {
+                    return Err(XlaError::Wire(
+                        "BlockQuantize per_row_46_mae requires nvfp4 format".into(),
+                    ));
+                }
+                if *ceil_pow2_scale
+                    && (!matches!(spec.format, BlockQuantFormat::MxFp8)
+                        || *scale_group_blocks > 1
+                        || *per_row_46_mae
+                        || *slice_planes
+                        || has_slices)
+                {
+                    return Err(XlaError::Wire(
+                        "BlockQuantize ceil_pow2_scale requires mxfp8 with scale_group_blocks == 1"
+                            .into(),
                     ));
                 }
                 let ext_flags = pack_flags_u8(&[
@@ -1389,7 +1420,7 @@ impl Stage4RowsPlan {
                     spec.accurate,
                     spec.uses_pdl,
                     has_ext,
-                    *per_row_46_mae,
+                    *per_row_46_mae || *ceil_pow2_scale,
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
                 write_wire(&mut out, &tensor_scale_bits.is_some())?;
@@ -1957,9 +1988,19 @@ impl Stage4RowsPlan {
                         let (prog, ip, dec_dt, kept_dt, sgb) = if (ef & (1 << 5)) != 0 {
                             let has_prog = cur.read_bool()?;
                             let ip = u32::from(cur.read_u8()?);
-                            let dec_dt = cur.read_wire()?;
-                            let kept_dt = cur.read_wire()?;
+                            let dec_dt: Option<ReductionIoDType> = cur.read_wire()?;
+                            let kept_dt: Option<ReductionIoDType> = cur.read_wire()?;
                             let sgb = u32::from(cur.read_u8()?);
+                            if ip == 0 || sgb == 0 {
+                                return Err(XlaError::Wire(
+                                    "non-canonical zero BlockQuantize input_parts or scale_group_blocks".into(),
+                                ));
+                            }
+                            if !has_prog && ip == 1 && dec_dt.is_none() && kept_dt.is_none() && sgb == 1 {
+                                return Err(XlaError::Wire(
+                                    "non-canonical empty BlockQuantize option record".into(),
+                                ));
+                            }
                             let prog = if has_prog {
                                 Some(cur.read_wire()?)
                             } else {
@@ -1997,11 +2038,22 @@ impl Stage4RowsPlan {
                         (0u8, None, None, 1u32, None, None, 1u32, Vec::new(), false)
                     };
                 let dynamic_tensor_scale = (ext_flags & (1 << 4)) != 0;
-                let per_row_46_mae = (flags & (1 << 7)) != 0;
+                let fmt_flag = (flags & (1 << 7)) != 0;
+                let per_row_46_mae = fmt_flag && matches!(format, BlockQuantFormat::NvFp4);
+                let ceil_pow2_scale = fmt_flag && matches!(format, BlockQuantFormat::MxFp8);
                 let row_width_hint = if per_row_46_mae { cur.read_u32()? } else { 0u32 };
                 if per_row_46_mae && (slice_planes || !slices.is_empty()) {
                     return Err(XlaError::Wire(
                         "non-canonical BlockQuantize per_row_46_mae with slices".into(),
+                    ));
+                }
+                if ceil_pow2_scale
+                    && (scale_group_blocks != 1
+                        || slice_planes
+                        || !slices.is_empty())
+                {
+                    return Err(XlaError::Wire(
+                        "non-canonical BlockQuantize ceil_pow2_scale config".into(),
                     ));
                 }
                 let needs_scalar = matches!(format, BlockQuantFormat::NvFp4)
@@ -2035,6 +2087,7 @@ impl Stage4RowsPlan {
                     opts: BlockQuantizePlanOpts {
                         prologue, input_parts, decoded_dtype, kept_dtype,
                         scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
+                        ceil_pow2_scale,
                     },
                 }
             }
@@ -3123,6 +3176,7 @@ fn build_rows_plan(
                 },
             };
             let scale_group_blocks = attrs.take_u32("scale_group_blocks", 1)?;
+            let ceil_pow2_scale = attrs.take_bool("ceil_pow2_scale", false)?;
             let slices = match attrs.take_u32_list("slices")? {
                 None => Vec::new(),
                 Some(raw) if raw.is_empty() || raw.as_slice() == [0] => Vec::new(),
@@ -3172,6 +3226,7 @@ fn build_rows_plan(
                 opts: BlockQuantizePlanOpts {
                     prologue, input_parts, decoded_dtype, kept_dtype,
                     scale_group_blocks, slices, slice_planes, per_row_46_mae, row_width_hint,
+                    ceil_pow2_scale,
                 },
             }
         }
@@ -5506,6 +5561,25 @@ mod tests {
                 opts: BlockQuantizePlanOpts::default(),
             },
             Stage4RowsPlan::BlockQuantize {
+                spec: bq_mxfp8_spec(),
+                tensor_scale_bits: None,
+                opts: BlockQuantizePlanOpts {
+                    ceil_pow2_scale: true,
+                    ..Default::default()
+                },
+            },
+            Stage4RowsPlan::BlockQuantize {
+                spec: BlockQuantizeSpec {
+                    dual_orientation: true,
+                    ..bq_mxfp8_spec()
+                },
+                tensor_scale_bits: None,
+                opts: BlockQuantizePlanOpts {
+                    ceil_pow2_scale: true,
+                    ..Default::default()
+                },
+            },
+            Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
                     format: BlockQuantFormat::NvFp4,
                     tiled_scales: false,
@@ -6543,6 +6617,104 @@ mod tests {
             ],
         );
         assert!(bq_g4.block_dims[0] >= 128 && bq_g4.block_dims[0].is_multiple_of(128));
+        let bq_cp2_pro = {
+            let mut b = Builder::new(2);
+            let g = b.lane(0).unwrap();
+            let u = b.lane(1).unwrap();
+            let sg = b.unary(Unary::Silu, g).unwrap();
+            let prod = b.binary(Binary::Mul, sg, u).unwrap();
+            let rw = b.side(HookDtype::F32, Index::ROW).unwrap();
+            let out = b.binary(Binary::Mul, prod, rw).unwrap();
+            b.output(out, HookDtype::F32).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        let cp2_ops = vec![
+            tensor(Dtype::Bf16, &[32, 512], false),
+            tensor(Dtype::F32, &[32], false),
+        ];
+        let cp2_rets = vec![
+            tensor(Dtype::F8E4M3Fn, &[32, 256], false),
+            tensor(Dtype::F8E8M0Fnu, &[32, 8], false),
+        ];
+        let cp2_req = RegionPlanRequest {
+            composite_name: COMPOSITE_BLOCK_QUANTIZE.into(),
+            composite_version: 1,
+            target: b300_target(),
+            operands: cp2_ops.clone(),
+            results: cp2_rets.clone(),
+            attrs: vec![
+                ("format".into(), AttrValue::Str("mxfp8".into())),
+                ("ceil_pow2_scale".into(), AttrValue::Bool(true)),
+                ("input_parts".into(), AttrValue::I64(2)),
+                ("prologue".into(), AttrValue::Str(bq_cp2_pro.clone())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(cp2_planned) = plan_region(&cp2_req).expect("plan ceil_pow2_scale") else {
+            panic!("expected ceil_pow2_scale block_quantize to be accepted");
+        };
+        match Stage4RowsPlan::decode(&cp2_planned.backend_config).expect("decode ceil_pow2_scale RXS4") {
+            (Stage4RowsPlan::BlockQuantize { opts, .. }, _, _) => {
+                assert!(opts.ceil_pow2_scale, "decoded RXS4 plan must preserve ceil_pow2_scale=true");
+            }
+            other => panic!("expected BlockQuantize plan, got {other:?}"),
+        }
+        let bq_cp2 = plan_and_compile(
+            COMPOSITE_BLOCK_QUANTIZE,
+            cp2_ops.clone(),
+            cp2_rets.clone(),
+            vec![
+                ("format", AttrValue::Str("mxfp8".into())),
+                ("ceil_pow2_scale", AttrValue::Bool(true)),
+                ("input_parts", AttrValue::I64(2)),
+                ("prologue", AttrValue::Str(bq_cp2_pro.clone())),
+            ],
+        );
+        let bq_ocp = plan_and_compile(
+            COMPOSITE_BLOCK_QUANTIZE,
+            cp2_ops,
+            cp2_rets,
+            vec![
+                ("format", AttrValue::Str("mxfp8".into())),
+                ("input_parts", AttrValue::I64(2)),
+                ("prologue", AttrValue::Str(bq_cp2_pro)),
+            ],
+        );
+        assert_ne!(
+            bq_cp2.entry_symbol, bq_ocp.entry_symbol,
+            "ceil_pow2_scale=true must lower to a distinct kernel symbol from OCP default"
+        );
+        // Raw RXS4 canonicality checks: mutate a valid encoded MXFP8 `ceil_pow2_scale + input_parts=2`
+        // payload's trailing `[has_prog=0, ip=2, dec=None, kept=None, sgb=1]` record.
+        let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let valid_cp2_wire = Stage4RowsPlan::BlockQuantize {
+            spec: bq_mxfp8_spec(),
+            tensor_scale_bits: None,
+            opts: BlockQuantizePlanOpts {
+                input_parts: 2,
+                ceil_pow2_scale: true,
+                ..Default::default()
+            },
+        }
+        .encode(b300_facts.max_smem_bytes, b300_facts.multiprocessors)
+        .expect("encode ceil_pow2_scale wire");
+        let wlen = valid_cp2_wire.len();
+        assert_eq!(valid_cp2_wire[wlen - 1], 1);
+        assert_eq!(valid_cp2_wire[wlen - 4], 2);
+        assert!(Stage4RowsPlan::decode(&valid_cp2_wire).is_ok());
+        for (label, off, val) in [
+            ("zero scale_group_blocks", 1usize, 0u8),
+            ("scale_group_blocks=4 with ceil_pow2_scale", 1usize, 4u8),
+            ("zero input_parts", 4usize, 0u8),
+            ("redundant all-default option record", 4usize, 1u8),
+        ] {
+            let mut bad = valid_cp2_wire.clone();
+            bad[wlen - off] = val;
+            assert!(
+                Stage4RowsPlan::decode(&bad).is_err(),
+                "RXS4 decode must reject {label}"
+            );
+        }
 
         // 4. mixed_sources table-folded forward + persistent backward with want_dweights
         //    (plus single-partial sources=1 table_rows=4).
