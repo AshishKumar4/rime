@@ -553,7 +553,7 @@ fn ws_side(side: &WsSide) -> Template {
             out.push(format!("@{remote_pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
             out.push(format!("@{remote_pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
             out.push(format!(
-                "@{remote_pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
+                "@{remote_pred} mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%rd_pbar];"
             ));
         }
         out

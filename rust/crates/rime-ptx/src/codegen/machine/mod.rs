@@ -3903,6 +3903,40 @@ impl<'a> Machine<'a> {
         clock
     }
 
+    /// The clock lanes `mask` publish on a `.relaxed` `mbarrier.arrive`: carries only this
+    /// warpgroup's own completed async `wgmma.wait_group` read ordering (`group_comp`) plus
+    /// barrier-phase progress (`over` / `word_of_operation`), publishing NO memory writes
+    /// (`warp_comp`, `copy_comp`, `barrier_comp`, `proxy`, `cluster_proxy`, or `fenced`).
+    fn release_relaxed(&mut self, c: usize, w: usize, mask: u32) -> Clock {
+        let own_group = self.group_comp(c, w);
+        let word = self.word_of_operation((c, w), mask);
+        let Clock { over, .. } = self.before_now((c, w), mask);
+        let warp = &mut self.ctas[c].warps[w];
+        let known = warp.observed(mask);
+        let mut sync = Vec::new();
+        let group_done = at(&known.sync, own_group);
+        if group_done > 0 {
+            raise(&mut sync, own_group, group_done);
+        }
+        let mut clock = Clock {
+            sync,
+            proxy: Vec::new(),
+            cluster_proxy: Vec::new(),
+            tmem: Vec::new(),
+            over,
+            lanes: Vec::new(),
+        };
+        for w_lane in &known.lanes {
+            clock.hear(&Word { fenced: [0; LANES], cluster_fenced: [0; LANES], ..w_lane.clone() });
+        }
+        clock.hear(&word);
+        warp.close_time();
+        if let Some(Drained { load, store: Some(store) }) = warp.drained.take() {
+            self.coverage.pipelines.note_break(OverlapRule::ReleaseBeforeStore, store, load);
+        }
+        clock
+    }
+
     // --- shared memory ------------------------------------------------------------------------
 
     fn shared_span(&self, at: u32, bytes: u32) -> Step<std::ops::Range<usize>> {
@@ -4113,7 +4147,23 @@ impl<'a> Machine<'a> {
             bits(words).next().map(|word| part.page * PAGE + word)
         });
         let after = |earlier| self.shared_order(c, by, earlier);
-        let blocked = smem.blocked(parts(), &[Kind::Write, Kind::Read], overlap, after);
+        // Check WAR (`Kind::Read`) directly, and WAW (`Kind::Write`) either directly or — for an
+        // async overwrite of an async write — transitively via a validated completed async read
+        // covering those exact bytes (`w < r < by`), without exporting barrier visibility.
+        let read_blocked = smem.blocked(parts(), &[Kind::Read], overlap, after);
+        let write_blocked = smem.blocked_writes(parts(), overlap, after, |page_idx, words, bmask, w| {
+            if by.proxy == Proxy::Async && self.events.get(w).proxy == Proxy::Async {
+                smem.pages[page_idx].first_uncovered_by_read(words, bmask, |r| {
+                    self.events.get(r).proxy == Proxy::Async && after(r)
+                })
+            } else {
+                Some(words.trailing_zeros() as usize)
+            }
+        });
+        let blocked = match (read_blocked, write_blocked) {
+            (Some(r), Some(w)) => Some(if r.0 <= w.0 { r } else { w }),
+            (a, b) => a.or(b),
+        };
         if let Some(word) = barrier
             && blocked.is_none_or(|(blocked, _, _)| word <= blocked)
         {
@@ -5479,7 +5529,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::MbarArrive { scope, addr, expect_tx } => {
+            PtxInst::MbarArrive { scope, relaxed, addr, expect_tx } => {
                 for lane in lanes(mask) {
                     let place = (c, w, lane);
                     let (cta, at) = match scope {
@@ -5495,7 +5545,11 @@ impl<'a> Machine<'a> {
                     if expect_tx.is_some() {
                         self.note_expected(cta, index, pc);
                     }
-                    let clock = self.release(c, w, 1 << lane);
+                    let clock = if *relaxed {
+                        self.release_relaxed(c, w, 1 << lane)
+                    } else {
+                        self.release(c, w, 1 << lane)
+                    };
                     self.arrive(index, &Arrival { count: 1, tx: tx as i64, shows: &clock })?;
                 }
                 Ok(Next::Advance)
