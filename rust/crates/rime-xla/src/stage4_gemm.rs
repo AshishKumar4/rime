@@ -436,7 +436,9 @@ impl Stage4GemmPlan {
         if self.req.output_dtype.is_block_quant() {
             parts.push("block_quant_out");
         }
-        if self.epilogue_scales.any() {
+        if self.epilogue_scales.any()
+            || (self.req.output_dtype.is_block_quant() && self.out_tensor_scale_bits.is_some())
+        {
             parts.push("epilogue_scales");
         }
         if matches!(self.req.kind, GemmKernelKind::LinearCe) {

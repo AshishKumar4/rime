@@ -2966,20 +2966,47 @@ fn build_stage4_mma_sync(
         && n_minor.is_none()
         && n_atoms >= 2
         && n_atoms.is_multiple_of(2);
+    let min_ctas_per_sm = if a_read.is_none()
+        && b_read.is_none()
+        && facts.is_some_and(|f| {
+            super::plan::ampere_2cta_per_sm(
+                req,
+                plan.exec_family(),
+                f,
+                plan.tile_m,
+                plan.tile_n,
+                plan.warpgroups,
+                uses_tma,
+                plan.stages.saturating_mul(plan.stage_stride_bytes),
+            )
+        })
+    {
+        2u32
+    } else {
+        1u32
+    };
+    let max_regs_per_thread = (65_536u32
+        / min_ctas_per_sm.saturating_mul(plan.threads_per_block).max(1))
+        .min(255);
+    let base_live_regs = n_acc_regs.saturating_add(m_atoms.saturating_mul(4)).saturating_add(24);
+    let hoist_reg_budget = max_regs_per_thread.saturating_sub(base_live_regs);
     let use_x4_loop = use_b_x4 && a_read.is_none() && m_atoms <= 4;
     let hoist_swz_a = !uses_tma
         && use_x4_loop
         && row_bytes.is_power_of_two()
         && subtiles_per_atom == k_subtiles
         && k_sub_stride_bytes == 32
-        && matches!(a_row_swz.0, StageLayout::Swizzled { .. });
+        && matches!(a_row_swz.0, StageLayout::Swizzled { .. })
+        && m_atoms <= hoist_reg_budget;
+    let swz_a_regs = if hoist_swz_a { m_atoms } else { 0 };
     let hoist_swz_b = !uses_tma
         && use_x4_loop
         && row_bytes.is_power_of_two()
         && subtiles_per_atom == k_subtiles
         && k_sub_stride_bytes == 32
         && matches!(b_row_swz.0, StageLayout::Swizzled { .. })
-        && (n_atoms / 2) <= 8;
+        && swz_a_regs.saturating_add(n_atoms / 2) <= hoist_reg_budget;
+    let swz_hoist_regs = swz_a_regs.saturating_add(if hoist_swz_b { n_atoms / 2 } else { 0 });
     if hoist_swz_a {
         for mi in 0..m_atoms {
             let reg = format!("%r_aswz{mi}");
@@ -3007,6 +3034,7 @@ fn build_stage4_mma_sync(
     let cp_rows_per_vec = if row_bytes > 0 { cp_vec_stride / row_bytes } else { 0 };
     let cp_n_vecs_a = if cp_vec_stride > 0 { a_bytes / cp_vec_stride } else { 0 };
     let cp_n_vecs_b = if cp_vec_stride > 0 { b_bytes / cp_vec_stride } else { 0 };
+    let cp_hoist_regs = 3u32.saturating_add(cp_n_vecs_a.saturating_add(cp_n_vecs_b).saturating_mul(2));
     let hoist_cp_async = !uses_tma
         && a_read.is_none()
         && b_read.is_none()
@@ -3022,8 +3050,7 @@ fn build_stage4_mma_sync(
         && a_bytes.is_multiple_of(cp_vec_stride)
         && b_bytes.is_multiple_of(cp_vec_stride)
         && cp_vec_stride.is_multiple_of(8 * row_bytes)
-        && cp_n_vecs_a <= 4
-        && cp_n_vecs_b <= 4;
+        && swz_hoist_regs.saturating_add(cp_hoist_regs) <= hoist_reg_budget;
     if hoist_cp_async {
         let StageLayout::Swizzled { row_shl, byte_mask } = a_row_swz.0 else { unreachable!() };
         body.push("cvt.u32.u64 %r_tmp, %rd_a;".into());
@@ -4175,25 +4202,6 @@ fn build_stage4_mma_sync(
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_bcp", cp_n_vecs_b));
     }
 
-    let min_ctas_per_sm = if a_read.is_none()
-        && b_read.is_none()
-        && facts.is_some_and(|f| {
-            super::plan::ampere_2cta_per_sm(
-                req,
-                plan.exec_family(),
-                f,
-                plan.tile_m,
-                plan.tile_n,
-                plan.warpgroups,
-                uses_tma,
-                plan.stages.saturating_mul(plan.stage_stride_bytes),
-            )
-        })
-    {
-        2
-    } else {
-        1
-    };
     PtxKernel {
         name: kernel_name,
         params,

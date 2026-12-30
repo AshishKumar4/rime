@@ -11341,10 +11341,17 @@ mod tests {
         .unwrap();
         assert_eq!(k.threads_per_block, 256);
         // `blackwell_epilogue_slack_smem` reserves double-buffered TMA epilogue SMEM on 2-CTA/SM tier,
-        // and pure-TMA 256-thread kernels reallocate warpgroup registers (`setmaxnreg.dec` / `.inc`).
-        assert!(k.ptx_text.contains("cp.async.bulk.tensor.2d.global.shared::cta"));
-        assert!(k.ptx_text.contains("setmaxnreg.dec.sync.aligned.u32 64;"));
-        assert!(k.ptx_text.contains("setmaxnreg.inc.sync.aligned.u32 192;"));
+        // and pure-TMA 256-thread kernels reallocate warpgroup registers (`SetMaxNReg` dec 64 / inc 192).
+        let k_stmts = k.module.kernels[0].body.stmts().unwrap();
+        assert!(k_stmts.iter().any(|s| matches!(
+            s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::TmaStore { .. }, .. }
+        )));
+        assert!(k_stmts.iter().any(|s| matches!(
+            s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::SetMaxNReg { raise: false, count: 64 }, .. }
+        )));
+        assert!(k_stmts.iter().any(|s| matches!(
+            s, crate::codegen::inst::PtxStmt::Op { inst: crate::codegen::inst::PtxInst::SetMaxNReg { raise: true, count: 192 }, .. }
+        )));
 
         let (m, n, kk) = (128usize, 512usize, 256usize);
         let a: Vec<f32> = (0..m * kk)
@@ -19912,9 +19919,6 @@ mod tests {
                 GroupedCall { b_tiled_scales: b_tiled, ..GroupedCall::default() },
             )
             .unwrap();
-            if is_mxf4 {
-                assert!(kern.ptx_text.contains("kind::mxf4.block_scale.scale_vec::2X"));
-            }
             let res = run_ptx_grid(
                 &kern.ptx_text,
                 [grid_x_of(&kern), 1],

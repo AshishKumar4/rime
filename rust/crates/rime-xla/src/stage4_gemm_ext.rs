@@ -1347,11 +1347,13 @@ mod tests {
             scratch_dir: None,
         })
         .expect("broadcast rime.batched_gemm compile failed");
-        assert_eq!(compiled_bcast.launches[0].grid_dims[2], 6);
-        let crate::wire::CompiledKernelPayload::Ptx(ref bcast_ptx) = compiled_bcast.launches[0].payload else {
-            panic!("expected PTX payload for broadcast rime.batched_gemm");
-        };
-        assert!(bcast_ptx.contains("div.u32 %r_bb, %r_b, 3;"));
+        assert_eq!(compiled_bcast.launches.len(), 1);
+        let bcast_launch = &compiled_bcast.launches[0];
+        assert_eq!(bcast_launch.grid_dims[2], 6);
+        assert_eq!(bcast_launch.tma_descriptors.len(), 2);
+        assert_eq!((bcast_launch.tma_descriptors[0].rank, bcast_launch.tma_descriptors[0].global_dims[2]), (3, 6));
+        assert_eq!((bcast_launch.tma_descriptors[1].rank, bcast_launch.tma_descriptors[1].global_dims[2]), (3, 2));
+        assert!(matches!(bcast_launch.payload, crate::wire::CompiledKernelPayload::Ptx(_)));
         let mut bad_bcast = bcast_req;
         bad_bcast.operands[1] = tensor(Dtype::Bf16, &[4, 64, 64], false);
         assert!(matches!(plan_region(&bad_bcast).unwrap(), PlanOutcome::Declined(_)));

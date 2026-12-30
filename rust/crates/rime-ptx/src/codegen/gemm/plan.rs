@@ -3242,6 +3242,32 @@ pub(crate) const fn blackwell_shallow_2cta_fits(
             <= (facts.smem_per_sm / 2) as u64
 }
 
+/// Resident CTA occupancy tier (`>= 1` CTAs/SM, capped by `max_res`) derived from target
+/// SMEM/TMEM budgets for a Blackwell `tcgen05` CTA. Shared across epilogue SMEM slack
+/// (`blackwell_epilogue_slack_smem`) and `build_ws_tcgen05_kernel` (`setmaxnreg` / `.minnctapersm`).
+pub(crate) const fn blackwell_tcgen05_cta_occupancy_tier(
+    facts: NvidiaTargetFacts,
+    tmem_columns: u32,
+    smem_bytes: u32,
+    max_res: u32,
+) -> u32 {
+    if max_res <= 1 || tmem_columns == 0 || smem_bytes == 0 {
+        return 1;
+    }
+    let by_tmem = match facts.max_tmem_columns.checked_div(tmem_columns) {
+        Some(v) => v,
+        None => 1,
+    };
+    let cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta);
+    let by_smem = match facts.smem_per_sm.checked_div(cta_smem) {
+        Some(v) => v,
+        None => 1,
+    };
+    let by_hw = if by_tmem < by_smem { by_tmem } else { by_smem };
+    let tier = if by_hw < max_res { by_hw } else { max_res };
+    if tier == 0 { 1 } else { tier }
+}
+
 /// Reservation-aware and TMEM-aware epilogue SMEM slack for Blackwell `tcgen05` CTAs:
 /// persistent 1-CTA/SM launches claim the full remaining SMEM instead of reserving space for
 /// unlaunched CTAs, while 2-CTA/SM eligible launches preserve the exact `smem_per_sm / tier` cap.
@@ -3272,16 +3298,7 @@ const fn blackwell_epilogue_slack_smem(
     } else {
         by_tmem
     };
-    let res_tier = if max_res <= 1 {
-        1
-    } else {
-        let cta_base = base_smem.saturating_add(facts.reserved_smem_per_cta);
-        let by_smem = match facts.smem_per_sm.checked_div(cta_base) {
-            Some(v) => v,
-            None => 1,
-        };
-        if by_smem < max_res { by_smem } else { max_res }
-    };
+    let res_tier = blackwell_tcgen05_cta_occupancy_tier(facts, tmem_columns, base_smem, max_res);
     let cap = if res_tier <= 1 {
         facts.max_smem_bytes
     } else {
@@ -6112,11 +6129,11 @@ pub(super) enum BatchedSplitPolicy {
 pub(super) fn derive_batched_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
-    batch: u32,
+    (batch, b_batch): (u32, u32),
     (a_m_minor, b_n_minor): (bool, bool),
     split_policy: BatchedSplitPolicy,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>, Option<SwizzleMode>), GemmPlanError> {
-    if batch == 0 {
+    if batch == 0 || b_batch == 0 {
         return Err(GemmPlanError::InvalidDimensions);
     }
     validate_gemm_epilogue_and_scales(req, facts)?;
@@ -6233,7 +6250,8 @@ pub(super) fn derive_batched_gemm_plan(
         .saturating_mul(4);
     let in_elem_bytes = u64::from(req.dtype.checked_tile_bytes(1).unwrap_or(2));
     let operand_bytes = u64::from(batch)
-        .saturating_mul(u64::from(req.m).saturating_add(u64::from(req.n)))
+        .saturating_mul(u64::from(req.m))
+        .saturating_add(u64::from(b_batch).saturating_mul(u64::from(req.n)))
         .saturating_mul(u64::from(req.k))
         .saturating_mul(in_elem_bytes);
     let split_out_ok = match split_policy {

@@ -926,7 +926,7 @@ fn build_spec_mma_sync(
                 emit_single_tma_atoms(
                     body, cfg.dtype, plan.swizzle, tile_k, tile_n,
                     b_tmap, "%r_sbase", a_bytes + (p as u32) * b_bytes,
-                    "%r_kcoord", "%r_bcol", cfg.batch_coord, "%r_fbar",
+                    "%r_kcoord", "%r_bcol", cfg.b_batch_coord, "%r_fbar",
                 );
             }
         } else {
@@ -1190,10 +1190,11 @@ pub fn plan_syrk_with_facts(
         requested_stages: 0,
         requested_splits: 0,
     };
+    let b_syrk = spec.batch.unwrap_or(1);
     let (plan, a_km_swz, _) = derive_batched_gemm_plan(
         req,
         facts,
-        spec.batch.unwrap_or(1),
+        (b_syrk, b_syrk),
         (spec.a_km, spec.a_km),
         BatchedSplitPolicy::None,
     )?;
@@ -2391,8 +2392,13 @@ pub fn plan_batched_gemm_with_facts(
     } else {
         BatchedSplitPolicy::Atomic
     };
-    let (plan, a_km_swz, b_kn_swz) =
-        derive_batched_gemm_plan(req, facts, spec.batch, (spec.a_km, spec.b_kn), split_policy)?;
+    let (plan, a_km_swz, b_kn_swz) = derive_batched_gemm_plan(
+        req,
+        facts,
+        (spec.batch, b_batch),
+        (spec.a_km, spec.b_kn),
+        split_policy,
+    )?;
     let mut plan = one_tile(req, plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     let exec_family = plan.exec_family();
@@ -2636,7 +2642,7 @@ pub fn plan_batched_gemm_pair_with_facts(
     let Ok((raw_plan, a_km_swz, b_kn_swz)) = derive_batched_gemm_plan(
         req,
         facts,
-        spec.batch,
+        (spec.batch, b_batch),
         (spec.a_km, spec.b_kn),
         BatchedSplitPolicy::OrderedPair,
     ) else {
@@ -5017,11 +5023,12 @@ mod tests {
         }
 
         // Strided broadcast dim-3 (`B[b / (batch / b_batch), N, K]`): verify pow2 (`4 / 1`) and
-        // non-pow2 (`6 / 2`) across Blackwell 3D TMA (+ Ordered SplitPair), Hopper 3D TMA, and Ampere.
+        // non-pow2 (`6 / 2`) across Blackwell 3D TMA (+ Ordered SplitPair), Hopper 3D TMA, SM120a 3D TMA, and Ampere.
         for &(target_sm, batch, b_batch, m, n, k, use_pair) in &[
             (TargetSm::Sm103a, 6usize, 2usize, 64usize, 64usize, 64usize, false),
             (TargetSm::Sm103a, 4, 1, 64, 64, 512, true),
             (TargetSm::Sm90a, 6, 2, 64, 64, 64, false),
+            (TargetSm::Sm120a, 6, 2, 64, 64, 64, false),
             (TargetSm::Sm80, 6, 2, 64, 64, 64, false),
         ] {
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();

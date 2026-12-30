@@ -4367,11 +4367,24 @@ fn build_ws_tcgen05_kernel(
         body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
     };
     // 2. Role dispatch (`warps 0..3` epilogue, `warp 4` TMA, `warp 5` MMA, `warps 6..7` aux/rejoin).
-    //    On pure-TMA 256-thread kernels (`!has_aux_stager`), reallocate registers from the issuer
-    //    warpgroup (`4..7`, `64` regs) to the epilogue consumer (`0..3`, `192` on 2-CTA/SM tier or
-    //    `232` on 1-CTA/SM tier) so wide `tcgen05.ld` + fused epilogues stay spill-free.
+    //    On pure-TMA 256-thread kernels (`!has_aux_stager`), derive the resident CTA tier from
+    //    target SMEM/TMEM facts (`blackwell_tcgen05_cta_occupancy_tier`): 2-CTA/SM tiers stay within
+    //    the 32,768-reg/CTA half-file (`192 + 64`) and emit `.minnctapersm 2`, while 1-CTA/SM tiers
+    //    reallocate `232 + 64` so wide `tcgen05.ld` + fused epilogues stay spill-free.
     let use_setmaxnreg = !has_aux_stager && plan.threads_per_block == 256;
-    let ep_inc_regs = if plan.smem_bytes <= 114_688 && plan.tmem_columns <= 256 { 192 } else { 232 };
+    let cta_occ_tier = crate::codegen::legalize::NvidiaTargetFacts::for_sm(cfg.target_sm).map_or(
+        1,
+        |facts| {
+            super::plan::blackwell_tcgen05_cta_occupancy_tier(
+                facts,
+                plan.tmem_columns,
+                plan.smem_bytes,
+                2,
+            )
+        },
+    );
+    let ep_inc_regs = if cta_occ_tier >= 2 { 192 } else { 232 };
+    let min_ctas_per_sm = if use_setmaxnreg && cta_occ_tier >= 2 { 2 } else { 1 };
     body.push("setp.lt.u32 %p_role, %r_warp, 4;".into());
     body.push("@%p_role bra L_ROLE_EPILOGUE;".into());
     if use_setmaxnreg {
@@ -5472,7 +5485,7 @@ fn build_ws_tcgen05_kernel(
         ));
         reg_decls.push(PtxRegDecl::named(PtxType::B64, &["%rd_da1", "%rd_db1"]));
     }
-    finish_ws_tcgen05_kernel(kernel_name, params, plan, reg_decls, body, a_gather4)
+    finish_ws_tcgen05_kernel(kernel_name, params, plan, reg_decls, body, a_gather4, min_ctas_per_sm)
 }
 
 fn emit_tma_expect_tx_or_pair_map(body: &mut Vec<String>, direct_2cta_tma: bool, tx_bytes: u32) {
@@ -5496,6 +5509,7 @@ fn finish_ws_tcgen05_kernel(
     mut reg_decls: Vec<PtxRegDecl>,
     body: Vec<String>,
     has_gather4: bool,
+    min_ctas_per_sm: u32,
 ) -> PtxKernel {
     if has_gather4 {
         reg_decls.extend(gather4_registers());
@@ -5506,7 +5520,7 @@ fn finish_ws_tcgen05_kernel(
         directives: KernelDirectives {
             reqntid: Some([plan.threads_per_block, 1, 1]),
             maxntid: None,
-            minnctapersm: Some(1),
+            minnctapersm: Some(min_ctas_per_sm.max(1)),
             reqnctapercluster: (plan.cluster_ctas > 1).then_some([plan.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_pool".into()),
@@ -7156,5 +7170,5 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             PtxRegDecl::bank(PtxType::F32, "%f_acc", tile_n),
         ]);
     }
-    finish_ws_tcgen05_kernel(kernel_name, params, plan, reg_decls, body, has_g4)
+    finish_ws_tcgen05_kernel(kernel_name, params, plan, reg_decls, body, has_g4, 1)
 }
