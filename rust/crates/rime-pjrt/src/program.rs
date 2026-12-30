@@ -688,7 +688,10 @@ struct Builder {
     pending_transfer: Option<DeviceTransferInfo>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
-    open: VecDeque<(usize, BlockId)>,
+    open: VecDeque<(usize, BlockId, bool)>,
+    /// True while filling a scalar element combiner body (`stablehlo.reduce` / `stablehlo.sort`),
+    /// where trivial empty rank-0 `sdy.sharding_constraint` ops are no-ops.
+    in_scalar_combiner: bool,
     /// Tensors whose elements are all these bytes.
     splats: HashMap<Value, Vec<u8>>,
     meshes: Meshes,
@@ -729,6 +732,7 @@ impl Builder {
             values,
             bodies,
             open,
+            in_scalar_combiner: false,
             splats,
             meshes,
             replicas,
@@ -791,8 +795,8 @@ impl Builder {
             .into_iter()
             .map(|(op, name)| self.function(op, name))
             .collect::<Result<_, Error>>()?;
-        while let Some((body, block)) = self.open.pop_front() {
-            self.fill(body, block)?;
+        while let Some((body, block, scalar_combiner)) = self.open.pop_front() {
+            self.fill(body, block, scalar_combiner)?;
         }
         if !self.func_result_shardings.is_empty() {
             for function in &mut functions {
@@ -1025,11 +1029,20 @@ impl Builder {
 
     /// A body to be filled from the one block of region `nth` of `op`.
     fn region(&mut self, op: OpId, nth: usize) -> Result<usize, Error> {
+        self.queue_region(op, nth, false)
+    }
+
+    /// A scalar element combiner body (`stablehlo.reduce` / `stablehlo.sort`) from region `nth`.
+    fn scalar_region(&mut self, op: OpId, nth: usize) -> Result<usize, Error> {
+        self.queue_region(op, nth, true)
+    }
+
+    fn queue_region(&mut self, op: OpId, nth: usize, scalar_combiner: bool) -> Result<usize, Error> {
         match self.module.ops[op].regions.get(nth).map(|blocks| &blocks[..]) {
             Some([block]) => {
                 let block = *block;
                 self.bodies.push(Body::default());
-                self.open.push_back((self.bodies.len() - 1, block));
+                self.open.push_back((self.bodies.len() - 1, block, scalar_combiner));
                 Ok(self.bodies.len() - 1)
             }
             _ => invalid(format!("{} has no region of one block for its body {nth}", self.module.ops[op].name)),
@@ -1096,16 +1109,21 @@ impl Builder {
         Ok(Function { name, body, params, results, spaces })
     }
 
-    fn fill(&mut self, body: usize, block: BlockId) -> Result<(), Error> {
+    fn fill(&mut self, body: usize, block: BlockId, scalar_combiner: bool) -> Result<(), Error> {
+        let prev = std::mem::replace(&mut self.in_scalar_combiner, scalar_combiner);
         let args = self.module.blocks[block].args.clone();
-        self.bodies[body].args = args.into_iter().map(|arg| self.define(arg)).collect::<Result<_, _>>()?;
-        let results = self.fill_ops(body, block)?;
-        self.bodies[body].results = results;
-        Ok(())
+        let res = (|| {
+            self.bodies[body].args = args.into_iter().map(|arg| self.define(arg)).collect::<Result<_, _>>()?;
+            let results = self.fill_ops(body, block)?;
+            self.bodies[body].results = results;
+            Ok(())
+        })();
+        self.in_scalar_combiner = prev;
+        res
     }
 
     fn fill_ops(&mut self, body: usize, block: BlockId) -> Result<Vec<Value>, Error> {
-        let ops = std::mem::take(&mut self.module.blocks[block].ops);
+        let ops = self.module.blocks[block].ops.clone();
         let Some((last, ops)) = ops.split_last() else {
             return invalid("a body returns nothing");
         };
@@ -1613,9 +1631,66 @@ impl Builder {
                 return other;
             }
             let short = name.strip_prefix("stablehlo.").unwrap_or(name);
-            let known = EACH.contains(&short) || is_nothing(name);
+            let known = EACH.contains(&short) || self.is_trivial_scalar_noop(*op);
             (!(known || unary(short).is_some() || binary(short).is_some())).then_some(name)
         })
+    }
+
+    /// Whether `op_id` is a pure scalar no-op allowed inside elementwise `reduce`/`sort`/`all_reduce`
+    /// combiners: `builtin.unrealized_conversion_cast`, or a rank-0 sharding annotation carrying no
+    /// dimension splits, replicated axes, or unreduced axes (with required attributes present).
+    fn is_trivial_scalar_noop(&self, op_id: OpId) -> bool {
+        let op = &self.module.ops[op_id];
+        if op.name == "builtin.unrealized_conversion_cast" {
+            return true;
+        }
+        let (&[arg], &[res]) = (&op.operands[..], &op.results[..]) else {
+            return false;
+        };
+        let is_scalar = matches!(
+            &self.module.types[self.module.values[arg]],
+            Type::Tensor { dims, .. } if dims.is_empty()
+        ) && self.same_tensor_type(arg, res);
+        if !is_scalar {
+            return false;
+        }
+        match op.name.as_str() {
+            "sdy.sharding_constraint" | "sdy.reshard" => self
+                .attr(op_id, "sharding")
+                .is_some_and(|a| self.meshes.sharding(&self.module, a).as_ref().is_ok_and(is_empty_sharding)),
+            "sdy.data_flow_edge" => match self.attr(op_id, "sharding") {
+                None => true,
+                Some(a) => self.meshes.sharding(&self.module, a).as_ref().is_ok_and(is_empty_sharding),
+            },
+            "stablehlo.custom_call"
+                if matches!(
+                    self.text(op_id, "call_target_name").ok().as_deref(),
+                    Some("Sharding" | "xla.sdy.FuncResultSharding")
+                ) =>
+            {
+                self.partitions == 1
+                    || self
+                        .custom_call_sharding(op_id, 0)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .is_some_and(is_empty_sharding)
+            }
+            _ => false,
+        }
+    }
+
+    /// Decodes a sharding constraint on `shape` across native Shardy (`sdy.sharding_constraint`,
+    /// `sdy.reshard`, `sdy.data_flow_edge`) and custom-call (`@Sharding`,
+    /// `@xla.sdy.FuncResultSharding`) ops. Keeps rank-0 constraints (both `unreduced` partials and
+    /// explicit reduced `[]` targets) whenever partitioning runs; elides only on single-partition
+    /// modules or trivial empty annotations inside scalar `reduce`/`sort` combiners.
+    fn constrain_op(&self, shape: &Shape, sharding: Sharding) -> Op {
+        if self.partitions == 1 || (self.in_scalar_combiner && is_trivial_scalar_sharding(shape, &sharding)) {
+            Op::Same
+        } else {
+            Op::Constrain(sharding)
+        }
     }
 
     fn op(&mut self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
@@ -1640,15 +1715,12 @@ impl Builder {
                 },
                 "builtin.unrealized_conversion_cast" => if ins == outs { Ok(Op::Same) } else { misshapen() },
                 "sdy.sharding_constraint" | "sdy.reshard" => {
+                    if ins.len() != 1 || ins != outs {
+                        return misshapen();
+                    }
                     let sharding = self.attr(op, "sharding").map(|attr| self.meshes.sharding(&self.module, attr));
                     let sharding = sharding.unwrap_or_else(|| self.unfit(op, "sharding"))?;
-                    // Of a scalar, there is nothing to say.
-                    let op = if ins.first().is_some_and(|s| s.dims.is_empty()) && sharding.dims.is_empty() {
-                        Op::Same
-                    } else {
-                        Op::Constrain(sharding)
-                    };
-                    if ins == outs { Ok(op) } else { misshapen() }
+                    Ok(self.constrain_op(&ins[0], sharding))
                 }
                 "sdy.data_flow_edge" => {
                     if ins.len() != 1 || ins != outs {
@@ -1656,11 +1728,7 @@ impl Builder {
                     }
                     let op = if let Some(attr) = self.attr(op, "sharding") {
                         let sharding = self.meshes.sharding(&self.module, attr)?;
-                        if ins[0].dims.is_empty() && sharding.dims.is_empty() {
-                            Op::Same
-                        } else {
-                            Op::Constrain(sharding)
-                        }
+                        self.constrain_op(&ins[0], sharding)
                     } else {
                         Op::Same
                     };
@@ -1843,7 +1911,7 @@ impl Builder {
                 if let Some(other) = self.other_than_each(op) {
                     return Ok(Op::Unknown(format!("{name} by {other}")));
                 }
-                let body = self.region(op, 0)?;
+                let body = self.scalar_region(op, 0)?;
                 dim.filter(|_| ins.iter().all(|shape| shape.dims == first.dims)).map(|dim| Op::Sort { dim, body })
             }
             ("dynamic_update_slice", [into, from, starts @ ..], [to]) => {
@@ -2000,12 +2068,8 @@ impl Builder {
                     None
                 } else if self.partitions == 1 {
                     Some(Op::Same)
-                } else if let Some(sharding) = self.custom_call_sharding(op, out)? {
-                    Some(if out.dims.is_empty() && sharding.dims.is_empty() {
-                        Op::Same
-                    } else {
-                        Op::Constrain(sharding)
-                    })
+                } else if let Some(sharding) = self.custom_call_sharding(op, out.dims.len())? {
+                    Some(self.constrain_op(out, sharding))
                 } else {
                     return Ok(Op::Unknown(format!("{name} that asks for a sharding")));
                 }
@@ -2428,7 +2492,7 @@ impl Builder {
                 match self.text(op, "call_target_name").ok().as_deref() {
                     Some("Sharding") if node.operands.len() == 1 && node.results.len() == 1 => {
                         let out = &self.values[node.results[0]];
-                        if let Some(entry) = self.custom_call_sharding_with_mesh(op, out)? {
+                        if let Some(entry) = self.custom_call_sharding_with_mesh(op, out.dims.len())? {
                             self.roundtrip_manuals.sharding_wrappers.insert((body, at), entry);
                         }
                     }
@@ -2481,9 +2545,10 @@ impl Builder {
             return None;
         };
         let mut result = &self.module.ops[one].results;
-        for op in same.iter().map(|op| &self.module.ops[*op]) {
+        for &op_id in same {
+            let op = &self.module.ops[op_id];
             let elidable = op.name == "builtin.unrealized_conversion_cast"
-                || (scalar && op.name == "sdy.sharding_constraint");
+                || (scalar && self.is_trivial_scalar_noop(op_id));
             if !elidable
                 || op.operands != *result
                 || op.results.len() != result.len()
@@ -2882,7 +2947,7 @@ impl Builder {
     fn custom_call_sharding_with_mesh(
         &self,
         op: OpId,
-        out: &Shape,
+        rank: usize,
     ) -> Result<Option<ShardingWithMesh>, Error> {
         if let Some(found) = self.attr_sharding_with_mesh(&self.module.ops[op].attrs)? {
             return Ok(Some(found));
@@ -2892,15 +2957,15 @@ impl Builder {
             && text.trim() == "{replicated}"
         {
             return Ok(Some((
-                Sharding { dims: vec![crate::sharding::Dim::default(); out.dims.len()], ..Sharding::default() },
+                Sharding { dims: vec![crate::sharding::Dim::default(); rank], ..Sharding::default() },
                 None,
             )));
         }
         Ok(None)
     }
 
-    fn custom_call_sharding(&self, op: OpId, out: &Shape) -> Result<Option<Sharding>, Error> {
-        Ok(self.custom_call_sharding_with_mesh(op, out)?.map(|(sharding, _)| sharding))
+    fn custom_call_sharding(&self, op: OpId, rank: usize) -> Result<Option<Sharding>, Error> {
+        Ok(self.custom_call_sharding_with_mesh(op, rank)?.map(|(sharding, _)| sharding))
     }
 
     /// Reads a `replica_groups` attribute whose IDs partition `0..limit` into groups (requiring
@@ -3438,7 +3503,7 @@ impl Builder {
         if let Some(other) = self.other_than_each(op) {
             return Ok(Some(Op::Unknown(format!("stablehlo.reduce by {other}"))));
         }
-        let body = self.region(op, 0)?;
+        let body = self.scalar_region(op, 0)?;
         Ok(fits.then_some(Op::Reduce { dims, body }))
     }
 }
@@ -4663,9 +4728,15 @@ fn recover_manuals_and_lower_maps(
     Ok(())
 }
 
-/// Whether the operation `name` gives back a scalar that it takes.
-fn is_nothing(name: &str) -> bool {
-    matches!(name, "sdy.sharding_constraint" | "builtin.unrealized_conversion_cast")
+/// Whether `sharding` carries no dimension splits, replicated axes, or unreduced axes.
+pub(crate) fn is_empty_sharding(sharding: &Sharding) -> bool {
+    sharding.dims.is_empty() && sharding.replicated.is_empty() && sharding.unreduced.is_empty()
+}
+
+/// Whether `sharding` on `shape` is a trivial rank-0 annotation with no splits, replicated axes,
+/// or unreduced axes (a no-op inside scalar `reduce`/`sort` combiners).
+pub(crate) fn is_trivial_scalar_sharding(shape: &Shape, sharding: &Sharding) -> bool {
+    shape.dims.is_empty() && is_empty_sharding(sharding)
 }
 
 /// What changes nothing when it is combined with an element by `by`, if there is such a thing. To add zero to its negative
@@ -5113,61 +5184,58 @@ fn lift_manual_captures(program: &mut Program) -> Result<(), Error> {
                 }
             }
         }
-        let mut around = HashSet::new();
-        for node in &program.bodies[body].nodes {
-            around.extend(node.operands.iter().copied());
-            match &node.op {
-                Op::While { condition, body } => {
-                    around.extend(free[*condition].iter().copied());
-                    around.extend(free[*body].iter().copied());
-                }
-                Op::Case { bodies } => {
-                    for &nested in bodies {
-                        around.extend(free[nested].iter().copied());
-                    }
-                }
-                _ => {}
-            }
-        }
-        let of = &program.bodies[body];
-        around.extend(&of.results);
-        of.args.iter().chain(of.nodes.iter().flat_map(|node| &node.results)).for_each(|own| {
-            around.remove(own);
-        });
-        free[body] = around;
+        free[body] = body_free_values(&mut program.bodies[body], |b| &free[b], false);
     }
     Ok(())
 }
 
-/// Computes `node.captures` for `nodes` given each nested body's free values, returning all values
-/// read by `nodes` (operands plus captures).
+/// Computes `node.captures` (when `record_captures` is true) for `nodes` given each nested body's
+/// free values, returning all values read by `nodes` (operands plus nested-body free values).
 fn body_node_captures<'a>(
     nodes: &mut [Node],
     free_of: impl Fn(usize) -> &'a HashSet<Value>,
+    record_captures: bool,
 ) -> HashSet<Value> {
     let mut around = HashSet::with_capacity(nodes.len());
     for node in nodes {
         let mut captures: Vec<Value> = match &node.op {
             Op::While { condition, body } => free_of(*condition).iter().chain(free_of(*body)).copied().collect(),
             Op::Case { bodies } => bodies.iter().flat_map(|body| free_of(*body)).copied().collect(),
-            Op::Manual { body, .. } if !free_of(*body).is_empty() => {
+            Op::Manual { body, .. } if record_captures && !free_of(*body).is_empty() => {
                 node.op = Op::Unknown("sdy.manual_computation that uses values from around it".into());
                 Vec::new()
             }
-            Op::Reduce { body, .. } | Op::Sort { body, .. } if !free_of(*body).is_empty() => {
+            Op::Reduce { body, .. } | Op::Sort { body, .. } if record_captures && !free_of(*body).is_empty() => {
                 let name = if matches!(node.op, Op::Sort { .. }) { "sort" } else { "reduce" };
                 node.op = Op::Unknown(format!("stablehlo.{name} that uses values from around it"));
                 Vec::new()
             }
             _ => Vec::new(),
         };
-        if captures.len() > 1 {
-            captures.sort_unstable();
-            captures.dedup();
-        }
         around.extend(node.operands.iter().chain(&captures));
-        node.captures = captures;
+        if record_captures {
+            if captures.len() > 1 {
+                captures.sort_unstable();
+                captures.dedup();
+            }
+            node.captures = captures;
+        }
     }
+    around
+}
+
+/// Returns all free values referenced by `body` (operands, nested-body free values, and results,
+/// minus `body`'s own arguments and node results), optionally recording `node.captures`.
+fn body_free_values<'a>(
+    body: &mut Body,
+    free_of: impl Fn(usize) -> &'a HashSet<Value>,
+    record_captures: bool,
+) -> HashSet<Value> {
+    let mut around = body_node_captures(&mut body.nodes, free_of, record_captures);
+    around.extend(&body.results);
+    body.args.iter().chain(body.nodes.iter().flat_map(|node| &node.results)).for_each(|own| {
+        around.remove(own);
+    });
     around
 }
 
@@ -5176,28 +5244,17 @@ pub(crate) fn populate_captures(program: &mut Program, nodes: &mut [Node], bodie
     let mut free: HashMap<usize, HashSet<Value>> = HashMap::with_capacity(bodies.len());
     let empty = HashSet::new();
     for &(_, body) in bodies {
-        let mut around = body_node_captures(&mut program.bodies[body].nodes, |b| free.get(&b).unwrap_or(&empty));
-        let of = &program.bodies[body];
-        around.extend(&of.results);
-        of.args.iter().chain(of.nodes.iter().flat_map(|node| &node.results)).for_each(|own| {
-            around.remove(own);
-        });
+        let around = body_free_values(&mut program.bodies[body], |b| free.get(&b).unwrap_or(&empty), true);
         free.insert(body, around);
     }
-    body_node_captures(nodes, |b| free.get(&b).unwrap_or(&empty));
+    body_node_captures(nodes, |b| free.get(&b).unwrap_or(&empty), true);
 }
 
 /// Finds what the bodies of each operation use of the values around it. `order` has every body before those inside.
 fn find_captures(program: &mut Program, order: &[usize]) -> Result<(), Error> {
     let mut free: Vec<HashSet<Value>> = vec![HashSet::new(); program.bodies.len()];
     for body in order.iter().rev() {
-        let mut around = body_node_captures(&mut program.bodies[*body].nodes, |b| &free[b]);
-        let of = &program.bodies[*body];
-        around.extend(&of.results);
-        of.args.iter().chain(of.nodes.iter().flat_map(|node| &node.results)).for_each(|own| {
-            around.remove(own);
-        });
-        free[*body] = around;
+        free[*body] = body_free_values(&mut program.bodies[*body], |b| &free[b], true);
     }
     if program.functions.iter().any(|function| !free[function.body].is_empty()) {
         return invalid("a function uses values that are not its own");

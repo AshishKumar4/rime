@@ -349,6 +349,32 @@ for mesh in explicit:
     np.testing.assert_allclose(np.asarray(total), want, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(np.asarray(again), want * 2, rtol=1e-4, atol=1e-5)
 
+# Rank-0 scalar loss partials with `unreduced={"data"}` stay separate per rank until resharded back to `P()`.
+scalar_vec = np.arange(1, 9, dtype=np.float32)
+scalar_meshes = [
+    jax.make_mesh((2,), ("data",), devices=devices[:2], axis_types=(jax.sharding.AxisType.Explicit,))
+    for devices in (RIME, CPU)
+]
+scalar_results = []
+for mesh in scalar_meshes:
+    with jax.set_mesh(mesh):
+        xs = jax.device_put(scalar_vec, P("data"))
+
+        @jax.jit
+        def scalar_partial_and_reduced(v):
+            raw = jnp.dot(v, v, out_sharding=P(unreduced={"data"}))
+            partial = jax.sharding.reshard(raw, P(unreduced={"data"}))
+            reduced = jax.sharding.reshard(partial, P())
+            return partial, reduced
+
+        partial, reduced = scalar_partial_and_reduced(xs)
+        shards = [float(np.asarray(s.data)) for s in partial.addressable_shards]
+        scalar_results.append((shards, float(np.asarray(reduced))))
+        np.testing.assert_allclose(shards, [30.0, 174.0], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(float(np.asarray(reduced)), 204.0, rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(scalar_results[0][0], scalar_results[1][0], rtol=1e-5, atol=1e-5)
+np.testing.assert_allclose(scalar_results[0][1], scalar_results[1][1], rtol=1e-5, atol=1e-5)
+
 # Verify PJRT_Executable_GetCostAnalysis keeps scalar FLOPs + lightweight `rime.memory_plan_id`
 # (without eagerly building/base64-encoding `rime.memory_plan`), while native
 # `rime_pjrt_memory_plan_bytes` resolves identical compact binary `RMPL` plans across live
