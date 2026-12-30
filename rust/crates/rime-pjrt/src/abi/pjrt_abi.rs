@@ -440,6 +440,7 @@ pub fn validate_raw_shape_dims(elem_bytes: usize, raw_dims: &[i64]) -> Result<us
         invariant
             k <= n,
             n == raw_dims@.len(),
+            max_usize_u64 == usize::MAX as u64,
             all_dims_nonneg(raw_dims@, n as int),
             bytes as nat == shape_bytes_prefix(elem_bytes as nat, raw_dims@, k as int),
             forall|j: int| 0 <= j < k as int ==> (
@@ -449,6 +450,9 @@ pub fn validate_raw_shape_dims(elem_bytes: usize, raw_dims: &[i64]) -> Result<us
         decreases n - k,
     ))]
     while k < n {
+        proof! {
+            assert(raw_dims@[k as int] >= 0);
+        }
         let d_u64 = raw_dims[k] as u64;
         if d_u64 > max_usize_u64 {
             proof! {
@@ -532,6 +536,7 @@ pub fn validate_strided_span(
         invariant
             z <= n,
             n == dims@.len(),
+            n == strides@.len(),
             !has_zero_dim(dims@, z as int),
         decreases n - z,
     ))]
