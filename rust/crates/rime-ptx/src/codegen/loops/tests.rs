@@ -1549,16 +1549,16 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
         // Verify 8-lane vectorization via the planned lane selector and step count, including
         // mixed 8-lane vector + 3-element scalar tail on `[1, 267]` (`33 + 3 = 36` steps).
         if (rows, cols) == (8, 64) {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 8);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * (cols / 8));
             let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
             let rsqrt_ops = kernel.ptx_text.lines().filter(|l| l.trim_start().starts_with("rsqrt.")).count();
             assert!(rsqrt_ops <= 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_ops}");
         } else if (rows, cols) == (1, 267) {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 8);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 8);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), 267 / 8 + 267 % 8);
         } else {
-            assert_eq!(write::non_folding_lanes(&loops.parts[0], &loops.inputs, &loops.outputs), 1);
+            assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 1);
             assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * cols);
         }
         let scales: Vec<f32> = (0..(rows * heads) as usize).map(|i| 1.0 + (i as f32) * 0.25).collect();
@@ -4375,53 +4375,39 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
         stmts.iter().filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Load { space: Space::Global, .. }, .. })).count()
     };
 
+    let (rows, cols) = (8u64, 256u64);
+    let make_single_fold = |inputs: Vec<Buffer>, out_count: u64, dims: Vec<u64>, fold: Fold, nodes: Vec<Node>, store_at: Index| Loops {
+        inputs,
+        outputs: vec![buffer(Ty::F32, out_count)],
+        parts: vec![Part { dims, nodes, fold: Some(fold), stores: vec![Store::new(0, store_at, 1)] }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let make_bf16_warp_fold = |fold_dims: Vec<u64>, at: Index, square: bool| {
+        let mut nodes = vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, at), Node::Convert(Ty::F32, 2)];
+        let term = if square {
+            nodes.push(Node::Binary(Binary::Multiply, 3, 3));
+            4
+        } else {
+            3
+        };
+        let next = nodes.len();
+        nodes.push(Node::Binary(Binary::Add, 1, term));
+        let beside = nodes.len();
+        nodes.push(Node::Beside(0));
+        let joined = nodes.len();
+        nodes.push(Node::Binary(Binary::Add, 1, beside));
+        let fold = Fold { dims: fold_dims, inits: vec![0], next: vec![next], joined: vec![joined], then: Vec::new() };
+        make_single_fold(vec![buffer(Ty::Bf16, rows * cols)], rows, vec![rows], fold, nodes, Index::dim(0))
+    };
+
     // 1. Warp-shared LayerNorm stats: `sum(x)` + `sum(x^2)` on BF16 `[8, 256]` via `beside`.
     //    Must merge into 1 part with 1 shared `Load` + 1 shared `Convert(F32)`, half as many
     //    threads (`256` vs `512`), half as many global loads, and exact emulator parity at both
-    //    aligned (`0`) and misaligned (`2`) offsets.
-    let (rows, cols) = (8u64, 256u64);
+    //    aligned (`0`) and misaligned BF16 input (`2`, keeping F32 outputs 4-byte aligned).
     let x_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
-    let sum_part = Loops {
-        inputs: vec![buffer(Ty::Bf16, rows * cols)],
-        outputs: vec![buffer(Ty::F32, rows)],
-        parts: vec![Part {
-            dims: vec![rows],
-            nodes: vec![
-                Node::Const(Ty::F32, 0),
-                Node::Held(0),
-                load(0, x_at.clone()),
-                Node::Convert(Ty::F32, 2),
-                Node::Binary(Binary::Add, 1, 3),
-                Node::Beside(0),
-                Node::Binary(Binary::Add, 1, 5),
-            ],
-            fold: Some(Fold { dims: vec![cols], inits: vec![0], next: vec![4], joined: vec![6], then: Vec::new() }),
-            stores: vec![Store::new(0, Index::dim(0), 1)],
-        }],
-        in_place: Vec::new(),
-        scalars: Vec::new(),
-    };
-    let sq_part = Loops {
-        inputs: vec![buffer(Ty::Bf16, rows * cols)],
-        outputs: vec![buffer(Ty::F32, rows)],
-        parts: vec![Part {
-            dims: vec![rows],
-            nodes: vec![
-                Node::Const(Ty::F32, 0),
-                Node::Held(0),
-                load(0, x_at.clone()),
-                Node::Convert(Ty::F32, 2),
-                Node::Binary(Binary::Multiply, 3, 3),
-                Node::Binary(Binary::Add, 1, 4),
-                Node::Beside(0),
-                Node::Binary(Binary::Add, 1, 6),
-            ],
-            fold: Some(Fold { dims: vec![cols], inits: vec![0], next: vec![5], joined: vec![7], then: Vec::new() }),
-            stores: vec![Store::new(0, Index::dim(0), 1)],
-        }],
-        in_place: Vec::new(),
-        scalars: Vec::new(),
-    };
+    let sum_part = make_bf16_warp_fold(vec![cols], x_at.clone(), false);
+    let sq_part = make_bf16_warp_fold(vec![cols], x_at.clone(), true);
     let merged = sum_part.clone().beside(sq_part.clone(), &[0]);
     assert_eq!(merged.parts.len(), 1, "same-grid warp folds sharing x must merge into 1 part");
     assert_eq!(
@@ -4456,7 +4442,7 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
         }
     }
     for shift in [0u64, 2] {
-        let out = run(&merged, std::slice::from_ref(&x_bytes), shift);
+        let out = run_shifted(&merged, std::slice::from_ref(&x_bytes), &[shift, 0, 0]);
         assert_eq!(read(&out[0]), want_sum, "merged warp fold sum(x) parity at shift={shift}");
         assert_eq!(read(&out[1]), want_sq, "merged warp fold sum(x^2) parity at shift={shift}");
     }
@@ -4466,42 +4452,29 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
     //    (`n = 8192 -> 2048 threads`), and matches exact reference via the emulator (`n = 64`).
     let make_col_pair = |k_len: u64, n_len: u64| {
         let col_at = Index::dim(1).times(n_len as i64).plus(&Index::dim(0));
-        let d_beta = Loops {
-            inputs: vec![buffer(Ty::F32, k_len * n_len)],
-            outputs: vec![buffer(Ty::F32, n_len)],
-            parts: vec![Part {
-                dims: vec![n_len],
-                nodes: vec![
-                    Node::Const(Ty::F32, 0),
-                    Node::Held(0),
-                    load(0, col_at.clone()),
-                    Node::Binary(Binary::Add, 1, 2),
-                ],
-                fold: Some(Fold::alone(vec![k_len], vec![0], vec![3])),
-                stores: vec![Store::new(0, Index::dim(0), 1)],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
-        };
-        let d_gamma = Loops {
-            inputs: vec![buffer(Ty::F32, k_len * n_len), buffer(Ty::F32, k_len * n_len)],
-            outputs: vec![buffer(Ty::F32, n_len)],
-            parts: vec![Part {
-                dims: vec![n_len],
-                nodes: vec![
-                    Node::Const(Ty::F32, 0),
-                    Node::Held(0),
-                    load(0, col_at.clone()),
-                    load(1, col_at),
-                    Node::Binary(Binary::Multiply, 2, 3),
-                    Node::Binary(Binary::Add, 1, 4),
-                ],
-                fold: Some(Fold::alone(vec![k_len], vec![0], vec![5])),
-                stores: vec![Store::new(0, Index::dim(0), 1)],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
-        };
+        let d_beta = make_single_fold(
+            vec![buffer(Ty::F32, k_len * n_len)],
+            n_len,
+            vec![n_len],
+            Fold::alone(vec![k_len], vec![0], vec![3]),
+            vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, col_at.clone()), Node::Binary(Binary::Add, 1, 2)],
+            Index::dim(0),
+        );
+        let d_gamma = make_single_fold(
+            vec![buffer(Ty::F32, k_len * n_len), buffer(Ty::F32, k_len * n_len)],
+            n_len,
+            vec![n_len],
+            Fold::alone(vec![k_len], vec![0], vec![5]),
+            vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                load(0, col_at.clone()),
+                load(1, col_at),
+                Node::Binary(Binary::Multiply, 2, 3),
+                Node::Binary(Binary::Add, 1, 4),
+            ],
+            Index::dim(0),
+        );
         d_beta.beside(d_gamma, &[0, 1])
     };
     let mut one_sm = facts;
@@ -4545,45 +4518,22 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
     // 3. Full-tensor scalar reduction (`dims = []`, `fold = [128]`, `sum(x)` + `max(x)`): merges
     //    into 1 part and matches exact reference.
     let n128 = 128u64;
-    let sc_sum = Loops {
-        inputs: vec![buffer(Ty::F32, n128)],
-        outputs: vec![buffer(Ty::F32, 1)],
-        parts: vec![Part {
-            dims: Vec::new(),
-            nodes: vec![
-                Node::Const(Ty::F32, 0),
-                Node::Held(0),
-                load(0, Index::dim(0)),
-                Node::Binary(Binary::Add, 1, 2),
-                Node::Beside(0),
-                Node::Binary(Binary::Add, 1, 4),
-            ],
-            fold: Some(Fold { dims: vec![n128], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() }),
-            stores: vec![Store::new(0, Index::default(), 1)],
-        }],
-        in_place: Vec::new(),
-        scalars: Vec::new(),
+    let make_scalar_fold = |init_bits: u64, op: Binary| {
+        let nodes = vec![
+            Node::Const(Ty::F32, init_bits),
+            Node::Held(0),
+            load(0, Index::dim(0)),
+            Node::Binary(op, 1, 2),
+            Node::Beside(0),
+            Node::Binary(op, 1, 4),
+        ];
+        let fold = Fold { dims: vec![n128], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() };
+        make_single_fold(vec![buffer(Ty::F32, n128)], 1, Vec::new(), fold, nodes, Index::default())
     };
-    let sc_max = Loops {
-        inputs: vec![buffer(Ty::F32, n128)],
-        outputs: vec![buffer(Ty::F32, 1)],
-        parts: vec![Part {
-            dims: Vec::new(),
-            nodes: vec![
-                Node::Const(Ty::F32, u64::from(f32::NEG_INFINITY.to_bits())),
-                Node::Held(0),
-                load(0, Index::dim(0)),
-                Node::Binary(Binary::Maximum, 1, 2),
-                Node::Beside(0),
-                Node::Binary(Binary::Maximum, 1, 4),
-            ],
-            fold: Some(Fold { dims: vec![n128], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() }),
-            stores: vec![Store::new(0, Index::default(), 1)],
-        }],
-        in_place: Vec::new(),
-        scalars: Vec::new(),
-    };
-    let sc_merged = sc_sum.beside(sc_max, &[0]);
+    let sc_merged = make_scalar_fold(0, Binary::Add).beside(
+        make_scalar_fold(u64::from(f32::NEG_INFINITY.to_bits()), Binary::Maximum),
+        &[0],
+    );
     assert_eq!(sc_merged.parts.len(), 1, "0-D full-tensor reductions sharing x must merge");
     let v128: Vec<f32> = (0..n128 as usize).map(|i| ((i % 19) as f32 - 9.0) * 0.5).collect();
     let sc_out = run(&sc_merged, &[floats(&v128)], 0);
@@ -4596,80 +4546,52 @@ fn same_grid_folding_parts_share_loads_and_halve_warps() {
     non_warp_sq.parts[0].fold.as_mut().unwrap().joined.clear();
     assert_eq!(sum_part.clone().beside(non_warp_sq, &[0]).parts.len(), 2, "warp vs non-warp must stay separate");
     //    (b) Outer-only shared load (`bias[row]`) with disjoint fold loads stays separate.
-    let make_outer_shared = |in_data: usize| Loops {
-        inputs: vec![buffer(Ty::F32, rows * cols), buffer(Ty::F32, rows)],
-        outputs: vec![buffer(Ty::F32, rows)],
-        parts: vec![Part {
-            dims: vec![rows],
-            nodes: vec![
-                load(1, Index::dim(0)),
-                Node::Held(0),
-                load(in_data, x_at.clone()),
-                Node::Binary(Binary::Add, 1, 2),
-                Node::Beside(0),
-                Node::Binary(Binary::Add, 1, 4),
-            ],
-            fold: Some(Fold { dims: vec![cols], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() }),
-            stores: vec![Store::new(0, Index::dim(0), 1)],
-        }],
-        in_place: Vec::new(),
-        scalars: Vec::new(),
+    let make_outer_shared = || {
+        let nodes = vec![
+            load(1, Index::dim(0)),
+            Node::Held(0),
+            load(0, x_at.clone()),
+            Node::Binary(Binary::Add, 1, 2),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 4),
+        ];
+        let fold = Fold { dims: vec![cols], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() };
+        make_single_fold(
+            vec![buffer(Ty::F32, rows * cols), buffer(Ty::F32, rows)],
+            rows,
+            vec![rows],
+            fold,
+            nodes,
+            Index::dim(0),
+        )
     };
-    let outer_only = make_outer_shared(0).beside(make_outer_shared(0), &[2, 1]);
+    let outer_only = make_outer_shared().beside(make_outer_shared(), &[2, 1]);
     assert_eq!(outer_only.parts.len(), 2, "sharing only an outer non-fold load must stay separate");
     //    (c) Merging a coalesced `[8, 32] -> [256]` warp fold with a non-coalesced `[8, 32]` fold
     //        would drop `along_lanes` from 8 to 1, so it must stay separate.
-    let flat_at = Index::dim(0)
-        .times(256)
-        .plus(&Index::dim(1).times(32))
-        .plus(&Index::dim(2));
-    let transposed_at = Index::dim(0)
-        .times(256)
-        .plus(&Index::dim(2).times(8))
-        .plus(&Index::dim(1));
-    let coalesced_2d = Loops {
-        inputs: vec![buffer(Ty::Bf16, rows * 256)],
-        outputs: vec![buffer(Ty::F32, rows)],
-        parts: vec![Part {
-            dims: vec![rows],
-            nodes: vec![
-                Node::Const(Ty::F32, 0),
-                Node::Held(0),
-                load(0, flat_at.clone()),
-                Node::Convert(Ty::F32, 2),
-                Node::Binary(Binary::Add, 1, 3),
-                Node::Beside(0),
-                Node::Binary(Binary::Add, 1, 5),
-            ],
-            fold: Some(Fold { dims: vec![8, 32], inits: vec![0], next: vec![4], joined: vec![6], then: Vec::new() }),
-            stores: vec![Store::new(0, Index::dim(0), 1)],
-        }],
-        in_place: Vec::new(),
-        scalars: Vec::new(),
-    };
-    let uncoalesced_2d = Loops {
-        inputs: vec![buffer(Ty::Bf16, rows * 256), buffer(Ty::Bf16, rows * 256)],
-        outputs: vec![buffer(Ty::F32, rows)],
-        parts: vec![Part {
-            dims: vec![rows],
-            nodes: vec![
-                Node::Const(Ty::F32, 0),
-                Node::Held(0),
-                load(0, flat_at),
-                load(1, transposed_at),
-                Node::Convert(Ty::F32, 2),
-                Node::Convert(Ty::F32, 3),
-                Node::Binary(Binary::Multiply, 4, 5),
-                Node::Binary(Binary::Add, 1, 6),
-                Node::Beside(0),
-                Node::Binary(Binary::Add, 1, 8),
-            ],
-            fold: Some(Fold { dims: vec![8, 32], inits: vec![0], next: vec![7], joined: vec![9], then: Vec::new() }),
-            stores: vec![Store::new(0, Index::dim(0), 1)],
-        }],
-        in_place: Vec::new(),
-        scalars: Vec::new(),
-    };
+    let flat_at = Index::dim(0).times(256).plus(&Index::dim(1).times(32)).plus(&Index::dim(2));
+    let transposed_at = Index::dim(0).times(256).plus(&Index::dim(2).times(8)).plus(&Index::dim(1));
+    let coalesced_2d = make_bf16_warp_fold(vec![8, 32], flat_at.clone(), false);
+    let uncoalesced_nodes = vec![
+        Node::Const(Ty::F32, 0),
+        Node::Held(0),
+        load(0, flat_at),
+        load(1, transposed_at),
+        Node::Convert(Ty::F32, 2),
+        Node::Convert(Ty::F32, 3),
+        Node::Binary(Binary::Multiply, 4, 5),
+        Node::Binary(Binary::Add, 1, 6),
+        Node::Beside(0),
+        Node::Binary(Binary::Add, 1, 8),
+    ];
+    let uncoalesced_2d = make_single_fold(
+        vec![buffer(Ty::Bf16, rows * 256), buffer(Ty::Bf16, rows * 256)],
+        rows,
+        vec![rows],
+        Fold { dims: vec![8, 32], inits: vec![0], next: vec![7], joined: vec![9], then: Vec::new() },
+        uncoalesced_nodes,
+        Index::dim(0),
+    );
     assert_eq!(
         coalesced_2d.beside(uncoalesced_2d, &[0, 1]).parts.len(),
         2,
