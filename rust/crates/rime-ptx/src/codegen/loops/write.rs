@@ -2311,7 +2311,12 @@ impl<'a> Body<'a> {
                         let word = self.out.narrow_pair(ty, &values[0], &values[0]);
                         vec![word; (elements / 2) as usize]
                     } else {
-                        values.chunks_exact(2).map(|pair| self.out.narrow_pair(ty, &pair[0], &pair[1])).collect()
+                        values
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|[lo, hi]| self.out.narrow_pair(ty, lo, hi))
+                            .collect()
                     }
                 } else {
                     self.words(ty, &values)
