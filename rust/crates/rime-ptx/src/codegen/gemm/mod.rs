@@ -35,10 +35,11 @@ pub use gemv::{
     plan_splitk_gemv_hooked, plan_splitk_gemv_merge_with_facts, plan_splitk_gemv_with_facts,
 };
 pub use specialized::{
-    BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx,
-    emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx, emit_chained_gemm_ptx_with_facts,
-    emit_syrk_ptx, emit_syrk_ptx_with_facts, plan_batched_gemm_with_facts,
-    plan_chained_gemm_with_facts, plan_syrk_with_facts,
+    BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_pair_with_facts,
+    emit_batched_gemm_ptx, emit_batched_gemm_ptx_with_facts, emit_chained_gemm_ptx,
+    emit_chained_gemm_ptx_with_facts, emit_syrk_ptx, emit_syrk_ptx_with_facts,
+    plan_batched_gemm_pair_with_facts, plan_batched_gemm_with_facts, plan_chained_gemm_with_facts,
+    plan_syrk_with_facts,
 };
 pub use epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, derive_gemm_plan_for_layout, validate_gemm_round_pre_act,

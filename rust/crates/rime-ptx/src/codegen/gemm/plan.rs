@@ -5724,17 +5724,29 @@ pub(super) fn batched_mn_swizzles(
     (a_km_swz, b_kn_swz)
 }
 
+/// Split-K policy for [`derive_batched_gemm_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchedSplitPolicy {
+    /// Never split `K` (`SYRK`, deterministic single-launch `BatchedGemm`).
+    None,
+    /// Single-launch FP32 atomic Split-K (`red.global.add.f32`, F32 output only).
+    Atomic,
+    /// Two-launch ordered partial-plane `SplitPair` (`F32`/`Bf16`/`F16`, zero atomics,
+    /// zero memset, bit-exact deterministic).
+    OrderedPair,
+}
+
 /// Derives a complete single-CTA `GemmLaunchPlan` and MN-major SMEM swizzles `(a_km_swz, b_kn_swz)`
 /// for 3D Batched GEMM (`a_m_minor` = `A[B, K, M]`, `b_n_minor` = `B[B, K, N]`), checking each
 /// operand's physical contiguous stride (`M` / `N` vs `K`), sizing coupled TMA or raw staging slots
-/// together through [`gemm_stages`], and computing the actual `[tiles_n, tiles_m, batch]` grid
-/// (`splits = 1`).
+/// together through [`gemm_stages`], and computing the actual `[tiles_n, tiles_m, batch * splits]`
+/// grid under `split_policy`.
 pub(super) fn derive_batched_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     batch: u32,
     (a_m_minor, b_n_minor): (bool, bool),
-    allow_split_k: bool,
+    split_policy: BatchedSplitPolicy,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>, Option<SwizzleMode>), GemmPlanError> {
     if batch == 0 {
         return Err(GemmPlanError::InvalidDimensions);
@@ -5855,16 +5867,23 @@ pub(super) fn derive_batched_gemm_plan(
         .saturating_mul(u64::from(req.m).saturating_add(u64::from(req.n)))
         .saturating_mul(u64::from(req.k))
         .saturating_mul(in_elem_bytes);
-    // Derive atomic Split-K directly from `rime-facts`'s `split_parts_at_most` (comparing split
-    // span + output reduction cost against unsplit `k_tiles`, zero hardcoded K-tile cutoff),
-    // capped by CUDA grid.z, >= 2 K-tiles per split, and atomic traffic <= 1x operand read traffic.
+    let split_out_ok = match split_policy {
+        BatchedSplitPolicy::None => false,
+        BatchedSplitPolicy::Atomic => matches!(req.output_dtype, GemmOutputDType::F32),
+        BatchedSplitPolicy::OrderedPair => matches!(
+            req.output_dtype,
+            GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
+        ),
+    };
+    // Derive Split-K directly from `rime-facts`'s `split_parts_at_most` (comparing split span +
+    // output write/finish cost against unsplit `k_tiles`, zero hardcoded K-tile/scratch caps),
+    // capped by CUDA grid.z, >= 2 K-tiles per split, and partial-plane traffic <= 1x operand traffic.
     let max_by_bw = operand_bytes / out_plane_bytes.max(1);
-    let splits = if allow_split_k
+    let splits = if split_out_ok
         && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32)
         && loaded.a_tma
         && loaded.b_tma
-        && matches!(req.output_dtype, GemmOutputDType::F32)
         && matches!(req.epilogue, GemmEpilogue::Plain)
         && !req.accumulate
         && !req.accurate
@@ -5872,12 +5891,16 @@ pub(super) fn derive_batched_gemm_plan(
         && k_tiles >= 2
         && max_by_bw >= 2
     {
-        let max_by_grid = u64::from(crate::codegen::abi::CUDA_MAX_GRID_Y / batch.max(1)).max(1);
+        let max_by_grid = u64::from(CUDA_MAX_GRID_Z / batch.max(1)).max(1);
         let max_by_k = u64::from(k_tiles / 2).max(1);
         let cap = (max_by_grid.min(max_by_k).min(max_by_bw) as u32).max(1);
         let out_steps = output_steps(req.dtype, tile_m, tile_n, tile_k);
+        let joined = match split_policy {
+            BatchedSplitPolicy::OrderedPair => PARTS_MERGED_AT_ONCE,
+            BatchedSplitPolicy::Atomic | BatchedSplitPolicy::None => 0,
+        };
         let wave = blackwell_max_active_clusters(facts.multiprocessors, cluster_ctas).max(1);
-        split_parts_at_most(out_tiles, k_tiles, out_steps, 0, wave, cap)
+        split_parts_at_most(out_tiles, k_tiles, out_steps, joined, wave, cap)
     } else {
         1
     };

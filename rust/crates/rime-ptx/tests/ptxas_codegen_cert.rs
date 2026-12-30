@@ -18,8 +18,8 @@ use rime_ptx::codegen::attention::{
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx,
 };
 use rime_ptx::codegen::gemm::{
-    BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx, emit_chained_gemm_ptx,
-    emit_syrk_ptx,
+    BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_pair_with_facts,
+    emit_batched_gemm_ptx, emit_chained_gemm_ptx, emit_syrk_ptx,
     BilinearBasisMode, BilinearGemmSpec, GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales,
     GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec, emit_bilinear_gemm_kernels,
@@ -665,6 +665,32 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 deterministic: false,
             };
             kernels.push(("batched", emit_batched_gemm_ptx(batched).expect("batched")));
+        }
+        if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let facts = NvidiaTargetFacts::for_sm(target_sm).expect("facts");
+            for (tag, out_dt) in [("bf16", GemmOutputDType::Bf16), ("f32", GemmOutputDType::F32)] {
+                let ord_spec = BatchedGemmSpec {
+                    target_sm,
+                    dtype,
+                    output_dtype: out_dt,
+                    epilogue: GemmEpilogue::Plain,
+                    batch: 12,
+                    m: 64,
+                    n: 64,
+                    k: 1024,
+                    a_km: false,
+                    b_kn: false,
+                    accumulate: false,
+                    uses_pdl: false,
+                    accurate: false,
+                    deterministic: true,
+                };
+                let pair = emit_batched_gemm_pair_with_facts(ord_spec, facts)
+                    .expect("batched ordered split pair")
+                    .expect("batched ordered split pair active");
+                kernels.push((if tag == "bf16" { "batched_ord_split_sums_bf16" } else { "batched_ord_split_sums_f32" }, pair.sums));
+                kernels.push((if tag == "bf16" { "batched_ord_split_finish_bf16" } else { "batched_ord_split_finish_f32" }, pair.finish));
+            }
         }
         for (num_outputs, n_dims) in [(2, vec![256, 256]), (3, vec![128, 256, 128]), (4, vec![64, 128, 64, 256])] {
             let chained = ChainedGemmSpec {
