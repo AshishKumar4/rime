@@ -5161,26 +5161,8 @@ mod tests {
         let (dec_gsum_f32, _, _) = Stage4RowsPlan::decode(&gsum_f32_bytes).unwrap();
         assert_eq!(dec_gsum_f32.encode(232_448, 148).unwrap(), gsum_f32_bytes);
 
-        let bq_mxfp8 = BlockQuantizeSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::Bf16,
-            format: BlockQuantFormat::MxFp8,
-            transpose: false,
-            tiled_scales: true,
-            dual_orientation: false,
-            tiled_scales_col: false,
-            batched: false,
-            has_live: false,
-            rounded_to: None,
-            dynamic_tensor_scale: false,
-            fused_gated_swiglu: false,
-            keep_activation: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block: 128,
-        };
         let bq_v4_bytes = Stage4RowsPlan::BlockQuantize {
-            spec: bq_mxfp8,
+            spec: bq_mxfp8_spec(),
             tensor_scale_bits: None,
             opts: BlockQuantizePlanOpts::default(),
         }
@@ -5224,6 +5206,27 @@ mod tests {
         bad_bq_ext[21] |= 1 << 6;
         bad_bq_ext.extend_from_slice(&[0u8, 0u8]);
         assert!(Stage4RowsPlan::decode(&bad_bq_ext).is_err());
+    }
+
+    fn bq_mxfp8_spec() -> BlockQuantizeSpec {
+        BlockQuantizeSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: true,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        }
     }
 
     #[test]
@@ -5445,7 +5448,7 @@ mod tests {
                 cotangent: None,
             },
             Stage4RowsPlan::BlockQuantize {
-                spec: bq_mxfp8,
+                spec: bq_mxfp8_spec(),
                 tensor_scale_bits: None,
                 opts: BlockQuantizePlanOpts::default(),
             },
@@ -5457,7 +5460,7 @@ mod tests {
                     batched: true,
                     has_live: true,
                     rounded_to: Some(ReductionIoDType::Bf16),
-                    ..bq_mxfp8
+                    ..bq_mxfp8_spec()
                 },
                 tensor_scale_bits: None,
                 opts: BlockQuantizePlanOpts::default(),

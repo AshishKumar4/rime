@@ -19251,13 +19251,13 @@ mod tests {
         // (4) Sm103a 2-CTA pure K=96 triple (256x128x768, 3 stages) tiled,
         // (5) Sm103a 4-CTA multicast-A (256x512x1024, persistent, 2 stages -> K=64 overlap),
         // (6) Sm103a 4-CTA nonpersistent odd N-tile count (256x768x768 -> grid.x = 8 = 2 clusters).
-        for (label, sm, m, n, k, tile_m, tile_n, tiled, want_cluster, persistent) in [
-            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false, 1u32, true),
-            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2, true),
-            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1, true),
-            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 128, 768, 256, 128, true, 2, true),
-            ("sm103_4cta_2stage_k64", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4, true),
-            ("sm103_4cta_nonpersist_odd_n", TargetSm::Sm103a, 256, 768, 768, 256, 256, true, 4, false),
+        for (label, sm, m, n, k, tile_m, tile_n, tiled, want_cluster, persistent, want_k96) in [
+            ("sm100_1cta_k64_untiled", TargetSm::Sm100a, 128usize, 128usize, 256usize, 128u32, 128u32, false, 1u32, true, false),
+            ("sm100_2cta_k64_tiled", TargetSm::Sm100a, 256, 128, 256, 256, 128, true, 2, true, false),
+            ("sm103_1cta_k96_plus_tail", TargetSm::Sm103a, 128, 128, 1024, 128, 128, true, 1, true, true),
+            ("sm103_2cta_k96_pure", TargetSm::Sm103a, 256, 128, 768, 256, 128, true, 2, true, true),
+            ("sm103_4cta_2stage_k64", TargetSm::Sm103a, 256, 512, 1024, 256, 256, true, 4, true, false),
+            ("sm103_4cta_nonpersist_odd_n", TargetSm::Sm103a, 256, 768, 768, 256, 256, true, 4, false, false),
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let a_vals: Vec<f32> = (0..m * k)
@@ -19311,15 +19311,26 @@ mod tests {
             if want_cluster == 4 {
                 assert_eq!(lp.stages, 2, "{label}: 4-CTA 256x256x256 2-slice must plan 2 stages");
             }
+            if want_k96 {
+                assert!(lp.stages >= 3, "{label}: K96 fixture must plan >= 3 stages, got {}", lp.stages);
+            }
             assert!(lp.tmem_columns <= facts.max_tmem_columns, "{label}: tmem {}", lp.tmem_columns);
             assert!(lp.smem_bytes <= facts.max_smem_bytes, "{label}: smem {}", lp.smem_bytes);
-            let expect_k96 = sm == TargetSm::Sm103a && lp.stages >= 3;
             assert_eq!(
                 super::ring::k96_triples(sm, spec.req, lp, false),
-                expect_k96,
-                "{label}: k96_triples must match stages >= 3 on sm_103a (stages={})",
+                want_k96,
+                "{label}: k96_triples mismatch (stages={})",
                 lp.stages,
             );
+            let k96_mmas = kern.ptx_text.matches(".kind::mxf4nvf4.block_scale.block16 ").count();
+            let k64_mmas = kern.ptx_text.matches(".kind::mxf4nvf4.block_scale.scale_vec::4X ").count();
+            if want_k96 {
+                assert_eq!(k96_mmas, 24, "{label}: K96 triple loop must emit 24 block16 MMAs, got {k96_mmas}");
+                assert_eq!(k64_mmas, 12, "{label}: K96 kernel must retain 12 K64 tail MMAs, got {k64_mmas}");
+            } else {
+                assert_eq!(k96_mmas, 0, "{label}: K64-only fixture must not emit K96 block16 MMAs, got {k96_mmas}");
+                assert_eq!(k64_mmas, 12, "{label}: K64 loop must emit 12 scale_vec::4X MMAs, got {k64_mmas}");
+            }
 
             let sf_contract = |rows: usize| {
                 if tiled {
@@ -19373,6 +19384,7 @@ mod tests {
             let b0 = decode_plane_untiled(&b_codes, &b_sc_lin, 0, n, k);
             let b1 = decode_plane_untiled(&b_codes, &b_sc_lin, 1, n, k);
             let mut sq_3term = 0.0f64;
+            let mut sq_ref3 = 0.0f64;
             let mut sq_res2 = 0.0f64;
             let mut sq_1sl = 0.0f64;
             let mut sq_fp64 = 0.0f64;
@@ -19394,12 +19406,14 @@ mod tests {
                     }
                     let gv = f64::from(got[r * n + c]);
                     sq_3term += (gv - ref_3term).powi(2);
+                    sq_ref3 += (ref_3term - ref_fp64).powi(2);
                     sq_res2 += (gv - ref_fp64).powi(2);
                     sq_1sl += (ref_1sl - ref_fp64).powi(2);
                     sq_fp64 += ref_fp64.powi(2);
                 }
             }
             let rel_3term = (sq_3term / sq_fp64.max(1e-30)).sqrt();
+            let rel_ref3 = (sq_ref3 / sq_fp64.max(1e-30)).sqrt();
             let rel_res2 = (sq_res2 / sq_fp64.max(1e-30)).sqrt();
             let rel_1sl = (sq_1sl / sq_fp64.max(1e-30)).sqrt();
             assert!(
@@ -19407,8 +19421,8 @@ mod tests {
                 "{label}: fused 2-slice diverged from exact 3-term reference: rel_3term={rel_3term:.3e}",
             );
             assert!(
-                rel_res2 < rel_1sl * 0.25 && rel_res2 < 0.05,
-                "{label}: 2-slice accuracy did not beat 1-slice: rel_res2={rel_res2:.5} vs rel_1sl={rel_1sl:.5}",
+                rel_res2 < rel_1sl * 0.25 && (rel_res2 - rel_ref3).abs() <= 1e-3,
+                "{label}: 2-slice accuracy diverged from independent 3-term reference: rel_res2={rel_res2:.5} rel_ref3={rel_ref3:.5} rel_1sl={rel_1sl:.5}",
             );
         }
 
